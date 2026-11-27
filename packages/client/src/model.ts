@@ -1,4 +1,4 @@
-import { Signal, batch, signal } from "@syncbase/reactive";
+import { Signal, batch, signal, untrack } from "@syncbase/reactive";
 import { CrdtFieldController } from "./crdt.ts";
 import { type ModelMeta, getModelMeta } from "./decorators.ts";
 import { type ReactiveCollection } from "./collection.ts";
@@ -91,6 +91,17 @@ export abstract class Model {
     const store = this.requireStore();
     if (this._isNew) {
       const fields: Record<string, ScalarValue> = {};
+      // Materialize inline defaults for all declared fields on new models.
+      untrack(() => {
+        for (const fName of this.modelMeta.fields.keys()) {
+          if (!this._fieldSignals.has(fName)) {
+            const v = (this as Record<string, unknown>)[fName];
+            if (v !== undefined) {
+              this._initField(fName, v);
+            }
+          }
+        }
+      });
       for (const [name, sig] of this._fieldSignals) {
         const v = sig.peek();
         if (v !== undefined) {
@@ -124,6 +135,11 @@ export abstract class Model {
     this._deleted.set(true);
     this._dirtyFields.clear();
     await store._deleteModel(this);
+  }
+
+  /** Internal helper checking whether a field signal has been initialized. */
+  _hasField(name: string): boolean {
+    return this._fieldSignals.has(name);
   }
 
   /** Internal helper called by decorators during initialization. */
@@ -186,7 +202,7 @@ export abstract class Model {
     if (existing) return existing;
     const rel = this.modelMeta.hasMany.get(propName);
     if (!rel) {
-      throw new Error(`Unknown @hasMany relation '${propName}' on ${this.modelName}`);
+      throw new Error(`Unknown @hasMany relation '${propName}' on ${this.modelMeta.name}`);
     }
     const store = this.requireStore();
     const targetCtor = rel.target();
@@ -201,7 +217,7 @@ export abstract class Model {
     if (!ctrl) {
       const cf = this.modelMeta.crdtFields.get(propName);
       if (!cf) {
-        throw new Error(`Unknown @crdtField '${propName}' on ${this.modelName}`);
+        throw new Error(`Unknown @crdtField '${propName}' on ${this.modelMeta.name}`);
       }
       ctrl = new CrdtFieldController<TDoc>(cf.codec, (update) => {
         const store = this._store;
@@ -213,7 +229,7 @@ export abstract class Model {
       // Hydrate from engine if already present.
       const store = this._store;
       if (store) {
-        const existingState = store._peekCrdtState(this.modelName, this.id, propName);
+        const existingState = store._peekCrdtState(this.modelMeta.name, this.id, propName);
         if (existingState) {
           ctrl.syncFromState(existingState);
         }
@@ -263,7 +279,7 @@ export abstract class Model {
   private requireStore(): SyncedStore {
     if (!this._store) {
       throw new Error(
-        `Model ${this.modelName}(${this.id}) is not attached to a SyncedStore. Create via store.create(...) or call model.attach(store).`,
+        `Model ${this.modelMeta.name}(${this.id}) is not attached to a SyncedStore. Create via store.create(...) or call model.attach(store).`,
       );
     }
     return this._store;

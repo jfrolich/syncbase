@@ -373,11 +373,12 @@ export class SyncedStore {
   // --- Internal hooks called by Model ---
 
   async _saveNewModel(instance: Model, fields: Record<string, ScalarValue>): Promise<void> {
-    const pool = this._pool.get(instance.modelName);
+    const modelName = getModelMeta(instance.constructor).name;
+    const pool = this._pool.get(modelName);
     pool?.set(instance.id, instance);
     await this.commitLocalOp({
       op: "put",
-      model: instance.modelName,
+      model: modelName,
       id: instance.id,
       fields,
       syncGroups: instance.syncGroups,
@@ -385,9 +386,10 @@ export class SyncedStore {
   }
 
   async _patchModel(instance: Model, fields: Record<string, ScalarValue>): Promise<void> {
+    const modelName = getModelMeta(instance.constructor).name;
     await this.commitLocalOp({
       op: "patch",
-      model: instance.modelName,
+      model: modelName,
       id: instance.id,
       fields,
       syncGroups: instance.syncGroups.length > 0 ? instance.syncGroups : undefined,
@@ -395,9 +397,10 @@ export class SyncedStore {
   }
 
   async _deleteModel(instance: Model): Promise<void> {
+    const modelName = getModelMeta(instance.constructor).name;
     await this.commitLocalOp({
       op: "delete",
-      model: instance.modelName,
+      model: modelName,
       id: instance.id,
       syncGroups: instance.syncGroups.length > 0 ? instance.syncGroups : undefined,
     });
@@ -408,9 +411,10 @@ export class SyncedStore {
     field: string,
     update: Uint8Array,
   ): Promise<void> {
+    const modelName = getModelMeta(instance.constructor).name;
     await this.commitLocalOp({
       op: "crdtUpdate",
-      model: instance.modelName,
+      model: modelName,
       id: instance.id,
       field,
       update,

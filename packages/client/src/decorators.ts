@@ -235,19 +235,23 @@ export function field<T = unknown>(options: FieldOptions<T> = {}) {
     });
 
     if (context.kind === "accessor") {
+      const accessorTarget = _target as ClassAccessorDecoratorTarget<any, T>;
       return {
         get(this: any): T {
+          if (!this._hasField(propName)) {
+            let rawInit: T | undefined;
+            try {
+              rawInit = accessorTarget.get.call(this);
+            } catch {
+              rawInit = undefined;
+            }
+            const val = rawInit !== undefined ? rawInit : options.default?.();
+            this._initField(propName, val);
+          }
           return this._readField(propName) as T;
         },
         set(this: any, value: T): void {
           this._writeField(propName, value);
-        },
-        init(this: any, initialValue: T): T {
-          const val = initialValue !== undefined ? initialValue : options.default?.();
-          if (val !== undefined) {
-            this._initField(propName, val);
-          }
-          return val as T;
         },
       };
     }

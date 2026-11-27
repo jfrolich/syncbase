@@ -13,8 +13,42 @@
         "typescript": "^5.8.0",
       },
     },
+    "examples/agent-orchestrator": {
+      "name": "@syncbase/example-agent-orchestrator",
+      "dependencies": {
+        "@syncbase/cf": "workspace:*",
+        "@syncbase/client": "workspace:*",
+        "@syncbase/react": "workspace:*",
+        "@syncbase/reactive": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
+        "react": "^19.0.0",
+        "react-dom": "^19.0.0",
+        "yjs": "^13.6.24",
+      },
+      "devDependencies": {
+        "@vitejs/plugin-react": "^4.3.4",
+        "vite": "^6.2.0",
+      },
+    },
     "examples/issues": {
       "name": "@syncbase/example-issues",
+      "dependencies": {
+        "@syncbase/cf": "workspace:*",
+        "@syncbase/client": "workspace:*",
+        "@syncbase/react": "workspace:*",
+        "@syncbase/reactive": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
+        "react": "^19.0.0",
+        "react-dom": "^19.0.0",
+        "yjs": "^13.6.24",
+      },
+      "devDependencies": {
+        "@vitejs/plugin-react": "^4.3.4",
+        "vite": "^6.2.0",
+      },
+    },
+    "examples/linear": {
+      "name": "@syncbase/example-linear",
       "dependencies": {
         "@syncbase/cf": "workspace:*",
         "@syncbase/client": "workspace:*",
@@ -223,7 +257,11 @@
 
     "@syncbase/client": ["@syncbase/client@workspace:packages/client"],
 
+    "@syncbase/example-agent-orchestrator": ["@syncbase/example-agent-orchestrator@workspace:examples/agent-orchestrator"],
+
     "@syncbase/example-issues": ["@syncbase/example-issues@workspace:examples/issues"],
+
+    "@syncbase/example-linear": ["@syncbase/example-linear@workspace:examples/linear"],
 
     "@syncbase/react": ["@syncbase/react@workspace:packages/react"],
 
