@@ -1,0 +1,11 @@
+[package]
+name = "syncbase-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true

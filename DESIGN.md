@@ -1,0 +1,57 @@
+# syncbase Design
+
+`syncbase` is a local-first, real-time sync database library combining a custom Rust segment storage engine (inspired by Linear's Postindex and SlateDB) with a Linear-style TypeScript client API, custom React Suspense reactivity, and a Cloudflare Durable Objects + R2 server runtime.
+
+## Architecture
+
+```
+Browser (Main Thread)                 Browser (Dedicated Worker)
+  TS Model Classes (@model/@field)  ──▶  syncbase-wasm (Rust)
+  Custom Reactive Core + Suspense         ├─ Confirmed state (OPFS segments + WAL)
+  CrdtCodec + Awareness                   └─ Optimistic overlay (discard + replay)
+         │
+         │ WebSocket (mutations, deltas, subscriptions, awareness)
+         ▼
+Cloudflare Edge
+  Stateless Edge Worker ──▶ R2 + Edge Cache (immutable block segments: bootstrap & partial loads)
+         │
+         ▼
+  Fan-out DOs (hibernated WebSockets)
+    ├─ Sync-group & FNV-1a subscription filtering
+    ├─ Ephemeral awareness relay (cursors, presence — never hits WAL)
+    └─ Adaptive write batching (0 ms idle latency, coalesced under load)
+         │
+         ▼
+  Sequencer DO (1 per workspace)
+    ├─ Manifest + hot WAL in DO SQLite (stays small; flushes L0 segments to R2)
+    ├─ Per-field LWW, semantic command execution, CRDT update append, validation hooks
+    └─ Atomic manifest swaps from out-of-band Compactor
+```
+
+## Core Primitives
+
+### 1. Rust Storage Engine (`crates/syncbase-core`, `crates/syncbase-wasm`)
+- **Immutable block-based segments (`SBSEG001`)**:
+  - Data blocks sorted by `(model_id, row_id)` storing per-field `(seq, Value)` LWW entries, tombstones, sync groups, and CRDT states (`checkpoint` + appended `pending_updates`).
+  - Posting-list index blocks for secondary/FK indexes `(model, index, key) -> [row_id]` and sync-group routing `sync_group -> [row_id]`.
+  - Directory + Footer + fixed 32-byte trailer with CRC32 checksum so stateless Workers and OPFS can answer lookups via HTTP Range / file-offset reads in <1 MB RAM.
+- **Manifest**: tracks `generation`, `head_seq`, and active `SegmentMeta` entries across levels (`L0..Ln`).
+- **Compaction**: streaming k-way merge across sorted segments resolving per-field LWW timestamps, preserving/compacting CRDT updates via `CrdtMerger`, pruning superseded tombstones below a watermark, and rebuilding posting lists.
+- **Optimistic Overlay**:
+  - Local writes append to `pending_mutations` and materialize into an in-memory overlay on top of confirmed state.
+  - On `apply_server_batch`: drop overlay → apply server events in `seq` order → remove pending items confirmed (or rejected) by `client_event_id` → replay remaining pending items into a fresh overlay (re-running semantic commands against updated authoritative state and commutatively merging CRDT updates) → return touched `(model, id, changed_fields)`.
+- **Storage traits**: `ObjectStore` (immutable segment blobs + range reads) and `WalStore` (hot WAL + manifest), keeping the core engine independent of Cloudflare so standalone Tokio + S3/NVMe or `workers-rs` backends can plug in later.
+
+### 2. Data Model & Mutations
+- **Per-field LWW CRUD**: `todo.title = "Ship"; await todo.save()` emits a field-level `Patch` diff; concurrent edits to disjoint fields merge automatically.
+- **Semantic commands**: `defineCommand(name, handler)` runs the same deterministic handler optimistically on the client and authoritatively on the Sequencer, so replaying unconfirmed commands preserves intent (e.g. `increment` stays `increment`).
+- **First-class CRDT fields**: `@crdtField(codec)` stores opaque binary CRDT state + commutative `CrdtUpdate` binary deltas (never LWW-overwritten). Any CRDT library (Yjs, Loro, Automerge, or custom) plugs in via `CrdtCodec<TDoc>`. Collaborative cursors/selection flow through Fan-out DO ephemeral awareness channels without hitting the Sequencer.
+
+### 3. Client SDK & Reactivity (`packages/reactive`, `packages/client`, `packages/react`)
+- **Stage 3 decorators**: `@model`, `@field`, `@belongsTo`, `@hasMany`, `@crdtField` supporting both native `accessor` fields and standard class fields, with runtime schema extraction (no codegen).
+- **Custom reactive core** (zero external signal libraries): `Signal`, `Computed`, `Reaction`, `batch`, `untrack`, with `onWatched`/`onUnwatched` lifecycle hooks driving subscription refcounting and LRU collection dehydration.
+- **React bindings with Suspense**: both `observer(Component)` and explicit hooks (`useModel`, `useCollection`, `useQuery`, `useCrdt`, `useAwareness`) built on `useSyncExternalStore`; unhydrated partial/lazy reads trigger hydration and throw the in-flight promise to `<Suspense>`.
+
+### 4. Sync Authorization & Partial Loading
+- **Sync groups**: every row carries `syncGroups` (user, team, role, shared-entity IDs). Authorization is routing: bootstraps, partial loads, and deltas are filtered by `userSyncGroups ∩ row.syncGroups`.
+- **Sync subscriptions**: loaded `(model, indexName, keyValue)` slices are hashed with FNV-1a (30-bit) and registered on the client's Fan-out DO connection so deltas are pushed only for loaded slices.

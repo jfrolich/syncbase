@@ -1,0 +1,127 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::value::RowState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoadStrategy {
+    Instant,
+    Placeholder,
+    Lazy,
+    Partial,
+    Explicit,
+    Local,
+}
+
+impl Default for LoadStrategy {
+    fn default() -> Self {
+        Self::Partial
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FieldType {
+    String,
+    Number,
+    Boolean,
+    Bytes,
+    Json,
+    Crdt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldSchema {
+    pub name: String,
+    pub field_type: FieldType,
+    #[serde(default)]
+    pub indexed: bool,
+    #[serde(default)]
+    pub lazy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexSchema {
+    pub name: String,
+    /// Field names forming this equality/partial index.
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSchema {
+    pub name: String,
+    #[serde(default)]
+    pub load_strategy: LoadStrategy,
+    #[serde(default)]
+    pub fields: Vec<FieldSchema>,
+    #[serde(default)]
+    pub indexes: Vec<IndexSchema>,
+    /// Sync group prefixes allowed to route this model (empty = unrestricted).
+    #[serde(default)]
+    pub allowed_sync_group_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaDescriptor {
+    pub models: BTreeMap<String, ModelSchema>,
+}
+
+impl SchemaDescriptor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_model(&mut self, model: ModelSchema) {
+        self.models.insert(model.name.clone(), model);
+    }
+
+    pub fn get_model(&self, name: &str) -> Option<&ModelSchema> {
+        self.models.get(name)
+    }
+
+    /// Extract `(index_name, encoded_key)` entries for a live row based on the
+    /// model's declared indexed fields and compound indexes.
+    pub fn extract_index_keys(&self, model_name: &str, row: &RowState) -> Vec<(String, String)> {
+        if row.is_deleted() {
+            return Vec::new();
+        }
+        let Some(model) = self.models.get(model_name) else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+
+        for f in &model.fields {
+            if f.indexed {
+                if let Some(val) = row.scalar_field(&f.name).and_then(|v| v.to_index_key()) {
+                    keys.push((f.name.clone(), val));
+                }
+            }
+        }
+
+        for idx in &model.indexes {
+            if idx.fields.is_empty() {
+                continue;
+            }
+            let mut parts = Vec::with_capacity(idx.fields.len());
+            let mut all_present = true;
+            for fname in &idx.fields {
+                if let Some(val) = row.scalar_field(fname).and_then(|v| v.to_index_key()) {
+                    parts.push(val);
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present {
+                keys.push((idx.name.clone(), parts.join("\x1f")));
+            }
+        }
+
+        keys
+    }
+}

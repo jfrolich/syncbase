@@ -1,0 +1,258 @@
+use std::collections::BTreeMap;
+
+use js_sys::Uint8Array;
+use syncbase_core::{
+    compact_segments, subscription_hash as core_subscription_hash, AppendOnlyCrdtMerger,
+    MemoryObjectStore, MemoryWalStore, MutationOp, ObjectStore, PostingKey, RowKey, RowState,
+    SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch, SyncFilter, SyncbaseEngine,
+};
+use wasm_bindgen::prelude::*;
+
+fn to_js_err(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+/// 30-bit FNV-1a subscription hash matching Linear's compact subscription key.
+#[wasm_bindgen]
+pub fn subscription_hash(model: &str, index_name: &str, key_value: &str) -> u32 {
+    core_subscription_hash(model, index_name, key_value)
+}
+
+/// Stateful Rust database engine exposed to both browser OPFS Workers and
+/// Cloudflare Durable Objects / Workers.
+#[wasm_bindgen]
+pub struct WasmEngine {
+    inner: SyncbaseEngine<MemoryObjectStore, MemoryWalStore>,
+}
+
+#[wasm_bindgen]
+impl WasmEngine {
+    #[wasm_bindgen(constructor)]
+    pub fn new(schema_json: &str) -> Result<WasmEngine, JsValue> {
+        let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
+        let inner =
+            SyncbaseEngine::open(schema, MemoryObjectStore::new(), MemoryWalStore::new())
+                .map_err(to_js_err)?;
+        Ok(Self { inner })
+    }
+
+    #[wasm_bindgen(js_name = headSeq)]
+    pub fn head_seq(&self) -> u64 {
+        self.inner.head_seq()
+    }
+
+    #[wasm_bindgen(js_name = manifestJson)]
+    pub fn manifest_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(self.inner.manifest()).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = applyLocal)]
+    pub fn apply_local(&mut self, client_event_id: &str, op_json: &str) -> Result<String, JsValue> {
+        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let (pending, affected) = self
+            .inner
+            .apply_local(client_event_id, op)
+            .map_err(to_js_err)?;
+        serde_json::to_string(&serde_json::json!({
+            "pending": pending,
+            "affected": affected,
+        }))
+        .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = applyServerBatch)]
+    pub fn apply_server_batch(&mut self, batch_json: &str) -> Result<String, JsValue> {
+        let batch: ServerBatch = serde_json::from_str(batch_json).map_err(to_js_err)?;
+        let affected = self.inner.apply_server_batch(&batch).map_err(to_js_err)?;
+        serde_json::to_string(&affected).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = commitAuthoritative)]
+    pub fn commit_authoritative(
+        &mut self,
+        client_event_id: Option<String>,
+        op_json: &str,
+    ) -> Result<String, JsValue> {
+        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let ev = self
+            .inner
+            .commit_authoritative(client_event_id, op)
+            .map_err(to_js_err)?;
+        serde_json::to_string(&ev).map_err(to_js_err)
+    }
+
+    /// Flush the confirmed memtable into an immutable segment and return its
+    /// JSON metadata (call `exportSegment(id)` to persist bytes to OPFS or R2).
+    #[wasm_bindgen(js_name = flushL0)]
+    pub fn flush_l0(&mut self) -> Result<Option<String>, JsValue> {
+        match self.inner.flush_l0().map_err(to_js_err)? {
+            Some(meta) => Ok(Some(serde_json::to_string(&meta).map_err(to_js_err)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[wasm_bindgen(js_name = exportSegment)]
+    pub fn export_segment(&self, segment_id: &str) -> Result<Uint8Array, JsValue> {
+        let bytes = self.inner.objects().get(segment_id).map_err(to_js_err)?;
+        Ok(Uint8Array::from(bytes.as_slice()))
+    }
+
+    #[wasm_bindgen(js_name = importSegment)]
+    pub fn import_segment(
+        &mut self,
+        segment_id: &str,
+        level: u8,
+        bytes: &[u8],
+    ) -> Result<String, JsValue> {
+        let meta = self
+            .inner
+            .import_segment(bytes.to_vec(), segment_id, level)
+            .map_err(to_js_err)?;
+        serde_json::to_string(&meta).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = compactAll)]
+    pub fn compact_all(&mut self, tombstone_watermark: u64) -> Result<Option<String>, JsValue> {
+        match self
+            .inner
+            .compact_all(tombstone_watermark, None)
+            .map_err(to_js_err)?
+        {
+            Some(meta) => Ok(Some(serde_json::to_string(&meta).map_err(to_js_err)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[wasm_bindgen]
+    pub fn get(&self, model: &str, id: &str) -> Result<Option<String>, JsValue> {
+        match self.inner.get(model, id).map_err(to_js_err)? {
+            Some(row) => Ok(Some(serde_json::to_string(&row).map_err(to_js_err)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[wasm_bindgen(js_name = scanModel)]
+    pub fn scan_model(&self, model: &str, filter_json: Option<String>) -> Result<String, JsValue> {
+        let filter: Option<SyncFilter> = match filter_json {
+            Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
+            _ => None,
+        };
+        let rows = self
+            .inner
+            .scan_model(model, filter.as_ref())
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = scanIndex)]
+    pub fn scan_index(
+        &self,
+        model: &str,
+        index_name: &str,
+        key_value: &str,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter: Option<SyncFilter> = match filter_json {
+            Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
+            _ => None,
+        };
+        let rows = self
+            .inner
+            .scan_index(model, index_name, key_value, filter.as_ref())
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = markPartialLoaded)]
+    pub fn mark_partial_loaded(&mut self, model: &str, index_name: &str, key_value: &str) -> u32 {
+        self.inner.mark_partial_loaded(model, index_name, key_value)
+    }
+
+    #[wasm_bindgen(js_name = isPartialLoaded)]
+    pub fn is_partial_loaded(&self, model: &str, index_name: &str, key_value: &str) -> bool {
+        self.inner.is_partial_loaded(model, index_name, key_value)
+    }
+}
+
+/// Stateless helper for Cloudflare Workers / Compactors: build an immutable
+/// segment blob from a JSON array of `[RowKey, RowState]` pairs.
+#[wasm_bindgen(js_name = buildSegmentFromRows)]
+pub fn build_segment_from_rows(
+    schema_json: &str,
+    rows_json: &str,
+    segment_id: &str,
+    level: u8,
+) -> Result<Uint8Array, JsValue> {
+    let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
+    let pairs: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
+    let rows: BTreeMap<RowKey, RowState> = pairs.into_iter().collect();
+    let (bytes, _meta) = SegmentBuilder::default().build(segment_id, level, &rows, &schema);
+    Ok(Uint8Array::from(bytes.as_slice()))
+}
+
+/// Stateless helper: decode a segment's footer (verifying CRC32) and return JSON.
+#[wasm_bindgen(js_name = decodeSegmentFooter)]
+pub fn decode_segment_footer(segment_bytes: &[u8]) -> Result<String, JsValue> {
+    let store = MemoryObjectStore::new();
+    store
+        .put("seg", segment_bytes.to_vec())
+        .map_err(to_js_err)?;
+    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
+    serde_json::to_string(&footer).map_err(to_js_err)
+}
+
+/// Stateless helper: query a posting-list index in a single segment blob.
+#[wasm_bindgen(js_name = querySegmentIndex)]
+pub fn query_segment_index(
+    segment_bytes: &[u8],
+    model: &str,
+    index_name: &str,
+    key_value: &str,
+) -> Result<String, JsValue> {
+    let store = MemoryObjectStore::new();
+    store
+        .put("seg", segment_bytes.to_vec())
+        .map_err(to_js_err)?;
+    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
+    let pk = PostingKey::index(model, index_name, key_value);
+    let keys = SegmentReader::scan_posting(&store, "seg", &footer, &pk).map_err(to_js_err)?;
+    let mut rows = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(row) = SegmentReader::get(&store, "seg", &footer, &k).map_err(to_js_err)? {
+            if !row.is_deleted() {
+                rows.push((k, row));
+            }
+        }
+    }
+    serde_json::to_string(&rows).map_err(to_js_err)
+}
+
+/// Stateless streaming k-way compaction over multiple segment blobs.
+#[wasm_bindgen(js_name = compactSegmentBlobs)]
+pub fn compact_segment_blobs(
+    schema_json: &str,
+    blobs: Vec<Uint8Array>,
+    tombstone_watermark: u64,
+    out_segment_id: &str,
+    target_level: u8,
+) -> Result<Uint8Array, JsValue> {
+    let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
+    let store = MemoryObjectStore::new();
+    let mut ids = Vec::with_capacity(blobs.len());
+    for (i, arr) in blobs.iter().enumerate() {
+        let id = format!("in-{i}");
+        store.put(&id, arr.to_vec()).map_err(to_js_err)?;
+        ids.push(id);
+    }
+    let (bytes, _meta) = compact_segments(
+        &store,
+        &ids,
+        &schema,
+        tombstone_watermark,
+        &AppendOnlyCrdtMerger,
+        out_segment_id,
+        target_level,
+    )
+    .map_err(to_js_err)?;
+    Ok(Uint8Array::from(bytes.as_slice()))
+}
