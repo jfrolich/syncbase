@@ -196,12 +196,72 @@ pub fn build_segment_from_rows(
     rows_json: &str,
     segment_id: &str,
     level: u8,
+    block_size: Option<usize>,
 ) -> Result<Uint8Array, JsValue> {
     let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
     let pairs: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
     let rows: BTreeMap<RowKey, RowState> = pairs.into_iter().collect();
-    let (bytes, _meta) = SegmentBuilder::default().build(segment_id, level, &rows, &schema);
+    let builder = match block_size {
+        Some(bs) => SegmentBuilder::new(bs),
+        None => SegmentBuilder::default(),
+    };
+    let (bytes, _meta) = builder.build(segment_id, level, &rows, &schema);
     Ok(Uint8Array::from(bytes.as_slice()))
+}
+
+/// Stateless range-read helper: decode the last 32 bytes (trailer) of an R2/OPFS segment.
+#[wasm_bindgen(js_name = decodeSegmentTrailer)]
+pub fn decode_segment_trailer(trailer32: &[u8]) -> Result<String, JsValue> {
+    let trailer = SegmentReader::decode_trailer(trailer32).map_err(to_js_err)?;
+    serde_json::to_string(&trailer).map_err(to_js_err)
+}
+
+/// Stateless range-read helper: verify CRC32 and decode footer range bytes.
+#[wasm_bindgen(js_name = decodeSegmentFooterBytes)]
+pub fn decode_segment_footer_bytes(
+    footer_bytes: &[u8],
+    expected_crc32: u32,
+) -> Result<String, JsValue> {
+    let footer =
+        SegmentReader::decode_footer_checked(footer_bytes, expected_crc32).map_err(to_js_err)?;
+    serde_json::to_string(&footer).map_err(to_js_err)
+}
+
+/// Stateless range-read helper: verify CRC32 and decode one data block range.
+#[wasm_bindgen(js_name = decodeDataBlockBytes)]
+pub fn decode_data_block_bytes(
+    block_bytes: &[u8],
+    expected_crc32: u32,
+) -> Result<String, JsValue> {
+    let rows =
+        SegmentReader::decode_data_block_checked(block_bytes, expected_crc32).map_err(to_js_err)?;
+    serde_json::to_string(&rows).map_err(to_js_err)
+}
+
+/// Stateless range-read helper: verify CRC32 and decode one posting-list block range.
+#[wasm_bindgen(js_name = decodePostingBlockBytes)]
+pub fn decode_posting_block_bytes(
+    block_bytes: &[u8],
+    expected_crc32: u32,
+) -> Result<String, JsValue> {
+    let entries = SegmentReader::decode_posting_block_checked(block_bytes, expected_crc32)
+        .map_err(to_js_err)?;
+    serde_json::to_string(&entries).map_err(to_js_err)
+}
+
+/// Stateless helper: decode all rows from a complete segment blob.
+#[wasm_bindgen(js_name = readAllSegmentRows)]
+pub fn read_all_segment_rows(segment_bytes: &[u8]) -> Result<String, JsValue> {
+    let store = MemoryObjectStore::new();
+    store
+        .put("seg", segment_bytes.to_vec())
+        .map_err(to_js_err)?;
+    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
+    let mut rows = Vec::new();
+    for res in SegmentReader::iter_rows(&store, "seg".to_string(), footer) {
+        rows.push(res.map_err(to_js_err)?);
+    }
+    serde_json::to_string(&rows).map_err(to_js_err)
 }
 
 /// Stateless helper: decode a segment's footer (verifying CRC32) and return JSON.

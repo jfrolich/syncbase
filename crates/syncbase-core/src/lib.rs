@@ -24,6 +24,6 @@ pub use protocol::{
     subscription_hash, AffectedRow, AwarenessFrame, RejectedEvent, ServerBatch, SyncFilter,
 };
 pub use schema::{FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor};
-pub use segment::{PostingKey, SegmentBuilder, SegmentFooter, SegmentReader};
+pub use segment::{PostingKey, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer};
 pub use storage::{MemoryObjectStore, MemoryWalStore, ObjectStore, WalStore};
 pub use value::{CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value};

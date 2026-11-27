@@ -396,10 +396,102 @@ impl Default for SegmentBuilder {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentTrailer {
+    pub footer_offset: u64,
+    pub footer_len: u32,
+    pub footer_crc32: u32,
+}
+
 /// Range-read helper over an immutable segment stored in an `ObjectStore`.
 pub struct SegmentReader;
 
 impl SegmentReader {
+    /// Decode the fixed 32-byte trailer from the end of a segment file.
+    pub fn decode_trailer(trailer: &[u8]) -> Result<SegmentTrailer> {
+        if trailer.len() != TRAILER_LEN {
+            return Err(Error::CorruptSegment(format!(
+                "invalid trailer length: expected {TRAILER_LEN}, got {}",
+                trailer.len()
+            )));
+        }
+        if &trailer[24..32] != SEGMENT_MAGIC {
+            return Err(Error::CorruptSegment("invalid trailer magic".to_string()));
+        }
+        let mut tr = BinReader::new(trailer);
+        let footer_offset = tr.read_u64()?;
+        let footer_len = tr.read_u32()?;
+        let footer_crc32 = tr.read_u32()?;
+        Ok(SegmentTrailer {
+            footer_offset,
+            footer_len,
+            footer_crc32,
+        })
+    }
+
+    /// Verify CRC32 and decode footer bytes returned by a single range read.
+    pub fn decode_footer_checked(footer_bytes: &[u8], expected_crc32: u32) -> Result<SegmentFooter> {
+        let actual_crc = crc32fast::hash(footer_bytes);
+        if actual_crc != expected_crc32 {
+            return Err(Error::ChecksumMismatch {
+                expected: expected_crc32,
+                actual: actual_crc,
+            });
+        }
+        SegmentFooter::decode(footer_bytes)
+    }
+
+    /// Verify CRC32 and decode one data block returned by a range read.
+    pub fn decode_data_block_checked(
+        bytes: &[u8],
+        expected_crc32: u32,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        let actual = crc32fast::hash(bytes);
+        if actual != expected_crc32 {
+            return Err(Error::ChecksumMismatch {
+                expected: expected_crc32,
+                actual,
+            });
+        }
+        let mut r = BinReader::new(bytes);
+        let count = r.read_u32()? as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let k = RowKey::decode(&mut r)?;
+            let v = RowState::decode(&mut r)?;
+            out.push((k, v));
+        }
+        Ok(out)
+    }
+
+    /// Verify CRC32 and decode one posting-list block returned by a range read.
+    pub fn decode_posting_block_checked(
+        bytes: &[u8],
+        expected_crc32: u32,
+    ) -> Result<Vec<(PostingKey, Vec<RowKey>)>> {
+        let actual = crc32fast::hash(bytes);
+        if actual != expected_crc32 {
+            return Err(Error::ChecksumMismatch {
+                expected: expected_crc32,
+                actual,
+            });
+        }
+        let mut r = BinReader::new(bytes);
+        let count = r.read_u32()? as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let pk = PostingKey::decode(&mut r)?;
+            let n = r.read_u32()? as usize;
+            let mut keys = Vec::with_capacity(n);
+            for _ in 0..n {
+                keys.push(RowKey::decode(&mut r)?);
+            }
+            out.push((pk, keys));
+        }
+        Ok(out)
+    }
+
     /// Read only the 32-byte trailer and footer range from object storage.
     pub fn read_footer<O: ObjectStore + ?Sized>(
         store: &O,
@@ -411,25 +503,12 @@ impl SegmentReader {
                 "segment '{segment_id}' too small ({total_len} bytes)"
             )));
         }
-        let trailer = store.get_range(segment_id, total_len - TRAILER_LEN as u64, TRAILER_LEN)?;
-        if &trailer[24..32] != SEGMENT_MAGIC {
-            return Err(Error::CorruptSegment(format!(
-                "invalid trailer magic in '{segment_id}'"
-            )));
-        }
-        let mut tr = BinReader::new(&trailer);
-        let footer_offset = tr.read_u64()?;
-        let footer_len = tr.read_u32()? as usize;
-        let expected_crc = tr.read_u32()?;
-        let footer_bytes = store.get_range(segment_id, footer_offset, footer_len)?;
-        let actual_crc = crc32fast::hash(&footer_bytes);
-        if actual_crc != expected_crc {
-            return Err(Error::ChecksumMismatch {
-                expected: expected_crc,
-                actual: actual_crc,
-            });
-        }
-        SegmentFooter::decode(&footer_bytes)
+        let trailer_bytes =
+            store.get_range(segment_id, total_len - TRAILER_LEN as u64, TRAILER_LEN)?;
+        let trailer = Self::decode_trailer(&trailer_bytes)?;
+        let footer_bytes =
+            store.get_range(segment_id, trailer.footer_offset, trailer.footer_len as usize)?;
+        Self::decode_footer_checked(&footer_bytes, trailer.footer_crc32)
     }
 
     /// Decode a single data block via one range read and verify its CRC32.
@@ -439,22 +518,7 @@ impl SegmentReader {
         entry: &DataBlockEntry,
     ) -> Result<Vec<(RowKey, RowState)>> {
         let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
-        let actual = crc32fast::hash(&bytes);
-        if actual != entry.crc32 {
-            return Err(Error::ChecksumMismatch {
-                expected: entry.crc32,
-                actual,
-            });
-        }
-        let mut r = BinReader::new(&bytes);
-        let count = r.read_u32()? as usize;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let k = RowKey::decode(&mut r)?;
-            let v = RowState::decode(&mut r)?;
-            out.push((k, v));
-        }
-        Ok(out)
+        Self::decode_data_block_checked(&bytes, entry.crc32)
     }
 
     /// Point lookup for one `RowKey` using binary search over the footer directory
