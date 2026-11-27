@@ -29,6 +29,7 @@ function stage3DecoratorsPlugin(): Plugin {
 }
 
 export default defineConfig({
+  base: "./",
   plugins: [stage3DecoratorsPlugin(), react()],
   resolve: {
     alias: {
