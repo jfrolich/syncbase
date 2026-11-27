@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type * as Y from "yjs";
 import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
 import {
@@ -11,9 +11,10 @@ import {
   useSyncbase,
 } from "@syncbase/react";
 import {
-  type AgentRole,
+  type AgentDriverId,
   AgentRun,
   ApprovalGate,
+  ChatMessage,
   ORCHESTRATOR_COMMANDS,
   ORCHESTRATOR_MODELS,
   Project,
@@ -24,6 +25,14 @@ const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_ORCHESTRATOR_URL ??
   "http://127.0.0.1:8889";
 
+interface DriverOption {
+  id: AgentDriverId;
+  label: string;
+  protocol: "acp" | "cli-stream" | "local";
+  available: boolean;
+  command: string;
+}
+
 const STATUS_META: Record<RunStatus, { label: string; color: string; dot: string }> = {
   queued: { label: "Queued", color: "#94a3b8", dot: "◌" },
   running: { label: "Running", color: "#38bdf8", dot: "◉" },
@@ -32,6 +41,13 @@ const STATUS_META: Record<RunStatus, { label: string; color: string; dot: string
   failed: { label: "Failed", color: "#ef4444", dot: "✕" },
   cancelled: { label: "Cancelled", color: "#64748b", dot: "⊘" },
 };
+
+const QUICK_PROMPTS = [
+  "Check git status and recent commits",
+  "Read DESIGN.md",
+  "Run tests",
+  "Spawn a builder worker",
+];
 
 export function App() {
   const [operator] = useState(
@@ -84,17 +100,29 @@ const OrchestratorShell = observer(({ operator }: { operator: string }) => {
   const activeProject = projects[0];
   const pendingGates = gates.filter((g) => g.status === "pending");
 
+  const [drivers, setDrivers] = useState<DriverOption[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [spawnTitle, setSpawnTitle] = useState("");
-  const [spawnRole, setSpawnRole] = useState<AgentRole>("orchestrator");
-  const [shellPreset, setShellPreset] = useState("git_log");
+  const [spawnPrompt, setSpawnPrompt] = useState("");
+  const [spawnDriver, setSpawnDriver] = useState<AgentDriverId>("claude-acp");
   const [spawning, setSpawning] = useState(false);
+
+  useEffect(() => {
+    void fetch(`${SERVER_URL}/api/drivers`)
+      .then((r) => r.json())
+      .then((d: { drivers: DriverOption[] }) => {
+        setDrivers(d.drivers);
+        const firstAvailable =
+          d.drivers.find((x) => x.id === "claude-acp" && x.available) ??
+          d.drivers.find((x) => x.id === "claude-cli" && x.available) ??
+          d.drivers.find((x) => x.id === "local");
+        if (firstAvailable) setSpawnDriver(firstAvailable.id);
+      })
+      .catch(() => {});
+  }, []);
 
   const spawnRun = async (e: React.FormEvent) => {
     e.preventDefault();
-    const title =
-      spawnTitle.trim() ||
-      (spawnRole === "shell" ? `Local shell: ${shellPreset}` : "Inspect & verify workspace");
+    const prompt = spawnPrompt.trim() || "Check git status and summarize recent commits";
     setSpawning(true);
     try {
       const res = await fetch(`${SERVER_URL}/api/runs/spawn`, {
@@ -102,14 +130,13 @@ const OrchestratorShell = observer(({ operator }: { operator: string }) => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           projectId: activeProject?.id ?? "syncbase",
-          title,
-          prompt: title,
-          role: spawnRole,
-          commandPreset: shellPreset,
+          title: prompt.slice(0, 56),
+          prompt,
+          driver: spawnDriver,
         }),
       });
       const data = (await res.json()) as { runId: string };
-      setSpawnTitle("");
+      setSpawnPrompt("");
       setSelectedRunId(data.runId);
     } finally {
       setSpawning(false);
@@ -121,7 +148,7 @@ const OrchestratorShell = observer(({ operator }: { operator: string }) => {
       <header className="orch-topbar">
         <div className="orch-brand">
           <span className="pulse-dot" />
-          <strong>Syncbase Agent Orchestrator</strong>
+          <strong>Syncbase Orchestrator</strong>
           <span className="chip">{activeProject?.name ?? "syncbase"} · {activeProject?.branch ?? "main"}</span>
         </div>
         <div className="orch-top-right">
@@ -134,6 +161,7 @@ const OrchestratorShell = observer(({ operator }: { operator: string }) => {
               ◷ {pendingGates.length} approval{pendingGates.length > 1 ? "s" : ""} waiting
             </button>
           )}
+          <span className="chip">ACP + CLI</span>
           <span className="chip">seq #{store.headSeq}</span>
           <span className="chip">@{operator}</span>
         </div>
@@ -142,35 +170,33 @@ const OrchestratorShell = observer(({ operator }: { operator: string }) => {
       <div className="orch-body">
         <aside className="orch-sidebar">
           <form className="spawn-card" onSubmit={(e) => void spawnRun(e)}>
-            <div className="section-label">Launch Local Agent</div>
+            <div className="section-label">New Agent Session</div>
             <input
-              placeholder="Mission prompt or task…"
-              value={spawnTitle}
-              onChange={(e) => setSpawnTitle(e.target.value)}
+              placeholder="Ask Claude / Codex to do something…"
+              value={spawnPrompt}
+              onChange={(e) => setSpawnPrompt(e.target.value)}
             />
-            <div className="spawn-row">
-              <select
-                value={spawnRole}
-                onChange={(e) => setSpawnRole(e.target.value as AgentRole)}
-              >
-                <option value="orchestrator">Multi-agent Mission</option>
-                <option value="shell">Local Shell Task</option>
-              </select>
-              {spawnRole === "shell" && (
-                <select value={shellPreset} onChange={(e) => setShellPreset(e.target.value)}>
-                  <option value="git_log">git log -8</option>
-                  <option value="git_status">git status -sb</option>
-                  <option value="test_reactive">bun test reactive</option>
-                </select>
-              )}
-            </div>
+            <select
+              value={spawnDriver}
+              onChange={(e) => setSpawnDriver(e.target.value as AgentDriverId)}
+            >
+              {(drivers.length > 0
+                ? drivers
+                : [{ id: "local" as AgentDriverId, label: "Local Tools (built-in)", protocol: "local" as const, available: true, command: "" }]
+              ).map((d) => (
+                <option key={d.id} value={d.id} disabled={!d.available}>
+                  {d.available ? "● " : "○ "}
+                  {d.label}
+                </option>
+              ))}
+            </select>
             <button type="submit" className="launch-btn" disabled={spawning}>
-              {spawning ? "Spawning…" : "Spawn Run"}
+              {spawning ? "Starting…" : "+ Start Session"}
             </button>
           </form>
 
           {activeProject && (
-            <Suspense fallback={<div className="muted-box">Hydrating runs from R2…</div>}>
+            <Suspense fallback={<div className="muted-box">Hydrating sessions…</div>}>
               <RunsTree
                 project={activeProject}
                 selectedRunId={selectedRunId}
@@ -182,12 +208,13 @@ const OrchestratorShell = observer(({ operator }: { operator: string }) => {
 
         <main className="orch-main">
           {activeProject ? (
-            <Suspense fallback={<div className="muted-box">Loading run stream…</div>}>
-              <RunInspector
+            <Suspense fallback={<div className="muted-box">Loading session…</div>}>
+              <RunWorkspace
                 project={activeProject}
                 selectedRunId={selectedRunId}
                 operator={operator}
                 gates={gates}
+                drivers={drivers}
                 onSelectRun={setSelectedRunId}
               />
             </Suspense>
@@ -223,7 +250,7 @@ function RunsTree({
 
   return (
     <div className="runs-tree">
-      <div className="section-label">Agent Runs ({runs.length})</div>
+      <div className="section-label">Sessions ({runs.length})</div>
       {roots.map((root) => (
         <div key={root.id} className="tree-branch">
           <RunTreeItem
@@ -271,11 +298,9 @@ const RunTreeItem = observer(
         <div className="run-item-text">
           <div className="run-item-title">{run.title}</div>
           <div className="run-item-meta">
-            <span>{run.role}</span>
+            <span>{run.driver}</span>
             <span>·</span>
             <span>{run.tokensUsed.toLocaleString()} tok</span>
-            <span>·</span>
-            <span>${(run.costCents / 100).toFixed(3)}</span>
           </div>
         </div>
       </button>
@@ -283,17 +308,19 @@ const RunTreeItem = observer(
   },
 );
 
-function RunInspector({
+function RunWorkspace({
   project,
   selectedRunId,
   operator,
   gates,
+  drivers,
   onSelectRun,
 }: {
   project: Project;
   selectedRunId: string | null;
   operator: string;
   gates: ApprovalGate[];
+  drivers: DriverOption[];
   onSelectRun: (id: string) => void;
 }) {
   const runs = useCollection(project.runs);
@@ -302,45 +329,70 @@ function RunInspector({
     runs.find((r) => r.id === selectedRunId) ?? sorted.find((r) => !r.parentRunId) ?? sorted[0];
 
   if (!activeRun) {
-    return <div className="muted-box">Spawn a mission on the left to get started.</div>;
+    return <div className="muted-box">Start a new agent session on the left.</div>;
   }
 
   return (
-    <RunDetailView
+    <RunChatLayout
       run={activeRun}
       operator={operator}
       gates={gates.filter((g) => g.runId === activeRun.id)}
       childRuns={runs.filter((r) => r.parentRunId === activeRun.id)}
+      drivers={drivers}
       onSelectRun={onSelectRun}
     />
   );
 }
 
-const RunDetailView = observer(
+const RunChatLayout = observer(
   ({
     run,
     operator,
     gates,
     childRuns,
+    drivers,
     onSelectRun,
   }: {
     run: AgentRun;
     operator: string;
     gates: ApprovalGate[];
     childRuns: AgentRun[];
+    drivers: DriverOption[];
     onSelectRun: (id: string) => void;
   }) => {
-    const store = useSyncbase();
-    const { doc } = useCrdt<Y.Doc>(run, "scratchpad");
-    const { peers, setAwareness } = useAwareness(`run:${run.id}`);
-    const yText = doc.getText("content");
-    const scratchpadText = yText.toString();
-
-    const [steerText, setSteerText] = useState("");
+    const [chatInput, setChatInput] = useState("");
+    const [sending, setSending] = useState(false);
     const [resolvingId, setResolvingId] = useState<string | null>(null);
+    const [activeDriver, setActiveDriver] = useState<AgentDriverId>(run.driver);
+    const [inspectorTab, setInspectorTab] = useState<"scratchpad" | "timeline">("scratchpad");
+
+    useEffect(() => {
+      setActiveDriver(run.driver);
+    }, [run.id, run.driver]);
 
     const statusMeta = STATUS_META[run.status] ?? STATUS_META.queued;
     const pendingGates = gates.filter((g) => g.status === "pending");
+
+    const sendChat = async (overrideText?: string) => {
+      const text = (overrideText ?? chatInput).trim();
+      if (!text || sending) return;
+      if (!overrideText) setChatInput("");
+      setSending(true);
+      try {
+        await fetch(`${SERVER_URL}/api/runs/${run.id}/chat`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            text,
+            projectId: run.projectId,
+            userId: operator,
+            driver: activeDriver,
+          }),
+        });
+      } finally {
+        setSending(false);
+      }
+    };
 
     const resolveGate = async (gateId: string, approved: boolean) => {
       setResolvingId(gateId);
@@ -355,106 +407,61 @@ const RunDetailView = observer(
       }
     };
 
-    const sendSteer = async (e: React.FormEvent) => {
-      e.preventDefault();
-      const message = steerText.trim();
-      if (!message) return;
-      setSteerText("");
-      await fetch(`${SERVER_URL}/api/runs/${run.id}/steer`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message, projectId: run.projectId }),
-      });
-    };
-
     const cancelRun = async () => {
       await fetch(`${SERVER_URL}/api/runs/${run.id}/cancel`, { method: "POST" });
     };
 
-    const editScratchpad = (next: string) => {
-      const cur = yText.toString();
-      if (cur === next) return;
-      let s = 0;
-      while (s < cur.length && s < next.length && cur[s] === next[s]) s++;
-      let eOld = cur.length;
-      let eNew = next.length;
-      while (eOld > s && eNew > s && cur[eOld - 1] === next[eNew - 1]) {
-        eOld--;
-        eNew--;
-      }
-      doc.transact(() => {
-        if (eOld > s) yText.delete(s, eOld - s);
-        if (eNew > s) yText.insert(s, next.slice(s, eNew));
-      });
-      setAwareness(new TextEncoder().encode(JSON.stringify({ user: operator })));
-    };
-
-    const otherViewers = peers.filter((p) => p.clientId !== store.clientId);
-
     return (
-      <div className="detail-wrap">
-        <div className="detail-header">
-          <div>
-            <div className="detail-badges">
-              <span
-                className="status-badge"
-                style={{ borderColor: statusMeta.color, color: statusMeta.color }}
+      <div className="workspace-split">
+        <div className="chat-column">
+          <div className="run-header">
+            <div className="run-header-left">
+              <div className="detail-badges">
+                <span
+                  className="status-badge"
+                  style={{ borderColor: statusMeta.color, color: statusMeta.color }}
+                >
+                  {statusMeta.dot} {statusMeta.label}
+                </span>
+                <span className="role-badge">{run.role}</span>
+                {run.externalSessionId && (
+                  <span className="model-badge" title="ACP / CLI session id">
+                    sid:{run.externalSessionId.slice(0, 8)}
+                  </span>
+                )}
+              </div>
+              <h1>{run.title}</h1>
+            </div>
+
+            <div className="run-header-right">
+              <select
+                className="driver-select"
+                value={activeDriver}
+                onChange={(e) => setActiveDriver(e.target.value as AgentDriverId)}
+                title="Agent driver for next chat turn"
               >
-                {statusMeta.dot} {statusMeta.label}
+                {(drivers.length > 0
+                  ? drivers
+                  : [{ id: "local" as AgentDriverId, label: "Local Tools (built-in)", protocol: "local" as const, available: true, command: "" }]
+                ).map((d) => (
+                  <option key={d.id} value={d.id} disabled={!d.available}>
+                    {d.label}
+                  </option>
+                ))}
+              </select>
+              <span className="usage-pill">
+                {run.tokensUsed.toLocaleString()} tok · ${(run.costCents / 100).toFixed(3)}
               </span>
-              <span className="role-badge">{run.role}</span>
-              <span className="model-badge">{run.modelName}</span>
+              {(run.status === "running" || run.status === "waiting_approval") && (
+                <button type="button" className="cancel-btn" onClick={() => void cancelRun()}>
+                  Stop
+                </button>
+              )}
             </div>
-            <h1>{run.title}</h1>
           </div>
-          <div className="detail-metrics">
-            <div className="stat-box">
-              <span>Tokens</span>
-              <strong>{run.tokensUsed.toLocaleString()}</strong>
-            </div>
-            <div className="stat-box">
-              <span>Cost</span>
-              <strong>${(run.costCents / 100).toFixed(3)}</strong>
-            </div>
-            {(run.status === "running" || run.status === "waiting_approval") && (
-              <button type="button" className="cancel-btn" onClick={() => void cancelRun()}>
-                Cancel
-              </button>
-            )}
-          </div>
-        </div>
 
-        {pendingGates.map((gate) => (
-          <div key={gate.id} className="approval-card">
-            <div>
-              <div className="approval-title">◷ Approval Required: {gate.title}</div>
-              <code className="approval-cmd">$ {gate.command}</code>
-            </div>
-            <div className="approval-actions">
-              <button
-                type="button"
-                className="approve-btn"
-                disabled={resolvingId === gate.id}
-                onClick={() => void resolveGate(gate.id, true)}
-              >
-                {resolvingId === gate.id ? "Running…" : "Approve & Execute"}
-              </button>
-              <button
-                type="button"
-                className="reject-btn"
-                disabled={resolvingId === gate.id}
-                onClick={() => void resolveGate(gate.id, false)}
-              >
-                Reject
-              </button>
-            </div>
-          </div>
-        ))}
-
-        {childRuns.length > 0 && (
-          <div className="children-strip">
-            <span className="section-label">Child Workers</span>
-            <div className="children-pills">
+          {childRuns.length > 0 && (
+            <div className="children-bar">
               {childRuns.map((c) => {
                 const cm = STATUS_META[c.status] ?? STATUS_META.queued;
                 return (
@@ -470,56 +477,213 @@ const RunDetailView = observer(
                 );
               })}
             </div>
+          )}
+
+          <div className="chat-scroll">
+            <Suspense fallback={<div className="muted-box">Hydrating chat thread from R2…</div>}>
+              <ChatThread run={run} />
+            </Suspense>
+
+            {pendingGates.map((gate) => (
+              <div key={gate.id} className="approval-card">
+                <div>
+                  <div className="approval-title">◷ Approval Required: {gate.title}</div>
+                  <code className="approval-cmd">$ {gate.command}</code>
+                </div>
+                <div className="approval-actions">
+                  <button
+                    type="button"
+                    className="approve-btn"
+                    disabled={resolvingId === gate.id}
+                    onClick={() => void resolveGate(gate.id, true)}
+                  >
+                    {resolvingId === gate.id ? "Executing…" : "Approve & Execute"}
+                  </button>
+                  <button
+                    type="button"
+                    className="reject-btn"
+                    disabled={resolvingId === gate.id}
+                    onClick={() => void resolveGate(gate.id, false)}
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
-        )}
 
-        <div className="detail-grid">
-          <section className="panel">
-            <div className="panel-head">
-              <span>Live Agent Scratchpad (Yjs @crdtField)</span>
-              {otherViewers.length > 0 && (
-                <span className="viewer-chip">
-                  {otherViewers.map((p) => p.userId).join(", ")} watching
-                </span>
-              )}
+          <div className="composer-wrap">
+            <div className="quick-chips">
+              {QUICK_PROMPTS.map((qp) => (
+                <button
+                  key={qp}
+                  type="button"
+                  className="quick-chip"
+                  onClick={() => void sendChat(qp)}
+                >
+                  {qp}
+                </button>
+              ))}
             </div>
-            <textarea
-              className="scratchpad"
-              rows={13}
-              value={scratchpadText}
-              onChange={(e) => editScratchpad(e.target.value)}
-            />
-            <form className="steer-form" onSubmit={(e) => void sendSteer(e)}>
-              <input
-                placeholder="Steer this agent mid-run…"
-                value={steerText}
-                onChange={(e) => setSteerText(e.target.value)}
+            <form
+              className="composer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void sendChat();
+              }}
+            >
+              <textarea
+                rows={2}
+                placeholder={`Message ${activeDriver}… (Enter to send, Shift+Enter for newline)`}
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void sendChat();
+                  }
+                }}
               />
-              <button type="submit">Steer</button>
+              <button type="submit" className="send-btn" disabled={sending || !chatInput.trim()}>
+                {sending ? "…" : "Send"}
+              </button>
             </form>
-          </section>
+          </div>
+        </div>
 
-          <section className="panel">
-            <div className="panel-head">
-              <span>Execution Timeline (Partial Sync)</span>
-            </div>
+        <aside className="inspector-column">
+          <div className="tab-bar">
+            <button
+              type="button"
+              className={inspectorTab === "scratchpad" ? "active" : ""}
+              onClick={() => setInspectorTab("scratchpad")}
+            >
+              Scratchpad (Yjs)
+            </button>
+            <button
+              type="button"
+              className={inspectorTab === "timeline" ? "active" : ""}
+              onClick={() => setInspectorTab("timeline")}
+            >
+              Timeline
+            </button>
+          </div>
+          {inspectorTab === "scratchpad" ? (
+            <RunScratchpad run={run} operator={operator} />
+          ) : (
             <Suspense fallback={<div className="muted-box">Hydrating steps…</div>}>
               <StepsTimeline run={run} />
             </Suspense>
-          </section>
-        </div>
+          )}
+        </aside>
       </div>
     );
   },
 );
 
+function ChatThread({ run }: { run: AgentRun }) {
+  const messages = useCollection(run.messages);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const ordered = [...messages].sort((a, b) => a.createdAt - b.createdAt);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [ordered.length]);
+
+  if (ordered.length === 0) {
+    return <div className="muted-box">Send a message below to start chatting with this agent.</div>;
+  }
+
+  return (
+    <div className="chat-list">
+      {ordered.map((msg) => (
+        <ChatBubble key={msg.id} message={msg} />
+      ))}
+      <div ref={bottomRef} />
+    </div>
+  );
+}
+
+const ChatBubble = observer(({ message }: { message: ChatMessage }) => {
+  const { doc } = useCrdt<Y.Doc>(message, "body");
+  const text = doc.getText("content").toString();
+
+  return (
+    <div className={`chat-msg sender-${message.sender}`}>
+      <div className="chat-msg-head">
+        <strong>{message.authorName || message.sender}</strong>
+        {message.status === "streaming" && <span className="streaming-pill">streaming…</span>}
+      </div>
+
+      {(message.toolCalls ?? []).length > 0 && (
+        <div className="tool-calls">
+          {message.toolCalls.map((tc) => (
+            <details key={tc.id} className={`tool-card tool-${tc.status}`}>
+              <summary>
+                <span className="tool-badge">{tc.tool}</span>
+                <span className="tool-summary">{tc.summary}</span>
+                <span className="tool-status">{tc.status}</span>
+              </summary>
+              {tc.output && <pre className="tool-output">{tc.output}</pre>}
+            </details>
+          ))}
+        </div>
+      )}
+
+      <div className="chat-body">
+        {text}
+        {message.status === "streaming" && <span className="cursor-blink">▍</span>}
+      </div>
+    </div>
+  );
+});
+
+const RunScratchpad = observer(({ run, operator }: { run: AgentRun; operator: string }) => {
+  const store = useSyncbase();
+  const { doc } = useCrdt<Y.Doc>(run, "scratchpad");
+  const { peers, setAwareness } = useAwareness(`run:${run.id}`);
+  const yText = doc.getText("content");
+  const text = yText.toString();
+
+  const edit = (next: string) => {
+    const cur = yText.toString();
+    if (cur === next) return;
+    let s = 0;
+    while (s < cur.length && s < next.length && cur[s] === next[s]) s++;
+    let eOld = cur.length;
+    let eNew = next.length;
+    while (eOld > s && eNew > s && cur[eOld - 1] === next[eNew - 1]) {
+      eOld--;
+      eNew--;
+    }
+    doc.transact(() => {
+      if (eOld > s) yText.delete(s, eOld - s);
+      if (eNew > s) yText.insert(s, next.slice(s, eNew));
+    });
+    setAwareness(new TextEncoder().encode(JSON.stringify({ user: operator })));
+  };
+
+  const otherPeers = peers.filter((p) => p.clientId !== store.clientId);
+
+  return (
+    <div className="scratchpad-pane">
+      {otherPeers.length > 0 && (
+        <div className="viewer-chip">{otherPeers.map((p) => p.userId).join(", ")} watching</div>
+      )}
+      <textarea
+        className="scratchpad"
+        value={text}
+        onChange={(e) => edit(e.target.value)}
+        placeholder="Shared Yjs scratchpad for this run…"
+      />
+    </div>
+  );
+});
+
 function StepsTimeline({ run }: { run: AgentRun }) {
   const steps = useCollection(run.steps);
   const ordered = [...steps].sort((a, b) => a.createdAt - b.createdAt);
-
-  if (ordered.length === 0) {
-    return <div className="muted-box">No tool steps recorded yet.</div>;
-  }
+  if (ordered.length === 0) return <div className="muted-box">No tool steps yet.</div>;
 
   return (
     <div className="steps-list">
