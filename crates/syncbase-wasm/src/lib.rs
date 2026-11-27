@@ -67,6 +67,20 @@ impl WasmEngine {
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
+    #[wasm_bindgen(js_name = hydrateRows)]
+    pub fn hydrate_rows(
+        &mut self,
+        rows_json: &str,
+        head_seq: Option<u64>,
+    ) -> Result<String, JsValue> {
+        let rows: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
+        let affected = self
+            .inner
+            .hydrate_rows(&rows, head_seq)
+            .map_err(to_js_err)?;
+        serde_json::to_string(&affected).map_err(to_js_err)
+    }
+
     #[wasm_bindgen(js_name = commitAuthoritative)]
     pub fn commit_authoritative(
         &mut self,

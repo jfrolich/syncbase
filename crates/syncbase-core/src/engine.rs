@@ -191,6 +191,64 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             touched.entry(k).or_default().extend(fields);
         }
 
+        let affected = self.build_affected_rows(touched)?;
+        Ok(affected)
+    }
+
+    /// Merge snapshot rows from a bootstrap or partial load into confirmed state
+    /// (even when their `updated_seq <= head_seq`), then rebase any pending overlay.
+    pub fn hydrate_rows(
+        &mut self,
+        rows: &[(RowKey, RowState)],
+        head_seq: Option<u64>,
+    ) -> Result<Vec<AffectedRow>> {
+        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+        for (key, row) in rows {
+            if !self.memtable.contains_key(key) {
+                let base = get_confirmed_row(
+                    &self.memtable,
+                    &self.objects,
+                    &self.manifest,
+                    &self.footer_cache,
+                    key,
+                )?
+                .unwrap_or_default();
+                self.memtable.insert(key.clone(), base);
+            }
+            let entry = self.memtable.get_mut(key).unwrap();
+            entry.merge_from(row);
+            let fset = touched.entry(key.clone()).or_default();
+            for f in row.fields.keys() {
+                fset.insert(f.clone());
+            }
+            if row.deleted_at.is_some() {
+                fset.insert("__deleted".to_string());
+            }
+        }
+        if let Some(seq) = head_seq {
+            if seq > self.manifest.head_seq {
+                self.manifest.head_seq = seq;
+            }
+        }
+        self.wal.save_manifest(&self.manifest)?;
+
+        if self.overlay.pending_len() > 0 {
+            let confirmed_head = self.manifest.head_seq;
+            let memtable = &self.memtable;
+            let objects = &self.objects;
+            let manifest = &self.manifest;
+            let footer_cache = &self.footer_cache;
+            let overlay_touched = self.overlay.rebase(
+                &BTreeSet::new(),
+                confirmed_head,
+                &self.commands,
+                |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            )?;
+            for (k, fields) in overlay_touched {
+                touched.entry(k).or_default().extend(fields);
+            }
+        }
+
         self.build_affected_rows(touched)
     }
 
@@ -314,6 +372,23 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             let _ = self.objects.delete(old_id);
             self.footer_cache.remove(old_id);
         }
+
+        // Rebuild any active optimistic overlay on top of the newly compacted
+        // confirmed state (e.g. so compacted CRDT checkpoints are immediately visible).
+        if self.overlay.pending_len() > 0 {
+            let confirmed_head = self.manifest.head_seq;
+            let memtable = &self.memtable;
+            let objects = &self.objects;
+            let manifest = &self.manifest;
+            let footer_cache = &self.footer_cache;
+            self.overlay.rebase(
+                &BTreeSet::new(),
+                confirmed_head,
+                &self.commands,
+                |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            )?;
+        }
+
         Ok(Some(meta))
     }
 

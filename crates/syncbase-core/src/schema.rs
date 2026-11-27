@@ -4,21 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::value::RowState;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LoadStrategy {
     Instant,
     Placeholder,
     Lazy,
+    #[default]
     Partial,
     Explicit,
     Local,
-}
-
-impl Default for LoadStrategy {
-    fn default() -> Self {
-        Self::Partial
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

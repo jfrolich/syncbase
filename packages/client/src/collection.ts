@@ -1,0 +1,137 @@
+import { Signal, signal } from "@syncbase/reactive";
+import type { Model } from "./model.ts";
+
+export interface CollectionHydrator {
+  isHydrated(): boolean;
+  ensureHydrated(): Promise<void>;
+  onWatched(): void;
+  onUnwatched(): void;
+}
+
+/**
+ * Reactive, Suspense-aware model collection (backing `@hasMany` relations and
+ * indexed queries such as `store.where(Todo, "teamId", teamId)`).
+ *
+ * - Reading `.items` throws the hydration `Promise` for React `<Suspense>` if
+ *   this partial slice is not yet loaded.
+ * - Tracks `onWatched` / `onUnwatched` transitions to drive FNV-1a sync
+ *   subscriptions and LRU dehydration when unused.
+ */
+export class ReactiveCollection<T extends Model> {
+  readonly modelName: string;
+  readonly indexName: string;
+  readonly keyValue: string;
+
+  private readonly _version: Signal<number>;
+  private readonly _getItems: () => T[];
+  private readonly _hydrator: CollectionHydrator;
+  private _inFlight: Promise<void> | null = null;
+  private _lastAccessedAt = Date.now();
+  private _watched = false;
+
+  constructor(options: {
+    modelName: string;
+    indexName: string;
+    keyValue: string;
+    getItems: () => T[];
+    hydrator: CollectionHydrator;
+  }) {
+    this.modelName = options.modelName;
+    this.indexName = options.indexName;
+    this.keyValue = options.keyValue;
+    this._getItems = options.getItems;
+    this._hydrator = options.hydrator;
+    this._version = signal(0, {
+      onWatched: () => {
+        this._watched = true;
+        this._lastAccessedAt = Date.now();
+        this._hydrator.onWatched();
+      },
+      onUnwatched: () => {
+        this._watched = false;
+        this._lastAccessedAt = Date.now();
+        this._hydrator.onUnwatched();
+      },
+    });
+  }
+
+  get isWatched(): boolean {
+    return this._watched;
+  }
+
+  get lastAccessedAt(): number {
+    return this._lastAccessedAt;
+  }
+
+  get isHydrated(): boolean {
+    this._version.get();
+    return this._hydrator.isHydrated();
+  }
+
+  /** Preload this partial slice without suspending. */
+  load(): Promise<T[]> {
+    if (this._hydrator.isHydrated()) {
+      return Promise.resolve(this._getItems());
+    }
+    if (!this._inFlight) {
+      this._inFlight = this._hydrator
+        .ensureHydrated()
+        .finally(() => {
+          this._inFlight = null;
+          this._version.bump();
+        });
+    }
+    return this._inFlight.then(() => this._getItems());
+  }
+
+  /**
+   * Suspense-ready items getter:
+   * - If hydrated, subscribes the caller to collection changes and returns items.
+   * - If not yet hydrated, starts partial loading and throws the in-flight Promise
+   *   so the nearest React `<Suspense>` boundary suspends cleanly.
+   */
+  get items(): T[] {
+    this._lastAccessedAt = Date.now();
+    this._version.get();
+    if (!this._hydrator.isHydrated()) {
+      if (!this._inFlight) {
+        this._inFlight = this._hydrator
+          .ensureHydrated()
+          .finally(() => {
+            this._inFlight = null;
+            this._version.bump();
+          });
+      }
+      throw this._inFlight;
+    }
+    return this._getItems();
+  }
+
+  /** Non-suspending reactive read (returns whatever is currently in memory). */
+  get current(): T[] {
+    this._lastAccessedAt = Date.now();
+    this._version.get();
+    return this._getItems();
+  }
+
+  get count(): number {
+    return this.items.length;
+  }
+
+  filter(predicate: (item: T) => boolean): T[] {
+    return this.items.filter(predicate);
+  }
+
+  sort(compareFn: (a: T, b: T) => number): T[] {
+    return [...this.items].sort(compareFn);
+  }
+
+  /** Called by `SyncedStore` whenever a matching row is inserted, moved, or deleted. */
+  notifyChanged(): void {
+    this._version.bump();
+  }
+
+  [Symbol.iterator](): Iterator<T> {
+    return this.items[Symbol.iterator]();
+  }
+}

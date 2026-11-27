@@ -245,6 +245,7 @@ impl RowState {
     /// Merge `other` into `self` using per-field LWW for scalars and commutative
     /// append/merge for CRDT fields.
     pub fn merge_from(&mut self, other: &RowState) {
+        let other_is_newer = other.updated_seq >= self.updated_seq;
         if other.updated_seq > self.updated_seq {
             self.updated_seq = other.updated_seq;
         }
@@ -253,9 +254,7 @@ impl RowState {
             (Some(a), Some(b)) if b > a => self.deleted_at = Some(b),
             _ => {}
         }
-        if !other.sync_groups.is_empty() && other.updated_seq >= self.updated_seq {
-            self.sync_groups = other.sync_groups.clone();
-        } else if self.sync_groups.is_empty() {
+        if (!other.sync_groups.is_empty() && other_is_newer) || self.sync_groups.is_empty() {
             self.sync_groups = other.sync_groups.clone();
         }
         for (name, other_entry) in &other.fields {

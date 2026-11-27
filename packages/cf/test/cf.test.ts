@@ -1,0 +1,336 @@
+import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import {
+  type SchemaDescriptor,
+  defineCommand,
+  subscriptionHash,
+} from "@syncbase/client";
+import {
+  type DurableObjectStateLike,
+  EdgeSegmentReader,
+  type HibernatableWebSocket,
+  MemoryR2Bucket,
+  type SqlStorageLike,
+  WorkspaceFanout,
+  WorkspaceSequencer,
+  compactWorkspaceR2,
+  createSyncbaseWorker,
+} from "../src/index.ts";
+
+/** Real SQLite adapter using `bun:sqlite` matching Cloudflare DO `ctx.storage.sql`. */
+function createBunSqliteStorage(): SqlStorageLike {
+  const db = new Database(":memory:");
+  return {
+    exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
+      const stmt = db.query(query);
+      const isSelect = /^\s*SELECT/i.test(query);
+      if (isSelect) {
+        const rows = stmt.all(...(bindings as any[])) as T[];
+        return { toArray: () => rows };
+      }
+      stmt.run(...(bindings as any[]));
+      return { toArray: () => [] };
+    },
+  };
+}
+
+class MockHibernatableSocket implements HibernatableWebSocket {
+  attachment: unknown = null;
+  sent: string[] = [];
+  closed = false;
+
+  send(message: string | ArrayBuffer): void {
+    this.sent.push(typeof message === "string" ? message : new TextDecoder().decode(message));
+  }
+  close(): void {
+    this.closed = true;
+  }
+  serializeAttachment(attachment: unknown): void {
+    this.attachment = JSON.parse(JSON.stringify(attachment));
+  }
+  deserializeAttachment(): unknown {
+    return this.attachment;
+  }
+}
+
+const schema: SchemaDescriptor = {
+  models: {
+    Todo: {
+      name: "Todo",
+      loadStrategy: "partial",
+      fields: [
+        { name: "title", fieldType: "string", indexed: false, lazy: false },
+        { name: "teamId", fieldType: "string", indexed: true, lazy: false },
+        { name: "votes", fieldType: "number", indexed: false, lazy: false },
+      ],
+      indexes: [],
+      allowedSyncGroupPrefixes: ["team:"],
+    },
+  },
+};
+
+const incrementVotes = defineCommand<{ delta: number }>({
+  name: "incrementVotes",
+  model: "Todo",
+  apply: ({ model, id, current, payload }) => {
+    const prev =
+      current?.fields.votes?.kind === "scalar" ? Number(current.fields.votes.value ?? 0) : 0;
+    return [{ op: "patch", model, id, fields: { votes: prev + payload.delta } }];
+  },
+});
+
+describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", () => {
+  test("Sequencer flushes L0 to R2, trims DO SQLite WAL, compacts out-of-band, and serves Edge bootstrap/partial from R2", async () => {
+    const sql = createBunSqliteStorage();
+    const r2 = new MemoryR2Bucket();
+
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-1",
+      schema,
+      sql,
+      r2,
+      commands: [incrementVotes],
+      flushThresholdEvents: 2,
+    });
+
+    // Commit 2 mutations -> triggers automatic L0 flush to R2 and WAL trim!
+    await seq.commitBatch({
+      userId: "alice",
+      syncGroups: ["team:eng", "team:design"],
+      mutations: [
+        {
+          localSeq: 1,
+          clientEventId: "e1",
+          op: {
+            op: "put",
+            model: "Todo",
+            id: "t1",
+            fields: { title: "Ship R2 segments", teamId: "eng", votes: 1 },
+            syncGroups: ["team:eng"],
+          },
+        },
+        {
+          localSeq: 2,
+          clientEventId: "e2",
+          op: {
+            op: "put",
+            model: "Todo",
+            id: "t2",
+            fields: { title: "Design icons", teamId: "design", votes: 0 },
+            syncGroups: ["team:design"],
+          },
+        },
+      ],
+    });
+
+    expect(seq.manifest.segments.length).toBe(1);
+    expect(seq.walSize).toBe(0);
+    expect(r2.keys()).toContain("workspaces/ws-1/manifest.json");
+
+    // Commit 2 more mutations (including semantic command!) -> second L0 segment in R2.
+    await seq.commitBatch({
+      userId: "alice",
+      syncGroups: ["team:eng"],
+      mutations: [
+        {
+          localSeq: 3,
+          clientEventId: "e3",
+          op: { op: "command", name: "incrementVotes", model: "Todo", id: "t1", payload: { delta: 4 } },
+        },
+        {
+          localSeq: 4,
+          clientEventId: "e4",
+          op: { op: "patch", model: "Todo", id: "t1", fields: { title: "Ship R2 v2" } },
+        },
+      ],
+    });
+    expect(seq.manifest.segments.length).toBe(2);
+
+    // Out-of-band Compactor merges 2 L0 segments into 1 L1 segment and swaps manifest atomically.
+    const compacted = await compactWorkspaceR2({
+      workspaceId: "ws-1",
+      schema,
+      r2,
+      sequencer: seq,
+    });
+    expect(compacted?.level).toBe(1);
+    expect(seq.manifest.segments.length).toBe(1);
+
+    // Stateless Edge Worker serves bootstrap & partial reads strictly from R2 (filtered by sync groups).
+    const reader = new EdgeSegmentReader(r2);
+    const engBoot = await reader.readBootstrap("ws-1", ["team:eng"]);
+    expect(engBoot.rows.length).toBe(1);
+    expect(engBoot.rows[0]!.key.id).toBe("t1");
+    expect(engBoot.rows[0]!.row.fields.title).toEqual({
+      seq: 4,
+      kind: "scalar",
+      value: "Ship R2 v2",
+    });
+    expect(engBoot.rows[0]!.row.fields.votes).toEqual({
+      seq: 3,
+      kind: "scalar",
+      value: 5,
+    });
+
+    // Edge worker HTTP routing test.
+    const worker = createSyncbaseWorker({
+      schema,
+      authenticate: async () => ({
+        workspaceId: "ws-1",
+        userId: "bob",
+        syncGroups: ["team:design"],
+      }),
+      getR2: () => r2,
+      getSequencer: () => seq,
+      upgradeToFanout: async () => new Response("ws ok"),
+    });
+    const res = await worker.fetch(
+      new Request("https://sync.example/sync/partial?model=Todo&index=teamId&value=design"),
+      {},
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { rows: Array<{ key: { id: string } }> };
+    expect(body.rows.map((r) => r.key.id)).toEqual(["t2"]);
+  });
+
+  test("Fan-out DO filters by sync group + subscription hash, relays awareness, and adaptively batches writes", async () => {
+    const r2 = new MemoryR2Bucket();
+    const doState: DurableObjectStateLike = { storage: { sql: createBunSqliteStorage() } };
+
+    // Add a small simulated Sequencer RTT so concurrent messages coalesce into 1 batched RPC!
+    let fanout!: WorkspaceFanout;
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-2",
+      schema,
+      r2,
+      beforeWrite: async ({ op }) => {
+        if (op.op === "put" && op.fields.title === "BAD") {
+          return { ok: false, reason: "rejected by hook" };
+        }
+        return { ok: true };
+      },
+      fanoutTargets: [
+        {
+          broadcastDelta: (batch, hashes) => fanout.broadcastDelta(batch, hashes),
+        },
+      ],
+    });
+
+    const delayedSequencer = {
+      async commitBatch(params: Parameters<WorkspaceSequencer["commitBatch"]>[0]) {
+        await new Promise((r) => setTimeout(r, 15));
+        return seq.commitBatch(params);
+      },
+    };
+    fanout = new WorkspaceFanout(doState, delayedSequencer);
+
+    const engSub = subscriptionHash("Todo", "teamId", "eng");
+    const wsAlice = new MockHibernatableSocket();
+    const wsBob = new MockHibernatableSocket();
+    const wsDesign = new MockHibernatableSocket();
+
+    fanout.acceptClient(wsAlice, {
+      clientId: "c-alice",
+      userId: "alice",
+      syncGroups: ["team:eng"],
+      subscriptions: [engSub],
+    });
+    fanout.acceptClient(wsBob, {
+      clientId: "c-bob",
+      userId: "bob",
+      syncGroups: ["team:eng"],
+      subscriptions: [engSub],
+    });
+    fanout.acceptClient(wsDesign, {
+      clientId: "c-design",
+      userId: "carol",
+      syncGroups: ["team:design"],
+      subscriptions: [],
+    });
+
+    // Fire 4 concurrent write messages from Alice while the first RPC is in flight.
+    // Message 1 flushes immediately (0ms delay); messages 2, 3, 4 coalesce into ONE batched RPC!
+    const p1 = fanout.onWebSocketMessage(
+      wsAlice,
+      JSON.stringify({
+        type: "mutate",
+        mutations: [
+          {
+            localSeq: 1,
+            clientEventId: "m1",
+            op: { op: "put", model: "Todo", id: "t1", fields: { title: "One", teamId: "eng" }, syncGroups: ["team:eng"] },
+          },
+        ],
+      }),
+    );
+    const p2 = fanout.onWebSocketMessage(
+      wsAlice,
+      JSON.stringify({
+        type: "mutate",
+        mutations: [
+          {
+            localSeq: 2,
+            clientEventId: "m2",
+            op: { op: "put", model: "Todo", id: "t2", fields: { title: "Two", teamId: "eng" }, syncGroups: ["team:eng"] },
+          },
+        ],
+      }),
+    );
+    const p3 = fanout.onWebSocketMessage(
+      wsAlice,
+      JSON.stringify({
+        type: "mutate",
+        mutations: [
+          {
+            localSeq: 3,
+            clientEventId: "m3-bad",
+            op: { op: "put", model: "Todo", id: "t3", fields: { title: "BAD", teamId: "eng" }, syncGroups: ["team:eng"] },
+          },
+        ],
+      }),
+    );
+    const p4 = fanout.onWebSocketMessage(
+      wsAlice,
+      JSON.stringify({
+        type: "mutate",
+        mutations: [
+          {
+            localSeq: 4,
+            clientEventId: "m4",
+            op: { op: "put", model: "Todo", id: "t4", fields: { title: "Four", teamId: "eng" }, syncGroups: ["team:eng"] },
+          },
+        ],
+      }),
+    );
+    await Promise.all([p1, p2, p3, p4]);
+
+    // 4 write messages coalesced into only 2 Sequencer RPCs (first immediate + 3 coalesced)!
+    expect(fanout.sequencerRpcCount).toBe(2);
+
+    // Bob (team:eng) received t1, t2, t4; Carol (team:design) received NOTHING!
+    const bobIds = wsBob.sent
+      .map((s) => JSON.parse(s))
+      .flatMap((m) => m.batch.events.map((e: any) => e.op.id));
+    expect(bobIds).toEqual(["t1", "t2", "t4"]);
+    expect(wsDesign.sent.length).toBe(0);
+
+    // Alice received the targeted rejection for m3-bad while m2 & m4 still succeeded!
+    const aliceRejections = wsAlice.sent
+      .map((s) => JSON.parse(s))
+      .flatMap((m) => m.batch.rejected ?? []);
+    expect(aliceRejections).toEqual([{ clientEventId: "m3-bad", reason: "rejected by hook" }]);
+
+    // Ephemeral awareness relays from Alice -> Bob (same sync group), never Carol, never hits Sequencer!
+    const rpcsBefore = fanout.sequencerRpcCount;
+    await fanout.onWebSocketMessage(
+      wsAlice,
+      JSON.stringify({
+        type: "awareness",
+        frame: { channel: "doc:t1", clientId: "c-alice", userId: "alice", payload: [1, 2], timestampMs: 1 },
+      }),
+    );
+    expect(fanout.sequencerRpcCount).toBe(rpcsBefore);
+    expect(wsBob.sent.some((s) => JSON.parse(s).type === "awareness")).toBe(true);
+    expect(wsDesign.sent.length).toBe(0);
+  });
+});

@@ -1,0 +1,408 @@
+import type { CrdtCodec } from "./crdt.ts";
+import type { FieldType, LoadStrategy, ModelSchema, SchemaDescriptor } from "./types.ts";
+
+// Ensure Symbol.metadata exists in runtimes that haven't added it globally yet.
+const METADATA_SYMBOL: symbol =
+  (Symbol as { metadata?: symbol }).metadata ?? Symbol.for("Symbol.metadata");
+
+export interface FieldMeta {
+  name: string;
+  type: FieldType;
+  indexed: boolean;
+  lazy: boolean;
+  defaultValue?: () => unknown;
+}
+
+export interface BelongsToMeta {
+  property: string;
+  foreignKey: string;
+  target: () => ModelClass;
+  indexed: boolean;
+  load: "lazy" | "eager";
+}
+
+export interface HasManyMeta {
+  property: string;
+  foreignKey: string;
+  target: () => ModelClass;
+  load: "partial" | "instant";
+}
+
+export interface CrdtFieldMeta {
+  property: string;
+  codec: CrdtCodec<any>;
+  lazy: boolean;
+}
+
+export interface ModelMeta {
+  name: string;
+  ctor: ModelClass;
+  loadStrategy: LoadStrategy;
+  fields: Map<string, FieldMeta>;
+  belongsTo: Map<string, BelongsToMeta>;
+  hasMany: Map<string, HasManyMeta>;
+  crdtFields: Map<string, CrdtFieldMeta>;
+  allowedSyncGroupPrefixes: string[];
+  syncGroupsFn?: (instance: any) => string[];
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type ModelClass<T = any> = new (...args: any[]) => T;
+
+interface PendingClassMeta {
+  fields: Map<string, FieldMeta>;
+  belongsTo: Map<string, BelongsToMeta>;
+  hasMany: Map<string, HasManyMeta>;
+  crdtFields: Map<string, CrdtFieldMeta>;
+}
+
+const metadataKey = Symbol("syncbase.pendingMeta");
+const classMetaMap = new WeakMap<Function, ModelMeta>();
+
+function ensurePendingMeta(metadataObj: Record<PropertyKey, unknown>): PendingClassMeta {
+  let existing = metadataObj[metadataKey] as PendingClassMeta | undefined;
+  if (!existing) {
+    existing = {
+      fields: new Map(),
+      belongsTo: new Map(),
+      hasMany: new Map(),
+      crdtFields: new Map(),
+    };
+    metadataObj[metadataKey] = existing;
+  }
+  return existing;
+}
+
+export function getModelMeta(ctor: Function): ModelMeta {
+  const meta = classMetaMap.get(ctor);
+  if (!meta) {
+    throw new Error(
+      `Model class '${ctor.name}' is not decorated with @model(). Add @model() to the class.`,
+    );
+  }
+  return meta;
+}
+
+export function tryGetModelMeta(ctor: Function): ModelMeta | undefined {
+  return classMetaMap.get(ctor);
+}
+
+/**
+ * Build the serializable `SchemaDescriptor` passed to `syncbase-core` / `syncbase-wasm`
+ * and the Cloudflare Sequencer DO.
+ */
+export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {
+  const descriptor: SchemaDescriptor = { models: {} };
+  for (const ctor of models) {
+    const meta = getModelMeta(ctor);
+    const fields: ModelSchema["fields"] = [];
+    const seen = new Set<string>();
+
+    for (const f of meta.fields.values()) {
+      seen.add(f.name);
+      fields.push({
+        name: f.name,
+        fieldType: f.type,
+        indexed: f.indexed,
+        lazy: f.lazy,
+      });
+    }
+    for (const rel of meta.belongsTo.values()) {
+      if (!seen.has(rel.foreignKey)) {
+        seen.add(rel.foreignKey);
+        fields.push({
+          name: rel.foreignKey,
+          fieldType: "string",
+          indexed: rel.indexed,
+          lazy: false,
+        });
+      }
+    }
+    for (const cf of meta.crdtFields.values()) {
+      if (!seen.has(cf.property)) {
+        seen.add(cf.property);
+        fields.push({
+          name: cf.property,
+          fieldType: "crdt",
+          indexed: false,
+          lazy: cf.lazy,
+        });
+      }
+    }
+
+    descriptor.models[meta.name] = {
+      name: meta.name,
+      loadStrategy: meta.loadStrategy,
+      fields,
+      indexes: [],
+      allowedSyncGroupPrefixes: meta.allowedSyncGroupPrefixes,
+    };
+  }
+  return descriptor;
+}
+
+export interface ModelOptions<T = any> {
+  name?: string;
+  loadStrategy?: LoadStrategy;
+  allowedSyncGroupPrefixes?: string[];
+  syncGroups?: (instance: T) => string[];
+}
+
+/**
+ * Stage 3 class decorator registering a `Model` subclass with runtime schema metadata.
+ */
+export function model<T = any>(options: ModelOptions<T> = {}) {
+  return function <Ctor extends ModelClass<T>>(
+    target: Ctor,
+    context: ClassDecoratorContext<Ctor>,
+  ): void {
+    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const pending = ensurePendingMeta(metaObj);
+    const name = options.name ?? String(context.name ?? target.name);
+
+    const modelMeta: ModelMeta = {
+      name,
+      ctor: target,
+      loadStrategy: options.loadStrategy ?? "partial",
+      fields: new Map(pending.fields),
+      belongsTo: new Map(pending.belongsTo),
+      hasMany: new Map(pending.hasMany),
+      crdtFields: new Map(pending.crdtFields),
+      allowedSyncGroupPrefixes: options.allowedSyncGroupPrefixes ?? [],
+      syncGroupsFn: options.syncGroups,
+    };
+    classMetaMap.set(target, modelMeta);
+    // Attach symbol lookup as well for environments inspecting metadata directly.
+    (target as unknown as Record<PropertyKey, unknown>)[METADATA_SYMBOL] = modelMeta;
+  };
+}
+
+export interface FieldOptions<T = unknown> {
+  type?: FieldType;
+  indexed?: boolean;
+  lazy?: boolean;
+  default?: () => T;
+}
+
+/**
+ * Stage 3 decorator supporting BOTH native `accessor` fields (`@field() accessor title = ""`)
+ * and standard class fields (`@field() title!: string`).
+ */
+export function field<T = unknown>(options: FieldOptions<T> = {}) {
+  return function (
+    _target: unknown,
+    context: ClassAccessorDecoratorContext<any, T> | ClassFieldDecoratorContext<any, T>,
+  ): any {
+    const propName = String(context.name);
+    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const pending = ensurePendingMeta(metaObj);
+
+    pending.fields.set(propName, {
+      name: propName,
+      type: options.type ?? "string",
+      indexed: options.indexed ?? false,
+      lazy: options.lazy ?? false,
+      defaultValue: options.default,
+    });
+
+    if (context.kind === "accessor") {
+      return {
+        get(this: any): T {
+          return this._readField(propName) as T;
+        },
+        set(this: any, value: T): void {
+          this._writeField(propName, value);
+        },
+        init(this: any, initialValue: T): T {
+          const val = initialValue !== undefined ? initialValue : options.default?.();
+          if (val !== undefined) {
+            this._initField(propName, val);
+          }
+          return val as T;
+        },
+      };
+    }
+
+    // Standard class field: install reactive getter/setter on instance right after construction.
+    context.addInitializer(function (this: any) {
+      const ownDesc = Object.getOwnPropertyDescriptor(this, propName);
+      const initialVal = ownDesc?.value !== undefined ? ownDesc.value : options.default?.();
+      if (initialVal !== undefined) {
+        this._initField(propName, initialVal);
+      }
+      Object.defineProperty(this, propName, {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return this._readField(propName);
+        },
+        set(val: T) {
+          this._writeField(propName, val);
+        },
+      });
+    });
+
+    return (initialValue: T) => initialValue;
+  };
+}
+
+export interface BelongsToOptions {
+  foreignKey?: string;
+  indexed?: boolean;
+  load?: "lazy" | "eager";
+}
+
+/**
+ * Stage 3 decorator declaring a many-to-one relation (`todo.team`).
+ * Reading the property resolves the target model from `SyncedStore` (throwing a
+ * React Suspense promise if lazy/unhydrated).
+ */
+export function belongsTo<T>(
+  targetFactory: () => ModelClass<T>,
+  options: BelongsToOptions = {},
+) {
+  return function (
+    _target: unknown,
+    context:
+      | ClassAccessorDecoratorContext<any, T | undefined>
+      | ClassFieldDecoratorContext<any, T | undefined>,
+  ): any {
+    const propName = String(context.name);
+    const foreignKey = options.foreignKey ?? `${propName}Id`;
+    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const pending = ensurePendingMeta(metaObj);
+
+    pending.belongsTo.set(propName, {
+      property: propName,
+      foreignKey,
+      target: targetFactory,
+      indexed: options.indexed ?? true,
+      load: options.load ?? "lazy",
+    });
+
+    if (context.kind === "accessor") {
+      return {
+        get(this: any): T | undefined {
+          return this._readBelongsTo(propName);
+        },
+        set(this: any, value: T | undefined): void {
+          this._writeBelongsTo(propName, value);
+        },
+      };
+    }
+
+    context.addInitializer(function (this: any) {
+      Object.defineProperty(this, propName, {
+        configurable: true,
+        enumerable: false,
+        get() {
+          return this._readBelongsTo(propName);
+        },
+        set(value: T | undefined) {
+          this._writeBelongsTo(propName, value);
+        },
+      });
+    });
+
+    return () => undefined;
+  };
+}
+
+export interface HasManyOptions {
+  foreignKey: string;
+  load?: "partial" | "instant";
+}
+
+/**
+ * Stage 3 decorator declaring a one-to-many `ReactiveCollection<T>` (`team.todos`).
+ * Reading `.items` triggers partial loading + React Suspense when not hydrated.
+ */
+export function hasMany<T>(
+  targetFactory: () => ModelClass<T>,
+  options: HasManyOptions,
+) {
+  return function (
+    _target: unknown,
+    context: ClassAccessorDecoratorContext<any, any> | ClassFieldDecoratorContext<any, any>,
+  ): any {
+    const propName = String(context.name);
+    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const pending = ensurePendingMeta(metaObj);
+
+    pending.hasMany.set(propName, {
+      property: propName,
+      foreignKey: options.foreignKey,
+      target: targetFactory,
+      load: options.load ?? "partial",
+    });
+
+    if (context.kind === "accessor") {
+      return {
+        get(this: any) {
+          return this._readHasMany(propName);
+        },
+      };
+    }
+
+    context.addInitializer(function (this: any) {
+      Object.defineProperty(this, propName, {
+        configurable: true,
+        enumerable: false,
+        get() {
+          return this._readHasMany(propName);
+        },
+      });
+    });
+
+    return () => undefined;
+  };
+}
+
+export interface CrdtFieldOptions {
+  lazy?: boolean;
+}
+
+/**
+ * Stage 3 decorator declaring a commutative CRDT field (e.g. collaborative rich text).
+ * Reading the property returns a `CrdtFieldController<TDoc>` whose updates merge
+ * commutatively across concurrent editors and survive optimistic rebases.
+ */
+export function crdtField<TDoc>(
+  codec: CrdtCodec<TDoc>,
+  options: CrdtFieldOptions = {},
+) {
+  return function (
+    _target: unknown,
+    context: ClassAccessorDecoratorContext<any, any> | ClassFieldDecoratorContext<any, any>,
+  ): any {
+    const propName = String(context.name);
+    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const pending = ensurePendingMeta(metaObj);
+
+    pending.crdtFields.set(propName, {
+      property: propName,
+      codec,
+      lazy: options.lazy ?? true,
+    });
+
+    if (context.kind === "accessor") {
+      return {
+        get(this: any) {
+          return this._readCrdtField(propName);
+        },
+      };
+    }
+
+    context.addInitializer(function (this: any) {
+      Object.defineProperty(this, propName, {
+        configurable: true,
+        enumerable: false,
+        get() {
+          return this._readCrdtField(propName);
+        },
+      });
+    });
+
+    return () => undefined;
+  };
+}

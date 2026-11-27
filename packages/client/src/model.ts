@@ -1,0 +1,271 @@
+import { Signal, batch, signal } from "@syncbase/reactive";
+import { CrdtFieldController } from "./crdt.ts";
+import { type ModelMeta, getModelMeta } from "./decorators.ts";
+import { type ReactiveCollection } from "./collection.ts";
+import type { SyncedStore } from "./store.ts";
+import { type RowState, type ScalarValue, generateId } from "./types.ts";
+
+export interface ModelInitOptions {
+  id?: string;
+  syncGroups?: string[];
+  isNew?: boolean;
+}
+
+/**
+ * Linear-style base class for all Syncbase models.
+ *
+ * Subclasses use Stage 3 decorators (`@model`, `@field`, `@belongsTo`, `@hasMany`,
+ * `@crdtField`), mutate properties directly, and persist via `await todo.save()`
+ * or `await todo.delete()`.
+ */
+export abstract class Model {
+  readonly id: string;
+  private _store: SyncedStore | null;
+  private _isNew: boolean;
+  private readonly _deleted = signal(false);
+  private readonly _fieldSignals = new Map<string, Signal<unknown>>();
+  private readonly _dirtyFields = new Map<string, ScalarValue>();
+  private readonly _crdtControllers = new Map<string, CrdtFieldController<any>>();
+  private readonly _collections = new Map<string, ReactiveCollection<any>>();
+  private _explicitSyncGroups?: string[];
+
+  constructor(store?: SyncedStore | null, initial?: Record<string, unknown>, opts?: ModelInitOptions) {
+    this.id = opts?.id ?? (typeof initial?.id === "string" ? initial.id : generateId());
+    this._store = store ?? null;
+    this._isNew = opts?.isNew ?? true;
+    this._explicitSyncGroups = opts?.syncGroups;
+
+    if (initial) {
+      for (const [k, v] of Object.entries(initial)) {
+        if (k === "id") continue;
+        this._initField(k, v);
+      }
+    }
+  }
+
+  get modelMeta(): ModelMeta {
+    return getModelMeta(this.constructor);
+  }
+
+  get modelName(): string {
+    return this.modelMeta.name;
+  }
+
+  get isNew(): boolean {
+    return this._isNew;
+  }
+
+  get isDirty(): boolean {
+    return this._dirtyFields.size > 0 || this._isNew;
+  }
+
+  get isDeleted(): boolean {
+    return this._deleted.get();
+  }
+
+  get syncGroups(): string[] {
+    if (this._explicitSyncGroups) {
+      return this._explicitSyncGroups;
+    }
+    if (this.modelMeta.syncGroupsFn) {
+      return this.modelMeta.syncGroupsFn(this);
+    }
+    return [];
+  }
+
+  set syncGroups(groups: string[]) {
+    this._explicitSyncGroups = [...groups];
+  }
+
+  /** Attach this model instance to a `SyncedStore` if constructed standalone. */
+  attach(store: SyncedStore): this {
+    this._store = store;
+    return this;
+  }
+
+  /**
+   * Persist new model or dirty field changes optimistically and enqueue sync.
+   * Mirrors Linear's `todo.save()` ergonomics with per-field LWW diffs.
+   */
+  async save(): Promise<this> {
+    const store = this.requireStore();
+    if (this._isNew) {
+      const fields: Record<string, ScalarValue> = {};
+      for (const [name, sig] of this._fieldSignals) {
+        const v = sig.peek();
+        if (v !== undefined) {
+          fields[name] = v as ScalarValue;
+        }
+      }
+      for (const [name, val] of this._dirtyFields) {
+        fields[name] = val;
+      }
+      this._dirtyFields.clear();
+      this._isNew = false;
+      await store._saveNewModel(this, fields);
+      return this;
+    }
+
+    if (this._dirtyFields.size === 0) {
+      return this;
+    }
+    const patch: Record<string, ScalarValue> = {};
+    for (const [name, val] of this._dirtyFields) {
+      patch[name] = val;
+    }
+    this._dirtyFields.clear();
+    await store._patchModel(this, patch);
+    return this;
+  }
+
+  /** Optimistically delete this model (tombstone) and enqueue sync. */
+  async delete(): Promise<void> {
+    const store = this.requireStore();
+    this._deleted.set(true);
+    this._dirtyFields.clear();
+    await store._deleteModel(this);
+  }
+
+  /** Internal helper called by decorators during initialization. */
+  _initField(name: string, value: unknown): void {
+    const existing = this._fieldSignals.get(name);
+    if (!existing) {
+      this._fieldSignals.set(name, signal(value));
+    } else if (existing.peek() === undefined) {
+      existing.set(value);
+    }
+  }
+
+  /** Internal helper called by `@field` getter. */
+  _readField(name: string): unknown {
+    let sig = this._fieldSignals.get(name);
+    if (!sig) {
+      const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
+      sig = signal(defaultVal);
+      this._fieldSignals.set(name, sig);
+    }
+    return sig.get();
+  }
+
+  /** Internal helper called by `@field` setter. Marks field dirty for `save()`. */
+  _writeField(name: string, value: unknown): void {
+    let sig = this._fieldSignals.get(name);
+    if (!sig) {
+      sig = signal(value);
+      this._fieldSignals.set(name, sig);
+    } else {
+      sig.set(value);
+    }
+    this._dirtyFields.set(name, value as ScalarValue);
+  }
+
+  /** Internal helper called by `@belongsTo` getter (supports Suspense hydration). */
+  _readBelongsTo(propName: string): Model | undefined {
+    const rel = this.modelMeta.belongsTo.get(propName);
+    if (!rel) return undefined;
+    const fkValue = this._readField(rel.foreignKey) as string | null | undefined;
+    if (!fkValue) return undefined;
+    const store = this._store;
+    if (!store) return undefined;
+    const targetCtor = rel.target();
+    return rel.load === "lazy"
+      ? store.getSuspense(targetCtor, fkValue)
+      : store.get(targetCtor, fkValue);
+  }
+
+  /** Internal helper called by `@belongsTo` setter (updates the FK field). */
+  _writeBelongsTo(propName: string, value: Model | undefined): void {
+    const rel = this.modelMeta.belongsTo.get(propName);
+    if (!rel) return;
+    this._writeField(rel.foreignKey, value ? value.id : null);
+  }
+
+  /** Internal helper called by `@hasMany` getter. */
+  _readHasMany(propName: string): ReactiveCollection<any> {
+    const existing = this._collections.get(propName);
+    if (existing) return existing;
+    const rel = this.modelMeta.hasMany.get(propName);
+    if (!rel) {
+      throw new Error(`Unknown @hasMany relation '${propName}' on ${this.modelName}`);
+    }
+    const store = this.requireStore();
+    const targetCtor = rel.target();
+    const col = store.where(targetCtor, rel.foreignKey, this.id);
+    this._collections.set(propName, col);
+    return col;
+  }
+
+  /** Internal helper called by `@crdtField` getter. */
+  _readCrdtField<TDoc = unknown>(propName: string): CrdtFieldController<TDoc> {
+    let ctrl = this._crdtControllers.get(propName) as CrdtFieldController<TDoc> | undefined;
+    if (!ctrl) {
+      const cf = this.modelMeta.crdtFields.get(propName);
+      if (!cf) {
+        throw new Error(`Unknown @crdtField '${propName}' on ${this.modelName}`);
+      }
+      ctrl = new CrdtFieldController<TDoc>(cf.codec, (update) => {
+        const store = this._store;
+        if (store) {
+          void store._commitCrdtUpdate(this, propName, update);
+        }
+      });
+      this._crdtControllers.set(propName, ctrl);
+      // Hydrate from engine if already present.
+      const store = this._store;
+      if (store) {
+        const existingState = store._peekCrdtState(this.modelName, this.id, propName);
+        if (existingState) {
+          ctrl.syncFromState(existingState);
+        }
+      }
+    }
+    return ctrl;
+  }
+
+  /** Apply materialized row state from the engine into this model's signals atomically. */
+  _hydrateFromRow(row: RowState, isDeleted: boolean): void {
+    this._isNew = false;
+    batch(() => {
+      this._deleted.set(isDeleted);
+      if (row.syncGroups.length > 0) {
+        this._explicitSyncGroups = [...row.syncGroups];
+      }
+      for (const [fieldName, entry] of Object.entries(row.fields)) {
+        if (entry.kind === "scalar") {
+          // Do not clobber unsaved local edits while user is mid-edit before calling save().
+          if (this._dirtyFields.has(fieldName)) {
+            continue;
+          }
+          let sig = this._fieldSignals.get(fieldName);
+          if (!sig) {
+            sig = signal<unknown>(entry.value);
+            this._fieldSignals.set(fieldName, sig);
+          } else {
+            sig.set(entry.value);
+          }
+        } else if (entry.kind === "crdt") {
+          const ctrl = this._crdtControllers.get(fieldName);
+          if (ctrl) {
+            ctrl.syncFromState(entry.value);
+          }
+        }
+      }
+    });
+  }
+
+  _dispose(): void {
+    for (const ctrl of this._crdtControllers.values()) {
+      ctrl.dispose();
+    }
+    this._crdtControllers.clear();
+  }
+
+  private requireStore(): SyncedStore {
+    if (!this._store) {
+      throw new Error(
+        `Model ${this.modelName}(${this.id}) is not attached to a SyncedStore. Create via store.create(...) or call model.attach(store).`,
+      );
+    }
+    return this._store;
+  }
+}
