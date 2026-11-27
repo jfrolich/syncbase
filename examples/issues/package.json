@@ -1,0 +1,25 @@
+{
+  "name": "@syncbase/example-issues",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:server": "bun run server/dev-server.ts",
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "cf:dev": "wrangler dev -c worker/wrangler.toml"
+  },
+  "dependencies": {
+    "@syncbase/cf": "workspace:*",
+    "@syncbase/client": "workspace:*",
+    "@syncbase/react": "workspace:*",
+    "@syncbase/reactive": "workspace:*",
+    "@syncbase/wasm": "workspace:*",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "yjs": "^13.6.24"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^6.2.0"
+  }
+}

@@ -1,0 +1,381 @@
+import type { CommandDefinition } from "./command.ts";
+import type { LocalEngineAdapter } from "./storage.ts";
+import type {
+  AffectedRow,
+  CrdtFieldState,
+  FieldEntry,
+  MutationOp,
+  PendingMutation,
+  RowKey,
+  RowState,
+  ScalarValue,
+  SchemaDescriptor,
+  ServerBatch,
+} from "./types.ts";
+
+/**
+ * Structural interface matching the compiled `syncbase-wasm` `WasmEngine` class.
+ */
+export interface RustWasmEngineInstance {
+  headSeq(): bigint;
+  manifestJson(): string;
+  applyLocal(clientEventId: string, opJson: string): string;
+  applyServerBatch(batchJson: string): string;
+  hydrateRows(rowsJson: string, headSeq?: bigint | null): string;
+  flushL0(): string | undefined;
+  exportSegment(segmentId: string): Uint8Array;
+  importSegment(segmentId: string, level: number, bytes: Uint8Array): string;
+  compactAll(tombstoneWatermark: bigint): string | undefined;
+  get(model: string, id: string): string | undefined;
+  scanModel(model: string, filterJson?: string | null): string;
+  scanIndex(model: string, indexName: string, keyValue: string, filterJson?: string | null): string;
+  markPartialLoaded(model: string, indexName: string, keyValue: string): number;
+  isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
+  free?(): void;
+}
+
+export interface RustWasmModule {
+  WasmEngine: new (schemaJson: string) => RustWasmEngineInstance;
+  subscription_hash(model: string, indexName: string, keyValue: string): number;
+}
+
+export type RustValueJson =
+  | { t: "Null" }
+  | { t: "Bool"; v: boolean }
+  | { t: "I64"; v: number }
+  | { t: "F64"; v: number }
+  | { t: "String"; v: string }
+  | { t: "Bytes"; v: number[] }
+  | { t: "Json"; v: string };
+
+export interface RustRowStateJson {
+  fields: Record<
+    string,
+    {
+      seq: number;
+      value:
+        | { kind: "Scalar"; data: RustValueJson }
+        | { kind: "Crdt"; data: { checkpoint: number[]; updates: Array<[number, number[]]> } };
+    }
+  >;
+  deleted_at: number | null;
+  sync_groups: string[];
+  updated_seq: number;
+}
+
+export function scalarToRustValue(v: ScalarValue): RustValueJson {
+  if (v === null || v === undefined) return { t: "Null" };
+  if (typeof v === "boolean") return { t: "Bool", v };
+  if (typeof v === "number") {
+    return Number.isInteger(v) ? { t: "I64", v } : { t: "F64", v };
+  }
+  if (typeof v === "string") return { t: "String", v };
+  if (v instanceof Uint8Array) return { t: "Bytes", v: Array.from(v) };
+  return { t: "Json", v: JSON.stringify(v) };
+}
+
+export function rustValueToScalar(rv: RustValueJson): ScalarValue {
+  switch (rv.t) {
+    case "Null":
+      return null;
+    case "Bool":
+    case "I64":
+    case "F64":
+    case "String":
+      return rv.v;
+    case "Bytes":
+      return new Uint8Array(rv.v);
+    case "Json":
+      return JSON.parse(rv.v) as Record<string, unknown>;
+  }
+}
+
+export function rowStateToRustJson(row: RowState): RustRowStateJson {
+  const fields: RustRowStateJson["fields"] = {};
+  for (const [k, entry] of Object.entries(row.fields)) {
+    if (entry.kind === "scalar") {
+      fields[k] = {
+        seq: entry.seq,
+        value: { kind: "Scalar", data: scalarToRustValue(entry.value) },
+      };
+    } else {
+      fields[k] = {
+        seq: entry.seq,
+        value: {
+          kind: "Crdt",
+          data: {
+            checkpoint: Array.from(entry.value.checkpoint),
+            updates: entry.value.updates.map((u) => [u.seq, Array.from(u.bytes)]),
+          },
+        },
+      };
+    }
+  }
+  return {
+    fields,
+    deleted_at: row.deletedAt,
+    sync_groups: [...row.syncGroups],
+    updated_seq: row.updatedSeq,
+  };
+}
+
+export function rustJsonToRowState(raw: RustRowStateJson): RowState {
+  const fields: Record<string, FieldEntry> = {};
+  for (const [k, entry] of Object.entries(raw.fields)) {
+    if (entry.value.kind === "Scalar") {
+      fields[k] = {
+        seq: entry.seq,
+        kind: "scalar",
+        value: rustValueToScalar(entry.value.data),
+      };
+    } else {
+      const crdt: CrdtFieldState = {
+        checkpoint: new Uint8Array(entry.value.data.checkpoint),
+        updates: entry.value.data.updates.map(([seq, bytes]) => ({
+          seq,
+          bytes: new Uint8Array(bytes),
+        })),
+      };
+      fields[k] = { seq: entry.seq, kind: "crdt", value: crdt };
+    }
+  }
+  return {
+    fields,
+    deletedAt: raw.deleted_at,
+    syncGroups: [...raw.sync_groups],
+    updatedSeq: raw.updated_seq,
+  };
+}
+
+export function opToRustJson(op: MutationOp): Record<string, unknown> {
+  switch (op.op) {
+    case "put":
+      return {
+        op: "put",
+        model: op.model,
+        id: op.id,
+        fields: Object.fromEntries(
+          Object.entries(op.fields).map(([k, v]) => [k, scalarToRustValue(v)]),
+        ),
+        sync_groups: op.syncGroups,
+      };
+    case "patch":
+      return {
+        op: "patch",
+        model: op.model,
+        id: op.id,
+        fields: Object.fromEntries(
+          Object.entries(op.fields).map(([k, v]) => [k, scalarToRustValue(v)]),
+        ),
+        sync_groups: op.syncGroups ?? null,
+      };
+    case "delete":
+      return {
+        op: "delete",
+        model: op.model,
+        id: op.id,
+        sync_groups: op.syncGroups ?? null,
+      };
+    case "crdtUpdate":
+      return {
+        op: "crdtUpdate",
+        model: op.model,
+        id: op.id,
+        field: op.field,
+        update: Array.from(op.update),
+        sync_groups: op.syncGroups ?? null,
+      };
+    case "crdtCheckpoint":
+      return {
+        op: "crdtCheckpoint",
+        model: op.model,
+        id: op.id,
+        field: op.field,
+        checkpoint: Array.from(op.checkpoint),
+        covered_seq: op.coveredSeq,
+      };
+    case "command":
+      return {
+        op: "command",
+        name: op.name,
+        model: op.model,
+        id: op.id,
+        payload: scalarToRustValue(op.payload as ScalarValue),
+        sync_groups: op.syncGroups ?? null,
+      };
+  }
+}
+
+/**
+ * `LocalEngineAdapter` powered directly by the compiled Rust `syncbase-wasm`
+ * `WasmEngine` (immutable `SBSEG001` segments, posting-list indexes, compaction,
+ * and optimistic overlay).
+ */
+export class WasmLocalEngine implements LocalEngineAdapter {
+  private readonly _wasm: RustWasmEngineInstance;
+  private readonly _commands = new Map<string, CommandDefinition<any>>();
+  private _pending: PendingMutation[] = [];
+  private _loadedSubs = new Set<number>();
+  private _nextLocalSeq = 1;
+
+  constructor(wasmModule: RustWasmModule, schema: SchemaDescriptor) {
+    this._wasm = new wasmModule.WasmEngine(JSON.stringify(schema));
+  }
+
+  get raw(): RustWasmEngineInstance {
+    return this._wasm;
+  }
+
+  headSeq(): number {
+    return Number(this._wasm.headSeq());
+  }
+
+  registerCommand(def: CommandDefinition<any>): void {
+    this._commands.set(def.name, def);
+  }
+
+  pendingMutations(): PendingMutation[] {
+    return [...this._pending];
+  }
+
+  markPartialLoaded(model: string, indexName: string, keyValue: string): number {
+    const h = this._wasm.markPartialLoaded(model, indexName, keyValue);
+    this._loadedSubs.add(h);
+    return h;
+  }
+
+  isPartialLoaded(model: string, indexName: string, keyValue: string): boolean {
+    return this._wasm.isPartialLoaded(model, indexName, keyValue);
+  }
+
+  loadedSubscriptionHashes(): number[] {
+    return Array.from(this._loadedSubs).sort((a, b) => a - b);
+  }
+
+  async applyLocal(
+    clientEventId: string,
+    op: MutationOp,
+  ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
+    const expanded = this.expandIfCommand(op);
+    const allAffected: AffectedRow[] = [];
+    for (let i = 0; i < expanded.length; i++) {
+      const subId = expanded.length === 1 ? clientEventId : `${clientEventId}#${i}`;
+      const res = JSON.parse(
+        this._wasm.applyLocal(subId, JSON.stringify(opToRustJson(expanded[i]!))),
+      ) as { affected: AffectedRow[] };
+      allAffected.push(...res.affected);
+    }
+    const pending: PendingMutation = {
+      localSeq: this._nextLocalSeq++,
+      clientEventId,
+      op,
+    };
+    this._pending.push(pending);
+    return { pending, affected: allAffected };
+  }
+
+  async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
+    const doneIds = new Set<string>(batch.rejected.map((r) => r.clientEventId));
+    const rustEvents: Array<{
+      seq: number;
+      clientEventId: string | null;
+      op: Record<string, unknown>;
+    }> = [];
+
+    for (const ev of batch.events) {
+      if (ev.clientEventId) doneIds.add(ev.clientEventId);
+      const expanded = this.expandIfCommand(ev.op);
+      for (let i = 0; i < expanded.length; i++) {
+        rustEvents.push({
+          seq: ev.seq,
+          clientEventId:
+            ev.clientEventId && expanded.length > 1
+              ? `${ev.clientEventId}#${i}`
+              : ev.clientEventId,
+          op: opToRustJson(expanded[i]!),
+        });
+      }
+    }
+
+    this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
+    const res = JSON.parse(
+      this._wasm.applyServerBatch(
+        JSON.stringify({
+          events: rustEvents,
+          rejected: batch.rejected,
+          headSeq: batch.headSeq,
+        }),
+      ),
+    ) as AffectedRow[];
+    return res;
+  }
+
+  async hydrateRows(
+    rows: Array<{ key: RowKey; row: RowState }>,
+    headSeq?: number,
+  ): Promise<AffectedRow[]> {
+    const pairs = rows.map(({ key, row }) => [key, rowStateToRustJson(row)]);
+    const res = JSON.parse(
+      this._wasm.hydrateRows(
+        JSON.stringify(pairs),
+        headSeq !== undefined ? BigInt(headSeq) : undefined,
+      ),
+    ) as AffectedRow[];
+    return res;
+  }
+
+  flushL0(): { id: string; bytes: Uint8Array } | null {
+    const metaJson = this._wasm.flushL0();
+    if (!metaJson) return null;
+    const meta = JSON.parse(metaJson) as { id: string };
+    return { id: meta.id, bytes: this._wasm.exportSegment(meta.id) };
+  }
+
+  importSegment(segmentId: string, level: number, bytes: Uint8Array): void {
+    this._wasm.importSegment(segmentId, level, bytes);
+  }
+
+  compactAll(tombstoneWatermark = 0): { id: string; bytes: Uint8Array } | null {
+    const metaJson = this._wasm.compactAll(BigInt(tombstoneWatermark));
+    if (!metaJson) return null;
+    const meta = JSON.parse(metaJson) as { id: string };
+    return { id: meta.id, bytes: this._wasm.exportSegment(meta.id) };
+  }
+
+  get(model: string, id: string): RowState | null {
+    const json = this._wasm.get(model, id);
+    if (!json) return null;
+    return rustJsonToRowState(JSON.parse(json) as RustRowStateJson);
+  }
+
+  scanModel(model: string): Array<{ key: RowKey; row: RowState }> {
+    const pairs = JSON.parse(this._wasm.scanModel(model)) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  scanIndex(
+    model: string,
+    indexName: string,
+    keyValue: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    const pairs = JSON.parse(
+      this._wasm.scanIndex(model, indexName, keyValue),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  private expandIfCommand(op: MutationOp): MutationOp[] {
+    if (op.op !== "command") return [op];
+    const def = this._commands.get(op.name);
+    if (!def) {
+      throw new Error(`Unknown semantic command '${op.name}'`);
+    }
+    const current = this.get(op.model, op.id);
+    return def.apply({
+      model: op.model,
+      id: op.id,
+      current,
+      payload: op.payload,
+    });
+  }
+}

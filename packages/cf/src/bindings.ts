@@ -144,12 +144,22 @@ function reviver(_key: string, value: unknown): unknown {
  */
 export class MemoryR2Bucket implements R2BucketLike {
   private readonly _objects = new Map<string, Uint8Array>();
+  public rangeReadCount = 0;
+  public fullReadCount = 0;
+  public bytesRead = 0;
+
+  resetStats(): void {
+    this.rangeReadCount = 0;
+    this.fullReadCount = 0;
+    this.bytesRead = 0;
+  }
 
   async get(key: string, options?: R2GetOptionsLike): Promise<R2ObjectBodyLike | null> {
     const buf = this._objects.get(key);
     if (!buf) return null;
     let slice = buf;
     if (options?.range) {
+      this.rangeReadCount++;
       const { offset, length, suffix } = options.range;
       if (suffix !== undefined) {
         slice = buf.subarray(Math.max(0, buf.length - suffix));
@@ -158,7 +168,10 @@ export class MemoryR2Bucket implements R2BucketLike {
         const end = length !== undefined ? start + length : buf.length;
         slice = buf.subarray(start, end);
       }
+    } else {
+      this.fullReadCount++;
     }
+    this.bytesRead += slice.byteLength;
     const copy = new Uint8Array(slice);
     return {
       key,

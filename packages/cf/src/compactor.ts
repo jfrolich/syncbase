@@ -7,6 +7,7 @@ import {
   type WorkspaceManifest,
 } from "./bindings.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
+import { isRangeReadableCodec } from "./wasm-codec.ts";
 
 /**
  * Out-of-band R2 segment compactor.
@@ -29,49 +30,68 @@ export async function compactWorkspaceR2(params: {
     return null;
   }
 
-  // Merge segments oldest-to-newest so higher seq wins per field.
-  const ordered = [...manifest.segments].sort(
-    (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
-  );
-  const merged = new Map<string, { key: RowKey; row: RowState }>();
-
-  for (const seg of ordered) {
-    const obj = await params.r2.get(params.sequencer.segmentR2Key(seg.id));
-    if (!obj) continue;
-    const bytes = new Uint8Array(await obj.arrayBuffer());
-    for (const { key, row } of codec.readRows(bytes)) {
-      const k = `${key.model}\x1f${key.id}`;
-      const existing = merged.get(k);
-      if (!existing) {
-        merged.set(k, { key, row });
-      } else {
-        merged.set(k, { key, row: mergeRowStates(existing.row, row) });
-      }
-    }
-  }
-
+  const outId = `seg-l1-g${manifest.generation + 1}-s${manifest.headSeq}`;
   const watermark = params.tombstoneWatermark ?? manifest.tombstoneWatermark;
-  const liveRows: Array<{ key: RowKey; row: RowState }> = [];
-  const syncGroups = new Set<string>();
+  let outBytes: Uint8Array;
+  let rowCount = 0;
   let minSeq = Number.MAX_SAFE_INTEGER;
   let maxSeq = 0;
+  const syncGroups = new Set<string>();
 
-  for (const item of merged.values()) {
-    if (item.row.deletedAt !== null && item.row.deletedAt <= watermark) {
-      continue;
+  if (isRangeReadableCodec(codec)) {
+    const blobs: Uint8Array[] = [];
+    for (const seg of manifest.segments) {
+      const obj = await params.r2.get(params.sequencer.segmentR2Key(seg.id));
+      if (obj) blobs.push(new Uint8Array(await obj.arrayBuffer()));
     }
-    liveRows.push(item);
-    if (item.row.updatedSeq < minSeq) minSeq = item.row.updatedSeq;
-    if (item.row.updatedSeq > maxSeq) maxSeq = item.row.updatedSeq;
-    for (const g of item.row.syncGroups) syncGroups.add(g);
+    outBytes = codec.compactBlobs(params.schema, blobs, watermark, outId, 1);
+    const compactedRows = codec.readRows(outBytes);
+    rowCount = compactedRows.length;
+    for (const item of compactedRows) {
+      if (item.row.updatedSeq < minSeq) minSeq = item.row.updatedSeq;
+      if (item.row.updatedSeq > maxSeq) maxSeq = item.row.updatedSeq;
+      for (const g of item.row.syncGroups) syncGroups.add(g);
+    }
+  } else {
+    // Merge segments oldest-to-newest so higher seq wins per field.
+    const ordered = [...manifest.segments].sort(
+      (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
+    );
+    const merged = new Map<string, { key: RowKey; row: RowState }>();
+
+    for (const seg of ordered) {
+      const obj = await params.r2.get(params.sequencer.segmentR2Key(seg.id));
+      if (!obj) continue;
+      const bytes = new Uint8Array(await obj.arrayBuffer());
+      for (const { key, row } of codec.readRows(bytes)) {
+        const k = `${key.model}\x1f${key.id}`;
+        const existing = merged.get(k);
+        if (!existing) {
+          merged.set(k, { key, row });
+        } else {
+          merged.set(k, { key, row: mergeRowStates(existing.row, row) });
+        }
+      }
+    }
+
+    const liveRows: Array<{ key: RowKey; row: RowState }> = [];
+    for (const item of merged.values()) {
+      if (item.row.deletedAt !== null && item.row.deletedAt <= watermark) {
+        continue;
+      }
+      liveRows.push(item);
+      if (item.row.updatedSeq < minSeq) minSeq = item.row.updatedSeq;
+      if (item.row.updatedSeq > maxSeq) maxSeq = item.row.updatedSeq;
+      for (const g of item.row.syncGroups) syncGroups.add(g);
+    }
+
+    liveRows.sort(
+      (a, b) => a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
+    );
+    rowCount = liveRows.length;
+    outBytes = codec.buildSegment(params.schema, liveRows, outId, 1);
   }
 
-  liveRows.sort(
-    (a, b) => a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
-  );
-
-  const outId = `seg-l1-g${manifest.generation + 1}-s${manifest.headSeq}`;
-  const outBytes = codec.buildSegment(params.schema, liveRows, outId, 1);
   await params.r2.put(params.sequencer.segmentR2Key(outId), outBytes, {
     httpMetadata: {
       contentType: "application/octet-stream",
@@ -85,7 +105,7 @@ export async function compactWorkspaceR2(params: {
     minSeq: minSeq === Number.MAX_SAFE_INTEGER ? 0 : minSeq,
     maxSeq,
     byteSize: outBytes.byteLength,
-    rowCount: liveRows.length,
+    rowCount,
     syncGroups: Array.from(syncGroups),
   };
 
@@ -198,17 +218,28 @@ export class EdgeSegmentReader {
         (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
       );
       for (const seg of ordered) {
-        const obj = await this._r2.get(
-          `workspaces/${params.workspaceId}/segments/${seg.id}.sbseg`,
-        );
-        if (!obj) continue;
-        const bytes = new Uint8Array(await obj.arrayBuffer());
-        for (const item of this._codec.queryIndex(
-          bytes,
-          params.model,
-          params.indexName,
-          params.keyValue,
-        )) {
+        const r2Key = `workspaces/${params.workspaceId}/segments/${seg.id}.sbseg`;
+        let items: Array<{ key: RowKey; row: RowState }>;
+        if (isRangeReadableCodec(this._codec)) {
+          items = await this._codec.queryIndexRange(
+            this._r2,
+            r2Key,
+            params.model,
+            params.indexName,
+            params.keyValue,
+          );
+        } else {
+          const obj = await this._r2.get(r2Key);
+          if (!obj) continue;
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          items = this._codec.queryIndex(
+            bytes,
+            params.model,
+            params.indexName,
+            params.keyValue,
+          );
+        }
+        for (const item of items) {
           if (
             item.row.syncGroups.length > 0 &&
             !item.row.syncGroups.some((g) => allowed.has(g))

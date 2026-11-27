@@ -54,14 +54,16 @@ export interface SyncTransport {
 export class WebSocketSyncTransport implements SyncTransport {
   private readonly _baseUrl: string;
   private readonly _token?: string;
+  private readonly _userId?: string;
   private _ws: WebSocket | null = null;
   private readonly _batchListeners = new Set<(batch: ServerBatch) => void>();
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
 
-  constructor(options: { baseUrl: string; token?: string }) {
+  constructor(options: { baseUrl: string; token?: string; userId?: string }) {
     this._baseUrl = options.baseUrl.replace(/\/+$/, "");
     this._token = options.token;
+    this._userId = options.userId;
   }
 
   async connect(params: {
@@ -76,6 +78,9 @@ export class WebSocketSyncTransport implements SyncTransport {
     const url = new URL(wsUrl);
     url.searchParams.set("clientId", params.clientId);
     url.searchParams.set("lastSeq", String(params.lastSeq));
+    if (this._userId || params.userId) {
+      url.searchParams.set("user", this._userId ?? params.userId);
+    }
     if (this._token) {
       url.searchParams.set("token", this._token);
     }
@@ -105,15 +110,25 @@ export class WebSocketSyncTransport implements SyncTransport {
         this.emitConn("disconnected");
       };
       ws.onmessage = (ev) => {
-        const msg = JSON.parse(String(ev.data)) as
+        const msg = JSON.parse(String(ev.data), reviveBytes) as
           | { type: "delta"; batch: ServerBatch }
-          | { type: "awareness"; frame: AwarenessFrame & { payload: number[] } };
+          | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } };
         if (msg.type === "delta") {
-          for (const l of this._batchListeners) l(msg.batch);
+          const normalized: ServerBatch = {
+            ...msg.batch,
+            events: msg.batch.events.map((e) => ({
+              ...e,
+              op: normalizeOpBytes(e.op),
+            })),
+          };
+          for (const l of this._batchListeners) l(normalized);
         } else if (msg.type === "awareness") {
           const frame: AwarenessFrame = {
             ...msg.frame,
-            payload: new Uint8Array(msg.frame.payload),
+            payload:
+              msg.frame.payload instanceof Uint8Array
+                ? msg.frame.payload
+                : new Uint8Array(msg.frame.payload),
           };
           for (const l of this._awarenessListeners) l(frame);
         }
@@ -142,7 +157,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       { headers: this.authHeaders() },
     );
     if (!res.ok) throw new Error(`Bootstrap failed (${res.status})`);
-    return (await res.json()) as BootstrapResult;
+    return JSON.parse(await res.text(), reviveBytes) as BootstrapResult;
   }
 
   async fetchPartial(params: {
@@ -161,7 +176,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       headers: this.authHeaders(),
     });
     if (!res.ok) throw new Error(`Partial load failed (${res.status})`);
-    return (await res.json()) as PartialLoadResult;
+    return JSON.parse(await res.text(), reviveBytes) as PartialLoadResult;
   }
 
   sendAwareness(frame: AwarenessFrame): void {
@@ -194,8 +209,33 @@ export class WebSocketSyncTransport implements SyncTransport {
   }
 
   private authHeaders(): Record<string, string> {
-    return this._token ? { authorization: `Bearer ${this._token}` } : {};
+    const h: Record<string, string> = {};
+    if (this._token) h.authorization = `Bearer ${this._token}`;
+    if (this._userId) h["x-user"] = this._userId;
+    return h;
   }
+}
+
+function reviveBytes(_key: string, value: unknown): unknown {
+  if (
+    value &&
+    typeof value === "object" &&
+    "__u8" in value &&
+    Array.isArray((value as { __u8: unknown }).__u8)
+  ) {
+    return new Uint8Array((value as { __u8: number[] }).__u8);
+  }
+  return value;
+}
+
+function normalizeOpBytes(op: MutationOp): MutationOp {
+  if (op.op === "crdtUpdate" && !(op.update instanceof Uint8Array)) {
+    return { ...op, update: new Uint8Array(op.update as unknown as number[]) };
+  }
+  if (op.op === "crdtCheckpoint" && !(op.checkpoint instanceof Uint8Array)) {
+    return { ...op, checkpoint: new Uint8Array(op.checkpoint as unknown as number[]) };
+  }
+  return op;
 }
 
 function serializeMutations(mutations: PendingMutation[]): unknown[] {

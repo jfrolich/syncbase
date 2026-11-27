@@ -243,6 +243,7 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   private readonly _schema: SchemaDescriptor;
   private _headSeq = 0;
   private _nextLocalSeq = 1;
+  private readonly _appliedSeqs = new Set<number>();
   private readonly _confirmed = new Map<string, { key: RowKey; row: RowState }>();
   private readonly _overlay = new Map<string, { key: RowKey; row: RowState }>();
   private _pending: PendingMutation[] = [];
@@ -305,13 +306,16 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
       touched.set(k, { key: entry.key, fields: fset });
     }
 
+    let maxEventSeq = this._headSeq;
     for (const ev of batch.events) {
       if (ev.clientEventId) doneIds.add(ev.clientEventId);
-      if (ev.seq <= this._headSeq) continue;
+      if (this._appliedSeqs.has(ev.seq)) continue;
+      this._appliedSeqs.add(ev.seq);
       this.applyConfirmedEvent(ev, touched);
-      this._headSeq = ev.seq;
+      if (ev.seq > maxEventSeq) maxEventSeq = ev.seq;
     }
-    if (batch.headSeq > this._headSeq) {
+    this._headSeq = maxEventSeq;
+    if (batch.events.length === 0 && batch.headSeq > this._headSeq) {
       this._headSeq = batch.headSeq;
     }
 

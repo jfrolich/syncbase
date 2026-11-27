@@ -1,7 +1,16 @@
 import type { CrdtCodec } from "./crdt.ts";
 import type { FieldType, LoadStrategy, ModelSchema, SchemaDescriptor } from "./types.ts";
 
-// Ensure Symbol.metadata exists in runtimes that haven't added it globally yet.
+// Polyfill Symbol.metadata for browsers (Chrome/Safari/Firefox) that haven't shipped it natively yet,
+// so TypeScript's emitted Stage 3 decorator helper always allocates a shared metadata object per class.
+if (typeof Symbol === "function" && !(Symbol as { metadata?: symbol }).metadata) {
+  Object.defineProperty(Symbol, "metadata", {
+    value: Symbol.for("Symbol.metadata"),
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+}
 const METADATA_SYMBOL: symbol =
   (Symbol as { metadata?: symbol }).metadata ?? Symbol.for("Symbol.metadata");
 
@@ -58,19 +67,39 @@ interface PendingClassMeta {
 
 const metadataKey = Symbol("syncbase.pendingMeta");
 const classMetaMap = new WeakMap<Function, ModelMeta>();
+let fallbackPendingMeta: PendingClassMeta | null = null;
 
-function ensurePendingMeta(metadataObj: Record<PropertyKey, unknown>): PendingClassMeta {
+function createEmptyPendingMeta(): PendingClassMeta {
+  return {
+    fields: new Map(),
+    belongsTo: new Map(),
+    hasMany: new Map(),
+    crdtFields: new Map(),
+  };
+}
+
+function ensurePendingMeta(metadataObj: Record<PropertyKey, unknown> | undefined): PendingClassMeta {
+  if (!metadataObj) {
+    if (!fallbackPendingMeta) {
+      fallbackPendingMeta = createEmptyPendingMeta();
+    }
+    return fallbackPendingMeta;
+  }
   let existing = metadataObj[metadataKey] as PendingClassMeta | undefined;
   if (!existing) {
-    existing = {
-      fields: new Map(),
-      belongsTo: new Map(),
-      hasMany: new Map(),
-      crdtFields: new Map(),
-    };
+    existing = createEmptyPendingMeta();
     metadataObj[metadataKey] = existing;
   }
   return existing;
+}
+
+function consumePendingMeta(metadataObj: Record<PropertyKey, unknown> | undefined): PendingClassMeta {
+  if (!metadataObj) {
+    const out = fallbackPendingMeta ?? createEmptyPendingMeta();
+    fallbackPendingMeta = null;
+    return out;
+  }
+  return ensurePendingMeta(metadataObj);
 }
 
 export function getModelMeta(ctor: Function): ModelMeta {
@@ -156,8 +185,8 @@ export function model<T = any>(options: ModelOptions<T> = {}) {
     target: Ctor,
     context: ClassDecoratorContext<Ctor>,
   ): void {
-    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
-    const pending = ensurePendingMeta(metaObj);
+    const metaObj = context.metadata as Record<PropertyKey, unknown> | undefined;
+    const pending = consumePendingMeta(metaObj);
     const name = options.name ?? String(context.name ?? target.name);
 
     const modelMeta: ModelMeta = {
@@ -194,7 +223,7 @@ export function field<T = unknown>(options: FieldOptions<T> = {}) {
     context: ClassAccessorDecoratorContext<any, T> | ClassFieldDecoratorContext<any, T>,
   ): any {
     const propName = String(context.name);
-    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const metaObj = context.metadata as Record<PropertyKey, unknown> | undefined;
     const pending = ensurePendingMeta(metaObj);
 
     pending.fields.set(propName, {
@@ -269,7 +298,7 @@ export function belongsTo<T>(
   ): any {
     const propName = String(context.name);
     const foreignKey = options.foreignKey ?? `${propName}Id`;
-    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const metaObj = context.metadata as Record<PropertyKey, unknown> | undefined;
     const pending = ensurePendingMeta(metaObj);
 
     pending.belongsTo.set(propName, {
@@ -326,7 +355,7 @@ export function hasMany<T>(
     context: ClassAccessorDecoratorContext<any, any> | ClassFieldDecoratorContext<any, any>,
   ): any {
     const propName = String(context.name);
-    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const metaObj = context.metadata as Record<PropertyKey, unknown> | undefined;
     const pending = ensurePendingMeta(metaObj);
 
     pending.hasMany.set(propName, {
@@ -376,7 +405,7 @@ export function crdtField<TDoc>(
     context: ClassAccessorDecoratorContext<any, any> | ClassFieldDecoratorContext<any, any>,
   ): any {
     const propName = String(context.name);
-    const metaObj = (context.metadata ?? {}) as Record<PropertyKey, unknown>;
+    const metaObj = context.metadata as Record<PropertyKey, unknown> | undefined;
     const pending = ensurePendingMeta(metaObj);
 
     pending.crdtFields.set(propName, {

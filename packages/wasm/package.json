@@ -1,0 +1,10 @@
+{
+  "name": "@syncbase/wasm",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./pkg": "./pkg/syncbase_wasm.js",
+    "./syncbase_wasm_bg.wasm": "./pkg/syncbase_wasm_bg.wasm"
+  }
+}

@@ -1,7 +1,6 @@
 target/
 node_modules/
 dist/
-pkg/
 .wrangler/
 *.log
 .DS_Store

@@ -58,6 +58,9 @@ export class SyncedStore {
   private _syncGroups: string[];
   private _unsubTransport: Array<() => void> = [];
   private _bootstrapped = false;
+  private _batchDepth = 0;
+  private _batchQueue: Promise<unknown> = Promise.resolve();
+  private _sendQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: SyncedStoreOptions) {
     this.clientId = options.clientId ?? generateId();
@@ -81,21 +84,26 @@ export class SyncedStore {
     }
 
     if (this._transport) {
+      this.attachTransportListeners();
+    }
+  }
+
+  private attachTransportListeners(): void {
+    if (!this._transport || this._unsubTransport.length > 0) return;
+    this._unsubTransport.push(
+      this._transport.onServerBatch((srvBatch) => {
+        void this.applyServerBatch(srvBatch);
+      }),
+    );
+    this._unsubTransport.push(
+      this._transport.onAwareness((frame) => {
+        this.handleIncomingAwareness(frame);
+      }),
+    );
+    if (this._transport.onConnectionState) {
       this._unsubTransport.push(
-        this._transport.onServerBatch((srvBatch) => {
-          void this.applyServerBatch(srvBatch);
-        }),
+        this._transport.onConnectionState((st) => this._connectionState.set(st)),
       );
-      this._unsubTransport.push(
-        this._transport.onAwareness((frame) => {
-          this.handleIncomingAwareness(frame);
-        }),
-      );
-      if (this._transport.onConnectionState) {
-        this._unsubTransport.push(
-          this._transport.onConnectionState((st) => this._connectionState.set(st)),
-        );
-      }
     }
   }
 
@@ -114,6 +122,7 @@ export class SyncedStore {
   /** Connect transport, bootstrap instant models, and flush pending offline mutations. */
   async connect(): Promise<void> {
     if (!this._transport) return;
+    this.attachTransportListeners();
     if (!this._bootstrapped) {
       const boot = await this._transport.fetchBootstrap(this._syncGroups);
       if (boot.rows.length > 0 || boot.headSeq > 0) {
@@ -135,6 +144,7 @@ export class SyncedStore {
     if (pending.length > 0) {
       await this._transport.sendMutations(pending);
     }
+    await this._batchQueue;
   }
 
   disconnect(): void {
@@ -315,12 +325,23 @@ export class SyncedStore {
     return this.ensureAwarenessSignal(channel).get();
   }
 
-  /** Apply an authoritative server batch and update touched models in one atomic batch. */
-  async applyServerBatch(srvBatch: ServerBatch): Promise<AffectedRow[]> {
-    const affected = await this.engine.applyServerBatch(srvBatch);
-    this.syncAffectedModels(affected);
-    this.maybeDehydrateLru();
-    return affected;
+  /** Apply an authoritative server batch sequentially and update touched models atomically. */
+  applyServerBatch(srvBatch: ServerBatch): Promise<AffectedRow[]> {
+    const run = async () => {
+      try {
+        const affected = await this.engine.applyServerBatch(srvBatch);
+        this.syncAffectedModels(affected);
+        this.maybeDehydrateLru();
+        return affected;
+      } finally {
+        this._batchDepth--;
+      }
+    };
+    const startNow = this._batchDepth === 0;
+    this._batchDepth++;
+    const next = startNow ? run() : this._batchQueue.then(run);
+    this._batchQueue = next.catch(() => {});
+    return next;
   }
 
   /** Evict least-recently-used unwatched model instances when over memory budget. */
@@ -411,7 +432,11 @@ export class SyncedStore {
     const { pending, affected } = await this.engine.applyLocal(clientEventId, op);
     this.syncAffectedModels(affected);
     if (this._transport) {
-      await this._transport.sendMutations([pending]);
+      const transport = this._transport;
+      // Send local mutations strictly FIFO so server confirms in order without races.
+      const sent = this._sendQueue.then(() => transport.sendMutations([pending]));
+      this._sendQueue = sent.catch(() => {});
+      await sent;
     }
   }
 

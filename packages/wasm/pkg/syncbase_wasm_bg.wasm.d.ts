@@ -1,0 +1,38 @@
+/* tslint:disable */
+/* eslint-disable */
+export const memory: WebAssembly.Memory;
+export const __wbg_wasmengine_free: (a: number, b: number) => void;
+export const buildSegmentFromRows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+export const compactSegmentBlobs: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number) => [number, number, number];
+export const decodeDataBlockBytes: (a: number, b: number, c: number) => [number, number, number, number];
+export const decodePostingBlockBytes: (a: number, b: number, c: number) => [number, number, number, number];
+export const decodeSegmentFooter: (a: number, b: number) => [number, number, number, number];
+export const decodeSegmentFooterBytes: (a: number, b: number, c: number) => [number, number, number, number];
+export const decodeSegmentTrailer: (a: number, b: number) => [number, number, number, number];
+export const querySegmentIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+export const readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
+export const subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
+export const wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+export const wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
+export const wasmengine_commitAuthoritative: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+export const wasmengine_compactAll: (a: number, b: bigint) => [number, number, number, number];
+export const wasmengine_exportSegment: (a: number, b: number, c: number) => [number, number, number];
+export const wasmengine_flushL0: (a: number) => [number, number, number, number];
+export const wasmengine_get: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+export const wasmengine_headSeq: (a: number) => bigint;
+export const wasmengine_hydrateRows: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
+export const wasmengine_importSegment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+export const wasmengine_isPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
+export const wasmengine_manifestJson: (a: number) => [number, number, number, number];
+export const wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
+export const wasmengine_new: (a: number, b: number) => [number, number, number];
+export const wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+export const wasmengine_scanModel: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+export const __wbindgen_externrefs: WebAssembly.Table;
+export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
+export const __externref_table_dealloc: (a: number) => void;
+export const __externref_table_alloc: () => number;
+export const __externref_drop_slice: (a: number, b: number) => void;
+export const __wbindgen_start: () => void;
