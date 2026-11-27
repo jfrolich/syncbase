@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { SyncedStore } from "@syncbase/client";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import * as Y from "yjs";
+import { SyncedStore, buildSchemaDescriptor } from "@syncbase/client";
+import { EdgeSegmentReader, WorkspaceSequencer, createWasmSegmentCodec } from "@syncbase/cf";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   AgentRun,
   AgentStep,
@@ -11,6 +17,7 @@ import {
   recordUsage,
 } from "../src/shared/models.ts";
 import { AcpStdioClient } from "../server/acp-client.ts";
+import { FileSystemR2Bucket, openDiskSqlite } from "../server/disk-storage.ts";
 
 describe("examples/agent-orchestrator models, streaming chat & ACP client", () => {
   test("project -> runs -> messages/steps relations, streaming Yjs ChatMessage, ApprovalGate, and recordUsage", async () => {
@@ -142,6 +149,161 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
       expect(chunks.join("")).toBe("Approved: allow");
     } finally {
       client.close();
+    }
+  });
+
+  test("disk-backed SQLite + FileSystemR2Bucket persists flushed segments and hot WAL across server restarts", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-orch-disk-"));
+    try {
+      const schema = buildSchemaDescriptor(ORCHESTRATOR_MODELS);
+      const wasm = await loadSyncbaseWasm();
+      const codec = createWasmSegmentCodec(wasm, { blockSize: 512 });
+
+      // Boot 1: write run + Yjs ChatMessage, flush L0 to disk R2, then write an un-flushed hot WAL usage update
+      const r2A = new FileSystemR2Bucket(path.join(tmpDir, "r2"));
+      const dbA = openDiskSqlite(path.join(tmpDir, "seq.sqlite"));
+      const seqA = new WorkspaceSequencer({
+        workspaceId: "orch-disk-test",
+        schema,
+        sql: dbA.sql,
+        r2: r2A,
+        segmentCodec: codec,
+        commands: ORCHESTRATOR_COMMANDS,
+      });
+      await seqA.ensureInitialized();
+      const ydoc = new Y.Doc();
+      ydoc.getText("content").insert(0, "Persisted chat body");
+      const yUpdate = Y.encodeStateAsUpdate(ydoc);
+
+      await seqA.commitBatch({
+        userId: "jaap",
+        syncGroups: ["proj:p1"],
+        mutations: [
+          {
+            localSeq: 1,
+            clientEventId: "e1",
+            op: {
+              op: "put",
+              model: "AgentRun",
+              id: "r-disk",
+              fields: { title: "Disk run", projectId: "p1", tokensUsed: 100, costCents: 0.5 },
+              syncGroups: ["proj:p1"],
+            },
+          },
+          {
+            localSeq: 2,
+            clientEventId: "e2",
+            op: {
+              op: "put",
+              model: "ChatMessage",
+              id: "m-disk",
+              fields: { runId: "r-disk", projectId: "p1", sender: "assistant", authorName: "Claude" },
+              syncGroups: ["proj:p1"],
+            },
+          },
+          {
+            localSeq: 3,
+            clientEventId: "e3",
+            op: {
+              op: "crdtUpdate",
+              model: "ChatMessage",
+              id: "m-disk",
+              field: "body",
+              update: yUpdate,
+              syncGroups: ["proj:p1"],
+            },
+          },
+        ],
+      });
+      await seqA.flushL0ToR2();
+
+      // Commit one more semantic recordUsage into hot WAL (NOT flushed)
+      await seqA.commitBatch({
+        userId: "jaap",
+        syncGroups: ["proj:p1"],
+        mutations: [
+          {
+            localSeq: 4,
+            clientEventId: "e4",
+            op: {
+              op: "command",
+              name: "recordUsage",
+              model: "AgentRun",
+              id: "r-disk",
+              payload: { tokens: 250, costCents: 1.5 },
+              syncGroups: ["proj:p1"],
+            },
+          },
+        ],
+      });
+      dbA.close();
+
+      // Boot 2: fresh Sequencer + EdgeSegmentReader on the SAME directory
+      const r2B = new FileSystemR2Bucket(path.join(tmpDir, "r2"));
+      const dbB = openDiskSqlite(path.join(tmpDir, "seq.sqlite"));
+      const seqB = new WorkspaceSequencer({
+        workspaceId: "orch-disk-test",
+        schema,
+        sql: dbB.sql,
+        r2: r2B,
+        segmentCodec: codec,
+        commands: ORCHESTRATOR_COMMANDS,
+      });
+      await seqB.ensureInitialized();
+      expect(seqB.manifest.headSeq).toBe(4);
+
+      // Apply another semantic recordUsage AFTER restart to verify flushed R2 state was hydrated into Sequencer!
+      await seqB.commitBatch({
+        userId: "jaap",
+        syncGroups: ["proj:p1"],
+        mutations: [
+          {
+            localSeq: 5,
+            clientEventId: "e5",
+            op: {
+              op: "command",
+              name: "recordUsage",
+              model: "AgentRun",
+              id: "r-disk",
+              payload: { tokens: 50, costCents: 0.25 },
+              syncGroups: ["proj:p1"],
+            },
+          },
+        ],
+      });
+
+      const readerB = new EdgeSegmentReader(r2B, codec);
+      const runs = await readerB.readPartial({
+        workspaceId: "orch-disk-test",
+        model: "AgentRun",
+        indexName: "projectId",
+        keyValue: "p1",
+        syncGroups: ["proj:p1"],
+        hotRows: seqB.readHotRows(["proj:p1"], "AgentRun"),
+      });
+      expect(runs.rows.length).toBe(1);
+      expect(runs.rows[0]!.row.fields.tokensUsed?.kind === "scalar" && runs.rows[0]!.row.fields.tokensUsed.value).toBe(400);
+      expect(r2B.rangeReadCount).toBeGreaterThan(0);
+
+      const msgs = await readerB.readPartial({
+        workspaceId: "orch-disk-test",
+        model: "ChatMessage",
+        indexName: "runId",
+        keyValue: "r-disk",
+        syncGroups: ["proj:p1"],
+        hotRows: seqB.readHotRows(["proj:p1"], "ChatMessage"),
+      });
+      expect(msgs.rows.length).toBe(1);
+      const bodyField = msgs.rows[0]!.row.fields.body;
+      expect(bodyField?.kind).toBe("crdt");
+      if (bodyField?.kind === "crdt") {
+        const restoredDoc = new Y.Doc();
+        for (const u of bodyField.value.updates) Y.applyUpdate(restoredDoc, u.bytes);
+        expect(restoredDoc.getText("content").toString()).toBe("Persisted chat body");
+      }
+      dbB.close();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

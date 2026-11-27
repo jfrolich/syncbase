@@ -172,6 +172,9 @@ const server = Bun.serve<ProxyWsData>({
   port: PORT,
   async fetch(req, srv) {
     const url = new URL(req.url);
+    if (url.pathname === "/favicon.ico") {
+      return new Response(null, { status: 204 });
+    }
     if (url.pathname === "/" || url.pathname === "/index.html") {
       return new Response(LANDING_HTML, {
         headers: { "content-type": "text/html; charset=utf-8" },

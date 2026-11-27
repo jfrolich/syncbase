@@ -71,6 +71,7 @@ export function App() {
       transport,
       userId,
       syncGroups,
+      persistence: `issues-${userId}`,
     });
   }, [userId, syncGroups]);
 

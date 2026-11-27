@@ -2,7 +2,11 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import * as Y from "yjs";
-import { buildSchemaDescriptor } from "@syncbase/client";
+import {
+  SYNCBASE_BINARY_MIME,
+  buildSchemaDescriptor,
+  encodeWire,
+} from "@syncbase/client";
 import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
@@ -263,6 +267,15 @@ function jsonWithBytes(payload: unknown): Response {
   );
 }
 
+function respond(req: Request, payload: unknown): Response {
+  if ((req.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME)) {
+    return new Response(encodeWire(payload), {
+      headers: cors({ "content-type": SYNCBASE_BINARY_MIME }),
+    });
+  }
+  return jsonWithBytes(payload);
+}
+
 const server = Bun.serve<WsData>({
   hostname: "127.0.0.1",
   port: PORT,
@@ -280,7 +293,7 @@ const server = Bun.serve<WsData>({
     if (url.pathname === "/sync/bootstrap") {
       const hot = sequencer.readHotRows(syncGroups);
       const boot = await reader.readBootstrap("linear-demo", syncGroups, hot);
-      return jsonWithBytes({
+      return respond(req, {
         rows: boot.rows.filter((r) => INSTANT_MODELS.has(r.key.model)),
         headSeq: sequencer.manifest.headSeq,
       });
@@ -290,7 +303,8 @@ const server = Bun.serve<WsData>({
       const indexName = url.searchParams.get("index") ?? "";
       const keyValue = url.searchParams.get("value") ?? "";
       const hot = sequencer.readHotRows(syncGroups, model);
-      return jsonWithBytes(
+      return respond(
+        req,
         await reader.readPartial({
           workspaceId: "linear-demo",
           model,
@@ -302,7 +316,10 @@ const server = Bun.serve<WsData>({
       );
     }
     if (url.pathname === "/sync/delta") {
-      return jsonWithBytes(await sequencer.readDelta(Number(url.searchParams.get("lastSeq") ?? "0"), syncGroups));
+      return respond(
+        req,
+        await sequencer.readDelta(Number(url.searchParams.get("lastSeq") ?? "0"), syncGroups),
+      );
     }
     if (url.pathname === "/api/stats") {
       return jsonWithBytes({
@@ -354,7 +371,10 @@ const server = Bun.serve<WsData>({
       });
     },
     async message(ws, msg) {
-      if (ws.data.adapter) await fanout.onWebSocketMessage(ws.data.adapter, String(msg));
+      if (ws.data.adapter) {
+        const frame = typeof msg === "string" ? msg : new Uint8Array(msg);
+        await fanout.onWebSocketMessage(ws.data.adapter, frame);
+      }
     },
     close(ws) {
       if (ws.data.adapter) fanout.onWebSocketClose(ws.data.adapter);

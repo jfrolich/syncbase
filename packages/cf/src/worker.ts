@@ -1,5 +1,14 @@
-import type { PendingMutation, SchemaDescriptor, ServerBatch } from "@syncbase/client";
-import type { R2BucketLike, SegmentCodec } from "./bindings.ts";
+import {
+  type PendingMutation,
+  type RowKey,
+  type RowState,
+  SYNCBASE_BINARY_MIME,
+  type SchemaDescriptor,
+  type ServerBatch,
+  decodeWire,
+  encodeWire,
+} from "@syncbase/client";
+import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bindings.ts";
 import { EdgeSegmentReader } from "./compactor.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
 
@@ -9,14 +18,20 @@ export interface AuthenticatedUser {
   syncGroups: string[];
 }
 
+export interface SequencerWorkerClient {
+  commitBatch: WorkspaceSequencer["commitBatch"];
+  readDelta: WorkspaceSequencer["readDelta"];
+  readHotRows(
+    syncGroups: string[],
+    modelFilter?: string,
+  ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
+}
+
 export interface SyncbaseWorkerConfig<TEnv> {
   schema: SchemaDescriptor;
   authenticate(request: Request, env: TEnv): Promise<AuthenticatedUser | null>;
   getR2(env: TEnv): R2BucketLike;
-  getSequencer(env: TEnv, workspaceId: string): Pick<
-    WorkspaceSequencer,
-    "commitBatch" | "readDelta" | "readHotRows"
-  >;
+  getSequencer(env: TEnv, workspaceId: string): SequencerWorkerClient;
   /** Upgrade a WebSocket connection into a Fan-out DO for this workspace. */
   upgradeToFanout(
     request: Request,
@@ -44,8 +59,9 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       }
 
       const url = new URL(request.url);
-      const r2 = config.getR2(env);
+      const r2 = createEdgeCachedR2(config.getR2(env));
       const reader = new EdgeSegmentReader(r2, config.segmentCodec);
+      const wantsBinary = (request.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME);
 
       if (url.pathname === "/sync/ws") {
         const shardKey = url.searchParams.get("shard") ?? auth.syncGroups[0] ?? "default";
@@ -54,9 +70,9 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
       if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
         const seq = config.getSequencer(env, auth.workspaceId);
-        const hotRows = seq.readHotRows(auth.syncGroups);
+        const hotRows = await seq.readHotRows(auth.syncGroups);
         const result = await reader.readBootstrap(auth.workspaceId, auth.syncGroups, hotRows);
-        return jsonResponse(result);
+        return wireOrJsonResponse(result, wantsBinary);
       }
 
       if (url.pathname === "/sync/partial" && request.method === "GET") {
@@ -67,7 +83,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           return new Response("Missing model, index, or value query param", { status: 400 });
         }
         const seq = config.getSequencer(env, auth.workspaceId);
-        const hotRows = seq.readHotRows(auth.syncGroups, model);
+        const hotRows = await seq.readHotRows(auth.syncGroups, model);
         const result = await reader.readPartial({
           workspaceId: auth.workspaceId,
           model,
@@ -76,25 +92,28 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           syncGroups: auth.syncGroups,
           hotRows,
         });
-        return jsonResponse(result);
+        return wireOrJsonResponse(result, wantsBinary);
       }
 
       if (url.pathname === "/sync/delta" && request.method === "GET") {
         const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
         const seq = config.getSequencer(env, auth.workspaceId);
         const delta: ServerBatch = await seq.readDelta(afterSeq, auth.syncGroups);
-        return jsonResponse(delta);
+        return wireOrJsonResponse(delta, wantsBinary);
       }
 
       if (url.pathname === "/sync/mutate" && request.method === "POST") {
-        const body = (await request.json()) as { mutations: PendingMutation[] };
+        const ct = request.headers.get("content-type") ?? "";
+        const body = ct.includes(SYNCBASE_BINARY_MIME)
+          ? decodeWire<{ mutations: PendingMutation[] }>(new Uint8Array(await request.arrayBuffer()))
+          : ((await request.json()) as { mutations: PendingMutation[] });
         const seq = config.getSequencer(env, auth.workspaceId);
         const batch = await seq.commitBatch({
           userId: auth.userId,
           syncGroups: auth.syncGroups,
           mutations: body.mutations,
         });
-        return jsonResponse(batch);
+        return wireOrJsonResponse(batch, wantsBinary);
       }
 
       return new Response("Not Found", { status: 404 });
@@ -102,9 +121,15 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
   };
 }
 
-function jsonResponse(payload: unknown, status = 200): Response {
+function wireOrJsonResponse(payload: unknown, binary: boolean, status = 200): Response {
+  if (binary) {
+    return new Response(encodeWire(payload), {
+      status,
+      headers: { "content-type": SYNCBASE_BINARY_MIME },
+    });
+  }
   return new Response(
-    JSON.stringify(payload, (_k, v) => (v instanceof Uint8Array ? Array.from(v) : v)),
+    JSON.stringify(payload, (_k, v) => (v instanceof Uint8Array ? { __u8: Array.from(v) } : v)),
     {
       status,
       headers: { "content-type": "application/json" },

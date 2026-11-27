@@ -2,7 +2,11 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import * as Y from "yjs";
-import { buildSchemaDescriptor } from "@syncbase/client";
+import {
+  SYNCBASE_BINARY_MIME,
+  buildSchemaDescriptor,
+  encodeWire,
+} from "@syncbase/client";
 import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
@@ -228,6 +232,15 @@ function resolveUser(url: URL, req: Request) {
   return { userId, syncGroups };
 }
 
+function respond(req: Request, payload: unknown): Response {
+  if ((req.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME)) {
+    return new Response(encodeWire(payload), {
+      headers: corsHeaders({ "content-type": SYNCBASE_BINARY_MIME }),
+    });
+  }
+  return jsonWithBytes(payload);
+}
+
 const server = Bun.serve<WsData>({
   port: PORT,
   async fetch(req, srv) {
@@ -249,7 +262,7 @@ const server = Bun.serve<WsData>({
       const all = await reader.readBootstrap("demo", syncGroups, hotRows);
       // Bootstrap returns instant models (Team); partial models (Issue) load via /sync/partial + Suspense!
       const instantRows = all.rows.filter((r) => r.key.model === "Team");
-      return jsonWithBytes({ rows: instantRows, headSeq: sequencer.manifest.headSeq });
+      return respond(req, { rows: instantRows, headSeq: sequencer.manifest.headSeq });
     }
 
     if (url.pathname === "/sync/partial") {
@@ -265,12 +278,12 @@ const server = Bun.serve<WsData>({
         syncGroups,
         hotRows,
       });
-      return jsonWithBytes(res);
+      return respond(req, res);
     }
 
     if (url.pathname === "/sync/delta") {
       const lastSeq = Number(url.searchParams.get("lastSeq") ?? "0");
-      return jsonWithBytes(await sequencer.readDelta(lastSeq, syncGroups));
+      return respond(req, await sequencer.readDelta(lastSeq, syncGroups));
     }
 
     if (url.pathname === "/api/stats") {
@@ -330,7 +343,8 @@ const server = Bun.serve<WsData>({
     },
     async message(ws, msg) {
       if (ws.data.adapter) {
-        await fanout.onWebSocketMessage(ws.data.adapter, String(msg));
+        const frame = typeof msg === "string" ? msg : new Uint8Array(msg);
+        await fanout.onWebSocketMessage(ws.data.adapter, frame);
       }
     },
     close(ws) {

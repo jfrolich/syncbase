@@ -191,6 +191,21 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     expect(res.status).toBe(200);
     const body = (await res.json()) as { rows: Array<{ key: { id: string } }> };
     expect(body.rows.map((r) => r.key.id)).toEqual(["t2"]);
+
+    // Verify binary SBW1 content negotiation on the same Edge Worker endpoint
+    const { SYNCBASE_BINARY_MIME, decodeWire } = await import("@syncbase/client");
+    const binRes = await worker.fetch(
+      new Request("https://sync.example/sync/partial?model=Todo&index=teamId&value=design", {
+        headers: { accept: SYNCBASE_BINARY_MIME },
+      }),
+      {},
+    );
+    expect(binRes.status).toBe(200);
+    expect(binRes.headers.get("content-type")).toBe(SYNCBASE_BINARY_MIME);
+    const binBody = decodeWire<{ rows: Array<{ key: { id: string } }> }>(
+      new Uint8Array(await binRes.arrayBuffer()),
+    );
+    expect(binBody.rows.map((r) => r.key.id)).toEqual(["t2"]);
   });
 
   test("Fan-out DO filters by sync group + subscription hash, relays awareness, and adaptively batches writes", async () => {

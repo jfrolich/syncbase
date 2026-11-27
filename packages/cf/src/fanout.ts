@@ -1,7 +1,10 @@
-import type {
-  AwarenessFrame,
-  PendingMutation,
-  ServerBatch,
+import {
+  type AwarenessFrame,
+  type PendingMutation,
+  type ServerBatch,
+  decodeWire,
+  encodeWire,
+  isSyncbaseBinary,
 } from "@syncbase/client";
 import type { DurableObjectStateLike, HibernatableWebSocket } from "./bindings.ts";
 import type { FanoutTarget } from "./sequencer.ts";
@@ -11,6 +14,8 @@ export interface SocketAttachment {
   userId: string;
   syncGroups: string[];
   subscriptions: number[];
+  /** True when the client speaks compact `SBW1` binary WebSocket frames. */
+  binary?: boolean;
 }
 
 export interface SequencerRpcClient {
@@ -65,13 +70,34 @@ export class WorkspaceFanout implements FanoutTarget {
     this._sockets.delete(ws);
   }
 
-  async onWebSocketMessage(ws: HibernatableWebSocket, raw: string): Promise<void> {
+  async onWebSocketMessage(
+    ws: HibernatableWebSocket,
+    raw: string | ArrayBuffer | Uint8Array,
+  ): Promise<void> {
     const att = this.readAttachment(ws);
-    const msg = JSON.parse(raw) as
+    let isBinaryFrame = false;
+    let msg:
       | { type: "hello"; subscriptions?: number[] }
       | { type: "subscribe"; subscriptions: number[] }
       | { type: "mutate"; mutations: Array<PendingMutation & { op: any }> }
-      | { type: "awareness"; frame: AwarenessFrame & { payload: number[] } };
+      | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } };
+
+    if (raw instanceof ArrayBuffer || raw instanceof Uint8Array) {
+      const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+      if (isSyncbaseBinary(u8)) {
+        isBinaryFrame = true;
+        msg = decodeWire(u8);
+      } else {
+        msg = JSON.parse(new TextDecoder().decode(u8));
+      }
+    } else {
+      msg = JSON.parse(raw);
+    }
+
+    if (isBinaryFrame && !att.binary) {
+      att.binary = true;
+      ws.serializeAttachment(att);
+    }
 
     if (msg.type === "hello" || msg.type === "subscribe") {
       if (msg.subscriptions) {
@@ -84,7 +110,14 @@ export class WorkspaceFanout implements FanoutTarget {
     if (msg.type === "awareness") {
       // Relay immediately to all other sockets in this Fan-out DO sharing any sync group.
       const senderGroups = new Set(att.syncGroups);
-      const frameMsg = JSON.stringify({ type: "awareness", frame: msg.frame });
+      const payloadU8 =
+        msg.frame.payload instanceof Uint8Array
+          ? msg.frame.payload
+          : new Uint8Array(msg.frame.payload);
+      const binaryFrame: Uint8Array | null = null;
+      let cachedBin: Uint8Array | null = binaryFrame;
+      let cachedJson: string | null = null;
+
       for (const peer of this.allSockets()) {
         if (peer === ws) continue;
         const peerAtt = this.readAttachment(peer);
@@ -92,7 +125,19 @@ export class WorkspaceFanout implements FanoutTarget {
           senderGroups.size === 0 ||
           peerAtt.syncGroups.some((g) => senderGroups.has(g))
         ) {
-          peer.send(frameMsg);
+          if (peerAtt.binary) {
+            cachedBin ??= encodeWire({
+              type: "awareness",
+              frame: { ...msg.frame, payload: payloadU8 },
+            });
+            peer.send(cachedBin);
+          } else {
+            cachedJson ??= JSON.stringify({
+              type: "awareness",
+              frame: { ...msg.frame, payload: Array.from(payloadU8) },
+            });
+            peer.send(cachedJson);
+          }
         }
       }
       return;
@@ -100,7 +145,7 @@ export class WorkspaceFanout implements FanoutTarget {
 
     if (msg.type === "mutate") {
       const mutations = msg.mutations.map((m) => {
-        if (m.op?.op === "crdtUpdate" && Array.isArray(m.op.update)) {
+        if (m.op?.op === "crdtUpdate" && !(m.op.update instanceof Uint8Array)) {
           return { ...m, op: { ...m.op, update: new Uint8Array(m.op.update) } };
         }
         return m;
@@ -141,16 +186,29 @@ export class WorkspaceFanout implements FanoutTarget {
       });
 
       if (matching.length > 0) {
-        ws.send(
-          JSON.stringify({
-            type: "delta",
-            batch: {
-              events: matching.map(serializeCommittedEvent),
-              rejected: [],
-              headSeq: batch.headSeq,
-            },
-          }),
-        );
+        if (att.binary) {
+          ws.send(
+            encodeWire({
+              type: "delta",
+              batch: {
+                events: matching,
+                rejected: [],
+                headSeq: batch.headSeq,
+              },
+            }),
+          );
+        } else {
+          ws.send(
+            JSON.stringify({
+              type: "delta",
+              batch: {
+                events: matching.map(serializeCommittedEvent),
+                rejected: [],
+                headSeq: batch.headSeq,
+              },
+            }),
+          );
+        }
       }
     }
   }
@@ -206,16 +264,17 @@ export class WorkspaceFanout implements FanoutTarget {
           // Route any per-event rejections directly to the originating socket.
           for (const rej of res.rejected) {
             const owner = group.ownerByEventId.get(rej.clientEventId);
-            owner?.send(
-              JSON.stringify({
-                type: "delta",
-                batch: {
-                  events: [],
-                  rejected: [rej],
-                  headSeq: res.headSeq,
-                },
-              }),
-            );
+            if (!owner) continue;
+            const ownerAtt = this.readAttachment(owner);
+            const payload = {
+              type: "delta",
+              batch: {
+                events: [],
+                rejected: [rej],
+                headSeq: res.headSeq,
+              },
+            };
+            owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload));
           }
         }
       }

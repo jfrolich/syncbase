@@ -7,6 +7,11 @@ import {
   getModelMeta,
 } from "./decorators.ts";
 import { Model } from "./model.ts";
+import {
+  BrowserPersistenceAdapter,
+  type PersistedStoreSnapshot,
+  type SyncPersistence,
+} from "./persistence.ts";
 import { type LocalEngineAdapter, MemoryLocalEngine } from "./storage.ts";
 import type { ConnectionState, SyncTransport } from "./transport.ts";
 import {
@@ -32,6 +37,12 @@ export interface SyncedStoreOptions {
   syncGroups?: string[];
   /** Soft memory cap on hydrated models before LRU dehydration of unwatched collections. */
   maxCachedModels?: number;
+  /**
+   * Enable durable offline persistence across reloads. Pass a string database
+   * name to automatically use OPFS (with IndexedDB fallback) in the browser,
+   * or pass a custom `SyncPersistence` adapter.
+   */
+  persistence?: SyncPersistence | string;
 }
 
 /**
@@ -53,13 +64,21 @@ export class SyncedStore {
   private readonly _inFlightLoads = new Map<string, Promise<void>>();
   private readonly _awareness = new Map<string, Signal<Map<string, AwarenessFrame>>>();
   private readonly _connectionState = signal<ConnectionState>("disconnected");
+  private readonly _pendingCount = signal<number>(0);
+  private readonly _persistenceBackend = signal<string>("memory");
   private readonly _transport?: SyncTransport;
+  private readonly _persistence?: SyncPersistence;
   private readonly _maxCachedModels: number;
   private _syncGroups: string[];
   private _unsubTransport: Array<() => void> = [];
+  private _unsubPeer?: () => void;
+  private _persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private _persistQueue: Promise<unknown> = Promise.resolve();
+  private _restoredFromPersistence = false;
   private _bootstrapped = false;
   private _batchDepth = 0;
   private _batchQueue: Promise<unknown> = Promise.resolve();
+  private _localQueue: Promise<unknown> = Promise.resolve();
   private _sendQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: SyncedStoreOptions) {
@@ -68,6 +87,11 @@ export class SyncedStore {
     this._syncGroups = [...(options.syncGroups ?? [])];
     this._transport = options.transport;
     this._maxCachedModels = options.maxCachedModels ?? 50_000;
+    if (typeof options.persistence === "string") {
+      this._persistence = new BrowserPersistenceAdapter(options.persistence);
+    } else if (options.persistence) {
+      this._persistence = options.persistence;
+    }
 
     for (const ctor of options.models) {
       const meta = getModelMeta(ctor);
@@ -85,6 +109,11 @@ export class SyncedStore {
 
     if (this._transport) {
       this.attachTransportListeners();
+    }
+    if (this._persistence?.onPeerUpdate) {
+      this._unsubPeer = this._persistence.onPeerUpdate((snap) => {
+        void this.mergePeerSnapshot(snap);
+      });
     }
   }
 
@@ -105,10 +134,27 @@ export class SyncedStore {
         this._transport.onConnectionState((st) => this._connectionState.set(st)),
       );
     }
+    if (this._transport.onReconnect) {
+      this._unsubTransport.push(
+        this._transport.onReconnect(() => {
+          void this.resyncAfterReconnect();
+        }),
+      );
+    }
   }
 
   get connectionState(): ConnectionState {
     return this._connectionState.get();
+  }
+
+  /** Reactive count of locally persisted mutations waiting for server confirmation. */
+  get pendingCount(): number {
+    return this._pendingCount.get();
+  }
+
+  /** Active durable storage backend (`opfs`, `indexeddb`, or `memory`). */
+  get persistenceBackend(): string {
+    return this._persistenceBackend.get();
   }
 
   get syncGroups(): string[] {
@@ -119,32 +165,145 @@ export class SyncedStore {
     return this.engine.headSeq();
   }
 
-  /** Connect transport, bootstrap instant models, and flush pending offline mutations. */
+  /**
+   * Restore any durable OPFS/IndexedDB snapshot (confirmed rows + unconfirmed
+   * pending mutations) before connecting, connect transport, catch up, and flush
+   * offline mutations. Resolves even if offline when local data was restored!
+   */
   async connect(): Promise<void> {
+    await this.restoreFromPersistence();
+
     if (!this._transport) return;
     this.attachTransportListeners();
-    if (!this._bootstrapped) {
-      const boot = await this._transport.fetchBootstrap(this._syncGroups);
-      if (boot.rows.length > 0 || boot.headSeq > 0) {
-        const affected = await this.engine.hydrateRows(boot.rows, boot.headSeq);
-        this.syncAffectedModels(affected);
+
+    try {
+      if (!this._bootstrapped) {
+        if (this.engine.headSeq() > 0 && this._transport.fetchDelta) {
+          const delta = await this._transport.fetchDelta(this.engine.headSeq(), this._syncGroups);
+          if (delta.events.length > 0 || delta.headSeq > this.engine.headSeq()) {
+            await this.applyServerBatch(delta);
+          }
+          // Also refresh instant bootstrap in case server restarted with a newer epoch
+          if (delta.headSeq < this.engine.headSeq()) {
+            const boot = await this._transport.fetchBootstrap(this._syncGroups);
+            if (boot.rows.length > 0 || boot.headSeq > 0) {
+              const affected = await this.engine.hydrateRows(boot.rows, boot.headSeq);
+              this.syncAffectedModels(affected);
+            }
+          }
+        } else {
+          const boot = await this._transport.fetchBootstrap(this._syncGroups);
+          if (boot.rows.length > 0 || boot.headSeq > 0) {
+            const affected = await this.engine.hydrateRows(boot.rows, boot.headSeq);
+            this.syncAffectedModels(affected);
+          }
+        }
+        this._bootstrapped = true;
+        this.schedulePersist();
       }
-      this._bootstrapped = true;
-    }
 
-    await this._transport.connect({
-      clientId: this.clientId,
-      userId: this.userId,
-      syncGroups: this._syncGroups,
-      lastSeq: this.engine.headSeq(),
-      subscriptions: this.engine.loadedSubscriptionHashes(),
+      await this._transport.connect({
+        clientId: this.clientId,
+        userId: this.userId,
+        syncGroups: this._syncGroups,
+        lastSeq: this.engine.headSeq(),
+        subscriptions: this.engine.loadedSubscriptionHashes(),
+      });
+
+      const pending = this.engine.pendingMutations();
+      if (pending.length > 0) {
+        await this._transport.sendMutations(pending);
+      }
+      await this._batchQueue;
+    } catch (err) {
+      // If we already restored durable local state, stay usable offline and let
+      // transport reconnect automatically when network returns.
+      if (!this._restoredFromPersistence) {
+        throw err;
+      }
+    }
+  }
+
+  private async resyncAfterReconnect(): Promise<void> {
+    if (!this._transport) return;
+    try {
+      if (this._transport.fetchDelta) {
+        const delta = await this._transport.fetchDelta(this.engine.headSeq(), this._syncGroups);
+        if (delta.events.length > 0 || delta.headSeq > this.engine.headSeq()) {
+          await this.applyServerBatch(delta);
+        }
+      }
+      const pending = this.engine.pendingMutations();
+      if (pending.length > 0) {
+        await this._transport.sendMutations(pending);
+      }
+    } catch {
+      // ignore transient reconnect error; next reconnect retries
+    }
+  }
+
+  /** Restore confirmed rows, hydrated slice markers, and pending offline queue from persistence. */
+  async restoreFromPersistence(): Promise<boolean> {
+    if (!this._persistence || this._restoredFromPersistence) return this._restoredFromPersistence;
+    const snap = await this._persistence.load();
+    this._persistenceBackend.set(this._persistence.backendName);
+    if (!snap) return false;
+
+    if (snap.rows.length > 0 || snap.headSeq > 0) {
+      const affected = await this.engine.hydrateRows(snap.rows, snap.headSeq);
+      this.syncAffectedModels(affected);
+    }
+    for (const s of snap.loadedSlices) {
+      this.engine.markPartialLoaded(s.model, s.indexName, s.keyValue);
+    }
+    for (const p of snap.pendingMutations) {
+      const { affected } = await this.engine.applyLocal(p.clientEventId, p.op);
+      this.syncAffectedModels(affected);
+    }
+    this._pendingCount.set(this.engine.pendingMutations().length);
+    this._restoredFromPersistence = true;
+    return true;
+  }
+
+  private async mergePeerSnapshot(snap: PersistedStoreSnapshot): Promise<void> {
+    if (snap.rows.length > 0 && snap.headSeq >= this.engine.headSeq()) {
+      const affected = await this.engine.hydrateRows(snap.rows, snap.headSeq);
+      this.syncAffectedModels(affected);
+    }
+  }
+
+  private schedulePersist(): void {
+    if (!this._persistence) return;
+    if (this._persistTimer) return;
+    this._persistTimer = setTimeout(() => {
+      this._persistTimer = null;
+      void this.flushPersistence();
+    }, 60);
+  }
+
+  /** Immediately write current confirmed state + pending offline queue to durable persistence. */
+  async flushPersistence(): Promise<void> {
+    if (!this._persistence) return;
+    if (this._persistTimer) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
+    await this._localQueue;
+    const persistence = this._persistence;
+    const snap: PersistedStoreSnapshot = {
+      version: 1,
+      headSeq: this.engine.headSeq(),
+      rows: this.engine.exportConfirmedRows ? this.engine.exportConfirmedRows() : [],
+      pendingMutations: this.engine.pendingMutations(),
+      loadedSlices: this.engine.loadedPartialSlices ? this.engine.loadedPartialSlices() : [],
+      savedAt: Date.now(),
+    };
+    const p = this._persistQueue.then(async () => {
+      await persistence.save(snap);
+      this._persistenceBackend.set(persistence.backendName);
     });
-
-    const pending = this.engine.pendingMutations();
-    if (pending.length > 0) {
-      await this._transport.sendMutations(pending);
-    }
-    await this._batchQueue;
+    this._persistQueue = p.catch(() => {});
+    await p;
   }
 
   disconnect(): void {
@@ -153,6 +312,12 @@ export class SyncedStore {
 
   dispose(): void {
     this.disconnect();
+    if (this._persistTimer) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
+    this._unsubPeer?.();
+    this._persistence?.close?.();
     for (const u of this._unsubTransport) u();
     this._unsubTransport = [];
     for (const map of this._pool.values()) {
@@ -331,6 +496,8 @@ export class SyncedStore {
       try {
         const affected = await this.engine.applyServerBatch(srvBatch);
         this.syncAffectedModels(affected);
+        this._pendingCount.set(this.engine.pendingMutations().length);
+        this.schedulePersist();
         this.maybeDehydrateLru();
         return affected;
       } finally {
@@ -433,8 +600,15 @@ export class SyncedStore {
 
   private async commitLocalOp(op: MutationOp): Promise<void> {
     const clientEventId = `${this.clientId}:${generateId()}`;
-    const { pending, affected } = await this.engine.applyLocal(clientEventId, op);
-    this.syncAffectedModels(affected);
+    const applied = this._localQueue.then(async () => {
+      const { pending, affected } = await this.engine.applyLocal(clientEventId, op);
+      this.syncAffectedModels(affected);
+      this._pendingCount.set(this.engine.pendingMutations().length);
+      this.schedulePersist();
+      return pending;
+    });
+    this._localQueue = applied.catch(() => {});
+    const pending = await applied;
     if (this._transport) {
       const transport = this._transport;
       // Send local mutations strictly FIFO so server confirms in order without races.
@@ -466,6 +640,7 @@ export class SyncedStore {
     } else {
       this.notifyCollectionsForModel(modelName);
     }
+    this.schedulePersist();
   }
 
   private materializeModel<T extends Model>(

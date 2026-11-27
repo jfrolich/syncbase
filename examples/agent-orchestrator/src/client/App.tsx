@@ -65,6 +65,7 @@ export function App() {
       transport,
       userId: operator,
       syncGroups: ["proj:syncbase"],
+      persistence: `orchestrator-${operator}`,
     });
   }, [operator]);
 
@@ -163,7 +164,10 @@ const OrchestratorShell = observer(({ operator }: { operator: string }) => {
               ◷ {pendingGates.length} approval{pendingGates.length > 1 ? "s" : ""} waiting
             </button>
           )}
-          <span className="chip">ACP + CLI</span>
+          <span className="chip">
+            {store.persistenceBackend} · {store.connectionState}
+            {store.pendingCount > 0 ? ` (${store.pendingCount} pending)` : ""}
+          </span>
           <span className="chip">seq #{store.headSeq}</span>
           <span className="chip">@{operator}</span>
         </div>

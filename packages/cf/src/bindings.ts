@@ -33,10 +33,66 @@ export interface R2BucketLike {
 
 /** Minimal Cloudflare hibernatable WebSocket interface. */
 export interface HibernatableWebSocket {
-  send(message: string | ArrayBuffer): void;
+  send(message: string | ArrayBuffer | Uint8Array): void;
   close(code?: number, reason?: string): void;
   serializeAttachment(attachment: unknown): void;
   deserializeAttachment(): unknown;
+}
+
+/**
+ * Wraps an `R2BucketLike` with Cloudflare's Edge Cache API (`caches.default`)
+ * for immutable segment objects (`*.sbseg`), keyed by R2 object key + exact
+ * byte range. Mutable keys (`manifest.json`) always bypass the edge cache.
+ */
+export function createEdgeCachedR2(bucket: R2BucketLike): R2BucketLike {
+  const cfCaches = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+  if (!cfCaches) return bucket;
+
+  return {
+    async get(key, options) {
+      if (!key.endsWith(".sbseg")) {
+        return bucket.get(key, options);
+      }
+      const rangeTag = options?.range
+        ? `o=${options.range.offset ?? ""}&l=${options.range.length ?? ""}&s=${options.range.suffix ?? ""}`
+        : "full";
+      const cacheKey = new Request(`https://syncbase-r2-cache.internal/${encodeURIComponent(key)}?${rangeTag}`);
+      const cached = await cfCaches.match(cacheKey);
+      if (cached) {
+        const buf = await cached.arrayBuffer();
+        return {
+          key,
+          size: buf.byteLength,
+          arrayBuffer: async () => buf,
+          text: async () => new TextDecoder().decode(buf),
+        };
+      }
+      const obj = await bucket.get(key, options);
+      if (!obj) return null;
+      const buf = await obj.arrayBuffer();
+      try {
+        await cfCaches.put(
+          cacheKey,
+          new Response(buf.slice(0), {
+            headers: {
+              "content-type": "application/octet-stream",
+              "cache-control": "public, max-age=31536000, immutable",
+            },
+          }),
+        );
+      } catch {
+        // Cache API put is best-effort
+      }
+      return {
+        key: obj.key,
+        size: buf.byteLength,
+        arrayBuffer: async () => buf,
+        text: async () => new TextDecoder().decode(buf),
+      };
+    },
+    put: (k, v, o) => bucket.put(k, v, o),
+    delete: (k) => bucket.delete(k),
+  };
 }
 
 export interface DurableObjectStateLike {

@@ -132,7 +132,24 @@ export class WorkspaceSequencer {
         .toArray();
       if (mRows[0]) {
         this._manifest = JSON.parse(mRows[0].json) as WorkspaceManifest;
-        this._nextSegmentNum = this._manifest.segments.length + 1;
+        this._nextSegmentNum = this._manifest.generation + this._manifest.segments.length + 1;
+      }
+
+      // Hydrate flushed R2 segments into the in-memory sequencer view before replaying hot WAL,
+      // so semantic commands (e.g. recordUsage / upvoteIssue) and beforeWrite hooks see full state after DO wake/restart.
+      if (this._manifest.segments.length > 0) {
+        const ordered = [...this._manifest.segments].sort(
+          (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
+        );
+        for (const seg of ordered) {
+          const obj = await this._r2.get(this.segmentR2Key(seg.id));
+          if (!obj) continue;
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          const rows = this._codec.readRows(bytes);
+          if (rows.length > 0) {
+            await this._engine.hydrateRows(rows, seg.maxSeq);
+          }
+        }
       }
 
       const dRows = this._sql
@@ -156,6 +173,7 @@ export class WorkspaceSequencer {
           op: deserializeOp(w.op_json),
         };
         this._wal.push(ev);
+        this._dirtyKeys.add(`${ev.op.model}\x1f${ev.op.id}`);
       }
       if (this._wal.length > 0) {
         await this._engine.applyServerBatch({

@@ -1,4 +1,6 @@
 export * from "./types.ts";
+export * from "./wire.ts";
+export * from "./persistence.ts";
 export * from "./crdt.ts";
 export * from "./yjs.ts";
 export * from "./command.ts";

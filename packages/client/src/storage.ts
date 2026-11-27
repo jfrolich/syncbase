@@ -37,6 +37,10 @@ export interface LocalEngineAdapter {
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   loadedSubscriptionHashes(): number[];
   pendingMutations(): PendingMutation[];
+  /** Export confirmed rows (without optimistic overlay) for durable local snapshots. */
+  exportConfirmedRows?(): Array<{ key: RowKey; row: RowState }>;
+  /** Export hydrated partial slice descriptors for durable local snapshots. */
+  loadedPartialSlices?(): Array<{ model: string; indexName: string; keyValue: string }>;
 }
 
 function rowKeyStr(model: string, id: string): string {
@@ -249,6 +253,10 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   private _pending: PendingMutation[] = [];
   private readonly _commands = new Map<string, CommandDefinition<any>>();
   private readonly _loadedPartials = new Set<number>();
+  private readonly _loadedPartialSlices = new Map<
+    number,
+    { model: string; indexName: string; keyValue: string }
+  >();
 
   constructor(schema: SchemaDescriptor) {
     this._schema = schema;
@@ -269,6 +277,7 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   markPartialLoaded(model: string, indexName: string, keyValue: string): number {
     const h = subscriptionHash(model, indexName, keyValue);
     this._loadedPartials.add(h);
+    this._loadedPartialSlices.set(h, { model, indexName, keyValue });
     return h;
   }
 
@@ -514,6 +523,18 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   get schema(): SchemaDescriptor {
     return this._schema;
+  }
+
+  exportConfirmedRows(): Array<{ key: RowKey; row: RowState }> {
+    const out: Array<{ key: RowKey; row: RowState }> = [];
+    for (const entry of this._confirmed.values()) {
+      out.push({ key: entry.key, row: cloneRow(entry.row) });
+    }
+    return out;
+  }
+
+  loadedPartialSlices(): Array<{ model: string; indexName: string; keyValue: string }> {
+    return Array.from(this._loadedPartialSlices.values());
   }
 }
 

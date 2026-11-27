@@ -215,6 +215,7 @@ export async function runClaudeCliTurn(
   const decoder = new TextDecoder();
   let buf = "";
   let streamedAnyDelta = false;
+  let lastResultError = "";
 
   while (true) {
     const { value, done } = await reader.read();
@@ -254,6 +255,9 @@ export async function runClaudeCliTurn(
           }
         }
       } else if (ev.type === "result") {
+        if (ev.is_error && typeof ev.result === "string") {
+          lastResultError = ev.result;
+        }
         const tokens = Number(ev.usage?.input_tokens ?? 0) + Number(ev.usage?.output_tokens ?? 0);
         const costCents = Number(ev.total_cost_usd ?? 0) * 100;
         if (tokens > 0 || costCents > 0) {
@@ -265,8 +269,8 @@ export async function runClaudeCliTurn(
 
   const exitCode = await proc.exited;
   if (exitCode !== 0) {
-    const errText = await new Response(proc.stderr).text();
-    throw new Error(`claude CLI exited with code ${exitCode}: ${errText.slice(0, 400)}`);
+    const errText = (await new Response(proc.stderr).text()).trim() || lastResultError;
+    throw new Error(`claude CLI exited with code ${exitCode}${errText ? `: ${errText.slice(0, 400)}` : ""}`);
   }
 }
 

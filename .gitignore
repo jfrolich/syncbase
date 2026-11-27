@@ -2,6 +2,7 @@ target/
 node_modules/
 dist/
 .wrangler/
+.syncbase-data/
 *.log
 .DS_Store
 .env

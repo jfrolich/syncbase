@@ -7,6 +7,12 @@ import type {
   RowState,
   ServerBatch,
 } from "./types.ts";
+import {
+  SYNCBASE_BINARY_MIME,
+  decodeWire,
+  encodeWire,
+  isSyncbaseBinary,
+} from "./wire.ts";
 
 export type ConnectionState = "disconnected" | "connecting" | "connected";
 
@@ -42,31 +48,87 @@ export interface SyncTransport {
     keyValue: string;
     syncGroups: string[];
   }): Promise<PartialLoadResult>;
+  fetchDelta?(lastSeq: number, syncGroups: string[]): Promise<ServerBatch>;
   sendAwareness(frame: AwarenessFrame): void;
   onServerBatch(listener: (batch: ServerBatch) => void): () => void;
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void;
   onConnectionState?(listener: (state: ConnectionState) => void): () => void;
+  onReconnect?(listener: () => void): () => void;
 }
 
 /**
  * Browser/Edge WebSocket + HTTP R2/Cache transport talking to `@syncbase/cf`.
+ *
+ * Features:
+ * - Compact `SBW1` binary wire framing on WebSockets & HTTP (with transparent JSON fallback)
+ * - Automatic exponential-backoff reconnect + browser `online` event recovery
  */
 export class WebSocketSyncTransport implements SyncTransport {
   private readonly _baseUrl: string;
   private readonly _token?: string;
   private readonly _userId?: string;
+  private readonly _useBinary: boolean;
+  private readonly _autoReconnect: boolean;
   private _ws: WebSocket | null = null;
+  private _closedByUser = false;
+  private _reconnectAttempt = 0;
+  private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private _lastConnectParams: {
+    clientId: string;
+    userId: string;
+    syncGroups: string[];
+    lastSeq: number;
+    subscriptions: number[];
+  } | null = null;
+  private _hasConnectedOnce = false;
+  private _onlineHandler: (() => void) | null = null;
+
   private readonly _batchListeners = new Set<(batch: ServerBatch) => void>();
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
+  private readonly _reconnectListeners = new Set<() => void>();
 
-  constructor(options: { baseUrl: string; token?: string; userId?: string }) {
+  constructor(options: {
+    baseUrl: string;
+    token?: string;
+    userId?: string;
+    /** Prefer compact `SBW1` binary frames on WS & HTTP (default: true). */
+    binary?: boolean;
+    /** Automatically reconnect WebSocket with exponential backoff (default: true). */
+    autoReconnect?: boolean;
+  }) {
     this._baseUrl = options.baseUrl.replace(/\/+$/, "");
     this._token = options.token;
     this._userId = options.userId;
+    this._useBinary = options.binary ?? true;
+    this._autoReconnect = options.autoReconnect ?? true;
   }
 
   async connect(params: {
+    clientId: string;
+    userId: string;
+    syncGroups: string[];
+    lastSeq: number;
+    subscriptions: number[];
+  }): Promise<void> {
+    this._closedByUser = false;
+    this._lastConnectParams = { ...params, subscriptions: [...params.subscriptions] };
+    this.installOnlineListener();
+    await this.openSocket(this._lastConnectParams);
+  }
+
+  private installOnlineListener(): void {
+    if (this._onlineHandler || typeof window === "undefined") return;
+    this._onlineHandler = () => {
+      if (!this._closedByUser && (!this._ws || this._ws.readyState !== WebSocket.OPEN)) {
+        this._reconnectAttempt = 0;
+        this.scheduleReconnect(50);
+      }
+    };
+    window.addEventListener("online", this._onlineHandler);
+  }
+
+  private async openSocket(params: {
     clientId: string;
     userId: string;
     syncGroups: string[];
@@ -86,33 +148,68 @@ export class WebSocketSyncTransport implements SyncTransport {
     }
 
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
       const ws = new WebSocket(url.toString());
+      ws.binaryType = "arraybuffer";
       this._ws = ws;
+
       ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            type: "hello",
-            clientId: params.clientId,
-            userId: params.userId,
-            syncGroups: params.syncGroups,
-            lastSeq: params.lastSeq,
-            subscriptions: params.subscriptions,
-          }),
-        );
+        this._reconnectAttempt = 0;
+        const hello = {
+          type: "hello",
+          clientId: params.clientId,
+          userId: params.userId,
+          syncGroups: params.syncGroups,
+          lastSeq: params.lastSeq,
+          subscriptions: params.subscriptions,
+        };
+        this.sendFrame(ws, hello);
         this.emitConn("connected");
-        resolve();
+        const isReconnect = this._hasConnectedOnce;
+        this._hasConnectedOnce = true;
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+        if (isReconnect) {
+          for (const l of this._reconnectListeners) l();
+        }
       };
+
       ws.onerror = (err) => {
         this.emitConn("disconnected");
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       };
+
       ws.onclose = () => {
         this.emitConn("disconnected");
+        if (!this._closedByUser && this._autoReconnect && this._lastConnectParams) {
+          const delay = Math.min(5_000, 250 * 2 ** this._reconnectAttempt);
+          this._reconnectAttempt++;
+          this.scheduleReconnect(delay);
+        }
       };
+
       ws.onmessage = (ev) => {
-        const msg = JSON.parse(String(ev.data), reviveBytes) as
+        let msg:
           | { type: "delta"; batch: ServerBatch }
           | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } };
+        if (ev.data instanceof ArrayBuffer) {
+          const u8 = new Uint8Array(ev.data);
+          msg = isSyncbaseBinary(u8)
+            ? decodeWire(u8)
+            : JSON.parse(new TextDecoder().decode(u8), reviveBytes);
+        } else if (ev.data instanceof Uint8Array) {
+          msg = isSyncbaseBinary(ev.data)
+            ? decodeWire(ev.data)
+            : JSON.parse(new TextDecoder().decode(ev.data), reviveBytes);
+        } else {
+          msg = JSON.parse(String(ev.data), reviveBytes);
+        }
+
         if (msg.type === "delta") {
           const normalized: ServerBatch = {
             ...msg.batch,
@@ -136,19 +233,59 @@ export class WebSocketSyncTransport implements SyncTransport {
     });
   }
 
+  private scheduleReconnect(delayMs: number): void {
+    if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._closedByUser || !this._lastConnectParams) return;
+      void this.openSocket(this._lastConnectParams).catch(() => {
+        // onclose / onerror drives subsequent backoff
+        if (!this._closedByUser && this._autoReconnect) {
+          const nextDelay = Math.min(5_000, 250 * 2 ** this._reconnectAttempt);
+          this._reconnectAttempt++;
+          this.scheduleReconnect(nextDelay);
+        }
+      });
+    }, delayMs);
+  }
+
+  private sendFrame(ws: WebSocket, payload: unknown): void {
+    if (this._useBinary) {
+      ws.send(encodeWire(payload));
+    } else {
+      ws.send(JSON.stringify(payload));
+    }
+  }
+
   disconnect(): void {
+    this._closedByUser = true;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    if (this._onlineHandler && typeof window !== "undefined") {
+      window.removeEventListener("online", this._onlineHandler);
+      this._onlineHandler = null;
+    }
     this._ws?.close();
     this._ws = null;
   }
 
   async sendMutations(mutations: PendingMutation[]): Promise<void> {
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
-    this._ws.send(JSON.stringify({ type: "mutate", mutations: serializeMutations(mutations) }));
+    if (this._useBinary) {
+      this._ws.send(encodeWire({ type: "mutate", mutations }));
+    } else {
+      this._ws.send(JSON.stringify({ type: "mutate", mutations: serializeMutations(mutations) }));
+    }
   }
 
   async updateSubscriptions(subscriptions: number[]): Promise<void> {
+    if (this._lastConnectParams) {
+      this._lastConnectParams.subscriptions = [...subscriptions];
+    }
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
-    this._ws.send(JSON.stringify({ type: "subscribe", subscriptions }));
+    this.sendFrame(this._ws, { type: "subscribe", subscriptions });
   }
 
   async fetchBootstrap(syncGroups: string[]): Promise<BootstrapResult> {
@@ -157,7 +294,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       { headers: this.authHeaders() },
     );
     if (!res.ok) throw new Error(`Bootstrap failed (${res.status})`);
-    return JSON.parse(await res.text(), reviveBytes) as BootstrapResult;
+    return this.decodeResponse<BootstrapResult>(res);
   }
 
   async fetchPartial(params: {
@@ -176,17 +313,37 @@ export class WebSocketSyncTransport implements SyncTransport {
       headers: this.authHeaders(),
     });
     if (!res.ok) throw new Error(`Partial load failed (${res.status})`);
-    return JSON.parse(await res.text(), reviveBytes) as PartialLoadResult;
+    return this.decodeResponse<PartialLoadResult>(res);
+  }
+
+  async fetchDelta(lastSeq: number, syncGroups: string[]): Promise<ServerBatch> {
+    const qs = new URLSearchParams({
+      lastSeq: String(lastSeq),
+      syncGroups: syncGroups.join(","),
+    });
+    const res = await fetch(`${this._baseUrl}/sync/delta?${qs.toString()}`, {
+      headers: this.authHeaders(),
+    });
+    if (!res.ok) throw new Error(`Delta catchup failed (${res.status})`);
+    const batch = await this.decodeResponse<ServerBatch>(res);
+    return {
+      ...batch,
+      events: batch.events.map((e) => ({ ...e, op: normalizeOpBytes(e.op) })),
+    };
   }
 
   sendAwareness(frame: AwarenessFrame): void {
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
-    this._ws.send(
-      JSON.stringify({
-        type: "awareness",
-        frame: { ...frame, payload: Array.from(frame.payload) },
-      }),
-    );
+    if (this._useBinary) {
+      this._ws.send(encodeWire({ type: "awareness", frame }));
+    } else {
+      this._ws.send(
+        JSON.stringify({
+          type: "awareness",
+          frame: { ...frame, payload: Array.from(frame.payload) },
+        }),
+      );
+    }
   }
 
   onServerBatch(listener: (batch: ServerBatch) => void): () => void {
@@ -204,12 +361,26 @@ export class WebSocketSyncTransport implements SyncTransport {
     return () => this._connListeners.delete(listener);
   }
 
+  onReconnect(listener: () => void): () => void {
+    this._reconnectListeners.add(listener);
+    return () => this._reconnectListeners.delete(listener);
+  }
+
   private emitConn(state: ConnectionState): void {
     for (const l of this._connListeners) l(state);
   }
 
+  private async decodeResponse<T>(res: Response): Promise<T> {
+    const ct = res.headers.get("content-type") ?? "";
+    if (ct.includes(SYNCBASE_BINARY_MIME)) {
+      return decodeWire<T>(new Uint8Array(await res.arrayBuffer()));
+    }
+    return JSON.parse(await res.text(), reviveBytes) as T;
+  }
+
   private authHeaders(): Record<string, string> {
     const h: Record<string, string> = {};
+    if (this._useBinary) h.accept = `${SYNCBASE_BINARY_MIME}, application/json`;
     if (this._token) h.authorization = `Bearer ${this._token}`;
     if (this._userId) h["x-user"] = this._userId;
     return h;

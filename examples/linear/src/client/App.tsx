@@ -64,6 +64,7 @@ export function App() {
       transport,
       userId: userHandle,
       syncGroups: ["team:eng", "team:des", "team:plt"],
+      persistence: `linear-${userHandle}`,
     });
   }, [userHandle]);
 

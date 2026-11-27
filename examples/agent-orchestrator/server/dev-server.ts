@@ -1,14 +1,16 @@
-import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import * as Y from "yjs";
-import { buildSchemaDescriptor, type MutationOp } from "@syncbase/client";
+import {
+  SYNCBASE_BINARY_MIME,
+  buildSchemaDescriptor,
+  encodeWire,
+  type MutationOp,
+} from "@syncbase/client";
 import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
   type HibernatableWebSocket,
-  MemoryR2Bucket,
-  type SqlStorageLike,
   WorkspaceFanout,
   WorkspaceSequencer,
   compactWorkspaceR2,
@@ -26,6 +28,7 @@ import {
   type RunStatus,
   type StepKind,
 } from "../src/shared/models.ts";
+import { FileSystemR2Bucket, openDiskSqlite } from "./disk-storage.ts";
 import {
   cancelDriverRun,
   detectLocalDrivers,
@@ -34,35 +37,26 @@ import {
   runCodexCliTurn,
 } from "./drivers.ts";
 
-function createSqlite(): SqlStorageLike {
-  const db = new Database(":memory:");
-  return {
-    exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
-      const stmt = db.query(query);
-      if (/^\s*SELECT/i.test(query)) {
-        return { toArray: () => stmt.all(...(bindings as any[])) as T[] };
-      }
-      stmt.run(...(bindings as any[]));
-      return { toArray: () => [] };
-    },
-  };
-}
-
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
+const DATA_DIR =
+  process.env.ORCHESTRATOR_DATA_DIR ??
+  path.join(REPO_ROOT, ".syncbase-data/agent-orchestrator");
 const PORT = Number(process.env.PORT ?? process.env.ORCHESTRATOR_PORT ?? 8889);
 const schema = buildSchemaDescriptor(ORCHESTRATOR_MODELS);
 const wasm = await loadSyncbaseWasm();
 const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
-const r2 = new MemoryR2Bucket();
+const r2 = new FileSystemR2Bucket(path.join(DATA_DIR, "r2"));
+const seqSqlite = openDiskSqlite(path.join(DATA_DIR, "sequencer.sqlite"));
+const fanoutSqlite = openDiskSqlite(path.join(DATA_DIR, "fanout.sqlite"));
 const reader = new EdgeSegmentReader(r2, codec);
-const doState: DurableObjectStateLike = { storage: { sql: createSqlite() } };
+const doState: DurableObjectStateLike = { storage: { sql: fanoutSqlite.sql } };
 
 let fanout!: WorkspaceFanout;
 const sequencer = new WorkspaceSequencer({
   workspaceId: "agent-orchestrator",
   schema,
-  sql: createSqlite(),
+  sql: seqSqlite.sql,
   r2,
   segmentCodec: codec,
   commands: ORCHESTRATOR_COMMANDS,
@@ -72,6 +66,7 @@ const sequencer = new WorkspaceSequencer({
   ],
 });
 fanout = new WorkspaceFanout(doState, sequencer);
+await sequencer.ensureInitialized();
 
 let opCounter = 1;
 const runDocs = new Map<string, Y.Doc>();
@@ -595,161 +590,219 @@ async function handleApprovalExecution(
   }
 }
 
-// --- Seed workspace + multi-agent mission with chat history & active approval gate ---
-await commitServerOp({
-  op: "put",
-  model: "Project",
-  id: "syncbase",
-  fields: { name: "syncbase", repoPath: REPO_ROOT, branch: "main" },
-  syncGroups: [],
-});
+// --- Restore persisted runs/docs/gates on restart, or seed demo mission on fresh disk ---
+const persistedBoot = await reader.readBootstrap(
+  "agent-orchestrator",
+  ["proj:syncbase"],
+  sequencer.readHotRows(["proj:syncbase"]),
+);
+if (sequencer.manifest.headSeq > 0) {
+  opCounter = sequencer.manifest.headSeq + 1;
+  for (const { key, row } of persistedBoot.rows) {
+    if (key.model === "AgentRun") {
+      const driver =
+        row.fields.driver?.kind === "scalar"
+          ? (String(row.fields.driver.value) as AgentDriverId)
+          : "local";
+      const externalSessionId =
+        row.fields.externalSessionId?.kind === "scalar"
+          ? String(row.fields.externalSessionId.value ?? "")
+          : "";
+      const projectId =
+        row.fields.projectId?.kind === "scalar"
+          ? String(row.fields.projectId.value ?? "syncbase")
+          : "syncbase";
+      runMeta.set(key.id, { driver, externalSessionId, projectId });
 
-const seedParentId = "run-mission-1";
-const seedChildRevId = "run-worker-rev";
-const seedChildBuildId = "run-worker-bld";
-const seedGateId = "gate-seed-1";
+      const sp = row.fields.scratchpad;
+      if (sp?.kind === "crdt") {
+        const doc = new Y.Doc();
+        if (sp.value.checkpoint.length > 0) Y.applyUpdate(doc, sp.value.checkpoint);
+        for (const u of sp.value.updates) Y.applyUpdate(doc, u.bytes);
+        runDocs.set(key.id, doc);
+      }
+    } else if (key.model === "ChatMessage") {
+      const body = row.fields.body;
+      if (body?.kind === "crdt") {
+        const doc = new Y.Doc();
+        if (body.value.checkpoint.length > 0) Y.applyUpdate(doc, body.value.checkpoint);
+        for (const u of body.value.updates) Y.applyUpdate(doc, u.bytes);
+        msgDocs.set(key.id, doc);
+      }
+    } else if (
+      key.model === "ApprovalGate" &&
+      row.fields.status?.kind === "scalar" &&
+      row.fields.status.value === "pending"
+    ) {
+      const runId =
+        row.fields.runId?.kind === "scalar" ? String(row.fields.runId.value) : "";
+      const projectId =
+        row.fields.projectId?.kind === "scalar" ? String(row.fields.projectId.value) : "syncbase";
+      const cmdStr =
+        row.fields.command?.kind === "scalar" ? String(row.fields.command.value) : "";
+      if (runId && cmdStr === "bun test packages/reactive") {
+        pendingApprovalResolvers.set(key.id, (approved) => {
+          void handleApprovalExecution(runId, projectId, approved, ["bun", "test", "packages/reactive"]);
+        });
+      }
+    }
+  }
+} else {
+  await commitServerOp({
+    op: "put",
+    model: "Project",
+    id: "syncbase",
+    fields: { name: "syncbase", repoPath: REPO_ROOT, branch: "main" },
+    syncGroups: [],
+  });
 
-runMeta.set(seedParentId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
-runMeta.set(seedChildRevId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
-runMeta.set(seedChildBuildId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
+  const seedParentId = "run-mission-1";
+  const seedChildRevId = "run-worker-rev";
+  const seedChildBuildId = "run-worker-bld";
+  const seedGateId = "gate-seed-1";
 
-await commitServerOp({
-  op: "put",
-  model: "AgentRun",
-  id: seedParentId,
-  fields: {
-    title: "Verify R2 range-read engine & reactive core",
-    prompt: "Audit the segment reader, verify reactive tests, and summarize readiness.",
-    role: "orchestrator",
-    driver: "local",
-    modelName: "claude-opus-5.5",
-    externalSessionId: "",
-    status: "waiting_approval",
+  runMeta.set(seedParentId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
+  runMeta.set(seedChildRevId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
+  runMeta.set(seedChildBuildId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
+
+  await commitServerOp({
+    op: "put",
+    model: "AgentRun",
+    id: seedParentId,
+    fields: {
+      title: "Verify R2 range-read engine & reactive core",
+      prompt: "Audit the segment reader, verify reactive tests, and summarize readiness.",
+      role: "orchestrator",
+      driver: "local",
+      modelName: "claude-opus-5.5",
+      externalSessionId: "",
+      status: "waiting_approval",
+      projectId: "syncbase",
+      parentRunId: "",
+      tokensUsed: 1840,
+      costCents: 2.6,
+      startedAt: Date.now() - 45_000,
+      finishedAt: 0,
+    },
+    syncGroups: ["proj:syncbase"],
+  });
+  await createChatMessage({
+    runId: seedParentId,
     projectId: "syncbase",
-    parentRunId: "",
-    tokensUsed: 1840,
-    costCents: 2.6,
-    startedAt: Date.now() - 45_000,
-    finishedAt: 0,
-  },
-  syncGroups: ["proj:syncbase"],
-});
-await createChatMessage({
-  runId: seedParentId,
-  projectId: "syncbase",
-  sender: "user",
-  authorName: "jaap",
-  initialText: "Audit the R2 range-read segment engine, verify reactive tests, and summarize readiness.",
-  createdAt: Date.now() - 44_000,
-});
-await createChatMessage({
-  runId: seedParentId,
-  projectId: "syncbase",
-  sender: "assistant",
-  authorName: "Orchestrator",
-  initialText:
-    "Decomposed this into two parallel workers:\n- **Reviewer (`run-worker-rev`)** — finished auditing `packages/cf/src/wasm-codec.ts`.\n- **Builder (`run-worker-bld`)** — waiting on approval to run `bun test packages/reactive`.\n\nChat with me here (or switch the run driver to **Claude Code ACP/CLI**, **Codex ACP/CLI**, or **OpenCode ACP**).",
-  toolCalls: [
-    { id: "seed-tc-1", tool: "spawn_worker", summary: "Spawned Reviewer + Builder child runs", status: "done" },
-  ],
-  createdAt: Date.now() - 38_000,
-});
-await appendScratchpad(seedParentId, "syncbase", "# Mission Scratchpad\n\n- Reviewer: done\n- Builder: waiting for approval\n");
-await addStep({ runId: seedParentId, projectId: "syncbase", kind: "thought", summary: "Decomposed mission into parallel Reviewer + Builder workers" });
-
-await commitServerOp({
-  op: "put",
-  model: "AgentRun",
-  id: seedChildRevId,
-  fields: {
-    title: "Inspect segment reader & git tree",
-    prompt: "Check git status and inspect range-read codec exports",
-    role: "reviewer",
-    driver: "local",
-    modelName: "claude-opus-5.5",
-    externalSessionId: "",
-    status: "done",
+    sender: "user",
+    authorName: "jaap",
+    initialText: "Audit the R2 range-read segment engine, verify reactive tests, and summarize readiness.",
+    createdAt: Date.now() - 44_000,
+  });
+  await createChatMessage({
+    runId: seedParentId,
     projectId: "syncbase",
-    parentRunId: seedParentId,
-    tokensUsed: 1120,
-    costCents: 1.5,
-    startedAt: Date.now() - 40_000,
-    finishedAt: Date.now() - 28_000,
-  },
-  syncGroups: ["proj:syncbase"],
-});
-await createChatMessage({
-  runId: seedChildRevId,
-  projectId: "syncbase",
-  sender: "assistant",
-  authorName: "Reviewer",
-  initialText: "Audited `packages/cf/src/wasm-codec.ts`: trailer suffix reads (32 B), cached CRC32 footers, and single posting/data block range reads are clean.",
-  toolCalls: [{ id: "seed-tc-rev", tool: "read", summary: "Read packages/cf/src/wasm-codec.ts", status: "done" }],
-  createdAt: Date.now() - 29_000,
-});
-await appendScratchpad(seedChildRevId, "syncbase", "## Review Summary\nRange-read codec verified cleanly.\n");
-await addStep({ runId: seedChildRevId, projectId: "syncbase", kind: "output", toolName: "read", summary: "Verified wasm-codec.ts range-read implementation" });
+    sender: "assistant",
+    authorName: "Orchestrator",
+    initialText:
+      "Decomposed this into two parallel workers:\n- **Reviewer (`run-worker-rev`)** — finished auditing `packages/cf/src/wasm-codec.ts`.\n- **Builder (`run-worker-bld`)** — waiting on approval to run `bun test packages/reactive`.\n\nChat with me here (or switch the run driver to **Claude Code ACP/CLI**, **Codex ACP/CLI**, or **OpenCode ACP**).",
+    toolCalls: [
+      { id: "seed-tc-1", tool: "spawn_worker", summary: "Spawned Reviewer + Builder child runs", status: "done" },
+    ],
+    createdAt: Date.now() - 38_000,
+  });
+  await appendScratchpad(seedParentId, "syncbase", "# Mission Scratchpad\n\n- Reviewer: done\n- Builder: waiting for approval\n");
+  await addStep({ runId: seedParentId, projectId: "syncbase", kind: "thought", summary: "Decomposed mission into parallel Reviewer + Builder workers" });
 
-await commitServerOp({
-  op: "put",
-  model: "AgentRun",
-  id: seedChildBuildId,
-  fields: {
-    title: "Run local reactive test suite",
-    prompt: "Execute bun test packages/reactive after human approval",
-    role: "builder",
-    driver: "local",
-    modelName: "claude-opus-5.5",
-    externalSessionId: "",
-    status: "waiting_approval",
+  await commitServerOp({
+    op: "put",
+    model: "AgentRun",
+    id: seedChildRevId,
+    fields: {
+      title: "Inspect segment reader & git tree",
+      prompt: "Check git status and inspect range-read codec exports",
+      role: "reviewer",
+      driver: "local",
+      modelName: "claude-opus-5.5",
+      externalSessionId: "",
+      status: "done",
+      projectId: "syncbase",
+      parentRunId: seedParentId,
+      tokensUsed: 1120,
+      costCents: 1.5,
+      startedAt: Date.now() - 40_000,
+      finishedAt: Date.now() - 28_000,
+    },
+    syncGroups: ["proj:syncbase"],
+  });
+  await createChatMessage({
+    runId: seedChildRevId,
     projectId: "syncbase",
-    parentRunId: seedParentId,
-    tokensUsed: 640,
-    costCents: 0.9,
-    startedAt: Date.now() - 35_000,
-    finishedAt: 0,
-  },
-  syncGroups: ["proj:syncbase"],
-});
-await createChatMessage({
-  runId: seedChildBuildId,
-  projectId: "syncbase",
-  sender: "assistant",
-  authorName: "Builder",
-  initialText: "Ready to execute `bun test packages/reactive` in this local checkout. Approve the gate below to run and stream results back into this chat.",
-  toolCalls: [{ id: "seed-tc-bld", tool: "approval_gate", summary: "Waiting for approval: bun test packages/reactive", status: "running" }],
-  createdAt: Date.now() - 31_000,
-});
-await appendScratchpad(seedChildBuildId, "syncbase", "Ready to execute `bun test packages/reactive`...\n");
-await addStep({ runId: seedChildBuildId, projectId: "syncbase", kind: "approval", toolName: "bash", summary: "Approval requested: `bun test packages/reactive`" });
+    sender: "assistant",
+    authorName: "Reviewer",
+    initialText: "Audited `packages/cf/src/wasm-codec.ts`: trailer suffix reads (32 B), cached CRC32 footers, and single posting/data block range reads are clean.",
+    toolCalls: [{ id: "seed-tc-rev", tool: "read", summary: "Read packages/cf/src/wasm-codec.ts", status: "done" }],
+    createdAt: Date.now() - 29_000,
+  });
+  await appendScratchpad(seedChildRevId, "syncbase", "## Review Summary\nRange-read codec verified cleanly.\n");
+  await addStep({ runId: seedChildRevId, projectId: "syncbase", kind: "output", toolName: "read", summary: "Verified wasm-codec.ts range-read implementation" });
 
-await commitServerOp({
-  op: "put",
-  model: "ApprovalGate",
-  id: seedGateId,
-  fields: {
+  await commitServerOp({
+    op: "put",
+    model: "AgentRun",
+    id: seedChildBuildId,
+    fields: {
+      title: "Run local reactive test suite",
+      prompt: "Execute bun test packages/reactive after human approval",
+      role: "builder",
+      driver: "local",
+      modelName: "claude-opus-5.5",
+      externalSessionId: "",
+      status: "waiting_approval",
+      projectId: "syncbase",
+      parentRunId: seedParentId,
+      tokensUsed: 640,
+      costCents: 0.9,
+      startedAt: Date.now() - 35_000,
+      finishedAt: 0,
+    },
+    syncGroups: ["proj:syncbase"],
+  });
+  await createChatMessage({
     runId: seedChildBuildId,
     projectId: "syncbase",
-    title: "Run local reactive unit tests",
-    command: "bun test packages/reactive",
-    status: "pending",
-    resolvedBy: "",
-    createdAt: Date.now() - 30_000,
-  },
-  syncGroups: [],
-});
+    sender: "assistant",
+    authorName: "Builder",
+    initialText: "Ready to execute `bun test packages/reactive` in this local checkout. Approve the gate below to run and stream results back into this chat.",
+    toolCalls: [{ id: "seed-tc-bld", tool: "approval_gate", summary: "Waiting for approval: bun test packages/reactive", status: "running" }],
+    createdAt: Date.now() - 31_000,
+  });
+  await appendScratchpad(seedChildBuildId, "syncbase", "Ready to execute `bun test packages/reactive`...\n");
+  await addStep({ runId: seedChildBuildId, projectId: "syncbase", kind: "approval", toolName: "bash", summary: "Approval requested: `bun test packages/reactive`" });
 
-pendingApprovalResolvers.set(seedGateId, (approved) => {
-  void handleApprovalExecution(
-    seedChildBuildId,
-    "syncbase",
-    approved,
-    ["bun", "test", "packages/reactive"],
-    seedParentId,
-  );
-});
+  await commitServerOp({
+    op: "put",
+    model: "ApprovalGate",
+    id: seedGateId,
+    fields: {
+      runId: seedChildBuildId,
+      projectId: "syncbase",
+      title: "Run local reactive unit tests",
+      command: "bun test packages/reactive",
+      status: "pending",
+      resolvedBy: "",
+      createdAt: Date.now() - 30_000,
+    },
+    syncGroups: [],
+  });
 
-await sequencer.flushL0ToR2();
+  pendingApprovalResolvers.set(seedGateId, (approved) => {
+    void handleApprovalExecution(
+      seedChildBuildId,
+      "syncbase",
+      approved,
+      ["bun", "test", "packages/reactive"],
+      seedParentId,
+    );
+  });
+
+  await sequencer.flushL0ToR2();
+}
 
 interface WsData {
   adapter?: HibernatableWebSocket;
@@ -776,6 +829,15 @@ function jsonWithBytes(payload: unknown): Response {
   );
 }
 
+function respond(req: Request, payload: unknown): Response {
+  if ((req.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME)) {
+    return new Response(encodeWire(payload), {
+      headers: cors({ "content-type": SYNCBASE_BINARY_MIME }),
+    });
+  }
+  return jsonWithBytes(payload);
+}
+
 const server = Bun.serve<WsData>({
   hostname: "127.0.0.1",
   port: PORT,
@@ -793,7 +855,7 @@ const server = Bun.serve<WsData>({
     if (url.pathname === "/sync/bootstrap") {
       const hot = sequencer.readHotRows(syncGroups);
       const boot = await reader.readBootstrap("agent-orchestrator", syncGroups, hot);
-      return jsonWithBytes({
+      return respond(req, {
         rows: boot.rows.filter((r) => INSTANT_MODELS.has(r.key.model)),
         headSeq: sequencer.manifest.headSeq,
       });
@@ -803,7 +865,8 @@ const server = Bun.serve<WsData>({
       const indexName = url.searchParams.get("index") ?? "";
       const keyValue = url.searchParams.get("value") ?? "";
       const hot = sequencer.readHotRows(syncGroups, model);
-      return jsonWithBytes(
+      return respond(
+        req,
         await reader.readPartial({
           workspaceId: "agent-orchestrator",
           model,
@@ -815,7 +878,10 @@ const server = Bun.serve<WsData>({
       );
     }
     if (url.pathname === "/sync/delta") {
-      return jsonWithBytes(await sequencer.readDelta(Number(url.searchParams.get("lastSeq") ?? "0"), syncGroups));
+      return respond(
+        req,
+        await sequencer.readDelta(Number(url.searchParams.get("lastSeq") ?? "0"), syncGroups),
+      );
     }
     if (url.pathname === "/api/drivers") {
       return jsonWithBytes({ drivers: detectLocalDrivers() });
@@ -995,7 +1061,10 @@ const server = Bun.serve<WsData>({
       });
     },
     async message(ws, msg) {
-      if (ws.data.adapter) await fanout.onWebSocketMessage(ws.data.adapter, String(msg));
+      if (ws.data.adapter) {
+        const frame = typeof msg === "string" ? msg : new Uint8Array(msg);
+        await fanout.onWebSocketMessage(ws.data.adapter, frame);
+      }
     },
     close(ws) {
       if (ws.data.adapter) fanout.onWebSocketClose(ws.data.adapter);
