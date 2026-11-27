@@ -49,7 +49,8 @@ function createSqlite(): SqlStorageLike {
 }
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
-const PORT = Number(process.env.ORCHESTRATOR_PORT ?? 8889);
+const DIST_DIR = path.resolve(import.meta.dir, "../dist");
+const PORT = Number(process.env.PORT ?? process.env.ORCHESTRATOR_PORT ?? 8889);
 const schema = buildSchemaDescriptor(ORCHESTRATOR_MODELS);
 const wasm = await loadSyncbaseWasm();
 const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
@@ -960,6 +961,16 @@ const server = Bun.serve<WsData>({
         codec,
       });
       return jsonWithBytes({ compacted, manifest: sequencer.manifest });
+    }
+
+    if (existsSync(DIST_DIR)) {
+      const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+      const filePath = path.resolve(DIST_DIR, rel);
+      if (filePath.startsWith(DIST_DIR) && existsSync(filePath)) {
+        return new Response(Bun.file(filePath));
+      }
+      const fallback = path.join(DIST_DIR, "index.html");
+      if (existsSync(fallback)) return new Response(Bun.file(fallback));
     }
 
     return new Response("Syncbase Local Agent Orchestrator Server", { headers: cors() });

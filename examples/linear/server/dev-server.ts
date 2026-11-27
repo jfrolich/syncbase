@@ -1,4 +1,6 @@
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import * as Y from "yjs";
 import { buildSchemaDescriptor } from "@syncbase/client";
 import {
@@ -35,7 +37,8 @@ function yjsText(text: string): Uint8Array {
   return Y.encodeStateAsUpdate(doc);
 }
 
-const PORT = Number(process.env.LINEAR_PORT ?? 8888);
+const PORT = Number(process.env.PORT ?? process.env.LINEAR_PORT ?? 8888);
+const DIST_DIR = path.resolve(import.meta.dir, "../dist");
 const schema = buildSchemaDescriptor(LINEAR_MODELS);
 const wasm = await loadSyncbaseWasm();
 const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
@@ -319,6 +322,15 @@ const server = Bun.serve<WsData>({
         codec,
       });
       return jsonWithBytes({ compacted, manifest: sequencer.manifest });
+    }
+    if (existsSync(DIST_DIR)) {
+      const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+      const filePath = path.resolve(DIST_DIR, rel);
+      if (filePath.startsWith(DIST_DIR) && existsSync(filePath)) {
+        return new Response(Bun.file(filePath));
+      }
+      const fallback = path.join(DIST_DIR, "index.html");
+      if (existsSync(fallback)) return new Response(Bun.file(fallback));
     }
     return new Response("Syncbase Linear Clone Server", { headers: cors() });
   },

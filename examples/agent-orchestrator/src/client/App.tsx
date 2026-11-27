@@ -23,7 +23,7 @@ import {
 
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_ORCHESTRATOR_URL ??
-  "http://127.0.0.1:8889";
+  (window.location.port === "5181" ? "http://127.0.0.1:8889" : window.location.origin);
 
 interface DriverOption {
   id: AgentDriverId;

@@ -27,7 +27,7 @@ import {
 
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_LINEAR_URL ??
-  "http://127.0.0.1:8888";
+  (window.location.port === "5180" ? "http://127.0.0.1:8888" : window.location.origin);
 
 const STATUSES: Array<{ key: LinearStatus; label: string; icon: string; color: string }> = [
   { key: "in_progress", label: "In Progress", icon: "◑", color: "#f59e0b" },

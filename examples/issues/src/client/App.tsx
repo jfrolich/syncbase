@@ -24,7 +24,7 @@ import {
 
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_SYNCBASE_URL ??
-  "http://127.0.0.1:8787";
+  (window.location.port === "5179" ? "http://127.0.0.1:8787" : window.location.origin);
 
 const STATUS_LABEL: Record<IssueStatus, string> = {
   backlog: "Backlog",
