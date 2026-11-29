@@ -253,7 +253,11 @@ export class EdgeSegmentReader {
         const mayRecomputeGroups =
           needsMigration && this._migrations.needsReindex(segVer, this._schemaVersion);
 
+        // Safe to skip a segment only when no earlier rows are in `merged` yet;
+        // once `merged` is non-empty, newer segments may tombstone or remove a row
+        // from `allowed` syncGroups, so they must be merged before auth filtering.
         if (
+          merged.size === 0 &&
           !mayRecomputeGroups &&
           seg.syncGroups.length > 0 &&
           !seg.syncGroups.some((g) => allowed.has(g))
@@ -270,32 +274,32 @@ export class EdgeSegmentReader {
           rows = this._migrations.migrateRows(rows, segVer, this._schemaVersion);
         }
         for (const item of rows) {
-          if (
-            item.row.syncGroups.length > 0 &&
-            !item.row.syncGroups.some((g) => allowed.has(g))
-          ) {
-            continue;
-          }
           const k = `${item.key.model}\x1f${item.key.id}`;
           const prev = merged.get(k);
+          const itemAllowed =
+            item.row.syncGroups.length === 0 ||
+            item.row.syncGroups.some((g) => allowed.has(g));
+          if (!prev && !itemAllowed) continue;
           merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
         }
       }
     }
 
     for (const item of hotRows) {
-      if (
-        item.row.syncGroups.length > 0 &&
-        !item.row.syncGroups.some((g) => allowed.has(g))
-      ) {
-        continue;
-      }
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
+      const itemAllowed =
+        item.row.syncGroups.length === 0 ||
+        item.row.syncGroups.some((g) => allowed.has(g));
+      if (!prev && !itemAllowed) continue;
       merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
+    const rows = Array.from(merged.values()).filter(
+      (r) =>
+        !isRowDeleted(r.row) &&
+        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
+    );
     return { rows, headSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }
 
@@ -358,14 +362,12 @@ export class EdgeSegmentReader {
           );
         }
         for (const item of items) {
-          if (
-            item.row.syncGroups.length > 0 &&
-            !item.row.syncGroups.some((g) => allowed.has(g))
-          ) {
-            continue;
-          }
           const k = `${item.key.model}\x1f${item.key.id}`;
           const prev = merged.get(k);
+          const itemAllowed =
+            item.row.syncGroups.length === 0 ||
+            item.row.syncGroups.some((g) => allowed.has(g));
+          if (!prev && !itemAllowed) continue;
           merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
         }
       }
@@ -373,18 +375,20 @@ export class EdgeSegmentReader {
 
     for (const item of params.hotRows ?? []) {
       if (!matchesPartialPredicate(item, params.model, params.indexName, params.keyValue)) continue;
-      if (
-        item.row.syncGroups.length > 0 &&
-        !item.row.syncGroups.some((g) => allowed.has(g))
-      ) {
-        continue;
-      }
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
+      const itemAllowed =
+        item.row.syncGroups.length === 0 ||
+        item.row.syncGroups.some((g) => allowed.has(g));
+      if (!prev && !itemAllowed) continue;
       merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
+    const rows = Array.from(merged.values()).filter(
+      (r) =>
+        !isRowDeleted(r.row) &&
+        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
+    );
     return { rows, firstSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }
 }

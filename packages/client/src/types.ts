@@ -143,6 +143,8 @@ export interface CommittedEvent {
   op: MutationOp;
   /** Effective row sync groups after applying `op` (used for Fan-out & delta auth filtering). */
   syncGroups?: string[];
+  /** Sync groups removed from this row by this event (used to emit evictions on live & delta catchup). */
+  removedSyncGroups?: string[];
   /** Optional owning partition ID when a workspace uses partitioned sequencers. */
   partitionId?: string;
   /** Additional clientEventIds merged into this event (e.g. by Fan-out CRDT coalescing). */
@@ -180,6 +182,10 @@ export interface ServerBatch {
   rebootstrapRequired?: boolean;
   /** True when additional delta pages exist beyond `events[events.length - 1].seq`. */
   hasMore?: boolean;
+  /** Row keys that moved out of the caller's syncGroups during this delta range and must be evicted locally. */
+  evictedKeys?: RowKey[];
+  /** Already-committed clientEventIds acknowledged on idempotent retry so clients can drain pending queues. */
+  ackedClientEventIds?: string[];
 }
 
 export interface AffectedRow {

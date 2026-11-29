@@ -84,7 +84,7 @@ export interface SyncTransport {
   onConnectionState?(listener: (state: ConnectionState) => void): () => void;
   onReconnect?(listener: () => void): () => void;
   onRevoke?(listener: (removedGroups: string[]) => void): () => void;
-  onEvict?(listener: (keys: RowKey[]) => void): () => void;
+  onEvict?(listener: (keys: RowKey[], seq?: number) => void): () => void;
   onUpgradeRequired?(listener: (info: UpgradeRequiredInfo) => void): () => void;
 }
 
@@ -136,7 +136,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
   private readonly _reconnectListeners = new Set<() => void>();
   private readonly _revokeListeners = new Set<(removedGroups: string[]) => void>();
-  private readonly _evictListeners = new Set<(keys: RowKey[]) => void>();
+  private readonly _evictListeners = new Set<(keys: RowKey[], seq?: number) => void>();
   private readonly _upgradeListeners = new Set<(info: UpgradeRequiredInfo) => void>();
 
   constructor(options: {
@@ -284,7 +284,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
       | { type: "crdtRelay"; frame: CrdtRelayFrame & { update: number[] | Uint8Array } }
       | { type: "revoke"; removedGroups: string[] }
-      | { type: "evict"; keys: RowKey[]; headSeq?: number }
+      | { type: "evict"; keys: RowKey[]; seq?: number; headSeq?: number }
       | ({ type: "upgrade_required" } & UpgradeRequiredInfo);
     if (ev.data instanceof ArrayBuffer) {
       const u8 = new Uint8Array(ev.data);
@@ -329,7 +329,13 @@ export class WebSocketSyncTransport implements SyncTransport {
     } else if (msg.type === "revoke" && Array.isArray(msg.removedGroups)) {
       for (const l of this._revokeListeners) l(msg.removedGroups);
     } else if (msg.type === "evict" && Array.isArray(msg.keys)) {
-      for (const l of this._evictListeners) l(msg.keys);
+      const seq =
+        typeof msg.seq === "number"
+          ? msg.seq
+          : typeof msg.headSeq === "number"
+            ? msg.headSeq
+            : undefined;
+      for (const l of this._evictListeners) l(msg.keys, seq);
     } else if (msg.type === "upgrade_required") {
       const info: UpgradeRequiredInfo = {
         serverSchemaVersion: msg.serverSchemaVersion,
@@ -523,7 +529,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     return () => this._revokeListeners.delete(listener);
   }
 
-  onEvict(listener: (keys: RowKey[]) => void): () => void {
+  onEvict(listener: (keys: RowKey[], seq?: number) => void): () => void {
     this._evictListeners.add(listener);
     return () => this._evictListeners.delete(listener);
   }

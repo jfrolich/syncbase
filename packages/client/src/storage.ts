@@ -27,6 +27,10 @@ export interface ScanRangeOptions {
  * 2. `MemoryLocalEngine` (pure TS implementation with identical layered semantics for SSR & tests)
  */
 export interface LocalEngineAdapter {
+  /** Optional async initialization (e.g., booting Rust WASM + OPFS in a SharedWorker). */
+  init?(): Promise<{ headSeq: number }>;
+  /** Human-readable backend label for diagnostics/DevTools (e.g. `shared-worker:opfs`). */
+  readonly backendName?: string;
   headSeq(): number;
   partitionSeqs?(): PartitionCursorMap;
   registerCommand(def: CommandDefinition<any>): void;
@@ -780,6 +784,11 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     for (const rej of batch.rejected) {
       doneIds.add(rej.clientEventId);
     }
+    if (batch.ackedClientEventIds) {
+      for (const cid of batch.ackedClientEventIds) {
+        doneIds.add(cid);
+      }
+    }
 
     // Track previously overlaid rows so dropped/reverted optimistic writes notify listeners.
     for (const [k, entry] of this._overlay.rows) {
@@ -1210,44 +1219,77 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   evictRows(keys: RowKey[]): AffectedRow[] {
     const affected: AffectedRow[] = [];
-    const seen = new Set<string>();
+    const evictedSet = new Set<string>();
     for (const key of keys) {
       const k = rowKeyStr(key.model, key.id);
-      if (seen.has(k)) continue;
-      seen.add(k);
+      if (evictedSet.has(k)) continue;
+      evictedSet.add(k);
       const cDel = this._confirmed.deleteKey(this._schema, k);
-      const oDel = this._overlay.deleteKey(this._schema, k);
-      for (const slot of this._namedOverlays.values()) {
-        slot.layer.deleteKey(this._schema, k);
-      }
-      if (cDel || oDel) {
+      const oHad = this._overlay.get(k) !== undefined;
+      if (cDel || oHad) {
         affected.push({ key, changedFields: [], deleted: true });
       }
+    }
+    if (evictedSet.size > 0) {
+      const touchesEvicted = (op: MutationOp): boolean => {
+        if (evictedSet.has(rowKeyStr(op.model, op.id))) return true;
+        if (op.op === "batch") return op.ops.some(touchesEvicted);
+        return false;
+      };
+      this._pending = this._pending.filter((p) => !touchesEvicted(p.op));
+      for (const slot of this._namedOverlays.values()) {
+        slot.pending = slot.pending.filter((p) => !touchesEvicted(p.op));
+      }
+      this.rebaseDefaultOverlay();
+      this.rebaseNamedOverlays();
     }
     return affected;
   }
 
   purgeUnauthorizedRows(allowedSyncGroups: ReadonlySet<string>): AffectedRow[] {
-    const affected: AffectedRow[] = [];
-    const removeFrom = (layer: TsMemLayer, recordAffected: boolean) => {
-      for (const [k, entry] of Array.from(layer.rows.entries())) {
+    const unauthorizedKeys = new Map<string, RowKey>();
+    const collect = (layer: TsMemLayer) => {
+      for (const [k, entry] of layer.rows.entries()) {
         if (
           entry.row.syncGroups.length > 0 &&
           !entry.row.syncGroups.some((g) => allowedSyncGroups.has(g))
         ) {
-          layer.deleteKey(this._schema, k);
-          if (recordAffected) {
-            affected.push({ key: entry.key, changedFields: [], deleted: true });
-          }
+          unauthorizedKeys.set(k, entry.key);
         }
       }
     };
-    removeFrom(this._confirmed, true);
-    removeFrom(this._overlay, true);
+    collect(this._confirmed);
+    collect(this._overlay);
     for (const slot of this._namedOverlays.values()) {
-      removeFrom(slot.layer, false);
+      collect(slot.layer);
     }
-    return affected;
+    const opUnauthorized = (op: MutationOp): boolean => {
+      if (unauthorizedKeys.has(rowKeyStr(op.model, op.id))) return true;
+      const groups = "syncGroups" in op && Array.isArray(op.syncGroups) ? op.syncGroups : [];
+      if (groups.length > 0 && !groups.some((g) => allowedSyncGroups.has(g))) return true;
+      if (op.op === "batch") return op.ops.some(opUnauthorized);
+      return false;
+    };
+    this._pending = this._pending.filter((p) => !opUnauthorized(p.op));
+    for (const slot of this._namedOverlays.values()) {
+      slot.pending = slot.pending.filter((p) => !opUnauthorized(p.op));
+    }
+    return this.evictRows(Array.from(unauthorizedKeys.values()));
+  }
+
+  private rebaseDefaultOverlay(): void {
+    const nextOverlay = new TsMemLayer();
+    for (const p of this._pending) {
+      try {
+        this.applyToLayer(nextOverlay, p.op, this._headSeq + p.localSeq);
+      } catch {
+        // Skip stale pending op cleanly.
+      }
+    }
+    this._overlay.clear();
+    for (const entry of nextOverlay.rows.values()) {
+      this._overlay.upsert(this._schema, entry.key, entry.row);
+    }
   }
 
   resetConfirmedState(): AffectedRow[] {
@@ -1295,11 +1337,16 @@ export type OpfsWorkerRequest =
   | { id: number; type: "init"; schemaJson: string; dbName: string }
   | { id: number; type: "applyLocal"; clientEventId: string; opJson: string }
   | { id: number; type: "applyServerBatch"; batchJson: string }
+  | { id: number; type: "hydrateRows"; rowsJson: string; headSeq?: number }
   | { id: number; type: "importSegment"; segmentId: string; level: number; bytes: Uint8Array }
   | { id: number; type: "flushL0" }
   | { id: number; type: "compactAll"; tombstoneWatermark: number }
   | { id: number; type: "get"; model: string; rowId: string }
-  | { id: number; type: "scanIndex"; model: string; indexName: string; keyValue: string };
+  | { id: number; type: "scanModel"; model: string }
+  | { id: number; type: "scanIndex"; model: string; indexName: string; keyValue: string }
+  | { id: number; type: "exportSnapshot" }
+  | { id: number; type: "savePending"; bytes: Uint8Array }
+  | { id: number; type: "clearOpfs" };
 
 export type OpfsWorkerResponse =
   | { id: number; ok: true; result: unknown }

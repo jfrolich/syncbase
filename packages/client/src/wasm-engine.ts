@@ -358,6 +358,12 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
     const doneIds = new Set<string>(batch.rejected.map((r) => r.clientEventId));
     const rustRejected = [...batch.rejected];
+    if (batch.ackedClientEventIds) {
+      for (const cid of batch.ackedClientEventIds) {
+        doneIds.add(cid);
+        rustRejected.push({ clientEventId: cid, reason: "already_committed" });
+      }
+    }
     const rustEvents: Array<{
       seq: number;
       clientEventId: string | null;
@@ -513,16 +519,40 @@ export class WasmLocalEngine implements LocalEngineAdapter {
     if (!this._wasm.purgeUnauthorizedRows) {
       throw new Error("WasmEngine bundle does not export purgeUnauthorizedRows");
     }
-    return JSON.parse(
+    const affected = JSON.parse(
       this._wasm.purgeUnauthorizedRows(JSON.stringify(Array.from(allowedSyncGroups))),
     ) as AffectedRow[];
+    const evictedSet = new Set(affected.map((a) => `${a.key.model}\x1f${a.key.id}`));
+    const shouldDrop = (op: MutationOp): boolean => {
+      if (evictedSet.has(`${op.model}\x1f${op.id}`)) return true;
+      const groups = "syncGroups" in op && Array.isArray(op.syncGroups) ? op.syncGroups : [];
+      if (groups.length > 0 && !groups.some((g) => allowedSyncGroups.has(g))) return true;
+      if (op.op === "batch") return op.ops.some(shouldDrop);
+      return false;
+    };
+    this._pending = this._pending.filter((p) => !shouldDrop(p.op));
+    for (const [name, list] of this._overlayPending) {
+      this._overlayPending.set(name, list.filter((p) => !shouldDrop(p.op)));
+    }
+    return affected;
   }
 
   evictRows(keys: RowKey[]): AffectedRow[] {
     if (!this._wasm.evictRows) {
       throw new Error("WasmEngine bundle does not export evictRows");
     }
-    return JSON.parse(this._wasm.evictRows(JSON.stringify(keys))) as AffectedRow[];
+    const affected = JSON.parse(this._wasm.evictRows(JSON.stringify(keys))) as AffectedRow[];
+    const evictedSet = new Set(keys.map((k) => `${k.model}\x1f${k.id}`));
+    const shouldDrop = (op: MutationOp): boolean => {
+      if (evictedSet.has(`${op.model}\x1f${op.id}`)) return true;
+      if (op.op === "batch") return op.ops.some(shouldDrop);
+      return false;
+    };
+    this._pending = this._pending.filter((p) => !shouldDrop(p.op));
+    for (const [name, list] of this._overlayPending) {
+      this._overlayPending.set(name, list.filter((p) => !shouldDrop(p.op)));
+    }
+    return affected;
   }
 
   resetConfirmedState(): AffectedRow[] {

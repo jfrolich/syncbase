@@ -181,17 +181,31 @@ export function fractionalKeyBetween(prev: string | null, next: string | null): 
 
   let i = 0;
   let prefix = "";
+  let candidate = "";
   while (true) {
     const lo = i < a.length ? ALPHABET.indexOf(a[i]!) : 0;
     const hi = b.length > 0 && i < b.length ? ALPHABET.indexOf(b[i]!) : ALPHABET.length;
     if (hi - lo > 1) {
       const mid = Math.floor((lo + hi) / 2);
-      return prefix + ALPHABET[mid]!;
+      candidate = prefix + ALPHABET[mid]!;
+      break;
     }
     prefix += i < a.length ? a[i]! : ALPHABET[0]!;
     i++;
-    if (i > 64) return `${prefix}${MID_CHAR}`;
+    if (i > 64) {
+      candidate = `${prefix}${MID_CHAR}`;
+      break;
+    }
   }
+  const strictlyBetween = (key: string) =>
+    (a.length === 0 || a < key) && (b.length === 0 || key < b);
+  if (!strictlyBetween(candidate)) {
+    candidate = `${a}${MID_CHAR}`;
+    if (!strictlyBetween(candidate)) {
+      throw new Error(`no fractional key fits between '${a}' and '${b}'`);
+    }
+  }
+  return candidate;
 }
 
 export interface FractionalOrderState {

@@ -11,9 +11,11 @@ import {
   type RowKey,
   type RowState,
   type SchemaDescriptor,
+  type ScalarValue,
   type SchemaMigration,
   type ServerBatch,
   WasmLocalEngine,
+  isRowDeleted,
   subscriptionHash,
   toMigrationRegistry,
 } from "@syncbase/client";
@@ -385,6 +387,7 @@ export class WorkspaceSequencer {
           clientEventId: w.client_event_id,
           op: parsed.op,
           ...(parsed.syncGroups ? { syncGroups: parsed.syncGroups } : {}),
+          ...(parsed.removedSyncGroups ? { removedSyncGroups: parsed.removedSyncGroups } : {}),
           ...(this.partitionId ? { partitionId: this.partitionId } : {}),
         };
         this._wal.push(ev);
@@ -461,6 +464,7 @@ export class WorkspaceSequencer {
 
     const committed: CommittedEvent[] = [];
     const rejected: RejectedEvent[] = [];
+    const ackedClientEventIds: string[] = [];
     const subHashesBySeq: Record<number, number[]> = {};
     const evictionsBySeq: Record<number, RowEviction[]> = {};
     const walRowsToPersist: Array<{ seq: number; clientEventId: string; opJson: string }> = [];
@@ -491,8 +495,11 @@ export class WorkspaceSequencer {
           ? Array.from(new Set([mut.clientEventId, ...mut.coalescedClientEventIds]))
           : [mut.clientEventId];
 
-        // Idempotency check for client retries (skip only when all IDs were already committed).
+        // Idempotency check for client retries: do not re-apply, but acknowledge
+        // the already-committed IDs so clients whose original delta was dropped
+        // (or who rebootstrapped from R2) can drain their pending queue cleanly.
         if (allEventIds.every((id) => this._dedup.has(id))) {
+          for (const cid of allEventIds) ackedClientEventIds.push(cid);
           continue;
         }
 
@@ -688,6 +695,24 @@ export class WorkspaceSequencer {
           }
         }
 
+        // Decision 1A guard: Patch and CrdtUpdate never revive a deleted row.
+        // Rejecting them at the Sequencer prevents broadcasting dead-row patches that
+        // would create ghost partial rows on freshly bootstrapped clients (which do not
+        // hold server-side tombstones).
+        if (
+          prevRawRow &&
+          isRowDeleted(prevRawRow) &&
+          (opToApply.op === "patch" || opToApply.op === "crdtUpdate")
+        ) {
+          for (const cid of allEventIds) {
+            rejected.push({
+              clientEventId: cid,
+              reason: "conflict: cannot patch or update a deleted row",
+            });
+          }
+          continue;
+        }
+
         const seq = this._manifest.headSeq + 1;
         const ev: CommittedEvent = {
           seq,
@@ -723,13 +748,17 @@ export class WorkspaceSequencer {
           ev.syncGroups = effectiveGroups;
         }
 
-        // Detect row sync-group removal so Fan-out can push an eviction frame to clients
-        // that lost access to this row.
+        // Detect row sync-group transitions:
+        // (1) Removal: record removedSyncGroups so Fan-out and /sync/delta evict stale copies.
+        // (2) Addition: when an existing row becomes visible to new syncGroups, materialize
+        //     its full live scalar + CRDT state on ev.op so newly-authorized online clients
+        //     receive prior fields (like CRDT counters/docs) instead of a partial delta.
         const prevGroups = prevRawRow?.syncGroups ?? [];
         if (prevGroups.length > 0) {
           const nextGroupSet = new Set(effectiveGroups);
           const removedFromGroups = prevGroups.filter((g) => !nextGroupSet.has(g));
           if (removedFromGroups.length > 0) {
+            ev.removedSyncGroups = removedFromGroups;
             evictionsBySeq[seq] = [
               {
                 key: { model: opToApply.model, id: opToApply.id },
@@ -737,6 +766,27 @@ export class WorkspaceSequencer {
                 keptGroups: effectiveGroups,
               },
             ];
+          }
+        }
+        if (
+          prevRawRow &&
+          updatedRaw &&
+          !isRowDeleted(updatedRaw) &&
+          (isRowDeleted(prevRawRow) ||
+            (prevGroups.length > 0 &&
+              (effectiveGroups.length === 0 ||
+                effectiveGroups.some((g) => !prevGroups.includes(g)))))
+        ) {
+          const materialized = buildFullRowSyncOp(
+            opToApply.model,
+            opToApply.id,
+            updatedRaw,
+            effectiveGroups,
+            opToApply.op === "put" ? "put" : "patch",
+          );
+          if (materialized) {
+            opToApply = materialized;
+            ev.op = materialized;
           }
         }
 
@@ -767,7 +817,7 @@ export class WorkspaceSequencer {
           walRowsToPersist.push({
             seq,
             clientEventId: mut.clientEventId,
-            opJson: serializeWalPayload(opToApply, ev.syncGroups),
+            opJson: serializeWalPayload(opToApply, ev.syncGroups, ev.removedSyncGroups),
           });
         }
       }
@@ -799,6 +849,7 @@ export class WorkspaceSequencer {
       events: committed,
       rejected,
       headSeq: this._manifest.headSeq,
+      ...(ackedClientEventIds.length > 0 ? { ackedClientEventIds } : {}),
       ...partitionFields,
     };
 
@@ -1162,7 +1213,7 @@ export class WorkspaceSequencer {
         }
       : {};
 
-    if (afterSeq > 0 && afterSeq < this._manifest.flushedSeq && this._manifest.headSeq > afterSeq) {
+    if (afterSeq < this._manifest.flushedSeq && this._manifest.headSeq > afterSeq) {
       return {
         events: [],
         rejected: [],
@@ -1175,15 +1226,25 @@ export class WorkspaceSequencer {
     }
 
     const allowed = new Set(syncGroups);
-    const matching = this._wal.filter((ev) => {
-      if (ev.seq <= afterSeq) return false;
+    const matching: CommittedEvent[] = [];
+    const evictedMap = new Map<string, RowKey>();
+
+    for (const ev of this._wal) {
+      if (ev.seq <= afterSeq) continue;
       const groups =
         ev.syncGroups && ev.syncGroups.length > 0
           ? ev.syncGroups
           : extractOpSyncGroups(ev.op);
-      if (groups.length === 0) return true;
-      return groups.some((g) => allowed.has(g));
-    });
+      const k = `${ev.op.model}\x1f${ev.op.id}`;
+      const isAllowed = groups.length === 0 || groups.some((g) => allowed.has(g));
+      if (isAllowed) {
+        matching.push(ev);
+        evictedMap.delete(k);
+      } else if (ev.removedSyncGroups?.some((g) => allowed.has(g))) {
+        evictedMap.set(k, { model: ev.op.model, id: ev.op.id });
+      }
+    }
+    const evictedKeys = Array.from(evictedMap.values());
 
     const limit = options?.limit ?? 0;
     const hasMore = limit > 0 && matching.length > limit;
@@ -1195,16 +1256,56 @@ export class WorkspaceSequencer {
       ...partitionFields,
       rebootstrapRequired: false,
       hasMore,
+      ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
     };
   }
 
-  /** Direct query helper for hot unflushed rows (used to merge with R2 segments). */
+  /**
+   * Direct query helper for hot unflushed rows (used to merge with R2 segments).
+   * Includes tombstones and metadata-only shadows for dirty keys that moved out of
+   * `syncGroups` so `EdgeSegmentReader` never resurrects deleted or revoked rows
+   * from older R2 segments.
+   */
   readHotRows(syncGroups: string[], model?: string): Array<{ key: RowKey; row: RowState }> {
     const allowed = new Set(syncGroups);
-    const models = model ? [model] : Object.keys(this.schema.models);
     const out: Array<{ key: RowKey; row: RowState }> = [];
+    const seen = new Set<string>();
+
+    // First include all dirty unflushed keys (including tombstones and moved-out shadows).
+    for (const compound of this._dirtyKeys) {
+      const [m, id] = compound.split("\x1f") as [string, string];
+      if (model && m !== model) continue;
+      const raw = this._engine.getRawConfirmed
+        ? this._engine.getRawConfirmed(m, id)
+        : this._engine.get(m, id);
+      if (!raw) continue;
+      seen.add(compound);
+      const isAllowed =
+        raw.syncGroups.length === 0 || raw.syncGroups.some((g) => allowed.has(g));
+      if (isAllowed) {
+        out.push({ key: { model: m, id }, row: raw });
+      } else {
+        // Metadata-only shadow (no field data) so EdgeSegmentReader drops stale R2 copies.
+        out.push({
+          key: { model: m, id },
+          row: {
+            fields: {},
+            deletedAt: raw.deletedAt,
+            recreatedSeq: raw.recreatedSeq ?? 0,
+            syncGroupsSeq: raw.syncGroupsSeq ?? 0,
+            syncGroups: [...raw.syncGroups],
+            updatedSeq: raw.updatedSeq,
+          },
+        });
+      }
+    }
+
+    // Also include any live rows in the engine not in _dirtyKeys (e.g. when R2 has not flushed).
+    const models = model ? [model] : Object.keys(this.schema.models);
     for (const m of models) {
       for (const item of this._engine.scanModel(m)) {
+        const compound = `${item.key.model}\x1f${item.key.id}`;
+        if (seen.has(compound)) continue;
         if (
           item.row.syncGroups.length === 0 ||
           item.row.syncGroups.some((g) => allowed.has(g))
@@ -1272,6 +1373,69 @@ function computeRowSubHashes(
   return hashes;
 }
 
+function buildFullRowSyncOp(
+  model: string,
+  id: string,
+  row: RowState,
+  syncGroups: string[],
+  scalarKind: "put" | "patch",
+): MutationOp | null {
+  const scalarFields: Record<string, ScalarValue> = {};
+  const crdtOps: MutationOp[] = [];
+  for (const [name, fv] of Object.entries(row.fields)) {
+    if (fv.kind === "scalar") {
+      scalarFields[name] = fv.value;
+    } else if (fv.kind === "crdt") {
+      const updates = fv.value.updates;
+      const checkpoint = fv.value.checkpoint;
+      if (checkpoint && checkpoint.byteLength > 0) {
+        crdtOps.push({
+          op: "crdtUpdate",
+          model,
+          id,
+          field: name,
+          update: new Uint8Array(checkpoint),
+          ...(syncGroups.length > 0 ? { syncGroups: [...syncGroups] } : {}),
+        });
+      }
+      for (const u of updates) {
+        crdtOps.push({
+          op: "crdtUpdate",
+          model,
+          id,
+          field: name,
+          update: new Uint8Array(u.bytes),
+          ...(syncGroups.length > 0 ? { syncGroups: [...syncGroups] } : {}),
+        });
+      }
+    }
+  }
+  const scalarOp: MutationOp =
+    scalarKind === "put"
+      ? {
+          op: "put",
+          model,
+          id,
+          fields: scalarFields,
+          syncGroups: [...syncGroups],
+        }
+      : {
+          op: "patch",
+          model,
+          id,
+          fields: scalarFields,
+          ...(syncGroups.length > 0 ? { syncGroups: [...syncGroups] } : {}),
+        };
+  if (crdtOps.length === 0) return scalarOp;
+  return {
+    op: "batch",
+    model,
+    id,
+    ops: [scalarOp, ...crdtOps],
+    ...(syncGroups.length > 0 ? { syncGroups: [...syncGroups] } : {}),
+  };
+}
+
 function extractOpSyncGroups(op: MutationOp): string[] {
   if ("syncGroups" in op && Array.isArray(op.syncGroups)) {
     return op.syncGroups;
@@ -1284,26 +1448,43 @@ function withOpSyncGroups(op: MutationOp, groups: string[]): MutationOp {
   return { ...op, syncGroups: [...groups] };
 }
 
-function serializeWalPayload(op: MutationOp, syncGroups?: string[]): string {
-  if (syncGroups && syncGroups.length > 0) {
+function serializeWalPayload(
+  op: MutationOp,
+  syncGroups?: string[],
+  removedSyncGroups?: string[],
+): string {
+  if ((syncGroups && syncGroups.length > 0) || (removedSyncGroups && removedSyncGroups.length > 0)) {
     return JSON.stringify({
       __sbEv: 1,
       op: serializeOpValue(op),
-      syncGroups,
+      ...(syncGroups && syncGroups.length > 0 ? { syncGroups } : {}),
+      ...(removedSyncGroups && removedSyncGroups.length > 0 ? { removedSyncGroups } : {}),
     });
   }
   return serializeOp(op);
 }
 
-function deserializeWalPayload(json: string): { op: MutationOp; syncGroups?: string[] } {
+function deserializeWalPayload(json: string): {
+  op: MutationOp;
+  syncGroups?: string[];
+  removedSyncGroups?: string[];
+} {
   const raw = JSON.parse(json) as
-    | { __sbEv: 1; op: MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] }; syncGroups?: string[] }
+    | {
+        __sbEv: 1;
+        op: MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] };
+        syncGroups?: string[];
+        removedSyncGroups?: string[];
+      }
     | (MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] });
   if (raw && typeof raw === "object" && "__sbEv" in raw && raw.__sbEv === 1) {
     return {
       op: deserializeOpValue(raw.op),
       ...(Array.isArray(raw.syncGroups) && raw.syncGroups.length > 0
         ? { syncGroups: raw.syncGroups }
+        : {}),
+      ...(Array.isArray(raw.removedSyncGroups) && raw.removedSyncGroups.length > 0
+        ? { removedSyncGroups: raw.removedSyncGroups }
         : {}),
     };
   }

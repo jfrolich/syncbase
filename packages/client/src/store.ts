@@ -173,6 +173,24 @@ export class SyncedStore {
         void this.mergePeerSnapshot(snap);
       });
     }
+    if (typeof (this.engine as { onPeerLocal?: unknown }).onPeerLocal === "function") {
+      const unsub = (
+        this.engine as unknown as {
+          onPeerLocal: (cb: (affected: AffectedRow[]) => void) => () => void;
+        }
+      ).onPeerLocal((affected) => {
+        this.syncAffectedModels(affected);
+        this._pendingCount.set(this.engine.pendingMutations().length);
+      });
+      const prev = this._unsubPeer;
+      this._unsubPeer = () => {
+        prev?.();
+        unsub();
+      };
+    }
+    if (this.engine.backendName) {
+      this._persistenceBackend.set(this.engine.backendName);
+    }
   }
 
   private attachTransportListeners(): void {
@@ -215,8 +233,8 @@ export class SyncedStore {
     }
     if (this._transport.onEvict) {
       this._unsubTransport.push(
-        this._transport.onEvict((keys) => {
-          this.evictRows(keys);
+        this._transport.onEvict((keys, seq) => {
+          this.evictRows(keys, seq);
         }),
       );
     }
@@ -267,6 +285,20 @@ export class SyncedStore {
    * offline mutations. Resolves even if offline when local data was restored!
    */
   async connect(): Promise<void> {
+    if (this.engine.init) {
+      const initRes = await this.engine.init();
+      if (this.engine.backendName) {
+        this._persistenceBackend.set(this.engine.backendName);
+      }
+      if (initRes.headSeq > 0 || this.engine.pendingMutations().length > 0) {
+        this._restore = { status: "restored" };
+        this._pendingCount.set(this.engine.pendingMutations().length);
+        for (const modelName of this._modelCtors.keys()) {
+          this._modelVersions.get(modelName)?.bump();
+          this.notifyCollectionsForModel(modelName);
+        }
+      }
+    }
     await this.restoreFromPersistence();
 
     if (!this._transport) return;
@@ -438,10 +470,26 @@ export class SyncedStore {
     return this.setSyncGroups(this._syncGroups.filter((g) => !removed.has(g)));
   }
 
-  /** Evict specific rows locally (e.g. when a row's syncGroups moved out of this client's access). */
-  evictRows(keys: RowKey[]): number {
+  /**
+   * Evict specific rows locally (e.g. when a row's syncGroups moved out of this client's access).
+   * When `atSeq` is provided, rows that already received a newer authoritative update
+   * (`updatedSeq > atSeq`) are preserved so delayed/duplicated eviction frames cannot
+   * clobber a row that subsequently moved back into this client's syncGroups.
+   */
+  evictRows(keys: RowKey[], atSeq?: number): number {
     if (keys.length === 0) return 0;
-    const evicted = this.engine.evictRows ? this.engine.evictRows(keys) : [];
+    const filtered =
+      atSeq === undefined
+        ? keys
+        : keys.filter((k) => {
+            const cur = this.engine.getRawConfirmed
+              ? this.engine.getRawConfirmed(k.model, k.id)
+              : this.engine.get(k.model, k.id);
+            if (!cur) return true;
+            return cur.updatedSeq <= atSeq;
+          });
+    if (filtered.length === 0) return 0;
+    const evicted = this.engine.evictRows ? this.engine.evictRows(filtered) : [];
     if (evicted.length > 0) {
       this.syncAffectedModels(evicted);
       for (const item of evicted) {
@@ -519,6 +567,9 @@ export class SyncedStore {
 
   /** Clear durable browser persistence (e.g. on sign-out or DevTools reset). */
   async clearPersistence(): Promise<void> {
+    if (typeof (this.engine as { clearOpfs?: unknown }).clearOpfs === "function") {
+      await (this.engine as unknown as { clearOpfs: () => Promise<void> }).clearOpfs();
+    }
     if (this._persistence) {
       await this._persistence.clear();
     }
@@ -572,6 +623,12 @@ export class SyncedStore {
 
   /** Immediately write current confirmed state + pending offline queue to durable persistence. */
   async flushPersistence(): Promise<void> {
+    if (typeof (this.engine as { flushL0ToOpfs?: unknown }).flushL0ToOpfs === "function") {
+      await this._localQueue;
+      await (
+        this.engine as unknown as { flushL0ToOpfs: () => Promise<unknown> }
+      ).flushL0ToOpfs();
+    }
     if (!this._persistence) return;
     if (this._persistTimer) {
       clearTimeout(this._persistTimer);
@@ -860,6 +917,9 @@ export class SyncedStore {
   private async applyServerBatchImmediate(srvBatch: ServerBatch): Promise<AffectedRow[]> {
     const affected = await this.engine.applyServerBatch(srvBatch);
     this.syncAffectedModels(affected);
+    if (srvBatch.evictedKeys && srvBatch.evictedKeys.length > 0) {
+      this.evictRows(srvBatch.evictedKeys, srvBatch.headSeq > 0 ? srvBatch.headSeq : undefined);
+    }
     this._pendingCount.set(this.engine.pendingMutations().length);
     this.schedulePersist();
     this.maybeDehydrateLru();

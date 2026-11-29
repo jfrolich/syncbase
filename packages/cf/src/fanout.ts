@@ -510,6 +510,7 @@ export class WorkspaceFanout implements FanoutTarget {
       // Emit eviction frames for rows that moved out of this client's sync groups.
       if (evictionsBySeq) {
         const evictedKeys: RowKey[] = [];
+        let maxEvictSeq = 0;
         for (const ev of batch.events) {
           const evictions = evictionsBySeq[ev.seq];
           if (!evictions) continue;
@@ -520,11 +521,17 @@ export class WorkspaceFanout implements FanoutTarget {
               item.keptGroups.some((g) => allowedGroups.has(g));
             if (hadAccess && !stillHasAccess) {
               evictedKeys.push(item.key);
+              if (ev.seq > maxEvictSeq) maxEvictSeq = ev.seq;
             }
           }
         }
         if (evictedKeys.length > 0) {
-          const payload = { type: "evict", keys: evictedKeys, headSeq: batch.headSeq };
+          const payload = {
+            type: "evict",
+            keys: evictedKeys,
+            seq: maxEvictSeq || batch.headSeq,
+            headSeq: batch.headSeq,
+          };
           ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
         }
       }
@@ -589,12 +596,20 @@ export class WorkspaceFanout implements FanoutTarget {
       return { hit: false };
     }
 
-    const matching = stream.events.filter((ev) => {
-      if (ev.seq <= afterSeq) return false;
+    const matching: CommittedEvent[] = [];
+    const evictedMap = new Map<string, RowKey>();
+    for (const ev of stream.events) {
+      if (ev.seq <= afterSeq) continue;
       const groups = eventEffectiveGroups(ev);
-      if (groups.length === 0) return true;
-      return groups.some((g) => allowed.has(g));
-    });
+      const k = `${ev.op.model}\x1f${ev.op.id}`;
+      if (groups.length === 0 || groups.some((g) => allowed.has(g))) {
+        matching.push(ev);
+        evictedMap.delete(k);
+      } else if (ev.removedSyncGroups?.some((g) => allowed.has(g))) {
+        evictedMap.set(k, { model: ev.op.model, id: ev.op.id });
+      }
+    }
+    const evictedKeys = Array.from(evictedMap.values());
 
     const limit = options?.limit ?? 0;
     const hasMore = limit > 0 && matching.length > limit;
@@ -606,6 +621,7 @@ export class WorkspaceFanout implements FanoutTarget {
         headSeq: stream.headSeq,
         rebootstrapRequired: false,
         hasMore,
+        ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
       },
     };
   }
@@ -619,16 +635,25 @@ export class WorkspaceFanout implements FanoutTarget {
       return { warm: false, rows: [] };
     }
     const allowed = new Set(syncGroups);
-    const models = model ? [model] : Object.keys(this._hotRowEngine.schema.models);
     const rows: Array<{ key: RowKey; row: RowState }> = [];
-    for (const m of models) {
-      for (const item of this._hotRowEngine.scanModel(m)) {
-        if (
-          item.row.syncGroups.length === 0 ||
-          item.row.syncGroups.some((g) => allowed.has(g))
-        ) {
-          rows.push(item);
-        }
+    for (const item of this._hotRowEngine.exportConfirmedRows()) {
+      if (model && item.key.model !== model) continue;
+      const isAllowed =
+        item.row.syncGroups.length === 0 || item.row.syncGroups.some((g) => allowed.has(g));
+      if (isAllowed) {
+        rows.push(item);
+      } else {
+        rows.push({
+          key: item.key,
+          row: {
+            fields: {},
+            deletedAt: item.row.deletedAt,
+            recreatedSeq: item.row.recreatedSeq ?? 0,
+            syncGroupsSeq: item.row.syncGroupsSeq ?? 0,
+            syncGroups: [...item.row.syncGroups],
+            updatedSeq: item.row.updatedSeq,
+          },
+        });
       }
     }
     return { warm: true, rows };
@@ -878,6 +903,8 @@ export class WorkspaceFanout implements FanoutTarget {
     waiters: HttpWaiter[],
   ): void {
     // Route per-event rejections directly to originating WebSocket clients.
+    // Use headSeq: 0 so a rejection-only reply never advances the client's sync
+    // cursor past undelivered committed events.
     for (const rej of res.rejected) {
       const owner = ownerByEventId.get(rej.clientEventId);
       if (!owner) continue;
@@ -887,11 +914,39 @@ export class WorkspaceFanout implements FanoutTarget {
         batch: {
           events: [],
           rejected: [rej],
-          headSeq: res.headSeq,
-          ...(res.partitionSeqs ? { partitionSeqs: res.partitionSeqs } : {}),
+          headSeq: 0,
         },
       };
       owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload));
+    }
+
+    // Route idempotent retry acknowledgements back to originating sockets so
+    // pending mutations whose original broadcast was lost or rebootstrapped drain cleanly.
+    if (res.ackedClientEventIds && res.ackedClientEventIds.length > 0) {
+      const acksByOwner = new Map<HibernatableWebSocket, string[]>();
+      for (const cid of res.ackedClientEventIds) {
+        const owner = ownerByEventId.get(cid);
+        if (!owner) continue;
+        let list = acksByOwner.get(owner);
+        if (!list) {
+          list = [];
+          acksByOwner.set(owner, list);
+        }
+        list.push(cid);
+      }
+      for (const [owner, cids] of acksByOwner) {
+        const ownerAtt = this.readAttachment(owner);
+        const payload = {
+          type: "delta",
+          batch: {
+            events: [],
+            rejected: [],
+            ackedClientEventIds: cids,
+            headSeq: 0,
+          },
+        };
+        owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload));
+      }
     }
 
     // Resolve any HTTP `/sync/mutate` callers waiting on their slice of the coalesced batch.
