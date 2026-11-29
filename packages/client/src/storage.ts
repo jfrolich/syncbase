@@ -4,6 +4,7 @@ import {
   type CommittedEvent,
   type CrdtFieldState,
   type MutationOp,
+  type PartitionCursorMap,
   type PendingMutation,
   type RowKey,
   type RowState,
@@ -26,6 +27,7 @@ export interface ScanRangeOptions {
  */
 export interface LocalEngineAdapter {
   headSeq(): number;
+  partitionSeqs?(): PartitionCursorMap;
   registerCommand(def: CommandDefinition<any>): void;
   applyLocal(
     clientEventId: string,
@@ -36,6 +38,7 @@ export interface LocalEngineAdapter {
   hydrateRows(
     rows: Array<{ key: RowKey; row: RowState }>,
     headSeq?: number,
+    partitionSeqs?: PartitionCursorMap,
   ): Promise<AffectedRow[]>;
   get(model: string, id: string): RowState | null;
   scanModel(model: string): Array<{ key: RowKey; row: RowState }>;
@@ -470,7 +473,8 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   private readonly _schema: SchemaDescriptor;
   private _headSeq = 0;
   private _nextLocalSeq = 1;
-  private readonly _appliedSeqs = new Set<number>();
+  private readonly _appliedSeqs = new Set<string>();
+  private readonly _partitionSeqs = new Map<string, number>();
   private readonly _confirmed = new TsMemLayer();
   private readonly _overlay = new TsMemLayer();
   private readonly _namedOverlays = new Map<string, NamedOverlaySlot>();
@@ -488,6 +492,12 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   headSeq(): number {
     return this._headSeq;
+  }
+
+  partitionSeqs(): PartitionCursorMap {
+    const out: PartitionCursorMap = {};
+    for (const [k, v] of this._partitionSeqs) out[k] = v;
+    return out;
   }
 
   registerCommand(def: CommandDefinition<any>): void {
@@ -662,10 +672,28 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     let maxEventSeq = this._headSeq;
     for (const ev of batch.events) {
       if (ev.clientEventId) doneIds.add(ev.clientEventId);
-      if (this._appliedSeqs.has(ev.seq)) continue;
-      this._appliedSeqs.add(ev.seq);
+      if (ev.coalescedClientEventIds) {
+        for (const cid of ev.coalescedClientEventIds) doneIds.add(cid);
+      }
+      const partitionId = ev.partitionId ?? batch.partitionId;
+      const dedupKey = partitionId ? `${partitionId}\x1f${ev.seq}` : String(ev.seq);
+      if (this._appliedSeqs.has(dedupKey)) continue;
+      this._appliedSeqs.add(dedupKey);
       this.applyConfirmedEvent(ev, touched);
+      if (partitionId) {
+        const prev = this._partitionSeqs.get(partitionId) ?? 0;
+        if (ev.seq > prev) this._partitionSeqs.set(partitionId, ev.seq);
+      }
       if (ev.seq > maxEventSeq) maxEventSeq = ev.seq;
+    }
+    if (batch.partitionSeqs) {
+      for (const [pid, seq] of Object.entries(batch.partitionSeqs)) {
+        const prev = this._partitionSeqs.get(pid) ?? 0;
+        if (seq > prev) this._partitionSeqs.set(pid, seq);
+        if (seq > maxEventSeq) maxEventSeq = seq;
+      }
+    } else if (batch.partitionId && batch.headSeq > (this._partitionSeqs.get(batch.partitionId) ?? 0)) {
+      this._partitionSeqs.set(batch.partitionId, batch.headSeq);
     }
     this._headSeq = maxEventSeq;
     if (batch.events.length === 0 && batch.headSeq > this._headSeq) {
@@ -688,6 +716,7 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   async hydrateRows(
     rows: Array<{ key: RowKey; row: RowState }>,
     headSeq?: number,
+    partitionSeqs?: PartitionCursorMap,
   ): Promise<AffectedRow[]> {
     const touched = new Map<string, { key: RowKey; fields: Set<string> }>();
     for (const { key, row } of rows) {
@@ -708,6 +737,13 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     }
     if (headSeq !== undefined && headSeq > this._headSeq) {
       this._headSeq = headSeq;
+    }
+    if (partitionSeqs) {
+      for (const [pid, seq] of Object.entries(partitionSeqs)) {
+        const prev = this._partitionSeqs.get(pid) ?? 0;
+        if (seq > prev) this._partitionSeqs.set(pid, seq);
+        if (seq > this._headSeq) this._headSeq = seq;
+      }
     }
 
     // Re-materialize optimistic overlay layer on top of newly hydrated confirmed rows.
@@ -1032,6 +1068,8 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     this._confirmed.clear();
     this._overlay.clear();
     this._headSeq = 0;
+    this._appliedSeqs.clear();
+    this._partitionSeqs.clear();
     this._loadedPartials.clear();
     this._loadedPartialSlices.clear();
     // Replay still-unconfirmed pending mutations onto the clean overlay

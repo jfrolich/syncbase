@@ -282,6 +282,14 @@ export abstract class Model {
     });
   }
 
+  /** Internal helper called by `SyncedStore` when a peer CRDT relay frame arrives. */
+  _applyEphemeralCrdtUpdate(fieldName: string, update: Uint8Array): void {
+    const ctrl = this._crdtControllers.get(fieldName);
+    if (ctrl) {
+      ctrl.applyEphemeralUpdate(update);
+    }
+  }
+
   _dispose(): void {
     for (const ctrl of this._crdtControllers.values()) {
       ctrl.dispose();

@@ -8,13 +8,14 @@
  * 2. Unconfirmed `PendingMutation[]` queue (survives reload and replays on reconnect)
  */
 
-import type { PendingMutation, RowKey, RowState } from "./types.ts";
+import type { PartitionCursorMap, PendingMutation, RowKey, RowState } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 
 export interface PersistedStoreSnapshot {
   version: 1;
   schemaVersion?: number;
   headSeq: number;
+  partitionSeqs?: PartitionCursorMap;
   rows: Array<{ key: RowKey; row: RowState }>;
   pendingMutations: PendingMutation[];
   loadedSlices: Array<{ model: string; indexName: string; keyValue: string }>;

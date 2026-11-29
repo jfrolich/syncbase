@@ -75,6 +75,23 @@ export class CrdtFieldController<TDoc = unknown> {
   }
 
   /**
+   * Apply an unconfirmed peer CRDT delta relayed directly by a Fan-out or Document DO
+   * for sub-frame collaborative typing, without queuing a local write or mutating seq.
+   */
+  applyEphemeralUpdate(update: Uint8Array): void {
+    const key = `relay:${bytesKey(update)}`;
+    if (this._appliedKeys.has(key)) return;
+    this._suppressLocal = true;
+    try {
+      this.codec.applyUpdate(this._doc, update);
+      this._appliedKeys.add(key);
+    } finally {
+      this._suppressLocal = false;
+    }
+    this._version.bump();
+  }
+
+  /**
    * Synchronize this CRDT doc from materialized engine state (checkpoint + ordered updates).
    * Called after initial hydration or after an optimistic rebase.
    */

@@ -7,7 +7,6 @@
  * - `createSyncbaseWorker` (stateless edge reads directly from R2 segments via HTTP Range reads + Edge Cache API)
  */
 import {
-  type PendingMutation,
   type RowKey,
   type RowState,
   SYNCBASE_BINARY_MIME,
@@ -17,6 +16,7 @@ import {
   encodeWire,
 } from "@syncbase/client";
 import {
+  type CommitBatchEntry,
   type DurableObjectStateLike,
   type HibernatableWebSocket,
   type R2BucketLike,
@@ -74,11 +74,19 @@ export class SequencerDO {
     this._sequencer = new WorkspaceSequencer({
       workspaceId: "demo",
       schema,
-      sql: ctx.storage.sql,
+      sql: {
+        exec: (q, ...b) => ctx.storage.sql.exec(q, ...b),
+        transactionSync: ctx.storage.transactionSync
+          ? (fn) => ctx.storage.transactionSync!(fn)
+          : undefined,
+      },
       r2: env.SEGMENTS_BUCKET,
       segmentCodec: getWasmCodec(),
       commands: ISSUES_COMMANDS,
       flushThresholdEvents: 50,
+      flushMode: "background",
+      fanoutMode: "background",
+      waitUntil: ctx.waitUntil ? (p) => ctx.waitUntil!(p) : undefined,
       fanoutTargets: [
         {
           async broadcastDelta(batch, hashes) {
@@ -110,12 +118,16 @@ export class SequencerDO {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/commit" && request.method === "POST") {
-      const payload = await readWire<{
-        userId: string;
-        syncGroups: string[];
-        mutations: PendingMutation[];
-      }>(request);
+      const payload = await readWire<CommitBatchEntry>(request);
       const res = await this._sequencer.commitBatch(payload);
+      if (this._sequencer.manifest.segments.length >= 4) {
+        await this._ctx.storage.setAlarm?.(Date.now() + 5_000);
+      }
+      return wireRes(res);
+    }
+    if (url.pathname === "/commit-multi" && request.method === "POST") {
+      const entries = await readWire<CommitBatchEntry[]>(request);
+      const res = await this._sequencer.commitMultiUserBatch(entries);
       if (this._sequencer.manifest.segments.length >= 4) {
         await this._ctx.storage.setAlarm?.(Date.now() + 5_000);
       }
@@ -151,16 +163,28 @@ export class FanoutDO {
 
   constructor(ctx: DurableObjectStateLike, env: Env) {
     const seqStub = env.SEQUENCER.get(env.SEQUENCER.idFromName("demo"));
-    this._fanout = new WorkspaceFanout(ctx, {
-      async commitBatch(params) {
-        const res = await seqStub.fetch("https://internal/commit", {
-          method: "POST",
-          headers: { "content-type": SYNCBASE_BINARY_MIME },
-          body: encodeWire(params),
-        });
-        return readWire<ServerBatch>(res);
+    this._fanout = new WorkspaceFanout(
+      ctx,
+      {
+        async commitBatch(params) {
+          const res = await seqStub.fetch("https://internal/commit", {
+            method: "POST",
+            headers: { "content-type": SYNCBASE_BINARY_MIME },
+            body: encodeWire(params),
+          });
+          return readWire<ServerBatch>(res);
+        },
+        async commitMultiUserBatch(entries) {
+          const res = await seqStub.fetch("https://internal/commit-multi", {
+            method: "POST",
+            headers: { "content-type": SYNCBASE_BINARY_MIME },
+            body: encodeWire(entries),
+          });
+          return readWire<ServerBatch>(res);
+        },
       },
-    });
+      { schema },
+    );
   }
 
   async fetch(request: Request): Promise<Response> {

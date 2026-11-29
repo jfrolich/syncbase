@@ -30,7 +30,9 @@ import {
   type AffectedRow,
   type AwarenessFrame,
   type CrdtFieldState,
+  type CrdtRelayFrame,
   type MutationOp,
+  type PartitionCursorMap,
   type RowState,
   type ScalarValue,
   type SchemaDescriptor,
@@ -70,6 +72,7 @@ export interface StoreDiagnostics {
   connectionState: ConnectionState;
   persistenceBackend: string;
   headSeq: number;
+  partitionSeqs: PartitionCursorMap;
   pendingCount: number;
   syncGroups: string[];
   activeSubscriptions: number;
@@ -167,6 +170,13 @@ export class SyncedStore {
         this.handleIncomingAwareness(frame);
       }),
     );
+    if (this._transport.onCrdtRelay) {
+      this._unsubTransport.push(
+        this._transport.onCrdtRelay((frame) => {
+          this.handleIncomingCrdtRelay(frame);
+        }),
+      );
+    }
     if (this._transport.onConnectionState) {
       this._unsubTransport.push(
         this._transport.onConnectionState((st) => this._connectionState.set(st)),
@@ -223,6 +233,10 @@ export class SyncedStore {
     return this.engine.headSeq();
   }
 
+  get partitionSeqs(): PartitionCursorMap {
+    return this.engine.partitionSeqs ? this.engine.partitionSeqs() : {};
+  }
+
   /**
    * Restore any durable OPFS/IndexedDB snapshot (confirmed rows + unconfirmed
    * pending mutations) before connecting, connect transport, catch up, and flush
@@ -236,7 +250,9 @@ export class SyncedStore {
 
     try {
       if (!this._bootstrapped) {
-        if (this.engine.headSeq() > 0 && this._transport.fetchDelta) {
+        const hasCursor =
+          this.engine.headSeq() > 0 || Object.keys(this.partitionSeqs).length > 0;
+        if (hasCursor && this._transport.fetchDelta) {
           await this.catchUpDeltasOrRebootstrap();
         } else {
           await this.fetchInitialBootstrap();
@@ -245,11 +261,13 @@ export class SyncedStore {
         this.schedulePersist();
       }
 
+      const pSeqs = this.partitionSeqs;
       await this._transport.connect({
         clientId: this.clientId,
         userId: this.userId,
         syncGroups: this._syncGroups,
         lastSeq: this.engine.headSeq(),
+        partitionSeqs: Object.keys(pSeqs).length > 0 ? pSeqs : undefined,
         subscriptions: this.engine.loadedSubscriptionHashes(),
         schemaVersion: this.schemaVersion,
       });
@@ -276,8 +294,15 @@ export class SyncedStore {
   private async fetchInitialBootstrap(): Promise<void> {
     if (!this._transport) return;
     const boot = await this._transport.fetchBootstrap(this._syncGroups, this.schemaVersion);
-    if (boot.rows.length > 0 || boot.headSeq > 0) {
-      const affected = await this.engine.hydrateRows(boot.rows, boot.headSeq);
+    const hasPartitionSeqs = Boolean(
+      boot.partitionSeqs && Object.keys(boot.partitionSeqs).length > 0,
+    );
+    if (boot.rows.length > 0 || boot.headSeq > 0 || hasPartitionSeqs) {
+      const affected = await this.engine.hydrateRows(
+        boot.rows,
+        boot.headSeq,
+        boot.partitionSeqs,
+      );
       this.syncAffectedModels(affected);
     }
   }
@@ -285,20 +310,31 @@ export class SyncedStore {
   private async catchUpDeltasOrRebootstrap(): Promise<void> {
     if (!this._transport?.fetchDelta) return;
     let cursor = this.engine.headSeq();
+    let pSeqs = this.partitionSeqs;
     for (let page = 0; page < 50; page++) {
+      const hasPartitions = Object.keys(pSeqs).length > 0;
       const delta = await this._transport.fetchDelta(cursor, this._syncGroups, {
         limit: 250,
+        partitionSeqs: hasPartitions ? pSeqs : undefined,
         schemaVersion: this.schemaVersion,
       });
-      if (delta.rebootstrapRequired || delta.headSeq < cursor) {
+      if (
+        delta.rebootstrapRequired ||
+        (delta.rebootstrapPartitions && delta.rebootstrapPartitions.length > 0) ||
+        (!hasPartitions && delta.headSeq < cursor)
+      ) {
         await this.performRebootstrap();
         return;
       }
-      if (delta.events.length > 0 || delta.headSeq > cursor) {
+      const hasNewPartitionSeqs = Boolean(
+        delta.partitionSeqs && Object.keys(delta.partitionSeqs).length > 0,
+      );
+      if (delta.events.length > 0 || delta.headSeq > cursor || hasNewPartitionSeqs) {
         await this.applyServerBatch(delta);
       }
       if (!delta.hasMore || delta.events.length === 0) break;
       cursor = delta.events[delta.events.length - 1]!.seq;
+      pSeqs = this.partitionSeqs;
     }
   }
 
@@ -383,8 +419,15 @@ export class SyncedStore {
       }
     }
 
-    if (rowsToHydrate.length > 0 || snap.headSeq > 0) {
-      const affected = await this.engine.hydrateRows(rowsToHydrate, snap.headSeq);
+    const hasPartitionSeqs = Boolean(
+      snap.partitionSeqs && Object.keys(snap.partitionSeqs).length > 0,
+    );
+    if (rowsToHydrate.length > 0 || snap.headSeq > 0 || hasPartitionSeqs) {
+      const affected = await this.engine.hydrateRows(
+        rowsToHydrate,
+        snap.headSeq,
+        snap.partitionSeqs,
+      );
       this.syncAffectedModels(affected);
     }
     for (const s of snap.loadedSlices) {
@@ -419,6 +462,7 @@ export class SyncedStore {
       connectionState: this._connectionState.get(),
       persistenceBackend: this._persistenceBackend.get(),
       headSeq: this.engine.headSeq(),
+      partitionSeqs: this.partitionSeqs,
       pendingCount: this._pendingCount.get(),
       syncGroups: [...this._syncGroups],
       activeSubscriptions: this._activeSubscriptions.size,
@@ -433,7 +477,11 @@ export class SyncedStore {
 
   private async mergePeerSnapshot(snap: PersistedStoreSnapshot): Promise<void> {
     if (snap.rows.length > 0 && snap.headSeq >= this.engine.headSeq()) {
-      const affected = await this.engine.hydrateRows(snap.rows, snap.headSeq);
+      const affected = await this.engine.hydrateRows(
+        snap.rows,
+        snap.headSeq,
+        snap.partitionSeqs,
+      );
       this.syncAffectedModels(affected);
     }
   }
@@ -456,10 +504,12 @@ export class SyncedStore {
     }
     await this._localQueue;
     const persistence = this._persistence;
+    const pSeqs = this.partitionSeqs;
     const snap: PersistedStoreSnapshot = {
       version: 1,
       schemaVersion: this.schemaVersion,
       headSeq: this.engine.headSeq(),
+      partitionSeqs: Object.keys(pSeqs).length > 0 ? pSeqs : undefined,
       rows: this.engine.exportConfirmedRows ? this.engine.exportConfirmedRows() : [],
       pendingMutations: this.engine.pendingMutations(),
       loadedSlices: this.engine.loadedPartialSlices ? this.engine.loadedPartialSlices() : [],
@@ -858,8 +908,12 @@ export class SyncedStore {
       schemaVersion: this.schemaVersion,
     });
     this.engine.markPartialLoaded(modelName, indexName, keyValue);
-    if (result.rows.length > 0) {
-      const affected = await this.engine.hydrateRows(result.rows, result.firstSeq);
+    if (result.rows.length > 0 || (result.partitionSeqs && Object.keys(result.partitionSeqs).length > 0)) {
+      const affected = await this.engine.hydrateRows(
+        result.rows,
+        result.firstSeq,
+        result.partitionSeqs,
+      );
       this.syncAffectedModels(affected);
     } else {
       this.notifyCollectionsForModel(modelName);
@@ -942,6 +996,14 @@ export class SyncedStore {
     const next = new Map(sig.peek());
     next.set(frame.clientId, frame);
     sig.set(next);
+  }
+
+  private handleIncomingCrdtRelay(frame: CrdtRelayFrame): void {
+    if (frame.clientId === this.clientId) return;
+    const inst = this._pool.get(frame.model)?.get(frame.id);
+    if (inst) {
+      inst._applyEphemeralCrdtUpdate(frame.field, frame.update);
+    }
   }
 
   private maybeDehydrateLru(): void {

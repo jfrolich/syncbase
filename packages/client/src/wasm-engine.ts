@@ -5,6 +5,7 @@ import type {
   CrdtFieldState,
   FieldEntry,
   MutationOp,
+  PartitionCursorMap,
   PendingMutation,
   RowKey,
   RowState,
@@ -249,6 +250,8 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   private readonly _commands = new Map<string, CommandDefinition<any>>();
   private _pending: PendingMutation[] = [];
   private readonly _overlayPending = new Map<string, PendingMutation[]>();
+  private readonly _partitionSeqs = new Map<string, number>();
+  private readonly _appliedPartitionSeqs = new Set<string>();
   private _loadedSubs = new Set<number>();
   private _nextLocalSeq = 1;
 
@@ -262,6 +265,12 @@ export class WasmLocalEngine implements LocalEngineAdapter {
 
   headSeq(): number {
     return Number(this._wasm.headSeq());
+  }
+
+  partitionSeqs(): PartitionCursorMap {
+    const out: PartitionCursorMap = {};
+    for (const [k, v] of this._partitionSeqs) out[k] = v;
+    return out;
   }
 
   registerCommand(def: CommandDefinition<any>): void {
@@ -310,18 +319,44 @@ export class WasmLocalEngine implements LocalEngineAdapter {
 
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
     const doneIds = new Set<string>(batch.rejected.map((r) => r.clientEventId));
+    const rustRejected = [...batch.rejected];
     const rustEvents: Array<{
       seq: number;
       clientEventId: string | null;
       op: Record<string, unknown>;
     }> = [];
 
+    let nextRustSeq = this.headSeq() + 1;
+    let maxRustSeq = this.headSeq();
+
     for (const ev of batch.events) {
       if (ev.clientEventId) doneIds.add(ev.clientEventId);
+      if (ev.coalescedClientEventIds) {
+        for (const cid of ev.coalescedClientEventIds) {
+          doneIds.add(cid);
+          if (cid !== ev.clientEventId) {
+            rustRejected.push({ clientEventId: cid, reason: "coalesced" });
+          }
+        }
+      }
+
+      const partitionId = ev.partitionId ?? batch.partitionId;
+      let applySeq = ev.seq;
+      if (partitionId) {
+        const dedupKey = `${partitionId}\x1f${ev.seq}`;
+        if (this._appliedPartitionSeqs.has(dedupKey)) continue;
+        this._appliedPartitionSeqs.add(dedupKey);
+        const prev = this._partitionSeqs.get(partitionId) ?? 0;
+        if (ev.seq > prev) this._partitionSeqs.set(partitionId, ev.seq);
+        applySeq = Math.max(nextRustSeq, ev.seq);
+        nextRustSeq = applySeq + 1;
+      }
+      if (applySeq > maxRustSeq) maxRustSeq = applySeq;
+
       const expanded = this.expandIfCommand(ev.op);
       for (let i = 0; i < expanded.length; i++) {
         rustEvents.push({
-          seq: ev.seq,
+          seq: applySeq,
           clientEventId:
             ev.clientEventId && expanded.length > 1
               ? `${ev.clientEventId}#${i}`
@@ -331,13 +366,22 @@ export class WasmLocalEngine implements LocalEngineAdapter {
       }
     }
 
+    if (batch.partitionSeqs) {
+      for (const [pid, seq] of Object.entries(batch.partitionSeqs)) {
+        const prev = this._partitionSeqs.get(pid) ?? 0;
+        if (seq > prev) this._partitionSeqs.set(pid, seq);
+      }
+    } else if (batch.partitionId && batch.headSeq > (this._partitionSeqs.get(batch.partitionId) ?? 0)) {
+      this._partitionSeqs.set(batch.partitionId, batch.headSeq);
+    }
+
     this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
     const res = JSON.parse(
       this._wasm.applyServerBatch(
         JSON.stringify({
           events: rustEvents,
-          rejected: batch.rejected,
-          headSeq: batch.headSeq,
+          rejected: rustRejected,
+          headSeq: Math.max(batch.headSeq, maxRustSeq),
         }),
       ),
     ) as AffectedRow[];
@@ -347,12 +391,23 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   async hydrateRows(
     rows: Array<{ key: RowKey; row: RowState }>,
     headSeq?: number,
+    partitionSeqs?: PartitionCursorMap,
   ): Promise<AffectedRow[]> {
+    let effectiveHeadSeq = headSeq;
+    if (partitionSeqs) {
+      for (const [pid, seq] of Object.entries(partitionSeqs)) {
+        const prev = this._partitionSeqs.get(pid) ?? 0;
+        if (seq > prev) this._partitionSeqs.set(pid, seq);
+        if (effectiveHeadSeq === undefined || seq > effectiveHeadSeq) {
+          effectiveHeadSeq = seq;
+        }
+      }
+    }
     const pairs = rows.map(({ key, row }) => [key, rowStateToRustJson(row)]);
     const res = JSON.parse(
       this._wasm.hydrateRows(
         JSON.stringify(pairs),
-        headSeq !== undefined ? BigInt(headSeq) : undefined,
+        effectiveHeadSeq !== undefined ? BigInt(effectiveHeadSeq) : undefined,
       ),
     ) as AffectedRow[];
     return res;

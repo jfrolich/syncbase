@@ -1,6 +1,7 @@
 import {
   type DeclarativeMigration,
   type MigrationRegistry,
+  type PartitionCursorMap,
   type PendingMutation,
   type RowKey,
   type RowState,
@@ -13,7 +14,12 @@ import {
 } from "@syncbase/client";
 import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bindings.ts";
 import { EdgeSegmentReader } from "./compactor.ts";
-import type { WorkspaceMigrationStatus, WorkspaceSequencer } from "./sequencer.ts";
+import type {
+  FanoutDeltaLookupResult,
+  FanoutHotRowsLookupResult,
+} from "./fanout.ts";
+import { PartitionedEdgeSegmentReader } from "./partitioned-sequencer.ts";
+import type { CommitBatchEntry, WorkspaceMigrationStatus } from "./sequencer.ts";
 
 export interface AuthenticatedUser {
   workspaceId: string;
@@ -22,20 +28,60 @@ export interface AuthenticatedUser {
 }
 
 export interface SequencerWorkerClient {
-  commitBatch: WorkspaceSequencer["commitBatch"];
-  readDelta: WorkspaceSequencer["readDelta"];
+  commitBatch(params: CommitBatchEntry): Promise<ServerBatch>;
+  commitMultiUserBatch?(entries: CommitBatchEntry[]): Promise<ServerBatch>;
+  readDelta(
+    afterSeq: number,
+    syncGroups: string[],
+    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+  ): Promise<ServerBatch>;
   readHotRows(
     syncGroups: string[],
-    modelFilter?: string,
+    model?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
   getMigrationStatus?(): WorkspaceMigrationStatus | Promise<WorkspaceMigrationStatus>;
 }
+
+export interface FanoutWorkerClient {
+  submitMutations?(params: CommitBatchEntry): Promise<ServerBatch>;
+  readDelta?(
+    afterSeq: number,
+    syncGroups: string[],
+    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+  ): FanoutDeltaLookupResult | Promise<FanoutDeltaLookupResult>;
+  readHotRows?(
+    syncGroups: string[],
+    model?: string,
+  ): FanoutHotRowsLookupResult | Promise<FanoutHotRowsLookupResult>;
+}
+
+export type HotReadSource = "sequencer" | "fanout-preferred" | "r2-only";
 
 export interface SyncbaseWorkerConfig<TEnv> {
   schema: SchemaDescriptor;
   authenticate(request: Request, env: TEnv): Promise<AuthenticatedUser | null>;
   getR2(env: TEnv): R2BucketLike;
   getSequencer(env: TEnv, workspaceId: string): SequencerWorkerClient;
+  /**
+   * Optional Fan-out DO client used to:
+   * - Route HTTP `/sync/mutate` through Fan-out cross-user write coalescing
+   * - Serve `/sync/delta` from Fan-out's hot-tail mirror without hitting the Sequencer DO
+   * - Serve hot row overlays for `/sync/bootstrap` & `/sync/partial` when warm
+   */
+  getFanout?(env: TEnv, workspaceId: string, shardKey: string): FanoutWorkerClient;
+  /**
+   * Where `/sync/bootstrap` and `/sync/partial` fetch unflushed hot rows:
+   * - `"fanout-preferred"` (default when `getFanout` is set): use Fan-out hot mirror when warm, else Sequencer
+   * - `"sequencer"` (default when `getFanout` is omitted): always read hot rows from Sequencer
+   * - `"r2-only"`: skip DO reads completely and serve strictly from R2 + Edge Cache
+   */
+  hotReadSource?: HotReadSource;
+  /**
+   * Optional partition selector for horizontally sharded workspace sequencers.
+   * When provided, `/sync/bootstrap` and `/sync/partial` read partitioned R2 prefixes
+   * in parallel and return a `partitionSeqs` vector clock.
+   */
+  resolvePartitions?(auth: AuthenticatedUser): string[];
   /** Upgrade a WebSocket connection into a Fan-out DO for this workspace. */
   upgradeToFanout(
     request: Request,
@@ -54,11 +100,11 @@ export interface SyncbaseWorkerConfig<TEnv> {
 
 /**
  * Create a stateless Cloudflare Worker `fetch` handler wiring:
- * - `/sync/ws`        -> Fan-out DO (hibernated WebSockets + adaptive write batching + awareness)
- * - `/sync/bootstrap` -> R2 immutable segments (bypassing Sequencer DO for cold data)
- * - `/sync/partial`   -> R2 indexed partial loads (bypassing Sequencer DO for cold data)
- * - `/sync/delta`     -> Hot-tail delta catchup
- * - `/sync/mutate`    -> HTTP mutation fallback to Sequencer DO
+ * - `/sync/ws`        -> Fan-out DO (hibernated WebSockets + cross-user batching + CRDT coalescing + awareness)
+ * - `/sync/bootstrap` -> R2 immutable segments (single or partitioned, bypassing Sequencer DO when possible)
+ * - `/sync/partial`   -> R2 indexed partial loads (single or partitioned, bypassing Sequencer DO when possible)
+ * - `/sync/delta`     -> Fan-out hot-tail mirror first, falling back to Sequencer DO
+ * - `/sync/mutate`    -> Fan-out coalescing batcher when configured, falling back to Sequencer DO
  */
 export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
   return {
@@ -79,8 +125,13 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         schemaVersion: serverSchemaVersion,
         migrations: config.migrations,
       });
+      const partReader = new PartitionedEdgeSegmentReader(r2, config.segmentCodec);
       const wantsBinary = (request.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME);
+      const shardKey = url.searchParams.get("shard") ?? auth.syncGroups[0] ?? "default";
+      const hotReadSource: HotReadSource =
+        config.hotReadSource ?? (config.getFanout ? "fanout-preferred" : "sequencer");
 
+      // Parse optional client schema version from header or query param and enforce minClientSchemaVersion.
       const rawClientSchemaVer =
         request.headers.get("x-syncbase-schema-version") ?? url.searchParams.get("schemaVersion");
       const clientSchemaVersion =
@@ -130,14 +181,35 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         );
       }
 
+      const loadHotRows = async (model?: string): Promise<Array<{ key: RowKey; row: RowState }>> => {
+        if (hotReadSource === "r2-only") return [];
+        if (hotReadSource === "fanout-preferred" && config.getFanout) {
+          const fanout = config.getFanout(env, auth.workspaceId, shardKey);
+          if (fanout.readHotRows) {
+            const mirror = await fanout.readHotRows(auth.syncGroups, model);
+            if (mirror.warm) return mirror.rows;
+          }
+        }
+        const seq = config.getSequencer(env, auth.workspaceId);
+        return await seq.readHotRows(auth.syncGroups, model);
+      };
+
       if (url.pathname === "/sync/ws") {
-        const shardKey = url.searchParams.get("shard") ?? auth.syncGroups[0] ?? "default";
         return config.upgradeToFanout(request, env, auth, shardKey);
       }
 
       if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
-        const seq = config.getSequencer(env, auth.workspaceId);
-        const hotRows = await seq.readHotRows(auth.syncGroups);
+        const hotRows = await loadHotRows();
+        const partitions = config.resolvePartitions?.(auth);
+        if (partitions && partitions.length > 0) {
+          const result = await partReader.readBootstrap(
+            auth.workspaceId,
+            partitions,
+            auth.syncGroups,
+            hotRows,
+          );
+          return wireOrJsonResponse(result, wantsBinary);
+        }
         const result = await reader.readBootstrap(auth.workspaceId, auth.syncGroups, hotRows);
         return wireOrJsonResponse(result, wantsBinary);
       }
@@ -149,8 +221,20 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         if (!model || !indexName || keyValue === null) {
           return new Response("Missing model, index, or value query param", { status: 400 });
         }
-        const seq = config.getSequencer(env, auth.workspaceId);
-        const hotRows = await seq.readHotRows(auth.syncGroups, model);
+        const hotRows = await loadHotRows(model);
+        const partitions = config.resolvePartitions?.(auth);
+        if (partitions && partitions.length > 0) {
+          const result = await partReader.readPartial({
+            workspaceId: auth.workspaceId,
+            partitionIds: partitions,
+            model,
+            indexName,
+            keyValue,
+            syncGroups: auth.syncGroups,
+            hotRows,
+          });
+          return wireOrJsonResponse(result, wantsBinary);
+        }
         const result = await reader.readPartial({
           workspaceId: auth.workspaceId,
           model,
@@ -166,8 +250,35 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
         const limitParam = url.searchParams.get("limit");
         const limit = limitParam ? Number(limitParam) : undefined;
+        const partitionSeqsParam = url.searchParams.get("partitionSeqs");
+        let partitionSeqs: PartitionCursorMap | undefined;
+        if (partitionSeqsParam) {
+          try {
+            partitionSeqs = JSON.parse(partitionSeqsParam) as PartitionCursorMap;
+          } catch {
+            return new Response("Invalid partitionSeqs JSON", { status: 400 });
+          }
+        }
+
+        // Try Fan-out DO hot-tail mirror first to avoid spending Sequencer DO req/s on reads.
+        if (config.getFanout) {
+          const fanout = config.getFanout(env, auth.workspaceId, shardKey);
+          if (fanout.readDelta) {
+            const mirror = await fanout.readDelta(afterSeq, auth.syncGroups, {
+              limit,
+              partitionSeqs,
+            });
+            if (mirror.hit && mirror.batch) {
+              return wireOrJsonResponse(mirror.batch, wantsBinary);
+            }
+          }
+        }
+
         const seq = config.getSequencer(env, auth.workspaceId);
-        const delta: ServerBatch = await seq.readDelta(afterSeq, auth.syncGroups, { limit });
+        const delta: ServerBatch = await seq.readDelta(afterSeq, auth.syncGroups, {
+          limit,
+          partitionSeqs,
+        });
         return wireOrJsonResponse(delta, wantsBinary);
       }
 
@@ -176,15 +287,26 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         const body = ct.includes(SYNCBASE_BINARY_MIME)
           ? decodeWire<{ mutations: PendingMutation[] }>(new Uint8Array(await request.arrayBuffer()))
           : ((await request.json()) as { mutations: PendingMutation[] });
-        const seq = config.getSequencer(env, auth.workspaceId);
-        const batch = await seq.commitBatch({
+        const commitEntry: CommitBatchEntry = {
           userId: auth.userId,
           syncGroups: auth.syncGroups,
           mutations: body.mutations,
           ...(clientSchemaVersion !== undefined && Number.isFinite(clientSchemaVersion)
             ? { clientSchemaVersion }
             : {}),
-        });
+        };
+
+        // Route HTTP mutations through Fan-out batcher when configured so they coalesce with WS writes.
+        if (config.getFanout) {
+          const fanout = config.getFanout(env, auth.workspaceId, shardKey);
+          if (fanout.submitMutations) {
+            const batch = await fanout.submitMutations(commitEntry);
+            return wireOrJsonResponse(batch, wantsBinary);
+          }
+        }
+
+        const seq = config.getSequencer(env, auth.workspaceId);
+        const batch = await seq.commitBatch(commitEntry);
         return wireOrJsonResponse(batch, wantsBinary);
       }
 

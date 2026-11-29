@@ -18,12 +18,15 @@ Cloudflare Edge
          ▼
   Fan-out DOs (hibernated WebSockets)
     ├─ Sync-group & FNV-1a subscription filtering
-    ├─ Ephemeral awareness relay (cursors, presence — never hits WAL)
-    └─ Adaptive write batching (0 ms idle latency, coalesced under load)
+    ├─ Ephemeral awareness & 0 ms CRDT peer relay (`crdtRelay`)
+    ├─ Pre-Sequencer CRDT delta coalescing (`DocumentCrdtCoalescer` / `DocumentCrdtRoom`)
+    ├─ Cross-user adaptive write batching (`commitMultiUserBatch` + HTTP `/sync/mutate` coalescing)
+    └─ Hot-tail delta & hot-row mirror (offloads `/sync/delta` & hot overlays from Sequencer DO)
          │
          ▼
-  Sequencer DO (1 per workspace)
-    ├─ Manifest + hot WAL in DO SQLite (stays small; flushes L0 segments to R2)
+  Sequencer DO (1 per workspace, or sharded via `PartitionedWorkspaceSequencer` with vector-clock `partitionSeqs`)
+    ├─ Manifest + hot WAL in DO SQLite (single-tx multi-row chunked writes under 100-param limit)
+    ├─ Double-buffered inline / background / alarm L0 R2 flushes & ordered background fan-out
     ├─ Per-field LWW, semantic command execution, CRDT update append, validation hooks
     └─ Atomic manifest swaps from out-of-band Compactor
 ```

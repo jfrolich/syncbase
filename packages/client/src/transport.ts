@@ -1,7 +1,9 @@
 import type {
   AwarenessFrame,
   CommittedEvent,
+  CrdtRelayFrame,
   MutationOp,
+  PartitionCursorMap,
   PendingMutation,
   RowKey,
   RowState,
@@ -34,12 +36,14 @@ export class UpgradeRequiredError extends Error {
 export interface PartialLoadResult {
   rows: Array<{ key: RowKey; row: RowState }>;
   firstSeq: number;
+  partitionSeqs?: PartitionCursorMap;
   schemaVersion?: number;
 }
 
 export interface BootstrapResult {
   rows: Array<{ key: RowKey; row: RowState }>;
   headSeq: number;
+  partitionSeqs?: PartitionCursorMap;
   schemaVersion?: number;
 }
 
@@ -53,6 +57,7 @@ export interface SyncTransport {
     userId: string;
     syncGroups: string[];
     lastSeq: number;
+    partitionSeqs?: PartitionCursorMap;
     subscriptions: number[];
     schemaVersion?: number;
   }): Promise<void>;
@@ -70,11 +75,12 @@ export interface SyncTransport {
   fetchDelta?(
     lastSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; schemaVersion?: number },
+    options?: { limit?: number; partitionSeqs?: PartitionCursorMap; schemaVersion?: number },
   ): Promise<ServerBatch>;
   sendAwareness(frame: AwarenessFrame): void;
   onServerBatch(listener: (batch: ServerBatch) => void): () => void;
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void;
+  onCrdtRelay?(listener: (frame: CrdtRelayFrame) => void): () => void;
   onConnectionState?(listener: (state: ConnectionState) => void): () => void;
   onReconnect?(listener: () => void): () => void;
   onRevoke?(listener: (removedGroups: string[]) => void): () => void;
@@ -105,6 +111,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     userId: string;
     syncGroups: string[];
     lastSeq: number;
+    partitionSeqs?: PartitionCursorMap;
     subscriptions: number[];
     schemaVersion?: number;
   } | null = null;
@@ -113,6 +120,7 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   private readonly _batchListeners = new Set<(batch: ServerBatch) => void>();
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
+  private readonly _crdtRelayListeners = new Set<(frame: CrdtRelayFrame) => void>();
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
   private readonly _reconnectListeners = new Set<() => void>();
   private readonly _revokeListeners = new Set<(removedGroups: string[]) => void>();
@@ -141,6 +149,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     userId: string;
     syncGroups: string[];
     lastSeq: number;
+    partitionSeqs?: PartitionCursorMap;
     subscriptions: number[];
     schemaVersion?: number;
   }): Promise<void> {
@@ -152,6 +161,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     this._lastConnectParams = {
       ...params,
       schemaVersion: this._schemaVersion,
+      partitionSeqs: params.partitionSeqs ? { ...params.partitionSeqs } : undefined,
       subscriptions: [...params.subscriptions],
     };
     this.installOnlineListener();
@@ -174,6 +184,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     userId: string;
     syncGroups: string[];
     lastSeq: number;
+    partitionSeqs?: PartitionCursorMap;
     subscriptions: number[];
     schemaVersion?: number;
   }): Promise<void> {
@@ -184,6 +195,9 @@ export class WebSocketSyncTransport implements SyncTransport {
     url.searchParams.set("clientId", params.clientId);
     url.searchParams.set("lastSeq", String(params.lastSeq));
     url.searchParams.set("schemaVersion", String(schemaVer));
+    if (params.partitionSeqs && Object.keys(params.partitionSeqs).length > 0) {
+      url.searchParams.set("partitionSeqs", JSON.stringify(params.partitionSeqs));
+    }
     if (this._userId || params.userId) {
       url.searchParams.set("user", this._userId ?? params.userId);
     }
@@ -205,6 +219,7 @@ export class WebSocketSyncTransport implements SyncTransport {
           userId: params.userId,
           syncGroups: params.syncGroups,
           lastSeq: params.lastSeq,
+          partitionSeqs: params.partitionSeqs,
           subscriptions: params.subscriptions,
           schemaVersion: schemaVer,
         };
@@ -250,6 +265,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         let msg:
           | { type: "delta"; batch: ServerBatch }
           | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
+          | { type: "crdtRelay"; frame: CrdtRelayFrame & { update: number[] | Uint8Array } }
           | { type: "revoke"; removedGroups: string[] }
           | ({ type: "upgrade_required" } & UpgradeRequiredInfo);
         if (ev.data instanceof ArrayBuffer) {
@@ -283,6 +299,15 @@ export class WebSocketSyncTransport implements SyncTransport {
                 : new Uint8Array(msg.frame.payload),
           };
           for (const l of this._awarenessListeners) l(frame);
+        } else if (msg.type === "crdtRelay") {
+          const frame: CrdtRelayFrame = {
+            ...msg.frame,
+            update:
+              msg.frame.update instanceof Uint8Array
+                ? msg.frame.update
+                : new Uint8Array(msg.frame.update),
+          };
+          for (const l of this._crdtRelayListeners) l(frame);
         } else if (msg.type === "revoke" && Array.isArray(msg.removedGroups)) {
           for (const l of this._revokeListeners) l(msg.removedGroups);
         } else if (msg.type === "upgrade_required") {
@@ -385,13 +410,16 @@ export class WebSocketSyncTransport implements SyncTransport {
   async fetchDelta(
     lastSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; schemaVersion?: number },
+    options?: { limit?: number; partitionSeqs?: PartitionCursorMap; schemaVersion?: number },
   ): Promise<ServerBatch> {
     const qs = new URLSearchParams({
       lastSeq: String(lastSeq),
       syncGroups: syncGroups.join(","),
     });
     if (options?.limit) qs.set("limit", String(options.limit));
+    if (options?.partitionSeqs && Object.keys(options.partitionSeqs).length > 0) {
+      qs.set("partitionSeqs", JSON.stringify(options.partitionSeqs));
+    }
     const res = await fetch(`${this._baseUrl}/sync/delta?${qs.toString()}`, {
       headers: this.authHeaders(options?.schemaVersion),
     });
@@ -425,6 +453,11 @@ export class WebSocketSyncTransport implements SyncTransport {
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void {
     this._awarenessListeners.add(listener);
     return () => this._awarenessListeners.delete(listener);
+  }
+
+  onCrdtRelay(listener: (frame: CrdtRelayFrame) => void): () => void {
+    this._crdtRelayListeners.add(listener);
+    return () => this._crdtRelayListeners.delete(listener);
   }
 
   onConnectionState(listener: (state: ConnectionState) => void): () => void {

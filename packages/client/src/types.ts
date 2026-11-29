@@ -112,16 +112,25 @@ export type MutationOp =
       syncGroups?: string[];
     };
 
+/** Per-partition sequence cursor map (vector clock) for sharded workspace sequencers. */
+export type PartitionCursorMap = Record<string, number>;
+
 export interface CommittedEvent {
   seq: number;
   clientEventId: string | null;
   op: MutationOp;
+  /** Optional owning partition ID when a workspace uses partitioned sequencers. */
+  partitionId?: string;
+  /** Additional clientEventIds merged into this event (e.g. by Fan-out CRDT coalescing). */
+  coalescedClientEventIds?: string[];
 }
 
 export interface PendingMutation {
   localSeq: number;
   clientEventId: string;
   op: MutationOp;
+  /** Additional clientEventIds collapsed into this mutation by a pre-sequencer coalescer. */
+  coalescedClientEventIds?: string[];
 }
 
 export interface RejectedEvent {
@@ -133,6 +142,12 @@ export interface ServerBatch {
   events: CommittedEvent[];
   rejected: RejectedEvent[];
   headSeq: number;
+  /** Optional owning partition ID when this batch originates from a single partition sequencer. */
+  partitionId?: string;
+  /** Updated per-partition cursors when a workspace runs partitioned sequencers. */
+  partitionSeqs?: PartitionCursorMap;
+  /** Partitions whose WAL window moved past the client's cursor and require re-bootstrap. */
+  rebootstrapPartitions?: string[];
   /** True when `lastSeq` fell behind the server's compacted WAL window and the client must re-bootstrap. */
   rebootstrapRequired?: boolean;
   /** True when additional delta pages exist beyond `events[events.length - 1].seq`. */
@@ -150,6 +165,21 @@ export interface AwarenessFrame {
   clientId: string;
   userId: string;
   payload: Uint8Array;
+  timestampMs: number;
+}
+
+/**
+ * Ephemeral peer-to-peer CRDT delta relayed immediately by a Fan-out / Document DO
+ * before the coalesced delta is durably committed on the Sequencer.
+ */
+export interface CrdtRelayFrame {
+  model: string;
+  id: string;
+  field: string;
+  update: Uint8Array;
+  clientId: string;
+  userId: string;
+  syncGroups?: string[];
   timestampMs: number;
 }
 

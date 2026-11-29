@@ -7,6 +7,8 @@ export interface SqlCursorLike<T = Record<string, unknown>> {
 
 export interface SqlStorageLike {
   exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlCursorLike<T>;
+  /** Optional synchronous transaction wrapper (matches DO `ctx.storage.transactionSync`). */
+  transactionSync?<T>(fn: () => T): T;
 }
 
 /** Minimal Cloudflare R2 object & bucket interfaces (supporting byte-range reads). */
@@ -99,7 +101,9 @@ export interface DurableObjectStateLike {
   storage: {
     sql: SqlStorageLike;
     setAlarm?(scheduledTime: number): Promise<void>;
+    transactionSync?<T>(fn: () => T): T;
   };
+  waitUntil?(promise: Promise<unknown>): void;
   acceptWebSocket?(ws: HibernatableWebSocket, tags?: string[]): void;
   getWebSockets?(tag?: string): HibernatableWebSocket[];
 }
@@ -127,6 +131,8 @@ export interface WorkspaceManifest {
   /** Schema version of the workspace (defaults to 1 for legacy manifests). */
   schemaVersion?: number;
   segments: SegmentMeta[];
+  /** Optional owning partition ID when running partitioned workspace sequencers. */
+  partitionId?: string;
 }
 
 /**

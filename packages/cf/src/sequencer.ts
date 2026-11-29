@@ -42,13 +42,15 @@ export interface FanoutTarget {
 
 export type CrdtMergeFn = (updates: Uint8Array[]) => Uint8Array;
 
-export interface SyncbaseMetricEvent {
-  type: "commit" | "flush_l0" | "compact" | "reject";
-  workspaceId: string;
-  durationMs: number;
-  count: number;
-  bytes?: number;
-  reason?: string;
+export type FlushMode = "inline" | "background" | "alarm";
+export type FanoutMode = "inline" | "background";
+
+export interface CommitBatchEntry {
+  userId: string;
+  syncGroups: string[];
+  mutations: PendingMutation[];
+  /** Optional client schema version for expand/contract migration & min-version enforcement. */
+  clientSchemaVersion?: number;
 }
 
 export interface WorkspaceMigrationStatus {
@@ -63,8 +65,20 @@ export interface WorkspaceMigrationStatus {
   needsBackfill: boolean;
 }
 
+export interface SyncbaseMetricEvent {
+  type: "commit" | "flush_l0" | "compact" | "reject";
+  workspaceId: string;
+  partitionId?: string;
+  durationMs: number;
+  count: number;
+  bytes?: number;
+  reason?: string;
+}
+
 export interface WorkspaceSequencerOptions {
   workspaceId: string;
+  /** Optional partition ID when sharding a workspace across multiple Sequencer DOs. */
+  partitionId?: string;
   schema: SchemaDescriptor;
   sql?: SqlStorageLike;
   r2: R2BucketLike;
@@ -75,6 +89,25 @@ export interface WorkspaceSequencerOptions {
   /** Number of WAL events before flushing an immutable L0 segment to R2. */
   flushThresholdEvents?: number;
   /**
+   * Controls when L0 R2 flushes execute after hitting `flushThresholdEvents`:
+   * - `"inline"` (default): await flush before returning from `commitBatch`
+   * - `"background"`: launch double-buffered flush off the commit hot path (via `waitUntil`)
+   * - `"alarm"`: schedule DO alarm via `scheduleAlarm` and flush in `onAlarm()`
+   */
+  flushMode?: FlushMode;
+  /** Delay in ms when scheduling alarm-driven flushes (`flushMode: "alarm"`, default: 250). */
+  alarmFlushDelayMs?: number;
+  /**
+   * Controls how Fan-out DO broadcasts execute after committing a batch:
+   * - `"inline"` (default): await fan-out before returning from `commitBatch`
+   * - `"background"`: enqueue ordered fan-out pushes via `waitUntil` so slow shards never stall writes
+   */
+  fanoutMode?: FanoutMode;
+  /** Cloudflare DO `ctx.storage.setAlarm` callback used when `flushMode === "alarm"`. */
+  scheduleAlarm?: (scheduledTimeMs: number) => Promise<void> | void;
+  /** Cloudflare DO `ctx.waitUntil` callback used for background flush & fan-out work. */
+  waitUntil?: (promise: Promise<unknown>) => void;
+  /**
    * Server-side CRDT compactors keyed by `"Model.field"` or `"*"` wildcard.
    * When provided, L0 flushes collapse accumulated CRDT `updates[]` into a single
    * checkpoint so cold loads never replay thousands of tiny updates.
@@ -82,7 +115,7 @@ export interface WorkspaceSequencerOptions {
   crdtCompactors?: Record<string, CrdtMergeFn>;
   /** Guardrail: maximum serialized byte size for a single mutation (default: 262_144 = 256 KB). */
   maxMutationBytes?: number;
-  /** Guardrail: maximum mutations accepted per single commitBatch call (default: 500). */
+  /** Guardrail: maximum mutations accepted per user entry in a batch (default: 500). */
   maxMutationsPerBatch?: number;
   /** Guardrail: optional per-user sustained writes/sec rate limit (0 = unlimited). */
   rateLimitPerSec?: number;
@@ -97,16 +130,20 @@ export interface WorkspaceSequencerOptions {
 }
 
 /**
- * Authoritative single-writer Sequencer Durable Object logic for one workspace.
+ * Authoritative single-writer Sequencer Durable Object logic for one workspace
+ * (or one workspace partition when `partitionId` is set).
  *
  * - Keeps DO SQLite tiny: only the manifest, dedup cache, and uncompacted hot WAL.
- * - Flushes immutable L0 segments + `manifest.json` to R2 so bootstraps and partial
- *   loads are served by stateless Workers + Cloudflare edge cache without touching this DO.
+ * - Supports multi-user coalesced commits (`commitMultiUserBatch`) with single-transaction
+ *   batched SQLite writes chunked to Cloudflare DO SQLite's 100-param limit.
+ * - Flushes immutable L0 segments + `manifest.json` to R2 (inline, double-buffered background,
+ *   or DO alarm) so bootstraps and partial loads are served by stateless Workers + edge cache.
  * - Executes validation hooks and semantic commands deterministically and fans out
- *   committed delta batches to Fan-out DOs.
+ *   committed delta batches to Fan-out DOs (inline or ordered background queue).
  */
 export class WorkspaceSequencer {
   readonly workspaceId: string;
+  readonly partitionId?: string;
   readonly schema: SchemaDescriptor;
   readonly schemaVersion: number;
   readonly minClientSchemaVersion: number;
@@ -118,6 +155,11 @@ export class WorkspaceSequencer {
   private readonly _beforeWrite?: BeforeWriteHook;
   private readonly _fanoutTargets: FanoutTarget[];
   private readonly _flushThreshold: number;
+  private readonly _flushMode: FlushMode;
+  private readonly _alarmFlushDelayMs: number;
+  private readonly _fanoutMode: FanoutMode;
+  private readonly _scheduleAlarm?: (scheduledTimeMs: number) => Promise<void> | void;
+  private readonly _waitUntil?: (promise: Promise<unknown>) => void;
   private readonly _crdtCompactors?: Record<string, CrdtMergeFn>;
   private readonly _maxMutationBytes: number;
   private readonly _maxMutationsPerBatch: number;
@@ -132,9 +174,13 @@ export class WorkspaceSequencer {
   private _dedup = new Map<string, number>();
   private _nextSegmentNum = 1;
   private _initialized = false;
+  private _flushInFlight: Promise<SegmentMeta | null> | null = null;
+  private _alarmScheduled = false;
+  private _fanoutQueue: Promise<void> = Promise.resolve();
 
   constructor(options: WorkspaceSequencerOptions) {
     this.workspaceId = options.workspaceId;
+    this.partitionId = options.partitionId;
     this.schema = options.schema;
     this.schemaVersion = Math.max(1, options.schemaVersion ?? 1);
     this.minClientSchemaVersion = Math.max(
@@ -148,6 +194,11 @@ export class WorkspaceSequencer {
     this._beforeWrite = options.beforeWrite;
     this._fanoutTargets = options.fanoutTargets ?? [];
     this._flushThreshold = options.flushThresholdEvents ?? 200;
+    this._flushMode = options.flushMode ?? "inline";
+    this._alarmFlushDelayMs = options.alarmFlushDelayMs ?? 250;
+    this._fanoutMode = options.fanoutMode ?? "inline";
+    this._scheduleAlarm = options.scheduleAlarm;
+    this._waitUntil = options.waitUntil;
     this._crdtCompactors = options.crdtCompactors;
     this._maxMutationBytes = options.maxMutationBytes ?? 262_144;
     this._maxMutationsPerBatch = options.maxMutationsPerBatch ?? 500;
@@ -166,6 +217,7 @@ export class WorkspaceSequencer {
       tombstoneWatermark: 0,
       schemaVersion: this.schemaVersion,
       segments: [],
+      ...(options.partitionId ? { partitionId: options.partitionId } : {}),
     };
   }
 
@@ -243,6 +295,7 @@ export class WorkspaceSequencer {
           seq: w.seq,
           clientEventId: w.client_event_id,
           op: deserializeOp(w.op_json),
+          ...(this.partitionId ? { partitionId: this.partitionId } : {}),
         };
         this._wal.push(ev);
         this._dirtyKeys.add(`${ev.op.model}\x1f${ev.op.id}`);
@@ -288,220 +341,383 @@ export class WorkspaceSequencer {
   }
 
   /**
-   * Commit a batch of client mutations (potentially coalesced by a Fan-out DO
-   * from many clients). Each mutation is validated independently so one bad
-   * write rejects only itself and never fails innocent neighbors.
+   * Commit a single user's batch of mutations. Delegates to `commitMultiUserBatch`
+   * so all single-user and cross-user coalesced writes share one fast commit path.
    */
-  async commitBatch(params: {
-    userId: string;
-    syncGroups: string[];
-    mutations: PendingMutation[];
-    clientSchemaVersion?: number;
-  }): Promise<ServerBatch> {
+  async commitBatch(params: CommitBatchEntry): Promise<ServerBatch> {
+    return this.commitMultiUserBatch([params]);
+  }
+
+  /**
+   * Commit a coalesced multi-user batch (e.g. gathered from many concurrent clients
+   * on a Fan-out DO into a single Sequencer RPC).
+   *
+   * - Validates each user's mutations under that user's own identity, syncGroups,
+   *   rate bucket, per-user batch limit, and `beforeWrite` hook so one bad write
+   *   rejects only itself and never penalizes innocent neighbors.
+   * - Persists WAL + dedup + manifest in a single batched SQLite transaction chunked
+   *   under Cloudflare DO SQLite's 100-parameter limit.
+   * - Supports inline, double-buffered background, or DO alarm L0 flushing and
+   *   inline or ordered background fan-out delivery.
+   */
+  async commitMultiUserBatch(entries: CommitBatchEntry[]): Promise<ServerBatch> {
     const startMs = Date.now();
     await this.ensureInitialized();
 
-    const allowedGroups = new Set(params.syncGroups);
     const committed: CommittedEvent[] = [];
     const rejected: RejectedEvent[] = [];
     const subHashesBySeq: Record<number, number[]> = {};
-    const clientVer = params.clientSchemaVersion;
+    const walRowsToPersist: Array<{ seq: number; clientEventId: string; opJson: string }> = [];
+    const dedupRowsToPersist: Array<{ clientEventId: string; seq: number }> = [];
 
-    if (clientVer !== undefined && clientVer < this.minClientSchemaVersion) {
-      for (const mut of params.mutations) {
-        rejected.push({
-          clientEventId: mut.clientEventId,
-          reason: `upgrade_required: client schema v${clientVer} < min v${this.minClientSchemaVersion}`,
-        });
-      }
-      return { events: [], rejected, headSeq: this._manifest.headSeq };
-    }
+    for (const entry of entries) {
+      const allowedGroups = new Set(entry.syncGroups);
+      const clientVer = entry.clientSchemaVersion;
 
-    for (let idx = 0; idx < params.mutations.length; idx++) {
-      const mut = params.mutations[idx]!;
-      // Idempotency check for client retries.
-      if (this._dedup.has(mut.clientEventId)) {
+      if (clientVer !== undefined && clientVer < this.minClientSchemaVersion) {
+        for (const mut of entry.mutations) {
+          const ids = mut.coalescedClientEventIds?.length
+            ? Array.from(new Set([mut.clientEventId, ...mut.coalescedClientEventIds]))
+            : [mut.clientEventId];
+          for (const cid of ids) {
+            rejected.push({
+              clientEventId: cid,
+              reason: `upgrade_required: client schema v${clientVer} < min v${this.minClientSchemaVersion}`,
+            });
+          }
+        }
         continue;
       }
 
-      if (idx >= this._maxMutationsPerBatch) {
-        rejected.push({
-          clientEventId: mut.clientEventId,
-          reason: `batch limit exceeded (max ${this._maxMutationsPerBatch})`,
-        });
-        continue;
-      }
+      for (let idx = 0; idx < entry.mutations.length; idx++) {
+        const mut = entry.mutations[idx]!;
+        const allEventIds = mut.coalescedClientEventIds?.length
+          ? Array.from(new Set([mut.clientEventId, ...mut.coalescedClientEventIds]))
+          : [mut.clientEventId];
 
-      if (this._rateLimitPerSec > 0 && !this.consumeRateToken(params.userId)) {
-        rejected.push({
-          clientEventId: mut.clientEventId,
-          reason: "rate limit exceeded",
-        });
-        this._onMetric?.({
-          type: "reject",
-          workspaceId: this.workspaceId,
-          durationMs: 0,
-          count: 1,
-          reason: "rate_limit",
-        });
-        continue;
-      }
+        // Idempotency check for client retries (skip only when all IDs were already committed).
+        if (allEventIds.every((id) => this._dedup.has(id))) {
+          continue;
+        }
 
-      const estBytes = estimateOpBytes(mut.op);
-      if (estBytes > this._maxMutationBytes) {
-        rejected.push({
-          clientEventId: mut.clientEventId,
-          reason: `mutation payload too large (${estBytes} > ${this._maxMutationBytes} bytes)`,
-        });
-        this._onMetric?.({
-          type: "reject",
-          workspaceId: this.workspaceId,
-          durationMs: 0,
-          count: 1,
-          bytes: estBytes,
-          reason: "payload_too_large",
-        });
-        continue;
-      }
+        if (idx >= this._maxMutationsPerBatch) {
+          for (const cid of allEventIds) {
+            rejected.push({
+              clientEventId: cid,
+              reason: `batch limit exceeded (max ${this._maxMutationsPerBatch})`,
+            });
+          }
+          continue;
+        }
 
-      let opToApply = mut.op;
-      if (clientVer !== undefined && clientVer < this.schemaVersion) {
-        if (!this.migrations.canMigrate(clientVer, this.schemaVersion)) {
-          rejected.push({
-            clientEventId: mut.clientEventId,
-            reason: `no migration path from client schema v${clientVer} to v${this.schemaVersion}`,
+        if (this._rateLimitPerSec > 0 && !this.consumeRateToken(entry.userId)) {
+          for (const cid of allEventIds) {
+            rejected.push({
+              clientEventId: cid,
+              reason: "rate limit exceeded",
+            });
+          }
+          this._onMetric?.({
+            type: "reject",
+            workspaceId: this.workspaceId,
+            partitionId: this.partitionId,
+            durationMs: 0,
+            count: allEventIds.length,
+            reason: "rate_limit",
           });
           continue;
         }
-        const upgraded = this.migrations.migrateMutationOp(
-          opToApply,
-          clientVer,
-          this.schemaVersion,
-        );
-        if (!upgraded) {
-          rejected.push({
-            clientEventId: mut.clientEventId,
-            reason: `mutation dropped by schema migration v${clientVer}->v${this.schemaVersion}`,
+
+        const estBytes = estimateOpBytes(mut.op);
+        if (estBytes > this._maxMutationBytes) {
+          for (const cid of allEventIds) {
+            rejected.push({
+              clientEventId: cid,
+              reason: `mutation payload too large (${estBytes} > ${this._maxMutationBytes} bytes)`,
+            });
+          }
+          this._onMetric?.({
+            type: "reject",
+            workspaceId: this.workspaceId,
+            partitionId: this.partitionId,
+            durationMs: 0,
+            count: allEventIds.length,
+            bytes: estBytes,
+            reason: "payload_too_large",
           });
           continue;
         }
-        opToApply = upgraded;
-      }
-      const currentRow = this._engine.get(opToApply.model, opToApply.id);
 
-      // Default authorization check: if the existing row has syncGroups, user must intersect them.
-      if (
-        currentRow &&
-        currentRow.syncGroups.length > 0 &&
-        !currentRow.syncGroups.some((g) => allowedGroups.has(g))
-      ) {
-        rejected.push({
+        let opToApply = mut.op;
+        if (clientVer !== undefined && clientVer < this.schemaVersion) {
+          if (!this.migrations.canMigrate(clientVer, this.schemaVersion)) {
+            for (const cid of allEventIds) {
+              rejected.push({
+                clientEventId: cid,
+                reason: `no migration path from client schema v${clientVer} to v${this.schemaVersion}`,
+              });
+            }
+            continue;
+          }
+          const upgraded = this.migrations.migrateMutationOp(
+            opToApply,
+            clientVer,
+            this.schemaVersion,
+          );
+          if (!upgraded) {
+            for (const cid of allEventIds) {
+              rejected.push({
+                clientEventId: cid,
+                reason: `mutation dropped by schema migration v${clientVer}->v${this.schemaVersion}`,
+              });
+            }
+            continue;
+          }
+          opToApply = upgraded;
+        }
+        const currentRow = this._engine.get(opToApply.model, opToApply.id);
+
+        // Default authorization check: if the existing row has syncGroups, user must intersect them.
+        if (
+          currentRow &&
+          currentRow.syncGroups.length > 0 &&
+          !currentRow.syncGroups.some((g) => allowedGroups.has(g))
+        ) {
+          for (const cid of allEventIds) {
+            rejected.push({
+              clientEventId: cid,
+              reason: "forbidden: user lacks sync group access to target row",
+            });
+          }
+          continue;
+        }
+
+        if (this._beforeWrite) {
+          const verdict = await this._beforeWrite({
+            workspaceId: this.workspaceId,
+            userId: entry.userId,
+            userSyncGroups: allowedGroups,
+            op: opToApply,
+            currentRow,
+          });
+          if (!verdict.ok) {
+            for (const cid of allEventIds) {
+              rejected.push({
+                clientEventId: cid,
+                reason: verdict.reason,
+              });
+            }
+            continue;
+          }
+          if (verdict.op) {
+            opToApply = verdict.op;
+          }
+        }
+
+        const seq = this._manifest.headSeq + 1;
+        const ev: CommittedEvent = {
+          seq,
           clientEventId: mut.clientEventId,
-          reason: "forbidden: user lacks sync group access to target row",
-        });
-        continue;
-      }
-
-      if (this._beforeWrite) {
-        const verdict = await this._beforeWrite({
-          workspaceId: this.workspaceId,
-          userId: params.userId,
-          userSyncGroups: allowedGroups,
           op: opToApply,
-          currentRow,
+          ...(this.partitionId ? { partitionId: this.partitionId } : {}),
+          ...(mut.coalescedClientEventIds?.length
+            ? { coalescedClientEventIds: [...allEventIds] }
+            : {}),
+        };
+
+        await this._engine.applyServerBatch({
+          events: [ev],
+          rejected: [],
+          headSeq: seq,
+          ...(this.partitionId
+            ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: seq } }
+            : {}),
         });
-        if (!verdict.ok) {
-          rejected.push({
+
+        this._manifest.headSeq = seq;
+        this._wal.push(ev);
+        for (const cid of allEventIds) {
+          this._dedup.set(cid, seq);
+          dedupRowsToPersist.push({ clientEventId: cid, seq });
+        }
+        this._dirtyKeys.add(`${opToApply.model}\x1f${opToApply.id}`);
+        committed.push(ev);
+
+        // Compute FNV-1a subscription hashes for Fan-out DO filtering.
+        const updatedRow = this._engine.get(opToApply.model, opToApply.id);
+        subHashesBySeq[seq] = computeRowSubHashes(
+          this.schema,
+          opToApply.model,
+          opToApply.id,
+          updatedRow ?? currentRow,
+        );
+
+        if (this._sql) {
+          walRowsToPersist.push({
+            seq,
             clientEventId: mut.clientEventId,
-            reason: verdict.reason,
+            opJson: serializeOp(opToApply),
           });
-          continue;
         }
-        if (verdict.op) {
-          opToApply = verdict.op;
-        }
-      }
-
-      const seq = this._manifest.headSeq + 1;
-      const ev: CommittedEvent = {
-        seq,
-        clientEventId: mut.clientEventId,
-        op: opToApply,
-      };
-
-      await this._engine.applyServerBatch({
-        events: [ev],
-        rejected: [],
-        headSeq: seq,
-      });
-
-      this._manifest.headSeq = seq;
-      this._wal.push(ev);
-      this._dedup.set(mut.clientEventId, seq);
-      this._dirtyKeys.add(`${opToApply.model}\x1f${opToApply.id}`);
-      committed.push(ev);
-
-      // Compute FNV-1a subscription hashes for Fan-out DO filtering.
-      const updatedRow = this._engine.get(opToApply.model, opToApply.id);
-      subHashesBySeq[seq] = computeRowSubHashes(
-        this.schema,
-        opToApply.model,
-        opToApply.id,
-        updatedRow ?? currentRow,
-      );
-
-      if (this._sql) {
-        this._sql.exec(
-          "INSERT INTO sb_wal (seq, client_event_id, op_json) VALUES (?, ?, ?)",
-          seq,
-          mut.clientEventId,
-          serializeOp(opToApply),
-        );
-        this._sql.exec(
-          "INSERT OR IGNORE INTO sb_dedup (client_event_id, seq) VALUES (?, ?)",
-          mut.clientEventId,
-          seq,
-        );
       }
     }
 
-    if (committed.length > 0) {
-      this.persistManifestToSql();
+    if (committed.length > 0 && this._sql) {
+      this.persistBatchToSql(walRowsToPersist, dedupRowsToPersist);
     }
 
     // Flush hot WAL into an immutable R2 L0 segment when threshold reached.
     if (this._wal.length >= this._flushThreshold) {
-      await this.flushL0ToR2();
+      if (this._flushMode === "inline") {
+        await this.flushL0ToR2();
+      } else if (this._flushMode === "background") {
+        this.scheduleBackgroundFlush();
+      } else if (this._flushMode === "alarm") {
+        await this.scheduleAlarmFlush();
+      }
     }
+
+    const partitionFields = this.partitionId
+      ? {
+          partitionId: this.partitionId,
+          partitionSeqs: { [this.partitionId]: this._manifest.headSeq },
+        }
+      : {};
 
     const result: ServerBatch = {
       events: committed,
       rejected,
       headSeq: this._manifest.headSeq,
+      ...partitionFields,
     };
 
-    // Push committed deltas out to Fan-out DOs.
+    // Push committed deltas out to Fan-out DOs (inline or ordered off-path queue).
     if (committed.length > 0 && this._fanoutTargets.length > 0) {
       const broadcastBatch: ServerBatch = {
         events: committed,
         rejected: [],
         headSeq: this._manifest.headSeq,
+        ...partitionFields,
       };
-      await Promise.all(
-        this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch, subHashesBySeq)),
-      );
+      if (this._fanoutMode === "background") {
+        this.enqueueBackgroundFanout(broadcastBatch, subHashesBySeq);
+      } else {
+        await Promise.all(
+          this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch, subHashesBySeq)),
+        );
+      }
     }
 
     if (committed.length > 0) {
       this._onMetric?.({
         type: "commit",
         workspaceId: this.workspaceId,
+        partitionId: this.partitionId,
         durationMs: Date.now() - startMs,
         count: committed.length,
       });
     }
 
     return result;
+  }
+
+  /** Handler to call from Cloudflare DO `alarm()` when `flushMode === "alarm"`. */
+  async onAlarm(): Promise<SegmentMeta | null> {
+    this._alarmScheduled = false;
+    return this.flushL0ToR2();
+  }
+
+  /** Await any in-flight background L0 flush and queued background fan-out broadcasts. */
+  async waitForBackgroundWork(): Promise<void> {
+    while (this._flushInFlight) {
+      await this._flushInFlight;
+    }
+    await this._fanoutQueue;
+  }
+
+  private scheduleBackgroundFlush(): void {
+    if (this._flushInFlight) return;
+    const p = this.flushL0ToR2().catch(() => null);
+    this._waitUntil?.(p);
+  }
+
+  private async scheduleAlarmFlush(): Promise<void> {
+    if (this._alarmScheduled) return;
+    this._alarmScheduled = true;
+    if (this._scheduleAlarm) {
+      await this._scheduleAlarm(Date.now() + this._alarmFlushDelayMs);
+    } else {
+      // Fallback when no alarm scheduler is wired: run as background flush.
+      this._alarmScheduled = false;
+      this.scheduleBackgroundFlush();
+    }
+  }
+
+  private enqueueBackgroundFanout(
+    broadcastBatch: ServerBatch,
+    subHashesBySeq: Record<number, number[]>,
+  ): void {
+    const task = this._fanoutQueue
+      .catch(() => {})
+      .then(async () => {
+        await Promise.all(
+          this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch, subHashesBySeq)),
+        );
+      });
+    this._fanoutQueue = task.catch(() => {});
+    this._waitUntil?.(task);
+  }
+
+  /**
+   * Persist WAL rows, dedup entries, and updated manifest in one synchronous SQLite
+   * transaction using multi-row INSERTs chunked to Cloudflare's 100-param limit.
+   */
+  private persistBatchToSql(
+    walRows: Array<{ seq: number; clientEventId: string; opJson: string }>,
+    dedupRows: Array<{ clientEventId: string; seq: number }>,
+  ): void {
+    const sql = this._sql;
+    if (!sql) return;
+
+    const run = () => {
+      // 3 params per row -> max 33 rows = 99 bound params (< 100 DO SQLite limit).
+      const WAL_CHUNK = 33;
+      for (let i = 0; i < walRows.length; i += WAL_CHUNK) {
+        const slice = walRows.slice(i, i + WAL_CHUNK);
+        const placeholders = slice.map(() => "(?, ?, ?)").join(", ");
+        const params: unknown[] = [];
+        for (const r of slice) {
+          params.push(r.seq, r.clientEventId, r.opJson);
+        }
+        sql.exec(
+          `INSERT INTO sb_wal (seq, client_event_id, op_json) VALUES ${placeholders}`,
+          ...params,
+        );
+      }
+
+      // 2 params per row -> max 50 rows = 100 bound params (<= 100 DO SQLite limit).
+      const DEDUP_CHUNK = 50;
+      for (let i = 0; i < dedupRows.length; i += DEDUP_CHUNK) {
+        const slice = dedupRows.slice(i, i + DEDUP_CHUNK);
+        const placeholders = slice.map(() => "(?, ?)").join(", ");
+        const params: unknown[] = [];
+        for (const r of slice) {
+          params.push(r.clientEventId, r.seq);
+        }
+        sql.exec(
+          `INSERT OR IGNORE INTO sb_dedup (client_event_id, seq) VALUES ${placeholders}`,
+          ...params,
+        );
+      }
+
+      this.persistManifestToSql();
+    };
+
+    if (sql.transactionSync) {
+      sql.transactionSync(run);
+    } else {
+      run();
+    }
   }
 
   private consumeRateToken(userId: string): boolean {
@@ -524,18 +740,44 @@ export class WorkspaceSequencer {
   /**
    * Flush dirty hot rows into an immutable L0 segment in R2, write updated
    * `manifest.json` to R2 + DO SQLite, and trim the hot WAL so DO storage stays small.
+   *
+   * Double-buffered & concurrency-safe: commits arriving while R2 `put` is in flight
+   * accumulate into a fresh dirty set and WAL tail above `flushUpToSeq` without blocking
+   * or losing writes.
    */
   async flushL0ToR2(): Promise<SegmentMeta | null> {
+    if (this._flushInFlight) {
+      await this._flushInFlight;
+      if (this._dirtyKeys.size === 0) return null;
+    }
+
+    const run = this.performFlushL0ToR2();
+    this._flushInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this._flushInFlight === run) {
+        this._flushInFlight = null;
+      }
+    }
+  }
+
+  private async performFlushL0ToR2(): Promise<SegmentMeta | null> {
     const startMs = Date.now();
     await this.ensureInitialized();
     if (this._dirtyKeys.size === 0) return null;
+
+    // Double-buffer snapshot BEFORE any async I/O so concurrent commits remain intact.
+    const flushUpToSeq = this._manifest.headSeq;
+    const snapshotKeys = new Set(this._dirtyKeys);
+    this._dirtyKeys.clear();
 
     const rows: Array<{ key: RowKey; row: RowState }> = [];
     const syncGroupSet = new Set<string>();
     let minSeq = Number.MAX_SAFE_INTEGER;
     let maxSeq = 0;
 
-    for (const compound of this._dirtyKeys) {
+    for (const compound of snapshotKeys) {
       const [model, id] = compound.split("\x1f") as [string, string];
       const rawRow = this._engine.get(model, id);
       if (!rawRow) continue;
@@ -551,22 +793,28 @@ export class WorkspaceSequencer {
       a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
     );
 
-    const segId = `seg-l0-${String(this._nextSegmentNum++).padStart(6, "0")}-s${this._manifest.headSeq}`;
+    const segId = `seg-l0-${String(this._nextSegmentNum++).padStart(6, "0")}-s${flushUpToSeq}`;
     const bytes = this._codec.buildSegment(this.schema, rows, segId, 0, this.schemaVersion);
     const r2Key = this.segmentR2Key(segId);
 
-    await this._r2.put(r2Key, bytes, {
-      httpMetadata: {
-        contentType: "application/octet-stream",
-        cacheControl: "public, max-age=31536000, immutable",
-      },
-    });
+    try {
+      await this._r2.put(r2Key, bytes, {
+        httpMetadata: {
+          contentType: "application/octet-stream",
+          cacheControl: "public, max-age=31536000, immutable",
+        },
+      });
+    } catch (err) {
+      // Restore dirty keys on transient R2 failure so the next flush retries them.
+      for (const k of snapshotKeys) this._dirtyKeys.add(k);
+      throw err;
+    }
 
     const meta: SegmentMeta = {
       id: segId,
       level: 0,
-      minSeq: minSeq === Number.MAX_SAFE_INTEGER ? this._manifest.headSeq : minSeq,
-      maxSeq: maxSeq || this._manifest.headSeq,
+      minSeq: minSeq === Number.MAX_SAFE_INTEGER ? flushUpToSeq : minSeq,
+      maxSeq: maxSeq || flushUpToSeq,
       byteSize: bytes.byteLength,
       rowCount: rows.length,
       syncGroups: Array.from(syncGroupSet),
@@ -574,25 +822,39 @@ export class WorkspaceSequencer {
     };
 
     this._manifest.generation += 1;
-    this._manifest.flushedSeq = this._manifest.headSeq;
+    this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, flushUpToSeq);
     this._manifest.schemaVersion = this.schemaVersion;
     this._manifest.segments.push(meta);
-    this._dirtyKeys.clear();
-    this._wal = this._wal.filter((e) => e.seq > this._manifest.flushedSeq);
+    this._wal = this._wal.filter((e) => e.seq > flushUpToSeq);
 
     if (this._sql) {
-      this._sql.exec("DELETE FROM sb_wal WHERE seq <= ?", this._manifest.flushedSeq);
+      const sql = this._sql;
+      const commitSql = () => {
+        sql.exec("DELETE FROM sb_wal WHERE seq <= ?", flushUpToSeq);
+        this.persistManifestToSql();
+      };
+      if (sql.transactionSync) {
+        sql.transactionSync(commitSql);
+      } else {
+        commitSql();
+      }
     }
-    this.persistManifestToSql();
     await this.publishManifestToR2();
 
     this._onMetric?.({
       type: "flush_l0",
       workspaceId: this.workspaceId,
+      partitionId: this.partitionId,
       durationMs: Date.now() - startMs,
       count: rows.length,
       bytes: bytes.byteLength,
     });
+
+    // If new writes crossed the threshold while we were uploading, chain another flush in background mode.
+    if (this._flushMode === "background" && this._wal.length >= this._flushThreshold) {
+      const followUp = Promise.resolve().then(() => this.flushL0ToR2()).catch(() => null);
+      this._waitUntil?.(followUp);
+    }
 
     return meta;
   }
@@ -645,11 +907,20 @@ export class WorkspaceSequencer {
     options?: { limit?: number },
   ): Promise<ServerBatch> {
     await this.ensureInitialized();
+    const partitionFields = this.partitionId
+      ? {
+          partitionId: this.partitionId,
+          partitionSeqs: { [this.partitionId]: this._manifest.headSeq },
+        }
+      : {};
+
     if (afterSeq > 0 && afterSeq < this._manifest.flushedSeq && this._manifest.headSeq > afterSeq) {
       return {
         events: [],
         rejected: [],
         headSeq: this._manifest.headSeq,
+        ...partitionFields,
+        ...(this.partitionId ? { rebootstrapPartitions: [this.partitionId] } : {}),
         rebootstrapRequired: true,
         hasMore: false,
       };
@@ -670,6 +941,7 @@ export class WorkspaceSequencer {
       events,
       rejected: [],
       headSeq: this._manifest.headSeq,
+      ...partitionFields,
       rebootstrapRequired: false,
       hasMore,
     };
@@ -693,12 +965,23 @@ export class WorkspaceSequencer {
     return out;
   }
 
+  /** Look up one authoritative row directly (used by partition migration handoffs). */
+  getAuthoritativeRow(model: string, id: string): RowState | null {
+    return this._engine.get(model, id);
+  }
+
+  r2Prefix(): string {
+    return this.partitionId
+      ? `workspaces/${this.workspaceId}/partitions/${encodeURIComponent(this.partitionId)}`
+      : `workspaces/${this.workspaceId}`;
+  }
+
   segmentR2Key(segId: string): string {
-    return `workspaces/${this.workspaceId}/segments/${segId}.sbseg`;
+    return `${this.r2Prefix()}/segments/${segId}.sbseg`;
   }
 
   manifestR2Key(): string {
-    return `workspaces/${this.workspaceId}/manifest.json`;
+    return `${this.r2Prefix()}/manifest.json`;
   }
 
   private persistManifestToSql(): void {

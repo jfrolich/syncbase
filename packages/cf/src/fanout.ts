@@ -1,13 +1,25 @@
 import {
   type AwarenessFrame,
+  type CommittedEvent,
+  type CrdtRelayFrame,
+  MemoryLocalEngine,
+  type PartitionCursorMap,
   type PendingMutation,
+  type RowKey,
+  type RowState,
+  type SchemaDescriptor,
   type ServerBatch,
   decodeWire,
   encodeWire,
   isSyncbaseBinary,
 } from "@syncbase/client";
 import type { DurableObjectStateLike, HibernatableWebSocket } from "./bindings.ts";
-import type { FanoutTarget } from "./sequencer.ts";
+import {
+  type CrdtCoalescerOptions,
+  type CrdtCoalescerStats,
+  DocumentCrdtCoalescer,
+} from "./crdt-coalescer.ts";
+import type { CommitBatchEntry, FanoutTarget } from "./sequencer.ts";
 
 export interface SocketAttachment {
   clientId: string;
@@ -16,32 +28,81 @@ export interface SocketAttachment {
   subscriptions: number[];
   /** True when the client speaks compact `SBW1` binary WebSocket frames. */
   binary?: boolean;
-  /** Client schema version declared in the `hello` handshake. */
+  /** Client schema version declared in the `hello` handshake or WS query string. */
   schemaVersion?: number;
 }
 
 export interface SequencerRpcClient {
-  commitBatch(params: {
-    userId: string;
-    syncGroups: string[];
-    mutations: PendingMutation[];
-    clientSchemaVersion?: number;
-  }): Promise<ServerBatch>;
+  commitBatch(params: CommitBatchEntry): Promise<ServerBatch>;
+  /**
+   * Optional multi-user coalesced commit RPC. When implemented (e.g. by
+   * `WorkspaceSequencer` or `PartitionedWorkspaceSequencer`), `WorkspaceFanout`
+   * collapses concurrent writes from ALL active users into a single Sequencer RPC.
+   */
+  commitMultiUserBatch?(entries: CommitBatchEntry[]): Promise<ServerBatch>;
+}
+
+export interface FanoutCrdtCoalescingOptions extends CrdtCoalescerOptions {
+  /**
+   * Relay raw CRDT deltas immediately to peer sockets on this Fan-out DO for 0 ms
+   * collaborative typing before the coalesced delta commits on the Sequencer (default: true).
+   */
+  relayPeersImmediately?: boolean;
 }
 
 export interface WorkspaceFanoutOptions {
+  /**
+   * Optional adaptive linger window (ms) under sustained load:
+   * - When idle, the first write still flushes immediately (0 ms added latency).
+   * - Once busy, subsequent batches may linger up to `adaptiveLingerMs` (or until
+   *   `maxBatchMutations` is reached) to gather more concurrent users into one RPC.
+   * Default: 0 (immediate pipelined coalescing while RPC is in flight).
+   */
+  adaptiveLingerMs?: number;
+  /** Flush the write queue early when queued mutations reach this count (default: 500). */
+  maxBatchMutations?: number;
+  /** Maximum committed events retained in the Fan-out hot-tail ring buffer (default: 2000). */
+  hotTailMaxEvents?: number;
+  /** Optional schema enabling Fan-out hot-row mirroring for offloaded bootstrap/partial reads. */
+  schema?: SchemaDescriptor;
+  /** Optional pre-Sequencer CRDT delta coalescing + immediate peer relay. */
+  crdtCoalescing?: FanoutCrdtCoalescingOptions;
   /** Server schema version advertised during WebSocket handshake (default: 1). */
   schemaVersion?: number;
   /** Minimum client schema version permitted on WebSockets (default: 1). */
   minClientSchemaVersion?: number;
 }
 
+export interface FanoutDeltaLookupResult {
+  hit: boolean;
+  batch?: ServerBatch;
+}
+
+export interface FanoutHotRowsLookupResult {
+  warm: boolean;
+  rows: Array<{ key: RowKey; row: RowState }>;
+}
+
+interface HttpWaiter {
+  eventIds: Set<string>;
+  resolve: (batch: ServerBatch) => void;
+  reject: (err: unknown) => void;
+}
+
 interface BufferedWrite {
-  socket: HibernatableWebSocket;
+  socket?: HibernatableWebSocket;
+  ownersByEventId?: Map<string, HibernatableWebSocket>;
+  httpWaiter?: HttpWaiter;
   userId: string;
   syncGroups: string[];
   mutations: PendingMutation[];
   clientSchemaVersion?: number;
+}
+
+interface HotTailStream {
+  coveredFromSeq: number;
+  headSeq: number;
+  events: CommittedEvent[];
 }
 
 /**
@@ -50,23 +111,41 @@ interface BufferedWrite {
  * Responsibilities:
  * 1. Filters incoming delta batches from Sequencer by each socket's `syncGroups`
  *    and active FNV-1a 30-bit `subscriptions`.
- * 2. Relays ephemeral awareness frames (rich-text cursors, selections, typing)
+ * 2. Relays ephemeral awareness frames (and optional immediate `crdtRelay` deltas)
  *    between sockets without touching the Sequencer or WAL.
- * 3. Adaptive write batching: forwards mutations immediately when idle (0 ms added
- *    latency) and coalesces concurrent writes arriving while an RPC is in flight
- *    into a single batched Sequencer RPC (multiplying effective throughput >10x).
+ * 3. Cross-user adaptive write batching: forwards mutations immediately when idle
+ *    (0 ms added latency) and coalesces concurrent writes across ALL active users
+ *    (both WebSocket & HTTP `submitMutations`) into a single `commitMultiUserBatch` RPC.
+ * 4. Optional pre-Sequencer CRDT coalescing collapsing typing bursts 10–100x.
+ * 5. Hot-tail delta & hot-row mirror offloading `/sync/delta` and hot overlays from
+ *    the Sequencer DO.
  */
 export class WorkspaceFanout implements FanoutTarget {
   private readonly _ctx: DurableObjectStateLike;
   private readonly _sequencer: SequencerRpcClient;
   private readonly _sockets = new Set<HibernatableWebSocket>();
+  private readonly _adaptiveLingerMs: number;
+  private readonly _maxBatchMutations: number;
+  private readonly _hotTailMaxEvents: number;
+  private readonly _relayCrdtImmediately: boolean;
   private readonly _schemaVersion: number;
   private readonly _minClientSchemaVersion: number;
+  private readonly _crdtCoalescer?: DocumentCrdtCoalescer<HibernatableWebSocket>;
+  private readonly _hotRowEngine?: MemoryLocalEngine;
 
   private _inFlight = false;
+  private _lingerTimer: ReturnType<typeof setTimeout> | null = null;
   private _writeQueue: BufferedWrite[] = [];
+  private _queuedMutationCount = 0;
+
+  // Hot-tail mirror keyed by partitionId (or "" for single-sequencer workspaces).
+  private readonly _hotStreams = new Map<string, HotTailStream>();
+  private _hotRowMirrorWarm = false;
+
   /** Metric: total RPCs sent to Sequencer (useful for verifying batch coalescing). */
   public sequencerRpcCount = 0;
+  /** Metric: total mutations forwarded through the cross-user write queue. */
+  public coalescedMutationCount = 0;
 
   constructor(
     ctx: DurableObjectStateLike,
@@ -75,11 +154,38 @@ export class WorkspaceFanout implements FanoutTarget {
   ) {
     this._ctx = ctx;
     this._sequencer = sequencer;
+    this._adaptiveLingerMs = Math.max(0, options?.adaptiveLingerMs ?? 0);
+    this._maxBatchMutations = Math.max(1, options?.maxBatchMutations ?? 500);
+    this._hotTailMaxEvents = Math.max(0, options?.hotTailMaxEvents ?? 2000);
+    this._relayCrdtImmediately = options?.crdtCoalescing?.relayPeersImmediately ?? true;
     this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
     this._minClientSchemaVersion = Math.max(
       1,
       Math.min(this._schemaVersion, options?.minClientSchemaVersion ?? 1),
     );
+
+    if (options?.schema) {
+      this._hotRowEngine = new MemoryLocalEngine(options.schema);
+    }
+
+    if (options?.crdtCoalescing) {
+      this._crdtCoalescer = new DocumentCrdtCoalescer<HibernatableWebSocket>(
+        options.crdtCoalescing,
+        async (commit) => {
+          this.enqueueWrite({
+            ownersByEventId: commit.ownersByEventId,
+            userId: commit.userId,
+            syncGroups: commit.syncGroups,
+            mutations: [commit.mutation],
+          });
+          await this.schedulePump();
+        },
+      );
+    }
+  }
+
+  get crdtStats(): CrdtCoalescerStats | null {
+    return this._crdtCoalescer ? this._crdtCoalescer.stats : null;
   }
 
   acceptClient(ws: HibernatableWebSocket, initialAttachment: SocketAttachment): void {
@@ -90,6 +196,33 @@ export class WorkspaceFanout implements FanoutTarget {
 
   onWebSocketClose(ws: HibernatableWebSocket): void {
     this._sockets.delete(ws);
+  }
+
+  /**
+   * Submit mutations from an HTTP endpoint (`/sync/mutate`) through this Fan-out DO's
+   * cross-user coalescing write queue so HTTP writes benefit from batching too.
+   */
+  submitMutations(params: CommitBatchEntry): Promise<ServerBatch> {
+    if (params.mutations.length === 0) {
+      return Promise.resolve({ events: [], rejected: [], headSeq: this.currentHeadSeq() });
+    }
+    return new Promise<ServerBatch>((resolve, reject) => {
+      const eventIds = new Set<string>();
+      for (const m of params.mutations) {
+        eventIds.add(m.clientEventId);
+        if (m.coalescedClientEventIds) {
+          for (const cid of m.coalescedClientEventIds) eventIds.add(cid);
+        }
+      }
+      this.enqueueWrite({
+        httpWaiter: { eventIds, resolve, reject },
+        userId: params.userId,
+        syncGroups: params.syncGroups,
+        mutations: params.mutations,
+        clientSchemaVersion: params.clientSchemaVersion,
+      });
+      void this.schedulePump();
+    });
   }
 
   async onWebSocketMessage(
@@ -151,8 +284,7 @@ export class WorkspaceFanout implements FanoutTarget {
         msg.frame.payload instanceof Uint8Array
           ? msg.frame.payload
           : new Uint8Array(msg.frame.payload);
-      const binaryFrame: Uint8Array | null = null;
-      let cachedBin: Uint8Array | null = binaryFrame;
+      let cachedBin: Uint8Array | null = null;
       let cachedJson: string | null = null;
 
       for (const peer of this.allSockets()) {
@@ -181,21 +313,72 @@ export class WorkspaceFanout implements FanoutTarget {
     }
 
     if (msg.type === "mutate") {
-      const mutations = msg.mutations.map((m) => {
+      const normalized = msg.mutations.map((m) => {
         if (m.op?.op === "crdtUpdate" && !(m.op.update instanceof Uint8Array)) {
           return { ...m, op: { ...m.op, update: new Uint8Array(m.op.update) } };
         }
         return m;
       });
-      this._writeQueue.push({
-        socket: ws,
-        userId: att.userId,
-        syncGroups: att.syncGroups,
-        mutations,
-        clientSchemaVersion: att.schemaVersion,
-      });
+
+      const directMutations: PendingMutation[] = [];
+      for (const mut of normalized) {
+        if (
+          this._crdtCoalescer &&
+          mut.op.op === "crdtUpdate" &&
+          this._crdtCoalescer.canCoalesce(mut.op)
+        ) {
+          if (this._relayCrdtImmediately) {
+            this.relayCrdtToPeers(ws, att, {
+              model: mut.op.model,
+              id: mut.op.id,
+              field: mut.op.field,
+              update: mut.op.update,
+              clientId: att.clientId,
+              userId: att.userId,
+              syncGroups: mut.op.syncGroups,
+              timestampMs: Date.now(),
+            });
+          }
+          this._crdtCoalescer.enqueue({
+            userId: att.userId,
+            syncGroups: att.syncGroups,
+            mutation: mut,
+            owner: ws,
+          });
+        } else {
+          directMutations.push(mut);
+        }
+      }
+
+      if (directMutations.length > 0) {
+        this.enqueueWrite({
+          socket: ws,
+          userId: att.userId,
+          syncGroups: att.syncGroups,
+          mutations: directMutations,
+          clientSchemaVersion: att.schemaVersion,
+        });
+        await this.schedulePump();
+      }
+    }
+  }
+
+  /** Flush any buffered CRDT deltas immediately into the Sequencer write queue and await commit. */
+  async flushCrdtBuffers(): Promise<void> {
+    if (!this._crdtCoalescer) return;
+    await this._crdtCoalescer.flushAll();
+    if (this._writeQueue.length > 0) {
       await this.pumpWriteQueue();
     }
+  }
+
+  /** Cancel timers (adaptive linger & CRDT flush timers) cleanly. */
+  dispose(): void {
+    if (this._lingerTimer) {
+      clearTimeout(this._lingerTimer);
+      this._lingerTimer = null;
+    }
+    this._crdtCoalescer?.dispose();
   }
 
   /**
@@ -226,6 +409,8 @@ export class WorkspaceFanout implements FanoutTarget {
     batch: ServerBatch,
     eventSubHashes: Record<number, number[]>,
   ): Promise<void> {
+    await this.recordHotTail(batch);
+
     for (const ws of this.allSockets()) {
       const att = this.readAttachment(ws);
       const allowedGroups = new Set(att.syncGroups);
@@ -247,25 +432,22 @@ export class WorkspaceFanout implements FanoutTarget {
       });
 
       if (matching.length > 0) {
+        const outBatch: ServerBatch = {
+          events: matching,
+          rejected: [],
+          headSeq: batch.headSeq,
+          ...(batch.partitionId ? { partitionId: batch.partitionId } : {}),
+          ...(batch.partitionSeqs ? { partitionSeqs: batch.partitionSeqs } : {}),
+        };
         if (att.binary) {
-          ws.send(
-            encodeWire({
-              type: "delta",
-              batch: {
-                events: matching,
-                rejected: [],
-                headSeq: batch.headSeq,
-              },
-            }),
-          );
+          ws.send(encodeWire({ type: "delta", batch: outBatch }));
         } else {
           ws.send(
             JSON.stringify({
               type: "delta",
               batch: {
+                ...outBatch,
                 events: matching.map(serializeCommittedEvent),
-                rejected: [],
-                headSeq: batch.headSeq,
               },
             }),
           );
@@ -275,33 +457,269 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 
   /**
-   * Adaptive pipelined group commit:
+   * Serve `/sync/delta` directly from this Fan-out DO's hot-tail mirror without
+   * hitting the Sequencer DO whenever the requested cursor falls within the
+   * mirrored ring buffer. Returns `{ hit: false }` when cold or evicted so the
+   * Edge Worker can fall back cleanly to the Sequencer.
+   */
+  readDelta(
+    afterSeq: number,
+    syncGroups: string[],
+    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+  ): FanoutDeltaLookupResult {
+    if (this._hotTailMaxEvents === 0 || this._hotStreams.size === 0) {
+      return { hit: false };
+    }
+
+    const allowed = new Set(syncGroups);
+
+    if (options?.partitionSeqs && Object.keys(options.partitionSeqs).length > 0) {
+      const mergedEvents: CommittedEvent[] = [];
+      const outPartitionSeqs: PartitionCursorMap = {};
+      let maxHead = 0;
+
+      for (const [pid, cursor] of Object.entries(options.partitionSeqs)) {
+        const stream = this._hotStreams.get(pid);
+        if (!stream || cursor < stream.coveredFromSeq) {
+          return { hit: false };
+        }
+        outPartitionSeqs[pid] = stream.headSeq;
+        if (stream.headSeq > maxHead) maxHead = stream.headSeq;
+        for (const ev of stream.events) {
+          if (ev.seq <= cursor) continue;
+          const groups =
+            "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
+          if (groups.length === 0 || groups.some((g) => allowed.has(g))) {
+            mergedEvents.push(ev);
+          }
+        }
+      }
+
+      const limit = options.limit ?? 0;
+      const hasMore = limit > 0 && mergedEvents.length > limit;
+      return {
+        hit: true,
+        batch: {
+          events: hasMore ? mergedEvents.slice(0, limit) : mergedEvents,
+          rejected: [],
+          headSeq: maxHead,
+          partitionSeqs: outPartitionSeqs,
+          rebootstrapRequired: false,
+          hasMore,
+        },
+      };
+    }
+
+    const stream = this._hotStreams.get("");
+    if (!stream || afterSeq < stream.coveredFromSeq) {
+      return { hit: false };
+    }
+
+    const matching = stream.events.filter((ev) => {
+      if (ev.seq <= afterSeq) return false;
+      const groups =
+        "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
+      if (groups.length === 0) return true;
+      return groups.some((g) => allowed.has(g));
+    });
+
+    const limit = options?.limit ?? 0;
+    const hasMore = limit > 0 && matching.length > limit;
+    return {
+      hit: true,
+      batch: {
+        events: hasMore ? matching.slice(0, limit) : matching,
+        rejected: [],
+        headSeq: stream.headSeq,
+        rebootstrapRequired: false,
+        hasMore,
+      },
+    };
+  }
+
+  /**
+   * Serve hot rows mirrored on this Fan-out DO (when configured with `schema`) so
+   * `/sync/bootstrap` and `/sync/partial` can avoid hitting the Sequencer DO.
+   */
+  readHotRows(syncGroups: string[], model?: string): FanoutHotRowsLookupResult {
+    if (!this._hotRowEngine || !this._hotRowMirrorWarm) {
+      return { warm: false, rows: [] };
+    }
+    const allowed = new Set(syncGroups);
+    const models = model ? [model] : Object.keys(this._hotRowEngine.schema.models);
+    const rows: Array<{ key: RowKey; row: RowState }> = [];
+    for (const m of models) {
+      for (const item of this._hotRowEngine.scanModel(m)) {
+        if (
+          item.row.syncGroups.length === 0 ||
+          item.row.syncGroups.some((g) => allowed.has(g))
+        ) {
+          rows.push(item);
+        }
+      }
+    }
+    return { warm: true, rows };
+  }
+
+  /**
+   * Seed the hot-tail mirror (e.g. after Fan-out DO wake) so offloaded delta reads
+   * can serve immediately from `coveredFromSeq`.
+   */
+  seedHotTail(coveredFromSeq: number, partitionId = ""): void {
+    const existing = this._hotStreams.get(partitionId);
+    if (!existing) {
+      this._hotStreams.set(partitionId, {
+        coveredFromSeq,
+        headSeq: coveredFromSeq,
+        events: [],
+      });
+    }
+  }
+
+  private async recordHotTail(batch: ServerBatch): Promise<void> {
+    if (this._hotTailMaxEvents > 0) {
+      const grouped = new Map<string, CommittedEvent[]>();
+      for (const ev of batch.events) {
+        const pid = ev.partitionId ?? batch.partitionId ?? "";
+        let list = grouped.get(pid);
+        if (!list) {
+          list = [];
+          grouped.set(pid, list);
+        }
+        list.push(ev);
+      }
+
+      if (grouped.size === 0 && batch.headSeq > 0) {
+        const pid = batch.partitionId ?? "";
+        grouped.set(pid, []);
+      }
+
+      for (const [pid, events] of grouped) {
+        let stream = this._hotStreams.get(pid);
+        if (!stream) {
+          const minEvSeq = events.length > 0 ? events[0]!.seq : batch.headSeq;
+          stream = {
+            coveredFromSeq: Math.max(0, minEvSeq - 1),
+            headSeq: Math.max(0, minEvSeq - 1),
+            events: [],
+          };
+          this._hotStreams.set(pid, stream);
+        }
+        for (const ev of events) {
+          if (ev.seq > stream.headSeq) {
+            stream.events.push(ev);
+            stream.headSeq = ev.seq;
+          }
+        }
+        const batchHead =
+          (pid && batch.partitionSeqs?.[pid]) || (pid === (batch.partitionId ?? "") ? batch.headSeq : 0);
+        if (batchHead > stream.headSeq) {
+          stream.headSeq = batchHead;
+        }
+        if (stream.events.length > this._hotTailMaxEvents) {
+          const dropCount = stream.events.length - this._hotTailMaxEvents;
+          const dropped = stream.events.splice(0, dropCount);
+          const lastDropped = dropped[dropped.length - 1];
+          if (lastDropped && lastDropped.seq > stream.coveredFromSeq) {
+            stream.coveredFromSeq = lastDropped.seq;
+          }
+        }
+      }
+    }
+
+    if (this._hotRowEngine && batch.events.length > 0) {
+      await this._hotRowEngine.applyServerBatch(batch);
+      this._hotRowMirrorWarm = true;
+    }
+  }
+
+  private relayCrdtToPeers(
+    sender: HibernatableWebSocket,
+    senderAtt: SocketAttachment,
+    frame: CrdtRelayFrame,
+  ): void {
+    const groups = new Set(frame.syncGroups?.length ? frame.syncGroups : senderAtt.syncGroups);
+    let cachedBin: Uint8Array | null = null;
+    let cachedJson: string | null = null;
+
+    for (const peer of this.allSockets()) {
+      if (peer === sender) continue;
+      const peerAtt = this.readAttachment(peer);
+      if (groups.size > 0 && !peerAtt.syncGroups.some((g) => groups.has(g))) {
+        continue;
+      }
+      if (peerAtt.binary) {
+        cachedBin ??= encodeWire({ type: "crdtRelay", frame });
+        peer.send(cachedBin);
+      } else {
+        cachedJson ??= JSON.stringify({
+          type: "crdtRelay",
+          frame: { ...frame, update: Array.from(frame.update) },
+        });
+        peer.send(cachedJson);
+      }
+    }
+  }
+
+  private enqueueWrite(item: BufferedWrite): void {
+    this._writeQueue.push(item);
+    this._queuedMutationCount += item.mutations.length;
+  }
+
+  private async schedulePump(): Promise<void> {
+    if (this._inFlight) {
+      return;
+    }
+    if (this._lingerTimer) {
+      if (this._queuedMutationCount >= this._maxBatchMutations) {
+        clearTimeout(this._lingerTimer);
+        this._lingerTimer = null;
+        await this.pumpWriteQueue();
+      }
+      return;
+    }
+    await this.pumpWriteQueue();
+  }
+
+  /**
+   * Cross-user adaptive pipelined group commit:
    * - Idle: flushes immediately (0 ms delay).
-   * - Busy: any writes arriving while an RPC is in flight coalesce into the next
-   *   single Sequencer RPC grouped by caller identity.
+   * - Busy: any writes arriving from ANY user while an RPC is in flight (and optionally
+   *   during `adaptiveLingerMs`) coalesce into ONE `commitMultiUserBatch` Sequencer RPC.
    */
   private async pumpWriteQueue(): Promise<void> {
     if (this._inFlight) return;
     this._inFlight = true;
     try {
+      let batchesSentThisBurst = 0;
       while (this._writeQueue.length > 0) {
-        const pending = this._writeQueue.splice(0, this._writeQueue.length);
+        // Under sustained load, optionally linger briefly to gather more concurrent users
+        // while keeping the very first write of an idle burst at 0 ms latency.
+        if (
+          batchesSentThisBurst > 0 &&
+          this._adaptiveLingerMs > 0 &&
+          this._queuedMutationCount < this._maxBatchMutations
+        ) {
+          await new Promise<void>((resolve) => {
+            this._lingerTimer = setTimeout(() => {
+              this._lingerTimer = null;
+              resolve();
+            }, this._adaptiveLingerMs);
+          });
+        }
 
-        // Coalesce entries sharing the same userId + clientSchemaVersion into one RPC batch.
-        const byUser = new Map<
-          string,
-          {
-            userId: string;
-            syncGroups: string[];
-            mutations: PendingMutation[];
-            clientSchemaVersion?: number;
-            ownerByEventId: Map<string, HibernatableWebSocket>;
-          }
-        >();
+        const pending = this._writeQueue.splice(0, this._writeQueue.length);
+        this._queuedMutationCount = 0;
+
+        // Group mutations by caller identity while preserving per-event ownership across ALL users.
+        const byUser = new Map<string, CommitBatchEntry>();
+        const ownerByEventId = new Map<string, HibernatableWebSocket>();
+        const waiters: HttpWaiter[] = [];
 
         for (const item of pending) {
-          const gk = `${item.userId}\x1f${item.clientSchemaVersion ?? ""}`;
-          let group = byUser.get(gk);
+          if (item.httpWaiter) waiters.push(item.httpWaiter);
+          const groupKey = `${item.userId}\x1f${item.clientSchemaVersion ?? ""}\x1f${[...item.syncGroups].sort().join(",")}`;
+          let group = byUser.get(groupKey);
           if (!group) {
             group = {
               userId: item.userId,
@@ -310,46 +728,116 @@ export class WorkspaceFanout implements FanoutTarget {
               ...(item.clientSchemaVersion !== undefined
                 ? { clientSchemaVersion: item.clientSchemaVersion }
                 : {}),
-              ownerByEventId: new Map(),
             };
-            byUser.set(gk, group);
+            byUser.set(groupKey, group);
           }
           for (const m of item.mutations) {
             group.mutations.push(m);
-            group.ownerByEventId.set(m.clientEventId, item.socket);
+            this.coalescedMutationCount++;
+            const allIds = m.coalescedClientEventIds?.length
+              ? [m.clientEventId, ...m.coalescedClientEventIds]
+              : [m.clientEventId];
+            for (const cid of allIds) {
+              const owner = item.ownersByEventId?.get(cid) ?? item.socket;
+              if (owner) ownerByEventId.set(cid, owner);
+            }
           }
         }
 
-        for (const group of byUser.values()) {
-          this.sequencerRpcCount++;
-          const res = await this._sequencer.commitBatch({
-            userId: group.userId,
-            syncGroups: group.syncGroups,
-            mutations: group.mutations,
-            ...(group.clientSchemaVersion !== undefined
-              ? { clientSchemaVersion: group.clientSchemaVersion }
-              : {}),
-          });
-          // Route any per-event rejections directly to the originating socket.
-          for (const rej of res.rejected) {
-            const owner = group.ownerByEventId.get(rej.clientEventId);
-            if (!owner) continue;
-            const ownerAtt = this.readAttachment(owner);
-            const payload = {
-              type: "delta",
-              batch: {
-                events: [],
-                rejected: [rej],
-                headSeq: res.headSeq,
+        const entries = Array.from(byUser.values());
+        batchesSentThisBurst++;
+
+        try {
+          if (this._sequencer.commitMultiUserBatch) {
+            // Single cross-user RPC for ALL active users on this Fan-out shard!
+            this.sequencerRpcCount++;
+            const res = await this._sequencer.commitMultiUserBatch(entries);
+            this.routeBatchResults(res, ownerByEventId, waiters);
+          } else {
+            // Fallback for legacy single-user sequencer clients.
+            const combinedEvents: CommittedEvent[] = [];
+            const combinedRejected: ServerBatch["rejected"] = [];
+            let headSeq = 0;
+            const partitionSeqs: PartitionCursorMap = {};
+
+            for (const entry of entries) {
+              this.sequencerRpcCount++;
+              const res = await this._sequencer.commitBatch(entry);
+              combinedEvents.push(...res.events);
+              combinedRejected.push(...res.rejected);
+              if (res.headSeq > headSeq) headSeq = res.headSeq;
+              if (res.partitionSeqs) {
+                Object.assign(partitionSeqs, res.partitionSeqs);
+              }
+            }
+
+            this.routeBatchResults(
+              {
+                events: combinedEvents,
+                rejected: combinedRejected,
+                headSeq,
+                ...(Object.keys(partitionSeqs).length > 0 ? { partitionSeqs } : {}),
               },
-            };
-            owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload));
+              ownerByEventId,
+              waiters,
+            );
           }
+        } catch (err) {
+          for (const w of waiters) w.reject(err);
+          throw err;
         }
       }
     } finally {
       this._inFlight = false;
     }
+  }
+
+  private routeBatchResults(
+    res: ServerBatch,
+    ownerByEventId: Map<string, HibernatableWebSocket>,
+    waiters: HttpWaiter[],
+  ): void {
+    // Route per-event rejections directly to originating WebSocket clients.
+    for (const rej of res.rejected) {
+      const owner = ownerByEventId.get(rej.clientEventId);
+      if (!owner) continue;
+      const ownerAtt = this.readAttachment(owner);
+      const payload = {
+        type: "delta",
+        batch: {
+          events: [],
+          rejected: [rej],
+          headSeq: res.headSeq,
+          ...(res.partitionSeqs ? { partitionSeqs: res.partitionSeqs } : {}),
+        },
+      };
+      owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload));
+    }
+
+    // Resolve any HTTP `/sync/mutate` callers waiting on their slice of the coalesced batch.
+    for (const w of waiters) {
+      const matchedEvents = res.events.filter(
+        (ev) =>
+          (ev.clientEventId && w.eventIds.has(ev.clientEventId)) ||
+          Boolean(ev.coalescedClientEventIds?.some((cid) => w.eventIds.has(cid))),
+      );
+      const matchedRejected = res.rejected.filter((r) => w.eventIds.has(r.clientEventId));
+      w.resolve({
+        events: matchedEvents,
+        rejected: matchedRejected,
+        headSeq: res.headSeq,
+        ...(res.partitionId ? { partitionId: res.partitionId } : {}),
+        ...(res.partitionSeqs ? { partitionSeqs: res.partitionSeqs } : {}),
+      });
+    }
+  }
+
+  private currentHeadSeq(): number {
+    let max = 0;
+    for (const s of this._hotStreams.values()) {
+      if (s.headSeq > max) max = s.headSeq;
+    }
+    return max;
   }
 
   private allSockets(): HibernatableWebSocket[] {
