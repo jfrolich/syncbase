@@ -430,6 +430,7 @@ fn acknowledged_commits_survive_any_following_crash() {
 fn reset_confirmed_state_is_crash_atomic() {
     let prepare = |disk: &Disk| -> State {
         let (mut e, _) = disk.open(None);
+        e.set_schema_version(2).unwrap();
         e.commit_authoritative(None, put("s1", "seg", "g:eng")).unwrap();
         e.flush_l0().unwrap();
         e.commit_authoritative(None, put("w1", "wal", "g:eng")).unwrap();
@@ -458,6 +459,14 @@ fn reset_confirmed_state_is_crash_atomic() {
             assert!(got.rows.is_empty(), "{ctx}");
         }
         assert_segments_decode(&reopened, &ctx);
+        assert_eq!(reopened.schema_version(), 2, "{ctx}: reset lost the schema version");
+        // Writes accepted right after recovery (before any retry) are durable.
+        let probe = reopened.commit_authoritative(None, put("p1", "probe", "g:eng")).unwrap();
+        assert_eq!(probe.seq, got.head + 1, "{ctx}");
+        drop(reopened);
+        let (mut reopened, _) = disk.open(None);
+        assert!(reopened.get("Todo", "p1").unwrap().is_some(), "{ctx}: post-recovery write lost");
+        assert_eq!(reopened.head_seq(), probe.seq, "{ctx}");
         // A retried reset always completes and the engine keeps working.
         reopened.reset_confirmed_state().unwrap();
         assert_eq!(reopened.head_seq(), 0);
