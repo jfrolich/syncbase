@@ -1,0 +1,909 @@
+//! Model-based state-machine test of the confirmed storage engine.
+//!
+//! Random action sequences (primitive ops, multi-row batches, flush, compact,
+//! migration compaction, segment import, hydration, eviction, purge, reopen)
+//! drive a real `SyncbaseEngine`. After every step each read API must agree
+//! with (a) a brute-force `BTreeMap` + linear-scan oracle defined below and
+//! (b) a differential engine that receives the same logical writes but never
+//! flushes, compacts, migrates, or reopens. Compaction must not change any
+//! read, and posting lists must match a fresh rebuild of the confirmed rows.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use proptest::prelude::*;
+use syncbase_core::mutation::apply_primitive_op;
+use syncbase_core::{
+    FieldSchema, FieldType, FieldValue, IndexSchema, LoadStrategy,
+    MemoryObjectStore, MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp,
+    PostingKey, RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, SyncFilter,
+    SyncbaseEngine, Value,
+};
+
+type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
+
+fn cfg(default_cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default_cases);
+    ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+const MODELS: [&str; 2] = ["Note", "Todo"];
+const IDS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+const GROUPS: [&str; 3] = ["g:1", "g:2", "g:3"];
+
+fn field(name: &str, field_type: FieldType, indexed: bool) -> FieldSchema {
+    FieldSchema {
+        name: name.into(),
+        field_type,
+        indexed,
+        lazy: false,
+    }
+}
+
+fn schema() -> SchemaDescriptor {
+    let mut s = SchemaDescriptor::new();
+    s.add_model(ModelSchema {
+        name: "Todo".into(),
+        load_strategy: LoadStrategy::Partial,
+        fields: vec![
+            field("title", FieldType::String, false),
+            field("teamId", FieldType::String, true),
+            field("status", FieldType::String, true),
+            field("votes", FieldType::Number, false),
+            field("body", FieldType::Crdt, false),
+        ],
+        indexes: vec![IndexSchema {
+            name: "team_status".into(),
+            fields: vec!["teamId".into(), "status".into()],
+        }],
+        allowed_sync_group_prefixes: vec![],
+    });
+    s.add_model(ModelSchema {
+        name: "Note".into(),
+        load_strategy: LoadStrategy::Partial,
+        fields: vec![
+            field("title", FieldType::String, false),
+            field("body", FieldType::Crdt, false),
+        ],
+        indexes: vec![],
+        allowed_sync_group_prefixes: vec![],
+    });
+    s
+}
+
+fn new_engine() -> Engine {
+    SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap()
+}
+
+// ===========================================================================
+// Brute-force oracle: a BTreeMap of dumb rows, linear scans for every query.
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+enum OVal {
+    Scalar(Value),
+    Crdt {
+        checkpoint: Vec<u8>,
+        covered: u64,
+        updates: BTreeSet<(u64, Vec<u8>)>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ORow {
+    fields: BTreeMap<String, OVal>,
+    deleted_at: Option<u64>,
+    groups: BTreeSet<String>,
+}
+
+impl ORow {
+    fn live(&self) -> bool {
+        self.deleted_at.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Oracle {
+    rows: BTreeMap<RowKey, ORow>,
+}
+
+impl Oracle {
+    fn apply(&mut self, seq: u64, op: &OpSpec) {
+        match op {
+            OpSpec::Batch {
+                primary,
+                ops,
+                groups,
+            } => {
+                let mut touched: BTreeMap<RowKey, bool> = BTreeMap::new();
+                for inner in ops {
+                    self.apply(seq, inner);
+                    *touched.entry(inner.key()).or_default() |= inner.explicit_groups();
+                }
+                if let Some(g) = groups {
+                    let targets: Vec<RowKey> = if touched.contains_key(primary) {
+                        vec![primary.clone()]
+                    } else {
+                        touched.into_iter().filter(|(_, e)| !e).map(|(k, _)| k).collect()
+                    };
+                    for k in targets {
+                        self.rows.entry(k).or_default().groups = g.iter().cloned().collect();
+                    }
+                }
+            }
+            _ => {
+                let row = self.rows.entry(op.key()).or_default();
+                match op {
+                    OpSpec::Put { fields, groups, .. } => {
+                        if row.deleted_at.is_some_and(|d| seq > d) {
+                            row.deleted_at = None;
+                        }
+                        if !groups.is_empty() {
+                            row.groups = groups.iter().cloned().collect();
+                        }
+                        for (k, v) in fields {
+                            row.fields.insert(k.clone(), OVal::Scalar(v.clone()));
+                        }
+                    }
+                    OpSpec::Patch { fields, groups, .. } => {
+                        if let Some(g) = groups {
+                            row.groups = g.iter().cloned().collect();
+                        }
+                        for (k, v) in fields {
+                            row.fields.insert(k.clone(), OVal::Scalar(v.clone()));
+                        }
+                    }
+                    OpSpec::Delete { groups, .. } => {
+                        if let Some(g) = groups {
+                            row.groups = g.iter().cloned().collect();
+                        }
+                        row.deleted_at = Some(seq);
+                    }
+                    OpSpec::Crdt { update, groups, .. } => {
+                        if let Some(g) = groups {
+                            row.groups = g.iter().cloned().collect();
+                        }
+                        let entry = row.fields.entry("body".into()).or_insert(OVal::Crdt {
+                            checkpoint: Vec::new(),
+                            covered: 0,
+                            updates: BTreeSet::new(),
+                        });
+                        if let OVal::Crdt {
+                            covered, updates, ..
+                        } = entry
+                        {
+                            if seq > *covered {
+                                updates.insert((seq, update.clone()));
+                            }
+                        }
+                    }
+                    OpSpec::Checkpoint {
+                        checkpoint, back, ..
+                    } => {
+                        let cov = seq.saturating_sub(*back);
+                        let entry = row.fields.entry("body".into()).or_insert(OVal::Crdt {
+                            checkpoint: Vec::new(),
+                            covered: 0,
+                            updates: BTreeSet::new(),
+                        });
+                        if let OVal::Crdt {
+                            checkpoint: cp,
+                            covered,
+                            updates,
+                        } = entry
+                        {
+                            if (cov, !checkpoint.is_empty(), checkpoint)
+                                > (*covered, !cp.is_empty(), &*cp)
+                            {
+                                *cp = checkpoint.clone();
+                                *covered = cov;
+                            }
+                            let c = *covered;
+                            updates.retain(|(s, _)| *s > c);
+                        }
+                    }
+                    OpSpec::Batch { .. } => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn live(&self) -> impl Iterator<Item = (&RowKey, &ORow)> {
+        self.rows.iter().filter(|(_, r)| r.live())
+    }
+
+    fn get(&self, key: &RowKey) -> Option<Proj> {
+        self.rows.get(key).filter(|r| r.live()).map(oracle_proj)
+    }
+
+    fn scan(&self, model: &str, lo: Option<&str>, hi: Option<&str>, filter: Option<&BTreeSet<String>>) -> Vec<(RowKey, Proj)> {
+        self.live()
+            .filter(|(k, _)| k.model == model)
+            .filter(|(k, _)| lo.is_none_or(|l| k.id.as_str() >= l))
+            .filter(|(k, _)| hi.is_none_or(|h| k.id.as_str() < h))
+            .filter(|(_, r)| allows(filter, &r.groups))
+            .map(|(k, r)| (k.clone(), oracle_proj(r)))
+            .collect()
+    }
+
+    fn index_keys(key: &RowKey, row: &ORow) -> Vec<(String, String)> {
+        if key.model != "Todo" || !row.live() {
+            return Vec::new();
+        }
+        let idx = |name: &str| match row.fields.get(name) {
+            Some(OVal::Scalar(v)) => index_str(v),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        let (team, status) = (idx("teamId"), idx("status"));
+        if let Some(t) = &team {
+            out.push(("teamId".to_string(), t.clone()));
+        }
+        if let Some(s) = &status {
+            out.push(("status".to_string(), s.clone()));
+        }
+        if let (Some(t), Some(s)) = (team, status) {
+            out.push(("team_status".to_string(), format!("{t}\x1f{s}")));
+        }
+        out
+    }
+
+    fn scan_index(&self, index: &str, value: &str, filter: Option<&BTreeSet<String>>) -> Vec<(RowKey, Proj)> {
+        self.live()
+            .filter(|(k, r)| {
+                Self::index_keys(k, r)
+                    .iter()
+                    .any(|(n, v)| n == index && v == value)
+            })
+            .filter(|(_, r)| allows(filter, &r.groups))
+            .map(|(k, r)| (k.clone(), oracle_proj(r)))
+            .collect()
+    }
+
+    fn scan_group(&self, group: &str, model: Option<&str>) -> Vec<(RowKey, Proj)> {
+        self.live()
+            .filter(|(k, r)| r.groups.contains(group) && model.is_none_or(|m| k.model == m))
+            .map(|(k, r)| (k.clone(), oracle_proj(r)))
+            .collect()
+    }
+}
+
+fn index_str(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(if *b { "1" } else { "0" }.to_string()),
+        Value::I64(i) => Some(i.to_string()),
+        Value::String(s) => Some(s.clone()),
+        other => panic!("index fields only hold simple values, got {other:?}"),
+    }
+}
+
+fn allows(filter: Option<&BTreeSet<String>>, groups: &BTreeSet<String>) -> bool {
+    filter.is_none_or(|f| groups.is_empty() || groups.iter().any(|g| f.contains(g)))
+}
+
+/// Comparable projection of a live row: field values (no per-field seqs) and groups.
+type Proj = (BTreeMap<String, OVal>, BTreeSet<String>);
+
+fn oracle_proj(r: &ORow) -> Proj {
+    (r.fields.clone(), r.groups.clone())
+}
+
+fn engine_proj(r: &RowState) -> Proj {
+    let fields = r
+        .fields
+        .iter()
+        .map(|(k, e)| {
+            let v = match &e.value {
+                FieldValue::Scalar(v) => OVal::Scalar(v.clone()),
+                FieldValue::Crdt(c) => OVal::Crdt {
+                    checkpoint: c.checkpoint.clone(),
+                    covered: c.checkpoint_covered_seq,
+                    updates: c.updates.iter().cloned().collect(),
+                },
+            };
+            (k.clone(), v)
+        })
+        .collect();
+    (fields, r.sync_groups.clone())
+}
+
+// ===========================================================================
+// Actions
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+enum OpSpec {
+    Put {
+        key: RowKey,
+        fields: Vec<(String, Value)>,
+        groups: Vec<String>,
+    },
+    Patch {
+        key: RowKey,
+        fields: Vec<(String, Value)>,
+        groups: Option<Vec<String>>,
+    },
+    Delete {
+        key: RowKey,
+        groups: Option<Vec<String>>,
+    },
+    Crdt {
+        key: RowKey,
+        update: Vec<u8>,
+        groups: Option<Vec<String>>,
+    },
+    Checkpoint {
+        key: RowKey,
+        checkpoint: Vec<u8>,
+        back: u64,
+    },
+    Batch {
+        primary: RowKey,
+        ops: Vec<OpSpec>,
+        groups: Option<Vec<String>>,
+    },
+}
+
+impl OpSpec {
+    fn key(&self) -> RowKey {
+        match self {
+            OpSpec::Put { key, .. }
+            | OpSpec::Patch { key, .. }
+            | OpSpec::Delete { key, .. }
+            | OpSpec::Crdt { key, .. }
+            | OpSpec::Checkpoint { key, .. } => key.clone(),
+            OpSpec::Batch { primary, .. } => primary.clone(),
+        }
+    }
+
+    fn explicit_groups(&self) -> bool {
+        match self {
+            OpSpec::Put { groups, .. } => !groups.is_empty(),
+            OpSpec::Patch { groups, .. } | OpSpec::Delete { groups, .. } | OpSpec::Crdt { groups, .. } => {
+                groups.as_ref().is_some_and(|g| !g.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    fn to_op(&self) -> MutationOp {
+        let mk = |k: &RowKey| (k.model.clone(), k.id.clone());
+        match self {
+            OpSpec::Put { key, fields, groups } => {
+                let (model, id) = mk(key);
+                MutationOp::Put {
+                    model,
+                    id,
+                    fields: fields.iter().cloned().collect(),
+                    sync_groups: groups.clone(),
+                }
+            }
+            OpSpec::Patch { key, fields, groups } => {
+                let (model, id) = mk(key);
+                MutationOp::Patch {
+                    model,
+                    id,
+                    fields: fields.iter().cloned().collect(),
+                    sync_groups: groups.clone(),
+                }
+            }
+            OpSpec::Delete { key, groups } => {
+                let (model, id) = mk(key);
+                MutationOp::Delete {
+                    model,
+                    id,
+                    sync_groups: groups.clone(),
+                }
+            }
+            OpSpec::Crdt { key, update, groups } => {
+                let (model, id) = mk(key);
+                MutationOp::CrdtUpdate {
+                    model,
+                    id,
+                    field: "body".into(),
+                    update: update.clone(),
+                    sync_groups: groups.clone(),
+                }
+            }
+            OpSpec::Checkpoint { .. } => unreachable!("checkpoints need the commit seq"),
+            OpSpec::Batch { primary, ops, groups } => {
+                let (model, id) = mk(primary);
+                MutationOp::Batch {
+                    model,
+                    id,
+                    ops: ops.iter().map(|o| o.to_op_at(0)).collect(),
+                    sync_groups: groups.clone(),
+                }
+            }
+        }
+    }
+
+    /// Checkpoint ops embed `covered_seq = seq - back`, so they need the seq.
+    fn to_op_at(&self, seq: u64) -> MutationOp {
+        match self {
+            OpSpec::Checkpoint {
+                key,
+                checkpoint,
+                back,
+            } => MutationOp::CrdtCheckpoint {
+                model: key.model.clone(),
+                id: key.id.clone(),
+                field: "body".into(),
+                checkpoint: checkpoint.clone(),
+                covered_seq: seq.saturating_sub(*back),
+            },
+            OpSpec::Batch { primary, ops, groups } => MutationOp::Batch {
+                model: primary.model.clone(),
+                id: primary.id.clone(),
+                ops: ops.iter().map(|o| o.to_op_at(seq)).collect(),
+                sync_groups: groups.clone(),
+            },
+            other => other.to_op(),
+        }
+    }
+}
+
+type Fields = Vec<(String, Value)>;
+/// A row to import or hydrate: key, scalar fields, sync groups.
+type SeedRow = (RowKey, Fields, Vec<String>);
+
+#[derive(Debug, Clone)]
+enum Action {
+    Op(OpSpec),
+    Flush,
+    Compact,
+    CompactMigrate,
+    Import(Vec<SeedRow>),
+    Hydrate(Vec<SeedRow>, u64),
+    Evict(Vec<RowKey>),
+    Purge(Vec<String>),
+    Reopen,
+}
+
+fn arb_key() -> impl Strategy<Value = RowKey> {
+    (prop::sample::select(&MODELS[..]), prop::sample::select(&IDS[..])).prop_map(|(m, i)| RowKey::new(m, i))
+}
+
+fn arb_groups() -> impl Strategy<Value = Vec<String>> {
+    prop::sample::subsequence(&GROUPS[..], 0..=2).prop_map(|g| g.into_iter().map(String::from).collect())
+}
+
+fn arb_fields() -> impl Strategy<Value = Vec<(String, Value)>> {
+    let team = prop::sample::select(vec![
+        Value::String("eng".into()),
+        Value::String("design".into()),
+        Value::I64(1),
+        Value::Bool(true),
+        Value::Null,
+    ]);
+    let status = prop::sample::select(vec![Value::String("todo".into()), Value::String("done".into())]);
+    let title = prop_oneof![
+        "[a-z]{0,4}".prop_map(Value::String),
+        (-5i64..5).prop_map(Value::I64),
+        Just(Value::F64(1.5)),
+        Just(Value::Bytes(vec![1, 2])),
+        Just(Value::Json("{}".into())),
+    ];
+    (
+        prop::option::of(title),
+        prop::option::of(team),
+        prop::option::of(status),
+        prop::option::of((0i64..5).prop_map(Value::I64)),
+    )
+        .prop_map(|(t, tm, st, v)| {
+            [("title", t), ("teamId", tm), ("status", st), ("votes", v)]
+                .into_iter()
+                .filter_map(|(n, v)| v.map(|v| (n.to_string(), v)))
+                .collect()
+        })
+}
+
+fn arb_simple_op() -> impl Strategy<Value = OpSpec> {
+    prop_oneof![
+        3 => (arb_key(), arb_fields(), arb_groups()).prop_map(|(key, fields, groups)| OpSpec::Put { key, fields, groups }),
+        3 => (arb_key(), arb_fields(), prop::option::of(arb_groups())).prop_map(|(key, fields, groups)| OpSpec::Patch { key, fields, groups }),
+        2 => (arb_key(), prop::option::of(arb_groups())).prop_map(|(key, groups)| OpSpec::Delete { key, groups }),
+        2 => (arb_key(), prop::collection::vec(0u8..4, 0..3), prop::option::of(arb_groups())).prop_map(|(key, update, groups)| OpSpec::Crdt { key, update, groups }),
+        1 => (arb_key(), prop::collection::vec(0u8..4, 0..3), 0u64..4).prop_map(|(key, checkpoint, back)| OpSpec::Checkpoint { key, checkpoint, back }),
+    ]
+}
+
+fn arb_op() -> impl Strategy<Value = OpSpec> {
+    prop_oneof![
+        5 => arb_simple_op(),
+        1 => (arb_key(), prop::collection::vec(arb_simple_op(), 0..4), prop::option::of(arb_groups()))
+            .prop_map(|(primary, ops, groups)| OpSpec::Batch { primary, ops, groups }),
+    ]
+}
+
+fn arb_seed_rows() -> impl Strategy<Value = Vec<SeedRow>> {
+    prop::collection::vec((arb_key(), arb_fields(), arb_groups()), 1..4)
+}
+
+fn arb_action() -> impl Strategy<Value = Action> {
+    prop_oneof![
+        12 => arb_op().prop_map(Action::Op),
+        2 => Just(Action::Flush),
+        1 => Just(Action::Compact),
+        1 => Just(Action::CompactMigrate),
+        1 => arb_seed_rows().prop_map(Action::Import),
+        1 => (arb_seed_rows(), 0u64..3).prop_map(|(r, b)| Action::Hydrate(r, b)),
+        1 => prop::collection::vec(arb_key(), 1..3).prop_map(Action::Evict),
+        1 => arb_groups().prop_map(Action::Purge),
+        1 => Just(Action::Reopen),
+    ]
+}
+
+// ===========================================================================
+// Harness
+// ===========================================================================
+
+struct Harness {
+    engine: Engine,
+    diff: Engine,
+    oracle: Oracle,
+    migrations: Vec<MigrationIR>,
+    imports: u32,
+}
+
+/// Every read the engine exposes, rendered as comparable values.
+#[derive(Debug, PartialEq)]
+struct Reads {
+    gets: Vec<Option<Proj>>,
+    many: Vec<Vec<(String, Proj)>>,
+    scans: Vec<Vec<(RowKey, Proj)>>,
+    indexes: Vec<Vec<(RowKey, Proj)>>,
+    counts: Vec<usize>,
+    groups: Vec<Vec<(RowKey, Proj)>>,
+}
+
+fn filters() -> Vec<Option<BTreeSet<String>>> {
+    vec![
+        None,
+        Some(["g:1".to_string()].into()),
+        Some(["g:2".to_string(), "g:3".to_string()].into()),
+    ]
+}
+
+fn ranges() -> Vec<(Option<&'static str>, Option<&'static str>, Option<usize>)> {
+    vec![
+        (None, None, None),
+        (Some("b"), Some("e"), None),
+        (Some("c"), None, Some(2)),
+        (None, Some("c"), Some(1)),
+    ]
+}
+
+fn index_queries() -> Vec<(&'static str, String)> {
+    let mut q = Vec::new();
+    for t in ["eng", "design", "1"] {
+        q.push(("teamId", t.to_string()));
+        for s in ["todo", "done"] {
+            q.push(("team_status", format!("{t}\x1f{s}")));
+        }
+    }
+    for s in ["todo", "done"] {
+        q.push(("status", s.to_string()));
+    }
+    q
+}
+
+fn sync_filter(f: &Option<BTreeSet<String>>) -> Option<SyncFilter> {
+    f.as_ref().map(|g| SyncFilter {
+        sync_groups: g.clone(),
+        subscriptions: BTreeSet::new(),
+    })
+}
+
+fn engine_reads(e: &Engine) -> Reads {
+    let proj_all = |rows: Vec<(RowKey, RowState)>| -> Vec<(RowKey, Proj)> {
+        rows.into_iter().map(|(k, r)| (k, engine_proj(&r))).collect()
+    };
+    let ids: Vec<String> = IDS.iter().map(|s| s.to_string()).collect();
+    let mut r = Reads {
+        gets: Vec::new(),
+        many: Vec::new(),
+        scans: Vec::new(),
+        indexes: Vec::new(),
+        counts: Vec::new(),
+        groups: Vec::new(),
+    };
+    for m in MODELS {
+        for id in IDS {
+            r.gets.push(e.get(m, id).unwrap().map(|row| engine_proj(&row)));
+        }
+        r.many.push(
+            e.get_many(m, &ids)
+                .unwrap()
+                .into_iter()
+                .map(|(id, row)| (id, engine_proj(&row)))
+                .collect(),
+        );
+        for f in filters() {
+            let sf = sync_filter(&f);
+            r.scans.push(proj_all(e.scan_model(m, sf.as_ref()).unwrap()));
+            for (lo, hi, limit) in ranges() {
+                r.scans.push(proj_all(e.scan_range(m, lo, hi, limit, sf.as_ref()).unwrap()));
+            }
+        }
+    }
+    for f in filters() {
+        let sf = sync_filter(&f);
+        for (idx, val) in index_queries() {
+            r.indexes.push(proj_all(e.scan_index("Todo", idx, &val, sf.as_ref()).unwrap()));
+            r.counts.push(e.count_index("Todo", idx, &val, sf.as_ref()).unwrap());
+        }
+    }
+    for g in GROUPS {
+        r.groups.push(proj_all(e.scan_sync_group(g, None).unwrap()));
+        for m in MODELS {
+            r.groups.push(proj_all(e.scan_sync_group(g, Some(m)).unwrap()));
+        }
+    }
+    r
+}
+
+fn oracle_reads(o: &Oracle) -> Reads {
+    let mut r = Reads {
+        gets: Vec::new(),
+        many: Vec::new(),
+        scans: Vec::new(),
+        indexes: Vec::new(),
+        counts: Vec::new(),
+        groups: Vec::new(),
+    };
+    for m in MODELS {
+        for id in IDS {
+            r.gets.push(o.get(&RowKey::new(m, id)));
+        }
+        r.many.push(
+            IDS.iter()
+                .filter_map(|id| o.get(&RowKey::new(m, *id)).map(|p| (id.to_string(), p)))
+                .collect(),
+        );
+        for f in filters() {
+            r.scans.push(o.scan(m, None, None, f.as_ref()));
+            for (lo, hi, limit) in ranges() {
+                let mut rows = o.scan(m, lo, hi, f.as_ref());
+                if let Some(n) = limit {
+                    rows.truncate(n);
+                }
+                r.scans.push(rows);
+            }
+        }
+    }
+    for f in filters() {
+        for (idx, val) in index_queries() {
+            let rows = o.scan_index(idx, &val, f.as_ref());
+            r.counts.push(rows.len());
+            r.indexes.push(rows);
+        }
+    }
+    for g in GROUPS {
+        r.groups.push(o.scan_group(g, None));
+        for m in MODELS {
+            r.groups.push(o.scan_group(g, Some(m)));
+        }
+    }
+    r
+}
+
+fn seed_row(seq: u64, fields: &[(String, Value)], groups: &[String]) -> RowState {
+    let mut row = RowState::default();
+    let put = MutationOp::Put {
+        model: String::new(),
+        id: String::new(),
+        fields: fields.iter().cloned().collect(),
+        sync_groups: groups.to_vec(),
+    };
+    apply_primitive_op(&mut row, seq, &put).unwrap();
+    row
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self {
+            engine: new_engine(),
+            diff: new_engine(),
+            oracle: Oracle::default(),
+            migrations: Vec::new(),
+            imports: 0,
+        }
+    }
+
+    /// Seed rows only for keys the oracle has never seen, so the oracle can
+    /// model them as a plain `Put` (merging into existing rows is covered by
+    /// the merge-law suite).
+    fn fresh_seed(&self, rows: &[SeedRow]) -> BTreeMap<RowKey, (Fields, Vec<String>)> {
+        rows.iter()
+            .filter(|(k, _, _)| !self.oracle.rows.contains_key(k))
+            .map(|(k, f, g)| (k.clone(), (f.clone(), g.clone())))
+            .collect()
+    }
+
+    fn step(&mut self, action: &Action) -> Result<(), TestCaseError> {
+        match action {
+            Action::Op(op) => {
+                let seq = self.engine.head_seq() + 1;
+                let mop = op.to_op_at(seq);
+                let ev = self.engine.commit_authoritative(None, mop.clone()).unwrap();
+                prop_assert_eq!(ev.seq, seq);
+                let dev = self.diff.commit_authoritative(None, mop).unwrap();
+                prop_assert_eq!(dev.seq, seq);
+                self.oracle.apply(seq, op);
+            }
+            Action::Flush => {
+                self.engine.flush_l0().unwrap();
+            }
+            Action::Compact => {
+                let before = engine_reads(&self.engine);
+                self.engine.compact_all(0, None).unwrap();
+                prop_assert_eq!(engine_reads(&self.engine), before, "compact_all changed reads");
+            }
+            Action::CompactMigrate => {
+                let before = engine_reads(&self.engine);
+                let from = self.engine.schema_version();
+                self.migrations.push(MigrationIR {
+                    from_version: from,
+                    to_version: from + 1,
+                    steps: vec![MigrationStepIR::Reindex { model: "Todo".into() }],
+                });
+                self.engine
+                    .compact_all_with_migrations(schema(), from + 1, &self.migrations, 0, None)
+                    .unwrap();
+                prop_assert_eq!(self.engine.schema_version(), from + 1);
+                prop_assert_eq!(engine_reads(&self.engine), before, "migration compaction changed reads");
+            }
+            Action::Import(rows) => {
+                let fresh = self.fresh_seed(rows);
+                if fresh.is_empty() {
+                    return Ok(());
+                }
+                let seq = self.engine.head_seq().max(1);
+                let built: BTreeMap<RowKey, RowState> =
+                    fresh.iter().map(|(k, (f, g))| (k.clone(), seed_row(seq, f, g))).collect();
+                self.imports += 1;
+                let id = format!("imp-{}", self.imports);
+                let (bytes, _) = SegmentBuilder::default().build(&id, 0, &built, &schema());
+                self.engine.import_segment(bytes.clone(), id.clone(), 0).unwrap();
+                self.diff.import_segment(bytes, id, 0).unwrap();
+                for (k, (f, g)) in &fresh {
+                    self.oracle.apply(seq, &OpSpec::Put { key: k.clone(), fields: f.clone(), groups: g.clone() });
+                }
+            }
+            Action::Hydrate(rows, bump) => {
+                let fresh = self.fresh_seed(rows);
+                let seq = self.engine.head_seq().max(1);
+                let built: Vec<(RowKey, RowState)> =
+                    fresh.iter().map(|(k, (f, g))| (k.clone(), seed_row(seq, f, g))).collect();
+                let head = Some(seq + bump);
+                self.engine.hydrate_rows(&built, head).unwrap();
+                self.diff.hydrate_rows(&built, head).unwrap();
+                for (k, (f, g)) in &fresh {
+                    self.oracle.apply(seq, &OpSpec::Put { key: k.clone(), fields: f.clone(), groups: g.clone() });
+                }
+            }
+            Action::Evict(keys) => {
+                self.engine.evict_rows(keys).unwrap();
+                self.diff.evict_rows(keys).unwrap();
+                for k in keys {
+                    self.oracle.rows.remove(k);
+                }
+            }
+            Action::Purge(allowed) => {
+                let allowed: BTreeSet<String> = allowed.iter().cloned().collect();
+                self.engine.purge_unauthorized_rows(&allowed).unwrap();
+                self.diff.purge_unauthorized_rows(&allowed).unwrap();
+                self.oracle
+                    .rows
+                    .retain(|_, r| r.groups.is_empty() || r.groups.iter().any(|g| allowed.contains(g)));
+            }
+            Action::Reopen => {
+                let engine = std::mem::replace(&mut self.engine, new_engine());
+                let (objects, wal) = engine.into_stores();
+                self.engine = SyncbaseEngine::open(schema(), objects, wal).unwrap();
+            }
+        }
+        self.check()
+    }
+
+    fn check(&self) -> Result<(), TestCaseError> {
+        let expected = oracle_reads(&self.oracle);
+        prop_assert_eq!(&engine_reads(&self.engine), &expected, "engine vs oracle");
+        prop_assert_eq!(&engine_reads(&self.diff), &expected, "differential engine vs oracle");
+        prop_assert_eq!(self.engine.head_seq(), self.diff.head_seq());
+
+        // Raw confirmed state (tombstones included) matches the oracle.
+        let exported = self.engine.export_confirmed_rows(true).unwrap();
+        let raw: Vec<(RowKey, bool)> = exported.iter().map(|(k, r)| (k.clone(), r.is_deleted())).collect();
+        let oracle_raw: Vec<(RowKey, bool)> =
+            self.oracle.rows.iter().map(|(k, r)| (k.clone(), !r.live())).collect();
+        prop_assert_eq!(&raw, &oracle_raw);
+        for (k, r) in &exported {
+            let got = self.engine.get_raw_confirmed(&k.model, &k.id).unwrap().unwrap();
+            prop_assert_eq!(engine_proj(&got), engine_proj(r));
+        }
+
+        // Posting lists of a fresh rebuild match the oracle's linear scans.
+        let rows: BTreeMap<RowKey, RowState> = exported.into_iter().collect();
+        let (bytes, _) = SegmentBuilder::default().build("fresh", 0, &rows, &schema());
+        let store = MemoryObjectStore::new();
+        syncbase_core::ObjectStore::put(&store, "fresh", bytes).unwrap();
+        let footer = SegmentReader::read_footer(&store, "fresh").unwrap();
+        for (idx, val) in index_queries() {
+            let got = SegmentReader::scan_posting(&store, "fresh", &footer, &PostingKey::index("Todo", idx, &*val)).unwrap();
+            let want: Vec<RowKey> = self.oracle.scan_index(idx, &val, None).into_iter().map(|(k, _)| k).collect();
+            prop_assert_eq!(got, want, "fresh posting list for {}={:?}", idx, val);
+        }
+        for g in GROUPS {
+            let got = SegmentReader::scan_posting(&store, "fresh", &footer, &PostingKey::sync_group(g)).unwrap();
+            let want: Vec<RowKey> = self.oracle.scan_group(g, None).into_iter().map(|(k, _)| k).collect();
+            prop_assert_eq!(got, want, "fresh sync-group posting list for {}", g);
+        }
+
+        // Every manifest segment exists and decodes.
+        for seg in &self.engine.manifest().segments {
+            let footer = SegmentReader::read_footer(self.engine.objects(), &seg.id).unwrap();
+            for row in SegmentReader::iter_rows(self.engine.objects(), seg.id.clone(), footer) {
+                row.unwrap();
+            }
+        }
+        Ok(())
+    }
+}
+
+proptest! {
+    #![proptest_config(cfg(64))]
+
+    #[test]
+    fn engine_matches_oracle_and_differential_engine(actions in prop::collection::vec(arb_action(), 1..40)) {
+        let mut h = Harness::new();
+        for action in &actions {
+            h.step(action)?;
+        }
+        // A final reopen + flush + compact must not change anything either.
+        h.step(&Action::Reopen)?;
+        h.step(&Action::Flush)?;
+        h.step(&Action::Compact)?;
+    }
+}
+
+/// Found by this suite: `import_segment` advanced `flushed_seq`, so reopen
+/// skipped the unflushed WAL event that created `Note/a`.
+#[test]
+fn regression_import_does_not_skip_unflushed_wal_on_reopen() {
+    let mut h = Harness::new();
+    for step in [
+        Action::Op(OpSpec::Put { key: RowKey::new("Note", "a"), fields: vec![], groups: vec![] }),
+        Action::Import(vec![(RowKey::new("Note", "b"), vec![], vec![])]),
+        Action::Reopen,
+    ] {
+        h.step(&step).unwrap();
+    }
+}
+
+/// Found by this suite: after a schema migration, importing an older-version
+/// segment made every later `compact_all` fail with "no migration path".
+#[test]
+fn regression_compact_all_with_mixed_schema_versions() {
+    let mut h = Harness::new();
+    for step in [
+        Action::CompactMigrate,
+        Action::Import(vec![(RowKey::new("Note", "a"), vec![], vec![])]),
+        Action::Op(OpSpec::Put { key: RowKey::new("Note", "b"), fields: vec![], groups: vec![] }),
+        Action::Flush,
+        Action::Op(OpSpec::Delete { key: RowKey::new("Note", "a"), groups: None }),
+        Action::Flush,
+        Action::Compact,
+        Action::CompactMigrate,
+    ] {
+        h.step(&step).unwrap();
+    }
+}

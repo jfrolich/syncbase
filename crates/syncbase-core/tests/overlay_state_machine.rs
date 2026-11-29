@@ -1,0 +1,529 @@
+//! Model-based state-machine test of optimistic overlays and named forks.
+//!
+//! Random sequences of `apply_local`, `apply_local_to_overlay`,
+//! `create_overlay`, `promote_overlay`, `discard_overlay`, `evict_rows`, and
+//! `apply_server_batch` (confirmations, coalesced confirmations, rejections,
+//! other users' writes, and commands that go stale) drive one engine. After
+//! every step:
+//! - `view()` equals the confirmed state plus the remaining pending mutations
+//!   replayed in order (stale commands skipped), rebuilt from scratch;
+//! - `confirmed_view()` equals a reference engine that only saw server batches;
+//! - every named overlay equals the confirmed state plus its own pending ops;
+//! - failed calls leave the engine completely unchanged.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use proptest::prelude::*;
+use syncbase_core::{
+    CommandHandler, CommittedEvent, Error, FieldSchema, FieldType, FieldValue, LoadStrategy,
+    MemoryObjectStore, MemoryWalStore, ModelSchema, MutationOp, PendingMutation, ReadView,
+    RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, SyncbaseEngine, Value,
+};
+
+type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
+
+fn cfg(default_cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default_cases);
+    ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+const IDS: [&str; 3] = ["a", "b", "c"];
+const GROUPS: [&str; 2] = ["g:1", "g:2"];
+const NAMES: [&str; 2] = ["draft", "sandbox"];
+const VOTE_CAP: i64 = 3;
+
+fn schema() -> SchemaDescriptor {
+    let f = |name: &str, field_type, indexed| FieldSchema {
+        name: name.into(),
+        field_type,
+        indexed,
+        lazy: false,
+    };
+    let mut s = SchemaDescriptor::new();
+    s.add_model(ModelSchema {
+        name: "Todo".into(),
+        load_strategy: LoadStrategy::Partial,
+        fields: vec![
+            f("title", FieldType::String, false),
+            f("status", FieldType::String, true),
+            f("votes", FieldType::Number, false),
+            f("body", FieldType::Crdt, false),
+        ],
+        indexes: vec![],
+        allowed_sync_group_prefixes: vec![],
+    });
+    s
+}
+
+/// `votes += 1`, failing once the cap is reached so pending commands can go
+/// stale when the confirmed state moves underneath them.
+struct CappedIncrement;
+
+impl CommandHandler for CappedIncrement {
+    fn execute(
+        &self,
+        model: &str,
+        id: &str,
+        current: Option<&RowState>,
+        _payload: &Value,
+    ) -> Result<Vec<MutationOp>> {
+        let prev = match current.and_then(|r| r.scalar_field("votes")) {
+            Some(Value::I64(n)) => *n,
+            _ => 0,
+        };
+        if prev >= VOTE_CAP {
+            return Err(Error::Validation("vote cap reached".into()));
+        }
+        Ok(vec![MutationOp::Patch {
+            model: model.into(),
+            id: id.into(),
+            fields: [("votes".to_string(), Value::I64(prev + 1))].into(),
+            sync_groups: None,
+        }])
+    }
+}
+
+fn new_engine() -> Engine {
+    let mut e =
+        SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    e.register_command("inc", CappedIncrement);
+    e
+}
+
+// ---------------------------------------------------------------------------
+// Projections
+// ---------------------------------------------------------------------------
+
+/// Row values without per-field seqs (pending seqs depend on local numbering);
+/// CRDT updates keep their order but drop seqs.
+type Proj = (BTreeMap<String, String>, BTreeSet<String>);
+
+fn proj(r: &RowState) -> Proj {
+    let fields = r
+        .fields
+        .iter()
+        .map(|(k, e)| {
+            let v = match &e.value {
+                FieldValue::Scalar(v) => format!("{v:?}"),
+                FieldValue::Crdt(c) => format!(
+                    "{:?}/{:?}",
+                    c.checkpoint,
+                    c.updates.iter().map(|(_, b)| b).collect::<Vec<_>>()
+                ),
+            };
+            (k.clone(), v)
+        })
+        .collect();
+    (fields, r.sync_groups.clone())
+}
+
+#[derive(Debug, PartialEq)]
+struct ViewReads {
+    rows: Vec<(RowKey, Proj)>,
+    status: Vec<Vec<RowKey>>,
+    groups: Vec<Vec<RowKey>>,
+}
+
+fn reads(v: &ReadView<'_, MemoryObjectStore>) -> ViewReads {
+    let keys = |rows: Vec<(RowKey, RowState)>| rows.into_iter().map(|(k, _)| k).collect();
+    ViewReads {
+        rows: v
+            .scan_model("Todo", None)
+            .unwrap()
+            .into_iter()
+            .map(|(k, r)| (k, proj(&r)))
+            .collect(),
+        status: ["todo", "done"]
+            .iter()
+            .map(|s| keys(v.scan_index("Todo", "status", s, None).unwrap()))
+            .collect(),
+        groups: GROUPS
+            .iter()
+            .map(|g| keys(v.scan_sync_group(g, None).unwrap()))
+            .collect(),
+    }
+}
+
+/// Everything observable about the engine, for "an `Err` changed nothing".
+#[derive(Debug, PartialEq)]
+struct Snapshot {
+    view: ViewReads,
+    confirmed: ViewReads,
+    named: Vec<(String, ViewReads, Vec<PendingMutation>)>,
+    pending: Vec<PendingMutation>,
+    head: u64,
+    manifest: String,
+}
+
+fn snapshot(e: &Engine) -> Snapshot {
+    Snapshot {
+        view: reads(&e.view()),
+        confirmed: reads(&e.confirmed_view()),
+        named: e
+            .list_overlays()
+            .into_iter()
+            .map(|n| {
+                let r = reads(&e.overlay_view(&n).unwrap());
+                let p = e.overlay_pending_mutations(&n).unwrap().to_vec();
+                (n, r, p)
+            })
+            .collect(),
+        pending: e.pending_mutations().to_vec(),
+        head: e.head_seq(),
+        manifest: format!("{:?}", e.manifest()),
+    }
+}
+
+/// Confirmed state of `e` plus `pending` replayed in order on a fresh engine;
+/// mutations that fail against that state are skipped.
+fn replayed(e: &Engine, pending: &[PendingMutation]) -> ViewReads {
+    let mut fresh = new_engine();
+    fresh
+        .hydrate_rows(&e.export_confirmed_rows(true).unwrap(), Some(e.head_seq()))
+        .unwrap();
+    for p in pending {
+        let _ = fresh.apply_local(p.client_event_id.clone(), p.op.clone());
+    }
+    reads(&fresh.view())
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Action {
+    Local(MutationOp),
+    LocalTo(usize, MutationOp),
+    Create(usize, bool),
+    Promote(usize),
+    Discard(usize),
+    Evict(Vec<RowKey>),
+    Server {
+        /// Pending entries (by index) the server confirms, optionally two at a
+        /// time as one coalesced event.
+        confirm: Vec<(prop::sample::Index, bool)>,
+        reject: Vec<prop::sample::Index>,
+        others: Vec<MutationOp>,
+    },
+}
+
+fn key() -> impl Strategy<Value = String> {
+    prop::sample::select(&IDS[..]).prop_map(String::from)
+}
+
+fn groups() -> impl Strategy<Value = Vec<String>> {
+    prop::sample::subsequence(&GROUPS[..], 0..=2).prop_map(|g| g.into_iter().map(String::from).collect())
+}
+
+fn fields() -> impl Strategy<Value = BTreeMap<String, Value>> {
+    (
+        prop::option::of("[a-c]{1,2}"),
+        prop::option::of(prop::sample::select(vec!["todo", "done"])),
+        prop::option::of(0i64..5),
+    )
+        .prop_map(|(t, s, v)| {
+            let mut m = BTreeMap::new();
+            if let Some(t) = t {
+                m.insert("title".into(), Value::String(t));
+            }
+            if let Some(s) = s {
+                m.insert("status".into(), Value::String(s.into()));
+            }
+            if let Some(v) = v {
+                m.insert("votes".into(), Value::I64(v));
+            }
+            m
+        })
+}
+
+fn primitive() -> impl Strategy<Value = MutationOp> {
+    let model = || "Todo".to_string();
+    prop_oneof![
+        (key(), fields(), groups()).prop_map(move |(id, fields, sync_groups)| MutationOp::Put { model: model(), id, fields, sync_groups }),
+        (key(), fields(), prop::option::of(groups())).prop_map(move |(id, fields, sync_groups)| MutationOp::Patch { model: model(), id, fields, sync_groups }),
+        key().prop_map(move |id| MutationOp::Delete { model: model(), id, sync_groups: None }),
+        (key(), prop::collection::vec(0u8..3, 1..3)).prop_map(move |(id, update)| MutationOp::CrdtUpdate {
+            model: model(), id, field: "body".into(), update, sync_groups: None
+        }),
+    ]
+}
+
+fn command(name: &'static str) -> impl Strategy<Value = MutationOp> {
+    key().prop_map(move |id| MutationOp::Command {
+        name: name.into(),
+        model: "Todo".into(),
+        id,
+        payload: Value::Null,
+        sync_groups: None,
+    })
+}
+
+fn local_op() -> impl Strategy<Value = MutationOp> {
+    let simple = prop_oneof![4 => primitive(), 3 => command("inc")];
+    prop_oneof![
+        8 => simple.clone(),
+        1 => command("boom"),
+        2 => (key(), prop::collection::vec(simple, 1..4), prop::option::of(groups())).prop_map(|(id, ops, sync_groups)| MutationOp::Batch {
+            model: "Todo".into(), id, ops, sync_groups
+        }),
+    ]
+}
+
+fn action() -> impl Strategy<Value = Action> {
+    prop_oneof![
+        6 => local_op().prop_map(Action::Local),
+        3 => (0..NAMES.len(), local_op()).prop_map(|(n, op)| Action::LocalTo(n, op)),
+        2 => (0..NAMES.len(), any::<bool>()).prop_map(|(n, f)| Action::Create(n, f)),
+        1 => (0..NAMES.len()).prop_map(Action::Promote),
+        1 => (0..NAMES.len()).prop_map(Action::Discard),
+        1 => prop::collection::vec(key().prop_map(|id| RowKey::new("Todo", id)), 1..3).prop_map(Action::Evict),
+        4 => (
+            prop::collection::vec((any::<prop::sample::Index>(), any::<bool>()), 0..3),
+            prop::collection::vec(any::<prop::sample::Index>(), 0..2),
+            prop::collection::vec(prop_oneof![3 => primitive(), 1 => command("inc")], 0..3),
+        )
+            .prop_map(|(confirm, reject, others)| Action::Server { confirm, reject, others }),
+    ]
+}
+
+fn touches(op: &MutationOp, keys: &BTreeSet<RowKey>) -> bool {
+    keys.contains(&op.row_key())
+        || matches!(op, MutationOp::Batch { ops, .. } if ops.iter().any(|o| touches(o, keys)))
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+struct Harness {
+    engine: Engine,
+    /// Receives only the server batches the engine accepted.
+    confirmed: Engine,
+    next_id: u32,
+}
+
+impl Harness {
+    fn id(&mut self) -> String {
+        self.next_id += 1;
+        format!("c{}", self.next_id)
+    }
+
+    fn step(&mut self, action: &Action) -> std::result::Result<(), TestCaseError> {
+        let before = snapshot(&self.engine);
+        match action {
+            Action::Local(op) => {
+                let id = self.id();
+                let res = self.engine.apply_local(id.clone(), op.clone());
+                if res.is_err() {
+                    prop_assert_eq!(&snapshot(&self.engine), &before, "failed apply_local mutated engine");
+                } else {
+                    prop_assert_eq!(&self.engine.pending_mutations().last().unwrap().client_event_id, &id);
+                }
+            }
+            Action::LocalTo(n, op) => {
+                let id = self.id();
+                if self.engine.apply_local_to_overlay(NAMES[*n], id, op.clone()).is_err() {
+                    prop_assert_eq!(&snapshot(&self.engine), &before, "failed apply_local_to_overlay mutated engine");
+                }
+                // Default view and confirmed view never see fork edits.
+                let after = snapshot(&self.engine);
+                prop_assert_eq!(&after.view, &before.view);
+                prop_assert_eq!(&after.pending, &before.pending);
+            }
+            Action::Create(n, from_optimistic) => {
+                let existed = self.engine.list_overlays().contains(&NAMES[*n].to_string());
+                let res = self.engine.create_overlay(NAMES[*n], *from_optimistic);
+                prop_assert_eq!(res.is_err(), existed);
+                if existed {
+                    prop_assert_eq!(&snapshot(&self.engine), &before);
+                } else if *from_optimistic {
+                    let ids = |p: &[PendingMutation]| p.iter().map(|m| m.client_event_id.clone()).collect::<Vec<_>>();
+                    prop_assert_eq!(ids(self.engine.overlay_pending_mutations(NAMES[*n]).unwrap()), ids(self.engine.pending_mutations()));
+                }
+            }
+            Action::Promote(n) => {
+                let name = NAMES[*n];
+                let named: Vec<PendingMutation> = match self.engine.overlay_pending_mutations(name) {
+                    Ok(p) => p.to_vec(),
+                    Err(_) => Vec::new(),
+                };
+                match self.engine.promote_overlay(name) {
+                    Ok((promoted, _)) => {
+                        let ids = |p: &[PendingMutation]| p.iter().map(|m| m.client_event_id.clone()).collect::<Vec<_>>();
+                        let mut expected = ids(&before.pending);
+                        expected.extend(ids(&named));
+                        prop_assert_eq!(ids(self.engine.pending_mutations()), expected);
+                        prop_assert_eq!(ids(&promoted), ids(&named));
+                        prop_assert!(!self.engine.list_overlays().contains(&name.to_string()));
+                        // Promoting equals applying the fork's ops to the default overlay.
+                        let mut all = before.pending.clone();
+                        all.extend(named);
+                        prop_assert_eq!(reads(&self.engine.view()), replayed(&self.engine, &all));
+                    }
+                    Err(_) => prop_assert_eq!(&snapshot(&self.engine), &before, "failed promote mutated engine"),
+                }
+            }
+            Action::Discard(n) => {
+                let existed = self.engine.discard_overlay(NAMES[*n]);
+                prop_assert!(self.engine.overlay_view(NAMES[*n]).is_err());
+                prop_assert!(self.engine.overlay_pending_mutations(NAMES[*n]).is_err());
+                let after = snapshot(&self.engine);
+                prop_assert_eq!(&after.view, &before.view);
+                prop_assert_eq!(&after.confirmed, &before.confirmed);
+                prop_assert_eq!(after.named.len() + usize::from(existed), before.named.len());
+            }
+            Action::Evict(keys) => {
+                let set: BTreeSet<RowKey> = keys.iter().cloned().collect();
+                let named_before: Vec<(String, Vec<PendingMutation>)> =
+                    before.named.iter().map(|(n, _, p)| (n.clone(), p.clone())).collect();
+                self.engine.evict_rows(keys).unwrap();
+                self.confirmed.evict_rows(keys).unwrap();
+                let keep = |p: &[PendingMutation]| -> Vec<PendingMutation> {
+                    p.iter().filter(|m| !touches(&m.op, &set)).cloned().collect()
+                };
+                prop_assert_eq!(self.engine.pending_mutations(), &keep(&before.pending)[..]);
+                for (n, p) in named_before {
+                    prop_assert_eq!(self.engine.overlay_pending_mutations(&n).unwrap(), &keep(&p)[..]);
+                }
+                for k in &set {
+                    prop_assert!(self.engine.get_raw_confirmed(&k.model, &k.id).unwrap().is_none());
+                    prop_assert!(self.engine.view().get_raw(k).unwrap().is_none());
+                }
+            }
+            Action::Server { confirm, reject, others } => {
+                let pending = before.pending.clone();
+                let mut seq = self.engine.head_seq();
+                let mut events = Vec::new();
+                let mut done: BTreeSet<String> = BTreeSet::new();
+                if !pending.is_empty() {
+                    for (idx, coalesce) in confirm {
+                        let i = idx.index(pending.len());
+                        let p = &pending[i];
+                        seq += 1;
+                        let mut ev = CommittedEvent::new(seq, Some(p.client_event_id.clone()), p.op.clone());
+                        done.insert(p.client_event_id.clone());
+                        if *coalesce && i + 1 < pending.len() {
+                            let q = &pending[i + 1];
+                            ev.op = MutationOp::Batch {
+                                model: "Todo".into(),
+                                id: p.op.row_key().id,
+                                ops: vec![p.op.clone(), q.op.clone()],
+                                sync_groups: None,
+                            };
+                            ev.coalesced_client_event_ids = Some(vec![q.client_event_id.clone()]);
+                            done.insert(q.client_event_id.clone());
+                        }
+                        events.push(ev);
+                    }
+                }
+                for op in others {
+                    seq += 1;
+                    events.push(CommittedEvent::new(seq, Some("other-user".into()), op.clone()));
+                }
+                let mut rejected = Vec::new();
+                if !pending.is_empty() {
+                    for idx in reject {
+                        let id = pending[idx.index(pending.len())].client_event_id.clone();
+                        done.insert(id.clone());
+                        rejected.push(RejectedEvent { client_event_id: id, reason: "no".into() });
+                    }
+                }
+                let batch = ServerBatch { events, rejected, head_seq: seq };
+                let res = self.engine.apply_server_batch(&batch);
+                let reference = self.confirmed.apply_server_batch(&batch);
+                prop_assert_eq!(res.is_ok(), reference.is_ok(), "engine and reference disagree on {:?}", batch);
+                if res.is_err() {
+                    prop_assert_eq!(&snapshot(&self.engine), &before, "failed server batch mutated engine");
+                } else {
+                    let expected: Vec<PendingMutation> =
+                        pending.into_iter().filter(|p| !done.contains(&p.client_event_id)).collect();
+                    prop_assert_eq!(self.engine.pending_mutations(), &expected[..]);
+                    prop_assert_eq!(self.engine.head_seq(), seq.max(before.head));
+                    for (n, _, p) in &before.named {
+                        prop_assert_eq!(self.engine.overlay_pending_mutations(n).unwrap(), &p[..]);
+                    }
+                }
+            }
+        }
+        self.check()
+    }
+
+    fn check(&self) -> std::result::Result<(), TestCaseError> {
+        let e = &self.engine;
+        prop_assert_eq!(reads(&e.confirmed_view()), reads(&self.confirmed.view()), "confirmed_view leaked edits");
+        prop_assert_eq!(reads(&e.view()), replayed(e, e.pending_mutations()), "view != confirmed + pending");
+        for name in e.list_overlays() {
+            prop_assert_eq!(
+                reads(&e.overlay_view(&name).unwrap()),
+                replayed(e, e.overlay_pending_mutations(&name).unwrap()),
+                "named overlay {} != confirmed + its pending", name
+            );
+        }
+        Ok(())
+    }
+}
+
+proptest! {
+    #![proptest_config(cfg(128))]
+
+    #[test]
+    fn overlays_match_confirmed_plus_pending(actions in prop::collection::vec(action(), 1..30)) {
+        let mut h = Harness { engine: new_engine(), confirmed: new_engine(), next_id: 0 };
+        for a in &actions {
+            h.step(a)?;
+        }
+    }
+}
+
+/// A pending command that goes stale during a server batch is skipped from the
+/// view, stays pending, and does not disturb the batch or other pending ops.
+#[test]
+fn stale_pending_command_is_skipped_not_fatal() {
+    let mut e = new_engine();
+    let inc = MutationOp::Command {
+        name: "inc".into(),
+        model: "Todo".into(),
+        id: "a".into(),
+        payload: Value::Null,
+        sync_groups: None,
+    };
+    e.apply_local("p1", inc).unwrap();
+    e.apply_local(
+        "p2",
+        MutationOp::Patch {
+            model: "Todo".into(),
+            id: "a".into(),
+            fields: [("title".to_string(), Value::String("mine".into()))].into(),
+            sync_groups: None,
+        },
+    )
+    .unwrap();
+    let batch = ServerBatch {
+        events: vec![CommittedEvent::new(
+            1,
+            None,
+            MutationOp::Put {
+                model: "Todo".into(),
+                id: "a".into(),
+                fields: [("votes".to_string(), Value::I64(VOTE_CAP))].into(),
+                sync_groups: vec![],
+            },
+        )],
+        rejected: vec![],
+        head_seq: 1,
+    };
+    e.apply_server_batch(&batch).unwrap();
+    assert_eq!(e.head_seq(), 1);
+    assert_eq!(e.pending_mutations().len(), 2);
+    let row = e.get("Todo", "a").unwrap().unwrap();
+    assert_eq!(row.scalar_field("votes"), Some(&Value::I64(VOTE_CAP)));
+    assert_eq!(row.scalar_field("title"), Some(&Value::String("mine".into())));
+}
