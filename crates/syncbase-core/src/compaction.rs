@@ -40,6 +40,34 @@ impl Ord for HeapItem {
     }
 }
 
+/// Run `crdt_merger` over every CRDT field of `row`. When the merger folds
+/// updates into the checkpoint, `checkpoint_covered_seq` advances to the highest
+/// folded seq so replicas holding those updates never re-apply them on merge.
+fn compact_crdt_fields<M: CrdtMerger + ?Sized>(
+    key: &RowKey,
+    row: &mut RowState,
+    crdt_merger: &M,
+) -> Result<()> {
+    for (field_name, entry) in row.fields.iter_mut() {
+        if let FieldValue::Crdt(state) = &mut entry.value {
+            let before: Vec<u64> = state.updates.iter().map(|(s, _)| *s).collect();
+            crdt_merger.compact(&key.model, field_name, state)?;
+            if !state.checkpoint.is_empty() {
+                let folded = before
+                    .into_iter()
+                    .filter(|s| !state.updates.iter().any(|(u, _)| u == s))
+                    .max();
+                if let Some(max_folded) = folded {
+                    state.checkpoint_covered_seq = state.checkpoint_covered_seq.max(max_folded);
+                    let covered = state.checkpoint_covered_seq;
+                    state.updates.retain(|(s, _)| *s > covered);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Streaming k-way merge compaction across multiple immutable segments.
 ///
 /// Reads only one data block per input segment at a time, resolves per-field LWW
@@ -120,11 +148,7 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
         // Run CRDT compaction and tombstone pruning on merged migrated rows.
         let mut final_rows: BTreeMap<RowKey, RowState> = BTreeMap::new();
         for (key, mut acc) in merged_rows {
-            for (field_name, entry) in acc.fields.iter_mut() {
-                if let FieldValue::Crdt(crdt_state) = &mut entry.value {
-                    crdt_merger.compact(&key.model, field_name, crdt_state)?;
-                }
-            }
+            compact_crdt_fields(&key, &mut acc, crdt_merger)?;
             if acc.is_deleted() {
                 if let Some(del_seq) = acc.deleted_at {
                     if del_seq <= tombstone_watermark {
@@ -182,11 +206,7 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
         }
 
         // Compact CRDT fields using the registered CrdtMerger.
-        for (field_name, entry) in acc.fields.iter_mut() {
-            if let FieldValue::Crdt(crdt_state) = &mut entry.value {
-                crdt_merger.compact(&key.model, field_name, crdt_state)?;
-            }
-        }
+        compact_crdt_fields(&key, &mut acc, crdt_merger)?;
 
         // Prune tombstones safely below the compaction watermark.
         if acc.is_deleted() {

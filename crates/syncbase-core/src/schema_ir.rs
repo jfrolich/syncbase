@@ -638,8 +638,12 @@ pub fn migrate_rows(
 /// Upgrade an offline/in-flight `MutationOp` written under `from_version` so it
 /// replays cleanly against `to_version`. Returns `Ok(None)` if the target model
 /// was dropped or all patched fields were dropped.
+///
+/// `Batch` ops migrate each inner op; the batch's own `model` follows model
+/// renames, inner ops that migrate to `None` are dropped, and the batch is
+/// dropped when its model is dropped or no inner op survives.
 pub fn migrate_mutation_op(
-    mut op: MutationOp,
+    op: MutationOp,
     from_version: u32,
     to_version: u32,
     migrations: &[MigrationIR],
@@ -647,6 +651,48 @@ pub fn migrate_mutation_op(
     if from_version == to_version {
         return Ok(Some(op));
     }
+    if let MutationOp::Batch {
+        model,
+        id,
+        ops,
+        sync_groups,
+    } = op
+    {
+        let probe = MutationOp::Delete {
+            model,
+            id,
+            sync_groups: None,
+        };
+        let Some(MutationOp::Delete { model, id, .. }) =
+            migrate_single_op(probe, from_version, to_version, migrations)?
+        else {
+            return Ok(None);
+        };
+        let mut migrated = Vec::with_capacity(ops.len());
+        for inner in ops {
+            if let Some(m) = migrate_mutation_op(inner, from_version, to_version, migrations)? {
+                migrated.push(m);
+            }
+        }
+        if migrated.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(MutationOp::Batch {
+            model,
+            id,
+            ops: migrated,
+            sync_groups,
+        }));
+    }
+    migrate_single_op(op, from_version, to_version, migrations)
+}
+
+fn migrate_single_op(
+    mut op: MutationOp,
+    from_version: u32,
+    to_version: u32,
+    migrations: &[MigrationIR],
+) -> Result<Option<MutationOp>> {
     let chain = select_migration_chain(migrations, from_version, to_version)?;
     for mig in chain {
         for step in &mig.steps {
@@ -657,7 +703,8 @@ pub fn migrate_mutation_op(
                     | MutationOp::Delete { model, .. }
                     | MutationOp::CrdtUpdate { model, .. }
                     | MutationOp::CrdtCheckpoint { model, .. }
-                    | MutationOp::Command { model, .. } => {
+                    | MutationOp::Command { model, .. }
+                    | MutationOp::Batch { model, .. } => {
                         if model == from {
                             *model = to.clone();
                         }
@@ -998,5 +1045,62 @@ mod tests {
             }
             other => panic!("expected Patch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn migrate_batch_op_renames_model_and_inner_fields() {
+        let migrations = vec![MigrationIR {
+            from_version: 1,
+            to_version: 2,
+            steps: vec![
+                MigrationStepIR::RenameModel {
+                    from: "Task".into(),
+                    to: "Todo".into(),
+                },
+                MigrationStepIR::RenameField {
+                    model: "Todo".into(),
+                    from: "label".into(),
+                    to: "title".into(),
+                },
+                MigrationStepIR::DropField {
+                    model: "Todo".into(),
+                    field: "legacy".into(),
+                },
+            ],
+        }];
+        let patch = |field: &str| MutationOp::Patch {
+            model: "Task".into(),
+            id: "1".into(),
+            fields: [(field.to_string(), Value::I64(1))].into(),
+            sync_groups: None,
+        };
+        let op = MutationOp::Batch {
+            model: "Task".into(),
+            id: "1".into(),
+            ops: vec![patch("label"), patch("legacy")],
+            sync_groups: Some(vec!["g".into()]),
+        };
+        match migrate_mutation_op(op, 1, 2, &migrations).unwrap().unwrap() {
+            MutationOp::Batch {
+                model,
+                ops,
+                sync_groups,
+                ..
+            } => {
+                assert_eq!(model, "Todo");
+                assert_eq!(ops.len(), 1);
+                assert_eq!(ops[0].row_key().model, "Todo");
+                assert!(matches!(&ops[0], MutationOp::Patch { fields, .. } if fields.contains_key("title")));
+                assert_eq!(sync_groups, Some(vec!["g".into()]));
+            }
+            other => panic!("expected batch, got {other:?}"),
+        }
+        let only_dropped = MutationOp::Batch {
+            model: "Task".into(),
+            id: "1".into(),
+            ops: vec![patch("legacy")],
+            sync_groups: None,
+        };
+        assert!(migrate_mutation_op(only_dropped, 1, 2, &migrations).unwrap().is_none());
     }
 }

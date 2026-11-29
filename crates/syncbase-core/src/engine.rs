@@ -5,8 +5,8 @@ use crate::error::{Error, Result};
 use crate::layer::{get_confirmed_row, MemLayer, ReadView};
 use crate::manifest::{Manifest, SegmentMeta};
 use crate::mutation::{
-    apply_primitive_op, AppendOnlyCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent,
-    CrdtMerger, MutationOp, PendingMutation,
+    apply_primitive_op, assign_sync_groups, AppendOnlyCrdtMerger, CommandHandler,
+    CommandRegistry, CommittedEvent, CrdtMerger, MutationOp, PendingMutation,
 };
 use crate::overlay::OptimisticOverlay;
 use crate::protocol::{subscription_hash, AffectedRow, ServerBatch, SyncFilter};
@@ -51,7 +51,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// unflushed hot WAL entries into the confirmed memtable.
     pub fn open(schema: SchemaDescriptor, objects: O, wal: W) -> Result<Self> {
         let manifest = wal.load_manifest()?;
-        let next_segment_num = manifest.segments.len() as u64 + 1;
+        // Generation strictly increases with every segment add/swap, so it keeps
+        // new segment ids from colliding with survivors after compaction + reopen.
+        let next_segment_num = manifest.generation.max(manifest.segments.len() as u64) + 1;
         let mut engine = Self {
             schema,
             objects,
@@ -104,6 +106,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     pub fn wal(&self) -> &W {
         &self.wal
+    }
+
+    /// Consume the engine and return its stores (e.g. to reopen over the same data).
+    pub fn into_stores(self) -> (O, W) {
+        (self.objects, self.wal)
     }
 
     /// Unified read view including the default optimistic overlay as the top LSM layer.
@@ -329,10 +336,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     /// Apply an authoritative server batch atomically:
-    /// 1. Commit server events into confirmed state + hot WAL.
-    /// 2. Drop confirmed/rejected pending mutations by `client_event_id`.
-    /// 3. Discard overlay layer (rows + postings) and replay remaining pending mutations cleanly.
-    /// 4. Rebase any active named overlays onto the updated confirmed state.
+    /// 1. Stage server events on a copy of the confirmed memtable (nothing is
+    ///    mutated if any event fails to expand or validate).
+    /// 2. Persist new events to the hot WAL and the manifest, then swap state.
+    /// 3. Drop confirmed (incl. coalesced) and rejected pending mutations.
+    /// 4. Rebuild the default overlay and named overlays on the new confirmed state.
     /// 5. Return exact list of affected rows and fields for the reactive UI layer.
     pub fn apply_server_batch(&mut self, batch: &ServerBatch) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
@@ -342,28 +350,39 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             done_client_ids.insert(rej.client_event_id.clone());
         }
 
+        // Staged rows act as a copy-on-write layer over the memtable: nothing in
+        // memtable, WAL, manifest, or overlays changes until every event applied.
+        let mut staged = StagedRows::new();
+        let mut head = self.manifest.head_seq;
         let mut new_events = Vec::new();
         for ev in &batch.events {
-            if let Some(cid) = &ev.client_event_id {
-                done_client_ids.insert(cid.clone());
-            }
-            if ev.seq <= self.manifest.head_seq {
+            done_client_ids.extend(ev.confirmed_client_ids().cloned());
+            if ev.seq <= head {
                 continue;
             }
-            let ev_touched = self.apply_confirmed_event(ev)?;
-            for (k, fields) in ev_touched {
-                touched.entry(k).or_default().extend(fields);
-            }
+            stage_event(
+                &mut staged,
+                &self.memtable,
+                &self.objects,
+                &self.manifest,
+                &self.footer_cache,
+                &self.commands,
+                ev,
+            )?;
+            head = ev.seq;
             new_events.push(ev.clone());
         }
 
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.head_seq = head.max(batch.head_seq);
         if !new_events.is_empty() {
             self.wal.append(&new_events)?;
         }
-        if batch.head_seq > self.manifest.head_seq {
-            self.manifest.head_seq = batch.head_seq;
+        self.wal.save_manifest(&next_manifest)?;
+        for (k, fields) in commit_staged_rows(&mut self.memtable, staged, &self.schema) {
+            touched.entry(k).or_default().extend(fields);
         }
-        self.wal.save_manifest(&self.manifest)?;
+        self.manifest = next_manifest;
 
         let overlay_touched = self.rebase_default_overlay(&done_client_ids)?;
         for (k, fields) in overlay_touched {
@@ -377,59 +396,61 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     /// Merge snapshot rows from a bootstrap or partial load into confirmed state
     /// (even when their `updated_seq <= head_seq`), then rebase any pending overlays.
+    ///
+    /// Rows are written durably as an immutable hydration segment and recorded
+    /// in the manifest before in-memory state changes, so they survive reopen
+    /// without a WAL entry. `flushed_seq` is not advanced.
     pub fn hydrate_rows(
         &mut self,
         rows: &[(RowKey, RowState)],
         head_seq: Option<u64>,
     ) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
-        let schema = &self.schema;
-        let objects = &self.objects;
-        let manifest = &self.manifest;
-        let footer_cache = &self.footer_cache;
 
-        for (key, row) in rows {
-            // Read any pre-existing confirmed state from segments before mutating memtable.
-            let initial_from_segments = if self.memtable.contains_key(key) {
-                None
-            } else {
-                Some(
-                    get_confirmed_row(&self.memtable, objects, manifest, footer_cache, key)?
-                        .unwrap_or_default(),
-                )
-            };
-            self.memtable.mutate_or_insert_with(
-                key.clone(),
-                schema,
-                || Ok(initial_from_segments.unwrap_or_default()),
-                |entry| {
-                    entry.merge_from(row);
-                    Ok(())
-                },
-            )?;
-            let fset = touched.entry(key.clone()).or_default();
-            for f in row.fields.keys() {
-                fset.insert(f.clone());
+        if rows.is_empty() {
+            if let Some(seq) = head_seq.filter(|&s| s > self.manifest.head_seq) {
+                let mut next_manifest = self.manifest.clone();
+                next_manifest.head_seq = seq;
+                self.wal.save_manifest(&next_manifest)?;
+                self.manifest = next_manifest;
             }
-            if row.deleted_at.is_some() {
-                fset.insert("__deleted".to_string());
+        } else {
+            let mut merged: BTreeMap<RowKey, RowState> = BTreeMap::new();
+            for (key, row) in rows {
+                merged
+                    .entry(key.clone())
+                    .and_modify(|existing| existing.merge_from(row))
+                    .or_insert_with(|| row.clone());
+                let fset = touched.entry(key.clone()).or_default();
+                fset.extend(row.fields.keys().cloned());
+                if row.deleted_at.is_some() {
+                    fset.insert("__deleted".to_string());
+                }
             }
-        }
-        if let Some(seq) = head_seq {
-            if seq > self.manifest.head_seq {
-                self.manifest.head_seq = seq;
-            }
-        }
-        self.wal.save_manifest(&self.manifest)?;
 
-        if self.overlay.pending_len() > 0 {
-            let overlay_touched = self.rebase_default_overlay(&BTreeSet::new())?;
-            for (k, fields) in overlay_touched {
-                touched.entry(k).or_default().extend(fields);
-            }
-        }
-        self.rebase_named_overlays()?;
+            let target_head = self.manifest.head_seq.max(head_seq.unwrap_or(0));
+            let seg_id = format!("seg-hyd-{:06}-s{}", self.next_segment_num, target_head);
+            let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
+                .with_schema_version(self.manifest.schema_version);
+            let (bytes, meta) = builder.build(&seg_id, 0, &merged, &self.schema);
+            self.objects.put(&seg_id, bytes)?;
+            let footer = SegmentReader::read_footer(&self.objects, &seg_id)?;
 
+            let mut next_manifest = self.manifest.clone();
+            next_manifest.generation += 1;
+            next_manifest.head_seq = next_manifest
+                .head_seq
+                .max(meta.max_seq)
+                .max(head_seq.unwrap_or(0));
+            next_manifest.segments.push(meta);
+            self.wal.save_manifest(&next_manifest)?;
+
+            self.manifest = next_manifest;
+            self.footer_cache.insert(seg_id, footer);
+            self.next_segment_num += 1;
+        }
+
+        self.rebase_all_overlays(&mut touched)?;
         let view = self.view();
         build_affected_rows(&view, touched)
     }
@@ -443,14 +464,23 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         op: MutationOp,
     ) -> Result<CommittedEvent> {
         let seq = self.manifest.head_seq + 1;
-        let ev = CommittedEvent {
-            seq,
-            client_event_id,
-            op,
-        };
-        self.apply_confirmed_event(&ev)?;
+        let ev = CommittedEvent::new(seq, client_event_id, op);
+        let mut staged = StagedRows::new();
+        stage_event(
+            &mut staged,
+            &self.memtable,
+            &self.objects,
+            &self.manifest,
+            &self.footer_cache,
+            &self.commands,
+            &ev,
+        )?;
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.head_seq = seq;
         self.wal.append(std::slice::from_ref(&ev))?;
-        self.wal.save_manifest(&self.manifest)?;
+        self.wal.save_manifest(&next_manifest)?;
+        commit_staged_rows(&mut self.memtable, staged, &self.schema);
+        self.manifest = next_manifest;
         Ok(ev)
     }
 
@@ -653,6 +683,175 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     // -------------------------------------------------------------------------
+    // Confirmed-state export, eviction, and reset (Sequencer / Compactor APIs)
+    // -------------------------------------------------------------------------
+
+    /// Confirmed row (segments + memtable, no overlays) including tombstones.
+    pub fn get_raw_confirmed(&self, model: &str, id: &str) -> Result<Option<RowState>> {
+        self.confirmed_view().get_raw(&RowKey::new(model, id))
+    }
+
+    /// Every confirmed row merged across segments and memtable, sorted by key.
+    /// Tombstoned rows are included only when `include_tombstones` is set.
+    pub fn export_confirmed_rows(&self, include_tombstones: bool) -> Result<Vec<(RowKey, RowState)>> {
+        let mut merged: BTreeMap<RowKey, RowState> = BTreeMap::new();
+        for seg in &self.manifest.segments {
+            let footer = self.segment_footer(&seg.id)?;
+            for res in SegmentReader::iter_rows(&self.objects, seg.id.clone(), footer) {
+                let (k, v) = res?;
+                merge_row_into(&mut merged, k, &v);
+            }
+        }
+        for (k, v) in self.memtable.rows() {
+            merge_row_into(&mut merged, k.clone(), v);
+        }
+        Ok(merged
+            .into_iter()
+            .filter(|(_, r)| include_tombstones || !r.is_deleted())
+            .collect())
+    }
+
+    /// Durably evict every confirmed row whose sync groups are non-empty and
+    /// share no group with `allowed_sync_groups` (rows without sync groups are
+    /// public and kept). See `evict_rows` for durability guarantees.
+    pub fn purge_unauthorized_rows(
+        &mut self,
+        allowed_sync_groups: &BTreeSet<String>,
+    ) -> Result<Vec<AffectedRow>> {
+        let keys: Vec<RowKey> = self
+            .export_confirmed_rows(true)?
+            .into_iter()
+            .filter(|(_, r)| {
+                !r.sync_groups.is_empty()
+                    && !r.sync_groups.iter().any(|g| allowed_sync_groups.contains(g))
+            })
+            .map(|(k, _)| k)
+            .collect();
+        self.evict_rows(&keys)
+    }
+
+    /// Durably remove exactly `keys` from confirmed state: the memtable is first
+    /// flushed (so WAL replay cannot resurrect them), every segment holding one
+    /// of the keys is rewritten without it, and the manifest is saved before old
+    /// segment objects are deleted. Overlays are then rebuilt from pending
+    /// mutations on the new confirmed state (pending writes are kept).
+    pub fn evict_rows(&mut self, keys: &[RowKey]) -> Result<Vec<AffectedRow>> {
+        let evict: BTreeSet<RowKey> = keys.iter().cloned().collect();
+        if evict.is_empty() {
+            return Ok(Vec::new());
+        }
+        if evict.iter().any(|k| self.memtable.contains_key(k)) {
+            self.flush_l0()?;
+        }
+
+        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+        let mut remove_ids = Vec::new();
+        let mut add_segments = Vec::new();
+        let mut new_footers = Vec::new();
+        let mut next_num = self.next_segment_num;
+
+        for seg in self.manifest.segments.clone() {
+            let in_range = |k: &RowKey| match (&seg.min_key, &seg.max_key) {
+                (Some(lo), Some(hi)) => k >= lo && k <= hi,
+                _ => true,
+            };
+            if !evict.iter().any(in_range) {
+                continue;
+            }
+            let footer = self.segment_footer(&seg.id)?;
+            let mut kept: BTreeMap<RowKey, RowState> = BTreeMap::new();
+            let mut hit = false;
+            for res in SegmentReader::iter_rows(&self.objects, seg.id.clone(), footer.clone()) {
+                let (k, v) = res?;
+                if evict.contains(&k) {
+                    hit = true;
+                    let fset = touched.entry(k).or_default();
+                    fset.extend(v.fields.keys().cloned());
+                    fset.insert("__deleted".to_string());
+                } else {
+                    kept.insert(k, v);
+                }
+            }
+            if !hit {
+                continue;
+            }
+            remove_ids.push(seg.id.clone());
+            if !kept.is_empty() {
+                let out_id = format!(
+                    "seg-ev-{:06}-g{}",
+                    next_num,
+                    self.manifest.generation + 1
+                );
+                next_num += 1;
+                let (bytes, meta) = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
+                    .with_schema_version(footer.schema_version)
+                    .build(&out_id, seg.level, &kept, &self.schema);
+                self.objects.put(&out_id, bytes)?;
+                new_footers.push((out_id.clone(), SegmentReader::read_footer(&self.objects, &out_id)?));
+                add_segments.push(meta);
+            }
+        }
+
+        if !remove_ids.is_empty() {
+            let mut next_manifest = self.manifest.clone();
+            next_manifest.apply_compaction(next_manifest.generation, &remove_ids, add_segments, None)?;
+            self.wal.save_manifest(&next_manifest)?;
+            self.manifest = next_manifest;
+            self.next_segment_num = next_num;
+            for (id, footer) in new_footers {
+                self.footer_cache.insert(id, footer);
+            }
+            for old_id in &remove_ids {
+                let _ = self.objects.delete(old_id);
+                self.footer_cache.remove(old_id);
+            }
+        }
+
+        self.rebase_all_overlays(&mut touched)?;
+        let view = self.view();
+        build_affected_rows(&view, touched)
+    }
+
+    /// Drop all confirmed state (segments, memtable, hot WAL) and reset
+    /// `head_seq`/`flushed_seq` to 0, keeping the schema version. Pending
+    /// optimistic mutations are kept and replayed onto the empty base.
+    pub fn reset_confirmed_state(&mut self) -> Result<Vec<AffectedRow>> {
+        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+        for (k, r) in self.export_confirmed_rows(true)? {
+            let fset = touched.entry(k).or_default();
+            fset.extend(r.fields.keys().cloned());
+            fset.insert("__deleted".to_string());
+        }
+
+        let next_manifest = Manifest {
+            generation: self.manifest.generation + 1,
+            schema_version: self.manifest.schema_version,
+            ..Manifest::default()
+        };
+        self.wal.trim_up_to(u64::MAX)?;
+        self.wal.save_manifest(&next_manifest)?;
+
+        let old_ids: Vec<String> = self.manifest.segments.iter().map(|s| s.id.clone()).collect();
+        self.manifest = next_manifest;
+        self.memtable.clear();
+        self.footer_cache.clear();
+        for id in &old_ids {
+            let _ = self.objects.delete(id);
+        }
+
+        self.rebase_all_overlays(&mut touched)?;
+        let view = self.view();
+        build_affected_rows(&view, touched)
+    }
+
+    fn segment_footer(&self, seg_id: &str) -> Result<SegmentFooter> {
+        match self.footer_cache.get(seg_id) {
+            Some(f) => Ok(f.clone()),
+            None => SegmentReader::read_footer(&self.objects, seg_id),
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Unified read delegates (all routed through `self.view()`)
     // -------------------------------------------------------------------------
 
@@ -770,62 +969,113 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         Ok(())
     }
 
+    /// Apply a confirmed event directly to the memtable (WAL replay on open).
     fn apply_confirmed_event(
         &mut self,
         ev: &CommittedEvent,
     ) -> Result<BTreeMap<RowKey, BTreeSet<String>>> {
-        let expanded: Vec<MutationOp> = match &ev.op {
-            MutationOp::Command {
-                name,
-                model,
-                id,
-                payload,
-                ..
-            } => {
-                let key = RowKey::new(model.clone(), id.clone());
-                let current = get_confirmed_row(
-                    &self.memtable,
-                    &self.objects,
-                    &self.manifest,
-                    &self.footer_cache,
-                    &key,
-                )?;
-                self.commands
-                    .execute(name, model, id, current.as_ref(), payload)?
-            }
-            other => vec![other.clone()],
-        };
-
-        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
-        let schema = &self.schema;
-        let objects = &self.objects;
-        let manifest = &self.manifest;
-        let footer_cache = &self.footer_cache;
-
-        for prim in &expanded {
-            let key = prim.row_key();
-            let initial_from_segments = if self.memtable.contains_key(&key) {
-                None
-            } else {
-                Some(
-                    get_confirmed_row(&self.memtable, objects, manifest, footer_cache, &key)?
-                        .unwrap_or_default(),
-                )
-            };
-            let changed = self.memtable.mutate_or_insert_with(
-                key.clone(),
-                schema,
-                || Ok(initial_from_segments.unwrap_or_default()),
-                |row| apply_primitive_op(row, ev.seq, prim),
-            )?;
-            touched.entry(key).or_default().extend(changed);
-        }
-
+        let mut staged = StagedRows::new();
+        stage_event(
+            &mut staged,
+            &self.memtable,
+            &self.objects,
+            &self.manifest,
+            &self.footer_cache,
+            &self.commands,
+            ev,
+        )?;
+        let touched = commit_staged_rows(&mut self.memtable, staged, &self.schema);
         if ev.seq > self.manifest.head_seq {
             self.manifest.head_seq = ev.seq;
         }
         Ok(touched)
     }
+
+    /// Rebase the default overlay (when it has pending work) and all named
+    /// overlays, accumulating rows they touched into `touched`.
+    fn rebase_all_overlays(
+        &mut self,
+        touched: &mut BTreeMap<RowKey, BTreeSet<String>>,
+    ) -> Result<()> {
+        if self.overlay.pending_len() > 0 || !self.overlay.layer().is_empty() {
+            for (k, fields) in self.rebase_default_overlay(&BTreeSet::new())? {
+                touched.entry(k).or_default().extend(fields);
+            }
+        }
+        self.rebase_named_overlays()
+    }
+}
+
+fn merge_row_into(rows: &mut BTreeMap<RowKey, RowState>, key: RowKey, row: &RowState) {
+    match rows.get_mut(&key) {
+        Some(existing) => existing.merge_from(row),
+        None => {
+            rows.insert(key, row.clone());
+        }
+    }
+}
+
+/// Rows produced by staged confirmed events, each with its changed fields.
+type StagedRows = BTreeMap<RowKey, (RowState, BTreeSet<String>)>;
+
+/// Expand and apply one confirmed event without mutating `layer`: base rows
+/// resolve from `staged` (earlier events of the same batch) first, then from
+/// `layer` plus immutable segments. On error `staged` is left unchanged.
+#[allow(clippy::too_many_arguments)]
+fn stage_event<O: ObjectStore>(
+    staged: &mut StagedRows,
+    layer: &MemLayer,
+    objects: &O,
+    manifest: &Manifest,
+    footer_cache: &BTreeMap<String, SegmentFooter>,
+    commands: &CommandRegistry,
+    ev: &CommittedEvent,
+) -> Result<()> {
+    let resolve = |staged: &StagedRows, key: &RowKey| -> Result<Option<RowState>> {
+        match staged.get(key) {
+            Some((row, _)) => Ok(Some(row.clone())),
+            None => get_confirmed_row(layer, objects, manifest, footer_cache, key),
+        }
+    };
+    let primary = ev.op.row_key();
+    let current = resolve(staged, &primary)?;
+    let expanded = commands.expand(&ev.op, current.as_ref(), ev.seq)?;
+
+    let mut local: StagedRows = BTreeMap::new();
+    for prim in &expanded {
+        let key = prim.row_key();
+        if !local.contains_key(&key) {
+            let base = resolve(staged, &key)?.unwrap_or_default();
+            local.insert(key.clone(), (base, BTreeSet::new()));
+        }
+        let (row, changed) = local.get_mut(&key).expect("staged row");
+        changed.extend(apply_primitive_op(row, ev.seq, prim)?);
+    }
+    if let Some(groups) = &ev.sync_groups {
+        if let Some((row, _)) = local.get_mut(&primary) {
+            assign_sync_groups(row, ev.seq, groups);
+        }
+    }
+    for (key, (row, changed)) in local {
+        let entry = staged.entry(key).or_default();
+        entry.0 = row;
+        entry.1.extend(changed);
+    }
+    Ok(())
+}
+
+/// Write staged rows into `layer` (infallible) and return the touched fields.
+fn commit_staged_rows(
+    layer: &mut MemLayer,
+    staged: StagedRows,
+    schema: &SchemaDescriptor,
+) -> BTreeMap<RowKey, BTreeSet<String>> {
+    let mut touched = BTreeMap::new();
+    for (key, (row, changed)) in staged {
+        layer.upsert(key.clone(), row, schema);
+        touched.insert(key, changed);
+    }
+    touched
 }
 
 fn build_affected_rows<O: ObjectStore>(
@@ -1060,6 +1310,9 @@ mod tests {
                 events: vec![CommittedEvent {
                     seq: 1,
                     client_event_id: None,
+                    sync_groups: None,
+                    coalesced_client_event_ids: None,
+                    partition_id: None,
                     op: MutationOp::Put {
                         model: "Todo".into(),
                         id: "t1".into(),
@@ -1132,6 +1385,9 @@ mod tests {
                     CommittedEvent {
                         seq: 2,
                         client_event_id: Some("other-user-1".into()),
+                        sync_groups: None,
+                        coalesced_client_event_ids: None,
+                        partition_id: None,
                         op: MutationOp::Command {
                             name: "incrementVotes".into(),
                             model: "Todo".into(),
@@ -1143,6 +1399,9 @@ mod tests {
                     CommittedEvent {
                         seq: 3,
                         client_event_id: Some("other-user-2".into()),
+                        sync_groups: None,
+                        coalesced_client_event_ids: None,
+                        partition_id: None,
                         op: MutationOp::CrdtUpdate {
                             model: "Todo".into(),
                             id: "t1".into(),
@@ -1183,6 +1442,9 @@ mod tests {
                 events: vec![CommittedEvent {
                     seq: 4,
                     client_event_id: Some("local-2".into()),
+                    sync_groups: None,
+                    coalesced_client_event_ids: None,
+                    partition_id: None,
                     op: MutationOp::CrdtUpdate {
                         model: "Todo".into(),
                         id: "t1".into(),
@@ -1489,6 +1751,9 @@ mod tests {
                 events: vec![CommittedEvent {
                     seq: 2,
                     client_event_id: Some("remote-1".into()),
+                    sync_groups: None,
+                    coalesced_client_event_ids: None,
+                    partition_id: None,
                     op: MutationOp::Command {
                         name: "incrementVotes".into(),
                         model: "Todo".into(),
@@ -1666,5 +1931,370 @@ mod tests {
         assert_ne!(h1, h3);
         assert!(h1 <= 0x3fff_ffff);
         assert!(h3 <= 0x3fff_ffff);
+    }
+
+    // ---------------------------------------------------------------------
+    // Regression tests for storage/overlay fixes
+    // ---------------------------------------------------------------------
+
+    type MemEngine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
+
+    fn new_engine() -> MemEngine {
+        SyncbaseEngine::open(test_schema(), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap()
+    }
+
+    fn reopen(engine: MemEngine) -> MemEngine {
+        let (o, w) = engine.into_stores();
+        SyncbaseEngine::open(test_schema(), o, w).unwrap()
+    }
+
+    fn put(id: &str, title: &str, groups: &[&str]) -> MutationOp {
+        let mut f = BTreeMap::new();
+        f.insert("title".into(), Value::String(title.into()));
+        MutationOp::Put {
+            model: "Todo".into(),
+            id: id.into(),
+            fields: f,
+            sync_groups: groups.iter().map(|g| g.to_string()).collect(),
+        }
+    }
+
+    fn patch(id: &str, title: &str) -> MutationOp {
+        let mut f = BTreeMap::new();
+        f.insert("title".into(), Value::String(title.into()));
+        MutationOp::Patch {
+            model: "Todo".into(),
+            id: id.into(),
+            fields: f,
+            sync_groups: None,
+        }
+    }
+
+    fn del(id: &str) -> MutationOp {
+        MutationOp::Delete {
+            model: "Todo".into(),
+            id: id.into(),
+            sync_groups: None,
+        }
+    }
+
+    fn batch_of(head_seq: u64, events: Vec<CommittedEvent>) -> ServerBatch {
+        ServerBatch {
+            events,
+            rejected: vec![],
+            head_seq,
+        }
+    }
+
+    /// Fails once `votes >= 10`, to model a command that goes stale on rebase.
+    struct CappedIncrement;
+    impl CommandHandler for CappedIncrement {
+        fn execute(
+            &self,
+            model: &str,
+            id: &str,
+            current: Option<&RowState>,
+            _payload: &Value,
+        ) -> Result<Vec<MutationOp>> {
+            let prev = match current.and_then(|r| r.scalar_field("votes")) {
+                Some(Value::I64(n)) => *n,
+                _ => 0,
+            };
+            if prev >= 10 {
+                return Err(Error::Validation("cap reached".into()));
+            }
+            let mut fields = BTreeMap::new();
+            fields.insert("votes".into(), Value::I64(prev + 1));
+            Ok(vec![MutationOp::Patch {
+                model: model.into(),
+                id: id.into(),
+                fields,
+                sync_groups: None,
+            }])
+        }
+    }
+
+    #[test]
+    fn patch_after_delete_does_not_resurrect_but_put_does() {
+        let mut e = new_engine();
+        e.commit_authoritative(None, put("t1", "a", &[])).unwrap();
+        e.commit_authoritative(None, del("t1")).unwrap();
+        e.commit_authoritative(None, patch("t1", "late")).unwrap();
+        assert!(e.get("Todo", "t1").unwrap().is_none());
+        e.flush_l0().unwrap();
+        assert!(e.get("Todo", "t1").unwrap().is_none());
+        e.commit_authoritative(None, put("t1", "again", &[])).unwrap();
+        let row = e.get("Todo", "t1").unwrap().unwrap();
+        assert_eq!(row.scalar_field("title"), Some(&Value::String("again".into())));
+        assert_eq!(row.recreated_seq, 4);
+    }
+
+    #[test]
+    fn server_batch_is_atomic_when_an_event_fails() {
+        let mut e = new_engine();
+        e.commit_authoritative(None, put("t1", "a", &["team:eng"])).unwrap();
+        e.apply_local("p1", patch("t1", "local")).unwrap();
+        let before_manifest = e.manifest().clone();
+        let before_wal = e.wal().read_from(0).unwrap();
+
+        let bad = batch_of(
+            3,
+            vec![
+                CommittedEvent::new(2, Some("p1".into()), patch("t1", "server")),
+                CommittedEvent::new(
+                    3,
+                    None,
+                    MutationOp::Command {
+                        name: "missing".into(),
+                        model: "Todo".into(),
+                        id: "t1".into(),
+                        payload: Value::Null,
+                        sync_groups: None,
+                    },
+                ),
+            ],
+        );
+        assert!(e.apply_server_batch(&bad).is_err());
+        assert_eq!(e.manifest(), &before_manifest);
+        assert_eq!(e.wal().read_from(0).unwrap(), before_wal);
+        assert_eq!(e.wal().load_manifest().unwrap(), before_manifest);
+        assert_eq!(e.pending_mutations().len(), 1);
+        assert_eq!(
+            e.confirmed_view().get("Todo", "t1").unwrap().unwrap().scalar_field("title"),
+            Some(&Value::String("a".into()))
+        );
+        assert_eq!(
+            e.get("Todo", "t1").unwrap().unwrap().scalar_field("title"),
+            Some(&Value::String("local".into()))
+        );
+    }
+
+    #[test]
+    fn coalesced_client_ids_drop_pending_and_batch_ops_apply() {
+        let mut e = new_engine();
+        e.apply_local("c1", MutationOp::CrdtUpdate {
+            model: "Todo".into(),
+            id: "t1".into(),
+            field: "body".into(),
+            update: b"a".to_vec(),
+            sync_groups: None,
+        })
+        .unwrap();
+        e.apply_local("c2", patch("t1", "x")).unwrap();
+        assert_eq!(e.pending_mutations().len(), 2);
+
+        let mut ev = CommittedEvent::new(
+            1,
+            Some("c1".into()),
+            MutationOp::Batch {
+                model: "Todo".into(),
+                id: "t1".into(),
+                ops: vec![
+                    put("t1", "x", &[]),
+                    MutationOp::CrdtUpdate {
+                        model: "Todo".into(),
+                        id: "t1".into(),
+                        field: "body".into(),
+                        update: b"a".to_vec(),
+                        sync_groups: None,
+                    },
+                ],
+                sync_groups: Some(vec!["team:eng".into()]),
+            },
+        );
+        ev.coalesced_client_event_ids = Some(vec!["c2".into()]);
+        // JSON round-trip with TS field names.
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"coalescedClientEventIds\":[\"c2\"]"));
+        assert!(json.contains("\"op\":\"batch\""));
+        assert!(!json.contains("partitionId"));
+        let ev: CommittedEvent = serde_json::from_str(&json).unwrap();
+
+        e.apply_server_batch(&batch_of(1, vec![ev])).unwrap();
+        assert!(e.pending_mutations().is_empty());
+        let row = e.get("Todo", "t1").unwrap().unwrap();
+        assert_eq!(row.scalar_field("title"), Some(&Value::String("x".into())));
+        assert!(row.sync_groups.contains("team:eng"));
+        assert_eq!(e.scan_sync_group("team:eng", None).unwrap().len(), 1);
+
+        // Batches may not smuggle ops for other rows.
+        let bad = MutationOp::Batch {
+            model: "Todo".into(),
+            id: "t1".into(),
+            ops: vec![put("t2", "y", &[])],
+            sync_groups: None,
+        };
+        assert!(e.commit_authoritative(None, bad).is_err());
+        assert_eq!(e.head_seq(), 1);
+    }
+
+    #[test]
+    fn committed_event_json_without_optional_fields_parses() {
+        let json = r#"{"seq":5,"clientEventId":null,"op":{"op":"delete","model":"Todo","id":"t1"}}"#;
+        let ev: CommittedEvent = serde_json::from_str(json).unwrap();
+        assert_eq!(ev.sync_groups, None);
+        assert_eq!(ev.coalesced_client_event_ids, None);
+        let out = serde_json::to_string(&ev).unwrap();
+        assert!(!out.contains("\"syncGroups\""));
+        assert!(!out.contains("coalescedClientEventIds"));
+    }
+
+    #[test]
+    fn failed_push_local_leaves_overlay_unchanged() {
+        let mut e = new_engine();
+        e.apply_local("ok", patch("t1", "a")).unwrap();
+        let err = e.apply_local(
+            "bad",
+            MutationOp::Batch {
+                model: "Todo".into(),
+                id: "t1".into(),
+                ops: vec![patch("t1", "b"), put("other", "c", &[])],
+                sync_groups: None,
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(e.pending_mutations().len(), 1);
+        assert_eq!(
+            e.get("Todo", "t1").unwrap().unwrap().scalar_field("title"),
+            Some(&Value::String("a".into()))
+        );
+        let (p, _) = e.apply_local("next", patch("t1", "d")).unwrap();
+        assert_eq!(p.local_seq, 2);
+    }
+
+    #[test]
+    fn rebase_skips_stale_pending_without_dropping_others() {
+        let mut e = new_engine();
+        e.register_command("capped", CappedIncrement);
+        e.commit_authoritative(None, put("t1", "a", &[])).unwrap();
+        let cmd = MutationOp::Command {
+            name: "capped".into(),
+            model: "Todo".into(),
+            id: "t1".into(),
+            payload: Value::Null,
+            sync_groups: None,
+        };
+        e.apply_local("inc", cmd).unwrap();
+        e.apply_local("title", patch("t1", "mine")).unwrap();
+
+        let mut f = BTreeMap::new();
+        f.insert("votes".into(), Value::I64(10));
+        let set_votes = MutationOp::Patch {
+            model: "Todo".into(),
+            id: "t1".into(),
+            fields: f,
+            sync_groups: None,
+        };
+        e.apply_server_batch(&batch_of(2, vec![CommittedEvent::new(2, None, set_votes)]))
+            .unwrap();
+        assert_eq!(e.pending_mutations().len(), 2);
+        let row = e.get("Todo", "t1").unwrap().unwrap();
+        assert_eq!(row.scalar_field("votes"), Some(&Value::I64(10)));
+        assert_eq!(row.scalar_field("title"), Some(&Value::String("mine".into())));
+    }
+
+    #[test]
+    fn hydrate_rows_survive_reopen_and_segment_ids_never_collide() {
+        let mut e = new_engine();
+        let mut row = RowState::default();
+        apply_primitive_op(&mut row, 7, &put("h1", "hydrated", &["team:eng"])).unwrap();
+        let key = RowKey::new("Todo", "h1");
+        e.hydrate_rows(&[(key.clone(), row.clone()), (key.clone(), row)], Some(9))
+            .unwrap();
+        assert_eq!(e.head_seq(), 9);
+        assert_eq!(e.manifest().flushed_seq, 0);
+        // Head-only hydrate is durable too.
+        e.hydrate_rows(&[], Some(12)).unwrap();
+        assert_eq!(e.wal().load_manifest().unwrap().head_seq, 12);
+
+        e.commit_authoritative(None, put("t1", "a", &[])).unwrap();
+        e.flush_l0().unwrap();
+        e.compact_all(0, None).unwrap().unwrap();
+        let mut e = reopen(e);
+        assert_eq!(
+            e.get("Todo", "h1").unwrap().unwrap().scalar_field("title"),
+            Some(&Value::String("hydrated".into()))
+        );
+        e.commit_authoritative(None, put("t2", "b", &[])).unwrap();
+        let seg = e.flush_l0().unwrap().unwrap();
+        let ids: BTreeSet<String> = e.manifest().segments.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(ids.len(), e.manifest().segments.len());
+        assert!(ids.contains(&seg.id));
+        assert!(e.get("Todo", "t1").unwrap().is_some());
+        assert!(e.get("Todo", "h1").unwrap().is_some());
+    }
+
+    #[test]
+    fn raw_confirmed_export_evict_purge_and_reset_are_durable() {
+        let mut e = new_engine();
+        e.commit_authoritative(None, put("t1", "a", &["team:eng"])).unwrap();
+        e.commit_authoritative(None, put("t2", "b", &["team:design"])).unwrap();
+        e.commit_authoritative(None, put("t3", "c", &[])).unwrap();
+        e.flush_l0().unwrap();
+        e.commit_authoritative(None, del("t3")).unwrap();
+        e.commit_authoritative(None, put("t4", "d", &["team:design"])).unwrap();
+
+        let raw = e.get_raw_confirmed("Todo", "t3").unwrap().unwrap();
+        assert!(raw.is_deleted());
+        assert!(e.get("Todo", "t3").unwrap().is_none());
+        assert_eq!(e.export_confirmed_rows(false).unwrap().len(), 3);
+        assert_eq!(e.export_confirmed_rows(true).unwrap().len(), 4);
+
+        let allowed: BTreeSet<String> = ["team:eng".to_string()].into();
+        let affected = e.purge_unauthorized_rows(&allowed).unwrap();
+        let ids: Vec<&str> = affected.iter().map(|a| a.key.id.as_str()).collect();
+        assert_eq!(ids, vec!["t2", "t4"]);
+        assert!(affected.iter().all(|a| a.deleted));
+        let mut e = reopen(e);
+        assert!(e.get_raw_confirmed("Todo", "t2").unwrap().is_none());
+        assert!(e.get_raw_confirmed("Todo", "t4").unwrap().is_none());
+        assert!(e.get("Todo", "t1").unwrap().is_some());
+
+        e.evict_rows(&[RowKey::new("Todo", "t1")]).unwrap();
+        let mut e = reopen(e);
+        assert!(e.get_raw_confirmed("Todo", "t1").unwrap().is_none());
+        assert!(e.get_raw_confirmed("Todo", "t3").unwrap().is_some());
+
+        e.apply_local("p", patch("t9", "pending")).unwrap();
+        e.reset_confirmed_state().unwrap();
+        assert_eq!(e.head_seq(), 0);
+        assert!(e.export_confirmed_rows(true).unwrap().is_empty());
+        assert!(e.get("Todo", "t9").unwrap().is_some());
+        let e = reopen(e);
+        assert_eq!(e.head_seq(), 0);
+        assert!(e.manifest().segments.is_empty());
+        assert!(e.export_confirmed_rows(true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn older_crdt_checkpoint_never_overwrites_newer() {
+        let mut e = new_engine();
+        let cp = |bytes: &[u8], covered: u64| MutationOp::CrdtCheckpoint {
+            model: "Todo".into(),
+            id: "t1".into(),
+            field: "body".into(),
+            checkpoint: bytes.to_vec(),
+            covered_seq: covered,
+        };
+        e.commit_authoritative(None, cp(b"new", 10)).unwrap();
+        e.commit_authoritative(None, cp(b"old", 5)).unwrap();
+        let upd = MutationOp::CrdtUpdate {
+            model: "Todo".into(),
+            id: "t1".into(),
+            field: "body".into(),
+            update: b"u".to_vec(),
+            sync_groups: None,
+        };
+        e.commit_authoritative(None, upd).unwrap();
+        let row = e.get_raw_confirmed("Todo", "t1").unwrap().unwrap();
+        match &row.fields["body"].value {
+            FieldValue::Crdt(c) => {
+                assert_eq!(c.checkpoint, b"new");
+                assert_eq!(c.checkpoint_covered_seq, 10);
+                // seq 3 <= covered 10: already folded into the checkpoint.
+                assert!(c.updates.is_empty());
+            }
+            other => panic!("expected crdt, got {other:?}"),
+        }
     }
 }

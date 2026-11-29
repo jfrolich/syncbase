@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use js_sys::Uint8Array;
 use syncbase_core::{
@@ -8,7 +8,7 @@ use syncbase_core::{
     migrate_mutation_op as core_migrate_mutation_op, migrate_rows as core_migrate_rows,
     subscription_hash as core_subscription_hash, AppendOnlyCrdtMerger, CommandOpIR,
     MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp, ObjectStore, PostingKey, RowKey,
-    RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch, SyncFilter,
+    RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch, SEGMENT_VERSION, SyncFilter,
     SyncbaseEngine,
 };
 use wasm_bindgen::prelude::*;
@@ -262,6 +262,59 @@ impl WasmEngine {
         }
     }
 
+    /// Confirmed row (no overlays) including tombstones, as JSON.
+    #[wasm_bindgen(js_name = getRawConfirmed)]
+    pub fn get_raw_confirmed(&self, model: &str, id: &str) -> Result<Option<String>, JsValue> {
+        match self.inner.get_raw_confirmed(model, id).map_err(to_js_err)? {
+            Some(row) => Ok(Some(serde_json::to_string(&row).map_err(to_js_err)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All confirmed rows as JSON `[[RowKey, RowState], ...]`.
+    #[wasm_bindgen(js_name = exportConfirmedRows)]
+    pub fn export_confirmed_rows(&self, include_tombstones: Option<bool>) -> Result<String, JsValue> {
+        let rows = self
+            .inner
+            .export_confirmed_rows(include_tombstones.unwrap_or(false))
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    /// Durably evict confirmed rows outside `allowedGroupsJson` (a JSON string
+    /// array); returns affected rows JSON.
+    #[wasm_bindgen(js_name = purgeUnauthorizedRows)]
+    pub fn purge_unauthorized_rows(&mut self, allowed_groups_json: &str) -> Result<String, JsValue> {
+        let allowed: BTreeSet<String> =
+            serde_json::from_str(allowed_groups_json).map_err(to_js_err)?;
+        let affected = self
+            .inner
+            .purge_unauthorized_rows(&allowed)
+            .map_err(to_js_err)?;
+        serde_json::to_string(&affected).map_err(to_js_err)
+    }
+
+    /// Durably evict exact rows (`keysJson`: JSON `RowKey[]`); returns affected rows JSON.
+    #[wasm_bindgen(js_name = evictRows)]
+    pub fn evict_rows(&mut self, keys_json: &str) -> Result<String, JsValue> {
+        let keys: Vec<RowKey> = serde_json::from_str(keys_json).map_err(to_js_err)?;
+        let affected = self.inner.evict_rows(&keys).map_err(to_js_err)?;
+        serde_json::to_string(&affected).map_err(to_js_err)
+    }
+
+    /// Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
+    #[wasm_bindgen(js_name = resetConfirmedState)]
+    pub fn reset_confirmed_state(&mut self) -> Result<String, JsValue> {
+        let affected = self.inner.reset_confirmed_state().map_err(to_js_err)?;
+        serde_json::to_string(&affected).map_err(to_js_err)
+    }
+
+    /// Pending optimistic mutations of the default overlay as JSON.
+    #[wasm_bindgen(js_name = pendingMutations)]
+    pub fn pending_mutations(&self) -> Result<String, JsValue> {
+        serde_json::to_string(self.inner.pending_mutations()).map_err(to_js_err)
+    }
+
     // -------------------------------------------------------------------------
     // Named overlays (lightweight forks / drafts / sandboxes over confirmed base)
     // -------------------------------------------------------------------------
@@ -454,17 +507,20 @@ pub fn decode_segment_footer_bytes(
 }
 
 /// Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
-/// entry is `compressed`, and decode one data block range.
+/// entry is `compressed`, and decode one data block range. Pass the footer's
+/// `version` to read v1/v2/v3 segments (defaults to the current version).
 #[wasm_bindgen(js_name = decodeDataBlockBytes)]
 pub fn decode_data_block_bytes(
     block_bytes: &[u8],
     expected_crc32: u32,
     compressed: Option<bool>,
+    version: Option<u32>,
 ) -> Result<String, JsValue> {
-    let rows = SegmentReader::decode_data_block_checked(
+    let rows = SegmentReader::decode_data_block_checked_versioned(
         block_bytes,
         expected_crc32,
         compressed.unwrap_or(false),
+        version.unwrap_or(SEGMENT_VERSION),
     )
     .map_err(to_js_err)?;
     serde_json::to_string(&rows).map_err(to_js_err)

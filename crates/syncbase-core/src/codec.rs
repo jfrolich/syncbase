@@ -1,5 +1,9 @@
 use crate::error::{Error, Result};
 
+/// Upper bound on a single length-prefixed byte string, guarding decoders
+/// against corrupt or hostile huge length prefixes.
+pub const MAX_BYTES_LEN: usize = 64 * 1024 * 1024;
+
 /// Minimal deterministic binary writer for immutable segment blocks and footers.
 pub struct BinWriter {
     buf: Vec<u8>,
@@ -139,12 +143,61 @@ impl<'a> BinReader<'a> {
 
     pub fn read_bytes(&mut self) -> Result<Vec<u8>> {
         let len = self.read_u32()? as usize;
+        if len > MAX_BYTES_LEN {
+            return Err(Error::CorruptSegment(format!(
+                "byte string length {len} exceeds {MAX_BYTES_LEN}"
+            )));
+        }
         Ok(self.take(len, "bytes")?.to_vec())
+    }
+
+    /// Read a `u32` element count and validate it against the remaining input,
+    /// assuming every element occupies at least `min_elem_bytes` (>= 1) bytes.
+    /// Returns `(count, safe_capacity)` so callers never pre-allocate from an
+    /// untrusted length prefix.
+    pub fn read_count(&mut self, min_elem_bytes: usize, ctx: &'static str) -> Result<(usize, usize)> {
+        let count = self.read_u32()? as usize;
+        let min = min_elem_bytes.max(1);
+        if count > self.remaining() || count.saturating_mul(min) > self.remaining() {
+            return Err(Error::UnexpectedEof(ctx));
+        }
+        Ok((count, count.min(self.remaining() / min)))
     }
 
     pub fn read_str(&mut self) -> Result<String> {
         let bytes = self.read_bytes()?;
         String::from_utf8(bytes)
             .map_err(|e| Error::CorruptSegment(format!("invalid utf-8 string: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bytes_rejects_huge_length_prefix() {
+        let mut w = BinWriter::new();
+        w.write_u32(u32::MAX);
+        let bytes = w.into_bytes();
+        assert!(BinReader::new(&bytes).read_bytes().is_err());
+    }
+
+    #[test]
+    fn read_count_rejects_counts_larger_than_input() {
+        let mut w = BinWriter::new();
+        w.write_u32(1_000_000);
+        w.write_u64(0);
+        let bytes = w.into_bytes();
+        assert!(matches!(
+            BinReader::new(&bytes).read_count(1, "x"),
+            Err(Error::UnexpectedEof(_))
+        ));
+        let mut w = BinWriter::new();
+        w.write_u32(2);
+        w.write_raw(&[0u8; 16]);
+        let bytes = w.into_bytes();
+        let (n, cap) = BinReader::new(&bytes).read_count(8, "x").unwrap();
+        assert_eq!((n, cap), (2, 2));
     }
 }

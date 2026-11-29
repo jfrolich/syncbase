@@ -16,7 +16,16 @@ pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
 /// - Version 1: raw uncompressed blocks, implicit `schema_version = 1`.
 /// - Version 2: per-block `compressed` flag (LZ4 block, size-prepended).
 /// - Version 3: records `schema_version: u32` in both the footer and trailer.
-pub const SEGMENT_VERSION: u32 = 3;
+/// - Version 4: rows carry `recreated_seq` + `sync_groups_seq`, CRDT fields
+///   carry `checkpoint_covered_seq` (older versions decode them as 0).
+pub const SEGMENT_VERSION: u32 = 4;
+
+/// Minimum encoded size of a `RowKey` (two u32 length prefixes).
+const MIN_ROW_KEY_BYTES: usize = 8;
+/// Minimum encoded size of a `PostingKey` (three u32 length prefixes).
+const MIN_POSTING_KEY_BYTES: usize = 12;
+/// Minimum encoded size of a v1+ `RowState` (seq + bool + two counts).
+const MIN_ROW_STATE_BYTES: usize = 17;
 
 fn default_schema_version() -> u32 {
     1
@@ -193,7 +202,7 @@ impl SegmentFooter {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = BinReader::new(bytes);
         let version = r.read_u32()?;
-        if version != 1 && version != 2 && version != 3 {
+        if !(1..=SEGMENT_VERSION).contains(&version) {
             return Err(Error::CorruptSegment(format!(
                 "unsupported segment version {version}"
             )));
@@ -201,8 +210,10 @@ impl SegmentFooter {
         let min_seq = r.read_u64()?;
         let max_seq = r.read_u64()?;
         let row_count = r.read_u64()?;
-        let db_len = r.read_u32()? as usize;
-        let mut data_blocks = Vec::with_capacity(db_len);
+        // Data block entry: two row keys + offset/len/crc/row_count.
+        let (db_len, db_cap) =
+            r.read_count(2 * MIN_ROW_KEY_BYTES + 20, "SegmentFooter.data_blocks")?;
+        let mut data_blocks = Vec::with_capacity(db_cap);
         for _ in 0..db_len {
             let min_key = RowKey::decode(&mut r)?;
             let max_key = RowKey::decode(&mut r)?;
@@ -221,8 +232,9 @@ impl SegmentFooter {
                 compressed,
             });
         }
-        let pb_len = r.read_u32()? as usize;
-        let mut posting_blocks = Vec::with_capacity(pb_len);
+        let (pb_len, pb_cap) =
+            r.read_count(2 * MIN_POSTING_KEY_BYTES + 16, "SegmentFooter.posting_blocks")?;
+        let mut posting_blocks = Vec::with_capacity(pb_cap);
         for _ in 0..pb_len {
             let min_key = PostingKey::decode(&mut r)?;
             let max_key = PostingKey::decode(&mut r)?;
@@ -239,8 +251,8 @@ impl SegmentFooter {
                 compressed,
             });
         }
-        let sg_len = r.read_u32()? as usize;
-        let mut sync_groups = Vec::with_capacity(sg_len);
+        let (sg_len, sg_cap) = r.read_count(4, "SegmentFooter.sync_groups")?;
+        let mut sync_groups = Vec::with_capacity(sg_cap);
         for _ in 0..sg_len {
             sync_groups.push(r.read_str()?);
         }
@@ -543,19 +555,36 @@ impl SegmentReader {
     }
 
     /// Verify CRC32, LZ4-decompress when `compressed`, and decode one data
-    /// block returned by a range read.
+    /// block (current `SEGMENT_VERSION` layout) returned by a range read.
     pub fn decode_data_block_checked(
         bytes: &[u8],
         expected_crc32: u32,
         compressed: bool,
     ) -> Result<Vec<(RowKey, RowState)>> {
+        Self::decode_data_block_checked_versioned(bytes, expected_crc32, compressed, SEGMENT_VERSION)
+    }
+
+    /// Like `decode_data_block_checked`, decoding rows written by segment
+    /// format `version` (the footer's `version`, 1..=4).
+    pub fn decode_data_block_checked_versioned(
+        bytes: &[u8],
+        expected_crc32: u32,
+        compressed: bool,
+        version: u32,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        if !(1..=SEGMENT_VERSION).contains(&version) {
+            return Err(Error::CorruptSegment(format!(
+                "unsupported segment version {version}"
+            )));
+        }
         let raw = unpack_block(bytes, expected_crc32, compressed)?;
         let mut r = BinReader::new(&raw);
-        let count = r.read_u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let (count, cap) =
+            r.read_count(MIN_ROW_KEY_BYTES + MIN_ROW_STATE_BYTES, "data block rows")?;
+        let mut out = Vec::with_capacity(cap);
         for _ in 0..count {
             let k = RowKey::decode(&mut r)?;
-            let v = RowState::decode(&mut r)?;
+            let v = RowState::decode_versioned(&mut r, version)?;
             out.push((k, v));
         }
         Ok(out)
@@ -570,12 +599,12 @@ impl SegmentReader {
     ) -> Result<Vec<(PostingKey, Vec<RowKey>)>> {
         let raw = unpack_block(bytes, expected_crc32, compressed)?;
         let mut r = BinReader::new(&raw);
-        let count = r.read_u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let (count, cap) = r.read_count(MIN_POSTING_KEY_BYTES + 4, "posting block entries")?;
+        let mut out = Vec::with_capacity(cap);
         for _ in 0..count {
             let pk = PostingKey::decode(&mut r)?;
-            let n = r.read_u32()? as usize;
-            let mut keys = Vec::with_capacity(n);
+            let (n, n_cap) = r.read_count(MIN_ROW_KEY_BYTES, "posting row keys")?;
+            let mut keys = Vec::with_capacity(n_cap);
             for _ in 0..n {
                 keys.push(RowKey::decode(&mut r)?);
             }
@@ -598,6 +627,17 @@ impl SegmentReader {
         let trailer_bytes =
             store.get_range(segment_id, total_len - TRAILER_LEN as u64, TRAILER_LEN)?;
         let trailer = Self::decode_trailer(&trailer_bytes)?;
+        let footer_end = trailer
+            .footer_offset
+            .checked_add(trailer.footer_len as u64);
+        if footer_end.is_none_or(|end| end > total_len - TRAILER_LEN as u64) {
+            return Err(Error::CorruptSegment(format!(
+                "segment '{segment_id}' footer range {}+{} exceeds data length {}",
+                trailer.footer_offset,
+                trailer.footer_len,
+                total_len - TRAILER_LEN as u64
+            )));
+        }
         let footer_bytes = store.get_range(
             segment_id,
             trailer.footer_offset,
@@ -607,13 +647,15 @@ impl SegmentReader {
     }
 
     /// Decode a single data block via one range read and verify its CRC32.
+    /// `version` is the owning footer's segment format version.
     pub fn read_data_block<O: ObjectStore + ?Sized>(
         store: &O,
         segment_id: &str,
         entry: &DataBlockEntry,
+        version: u32,
     ) -> Result<Vec<(RowKey, RowState)>> {
         let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
-        Self::decode_data_block_checked(&bytes, entry.crc32, entry.compressed)
+        Self::decode_data_block_checked_versioned(&bytes, entry.crc32, entry.compressed, version)
     }
 
     /// Point lookup for one `RowKey` using binary search over the footer directory
@@ -632,7 +674,7 @@ impl SegmentReader {
         if key < &block.min_key {
             return Ok(None);
         }
-        let rows = Self::read_data_block(store, segment_id, block)?;
+        let rows = Self::read_data_block(store, segment_id, block, footer.version)?;
         match rows.binary_search_by(|(k, _)| k.cmp(key)) {
             Ok(pos) => Ok(Some(rows.into_iter().nth(pos).unwrap().1)),
             Err(_) => Ok(None),
@@ -660,11 +702,11 @@ impl SegmentReader {
         let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
         let raw = unpack_block(&bytes, entry.crc32, entry.compressed)?;
         let mut r = BinReader::new(&raw);
-        let count = r.read_u32()? as usize;
+        let (count, _) = r.read_count(MIN_POSTING_KEY_BYTES + 4, "posting block entries")?;
         for _ in 0..count {
             let pk = PostingKey::decode(&mut r)?;
-            let n = r.read_u32()? as usize;
-            let mut keys = Vec::with_capacity(n);
+            let (n, n_cap) = r.read_count(MIN_ROW_KEY_BYTES, "posting row keys")?;
+            let mut keys = Vec::with_capacity(n_cap);
             for _ in 0..n {
                 keys.push(RowKey::decode(&mut r)?);
             }
@@ -703,7 +745,7 @@ impl SegmentReader {
                     break;
                 }
             }
-            let rows = Self::read_data_block(store, segment_id, block)?;
+            let rows = Self::read_data_block(store, segment_id, block, footer.version)?;
             for (k, v) in rows {
                 if k.model != model {
                     continue;
@@ -777,7 +819,12 @@ impl<'a, O: ObjectStore + ?Sized> Iterator for SegmentRowIter<'a, O> {
             }
             let entry = &self.footer.data_blocks[self.next_block_idx];
             self.next_block_idx += 1;
-            match SegmentReader::read_data_block(self.store, &self.segment_id, entry) {
+            match SegmentReader::read_data_block(
+                self.store,
+                &self.segment_id,
+                entry,
+                self.footer.version,
+            ) {
                 Ok(rows) => {
                     self.current_rows = rows;
                     self.current_pos = 0;
@@ -835,7 +882,7 @@ mod tests {
             .collect()
     }
 
-    /// Rewrite a v2 segment as a legacy v1 segment (raw blocks, no flags).
+    /// Rewrite a current segment as a legacy v1 segment (raw blocks, no flags).
     fn to_v1(bytes: &[u8]) -> Vec<u8> {
         let store = MemoryObjectStore::new();
         store.put("s", bytes.to_vec()).unwrap();
@@ -843,11 +890,27 @@ mod tests {
         let mut out = BinWriter::new();
         out.write_raw(SEGMENT_MAGIC);
         let mut relocate =
-            |offset: &mut u64, len: &mut u32, crc: &mut u32, compressed: &mut bool| {
+            |offset: &mut u64, len: &mut u32, crc: &mut u32, compressed: &mut bool, data: bool| {
                 let stored = &bytes[*offset as usize..*offset as usize + *len as usize];
-                let raw = unpack_block(stored, *crc, *compressed)
+                let mut raw = unpack_block(stored, *crc, *compressed)
                     .unwrap()
                     .into_owned();
+                if data {
+                    // Re-encode rows in the pre-v4 layout.
+                    let rows = SegmentReader::decode_data_block_checked(
+                        &raw,
+                        crc32fast::hash(&raw),
+                        false,
+                    )
+                    .unwrap();
+                    let mut w = BinWriter::new();
+                    w.write_u32(rows.len() as u32);
+                    for (k, v) in &rows {
+                        k.encode(&mut w);
+                        v.encode_legacy_v3(&mut w);
+                    }
+                    raw = w.into_bytes();
+                }
                 *offset = out.len() as u64;
                 *len = raw.len() as u32;
                 *crc = crc32fast::hash(&raw);
@@ -855,10 +918,10 @@ mod tests {
                 out.write_raw(&raw);
             };
         for b in &mut footer.data_blocks {
-            relocate(&mut b.offset, &mut b.len, &mut b.crc32, &mut b.compressed);
+            relocate(&mut b.offset, &mut b.len, &mut b.crc32, &mut b.compressed, true);
         }
         for p in &mut footer.posting_blocks {
-            relocate(&mut p.offset, &mut p.len, &mut p.crc32, &mut p.compressed);
+            relocate(&mut p.offset, &mut p.len, &mut p.crc32, &mut p.compressed, false);
         }
         footer.version = 1;
         let fb = footer.encode();
@@ -927,5 +990,63 @@ mod tests {
         let json = r#"{"min_key":{"model":"A","id":"1"},"max_key":{"model":"A","id":"2"},"offset":8,"len":10,"crc32":1,"row_count":2}"#;
         let entry: DataBlockEntry = serde_json::from_str(json).unwrap();
         assert!(!entry.compressed);
+    }
+
+    #[test]
+    fn v4_fields_round_trip_and_versioned_block_decoding() {
+        let mut rows = rows(3);
+        let row = rows.values_mut().next().unwrap();
+        row.recreated_seq = 2;
+        row.sync_groups_seq = 1;
+        row.fields.insert(
+            "body".into(),
+            FieldEntry {
+                seq: 3,
+                value: FieldValue::Crdt(crate::value::CrdtFieldState {
+                    checkpoint: b"cp".to_vec(),
+                    checkpoint_covered_seq: 2,
+                    updates: vec![(3, b"u".to_vec())],
+                }),
+            },
+        );
+        let (bytes, _) = SegmentBuilder::default().build("seg", 0, &rows, &schema());
+        let (footer, all, _) = read_everything(&bytes);
+        assert_eq!(footer.version, 4);
+        assert_eq!(all, rows.clone().into_iter().collect::<Vec<_>>());
+
+        let b = &footer.data_blocks[0];
+        let block = &bytes[b.offset as usize..(b.offset + b.len as u64) as usize];
+        assert!(SegmentReader::decode_data_block_checked_versioned(block, b.crc32, b.compressed, 4).is_ok());
+        assert!(SegmentReader::decode_data_block_checked_versioned(block, b.crc32, b.compressed, 9).is_err());
+    }
+
+    #[test]
+    fn corrupt_footer_ranges_and_counts_are_rejected() {
+        let (bytes, _) = SegmentBuilder::default().build("seg", 0, &rows(5), &schema());
+        // Trailer pointing the footer past the end of the data region.
+        let mut bad = bytes.clone();
+        let t = bad.len() - TRAILER_LEN;
+        bad[t..t + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let store = MemoryObjectStore::new();
+        store.put("bad", bad).unwrap();
+        assert!(matches!(
+            SegmentReader::read_footer(&store, "bad"),
+            Err(Error::CorruptSegment(_))
+        ));
+
+        // Footer claiming u32::MAX data blocks.
+        let mut w = BinWriter::new();
+        w.write_u32(SEGMENT_VERSION);
+        w.write_u64(0);
+        w.write_u64(0);
+        w.write_u64(0);
+        w.write_u32(u32::MAX);
+        assert!(SegmentFooter::decode(&w.into_bytes()).is_err());
+
+        // Data block claiming u32::MAX rows.
+        let mut w = BinWriter::new();
+        w.write_u32(u32::MAX);
+        let raw = w.into_bytes();
+        assert!(SegmentReader::decode_data_block_checked(&raw, crc32fast::hash(&raw), false).is_err());
     }
 }

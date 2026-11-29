@@ -216,6 +216,54 @@ export class WasmEngine {
         return ret !== 0;
     }
     /**
+     * Durably evict exact rows (`keysJson`: JSON `RowKey[]`); returns affected rows JSON.
+     * @param {string} keys_json
+     * @returns {string}
+     */
+    evictRows(keys_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(keys_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmengine_evictRows(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * All confirmed rows as JSON `[[RowKey, RowState], ...]`.
+     * @param {boolean | null} [include_tombstones]
+     * @returns {string}
+     */
+    exportConfirmedRows(include_tombstones) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_exportConfirmedRows(this.__wbg_ptr, isLikeNone(include_tombstones) ? 0xFFFFFF : include_tombstones ? 1 : 0);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * @param {string} segment_id
      * @returns {Uint8Array}
      */
@@ -304,6 +352,35 @@ export class WasmEngine {
             wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         }
         return v4;
+    }
+    /**
+     * Confirmed row (no overlays) including tombstones, as JSON.
+     * @param {string} model
+     * @param {string} id
+     * @returns {string | undefined}
+     */
+    getRawConfirmed(model, id) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_getRawConfirmed(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v3;
+        if (ret[0] !== 0) {
+            v3 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v3;
     }
     /**
      * @param {string} model
@@ -507,6 +584,28 @@ export class WasmEngine {
         return this;
     }
     /**
+     * Pending optimistic mutations of the default overlay as JSON.
+     * @returns {string}
+     */
+    pendingMutations() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_pendingMutations(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * @param {string} name
      * @returns {string}
      */
@@ -528,6 +627,54 @@ export class WasmEngine {
             return getStringFromWasm0(ptr2, len2);
         } finally {
             wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Durably evict confirmed rows outside `allowedGroupsJson` (a JSON string
+     * array); returns affected rows JSON.
+     * @param {string} allowed_groups_json
+     * @returns {string}
+     */
+    purgeUnauthorizedRows(allowed_groups_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(allowed_groups_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmengine_purgeUnauthorizedRows(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
+     * @returns {string}
+     */
+    resetConfirmedState() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_resetConfirmedState(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -1017,31 +1164,34 @@ export function compactSegmentBlobsWithMigrations(schema_json, blobs, tombstone_
 
 /**
  * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
- * entry is `compressed`, and decode one data block range.
+ * entry is `compressed`, and decode one data block range. Pass the footer's
+ * `version` to read v1/v2/v3 segments (defaults to the current version).
  * @param {Uint8Array | number[]} block_bytes
  * @param {number} expected_crc32
  * @param {boolean | null} [compressed]
+ * @param {number | null} [version]
  * @returns {string}
  */
-export function decodeDataBlockBytes(block_bytes, expected_crc32, compressed) {
-    let deferred4_0;
-    let deferred4_1;
+export function decodeDataBlockBytes(block_bytes, expected_crc32, compressed, version) {
+    let deferred5_0;
+    let deferred5_1;
     try {
         const val2 = +expected_crc32;
+        const val3 = +(isLikeNone(version) ? Number.MAX_SAFE_INTEGER : (version) >>> 0);
         const ptr0 = passArray8ToWasm0(block_bytes, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.decodeDataBlockBytes(ptr0, len0, val2, isLikeNone(compressed) ? 0xFFFFFF : compressed ? 1 : 0);
-        var ptr3 = ret[0];
-        var len3 = ret[1];
+        const ret = wasm.decodeDataBlockBytes(ptr0, len0, val2, isLikeNone(compressed) ? 0xFFFFFF : compressed ? 1 : 0, val3);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
         if (ret[3]) {
-            ptr3 = 0; len3 = 0;
+            ptr4 = 0; len4 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred4_0 = ptr3;
-        deferred4_1 = len3;
-        return getStringFromWasm0(ptr3, len3);
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
     } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
     }
 }
 

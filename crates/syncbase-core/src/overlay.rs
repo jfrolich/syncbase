@@ -63,6 +63,8 @@ impl OptimisticOverlay {
 
     /// Push a new local optimistic mutation, apply it into the indexed overlay
     /// layer on top of `base_lookup`, and return `(PendingMutation, changed_rows_and_fields)`.
+    ///
+    /// Atomic: on `Err`, `next_local_seq`, `pending`, and the layer are unchanged.
     pub fn push_local<F>(
         &mut self,
         client_event_id: String,
@@ -76,21 +78,27 @@ impl OptimisticOverlay {
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
         let local_seq = self.next_local_seq;
-        self.next_local_seq += 1;
         let pending = PendingMutation {
             local_seq,
             client_event_id,
             op,
         };
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
-        let touched = self.materialize_one(&pending.op, eff_seq, schema, commands, &base_lookup)?;
+        let staged = stage_one(&self.layer, &pending.op, eff_seq, commands, &base_lookup)??;
+        let touched = commit_staged(&mut self.layer, staged, schema);
+        self.next_local_seq += 1;
         self.pending.push(pending.clone());
         Ok((pending, touched))
     }
 
-    /// Drop confirmed or rejected pending items by `client_event_id`, clear the
-    /// overlay layer (rows + postings), and replay all remaining pending mutations
-    /// cleanly on top of the new confirmed state.
+    /// Drop confirmed or rejected pending items by `client_event_id` and rebuild
+    /// the overlay layer (rows + postings) from scratch by replaying the
+    /// remaining pending mutations on top of the new confirmed state.
+    ///
+    /// A pending mutation that no longer applies (e.g. its command now fails
+    /// against the new confirmed state) is skipped from the materialized layer
+    /// but stays in `pending` until the server confirms or rejects it, so
+    /// rebase only fails if `base_lookup` itself fails.
     pub fn rebase<F>(
         &mut self,
         confirmed_or_rejected_ids: &BTreeSet<String>,
@@ -115,70 +123,83 @@ impl OptimisticOverlay {
             }
         }
 
-        self.pending
-            .retain(|p| !confirmed_or_rejected_ids.contains(&p.client_event_id));
-        self.layer.clear();
+        let remaining: Vec<PendingMutation> = self
+            .pending
+            .iter()
+            .filter(|p| !confirmed_or_rejected_ids.contains(&p.client_event_id))
+            .cloned()
+            .collect();
 
-        let pending_snapshot = self.pending.clone();
-        for p in &pending_snapshot {
+        let mut layer = MemLayer::new();
+        for p in &remaining {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
-            let sub_touched =
-                self.materialize_one(&p.op, eff_seq, schema, commands, &base_lookup)?;
-            for (k, fields) in sub_touched {
-                touched.entry(k).or_default().extend(fields);
+            // Inner `Err`: stale against the new confirmed state, skip it.
+            if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, &base_lookup)? {
+                for (k, fields) in commit_staged(&mut layer, staged, schema) {
+                    touched.entry(k).or_default().extend(fields);
+                }
             }
         }
 
+        self.pending = remaining;
+        self.layer = layer;
         Ok(touched)
     }
+}
 
-    fn materialize_one<F>(
-        &mut self,
-        op: &MutationOp,
-        eff_seq: u64,
-        schema: &SchemaDescriptor,
-        commands: &CommandRegistry,
-        base_lookup: &F,
-    ) -> Result<BTreeMap<RowKey, BTreeSet<String>>>
-    where
-        F: Fn(&RowKey) -> Result<Option<RowState>>,
-    {
-        let expanded: Vec<MutationOp> = match op {
-            MutationOp::Command {
-                name,
-                model,
-                id,
-                payload,
-                ..
-            } => {
-                let key = RowKey::new(model.clone(), id.clone());
-                let current = self.resolve_row(&key, base_lookup)?;
-                commands.execute(name, model, id, current.as_ref(), payload)?
-            }
-            other => vec![other.clone()],
-        };
+/// Rows (with changed field names) produced by applying one pending mutation.
+type Staged = BTreeMap<RowKey, (RowState, BTreeSet<String>)>;
 
-        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
-        for prim in &expanded {
-            let key = prim.row_key();
-            let changed = self.layer.mutate_or_insert_with(
-                key.clone(),
-                schema,
-                || Ok(base_lookup(&key)?.unwrap_or_default()),
-                |row| apply_primitive_op(row, eff_seq, prim),
-            )?;
-            touched.entry(key).or_default().extend(changed);
+/// Expand and apply `op` against copies of the affected rows (resolved from
+/// `layer`, else `base_lookup`) without mutating `layer`. The outer `Result`
+/// carries read failures; the inner one carries command/validation failures.
+fn stage_one<F>(
+    layer: &MemLayer,
+    op: &MutationOp,
+    eff_seq: u64,
+    commands: &CommandRegistry,
+    base_lookup: &F,
+) -> Result<Result<Staged>>
+where
+    F: Fn(&RowKey) -> Result<Option<RowState>>,
+{
+    let resolve = |key: &RowKey| -> Result<Option<RowState>> {
+        match layer.get(key) {
+            Some(r) => Ok(Some(r.clone())),
+            None => base_lookup(key),
         }
-        Ok(touched)
-    }
+    };
+    let current = resolve(&op.row_key())?;
+    let expanded = match commands.expand(op, current.as_ref(), eff_seq) {
+        Ok(ops) => ops,
+        Err(e) => return Ok(Err(e)),
+    };
 
-    fn resolve_row<F>(&self, key: &RowKey, base_lookup: &F) -> Result<Option<RowState>>
-    where
-        F: Fn(&RowKey) -> Result<Option<RowState>>,
-    {
-        if let Some(r) = self.layer.get(key) {
-            return Ok(Some(r.clone()));
+    let mut staged: Staged = BTreeMap::new();
+    for prim in &expanded {
+        let key = prim.row_key();
+        if !staged.contains_key(&key) {
+            let base = resolve(&key)?.unwrap_or_default();
+            staged.insert(key.clone(), (base, BTreeSet::new()));
         }
-        base_lookup(key)
+        let (row, changed) = staged.get_mut(&key).expect("staged row");
+        match apply_primitive_op(row, eff_seq, prim) {
+            Ok(c) => changed.extend(c),
+            Err(e) => return Ok(Err(e)),
+        }
     }
+    Ok(Ok(staged))
+}
+
+fn commit_staged(
+    layer: &mut MemLayer,
+    staged: Staged,
+    schema: &SchemaDescriptor,
+) -> BTreeMap<RowKey, BTreeSet<String>> {
+    let mut touched = BTreeMap::new();
+    for (key, (row, changed)) in staged {
+        layer.upsert(key.clone(), row, schema);
+        touched.insert(key, changed);
+    }
+    touched
 }

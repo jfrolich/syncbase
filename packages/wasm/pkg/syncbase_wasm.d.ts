@@ -16,6 +16,14 @@ export class WasmEngine {
     countIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): number;
     createOverlay(name: string, from_optimistic: boolean): void;
     discardOverlay(name: string): boolean;
+    /**
+     * Durably evict exact rows (`keysJson`: JSON `RowKey[]`); returns affected rows JSON.
+     */
+    evictRows(keys_json: string): string;
+    /**
+     * All confirmed rows as JSON `[[RowKey, RowState], ...]`.
+     */
+    exportConfirmedRows(include_tombstones?: boolean | null): string;
     exportSegment(segment_id: string): Uint8Array;
     /**
      * Flush the confirmed memtable into an immutable segment and return its
@@ -24,6 +32,10 @@ export class WasmEngine {
     flushL0(): string | undefined;
     getConfirmed(model: string, id: string): string | undefined;
     getInOverlay(name: string, model: string, id: string): string | undefined;
+    /**
+     * Confirmed row (no overlays) including tombstones, as JSON.
+     */
+    getRawConfirmed(model: string, id: string): string | undefined;
     get(model: string, id: string): string | undefined;
     headSeq(): bigint;
     hydrateRows(rows_json: string, head_seq?: bigint | null): string;
@@ -33,7 +45,20 @@ export class WasmEngine {
     manifestJson(): string;
     markPartialLoaded(model: string, index_name: string, key_value: string): number;
     constructor(schema_json: string);
+    /**
+     * Pending optimistic mutations of the default overlay as JSON.
+     */
+    pendingMutations(): string;
     promoteOverlay(name: string): string;
+    /**
+     * Durably evict confirmed rows outside `allowedGroupsJson` (a JSON string
+     * array); returns affected rows JSON.
+     */
+    purgeUnauthorizedRows(allowed_groups_json: string): string;
+    /**
+     * Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
+     */
+    resetConfirmedState(): string;
     scanIndexInOverlay(name: string, model: string, index_name: string, key_value: string, filter_json?: string | null): string;
     scanIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): string;
     scanModelInOverlay(name: string, model: string, filter_json?: string | null): string;
@@ -70,9 +95,10 @@ export function compactSegmentBlobsWithMigrations(schema_json: string, blobs: Ui
 
 /**
  * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
- * entry is `compressed`, and decode one data block range.
+ * entry is `compressed`, and decode one data block range. Pass the footer's
+ * `version` to read v1/v2/v3 segments (defaults to the current version).
  */
-export function decodeDataBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number, compressed?: boolean | null): string;
+export function decodeDataBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number, compressed?: boolean | null, version?: number | null): string;
 
 /**
  * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
@@ -149,7 +175,7 @@ export interface InitOutput {
     readonly buildSegmentFromRowsWithVersion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly compactSegmentBlobs: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number) => [number, number, number];
     readonly compactSegmentBlobsWithMigrations: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
-    readonly decodeDataBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly decodeDataBlockBytes: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly decodePostingBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly decodeSegmentFooter: (a: number, b: number) => [number, number, number, number];
     readonly decodeSegmentFooterBytes: (a: number, b: number, c: number) => [number, number, number, number];
@@ -170,11 +196,14 @@ export interface InitOutput {
     readonly wasmengine_countIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly wasmengine_createOverlay: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmengine_discardOverlay: (a: number, b: number, c: number) => number;
+    readonly wasmengine_evictRows: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_exportConfirmedRows: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_exportSegment: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_flushL0: (a: number) => [number, number, number, number];
     readonly wasmengine_get: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_getConfirmed: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_getInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly wasmengine_getRawConfirmed: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_headSeq: (a: number) => bigint;
     readonly wasmengine_hydrateRows: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
     readonly wasmengine_importSegment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
@@ -183,7 +212,10 @@ export interface InitOutput {
     readonly wasmengine_manifestJson: (a: number) => [number, number, number, number];
     readonly wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly wasmengine_new: (a: number, b: number) => [number, number, number];
+    readonly wasmengine_pendingMutations: (a: number) => [number, number, number, number];
     readonly wasmengine_promoteOverlay: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_purgeUnauthorizedRows: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_resetConfirmedState: (a: number) => [number, number, number, number];
     readonly wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly wasmengine_scanModel: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];

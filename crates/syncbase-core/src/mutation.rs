@@ -59,6 +59,15 @@ pub enum MutationOp {
         #[serde(default)]
         sync_groups: Option<Vec<String>>,
     },
+    /// Several ops on the same row applied atomically at one `seq` (e.g. a
+    /// coalesced client write). `sync_groups`, when set, applies to the row.
+    Batch {
+        model: String,
+        id: String,
+        ops: Vec<MutationOp>,
+        #[serde(default)]
+        sync_groups: Option<Vec<String>>,
+    },
 }
 
 impl MutationOp {
@@ -69,7 +78,8 @@ impl MutationOp {
             | MutationOp::Delete { model, id, .. }
             | MutationOp::CrdtUpdate { model, id, .. }
             | MutationOp::CrdtCheckpoint { model, id, .. }
-            | MutationOp::Command { model, id, .. } => RowKey::new(model.clone(), id.clone()),
+            | MutationOp::Command { model, id, .. }
+            | MutationOp::Batch { model, id, .. } => RowKey::new(model.clone(), id.clone()),
         }
     }
 
@@ -79,7 +89,8 @@ impl MutationOp {
             MutationOp::Patch { sync_groups, .. }
             | MutationOp::Delete { sync_groups, .. }
             | MutationOp::CrdtUpdate { sync_groups, .. }
-            | MutationOp::Command { sync_groups, .. } => sync_groups.as_deref(),
+            | MutationOp::Command { sync_groups, .. }
+            | MutationOp::Batch { sync_groups, .. } => sync_groups.as_deref(),
             MutationOp::CrdtCheckpoint { .. } => None,
         }
     }
@@ -92,6 +103,36 @@ pub struct CommittedEvent {
     pub seq: u64,
     pub client_event_id: Option<String>,
     pub op: MutationOp,
+    /// Row sync groups resolved by the Sequencer at commit time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_groups: Option<Vec<String>>,
+    /// Additional client event ids folded into this event by write coalescing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesced_client_event_ids: Option<Vec<String>>,
+    /// Sequencer partition that committed this event (partitioned workspaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_id: Option<String>,
+}
+
+impl CommittedEvent {
+    /// Event without coalescing/partition metadata.
+    pub fn new(seq: u64, client_event_id: Option<String>, op: MutationOp) -> Self {
+        Self {
+            seq,
+            client_event_id,
+            op,
+            sync_groups: None,
+            coalesced_client_event_ids: None,
+            partition_id: None,
+        }
+    }
+
+    /// Every client event id this event confirms (primary + coalesced).
+    pub fn confirmed_client_ids(&self) -> impl Iterator<Item = &String> {
+        self.client_event_id
+            .iter()
+            .chain(self.coalesced_client_event_ids.iter().flatten())
+    }
 }
 
 /// A local optimistic mutation waiting for server confirmation.
@@ -117,7 +158,7 @@ pub struct AppendOnlyCrdtMerger;
 
 impl CrdtMerger for AppendOnlyCrdtMerger {
     fn compact(&self, _model: &str, _field: &str, state: &mut CrdtFieldState) -> Result<()> {
-        state.updates.sort_by_key(|(seq, _)| *seq);
+        state.updates.sort();
         state.updates.dedup();
         Ok(())
     }
@@ -166,16 +207,108 @@ impl CommandRegistry {
             .ok_or_else(|| Error::UnknownCommand(name.to_string()))?;
         handler.execute(model, id, current, payload)
     }
+
+    /// Expand an op into primitive ops against `current` (the row state the op
+    /// targets). `Command`s are executed; `Batch` inner commands are executed
+    /// sequentially against a scratch copy that already includes earlier inner
+    /// ops at `seq`, and the result stays a single same-row `Batch`.
+    pub fn expand(
+        &self,
+        op: &MutationOp,
+        current: Option<&RowState>,
+        seq: u64,
+    ) -> Result<Vec<MutationOp>> {
+        match op {
+            MutationOp::Command {
+                name,
+                model,
+                id,
+                payload,
+                ..
+            } => self.execute(name, model, id, current, payload),
+            MutationOp::Batch {
+                model,
+                id,
+                ops,
+                sync_groups,
+            } => {
+                if !ops.iter().any(|o| matches!(o, MutationOp::Command { .. } | MutationOp::Batch { .. })) {
+                    return Ok(vec![op.clone()]);
+                }
+                let mut scratch = current.cloned().unwrap_or_default();
+                let mut prims = Vec::with_capacity(ops.len());
+                for inner in ops {
+                    for prim in self.expand(inner, Some(&scratch), seq)? {
+                        apply_primitive_op(&mut scratch, seq, &prim)?;
+                        prims.push(prim);
+                    }
+                }
+                Ok(vec![MutationOp::Batch {
+                    model: model.clone(),
+                    id: id.clone(),
+                    ops: prims,
+                    sync_groups: sync_groups.clone(),
+                }])
+            }
+            other => Ok(vec![other.clone()]),
+        }
+    }
+}
+
+/// Assign `groups` to the row if `seq` is at least as new as the current assignment.
+pub(crate) fn assign_sync_groups(row: &mut RowState, seq: u64, groups: &[String]) {
+    if seq >= row.sync_groups_seq {
+        row.sync_groups = groups.iter().cloned().collect::<BTreeSet<_>>();
+        row.sync_groups_seq = seq;
+    }
+}
+
+fn apply_scalar_fields(
+    row: &mut RowState,
+    seq: u64,
+    fields: &BTreeMap<String, Value>,
+    changed: &mut Vec<String>,
+) {
+    for (k, v) in fields {
+        let replace = match row.fields.get(k) {
+            None => true,
+            Some(existing) => seq >= existing.seq,
+        };
+        if replace {
+            row.fields.insert(
+                k.clone(),
+                FieldEntry {
+                    seq,
+                    value: FieldValue::Scalar(v.clone()),
+                },
+            );
+            changed.push(k.clone());
+        }
+    }
 }
 
 /// Apply a primitive (non-Command) `MutationOp` at `seq` onto a row map.
 /// Returns the set of changed field names (plus `"__deleted"` on delete).
+///
+/// `Batch` ops are applied in order (inner `Command`s are rejected; expand
+/// them first). Only `Put` (re)creates a row; `Patch`/`CrdtUpdate` after a
+/// tombstone update fields but leave the row deleted.
 pub fn apply_primitive_op(
     row: &mut RowState,
     seq: u64,
     op: &MutationOp,
 ) -> Result<Vec<String>> {
     let mut changed = Vec::new();
+    apply_primitive_into(row, seq, op, &mut changed)?;
+    Ok(changed)
+}
+
+fn apply_primitive_into(
+    row: &mut RowState,
+    seq: u64,
+    op: &MutationOp,
+    changed: &mut Vec<String>,
+) -> Result<()> {
     row.updated_seq = row.updated_seq.max(seq);
 
     match op {
@@ -184,31 +317,15 @@ pub fn apply_primitive_op(
             sync_groups,
             ..
         } => {
-            // Re-creating a deleted row clears tombstone if seq is newer.
-            if let Some(del) = row.deleted_at {
-                if seq > del {
-                    row.deleted_at = None;
-                }
+            row.recreated_seq = row.recreated_seq.max(seq);
+            if row.deleted_at.is_some_and(|d| seq > d) {
+                row.deleted_at = None;
+                changed.push("__deleted".to_string());
             }
             if !sync_groups.is_empty() {
-                row.sync_groups = sync_groups.iter().cloned().collect::<BTreeSet<_>>();
+                assign_sync_groups(row, seq, sync_groups);
             }
-            for (k, v) in fields {
-                let replace = match row.fields.get(k) {
-                    None => true,
-                    Some(existing) => seq >= existing.seq,
-                };
-                if replace {
-                    row.fields.insert(
-                        k.clone(),
-                        FieldEntry {
-                            seq,
-                            value: FieldValue::Scalar(v.clone()),
-                        },
-                    );
-                    changed.push(k.clone());
-                }
-            }
+            apply_scalar_fields(row, seq, fields, changed);
         }
         MutationOp::Patch {
             fields,
@@ -216,34 +333,15 @@ pub fn apply_primitive_op(
             ..
         } => {
             if let Some(groups) = sync_groups {
-                row.sync_groups = groups.iter().cloned().collect();
+                assign_sync_groups(row, seq, groups);
             }
-            for (k, v) in fields {
-                let replace = match row.fields.get(k) {
-                    None => true,
-                    Some(existing) => seq >= existing.seq,
-                };
-                if replace {
-                    row.fields.insert(
-                        k.clone(),
-                        FieldEntry {
-                            seq,
-                            value: FieldValue::Scalar(v.clone()),
-                        },
-                    );
-                    changed.push(k.clone());
-                }
-            }
+            apply_scalar_fields(row, seq, fields, changed);
         }
         MutationOp::Delete { sync_groups, .. } => {
             if let Some(groups) = sync_groups {
-                row.sync_groups = groups.iter().cloned().collect();
+                assign_sync_groups(row, seq, groups);
             }
-            let replace = match row.deleted_at {
-                None => true,
-                Some(d) => seq >= d,
-            };
-            if replace {
+            if seq >= row.recreated_seq && row.deleted_at.is_none_or(|d| seq >= d) {
                 row.deleted_at = Some(seq);
                 changed.push("__deleted".to_string());
             }
@@ -255,7 +353,7 @@ pub fn apply_primitive_op(
             ..
         } => {
             if let Some(groups) = sync_groups {
-                row.sync_groups = groups.iter().cloned().collect();
+                assign_sync_groups(row, seq, groups);
             }
             match row.fields.get_mut(field) {
                 Some(FieldEntry {
@@ -285,13 +383,17 @@ pub fn apply_primitive_op(
             covered_seq,
             ..
         } => {
+            let incoming = CrdtFieldState {
+                checkpoint: checkpoint.clone(),
+                checkpoint_covered_seq: *covered_seq,
+                updates: Vec::new(),
+            };
             match row.fields.get_mut(field) {
                 Some(FieldEntry {
                     seq: fseq,
                     value: FieldValue::Crdt(state),
                 }) => {
-                    state.checkpoint = checkpoint.clone();
-                    state.updates.retain(|(s, _)| *s > *covered_seq);
+                    state.merge_from(&incoming);
                     *fseq = (*fseq).max(seq);
                 }
                 _ => {
@@ -299,15 +401,32 @@ pub fn apply_primitive_op(
                         field.clone(),
                         FieldEntry {
                             seq,
-                            value: FieldValue::Crdt(CrdtFieldState {
-                                checkpoint: checkpoint.clone(),
-                                updates: Vec::new(),
-                            }),
+                            value: FieldValue::Crdt(incoming),
                         },
                     );
                 }
             }
             changed.push(field.clone());
+        }
+        MutationOp::Batch {
+            model,
+            id,
+            ops,
+            sync_groups,
+        } => {
+            for inner in ops {
+                let key = inner.row_key();
+                if key.model != *model || key.id != *id {
+                    return Err(Error::Validation(format!(
+                        "batch for {model}/{id} contains op for {}/{}",
+                        key.model, key.id
+                    )));
+                }
+                apply_primitive_into(row, seq, inner, changed)?;
+            }
+            if let Some(groups) = sync_groups {
+                assign_sync_groups(row, seq, groups);
+            }
         }
         MutationOp::Command { name, .. } => {
             return Err(Error::Validation(format!(
@@ -316,5 +435,5 @@ pub fn apply_primitive_op(
         }
     }
 
-    Ok(changed)
+    Ok(())
 }
