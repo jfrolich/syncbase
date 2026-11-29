@@ -48,12 +48,17 @@ export interface SyncTransport {
     keyValue: string;
     syncGroups: string[];
   }): Promise<PartialLoadResult>;
-  fetchDelta?(lastSeq: number, syncGroups: string[]): Promise<ServerBatch>;
+  fetchDelta?(
+    lastSeq: number,
+    syncGroups: string[],
+    options?: { limit?: number },
+  ): Promise<ServerBatch>;
   sendAwareness(frame: AwarenessFrame): void;
   onServerBatch(listener: (batch: ServerBatch) => void): () => void;
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void;
   onConnectionState?(listener: (state: ConnectionState) => void): () => void;
   onReconnect?(listener: () => void): () => void;
+  onRevoke?(listener: (removedGroups: string[]) => void): () => void;
 }
 
 /**
@@ -87,6 +92,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
   private readonly _reconnectListeners = new Set<() => void>();
+  private readonly _revokeListeners = new Set<(removedGroups: string[]) => void>();
 
   constructor(options: {
     baseUrl: string;
@@ -196,7 +202,8 @@ export class WebSocketSyncTransport implements SyncTransport {
       ws.onmessage = (ev) => {
         let msg:
           | { type: "delta"; batch: ServerBatch }
-          | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } };
+          | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
+          | { type: "revoke"; removedGroups: string[] };
         if (ev.data instanceof ArrayBuffer) {
           const u8 = new Uint8Array(ev.data);
           msg = isSyncbaseBinary(u8)
@@ -228,6 +235,8 @@ export class WebSocketSyncTransport implements SyncTransport {
                 : new Uint8Array(msg.frame.payload),
           };
           for (const l of this._awarenessListeners) l(frame);
+        } else if (msg.type === "revoke" && Array.isArray(msg.removedGroups)) {
+          for (const l of this._revokeListeners) l(msg.removedGroups);
         }
       };
     });
@@ -316,11 +325,16 @@ export class WebSocketSyncTransport implements SyncTransport {
     return this.decodeResponse<PartialLoadResult>(res);
   }
 
-  async fetchDelta(lastSeq: number, syncGroups: string[]): Promise<ServerBatch> {
+  async fetchDelta(
+    lastSeq: number,
+    syncGroups: string[],
+    options?: { limit?: number },
+  ): Promise<ServerBatch> {
     const qs = new URLSearchParams({
       lastSeq: String(lastSeq),
       syncGroups: syncGroups.join(","),
     });
+    if (options?.limit) qs.set("limit", String(options.limit));
     const res = await fetch(`${this._baseUrl}/sync/delta?${qs.toString()}`, {
       headers: this.authHeaders(),
     });
@@ -364,6 +378,11 @@ export class WebSocketSyncTransport implements SyncTransport {
   onReconnect(listener: () => void): () => void {
     this._reconnectListeners.add(listener);
     return () => this._reconnectListeners.delete(listener);
+  }
+
+  onRevoke(listener: (removedGroups: string[]) => void): () => void {
+    this._revokeListeners.add(listener);
+    return () => this._revokeListeners.delete(listener);
   }
 
   private emitConn(state: ConnectionState): void {

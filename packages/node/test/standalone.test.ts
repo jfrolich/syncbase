@@ -1,0 +1,80 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  Model,
+  SyncedStore,
+  WebSocketSyncTransport,
+  field,
+  model,
+} from "@syncbase/client";
+import { createJwtAuthenticator, signSyncbaseToken } from "@syncbase/cf";
+import { createStandaloneSyncbaseServer } from "../src/index.ts";
+
+@model({ name: "Memo", loadStrategy: "instant" })
+class Memo extends Model {
+  @field() accessor text = "";
+}
+
+describe("@syncbase/node standalone self-hosted server", () => {
+  test("serves JWT-authenticated SBW1 WebSocket + disk SQLite/R2 sync across two clients", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-node-test-"));
+    const secret = "node-adapter-test-secret";
+    const auth = createJwtAuthenticator<Record<string, never>>({ getSecret: () => secret });
+
+    const srv = await createStandaloneSyncbaseServer({
+      workspaceId: "selfhosted-ws",
+      models: [Memo],
+      dataDir: tmpDir,
+      port: 0,
+      authenticate: (req) => auth(req, {}),
+    });
+
+    try {
+      const tokenA = await signSyncbaseToken(
+        { sub: "alice", workspaceId: "selfhosted-ws", syncGroups: ["team:all"] },
+        secret,
+      );
+      const tokenB = await signSyncbaseToken(
+        { sub: "bob", workspaceId: "selfhosted-ws", syncGroups: ["team:all"] },
+        secret,
+      );
+
+      // Unauthenticated request rejected with 401
+      const unauth = await fetch(`${srv.url}/sync/bootstrap`);
+      expect(unauth.status).toBe(401);
+
+      const storeA = new SyncedStore({
+        models: [Memo],
+        transport: new WebSocketSyncTransport({ baseUrl: srv.url, token: tokenA, userId: "alice" }),
+        userId: "alice",
+        syncGroups: ["team:all"],
+      });
+      const storeB = new SyncedStore({
+        models: [Memo],
+        transport: new WebSocketSyncTransport({ baseUrl: srv.url, token: tokenB, userId: "bob" }),
+        userId: "bob",
+        syncGroups: ["team:all"],
+      });
+
+      await storeA.connect();
+      await storeB.connect();
+
+      const memo = storeA.create(Memo, { text: "Self-hosted works!" }, { id: "m1", syncGroups: ["team:all"] });
+      await memo.save();
+
+      // Wait briefly for SBW1 WS fanout to reach Bob
+      for (let i = 0; i < 40 && !storeB.get(Memo, "m1"); i++) {
+        await Bun.sleep(25);
+      }
+      expect(storeB.get(Memo, "m1")?.text).toBe("Self-hosted works!");
+
+      storeA.dispose();
+      storeB.dispose();
+    } finally {
+      srv.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

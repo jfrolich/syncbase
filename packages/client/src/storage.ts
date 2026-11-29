@@ -41,6 +41,10 @@ export interface LocalEngineAdapter {
   exportConfirmedRows?(): Array<{ key: RowKey; row: RowState }>;
   /** Export hydrated partial slice descriptors for durable local snapshots. */
   loadedPartialSlices?(): Array<{ model: string; indexName: string; keyValue: string }>;
+  /** Evict all rows whose non-empty `syncGroups` no longer intersect `allowedSyncGroups`. */
+  purgeUnauthorizedRows?(allowedSyncGroups: ReadonlySet<string>): AffectedRow[];
+  /** Clear confirmed rows + partial markers while keeping unconfirmed pending mutations (for re-bootstrap). */
+  resetConfirmedState?(): AffectedRow[];
 }
 
 function rowKeyStr(model: string, id: string): string {
@@ -535,6 +539,43 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   loadedPartialSlices(): Array<{ model: string; indexName: string; keyValue: string }> {
     return Array.from(this._loadedPartialSlices.values());
+  }
+
+  purgeUnauthorizedRows(allowedSyncGroups: ReadonlySet<string>): AffectedRow[] {
+    const affected: AffectedRow[] = [];
+    const removeFrom = (map: Map<string, { key: RowKey; row: RowState }>) => {
+      for (const [k, entry] of Array.from(map.entries())) {
+        if (
+          entry.row.syncGroups.length > 0 &&
+          !entry.row.syncGroups.some((g) => allowedSyncGroups.has(g))
+        ) {
+          map.delete(k);
+          affected.push({ key: entry.key, changedFields: [], deleted: true });
+        }
+      }
+    };
+    removeFrom(this._confirmed);
+    removeFrom(this._overlay);
+    return affected;
+  }
+
+  resetConfirmedState(): AffectedRow[] {
+    const affected: AffectedRow[] = [];
+    for (const entry of this._confirmed.values()) {
+      affected.push({ key: entry.key, changedFields: [], deleted: true });
+    }
+    this._confirmed.clear();
+    this._overlay.clear();
+    this._headSeq = 0;
+    this._loadedPartials.clear();
+    this._loadedPartialSlices.clear();
+    // Replay still-unconfirmed pending mutations onto the clean overlay
+    let pendingIdx = 0;
+    for (const p of this._pending) {
+      pendingIdx++;
+      this.applyToOverlay(p.op, pendingIdx);
+    }
+    return affected;
   }
 }
 

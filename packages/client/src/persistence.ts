@@ -13,6 +13,7 @@ import { decodeWire, encodeWire } from "./wire.ts";
 
 export interface PersistedStoreSnapshot {
   version: 1;
+  schemaVersion?: number;
   headSeq: number;
   rows: Array<{ key: RowKey; row: RowState }>;
   pendingMutations: PendingMutation[];

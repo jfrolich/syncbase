@@ -1,0 +1,12 @@
+{
+  "name": "@syncbase/vite",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "peerDependencies": {
+    "typescript": ">=5.5.0",
+    "vite": ">=5.0.0"
+  }
+}

@@ -160,6 +160,29 @@ export class WorkspaceFanout implements FanoutTarget {
     }
   }
 
+  /**
+   * Dynamically revoke sync groups for a connected user: removes the revoked groups
+   * from their WebSocket attachments immediately and pushes a `revoke` frame so the
+   * client purges cached rows from memory & OPFS.
+   */
+  async revokeSyncGroups(userId: string, removedGroups: string[]): Promise<number> {
+    const removed = new Set(removedGroups);
+    let notified = 0;
+    for (const ws of this.allSockets()) {
+      const att = this.readAttachment(ws);
+      if (att.userId !== userId) continue;
+      const next = att.syncGroups.filter((g) => !removed.has(g));
+      if (next.length !== att.syncGroups.length) {
+        att.syncGroups = next;
+        ws.serializeAttachment(att);
+        const payload = { type: "revoke", removedGroups };
+        ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
+        notified++;
+      }
+    }
+    return notified;
+  }
+
   /** Called by the Sequencer DO when new events are committed. */
   async broadcastDelta(
     batch: ServerBatch,

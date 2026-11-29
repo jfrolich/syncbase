@@ -1,5 +1,6 @@
 export * from "./types.ts";
 export * from "./wire.ts";
+export * from "./migration.ts";
 export * from "./persistence.ts";
 export * from "./crdt.ts";
 export * from "./yjs.ts";
@@ -7,8 +8,10 @@ export * from "./command.ts";
 export * from "./decorators.ts";
 export * from "./collection.ts";
 export * from "./model.ts";
+export * from "./query.ts";
 export * from "./storage.ts";
 export * from "./wasm-engine.ts";
 export * from "./opfs-worker.ts";
+export * from "./worker-engine.ts";
 export * from "./transport.ts";
 export * from "./store.ts";

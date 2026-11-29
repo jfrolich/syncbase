@@ -191,3 +191,5 @@ export function useAwareness(channel: string): {
   );
   return { peers, setAwareness };
 }
+
+export { SyncbaseDevTools, type SyncbaseDevToolsProps } from "./devtools.tsx";

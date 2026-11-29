@@ -97,8 +97,10 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
       if (url.pathname === "/sync/delta" && request.method === "GET") {
         const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : undefined;
         const seq = config.getSequencer(env, auth.workspaceId);
-        const delta: ServerBatch = await seq.readDelta(afterSeq, auth.syncGroups);
+        const delta: ServerBatch = await seq.readDelta(afterSeq, auth.syncGroups, { limit });
         return wireOrJsonResponse(delta, wantsBinary);
       }
 

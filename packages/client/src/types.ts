@@ -133,6 +133,10 @@ export interface ServerBatch {
   events: CommittedEvent[];
   rejected: RejectedEvent[];
   headSeq: number;
+  /** True when `lastSeq` fell behind the server's compacted WAL window and the client must re-bootstrap. */
+  rebootstrapRequired?: boolean;
+  /** True when additional delta pages exist beyond `events[events.length - 1].seq`. */
+  hasMore?: boolean;
 }
 
 export interface AffectedRow {

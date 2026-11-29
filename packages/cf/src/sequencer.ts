@@ -36,6 +36,17 @@ export interface FanoutTarget {
   broadcastDelta(batch: ServerBatch, eventSubHashes: Record<number, number[]>): Promise<void>;
 }
 
+export type CrdtMergeFn = (updates: Uint8Array[]) => Uint8Array;
+
+export interface SyncbaseMetricEvent {
+  type: "commit" | "flush_l0" | "compact" | "reject";
+  workspaceId: string;
+  durationMs: number;
+  count: number;
+  bytes?: number;
+  reason?: string;
+}
+
 export interface WorkspaceSequencerOptions {
   workspaceId: string;
   schema: SchemaDescriptor;
@@ -47,6 +58,20 @@ export interface WorkspaceSequencerOptions {
   fanoutTargets?: FanoutTarget[];
   /** Number of WAL events before flushing an immutable L0 segment to R2. */
   flushThresholdEvents?: number;
+  /**
+   * Server-side CRDT compactors keyed by `"Model.field"` or `"*"` wildcard.
+   * When provided, L0 flushes collapse accumulated CRDT `updates[]` into a single
+   * checkpoint so cold loads never replay thousands of tiny updates.
+   */
+  crdtCompactors?: Record<string, CrdtMergeFn>;
+  /** Guardrail: maximum serialized byte size for a single mutation (default: 262_144 = 256 KB). */
+  maxMutationBytes?: number;
+  /** Guardrail: maximum mutations accepted per single commitBatch call (default: 500). */
+  maxMutationsPerBatch?: number;
+  /** Guardrail: optional per-user sustained writes/sec rate limit (0 = unlimited). */
+  rateLimitPerSec?: number;
+  /** Optional structured observability sink for commit latency, flushes, and rejections. */
+  onMetric?: (event: SyncbaseMetricEvent) => void;
 }
 
 /**
@@ -68,6 +93,12 @@ export class WorkspaceSequencer {
   private readonly _beforeWrite?: BeforeWriteHook;
   private readonly _fanoutTargets: FanoutTarget[];
   private readonly _flushThreshold: number;
+  private readonly _crdtCompactors?: Record<string, CrdtMergeFn>;
+  private readonly _maxMutationBytes: number;
+  private readonly _maxMutationsPerBatch: number;
+  private readonly _rateLimitPerSec: number;
+  private readonly _onMetric?: (event: SyncbaseMetricEvent) => void;
+  private readonly _rateBuckets = new Map<string, { tokens: number; lastMs: number }>();
   private readonly _engine: MemoryLocalEngine;
 
   private _manifest: WorkspaceManifest;
@@ -86,6 +117,11 @@ export class WorkspaceSequencer {
     this._beforeWrite = options.beforeWrite;
     this._fanoutTargets = options.fanoutTargets ?? [];
     this._flushThreshold = options.flushThresholdEvents ?? 200;
+    this._crdtCompactors = options.crdtCompactors;
+    this._maxMutationBytes = options.maxMutationBytes ?? 262_144;
+    this._maxMutationsPerBatch = options.maxMutationsPerBatch ?? 500;
+    this._rateLimitPerSec = options.rateLimitPerSec ?? 0;
+    this._onMetric = options.onMetric;
     this._engine = new MemoryLocalEngine(options.schema);
 
     for (const cmd of options.commands ?? []) {
@@ -206,6 +242,7 @@ export class WorkspaceSequencer {
     syncGroups: string[];
     mutations: PendingMutation[];
   }): Promise<ServerBatch> {
+    const startMs = Date.now();
     await this.ensureInitialized();
 
     const allowedGroups = new Set(params.syncGroups);
@@ -213,9 +250,50 @@ export class WorkspaceSequencer {
     const rejected: RejectedEvent[] = [];
     const subHashesBySeq: Record<number, number[]> = {};
 
-    for (const mut of params.mutations) {
+    for (let idx = 0; idx < params.mutations.length; idx++) {
+      const mut = params.mutations[idx]!;
       // Idempotency check for client retries.
       if (this._dedup.has(mut.clientEventId)) {
+        continue;
+      }
+
+      if (idx >= this._maxMutationsPerBatch) {
+        rejected.push({
+          clientEventId: mut.clientEventId,
+          reason: `batch limit exceeded (max ${this._maxMutationsPerBatch})`,
+        });
+        continue;
+      }
+
+      if (this._rateLimitPerSec > 0 && !this.consumeRateToken(params.userId)) {
+        rejected.push({
+          clientEventId: mut.clientEventId,
+          reason: "rate limit exceeded",
+        });
+        this._onMetric?.({
+          type: "reject",
+          workspaceId: this.workspaceId,
+          durationMs: 0,
+          count: 1,
+          reason: "rate_limit",
+        });
+        continue;
+      }
+
+      const estBytes = estimateOpBytes(mut.op);
+      if (estBytes > this._maxMutationBytes) {
+        rejected.push({
+          clientEventId: mut.clientEventId,
+          reason: `mutation payload too large (${estBytes} > ${this._maxMutationBytes} bytes)`,
+        });
+        this._onMetric?.({
+          type: "reject",
+          workspaceId: this.workspaceId,
+          durationMs: 0,
+          count: 1,
+          bytes: estBytes,
+          reason: "payload_too_large",
+        });
         continue;
       }
 
@@ -325,7 +403,33 @@ export class WorkspaceSequencer {
       );
     }
 
+    if (committed.length > 0) {
+      this._onMetric?.({
+        type: "commit",
+        workspaceId: this.workspaceId,
+        durationMs: Date.now() - startMs,
+        count: committed.length,
+      });
+    }
+
     return result;
+  }
+
+  private consumeRateToken(userId: string): boolean {
+    const now = Date.now();
+    const limit = this._rateLimitPerSec;
+    let bucket = this._rateBuckets.get(userId);
+    if (!bucket) {
+      bucket = { tokens: limit, lastMs: now };
+      this._rateBuckets.set(userId, bucket);
+    } else {
+      const elapsedSec = Math.max(0, (now - bucket.lastMs) / 1000);
+      bucket.tokens = Math.min(limit, bucket.tokens + elapsedSec * limit);
+      bucket.lastMs = now;
+    }
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
   }
 
   /**
@@ -333,6 +437,7 @@ export class WorkspaceSequencer {
    * `manifest.json` to R2 + DO SQLite, and trim the hot WAL so DO storage stays small.
    */
   async flushL0ToR2(): Promise<SegmentMeta | null> {
+    const startMs = Date.now();
     await this.ensureInitialized();
     if (this._dirtyKeys.size === 0) return null;
 
@@ -343,8 +448,11 @@ export class WorkspaceSequencer {
 
     for (const compound of this._dirtyKeys) {
       const [model, id] = compound.split("\x1f") as [string, string];
-      const row = this._engine.get(model, id);
-      if (!row) continue;
+      const rawRow = this._engine.get(model, id);
+      if (!rawRow) continue;
+      const row = this._crdtCompactors
+        ? compactRowCrdtFields(model, rawRow, this._crdtCompactors)
+        : rawRow;
       rows.push({ key: { model, id }, row });
       if (row.updatedSeq < minSeq) minSeq = row.updatedSeq;
       if (row.updatedSeq > maxSeq) maxSeq = row.updatedSeq;
@@ -387,6 +495,14 @@ export class WorkspaceSequencer {
     this.persistManifestToSql();
     await this.publishManifestToR2();
 
+    this._onMetric?.({
+      type: "flush_l0",
+      workspaceId: this.workspaceId,
+      durationMs: Date.now() - startMs,
+      count: rows.length,
+      bytes: bytes.byteLength,
+    });
+
     return meta;
   }
 
@@ -421,20 +537,43 @@ export class WorkspaceSequencer {
     return this.manifest;
   }
 
-  /** Read recent hot-tail delta events filtered by `syncGroups`. */
-  async readDelta(afterSeq: number, syncGroups: string[]): Promise<ServerBatch> {
+  /**
+   * Read recent hot-tail delta events filtered by `syncGroups` with optional pagination.
+   * Signals `rebootstrapRequired: true` if `afterSeq` fell behind the trimmed WAL window.
+   */
+  async readDelta(
+    afterSeq: number,
+    syncGroups: string[],
+    options?: { limit?: number },
+  ): Promise<ServerBatch> {
     await this.ensureInitialized();
+    if (afterSeq > 0 && afterSeq < this._manifest.flushedSeq && this._manifest.headSeq > afterSeq) {
+      return {
+        events: [],
+        rejected: [],
+        headSeq: this._manifest.headSeq,
+        rebootstrapRequired: true,
+        hasMore: false,
+      };
+    }
+
     const allowed = new Set(syncGroups);
-    const events = this._wal.filter((ev) => {
+    const matching = this._wal.filter((ev) => {
       if (ev.seq <= afterSeq) return false;
       const groups = "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
       if (groups.length === 0) return true;
       return groups.some((g) => allowed.has(g));
     });
+
+    const limit = options?.limit ?? 0;
+    const hasMore = limit > 0 && matching.length > limit;
+    const events = hasMore ? matching.slice(0, limit) : matching;
     return {
       events,
       rejected: [],
       headSeq: this._manifest.headSeq,
+      rebootstrapRequired: false,
+      hasMore,
     };
   }
 
@@ -520,4 +659,39 @@ function deserializeOp(json: string): MutationOp {
     return { ...raw, checkpoint: new Uint8Array(raw.checkpoint) };
   }
   return raw;
+}
+
+function estimateOpBytes(op: MutationOp): number {
+  if (op.op === "crdtUpdate") return op.update.byteLength + 128;
+  if (op.op === "crdtCheckpoint") return op.checkpoint.byteLength + 128;
+  return JSON.stringify(op).length;
+}
+
+/**
+ * Collapse accumulated CRDT `updates[]` on a row into a single merged `checkpoint`
+ * using the configured per-field (or `*` wildcard) merge function.
+ */
+export function compactRowCrdtFields(
+  model: string,
+  row: RowState,
+  compactors: Record<string, CrdtMergeFn>,
+): RowState {
+  let mutated = false;
+  const nextFields: RowState["fields"] = { ...row.fields };
+  for (const [fieldName, entry] of Object.entries(row.fields)) {
+    if (entry.kind !== "crdt" || entry.value.updates.length === 0) continue;
+    const merge = compactors[`${model}.${fieldName}`] ?? compactors["*"];
+    if (!merge) continue;
+    const parts: Uint8Array[] = [];
+    if (entry.value.checkpoint.length > 0) parts.push(entry.value.checkpoint);
+    for (const u of entry.value.updates) parts.push(u.bytes);
+    const merged = merge(parts);
+    nextFields[fieldName] = {
+      seq: entry.seq,
+      kind: "crdt",
+      value: { checkpoint: merged, updates: [] },
+    };
+    mutated = true;
+  }
+  return mutated ? { ...row, fields: nextFields } : row;
 }

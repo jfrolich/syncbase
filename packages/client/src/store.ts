@@ -7,11 +7,13 @@ import {
   getModelMeta,
 } from "./decorators.ts";
 import { Model } from "./model.ts";
+import { MigrationRegistry, type SchemaMigration } from "./migration.ts";
 import {
   BrowserPersistenceAdapter,
   type PersistedStoreSnapshot,
   type SyncPersistence,
 } from "./persistence.ts";
+import { SyncbaseQuery } from "./query.ts";
 import { type LocalEngineAdapter, MemoryLocalEngine } from "./storage.ts";
 import type { ConnectionState, SyncTransport } from "./transport.ts";
 import {
@@ -43,6 +45,23 @@ export interface SyncedStoreOptions {
    * or pass a custom `SyncPersistence` adapter.
    */
   persistence?: SyncPersistence | string;
+  /** Monotonic client schema version used for forward migrations across OPFS/R2 snapshots (default: 1). */
+  schemaVersion?: number;
+  /** Forward row migrations from older schema versions to `schemaVersion`. */
+  migrations?: SchemaMigration[];
+}
+
+export interface StoreDiagnostics {
+  clientId: string;
+  userId: string;
+  schemaVersion: number;
+  connectionState: ConnectionState;
+  persistenceBackend: string;
+  headSeq: number;
+  pendingCount: number;
+  syncGroups: string[];
+  activeSubscriptions: number;
+  hydratedModels: Record<string, number>;
 }
 
 /**
@@ -53,9 +72,11 @@ export interface SyncedStoreOptions {
 export class SyncedStore {
   readonly clientId: string;
   readonly userId: string;
+  readonly schemaVersion: number;
   readonly schema: SchemaDescriptor;
   readonly engine: LocalEngineAdapter;
 
+  private readonly _migrations: MigrationRegistry;
   private readonly _modelCtors = new Map<string, ModelClass>();
   private readonly _pool = new Map<string, Map<string, Model>>();
   private readonly _modelVersions = new Map<string, Signal<number>>();
@@ -84,6 +105,8 @@ export class SyncedStore {
   constructor(options: SyncedStoreOptions) {
     this.clientId = options.clientId ?? generateId();
     this.userId = options.userId ?? "anonymous";
+    this.schemaVersion = options.schemaVersion ?? 1;
+    this._migrations = new MigrationRegistry(options.migrations ?? []);
     this._syncGroups = [...(options.syncGroups ?? [])];
     this._transport = options.transport;
     this._maxCachedModels = options.maxCachedModels ?? 50_000;
@@ -141,6 +164,13 @@ export class SyncedStore {
         }),
       );
     }
+    if (this._transport.onRevoke) {
+      this._unsubTransport.push(
+        this._transport.onRevoke((removedGroups) => {
+          this.revokeSyncGroups(removedGroups);
+        }),
+      );
+    }
   }
 
   get connectionState(): ConnectionState {
@@ -179,24 +209,9 @@ export class SyncedStore {
     try {
       if (!this._bootstrapped) {
         if (this.engine.headSeq() > 0 && this._transport.fetchDelta) {
-          const delta = await this._transport.fetchDelta(this.engine.headSeq(), this._syncGroups);
-          if (delta.events.length > 0 || delta.headSeq > this.engine.headSeq()) {
-            await this.applyServerBatch(delta);
-          }
-          // Also refresh instant bootstrap in case server restarted with a newer epoch
-          if (delta.headSeq < this.engine.headSeq()) {
-            const boot = await this._transport.fetchBootstrap(this._syncGroups);
-            if (boot.rows.length > 0 || boot.headSeq > 0) {
-              const affected = await this.engine.hydrateRows(boot.rows, boot.headSeq);
-              this.syncAffectedModels(affected);
-            }
-          }
+          await this.catchUpDeltasOrRebootstrap();
         } else {
-          const boot = await this._transport.fetchBootstrap(this._syncGroups);
-          if (boot.rows.length > 0 || boot.headSeq > 0) {
-            const affected = await this.engine.hydrateRows(boot.rows, boot.headSeq);
-            this.syncAffectedModels(affected);
-          }
+          await this.fetchInitialBootstrap();
         }
         this._bootstrapped = true;
         this.schedulePersist();
@@ -224,15 +239,53 @@ export class SyncedStore {
     }
   }
 
+  private async fetchInitialBootstrap(): Promise<void> {
+    if (!this._transport) return;
+    const boot = await this._transport.fetchBootstrap(this._syncGroups);
+    if (boot.rows.length > 0 || boot.headSeq > 0) {
+      const affected = await this.engine.hydrateRows(boot.rows, boot.headSeq);
+      this.syncAffectedModels(affected);
+    }
+  }
+
+  private async catchUpDeltasOrRebootstrap(): Promise<void> {
+    if (!this._transport?.fetchDelta) return;
+    let cursor = this.engine.headSeq();
+    for (let page = 0; page < 50; page++) {
+      const delta = await this._transport.fetchDelta(cursor, this._syncGroups, { limit: 250 });
+      if (delta.rebootstrapRequired || delta.headSeq < cursor) {
+        await this.performRebootstrap();
+        return;
+      }
+      if (delta.events.length > 0 || delta.headSeq > cursor) {
+        await this.applyServerBatch(delta);
+      }
+      if (!delta.hasMore || delta.events.length === 0) break;
+      cursor = delta.events[delta.events.length - 1]!.seq;
+    }
+  }
+
+  /**
+   * Recover cleanly when a client's `lastSeq` fell behind the server's compacted
+   * WAL window: resets confirmed rows (preserving unconfirmed pending mutations),
+   * re-bootstraps instant models, and re-hydrates currently watched partial slices.
+   */
+  async performRebootstrap(): Promise<void> {
+    if (!this._transport) return;
+    const watchedSlices = this.engine.loadedPartialSlices ? this.engine.loadedPartialSlices() : [];
+    const cleared = this.engine.resetConfirmedState ? this.engine.resetConfirmedState() : [];
+    if (cleared.length > 0) this.syncAffectedModels(cleared);
+    await this.fetchInitialBootstrap();
+    for (const s of watchedSlices) {
+      await this.loadPartialSlice(s.model, s.indexName, s.keyValue);
+    }
+    this.schedulePersist();
+  }
+
   private async resyncAfterReconnect(): Promise<void> {
     if (!this._transport) return;
     try {
-      if (this._transport.fetchDelta) {
-        const delta = await this._transport.fetchDelta(this.engine.headSeq(), this._syncGroups);
-        if (delta.events.length > 0 || delta.headSeq > this.engine.headSeq()) {
-          await this.applyServerBatch(delta);
-        }
-      }
+      await this.catchUpDeltasOrRebootstrap();
       const pending = this.engine.pendingMutations();
       if (pending.length > 0) {
         await this._transport.sendMutations(pending);
@@ -242,6 +295,32 @@ export class SyncedStore {
     }
   }
 
+  /**
+   * Update this client's authorized sync groups (e.g. after team/project removal)
+   * and immediately purge any locally cached rows no longer authorized.
+   */
+  setSyncGroups(nextGroups: string[]): number {
+    this._syncGroups = [...nextGroups];
+    const allowed = new Set(this._syncGroups);
+    const evicted = this.engine.purgeUnauthorizedRows
+      ? this.engine.purgeUnauthorizedRows(allowed)
+      : [];
+    if (evicted.length > 0) {
+      this.syncAffectedModels(evicted);
+      for (const item of evicted) {
+        this._pool.get(item.key.model)?.delete(item.key.id);
+      }
+    }
+    this.schedulePersist();
+    return evicted.length;
+  }
+
+  /** Revoke specific sync groups and purge all cached & persisted rows belonging only to them. */
+  revokeSyncGroups(removedGroups: string[]): number {
+    const removed = new Set(removedGroups);
+    return this.setSyncGroups(this._syncGroups.filter((g) => !removed.has(g)));
+  }
+
   /** Restore confirmed rows, hydrated slice markers, and pending offline queue from persistence. */
   async restoreFromPersistence(): Promise<boolean> {
     if (!this._persistence || this._restoredFromPersistence) return this._restoredFromPersistence;
@@ -249,8 +328,20 @@ export class SyncedStore {
     this._persistenceBackend.set(this._persistence.backendName);
     if (!snap) return false;
 
-    if (snap.rows.length > 0 || snap.headSeq > 0) {
-      const affected = await this.engine.hydrateRows(snap.rows, snap.headSeq);
+    const snapVer = snap.schemaVersion ?? 1;
+    let rowsToHydrate = snap.rows;
+    if (snapVer !== this.schemaVersion) {
+      if (this._migrations.canMigrate(snapVer, this.schemaVersion)) {
+        rowsToHydrate = this._migrations.migrateRows(snap.rows, snapVer, this.schemaVersion);
+      } else {
+        // Incompatible schema version (e.g. downgrade or breaking change without migration): clear stale cache.
+        await this._persistence.clear();
+        return false;
+      }
+    }
+
+    if (rowsToHydrate.length > 0 || snap.headSeq > 0) {
+      const affected = await this.engine.hydrateRows(rowsToHydrate, snap.headSeq);
       this.syncAffectedModels(affected);
     }
     for (const s of snap.loadedSlices) {
@@ -263,6 +354,38 @@ export class SyncedStore {
     this._pendingCount.set(this.engine.pendingMutations().length);
     this._restoredFromPersistence = true;
     return true;
+  }
+
+  /** Clear durable browser persistence (e.g. on sign-out or DevTools reset). */
+  async clearPersistence(): Promise<void> {
+    if (this._persistence) {
+      await this._persistence.clear();
+    }
+  }
+
+  /** Snapshot of live runtime metrics for DevTools / diagnostics. */
+  getDiagnostics(): StoreDiagnostics {
+    const hydratedModels: Record<string, number> = {};
+    for (const [name, map] of this._pool) {
+      hydratedModels[name] = map.size;
+    }
+    return {
+      clientId: this.clientId,
+      userId: this.userId,
+      schemaVersion: this.schemaVersion,
+      connectionState: this._connectionState.get(),
+      persistenceBackend: this._persistenceBackend.get(),
+      headSeq: this.engine.headSeq(),
+      pendingCount: this._pendingCount.get(),
+      syncGroups: [...this._syncGroups],
+      activeSubscriptions: this._activeSubscriptions.size,
+      hydratedModels,
+    };
+  }
+
+  /** Start a chainable reactive query (`.where()`, `.whereRange()`, `.search()`, `.orderBy()`, `.limit()`). */
+  query<T extends Model>(ModelCtor: ModelClass<T>): SyncbaseQuery<T> {
+    return new SyncbaseQuery(this, ModelCtor);
   }
 
   private async mergePeerSnapshot(snap: PersistedStoreSnapshot): Promise<void> {
@@ -292,6 +415,7 @@ export class SyncedStore {
     const persistence = this._persistence;
     const snap: PersistedStoreSnapshot = {
       version: 1,
+      schemaVersion: this.schemaVersion,
       headSeq: this.engine.headSeq(),
       rows: this.engine.exportConfirmedRows ? this.engine.exportConfirmedRows() : [],
       pendingMutations: this.engine.pendingMutations(),

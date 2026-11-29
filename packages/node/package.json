@@ -1,0 +1,13 @@
+{
+  "name": "@syncbase/node",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@syncbase/cf": "workspace:*",
+    "@syncbase/client": "workspace:*",
+    "@syncbase/wasm": "workspace:*"
+  }
+}

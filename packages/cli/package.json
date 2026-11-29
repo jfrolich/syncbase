@@ -1,0 +1,12 @@
+{
+  "name": "@syncbase/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "syncbase": "./src/index.ts"
+  },
+  "dependencies": {
+    "@syncbase/cf": "workspace:*",
+    "@syncbase/node": "workspace:*"
+  }
+}
