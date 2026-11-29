@@ -3,6 +3,7 @@ export * from "./wire.ts";
 export * from "./migration.ts";
 export * from "./persistence.ts";
 export * from "./crdt.ts";
+export * from "./builtin-crdts.ts";
 export * from "./yjs.ts";
 export * from "./command.ts";
 export * from "./decorators.ts";

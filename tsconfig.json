@@ -8,9 +8,14 @@
       "@syncbase/react": ["./packages/react/src/index.tsx"],
       "@syncbase/cf": ["./packages/cf/src/index.ts"],
       "@syncbase/wasm": ["./packages/wasm/src/index.ts"],
+      "@syncbase/vite": ["./packages/vite/src/index.ts"],
+      "@syncbase/node": ["./packages/node/src/index.ts"],
+      "@syncbase/cli": ["./packages/cli/src/index.ts"],
+      "@syncbase/schema": ["./packages/schema/src/index.ts"],
+      "@syncbase/react-native": ["./packages/react-native/src/index.ts"],
       "@syncbase/ui": ["./packages/ui/src/index.ts"],
-      "@syncbase/ui/tokens.stylex": ["./packages/ui/src/tokens.stylex.ts"],
-      "@syncbase/ui/global.css": ["./packages/ui/src/global.css"]
+      "@syncbase/ui/global.css": ["./packages/ui/src/global.css"],
+      "@syncbase/ui/tokens.stylex": ["./packages/ui/src/tokens.stylex.ts"]
     }
   },
   "include": [

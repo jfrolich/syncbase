@@ -1,14 +1,23 @@
 #!/usr/bin/env bun
 /**
  * Syncbase CLI:
+ * - `syncbase codegen <schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust] [--allow-breaking]`
  * - `syncbase inspect <dataDir>` — inspect persisted SQLite WAL & R2 SBSEG001 segments
  * - `syncbase token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]` — mint HS256 JWT
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { signSyncbaseToken, type WorkspaceManifest } from "@syncbase/cf";
 import { openDiskSqlite } from "@syncbase/node";
+import {
+  type CodegenTarget,
+  type SchemaDefinition,
+  type SchemaIR,
+  compileSchemaToIR,
+  diffSchemaIR,
+  generateTargets,
+} from "@syncbase/schema";
 
 function parseFlags(args: string[]): Record<string, string> {
   const out: Record<string, string> = {};
@@ -36,9 +45,70 @@ export async function runCli(argv: string[]): Promise<number> {
         "Syncbase CLI",
         "",
         "Commands:",
+        "  codegen <schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust] [--allow-breaking]",
         "  inspect <dataDir>                                     Inspect SQLite WAL & R2 segments",
         "  token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]",
       ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (cmd === "codegen") {
+    const schemaPath = rest[0];
+    const flags = parseFlags(rest.slice(1));
+    const outDir = flags.out ?? "syncbase/generated";
+    const targets = (flags.targets ?? "ir,ts,swift,kotlin,rust")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean) as CodegenTarget[];
+
+    if (!schemaPath) {
+      console.error("Usage: syncbase codegen <schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust]");
+      return 1;
+    }
+
+    const absSchema = path.resolve(schemaPath);
+    const mod = (await import(absSchema)) as { default?: SchemaDefinition; schema?: SchemaDefinition };
+    const def = mod.default ?? mod.schema;
+    if (!def) {
+      console.error(`Schema module '${schemaPath}' must export default or named 'schema'`);
+      return 1;
+    }
+
+    const ir = compileSchemaToIR(def);
+    const absOut = path.resolve(outDir);
+    const prevIrPath = path.join(absOut, "schema.ir.json");
+    if (existsSync(prevIrPath) && flags["allow-breaking"] !== "true") {
+      const prevIr = JSON.parse(readFileSync(prevIrPath, "utf8")) as SchemaIR;
+      const diff = diffSchemaIR(prevIr, ir);
+      if (!diff.compatible) {
+        console.error(
+          `Breaking schema change detected without bumping schema.version (${prevIr.schemaVersion} -> ${ir.schemaVersion}):\n` +
+            diff.breaking.map((b) => `  - ${b}`).join("\n"),
+        );
+        return 1;
+      }
+    }
+
+    const files = generateTargets(ir, targets);
+    for (const [rel, content] of Object.entries(files)) {
+      if (!content) continue;
+      const dest = path.join(absOut, rel);
+      mkdirSync(path.dirname(dest), { recursive: true });
+      writeFileSync(dest, content, "utf8");
+    }
+
+    console.log(
+      JSON.stringify(
+        {
+          schemaVersion: ir.schemaVersion,
+          schemaHash: ir.schemaHash,
+          outDir: absOut,
+          files: Object.keys(files),
+        },
+        null,
+        2,
+      ),
     );
     return 0;
   }
