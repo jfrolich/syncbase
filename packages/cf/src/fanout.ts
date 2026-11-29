@@ -19,7 +19,7 @@ import {
   type CrdtCoalescerStats,
   DocumentCrdtCoalescer,
 } from "./crdt-coalescer.ts";
-import type { CommitBatchEntry, FanoutTarget } from "./sequencer.ts";
+import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
 
 export interface SocketAttachment {
   clientId: string;
@@ -30,6 +30,10 @@ export interface SocketAttachment {
   binary?: boolean;
   /** Client schema version declared in the `hello` handshake or WS query string. */
   schemaVersion?: number;
+  /** Highest global seq sent to this socket (used as `prevSeq` for dropped-frame gap detection). */
+  lastSentSeq?: number;
+  /** Highest per-partition seqs sent to this socket (used as `prevPartitionSeqs`). */
+  lastSentPartitionSeqs?: PartitionCursorMap;
 }
 
 export interface SequencerRpcClient {
@@ -244,7 +248,13 @@ export class WorkspaceFanout implements FanoutTarget {
     const att = this.readAttachment(ws);
     let isBinaryFrame = false;
     let msg:
-      | { type: "hello"; subscriptions?: number[]; schemaVersion?: number }
+      | {
+          type: "hello";
+          subscriptions?: number[];
+          schemaVersion?: number;
+          lastSeq?: number;
+          partitionSeqs?: PartitionCursorMap;
+        }
       | { type: "subscribe"; subscriptions: number[] }
       | { type: "mutate"; mutations: Array<PendingMutation & { op: any }> }
       | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } };
@@ -269,6 +279,14 @@ export class WorkspaceFanout implements FanoutTarget {
     if (msg.type === "hello" || msg.type === "subscribe") {
       if (msg.subscriptions) {
         att.subscriptions = [...msg.subscriptions];
+      }
+      if (msg.type === "hello") {
+        if (typeof msg.lastSeq === "number" && Number.isFinite(msg.lastSeq)) {
+          att.lastSentSeq = msg.lastSeq;
+        }
+        if (msg.partitionSeqs && typeof msg.partitionSeqs === "object") {
+          att.lastSentPartitionSeqs = { ...msg.partitionSeqs };
+        }
       }
       if (msg.type === "hello" && msg.schemaVersion !== undefined) {
         att.schemaVersion = msg.schemaVersion;
@@ -418,6 +436,7 @@ export class WorkspaceFanout implements FanoutTarget {
   async broadcastDelta(
     batch: ServerBatch,
     eventSubHashes: Record<number, number[]>,
+    evictionsBySeq?: Record<number, RowEviction[]>,
   ): Promise<void> {
     await this.recordHotTail(batch);
 
@@ -427,8 +446,7 @@ export class WorkspaceFanout implements FanoutTarget {
       const subSet = new Set(att.subscriptions);
 
       const matching = batch.events.filter((ev) => {
-        const opGroups =
-          "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
+        const opGroups = eventEffectiveGroups(ev);
         if (opGroups.length > 0 && !opGroups.some((g) => allowedGroups.has(g))) {
           return false;
         }
@@ -442,10 +460,35 @@ export class WorkspaceFanout implements FanoutTarget {
       });
 
       if (matching.length > 0) {
+        const isPartitioned = Boolean(batch.partitionId || batch.partitionSeqs);
+        let prevPartitionSeqs: PartitionCursorMap | undefined;
+        if (isPartitioned) {
+          const prevMap = att.lastSentPartitionSeqs ?? {};
+          const nextMap = { ...prevMap };
+          prevPartitionSeqs = {};
+          const touchedPids = new Set<string>();
+          if (batch.partitionId) touchedPids.add(batch.partitionId);
+          if (batch.partitionSeqs) {
+            for (const pid of Object.keys(batch.partitionSeqs)) touchedPids.add(pid);
+          }
+          for (const pid of touchedPids) {
+            prevPartitionSeqs[pid] = prevMap[pid] ?? 0;
+            const nextSeq = batch.partitionSeqs?.[pid] ?? batch.headSeq;
+            nextMap[pid] = Math.max(nextMap[pid] ?? 0, nextSeq);
+          }
+          att.lastSentPartitionSeqs = nextMap;
+        }
+
+        const prevSeq = att.lastSentSeq ?? 0;
+        att.lastSentSeq = Math.max(prevSeq, batch.headSeq);
+        ws.serializeAttachment(att);
+
         const outBatch: ServerBatch = {
           events: matching,
           rejected: [],
           headSeq: batch.headSeq,
+          ...(!isPartitioned ? { prevSeq } : {}),
+          ...(prevPartitionSeqs ? { prevPartitionSeqs } : {}),
           ...(batch.partitionId ? { partitionId: batch.partitionId } : {}),
           ...(batch.partitionSeqs ? { partitionSeqs: batch.partitionSeqs } : {}),
         };
@@ -461,6 +504,28 @@ export class WorkspaceFanout implements FanoutTarget {
               },
             }),
           );
+        }
+      }
+
+      // Emit eviction frames for rows that moved out of this client's sync groups.
+      if (evictionsBySeq) {
+        const evictedKeys: RowKey[] = [];
+        for (const ev of batch.events) {
+          const evictions = evictionsBySeq[ev.seq];
+          if (!evictions) continue;
+          for (const item of evictions) {
+            const hadAccess = item.removedFromGroups.some((g) => allowedGroups.has(g));
+            const stillHasAccess =
+              item.keptGroups.length === 0 ||
+              item.keptGroups.some((g) => allowedGroups.has(g));
+            if (hadAccess && !stillHasAccess) {
+              evictedKeys.push(item.key);
+            }
+          }
+        }
+        if (evictedKeys.length > 0) {
+          const payload = { type: "evict", keys: evictedKeys, headSeq: batch.headSeq };
+          ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
         }
       }
     }
@@ -497,8 +562,7 @@ export class WorkspaceFanout implements FanoutTarget {
         if (stream.headSeq > maxHead) maxHead = stream.headSeq;
         for (const ev of stream.events) {
           if (ev.seq <= cursor) continue;
-          const groups =
-            "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
+          const groups = eventEffectiveGroups(ev);
           if (groups.length === 0 || groups.some((g) => allowed.has(g))) {
             mergedEvents.push(ev);
           }
@@ -527,8 +591,7 @@ export class WorkspaceFanout implements FanoutTarget {
 
     const matching = stream.events.filter((ev) => {
       if (ev.seq <= afterSeq) return false;
-      const groups =
-        "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
+      const groups = eventEffectiveGroups(ev);
       if (groups.length === 0) return true;
       return groups.some((g) => allowed.has(g));
     });
@@ -877,12 +940,24 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 }
 
+function eventEffectiveGroups(ev: CommittedEvent): string[] {
+  if (ev.syncGroups && ev.syncGroups.length > 0) return ev.syncGroups;
+  return "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
+}
+
+function serializeOpForJson(op: CommittedEvent["op"]): unknown {
+  if (op.op === "crdtUpdate") {
+    return { ...op, update: Array.from(op.update) };
+  }
+  if (op.op === "crdtCheckpoint") {
+    return { ...op, checkpoint: Array.from(op.checkpoint) };
+  }
+  if (op.op === "batch") {
+    return { ...op, ops: op.ops.map(serializeOpForJson) };
+  }
+  return op;
+}
+
 function serializeCommittedEvent(ev: ServerBatch["events"][number]): unknown {
-  if (ev.op.op === "crdtUpdate") {
-    return { ...ev, op: { ...ev.op, update: Array.from(ev.op.update) } };
-  }
-  if (ev.op.op === "crdtCheckpoint") {
-    return { ...ev, op: { ...ev.op, checkpoint: Array.from(ev.op.checkpoint) } };
-  }
-  return ev;
+  return { ...ev, op: serializeOpForJson(ev.op) };
 }

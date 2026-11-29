@@ -43,8 +43,18 @@ export type BeforeWriteHook = (
   ctx: WriteHookContext,
 ) => Promise<{ ok: true; op?: MutationOp } | { ok: false; reason: string }> | { ok: true; op?: MutationOp } | { ok: false; reason: string };
 
+export interface RowEviction {
+  key: RowKey;
+  removedFromGroups: string[];
+  keptGroups: string[];
+}
+
 export interface FanoutTarget {
-  broadcastDelta(batch: ServerBatch, eventSubHashes: Record<number, number[]>): Promise<void>;
+  broadcastDelta(
+    batch: ServerBatch,
+    eventSubHashes: Record<number, number[]>,
+    evictionsBySeq?: Record<number, RowEviction[]>,
+  ): Promise<void>;
 }
 
 export type CrdtMergeFn = (updates: Uint8Array[]) => Uint8Array;
@@ -165,6 +175,7 @@ export class WorkspaceSequencer {
   private readonly _explicitCodec: boolean;
   private readonly _explicitEngine: boolean;
   private readonly _commands: CommandDefinition<any>[];
+  private readonly _commandMap = new Map<string, CommandDefinition<any>>();
   private _codec: SegmentCodec;
   private readonly _beforeWrite?: BeforeWriteHook;
   private readonly _fanoutTargets: FanoutTarget[];
@@ -248,6 +259,7 @@ export class WorkspaceSequencer {
     }
 
     for (const cmd of this._commands) {
+      this._commandMap.set(cmd.name, cmd);
       this._engine.registerCommand(cmd);
     }
 
@@ -367,14 +379,21 @@ export class WorkspaceSequencer {
         )
         .toArray();
       for (const w of wRows) {
+        const parsed = deserializeWalPayload(w.op_json);
         const ev: CommittedEvent = {
           seq: w.seq,
           clientEventId: w.client_event_id,
-          op: deserializeOp(w.op_json),
+          op: parsed.op,
+          ...(parsed.syncGroups ? { syncGroups: parsed.syncGroups } : {}),
           ...(this.partitionId ? { partitionId: this.partitionId } : {}),
         };
         this._wal.push(ev);
         this._dirtyKeys.add(`${ev.op.model}\x1f${ev.op.id}`);
+        if (ev.op.op === "batch") {
+          for (const inner of ev.op.ops) {
+            this._dirtyKeys.add(`${inner.model}\x1f${inner.id}`);
+          }
+        }
       }
       if (this._wal.length > 0) {
         await this._engine.applyServerBatch({
@@ -443,6 +462,7 @@ export class WorkspaceSequencer {
     const committed: CommittedEvent[] = [];
     const rejected: RejectedEvent[] = [];
     const subHashesBySeq: Record<number, number[]> = {};
+    const evictionsBySeq: Record<number, RowEviction[]> = {};
     const walRowsToPersist: Array<{ seq: number; clientEventId: string; opJson: string }> = [];
     const dedupRowsToPersist: Array<{ clientEventId: string; seq: number }> = [];
 
@@ -552,8 +572,11 @@ export class WorkspaceSequencer {
           opToApply = upgraded;
         }
         const currentRow = this._engine.get(opToApply.model, opToApply.id);
+        const prevRawRow = this._engine.getRawConfirmed
+          ? this._engine.getRawConfirmed(opToApply.model, opToApply.id)
+          : currentRow;
 
-        // Default authorization check: if the existing row has syncGroups, user must intersect them.
+        // Default authorization check #1: if the existing row has syncGroups, user must intersect them.
         if (
           currentRow &&
           currentRow.syncGroups.length > 0 &&
@@ -563,6 +586,22 @@ export class WorkspaceSequencer {
             rejected.push({
               clientEventId: cid,
               reason: "forbidden: user lacks sync group access to target row",
+            });
+          }
+          continue;
+        }
+
+        // Default authorization check #2: user cannot create rows in, or move rows into,
+        // syncGroups they do not belong to (unless explicitly rewritten by a beforeWrite hook).
+        const requestedTargetGroups = extractOpSyncGroups(opToApply);
+        if (
+          requestedTargetGroups.length > 0 &&
+          !requestedTargetGroups.every((g) => allowedGroups.has(g))
+        ) {
+          for (const cid of allEventIds) {
+            rejected.push({
+              clientEventId: cid,
+              reason: "forbidden: user lacks sync group access to target sync groups",
             });
           }
           continue;
@@ -590,6 +629,65 @@ export class WorkspaceSequencer {
           }
         }
 
+        // Bug 5 fix: expand semantic Command ops authoritatively on the Sequencer so
+        // WAL and broadcast deltas carry deterministic primitive ops (clients with
+        // partial/filtered state never re-run commands against incomplete views).
+        if (opToApply.op === "command") {
+          const def = this._commandMap.get(opToApply.name);
+          if (!def) {
+            for (const cid of allEventIds) {
+              rejected.push({
+                clientEventId: cid,
+                reason: `unknown command '${opToApply.name}'`,
+              });
+            }
+            continue;
+          }
+          let expanded: MutationOp[];
+          try {
+            expanded = def.apply({
+              model: opToApply.model,
+              id: opToApply.id,
+              current: currentRow,
+              payload: opToApply.payload,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            for (const cid of allEventIds) {
+              rejected.push({
+                clientEventId: cid,
+                reason: `command '${opToApply.name}' failed: ${msg}`,
+              });
+            }
+            continue;
+          }
+          if (expanded.length === 0) {
+            for (const cid of allEventIds) {
+              rejected.push({
+                clientEventId: cid,
+                reason: `command '${opToApply.name}' produced no operations`,
+              });
+            }
+            continue;
+          }
+          const cmdGroups = opToApply.syncGroups;
+          if (expanded.length === 1) {
+            const single = expanded[0]!;
+            opToApply =
+              cmdGroups && cmdGroups.length > 0 && extractOpSyncGroups(single).length === 0
+                ? withOpSyncGroups(single, cmdGroups)
+                : single;
+          } else {
+            opToApply = {
+              op: "batch",
+              model: opToApply.model,
+              id: opToApply.id,
+              ops: expanded,
+              ...(cmdGroups && cmdGroups.length > 0 ? { syncGroups: cmdGroups } : {}),
+            };
+          }
+        }
+
         const seq = this._manifest.headSeq + 1;
         const ev: CommittedEvent = {
           seq,
@@ -610,6 +708,38 @@ export class WorkspaceSequencer {
             : {}),
         });
 
+        // Attach the row's effective syncGroups onto the committed event so Fan-out and
+        // /sync/delta never leak Patch/Delete/CrdtUpdate ops that omitted syncGroups.
+        const updatedRaw = this._engine.getRawConfirmed
+          ? this._engine.getRawConfirmed(opToApply.model, opToApply.id)
+          : this._engine.get(opToApply.model, opToApply.id);
+        const effectiveGroups =
+          updatedRaw && updatedRaw.syncGroups.length > 0
+            ? [...updatedRaw.syncGroups]
+            : prevRawRow && prevRawRow.syncGroups.length > 0
+              ? [...prevRawRow.syncGroups]
+              : extractOpSyncGroups(opToApply);
+        if (effectiveGroups.length > 0) {
+          ev.syncGroups = effectiveGroups;
+        }
+
+        // Detect row sync-group removal so Fan-out can push an eviction frame to clients
+        // that lost access to this row.
+        const prevGroups = prevRawRow?.syncGroups ?? [];
+        if (prevGroups.length > 0) {
+          const nextGroupSet = new Set(effectiveGroups);
+          const removedFromGroups = prevGroups.filter((g) => !nextGroupSet.has(g));
+          if (removedFromGroups.length > 0) {
+            evictionsBySeq[seq] = [
+              {
+                key: { model: opToApply.model, id: opToApply.id },
+                removedFromGroups,
+                keptGroups: effectiveGroups,
+              },
+            ];
+          }
+        }
+
         this._manifest.headSeq = seq;
         this._wal.push(ev);
         for (const cid of allEventIds) {
@@ -617,6 +747,11 @@ export class WorkspaceSequencer {
           dedupRowsToPersist.push({ clientEventId: cid, seq });
         }
         this._dirtyKeys.add(`${opToApply.model}\x1f${opToApply.id}`);
+        if (opToApply.op === "batch") {
+          for (const inner of opToApply.ops) {
+            this._dirtyKeys.add(`${inner.model}\x1f${inner.id}`);
+          }
+        }
         committed.push(ev);
 
         // Compute FNV-1a subscription hashes for Fan-out DO filtering.
@@ -632,7 +767,7 @@ export class WorkspaceSequencer {
           walRowsToPersist.push({
             seq,
             clientEventId: mut.clientEventId,
-            opJson: serializeOp(opToApply),
+            opJson: serializeWalPayload(opToApply, ev.syncGroups),
           });
         }
       }
@@ -675,11 +810,22 @@ export class WorkspaceSequencer {
         headSeq: this._manifest.headSeq,
         ...partitionFields,
       };
+      const hasEvictions = Object.keys(evictionsBySeq).length > 0;
       if (this._fanoutMode === "background") {
-        this.enqueueBackgroundFanout(broadcastBatch, subHashesBySeq);
+        this.enqueueBackgroundFanout(
+          broadcastBatch,
+          subHashesBySeq,
+          hasEvictions ? evictionsBySeq : undefined,
+        );
       } else {
         await Promise.all(
-          this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch, subHashesBySeq)),
+          this._fanoutTargets.map((t) =>
+            t.broadcastDelta(
+              broadcastBatch,
+              subHashesBySeq,
+              hasEvictions ? evictionsBySeq : undefined,
+            ),
+          ),
         );
       }
     }
@@ -737,13 +883,32 @@ export class WorkspaceSequencer {
   private enqueueBackgroundFanout(
     broadcastBatch: ServerBatch,
     subHashesBySeq: Record<number, number[]>,
+    evictionsBySeq?: Record<number, RowEviction[]>,
   ): void {
+    const deliverWithRetry = async (target: FanoutTarget) => {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await target.broadcastDelta(broadcastBatch, subHashesBySeq, evictionsBySeq);
+          return;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      this._onMetric?.({
+        type: "reject",
+        workspaceId: this.workspaceId,
+        partitionId: this.partitionId,
+        durationMs: 0,
+        count: broadcastBatch.events.length,
+        reason: `fanout_error: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+      });
+    };
+
     const task = this._fanoutQueue
       .catch(() => {})
       .then(async () => {
-        await Promise.all(
-          this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch, subHashesBySeq)),
-        );
+        await Promise.all(this._fanoutTargets.map(deliverWithRetry));
       });
     this._fanoutQueue = task.catch(() => {});
     this._waitUntil?.(task);
@@ -1012,7 +1177,10 @@ export class WorkspaceSequencer {
     const allowed = new Set(syncGroups);
     const matching = this._wal.filter((ev) => {
       if (ev.seq <= afterSeq) return false;
-      const groups = "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
+      const groups =
+        ev.syncGroups && ev.syncGroups.length > 0
+          ? ev.syncGroups
+          : extractOpSyncGroups(ev.op);
       if (groups.length === 0) return true;
       return groups.some((g) => allowed.has(g));
     });
@@ -1102,6 +1270,44 @@ function computeRowSubHashes(
     }
   }
   return hashes;
+}
+
+function extractOpSyncGroups(op: MutationOp): string[] {
+  if ("syncGroups" in op && Array.isArray(op.syncGroups)) {
+    return op.syncGroups;
+  }
+  return [];
+}
+
+function withOpSyncGroups(op: MutationOp, groups: string[]): MutationOp {
+  if (op.op === "crdtCheckpoint") return op;
+  return { ...op, syncGroups: [...groups] };
+}
+
+function serializeWalPayload(op: MutationOp, syncGroups?: string[]): string {
+  if (syncGroups && syncGroups.length > 0) {
+    return JSON.stringify({
+      __sbEv: 1,
+      op: serializeOpValue(op),
+      syncGroups,
+    });
+  }
+  return serializeOp(op);
+}
+
+function deserializeWalPayload(json: string): { op: MutationOp; syncGroups?: string[] } {
+  const raw = JSON.parse(json) as
+    | { __sbEv: 1; op: MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] }; syncGroups?: string[] }
+    | (MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] });
+  if (raw && typeof raw === "object" && "__sbEv" in raw && raw.__sbEv === 1) {
+    return {
+      op: deserializeOpValue(raw.op),
+      ...(Array.isArray(raw.syncGroups) && raw.syncGroups.length > 0
+        ? { syncGroups: raw.syncGroups }
+        : {}),
+    };
+  }
+  return { op: deserializeOpValue(raw as MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] }) };
 }
 
 function serializeOpValue(op: MutationOp): unknown {
