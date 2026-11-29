@@ -415,6 +415,21 @@ export class WorkspaceSequencer {
     };
   }
 
+  /**
+   * Lamport clock floor bump used by `PartitionedWorkspaceSequencer.moveRowPartition`
+   * so a row copied into a quieter destination shard receives a strictly higher seq than
+   * the source shard's tombstone, guaranteeing order-independent convergence across shards.
+   */
+  async ensureSeqFloor(minSeq: number): Promise<void> {
+    await this.ensureInitialized();
+    if (minSeq > this._manifest.headSeq) {
+      this._manifest.headSeq = minSeq;
+      if (this._sql) {
+        this.persistManifestToSql();
+      }
+    }
+  }
+
   get walSize(): number {
     return this._wal.length;
   }

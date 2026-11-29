@@ -881,4 +881,98 @@ describe("Layer 7: Deterministic seeded network & DO fault simulation", () => {
       }
     }
   });
+
+  test("partitioned-sequencer busy-shard -> quiet-shard move preserves live row under any delivery order & R2 bootstrap", async () => {
+    const wasm = await loadSyncbaseWasm();
+    const r2 = new MemoryR2Bucket();
+    const partMap = new Map<string, WorkspaceSequencer>();
+    const sharded = new PartitionedWorkspaceSequencer({
+      workspaceId: "ws-move-lamport",
+      resolver: syncGroupPartitionResolver(),
+      getPartition: (pid) => {
+        let p = partMap.get(pid);
+        if (!p) {
+          p = new WorkspaceSequencer({
+            workspaceId: "ws-move-lamport",
+            partitionId: pid,
+            schema: simSchema,
+            sql: createSqlite(),
+            r2,
+            flushThresholdEvents: 100,
+          });
+          partMap.set(pid, p);
+        }
+        return p;
+      },
+    });
+
+    // Make team:eng busy (headSeq = 20) while team:design is empty (headSeq = 0)
+    const busyMuts: PendingMutation[] = [];
+    for (let i = 1; i <= 20; i++) {
+      busyMuts.push({
+        localSeq: i,
+        clientEventId: `busy-${i}`,
+        op: {
+          op: "put",
+          model: "SimIssue",
+          id: i === 20 ? "moved-1" : `other-${i}`,
+          fields: { title: `t${i}`, teamId: "eng", votes: i },
+          syncGroups: ["team:eng"],
+        },
+      });
+    }
+    await sharded.commitBatch({
+      userId: "bob",
+      syncGroups: ["team:eng", "team:design"],
+      mutations: busyMuts,
+    });
+
+    // Move moved-1 from busy team:eng (headSeq=20) to quiet team:design (headSeq=0)
+    const moveRes = await sharded.moveRowPartition({
+      userId: "bob",
+      syncGroups: ["team:eng", "team:design"],
+      model: "SimIssue",
+      id: "moved-1",
+      fromPartition: "team:eng",
+      toPartition: "team:design",
+      newSyncGroups: ["team:design"],
+    });
+
+    // Destination Put seq MUST be strictly greater than source Delete seq!
+    const destSeq = moveRes.partitionSeqs["team:design"]!;
+    const srcSeq = moveRes.partitionSeqs["team:eng"]!;
+    expect(destSeq).toBeGreaterThan(srcSeq);
+
+    // Client receiving src tombstone BEFORE dst put converges to live row
+    const c1 = new WasmLocalEngine(wasm, simSchema);
+    await c1.applyServerBatch(moveRes.deleteBatch);
+    await c1.applyServerBatch(moveRes.putBatch);
+    expect(c1.get("SimIssue", "moved-1")?.fields.title).toEqual({
+      seq: destSeq,
+      kind: "scalar",
+      value: "t20",
+    });
+
+    // Client receiving dst put BEFORE src tombstone ALSO converges to live row
+    const c2 = new WasmLocalEngine(wasm, simSchema);
+    await c2.applyServerBatch(moveRes.putBatch);
+    await c2.applyServerBatch(moveRes.deleteBatch);
+    expect(c2.get("SimIssue", "moved-1")?.fields.title).toEqual({
+      seq: destSeq,
+      kind: "scalar",
+      value: "t20",
+    });
+
+    // Flushing both shards to R2 and reading via PartitionedEdgeSegmentReader ALSO keeps moved-1 live!
+    await sharded.flushAllL0ToR2();
+    const edge = new PartitionedEdgeSegmentReader(r2);
+    const boot = await edge.readBootstrap(
+      "ws-move-lamport",
+      ["team:eng", "team:design"],
+      ["team:eng", "team:design"],
+    );
+    const moved = boot.rows.find((r) => r.key.id === "moved-1");
+    expect(moved).toBeDefined();
+    expect(moved!.row.syncGroups).toEqual(["team:design"]);
+  });
 });

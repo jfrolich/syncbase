@@ -1,17 +1,18 @@
 import type { CommandDefinition } from "./command.ts";
 import type { LocalEngineAdapter, ScanRangeOptions } from "./storage.ts";
-import type {
-  AffectedRow,
-  CrdtFieldState,
-  FieldEntry,
-  MutationOp,
-  PartitionCursorMap,
-  PendingMutation,
-  RowKey,
-  RowState,
-  ScalarValue,
-  SchemaDescriptor,
-  ServerBatch,
+import {
+  type AffectedRow,
+  type CrdtFieldState,
+  type FieldEntry,
+  type MutationOp,
+  type PartitionCursorMap,
+  type PendingMutation,
+  type RowKey,
+  type RowState,
+  type ScalarValue,
+  type SchemaDescriptor,
+  type ServerBatch,
+  isRowDeleted,
 } from "./types.ts";
 
 /**
@@ -395,6 +396,14 @@ export class WasmLocalEngine implements LocalEngineAdapter {
         this._appliedPartitionSeqs.add(dedupKey);
         const prev = this._partitionSeqs.get(partitionId) ?? 0;
         if (ev.seq > prev) this._partitionSeqs.set(partitionId, ev.seq);
+        // Never bump an older cross-partition delete (e.g. from moveRowPartition's source
+        // shard) past a newer live Put on the destination shard.
+        if (ev.op.op === "delete") {
+          const cur = this.getRawConfirmed(ev.op.model, ev.op.id);
+          if (cur && !isRowDeleted(cur) && ev.seq < (cur.recreatedSeq ?? 0)) {
+            continue;
+          }
+        }
         applySeq = Math.max(nextRustSeq, ev.seq);
         nextRustSeq = applySeq + 1;
       }

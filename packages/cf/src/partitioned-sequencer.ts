@@ -131,6 +131,10 @@ export interface PartitionSequencerTarget {
     model?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
   getAuthoritativeRow?(model: string, id: string): RowState | null | Promise<RowState | null>;
+  /** Optional Lamport clock floor bump so cross-shard moves get destSeq > srcDeleteSeq. */
+  ensureSeqFloor?(minSeq: number): void | Promise<void>;
+  /** Optional current manifest snapshot (used to read source headSeq before move). */
+  readonly manifest?: WorkspaceManifest;
   flushL0ToR2?(): Promise<SegmentMeta | null>;
   waitForBackgroundWork?(): Promise<void>;
 }
@@ -439,6 +443,14 @@ export class PartitionedWorkspaceSequencer {
       })),
     ];
 
+    // Lamport clock bump: ensure the destination partition's Put receives a strictly
+    // higher seq than the source partition's upcoming Delete tombstone so clients and
+    // multi-partition readers converge to the live row regardless of shard delivery order.
+    const srcHeadSeq = source.manifest?.headSeq ?? row.updatedSeq;
+    if (dest.ensureSeqFloor) {
+      await dest.ensureSeqFloor(srcHeadSeq + 1);
+    }
+
     const putBatch = await dest.commitBatch({
       userId: params.userId,
       syncGroups: params.syncGroups,
@@ -551,10 +563,13 @@ export class PartitionedEdgeSegmentReader {
     const partitionSeqs: PartitionCursorMap = {};
     let maxHeadSeq = 0;
 
+    // Merge segments within each partition first (so a newer tombstone or sync-group
+    // removal shadows older segments inside that partition, while a tombstone on one
+    // partition never leaks across to shadow a live row on a different partition).
     const perPartition = await Promise.all(
       partitionIds.map(async (pid) => {
         const manifest = await this.readManifest(workspaceId, pid);
-        const rows: Array<{ key: RowKey; row: RowState }> = [];
+        const partMerged = new Map<string, { key: RowKey; row: RowState }>();
         if (manifest) {
           const ordered = [...manifest.segments].sort(
             (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
@@ -562,6 +577,7 @@ export class PartitionedEdgeSegmentReader {
           const prefix = this.partitionPrefix(workspaceId, pid);
           for (const seg of ordered) {
             if (
+              partMerged.size === 0 &&
               seg.syncGroups.length > 0 &&
               !seg.syncGroups.some((g) => allowed.has(g))
             ) {
@@ -571,44 +587,48 @@ export class PartitionedEdgeSegmentReader {
             if (!obj) continue;
             const bytes = new Uint8Array(await obj.arrayBuffer());
             for (const item of codec.readRows(bytes)) {
-              if (
-                item.row.syncGroups.length > 0 &&
-                !item.row.syncGroups.some((g) => allowed.has(g))
-              ) {
-                continue;
-              }
-              rows.push(item);
+              const k = `${item.key.model}\x1f${item.key.id}`;
+              const prev = partMerged.get(k);
+              const itemAllowed =
+                item.row.syncGroups.length === 0 ||
+                item.row.syncGroups.some((g) => allowed.has(g));
+              if (!prev && !itemAllowed) continue;
+              partMerged.set(
+                k,
+                prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item,
+              );
             }
           }
         }
-        return { pid, manifest, rows };
+        return { pid, manifest, partMerged };
       }),
     );
 
-    for (const { pid, manifest, rows } of perPartition) {
+    for (const { pid, manifest, partMerged } of perPartition) {
       const pHead = manifest?.headSeq ?? 0;
       partitionSeqs[pid] = pHead;
       if (pHead > maxHeadSeq) maxHeadSeq = pHead;
-      for (const item of rows) {
-        const k = `${item.key.model}\x1f${item.key.id}`;
+      for (const [k, item] of partMerged) {
         const prev = merged.get(k);
         merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
       }
     }
 
     for (const item of hotRows) {
-      if (
-        item.row.syncGroups.length > 0 &&
-        !item.row.syncGroups.some((g) => allowed.has(g))
-      ) {
-        continue;
-      }
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
+      const itemAllowed =
+        item.row.syncGroups.length === 0 ||
+        item.row.syncGroups.some((g) => allowed.has(g));
+      if (!prev && !itemAllowed) continue;
       merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
+    const rows = Array.from(merged.values()).filter(
+      (r) =>
+        !isRowDeleted(r.row) &&
+        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
+    );
     return { rows, headSeq: maxHeadSeq, partitionSeqs };
   }
 
