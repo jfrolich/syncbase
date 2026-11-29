@@ -56,14 +56,16 @@ export function buildSegmentFromRows(schema_json: string, rows_json: string, seg
 export function compactSegmentBlobs(schema_json: string, blobs: Uint8Array[], tombstone_watermark: bigint, out_segment_id: string, target_level: number): Uint8Array;
 
 /**
- * Stateless range-read helper: verify CRC32 and decode one data block range.
+ * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
+ * entry is `compressed`, and decode one data block range.
  */
-export function decodeDataBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number): string;
+export function decodeDataBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number, compressed?: boolean | null): string;
 
 /**
- * Stateless range-read helper: verify CRC32 and decode one posting-list block range.
+ * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
+ * entry is `compressed`, and decode one posting-list block range.
  */
-export function decodePostingBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number): string;
+export function decodePostingBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number, compressed?: boolean | null): string;
 
 /**
  * Stateless helper: decode a segment's footer (verifying CRC32) and return JSON.
@@ -79,6 +81,26 @@ export function decodeSegmentFooterBytes(footer_bytes: Uint8Array | number[], ex
  * Stateless range-read helper: decode the last 32 bytes (trailer) of an R2/OPFS segment.
  */
 export function decodeSegmentTrailer(trailer32: Uint8Array | number[]): string;
+
+/**
+ * Evaluate a declarative `SchemaIR` command op (`CommandIR` or its `op`) against
+ * the current row's JSON fields (or `null`) and the payload. Returns the JSON
+ * object of fields to patch, or `null` for `serverOnly` commands.
+ */
+export function evalDeclarativeCommand(cmd_ir_json: string, current_row_json: string | null | undefined, payload_json: string): string;
+
+/**
+ * Interpolate `{field}` sync-group templates from a JSON row object.
+ * Takes a JSON array of templates and returns a JSON array of group ids.
+ */
+export function evalSyncGroups(templates_json: string, row_json: string): string;
+
+/**
+ * Merge full-state `SBW1` updates of a built-in CRDT codec (`pn_counter`,
+ * `lww_set`, `fractional_order`) into one compacted state, byte-identical to
+ * the TS codec's `mergeUpdates`.
+ */
+export function mergeBuiltinCrdt(codec_name: string, updates: Uint8Array[]): Uint8Array;
 
 /**
  * Stateless helper: query a posting-list index in a single segment blob.
@@ -102,11 +124,14 @@ export interface InitOutput {
     readonly __wbg_wasmengine_free: (a: number, b: number) => void;
     readonly buildSegmentFromRows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly compactSegmentBlobs: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number) => [number, number, number];
-    readonly decodeDataBlockBytes: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly decodePostingBlockBytes: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly decodeDataBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly decodePostingBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly decodeSegmentFooter: (a: number, b: number) => [number, number, number, number];
     readonly decodeSegmentFooterBytes: (a: number, b: number, c: number) => [number, number, number, number];
     readonly decodeSegmentTrailer: (a: number, b: number) => [number, number, number, number];
+    readonly evalDeclarativeCommand: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly evalSyncGroups: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly querySegmentIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
     readonly subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;

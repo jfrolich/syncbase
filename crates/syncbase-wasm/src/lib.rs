@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use js_sys::Uint8Array;
 use syncbase_core::{
-    compact_segments, subscription_hash as core_subscription_hash, AppendOnlyCrdtMerger,
+    compact_segments, eval_declarative_command as core_eval_declarative_command,
+    eval_sync_groups as core_eval_sync_groups, merge_builtin_crdt as core_merge_builtin_crdt,
+    subscription_hash as core_subscription_hash, AppendOnlyCrdtMerger, CommandOpIR,
     MemoryObjectStore, MemoryWalStore, MutationOp, ObjectStore, PostingKey, RowKey, RowState,
     SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch, SyncFilter, SyncbaseEngine,
 };
@@ -30,9 +32,8 @@ impl WasmEngine {
     #[wasm_bindgen(constructor)]
     pub fn new(schema_json: &str) -> Result<WasmEngine, JsValue> {
         let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
-        let inner =
-            SyncbaseEngine::open(schema, MemoryObjectStore::new(), MemoryWalStore::new())
-                .map_err(to_js_err)?;
+        let inner = SyncbaseEngine::open(schema, MemoryObjectStore::new(), MemoryWalStore::new())
+            .map_err(to_js_err)?;
         Ok(Self { inner })
     }
 
@@ -439,25 +440,37 @@ pub fn decode_segment_footer_bytes(
     serde_json::to_string(&footer).map_err(to_js_err)
 }
 
-/// Stateless range-read helper: verify CRC32 and decode one data block range.
+/// Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
+/// entry is `compressed`, and decode one data block range.
 #[wasm_bindgen(js_name = decodeDataBlockBytes)]
 pub fn decode_data_block_bytes(
     block_bytes: &[u8],
     expected_crc32: u32,
+    compressed: Option<bool>,
 ) -> Result<String, JsValue> {
-    let rows =
-        SegmentReader::decode_data_block_checked(block_bytes, expected_crc32).map_err(to_js_err)?;
+    let rows = SegmentReader::decode_data_block_checked(
+        block_bytes,
+        expected_crc32,
+        compressed.unwrap_or(false),
+    )
+    .map_err(to_js_err)?;
     serde_json::to_string(&rows).map_err(to_js_err)
 }
 
-/// Stateless range-read helper: verify CRC32 and decode one posting-list block range.
+/// Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
+/// entry is `compressed`, and decode one posting-list block range.
 #[wasm_bindgen(js_name = decodePostingBlockBytes)]
 pub fn decode_posting_block_bytes(
     block_bytes: &[u8],
     expected_crc32: u32,
+    compressed: Option<bool>,
 ) -> Result<String, JsValue> {
-    let entries = SegmentReader::decode_posting_block_checked(block_bytes, expected_crc32)
-        .map_err(to_js_err)?;
+    let entries = SegmentReader::decode_posting_block_checked(
+        block_bytes,
+        expected_crc32,
+        compressed.unwrap_or(false),
+    )
+    .map_err(to_js_err)?;
     serde_json::to_string(&entries).map_err(to_js_err)
 }
 
@@ -541,4 +554,52 @@ pub fn compact_segment_blobs(
     )
     .map_err(to_js_err)?;
     Ok(Uint8Array::from(bytes.as_slice()))
+}
+
+/// Merge full-state `SBW1` updates of a built-in CRDT codec (`pn_counter`,
+/// `lww_set`, `fractional_order`) into one compacted state, byte-identical to
+/// the TS codec's `mergeUpdates`.
+#[wasm_bindgen(js_name = mergeBuiltinCrdt)]
+pub fn merge_builtin_crdt(
+    codec_name: &str,
+    updates: Vec<Uint8Array>,
+) -> Result<Uint8Array, JsValue> {
+    let updates: Vec<Vec<u8>> = updates.iter().map(Uint8Array::to_vec).collect();
+    let merged = core_merge_builtin_crdt(codec_name, &updates).map_err(to_js_err)?;
+    Ok(Uint8Array::from(merged.as_slice()))
+}
+
+/// Interpolate `{field}` sync-group templates from a JSON row object.
+/// Takes a JSON array of templates and returns a JSON array of group ids.
+#[wasm_bindgen(js_name = evalSyncGroups)]
+pub fn eval_sync_groups(templates_json: &str, row_json: &str) -> Result<String, JsValue> {
+    let templates: Vec<String> = serde_json::from_str(templates_json).map_err(to_js_err)?;
+    let row: serde_json::Value = serde_json::from_str(row_json).map_err(to_js_err)?;
+    serde_json::to_string(&core_eval_sync_groups(&templates, &row)).map_err(to_js_err)
+}
+
+/// Evaluate a declarative `SchemaIR` command op (`CommandIR` or its `op`) against
+/// the current row's JSON fields (or `null`) and the payload. Returns the JSON
+/// object of fields to patch, or `null` for `serverOnly` commands.
+#[wasm_bindgen(js_name = evalDeclarativeCommand)]
+pub fn eval_declarative_command(
+    cmd_ir_json: &str,
+    current_row_json: Option<String>,
+    payload_json: &str,
+) -> Result<String, JsValue> {
+    let raw: serde_json::Value = serde_json::from_str(cmd_ir_json).map_err(to_js_err)?;
+    let op_json = match raw.get("op") {
+        Some(op) => op.clone(),
+        None => raw,
+    };
+    let op: CommandOpIR = serde_json::from_value(op_json).map_err(to_js_err)?;
+    let current: Option<serde_json::Value> = match current_row_json.as_deref() {
+        None => None,
+        Some(s) => serde_json::from_str(s).map_err(to_js_err)?,
+    };
+    let payload: serde_json::Value = serde_json::from_str(payload_json).map_err(to_js_err)?;
+    let patch =
+        core_eval_declarative_command(&op, current.as_ref().filter(|v| !v.is_null()), &payload)
+            .map_err(to_js_err)?;
+    serde_json::to_string(&patch).map_err(to_js_err)
 }

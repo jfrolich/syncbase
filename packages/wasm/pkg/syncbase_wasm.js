@@ -925,19 +925,21 @@ export function compactSegmentBlobs(schema_json, blobs, tombstone_watermark, out
 }
 
 /**
- * Stateless range-read helper: verify CRC32 and decode one data block range.
+ * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
+ * entry is `compressed`, and decode one data block range.
  * @param {Uint8Array | number[]} block_bytes
  * @param {number} expected_crc32
+ * @param {boolean | null} [compressed]
  * @returns {string}
  */
-export function decodeDataBlockBytes(block_bytes, expected_crc32) {
+export function decodeDataBlockBytes(block_bytes, expected_crc32, compressed) {
     let deferred4_0;
     let deferred4_1;
     try {
         const val2 = +expected_crc32;
         const ptr0 = passArray8ToWasm0(block_bytes, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.decodeDataBlockBytes(ptr0, len0, val2);
+        const ret = wasm.decodeDataBlockBytes(ptr0, len0, val2, isLikeNone(compressed) ? 0xFFFFFF : compressed ? 1 : 0);
         var ptr3 = ret[0];
         var len3 = ret[1];
         if (ret[3]) {
@@ -953,19 +955,21 @@ export function decodeDataBlockBytes(block_bytes, expected_crc32) {
 }
 
 /**
- * Stateless range-read helper: verify CRC32 and decode one posting-list block range.
+ * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
+ * entry is `compressed`, and decode one posting-list block range.
  * @param {Uint8Array | number[]} block_bytes
  * @param {number} expected_crc32
+ * @param {boolean | null} [compressed]
  * @returns {string}
  */
-export function decodePostingBlockBytes(block_bytes, expected_crc32) {
+export function decodePostingBlockBytes(block_bytes, expected_crc32, compressed) {
     let deferred4_0;
     let deferred4_1;
     try {
         const val2 = +expected_crc32;
         const ptr0 = passArray8ToWasm0(block_bytes, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.decodePostingBlockBytes(ptr0, len0, val2);
+        const ret = wasm.decodePostingBlockBytes(ptr0, len0, val2, isLikeNone(compressed) ? 0xFFFFFF : compressed ? 1 : 0);
         var ptr3 = ret[0];
         var len3 = ret[1];
         if (ret[3]) {
@@ -1058,6 +1062,112 @@ export function decodeSegmentTrailer(trailer32) {
     } finally {
         wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
     }
+}
+
+/**
+ * Evaluate a declarative `SchemaIR` command op (`CommandIR` or its `op`) against
+ * the current row's JSON fields (or `null`) and the payload. Returns the JSON
+ * object of fields to patch, or `null` for `serverOnly` commands.
+ * @param {string} cmd_ir_json
+ * @param {string | null | undefined} current_row_json
+ * @param {string} payload_json
+ * @returns {string}
+ */
+export function evalDeclarativeCommand(cmd_ir_json, current_row_json, payload_json) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(cmd_ir_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = isLikeNone(current_row_json) ? 0 : passStringToWasm0(current_row_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(payload_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.evalDeclarativeCommand(ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * Interpolate `{field}` sync-group templates from a JSON row object.
+ * Takes a JSON array of templates and returns a JSON array of group ids.
+ * @param {string} templates_json
+ * @param {string} row_json
+ * @returns {string}
+ */
+export function evalSyncGroups(templates_json, row_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(templates_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(row_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.evalSyncGroups(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * Merge full-state `SBW1` updates of a built-in CRDT codec (`pn_counter`,
+ * `lww_set`, `fractional_order`) into one compacted state, byte-identical to
+ * the TS codec's `mergeUpdates`.
+ * @param {string} codec_name
+ * @param {Uint8Array[]} updates
+ * @returns {Uint8Array}
+ */
+export function mergeBuiltinCrdt(codec_name, updates) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(codec_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArrayJsValueToWasm0(updates, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__externref_drop_slice(ptr1, len1); wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.mergeBuiltinCrdt(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**

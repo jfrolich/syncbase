@@ -89,11 +89,32 @@
         "@syncbase/client": "workspace:*",
       },
     },
+    "packages/cli": {
+      "name": "@syncbase/cli",
+      "version": "0.1.0",
+      "bin": {
+        "syncbase": "./src/index.ts",
+      },
+      "dependencies": {
+        "@syncbase/cf": "workspace:*",
+        "@syncbase/node": "workspace:*",
+        "@syncbase/schema": "workspace:*",
+      },
+    },
     "packages/client": {
       "name": "@syncbase/client",
       "version": "0.1.0",
       "dependencies": {
         "@syncbase/reactive": "workspace:*",
+      },
+    },
+    "packages/node": {
+      "name": "@syncbase/node",
+      "version": "0.1.0",
+      "dependencies": {
+        "@syncbase/cf": "workspace:*",
+        "@syncbase/client": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
       },
     },
     "packages/react": {
@@ -107,9 +128,23 @@
         "react": "^18.0.0 || ^19.0.0",
       },
     },
+    "packages/react-native": {
+      "name": "@syncbase/react-native",
+      "version": "0.1.0",
+      "dependencies": {
+        "@syncbase/client": "workspace:*",
+      },
+    },
     "packages/reactive": {
       "name": "@syncbase/reactive",
       "version": "0.1.0",
+    },
+    "packages/schema": {
+      "name": "@syncbase/schema",
+      "version": "0.1.0",
+      "dependencies": {
+        "@syncbase/client": "workspace:*",
+      },
     },
     "packages/ui": {
       "name": "@syncbase/ui",
@@ -123,6 +158,14 @@
       "peerDependencies": {
         "react": "^18.0.0 || ^19.0.0",
         "react-dom": "^18.0.0 || ^19.0.0",
+      },
+    },
+    "packages/vite": {
+      "name": "@syncbase/vite",
+      "version": "0.1.0",
+      "peerDependencies": {
+        "typescript": ">=5.5.0",
+        "vite": ">=5.0.0",
       },
     },
     "packages/wasm": {
@@ -319,6 +362,8 @@
 
     "@syncbase/cf": ["@syncbase/cf@workspace:packages/cf"],
 
+    "@syncbase/cli": ["@syncbase/cli@workspace:packages/cli"],
+
     "@syncbase/client": ["@syncbase/client@workspace:packages/client"],
 
     "@syncbase/example-agent-orchestrator": ["@syncbase/example-agent-orchestrator@workspace:examples/agent-orchestrator"],
@@ -327,11 +372,19 @@
 
     "@syncbase/example-linear": ["@syncbase/example-linear@workspace:examples/linear"],
 
+    "@syncbase/node": ["@syncbase/node@workspace:packages/node"],
+
     "@syncbase/react": ["@syncbase/react@workspace:packages/react"],
+
+    "@syncbase/react-native": ["@syncbase/react-native@workspace:packages/react-native"],
 
     "@syncbase/reactive": ["@syncbase/reactive@workspace:packages/reactive"],
 
+    "@syncbase/schema": ["@syncbase/schema@workspace:packages/schema"],
+
     "@syncbase/ui": ["@syncbase/ui@workspace:packages/ui"],
+
+    "@syncbase/vite": ["@syncbase/vite@workspace:packages/vite"],
 
     "@syncbase/wasm": ["@syncbase/wasm@workspace:packages/wasm"],
 

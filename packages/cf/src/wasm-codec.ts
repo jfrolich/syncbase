@@ -22,8 +22,8 @@ export interface SyncbaseWasmCodecModule {
   ): Uint8Array;
   decodeSegmentTrailer(trailer32: Uint8Array): string;
   decodeSegmentFooterBytes(footerBytes: Uint8Array, expectedCrc32: number): string;
-  decodeDataBlockBytes(blockBytes: Uint8Array, expectedCrc32: number): string;
-  decodePostingBlockBytes(blockBytes: Uint8Array, expectedCrc32: number): string;
+  decodeDataBlockBytes(blockBytes: Uint8Array, expectedCrc32: number, compressed?: boolean): string;
+  decodePostingBlockBytes(blockBytes: Uint8Array, expectedCrc32: number, compressed?: boolean): string;
   readAllSegmentRows(segmentBytes: Uint8Array): string;
   querySegmentIndex(
     segmentBytes: Uint8Array,
@@ -53,6 +53,8 @@ interface RustDataBlockEntry {
   len: number;
   crc32: number;
   row_count: number;
+  /** LZ4 block (SBSEG v2); absent/false for v1 segments. */
+  compressed?: boolean;
 }
 
 interface RustPostingKey {
@@ -67,6 +69,8 @@ interface RustPostingBlockEntry {
   offset: number;
   len: number;
   crc32: number;
+  /** LZ4 block (SBSEG v2); absent/false for v1 segments. */
+  compressed?: boolean;
 }
 
 interface RustSegmentFooter {
@@ -172,7 +176,7 @@ export function createWasmSegmentCodec(
       if (!obj) continue;
       const bytes = new Uint8Array(await obj.arrayBuffer());
       const decoded = JSON.parse(
-        wasm.decodeDataBlockBytes(bytes, block.crc32),
+        wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false),
       ) as Array<[RowKey, RustRowStateJson]>;
       for (const [k, rawRow] of decoded) {
         if (wanted.has(`${k.model}\x1f${k.id}`)) {
@@ -239,7 +243,7 @@ export function createWasmSegmentCodec(
       if (!pObj) return [];
       const pBytes = new Uint8Array(await pObj.arrayBuffer());
       const entries = JSON.parse(
-        wasm.decodePostingBlockBytes(pBytes, block.crc32),
+        wasm.decodePostingBlockBytes(pBytes, block.crc32, block.compressed ?? false),
       ) as Array<[RustPostingKey, RowKey[]]>;
 
       const match = entries.find(([pk]) => cmpPostingKey(pk, target) === 0);
