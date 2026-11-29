@@ -1,8 +1,11 @@
 export {
   type DependencyObserver,
   type DependencySource,
+  type UpdatePriority,
   batch,
   getCurrentTracker,
+  getCurrentUpdatePriority,
+  runInTransition,
   untrack,
 } from "./tracking.ts";
 export {

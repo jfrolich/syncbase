@@ -1,4 +1,4 @@
-import { Signal, signal } from "@syncbase/reactive";
+import { Signal, runInTransition, signal } from "@syncbase/reactive";
 import type { Model } from "./model.ts";
 
 export interface CollectionHydrator {
@@ -91,7 +91,7 @@ export class ReactiveCollection<T extends Model> {
     if (this._load.status === "loading") return this._load.promise;
     const promise = this._hydrator.ensureHydrated().finally(() => {
       this._load = { status: "idle" };
-      this._version.bump();
+      runInTransition(() => this._version.bump());
     });
     this._load = { status: "loading", promise };
     return promise;

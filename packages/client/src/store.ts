@@ -1,4 +1,4 @@
-import { Signal, batch, signal } from "@syncbase/reactive";
+import { Signal, batch, runInTransition, signal } from "@syncbase/reactive";
 import { ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
 import {
@@ -214,19 +214,21 @@ export class SyncedStore {
     );
     this._unsubTransport.push(
       this._transport.onAwareness((frame) => {
-        this.handleIncomingAwareness(frame);
+        runInTransition(() => this.handleIncomingAwareness(frame));
       }),
     );
     if (this._transport.onCrdtRelay) {
       this._unsubTransport.push(
         this._transport.onCrdtRelay((frame) => {
-          this.handleIncomingCrdtRelay(frame);
+          runInTransition(() => this.handleIncomingCrdtRelay(frame));
         }),
       );
     }
     if (this._transport.onConnectionState) {
       this._unsubTransport.push(
-        this._transport.onConnectionState((st) => this._connectionState.set(st)),
+        this._transport.onConnectionState((st) =>
+          runInTransition(() => this._connectionState.set(st)),
+        ),
       );
     }
     if (this._transport.onReconnect) {
@@ -956,11 +958,13 @@ export class SyncedStore {
 
   private async applyServerBatchImmediate(srvBatch: ServerBatch): Promise<AffectedRow[]> {
     const affected = await this.engine.applyServerBatch(srvBatch);
-    this.syncAffectedModels(affected);
-    if (srvBatch.evictedKeys && srvBatch.evictedKeys.length > 0) {
-      this.evictRows(srvBatch.evictedKeys, srvBatch.headSeq > 0 ? srvBatch.headSeq : undefined);
-    }
-    this._pendingCount.set(this.engine.pendingMutations().length);
+    runInTransition(() => {
+      this.syncAffectedModels(affected);
+      if (srvBatch.evictedKeys && srvBatch.evictedKeys.length > 0) {
+        this.evictRows(srvBatch.evictedKeys, srvBatch.headSeq > 0 ? srvBatch.headSeq : undefined);
+      }
+      this._pendingCount.set(this.engine.pendingMutations().length);
+    });
     this.schedulePersist();
     this.maybeDehydrateLru();
     return affected;
@@ -1150,10 +1154,14 @@ export class SyncedStore {
         result.firstSeq,
         result.partitionSeqs,
       );
-      this.syncAffectedModels(affected);
+      runInTransition(() => {
+        this.syncAffectedModels(affected);
+      });
       this.maybeDehydrateLru();
     } else {
-      this.notifyCollectionsForModel(modelName);
+      runInTransition(() => {
+        this.notifyCollectionsForModel(modelName);
+      });
     }
     this.schedulePersist();
   }

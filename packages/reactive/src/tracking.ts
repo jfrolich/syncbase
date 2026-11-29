@@ -3,13 +3,16 @@
  * Zero external dependencies; exception- and React-Suspense-safe via try/finally.
  */
 
+export type UpdatePriority = "urgent" | "transition";
+
 export interface DependencySource {
+  readonly version: number;
   addObserver(observer: DependencyObserver): void;
   removeObserver(observer: DependencyObserver): void;
 }
 
 export interface DependencyObserver {
-  onDependencyChanged(): void;
+  onDependencyChanged(priority?: UpdatePriority): void;
   recordDependency(source: DependencySource): void;
   /**
    * True for derived nodes (`Computed`) whose `onDependencyChanged()` only marks
@@ -21,7 +24,12 @@ export interface DependencyObserver {
 
 const trackerStack: Array<DependencyObserver | null> = [];
 let batchDepth = 0;
-const pendingNotifications = new Set<DependencyObserver>();
+let transitionDepth = 0;
+const pendingNotifications = new Map<DependencyObserver, UpdatePriority>();
+
+export function getCurrentUpdatePriority(): UpdatePriority {
+  return transitionDepth > 0 ? "transition" : "urgent";
+}
 
 export function getCurrentTracker(): DependencyObserver | null {
   return trackerStack.length > 0 ? (trackerStack[trackerStack.length - 1] ?? null) : null;
@@ -47,17 +55,24 @@ export function untrack<T>(fn: () => T): T {
   }
 }
 
-export function notifyObserver(observer: DependencyObserver): void {
+export function notifyObserver(
+  observer: DependencyObserver,
+  priority: UpdatePriority = getCurrentUpdatePriority(),
+): void {
   if (observer.isComputed) {
     // Propagate staleness eagerly through derived graphs so no reaction can ever
     // observe a mix of stale and fresh computed values (diamond glitch-freedom).
-    observer.onDependencyChanged();
+    observer.onDependencyChanged(priority);
     return;
   }
   if (batchDepth > 0) {
-    pendingNotifications.add(observer);
+    const prev = pendingNotifications.get(observer);
+    // "urgent" dominates "transition" if both occur within the same batch.
+    if (prev !== "urgent") {
+      pendingNotifications.set(observer, priority);
+    }
   } else {
-    observer.onDependencyChanged();
+    observer.onDependencyChanged(priority);
   }
 }
 
@@ -77,13 +92,27 @@ export function batch<T>(fn: () => T): T {
   }
 }
 
+/**
+ * Group background/remote signal writes into an atomic batch tagged with
+ * `"transition"` priority so React subscribers schedule them via `startTransition`
+ * without aborting in-flight `<Suspense>` transitions.
+ */
+export function runInTransition<T>(fn: () => T): T {
+  transitionDepth++;
+  try {
+    return batch(fn);
+  } finally {
+    transitionDepth--;
+  }
+}
+
 function flushPending(): void {
   // Drain in a loop in case a notification triggers further queued updates.
   while (pendingNotifications.size > 0) {
-    const toRun = Array.from(pendingNotifications);
+    const toRun = Array.from(pendingNotifications.entries());
     pendingNotifications.clear();
-    for (const obs of toRun) {
-      obs.onDependencyChanged();
+    for (const [obs, priority] of toRun) {
+      obs.onDependencyChanged(priority);
     }
   }
 }

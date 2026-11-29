@@ -1,11 +1,15 @@
+import * as React from "react";
 import {
   type FunctionComponent,
   type ReactNode,
   createContext,
+  startTransition,
   useCallback,
   useContext,
+  useEffect,
+  useLayoutEffect,
   useRef,
-  useSyncExternalStore,
+  useState,
 } from "react";
 import {
   type AwarenessFrame,
@@ -15,9 +19,19 @@ import {
   type ReactiveCollection,
   type SyncedStore,
 } from "@syncbase/client";
-import { Reaction } from "@syncbase/reactive";
+import {
+  type DependencySource,
+  Reaction,
+  type UpdatePriority,
+  isPromiseLike,
+} from "@syncbase/reactive";
 
 const SyncbaseContext = createContext<SyncedStore | null>(null);
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+const reactUse = (React as { use?: <T>(usable: PromiseLike<T>) => T }).use;
 
 export interface SyncbaseProviderProps {
   store: SyncedStore;
@@ -38,78 +52,110 @@ export function useSyncbase(): SyncedStore {
   return store;
 }
 
-interface ReactiveStoreState {
+interface ReactiveTracker {
   reaction: Reaction;
-  version: number;
-  disposed: boolean;
-  listeners: Set<() => void>;
-  subscribe: (listener: () => void) => () => void;
-  getSnapshot: () => number;
+  mounted: boolean;
+  scheduleUpdate: (priority: UpdatePriority) => void;
 }
 
-function createReactiveHookState(): ReactiveStoreState {
-  const state: ReactiveStoreState = {
+function createReactiveTracker(
+  scheduleUpdate: (priority: UpdatePriority) => void,
+): ReactiveTracker {
+  const tracker: ReactiveTracker = {
     reaction: null as unknown as Reaction,
-    version: 0,
-    disposed: false,
-    listeners: new Set(),
-    subscribe(listener) {
-      if (state.disposed) {
-        state.disposed = false;
-        state.reaction = new Reaction(onInvalidate);
-        state.version++;
-      }
-      state.listeners.add(listener);
-      return () => {
-        state.listeners.delete(listener);
-        if (state.listeners.size === 0) {
-          state.disposed = true;
-          state.reaction.dispose();
-        }
-      };
-    },
-    getSnapshot() {
-      return state.version;
-    },
+    mounted: false,
+    scheduleUpdate,
   };
-
-  const onInvalidate = () => {
-    state.version++;
-    for (const l of state.listeners) {
-      l();
-    }
-  };
-
-  state.reaction = new Reaction(onInvalidate);
-  return state;
-}
-
-function useReactiveTracker(): ReactiveStoreState {
-  const ref = useRef<ReactiveStoreState | null>(null);
-  if (!ref.current) {
-    ref.current = createReactiveHookState();
-  }
-  useSyncExternalStore(
-    ref.current.subscribe,
-    ref.current.getSnapshot,
-    ref.current.getSnapshot,
-  );
-  return ref.current;
+  tracker.reaction = new Reaction((priority) => {
+    if (!tracker.mounted) return;
+    tracker.scheduleUpdate(priority);
+  });
+  return tracker;
 }
 
 /**
- * Linear/MobX-style HOC backed by `@syncbase/reactive` + `useSyncExternalStore`.
+ * Concurrent- and Suspense-safe reactive tracking hook for React 19:
+ *
+ * - Replaces `useSyncExternalStore` with `useState` + `startTransition` so remote
+ *   sync invalidations (`priority === "transition"`) cooperate with React transitions
+ *   instead of forcing `SyncLane` renders and flashing `<Suspense fallback>`.
+ * - Local optimistic edits (`priority === "urgent"`) still schedule immediately for
+ *   0 ms UI feedback.
+ * - Captures read dependencies purely during render (`Reaction.capture`) and commits
+ *   subscriptions in `useLayoutEffect` (`Reaction.commitDeps`), so suspended or aborted
+ *   concurrent renders never hijack subscriptions from the currently visible tree, and
+ *   any mutation between render and commit is caught via version comparison.
+ * - Suspends via React 19's `use(promise)` when a read throws a loading Promise.
+ */
+function useTrackedRender<T>(renderFn: () => T): T {
+  const [, setTick] = useState(0);
+  const trackerRef = useRef<ReactiveTracker | null>(null);
+  if (!trackerRef.current) {
+    trackerRef.current = createReactiveTracker((priority) => {
+      if (priority === "transition") {
+        startTransition(() => {
+          setTick((t) => t + 1);
+        });
+      } else {
+        setTick((t) => t + 1);
+      }
+    });
+  }
+  const tracker = trackerRef.current;
+
+  let captured: { result: T; deps: Map<DependencySource, number> };
+  try {
+    captured = tracker.reaction.capture(renderFn);
+  } catch (err) {
+    if (isPromiseLike(err) && reactUse) {
+      reactUse(err);
+      // Only reached if `err` was already fulfilled (React 19 cached promise): retry once.
+      captured = tracker.reaction.capture(renderFn);
+    } else {
+      throw err;
+    }
+  }
+
+  // Commit captured dependencies strictly on commit (never during aborted/suspended renders).
+  useIsomorphicLayoutEffect(() => {
+    tracker.mounted = true;
+    if (tracker.reaction.status === "disposed") {
+      tracker.reaction = new Reaction((priority) => {
+        if (!tracker.mounted) return;
+        tracker.scheduleUpdate(priority);
+      });
+    }
+    const changedSinceRender = tracker.reaction.commitDeps(captured.deps);
+    if (changedSinceRender) {
+      startTransition(() => {
+        setTick((t) => t + 1);
+      });
+    }
+  });
+
+  // Dispose subscriptions cleanly on unmount (and StrictMode simulated unmount).
+  useIsomorphicLayoutEffect(() => {
+    return () => {
+      tracker.mounted = false;
+      tracker.reaction.dispose();
+    };
+  }, [tracker]);
+
+  return captured.result;
+}
+
+/**
+ * Linear/MobX-style HOC backed by `@syncbase/reactive` + concurrent React 19 hooks.
  *
  * Automatically tracks every model field, relation, CRDT doc, and collection read
- * during render. Reading an unhydrated partial/lazy relation throws its loading
- * Promise cleanly to the nearest React `<Suspense>` boundary.
+ * during render and commits subscriptions on commit. Reading an unhydrated
+ * partial/lazy relation suspends cleanly via React 19 `use(promise)`.
  */
 export function observer<P extends object>(
   Component: FunctionComponent<P>,
 ): FunctionComponent<P> {
   const Observed: FunctionComponent<P> = (props: P) => {
-    const tracker = useReactiveTracker();
-    return tracker.reaction.track(() => Component(props)) as ReactNode;
+    return useTrackedRender(() => Component(props)) as ReactNode;
   };
   Observed.displayName = `observer(${Component.displayName || Component.name || "Component"})`;
   return Observed;
@@ -117,12 +163,11 @@ export function observer<P extends object>(
 
 /**
  * Run any reactive query/selector expression with automatic dependency tracking
- * and first-class React Suspense support.
+ * and transition-safe React Suspense support.
  */
 export function useQuery<T>(selector: (store: SyncedStore) => T): T {
   const store = useSyncbase();
-  const tracker = useReactiveTracker();
-  return tracker.reaction.track(() => selector(store));
+  return useTrackedRender(() => selector(store));
 }
 
 /**
@@ -150,8 +195,7 @@ export function useCollection<T extends Model>(
   options?: { suspense?: boolean },
 ): T[] {
   const suspense = options?.suspense ?? true;
-  const tracker = useReactiveTracker();
-  return tracker.reaction.track(() =>
+  return useTrackedRender(() =>
     suspense ? collection.items : collection.current,
   );
 }
@@ -164,8 +208,7 @@ export function useCrdt<TDoc = unknown>(
   model: Model,
   fieldName: string,
 ): { doc: TDoc; controller: CrdtFieldController<TDoc>; version: number } {
-  const tracker = useReactiveTracker();
-  return tracker.reaction.track(() => {
+  return useTrackedRender(() => {
     const controller = model._readCrdtField<TDoc>(fieldName);
     const version = controller.version;
     const doc = controller.doc;
@@ -181,8 +224,7 @@ export function useAwareness(channel: string): {
   setAwareness: (payload: Uint8Array) => void;
 } {
   const store = useSyncbase();
-  const tracker = useReactiveTracker();
-  const peers = tracker.reaction.track(() =>
+  const peers = useTrackedRender(() =>
     Array.from(store.awareness(channel).values()),
   );
   const setAwareness = useCallback(
