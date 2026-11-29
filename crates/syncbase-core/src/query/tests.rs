@@ -13,7 +13,7 @@ use crate::query::canonical::{
 };
 use crate::query::docset::{Container, DocSet, ARRAY_CONTAINER_LIMIT};
 use crate::query::planner::{
-    plan_query, CandidateStrategy, PlannerOutcome, SelectionStrategy,
+    plan_query, CandidateStrategy, PlannerOutcome, ProbeKind, SelectionStrategy,
 };
 use crate::schema::{FieldSchema, FieldType, IndexSchema, ModelSchema, SchemaDescriptor};
 use crate::storage::{MemoryObjectStore, MemoryWalStore};
@@ -384,7 +384,10 @@ fn planner_rewrites_compound_fusion_and_contradictions() {
     match &plan.candidates {
         CandidateStrategy::IndexAccess { probe, residual } => {
             assert_eq!(probe.index_name, "by_team_status");
-            assert_eq!(probe.key_values, vec!["eng\x1ftodo"]);
+            assert_eq!(
+                probe.kind,
+                ProbeKind::AnyKey(vec!["eng\x1ftodo".to_string()])
+            );
             assert!(residual.is_none());
         }
         other => panic!("expected fused IndexAccess, got {other:?}"),
@@ -727,4 +730,1382 @@ fn aggregates_group_by_unnest_date_trunc_having_and_explain_analyze() {
         ],
     ));
     assert!(too_many.validate(&tight).is_err());
+}
+
+// =============================================================================
+// Phase 3: ordered keys, Bloom filter, DocSet codec, and differential
+// verification of the planner/executor against a brute-force oracle.
+// =============================================================================
+
+mod differential {
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+
+    use crate::codec::BinWriter;
+    use crate::engine::SyncbaseEngine;
+    use crate::layer::ReadView;
+    use crate::mutation::{CommittedEvent, MutationOp};
+    use crate::protocol::ServerBatch;
+    use crate::query::ast::{
+        AggregateSpec, FilterExpr, GroupForm, GroupKey, MeasureKind, MeasureSpec, NullsOrder,
+        QueryLimits, QuerySpec, SortDirection, SortField, TimeBucket,
+    };
+    use crate::query::bloom::KeyBloomFilter;
+    use crate::query::canonical::{
+        compare_values, encode_ordered_index_key, ordered_prefix_range, ORDERED_KEY_MAX_CHARS,
+    };
+    use crate::query::docset::DocSet;
+    use crate::query::exec::{eval_filter_in, execute_query_planned, fold_aggregate};
+    use crate::query::planner::{plan_query, CandidateStrategy, SelectionStrategy};
+    use crate::schema::{
+        FieldSchema, FieldType, IndexSchema, ModelSchema, SchemaDescriptor, ORDERED_INDEX_PREFIX,
+    };
+    use crate::segment::{SegmentFooter, SegmentReader, SEGMENT_MAGIC, SEGMENT_VERSION};
+    use crate::snapshot::SegmentSnapshot;
+    use crate::storage::{MemoryObjectStore, MemoryWalStore, ObjectStore};
+    use crate::value::{RowKey, RowState, Value};
+
+    const MODEL: &str = "Task";
+
+    fn field(name: &str, field_type: FieldType, indexed: bool, full_text: bool) -> FieldSchema {
+        FieldSchema {
+            name: name.into(),
+            field_type,
+            indexed,
+            lazy: false,
+            crdt_codec: None,
+            full_text,
+        }
+    }
+
+    fn schema() -> SchemaDescriptor {
+        let mut s = SchemaDescriptor::new();
+        s.add_model(ModelSchema {
+            name: MODEL.into(),
+            load_strategy: Default::default(),
+            fields: vec![
+                field("team", FieldType::String, true, false),
+                field("status", FieldType::String, true, false),
+                field("rank", FieldType::Number, true, false),
+                field("done", FieldType::Boolean, true, false),
+                field("title", FieldType::String, false, true),
+                field("notes", FieldType::String, false, false),
+                field("weight", FieldType::Number, false, false),
+                field("tags", FieldType::Json, false, false),
+                field("createdAt", FieldType::String, false, false),
+            ],
+            indexes: vec![IndexSchema {
+                name: "by_team_status".into(),
+                fields: vec!["team".into(), "status".into()],
+            }],
+            allowed_sync_group_prefixes: vec![],
+        });
+        s
+    }
+
+    fn long_status(tail: char) -> String {
+        let mut s = "s".repeat(ORDERED_KEY_MAX_CHARS + 40);
+        s.push(tail);
+        s
+    }
+
+    const WORDS: [&str; 6] = ["alpha", "beta", "query", "planner", "Query", "delta"];
+
+    fn arb_rank() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            4 => prop::sample::select(vec![
+                -3i64, 0, 1, 2, 5, 9_007_199_254_740_993, -9_007_199_254_740_993, i64::MAX, i64::MIN,
+            ])
+            .prop_map(Value::I64),
+            4 => prop::sample::select(vec![
+                -0.0f64, 0.0, 0.5, 2.0, 5.0, -2.5, 9_007_199_254_740_992.0, 1e300, -1e300,
+                f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+            ])
+            .prop_map(Value::F64),
+            1 => Just(Value::String("5".into())),
+            1 => any::<bool>().prop_map(Value::Bool),
+            1 => Just(Value::Null),
+        ]
+    }
+
+    fn arb_status() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            6 => prop::sample::select(vec!["todo", "doing", "done", "do", "sx"])
+                .prop_map(|s| Value::String(s.into())),
+            2 => prop::sample::select(vec!['a', 'b']).prop_map(|c| Value::String(long_status(c))),
+            1 => Just(Value::I64(7)),
+        ]
+    }
+
+    fn arb_text() -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::sample::select(WORDS.to_vec()), 0..4).prop_map(|w| w.join(" "))
+    }
+
+    fn arb_fields() -> impl Strategy<Value = BTreeMap<String, Value>> {
+        (
+            prop::option::of(prop::sample::select(vec!["eng", "design", "ops"])),
+            prop::option::of(arb_status()),
+            prop::option::of(arb_rank()),
+            prop::option::of(any::<bool>()),
+            prop::option::of(arb_text()),
+            prop::option::of(arb_text()),
+            prop::option::of(prop::sample::select(vec![1.0f64, 2.5, -4.0, 8.0])),
+            prop::option::of(prop::collection::vec(
+                prop::sample::select(vec!["x", "y", "z"]),
+                0..3,
+            )),
+            prop::option::of(prop::sample::select(vec![
+                "2026-08-20T10:00:00Z",
+                "2026-08-20T23:59:59Z",
+                "2026-08-21T00:00:00Z",
+                "not-a-date",
+            ])),
+        )
+            .prop_map(
+                |(team, status, rank, done, title, notes, weight, tags, created)| {
+                    let mut f = BTreeMap::new();
+                    if let Some(v) = team {
+                        f.insert("team".into(), Value::String(v.into()));
+                    }
+                    if let Some(v) = status {
+                        f.insert("status".into(), v);
+                    }
+                    if let Some(v) = rank {
+                        f.insert("rank".into(), v);
+                    }
+                    if let Some(v) = done {
+                        f.insert("done".into(), Value::Bool(v));
+                    }
+                    if let Some(v) = title {
+                        f.insert("title".into(), Value::String(v));
+                    }
+                    if let Some(v) = notes {
+                        f.insert("notes".into(), Value::String(v));
+                    }
+                    if let Some(v) = weight {
+                        f.insert("weight".into(), Value::F64(v));
+                    }
+                    if let Some(v) = tags {
+                        f.insert(
+                            "tags".into(),
+                            Value::Json(serde_json::to_string(&v).unwrap()),
+                        );
+                    }
+                    if let Some(v) = created {
+                        f.insert("createdAt".into(), Value::String(v.into()));
+                    }
+                    f
+                },
+            )
+    }
+
+    fn arb_mutation() -> impl Strategy<Value = MutationOp> {
+        let id = (0..12u8).prop_map(|i| format!("t{i:02}"));
+        prop_oneof![
+            4 => (id.clone(), arb_fields()).prop_map(|(id, fields)| MutationOp::Put {
+                model: MODEL.into(),
+                id,
+                fields,
+                sync_groups: vec!["g:a".into()],
+            }),
+            3 => (id.clone(), arb_fields()).prop_map(|(id, fields)| MutationOp::Patch {
+                model: MODEL.into(),
+                id,
+                fields,
+                sync_groups: None,
+            }),
+            1 => id.prop_map(|id| MutationOp::Delete {
+                model: MODEL.into(),
+                id,
+                sync_groups: None,
+            }),
+        ]
+    }
+
+    #[derive(Debug, Clone)]
+    enum Step {
+        Commit(Vec<MutationOp>),
+        Flush,
+        Compact,
+        Local(MutationOp),
+        Fork(MutationOp),
+    }
+
+    fn arb_step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            6 => prop::collection::vec(arb_mutation(), 1..4).prop_map(Step::Commit),
+            2 => Just(Step::Flush),
+            1 => Just(Step::Compact),
+            2 => arb_mutation().prop_map(Step::Local),
+            2 => arb_mutation().prop_map(Step::Fork),
+        ]
+    }
+
+    type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
+
+    fn build_engine(steps: &[Step]) -> Engine {
+        let mut engine =
+            SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new())
+                .unwrap();
+        engine.create_overlay("fork", false).unwrap();
+        let mut seq = 0u64;
+        for (n, step) in steps.iter().enumerate() {
+            match step {
+                Step::Commit(ops) => {
+                    let events = ops
+                        .iter()
+                        .map(|op| {
+                            seq += 1;
+                            CommittedEvent::new(seq, None, op.clone())
+                        })
+                        .collect();
+                    engine
+                        .apply_server_batch(&ServerBatch {
+                            events,
+                            rejected: vec![],
+                            head_seq: seq,
+                        })
+                        .unwrap();
+                }
+                Step::Flush => {
+                    engine.flush_l0().unwrap();
+                }
+                Step::Compact => {
+                    engine.compact_all(0, None).unwrap();
+                }
+                Step::Local(op) => {
+                    let _ = engine.apply_local(format!("local-{n}"), op.clone());
+                }
+                Step::Fork(op) => {
+                    let _ = engine.apply_local_to_overlay("fork", format!("fork-{n}"), op.clone());
+                }
+            }
+        }
+        engine
+    }
+
+    // ---- query generation --------------------------------------------------
+
+    fn arb_scalar() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            prop::sample::select(vec![
+                -3i64,
+                0,
+                2,
+                5,
+                9_007_199_254_740_993,
+                i64::MAX,
+                i64::MIN
+            ])
+            .prop_map(Value::I64),
+            prop::sample::select(vec![-0.0f64, 0.5, 2.0, 5.0, 9_007_199_254_740_992.0, 1e300])
+                .prop_map(Value::F64),
+            prop::sample::select(vec!["eng", "todo", "do", "done", "sx", "5", "alpha"])
+                .prop_map(|s| Value::String(s.into())),
+            prop::sample::select(vec!['a', 'b']).prop_map(|c| Value::String(long_status(c))),
+            any::<bool>().prop_map(Value::Bool),
+        ]
+    }
+
+    fn arb_field() -> impl Strategy<Value = String> {
+        prop::sample::select(vec![
+            "team", "status", "rank", "done", "weight", "title", "notes", "missing",
+        ])
+        .prop_map(str::to_string)
+    }
+
+    fn arb_leaf() -> impl Strategy<Value = FilterExpr> {
+        prop_oneof![
+            (arb_field(), arb_scalar()).prop_map(|(f, v)| FilterExpr::eq(f, v)),
+            (arb_field(), arb_scalar()).prop_map(|(f, v)| FilterExpr::ne(f, v)),
+            (arb_field(), prop::collection::vec(arb_scalar(), 1..4))
+                .prop_map(|(f, v)| FilterExpr::is_in(f, v)),
+            (arb_field(), prop::collection::vec(arb_scalar(), 0..3))
+                .prop_map(|(f, v)| FilterExpr::not_in(f, v)),
+            (
+                arb_field(),
+                prop::option::of(arb_scalar()),
+                any::<bool>(),
+                prop::option::of(arb_scalar()),
+                any::<bool>(),
+            )
+                .prop_filter_map(
+                    "range needs a bound",
+                    |(f, lo, lo_inc, hi, hi_inc)| {
+                        if lo.is_none() && hi.is_none() {
+                            return None;
+                        }
+                        let (gt, gte) = if lo_inc { (None, lo) } else { (lo, None) };
+                        let (lt, lte) = if hi_inc { (None, hi) } else { (hi, None) };
+                        Some(FilterExpr::Range {
+                            field: f,
+                            gt,
+                            gte,
+                            lt,
+                            lte,
+                        })
+                    }
+                ),
+            (
+                prop::sample::select(vec!["status", "team", "title", "rank"]),
+                prop_oneof![
+                    prop::sample::select(vec!["", "d", "do", "don", "s", "e", "sss"])
+                        .prop_map(str::to_string),
+                    Just("s".repeat(ORDERED_KEY_MAX_CHARS + 5)),
+                ]
+            )
+                .prop_map(|(f, p)| FilterExpr::prefix(f, p)),
+            (
+                prop::option::of(prop::sample::select(vec!["title", "notes", "team"])),
+                prop::sample::select(vec![
+                    "query",
+                    "QUERY planner",
+                    "alpha beta",
+                    "que",
+                    "",
+                    "zzz"
+                ])
+            )
+                .prop_map(|(f, q)| FilterExpr::text(f.map(str::to_string), q)),
+            arb_field().prop_map(FilterExpr::exists),
+            (0..12u8).prop_map(|i| FilterExpr::eq("_id", Value::String(format!("t{i:02}")))),
+            Just(FilterExpr::All),
+        ]
+    }
+
+    fn arb_filter() -> impl Strategy<Value = FilterExpr> {
+        arb_leaf().prop_recursive(3, 12, 3, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 1..4).prop_map(FilterExpr::and),
+                prop::collection::vec(inner.clone(), 1..3).prop_map(FilterExpr::or),
+                inner.prop_map(FilterExpr::negate),
+            ]
+        })
+    }
+
+    fn arb_sort() -> impl Strategy<Value = Vec<SortField>> {
+        let one = (
+            prop::sample::select(vec![
+                "rank",
+                "status",
+                "team",
+                "done",
+                "weight",
+                "createdAt",
+                "_id",
+            ]),
+            any::<bool>(),
+            prop::sample::select(vec![NullsOrder::Last, NullsOrder::Last, NullsOrder::First]),
+        )
+            .prop_map(|(f, desc, nulls)| SortField {
+                field: f.into(),
+                direction: if desc {
+                    SortDirection::Desc
+                } else {
+                    SortDirection::Asc
+                },
+                nulls,
+            });
+        prop::collection::vec(one, 0..3)
+    }
+
+    fn arb_spec() -> impl Strategy<Value = QuerySpec> {
+        (
+            prop::option::of(arb_filter()),
+            arb_sort(),
+            prop::option::of(1..5usize),
+            prop::option::of(0..3usize),
+            prop::sample::select(vec![false, false, false, true]),
+        )
+            .prop_map(|(filter, sort, limit, offset, total)| QuerySpec {
+                model: MODEL.into(),
+                filter,
+                sort,
+                limit,
+                offset,
+                after: None,
+                include_total: total,
+                select: None,
+                aggregate: None,
+            })
+    }
+
+    // ---- brute-force oracle -------------------------------------------------
+
+    fn oracle_matches<O: ObjectStore>(
+        view: &ReadView<'_, O>,
+        spec: &QuerySpec,
+    ) -> Vec<(RowKey, RowState)> {
+        let model = view.schema().get_model(MODEL);
+        view.scan_model(MODEL, None)
+            .unwrap()
+            .into_iter()
+            .filter(|(k, r)| {
+                spec.filter
+                    .as_ref()
+                    .is_none_or(|f| eval_filter_in(f, &k.id, r, model))
+            })
+            .collect()
+    }
+
+    fn sort_value(row: &RowState, id: &str, field: &str) -> Value {
+        if field == "_id" {
+            return Value::String(id.into());
+        }
+        row.scalar_field(field).cloned().unwrap_or(Value::Null)
+    }
+
+    fn oracle_cmp(sort: &[SortField], a: &(RowKey, RowState), b: &(RowKey, RowState)) -> Ordering {
+        for s in sort {
+            let (av, bv) = (
+                sort_value(&a.1, &a.0.id, &s.field),
+                sort_value(&b.1, &b.0.id, &s.field),
+            );
+            let ord = match (av == Value::Null, bv == Value::Null) {
+                (true, true) => Ordering::Equal,
+                (true, false) if s.nulls == NullsOrder::First => Ordering::Less,
+                (true, false) => Ordering::Greater,
+                (false, true) if s.nulls == NullsOrder::First => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) if s.direction == SortDirection::Desc => compare_values(&bv, &av),
+                (false, false) => compare_values(&av, &bv),
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.0.id.cmp(&b.0.id)
+    }
+
+    fn oracle_sorted<O: ObjectStore>(
+        view: &ReadView<'_, O>,
+        spec: &QuerySpec,
+    ) -> Vec<(RowKey, RowState)> {
+        let mut rows = oracle_matches(view, spec);
+        rows.sort_by(|a, b| oracle_cmp(&spec.sort, a, b));
+        rows
+    }
+
+    /// `(ids, has_next)` of the oracle page for `spec` (no cursor).
+    fn oracle_page<O: ObjectStore>(
+        view: &ReadView<'_, O>,
+        spec: &QuerySpec,
+    ) -> (Vec<String>, bool) {
+        let all: Vec<String> = oracle_sorted(view, spec)
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        let after: Vec<String> = all.into_iter().skip(spec.offset.unwrap_or(0)).collect();
+        match spec.limit {
+            Some(l) if after.len() > l => (after[..l].to_vec(), true),
+            _ => (after, false),
+        }
+    }
+
+    fn order_first_eligible(spec: &QuerySpec) -> bool {
+        let Some(primary) = spec.sort.first() else {
+            return false;
+        };
+        let indexed = ["team", "status", "rank", "done"].contains(&primary.field.as_str());
+        let has_text = spec
+            .filter
+            .as_ref()
+            .is_some_and(|f| format!("{f:?}").contains("Text"));
+        indexed
+            && primary.nulls == NullsOrder::Last
+            && spec.limit.is_some()
+            && !spec.include_total
+            && !has_text
+    }
+
+    fn check_query<O: ObjectStore>(
+        view: &ReadView<'_, O>,
+        spec: &QuerySpec,
+    ) -> Result<(), TestCaseError> {
+        let limits = QueryLimits::default();
+        let got = view.query(spec, None).unwrap();
+        let ids: Vec<String> = got.hits.iter().map(|h| h.id.clone()).collect();
+        let (want, want_next) = oracle_page(view, spec);
+        prop_assert_eq!(&ids, &want, "spec {:?}", spec);
+        prop_assert_eq!(got.has_next, want_next);
+        if spec.include_total {
+            prop_assert_eq!(got.total, Some(oracle_matches(view, spec).len()));
+        }
+        let count_spec = QuerySpec {
+            sort: vec![],
+            limit: None,
+            offset: None,
+            include_total: false,
+            ..spec.clone()
+        };
+        prop_assert_eq!(
+            view.count_query(&count_spec, None).unwrap(),
+            oracle_matches(view, spec).len()
+        );
+
+        // Every selection strategy returns bit-identical pages and cursors.
+        let plan = plan_query(spec, view.schema(), &limits, false);
+        let mut strategies = vec![SelectionStrategy::FullSort];
+        if let Some(l) = spec.limit {
+            strategies.push(SelectionStrategy::CandidateFirstTopK {
+                k: spec.offset.unwrap_or(0) + l + 1,
+            });
+        }
+        if order_first_eligible(spec) {
+            prop_assert!(
+                matches!(plan.selection, SelectionStrategy::OrderFirst { .. })
+                    || matches!(
+                        plan.candidates,
+                        CandidateStrategy::Empty | CandidateStrategy::PrimaryKeyLookup { .. }
+                    ),
+                "expected OrderFirst for {:?}, got {:?}",
+                spec,
+                plan.selection
+            );
+            strategies.push(SelectionStrategy::OrderFirst {
+                field: spec.sort[0].field.clone(),
+                direction: spec.sort[0].direction,
+            });
+        }
+        if spec.sort.is_empty() {
+            strategies.push(SelectionStrategy::KeyOrder);
+        }
+        for selection in strategies {
+            let forced = crate::query::planner::PhysicalPlan {
+                selection: selection.clone(),
+                ..plan.clone()
+            };
+            let (res, _) = execute_query_planned(view, spec, &forced, None).unwrap();
+            let forced_ids: Vec<String> = res.hits.iter().map(|h| h.id.clone()).collect();
+            prop_assert_eq!(&forced_ids, &want, "{:?} for {:?}", selection, spec);
+            prop_assert_eq!(res.has_next, got.has_next);
+            // Debug equality: cursors may carry NaN sort values.
+            prop_assert_eq!(
+                format!("{:?}", res.next_cursor),
+                format!("{:?}", got.next_cursor)
+            );
+            prop_assert_eq!(
+                res.hits.iter().map(|h| h.score).collect::<Vec<_>>(),
+                got.hits.iter().map(|h| h.score).collect::<Vec<_>>()
+            );
+        }
+
+        // Keyset pagination walks the whole oracle order exactly once.
+        if let Some(limit) = spec.limit {
+            let base = QuerySpec {
+                offset: None,
+                include_total: false,
+                ..spec.clone()
+            };
+            let full: Vec<String> = oracle_sorted(view, &base)
+                .into_iter()
+                .map(|(k, _)| k.id)
+                .collect();
+            let mut seen = Vec::new();
+            let mut page_spec = base.clone();
+            for _ in 0..=full.len() {
+                let page = view.query(&page_spec, None).unwrap();
+                prop_assert!(page.hits.len() <= limit);
+                seen.extend(page.hits.iter().map(|h| h.id.clone()));
+                match page.next_cursor {
+                    Some(c) => page_spec = base.clone().with_after(c),
+                    None => break,
+                }
+            }
+            prop_assert_eq!(seen, full, "pagination for {:?}", base);
+        }
+        Ok(())
+    }
+
+    fn aggregate_templates() -> Vec<AggregateSpec> {
+        let m = |name: &str, kind: MeasureKind, f: Option<&str>, elements: bool| MeasureSpec {
+            name: name.into(),
+            kind,
+            field: f.map(str::to_string),
+            elements,
+        };
+        vec![
+            AggregateSpec {
+                groups: vec![GroupKey {
+                    name: "team".into(),
+                    field: "team".into(),
+                    form: GroupForm::Value,
+                }],
+                measures: vec![
+                    m("n", MeasureKind::CountAll, None, false),
+                    m("w", MeasureKind::Sum, Some("weight"), false),
+                    m("lo", MeasureKind::Min, Some("rank"), false),
+                    m("hi", MeasureKind::Max, Some("rank"), false),
+                ],
+                having: Some(FilterExpr::Range {
+                    field: "n".into(),
+                    gt: None,
+                    gte: Some(Value::I64(1)),
+                    lt: None,
+                    lte: None,
+                }),
+                order_by: vec![SortField::desc("n")],
+                limit: Some(2),
+            },
+            AggregateSpec {
+                groups: vec![GroupKey {
+                    name: "tag".into(),
+                    field: "tags".into(),
+                    form: GroupForm::Expand,
+                }],
+                measures: vec![
+                    m("n", MeasureKind::CountAll, None, false),
+                    m("avg", MeasureKind::Avg, Some("weight"), false),
+                ],
+                having: None,
+                order_by: vec![SortField::asc("tag")],
+                limit: None,
+            },
+            AggregateSpec {
+                groups: vec![GroupKey {
+                    name: "day".into(),
+                    field: "createdAt".into(),
+                    form: GroupForm::Bucket {
+                        bucket: TimeBucket::Day,
+                    },
+                }],
+                measures: vec![
+                    m("n", MeasureKind::CountAll, None, false),
+                    m("tagged", MeasureKind::Count, Some("tags"), true),
+                ],
+                having: None,
+                order_by: vec![],
+                limit: None,
+            },
+        ]
+    }
+
+    fn check_aggregates<O: ObjectStore>(
+        view: &ReadView<'_, O>,
+        filter: Option<FilterExpr>,
+    ) -> Result<(), TestCaseError> {
+        let limits = QueryLimits::default();
+        for agg in aggregate_templates() {
+            let spec = QuerySpec {
+                filter: filter.clone(),
+                ..QuerySpec::new(MODEL)
+            }
+            .with_aggregate(agg.clone());
+            let got = view.aggregate(&spec, None).unwrap();
+            let want = fold_aggregate(&oracle_matches(view, &spec), &agg, &limits).unwrap();
+            // Debug equality: NaN-valued min/max columns are not `PartialEq`.
+            prop_assert_eq!(
+                format!("{got:?}"),
+                format!("{want:?}"),
+                "aggregate {:?}",
+                spec
+            );
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(48),
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn planner_and_strategies_match_brute_force_oracle(
+            steps in prop::collection::vec(arb_step(), 1..30),
+            specs in prop::collection::vec(arb_spec(), 1..10),
+        ) {
+            let engine = build_engine(&steps);
+            for spec in &specs {
+                check_query(&engine.confirmed_view(), spec)?;
+                check_query(&engine.view(), spec)?;
+                check_query(&engine.overlay_view("fork").unwrap(), spec)?;
+            }
+            check_aggregates(&engine.view(), specs[0].filter.clone())?;
+            check_aggregates(&engine.overlay_view("fork").unwrap(), specs[0].filter.clone())?;
+        }
+
+        #[test]
+        fn ordered_keys_are_a_monotone_image_of_compare_values(
+            a in arb_any_value(),
+            b in arb_any_value(),
+        ) {
+            let (ka, kb) = (encode_ordered_index_key(&a), encode_ordered_index_key(&b));
+            match (ka, kb) {
+                (Some(ka), Some(kb)) => {
+                    prop_assert!(ka.len() <= crate::query::canonical::MAX_INDEXED_VALUE_BYTES);
+                    match compare_values(&a, &b) {
+                        Ordering::Equal => prop_assert_eq!(&ka, &kb),
+                        Ordering::Less => prop_assert!(ka <= kb, "{:?} < {:?}", a, b),
+                        Ordering::Greater => prop_assert!(ka >= kb, "{:?} > {:?}", a, b),
+                    }
+                    if ka < kb {
+                        prop_assert_eq!(compare_values(&a, &b), Ordering::Less);
+                    }
+                }
+                (ka, kb) => {
+                    prop_assert_eq!(ka.is_none(), a == Value::Null);
+                    prop_assert_eq!(kb.is_none(), b == Value::Null);
+                }
+            }
+        }
+
+        #[test]
+        fn prefix_ranges_cover_exactly_the_matching_strings(
+            prefix in "[a-c\u{e9}\u{10ffff}]{0,3}",
+            s in "[a-c\u{e9}\u{10ffff}]{0,5}",
+        ) {
+            let (min, max, max_inclusive) = ordered_prefix_range(&prefix);
+            let key = encode_ordered_index_key(&Value::String(s.clone())).unwrap();
+            let in_range = key >= min && if max_inclusive { key <= max } else { key < max };
+            prop_assert_eq!(in_range, s.starts_with(&prefix));
+        }
+
+        #[test]
+        fn docset_codec_round_trips_every_container_kind(
+            ids in prop::collection::vec(0u32..300_000, 0..9_000),
+            run_start in 0u32..200_000,
+            run_len in 0u32..9_000,
+            optimize in any::<bool>(),
+        ) {
+            let mut set: DocSet = ids.into_iter().collect();
+            for id in run_start..run_start + run_len {
+                set.insert(id);
+            }
+            if optimize {
+                set.optimize_runs();
+            }
+            let bytes = set.encode_to_vec();
+            let decoded = DocSet::decode_from_slice(&bytes).unwrap();
+            prop_assert_eq!(decoded.to_vec(), set.to_vec());
+            prop_assert_eq!(&decoded, &set);
+            // Truncated input is rejected (an empty set encodes as 4 bytes).
+            prop_assert!(DocSet::decode_from_slice(&bytes[..bytes.len() - 1]).is_err());
+        }
+
+        #[test]
+        fn docset_decode_never_panics_on_garbage(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+            let _ = DocSet::decode_from_slice(&bytes);
+        }
+
+        #[test]
+        fn key_bloom_has_no_false_negatives(
+            ids in prop::collection::btree_set("[a-z0-9]{0,12}", 0..400),
+        ) {
+            let keys: Vec<RowKey> = ids.iter().map(|id| RowKey::new(MODEL, id.as_str())).collect();
+            let bloom = KeyBloomFilter::from_keys(keys.iter());
+            for k in &keys {
+                prop_assert!(bloom.may_contain(k));
+            }
+            let decoded = KeyBloomFilter::decode_from_slice(&bloom.encode_to_vec()).unwrap();
+            prop_assert_eq!(&decoded, &bloom);
+        }
+
+        #[test]
+        fn key_bloom_decode_never_panics_on_garbage(bytes in prop::collection::vec(any::<u8>(), 0..96)) {
+            let _ = KeyBloomFilter::decode_from_slice(&bytes);
+        }
+    }
+
+    fn arb_any_value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(Value::I64),
+            prop::sample::select(vec![
+                i64::MIN,
+                i64::MIN + 1,
+                -9_007_199_254_740_993,
+                -9_007_199_254_740_992,
+                -1,
+                0,
+                1,
+                9_007_199_254_740_991,
+                9_007_199_254_740_993,
+                i64::MAX - 1,
+                i64::MAX,
+            ])
+            .prop_map(Value::I64),
+            any::<f64>().prop_map(Value::F64),
+            prop::sample::select(vec![
+                -0.0f64,
+                0.0,
+                -9_007_199_254_740_992.0,
+                9_007_199_254_740_994.0,
+                9_223_372_036_854_775_808.0,
+                -9_223_372_036_854_775_808.0,
+                4_611_686_018_427_387_904.5,
+                f64::MIN_POSITIVE,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+                1e300,
+                -1e-300,
+            ])
+            .prop_map(Value::F64),
+            "[a-c\u{e9}\u{10ffff}]{0,4}".prop_map(Value::String),
+            (
+                prop::sample::select(vec!['a', 'b', '\u{10ffff}']),
+                0..3usize
+            )
+                .prop_map(|(c, extra)| Value::String(format!(
+                    "{}{}",
+                    "\u{e9}".repeat(ORDERED_KEY_MAX_CHARS - 1),
+                    c.to_string().repeat(extra + 1)
+                ))),
+            prop::collection::vec(any::<u8>(), 0..4).prop_map(Value::Bytes),
+            prop::collection::vec(any::<u8>(), 2040..2060).prop_map(Value::Bytes),
+            "[\\[\\]0-9,]{0,4}".prop_map(Value::Json),
+        ]
+    }
+
+    // ---- deterministic scenarios ---------------------------------------------
+
+    fn task(id: usize, team: &str, rank: Value, created: &str) -> MutationOp {
+        let mut fields = BTreeMap::new();
+        fields.insert("team".into(), Value::String(team.into()));
+        fields.insert(
+            "status".into(),
+            Value::String(if id.is_multiple_of(2) { "todo" } else { "done" }.into()),
+        );
+        fields.insert("rank".into(), rank);
+        fields.insert(
+            "title".into(),
+            Value::String(format!("task {id} query planner")),
+        );
+        fields.insert("createdAt".into(), Value::String(created.into()));
+        MutationOp::Put {
+            model: MODEL.into(),
+            id: format!("task-{id:04}"),
+            fields,
+            sync_groups: vec![],
+        }
+    }
+
+    fn engine_with_segments(rows: usize, segments: usize) -> Engine {
+        let mut engine =
+            SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new())
+                .unwrap();
+        let per = rows / segments;
+        let mut seq = 0;
+        for s in 0..segments {
+            let events = (s * per..(s + 1) * per)
+                .map(|i| {
+                    seq += 1;
+                    let rank = if i.is_multiple_of(3) {
+                        Value::F64(i as f64)
+                    } else {
+                        Value::I64(i as i64)
+                    };
+                    CommittedEvent::new(
+                        seq,
+                        None,
+                        task(i, ["eng", "ops"][i % 2], rank, "2026-08-20T10:00:00Z"),
+                    )
+                })
+                .collect();
+            engine
+                .apply_server_batch(&ServerBatch {
+                    events,
+                    rejected: vec![],
+                    head_seq: seq,
+                })
+                .unwrap();
+            engine.flush_l0().unwrap();
+        }
+        engine
+    }
+
+    #[test]
+    fn order_first_stops_early_and_reports_io_counters() {
+        let engine = engine_with_segments(2_000, 4);
+        let view = engine.view();
+        let spec = QuerySpec::new(MODEL)
+            .with_sort(vec![SortField::desc("rank")])
+            .with_limit(5);
+        let plan = plan_query(&spec, view.schema(), &QueryLimits::default(), false);
+        assert_eq!(
+            plan.selection,
+            SelectionStrategy::OrderFirst {
+                field: "rank".into(),
+                direction: SortDirection::Desc
+            }
+        );
+        let report = view.explain(&spec, None, true).unwrap();
+        let act = report.actual.clone().unwrap();
+        assert!(
+            act.candidates_examined < 50,
+            "examined {}",
+            act.candidates_examined
+        );
+        assert_eq!(act.rows_returned, 5);
+        assert!(!act.order_first_fallback);
+        assert!(act.posting_blocks_read > 0);
+        // Point lookups of rows in one segment skip the other three by Bloom filter
+        // or key span; most segments' `__ord:rank` blocks never overlap the top.
+        assert!(act.bloom_skips + act.posting_blocks_pruned > 0, "{act:?}");
+        let text = report.format_text();
+        assert!(text.contains("OrderFirst"));
+        assert!(text.contains("CandidateFirstTopK not-selected(order-first-early-termination)"));
+        assert!(text.contains("bloom_skips="));
+
+        let res = view.query(&spec, None).unwrap();
+        let ids: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "task-1999",
+                "task-1998",
+                "task-1997",
+                "task-1996",
+                "task-1995"
+            ]
+        );
+
+        // A range on the ordered index prunes posting blocks of other segments.
+        let range = QuerySpec::new(MODEL).with_filter(FilterExpr::Range {
+            field: "rank".into(),
+            gt: None,
+            gte: Some(Value::F64(100.0)),
+            lt: Some(Value::I64(110)),
+            lte: None,
+        });
+        let report = view.explain(&range, None, true).unwrap();
+        let act = report.actual.unwrap();
+        assert_eq!(act.rows_returned, 10);
+        assert!(act.posting_blocks_pruned > 0, "{act:?}");
+        assert!(
+            report.selected_plan.starts_with("IndexAccess(__ord:rank"),
+            "{}",
+            report.selected_plan
+        );
+
+        // Point lookups of absent keys never read a data block.
+        let missing = QuerySpec::new(MODEL)
+            .with_filter(FilterExpr::eq("_id", Value::String("task-0500x".into())));
+        let act = view.explain(&missing, None, true).unwrap().actual.unwrap();
+        assert_eq!(act.rows_returned, 0);
+        assert!(act.bloom_skips >= 1, "{act:?}");
+    }
+
+    #[test]
+    fn full_text_pushdown_intersects_tokens_and_scores_bm25() {
+        let engine = engine_with_segments(200, 2);
+        let view = engine.view();
+        let spec = QuerySpec::new(MODEL)
+            .with_filter(FilterExpr::and(vec![
+                FilterExpr::text(Some("title".into()), "Planner QUERY"),
+                FilterExpr::eq("team", Value::String("eng".into())),
+                FilterExpr::Range {
+                    field: "rank".into(),
+                    gt: None,
+                    gte: Some(Value::I64(10)),
+                    lt: Some(Value::I64(20)),
+                    lte: None,
+                },
+            ]))
+            .with_sort(vec![SortField::desc("_score")]);
+        let plan = plan_query(&spec, view.schema(), &QueryLimits::default(), false);
+        let CandidateStrategy::StagedConjunction { stages, residual } = &plan.candidates else {
+            panic!("expected staged conjunction, got {:?}", plan.candidates);
+        };
+        assert!(residual.is_none());
+        let names: Vec<&str> = stages.iter().map(|s| s.index_name.as_str()).collect();
+        // Point and token stages tie on cost (stable order); the range goes last.
+        assert_eq!(names, ["__ft:title", "team", "__ord:rank"]);
+        let res = view.query(&spec, None).unwrap();
+        let ids: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids.len(), 5);
+        assert!(res.hits.iter().all(|h| h.score.unwrap() > 0.0));
+
+        // Token semantics on full_text fields: partial words do not match.
+        let partial =
+            QuerySpec::new(MODEL).with_filter(FilterExpr::text(Some("title".into()), "plan"));
+        assert_eq!(view.count_query(&partial, None).unwrap(), 0);
+        // A token absent everywhere short-circuits the staged conjunction.
+        let none = QuerySpec::new(MODEL).with_filter(FilterExpr::and(vec![
+            FilterExpr::text(Some("title".into()), "query nothing"),
+            FilterExpr::eq("team", Value::String("eng".into())),
+        ]));
+        let act = view.explain(&none, None, true).unwrap().actual.unwrap();
+        assert!(act.short_circuited);
+        assert_eq!(act.rows_returned, 0);
+    }
+
+    #[test]
+    fn numeric_equality_and_ranges_unify_i64_and_f64() {
+        let mut engine =
+            SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new())
+                .unwrap();
+        let ranks = [
+            Value::I64(5),
+            Value::F64(5.0),
+            Value::F64(-0.0),
+            Value::I64(0),
+            Value::I64(9_007_199_254_740_993),
+            Value::F64(9_007_199_254_740_992.0),
+            Value::I64(1 << 60),
+            Value::F64((1u64 << 60) as f64),
+            Value::I64(i64::MIN),
+            Value::I64(i64::MAX),
+            Value::F64(-2.5),
+        ];
+        let events = ranks
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                CommittedEvent::new(i as u64 + 1, None, task(i, "eng", r.clone(), "2026-08-20"))
+            })
+            .collect();
+        engine
+            .apply_server_batch(&ServerBatch {
+                events,
+                rejected: vec![],
+                head_seq: ranks.len() as u64,
+            })
+            .unwrap();
+        engine.flush_l0().unwrap();
+        let view = engine.view();
+        let ids = |f: FilterExpr| -> Vec<String> {
+            let res = view
+                .query(
+                    &QuerySpec::new(MODEL)
+                        .with_filter(f)
+                        .with_sort(vec![SortField::asc("rank")]),
+                    None,
+                )
+                .unwrap();
+            res.hits.into_iter().map(|h| h.id).collect()
+        };
+        assert_eq!(
+            ids(FilterExpr::eq("rank", Value::F64(5.0))),
+            ["task-0000", "task-0001"]
+        );
+        assert_eq!(
+            ids(FilterExpr::eq("rank", Value::I64(0))),
+            ["task-0002", "task-0003"]
+        );
+        assert_eq!(
+            ids(FilterExpr::eq("rank", Value::F64(0.0))),
+            ["task-0002", "task-0003"]
+        );
+        assert_eq!(
+            ids(FilterExpr::eq("rank", Value::I64(1 << 60))),
+            ["task-0006", "task-0007"]
+        );
+        assert_eq!(
+            ids(FilterExpr::eq("rank", Value::I64(9_007_199_254_740_992))),
+            ["task-0005"]
+        );
+        assert_eq!(
+            ids(FilterExpr::Range {
+                field: "rank".into(),
+                gt: Some(Value::F64(9_007_199_254_740_992.0)),
+                gte: None,
+                lt: None,
+                lte: Some(Value::I64(1 << 60)),
+            }),
+            ["task-0004", "task-0006", "task-0007"]
+        );
+        assert_eq!(
+            ids(FilterExpr::Range {
+                field: "rank".into(),
+                gt: None,
+                gte: Some(Value::I64(i64::MIN)),
+                lt: Some(Value::F64(0.0)),
+                lte: None,
+            }),
+            ["task-0008", "task-0010"]
+        );
+        let all = view
+            .query(
+                &QuerySpec::new(MODEL)
+                    .with_sort(vec![SortField::desc("rank")])
+                    .with_limit(3),
+                None,
+            )
+            .unwrap();
+        let top: Vec<&str> = all.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(top, ["task-0009", "task-0006", "task-0007"]);
+    }
+
+    /// Rewrite a v5 segment as a v4 one: no key Bloom filter and no `__ord:`
+    /// postings (exactly what pre-v5 builders wrote).
+    fn downgrade_to_v4(bytes: &[u8]) -> Vec<u8> {
+        let store = MemoryObjectStore::new();
+        store.put("s", bytes.to_vec()).unwrap();
+        let footer = SegmentReader::read_footer(&store, "s").unwrap();
+        let mut out = BinWriter::new();
+        out.write_raw(SEGMENT_MAGIC);
+        let mut data_blocks = footer.data_blocks.clone();
+        for b in &mut data_blocks {
+            let stored = store.get_range("s", b.offset, b.len as usize).unwrap();
+            b.offset = out.len() as u64;
+            out.write_raw(&stored);
+        }
+        let mut postings = Vec::new();
+        for p in &footer.posting_blocks {
+            for (pk, keys) in SegmentReader::read_posting_block(&store, "s", p).unwrap() {
+                if !pk.index_name.starts_with(ORDERED_INDEX_PREFIX) {
+                    postings.push((pk, keys));
+                }
+            }
+        }
+        let mut posting_blocks = Vec::new();
+        if !postings.is_empty() {
+            let mut w = BinWriter::new();
+            w.write_u32(postings.len() as u32);
+            for (pk, keys) in &postings {
+                w.write_str(&pk.model);
+                w.write_str(&pk.index_name);
+                w.write_str(&pk.key_value);
+                w.write_u32(keys.len() as u32);
+                for k in keys {
+                    k.encode(&mut w);
+                }
+            }
+            let raw = w.into_bytes();
+            posting_blocks.push(crate::segment::PostingBlockEntry {
+                min_key: postings.first().unwrap().0.clone(),
+                max_key: postings.last().unwrap().0.clone(),
+                offset: out.len() as u64,
+                len: raw.len() as u32,
+                crc32: crc32fast::hash(&raw),
+                compressed: false,
+            });
+            out.write_raw(&raw);
+        }
+        let legacy = SegmentFooter {
+            version: 4,
+            data_blocks,
+            posting_blocks,
+            key_bloom: None,
+            ..footer
+        };
+        let fb = legacy.encode();
+        let off = out.len() as u64;
+        out.write_raw(&fb);
+        out.write_u64(off);
+        out.write_u32(fb.len() as u32);
+        out.write_u32(crc32fast::hash(&fb));
+        out.write_u32(4);
+        out.write_u32(legacy.schema_version);
+        out.write_raw(SEGMENT_MAGIC);
+        out.into_bytes()
+    }
+
+    #[test]
+    fn v4_segments_query_exactly_alongside_v5_segments() {
+        let engine = engine_with_segments(300, 3);
+        let mut blobs: Vec<Vec<u8>> = engine
+            .manifest()
+            .segments
+            .iter()
+            .map(|s| engine.objects().get(&s.id).unwrap())
+            .collect();
+        blobs[0] = downgrade_to_v4(&blobs[0]);
+        blobs[2] = downgrade_to_v4(&blobs[2]);
+
+        // Hot rows (partial patches) move a v4 row across the ordered index.
+        let hot_key = RowKey::new(MODEL, "task-0010");
+        let mut hot = RowState {
+            updated_seq: 1_000,
+            ..Default::default()
+        };
+        hot.fields.insert(
+            "rank".into(),
+            crate::value::FieldEntry {
+                seq: 1_000,
+                value: crate::value::FieldValue::Scalar(Value::I64(10_000)),
+            },
+        );
+        let mixed = SegmentSnapshot::new(
+            schema(),
+            blobs.clone(),
+            vec![(hot_key.clone(), hot.clone())],
+        )
+        .unwrap();
+        let view = mixed.view();
+        let footers: Vec<u32> = mixed
+            .manifest()
+            .segments
+            .iter()
+            .map(|s| {
+                SegmentReader::read_footer(mixed.objects(), &s.id)
+                    .unwrap()
+                    .version
+            })
+            .collect();
+        assert_eq!(footers, [4, SEGMENT_VERSION, 4]);
+
+        let reference = SegmentSnapshot::new(
+            schema(),
+            engine
+                .manifest()
+                .segments
+                .iter()
+                .map(|s| engine.objects().get(&s.id).unwrap())
+                .collect(),
+            vec![(hot_key, hot)],
+        )
+        .unwrap();
+        let specs = [
+            QuerySpec::new(MODEL)
+                .with_sort(vec![SortField::desc("rank")])
+                .with_limit(3),
+            QuerySpec::new(MODEL)
+                .with_filter(FilterExpr::Range {
+                    field: "rank".into(),
+                    gt: Some(Value::I64(5)),
+                    gte: None,
+                    lt: None,
+                    lte: Some(Value::F64(15.0)),
+                })
+                .with_sort(vec![SortField::asc("rank")]),
+            QuerySpec::new(MODEL)
+                .with_filter(FilterExpr::prefix("status", "do"))
+                .with_limit(4),
+            QuerySpec::new(MODEL).with_filter(FilterExpr::eq("rank", Value::I64(0))),
+            QuerySpec::new(MODEL).with_filter(FilterExpr::text(Some("title".into()), "task 7")),
+        ];
+        for spec in &specs {
+            check_query(&view, spec).unwrap();
+            let a = view.query(spec, None).unwrap();
+            let b = reference.view().query(spec, None).unwrap();
+            assert_eq!(a, b, "{spec:?}");
+        }
+        let top = view.query(&specs[0], None).unwrap();
+        assert_eq!(top.hits[0].id, "task-0010");
+        // Older segments are point-read without a Bloom filter but still found.
+        assert!(view.get(MODEL, "task-0001").unwrap().is_some());
+        assert!(view.get(MODEL, "task-9999").unwrap().is_none());
+    }
+
+    #[test]
+    fn segment_footer_bloom_skips_data_blocks_and_round_trips() {
+        let engine = engine_with_segments(400, 1);
+        let seg = &engine.manifest().segments[0];
+        let footer = SegmentReader::read_footer(engine.objects(), &seg.id).unwrap();
+        assert_eq!(footer.version, SEGMENT_VERSION);
+        let bloom = footer
+            .key_bloom
+            .as_ref()
+            .expect("v5 footer carries a key bloom");
+        assert_eq!(bloom.num_blocks(), (400 * 40usize).div_ceil(256));
+        for i in 0..400 {
+            assert!(footer.may_contain_key(&RowKey::new(MODEL, format!("task-{i:04}"))));
+        }
+        let fp = (0..20_000)
+            .filter(|i| footer.may_contain_key(&RowKey::new(MODEL, format!("task-{i:04}x"))))
+            .count();
+        assert!(fp < 20, "false positives {fp}");
+        assert!(!footer.may_contain_key(&RowKey::new("Zzz", "1")));
+        assert_eq!(SegmentFooter::decode(&footer.encode()).unwrap(), footer);
+        // Corrupt bloom bytes inside an otherwise valid footer are rejected.
+        let mut bytes = footer.encode();
+        let n = bytes.len();
+        bytes.truncate(n - 3);
+        assert!(SegmentFooter::decode(&bytes).is_err());
+        // JSON (TS parity surface) keeps the filter and stays decodable.
+        let json = serde_json::to_string(&footer).unwrap();
+        let back: SegmentFooter = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, footer);
+    }
+
+    #[test]
+    fn order_first_finishes_tie_groups_and_handles_nulls_and_cursors() {
+        let mut engine =
+            SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new())
+                .unwrap();
+        // Many ties on `team`, some nulls, ties broken by `rank` then `_id`.
+        let mut seq = 0;
+        let mut events = Vec::new();
+        for i in 0..40usize {
+            seq += 1;
+            let mut op = task(
+                i,
+                ["a", "b"][i % 2],
+                Value::I64((i % 5) as i64),
+                "2026-08-20",
+            );
+            if i.is_multiple_of(7) {
+                if let MutationOp::Put { fields, .. } = &mut op {
+                    fields.remove("team");
+                }
+            }
+            events.push(CommittedEvent::new(seq, None, op));
+        }
+        engine
+            .apply_server_batch(&ServerBatch {
+                events,
+                rejected: vec![],
+                head_seq: seq,
+            })
+            .unwrap();
+        engine.flush_l0().unwrap();
+        // Shadow some rows in the memtable and the optimistic overlay.
+        let mut patch = BTreeMap::new();
+        patch.insert("team".into(), Value::String("a".into()));
+        seq += 1;
+        engine
+            .apply_server_batch(&ServerBatch {
+                events: vec![CommittedEvent::new(
+                    seq,
+                    None,
+                    MutationOp::Patch {
+                        model: MODEL.into(),
+                        id: "task-0001".into(),
+                        fields: patch,
+                        sync_groups: None,
+                    },
+                )],
+                rejected: vec![],
+                head_seq: seq,
+            })
+            .unwrap();
+        engine
+            .apply_local(
+                "del",
+                MutationOp::Delete {
+                    model: MODEL.into(),
+                    id: "task-0002".into(),
+                    sync_groups: None,
+                },
+            )
+            .unwrap();
+        let view = engine.view();
+        for sort in [
+            vec![SortField::asc("team"), SortField::desc("rank")],
+            vec![SortField::desc("team"), SortField::asc("rank")],
+            vec![SortField::desc("team")],
+        ] {
+            for limit in [1, 3, 7, 30, 60] {
+                let spec = QuerySpec::new(MODEL)
+                    .with_sort(sort.clone())
+                    .with_limit(limit);
+                check_query(&view, &spec).unwrap();
+            }
+        }
+        // Pages crossing into the null tail fall back to a full sort.
+        let spec = QuerySpec::new(MODEL)
+            .with_sort(vec![SortField::asc("team")])
+            .with_limit(37);
+        let act = view.explain(&spec, None, true).unwrap().actual.unwrap();
+        assert!(act.order_first_fallback);
+        // NULLS FIRST cannot use the ordered index.
+        let nulls_first = QuerySpec::new(MODEL)
+            .with_sort(vec![SortField {
+                field: "team".into(),
+                direction: SortDirection::Asc,
+                nulls: NullsOrder::First,
+            }])
+            .with_limit(3);
+        let report = view.explain(&nulls_first, None, false).unwrap();
+        assert!(report
+            .format_text()
+            .contains("OrderFirst rejected(nulls-first-unindexed)"));
+        check_query(&view, &nulls_first).unwrap();
+    }
 }

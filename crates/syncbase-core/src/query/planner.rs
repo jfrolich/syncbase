@@ -3,10 +3,60 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::query::ast::{FilterExpr, MeasureKind, QueryLimits, QuerySpec, SortDirection};
-use crate::query::canonical::compare_values;
-use crate::schema::{ModelSchema, SchemaDescriptor};
+use crate::query::ast::{
+    FilterExpr, MeasureKind, NullsOrder, QueryLimits, QuerySpec, SortDirection,
+};
+use crate::query::canonical::{compare_values, encode_ordered_index_key, ordered_prefix_range};
+use crate::schema::{
+    full_text_index_name, ordered_index_name, tokenize_full_text, ModelSchema, SchemaDescriptor,
+};
+use crate::segment::PostingRange;
 use crate::value::Value;
+
+/// Inclusive/exclusive bounds over posting key values of one index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyRange {
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub inclusive_min: bool,
+    pub inclusive_max: bool,
+}
+
+impl KeyRange {
+    /// Single-key range `[key, key]`.
+    pub fn point(key: String) -> Self {
+        Self {
+            min: Some(key.clone()),
+            max: Some(key),
+            inclusive_min: true,
+            inclusive_max: true,
+        }
+    }
+
+    pub fn as_posting_range<'a>(&'a self, model: &'a str, index_name: &'a str) -> PostingRange<'a> {
+        PostingRange {
+            model,
+            index_name,
+            min_key: self.min.as_deref(),
+            max_key: self.max.as_deref(),
+            inclusive_min: self.inclusive_min,
+            inclusive_max: self.inclusive_max,
+        }
+    }
+
+    fn describe(&self) -> String {
+        let lo = match &self.min {
+            None => "(-inf".to_string(),
+            Some(m) => format!("{}{m:?}", if self.inclusive_min { "[" } else { "(" }),
+        };
+        let hi = match &self.max {
+            None => "+inf)".to_string(),
+            Some(m) => format!("{m:?}{}", if self.inclusive_max { "]" } else { ")" }),
+        };
+        format!("{lo}, {hi}")
+    }
+}
 
 /// Normalized set-algebra intermediate representation modeled on Postindex's
 /// `SET_KINDS` (`all-documents`, `empty`, `exact`, `in`, `range`, `intersect`, `union`, `difference`).
@@ -27,6 +77,20 @@ pub enum SetExpr {
     IndexIn {
         index_name: String,
         key_values: Vec<String>,
+        verify: FilterExpr,
+    },
+    /// Ordered `__ord:<field>` posting range (`Range`, `Prefix`, and numeric
+    /// equality on an `indexed` field).
+    IndexRange {
+        index_name: String,
+        range: KeyRange,
+        verify: FilterExpr,
+    },
+    /// Every token of a `Text` clause on a `full_text` field (`__ft:<field>`
+    /// posting intersection).
+    IndexFullText {
+        index_name: String,
+        tokens: Vec<String>,
         verify: FilterExpr,
     },
     /// Predicate that must be evaluated against materialized rows.
@@ -59,6 +123,12 @@ impl SetExpr {
                 key_values,
                 ..
             } => format!("IndexIn({index_name}, values={})", key_values.len()),
+            SetExpr::IndexRange {
+                index_name, range, ..
+            } => format!("IndexRange({index_name}, {})", range.describe()),
+            SetExpr::IndexFullText {
+                index_name, tokens, ..
+            } => format!("IndexFullText({index_name}, tokens={})", tokens.len()),
             SetExpr::Residual(f) => format!("Residual({})", describe_filter(f)),
             SetExpr::Intersect(items) => {
                 let parts: Vec<String> = items.iter().map(SetExpr::describe).collect();
@@ -146,12 +216,81 @@ pub struct PlannerStats {
     pub rewrites: Vec<RewriteStep>,
 }
 
-/// One index lookup probe within a physical candidate plan.
+/// How an [`IndexProbe`] turns posting lists into candidate rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeKind {
+    /// Union of exact posting keys (`Eq` / `In`).
+    AnyKey(Vec<String>),
+    /// Intersection of exact posting keys (full-text tokens).
+    AllKeys(Vec<String>),
+    /// Ordered key range (`__ord:<field>`).
+    Range(KeyRange),
+}
+
+/// One index lookup probe within a physical candidate plan. Probes yield a
+/// candidate superset; `verify` is re-evaluated on each visible row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexProbe {
     pub index_name: String,
-    pub key_values: Vec<String>,
+    pub kind: ProbeKind,
     pub verify: FilterExpr,
+}
+
+impl IndexProbe {
+    /// Relative cardinality estimate used to order staged conjunctions
+    /// (smallest first): point lookups, then token intersections, then ranges.
+    pub fn estimated_cost(&self) -> usize {
+        match &self.kind {
+            ProbeKind::AnyKey(keys) => keys.len(),
+            ProbeKind::AllKeys(_) => 1,
+            ProbeKind::Range(r) if r.min.is_some() && r.min == r.max => 1,
+            ProbeKind::Range(r) if r.min.is_some() && r.max.is_some() => 64,
+            ProbeKind::Range(_) => 256,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match &self.kind {
+            ProbeKind::AnyKey(keys) => format!("{} keys={}", self.index_name, keys.len()),
+            ProbeKind::AllKeys(tokens) => format!("{} tokens={}", self.index_name, tokens.len()),
+            ProbeKind::Range(r) => format!("{} range={}", self.index_name, r.describe()),
+        }
+    }
+
+    fn from_set_expr(expr: &SetExpr) -> Option<Self> {
+        let (index_name, kind, verify) = match expr {
+            SetExpr::IndexEq {
+                index_name,
+                key_value,
+                verify,
+            } => (
+                index_name,
+                ProbeKind::AnyKey(vec![key_value.clone()]),
+                verify,
+            ),
+            SetExpr::IndexIn {
+                index_name,
+                key_values,
+                verify,
+            } => (index_name, ProbeKind::AnyKey(key_values.clone()), verify),
+            SetExpr::IndexRange {
+                index_name,
+                range,
+                verify,
+            } => (index_name, ProbeKind::Range(range.clone()), verify),
+            SetExpr::IndexFullText {
+                index_name,
+                tokens,
+                verify,
+            } => (index_name, ProbeKind::AllKeys(tokens.clone()), verify),
+            _ => return None,
+        };
+        Some(Self {
+            index_name: index_name.clone(),
+            kind,
+            verify: verify.clone(),
+        })
+    }
 }
 
 /// Physical candidate generation strategy chosen by the planner.
@@ -166,7 +305,7 @@ pub enum CandidateStrategy {
     },
     /// Single secondary index equality or membership probe.
     IndexAccess {
-        probe: IndexProbe,
+        probe: Box<IndexProbe>,
         residual: Option<FilterExpr>,
     },
     /// Postindex-inspired staged conjunction: execute multiple secondary index probes
@@ -199,6 +338,13 @@ pub enum SelectionStrategy {
     KeyOrder,
     /// Candidate-first Top-K bounded heap selection (avoids sorting the full candidate set).
     CandidateFirstTopK { k: usize },
+    /// Walk the `__ord:<field>` ordered index of the primary sort field in
+    /// output order, testing candidate membership on each row and stopping
+    /// once `offset + limit + 1` rows (plus any tied group) are found.
+    OrderFirst {
+        field: String,
+        direction: SortDirection,
+    },
     /// Full in-memory sort of matching candidates.
     FullSort,
     /// Count-only sink (no sorting or field projection).
@@ -243,6 +389,19 @@ pub struct ExplainOperator {
 pub struct ExecutionStats {
     pub segments_consulted: usize,
     pub overlays_consulted: usize,
+    /// Segment point lookups short-circuited by the footer key Bloom filter.
+    #[serde(default)]
+    pub bloom_skips: usize,
+    /// Posting blocks read by ordered/range posting walks.
+    #[serde(default)]
+    pub posting_blocks_read: usize,
+    /// Posting blocks skipped by footer `[min_key, max_key]` bounds.
+    #[serde(default)]
+    pub posting_blocks_pruned: usize,
+    /// `OrderFirst` exhausted the ordered index before filling the page (nulls
+    /// may follow) and re-ran as a full sort.
+    #[serde(default)]
+    pub order_first_fallback: bool,
     pub posting_lookups: usize,
     pub stages_planned: usize,
     pub stages_entered: usize,
@@ -311,6 +470,13 @@ impl ExplainReport {
                 act.segments_consulted,
                 act.overlays_consulted
             ));
+            lines.push(format!(
+                "  io:         bloom_skips={} posting_blocks_read={} posting_blocks_pruned={} order_first_fallback={}",
+                act.bloom_skips,
+                act.posting_blocks_read,
+                act.posting_blocks_pruned,
+                act.order_first_fallback
+            ));
         }
         lines.join("\n")
     }
@@ -362,7 +528,8 @@ pub fn plan_query(
     };
 
     // 5. Result selection strategy.
-    let (selection, selection_op) = select_result_operator(spec, model_schema, &candidates, count_only);
+    let (selection, selection_op) =
+        select_result_operator(spec, model_schema, &candidates, &scoring, count_only);
 
     let operators = vec![candidate_op, scoring_op, selection_op];
 
@@ -387,9 +554,8 @@ pub fn describe_physical_plan(plan: &PhysicalPlan) -> String {
             if residual.is_some() { " +Residual" } else { "" }
         ),
         CandidateStrategy::IndexAccess { probe, residual } => format!(
-            "IndexAccess(index={}, keys={}{})",
-            probe.index_name,
-            probe.key_values.len(),
+            "IndexAccess({}{})",
+            probe.describe(),
             if residual.is_some() { " +Residual" } else { "" }
         ),
         CandidateStrategy::StagedConjunction { stages, residual } => {
@@ -416,6 +582,9 @@ pub fn describe_physical_plan(plan: &PhysicalPlan) -> String {
     let sel = match &plan.selection {
         SelectionStrategy::KeyOrder => "KeyOrder".to_string(),
         SelectionStrategy::CandidateFirstTopK { k } => format!("CandidateFirstTopK(k={k})"),
+        SelectionStrategy::OrderFirst { field, direction } => {
+            format!("OrderFirst({field} {direction:?})")
+        }
         SelectionStrategy::FullSort => "FullSort".to_string(),
         SelectionStrategy::CountSink => "CountSink".to_string(),
         SelectionStrategy::HashAggregate { posting_shortcut } => {
@@ -430,13 +599,7 @@ pub fn describe_physical_plan(plan: &PhysicalPlan) -> String {
 }
 
 fn is_single_field_indexed(model: Option<&ModelSchema>, field: &str) -> bool {
-    let Some(m) = model else {
-        return false;
-    };
-    m.fields.iter().any(|f| f.name == field && f.indexed)
-        || m.indexes
-            .iter()
-            .any(|idx| idx.fields.len() == 1 && idx.fields[0] == field)
+    single_field_index_name(model, field).is_some()
 }
 
 fn single_field_index_name(model: Option<&ModelSchema>, field: &str) -> Option<String> {
@@ -450,6 +613,65 @@ fn single_field_index_name(model: Option<&ModelSchema>, field: &str) -> Option<S
         .map(|idx| idx.name.clone())
 }
 
+/// `__ord:<field>` when `field` is declared `indexed` (and so has ordered postings).
+fn ordered_index_for(model: Option<&ModelSchema>, field: &str) -> Option<String> {
+    model?
+        .fields
+        .iter()
+        .any(|f| f.name == field && f.indexed)
+        .then(|| ordered_index_name(field))
+}
+
+fn is_full_text_field(model: Option<&ModelSchema>, field: &str) -> bool {
+    model.is_some_and(|m| m.fields.iter().any(|f| f.name == field && f.full_text))
+}
+
+/// Largest magnitude below which every integral `f64` prints (`Display`) as
+/// its exact integer, so `I64` and `F64` equality keys agree.
+const EXACT_FLOAT_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+
+/// Equality-index key for `value` when the `Value::to_index_key` posting is
+/// guaranteed to list every row whose value `values_equal`s it. Numbers are
+/// only exact away from zero (`-0` vs `0`) and below 2^53 (where `f64`
+/// `Display` stops printing exact integers); other numbers need `__ord:`.
+pub(crate) fn exact_equality_key(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::I64(i) => (*i != 0 && i.unsigned_abs() < 1 << 53).then(|| i.to_string()),
+        Value::F64(f) => (*f != 0.0 && f.abs() < EXACT_FLOAT_INT).then(|| value.to_index_key())?,
+        other => other.to_index_key(),
+    }
+}
+
+/// Lower `field == value` (`verify` is the original predicate).
+fn lower_eq(
+    field: &str,
+    value: &Value,
+    verify: &FilterExpr,
+    model: Option<&ModelSchema>,
+) -> SetExpr {
+    if let Some(index_name) = single_field_index_name(model, field) {
+        if let Some(key_value) = exact_equality_key(value) {
+            return SetExpr::IndexEq {
+                index_name,
+                key_value,
+                verify: verify.clone(),
+            };
+        }
+    }
+    if let (Some(index_name), Some(key)) = (
+        ordered_index_for(model, field),
+        encode_ordered_index_key(value),
+    ) {
+        return SetExpr::IndexRange {
+            index_name,
+            range: KeyRange::point(key),
+            verify: verify.clone(),
+        };
+    }
+    SetExpr::Residual(verify.clone())
+}
+
 fn lower_filter(expr: &FilterExpr, model: Option<&ModelSchema>) -> SetExpr {
     match expr {
         FilterExpr::All => SetExpr::AllRows,
@@ -460,16 +682,7 @@ fn lower_filter(expr: &FilterExpr, model: Option<&ModelSchema>) -> SetExpr {
                     _ => SetExpr::Empty,
                 };
             }
-            if let Some(index_name) = single_field_index_name(model, field) {
-                if let Some(key_value) = value.to_index_key() {
-                    return SetExpr::IndexEq {
-                        index_name,
-                        key_value,
-                        verify: expr.clone(),
-                    };
-                }
-            }
-            SetExpr::Residual(expr.clone())
+            lower_eq(field, value, expr, model)
         }
         FilterExpr::Ne { field, value } => {
             if is_single_field_indexed(model, field) && value.to_index_key().is_some() {
@@ -508,17 +721,8 @@ fn lower_filter(expr: &FilterExpr, model: Option<&ModelSchema>) -> SetExpr {
                 };
             }
             if let Some(index_name) = single_field_index_name(model, field) {
-                let mut keys = Vec::new();
-                let mut all_indexable = true;
-                for v in values {
-                    if let Some(k) = v.to_index_key() {
-                        keys.push(k);
-                    } else {
-                        all_indexable = false;
-                        break;
-                    }
-                }
-                if all_indexable {
+                let exact: Option<Vec<String>> = values.iter().map(exact_equality_key).collect();
+                if let Some(mut keys) = exact {
                     keys.sort();
                     keys.dedup();
                     if keys.len() == 1 {
@@ -535,16 +739,87 @@ fn lower_filter(expr: &FilterExpr, model: Option<&ModelSchema>) -> SetExpr {
                     };
                 }
             }
+            if ordered_index_for(model, field).is_some()
+                && !values.iter().any(|v| matches!(v, Value::Null))
+            {
+                // Some value needs the exact ordered encoding: one branch per value.
+                return SetExpr::Union(
+                    values
+                        .iter()
+                        .map(|v| {
+                            let eq = FilterExpr::Eq {
+                                field: field.clone(),
+                                value: v.clone(),
+                            };
+                            lower_eq(field, v, &eq, model)
+                        })
+                        .collect(),
+                );
+            }
             SetExpr::Residual(expr.clone())
         }
         FilterExpr::NotIn { values, .. } if values.is_empty() => SetExpr::AllRows,
         FilterExpr::Range {
-            gt, gte, lt, lte, ..
+            field,
+            gt,
+            gte,
+            lt,
+            lte,
         } => {
             if is_contradictory_range(gt.as_ref(), gte.as_ref(), lt.as_ref(), lte.as_ref()) {
-                SetExpr::Empty
+                return SetExpr::Empty;
+            }
+            match ordered_index_for(model, field) {
+                // Ordered keys are a monotone (not injective) image of values, so
+                // bounds stay inclusive and `verify` applies exclusivity exactly.
+                Some(index_name) => SetExpr::IndexRange {
+                    index_name,
+                    range: KeyRange {
+                        min: gt
+                            .as_ref()
+                            .or(gte.as_ref())
+                            .and_then(encode_ordered_index_key),
+                        max: lt
+                            .as_ref()
+                            .or(lte.as_ref())
+                            .and_then(encode_ordered_index_key),
+                        inclusive_min: true,
+                        inclusive_max: true,
+                    },
+                    verify: expr.clone(),
+                },
+                None => SetExpr::Residual(expr.clone()),
+            }
+        }
+        FilterExpr::Prefix { field, prefix } => match ordered_index_for(model, field) {
+            Some(index_name) => {
+                let (min, max, inclusive_max) = ordered_prefix_range(prefix);
+                SetExpr::IndexRange {
+                    index_name,
+                    range: KeyRange {
+                        min: Some(min),
+                        max: Some(max),
+                        inclusive_min: true,
+                        inclusive_max,
+                    },
+                    verify: expr.clone(),
+                }
+            }
+            None => SetExpr::Residual(expr.clone()),
+        },
+        FilterExpr::Text {
+            field: Some(field),
+            query,
+        } if is_full_text_field(model, field) => {
+            let tokens = tokenize_full_text(query);
+            if tokens.is_empty() {
+                SetExpr::AllRows
             } else {
-                SetExpr::Residual(expr.clone())
+                SetExpr::IndexFullText {
+                    index_name: full_text_index_name(field),
+                    tokens,
+                    verify: expr.clone(),
+                }
             }
         }
         FilterExpr::And { clauses } => {
@@ -890,7 +1165,7 @@ fn fuse_compound_indexes(
                 ..
             }
             | SetExpr::Residual(FilterExpr::Eq { field, value }) => {
-                if let Some(encoded) = value.to_index_key() {
+                if let Some(encoded) = exact_equality_key(value) {
                     eq_by_field.entry(field.clone()).or_insert_with(|| {
                         (
                             idx,
@@ -1002,16 +1277,12 @@ fn select_candidates(
                 }],
             },
         ),
-        SetExpr::IndexEq {
-            index_name,
-            key_value,
-            verify,
-        } => {
-            let probe = IndexProbe {
-                index_name: index_name.clone(),
-                key_values: vec![key_value.clone()],
-                verify: verify.clone(),
-            };
+        SetExpr::IndexEq { .. }
+        | SetExpr::IndexIn { .. }
+        | SetExpr::IndexRange { .. }
+        | SetExpr::IndexFullText { .. } => {
+            let probe = Box::new(IndexProbe::from_set_expr(expr).expect("index set expression"));
+            let detail = probe.describe();
             (
                 CandidateStrategy::IndexAccess {
                     probe,
@@ -1021,35 +1292,7 @@ fn select_candidates(
                     id: 1,
                     category: "candidate".to_string(),
                     operator: "IndexAccess".to_string(),
-                    detail: format!("index={index_name}"),
-                    alternatives: vec![ExplainAlternative {
-                        operator: "ModelScan".to_string(),
-                        eligible: true,
-                        reason: Some("index-access-cheaper".to_string()),
-                    }],
-                },
-            )
-        }
-        SetExpr::IndexIn {
-            index_name,
-            key_values,
-            verify,
-        } => {
-            let probe = IndexProbe {
-                index_name: index_name.clone(),
-                key_values: key_values.clone(),
-                verify: verify.clone(),
-            };
-            (
-                CandidateStrategy::IndexAccess {
-                    probe,
-                    residual: None,
-                },
-                ExplainOperator {
-                    id: 1,
-                    category: "candidate".to_string(),
-                    operator: "IndexAccess".to_string(),
-                    detail: format!("index={index_name} keys={}", key_values.len()),
+                    detail: format!("index={detail}"),
                     alternatives: vec![ExplainAlternative {
                         operator: "ModelScan".to_string(),
                         eligible: true,
@@ -1074,33 +1317,14 @@ fn select_candidates(
                                 .collect(),
                         });
                     }
-                    SetExpr::IndexEq {
-                        index_name,
-                        key_value,
-                        verify,
-                    } => {
-                        stages.push(IndexProbe {
-                            index_name: index_name.clone(),
-                            key_values: vec![key_value.clone()],
-                            verify: verify.clone(),
-                        });
-                    }
-                    SetExpr::IndexIn {
-                        index_name,
-                        key_values,
-                        verify,
-                    } => {
-                        stages.push(IndexProbe {
-                            index_name: index_name.clone(),
-                            key_values: key_values.clone(),
-                            verify: verify.clone(),
-                        });
-                    }
-                    other => {
-                        if let Some(f) = set_expr_to_filter(other) {
-                            residuals.push(f);
+                    other => match IndexProbe::from_set_expr(other) {
+                        Some(probe) => stages.push(probe),
+                        None => {
+                            if let Some(f) = set_expr_to_filter(other) {
+                                residuals.push(f);
+                            }
                         }
-                    }
+                    },
                 }
             }
 
@@ -1154,9 +1378,11 @@ fn select_candidates(
                     },
                 );
             }
+            // Smallest estimated posting fan-out first (stable for ties).
+            stages.sort_by_key(IndexProbe::estimated_cost);
             if stages.len() == 1 {
-                let probe = stages.pop().unwrap();
-                let idx_name = probe.index_name.clone();
+                let probe = Box::new(stages.pop().unwrap());
+                let idx_name = probe.describe();
                 return (
                     CandidateStrategy::IndexAccess { probe, residual },
                     ExplainOperator {
@@ -1199,26 +1425,9 @@ fn select_candidates(
             let mut branches = Vec::new();
             let mut all_indexed = true;
             for c in children {
-                match c {
-                    SetExpr::IndexEq {
-                        index_name,
-                        key_value,
-                        verify,
-                    } => branches.push(IndexProbe {
-                        index_name: index_name.clone(),
-                        key_values: vec![key_value.clone()],
-                        verify: verify.clone(),
-                    }),
-                    SetExpr::IndexIn {
-                        index_name,
-                        key_values,
-                        verify,
-                    } => branches.push(IndexProbe {
-                        index_name: index_name.clone(),
-                        key_values: key_values.clone(),
-                        verify: verify.clone(),
-                    }),
-                    _ => {
+                match IndexProbe::from_set_expr(c) {
+                    Some(probe) => branches.push(probe),
+                    None => {
                         all_indexed = false;
                         break;
                     }
@@ -1280,10 +1489,43 @@ fn select_candidates(
     }
 }
 
+/// Why `OrderFirst` cannot serve `spec`, or `None` when it is eligible.
+fn order_first_rejection(
+    spec: &QuerySpec,
+    model: Option<&ModelSchema>,
+    candidates: &CandidateStrategy,
+    scoring: &ScoringStrategy,
+) -> Option<&'static str> {
+    let primary = &spec.sort[0];
+    if primary.field == "_score" || primary.field == "_id" {
+        return Some("virtual-sort-field");
+    }
+    if ordered_index_for(model, &primary.field).is_none() {
+        return Some("ordered-sort-column-unavailable");
+    }
+    if primary.nulls == NullsOrder::First {
+        // Nulls are absent from `__ord:` postings and would have to come first.
+        return Some("nulls-first-unindexed");
+    }
+    if spec.include_total {
+        return Some("total-requires-full-candidate-set");
+    }
+    if matches!(scoring, ScoringStrategy::Bm25 { .. }) {
+        return Some("bm25-requires-full-candidate-set");
+    }
+    match candidates {
+        CandidateStrategy::Empty | CandidateStrategy::PrimaryKeyLookup { .. } => {
+            Some("candidate-set-already-small")
+        }
+        _ => None,
+    }
+}
+
 fn select_result_operator(
     spec: &QuerySpec,
     model: Option<&ModelSchema>,
     candidates: &CandidateStrategy,
+    scoring: &ScoringStrategy,
     count_only: bool,
 ) -> (SelectionStrategy, ExplainOperator) {
     if count_only {
@@ -1350,6 +1592,39 @@ fn select_result_operator(
     if let Some(limit) = spec.limit {
         // Need `offset + limit + 1` rows so we can accurately compute `has_next`.
         let k = spec.offset.unwrap_or(0).saturating_add(limit).saturating_add(1);
+        let rejection = order_first_rejection(spec, model, candidates, scoring);
+        if rejection.is_none() {
+            let primary = &spec.sort[0];
+            return (
+                SelectionStrategy::OrderFirst {
+                    field: primary.field.clone(),
+                    direction: primary.direction,
+                },
+                ExplainOperator {
+                    id: 3,
+                    category: "selection".to_string(),
+                    operator: "OrderFirst".to_string(),
+                    detail: format!(
+                        "index={} direction={:?} k={k} sort_fields={}",
+                        ordered_index_name(&primary.field),
+                        primary.direction,
+                        spec.sort.len()
+                    ),
+                    alternatives: vec![
+                        ExplainAlternative {
+                            operator: "CandidateFirstTopK".to_string(),
+                            eligible: true,
+                            reason: Some("order-first-early-termination".to_string()),
+                        },
+                        ExplainAlternative {
+                            operator: "FullSort".to_string(),
+                            eligible: true,
+                            reason: Some("order-first-early-termination".to_string()),
+                        },
+                    ],
+                },
+            );
+        }
         return (
             SelectionStrategy::CandidateFirstTopK { k },
             ExplainOperator {
@@ -1361,7 +1636,7 @@ fn select_result_operator(
                     ExplainAlternative {
                         operator: "OrderFirst".to_string(),
                         eligible: false,
-                        reason: Some("ordered-sort-column-unavailable".to_string()),
+                        reason: rejection.map(str::to_string),
                     },
                     ExplainAlternative {
                         operator: "FullSort".to_string(),
@@ -1399,7 +1674,10 @@ fn set_expr_to_filter(expr: &SetExpr) -> Option<FilterExpr> {
             field: "_id".to_string(),
             values: ids.iter().cloned().map(Value::String).collect(),
         }),
-        SetExpr::IndexEq { verify, .. } | SetExpr::IndexIn { verify, .. } => Some(verify.clone()),
+        SetExpr::IndexEq { verify, .. }
+        | SetExpr::IndexIn { verify, .. }
+        | SetExpr::IndexRange { verify, .. }
+        | SetExpr::IndexFullText { verify, .. } => Some(verify.clone()),
         SetExpr::Residual(f) => Some(f.clone()),
         SetExpr::Intersect(items) => {
             let clauses: Vec<FilterExpr> = items.iter().filter_map(set_expr_to_filter).collect();

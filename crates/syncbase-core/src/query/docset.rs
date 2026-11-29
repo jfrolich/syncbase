@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+use crate::codec::{BinReader, BinWriter};
+use crate::error::{Error, Result};
+
 /// Number of low document ID bits addressed within one container (16 bits = 65,536 docs).
 /// Matches Postindex's `docset.CONTAINER_BITS`.
 pub const CONTAINER_BITS: u32 = 16;
@@ -557,6 +560,142 @@ impl DocSet {
     pub fn containers(&self) -> &BTreeMap<u16, Container> {
         &self.containers
     }
+
+    /// Compact little-endian binary encoding:
+    ///
+    /// ```text
+    /// u32 container_count
+    /// per container (ascending key): u16 key, u8 kind, payload
+    ///   kind 0 Array:  u32 len, len × u16 (strictly ascending)
+    ///   kind 1 Bitmap: 1024 × u64 words (cardinality > ARRAY_CONTAINER_LIMIT)
+    ///   kind 2 Run:    u32 runs, runs × (u16 start, u16 end)
+    /// ```
+    pub fn encode(&self, w: &mut BinWriter) {
+        w.write_u32(self.containers.len() as u32);
+        for (&key, container) in &self.containers {
+            w.write_u16(key);
+            match container {
+                Container::Array(values) => {
+                    w.write_u8(DOCSET_ARRAY);
+                    w.write_u32(values.len() as u32);
+                    for v in values {
+                        w.write_u16(*v);
+                    }
+                }
+                Container::Bitmap { words, .. } => {
+                    w.write_u8(DOCSET_BITMAP);
+                    for word in words.iter() {
+                        w.write_u64(*word);
+                    }
+                }
+                Container::Run(runs) => {
+                    w.write_u8(DOCSET_RUN);
+                    w.write_u32(runs.len() as u32);
+                    for (start, end) in runs {
+                        w.write_u16(*start);
+                        w.write_u16(*end);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn encode_to_vec(&self) -> Vec<u8> {
+        let mut w = BinWriter::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+
+    /// Decode [`DocSet::encode`] output, rejecting any input that does not
+    /// describe a canonical `DocSet` (unsorted or duplicate keys and values,
+    /// empty or oversized arrays, sparse bitmaps, overlapping or adjacent runs,
+    /// truncated payloads, unknown kinds).
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
+        // Smallest container: key + kind + count + one u16.
+        let (count, _) = r.read_count(9, "docset containers")?;
+        let mut containers = BTreeMap::new();
+        let mut prev_key: Option<u16> = None;
+        for _ in 0..count {
+            let key = r.read_u16()?;
+            if prev_key.is_some_and(|p| key <= p) {
+                return Err(corrupt_docset("container keys not strictly ascending"));
+            }
+            prev_key = Some(key);
+            let container = match r.read_u8()? {
+                DOCSET_ARRAY => {
+                    let (len, cap) = r.read_count(2, "docset array")?;
+                    if len == 0 || len > ARRAY_CONTAINER_LIMIT {
+                        return Err(corrupt_docset("array container length out of range"));
+                    }
+                    let mut values = Vec::with_capacity(cap);
+                    for _ in 0..len {
+                        let v = r.read_u16()?;
+                        if values.last().is_some_and(|&last| v <= last) {
+                            return Err(corrupt_docset("array values not strictly ascending"));
+                        }
+                        values.push(v);
+                    }
+                    Container::Array(values)
+                }
+                DOCSET_BITMAP => {
+                    let mut words = Box::new([0u64; BITMAP_WORDS]);
+                    let mut cardinality = 0u32;
+                    for word in words.iter_mut() {
+                        *word = r.read_u64()?;
+                        cardinality += word.count_ones();
+                    }
+                    if cardinality as usize <= ARRAY_CONTAINER_LIMIT {
+                        return Err(corrupt_docset("bitmap container too sparse"));
+                    }
+                    Container::Bitmap { words, cardinality }
+                }
+                DOCSET_RUN => {
+                    let (len, cap) = r.read_count(4, "docset runs")?;
+                    if len == 0 {
+                        return Err(corrupt_docset("empty run container"));
+                    }
+                    let mut runs: Vec<(u16, u16)> = Vec::with_capacity(cap);
+                    for _ in 0..len {
+                        let (start, end) = (r.read_u16()?, r.read_u16()?);
+                        let disjoint = runs.last().is_none_or(|&(_, prev_end)| {
+                            u32::from(start) > u32::from(prev_end) + 1
+                        });
+                        if start > end || !disjoint {
+                            return Err(corrupt_docset("runs unsorted, overlapping, or adjacent"));
+                        }
+                        runs.push((start, end));
+                    }
+                    Container::Run(runs)
+                }
+                tag => {
+                    return Err(Error::InvalidTag {
+                        context: "docset container",
+                        tag,
+                    })
+                }
+            };
+            containers.insert(key, container);
+        }
+        Ok(Self { containers })
+    }
+
+    /// Decode a standalone buffer, requiring it to be consumed exactly.
+    pub fn decode_from_slice(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes);
+        let set = Self::decode(&mut r)?;
+        if r.remaining() != 0 {
+            return Err(corrupt_docset("trailing bytes"));
+        }
+        Ok(set)
+    }
+}
+
+const DOCSET_ARRAY: u8 = 0;
+const DOCSET_BITMAP: u8 = 1;
+const DOCSET_RUN: u8 = 2;
+
+fn corrupt_docset(reason: &str) -> Error {
+    Error::CorruptSegment(format!("corrupt docset: {reason}"))
 }
 
 impl FromIterator<u32> for DocSet {

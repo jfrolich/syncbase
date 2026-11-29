@@ -47,6 +47,110 @@ pub fn encode_canonical_value(val: &Value) -> Option<String> {
     }
 }
 
+/// Maximum characters of a `String` / `Json` value kept in an ordered-index key
+/// (`Bytes` keep twice as many bytes). Uniform truncation keeps the key map
+/// monotone (`a <= b` implies `key(a) <= key(b)`) and every key within
+/// [`MAX_INDEXED_VALUE_BYTES`] (`2 + 1023 * 4` and `2 + 2047 * 2` bytes).
+pub const ORDERED_KEY_MAX_CHARS: usize = (MAX_INDEXED_VALUE_BYTES - 2) / 4;
+const ORDERED_KEY_MAX_BYTES: usize = (MAX_INDEXED_VALUE_BYTES - 2) / 2;
+
+/// Encode a value as an `__ord:<field>` ordered-index key whose byte order is a
+/// monotone image of [`compare_values`]:
+///
+/// - Type tags follow the `compare_values` type rank: `b:` (Bool) < `n:`
+///   (Number) < `s:` (String) < `x:` (Bytes) < `z:` (Json).
+/// - `I64` and `F64` share one exact numeric encoding
+///   ([`encode_ordered_number`]), so `I64(5)` and `F64(5.0)` produce the same
+///   key and every `i64` / `f64` pair (beyond 2^53, `±inf`, and NaN included)
+///   sorts exactly as `compare_values` orders it.
+/// - Strings and JSON keep their first [`ORDERED_KEY_MAX_CHARS`] chars, bytes
+///   their first 2047 bytes, so distinct long values may share a key.
+///
+/// Equal values always get equal keys and `key(a) < key(b)` implies `a < b`, so
+/// readers treat equal keys as ties and verify predicates on the row itself.
+/// Returns `None` only for `Null`.
+pub fn encode_ordered_index_key(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::Bool(b) => Some(if *b { "b:1" } else { "b:0" }.to_string()),
+        Value::I64(_) | Value::F64(_) => encode_ordered_number(val).map(|n| format!("n:{n}")),
+        Value::String(s) => Some(format!("s:{}", truncate_chars(s))),
+        Value::Bytes(bytes) => {
+            let kept = &bytes[..bytes.len().min(ORDERED_KEY_MAX_BYTES)];
+            let mut out = String::with_capacity(2 + kept.len() * 2);
+            out.push_str("x:");
+            for b in kept {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            Some(out)
+        }
+        Value::Json(j) => Some(format!("z:{}", truncate_chars(j))),
+    }
+}
+
+/// Ordered-index key range `[min, max)` matching every string that starts with
+/// `prefix`, as `(min, max, max_inclusive)`.
+pub fn ordered_prefix_range(prefix: &str) -> (String, String, bool) {
+    let kept = truncate_chars(prefix);
+    let min = format!("s:{kept}");
+    if kept.len() < prefix.len() {
+        // Every match truncates to the same key.
+        return (min.clone(), min, true);
+    }
+    (min.clone(), prefix_successor(&min), false)
+}
+
+/// Smallest string greater than every string starting with `s` (non-empty).
+fn prefix_successor(s: &str) -> String {
+    let mut chars: Vec<char> = s.chars().collect();
+    while let Some(last) = chars.pop() {
+        let mut next = last as u32 + 1;
+        if (0xD800..=0xDFFF).contains(&next) {
+            next = 0xE000;
+        }
+        if let Some(c) = char::from_u32(next) {
+            chars.push(c);
+            return chars.into_iter().collect();
+        }
+    }
+    // Only reachable when `s` is all `char::MAX`; tags keep it unreachable.
+    String::from(char::MAX)
+}
+
+fn truncate_chars(s: &str) -> &str {
+    match s.char_indices().nth(ORDERED_KEY_MAX_CHARS) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Exact order-preserving 20-hex-char encoding shared by `I64` and `F64`
+/// (`None` for non-numbers).
+///
+/// A number `x` is written as `(f, r)`: `f` is the largest `f64 <= x` (as
+/// [`encode_ordered_f64`] bits, NaN above `+inf`) and `r = x - f` is the exact
+/// non-negative integer residual (`< 2^10`, the widest `f64` gap inside the
+/// `i64` range; always 0 for `F64` inputs). Distinct numbers differ in `f` or,
+/// for `i64`s sharing a float floor, in `r`; equal numbers encode identically.
+pub fn encode_ordered_number(val: &Value) -> Option<String> {
+    let (floor, residual) = match val {
+        Value::F64(f) if f.is_nan() => (u64::MAX, 0),
+        Value::F64(f) => (encode_ordered_f64(*f), 0),
+        Value::I64(i) => {
+            let mut f = *i as f64;
+            if f as i128 > *i as i128 {
+                f = f.next_down();
+            }
+            let residual = (*i as i128 - f as i128) as u64;
+            debug_assert!(residual < 1 << 16);
+            (encode_ordered_f64(f), residual)
+        }
+        _ => return None,
+    };
+    Some(format!("{floor:016x}{residual:04x}"))
+}
+
 /// Flip the sign bit of `i64` so unsigned ordering matches signed ordering.
 #[inline]
 pub fn encode_ordered_i64(v: i64) -> u64 {

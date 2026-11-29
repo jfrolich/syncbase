@@ -12,6 +12,7 @@ pub mod query;
 pub mod schema;
 pub mod schema_ir;
 pub mod segment;
+pub mod snapshot;
 pub mod storage;
 pub mod value;
 pub mod wire;
@@ -20,7 +21,7 @@ pub use compaction::{compact_segments, compact_segments_with_migrations};
 pub use crdt::{fractional_key_between, merge_builtin_crdt, FractionalOrder, LwwSet, PnCounter};
 pub use engine::SyncbaseEngine;
 pub use error::{Error, Result};
-pub use layer::{extract_posting_keys, MemLayer, ReadView};
+pub use layer::{extract_posting_keys, MemLayer, ReadCounterSnapshot, ReadView};
 pub use manifest::{Manifest, SegmentMeta};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
@@ -37,16 +38,19 @@ pub use query::{
     QueryResult, QuerySpec, SortDirection, SortField, TimeBucket,
 };
 pub use schema::{
-    full_text_index_name, tokenize_full_text, FieldSchema, FieldType, IndexSchema, LoadStrategy,
-    ModelSchema, SchemaDescriptor, FULL_TEXT_INDEX_PREFIX,
+    full_text_index_name, ordered_index_name, tokenize_full_text, FieldSchema, FieldType,
+    IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor, FULL_TEXT_INDEX_PREFIX,
+    ORDERED_INDEX_PREFIX,
 };
 pub use schema_ir::{
     eval_declarative_command, eval_sync_groups, migrate_mutation_op, migrate_row, migrate_rows,
     CommandIR, CommandOpIR, MigrationCastKind, MigrationIR, MigrationStepIR, ModelIR, SchemaIR,
 };
 pub use segment::{
-    PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer, SEGMENT_VERSION,
+    PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer,
+    ORDERED_POSTINGS_VERSION, SEGMENT_VERSION,
 };
+pub use snapshot::SegmentSnapshot;
 pub use storage::{MemoryObjectStore, MemoryWalStore, ObjectStore, WalStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FsObjectStore, FsWalStore};
