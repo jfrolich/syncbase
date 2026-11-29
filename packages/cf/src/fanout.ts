@@ -133,8 +133,20 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _crdtCoalescer?: DocumentCrdtCoalescer<HibernatableWebSocket>;
   private readonly _hotRowEngine?: MemoryLocalEngine;
 
-  private _inFlight = false;
-  private _lingerTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * Cross-user write pump:
+   *
+   * ```
+   * idle --write--> committing --queue empty--> idle
+   * committing --more writes, adaptive linger--> lingering --timer | queue full | dispose--> committing
+   * ```
+   * Writes arriving while `committing` wait for the running loop; a full queue
+   * or `dispose()` wakes a `lingering` pump early instead of stranding it.
+   */
+  private _pump:
+    | { status: "idle" }
+    | { status: "committing" }
+    | { status: "lingering"; wake: () => void } = { status: "idle" };
   private _writeQueue: BufferedWrite[] = [];
   private _queuedMutationCount = 0;
 
@@ -374,10 +386,8 @@ export class WorkspaceFanout implements FanoutTarget {
 
   /** Cancel timers (adaptive linger & CRDT flush timers) cleanly. */
   dispose(): void {
-    if (this._lingerTimer) {
-      clearTimeout(this._lingerTimer);
-      this._lingerTimer = null;
-    }
+    // Cut a linger short so its queued writes still commit and HTTP waiters settle.
+    if (this._pump.status === "lingering") this._pump.wake();
     this._crdtCoalescer?.dispose();
   }
 
@@ -667,18 +677,30 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 
   private async schedulePump(): Promise<void> {
-    if (this._inFlight) {
-      return;
-    }
-    if (this._lingerTimer) {
-      if (this._queuedMutationCount >= this._maxBatchMutations) {
-        clearTimeout(this._lingerTimer);
-        this._lingerTimer = null;
+    switch (this._pump.status) {
+      case "idle":
         await this.pumpWriteQueue();
-      }
-      return;
+        return;
+      case "committing":
+        // The running loop picks the new writes up after its current RPC.
+        return;
+      case "lingering":
+        if (this._queuedMutationCount >= this._maxBatchMutations) this._pump.wake();
+        return;
     }
-    await this.pumpWriteQueue();
+  }
+
+  /** Wait up to `adaptiveLingerMs` for more writes; `wake()` ends the wait early. */
+  private linger(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        if (this._pump.status === "lingering") this._pump = { status: "committing" };
+        resolve();
+      };
+      const timer = setTimeout(wake, this._adaptiveLingerMs);
+      this._pump = { status: "lingering", wake };
+    });
   }
 
   /**
@@ -688,8 +710,8 @@ export class WorkspaceFanout implements FanoutTarget {
    *   during `adaptiveLingerMs`) coalesce into ONE `commitMultiUserBatch` Sequencer RPC.
    */
   private async pumpWriteQueue(): Promise<void> {
-    if (this._inFlight) return;
-    this._inFlight = true;
+    if (this._pump.status !== "idle") return;
+    this._pump = { status: "committing" };
     try {
       let batchesSentThisBurst = 0;
       while (this._writeQueue.length > 0) {
@@ -700,12 +722,7 @@ export class WorkspaceFanout implements FanoutTarget {
           this._adaptiveLingerMs > 0 &&
           this._queuedMutationCount < this._maxBatchMutations
         ) {
-          await new Promise<void>((resolve) => {
-            this._lingerTimer = setTimeout(() => {
-              this._lingerTimer = null;
-              resolve();
-            }, this._adaptiveLingerMs);
-          });
+          await this.linger();
         }
 
         const pending = this._writeQueue.splice(0, this._writeQueue.length);
@@ -788,7 +805,7 @@ export class WorkspaceFanout implements FanoutTarget {
         }
       }
     } finally {
-      this._inFlight = false;
+      this._pump = { status: "idle" };
     }
   }
 

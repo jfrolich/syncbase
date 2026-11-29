@@ -112,8 +112,24 @@ export class SyncedStore {
   private _unsubPeer?: () => void;
   private _persistTimer: ReturnType<typeof setTimeout> | null = null;
   private _persistQueue: Promise<unknown> = Promise.resolve();
-  private _restoredFromPersistence = false;
-  private _bootstrapped = false;
+  /**
+   * Local snapshot restore: `notRestored --restoreFromPersistence()--> restoring
+   * --snapshot applied--> restored` (`--no usable snapshot | error--> notRestored`).
+   * Concurrent callers share one restore, so pending mutations replay once.
+   */
+  private _restore:
+    | { status: "notRestored" }
+    | { status: "restoring"; promise: Promise<boolean> }
+    | { status: "restored" } = { status: "notRestored" };
+  /**
+   * First server sync: `needed --connect()--> bootstrapping --ok--> done`
+   * (`--error--> needed`, so the next `connect()` retries). Concurrent
+   * `connect()` calls share one bootstrap or delta catch-up.
+   */
+  private _bootstrap:
+    | { status: "needed" }
+    | { status: "bootstrapping"; promise: Promise<void> }
+    | { status: "done" } = { status: "needed" };
   private _batchDepth = 0;
   private _batchQueue: Promise<unknown> = Promise.resolve();
   private _localQueue: Promise<unknown> = Promise.resolve();
@@ -249,17 +265,7 @@ export class SyncedStore {
     this.attachTransportListeners();
 
     try {
-      if (!this._bootstrapped) {
-        const hasCursor =
-          this.engine.headSeq() > 0 || Object.keys(this.partitionSeqs).length > 0;
-        if (hasCursor && this._transport.fetchDelta) {
-          await this.catchUpDeltasOrRebootstrap();
-        } else {
-          await this.fetchInitialBootstrap();
-        }
-        this._bootstrapped = true;
-        this.schedulePersist();
-      }
+      await this.ensureBootstrapped();
 
       const pSeqs = this.partitionSeqs;
       await this._transport.connect({
@@ -285,10 +291,36 @@ export class SyncedStore {
       }
       // If we already restored durable local state, stay usable offline and let
       // transport reconnect automatically when network returns.
-      if (!this._restoredFromPersistence) {
+      if (this._restore.status !== "restored") {
         throw err;
       }
     }
+  }
+
+  private ensureBootstrapped(): Promise<void> {
+    const cur = this._bootstrap;
+    if (cur.status === "done") return Promise.resolve();
+    if (cur.status === "bootstrapping") return cur.promise;
+    const promise = (async () => {
+      const hasCursor =
+        this.engine.headSeq() > 0 || Object.keys(this.partitionSeqs).length > 0;
+      if (hasCursor && this._transport?.fetchDelta) {
+        await this.catchUpDeltasOrRebootstrap();
+      } else {
+        await this.fetchInitialBootstrap();
+      }
+    })().then(
+      () => {
+        this._bootstrap = { status: "done" };
+        this.schedulePersist();
+      },
+      (err: unknown) => {
+        this._bootstrap = { status: "needed" };
+        throw err;
+      },
+    );
+    this._bootstrap = { status: "bootstrapping", promise };
+    return promise;
   }
 
   private async fetchInitialBootstrap(): Promise<void> {
@@ -396,9 +428,27 @@ export class SyncedStore {
 
   /** Restore confirmed rows, hydrated slice markers, and pending offline queue from persistence. */
   async restoreFromPersistence(): Promise<boolean> {
-    if (!this._persistence || this._restoredFromPersistence) return this._restoredFromPersistence;
-    const snap = await this._persistence.load();
-    this._persistenceBackend.set(this._persistence.backendName);
+    const cur = this._restore;
+    if (cur.status === "restored") return true;
+    if (cur.status === "restoring") return cur.promise;
+    if (!this._persistence) return false;
+    const promise = this.applyPersistedSnapshot(this._persistence).then(
+      (restored) => {
+        this._restore = restored ? { status: "restored" } : { status: "notRestored" };
+        return restored;
+      },
+      (err: unknown) => {
+        this._restore = { status: "notRestored" };
+        throw err;
+      },
+    );
+    this._restore = { status: "restoring", promise };
+    return promise;
+  }
+
+  private async applyPersistedSnapshot(persistence: SyncPersistence): Promise<boolean> {
+    const snap = await persistence.load();
+    this._persistenceBackend.set(persistence.backendName);
     if (!snap) return false;
 
     const snapVer = snap.schemaVersion ?? 1;
@@ -414,7 +464,7 @@ export class SyncedStore {
         );
       } else {
         // Incompatible schema version (e.g. downgrade or breaking change without migration): clear stale cache.
-        await this._persistence.clear();
+        await persistence.clear();
         return false;
       }
     }
@@ -438,7 +488,6 @@ export class SyncedStore {
       this.syncAffectedModels(affected);
     }
     this._pendingCount.set(this.engine.pendingMutations().length);
-    this._restoredFromPersistence = true;
     return true;
   }
 

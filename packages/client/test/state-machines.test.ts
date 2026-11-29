@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+  MemoryPersistence,
   Model,
   OpfsWorkerClient,
   OpfsWorkerHost,
   type OpfsWorkerResponse,
   type RustWasmModule,
+  type SyncTransport,
   SyncedStore,
+  WebSocketSyncTransport,
   buildSchemaDescriptor,
   field,
   model,
@@ -90,5 +93,147 @@ describe("explicit client state machines", () => {
     expect(init).toEqual({ id: 1, ok: false, error: "bad schema" });
     const get = await host.handle({ id: 2, type: "get", model: "Note", rowId: "n1" });
     expect(get).toEqual({ id: 2, ok: false, error: "OpfsWorkerHost not initialized" });
+  });
+});
+
+class FakeWebSocket {
+  static readonly OPEN = 1;
+  static instances: FakeWebSocket[] = [];
+  readonly url: string;
+  readyState = 0;
+  binaryType = "blob";
+  sent: unknown[] = [];
+  onopen: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  constructor(url: string) {
+    this.url = url;
+    FakeWebSocket.instances.push(this);
+  }
+  send(data: unknown): void {
+    this.sent.push(data);
+  }
+  close(): void {
+    this.readyState = 3;
+  }
+  // Test helpers driving server-side events.
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+  serverClose(code = 1006): void {
+    this.readyState = 3;
+    this.onclose?.({ code });
+  }
+}
+
+describe("WebSocketSyncTransport socket lifecycle", () => {
+  const params = { clientId: "c", userId: "u", syncGroups: [], lastSeq: 0, subscriptions: [] };
+
+  async function withFakeSockets(fn: () => Promise<void>): Promise<void> {
+    const saved = globalThis.WebSocket;
+    FakeWebSocket.instances = [];
+    (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+    try {
+      await fn();
+    } finally {
+      (globalThis as { WebSocket: unknown }).WebSocket = saved;
+    }
+  }
+
+  test("a superseded socket's close does not reconnect or report disconnected", () =>
+    withFakeSockets(async () => {
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false });
+      const states: string[] = [];
+      t.onConnectionState((s) => states.push(s));
+
+      const c1 = t.connect(params);
+      FakeWebSocket.instances[0]!.open();
+      await c1;
+      const c2 = t.connect(params);
+      FakeWebSocket.instances[1]!.open();
+      await c2;
+      expect(t.socketStatus).toBe("open");
+
+      // The first socket closing late must not schedule a second, parallel reconnect.
+      FakeWebSocket.instances[0]!.serverClose();
+      expect(states.at(-1)).toBe("connected");
+      await new Promise((r) => setTimeout(r, 300));
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(t.socketStatus).toBe("open");
+      t.disconnect();
+      expect(t.socketStatus).toBe("idle");
+      expect(states.at(-1)).toBe("disconnected");
+    }));
+
+  test("close code 4426 blocks reconnects until connect() is called again", () =>
+    withFakeSockets(async () => {
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false });
+      const c1 = t.connect(params);
+      FakeWebSocket.instances[0]!.open();
+      await c1;
+      FakeWebSocket.instances[0]!.serverClose(4426);
+      expect(t.socketStatus).toBe("upgradeBlocked");
+      await new Promise((r) => setTimeout(r, 300));
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      t.disconnect();
+    }));
+
+  test("an unexpected close backs off, then reconnects and reports it", () =>
+    withFakeSockets(async () => {
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false });
+      let reconnects = 0;
+      t.onReconnect(() => reconnects++);
+      const c1 = t.connect(params);
+      FakeWebSocket.instances[0]!.open();
+      await c1;
+      FakeWebSocket.instances[0]!.serverClose();
+      expect(t.socketStatus).toBe("backoff");
+      await new Promise((r) => setTimeout(r, 300));
+      expect(t.socketStatus).toBe("connecting");
+      FakeWebSocket.instances[1]!.open();
+      expect(t.socketStatus).toBe("open");
+      expect(reconnects).toBe(1);
+      t.disconnect();
+    }));
+});
+
+describe("SyncedStore sync lifecycle", () => {
+  test("concurrent connect() calls restore and bootstrap once", async () => {
+    const persistence = new MemoryPersistence();
+    const seed = new SyncedStore({ models: [Note], persistence });
+    const draft = seed.create(Note, { title: "offline draft" }, { id: "n1" });
+    await draft.save();
+    await seed.flushPersistence();
+    seed.dispose();
+
+    let bootstraps = 0;
+    const sent: number[] = [];
+    const transport: SyncTransport = {
+      async connect() {},
+      disconnect() {},
+      async sendMutations(m) {
+        sent.push(m.length);
+      },
+      async updateSubscriptions() {},
+      async fetchBootstrap() {
+        bootstraps++;
+        await new Promise((r) => setTimeout(r, 5));
+        return { rows: [], headSeq: 0 };
+      },
+      async fetchPartial() {
+        return { rows: [], firstSeq: 0 };
+      },
+      sendAwareness() {},
+      onServerBatch: () => () => {},
+      onAwareness: () => () => {},
+    };
+    const store = new SyncedStore({ models: [Note], persistence, transport });
+    await Promise.all([store.connect(), store.connect()]);
+    expect(bootstraps).toBe(1);
+    expect(store.pendingCount).toBe(1);
+    expect(store.get(Note, "n1")?.title).toBe("offline draft");
+    store.dispose();
   });
 });

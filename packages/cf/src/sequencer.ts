@@ -173,9 +173,21 @@ export class WorkspaceSequencer {
   private _dirtyKeys = new Set<string>();
   private _dedup = new Map<string, number>();
   private _nextSegmentNum = 1;
-  private _initialized = false;
-  private _flushInFlight: Promise<SegmentMeta | null> | null = null;
-  private _alarmScheduled = false;
+  /**
+   * `uninitialized --ensureInitialized()--> initializing --ok--> ready`
+   * (`--error--> uninitialized`, so the next call retries). Restoring awaits R2
+   * segment reads, so every caller waits on the same promise instead of
+   * running against a half-restored manifest, WAL and dedup table.
+   */
+  private _init:
+    | { status: "uninitialized" }
+    | { status: "initializing"; promise: Promise<void> }
+    | { status: "ready" } = { status: "uninitialized" };
+  /** At most one L0 flush runs at a time; later callers wait, then flush what is left. */
+  private _flush: { status: "idle" } | { status: "flushing"; promise: Promise<SegmentMeta | null> } =
+    { status: "idle" };
+  /** `alarm` flush mode: `unscheduled --scheduleAlarmFlush()--> scheduled --onAlarm()--> unscheduled`. */
+  private _alarm: "unscheduled" | "scheduled" = "unscheduled";
   private _fanoutQueue: Promise<void> = Promise.resolve();
 
   constructor(options: WorkspaceSequencerOptions) {
@@ -223,9 +235,23 @@ export class WorkspaceSequencer {
 
   /** Initialize DO SQLite tables (idempotent) and restore manifest + hot WAL. */
   async ensureInitialized(): Promise<void> {
-    if (this._initialized) return;
-    this._initialized = true;
+    const cur = this._init;
+    if (cur.status === "ready") return;
+    if (cur.status === "initializing") return cur.promise;
+    const promise = this.restoreFromStorage().then(
+      () => {
+        this._init = { status: "ready" };
+      },
+      (err: unknown) => {
+        this._init = { status: "uninitialized" };
+        throw err;
+      },
+    );
+    this._init = { status: "initializing", promise };
+    return promise;
+  }
 
+  private async restoreFromStorage(): Promise<void> {
     if (this._sql) {
       this._sql.exec(`
         CREATE TABLE IF NOT EXISTS sb_manifest (
@@ -623,33 +649,38 @@ export class WorkspaceSequencer {
 
   /** Handler to call from Cloudflare DO `alarm()` when `flushMode === "alarm"`. */
   async onAlarm(): Promise<SegmentMeta | null> {
-    this._alarmScheduled = false;
+    this._alarm = "unscheduled";
     return this.flushL0ToR2();
   }
 
   /** Await any in-flight background L0 flush and queued background fan-out broadcasts. */
   async waitForBackgroundWork(): Promise<void> {
-    while (this._flushInFlight) {
-      await this._flushInFlight;
+    while (this._flush.status === "flushing") {
+      await this._flush.promise;
     }
     await this._fanoutQueue;
   }
 
   private scheduleBackgroundFlush(): void {
-    if (this._flushInFlight) return;
+    if (this._flush.status === "flushing") return;
     const p = this.flushL0ToR2().catch(() => null);
     this._waitUntil?.(p);
   }
 
   private async scheduleAlarmFlush(): Promise<void> {
-    if (this._alarmScheduled) return;
-    this._alarmScheduled = true;
-    if (this._scheduleAlarm) {
-      await this._scheduleAlarm(Date.now() + this._alarmFlushDelayMs);
-    } else {
+    if (!this._scheduleAlarm) {
       // Fallback when no alarm scheduler is wired: run as background flush.
-      this._alarmScheduled = false;
       this.scheduleBackgroundFlush();
+      return;
+    }
+    if (this._alarm === "scheduled") return;
+    this._alarm = "scheduled";
+    try {
+      await this._scheduleAlarm(Date.now() + this._alarmFlushDelayMs);
+    } catch (err) {
+      // No alarm is pending, so let the next commit try again.
+      this._alarm = "unscheduled";
+      throw err;
     }
   }
 
@@ -746,19 +777,19 @@ export class WorkspaceSequencer {
    * or losing writes.
    */
   async flushL0ToR2(): Promise<SegmentMeta | null> {
-    if (this._flushInFlight) {
-      await this._flushInFlight;
+    // Loop, because several callers can wake from the same flush: the first one
+    // to resume starts the next flush and the others wait for that one in turn.
+    while (this._flush.status === "flushing") {
+      await this._flush.promise.catch(() => null);
       if (this._dirtyKeys.size === 0) return null;
     }
 
-    const run = this.performFlushL0ToR2();
-    this._flushInFlight = run;
+    const promise = this.performFlushL0ToR2();
+    this._flush = { status: "flushing", promise };
     try {
-      return await run;
+      return await promise;
     } finally {
-      if (this._flushInFlight === run) {
-        this._flushInFlight = null;
-      }
+      this._flush = { status: "idle" };
     }
   }
 

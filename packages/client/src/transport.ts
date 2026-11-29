@@ -87,6 +87,27 @@ export interface SyncTransport {
   onUpgradeRequired?(listener: (info: UpgradeRequiredInfo) => void): () => void;
 }
 
+type ConnectParams = Parameters<SyncTransport["connect"]>[0];
+
+/**
+ * WebSocket lifecycle of `WebSocketSyncTransport`:
+ *
+ * ```
+ * idle --connect()--> connecting --open--> open
+ * connecting|open --close/error--> backoff --timer | online--> connecting
+ *                                 (idle when auto-reconnect is off)
+ * any --close 4426 | upgrade_required | HTTP 426--> upgradeBlocked
+ * any --disconnect()--> idle          any --connect()--> connecting
+ * ```
+ * `attempt` counts consecutive failed opens and sets the backoff delay.
+ */
+type SocketState =
+  | { status: "idle" }
+  | { status: "connecting"; ws: WebSocket; attempt: number }
+  | { status: "open"; ws: WebSocket }
+  | { status: "backoff"; timer: ReturnType<typeof setTimeout>; attempt: number }
+  | { status: "upgradeBlocked" };
+
 /**
  * Browser/Edge WebSocket + HTTP R2/Cache transport talking to `@syncbase/cf`.
  *
@@ -100,21 +121,11 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _userId?: string;
   private readonly _useBinary: boolean;
   private readonly _autoReconnect: boolean;
-  private _ws: WebSocket | null = null;
-  private _closedByUser = false;
-  private _upgradeBlocked = false;
+  private _socket: SocketState = { status: "idle" };
   private _schemaVersion = 1;
-  private _reconnectAttempt = 0;
-  private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private _lastConnectParams: {
-    clientId: string;
-    userId: string;
-    syncGroups: string[];
-    lastSeq: number;
-    partitionSeqs?: PartitionCursorMap;
-    subscriptions: number[];
-    schemaVersion?: number;
-  } | null = null;
+  /** Set by `connect()`; reused for every reconnect. */
+  private _lastConnectParams: ConnectParams | null = null;
+  /** Whether any socket ever opened, so later opens report a reconnect. */
   private _hasConnectedOnce = false;
   private _onlineHandler: (() => void) | null = null;
 
@@ -144,17 +155,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     this._autoReconnect = options.autoReconnect ?? true;
   }
 
-  async connect(params: {
-    clientId: string;
-    userId: string;
-    syncGroups: string[];
-    lastSeq: number;
-    partitionSeqs?: PartitionCursorMap;
-    subscriptions: number[];
-    schemaVersion?: number;
-  }): Promise<void> {
-    this._closedByUser = false;
-    this._upgradeBlocked = false;
+  async connect(params: ConnectParams): Promise<void> {
     if (params.schemaVersion !== undefined) {
       this._schemaVersion = params.schemaVersion;
     }
@@ -165,29 +166,29 @@ export class WebSocketSyncTransport implements SyncTransport {
       subscriptions: [...params.subscriptions],
     };
     this.installOnlineListener();
-    await this.openSocket(this._lastConnectParams);
+    // A fresh connect supersedes any socket, pending retry or upgrade block.
+    this.teardownSocket();
+    await this.openSocket(this._lastConnectParams, 0);
+  }
+
+  /** Current socket lifecycle state (for diagnostics and tests). */
+  get socketStatus(): SocketState["status"] {
+    return this._socket.status;
   }
 
   private installOnlineListener(): void {
     if (this._onlineHandler || typeof window === "undefined") return;
     this._onlineHandler = () => {
-      if (!this._closedByUser && (!this._ws || this._ws.readyState !== WebSocket.OPEN)) {
-        this._reconnectAttempt = 0;
-        this.scheduleReconnect(50);
+      // Only a socket waiting out a backoff retries early; an open or opening
+      // socket, a user disconnect or an upgrade block are left alone.
+      if (this._socket.status === "backoff") {
+        this.scheduleReconnect(50, 0);
       }
     };
     window.addEventListener("online", this._onlineHandler);
   }
 
-  private async openSocket(params: {
-    clientId: string;
-    userId: string;
-    syncGroups: string[];
-    lastSeq: number;
-    partitionSeqs?: PartitionCursorMap;
-    subscriptions: number[];
-    schemaVersion?: number;
-  }): Promise<void> {
+  private openSocket(params: ConnectParams, attempt: number): Promise<void> {
     this.emitConn("connecting");
     const wsUrl = this._baseUrl.replace(/^http/, "ws") + "/sync/ws";
     const url = new URL(wsUrl);
@@ -205,14 +206,34 @@ export class WebSocketSyncTransport implements SyncTransport {
       url.searchParams.set("token", this._token);
     }
 
-    await new Promise<void>((resolve, reject) => {
+    return new Promise<void>((resolve, reject) => {
       let settled = false;
-      const ws = new WebSocket(url.toString());
+      const settle = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (err === undefined) resolve();
+        else reject(err);
+      };
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url.toString());
+      } catch (err) {
+        this.socketGone(attempt);
+        settle(err);
+        return;
+      }
       ws.binaryType = "arraybuffer";
-      this._ws = ws;
+      this._socket = { status: "connecting", ws, attempt };
+      // Events from a socket that `connect()`, `disconnect()` or an upgrade
+      // block already replaced must not touch the current state.
+      const isCurrent = () =>
+        (this._socket.status === "connecting" || this._socket.status === "open") &&
+        this._socket.ws === ws;
 
       ws.onopen = () => {
-        this._reconnectAttempt = 0;
+        if (!isCurrent()) return;
+        this._socket = { status: "open", ws };
         const hello = {
           type: "hello",
           clientId: params.clientId,
@@ -227,116 +248,139 @@ export class WebSocketSyncTransport implements SyncTransport {
         this.emitConn("connected");
         const isReconnect = this._hasConnectedOnce;
         this._hasConnectedOnce = true;
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
+        settle();
         if (isReconnect) {
           for (const l of this._reconnectListeners) l();
         }
       };
 
       ws.onerror = (err) => {
-        this.emitConn("disconnected");
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
+        // `onclose` always follows and drives the state change.
+        settle(err);
       };
 
       ws.onclose = (ev) => {
-        this.emitConn("disconnected");
+        settle(new Error(`WebSocket closed (${ev.code})`));
+        if (!isCurrent()) return;
         if (ev.code === 4426) {
-          this._upgradeBlocked = true;
+          this.blockForUpgrade();
+          return;
         }
-        if (
-          !this._closedByUser &&
-          !this._upgradeBlocked &&
-          this._autoReconnect &&
-          this._lastConnectParams
-        ) {
-          const delay = Math.min(5_000, 250 * 2 ** this._reconnectAttempt);
-          this._reconnectAttempt++;
-          this.scheduleReconnect(delay);
-        }
+        this.socketGone(this._socket.status === "connecting" ? attempt : 0);
       };
 
       ws.onmessage = (ev) => {
-        let msg:
-          | { type: "delta"; batch: ServerBatch }
-          | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
-          | { type: "crdtRelay"; frame: CrdtRelayFrame & { update: number[] | Uint8Array } }
-          | { type: "revoke"; removedGroups: string[] }
-          | ({ type: "upgrade_required" } & UpgradeRequiredInfo);
-        if (ev.data instanceof ArrayBuffer) {
-          const u8 = new Uint8Array(ev.data);
-          msg = isSyncbaseBinary(u8)
-            ? decodeWire(u8)
-            : JSON.parse(new TextDecoder().decode(u8), reviveBytes);
-        } else if (ev.data instanceof Uint8Array) {
-          msg = isSyncbaseBinary(ev.data)
-            ? decodeWire(ev.data)
-            : JSON.parse(new TextDecoder().decode(ev.data), reviveBytes);
-        } else {
-          msg = JSON.parse(String(ev.data), reviveBytes);
-        }
-
-        if (msg.type === "delta") {
-          const normalized: ServerBatch = {
-            ...msg.batch,
-            events: msg.batch.events.map((e) => ({
-              ...e,
-              op: normalizeOpBytes(e.op),
-            })),
-          };
-          for (const l of this._batchListeners) l(normalized);
-        } else if (msg.type === "awareness") {
-          const frame: AwarenessFrame = {
-            ...msg.frame,
-            payload:
-              msg.frame.payload instanceof Uint8Array
-                ? msg.frame.payload
-                : new Uint8Array(msg.frame.payload),
-          };
-          for (const l of this._awarenessListeners) l(frame);
-        } else if (msg.type === "crdtRelay") {
-          const frame: CrdtRelayFrame = {
-            ...msg.frame,
-            update:
-              msg.frame.update instanceof Uint8Array
-                ? msg.frame.update
-                : new Uint8Array(msg.frame.update),
-          };
-          for (const l of this._crdtRelayListeners) l(frame);
-        } else if (msg.type === "revoke" && Array.isArray(msg.removedGroups)) {
-          for (const l of this._revokeListeners) l(msg.removedGroups);
-        } else if (msg.type === "upgrade_required") {
-          this._upgradeBlocked = true;
-          const info: UpgradeRequiredInfo = {
-            serverSchemaVersion: msg.serverSchemaVersion,
-            minClientSchemaVersion: msg.minClientSchemaVersion,
-            reason: msg.reason,
-          };
-          for (const l of this._upgradeListeners) l(info);
-        }
+        if (!isCurrent()) return;
+        this.handleMessage(ev);
       };
     });
   }
 
-  private scheduleReconnect(delayMs: number): void {
-    if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
-    this._reconnectTimer = setTimeout(() => {
-      this._reconnectTimer = null;
-      if (this._closedByUser || !this._lastConnectParams) return;
-      void this.openSocket(this._lastConnectParams).catch(() => {
-        // onclose / onerror drives subsequent backoff
-        if (!this._closedByUser && this._autoReconnect) {
-          const nextDelay = Math.min(5_000, 250 * 2 ** this._reconnectAttempt);
-          this._reconnectAttempt++;
-          this.scheduleReconnect(nextDelay);
-        }
-      });
+  private handleMessage(ev: MessageEvent): void {
+    let msg:
+      | { type: "delta"; batch: ServerBatch }
+      | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
+      | { type: "crdtRelay"; frame: CrdtRelayFrame & { update: number[] | Uint8Array } }
+      | { type: "revoke"; removedGroups: string[] }
+      | ({ type: "upgrade_required" } & UpgradeRequiredInfo);
+    if (ev.data instanceof ArrayBuffer) {
+      const u8 = new Uint8Array(ev.data);
+      msg = isSyncbaseBinary(u8)
+        ? decodeWire(u8)
+        : JSON.parse(new TextDecoder().decode(u8), reviveBytes);
+    } else if (ev.data instanceof Uint8Array) {
+      msg = isSyncbaseBinary(ev.data)
+        ? decodeWire(ev.data)
+        : JSON.parse(new TextDecoder().decode(ev.data), reviveBytes);
+    } else {
+      msg = JSON.parse(String(ev.data), reviveBytes);
+    }
+
+    if (msg.type === "delta") {
+      const normalized: ServerBatch = {
+        ...msg.batch,
+        events: msg.batch.events.map((e) => ({
+          ...e,
+          op: normalizeOpBytes(e.op),
+        })),
+      };
+      for (const l of this._batchListeners) l(normalized);
+    } else if (msg.type === "awareness") {
+      const frame: AwarenessFrame = {
+        ...msg.frame,
+        payload:
+          msg.frame.payload instanceof Uint8Array
+            ? msg.frame.payload
+            : new Uint8Array(msg.frame.payload),
+      };
+      for (const l of this._awarenessListeners) l(frame);
+    } else if (msg.type === "crdtRelay") {
+      const frame: CrdtRelayFrame = {
+        ...msg.frame,
+        update:
+          msg.frame.update instanceof Uint8Array
+            ? msg.frame.update
+            : new Uint8Array(msg.frame.update),
+      };
+      for (const l of this._crdtRelayListeners) l(frame);
+    } else if (msg.type === "revoke" && Array.isArray(msg.removedGroups)) {
+      for (const l of this._revokeListeners) l(msg.removedGroups);
+    } else if (msg.type === "upgrade_required") {
+      const info: UpgradeRequiredInfo = {
+        serverSchemaVersion: msg.serverSchemaVersion,
+        minClientSchemaVersion: msg.minClientSchemaVersion,
+        reason: msg.reason,
+      };
+      this.blockForUpgrade();
+      for (const l of this._upgradeListeners) l(info);
+    }
+  }
+
+  /** The current socket closed or failed: back off and retry, or go idle. */
+  private socketGone(attempt: number): void {
+    this.emitConn("disconnected");
+    if (this._autoReconnect && this._lastConnectParams) {
+      this.scheduleReconnect(Math.min(5_000, 250 * 2 ** attempt), attempt + 1);
+    } else {
+      this._socket = { status: "idle" };
+    }
+  }
+
+  private scheduleReconnect(delayMs: number, attempt: number): void {
+    if (this._socket.status === "backoff") clearTimeout(this._socket.timer);
+    const timer = setTimeout(() => {
+      if (this._socket.status !== "backoff" || this._socket.timer !== timer) return;
+      const params = this._lastConnectParams;
+      if (!params) {
+        this._socket = { status: "idle" };
+        return;
+      }
+      // Failures land in `onclose`/`socketGone`, which schedules the next retry.
+      void this.openSocket(params, attempt).catch(() => {});
     }, delayMs);
+    this._socket = { status: "backoff", timer, attempt };
+  }
+
+  /** The server requires a newer client schema: stop and never auto-reconnect. */
+  private blockForUpgrade(): void {
+    const wasLive = this._socket.status === "connecting" || this._socket.status === "open";
+    this.teardownSocket();
+    this._socket = { status: "upgradeBlocked" };
+    if (wasLive) this.emitConn("disconnected");
+  }
+
+  /** Drop the current socket or retry timer and return to `idle`. */
+  private teardownSocket(): void {
+    const cur = this._socket;
+    this._socket = { status: "idle" };
+    if (cur.status === "backoff") clearTimeout(cur.timer);
+    if (cur.status === "connecting" || cur.status === "open") cur.ws.close();
+  }
+
+  private openWs(): WebSocket | null {
+    return this._socket.status === "open" && this._socket.ws.readyState === WebSocket.OPEN
+      ? this._socket.ws
+      : null;
   }
 
   private sendFrame(ws: WebSocket, payload: unknown): void {
@@ -348,25 +392,22 @@ export class WebSocketSyncTransport implements SyncTransport {
   }
 
   disconnect(): void {
-    this._closedByUser = true;
-    if (this._reconnectTimer) {
-      clearTimeout(this._reconnectTimer);
-      this._reconnectTimer = null;
-    }
+    const wasLive = this._socket.status === "connecting" || this._socket.status === "open";
+    this.teardownSocket();
     if (this._onlineHandler && typeof window !== "undefined") {
       window.removeEventListener("online", this._onlineHandler);
       this._onlineHandler = null;
     }
-    this._ws?.close();
-    this._ws = null;
+    if (wasLive) this.emitConn("disconnected");
   }
 
   async sendMutations(mutations: PendingMutation[]): Promise<void> {
-    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
+    const ws = this.openWs();
+    if (!ws) return;
     if (this._useBinary) {
-      this._ws.send(encodeWire({ type: "mutate", mutations }));
+      ws.send(encodeWire({ type: "mutate", mutations }));
     } else {
-      this._ws.send(JSON.stringify({ type: "mutate", mutations: serializeMutations(mutations) }));
+      ws.send(JSON.stringify({ type: "mutate", mutations: serializeMutations(mutations) }));
     }
   }
 
@@ -374,8 +415,9 @@ export class WebSocketSyncTransport implements SyncTransport {
     if (this._lastConnectParams) {
       this._lastConnectParams.subscriptions = [...subscriptions];
     }
-    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
-    this.sendFrame(this._ws, { type: "subscribe", subscriptions });
+    const ws = this.openWs();
+    if (!ws) return;
+    this.sendFrame(ws, { type: "subscribe", subscriptions });
   }
 
   async fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult> {
@@ -432,11 +474,12 @@ export class WebSocketSyncTransport implements SyncTransport {
   }
 
   sendAwareness(frame: AwarenessFrame): void {
-    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
+    const ws = this.openWs();
+    if (!ws) return;
     if (this._useBinary) {
-      this._ws.send(encodeWire({ type: "awareness", frame }));
+      ws.send(encodeWire({ type: "awareness", frame }));
     } else {
-      this._ws.send(
+      ws.send(
         JSON.stringify({
           type: "awareness",
           frame: { ...frame, payload: Array.from(frame.payload) },
@@ -498,7 +541,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         minClientSchemaVersion: body.minClientSchemaVersion ?? 0,
         reason: body.reason ?? `Client schema version is no longer supported`,
       };
-      this._upgradeBlocked = true;
+      this.blockForUpgrade();
       for (const l of this._upgradeListeners) l(info);
       throw new UpgradeRequiredError(info);
     }
