@@ -1,4 +1,11 @@
-import type { MutationOp, PendingMutation, RowKey, RowState, ScalarValue } from "./types.ts";
+import {
+  type MutationOp,
+  type PendingMutation,
+  type RowKey,
+  type RowState,
+  type ScalarValue,
+  isRowDeleted,
+} from "./types.ts";
 
 export type DeclarativeCastKind = "string" | "int" | "float" | "bool";
 
@@ -51,14 +58,7 @@ export function defineMigration(migration: SchemaMigration): SchemaMigration {
   return migration;
 }
 
-function isRowDeleted(row: RowState): boolean {
-  if (row.deletedAt === null) return false;
-  let maxFieldSeq = 0;
-  for (const f of Object.values(row.fields)) {
-    if (f.seq > maxFieldSeq) maxFieldSeq = f.seq;
-  }
-  return row.deletedAt >= maxFieldSeq;
-}
+
 
 function castScalarValue(v: ScalarValue, toKind: DeclarativeCastKind): ScalarValue {
   if (v === null || v === undefined) return null;
@@ -131,6 +131,8 @@ function applyDeclarativeStepsToRow(
   const row: RowState = {
     fields: { ...initialRow.fields },
     deletedAt: initialRow.deletedAt,
+    recreatedSeq: initialRow.recreatedSeq ?? 0,
+    syncGroupsSeq: initialRow.syncGroupsSeq ?? 0,
     syncGroups: [...initialRow.syncGroups],
     updatedSeq: initialRow.updatedSeq,
   };
@@ -207,6 +209,20 @@ function applyDeclarativeStepsToOp(
   steps: readonly DeclarativeMigrationStep[],
   initialOp: MutationOp,
 ): MutationOp | null {
+  if (initialOp.op === "batch") {
+    let model = initialOp.model;
+    for (const step of steps) {
+      if (step.kind === "renameModel" && model === step.from) model = step.to;
+      else if (step.kind === "dropModel" && model === step.model) return null;
+    }
+    const migratedOps: MutationOp[] = [];
+    for (const inner of initialOp.ops) {
+      const m = applyDeclarativeStepsToOp(steps, inner);
+      if (m) migratedOps.push(m);
+    }
+    if (migratedOps.length === 0) return null;
+    return { ...initialOp, model, ops: migratedOps };
+  }
   let op: MutationOp =
     initialOp.op === "put" || initialOp.op === "patch"
       ? { ...initialOp, fields: { ...initialOp.fields } }

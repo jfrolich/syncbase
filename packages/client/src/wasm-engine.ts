@@ -29,6 +29,12 @@ export interface RustWasmEngineInstance {
   compactAll(tombstoneWatermark: bigint): string | undefined;
   get(model: string, id: string): string | undefined;
   getConfirmed?(model: string, id: string): string | undefined;
+  getRawConfirmed?(model: string, id: string): string | undefined;
+  exportConfirmedRows?(includeTombstones?: boolean | null): string;
+  purgeUnauthorizedRows?(allowedGroupsJson: string): string;
+  evictRows?(keysJson: string): string;
+  resetConfirmedState?(): string;
+  pendingMutations?(): string;
   scanModel(model: string, filterJson?: string | null): string;
   scanIndex(model: string, indexName: string, keyValue: string, filterJson?: string | null): string;
   scanRange?(
@@ -89,10 +95,19 @@ export interface RustRowStateJson {
       seq: number;
       value:
         | { kind: "Scalar"; data: RustValueJson }
-        | { kind: "Crdt"; data: { checkpoint: number[]; updates: Array<[number, number[]]> } };
+        | {
+            kind: "Crdt";
+            data: {
+              checkpoint: number[];
+              checkpoint_covered_seq?: number;
+              updates: Array<[number, number[]]>;
+            };
+          };
     }
   >;
   deleted_at: number | null;
+  recreated_seq?: number;
+  sync_groups_seq?: number;
   sync_groups: string[];
   updated_seq: number;
 }
@@ -139,6 +154,7 @@ export function rowStateToRustJson(row: RowState): RustRowStateJson {
           kind: "Crdt",
           data: {
             checkpoint: Array.from(entry.value.checkpoint),
+            checkpoint_covered_seq: entry.value.checkpointCoveredSeq ?? 0,
             updates: entry.value.updates.map((u) => [u.seq, Array.from(u.bytes)]),
           },
         },
@@ -148,6 +164,8 @@ export function rowStateToRustJson(row: RowState): RustRowStateJson {
   return {
     fields,
     deleted_at: row.deletedAt,
+    recreated_seq: row.recreatedSeq ?? 0,
+    sync_groups_seq: row.syncGroupsSeq ?? 0,
     sync_groups: [...row.syncGroups],
     updated_seq: row.updatedSeq,
   };
@@ -165,6 +183,7 @@ export function rustJsonToRowState(raw: RustRowStateJson): RowState {
     } else {
       const crdt: CrdtFieldState = {
         checkpoint: new Uint8Array(entry.value.data.checkpoint),
+        checkpointCoveredSeq: entry.value.data.checkpoint_covered_seq ?? 0,
         updates: entry.value.data.updates.map(([seq, bytes]) => ({
           seq,
           bytes: new Uint8Array(bytes),
@@ -176,6 +195,8 @@ export function rustJsonToRowState(raw: RustRowStateJson): RowState {
   return {
     fields,
     deletedAt: raw.deleted_at,
+    recreatedSeq: raw.recreated_seq ?? 0,
+    syncGroupsSeq: raw.sync_groups_seq ?? 0,
     syncGroups: [...raw.sync_groups],
     updatedSeq: raw.updated_seq,
   };
@@ -237,6 +258,14 @@ export function opToRustJson(op: MutationOp): Record<string, unknown> {
         payload: scalarToRustValue(op.payload as ScalarValue),
         sync_groups: op.syncGroups ?? null,
       };
+    case "batch":
+      return {
+        op: "batch",
+        model: op.model,
+        id: op.id,
+        ops: op.ops.map(opToRustJson),
+        sync_groups: op.syncGroups ?? null,
+      };
   }
 }
 
@@ -253,6 +282,10 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   private readonly _partitionSeqs = new Map<string, number>();
   private readonly _appliedPartitionSeqs = new Set<string>();
   private _loadedSubs = new Set<number>();
+  private readonly _loadedPartialSlices = new Map<
+    number,
+    { model: string; indexName: string; keyValue: string }
+  >();
   private _nextLocalSeq = 1;
 
   constructor(wasmModule: RustWasmModule, schema: SchemaDescriptor) {
@@ -284,7 +317,12 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   markPartialLoaded(model: string, indexName: string, keyValue: string): number {
     const h = this._wasm.markPartialLoaded(model, indexName, keyValue);
     this._loadedSubs.add(h);
+    this._loadedPartialSlices.set(h, { model, indexName, keyValue });
     return h;
+  }
+
+  loadedPartialSlices(): Array<{ model: string; indexName: string; keyValue: string }> {
+    return Array.from(this._loadedPartialSlices.values());
   }
 
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean {
@@ -324,6 +362,9 @@ export class WasmLocalEngine implements LocalEngineAdapter {
       seq: number;
       clientEventId: string | null;
       op: Record<string, unknown>;
+      syncGroups?: string[];
+      coalescedClientEventIds?: string[];
+      partitionId?: string;
     }> = [];
 
     let nextRustSeq = this.headSeq() + 1;
@@ -362,6 +403,9 @@ export class WasmLocalEngine implements LocalEngineAdapter {
               ? `${ev.clientEventId}#${i}`
               : ev.clientEventId,
           op: opToRustJson(expanded[i]!),
+          ...(ev.syncGroups ? { syncGroups: ev.syncGroups } : {}),
+          ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
+          ...(partitionId ? { partitionId } : {}),
         });
       }
     }
@@ -444,6 +488,52 @@ export class WasmLocalEngine implements LocalEngineAdapter {
     const json = this._wasm.getConfirmed(model, id);
     if (!json) return null;
     return rustJsonToRowState(JSON.parse(json) as RustRowStateJson);
+  }
+
+  getRawConfirmed(model: string, id: string): RowState | null {
+    if (!this._wasm.getRawConfirmed) {
+      return this.getConfirmed(model, id);
+    }
+    const json = this._wasm.getRawConfirmed(model, id);
+    if (!json) return null;
+    return rustJsonToRowState(JSON.parse(json) as RustRowStateJson);
+  }
+
+  exportConfirmedRows(includeTombstones = false): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.exportConfirmedRows) {
+      throw new Error("WasmEngine bundle does not export exportConfirmedRows");
+    }
+    const pairs = JSON.parse(
+      this._wasm.exportConfirmedRows(includeTombstones),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  purgeUnauthorizedRows(allowedSyncGroups: ReadonlySet<string>): AffectedRow[] {
+    if (!this._wasm.purgeUnauthorizedRows) {
+      throw new Error("WasmEngine bundle does not export purgeUnauthorizedRows");
+    }
+    return JSON.parse(
+      this._wasm.purgeUnauthorizedRows(JSON.stringify(Array.from(allowedSyncGroups))),
+    ) as AffectedRow[];
+  }
+
+  evictRows(keys: RowKey[]): AffectedRow[] {
+    if (!this._wasm.evictRows) {
+      throw new Error("WasmEngine bundle does not export evictRows");
+    }
+    return JSON.parse(this._wasm.evictRows(JSON.stringify(keys))) as AffectedRow[];
+  }
+
+  resetConfirmedState(): AffectedRow[] {
+    if (!this._wasm.resetConfirmedState) {
+      throw new Error("WasmEngine bundle does not export resetConfirmedState");
+    }
+    this._partitionSeqs.clear();
+    this._appliedPartitionSeqs.clear();
+    this._loadedSubs.clear();
+    this._loadedPartialSlices.clear();
+    return JSON.parse(this._wasm.resetConfirmedState()) as AffectedRow[];
   }
 
   scanModel(model: string): Array<{ key: RowKey; row: RowState }> {

@@ -5,17 +5,18 @@ import {
   type RowState,
   type SchemaDescriptor,
   type SchemaMigration,
+  isRowDeleted,
+  mergeRowStates,
   toMigrationRegistry,
 } from "@syncbase/client";
 import {
-  JsonFallbackSegmentCodec,
   type R2BucketLike,
   type SegmentCodec,
   type SegmentMeta,
   type WorkspaceManifest,
 } from "./bindings.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
-import { isRangeReadableCodec } from "./wasm-codec.ts";
+import { isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
 
 /**
  * Out-of-band R2 segment compactor with optional forward schema migration &
@@ -42,7 +43,7 @@ export async function compactWorkspaceR2(params: {
   /** Forward schema migrations to upgrade outdated segments during compaction. */
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
 }): Promise<SegmentMeta | null> {
-  const codec = params.codec ?? JsonFallbackSegmentCodec;
+  const codec = params.codec ?? (await resolveDefaultSegmentCodec());
   const manifest = params.sequencer.manifest;
   if (manifest.segments.length === 0) {
     return null;
@@ -133,7 +134,7 @@ export async function compactWorkspaceR2(params: {
 
     const liveRows: Array<{ key: RowKey; row: RowState }> = [];
     for (const item of merged.values()) {
-      if (item.row.deletedAt !== null && item.row.deletedAt <= watermark) {
+      if (isRowDeleted(item.row) && item.row.deletedAt !== null && item.row.deletedAt <= watermark) {
         continue;
       }
       liveRows.push(item);
@@ -202,19 +203,26 @@ export interface EdgeSegmentReaderOptions {
  */
 export class EdgeSegmentReader {
   private readonly _r2: R2BucketLike;
-  private readonly _codec: SegmentCodec;
+  private _codec?: SegmentCodec;
   private readonly _schemaVersion: number;
   private readonly _migrations: MigrationRegistry;
 
   constructor(
     r2: R2BucketLike,
-    codec: SegmentCodec = JsonFallbackSegmentCodec,
+    codec?: SegmentCodec,
     options?: EdgeSegmentReaderOptions,
   ) {
     this._r2 = r2;
     this._codec = codec;
     this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
     this._migrations = toMigrationRegistry(options?.migrations);
+  }
+
+  private async getCodec(): Promise<SegmentCodec> {
+    if (!this._codec) {
+      this._codec = await resolveDefaultSegmentCodec();
+    }
+    return this._codec;
   }
 
   async readManifest(workspaceId: string): Promise<WorkspaceManifest | null> {
@@ -229,6 +237,7 @@ export class EdgeSegmentReader {
     syncGroups: string[],
     hotRows: Array<{ key: RowKey; row: RowState }> = [],
   ): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; schemaVersion: number }> {
+    const codec = await this.getCodec();
     const allowed = new Set(syncGroups);
     const manifest = await this.readManifest(workspaceId);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
@@ -256,7 +265,7 @@ export class EdgeSegmentReader {
         );
         if (!obj) continue;
         const bytes = new Uint8Array(await obj.arrayBuffer());
-        let rows = this._codec.readRows(bytes);
+        let rows = codec.readRows(bytes);
         if (needsMigration) {
           rows = this._migrations.migrateRows(rows, segVer, this._schemaVersion);
         }
@@ -286,7 +295,7 @@ export class EdgeSegmentReader {
       merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => r.row.deletedAt === null);
+    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
     return { rows, headSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }
 
@@ -299,6 +308,7 @@ export class EdgeSegmentReader {
     syncGroups: string[];
     hotRows?: Array<{ key: RowKey; row: RowState }>;
   }): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; firstSeq: number; schemaVersion: number }> {
+    const codec = await this.getCodec();
     const allowed = new Set(params.syncGroups);
     const manifest = await this.readManifest(params.workspaceId);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
@@ -321,15 +331,15 @@ export class EdgeSegmentReader {
           if (!obj) continue;
           const bytes = new Uint8Array(await obj.arrayBuffer());
           const migrated = this._migrations.migrateRows(
-            this._codec.readRows(bytes),
+            codec.readRows(bytes),
             segVer,
             this._schemaVersion,
           );
           items = migrated.filter((item) =>
             matchesPartialPredicate(item, params.model, params.indexName, params.keyValue),
           );
-        } else if (isRangeReadableCodec(this._codec)) {
-          items = await this._codec.queryIndexRange(
+        } else if (isRangeReadableCodec(codec)) {
+          items = await codec.queryIndexRange(
             this._r2,
             r2Key,
             params.model,
@@ -340,7 +350,7 @@ export class EdgeSegmentReader {
           const obj = await this._r2.get(r2Key);
           if (!obj) continue;
           const bytes = new Uint8Array(await obj.arrayBuffer());
-          items = this._codec.queryIndex(
+          items = codec.queryIndex(
             bytes,
             params.model,
             params.indexName,
@@ -374,7 +384,7 @@ export class EdgeSegmentReader {
       merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => r.row.deletedAt === null);
+    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
     return { rows, firstSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }
 }
@@ -397,45 +407,4 @@ function matchesPartialPredicate(
   return String(entry.value) === keyValue;
 }
 
-function mergeRowStates(a: RowState, b: RowState): RowState {
-  const bNewer = b.updatedSeq >= a.updatedSeq;
-  const fields: RowState["fields"] = { ...a.fields };
-  for (const [k, bEntry] of Object.entries(b.fields)) {
-    const aEntry = fields[k];
-    if (!aEntry) {
-      fields[k] = bEntry;
-    } else if (aEntry.kind === "crdt" && bEntry.kind === "crdt") {
-      const updates = [...aEntry.value.updates, ...bEntry.value.updates].sort(
-        (x, y) => x.seq - y.seq,
-      );
-      fields[k] = {
-        seq: Math.max(aEntry.seq, bEntry.seq),
-        kind: "crdt",
-        value: {
-          checkpoint:
-            bEntry.value.checkpoint.length > 0
-              ? bEntry.value.checkpoint
-              : aEntry.value.checkpoint,
-          updates,
-        },
-      };
-    } else if (bEntry.seq >= aEntry.seq) {
-      fields[k] = bEntry;
-    }
-  }
-  const deletedAt =
-    a.deletedAt === null
-      ? b.deletedAt
-      : b.deletedAt === null
-        ? a.deletedAt
-        : Math.max(a.deletedAt, b.deletedAt);
-  return {
-    fields,
-    deletedAt,
-    syncGroups:
-      (b.syncGroups.length > 0 && bNewer) || a.syncGroups.length === 0
-        ? [...b.syncGroups]
-        : [...a.syncGroups],
-    updatedSeq: Math.max(a.updatedSeq, b.updatedSeq),
-  };
-}
+

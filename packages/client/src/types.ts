@@ -47,6 +47,8 @@ export type ScalarValue =
 
 export interface CrdtFieldState {
   checkpoint: Uint8Array;
+  /** Highest event seq folded into `checkpoint` (0 when no checkpoint covers updates). */
+  checkpointCoveredSeq?: number;
   updates: Array<{ seq: number; bytes: Uint8Array }>;
 }
 
@@ -62,8 +64,21 @@ export interface RowKey {
 export interface RowState {
   fields: Record<string, FieldEntry>;
   deletedAt: number | null;
+  /** Highest `Put` sequence number; only a `Put` newer than `deletedAt` resurrects a tombstone. */
+  recreatedSeq?: number;
+  /** Highest sequence number that updated `syncGroups` (for associative LWW merging). */
+  syncGroupsSeq?: number;
   syncGroups: string[];
   updatedSeq: number;
+}
+
+/**
+ * Put-only resurrection tombstone predicate matching Rust `syncbase_core::RowState::is_deleted`.
+ * A row is deleted iff `deletedAt !== null && deletedAt >= (recreatedSeq ?? 0)`.
+ */
+export function isRowDeleted(row: RowState): boolean {
+  if (row.deletedAt === null) return false;
+  return row.deletedAt >= (row.recreatedSeq ?? 0);
 }
 
 export type MutationOp =
@@ -110,6 +125,13 @@ export type MutationOp =
       id: string;
       payload: unknown;
       syncGroups?: string[];
+    }
+  | {
+      op: "batch";
+      model: string;
+      id: string;
+      ops: MutationOp[];
+      syncGroups?: string[];
     };
 
 /** Per-partition sequence cursor map (vector clock) for sharded workspace sequencers. */
@@ -119,6 +141,8 @@ export interface CommittedEvent {
   seq: number;
   clientEventId: string | null;
   op: MutationOp;
+  /** Effective row sync groups after applying `op` (used for Fan-out & delta auth filtering). */
+  syncGroups?: string[];
   /** Optional owning partition ID when a workspace uses partitioned sequencers. */
   partitionId?: string;
   /** Additional clientEventIds merged into this event (e.g. by Fan-out CRDT coalescing). */
@@ -142,6 +166,10 @@ export interface ServerBatch {
   events: CommittedEvent[];
   rejected: RejectedEvent[];
   headSeq: number;
+  /** Previous sequence number sent on this client stream (for dropped-frame gap detection). */
+  prevSeq?: number;
+  /** Previous per-partition cursors sent on this client stream (for partitioned gap detection). */
+  prevPartitionSeqs?: PartitionCursorMap;
   /** Optional owning partition ID when this batch originates from a single partition sequencer. */
   partitionId?: string;
   /** Updated per-partition cursors when a workspace runs partitioned sequencers. */

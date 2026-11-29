@@ -9,16 +9,17 @@ import {
   type ScalarValue,
   type ServerBatch,
   generateId,
+  isRowDeleted,
+  mergeRowStates,
 } from "@syncbase/client";
 import {
-  JsonFallbackSegmentCodec,
   type R2BucketLike,
   type SegmentCodec,
   type SegmentMeta,
   type WorkspaceManifest,
 } from "./bindings.ts";
 import type { CommitBatchEntry, WorkspaceSequencer } from "./sequencer.ts";
-import { isRangeReadableCodec } from "./wasm-codec.ts";
+import { isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
 
 /**
  * Strategy mapping mutations and users to owning workspace partition IDs.
@@ -381,7 +382,7 @@ export class PartitionedWorkspaceSequencer {
       row = hot.find((r) => r.key.id === params.id)?.row ?? null;
     }
 
-    if (!row || row.deletedAt !== null) {
+    if (!row || isRowDeleted(row)) {
       throw new Error(
         `Cannot move ${params.model}(${params.id}): row not found in partition '${params.fromPartition}'`,
       );
@@ -505,11 +506,18 @@ export class PartitionedWorkspaceSequencer {
  */
 export class PartitionedEdgeSegmentReader {
   private readonly _r2: R2BucketLike;
-  private readonly _codec: SegmentCodec;
+  private _codec?: SegmentCodec;
 
-  constructor(r2: R2BucketLike, codec: SegmentCodec = JsonFallbackSegmentCodec) {
+  constructor(r2: R2BucketLike, codec?: SegmentCodec) {
     this._r2 = r2;
     this._codec = codec;
+  }
+
+  private async getCodec(): Promise<SegmentCodec> {
+    if (!this._codec) {
+      this._codec = await resolveDefaultSegmentCodec();
+    }
+    return this._codec;
   }
 
   partitionPrefix(workspaceId: string, partitionId: string): string {
@@ -537,6 +545,7 @@ export class PartitionedEdgeSegmentReader {
     headSeq: number;
     partitionSeqs: PartitionCursorMap;
   }> {
+    const codec = await this.getCodec();
     const allowed = new Set(syncGroups);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
     const partitionSeqs: PartitionCursorMap = {};
@@ -561,7 +570,7 @@ export class PartitionedEdgeSegmentReader {
             const obj = await this._r2.get(`${prefix}/segments/${seg.id}.sbseg`);
             if (!obj) continue;
             const bytes = new Uint8Array(await obj.arrayBuffer());
-            for (const item of this._codec.readRows(bytes)) {
+            for (const item of codec.readRows(bytes)) {
               if (
                 item.row.syncGroups.length > 0 &&
                 !item.row.syncGroups.some((g) => allowed.has(g))
@@ -583,7 +592,7 @@ export class PartitionedEdgeSegmentReader {
       for (const item of rows) {
         const k = `${item.key.model}\x1f${item.key.id}`;
         const prev = merged.get(k);
-        merged.set(k, prev ? { key: item.key, row: mergePartitionedRows(prev.row, item.row) } : item);
+        merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
       }
     }
 
@@ -596,10 +605,10 @@ export class PartitionedEdgeSegmentReader {
       }
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
-      merged.set(k, prev ? { key: item.key, row: mergePartitionedRows(prev.row, item.row) } : item);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => r.row.deletedAt === null);
+    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
     return { rows, headSeq: maxHeadSeq, partitionSeqs };
   }
 
@@ -616,6 +625,7 @@ export class PartitionedEdgeSegmentReader {
     firstSeq: number;
     partitionSeqs: PartitionCursorMap;
   }> {
+    const codec = await this.getCodec();
     const allowed = new Set(params.syncGroups);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
     const partitionSeqs: PartitionCursorMap = {};
@@ -633,8 +643,8 @@ export class PartitionedEdgeSegmentReader {
           for (const seg of ordered) {
             const r2Key = `${prefix}/segments/${seg.id}.sbseg`;
             let found: Array<{ key: RowKey; row: RowState }>;
-            if (isRangeReadableCodec(this._codec)) {
-              found = await this._codec.queryIndexRange(
+            if (isRangeReadableCodec(codec)) {
+              found = await codec.queryIndexRange(
                 this._r2,
                 r2Key,
                 params.model,
@@ -645,7 +655,7 @@ export class PartitionedEdgeSegmentReader {
               const obj = await this._r2.get(r2Key);
               if (!obj) continue;
               const bytes = new Uint8Array(await obj.arrayBuffer());
-              found = this._codec.queryIndex(
+              found = codec.queryIndex(
                 bytes,
                 params.model,
                 params.indexName,
@@ -674,7 +684,7 @@ export class PartitionedEdgeSegmentReader {
       for (const item of items) {
         const k = `${item.key.model}\x1f${item.key.id}`;
         const prev = merged.get(k);
-        merged.set(k, prev ? { key: item.key, row: mergePartitionedRows(prev.row, item.row) } : item);
+        merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
       }
     }
 
@@ -694,55 +704,12 @@ export class PartitionedEdgeSegmentReader {
       }
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
-      merged.set(k, prev ? { key: item.key, row: mergePartitionedRows(prev.row, item.row) } : item);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => r.row.deletedAt === null);
+    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
     return { rows, firstSeq: maxHeadSeq, partitionSeqs };
   }
-}
-
-function mergePartitionedRows(a: RowState, b: RowState): RowState {
-  const bNewer = b.updatedSeq >= a.updatedSeq;
-  const fields: RowState["fields"] = { ...a.fields };
-  for (const [k, bEntry] of Object.entries(b.fields)) {
-    const aEntry = fields[k];
-    if (!aEntry) {
-      fields[k] = bEntry;
-    } else if (aEntry.kind === "crdt" && bEntry.kind === "crdt") {
-      const updates = [...aEntry.value.updates, ...bEntry.value.updates].sort(
-        (x, y) => x.seq - y.seq,
-      );
-      fields[k] = {
-        seq: Math.max(aEntry.seq, bEntry.seq),
-        kind: "crdt",
-        value: {
-          checkpoint:
-            bEntry.value.checkpoint.length > 0
-              ? bEntry.value.checkpoint
-              : aEntry.value.checkpoint,
-          updates,
-        },
-      };
-    } else if (bEntry.seq >= aEntry.seq) {
-      fields[k] = bEntry;
-    }
-  }
-  const deletedAt =
-    a.deletedAt === null
-      ? b.deletedAt
-      : b.deletedAt === null
-        ? a.deletedAt
-        : Math.max(a.deletedAt, b.deletedAt);
-  return {
-    fields,
-    deletedAt,
-    syncGroups:
-      (b.syncGroups.length > 0 && bNewer) || a.syncGroups.length === 0
-        ? [...b.syncGroups]
-        : [...a.syncGroups],
-    updatedSeq: Math.max(a.updatedSeq, b.updatedSeq),
-  };
 }
 
 /** Convenience helper for compacting one partition's R2 segments using `compactWorkspaceR2`. */

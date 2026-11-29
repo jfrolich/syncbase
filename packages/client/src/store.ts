@@ -33,6 +33,7 @@ import {
   type CrdtRelayFrame,
   type MutationOp,
   type PartitionCursorMap,
+  type RowKey,
   type RowState,
   type ScalarValue,
   type SchemaDescriptor,
@@ -212,6 +213,13 @@ export class SyncedStore {
         }),
       );
     }
+    if (this._transport.onEvict) {
+      this._unsubTransport.push(
+        this._transport.onEvict((keys) => {
+          this.evictRows(keys);
+        }),
+      );
+    }
     if (this._transport.onUpgradeRequired) {
       this._unsubTransport.push(
         this._transport.onUpgradeRequired((info) => {
@@ -339,7 +347,7 @@ export class SyncedStore {
     }
   }
 
-  private async catchUpDeltasOrRebootstrap(): Promise<void> {
+  private async catchUpDeltasOrRebootstrap(inline = false): Promise<void> {
     if (!this._transport?.fetchDelta) return;
     let cursor = this.engine.headSeq();
     let pSeqs = this.partitionSeqs;
@@ -362,7 +370,11 @@ export class SyncedStore {
         delta.partitionSeqs && Object.keys(delta.partitionSeqs).length > 0,
       );
       if (delta.events.length > 0 || delta.headSeq > cursor || hasNewPartitionSeqs) {
-        await this.applyServerBatch(delta);
+        if (inline) {
+          await this.applyServerBatchImmediate(delta);
+        } else {
+          await this.applyServerBatch(delta);
+        }
       }
       if (!delta.hasMore || delta.events.length === 0) break;
       cursor = delta.events[delta.events.length - 1]!.seq;
@@ -424,6 +436,20 @@ export class SyncedStore {
   revokeSyncGroups(removedGroups: string[]): number {
     const removed = new Set(removedGroups);
     return this.setSyncGroups(this._syncGroups.filter((g) => !removed.has(g)));
+  }
+
+  /** Evict specific rows locally (e.g. when a row's syncGroups moved out of this client's access). */
+  evictRows(keys: RowKey[]): number {
+    if (keys.length === 0) return 0;
+    const evicted = this.engine.evictRows ? this.engine.evictRows(keys) : [];
+    if (evicted.length > 0) {
+      this.syncAffectedModels(evicted);
+      for (const item of evicted) {
+        this._pool.get(item.key.model)?.delete(item.key.id);
+      }
+      this.schedulePersist();
+    }
+    return evicted.length;
   }
 
   /** Restore confirmed rows, hydrated slice markers, and pending offline queue from persistence. */
@@ -812,16 +838,42 @@ export class SyncedStore {
     return this.ensureAwarenessSignal(channel).get();
   }
 
+  private hasSequenceGap(srvBatch: ServerBatch): boolean {
+    if (srvBatch.prevPartitionSeqs) {
+      const local = this.partitionSeqs;
+      for (const [pid, prev] of Object.entries(srvBatch.prevPartitionSeqs)) {
+        if (prev > (local[pid] ?? 0)) return true;
+      }
+      return false;
+    }
+    if (
+      !srvBatch.partitionId &&
+      !srvBatch.partitionSeqs &&
+      srvBatch.prevSeq !== undefined &&
+      srvBatch.prevSeq > this.engine.headSeq()
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private async applyServerBatchImmediate(srvBatch: ServerBatch): Promise<AffectedRow[]> {
+    const affected = await this.engine.applyServerBatch(srvBatch);
+    this.syncAffectedModels(affected);
+    this._pendingCount.set(this.engine.pendingMutations().length);
+    this.schedulePersist();
+    this.maybeDehydrateLru();
+    return affected;
+  }
+
   /** Apply an authoritative server batch sequentially and update touched models atomically. */
   applyServerBatch(srvBatch: ServerBatch): Promise<AffectedRow[]> {
     const run = async () => {
       try {
-        const affected = await this.engine.applyServerBatch(srvBatch);
-        this.syncAffectedModels(affected);
-        this._pendingCount.set(this.engine.pendingMutations().length);
-        this.schedulePersist();
-        this.maybeDehydrateLru();
-        return affected;
+        if (this.hasSequenceGap(srvBatch) && this._transport?.fetchDelta) {
+          await this.catchUpDeltasOrRebootstrap(true);
+        }
+        return await this.applyServerBatchImmediate(srvBatch);
       } finally {
         this._batchDepth--;
       }

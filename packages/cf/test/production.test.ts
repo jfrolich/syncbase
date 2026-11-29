@@ -10,7 +10,7 @@ import {
 import {
   FanoutShardRegistry,
   type HibernatableWebSocket,
-  JsonFallbackSegmentCodec,
+  resolveDefaultSegmentCodec,
   MemoryR2Bucket,
   type SyncbaseMetricEvent,
   WorkspaceFanout,
@@ -140,7 +140,8 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
     const segMeta = await seq.flushL0ToR2();
     expect(segMeta).not.toBeNull();
     const segObj = await r2.get(seq.segmentR2Key(segMeta!.id));
-    const parsedRows = JsonFallbackSegmentCodec.readRows(new Uint8Array(await segObj!.arrayBuffer()));
+    const codec = await resolveDefaultSegmentCodec();
+    const parsedRows = codec.readRows(new Uint8Array(await segObj!.arrayBuffer()));
     const d1Row = parsedRows.find((r) => r.key.id === "d1")!.row;
     const bodyField = d1Row.fields.body;
     expect(bodyField?.kind).toBe("crdt");
