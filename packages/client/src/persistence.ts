@@ -67,6 +67,13 @@ interface OpfsFileLike {
   }>;
 }
 
+type ResolvedBackend = { kind: "opfs"; dir: OpfsDirLike } | { kind: "indexeddb" } | { kind: "memory" };
+
+type PersistenceBackendState =
+  | { kind: "unresolved" }
+  | { kind: "probing"; promise: Promise<ResolvedBackend> }
+  | ResolvedBackend;
+
 /**
  * Browser persistence that prefers OPFS (`navigator.storage.getDirectory`) and
  * falls back cleanly to IndexedDB if OPFS writable handles aren't available.
@@ -75,11 +82,14 @@ interface OpfsFileLike {
  */
 export class BrowserPersistenceAdapter implements SyncPersistence {
   readonly name: string;
-  private _backend: "opfs" | "indexeddb" | "memory" = "memory";
-  private _opfsDir: OpfsDirLike | null = null;
+  /**
+   * `unresolved --ensureBackend()--> probing --> opfs | indexeddb | memory`.
+   * Only the `opfs` state carries a directory handle, so OPFS I/O cannot run
+   * without one.
+   */
+  private _backend: PersistenceBackendState = { kind: "unresolved" };
   private _channel: BroadcastChannel | null = null;
   private readonly _peerListeners = new Set<(snap: PersistedStoreSnapshot) => void>();
-  private _initPromise: Promise<void> | null = null;
   private readonly _tabId = Math.random().toString(36).slice(2);
 
   constructor(name: string) {
@@ -104,41 +114,51 @@ export class BrowserPersistenceAdapter implements SyncPersistence {
   }
 
   get backendName(): string {
-    return this._backend;
+    const b = this._backend;
+    return b.kind === "unresolved" || b.kind === "probing" ? "memory" : b.kind;
   }
 
-  private async ensureBackend(): Promise<void> {
-    if (this._initPromise) return this._initPromise;
-    this._initPromise = (async () => {
-      if (typeof navigator !== "undefined" && navigator.storage?.getDirectory) {
-        try {
-          const root = (await navigator.storage.getDirectory()) as unknown as OpfsDirLike;
-          const dir = await root.getDirectoryHandle(`syncbase-${this.name}`, { create: true });
-          // Probe createWritable support (Safari main thread sometimes lacks it and needs IDB fallback)
-          const probe = await dir.getFileHandle(".probe", { create: true });
-          if (typeof probe.createWritable === "function") {
-            this._opfsDir = dir;
-            this._backend = "opfs";
-            return;
-          }
-        } catch {
-          // fall through to IndexedDB
+  private async ensureBackend(): Promise<ResolvedBackend> {
+    const cur = this._backend;
+    if (cur.kind === "unresolved") {
+      const promise = this.probeBackend().then((resolved) => {
+        this._backend = resolved;
+        return resolved;
+      });
+      this._backend = { kind: "probing", promise };
+      return promise;
+    }
+    if (cur.kind === "probing") return cur.promise;
+    return cur;
+  }
+
+  private async probeBackend(): Promise<ResolvedBackend> {
+    if (typeof navigator !== "undefined" && navigator.storage?.getDirectory) {
+      try {
+        const root = (await navigator.storage.getDirectory()) as unknown as OpfsDirLike;
+        const dir = await root.getDirectoryHandle(`syncbase-${this.name}`, { create: true });
+        // Probe createWritable support (Safari main thread sometimes lacks it and needs IDB fallback)
+        const probe = await dir.getFileHandle(".probe", { create: true });
+        if (typeof probe.createWritable === "function") {
+          return { kind: "opfs", dir };
         }
+      } catch {
+        // fall through to IndexedDB
       }
-      if (typeof indexedDB !== "undefined") {
-        this._backend = "indexeddb";
-      }
-    })();
-    return this._initPromise;
+    }
+    if (typeof indexedDB !== "undefined") {
+      return { kind: "indexeddb" };
+    }
+    return { kind: "memory" };
   }
 
   async load(): Promise<PersistedStoreSnapshot | null> {
-    await this.ensureBackend();
+    const backend = await this.ensureBackend();
     try {
       let bytes: Uint8Array | null = null;
-      if (this._backend === "opfs" && this._opfsDir) {
-        bytes = await this.readOpfs("snapshot.sbw1");
-      } else if (this._backend === "indexeddb") {
+      if (backend.kind === "opfs") {
+        bytes = await this.readOpfs(backend.dir, "snapshot.sbw1");
+      } else if (backend.kind === "indexeddb") {
         bytes = await this.readIdb();
       }
       if (!bytes || bytes.length === 0) return null;
@@ -149,11 +169,11 @@ export class BrowserPersistenceAdapter implements SyncPersistence {
   }
 
   async save(snapshot: PersistedStoreSnapshot): Promise<void> {
-    await this.ensureBackend();
+    const backend = await this.ensureBackend();
     const bytes = encodeWire(snapshot);
-    if (this._backend === "opfs" && this._opfsDir) {
-      await this.writeOpfs("snapshot.sbw1", bytes);
-    } else if (this._backend === "indexeddb") {
+    if (backend.kind === "opfs") {
+      await this.writeOpfs(backend.dir, "snapshot.sbw1", bytes);
+    } else if (backend.kind === "indexeddb") {
       await this.writeIdb(bytes);
     }
     try {
@@ -164,12 +184,12 @@ export class BrowserPersistenceAdapter implements SyncPersistence {
   }
 
   async clear(): Promise<void> {
-    await this.ensureBackend();
-    if (this._backend === "opfs" && this._opfsDir) {
+    const backend = await this.ensureBackend();
+    if (backend.kind === "opfs") {
       try {
-        await this._opfsDir.removeEntry?.("snapshot.sbw1");
+        await backend.dir.removeEntry?.("snapshot.sbw1");
       } catch {}
-    } else if (this._backend === "indexeddb") {
+    } else if (backend.kind === "indexeddb") {
       await this.deleteIdb();
     }
   }
@@ -185,10 +205,9 @@ export class BrowserPersistenceAdapter implements SyncPersistence {
     this._peerListeners.clear();
   }
 
-  private async readOpfs(fileName: string): Promise<Uint8Array | null> {
-    if (!this._opfsDir) return null;
+  private async readOpfs(dir: OpfsDirLike, fileName: string): Promise<Uint8Array | null> {
     try {
-      const fh = await this._opfsDir.getFileHandle(fileName);
+      const fh = await dir.getFileHandle(fileName);
       const file = await fh.getFile();
       return new Uint8Array(await file.arrayBuffer());
     } catch {
@@ -196,9 +215,8 @@ export class BrowserPersistenceAdapter implements SyncPersistence {
     }
   }
 
-  private async writeOpfs(fileName: string, bytes: Uint8Array): Promise<void> {
-    if (!this._opfsDir) return;
-    const fh = await this._opfsDir.getFileHandle(fileName, { create: true });
+  private async writeOpfs(dir: OpfsDirLike, fileName: string, bytes: Uint8Array): Promise<void> {
+    const fh = await dir.getFileHandle(fileName, { create: true });
     const writable = await fh.createWritable!();
     await writable.write(bytes);
     await writable.close();

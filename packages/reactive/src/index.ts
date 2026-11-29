@@ -7,7 +7,9 @@ export {
 } from "./tracking.ts";
 export {
   Computed,
+  type ComputedStatus,
   Reaction,
+  type ReactionStatus,
   Signal,
   type SignalOptions,
   autorun,

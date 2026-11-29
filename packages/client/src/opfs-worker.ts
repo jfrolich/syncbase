@@ -24,11 +24,25 @@ interface OpfsDirectoryHandleLike {
  * Dedicated browser Web Worker host persisting `syncbase-wasm` immutable segments
  * (`SBSEG001`) and manifest durably onto OPFS via `FileSystemSyncAccessHandle`.
  */
+interface OpfsDirs {
+  dbDir: OpfsDirectoryHandleLike;
+  segDir: OpfsDirectoryHandleLike;
+}
+
+/**
+ * `uninitialized --init ok--> ready`. A failed `init` stays `uninitialized`, so
+ * the engine is never used half-restored. `dirs` is `null` when the worker has
+ * no OPFS (the engine then runs in memory only).
+ */
+type OpfsWorkerHostState =
+  | { status: "uninitialized" }
+  | { status: "ready"; engine: RustWasmEngineInstance; dirs: OpfsDirs | null };
+
+type ReadyHost = Extract<OpfsWorkerHostState, { status: "ready" }>;
+
 export class OpfsWorkerHost {
   private readonly _wasm: RustWasmModule;
-  private _engine: RustWasmEngineInstance | null = null;
-  private _dbDir: OpfsDirectoryHandleLike | null = null;
-  private _segDir: OpfsDirectoryHandleLike | null = null;
+  private _state: OpfsWorkerHostState = { status: "uninitialized" };
 
   constructor(wasm: RustWasmModule) {
     this._wasm = wasm;
@@ -38,59 +52,60 @@ export class OpfsWorkerHost {
     try {
       switch (req.type) {
         case "init": {
-          this._engine = new this._wasm.WasmEngine(req.schemaJson);
-          await this.openOpfs(req.dbName);
-          await this.restoreSegmentsFromOpfs();
+          const engine = new this._wasm.WasmEngine(req.schemaJson);
+          const dirs = await this.openOpfs(req.dbName);
+          if (dirs) await this.restoreSegmentsFromOpfs(engine, dirs);
+          this._state = { status: "ready", engine, dirs };
           return {
             id: req.id,
             ok: true,
-            result: { headSeq: Number(this._engine.headSeq()) },
+            result: { headSeq: Number(engine.headSeq()) },
           };
         }
         case "applyLocal": {
-          const eng = this.requireEngine();
+          const { engine: eng } = this.requireReady();
           const res = JSON.parse(eng.applyLocal(req.clientEventId, req.opJson));
           return { id: req.id, ok: true, result: res };
         }
         case "applyServerBatch": {
-          const eng = this.requireEngine();
+          const { engine: eng } = this.requireReady();
           const affected = JSON.parse(eng.applyServerBatch(req.batchJson));
           return { id: req.id, ok: true, result: affected };
         }
         case "importSegment": {
-          const eng = this.requireEngine();
-          const meta = JSON.parse(eng.importSegment(req.segmentId, req.level, req.bytes));
-          await this.writeOpfsSegment(req.segmentId, req.bytes);
-          await this.persistManifest();
+          const ready = this.requireReady();
+          const meta = JSON.parse(ready.engine.importSegment(req.segmentId, req.level, req.bytes));
+          await this.writeOpfsSegment(ready, req.segmentId, req.bytes);
+          await this.persistManifest(ready);
           return { id: req.id, ok: true, result: meta };
         }
         case "flushL0": {
-          const eng = this.requireEngine();
-          const metaJson = eng.flushL0();
+          const ready = this.requireReady();
+          const metaJson = ready.engine.flushL0();
           if (!metaJson) return { id: req.id, ok: true, result: null };
           const meta = JSON.parse(metaJson) as { id: string };
-          const bytes = eng.exportSegment(meta.id);
-          await this.writeOpfsSegment(meta.id, bytes);
-          await this.persistManifest();
+          const bytes = ready.engine.exportSegment(meta.id);
+          await this.writeOpfsSegment(ready, meta.id, bytes);
+          await this.persistManifest(ready);
           return { id: req.id, ok: true, result: meta };
         }
         case "compactAll": {
-          const eng = this.requireEngine();
-          const metaJson = eng.compactAll(BigInt(req.tombstoneWatermark));
+          const ready = this.requireReady();
+          const metaJson = ready.engine.compactAll(BigInt(req.tombstoneWatermark));
           if (!metaJson) return { id: req.id, ok: true, result: null };
           const meta = JSON.parse(metaJson) as { id: string };
-          const bytes = eng.exportSegment(meta.id);
-          await this.writeOpfsSegment(meta.id, bytes);
-          await this.persistManifest();
+          const bytes = ready.engine.exportSegment(meta.id);
+          await this.writeOpfsSegment(ready, meta.id, bytes);
+          await this.persistManifest(ready);
           return { id: req.id, ok: true, result: meta };
         }
         case "get": {
-          const eng = this.requireEngine();
+          const { engine: eng } = this.requireReady();
           const json = eng.get(req.model, req.rowId);
           return { id: req.id, ok: true, result: json ? JSON.parse(json) : null };
         }
         case "scanIndex": {
-          const eng = this.requireEngine();
+          const { engine: eng } = this.requireReady();
           const json = eng.scanIndex(req.model, req.indexName, req.keyValue);
           return { id: req.id, ok: true, result: JSON.parse(json) };
         }
@@ -104,44 +119,51 @@ export class OpfsWorkerHost {
     }
   }
 
-  private requireEngine(): RustWasmEngineInstance {
-    if (!this._engine) throw new Error("OpfsWorkerHost not initialized");
-    return this._engine;
+  private requireReady(): ReadyHost {
+    if (this._state.status !== "ready") throw new Error("OpfsWorkerHost not initialized");
+    return this._state;
   }
 
-  private async openOpfs(dbName: string): Promise<void> {
+  private async openOpfs(dbName: string): Promise<OpfsDirs | null> {
     if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) {
-      return;
+      return null;
     }
     const root = (await navigator.storage.getDirectory()) as unknown as OpfsDirectoryHandleLike;
-    this._dbDir = await root.getDirectoryHandle(`syncbase-${dbName}`, { create: true });
-    this._segDir = await this._dbDir.getDirectoryHandle("segments", { create: true });
+    const dbDir = await root.getDirectoryHandle(`syncbase-${dbName}`, { create: true });
+    const segDir = await dbDir.getDirectoryHandle("segments", { create: true });
+    return { dbDir, segDir };
   }
 
-  private async restoreSegmentsFromOpfs(): Promise<void> {
-    if (!this._dbDir || !this._segDir || !this._engine) return;
-    const manifestBytes = await this.readOpfsFile(this._dbDir, "manifest.json");
+  private async restoreSegmentsFromOpfs(
+    engine: RustWasmEngineInstance,
+    { dbDir, segDir }: OpfsDirs,
+  ): Promise<void> {
+    const manifestBytes = await this.readOpfsFile(dbDir, "manifest.json");
     if (!manifestBytes) return;
     const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
       segments?: Array<{ id: string; level: number }>;
     };
     for (const seg of manifest.segments ?? []) {
-      const bytes = await this.readOpfsFile(this._segDir, `${seg.id}.sbseg`);
+      const bytes = await this.readOpfsFile(segDir, `${seg.id}.sbseg`);
       if (bytes) {
-        this._engine.importSegment(seg.id, seg.level, bytes);
+        engine.importSegment(seg.id, seg.level, bytes);
       }
     }
   }
 
-  private async writeOpfsSegment(segmentId: string, bytes: Uint8Array): Promise<void> {
-    if (!this._segDir) return;
-    await this.writeOpfsFile(this._segDir, `${segmentId}.sbseg`, bytes);
+  private async writeOpfsSegment(
+    { dirs }: ReadyHost,
+    segmentId: string,
+    bytes: Uint8Array,
+  ): Promise<void> {
+    if (!dirs) return;
+    await this.writeOpfsFile(dirs.segDir, `${segmentId}.sbseg`, bytes);
   }
 
-  private async persistManifest(): Promise<void> {
-    if (!this._dbDir || !this._engine) return;
-    const bytes = new TextEncoder().encode(this._engine.manifestJson());
-    await this.writeOpfsFile(this._dbDir, "manifest.json", bytes);
+  private async persistManifest({ engine, dirs }: ReadyHost): Promise<void> {
+    if (!dirs) return;
+    const bytes = new TextEncoder().encode(engine.manifestJson());
+    await this.writeOpfsFile(dirs.dbDir, "manifest.json", bytes);
   }
 
   private async writeOpfsFile(

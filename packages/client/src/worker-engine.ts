@@ -38,7 +38,16 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
   private _nextRpcId = 1;
-  private _initialized = false;
+  /**
+   * `uninitialized --init()--> initializing --ok--> ready`
+   * (`--error--> uninitialized`, so a later `init()` retries). Until `ready`,
+   * writes only hit the in-memory mirror and OPFS flush/compaction are no-ops;
+   * concurrent `init()` calls share one worker round trip.
+   */
+  private _init:
+    | { status: "uninitialized" }
+    | { status: "initializing"; promise: Promise<{ headSeq: number }> }
+    | { status: "ready" } = { status: "uninitialized" };
 
   constructor(options: {
     schema: SchemaDescriptor;
@@ -61,17 +70,31 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
 
   /** Initialize the Rust WASM + OPFS worker under a Web Lock (if available). */
   async init(): Promise<{ headSeq: number }> {
-    if (this._initialized) return { headSeq: this._mirror.headSeq() };
-    const result = await this.withTabLock(async () =>
+    if (this._init.status === "ready") return { headSeq: this._mirror.headSeq() };
+    if (this._init.status === "initializing") return this._init.promise;
+    const promise = this.withTabLock(async () =>
       this.rpc<{ headSeq: number }>({
         id: 0,
         type: "init",
         schemaJson: JSON.stringify(this._mirror.schema),
         dbName: this._dbName,
       }),
+    ).then(
+      (result) => {
+        this._init = { status: "ready" };
+        return result;
+      },
+      (err: unknown) => {
+        this._init = { status: "uninitialized" };
+        throw err;
+      },
     );
-    this._initialized = true;
-    return result;
+    this._init = { status: "initializing", promise };
+    return promise;
+  }
+
+  private get isReady(): boolean {
+    return this._init.status === "ready";
   }
 
   headSeq(): number {
@@ -87,7 +110,7 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
     op: MutationOp,
   ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
     const res = await this._mirror.applyLocal(clientEventId, op);
-    if (this._initialized) {
+    if (this.isReady) {
       void this.rpc({
         id: 0,
         type: "applyLocal",
@@ -100,7 +123,7 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
 
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
     const affected = await this._mirror.applyServerBatch(batch);
-    if (this._initialized) {
+    if (this.isReady) {
       await this.rpc({
         id: 0,
         type: "applyServerBatch",
@@ -118,12 +141,12 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   }
 
   async flushL0ToOpfs(): Promise<{ id: string } | null> {
-    if (!this._initialized) return null;
+    if (!this.isReady) return null;
     return this.withTabLock(() => this.rpc<{ id: string } | null>({ id: 0, type: "flushL0" }));
   }
 
   async compactOpfs(tombstoneWatermark = 0): Promise<{ id: string } | null> {
-    if (!this._initialized) return null;
+    if (!this.isReady) return null;
     return this.withTabLock(() =>
       this.rpc<{ id: string } | null>({ id: 0, type: "compactAll", tombstoneWatermark }),
     );

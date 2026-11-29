@@ -18,11 +18,21 @@ export interface ModelInitOptions {
  * `@crdtField`), mutate properties directly, and persist via `await todo.save()`
  * or `await todo.delete()`.
  */
+/**
+ * Persistence lifecycle of a model instance:
+ *
+ * ```
+ * new --save()--> persisted --delete()--> deleted
+ * new|persisted|deleted --server row hydrated--> persisted (or deleted if tombstoned)
+ * ```
+ */
+export type ModelLifecycle = "new" | "persisted" | "deleted";
+
 export abstract class Model {
   readonly id: string;
   private _store: SyncedStore | null;
-  private _isNew: boolean;
-  private readonly _deleted = signal(false);
+  /** Reactive so `isDeleted` readers re-render when a tombstone arrives. */
+  private readonly _lifecycle: Signal<ModelLifecycle>;
   private readonly _fieldSignals = new Map<string, Signal<unknown>>();
   private readonly _dirtyFields = new Map<string, ScalarValue>();
   private readonly _crdtControllers = new Map<string, CrdtFieldController<any>>();
@@ -32,7 +42,7 @@ export abstract class Model {
   constructor(store?: SyncedStore | null, initial?: Record<string, unknown>, opts?: ModelInitOptions) {
     this.id = opts?.id ?? (typeof initial?.id === "string" ? initial.id : generateId());
     this._store = store ?? null;
-    this._isNew = opts?.isNew ?? true;
+    this._lifecycle = signal<ModelLifecycle>((opts?.isNew ?? true) ? "new" : "persisted");
     this._explicitSyncGroups = opts?.syncGroups;
 
     if (initial) {
@@ -51,16 +61,20 @@ export abstract class Model {
     return this.modelMeta.name;
   }
 
+  get lifecycle(): ModelLifecycle {
+    return this._lifecycle.get();
+  }
+
   get isNew(): boolean {
-    return this._isNew;
+    return this._lifecycle.peek() === "new";
   }
 
   get isDirty(): boolean {
-    return this._dirtyFields.size > 0 || this._isNew;
+    return this._dirtyFields.size > 0 || this.isNew;
   }
 
   get isDeleted(): boolean {
-    return this._deleted.get();
+    return this._lifecycle.get() === "deleted";
   }
 
   get syncGroups(): string[] {
@@ -89,7 +103,7 @@ export abstract class Model {
    */
   async save(): Promise<this> {
     const store = this.requireStore();
-    if (this._isNew) {
+    if (this._lifecycle.peek() === "new") {
       const fields: Record<string, ScalarValue> = {};
       // Materialize inline defaults for all declared fields on new models.
       untrack(() => {
@@ -112,7 +126,7 @@ export abstract class Model {
         fields[name] = val;
       }
       this._dirtyFields.clear();
-      this._isNew = false;
+      this._lifecycle.set("persisted");
       await store._saveNewModel(this, fields);
       return this;
     }
@@ -132,7 +146,7 @@ export abstract class Model {
   /** Optimistically delete this model (tombstone) and enqueue sync. */
   async delete(): Promise<void> {
     const store = this.requireStore();
-    this._deleted.set(true);
+    this._lifecycle.set("deleted");
     this._dirtyFields.clear();
     await store._deleteModel(this);
   }
@@ -240,9 +254,8 @@ export abstract class Model {
 
   /** Apply materialized row state from the engine into this model's signals atomically. */
   _hydrateFromRow(row: RowState, isDeleted: boolean): void {
-    this._isNew = false;
     batch(() => {
-      this._deleted.set(isDeleted);
+      this._lifecycle.set(isDeleted ? "deleted" : "persisted");
       if (row.syncGroups.length > 0) {
         this._explicitSyncGroups = [...row.syncGroups];
       }

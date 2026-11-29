@@ -102,6 +102,24 @@ export function signal<T>(initialValue: T, options?: SignalOptions<T>): Signal<T
 }
 
 /**
+ * Lifecycle of a `Computed` value:
+ *
+ * - `empty`: never computed successfully; there is no value yet.
+ * - `stale`: holds a value that must be recomputed before it is read
+ *   (a dependency changed, or nothing observes it so it is not kept current).
+ * - `fresh`: holds a value kept current by upstream subscriptions.
+ * - `computing`: `fn` is running; reading it again is a dependency cycle.
+ *
+ * ```
+ * empty|stale --get/addObserver--> computing --ok, observed--> fresh
+ *                                            --ok, unobserved--> stale
+ *                                            --throw--> previous state
+ * fresh --dependency changed / last observer removed--> stale
+ * ```
+ */
+export type ComputedStatus = "empty" | "stale" | "fresh" | "computing";
+
+/**
  * Lazy, memoized derived signal with glitch-free dirty propagation.
  * Upstream subscriptions stay active while at least one observer watches this computed.
  */
@@ -110,14 +128,17 @@ export class Computed<T> implements DependencySource, DependencyObserver {
   private readonly _equals: (a: T, b: T) => boolean;
   private readonly _observers = new Set<DependencyObserver>();
   private _deps = new Set<DependencySource>();
+  /** Only meaningful when `_status` is `stale` or `fresh`. */
   private _value!: T;
-  private _hasValue = false;
-  private _dirty = true;
-  private _computing = false;
+  private _status: ComputedStatus = "empty";
 
   constructor(fn: () => T, equals: (a: T, b: T) => boolean = Object.is) {
     this._fn = fn;
     this._equals = equals;
+  }
+
+  get status(): ComputedStatus {
+    return this._status;
   }
 
   get(): T {
@@ -125,7 +146,7 @@ export class Computed<T> implements DependencySource, DependencyObserver {
     if (tracker) {
       tracker.recordDependency(this);
     }
-    if (this._dirty || !this._hasValue) {
+    if (this._status !== "fresh") {
       this.recompute();
     }
     return this._value;
@@ -137,7 +158,7 @@ export class Computed<T> implements DependencySource, DependencyObserver {
 
   addObserver(observer: DependencyObserver): void {
     this._observers.add(observer);
-    if (this._dirty || !this._hasValue) {
+    if (this._status === "empty" || this._status === "stale") {
       // Ensure upstream dependencies are subscribed so changes propagate.
       try {
         this.recompute();
@@ -151,7 +172,7 @@ export class Computed<T> implements DependencySource, DependencyObserver {
     this._observers.delete(observer);
     if (this._observers.size === 0) {
       this.clearDeps();
-      this._dirty = true;
+      if (this._status === "fresh") this._status = "stale";
     }
   }
 
@@ -161,10 +182,10 @@ export class Computed<T> implements DependencySource, DependencyObserver {
   }
 
   onDependencyChanged(): void {
-    if (this._dirty) {
+    if (this._status !== "fresh") {
       return;
     }
-    this._dirty = true;
+    this._status = "stale";
     const snapshot = Array.from(this._observers);
     for (const obs of snapshot) {
       notifyObserver(obs);
@@ -172,13 +193,14 @@ export class Computed<T> implements DependencySource, DependencyObserver {
   }
 
   private recompute(): void {
-    if (this._computing) {
+    const prevStatus = this._status;
+    if (prevStatus === "computing") {
       throw new Error("Circular dependency detected in Computed");
     }
     const prevDeps = this._deps;
     const nextDeps = new Set<DependencySource>();
     this._deps = nextDeps;
-    this._computing = true;
+    this._status = "computing";
 
     pushTracker(this);
     let nextValue: T;
@@ -188,7 +210,6 @@ export class Computed<T> implements DependencySource, DependencyObserver {
       succeeded = true;
     } finally {
       popTracker();
-      this._computing = false;
       if (succeeded) {
         // Detach dependencies no longer read; if unwatched, release all deps.
         for (const dep of prevDeps) {
@@ -210,21 +231,23 @@ export class Computed<T> implements DependencySource, DependencyObserver {
           }
         }
         this._deps = prevDeps;
+        this._status = prevStatus;
       }
     }
 
-    if (!this._hasValue || !this._equals(this._value, nextValue)) {
+    if (prevStatus === "empty" || !this._equals(this._value, nextValue)) {
       this._value = nextValue;
-      this._hasValue = true;
     }
-    this._dirty = this._observers.size === 0;
+    this._status = this._observers.size === 0 ? "stale" : "fresh";
   }
 
   private clearDeps(): void {
-    for (const dep of this._deps) {
+    // Detach before iterating: removing a self-dependency re-enters clearDeps.
+    const deps = this._deps;
+    this._deps = new Set();
+    for (const dep of deps) {
       dep.removeObserver(this);
     }
-    this._deps.clear();
   }
 }
 
@@ -240,12 +263,28 @@ export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): Comp
  * source later mutates, `onInvalidate()` fires once. If `fn` throws a React
  * Suspense Promise, the tracker stack is cleaned up safely with no leaked listeners.
  */
+/**
+ * Lifecycle of a `Reaction`:
+ *
+ * - `listening`: subscribed to the deps of the last `track()`; the next change
+ *   fires `onInvalidate`.
+ * - `invalidated`: `onInvalidate` already fired; further changes are ignored
+ *   until the owner calls `track()` again.
+ * - `disposed`: unsubscribed for good; `track()` runs `fn` untracked.
+ *
+ * ```
+ * listening --dependency changed--> invalidated --track()--> listening
+ * listening|invalidated --dispose()--> disposed
+ * ```
+ */
+export type ReactionStatus = "listening" | "invalidated" | "disposed";
+
 export class Reaction implements DependencyObserver {
   private readonly _onInvalidate: () => void;
   private _deps = new Set<DependencySource>();
+  /** Deps recorded by the `track()` call currently running, if any. */
   private _nextDeps: Set<DependencySource> | null = null;
-  private _disposed = false;
-  private _invalidated = false;
+  private _status: ReactionStatus = "listening";
 
   constructor(onInvalidate: () => void) {
     this._onInvalidate = onInvalidate;
@@ -255,14 +294,18 @@ export class Reaction implements DependencyObserver {
     return this._deps.size;
   }
 
+  get status(): ReactionStatus {
+    return this._status;
+  }
+
   track<T>(fn: () => T): T {
-    if (this._disposed) {
+    if (this._status === "disposed") {
       return fn();
     }
     const prevDeps = this._deps;
     const nextDeps = new Set<DependencySource>();
     this._nextDeps = nextDeps;
-    this._invalidated = false;
+    this._status = "listening";
 
     pushTracker(this);
     let completed = false;
@@ -300,16 +343,16 @@ export class Reaction implements DependencyObserver {
   }
 
   onDependencyChanged(): void {
-    if (this._disposed || this._invalidated) {
+    if (this._status !== "listening") {
       return;
     }
-    this._invalidated = true;
+    this._status = "invalidated";
     this._onInvalidate();
   }
 
   dispose(): void {
-    if (this._disposed) return;
-    this._disposed = true;
+    if (this._status === "disposed") return;
+    this._status = "disposed";
     for (const dep of this._deps) {
       dep.removeObserver(this);
     }
@@ -322,22 +365,25 @@ export class Reaction implements DependencyObserver {
  * Returns a disposer that unsubscribes all dependencies.
  */
 export function autorun(fn: () => void): () => void {
-  let running = false;
-  let queued = false;
+  // `idle` -> `running`; an invalidation during a run moves it to `rerunQueued`,
+  // which makes the loop below run `fn` once more before returning to `idle`.
+  let phase: "idle" | "running" | "rerunQueued" = "idle";
+  // A read through a function, because `run` re-entering via `reaction.track`
+  // changes `phase` behind TypeScript's narrowing.
+  const rerunQueued = () => phase === "rerunQueued";
 
   const run = () => {
-    if (running) {
-      queued = true;
+    if (phase !== "idle") {
+      phase = "rerunQueued";
       return;
     }
-    running = true;
     try {
       do {
-        queued = false;
+        phase = "running";
         reaction.track(fn);
-      } while (queued);
+      } while (rerunQueued());
     } finally {
-      running = false;
+      phase = "idle";
     }
   };
 

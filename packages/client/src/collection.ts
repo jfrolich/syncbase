@@ -25,7 +25,14 @@ export class ReactiveCollection<T extends Model> {
   private readonly _version: Signal<number>;
   private readonly _getItems: () => T[];
   private readonly _hydrator: CollectionHydrator;
-  private _inFlight: Promise<void> | null = null;
+  /**
+   * `unloaded --load()/items--> loading --settled--> (hydrated per hydrator)`.
+   * Whether the slice is hydrated is owned by the hydrator; this only tracks
+   * the one in-flight load so concurrent readers share it.
+   */
+  private _load: { status: "idle" } | { status: "loading"; promise: Promise<void> } = {
+    status: "idle",
+  };
   private _lastAccessedAt = Date.now();
   private _watched = false;
 
@@ -73,15 +80,17 @@ export class ReactiveCollection<T extends Model> {
     if (this._hydrator.isHydrated()) {
       return Promise.resolve(this._getItems());
     }
-    if (!this._inFlight) {
-      this._inFlight = this._hydrator
-        .ensureHydrated()
-        .finally(() => {
-          this._inFlight = null;
-          this._version.bump();
-        });
-    }
-    return this._inFlight.then(() => this._getItems());
+    return this.startLoad().then(() => this._getItems());
+  }
+
+  private startLoad(): Promise<void> {
+    if (this._load.status === "loading") return this._load.promise;
+    const promise = this._hydrator.ensureHydrated().finally(() => {
+      this._load = { status: "idle" };
+      this._version.bump();
+    });
+    this._load = { status: "loading", promise };
+    return promise;
   }
 
   /**
@@ -94,15 +103,7 @@ export class ReactiveCollection<T extends Model> {
     this._lastAccessedAt = Date.now();
     this._version.get();
     if (!this._hydrator.isHydrated()) {
-      if (!this._inFlight) {
-        this._inFlight = this._hydrator
-          .ensureHydrated()
-          .finally(() => {
-            this._inFlight = null;
-            this._version.bump();
-          });
-      }
-      throw this._inFlight;
+      throw this.startLoad();
     }
     return this._getItems();
   }
