@@ -10,3 +10,6 @@ serde_json.workspace = true
 crc32fast.workspace = true
 thiserror.workspace = true
 lz4_flex.workspace = true
+
+[dev-dependencies]
+proptest = "1"

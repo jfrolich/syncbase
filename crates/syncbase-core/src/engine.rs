@@ -538,9 +538,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             sync_groups: footer.sync_groups.clone(),
             schema_version: footer.schema_version,
         };
+        // Imported segments are not WAL flushes: advancing `flushed_seq` here
+        // would make reopen skip unflushed WAL events at or below `max_seq`.
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.generation += 1;
+        next_manifest.head_seq = next_manifest.head_seq.max(meta.max_seq);
+        next_manifest.segments.push(meta.clone());
+        self.wal.save_manifest(&next_manifest)?;
+        self.manifest = next_manifest;
         self.footer_cache.insert(seg_id, footer);
-        self.manifest.add_flushed_segment(meta.clone(), meta.max_seq);
-        self.wal.save_manifest(&self.manifest)?;
 
         if self.overlay.pending_len() > 0 {
             self.rebase_default_overlay(&BTreeSet::new())?;
@@ -551,16 +557,40 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     /// Run streaming k-way compaction across all active segments into a single
     /// level-1 segment and atomically swap the manifest.
+    ///
+    /// Plain compaction never migrates: when segments carry mixed schema
+    /// versions (e.g. an older imported snapshot), only segments at the newest
+    /// version are merged, and tombstones are kept because an excluded older
+    /// segment may still hold the row they shadow. Use
+    /// `compact_all_with_migrations` to fold older segments in.
     pub fn compact_all(
         &mut self,
         tombstone_watermark: u64,
         crdt_merger: Option<&dyn CrdtMerger>,
     ) -> Result<Option<SegmentMeta>> {
-        if self.manifest.segments.len() < 2 {
+        let newest = self
+            .manifest
+            .segments
+            .iter()
+            .map(|s| s.schema_version.max(1))
+            .max()
+            .unwrap_or(1);
+        let remove_ids: Vec<String> = self
+            .manifest
+            .segments
+            .iter()
+            .filter(|s| s.schema_version.max(1) == newest)
+            .map(|s| s.id.clone())
+            .collect();
+        if remove_ids.len() < 2 {
             return Ok(None);
         }
+        let tombstone_watermark = if remove_ids.len() == self.manifest.segments.len() {
+            tombstone_watermark
+        } else {
+            0
+        };
         let expected_gen = self.manifest.generation;
-        let remove_ids: Vec<String> = self.manifest.segments.iter().map(|s| s.id.clone()).collect();
         let out_id = format!(
             "seg-l1-{:06}-g{}",
             self.next_segment_num,
@@ -711,32 +741,58 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .collect())
     }
 
-    /// Durably evict every confirmed row whose sync groups are non-empty and
-    /// share no group with `allowed_sync_groups` (rows without sync groups are
-    /// public and kept). See `evict_rows` for durability guarantees.
+    /// Durably evict every row whose sync groups are non-empty and share no
+    /// group with `allowed_sync_groups` (rows without sync groups are public and
+    /// kept), from confirmed state and from every overlay: rows found in the
+    /// default or named overlay layers are evicted too, and pending mutations
+    /// that target an evicted row or assign unauthorized sync groups are dropped.
+    /// See `evict_rows` for durability guarantees.
     pub fn purge_unauthorized_rows(
         &mut self,
         allowed_sync_groups: &BTreeSet<String>,
     ) -> Result<Vec<AffectedRow>> {
-        let keys: Vec<RowKey> = self
+        let unauthorized = |groups: &BTreeSet<String>| {
+            !groups.is_empty() && !groups.iter().any(|g| allowed_sync_groups.contains(g))
+        };
+        let mut keys: BTreeSet<RowKey> = self
             .export_confirmed_rows(true)?
             .into_iter()
-            .filter(|(_, r)| {
-                !r.sync_groups.is_empty()
-                    && !r.sync_groups.iter().any(|g| allowed_sync_groups.contains(g))
-            })
+            .filter(|(_, r)| unauthorized(&r.sync_groups))
             .map(|(k, _)| k)
             .collect();
-        self.evict_rows(&keys)
+        for ov in std::iter::once(&self.overlay).chain(self.named_overlays.values()) {
+            for (k, r) in ov.overlay_rows() {
+                if unauthorized(&r.sync_groups) {
+                    keys.insert(k.clone());
+                }
+            }
+        }
+        let assigns_unauthorized = |op: &MutationOp| {
+            op_any(op, &mut |o| {
+                o.sync_groups().is_some_and(|g| {
+                    !g.is_empty() && !g.iter().any(|x| allowed_sync_groups.contains(x))
+                })
+            })
+        };
+        self.evict_keys(&keys, &assigns_unauthorized)
     }
 
-    /// Durably remove exactly `keys` from confirmed state: the memtable is first
-    /// flushed (so WAL replay cannot resurrect them), every segment holding one
-    /// of the keys is rewritten without it, and the manifest is saved before old
-    /// segment objects are deleted. Overlays are then rebuilt from pending
-    /// mutations on the new confirmed state (pending writes are kept).
+    /// Durably remove exactly `keys` from confirmed state and every overlay: the
+    /// memtable is first flushed (so WAL replay cannot resurrect them), every
+    /// segment holding one of the keys is rewritten without it, and the
+    /// manifest is saved before old segment objects are deleted. Pending
+    /// mutations in the default and named overlays that target an evicted key
+    /// (directly or inside a batch) are dropped, and overlays are rebuilt.
     pub fn evict_rows(&mut self, keys: &[RowKey]) -> Result<Vec<AffectedRow>> {
         let evict: BTreeSet<RowKey> = keys.iter().cloned().collect();
+        self.evict_keys(&evict, &|_| false)
+    }
+
+    fn evict_keys(
+        &mut self,
+        evict: &BTreeSet<RowKey>,
+        also_drop: &dyn Fn(&MutationOp) -> bool,
+    ) -> Result<Vec<AffectedRow>> {
         if evict.is_empty() {
             return Ok(Vec::new());
         }
@@ -807,6 +863,20 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             }
         }
 
+        let drop_pending = |p: &PendingMutation| {
+            op_any(&p.op, &mut |o| evict.contains(&o.row_key())) || also_drop(&p.op)
+        };
+        for ov in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()) {
+            for k in evict {
+                if let Some(r) = ov.get(k) {
+                    let fset = touched.entry(k.clone()).or_default();
+                    fset.extend(r.fields.keys().cloned());
+                    fset.insert("__deleted".to_string());
+                }
+            }
+            ov.drop_pending_where(drop_pending);
+        }
+
         self.rebase_all_overlays(&mut touched)?;
         let view = self.view();
         build_affected_rows(&view, touched)
@@ -823,12 +893,28 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             fset.insert("__deleted".to_string());
         }
 
-        let next_manifest = Manifest {
+        // Crash-atomic in three durable steps:
+        // 1. A manifest with no segments and `flushed_seq = head_seq` hides all
+        //    confirmed rows at once (reopen replays no WAL event <= head).
+        // 2. Trim the hot WAL.
+        // 3. Reset `head_seq`/`flushed_seq` to 0.
+        // A crash after (1) recovers to an empty state still at the old head;
+        // retrying the reset completes it.
+        let old_head = self.manifest.head_seq.max(self.manifest.flushed_seq);
+        let hidden = Manifest {
             generation: self.manifest.generation + 1,
+            head_seq: old_head,
+            flushed_seq: old_head,
             schema_version: self.manifest.schema_version,
             ..Manifest::default()
         };
+        self.wal.save_manifest(&hidden)?;
         self.wal.trim_up_to(u64::MAX)?;
+        let next_manifest = Manifest {
+            generation: hidden.generation + 1,
+            schema_version: self.manifest.schema_version,
+            ..Manifest::default()
+        };
         self.wal.save_manifest(&next_manifest)?;
 
         let old_ids: Vec<String> = self.manifest.segments.iter().map(|s| s.id.clone()).collect();
@@ -1006,6 +1092,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 }
 
+/// True if `pred` holds for `op` or, for a batch, any nested op.
+fn op_any(op: &MutationOp, pred: &mut dyn FnMut(&MutationOp) -> bool) -> bool {
+    if pred(op) {
+        return true;
+    }
+    match op {
+        MutationOp::Batch { ops, .. } => ops.iter().any(|o| op_any(o, pred)),
+        _ => false,
+    }
+}
+
 fn merge_row_into(rows: &mut BTreeMap<RowKey, RowState>, key: RowKey, row: &RowState) {
     match rows.get_mut(&key) {
         Some(existing) => existing.merge_from(row),
@@ -1038,8 +1135,7 @@ fn stage_event<O: ObjectStore>(
         }
     };
     let primary = ev.op.row_key();
-    let current = resolve(staged, &primary)?;
-    let expanded = commands.expand(&ev.op, current.as_ref(), ev.seq)?;
+    let expanded = commands.expand(&ev.op, ev.seq, &|key: &RowKey| resolve(staged, key))?;
 
     let mut local: StagedRows = BTreeMap::new();
     for prim in &expanded {
@@ -2117,15 +2213,21 @@ mod tests {
         assert!(row.sync_groups.contains("team:eng"));
         assert_eq!(e.scan_sync_group("team:eng", None).unwrap().len(), 1);
 
-        // Batches may not smuggle ops for other rows.
-        let bad = MutationOp::Batch {
+        // Multi-row batch: primary untouched, so groups go to rows without
+        // explicit groups (t3), not to rows that set their own (t2).
+        let multi = MutationOp::Batch {
             model: "Todo".into(),
-            id: "t1".into(),
-            ops: vec![put("t2", "y", &[])],
-            sync_groups: None,
+            id: "t1-log".into(),
+            ops: vec![put("t2", "y", &["team:design"]), patch("t3", "z")],
+            sync_groups: Some(vec!["team:ops".into()]),
         };
-        assert!(e.commit_authoritative(None, bad).is_err());
-        assert_eq!(e.head_seq(), 1);
+        e.commit_authoritative(None, multi).unwrap();
+        assert_eq!(e.head_seq(), 2);
+        let t2 = e.get("Todo", "t2").unwrap().unwrap();
+        assert_eq!(t2.sync_groups, ["team:design".to_string()].into());
+        let t3 = e.get("Todo", "t3").unwrap().unwrap();
+        assert_eq!(t3.sync_groups, ["team:ops".to_string()].into());
+        assert!(e.get_raw_confirmed("Todo", "t1-log").unwrap().is_none());
     }
 
     #[test]
@@ -2148,11 +2250,22 @@ mod tests {
             MutationOp::Batch {
                 model: "Todo".into(),
                 id: "t1".into(),
-                ops: vec![patch("t1", "b"), put("other", "c", &[])],
+                ops: vec![
+                    patch("t1", "b"),
+                    put("other", "c", &[]),
+                    MutationOp::Command {
+                        name: "missing".into(),
+                        model: "Todo".into(),
+                        id: "t1".into(),
+                        payload: Value::Null,
+                        sync_groups: None,
+                    },
+                ],
                 sync_groups: None,
             },
         );
         assert!(err.is_err());
+        assert!(e.get("Todo", "other").unwrap().is_none());
         assert_eq!(e.pending_mutations().len(), 1);
         assert_eq!(
             e.get("Todo", "t1").unwrap().unwrap().scalar_field("title"),
@@ -2296,5 +2409,58 @@ mod tests {
             }
             other => panic!("expected crdt, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn evict_and_purge_drop_pending_mutations_for_removed_rows() {
+        let mut e = new_engine();
+        e.commit_authoritative(None, put("t1", "a", &["team:eng"])).unwrap();
+        e.commit_authoritative(None, put("t2", "b", &["team:eng"])).unwrap();
+        e.apply_local("p1", patch("t1", "local")).unwrap();
+        e.apply_local(
+            "p2",
+            MutationOp::Batch {
+                model: "Todo".into(),
+                id: "t2".into(),
+                ops: vec![patch("t2", "x"), patch("t1", "y")],
+                sync_groups: None,
+            },
+        )
+        .unwrap();
+        e.apply_local("p3", patch("t2", "keep")).unwrap();
+        e.create_overlay("draft", true).unwrap();
+
+        let affected = e.evict_rows(&[RowKey::new("Todo", "t1")]).unwrap();
+        assert!(affected.iter().any(|a| a.key.id == "t1" && a.deleted));
+        let ids: Vec<&str> = e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect();
+        assert_eq!(ids, vec!["p3"]);
+        assert_eq!(e.overlay_pending_mutations("draft").unwrap().len(), 1);
+        assert!(e.get("Todo", "t1").unwrap().is_none());
+        assert!(e.overlay_view("draft").unwrap().get("Todo", "t1").unwrap().is_none());
+        assert_eq!(
+            e.get("Todo", "t2").unwrap().unwrap().scalar_field("title"),
+            Some(&Value::String("keep".into()))
+        );
+
+        // A purely optimistic row in an unauthorized group, and a pending op that
+        // moves an authorized row into an unauthorized group, are both purged.
+        e.apply_local("p4", put("t9", "secret", &["team:hr"])).unwrap();
+        e.apply_local(
+            "p5",
+            MutationOp::Patch {
+                model: "Todo".into(),
+                id: "t2".into(),
+                fields: BTreeMap::new(),
+                sync_groups: Some(vec!["team:hr".into()]),
+            },
+        )
+        .unwrap();
+        let allowed: BTreeSet<String> = ["team:eng".to_string()].into();
+        let affected = e.purge_unauthorized_rows(&allowed).unwrap();
+        assert!(affected.iter().any(|a| a.key.id == "t9" && a.deleted));
+        let ids: Vec<&str> = e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect();
+        assert!(!ids.contains(&"p4") && !ids.contains(&"p5"), "{ids:?}");
+        assert!(e.get("Todo", "t9").unwrap().is_none());
+        assert!(e.get("Todo", "t2").unwrap().is_none(), "t2 was moved to team:hr optimistically");
     }
 }

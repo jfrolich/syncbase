@@ -235,7 +235,8 @@ fn alphabet_index(c: Option<&u8>) -> i64 {
 }
 
 /// Key strictly between `prev` and `next` in ASCII order, matching
-/// `fractionalKeyBetween` in TS.
+/// `fractionalKeyBetween` in TS for valid keys (alphabet-only, not ending in
+/// '0'). Returns `Err` instead of an out-of-order key when no key fits.
 pub fn fractional_key_between(prev: Option<&str>, next: Option<&str>) -> Result<String> {
     let a = prev.unwrap_or("").as_bytes();
     let b = next.unwrap_or("").as_bytes();
@@ -269,6 +270,20 @@ pub fn fractional_key_between(prev: Option<&str>, next: Option<&str>) -> Result<
         if i > 64 {
             prefix.push(MID_CHAR);
             break;
+        }
+    }
+    // The digit walk assumes alphabet-only bounds that do not end in '0'. For
+    // other bounds, fall back to `prev + MID_CHAR`, and never return a key
+    // outside `(prev, next)`.
+    let strictly_between = |key: &[u8]| (a.is_empty() || a < key) && (b.is_empty() || key < b);
+    if !strictly_between(&prefix) {
+        prefix = [a, &[MID_CHAR]].concat();
+        if !strictly_between(&prefix) {
+            return Err(Error::Validation(format!(
+                "no fractional key fits between '{}' and '{}'",
+                String::from_utf8_lossy(a),
+                String::from_utf8_lossy(b)
+            )));
         }
     }
     Ok(String::from_utf8_lossy(&prefix).into_owned())

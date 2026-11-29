@@ -208,16 +208,40 @@ impl CommandRegistry {
         handler.execute(model, id, current, payload)
     }
 
-    /// Expand an op into primitive ops against `current` (the row state the op
-    /// targets). `Command`s are executed; `Batch` inner commands are executed
-    /// sequentially against a scratch copy that already includes earlier inner
-    /// ops at `seq`, and the result stays a single same-row `Batch`.
-    pub fn expand(
+    /// Expand an op into an ordered list of primitive ops (no `Command`s, no
+    /// `Batch`es), each targeting its own `row_key()`.
+    ///
+    /// `Command`s run against the current row state; inside a `Batch`, ops run
+    /// sequentially and later commands see the effect of earlier inner ops at
+    /// `seq` (rows resolve from a scratch copy, else `lookup`). Inner ops may
+    /// target any row. When a `Batch` has `sync_groups`, they are assigned to
+    /// its primary `(model, id)` if the batch touched it, otherwise to every
+    /// touched row whose ops carried no explicit groups.
+    pub fn expand<F>(&self, op: &MutationOp, seq: u64, lookup: &F) -> Result<Vec<MutationOp>>
+    where
+        F: Fn(&RowKey) -> Result<Option<RowState>>,
+    {
+        let mut scratch: BTreeMap<RowKey, RowState> = BTreeMap::new();
+        let mut out = Vec::new();
+        self.expand_into(op, seq, lookup, &mut scratch, &mut out, 0)?;
+        Ok(out)
+    }
+
+    fn expand_into<F>(
         &self,
         op: &MutationOp,
-        current: Option<&RowState>,
         seq: u64,
-    ) -> Result<Vec<MutationOp>> {
+        lookup: &F,
+        scratch: &mut BTreeMap<RowKey, RowState>,
+        out: &mut Vec<MutationOp>,
+        depth: usize,
+    ) -> Result<()>
+    where
+        F: Fn(&RowKey) -> Result<Option<RowState>>,
+    {
+        if depth > 32 {
+            return Err(Error::Validation("mutation nesting too deep".into()));
+        }
         match op {
             MutationOp::Command {
                 name,
@@ -225,34 +249,82 @@ impl CommandRegistry {
                 id,
                 payload,
                 ..
-            } => self.execute(name, model, id, current, payload),
+            } => {
+                let key = op.row_key();
+                let current = match scratch.get(&key) {
+                    Some(r) => Some(r.clone()),
+                    None => lookup(&key)?,
+                };
+                for prim in self.execute(name, model, id, current.as_ref(), payload)? {
+                    if let MutationOp::Command { name: inner, .. } = &prim {
+                        return Err(Error::Validation(format!(
+                            "command '{name}' returned nested command '{inner}'"
+                        )));
+                    }
+                    self.expand_into(&prim, seq, lookup, scratch, out, depth + 1)?;
+                }
+            }
             MutationOp::Batch {
                 model,
                 id,
                 ops,
                 sync_groups,
             } => {
-                if !ops.iter().any(|o| matches!(o, MutationOp::Command { .. } | MutationOp::Batch { .. })) {
-                    return Ok(vec![op.clone()]);
-                }
-                let mut scratch = current.cloned().unwrap_or_default();
-                let mut prims = Vec::with_capacity(ops.len());
+                let start = out.len();
                 for inner in ops {
-                    for prim in self.expand(inner, Some(&scratch), seq)? {
-                        apply_primitive_op(&mut scratch, seq, &prim)?;
-                        prims.push(prim);
+                    self.expand_into(inner, seq, lookup, scratch, out, depth + 1)?;
+                }
+                if let Some(groups) = sync_groups {
+                    let primary = RowKey::new(model.clone(), id.clone());
+                    let mut touched: BTreeMap<RowKey, bool> = BTreeMap::new();
+                    for prim in &out[start..] {
+                        let explicit = prim.sync_groups().is_some_and(|g| !g.is_empty());
+                        *touched.entry(prim.row_key()).or_default() |= explicit;
+                    }
+                    let targets: Vec<RowKey> = if touched.contains_key(&primary) {
+                        vec![primary]
+                    } else {
+                        touched
+                            .into_iter()
+                            .filter(|(_, explicit)| !explicit)
+                            .map(|(k, _)| k)
+                            .collect()
+                    };
+                    for key in targets {
+                        let assign = MutationOp::Patch {
+                            model: key.model,
+                            id: key.id,
+                            fields: BTreeMap::new(),
+                            sync_groups: Some(groups.clone()),
+                        };
+                        push_expanded(assign, seq, lookup, scratch, out)?;
                     }
                 }
-                Ok(vec![MutationOp::Batch {
-                    model: model.clone(),
-                    id: id.clone(),
-                    ops: prims,
-                    sync_groups: sync_groups.clone(),
-                }])
             }
-            other => Ok(vec![other.clone()]),
+            prim => push_expanded(prim.clone(), seq, lookup, scratch, out)?,
         }
+        Ok(())
     }
+}
+
+fn push_expanded<F>(
+    prim: MutationOp,
+    seq: u64,
+    lookup: &F,
+    scratch: &mut BTreeMap<RowKey, RowState>,
+    out: &mut Vec<MutationOp>,
+) -> Result<()>
+where
+    F: Fn(&RowKey) -> Result<Option<RowState>>,
+{
+    let key = prim.row_key();
+    if !scratch.contains_key(&key) {
+        let base = lookup(&key)?.unwrap_or_default();
+        scratch.insert(key.clone(), base);
+    }
+    apply_primitive_op(scratch.get_mut(&key).expect("scratch row"), seq, &prim)?;
+    out.push(prim);
+    Ok(())
 }
 
 /// Assign `groups` to the row if `seq` is at least as new as the current assignment.
@@ -290,8 +362,8 @@ fn apply_scalar_fields(
 /// Apply a primitive (non-Command) `MutationOp` at `seq` onto a row map.
 /// Returns the set of changed field names (plus `"__deleted"` on delete).
 ///
-/// `Batch` ops are applied in order (inner `Command`s are rejected; expand
-/// them first). Only `Put` (re)creates a row; `Patch`/`CrdtUpdate` after a
+/// A `Batch` passed here directly must only touch this row (inner `Command`s
+/// are rejected); engines flatten batches with `CommandRegistry::expand` first. Only `Put` (re)creates a row; `Patch`/`CrdtUpdate` after a
 /// tombstone update fields but leave the row deleted.
 pub fn apply_primitive_op(
     row: &mut RowState,

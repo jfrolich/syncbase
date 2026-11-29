@@ -1,6 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::layer::MemLayer;
 use crate::mutation::{apply_primitive_op, CommandRegistry, MutationOp, PendingMutation};
 use crate::schema::SchemaDescriptor;
@@ -55,6 +56,14 @@ impl OptimisticOverlay {
 
     pub fn scan_posting(&self, pk: &PostingKey) -> Option<&BTreeSet<RowKey>> {
         self.layer.scan_posting(pk)
+    }
+
+    /// Drop pending mutations matching `pred` (the layer is rebuilt on the next
+    /// `rebase`). Returns how many were dropped.
+    pub fn drop_pending_where(&mut self, pred: impl Fn(&PendingMutation) -> bool) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|p| !pred(p));
+        before - self.pending.len()
     }
 
     pub fn clear_materialized(&mut self) {
@@ -169,10 +178,24 @@ where
             None => base_lookup(key),
         }
     };
-    let current = resolve(&op.row_key())?;
-    let expanded = match commands.expand(op, current.as_ref(), eff_seq) {
+    // Remember read failures so they abort (outer `Err`) instead of being
+    // reported as a stale command (inner `Err`).
+    let read_err: RefCell<Option<Error>> = RefCell::new(None);
+    let tracked = |key: &RowKey| -> Result<Option<RowState>> {
+        resolve(key).map_err(|e| {
+            let msg = e.to_string();
+            read_err.borrow_mut().get_or_insert(e);
+            Error::Storage(msg)
+        })
+    };
+    let expanded = match commands.expand(op, eff_seq, &tracked) {
         Ok(ops) => ops,
-        Err(e) => return Ok(Err(e)),
+        Err(e) => {
+            return match read_err.into_inner() {
+                Some(read) => Err(read),
+                None => Ok(Err(e)),
+            }
+        }
     };
 
     let mut staged: Staged = BTreeMap::new();

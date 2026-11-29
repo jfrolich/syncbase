@@ -1,0 +1,470 @@
+//! Crash-consistency: deterministic fault injection at every single write.
+//!
+//! `FaultyObjectStore` and `FaultyWalStore` share a write counter; the write
+//! with index `k` fails and the process is considered crashed, so every later
+//! write fails too. Whatever was written before survives (the stores share
+//! their persistent state with the reopened engine).
+//!
+//! A scripted workload covers `commit_authoritative`, `apply_server_batch`,
+//! `hydrate_rows`, `flush_l0`, `import_segment`, `compact_all`,
+//! `compact_all_with_migrations`, `evict_rows`, and `purge_unauthorized_rows`.
+//! For every crash point `k`, the reopened engine must hold exactly the state
+//! before or after the interrupted step (no acknowledged step lost, no torn
+//! state, `head_seq` never ahead of what is on disk), every manifest segment
+//! must exist and decode, and the engine must accept further writes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use syncbase_core::codec::BinWriter;
+use syncbase_core::mutation::apply_primitive_op;
+use syncbase_core::{
+    CommittedEvent, Error, FieldSchema, FieldType, LoadStrategy, Manifest, MemoryObjectStore,
+    MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp, ObjectStore, Result,
+    RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch,
+    SyncbaseEngine, Value, WalStore,
+};
+
+// ---------------------------------------------------------------------------
+// Fault-injecting stores
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct Faults {
+    writes: AtomicUsize,
+    fail_at: Option<usize>,
+    crashed: AtomicBool,
+}
+
+impl Faults {
+    fn new(fail_at: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            fail_at,
+            ..Self::default()
+        })
+    }
+
+    fn write(&self) -> Result<()> {
+        let n = self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.crashed.load(Ordering::SeqCst) || self.fail_at == Some(n) {
+            self.crashed.store(true, Ordering::SeqCst);
+            return Err(Error::Storage(format!("injected crash at write {n}")));
+        }
+        Ok(())
+    }
+}
+
+struct FaultyObjectStore {
+    inner: Arc<MemoryObjectStore>,
+    faults: Arc<Faults>,
+}
+
+impl ObjectStore for FaultyObjectStore {
+    fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
+        self.faults.write()?;
+        self.inner.put(key, data)
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len)
+    }
+    fn len(&self, key: &str) -> Result<u64> {
+        self.inner.len(key)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.faults.write()?;
+        self.inner.delete(key)
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list_prefix(prefix)
+    }
+}
+
+struct FaultyWalStore {
+    inner: Arc<MemoryWalStore>,
+    faults: Arc<Faults>,
+}
+
+impl WalStore for FaultyWalStore {
+    fn append(&self, events: &[CommittedEvent]) -> Result<()> {
+        self.faults.write()?;
+        self.inner.append(events)
+    }
+    fn read_from(&self, after_seq: u64) -> Result<Vec<CommittedEvent>> {
+        self.inner.read_from(after_seq)
+    }
+    fn trim_up_to(&self, seq: u64) -> Result<()> {
+        self.faults.write()?;
+        self.inner.trim_up_to(seq)
+    }
+    fn load_manifest(&self) -> Result<Manifest> {
+        self.inner.load_manifest()
+    }
+    fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
+        self.faults.write()?;
+        self.inner.save_manifest(manifest)
+    }
+}
+
+type Engine = SyncbaseEngine<FaultyObjectStore, FaultyWalStore>;
+
+#[derive(Clone, Default)]
+struct Disk {
+    objects: Arc<MemoryObjectStore>,
+    wal: Arc<MemoryWalStore>,
+}
+
+impl Disk {
+    fn open(&self, fail_at: Option<usize>) -> (Engine, Arc<Faults>) {
+        let faults = Faults::new(fail_at);
+        let engine = SyncbaseEngine::open(
+            schema(),
+            FaultyObjectStore {
+                inner: self.objects.clone(),
+                faults: faults.clone(),
+            },
+            FaultyWalStore {
+                inner: self.wal.clone(),
+                faults: faults.clone(),
+            },
+        )
+        .expect("open never writes and must succeed on any surviving state");
+        (engine, faults)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workload
+// ---------------------------------------------------------------------------
+
+fn schema() -> SchemaDescriptor {
+    let f = |name: &str, field_type, indexed| FieldSchema {
+        name: name.into(),
+        field_type,
+        indexed,
+        lazy: false,
+    };
+    let mut s = SchemaDescriptor::new();
+    s.add_model(ModelSchema {
+        name: "Todo".into(),
+        load_strategy: LoadStrategy::Partial,
+        fields: vec![
+            f("title", FieldType::String, false),
+            f("teamId", FieldType::String, true),
+            f("body", FieldType::Crdt, false),
+        ],
+        indexes: vec![],
+        allowed_sync_group_prefixes: vec![],
+    });
+    s
+}
+
+fn put(id: &str, title: &str, group: &str) -> MutationOp {
+    MutationOp::Put {
+        model: "Todo".into(),
+        id: id.into(),
+        fields: [
+            ("title".to_string(), Value::String(title.into())),
+            ("teamId".to_string(), Value::String(group.into())),
+        ]
+        .into(),
+        sync_groups: vec![group.into()],
+    }
+}
+
+fn patch(id: &str, title: &str) -> MutationOp {
+    MutationOp::Patch {
+        model: "Todo".into(),
+        id: id.into(),
+        fields: [("title".to_string(), Value::String(title.into()))].into(),
+        sync_groups: None,
+    }
+}
+
+fn seed(id: &str, seq: u64, group: &str) -> (RowKey, RowState) {
+    let mut row = RowState::default();
+    apply_primitive_op(&mut row, seq, &put(id, "seeded", group)).unwrap();
+    (RowKey::new("Todo", id), row)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Commit1,
+    Commit2,
+    ServerBatch,
+    Flush,
+    Hydrate,
+    CommitDelete,
+    Import,
+    Compact,
+    CommitHr,
+    Migrate,
+    CommitPatch,
+    Evict,
+    Purge,
+    CommitLast,
+}
+
+const SCRIPT: &[Step] = &[
+    Step::Commit1,
+    Step::Commit2,
+    Step::ServerBatch,
+    Step::Flush,
+    Step::Hydrate,
+    Step::CommitDelete,
+    Step::Import,
+    Step::Flush,
+    Step::Compact,
+    Step::CommitHr,
+    Step::Migrate,
+    Step::CommitPatch,
+    Step::Flush,
+    Step::Evict,
+    Step::CommitHr,
+    Step::Purge,
+    Step::CommitLast,
+    Step::Flush,
+    Step::Compact,
+];
+
+fn run(e: &mut Engine, step: Step) -> Result<()> {
+    match step {
+        Step::Commit1 => e.commit_authoritative(Some("c1".into()), put("t1", "one", "g:eng")).map(drop),
+        Step::Commit2 => e.commit_authoritative(None, put("t2", "two", "g:eng")).map(drop),
+        Step::ServerBatch => {
+            let head = e.head_seq();
+            let batch = ServerBatch {
+                events: vec![
+                    CommittedEvent::new(head + 1, Some("s1".into()), patch("t1", "server")),
+                    CommittedEvent::new(
+                        head + 2,
+                        None,
+                        MutationOp::CrdtUpdate {
+                            model: "Todo".into(),
+                            id: "t2".into(),
+                            field: "body".into(),
+                            update: vec![7],
+                            sync_groups: None,
+                        },
+                    ),
+                ],
+                rejected: vec![],
+                head_seq: head + 2,
+            };
+            e.apply_server_batch(&batch).map(drop)
+        }
+        Step::Flush => e.flush_l0().map(drop),
+        Step::Hydrate => {
+            let head = e.head_seq();
+            e.hydrate_rows(&[seed("h1", head, "g:eng"), seed("h2", head, "g:hr")], Some(head + 1))
+                .map(drop)
+        }
+        Step::CommitDelete => e
+            .commit_authoritative(
+                None,
+                MutationOp::Delete {
+                    model: "Todo".into(),
+                    id: "t2".into(),
+                    sync_groups: None,
+                },
+            )
+            .map(drop),
+        Step::Import => {
+            let rows: BTreeMap<RowKey, RowState> = [seed("i1", e.head_seq(), "g:eng")].into();
+            let (bytes, _) = SegmentBuilder::default().build("imp-1", 0, &rows, &schema());
+            e.import_segment(bytes, "imp-1", 0).map(drop)
+        }
+        Step::Compact => e.compact_all(0, None).map(drop),
+        Step::CommitHr => e.commit_authoritative(None, put("t3", "secret", "g:hr")).map(drop),
+        Step::Migrate => {
+            let migrations = vec![MigrationIR {
+                from_version: 1,
+                to_version: 2,
+                steps: vec![MigrationStepIR::Reindex {
+                    model: "Todo".into(),
+                }],
+            }];
+            e.compact_all_with_migrations(schema(), 2, &migrations, 0, None).map(drop)
+        }
+        Step::CommitPatch => e.commit_authoritative(None, patch("t1", "patched")).map(drop),
+        Step::Evict => e.evict_rows(&[RowKey::new("Todo", "h1")]).map(drop),
+        Step::Purge => {
+            let allowed: BTreeSet<String> = ["g:eng".to_string()].into();
+            e.purge_unauthorized_rows(&allowed).map(drop)
+        }
+        Step::CommitLast => e.commit_authoritative(None, put("t4", "last", "g:eng")).map(drop),
+    }
+}
+
+/// Logical confirmed state: every row (tombstones included) byte-encoded, plus
+/// the head sequence.
+#[derive(Debug, Clone, PartialEq)]
+struct State {
+    rows: Vec<(RowKey, Vec<u8>)>,
+    head: u64,
+}
+
+fn state(e: &Engine) -> State {
+    let rows = e
+        .export_confirmed_rows(true)
+        .unwrap()
+        .into_iter()
+        .map(|(k, r)| {
+            let mut w = BinWriter::new();
+            r.encode(&mut w);
+            (k, w.into_bytes())
+        })
+        .collect();
+    State {
+        rows,
+        head: e.head_seq(),
+    }
+}
+
+fn assert_segments_decode(e: &Engine, ctx: &str) {
+    for seg in &e.manifest().segments {
+        let footer = SegmentReader::read_footer(e.objects(), &seg.id)
+            .unwrap_or_else(|err| panic!("{ctx}: segment {} unreadable: {err}", seg.id));
+        for row in SegmentReader::iter_rows(e.objects(), seg.id.clone(), footer) {
+            row.unwrap_or_else(|err| panic!("{ctx}: segment {} corrupt: {err}", seg.id));
+        }
+    }
+}
+
+#[test]
+fn every_crash_point_recovers_to_a_step_boundary() {
+    // Reference run without faults: the state after every step.
+    let disk = Disk::default();
+    let (mut reference, faults) = disk.open(None);
+    let mut states = vec![state(&reference)];
+    for &step in SCRIPT {
+        run(&mut reference, step).unwrap_or_else(|e| panic!("reference {step:?} failed: {e}"));
+        states.push(state(&reference));
+    }
+    let total_writes = faults.writes.load(Ordering::SeqCst);
+    assert!(total_writes > 40, "workload should exercise many writes, got {total_writes}");
+    // Sanity: the workload really evicted and purged rows.
+    let last = states.last().unwrap();
+    assert!(!last.rows.iter().any(|(k, _)| k.id == "h1" || k.id == "h2" || k.id == "t3"));
+
+    for k in 0..total_writes {
+        let disk = Disk::default();
+        let (mut engine, _) = disk.open(Some(k));
+        let mut failed_at = None;
+        for (i, &step) in SCRIPT.iter().enumerate() {
+            if run(&mut engine, step).is_err() {
+                failed_at = Some(i);
+                break;
+            }
+        }
+        drop(engine);
+
+        let (mut reopened, _) = disk.open(None);
+        let ctx = format!("crash at write {k} (step {failed_at:?})");
+        let got = state(&reopened);
+        let allowed: Vec<&State> = match failed_at {
+            // The step at index i was interrupted: before (= after step i-1) or after.
+            Some(i) => vec![&states[i], &states[i + 1]],
+            // Only best-effort writes (old segment deletes) failed.
+            None => vec![states.last().unwrap()],
+        };
+        assert!(
+            allowed.contains(&&got),
+            "{ctx}: recovered state is not a step boundary\n got: {got:?}\n allowed: {allowed:?}"
+        );
+        assert_segments_decode(&reopened, &ctx);
+        let wal_head = reopened.wal().read_from(0).unwrap().iter().map(|e| e.seq).max().unwrap_or(0);
+        assert!(reopened.head_seq() >= wal_head, "{ctx}: WAL events beyond head_seq");
+
+        // The recovered engine keeps working: write, flush, compact, reopen.
+        let ev = reopened
+            .commit_authoritative(None, put("after", "crash", "g:eng"))
+            .unwrap_or_else(|e| panic!("{ctx}: write after recovery failed: {e}"));
+        assert_eq!(ev.seq, got.head + 1, "{ctx}");
+        reopened.flush_l0().unwrap();
+        reopened.compact_all(0, None).unwrap();
+        assert_segments_decode(&reopened, &ctx);
+        let expected = state(&reopened);
+        drop(reopened);
+        let (again, _) = disk.open(None);
+        assert_eq!(state(&again), expected, "{ctx}: second reopen lost data");
+        assert!(again.get("Todo", "after").unwrap().is_some(), "{ctx}");
+    }
+}
+
+/// Acknowledged events are never lost, even when the crash happens in the very
+/// next write after the acknowledgement.
+#[test]
+fn acknowledged_commits_survive_any_following_crash() {
+    for k in 0..12 {
+        let disk = Disk::default();
+        let (mut e, _) = disk.open(Some(k));
+        let mut acked = Vec::new();
+        for i in 0..6 {
+            match e.commit_authoritative(None, put(&format!("r{i}"), "x", "g:eng")) {
+                Ok(ev) => acked.push(ev.seq),
+                Err(_) => break,
+            }
+            if i == 2 && e.flush_l0().is_err() {
+                break;
+            }
+        }
+        drop(e);
+        let (e, _) = disk.open(None);
+        for (i, seq) in acked.iter().enumerate() {
+            assert!(e.get("Todo", &format!("r{i}")).unwrap().is_some(), "crash {k}: lost ack'd seq {seq}");
+        }
+        assert!(e.head_seq() >= acked.last().copied().unwrap_or(0));
+    }
+}
+
+/// `reset_confirmed_state` interrupted at any write leaves either the full
+/// previous rows or no rows at all, never a torn mix (e.g. segments without
+/// the WAL tail, or the WAL tail resurrected on top of an empty manifest).
+#[test]
+fn reset_confirmed_state_is_crash_atomic() {
+    let prepare = |disk: &Disk| -> State {
+        let (mut e, _) = disk.open(None);
+        e.commit_authoritative(None, put("s1", "seg", "g:eng")).unwrap();
+        e.flush_l0().unwrap();
+        e.commit_authoritative(None, put("w1", "wal", "g:eng")).unwrap();
+        state(&e)
+    };
+    let probe = Disk::default();
+    let before = prepare(&probe);
+    let (mut e, faults) = probe.open(None);
+    e.reset_confirmed_state().unwrap();
+    let writes = faults.writes.load(Ordering::SeqCst);
+    assert_eq!(state(&e).rows, vec![]);
+    assert_eq!(e.head_seq(), 0);
+
+    for k in 0..writes {
+        let disk = Disk::default();
+        prepare(&disk);
+        let (mut e, _) = disk.open(Some(k));
+        let res = e.reset_confirmed_state();
+        drop(e);
+        let (mut reopened, _) = disk.open(None);
+        let got = state(&reopened);
+        let ctx = format!("reset crash at write {k} (result ok: {})", res.is_ok());
+        assert!(got == before || got.rows.is_empty(), "{ctx}: torn reset {got:?}");
+        if res.is_ok() {
+            assert_eq!(got.head, 0, "{ctx}");
+            assert!(got.rows.is_empty(), "{ctx}");
+        }
+        assert_segments_decode(&reopened, &ctx);
+        // A retried reset always completes and the engine keeps working.
+        reopened.reset_confirmed_state().unwrap();
+        assert_eq!(reopened.head_seq(), 0);
+        let ev = reopened.commit_authoritative(None, put("n1", "new", "g:eng")).unwrap();
+        assert_eq!(ev.seq, 1);
+        drop(reopened);
+        let (again, _) = disk.open(None);
+        let rows = state(&again).rows;
+        assert_eq!(rows.len(), 1, "{ctx}: {rows:?}");
+        assert_eq!(rows[0].0.id, "n1");
+    }
+}
