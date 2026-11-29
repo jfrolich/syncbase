@@ -1,22 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
+use crate::layer::MemLayer;
 use crate::mutation::{apply_primitive_op, CommandRegistry, MutationOp, PendingMutation};
+use crate::schema::SchemaDescriptor;
+use crate::segment::PostingKey;
 use crate::value::{RowKey, RowState};
 
-/// Optimistic local overlay sitting on top of confirmed authoritative state.
+/// Optimistic local overlay sitting as the top `MemLayer` of the engine's merged
+/// LSM read path.
 ///
-/// Instead of tracking SQLite inverse changesets, pending local mutations are
-/// materialized into this overlay map. When a server batch arrives, the engine
-/// simply clears this overlay, applies authoritative server events, drops
-/// confirmed/rejected pending items, and replays the remaining pending items
-/// (re-running semantic commands against the new authoritative state and
-/// commutatively merging CRDT updates).
-#[derive(Debug, Default)]
+/// Pending local mutations are materialized into an indexed `MemLayer` (primary
+/// rows + secondary posting-list indexes + sync-group postings), so every read
+/// path (point lookups, range scans, secondary index queries, sync-group scans)
+/// sees unconfirmed edits automatically. When a server batch arrives, the engine
+/// clears this layer, applies authoritative server events, drops confirmed or
+/// rejected pending items, and replays the remaining pending items cleanly.
+#[derive(Debug, Default, Clone)]
 pub struct OptimisticOverlay {
     next_local_seq: u64,
     pending: Vec<PendingMutation>,
-    rows: BTreeMap<RowKey, RowState>,
+    layer: MemLayer,
 }
 
 impl OptimisticOverlay {
@@ -24,7 +28,7 @@ impl OptimisticOverlay {
         Self {
             next_local_seq: 1,
             pending: Vec::new(),
-            rows: BTreeMap::new(),
+            layer: MemLayer::new(),
         }
     }
 
@@ -36,25 +40,35 @@ impl OptimisticOverlay {
         self.pending.len()
     }
 
+    /// Underlying indexed `MemLayer` plugged into `ReadView` at the top of the LSM stack.
+    pub fn layer(&self) -> &MemLayer {
+        &self.layer
+    }
+
     pub fn overlay_rows(&self) -> &BTreeMap<RowKey, RowState> {
-        &self.rows
+        self.layer.rows()
     }
 
     pub fn get(&self, key: &RowKey) -> Option<&RowState> {
-        self.rows.get(key)
+        self.layer.get(key)
+    }
+
+    pub fn scan_posting(&self, pk: &PostingKey) -> Option<&BTreeSet<RowKey>> {
+        self.layer.scan_posting(pk)
     }
 
     pub fn clear_materialized(&mut self) {
-        self.rows.clear();
+        self.layer.clear();
     }
 
-    /// Push a new local optimistic mutation, apply it into the overlay on top of
-    /// `base_lookup`, and return the `(PendingMutation, changed_rows_and_fields)`.
+    /// Push a new local optimistic mutation, apply it into the indexed overlay
+    /// layer on top of `base_lookup`, and return `(PendingMutation, changed_rows_and_fields)`.
     pub fn push_local<F>(
         &mut self,
         client_event_id: String,
         op: MutationOp,
         confirmed_head_seq: u64,
+        schema: &SchemaDescriptor,
         commands: &CommandRegistry,
         base_lookup: F,
     ) -> Result<(PendingMutation, BTreeMap<RowKey, BTreeSet<String>>)>
@@ -69,18 +83,19 @@ impl OptimisticOverlay {
             op,
         };
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
-        let touched = self.materialize_one(&pending.op, eff_seq, commands, &base_lookup)?;
+        let touched = self.materialize_one(&pending.op, eff_seq, schema, commands, &base_lookup)?;
         self.pending.push(pending.clone());
         Ok((pending, touched))
     }
 
     /// Drop confirmed or rejected pending items by `client_event_id`, clear the
-    /// overlay, and replay all remaining pending mutations cleanly on top of the
-    /// new confirmed state.
+    /// overlay layer (rows + postings), and replay all remaining pending mutations
+    /// cleanly on top of the new confirmed state.
     pub fn rebase<F>(
         &mut self,
         confirmed_or_rejected_ids: &BTreeSet<String>,
         confirmed_head_seq: u64,
+        schema: &SchemaDescriptor,
         commands: &CommandRegistry,
         base_lookup: F,
     ) -> Result<BTreeMap<RowKey, BTreeSet<String>>>
@@ -90,7 +105,7 @@ impl OptimisticOverlay {
         // Remember every key previously present in the overlay so callers know
         // to refresh rows whose optimistic changes were dropped or reverted.
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
-        for (k, r) in &self.rows {
+        for (k, r) in self.layer.rows() {
             let entry = touched.entry(k.clone()).or_default();
             for f in r.fields.keys() {
                 entry.insert(f.clone());
@@ -102,12 +117,13 @@ impl OptimisticOverlay {
 
         self.pending
             .retain(|p| !confirmed_or_rejected_ids.contains(&p.client_event_id));
-        self.rows.clear();
+        self.layer.clear();
 
         let pending_snapshot = self.pending.clone();
         for p in &pending_snapshot {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
-            let sub_touched = self.materialize_one(&p.op, eff_seq, commands, &base_lookup)?;
+            let sub_touched =
+                self.materialize_one(&p.op, eff_seq, schema, commands, &base_lookup)?;
             for (k, fields) in sub_touched {
                 touched.entry(k).or_default().extend(fields);
             }
@@ -120,6 +136,7 @@ impl OptimisticOverlay {
         &mut self,
         op: &MutationOp,
         eff_seq: u64,
+        schema: &SchemaDescriptor,
         commands: &CommandRegistry,
         base_lookup: &F,
     ) -> Result<BTreeMap<RowKey, BTreeSet<String>>>
@@ -144,12 +161,12 @@ impl OptimisticOverlay {
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
         for prim in &expanded {
             let key = prim.row_key();
-            if !self.rows.contains_key(&key) {
-                let base = base_lookup(&key)?.unwrap_or_default();
-                self.rows.insert(key.clone(), base);
-            }
-            let row = self.rows.get_mut(&key).unwrap();
-            let changed = apply_primitive_op(row, eff_seq, prim)?;
+            let changed = self.layer.mutate_or_insert_with(
+                key.clone(),
+                schema,
+                || Ok(base_lookup(&key)?.unwrap_or_default()),
+                |row| apply_primitive_op(row, eff_seq, prim),
+            )?;
             touched.entry(key).or_default().extend(changed);
         }
         Ok(touched)
@@ -159,7 +176,7 @@ impl OptimisticOverlay {
     where
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
-        if let Some(r) = self.rows.get(key) {
+        if let Some(r) = self.layer.get(key) {
             return Ok(Some(r.clone()));
         }
         base_lookup(key)

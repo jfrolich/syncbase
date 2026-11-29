@@ -231,4 +231,119 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
       "Stored in Worker",
     );
   });
+
+  test("Rust WASM overlay sits as top LSM layer: posting indexes, sync groups, range scans & named forks", async () => {
+    const wasm = await loadSyncbaseWasm();
+    const schema = buildSchemaDescriptor([Issue]);
+    const engine = new WasmLocalEngine(wasm, schema);
+    const store = new SyncedStore({ models: [Issue], localEngine: engine });
+
+    // Seed two confirmed rows and flush i1 into an immutable SBSEG001 segment while i2 stays in memtable.
+    await store.applyServerBatch({
+      headSeq: 1,
+      rejected: [],
+      events: [
+        {
+          seq: 1,
+          clientEventId: null,
+          op: {
+            op: "put",
+            model: "Issue",
+            id: "i1",
+            fields: { title: "Flushed segment issue", teamId: "eng", priority: 1 },
+            syncGroups: ["team:eng"],
+          },
+        },
+      ],
+    });
+    expect(engine.flushL0()).not.toBeNull();
+
+    await store.applyServerBatch({
+      headSeq: 2,
+      rejected: [],
+      events: [
+        {
+          seq: 2,
+          clientEventId: null,
+          op: {
+            op: "put",
+            model: "Issue",
+            id: "i2",
+            fields: { title: "Hot memtable issue", teamId: "eng", priority: 2 },
+            syncGroups: ["team:eng"],
+          },
+        },
+      ],
+    });
+
+    // Optimistic edits in the top overlay layer: move i1 to team:design, delete i2, add i3.
+    await engine.applyLocal("ov-1", {
+      op: "patch",
+      model: "Issue",
+      id: "i1",
+      fields: { teamId: "design" },
+      syncGroups: ["team:design"],
+    });
+    await engine.applyLocal("ov-2", {
+      op: "delete",
+      model: "Issue",
+      id: "i2",
+    });
+    await engine.applyLocal("ov-3", {
+      op: "put",
+      model: "Issue",
+      id: "i3",
+      fields: { title: "Unconfirmed issue", teamId: "eng", priority: 3 },
+      syncGroups: ["team:eng"],
+    });
+
+    // Posting-list index scans, sync-group scans, and range scans all see the overlay automatically!
+    expect(engine.scanIndex("Issue", "teamId", "eng").map((r) => r.key.id)).toEqual(["i3"]);
+    expect(engine.scanIndex("Issue", "teamId", "design").map((r) => r.key.id)).toEqual(["i1"]);
+    expect(engine.scanSyncGroup("team:eng", "Issue").map((r) => r.key.id)).toEqual(["i3"]);
+    expect(engine.scanSyncGroup("team:design", "Issue").map((r) => r.key.id)).toEqual(["i1"]);
+    expect(
+      engine.scanRange("Issue", { startId: "i1", endId: "i4", limit: 10 }).map((r) => r.key.id),
+    ).toEqual(["i1", "i3"]);
+    // Confirmed base is untouched by the overlay.
+    expect(engine.getConfirmed("Issue", "i1")?.fields.teamId).toEqual({
+      seq: 1,
+      kind: "scalar",
+      value: "eng",
+    });
+    expect(engine.getConfirmed("Issue", "i2")).not.toBeNull();
+
+    // Named fork overlays share the same confirmed base (segments + memtable) with full isolation!
+    store.createOverlay("agent-draft");
+    expect(store.listOverlays()).toEqual(["agent-draft"]);
+    await store.applyLocalToOverlay("agent-draft", {
+      op: "patch",
+      model: "Issue",
+      id: "i2",
+      fields: { teamId: "ops", title: "Moved in draft" },
+      syncGroups: ["team:ops"],
+    });
+
+    expect(
+      engine.scanIndexInOverlay("agent-draft", "Issue", "teamId", "ops").map((r) => r.key.id),
+    ).toEqual(["i2"]);
+    expect(
+      engine.scanIndexInOverlay("agent-draft", "Issue", "teamId", "eng").map((r) => r.key.id),
+    ).toEqual(["i1"]);
+    expect(engine.scanIndex("Issue", "teamId", "ops")).toEqual([]);
+
+    // Reject the default overlay's delete of i2 so i2 comes back, then promote agent-draft!
+    await store.applyServerBatch({
+      headSeq: 3,
+      rejected: [{ clientEventId: "ov-2", reason: "denied" }],
+      events: [],
+    });
+    expect(engine.scanIndex("Issue", "teamId", "eng").map((r) => r.key.id)).toEqual(["i2", "i3"]);
+
+    await store.promoteOverlay("agent-draft");
+    expect(store.listOverlays()).toEqual([]);
+    expect(engine.scanIndex("Issue", "teamId", "ops").map((r) => r.key.id)).toEqual(["i2"]);
+    expect(store.get(Issue, "i2")?.teamId).toBe("ops");
+    expect(store.get(Issue, "i2")?.title).toBe("Moved in draft");
+  });
 });

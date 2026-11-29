@@ -2,6 +2,7 @@ pub mod codec;
 pub mod compaction;
 pub mod engine;
 pub mod error;
+pub mod layer;
 pub mod manifest;
 pub mod mutation;
 pub mod overlay;
@@ -14,6 +15,7 @@ pub mod value;
 pub use compaction::compact_segments;
 pub use engine::SyncbaseEngine;
 pub use error::{Error, Result};
+pub use layer::{extract_posting_keys, MemLayer, ReadView};
 pub use manifest::{Manifest, SegmentMeta};
 pub use mutation::{
     AppendOnlyCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::compaction::compact_segments;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::layer::{get_confirmed_row, MemLayer, ReadView};
 use crate::manifest::{Manifest, SegmentMeta};
 use crate::mutation::{
     apply_primitive_op, AppendOnlyCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent,
@@ -10,25 +11,32 @@ use crate::mutation::{
 use crate::overlay::OptimisticOverlay;
 use crate::protocol::{subscription_hash, AffectedRow, ServerBatch, SyncFilter};
 use crate::schema::SchemaDescriptor;
-use crate::segment::{
-    PostingKey, SegmentBuilder, SegmentFooter, SegmentReader, DEFAULT_BLOCK_SIZE,
-};
+use crate::segment::{SegmentBuilder, SegmentFooter, SegmentReader, DEFAULT_BLOCK_SIZE};
 use crate::storage::{ObjectStore, WalStore};
 use crate::value::{RowKey, RowState};
 
 /// Unified storage + sync engine used on clients (WASM over OPFS) and servers
 /// (DO SQLite hot WAL + R2 immutable segments, or standalone Tokio + S3).
+///
+/// The read stack is a uniform LSM hierarchy (`ReadView`):
+/// `[immutable SBSEG001 segments (oldest -> newest)] -> [confirmed MemLayer] -> [overlay MemLayer(s)]`.
+///
+/// Both the confirmed memtable and every overlay (the default optimistic overlay
+/// plus any named fork/draft overlays) maintain live secondary posting-list indexes,
+/// so every query, range scan, and index lookup sees unconfirmed edits automatically.
 pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     schema: SchemaDescriptor,
     objects: O,
     wal: W,
     manifest: Manifest,
-    /// Unflushed confirmed rows since `manifest.flushed_seq`.
-    memtable: BTreeMap<RowKey, RowState>,
+    /// Unflushed confirmed rows + live posting indexes since `manifest.flushed_seq`.
+    memtable: MemLayer,
     /// Cached segment footers keyed by segment id to avoid re-reading trailers.
     footer_cache: BTreeMap<String, SegmentFooter>,
-    /// Optimistic local writes sitting on top of confirmed state.
+    /// Default optimistic overlay sitting at the top of `self.view()`.
     overlay: OptimisticOverlay,
+    /// Named fork/draft/sandbox overlays sharing the same confirmed base.
+    named_overlays: BTreeMap<String, OptimisticOverlay>,
     /// Registered semantic command handlers.
     commands: CommandRegistry,
     /// Loaded partial-index subscription hashes (FNV-1a 30-bit).
@@ -48,9 +56,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             objects,
             wal,
             manifest,
-            memtable: BTreeMap::new(),
+            memtable: MemLayer::new(),
             footer_cache: BTreeMap::new(),
             overlay: OptimisticOverlay::new(),
+            named_overlays: BTreeMap::new(),
             commands: CommandRegistry::new(),
             loaded_partials: HashSet::new(),
             next_segment_num,
@@ -87,6 +96,48 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         &self.wal
     }
 
+    /// Unified read view including the default optimistic overlay as the top LSM layer.
+    pub fn view(&self) -> ReadView<'_, O> {
+        ReadView::new(
+            &self.schema,
+            &self.objects,
+            &self.manifest,
+            &self.footer_cache,
+            &self.memtable,
+            vec![self.overlay.layer()],
+        )
+    }
+
+    /// Read view over confirmed state only (immutable segments + confirmed memtable,
+    /// with no optimistic or fork overlays).
+    pub fn confirmed_view(&self) -> ReadView<'_, O> {
+        ReadView::new(
+            &self.schema,
+            &self.objects,
+            &self.manifest,
+            &self.footer_cache,
+            &self.memtable,
+            Vec::new(),
+        )
+    }
+
+    /// Read view with a named fork/draft overlay mounted as the top LSM layer over
+    /// the shared confirmed base.
+    pub fn overlay_view(&self, name: &str) -> Result<ReadView<'_, O>> {
+        let ov = self
+            .named_overlays
+            .get(name)
+            .ok_or_else(|| Error::OverlayNotFound(name.to_string()))?;
+        Ok(ReadView::new(
+            &self.schema,
+            &self.objects,
+            &self.manifest,
+            &self.footer_cache,
+            &self.memtable,
+            vec![ov.layer()],
+        ))
+    }
+
     pub fn register_command(
         &mut self,
         name: impl Into<String>,
@@ -114,14 +165,140 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         out
     }
 
-    /// Apply a local optimistic mutation immediately into the overlay.
+    // -------------------------------------------------------------------------
+    // Named overlays (lightweight forks / drafts / agent sandboxes)
+    // -------------------------------------------------------------------------
+
+    /// Create a named overlay sharing the confirmed base (segments + memtable).
+    /// When `from_optimistic` is `true`, the new overlay clones the current
+    /// default optimistic overlay's pending edits; otherwise it starts clean.
+    pub fn create_overlay(&mut self, name: impl Into<String>, from_optimistic: bool) -> Result<()> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(Error::Validation("overlay name cannot be empty".into()));
+        }
+        if self.named_overlays.contains_key(&name) {
+            return Err(Error::OverlayAlreadyExists(name));
+        }
+        let ov = if from_optimistic {
+            self.overlay.clone()
+        } else {
+            OptimisticOverlay::new()
+        };
+        self.named_overlays.insert(name, ov);
+        Ok(())
+    }
+
+    pub fn list_overlays(&self) -> Vec<String> {
+        self.named_overlays.keys().cloned().collect()
+    }
+
+    pub fn overlay_pending_mutations(&self, name: &str) -> Result<&[PendingMutation]> {
+        self.named_overlays
+            .get(name)
+            .map(OptimisticOverlay::pending)
+            .ok_or_else(|| Error::OverlayNotFound(name.to_string()))
+    }
+
+    /// Apply a local mutation into a named fork/draft overlay without affecting
+    /// confirmed state, the default optimistic overlay, or any other named overlay.
+    pub fn apply_local_to_overlay(
+        &mut self,
+        name: &str,
+        client_event_id: impl Into<String>,
+        op: MutationOp,
+    ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
+        let confirmed_head = self.manifest.head_seq;
+        let schema = &self.schema;
+        let memtable = &self.memtable;
+        let objects = &self.objects;
+        let manifest = &self.manifest;
+        let footer_cache = &self.footer_cache;
+        let commands = &self.commands;
+
+        let ov = self
+            .named_overlays
+            .get_mut(name)
+            .ok_or_else(|| Error::OverlayNotFound(name.to_string()))?;
+
+        let (pending, touched) = ov.push_local(
+            client_event_id.into(),
+            op,
+            confirmed_head,
+            schema,
+            commands,
+            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+        )?;
+
+        let view = self.overlay_view(name)?;
+        let affected = build_affected_rows(&view, touched)?;
+        Ok((pending, affected))
+    }
+
+    /// Discard a named overlay in O(1), leaving confirmed data and other overlays untouched.
+    pub fn discard_overlay(&mut self, name: &str) -> bool {
+        self.named_overlays.remove(name).is_some()
+    }
+
+    /// Atomically promote a named overlay's pending mutations into the default
+    /// optimistic overlay (removing the named overlay on success) and return the
+    /// newly enqueued pending mutations plus affected rows for the reactive UI.
+    pub fn promote_overlay(&mut self, name: &str) -> Result<(Vec<PendingMutation>, Vec<AffectedRow>)> {
+        let source_pending = self
+            .named_overlays
+            .get(name)
+            .ok_or_else(|| Error::OverlayNotFound(name.to_string()))?
+            .pending()
+            .to_vec();
+
+        let confirmed_head = self.manifest.head_seq;
+        let schema = &self.schema;
+        let memtable = &self.memtable;
+        let objects = &self.objects;
+        let manifest = &self.manifest;
+        let footer_cache = &self.footer_cache;
+        let commands = &self.commands;
+
+        // Stage onto a clone so a failing command leaves engine state untouched.
+        let mut next_overlay = self.overlay.clone();
+        let mut promoted = Vec::with_capacity(source_pending.len());
+        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+
+        for p in source_pending {
+            let (new_pending, sub) = next_overlay.push_local(
+                p.client_event_id,
+                p.op,
+                confirmed_head,
+                schema,
+                commands,
+                |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            )?;
+            promoted.push(new_pending);
+            for (k, fields) in sub {
+                touched.entry(k).or_default().extend(fields);
+            }
+        }
+
+        self.overlay = next_overlay;
+        self.named_overlays.remove(name);
+
+        let view = self.view();
+        let affected = build_affected_rows(&view, touched)?;
+        Ok((promoted, affected))
+    }
+
+    // -------------------------------------------------------------------------
+    // Optimistic writes, server reconciliation, hydration, and compaction
+    // -------------------------------------------------------------------------
+
+    /// Apply a local optimistic mutation immediately into the top overlay layer.
     pub fn apply_local(
         &mut self,
         client_event_id: impl Into<String>,
         op: MutationOp,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
         let confirmed_head = self.manifest.head_seq;
-        // Split borrows cleanly by cloning lookups via helper closure.
+        let schema = &self.schema;
         let memtable = &self.memtable;
         let objects = &self.objects;
         let manifest = &self.manifest;
@@ -131,19 +308,22 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             client_event_id.into(),
             op,
             confirmed_head,
+            schema,
             &self.commands,
             |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
         )?;
 
-        let affected = self.build_affected_rows(touched)?;
+        let view = self.view();
+        let affected = build_affected_rows(&view, touched)?;
         Ok((pending, affected))
     }
 
     /// Apply an authoritative server batch atomically:
     /// 1. Commit server events into confirmed state + hot WAL.
     /// 2. Drop confirmed/rejected pending mutations by `client_event_id`.
-    /// 3. Discard overlay and replay remaining pending mutations cleanly.
-    /// 4. Return exact list of affected rows and fields for the reactive UI layer.
+    /// 3. Discard overlay layer (rows + postings) and replay remaining pending mutations cleanly.
+    /// 4. Rebase any active named overlays onto the updated confirmed state.
+    /// 5. Return exact list of affected rows and fields for the reactive UI layer.
     pub fn apply_server_batch(&mut self, batch: &ServerBatch) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
         let mut done_client_ids: BTreeSet<String> = BTreeSet::new();
@@ -175,48 +355,48 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         self.wal.save_manifest(&self.manifest)?;
 
-        let confirmed_head = self.manifest.head_seq;
-        let memtable = &self.memtable;
-        let objects = &self.objects;
-        let manifest = &self.manifest;
-        let footer_cache = &self.footer_cache;
-
-        let overlay_touched = self.overlay.rebase(
-            &done_client_ids,
-            confirmed_head,
-            &self.commands,
-            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
-        )?;
+        let overlay_touched = self.rebase_default_overlay(&done_client_ids)?;
         for (k, fields) in overlay_touched {
             touched.entry(k).or_default().extend(fields);
         }
+        self.rebase_named_overlays()?;
 
-        let affected = self.build_affected_rows(touched)?;
-        Ok(affected)
+        let view = self.view();
+        build_affected_rows(&view, touched)
     }
 
     /// Merge snapshot rows from a bootstrap or partial load into confirmed state
-    /// (even when their `updated_seq <= head_seq`), then rebase any pending overlay.
+    /// (even when their `updated_seq <= head_seq`), then rebase any pending overlays.
     pub fn hydrate_rows(
         &mut self,
         rows: &[(RowKey, RowState)],
         head_seq: Option<u64>,
     ) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+        let schema = &self.schema;
+        let objects = &self.objects;
+        let manifest = &self.manifest;
+        let footer_cache = &self.footer_cache;
+
         for (key, row) in rows {
-            if !self.memtable.contains_key(key) {
-                let base = get_confirmed_row(
-                    &self.memtable,
-                    &self.objects,
-                    &self.manifest,
-                    &self.footer_cache,
-                    key,
-                )?
-                .unwrap_or_default();
-                self.memtable.insert(key.clone(), base);
-            }
-            let entry = self.memtable.get_mut(key).unwrap();
-            entry.merge_from(row);
+            // Read any pre-existing confirmed state from segments before mutating memtable.
+            let initial_from_segments = if self.memtable.contains_key(key) {
+                None
+            } else {
+                Some(
+                    get_confirmed_row(&self.memtable, objects, manifest, footer_cache, key)?
+                        .unwrap_or_default(),
+                )
+            };
+            self.memtable.mutate_or_insert_with(
+                key.clone(),
+                schema,
+                || Ok(initial_from_segments.unwrap_or_default()),
+                |entry| {
+                    entry.merge_from(row);
+                    Ok(())
+                },
+            )?;
             let fset = touched.entry(key.clone()).or_default();
             for f in row.fields.keys() {
                 fset.insert(f.clone());
@@ -233,23 +413,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.wal.save_manifest(&self.manifest)?;
 
         if self.overlay.pending_len() > 0 {
-            let confirmed_head = self.manifest.head_seq;
-            let memtable = &self.memtable;
-            let objects = &self.objects;
-            let manifest = &self.manifest;
-            let footer_cache = &self.footer_cache;
-            let overlay_touched = self.overlay.rebase(
-                &BTreeSet::new(),
-                confirmed_head,
-                &self.commands,
-                |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
-            )?;
+            let overlay_touched = self.rebase_default_overlay(&BTreeSet::new())?;
             for (k, fields) in overlay_touched {
                 touched.entry(k).or_default().extend(fields);
             }
         }
+        self.rebase_named_overlays()?;
 
-        self.build_affected_rows(touched)
+        let view = self.view();
+        build_affected_rows(&view, touched)
     }
 
     /// Commit a server-side mutation directly (used by the Sequencer), assigning
@@ -285,7 +457,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.next_segment_num += 1;
 
         let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE);
-        let (bytes, meta) = builder.build(&seg_id, 0, &self.memtable, &self.schema);
+        let (bytes, meta) = builder.build(&seg_id, 0, self.memtable.rows(), &self.schema);
         self.objects.put(&seg_id, bytes)?;
 
         let footer = SegmentReader::read_footer(&self.objects, &seg_id)?;
@@ -301,7 +473,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     /// Import a pre-built segment (e.g. a server-built bootstrap slice downloaded
     /// from R2/edge cache) directly into local storage and manifest.
-    pub fn import_segment(&mut self, bytes: Vec<u8>, segment_id: impl Into<String>, level: u8) -> Result<SegmentMeta> {
+    pub fn import_segment(
+        &mut self,
+        bytes: Vec<u8>,
+        segment_id: impl Into<String>,
+        level: u8,
+    ) -> Result<SegmentMeta> {
         let seg_id = segment_id.into();
         let byte_size = bytes.len() as u64;
         self.objects.put(&seg_id, bytes)?;
@@ -322,6 +499,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.footer_cache.insert(seg_id, footer);
         self.manifest.add_flushed_segment(meta.clone(), meta.max_seq);
         self.wal.save_manifest(&self.manifest)?;
+
+        if self.overlay.pending_len() > 0 {
+            self.rebase_default_overlay(&BTreeSet::new())?;
+        }
+        self.rebase_named_overlays()?;
         Ok(meta)
     }
 
@@ -373,42 +555,28 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             self.footer_cache.remove(old_id);
         }
 
-        // Rebuild any active optimistic overlay on top of the newly compacted
-        // confirmed state (e.g. so compacted CRDT checkpoints are immediately visible).
+        // Rebuild any active overlays on top of the newly compacted confirmed state.
         if self.overlay.pending_len() > 0 {
-            let confirmed_head = self.manifest.head_seq;
-            let memtable = &self.memtable;
-            let objects = &self.objects;
-            let manifest = &self.manifest;
-            let footer_cache = &self.footer_cache;
-            self.overlay.rebase(
-                &BTreeSet::new(),
-                confirmed_head,
-                &self.commands,
-                |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
-            )?;
+            self.rebase_default_overlay(&BTreeSet::new())?;
         }
+        self.rebase_named_overlays()?;
 
         Ok(Some(meta))
     }
 
-    /// Read a row by `(model, id)`, merging confirmed state + optimistic overlay.
-    /// Returns `None` if absent or tombstoned.
+    // -------------------------------------------------------------------------
+    // Unified read delegates (all routed through `self.view()`)
+    // -------------------------------------------------------------------------
+
+    /// Read a row by `(model, id)`, traversing the merged LSM stack (overlay ->
+    /// confirmed memtable -> segments). Returns `None` if absent or tombstoned.
     pub fn get(&self, model: &str, id: &str) -> Result<Option<RowState>> {
-        let key = RowKey::new(model, id);
-        let row = self.get_raw(&key)?;
-        Ok(row.filter(|r| !r.is_deleted()))
+        self.view().get(model, id)
     }
 
     /// Batch point lookup for multiple ids of a model.
     pub fn get_many(&self, model: &str, ids: &[String]) -> Result<Vec<(String, RowState)>> {
-        let mut out = Vec::new();
-        for id in ids {
-            if let Some(row) = self.get(model, id)? {
-                out.push((id.clone(), row));
-            }
-        }
-        Ok(out)
+        self.view().get_many(model, ids)
     }
 
     /// Scan all live rows for a model (optionally filtered by a `SyncFilter`).
@@ -417,51 +585,24 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         model: &str,
         filter: Option<&SyncFilter>,
     ) -> Result<Vec<(RowKey, RowState)>> {
-        let mut merged: BTreeMap<RowKey, RowState> = BTreeMap::new();
-
-        // 1. Segments oldest-to-newest so newer overrides older cleanly.
-        let mut segs: Vec<&SegmentMeta> = self.manifest.segments.iter().collect();
-        segs.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.max_seq.cmp(&b.max_seq)));
-        for seg in segs {
-            let footer = self.load_footer(&seg.id)?;
-            for (k, v) in SegmentReader::scan_model(&self.objects, &seg.id, &footer, model)? {
-                merged
-                    .entry(k)
-                    .and_modify(|existing| existing.merge_from(&v))
-                    .or_insert(v);
-            }
-        }
-
-        // 2. Confirmed memtable.
-        for (k, v) in &self.memtable {
-            if k.model == model {
-                merged
-                    .entry(k.clone())
-                    .and_modify(|existing| existing.merge_from(v))
-                    .or_insert_with(|| v.clone());
-            }
-        }
-
-        // 3. Optimistic overlay (already materialized on top of base).
-        for (k, v) in self.overlay.overlay_rows() {
-            if k.model == model {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-
-        Ok(merged
-            .into_iter()
-            .filter(|(_, r)| {
-                !r.is_deleted()
-                    && filter
-                        .map(|f| f.allows_sync_groups(&r.sync_groups))
-                        .unwrap_or(true)
-            })
-            .collect())
+        self.view().scan_model(model, filter)
     }
 
-    /// Equality scan using posting-list index blocks in segments plus live
-    /// verification against memtable and optimistic overlay.
+    /// Bounded key-range scan for live rows of `model` in `[start_id, end_id)`.
+    pub fn scan_range(
+        &self,
+        model: &str,
+        start_id: Option<&str>,
+        end_id: Option<&str>,
+        limit: Option<usize>,
+        filter: Option<&SyncFilter>,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        self.view()
+            .scan_range(model, start_id, end_id, limit, filter)
+    }
+
+    /// Equality scan using posting-list indexes across every LSM layer (segments,
+    /// confirmed memtable, and optimistic overlay).
     pub fn scan_index(
         &self,
         model: &str,
@@ -469,61 +610,18 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         key_value: &str,
         filter: Option<&SyncFilter>,
     ) -> Result<Vec<(RowKey, RowState)>> {
-        let mut candidate_keys: BTreeSet<RowKey> = BTreeSet::new();
-        let pk = PostingKey::index(model, index_name, key_value);
+        self.view()
+            .scan_index(model, index_name, key_value, filter)
+    }
 
-        for seg in &self.manifest.segments {
-            let footer = self.load_footer(&seg.id)?;
-            for rk in SegmentReader::scan_posting(&self.objects, &seg.id, &footer, &pk)? {
-                candidate_keys.insert(rk);
-            }
-        }
-        for (k, r) in &self.memtable {
-            if k.model == model
-                && self
-                    .schema
-                    .extract_index_keys(model, r)
-                    .iter()
-                    .any(|(n, v)| n == index_name && v == key_value)
-            {
-                candidate_keys.insert(k.clone());
-            }
-        }
-        for (k, r) in self.overlay.overlay_rows() {
-            if k.model == model
-                && self
-                    .schema
-                    .extract_index_keys(model, r)
-                    .iter()
-                    .any(|(n, v)| n == index_name && v == key_value)
-            {
-                candidate_keys.insert(k.clone());
-            }
-        }
-
-        let mut results = Vec::new();
-        for key in candidate_keys {
-            let Some(row) = self.get(&key.model, &key.id)? else {
-                continue;
-            };
-            // Re-verify the index predicate against the latest merged state
-            // (a newer segment, memtable, or overlay may have changed the field).
-            let matches = self
-                .schema
-                .extract_index_keys(&key.model, &row)
-                .iter()
-                .any(|(n, v)| n == index_name && v == key_value);
-            if !matches {
-                continue;
-            }
-            if let Some(f) = filter {
-                if !f.allows_sync_groups(&row.sync_groups) {
-                    continue;
-                }
-            }
-            results.push((key, row));
-        }
-        Ok(results)
+    /// Scan all live rows belonging to `sync_group` using posting-list indexes
+    /// across segments, confirmed memtable, and optimistic overlay.
+    pub fn scan_sync_group(
+        &self,
+        sync_group: &str,
+        model: Option<&str>,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        self.view().scan_sync_group(sync_group, model)
     }
 
     pub fn count_index(
@@ -533,7 +631,55 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         key_value: &str,
         filter: Option<&SyncFilter>,
     ) -> Result<usize> {
-        Ok(self.scan_index(model, index_name, key_value, filter)?.len())
+        self.view()
+            .count_index(model, index_name, key_value, filter)
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers
+    // -------------------------------------------------------------------------
+
+    fn rebase_default_overlay(
+        &mut self,
+        done_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<RowKey, BTreeSet<String>>> {
+        let confirmed_head = self.manifest.head_seq;
+        let schema = &self.schema;
+        let memtable = &self.memtable;
+        let objects = &self.objects;
+        let manifest = &self.manifest;
+        let footer_cache = &self.footer_cache;
+
+        self.overlay.rebase(
+            done_ids,
+            confirmed_head,
+            schema,
+            &self.commands,
+            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+        )
+    }
+
+    fn rebase_named_overlays(&mut self) -> Result<()> {
+        if self.named_overlays.is_empty() {
+            return Ok(());
+        }
+        let confirmed_head = self.manifest.head_seq;
+        let schema = &self.schema;
+        let memtable = &self.memtable;
+        let objects = &self.objects;
+        let manifest = &self.manifest;
+        let footer_cache = &self.footer_cache;
+        let commands = &self.commands;
+        let empty = BTreeSet::new();
+
+        for ov in self.named_overlays.values_mut() {
+            if ov.pending_len() > 0 || !ov.layer().is_empty() {
+                ov.rebase(&empty, confirmed_head, schema, commands, |key| {
+                    get_confirmed_row(memtable, objects, manifest, footer_cache, key)
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn apply_confirmed_event(
@@ -563,21 +709,27 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         };
 
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+        let schema = &self.schema;
+        let objects = &self.objects;
+        let manifest = &self.manifest;
+        let footer_cache = &self.footer_cache;
+
         for prim in &expanded {
             let key = prim.row_key();
-            if !self.memtable.contains_key(&key) {
-                let existing = get_confirmed_row(
-                    &self.memtable,
-                    &self.objects,
-                    &self.manifest,
-                    &self.footer_cache,
-                    &key,
-                )?
-                .unwrap_or_default();
-                self.memtable.insert(key.clone(), existing);
-            }
-            let row = self.memtable.get_mut(&key).unwrap();
-            let changed = apply_primitive_op(row, ev.seq, prim)?;
+            let initial_from_segments = if self.memtable.contains_key(&key) {
+                None
+            } else {
+                Some(
+                    get_confirmed_row(&self.memtable, objects, manifest, footer_cache, &key)?
+                        .unwrap_or_default(),
+                )
+            };
+            let changed = self.memtable.mutate_or_insert_with(
+                key.clone(),
+                schema,
+                || Ok(initial_from_segments.unwrap_or_default()),
+                |row| apply_primitive_op(row, ev.seq, prim),
+            )?;
             touched.entry(key).or_default().extend(changed);
         }
 
@@ -586,83 +738,22 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         Ok(touched)
     }
-
-    fn get_raw(&self, key: &RowKey) -> Result<Option<RowState>> {
-        if let Some(ov) = self.overlay.get(key) {
-            return Ok(Some(ov.clone()));
-        }
-        get_confirmed_row(
-            &self.memtable,
-            &self.objects,
-            &self.manifest,
-            &self.footer_cache,
-            key,
-        )
-    }
-
-    fn load_footer(&self, seg_id: &str) -> Result<SegmentFooter> {
-        if let Some(f) = self.footer_cache.get(seg_id) {
-            return Ok(f.clone());
-        }
-        SegmentReader::read_footer(&self.objects, seg_id)
-    }
-
-    fn build_affected_rows(
-        &self,
-        touched: BTreeMap<RowKey, BTreeSet<String>>,
-    ) -> Result<Vec<AffectedRow>> {
-        let mut out = Vec::with_capacity(touched.len());
-        for (key, fields) in touched {
-            let deleted = self.get_raw(&key)?.map(|r| r.is_deleted()).unwrap_or(true);
-            out.push(AffectedRow {
-                key,
-                changed_fields: fields.into_iter().collect(),
-                deleted,
-            });
-        }
-        Ok(out)
-    }
 }
 
-fn get_confirmed_row<O: ObjectStore>(
-    memtable: &BTreeMap<RowKey, RowState>,
-    objects: &O,
-    manifest: &Manifest,
-    footer_cache: &BTreeMap<String, SegmentFooter>,
-    key: &RowKey,
-) -> Result<Option<RowState>> {
-    let mut acc: Option<RowState> = None;
-
-    // Merge segments oldest-to-newest so per-field LWW and CRDT updates combine properly.
-    let mut segs: Vec<&SegmentMeta> = manifest.segments.iter().collect();
-    segs.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.max_seq.cmp(&b.max_seq)));
-
-    for seg in segs {
-        if let (Some(min_k), Some(max_k)) = (&seg.min_key, &seg.max_key) {
-            if key < min_k || key > max_k {
-                continue;
-            }
-        }
-        let footer = match footer_cache.get(&seg.id) {
-            Some(f) => f.clone(),
-            None => SegmentReader::read_footer(objects, &seg.id)?,
-        };
-        if let Some(row) = SegmentReader::get(objects, &seg.id, &footer, key)? {
-            match &mut acc {
-                None => acc = Some(row),
-                Some(existing) => existing.merge_from(&row),
-            }
-        }
+fn build_affected_rows<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    touched: BTreeMap<RowKey, BTreeSet<String>>,
+) -> Result<Vec<AffectedRow>> {
+    let mut out = Vec::with_capacity(touched.len());
+    for (key, fields) in touched {
+        let deleted = view.get_raw(&key)?.map(|r| r.is_deleted()).unwrap_or(true);
+        out.push(AffectedRow {
+            key,
+            changed_fields: fields.into_iter().collect(),
+            deleted,
+        });
     }
-
-    if let Some(mem) = memtable.get(key) {
-        match &mut acc {
-            None => acc = Some(mem.clone()),
-            Some(existing) => existing.merge_from(mem),
-        }
-    }
-
-    Ok(acc)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -670,7 +761,8 @@ mod tests {
     use super::*;
     use crate::mutation::CommandHandler;
     use crate::protocol::RejectedEvent;
-    use crate::schema::{FieldSchema, FieldType, LoadStrategy, ModelSchema};
+    use crate::schema::{FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema};
+    use crate::segment::PostingKey;
     use crate::storage::{MemoryObjectStore, MemoryWalStore};
     use crate::value::{CrdtFieldState, FieldValue, Value};
 
@@ -693,6 +785,12 @@ mod tests {
                     lazy: false,
                 },
                 FieldSchema {
+                    name: "status".into(),
+                    field_type: FieldType::String,
+                    indexed: true,
+                    lazy: false,
+                },
+                FieldSchema {
                     name: "votes".into(),
                     field_type: FieldType::Number,
                     indexed: false,
@@ -705,7 +803,10 @@ mod tests {
                     lazy: true,
                 },
             ],
-            indexes: vec![],
+            indexes: vec![IndexSchema {
+                name: "team_status".into(),
+                fields: vec!["teamId".into(), "status".into()],
+            }],
             allowed_sync_group_prefixes: vec!["team:".into()],
         });
         s
@@ -881,7 +982,7 @@ mod tests {
             })
             .unwrap();
 
-        // Client runs two optimistic ops:
+        // Client runs three optimistic ops:
         // 1) semantic command incrementVotes(+3) -> sees 13 locally
         // 2) CRDT delta b"local-"
         // 3) a write that the server will reject
@@ -1015,6 +1116,326 @@ mod tests {
             }
             other => panic!("expected CRDT field, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn overlay_layer_updates_posting_indexes_compound_indexes_sync_groups_and_ranges() {
+        let mut engine =
+            SyncbaseEngine::open(test_schema(), MemoryObjectStore::new(), MemoryWalStore::new())
+                .unwrap();
+
+        // Seed two confirmed rows and flush one to an immutable L0 segment while keeping one in memtable.
+        let mut f1 = BTreeMap::new();
+        f1.insert("title".into(), Value::String("Alpha".into()));
+        f1.insert("teamId".into(), Value::String("eng".into()));
+        f1.insert("status".into(), Value::String("todo".into()));
+        engine
+            .commit_authoritative(
+                None,
+                MutationOp::Put {
+                    model: "Todo".into(),
+                    id: "t1".into(),
+                    fields: f1,
+                    sync_groups: vec!["team:eng".into()],
+                },
+            )
+            .unwrap();
+        engine.flush_l0().unwrap();
+
+        let mut f2 = BTreeMap::new();
+        f2.insert("title".into(), Value::String("Beta".into()));
+        f2.insert("teamId".into(), Value::String("eng".into()));
+        f2.insert("status".into(), Value::String("todo".into()));
+        engine
+            .commit_authoritative(
+                None,
+                MutationOp::Put {
+                    model: "Todo".into(),
+                    id: "t2".into(),
+                    fields: f2,
+                    sync_groups: vec!["team:eng".into()],
+                },
+            )
+            .unwrap();
+
+        // Optimistically:
+        // - Move t1 from status=todo -> status=done (and team:eng -> team:design)
+        // - Delete t2
+        // - Insert brand-new t3 in team:eng, status=todo
+        let mut move_t1 = BTreeMap::new();
+        move_t1.insert("teamId".into(), Value::String("design".into()));
+        move_t1.insert("status".into(), Value::String("done".into()));
+        engine
+            .apply_local(
+                "op-move-t1",
+                MutationOp::Patch {
+                    model: "Todo".into(),
+                    id: "t1".into(),
+                    fields: move_t1,
+                    sync_groups: Some(vec!["team:design".into()]),
+                },
+            )
+            .unwrap();
+        engine
+            .apply_local(
+                "op-del-t2",
+                MutationOp::Delete {
+                    model: "Todo".into(),
+                    id: "t2".into(),
+                    sync_groups: None,
+                },
+            )
+            .unwrap();
+        let mut f3 = BTreeMap::new();
+        f3.insert("title".into(), Value::String("Gamma".into()));
+        f3.insert("teamId".into(), Value::String("eng".into()));
+        f3.insert("status".into(), Value::String("todo".into()));
+        engine
+            .apply_local(
+                "op-new-t3",
+                MutationOp::Put {
+                    model: "Todo".into(),
+                    id: "t3".into(),
+                    fields: f3,
+                    sync_groups: vec!["team:eng".into()],
+                },
+            )
+            .unwrap();
+
+        // Verify the overlay MemLayer itself maintains live posting lists!
+        let pk_design_done = PostingKey::index("Todo", "team_status", "design\x1fdone");
+        assert!(engine.overlay.scan_posting(&pk_design_done).is_some());
+
+        // Single-field index scan sees the overlay automatically.
+        let eng_ids: Vec<String> = engine
+            .scan_index("Todo", "teamId", "eng", None)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        assert_eq!(eng_ids, vec!["t3"]);
+
+        let design_ids: Vec<String> = engine
+            .scan_index("Todo", "teamId", "design", None)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        assert_eq!(design_ids, vec!["t1"]);
+
+        // Compound index scan sees the overlay automatically.
+        assert_eq!(
+            engine
+                .count_index("Todo", "team_status", "design\x1fdone", None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            engine
+                .count_index("Todo", "team_status", "eng\x1ftodo", None)
+                .unwrap(),
+            1
+        );
+
+        // Sync-group posting scan sees the overlay automatically (t1 moved, t2 deleted, t3 added).
+        let sg_eng: Vec<String> = engine
+            .scan_sync_group("team:eng", Some("Todo"))
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        assert_eq!(sg_eng, vec!["t3"]);
+        let sg_design: Vec<String> = engine
+            .scan_sync_group("team:design", Some("Todo"))
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        assert_eq!(sg_design, vec!["t1"]);
+
+        // Bounded range scan sees merged layers with tombstones removed.
+        let ranged: Vec<String> = engine
+            .scan_range("Todo", Some("t1"), Some("t4"), Some(10), None)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        assert_eq!(ranged, vec!["t1", "t3"]);
+
+        // Confirmed view is completely untouched by the overlay.
+        let confirmed_eng: Vec<String> = engine
+            .confirmed_view()
+            .scan_index("Todo", "teamId", "eng", None)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        assert_eq!(confirmed_eng, vec!["t1", "t2"]);
+
+        // Reject op-move-t1 & op-del-t2 -> overlay postings rebuild cleanly on rebase.
+        engine
+            .apply_server_batch(&ServerBatch {
+                head_seq: 3,
+                rejected: vec![
+                    RejectedEvent {
+                        client_event_id: "op-move-t1".into(),
+                        reason: "denied".into(),
+                    },
+                    RejectedEvent {
+                        client_event_id: "op-del-t2".into(),
+                        reason: "denied".into(),
+                    },
+                ],
+                events: vec![],
+            })
+            .unwrap();
+
+        assert!(engine.overlay.scan_posting(&pk_design_done).is_none());
+        let after_eng: Vec<String> = engine
+            .scan_index("Todo", "teamId", "eng", None)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        assert_eq!(after_eng, vec!["t1", "t2", "t3"]);
+        assert!(engine
+            .scan_index("Todo", "teamId", "design", None)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn named_overlays_isolate_drafts_rebase_on_server_batches_and_promote() {
+        let mut engine =
+            SyncbaseEngine::open(test_schema(), MemoryObjectStore::new(), MemoryWalStore::new())
+                .unwrap();
+        engine.register_command("incrementVotes", IncrementVotes);
+
+        // Confirmed base row in an immutable segment.
+        let mut f1 = BTreeMap::new();
+        f1.insert("title".into(), Value::String("Base".into()));
+        f1.insert("teamId".into(), Value::String("eng".into()));
+        f1.insert("status".into(), Value::String("todo".into()));
+        f1.insert("votes".into(), Value::I64(10));
+        engine
+            .commit_authoritative(
+                None,
+                MutationOp::Put {
+                    model: "Todo".into(),
+                    id: "t1".into(),
+                    fields: f1,
+                    sync_groups: vec!["team:eng".into()],
+                },
+            )
+            .unwrap();
+        engine.flush_l0().unwrap();
+
+        // Create two independent named forks over the same confirmed base.
+        engine.create_overlay("draft-a", false).unwrap();
+        engine.create_overlay("sandbox-b", false).unwrap();
+        assert_eq!(engine.list_overlays(), vec!["draft-a", "sandbox-b"]);
+
+        // draft-a runs semantic command + moves status to "review".
+        engine
+            .apply_local_to_overlay(
+                "draft-a",
+                "da-1",
+                MutationOp::Command {
+                    name: "incrementVotes".into(),
+                    model: "Todo".into(),
+                    id: "t1".into(),
+                    payload: Value::I64(4),
+                    sync_groups: None,
+                },
+            )
+            .unwrap();
+        let mut p_review = BTreeMap::new();
+        p_review.insert("status".into(), Value::String("review".into()));
+        engine
+            .apply_local_to_overlay(
+                "draft-a",
+                "da-2",
+                MutationOp::Patch {
+                    model: "Todo".into(),
+                    id: "t1".into(),
+                    fields: p_review,
+                    sync_groups: None,
+                },
+            )
+            .unwrap();
+
+        // sandbox-b deletes t1 entirely.
+        engine
+            .apply_local_to_overlay(
+                "sandbox-b",
+                "sb-1",
+                MutationOp::Delete {
+                    model: "Todo".into(),
+                    id: "t1".into(),
+                    sync_groups: None,
+                },
+            )
+            .unwrap();
+
+        // Verify strict isolation across views (including posting-list index scans).
+        assert_eq!(engine.count_index("Todo", "status", "todo", None).unwrap(), 1);
+        assert_eq!(engine.count_index("Todo", "status", "review", None).unwrap(), 0);
+
+        let draft_view = engine.overlay_view("draft-a").unwrap();
+        assert_eq!(draft_view.count_index("Todo", "status", "review", None).unwrap(), 1);
+        assert_eq!(draft_view.count_index("Todo", "status", "todo", None).unwrap(), 0);
+        assert_eq!(
+            draft_view.get("Todo", "t1").unwrap().unwrap().scalar_field("votes"),
+            Some(&Value::I64(14))
+        );
+
+        let sandbox_view = engine.overlay_view("sandbox-b").unwrap();
+        assert!(sandbox_view.get("Todo", "t1").unwrap().is_none());
+        assert_eq!(sandbox_view.count_index("Todo", "teamId", "eng", None).unwrap(), 0);
+
+        // Server commits another user's incrementVotes(+5) -> named overlays automatically rebase!
+        engine
+            .apply_server_batch(&ServerBatch {
+                head_seq: 2,
+                rejected: vec![],
+                events: vec![CommittedEvent {
+                    seq: 2,
+                    client_event_id: Some("remote-1".into()),
+                    op: MutationOp::Command {
+                        name: "incrementVotes".into(),
+                        model: "Todo".into(),
+                        id: "t1".into(),
+                        payload: Value::I64(5),
+                        sync_groups: None,
+                    },
+                }],
+            })
+            .unwrap();
+
+        // draft-a rebased cleanly: 10 + 5 (server) + 4 (draft-a) = 19, still in "review".
+        let draft_after = engine.overlay_view("draft-a").unwrap().get("Todo", "t1").unwrap().unwrap();
+        assert_eq!(draft_after.scalar_field("votes"), Some(&Value::I64(19)));
+        assert_eq!(
+            draft_after.scalar_field("status"),
+            Some(&Value::String("review".into()))
+        );
+
+        // Discard sandbox-b; promote draft-a into the default optimistic overlay.
+        assert!(engine.discard_overlay("sandbox-b"));
+        assert!(!engine.discard_overlay("sandbox-b"));
+
+        let (promoted, affected) = engine.promote_overlay("draft-a").unwrap();
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(affected.len(), 1);
+        assert!(engine.list_overlays().is_empty());
+
+        // Default engine view now sees draft-a's edits & indexes!
+        assert_eq!(engine.count_index("Todo", "status", "review", None).unwrap(), 1);
+        assert_eq!(
+            engine.get("Todo", "t1").unwrap().unwrap().scalar_field("votes"),
+            Some(&Value::I64(19))
+        );
+        assert_eq!(engine.pending_mutations().len(), 2);
     }
 
     #[test]

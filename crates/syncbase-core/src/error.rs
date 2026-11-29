@@ -26,6 +26,12 @@ pub enum Error {
     #[error("unknown command: {0}")]
     UnknownCommand(String),
 
+    #[error("overlay not found: {0}")]
+    OverlayNotFound(String),
+
+    #[error("overlay already exists: {0}")]
+    OverlayAlreadyExists(String),
+
     #[error("validation error: {0}")]
     Validation(String),
 

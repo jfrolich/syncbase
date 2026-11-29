@@ -7,15 +7,22 @@ import {
   type PendingMutation,
   type RowKey,
   type RowState,
+  type ScalarValue,
   type SchemaDescriptor,
   type ServerBatch,
   subscriptionHash,
 } from "./types.ts";
 
+export interface ScanRangeOptions {
+  startId?: string;
+  endId?: string;
+  limit?: number;
+}
+
 /**
  * Storage + optimistic-overlay engine contract implemented by both:
- * 1. `WasmWorkerLocalEngine` (browser dedicated Worker running `syncbase-wasm` on OPFS)
- * 2. `MemoryLocalEngine` (pure TS implementation with identical semantics for SSR & tests)
+ * 1. `WasmLocalEngine` / `OpfsWorkerClient` (Rust `syncbase-wasm` LSM engine over OPFS)
+ * 2. `MemoryLocalEngine` (pure TS implementation with identical layered semantics for SSR & tests)
  */
 export interface LocalEngineAdapter {
   headSeq(): number;
@@ -33,6 +40,9 @@ export interface LocalEngineAdapter {
   get(model: string, id: string): RowState | null;
   scanModel(model: string): Array<{ key: RowKey; row: RowState }>;
   scanIndex(model: string, indexName: string, keyValue: string): Array<{ key: RowKey; row: RowState }>;
+  scanRange?(model: string, opts?: ScanRangeOptions): Array<{ key: RowKey; row: RowState }>;
+  scanSyncGroup?(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }>;
+  getConfirmed?(model: string, id: string): RowState | null;
   markPartialLoaded(model: string, indexName: string, keyValue: string): number;
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   loadedSubscriptionHashes(): number[];
@@ -45,10 +55,121 @@ export interface LocalEngineAdapter {
   purgeUnauthorizedRows?(allowedSyncGroups: ReadonlySet<string>): AffectedRow[];
   /** Clear confirmed rows + partial markers while keeping unconfirmed pending mutations (for re-bootstrap). */
   resetConfirmedState?(): AffectedRow[];
+
+  // Named overlays (lightweight forks / drafts / sandboxes sharing confirmed base)
+  createOverlay?(name: string, opts?: { fromOptimistic?: boolean }): void;
+  listOverlays?(): string[];
+  discardOverlay?(name: string): boolean;
+  applyLocalToOverlay?(
+    name: string,
+    clientEventId: string,
+    op: MutationOp,
+  ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }>;
+  promoteOverlay?(name: string): Promise<{ pending: PendingMutation[]; affected: AffectedRow[] }>;
+  getInOverlay?(name: string, model: string, id: string): RowState | null;
+  scanModelInOverlay?(name: string, model: string): Array<{ key: RowKey; row: RowState }>;
+  scanIndexInOverlay?(
+    name: string,
+    model: string,
+    indexName: string,
+    keyValue: string,
+  ): Array<{ key: RowKey; row: RowState }>;
+  scanRangeInOverlay?(
+    name: string,
+    model: string,
+    opts?: ScanRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }>;
+  scanSyncGroupInOverlay?(
+    name: string,
+    syncGroup: string,
+    model?: string,
+  ): Array<{ key: RowKey; row: RowState }>;
 }
 
 function rowKeyStr(model: string, id: string): string {
   return `${model}\x1f${id}`;
+}
+
+function postingKeyIndex(model: string, indexName: string, keyValue: string): string {
+  return `idx\x1f${model}\x1f${indexName}\x1f${keyValue}`;
+}
+
+function postingKeySyncGroup(group: string): string {
+  return `sg\x1f${group}`;
+}
+
+function scalarToIndexKey(value: ScalarValue | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return value ? "1" : "0";
+  if (typeof value === "number" || typeof value === "string") return String(value);
+  if (value instanceof Uint8Array) {
+    let hex = "";
+    for (let i = 0; i < value.length; i++) {
+      hex += value[i]!.toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+  return JSON.stringify(value);
+}
+
+function extractIndexEntries(
+  schema: SchemaDescriptor,
+  modelName: string,
+  row: RowState,
+): Array<[string, string]> {
+  if (isRowDeleted(row)) return [];
+  const model = schema.models[modelName];
+  if (!model) return [];
+  const out: Array<[string, string]> = [];
+
+  for (const f of model.fields) {
+    if (!f.indexed) continue;
+    const entry = row.fields[f.name];
+    if (entry && entry.kind === "scalar") {
+      const key = scalarToIndexKey(entry.value);
+      if (key !== null) out.push([f.name, key]);
+    }
+  }
+
+  for (const idx of model.indexes) {
+    if (idx.fields.length === 0) continue;
+    const parts: string[] = [];
+    let allPresent = true;
+    for (const fname of idx.fields) {
+      const entry = row.fields[fname];
+      const key = entry && entry.kind === "scalar" ? scalarToIndexKey(entry.value) : null;
+      if (key === null) {
+        allPresent = false;
+        break;
+      }
+      parts.push(key);
+    }
+    if (allPresent) {
+      out.push([idx.name, parts.join("\x1f")]);
+    }
+  }
+
+  return out;
+}
+
+function extractPostingKeys(schema: SchemaDescriptor, key: RowKey, row: RowState): string[] {
+  if (isRowDeleted(row)) return [];
+  const out: string[] = [];
+  for (const [indexName, indexVal] of extractIndexEntries(schema, key.model, row)) {
+    out.push(postingKeyIndex(key.model, indexName, indexVal));
+  }
+  for (const sg of row.syncGroups) {
+    out.push(postingKeySyncGroup(sg));
+  }
+  return out;
+}
+
+function isDeclaredIndex(schema: SchemaDescriptor, modelName: string, indexName: string): boolean {
+  const model = schema.models[modelName];
+  if (!model) return false;
+  if (model.fields.some((f) => f.indexed && f.name === indexName)) return true;
+  if (model.indexes.some((i) => i.name === indexName)) return true;
+  return false;
 }
 
 function cloneRow(row: RowState): RowState {
@@ -244,7 +365,105 @@ function mergeRowsInPlace(target: RowState, incoming: RowState): void {
 }
 
 /**
- * In-memory engine implementing the exact confirmed-state + optimistic-overlay
+ * Indexed mutable LSM layer mirroring `crates/syncbase-core::MemLayer`:
+ * holds primary rows alongside live secondary posting-list indexes
+ * (single-field indexes, compound indexes, and sync-group postings).
+ */
+class TsMemLayer {
+  readonly rows = new Map<string, { key: RowKey; row: RowState }>();
+  readonly postings = new Map<string, Set<string>>();
+
+  get(k: string): { key: RowKey; row: RowState } | undefined {
+    return this.rows.get(k);
+  }
+
+  scanPosting(pk: string): Set<string> | undefined {
+    return this.postings.get(pk);
+  }
+
+  upsert(schema: SchemaDescriptor, key: RowKey, row: RowState): void {
+    const k = rowKeyStr(key.model, key.id);
+    const prev = this.rows.get(k);
+    const oldPks = prev ? extractPostingKeys(schema, prev.key, prev.row) : [];
+    const newPks = extractPostingKeys(schema, key, row);
+    this.rows.set(k, { key, row });
+    this.applyPostingDiff(k, oldPks, newPks);
+  }
+
+  mutateOrInsert<R>(
+    schema: SchemaDescriptor,
+    key: RowKey,
+    init: () => RowState,
+    mutate: (row: RowState) => R,
+  ): R {
+    const k = rowKeyStr(key.model, key.id);
+    let entry = this.rows.get(k);
+    const oldPks = entry ? extractPostingKeys(schema, entry.key, entry.row) : [];
+    if (!entry) {
+      entry = { key, row: init() };
+      this.rows.set(k, entry);
+    }
+    try {
+      return mutate(entry.row);
+    } finally {
+      const newPks = extractPostingKeys(schema, entry.key, entry.row);
+      this.applyPostingDiff(k, oldPks, newPks);
+    }
+  }
+
+  deleteKey(schema: SchemaDescriptor, k: string): { key: RowKey; row: RowState } | undefined {
+    const prev = this.rows.get(k);
+    if (!prev) return undefined;
+    const oldPks = extractPostingKeys(schema, prev.key, prev.row);
+    this.rows.delete(k);
+    this.applyPostingDiff(k, oldPks, []);
+    return prev;
+  }
+
+  clear(): void {
+    this.rows.clear();
+    this.postings.clear();
+  }
+
+  clone(schema: SchemaDescriptor): TsMemLayer {
+    const copy = new TsMemLayer();
+    for (const entry of this.rows.values()) {
+      copy.upsert(schema, { ...entry.key }, cloneRow(entry.row));
+    }
+    return copy;
+  }
+
+  private applyPostingDiff(rowKey: string, oldPks: string[], newPks: string[]): void {
+    for (const pk of oldPks) {
+      if (!newPks.includes(pk)) {
+        const set = this.postings.get(pk);
+        if (set) {
+          set.delete(rowKey);
+          if (set.size === 0) this.postings.delete(pk);
+        }
+      }
+    }
+    for (const pk of newPks) {
+      if (!oldPks.includes(pk)) {
+        let set = this.postings.get(pk);
+        if (!set) {
+          set = new Set();
+          this.postings.set(pk, set);
+        }
+        set.add(rowKey);
+      }
+    }
+  }
+}
+
+interface NamedOverlaySlot {
+  nextLocalSeq: number;
+  pending: PendingMutation[];
+  layer: TsMemLayer;
+}
+
+/**
+ * In-memory engine implementing the exact layered LSM + indexed-overlay
  * discard-and-replay contract of `crates/syncbase-core`.
  */
 export class MemoryLocalEngine implements LocalEngineAdapter {
@@ -252,8 +471,9 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   private _headSeq = 0;
   private _nextLocalSeq = 1;
   private readonly _appliedSeqs = new Set<number>();
-  private readonly _confirmed = new Map<string, { key: RowKey; row: RowState }>();
-  private readonly _overlay = new Map<string, { key: RowKey; row: RowState }>();
+  private readonly _confirmed = new TsMemLayer();
+  private readonly _overlay = new TsMemLayer();
+  private readonly _namedOverlays = new Map<string, NamedOverlaySlot>();
   private _pending: PendingMutation[] = [];
   private readonly _commands = new Map<string, CommandDefinition<any>>();
   private readonly _loadedPartials = new Set<number>();
@@ -293,6 +513,126 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     return Array.from(this._loadedPartials).sort((a, b) => a - b);
   }
 
+  // ---------------------------------------------------------------------------
+  // Named overlays (lightweight forks / drafts / sandboxes)
+  // ---------------------------------------------------------------------------
+
+  createOverlay(name: string, opts?: { fromOptimistic?: boolean }): void {
+    if (!name) throw new Error("Overlay name cannot be empty");
+    if (this._namedOverlays.has(name)) {
+      throw new Error(`Overlay '${name}' already exists`);
+    }
+    if (opts?.fromOptimistic) {
+      this._namedOverlays.set(name, {
+        nextLocalSeq: this._nextLocalSeq,
+        pending: this._pending.map((p) => ({ ...p })),
+        layer: this._overlay.clone(this._schema),
+      });
+    } else {
+      this._namedOverlays.set(name, {
+        nextLocalSeq: 1,
+        pending: [],
+        layer: new TsMemLayer(),
+      });
+    }
+  }
+
+  listOverlays(): string[] {
+    return Array.from(this._namedOverlays.keys()).sort();
+  }
+
+  discardOverlay(name: string): boolean {
+    return this._namedOverlays.delete(name);
+  }
+
+  async applyLocalToOverlay(
+    name: string,
+    clientEventId: string,
+    op: MutationOp,
+  ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
+    const slot = this._namedOverlays.get(name);
+    if (!slot) throw new Error(`Overlay '${name}' not found`);
+    const localSeq = slot.nextLocalSeq++;
+    const pending: PendingMutation = { localSeq, clientEventId, op };
+    slot.pending.push(pending);
+    const touched = this.applyToLayer(slot.layer, op, this._headSeq + localSeq);
+    return { pending, affected: this.buildAffectedForLayer(slot.layer, touched) };
+  }
+
+  async promoteOverlay(
+    name: string,
+  ): Promise<{ pending: PendingMutation[]; affected: AffectedRow[] }> {
+    const slot = this._namedOverlays.get(name);
+    if (!slot) throw new Error(`Overlay '${name}' not found`);
+    const stagedLayer = this._overlay.clone(this._schema);
+    const stagedPending: PendingMutation[] = [];
+    let stagedSeq = this._nextLocalSeq;
+    const touched = new Map<string, { key: RowKey; fields: Set<string> }>();
+
+    for (const p of slot.pending) {
+      const localSeq = stagedSeq++;
+      const nextPending: PendingMutation = {
+        localSeq,
+        clientEventId: p.clientEventId,
+        op: p.op,
+      };
+      const sub = this.applyToLayer(stagedLayer, p.op, this._headSeq + localSeq);
+      stagedPending.push(nextPending);
+      mergeTouched(touched, sub);
+    }
+
+    // Commit staged promotion atomically
+    this._overlay.clear();
+    for (const entry of stagedLayer.rows.values()) {
+      this._overlay.upsert(this._schema, entry.key, entry.row);
+    }
+    this._nextLocalSeq = stagedSeq;
+    this._pending.push(...stagedPending);
+    this._namedOverlays.delete(name);
+
+    return {
+      pending: stagedPending,
+      affected: this.buildAffectedForLayer(this._overlay, touched),
+    };
+  }
+
+  getInOverlay(name: string, model: string, id: string): RowState | null {
+    return this.getWithOverlay(this.requireOverlay(name).layer, model, id);
+  }
+
+  scanModelInOverlay(name: string, model: string): Array<{ key: RowKey; row: RowState }> {
+    return this.scanRangeWithOverlay(this.requireOverlay(name).layer, model);
+  }
+
+  scanIndexInOverlay(
+    name: string,
+    model: string,
+    indexName: string,
+    keyValue: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this.scanIndexWithOverlay(this.requireOverlay(name).layer, model, indexName, keyValue);
+  }
+
+  scanRangeInOverlay(
+    name: string,
+    model: string,
+    opts?: ScanRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this.scanRangeWithOverlay(this.requireOverlay(name).layer, model, opts);
+  }
+
+  scanSyncGroupInOverlay(
+    name: string,
+    syncGroup: string,
+    model?: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this.scanSyncGroupWithOverlay(this.requireOverlay(name).layer, syncGroup, model);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Optimistic writes & server reconciliation
+  // ---------------------------------------------------------------------------
+
   async applyLocal(
     clientEventId: string,
     op: MutationOp,
@@ -300,8 +640,8 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     const localSeq = this._nextLocalSeq++;
     const pending: PendingMutation = { localSeq, clientEventId, op };
     this._pending.push(pending);
-    const touched = this.applyToOverlay(op, this._headSeq + localSeq);
-    return { pending, affected: this.buildAffected(touched) };
+    const touched = this.applyToLayer(this._overlay, op, this._headSeq + localSeq);
+    return { pending, affected: this.buildAffectedForLayer(this._overlay, touched) };
   }
 
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
@@ -313,7 +653,7 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     }
 
     // Track previously overlaid rows so dropped/reverted optimistic writes notify listeners.
-    for (const [k, entry] of this._overlay) {
+    for (const [k, entry] of this._overlay.rows) {
       const fset = new Set<string>(Object.keys(entry.row.fields));
       if (entry.row.deletedAt !== null) fset.add("__deleted");
       touched.set(k, { key: entry.key, fields: fset });
@@ -332,23 +672,17 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
       this._headSeq = batch.headSeq;
     }
 
-    // Discard overlay, prune confirmed/rejected pending ops, and replay remaining ones!
+    // Discard overlay layer (rows + postings), prune confirmed/rejected pending ops, and replay!
     this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
     this._overlay.clear();
 
     for (const p of this._pending) {
-      const sub = this.applyToOverlay(p.op, this._headSeq + p.localSeq);
-      for (const [k, info] of sub) {
-        let existing = touched.get(k);
-        if (!existing) {
-          existing = { key: info.key, fields: new Set() };
-          touched.set(k, existing);
-        }
-        for (const f of info.fields) existing.fields.add(f);
-      }
+      const sub = this.applyToLayer(this._overlay, p.op, this._headSeq + p.localSeq);
+      mergeTouched(touched, sub);
     }
 
-    return this.buildAffected(touched);
+    this.rebaseNamedOverlays();
+    return this.buildAffectedForLayer(this._overlay, touched);
   }
 
   async hydrateRows(
@@ -358,11 +692,15 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     const touched = new Map<string, { key: RowKey; fields: Set<string> }>();
     for (const { key, row } of rows) {
       const k = rowKeyStr(key.model, key.id);
-      const existing = this._confirmed.get(k);
-      if (!existing) {
-        this._confirmed.set(k, { key, row: cloneRow(row) });
+      if (!this._confirmed.get(k)) {
+        this._confirmed.upsert(this._schema, key, cloneRow(row));
       } else {
-        mergeRowsInPlace(existing.row, row);
+        this._confirmed.mutateOrInsert(
+          this._schema,
+          key,
+          () => cloneRow(row),
+          (existing) => mergeRowsInPlace(existing, row),
+        );
       }
       const fset = new Set<string>(Object.keys(row.fields));
       if (row.deletedAt !== null) fset.add("__deleted");
@@ -372,47 +710,37 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
       this._headSeq = headSeq;
     }
 
-    // Re-materialize optimistic overlay on top of newly hydrated confirmed rows.
+    // Re-materialize optimistic overlay layer on top of newly hydrated confirmed rows.
     if (this._pending.length > 0) {
       this._overlay.clear();
       for (const p of this._pending) {
-        const sub = this.applyToOverlay(p.op, this._headSeq + p.localSeq);
-        for (const [k, info] of sub) {
-          let existing = touched.get(k);
-          if (!existing) {
-            existing = { key: info.key, fields: new Set() };
-            touched.set(k, existing);
-          }
-          for (const f of info.fields) existing.fields.add(f);
-        }
+        const sub = this.applyToLayer(this._overlay, p.op, this._headSeq + p.localSeq);
+        mergeTouched(touched, sub);
       }
     }
+    this.rebaseNamedOverlays();
 
-    return this.buildAffected(touched);
+    return this.buildAffectedForLayer(this._overlay, touched);
   }
 
+  // ---------------------------------------------------------------------------
+  // Unified layered reads (segments/confirmed -> top overlay)
+  // ---------------------------------------------------------------------------
+
   get(model: string, id: string): RowState | null {
-    const k = rowKeyStr(model, id);
-    const entry = this._overlay.get(k) ?? this._confirmed.get(k);
-    if (!entry || isRowDeleted(entry.row)) return null;
-    return cloneRow(entry.row);
+    return this.getWithOverlay(this._overlay, model, id);
+  }
+
+  getConfirmed(model: string, id: string): RowState | null {
+    return this.getWithOverlay(null, model, id);
   }
 
   scanModel(model: string): Array<{ key: RowKey; row: RowState }> {
-    const merged = new Map<string, { key: RowKey; row: RowState }>();
-    for (const [k, v] of this._confirmed) {
-      if (v.key.model === model) merged.set(k, v);
-    }
-    for (const [k, v] of this._overlay) {
-      if (v.key.model === model) merged.set(k, v);
-    }
-    const out: Array<{ key: RowKey; row: RowState }> = [];
-    for (const entry of merged.values()) {
-      if (!isRowDeleted(entry.row)) {
-        out.push({ key: entry.key, row: cloneRow(entry.row) });
-      }
-    }
-    return out;
+    return this.scanRangeWithOverlay(this._overlay, model);
+  }
+
+  scanRange(model: string, opts?: ScanRangeOptions): Array<{ key: RowKey; row: RowState }> {
+    return this.scanRangeWithOverlay(this._overlay, model, opts);
   }
 
   scanIndex(
@@ -420,13 +748,145 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     indexName: string,
     keyValue: string,
   ): Array<{ key: RowKey; row: RowState }> {
-    return this.scanModel(model).filter(({ row }) => {
+    return this.scanIndexWithOverlay(this._overlay, model, indexName, keyValue);
+  }
+
+  scanSyncGroup(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }> {
+    return this.scanSyncGroupWithOverlay(this._overlay, syncGroup, model);
+  }
+
+  private getWithOverlay(
+    overlay: TsMemLayer | null,
+    model: string,
+    id: string,
+  ): RowState | null {
+    const k = rowKeyStr(model, id);
+    const entry = overlay?.get(k) ?? this._confirmed.get(k);
+    if (!entry || isRowDeleted(entry.row)) return null;
+    return cloneRow(entry.row);
+  }
+
+  private scanRangeWithOverlay(
+    overlay: TsMemLayer | null,
+    model: string,
+    opts?: ScanRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    const merged = new Map<string, { key: RowKey; row: RowState }>();
+    const startId = opts?.startId;
+    const endId = opts?.endId;
+
+    const addFrom = (layer: TsMemLayer) => {
+      for (const [k, v] of layer.rows) {
+        if (v.key.model !== model) continue;
+        if (startId !== undefined && v.key.id < startId) continue;
+        if (endId !== undefined && v.key.id >= endId) continue;
+        merged.set(k, v);
+      }
+    };
+
+    addFrom(this._confirmed);
+    if (overlay) addFrom(overlay);
+
+    const out: Array<{ key: RowKey; row: RowState }> = [];
+    for (const entry of merged.values()) {
+      if (!isRowDeleted(entry.row)) {
+        out.push({ key: entry.key, row: cloneRow(entry.row) });
+      }
+    }
+    out.sort((a, b) => (a.key.id < b.key.id ? -1 : a.key.id > b.key.id ? 1 : 0));
+    if (opts?.limit !== undefined && out.length > opts.limit) {
+      return out.slice(0, opts.limit);
+    }
+    return out;
+  }
+
+  private scanIndexWithOverlay(
+    overlay: TsMemLayer | null,
+    model: string,
+    indexName: string,
+    keyValue: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    // Use O(1)/O(log P) posting-list indexes across confirmed + overlay for declared indexes.
+    if (isDeclaredIndex(this._schema, model, indexName)) {
+      const pk = postingKeyIndex(model, indexName, keyValue);
+      const candidates = new Set<string>();
+      const baseSet = this._confirmed.scanPosting(pk);
+      if (baseSet) {
+        for (const rk of baseSet) candidates.add(rk);
+      }
+      const ovSet = overlay?.scanPosting(pk);
+      if (ovSet) {
+        for (const rk of ovSet) candidates.add(rk);
+      }
+
+      const results: Array<{ key: RowKey; row: RowState }> = [];
+      for (const rk of candidates) {
+        const entry = overlay?.get(rk) ?? this._confirmed.get(rk);
+        if (!entry || isRowDeleted(entry.row)) continue;
+        // Re-verify against latest visible row in case overlay modified the indexed field.
+        const entries = extractIndexEntries(this._schema, entry.key.model, entry.row);
+        if (!entries.some(([n, v]) => n === indexName && v === keyValue)) continue;
+        results.push({ key: entry.key, row: cloneRow(entry.row) });
+      }
+      results.sort((a, b) => (a.key.id < b.key.id ? -1 : a.key.id > b.key.id ? 1 : 0));
+      return results;
+    }
+
+    // Fallback for ad-hoc queries on fields not declared `indexed: true`.
+    return this.scanRangeWithOverlay(overlay, model).filter(({ row }) => {
       const f = row.fields[indexName];
       if (!f || f.kind !== "scalar" || f.value === null || f.value === undefined) {
         return false;
       }
       return String(f.value) === keyValue;
     });
+  }
+
+  private scanSyncGroupWithOverlay(
+    overlay: TsMemLayer | null,
+    syncGroup: string,
+    model?: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    const pk = postingKeySyncGroup(syncGroup);
+    const candidates = new Set<string>();
+    const baseSet = this._confirmed.scanPosting(pk);
+    if (baseSet) {
+      for (const rk of baseSet) candidates.add(rk);
+    }
+    const ovSet = overlay?.scanPosting(pk);
+    if (ovSet) {
+      for (const rk of ovSet) candidates.add(rk);
+    }
+
+    const results: Array<{ key: RowKey; row: RowState }> = [];
+    for (const rk of candidates) {
+      const entry = overlay?.get(rk) ?? this._confirmed.get(rk);
+      if (!entry || isRowDeleted(entry.row)) continue;
+      if (model !== undefined && entry.key.model !== model) continue;
+      if (!entry.row.syncGroups.includes(syncGroup)) continue;
+      results.push({ key: entry.key, row: cloneRow(entry.row) });
+    }
+    results.sort((a, b) => {
+      if (a.key.model !== b.key.model) return a.key.model < b.key.model ? -1 : 1;
+      return a.key.id < b.key.id ? -1 : a.key.id > b.key.id ? 1 : 0;
+    });
+    return results;
+  }
+
+  private requireOverlay(name: string): NamedOverlaySlot {
+    const slot = this._namedOverlays.get(name);
+    if (!slot) throw new Error(`Overlay '${name}' not found`);
+    return slot;
+  }
+
+  private rebaseNamedOverlays(): void {
+    for (const slot of this._namedOverlays.values()) {
+      if (slot.pending.length === 0 && slot.layer.rows.size === 0) continue;
+      slot.layer.clear();
+      for (const p of slot.pending) {
+        this.applyToLayer(slot.layer, p.op, this._headSeq + p.localSeq);
+      }
+    }
   }
 
   private expandOp(
@@ -456,52 +916,51 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
       return found ? cloneRow(found.row) : null;
     });
     for (const prim of expanded) {
+      const key: RowKey = { model: prim.model, id: prim.id };
       const k = rowKeyStr(prim.model, prim.id);
-      let entry = this._confirmed.get(k);
-      if (!entry) {
-        entry = {
-          key: { model: prim.model, id: prim.id },
-          row: { fields: {}, deletedAt: null, syncGroups: [], updatedSeq: 0 },
-        };
-        this._confirmed.set(k, entry);
-      }
-      const changed = applyPrimitiveToRow(entry.row, ev.seq, prim);
+      const changed = this._confirmed.mutateOrInsert(
+        this._schema,
+        key,
+        () => ({ fields: {}, deletedAt: null, syncGroups: [], updatedSeq: 0 }),
+        (row) => applyPrimitiveToRow(row, ev.seq, prim),
+      );
       let t = touched.get(k);
       if (!t) {
-        t = { key: entry.key, fields: new Set() };
+        t = { key, fields: new Set() };
         touched.set(k, t);
       }
       for (const f of changed) t.fields.add(f);
     }
   }
 
-  private applyToOverlay(
+  private applyToLayer(
+    layer: TsMemLayer,
     op: MutationOp,
     effSeq: number,
   ): Map<string, { key: RowKey; fields: Set<string> }> {
     const expanded = this.expandOp(op, (m, id) => {
       const k = rowKeyStr(m, id);
-      const found = this._overlay.get(k) ?? this._confirmed.get(k);
+      const found = layer.get(k) ?? this._confirmed.get(k);
       return found ? cloneRow(found.row) : null;
     });
     const touched = new Map<string, { key: RowKey; fields: Set<string> }>();
     for (const prim of expanded) {
+      const key: RowKey = { model: prim.model, id: prim.id };
       const k = rowKeyStr(prim.model, prim.id);
-      let entry = this._overlay.get(k);
-      if (!entry) {
-        const base = this._confirmed.get(k);
-        entry = {
-          key: { model: prim.model, id: prim.id },
-          row: base
+      const changed = layer.mutateOrInsert(
+        this._schema,
+        key,
+        () => {
+          const base = this._confirmed.get(k);
+          return base
             ? cloneRow(base.row)
-            : { fields: {}, deletedAt: null, syncGroups: [], updatedSeq: 0 },
-        };
-        this._overlay.set(k, entry);
-      }
-      const changed = applyPrimitiveToRow(entry.row, effSeq, prim);
+            : { fields: {}, deletedAt: null, syncGroups: [], updatedSeq: 0 };
+        },
+        (row) => applyPrimitiveToRow(row, effSeq, prim),
+      );
       let t = touched.get(k);
       if (!t) {
-        t = { key: entry.key, fields: new Set() };
+        t = { key, fields: new Set() };
         touched.set(k, t);
       }
       for (const f of changed) t.fields.add(f);
@@ -509,12 +968,13 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     return touched;
   }
 
-  private buildAffected(
+  private buildAffectedForLayer(
+    layer: TsMemLayer,
     touched: Map<string, { key: RowKey; fields: Set<string> }>,
   ): AffectedRow[] {
     const out: AffectedRow[] = [];
     for (const [k, info] of touched) {
-      const cur = this._overlay.get(k) ?? this._confirmed.get(k);
+      const cur = layer.get(k) ?? this._confirmed.get(k);
       const deleted = !cur || isRowDeleted(cur.row);
       out.push({
         key: info.key,
@@ -531,7 +991,7 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   exportConfirmedRows(): Array<{ key: RowKey; row: RowState }> {
     const out: Array<{ key: RowKey; row: RowState }> = [];
-    for (const entry of this._confirmed.values()) {
+    for (const entry of this._confirmed.rows.values()) {
       out.push({ key: entry.key, row: cloneRow(entry.row) });
     }
     return out;
@@ -543,25 +1003,30 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   purgeUnauthorizedRows(allowedSyncGroups: ReadonlySet<string>): AffectedRow[] {
     const affected: AffectedRow[] = [];
-    const removeFrom = (map: Map<string, { key: RowKey; row: RowState }>) => {
-      for (const [k, entry] of Array.from(map.entries())) {
+    const removeFrom = (layer: TsMemLayer, recordAffected: boolean) => {
+      for (const [k, entry] of Array.from(layer.rows.entries())) {
         if (
           entry.row.syncGroups.length > 0 &&
           !entry.row.syncGroups.some((g) => allowedSyncGroups.has(g))
         ) {
-          map.delete(k);
-          affected.push({ key: entry.key, changedFields: [], deleted: true });
+          layer.deleteKey(this._schema, k);
+          if (recordAffected) {
+            affected.push({ key: entry.key, changedFields: [], deleted: true });
+          }
         }
       }
     };
-    removeFrom(this._confirmed);
-    removeFrom(this._overlay);
+    removeFrom(this._confirmed, true);
+    removeFrom(this._overlay, true);
+    for (const slot of this._namedOverlays.values()) {
+      removeFrom(slot.layer, false);
+    }
     return affected;
   }
 
   resetConfirmedState(): AffectedRow[] {
     const affected: AffectedRow[] = [];
-    for (const entry of this._confirmed.values()) {
+    for (const entry of this._confirmed.rows.values()) {
       affected.push({ key: entry.key, changedFields: [], deleted: true });
     }
     this._confirmed.clear();
@@ -573,9 +1038,24 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     let pendingIdx = 0;
     for (const p of this._pending) {
       pendingIdx++;
-      this.applyToOverlay(p.op, pendingIdx);
+      this.applyToLayer(this._overlay, p.op, pendingIdx);
     }
+    this.rebaseNamedOverlays();
     return affected;
+  }
+}
+
+function mergeTouched(
+  target: Map<string, { key: RowKey; fields: Set<string> }>,
+  incoming: Map<string, { key: RowKey; fields: Set<string> }>,
+): void {
+  for (const [k, info] of incoming) {
+    let existing = target.get(k);
+    if (!existing) {
+      existing = { key: info.key, fields: new Set() };
+      target.set(k, existing);
+    }
+    for (const f of info.fields) existing.fields.add(f);
   }
 }
 

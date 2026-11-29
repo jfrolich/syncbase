@@ -588,13 +588,15 @@ impl SegmentReader {
         Ok(Vec::new())
     }
 
-    /// Scan all rows belonging to a model in this segment by range-reading only
-    /// data blocks overlapping `(model, "")..=(model, max)`.
-    pub fn scan_model<O: ObjectStore + ?Sized>(
+    /// Scan rows belonging to a model within optional `[start_id, end_id)` bounds
+    /// by range-reading only overlapping data blocks.
+    pub fn scan_range<O: ObjectStore + ?Sized>(
         store: &O,
         segment_id: &str,
         footer: &SegmentFooter,
         model: &str,
+        start_id: Option<&str>,
+        end_id: Option<&str>,
     ) -> Result<Vec<(RowKey, RowState)>> {
         let mut out = Vec::new();
         for block in &footer.data_blocks {
@@ -604,14 +606,46 @@ impl SegmentReader {
             if block.min_key.model.as_str() > model {
                 break;
             }
+            if let Some(s) = start_id {
+                if block.max_key.model.as_str() == model && block.max_key.id.as_str() < s {
+                    continue;
+                }
+            }
+            if let Some(e) = end_id {
+                if block.min_key.model.as_str() == model && block.min_key.id.as_str() >= e {
+                    break;
+                }
+            }
             let rows = Self::read_data_block(store, segment_id, block)?;
             for (k, v) in rows {
-                if k.model == model {
-                    out.push((k, v));
+                if k.model != model {
+                    continue;
                 }
+                if let Some(s) = start_id {
+                    if k.id.as_str() < s {
+                        continue;
+                    }
+                }
+                if let Some(e) = end_id {
+                    if k.id.as_str() >= e {
+                        continue;
+                    }
+                }
+                out.push((k, v));
             }
         }
         Ok(out)
+    }
+
+    /// Scan all rows belonging to a model in this segment by range-reading only
+    /// data blocks overlapping `(model, "")..=(model, max)`.
+    pub fn scan_model<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        model: &str,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        Self::scan_range(store, segment_id, footer, model, None, None)
     }
 
     /// Streaming block-by-block iterator over all rows in a segment (keeps only

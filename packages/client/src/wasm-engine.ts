@@ -1,5 +1,5 @@
 import type { CommandDefinition } from "./command.ts";
-import type { LocalEngineAdapter } from "./storage.ts";
+import type { LocalEngineAdapter, ScanRangeOptions } from "./storage.ts";
 import type {
   AffectedRow,
   CrdtFieldState,
@@ -27,8 +27,41 @@ export interface RustWasmEngineInstance {
   importSegment(segmentId: string, level: number, bytes: Uint8Array): string;
   compactAll(tombstoneWatermark: bigint): string | undefined;
   get(model: string, id: string): string | undefined;
+  getConfirmed?(model: string, id: string): string | undefined;
   scanModel(model: string, filterJson?: string | null): string;
   scanIndex(model: string, indexName: string, keyValue: string, filterJson?: string | null): string;
+  scanRange?(
+    model: string,
+    startId?: string | null,
+    endId?: string | null,
+    limit?: number | null,
+    filterJson?: string | null,
+  ): string;
+  scanSyncGroup?(syncGroup: string, model?: string | null): string;
+  countIndex?(model: string, indexName: string, keyValue: string, filterJson?: string | null): number;
+  createOverlay?(name: string, fromOptimistic: boolean): void;
+  listOverlays?(): string;
+  discardOverlay?(name: string): boolean;
+  applyLocalToOverlay?(name: string, clientEventId: string, opJson: string): string;
+  promoteOverlay?(name: string): string;
+  getInOverlay?(name: string, model: string, id: string): string | undefined;
+  scanModelInOverlay?(name: string, model: string, filterJson?: string | null): string;
+  scanIndexInOverlay?(
+    name: string,
+    model: string,
+    indexName: string,
+    keyValue: string,
+    filterJson?: string | null,
+  ): string;
+  scanRangeInOverlay?(
+    name: string,
+    model: string,
+    startId?: string | null,
+    endId?: string | null,
+    limit?: number | null,
+    filterJson?: string | null,
+  ): string;
+  scanSyncGroupInOverlay?(name: string, syncGroup: string, model?: string | null): string;
   markPartialLoaded(model: string, indexName: string, keyValue: string): number;
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   free?(): void;
@@ -215,6 +248,7 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   private readonly _wasm: RustWasmEngineInstance;
   private readonly _commands = new Map<string, CommandDefinition<any>>();
   private _pending: PendingMutation[] = [];
+  private readonly _overlayPending = new Map<string, PendingMutation[]>();
   private _loadedSubs = new Set<number>();
   private _nextLocalSeq = 1;
 
@@ -348,8 +382,27 @@ export class WasmLocalEngine implements LocalEngineAdapter {
     return rustJsonToRowState(JSON.parse(json) as RustRowStateJson);
   }
 
+  getConfirmed(model: string, id: string): RowState | null {
+    if (!this._wasm.getConfirmed) {
+      throw new Error("WasmEngine bundle does not export getConfirmed");
+    }
+    const json = this._wasm.getConfirmed(model, id);
+    if (!json) return null;
+    return rustJsonToRowState(JSON.parse(json) as RustRowStateJson);
+  }
+
   scanModel(model: string): Array<{ key: RowKey; row: RowState }> {
     const pairs = JSON.parse(this._wasm.scanModel(model)) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  scanRange(model: string, opts?: ScanRangeOptions): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.scanRange) {
+      throw new Error("WasmEngine bundle does not export scanRange");
+    }
+    const pairs = JSON.parse(
+      this._wasm.scanRange(model, opts?.startId ?? null, opts?.endId ?? null, opts?.limit ?? null),
+    ) as Array<[RowKey, RustRowStateJson]>;
     return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
   }
 
@@ -364,13 +417,164 @@ export class WasmLocalEngine implements LocalEngineAdapter {
     return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
   }
 
-  private expandIfCommand(op: MutationOp): MutationOp[] {
+  scanSyncGroup(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.scanSyncGroup) {
+      throw new Error("WasmEngine bundle does not export scanSyncGroup");
+    }
+    const pairs = JSON.parse(
+      this._wasm.scanSyncGroup(syncGroup, model ?? null),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  createOverlay(name: string, opts?: { fromOptimistic?: boolean }): void {
+    if (!this._wasm.createOverlay) {
+      throw new Error("WasmEngine bundle does not export createOverlay");
+    }
+    const fromOptimistic = opts?.fromOptimistic ?? false;
+    this._wasm.createOverlay(name, fromOptimistic);
+    this._overlayPending.set(
+      name,
+      fromOptimistic ? this._pending.map((p) => ({ ...p })) : [],
+    );
+  }
+
+  listOverlays(): string[] {
+    if (!this._wasm.listOverlays) {
+      throw new Error("WasmEngine bundle does not export listOverlays");
+    }
+    return JSON.parse(this._wasm.listOverlays()) as string[];
+  }
+
+  discardOverlay(name: string): boolean {
+    if (!this._wasm.discardOverlay) {
+      throw new Error("WasmEngine bundle does not export discardOverlay");
+    }
+    this._overlayPending.delete(name);
+    return this._wasm.discardOverlay(name);
+  }
+
+  async applyLocalToOverlay(
+    name: string,
+    clientEventId: string,
+    op: MutationOp,
+  ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
+    if (!this._wasm.applyLocalToOverlay) {
+      throw new Error("WasmEngine bundle does not export applyLocalToOverlay");
+    }
+    const expanded = this.expandIfCommand(op, (m, id) => this.getInOverlay(name, m, id));
+    const allAffected: AffectedRow[] = [];
+    for (let i = 0; i < expanded.length; i++) {
+      const subId = expanded.length === 1 ? clientEventId : `${clientEventId}#${i}`;
+      const res = JSON.parse(
+        this._wasm.applyLocalToOverlay(name, subId, JSON.stringify(opToRustJson(expanded[i]!))),
+      ) as { affected: AffectedRow[] };
+      allAffected.push(...res.affected);
+    }
+    const pending: PendingMutation = {
+      localSeq: this._nextLocalSeq++,
+      clientEventId,
+      op,
+    };
+    const list = this._overlayPending.get(name) ?? [];
+    list.push(pending);
+    this._overlayPending.set(name, list);
+    return { pending, affected: allAffected };
+  }
+
+  async promoteOverlay(
+    name: string,
+  ): Promise<{ pending: PendingMutation[]; affected: AffectedRow[] }> {
+    if (!this._wasm.promoteOverlay) {
+      throw new Error("WasmEngine bundle does not export promoteOverlay");
+    }
+    const res = JSON.parse(this._wasm.promoteOverlay(name)) as {
+      affected: AffectedRow[];
+    };
+    const promoted = this._overlayPending.get(name) ?? [];
+    this._overlayPending.delete(name);
+    this._pending.push(...promoted);
+    return { pending: promoted, affected: res.affected };
+  }
+
+  getInOverlay(name: string, model: string, id: string): RowState | null {
+    if (!this._wasm.getInOverlay) {
+      throw new Error("WasmEngine bundle does not export getInOverlay");
+    }
+    const json = this._wasm.getInOverlay(name, model, id);
+    if (!json) return null;
+    return rustJsonToRowState(JSON.parse(json) as RustRowStateJson);
+  }
+
+  scanModelInOverlay(name: string, model: string): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.scanModelInOverlay) {
+      throw new Error("WasmEngine bundle does not export scanModelInOverlay");
+    }
+    const pairs = JSON.parse(
+      this._wasm.scanModelInOverlay(name, model),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  scanIndexInOverlay(
+    name: string,
+    model: string,
+    indexName: string,
+    keyValue: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.scanIndexInOverlay) {
+      throw new Error("WasmEngine bundle does not export scanIndexInOverlay");
+    }
+    const pairs = JSON.parse(
+      this._wasm.scanIndexInOverlay(name, model, indexName, keyValue),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  scanRangeInOverlay(
+    name: string,
+    model: string,
+    opts?: ScanRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.scanRangeInOverlay) {
+      throw new Error("WasmEngine bundle does not export scanRangeInOverlay");
+    }
+    const pairs = JSON.parse(
+      this._wasm.scanRangeInOverlay(
+        name,
+        model,
+        opts?.startId ?? null,
+        opts?.endId ?? null,
+        opts?.limit ?? null,
+      ),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  scanSyncGroupInOverlay(
+    name: string,
+    syncGroup: string,
+    model?: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.scanSyncGroupInOverlay) {
+      throw new Error("WasmEngine bundle does not export scanSyncGroupInOverlay");
+    }
+    const pairs = JSON.parse(
+      this._wasm.scanSyncGroupInOverlay(name, syncGroup, model ?? null),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  private expandIfCommand(
+    op: MutationOp,
+    lookup: (model: string, id: string) => RowState | null = (m, id) => this.get(m, id),
+  ): MutationOp[] {
     if (op.op !== "command") return [op];
     const def = this._commands.get(op.name);
     if (!def) {
       throw new Error(`Unknown semantic command '${op.name}'`);
     }
-    const current = this.get(op.model, op.id);
+    const current = lookup(op.model, op.id);
     return def.apply({
       model: op.model,
       id: op.id,

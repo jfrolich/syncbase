@@ -287,4 +287,98 @@ describe("@syncbase/client", () => {
     expect(h).toBeGreaterThanOrEqual(0);
     expect(h).toBeLessThanOrEqual(0x3fffffff);
   });
+
+  test("indexed overlay layer + named fork overlays isolate drafts, rebase on server batches, and promote", async () => {
+    const backend = createInMemoryBackend();
+    const hub = new InMemorySyncHub(backend);
+
+    const storeA = new SyncedStore({
+      models: [Team, Todo],
+      commands: [incrementVotes],
+      transport: hub.createTransport(),
+      clientId: "c-a",
+      userId: "alice",
+      syncGroups: ["team:eng", "team:design"],
+    });
+    const storeB = new SyncedStore({
+      models: [Team, Todo],
+      commands: [incrementVotes],
+      transport: hub.createTransport(),
+      clientId: "c-b",
+      userId: "bob",
+      syncGroups: ["team:eng", "team:design"],
+    });
+    await storeA.connect();
+    await storeB.connect();
+
+    await storeA.create(Team, { name: "Eng" }, { id: "eng" }).save();
+    await storeA.create(Team, { name: "Design" }, { id: "design" }).save();
+    const todo = storeA.create(
+      Todo,
+      { title: "Base task", teamId: "eng", votes: 10 },
+      { id: "t1" },
+    );
+    await todo.save();
+
+    // Create two independent named overlays over the same confirmed state on storeA.
+    storeA.createOverlay("draft-move");
+    storeA.createOverlay("sandbox-del");
+    expect(storeA.listOverlays()).toEqual(["draft-move", "sandbox-del"]);
+
+    await storeA.applyLocalToOverlay("draft-move", {
+      op: "command",
+      name: "incrementVotes",
+      model: "Todo",
+      id: "t1",
+      payload: { delta: 4 },
+    });
+    await storeA.applyLocalToOverlay("draft-move", {
+      op: "patch",
+      model: "Todo",
+      id: "t1",
+      fields: { teamId: "design" },
+      syncGroups: ["team:design"],
+    });
+    await storeA.applyLocalToOverlay("sandbox-del", {
+      op: "delete",
+      model: "Todo",
+      id: "t1",
+    });
+
+    // Live store view is untouched; each overlay sees its own indexed state.
+    expect(storeA.engine.scanIndex("Todo", "teamId", "eng").map((r) => r.key.id)).toEqual(["t1"]);
+    expect(storeA.engine.scanIndex("Todo", "teamId", "design")).toEqual([]);
+
+    expect(
+      storeA.engine.scanIndexInOverlay!("draft-move", "Todo", "teamId", "design").map(
+        (r) => r.key.id,
+      ),
+    ).toEqual(["t1"]);
+    expect(storeA.engine.scanIndexInOverlay!("draft-move", "Todo", "teamId", "eng")).toEqual([]);
+    expect(
+      storeA.engine.scanSyncGroupInOverlay!("draft-move", "team:design", "Todo").map(
+        (r) => r.key.id,
+      ),
+    ).toEqual(["t1"]);
+    expect(storeA.engine.getInOverlay!("sandbox-del", "Todo", "t1")).toBeNull();
+    expect(storeA.engine.scanIndexInOverlay!("sandbox-del", "Todo", "teamId", "eng")).toEqual([]);
+
+    // Meanwhile storeB commits +5 votes on the server -> storeA's named overlay rebases automatically!
+    await storeB.runCommand(incrementVotes, "t1", { delta: 5 });
+    const draftAfterServer = storeA.engine.getInOverlay!("draft-move", "Todo", "t1");
+    expect(draftAfterServer?.fields.votes).toEqual({ seq: expect.any(Number), kind: "scalar", value: 19 });
+    expect(draftAfterServer?.fields.teamId).toEqual({ seq: expect.any(Number), kind: "scalar", value: "design" });
+
+    // Discard sandbox-del; promote draft-move -> ships to server & updates both stores reactively!
+    expect(storeA.discardOverlay("sandbox-del")).toBe(true);
+    await storeA.promoteOverlay("draft-move");
+    expect(storeA.listOverlays()).toEqual([]);
+
+    expect(todo.votes).toBe(19);
+    expect(todo.teamId).toBe("design");
+    expect(storeA.engine.scanIndex("Todo", "teamId", "design").map((r) => r.key.id)).toEqual(["t1"]);
+    expect(storeA.engine.scanIndex("Todo", "teamId", "eng")).toEqual([]);
+    expect(storeB.get(Todo, "t1")?.votes).toBe(19);
+    expect(storeB.get(Todo, "t1")?.teamId).toBe("design");
+  });
 });

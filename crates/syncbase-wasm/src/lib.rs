@@ -177,6 +177,218 @@ impl WasmEngine {
         serde_json::to_string(&rows).map_err(to_js_err)
     }
 
+    #[wasm_bindgen(js_name = scanRange)]
+    pub fn scan_range(
+        &self,
+        model: &str,
+        start_id: Option<String>,
+        end_id: Option<String>,
+        limit: Option<u32>,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter: Option<SyncFilter> = match filter_json {
+            Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
+            _ => None,
+        };
+        let rows = self
+            .inner
+            .scan_range(
+                model,
+                start_id.as_deref(),
+                end_id.as_deref(),
+                limit.map(|n| n as usize),
+                filter.as_ref(),
+            )
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = scanSyncGroup)]
+    pub fn scan_sync_group(
+        &self,
+        sync_group: &str,
+        model: Option<String>,
+    ) -> Result<String, JsValue> {
+        let rows = self
+            .inner
+            .scan_sync_group(sync_group, model.as_deref())
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = countIndex)]
+    pub fn count_index(
+        &self,
+        model: &str,
+        index_name: &str,
+        key_value: &str,
+        filter_json: Option<String>,
+    ) -> Result<u32, JsValue> {
+        let filter: Option<SyncFilter> = match filter_json {
+            Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
+            _ => None,
+        };
+        let count = self
+            .inner
+            .count_index(model, index_name, key_value, filter.as_ref())
+            .map_err(to_js_err)?;
+        Ok(count as u32)
+    }
+
+    #[wasm_bindgen(js_name = getConfirmed)]
+    pub fn get_confirmed(&self, model: &str, id: &str) -> Result<Option<String>, JsValue> {
+        match self
+            .inner
+            .confirmed_view()
+            .get(model, id)
+            .map_err(to_js_err)?
+        {
+            Some(row) => Ok(Some(serde_json::to_string(&row).map_err(to_js_err)?)),
+            None => Ok(None),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Named overlays (lightweight forks / drafts / sandboxes over confirmed base)
+    // -------------------------------------------------------------------------
+
+    #[wasm_bindgen(js_name = createOverlay)]
+    pub fn create_overlay(&mut self, name: &str, from_optimistic: bool) -> Result<(), JsValue> {
+        self.inner
+            .create_overlay(name, from_optimistic)
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = listOverlays)]
+    pub fn list_overlays(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.list_overlays()).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = discardOverlay)]
+    pub fn discard_overlay(&mut self, name: &str) -> bool {
+        self.inner.discard_overlay(name)
+    }
+
+    #[wasm_bindgen(js_name = applyLocalToOverlay)]
+    pub fn apply_local_to_overlay(
+        &mut self,
+        name: &str,
+        client_event_id: &str,
+        op_json: &str,
+    ) -> Result<String, JsValue> {
+        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let (pending, affected) = self
+            .inner
+            .apply_local_to_overlay(name, client_event_id, op)
+            .map_err(to_js_err)?;
+        serde_json::to_string(&serde_json::json!({
+            "pending": pending,
+            "affected": affected,
+        }))
+        .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = promoteOverlay)]
+    pub fn promote_overlay(&mut self, name: &str) -> Result<String, JsValue> {
+        let (pending, affected) = self.inner.promote_overlay(name).map_err(to_js_err)?;
+        serde_json::to_string(&serde_json::json!({
+            "pending": pending,
+            "affected": affected,
+        }))
+        .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = getInOverlay)]
+    pub fn get_in_overlay(
+        &self,
+        name: &str,
+        model: &str,
+        id: &str,
+    ) -> Result<Option<String>, JsValue> {
+        let view = self.inner.overlay_view(name).map_err(to_js_err)?;
+        match view.get(model, id).map_err(to_js_err)? {
+            Some(row) => Ok(Some(serde_json::to_string(&row).map_err(to_js_err)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[wasm_bindgen(js_name = scanModelInOverlay)]
+    pub fn scan_model_in_overlay(
+        &self,
+        name: &str,
+        model: &str,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter: Option<SyncFilter> = match filter_json {
+            Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
+            _ => None,
+        };
+        let view = self.inner.overlay_view(name).map_err(to_js_err)?;
+        let rows = view.scan_model(model, filter.as_ref()).map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = scanIndexInOverlay)]
+    pub fn scan_index_in_overlay(
+        &self,
+        name: &str,
+        model: &str,
+        index_name: &str,
+        key_value: &str,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter: Option<SyncFilter> = match filter_json {
+            Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
+            _ => None,
+        };
+        let view = self.inner.overlay_view(name).map_err(to_js_err)?;
+        let rows = view
+            .scan_index(model, index_name, key_value, filter.as_ref())
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = scanRangeInOverlay)]
+    pub fn scan_range_in_overlay(
+        &self,
+        name: &str,
+        model: &str,
+        start_id: Option<String>,
+        end_id: Option<String>,
+        limit: Option<u32>,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter: Option<SyncFilter> = match filter_json {
+            Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
+            _ => None,
+        };
+        let view = self.inner.overlay_view(name).map_err(to_js_err)?;
+        let rows = view
+            .scan_range(
+                model,
+                start_id.as_deref(),
+                end_id.as_deref(),
+                limit.map(|n| n as usize),
+                filter.as_ref(),
+            )
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = scanSyncGroupInOverlay)]
+    pub fn scan_sync_group_in_overlay(
+        &self,
+        name: &str,
+        sync_group: &str,
+        model: Option<String>,
+    ) -> Result<String, JsValue> {
+        let view = self.inner.overlay_view(name).map_err(to_js_err)?;
+        let rows = view
+            .scan_sync_group(sync_group, model.as_deref())
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
     #[wasm_bindgen(js_name = markPartialLoaded)]
     pub fn mark_partial_loaded(&mut self, model: &str, index_name: &str, key_value: &str) -> u32 {
         self.inner.mark_partial_loaded(model, index_name, key_value)

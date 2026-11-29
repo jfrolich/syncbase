@@ -8,26 +8,40 @@
 export class WasmEngine {
     free(): void;
     [Symbol.dispose](): void;
+    applyLocalToOverlay(name: string, client_event_id: string, op_json: string): string;
     applyLocal(client_event_id: string, op_json: string): string;
     applyServerBatch(batch_json: string): string;
     commitAuthoritative(client_event_id: string | null | undefined, op_json: string): string;
     compactAll(tombstone_watermark: bigint): string | undefined;
+    countIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): number;
+    createOverlay(name: string, from_optimistic: boolean): void;
+    discardOverlay(name: string): boolean;
     exportSegment(segment_id: string): Uint8Array;
     /**
      * Flush the confirmed memtable into an immutable segment and return its
      * JSON metadata (call `exportSegment(id)` to persist bytes to OPFS or R2).
      */
     flushL0(): string | undefined;
+    getConfirmed(model: string, id: string): string | undefined;
+    getInOverlay(name: string, model: string, id: string): string | undefined;
     get(model: string, id: string): string | undefined;
     headSeq(): bigint;
     hydrateRows(rows_json: string, head_seq?: bigint | null): string;
     importSegment(segment_id: string, level: number, bytes: Uint8Array | number[]): string;
     isPartialLoaded(model: string, index_name: string, key_value: string): boolean;
+    listOverlays(): string;
     manifestJson(): string;
     markPartialLoaded(model: string, index_name: string, key_value: string): number;
     constructor(schema_json: string);
+    promoteOverlay(name: string): string;
+    scanIndexInOverlay(name: string, model: string, index_name: string, key_value: string, filter_json?: string | null): string;
     scanIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): string;
+    scanModelInOverlay(name: string, model: string, filter_json?: string | null): string;
     scanModel(model: string, filter_json?: string | null): string;
+    scanRangeInOverlay(name: string, model: string, start_id?: string | null, end_id?: string | null, limit?: number | null, filter_json?: string | null): string;
+    scanRange(model: string, start_id?: string | null, end_id?: string | null, limit?: number | null, filter_json?: string | null): string;
+    scanSyncGroupInOverlay(name: string, sync_group: string, model?: string | null): string;
+    scanSyncGroup(sync_group: string, model?: string | null): string;
 }
 
 /**
@@ -97,21 +111,35 @@ export interface InitOutput {
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
     readonly subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_commitAuthoritative: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_compactAll: (a: number, b: bigint) => [number, number, number, number];
+    readonly wasmengine_countIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+    readonly wasmengine_createOverlay: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly wasmengine_discardOverlay: (a: number, b: number, c: number) => number;
     readonly wasmengine_exportSegment: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_flushL0: (a: number) => [number, number, number, number];
     readonly wasmengine_get: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmengine_getConfirmed: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmengine_getInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_headSeq: (a: number) => bigint;
     readonly wasmengine_hydrateRows: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
     readonly wasmengine_importSegment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly wasmengine_isPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
+    readonly wasmengine_listOverlays: (a: number) => [number, number, number, number];
     readonly wasmengine_manifestJson: (a: number) => [number, number, number, number];
     readonly wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly wasmengine_new: (a: number, b: number) => [number, number, number];
+    readonly wasmengine_promoteOverlay: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly wasmengine_scanModel: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmengine_scanModelInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly wasmengine_scanRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly wasmengine_scanRangeInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
+    readonly wasmengine_scanSyncGroup: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

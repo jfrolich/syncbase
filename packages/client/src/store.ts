@@ -596,6 +596,62 @@ export class SyncedStore {
     });
   }
 
+  /**
+   * Create a lightweight named overlay (fork / draft / sandbox) sharing this
+   * store's confirmed base without duplicating confirmed data.
+   */
+  createOverlay(name: string, opts?: { fromOptimistic?: boolean }): void {
+    if (!this.engine.createOverlay) {
+      throw new Error("LocalEngineAdapter does not support named overlays");
+    }
+    this.engine.createOverlay(name, opts);
+  }
+
+  /** List active named overlays on the underlying engine. */
+  listOverlays(): string[] {
+    return this.engine.listOverlays ? this.engine.listOverlays() : [];
+  }
+
+  /** Discard a named overlay in O(1), leaving confirmed state untouched. */
+  discardOverlay(name: string): boolean {
+    if (!this.engine.discardOverlay) return false;
+    return this.engine.discardOverlay(name);
+  }
+
+  /** Apply a mutation into a named overlay without affecting the live reactive view. */
+  async applyLocalToOverlay(name: string, op: MutationOp): Promise<void> {
+    if (!this.engine.applyLocalToOverlay) {
+      throw new Error("LocalEngineAdapter does not support named overlays");
+    }
+    const clientEventId = `${this.clientId}:${generateId()}`;
+    await this.engine.applyLocalToOverlay(name, clientEventId, op);
+  }
+
+  /**
+   * Promote a named overlay's pending edits into the default optimistic overlay,
+   * updating reactive models/collections immediately and shipping them to the server.
+   */
+  async promoteOverlay(name: string): Promise<void> {
+    if (!this.engine.promoteOverlay) {
+      throw new Error("LocalEngineAdapter does not support named overlays");
+    }
+    const applied = this._localQueue.then(async () => {
+      const { pending, affected } = await this.engine.promoteOverlay!(name);
+      this.syncAffectedModels(affected);
+      this._pendingCount.set(this.engine.pendingMutations().length);
+      this.schedulePersist();
+      return pending;
+    });
+    this._localQueue = applied.catch(() => {});
+    const pending = await applied;
+    if (this._transport && pending.length > 0) {
+      const transport = this._transport;
+      const sent = this._sendQueue.then(() => transport.sendMutations(pending));
+      this._sendQueue = sent.catch(() => {});
+      await sent;
+    }
+  }
+
   /** Publish an ephemeral awareness update (e.g. rich-text cursor / selection). */
   setAwareness(channel: string, payload: Uint8Array): void {
     const frame: AwarenessFrame = {
