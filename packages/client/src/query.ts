@@ -7,6 +7,7 @@ import type {
   FilterExpr,
   NullsOrder,
   QueryCursor,
+  QueryResult,
   QuerySpec,
   QueryValue,
   SortDirection,
@@ -287,6 +288,41 @@ export class SyncbaseQuery<T extends Model> {
   /** Planner report for `toSpec()` (`analyze: true` also executes it). */
   explain(options?: { analyze?: boolean }): ExplainReport {
     return this._store._explainQuery(this.toSpec(), options, this._overlay ?? undefined);
+  }
+
+  /**
+   * Run `toSpec()` on the server (`store.remoteQuery`) over every authorized
+   * row. Returns raw hits (not live models) plus the server `headSeq`.
+   */
+  async remotePage(): Promise<QueryResult & { headSeq: number }> {
+    this.assertRemotable("remotePage");
+    return this._store.remoteQuery(this.toSpec());
+  }
+
+  /** Grouped aggregate over the matching rows, computed on the server. */
+  async remoteAggregate(spec: AggregateSpec): Promise<AggregateResult & { headSeq: number }> {
+    this.assertRemotable("remoteAggregate");
+    if (this._after) {
+      throw new Error("SyncbaseQuery.remoteAggregate() cannot be combined with .after(cursor)");
+    }
+    return this._store.remoteAggregate({ ...this.countSpec(), aggregate: spec });
+  }
+
+  /** Server planner report for `toSpec()` (`analyze: true` also executes it there). */
+  async remoteExplain(options?: { analyze?: boolean }): Promise<ExplainReport & { headSeq: number }> {
+    this.assertRemotable("remoteExplain");
+    return this._store.remoteExplain(this.toSpec(), options);
+  }
+
+  private assertRemotable(method: string): void {
+    if (this._predicates.length > 0) {
+      throw new Error(
+        `SyncbaseQuery.${method}() cannot run with a JS .filter() predicate: express the filter with where*/whereExpr`,
+      );
+    }
+    if (this._overlay !== null) {
+      throw new Error(`SyncbaseQuery.${method}() cannot read a local overlay`);
+    }
   }
 
   private filterExpr(): FilterExpr | null {

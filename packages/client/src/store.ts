@@ -661,6 +661,42 @@ export class SyncedStore {
     return this._explainQuery({ ...spec, model }, options, options?.overlay);
   }
 
+  /**
+   * Run a declarative `QuerySpec` on the server over every authorized row
+   * (R2 segments + hot rows), not just the locally hydrated ones. Cursors are
+   * interchangeable with local `query()` cursors for the same spec.
+   */
+  async remoteQuery(spec: QuerySpec): Promise<QueryResult & { headSeq: number }> {
+    const transport = this.requireRemote("remoteQuery");
+    return transport.remoteQuery!(spec, this.schemaVersion);
+  }
+
+  /** Grouped aggregate (`spec.aggregate`) computed on the server. */
+  async remoteAggregate(spec: QuerySpec): Promise<AggregateResult & { headSeq: number }> {
+    const transport = this.requireRemote("remoteAggregate");
+    return transport.remoteAggregate!(spec, this.schemaVersion);
+  }
+
+  /** Server planner report for `spec` (`analyze: true` also executes it there). */
+  async remoteExplain(
+    spec: QuerySpec,
+    opts?: { analyze?: boolean },
+  ): Promise<ExplainReport & { headSeq: number }> {
+    const transport = this.requireRemote("remoteExplain");
+    return transport.remoteExplain!(spec, {
+      analyze: opts?.analyze ?? false,
+      schemaVersion: this.schemaVersion,
+    });
+  }
+
+  private requireRemote(method: "remoteQuery" | "remoteAggregate" | "remoteExplain"): SyncTransport {
+    const transport = this._transport;
+    if (!transport || typeof transport[method] !== "function") {
+      throw new Error(`SyncedStore.${method}() requires a transport that implements ${method}`);
+    }
+    return transport;
+  }
+
   /** @internal Register reactive dependencies of a query over `model` (and `overlay`). */
   _trackQuery(model: string, overlay?: string): void {
     this._modelVersions.get(model)?.get();

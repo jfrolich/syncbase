@@ -1,6 +1,10 @@
 import {
+  type AggregateResult,
   type DeclarativeMigration,
+  type ExplainReport,
   type MigrationRegistry,
+  type QueryResult,
+  type QuerySpec,
   type RowKey,
   type RowState,
   type SchemaDescriptor,
@@ -17,7 +21,28 @@ import {
   type WorkspaceManifest,
 } from "./bindings.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
-import { isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
+import {
+  aggregateSegmentsDeclarative,
+  explainSegmentsDeclarative,
+  isRangeReadableCodec,
+  querySegmentsDeclarative,
+  resolveDefaultSegmentCodec,
+} from "./wasm-codec.ts";
+
+/** Inputs shared by the `EdgeSegmentReader.readDeclarative*` methods. */
+export interface DeclarativeReadOptions {
+  workspaceId: string;
+  schema: SchemaDescriptor;
+  spec: QuerySpec;
+  /** Caller's authorized sync groups, always enforced by the Rust engine. */
+  syncGroups: string[];
+  /** Unflushed DO rows (tombstones, metadata-only shadows, and partial rows included). */
+  hotRows?: Array<{ key: RowKey; row: RowState }>;
+  /** Override the reader's migration registry for outdated segments. */
+  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
+  /** Override the reader's target schema version for outdated segments. */
+  targetSchemaVersion?: number;
+}
 
 /**
  * Out-of-band R2 segment compactor with optional forward schema migration &
@@ -230,6 +255,134 @@ export class EdgeSegmentReader {
     const obj = await this._r2.get(`workspaces/${workspaceId}/manifest.json`);
     if (!obj) return null;
     return JSON.parse(await obj.text()) as WorkspaceManifest;
+  }
+
+  /**
+   * Gather the segment blobs a declarative query needs, oldest first:
+   * - an oldest-first run of segments whose `syncGroups` are all outside the
+   *   caller's groups is skipped (once a segment is included, every newer one
+   *   is too, since it may tombstone or move a row the caller can see);
+   * - outdated segments (`schemaVersion < target`) are decoded, migrated, and
+   *   rebuilt at the target version so the engine indexes the new schema.
+   */
+  private async loadDeclarativeSegments(
+    opts: DeclarativeReadOptions,
+  ): Promise<{ blobs: Uint8Array[]; headSeq: number }> {
+    const manifest = await this.readManifest(opts.workspaceId);
+    if (!manifest || manifest.segments.length === 0) {
+      return { blobs: [], headSeq: manifest?.headSeq ?? 0 };
+    }
+    const target = Math.max(1, opts.targetSchemaVersion ?? this._schemaVersion);
+    const registry =
+      opts.migrations !== undefined ? toMigrationRegistry(opts.migrations) : this._migrations;
+    const allowed = new Set(opts.syncGroups);
+    const ordered = [...manifest.segments].sort(
+      (a, b) => a.minSeq - b.minSeq || a.maxSeq - b.maxSeq,
+    );
+
+    const selected: SegmentMeta[] = [];
+    for (const seg of ordered) {
+      const segVer = seg.schemaVersion ?? 1;
+      const mayRecomputeGroups =
+        segVer < target &&
+        registry.canMigrate(segVer, target) &&
+        registry.needsReindex(segVer, target);
+      if (
+        selected.length === 0 &&
+        !mayRecomputeGroups &&
+        seg.syncGroups.length > 0 &&
+        !seg.syncGroups.some((g) => allowed.has(g))
+      ) {
+        continue;
+      }
+      selected.push(seg);
+    }
+
+    const codec = selected.some((s) => (s.schemaVersion ?? 1) < target)
+      ? await this.getCodec()
+      : null;
+    const blobs = await Promise.all(
+      selected.map(async (seg) => {
+        const obj = await this._r2.get(
+          `workspaces/${opts.workspaceId}/segments/${seg.id}.sbseg`,
+        );
+        if (!obj) return null;
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        const segVer = seg.schemaVersion ?? 1;
+        if (codec && segVer < target && registry.canMigrate(segVer, target)) {
+          const migrated = registry
+            .migrateRows(codec.readRows(bytes), segVer, target)
+            .sort(
+              (a, b) =>
+                a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
+            );
+          return codec.buildSegment(opts.schema, migrated, `${seg.id}-v${target}`, seg.level, target);
+        }
+        return bytes;
+      }),
+    );
+    return {
+      blobs: blobs.filter((b): b is Uint8Array => b !== null),
+      headSeq: manifest.headSeq,
+    };
+  }
+
+  private static headSeqWith(
+    headSeq: number,
+    hotRows: ReadonlyArray<{ row: RowState }>,
+  ): number {
+    let max = headSeq;
+    for (const { row } of hotRows) if (row.updatedSeq > max) max = row.updatedSeq;
+    return max;
+  }
+
+  /** Declarative `QuerySpec` over R2 segments + hot rows, sync groups enforced in Rust. */
+  async readDeclarativeQuery(
+    opts: DeclarativeReadOptions,
+  ): Promise<QueryResult & { headSeq: number }> {
+    const hotRows = opts.hotRows ?? [];
+    const { blobs, headSeq } = await this.loadDeclarativeSegments(opts);
+    const result = await querySegmentsDeclarative(
+      opts.schema,
+      blobs,
+      hotRows,
+      opts.spec,
+      opts.syncGroups,
+    );
+    return { ...result, headSeq: EdgeSegmentReader.headSeqWith(headSeq, hotRows) };
+  }
+
+  /** Grouped aggregate over R2 segments + hot rows, sync groups enforced in Rust. */
+  async readDeclarativeAggregate(
+    opts: DeclarativeReadOptions,
+  ): Promise<AggregateResult & { headSeq: number }> {
+    const hotRows = opts.hotRows ?? [];
+    const { blobs, headSeq } = await this.loadDeclarativeSegments(opts);
+    const result = await aggregateSegmentsDeclarative(
+      opts.schema,
+      blobs,
+      hotRows,
+      opts.spec,
+      opts.syncGroups,
+    );
+    return { ...result, headSeq: EdgeSegmentReader.headSeqWith(headSeq, hotRows) };
+  }
+
+  /** `EXPLAIN` / `EXPLAIN ANALYZE` over R2 segments + hot rows, sync groups enforced in Rust. */
+  async readDeclarativeExplain(
+    opts: DeclarativeReadOptions & { analyze?: boolean },
+  ): Promise<ExplainReport & { headSeq: number }> {
+    const hotRows = opts.hotRows ?? [];
+    const { blobs, headSeq } = await this.loadDeclarativeSegments(opts);
+    const report = await explainSegmentsDeclarative(
+      opts.schema,
+      blobs,
+      hotRows,
+      opts.spec,
+      opts.syncGroups,
+      opts.analyze ?? false,
+    );
+    return { ...report, headSeq: EdgeSegmentReader.headSeqWith(headSeq, hotRows) };
   }
 
   /** Serve a filtered bootstrap snapshot directly from R2 segments. */

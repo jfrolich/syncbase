@@ -1,4 +1,10 @@
 import type {
+  AggregateResult,
+  ExplainReport,
+  QueryResult,
+  QuerySpec,
+} from "./query-types.ts";
+import type {
   AwarenessFrame,
   CommittedEvent,
   CrdtRelayFrame,
@@ -30,6 +36,16 @@ export class UpgradeRequiredError extends Error {
     super(info.reason);
     this.name = "UpgradeRequiredError";
     this.info = info;
+  }
+}
+
+/** HTTP 400 from a remote declarative query (invalid spec, limits, unknown model, bad cursor). */
+export class RemoteQueryError extends Error {
+  readonly status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "RemoteQueryError";
+    this.status = status;
   }
 }
 
@@ -77,6 +93,18 @@ export interface SyncTransport {
     syncGroups: string[],
     options?: { limit?: number; partitionSeqs?: PartitionCursorMap; schemaVersion?: number },
   ): Promise<ServerBatch>;
+  /** Run a declarative `QuerySpec` on the server (`POST /sync/query`). */
+  remoteQuery?(spec: QuerySpec, schemaVersion?: number): Promise<QueryResult & { headSeq: number }>;
+  /** Run a grouped aggregate (`spec.aggregate`) on the server (`POST /sync/aggregate`). */
+  remoteAggregate?(
+    spec: QuerySpec,
+    schemaVersion?: number,
+  ): Promise<AggregateResult & { headSeq: number }>;
+  /** Server `EXPLAIN` / `EXPLAIN ANALYZE` (`POST /sync/explain`). */
+  remoteExplain?(
+    spec: QuerySpec,
+    opts?: { analyze?: boolean; schemaVersion?: number },
+  ): Promise<ExplainReport & { headSeq: number }>;
   sendAwareness(frame: AwarenessFrame): void;
   onServerBatch(listener: (batch: ServerBatch) => void): () => void;
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void;
@@ -482,6 +510,57 @@ export class WebSocketSyncTransport implements SyncTransport {
       ...batch,
       events: batch.events.map((e) => ({ ...e, op: normalizeOpBytes(e.op) })),
     };
+  }
+
+  async remoteQuery(
+    spec: QuerySpec,
+    schemaVersion?: number,
+  ): Promise<QueryResult & { headSeq: number }> {
+    return this.postDeclarative("/sync/query", { spec }, "Remote query", schemaVersion);
+  }
+
+  async remoteAggregate(
+    spec: QuerySpec,
+    schemaVersion?: number,
+  ): Promise<AggregateResult & { headSeq: number }> {
+    return this.postDeclarative("/sync/aggregate", { spec }, "Remote aggregate", schemaVersion);
+  }
+
+  async remoteExplain(
+    spec: QuerySpec,
+    opts?: { analyze?: boolean; schemaVersion?: number },
+  ): Promise<ExplainReport & { headSeq: number }> {
+    return this.postDeclarative(
+      "/sync/explain",
+      { spec, analyze: opts?.analyze ?? false },
+      "Remote explain",
+      opts?.schemaVersion,
+    );
+  }
+
+  private async postDeclarative<T>(
+    path: string,
+    body: unknown,
+    label: string,
+    schemaVersion?: number,
+  ): Promise<T> {
+    const res = await fetch(`${this._baseUrl}${path}`, {
+      method: "POST",
+      headers: { ...this.authHeaders(schemaVersion), "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 400) {
+      let message = `${label} failed (400)`;
+      try {
+        const err = await this.decodeResponse<{ error?: string }>(res);
+        if (err.error) message = err.error;
+      } catch {
+        // keep the generic message
+      }
+      throw new RemoteQueryError(message);
+    }
+    await this.checkHttpOk(res, label);
+    return this.decodeResponse<T>(res);
   }
 
   sendAwareness(frame: AwarenessFrame): void {

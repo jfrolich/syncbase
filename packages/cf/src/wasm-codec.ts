@@ -1,14 +1,24 @@
 import {
+  type AggregateResult,
   type DeclarativeMigration,
+  type ExplainReport,
+  type QueryResult,
+  type QuerySpec,
   type RowKey,
   type RowState,
   type RustRowStateJson,
   type RustWasmModule,
   type ScanIndexRangeOptions,
   type SchemaDescriptor,
+  type WireAggregateResult,
+  type WireQueryResult,
+  fromWireAggregateResult,
+  fromWireExplainReport,
+  fromWireQueryResult,
   isRowDeleted,
   rowStateToRustJson,
   rustJsonToRowState,
+  toWireQuerySpec,
   tokenizeFullText,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
@@ -66,6 +76,28 @@ export interface SyncbaseWasmCodecModule {
     targetSchemaVersion: number,
     migrationsJson: string,
   ): Uint8Array;
+  executeDeclarativeQueryOnSegments?(
+    schemaJson: string,
+    segmentBlobs: Uint8Array[],
+    hotRowsJson: string,
+    specJson: string,
+    filterJson?: string | null,
+  ): string;
+  executeDeclarativeAggregateOnSegments?(
+    schemaJson: string,
+    segmentBlobs: Uint8Array[],
+    hotRowsJson: string,
+    specJson: string,
+    filterJson?: string | null,
+  ): string;
+  explainDeclarativeQueryOnSegments?(
+    schemaJson: string,
+    segmentBlobs: Uint8Array[],
+    hotRowsJson: string,
+    specJson: string,
+    filterJson: string | null | undefined,
+    analyze: boolean,
+  ): string;
 }
 
 interface RustTrailer {
@@ -517,4 +549,180 @@ export function resolveDefaultSegmentCodec(): Promise<SegmentCodec> {
     );
   }
   return defaultCodecPromise;
+}
+
+// =============================================================================
+// Stateless declarative query pushdown over segment blobs + hot rows
+// =============================================================================
+
+/**
+ * Error raised by the Rust declarative query engine for a stateless edge
+ * query (`invalid query`, `query limit exceeded`, `unknown model`, a bad
+ * cursor, or a malformed spec). `clientError` is false for storage faults
+ * (corrupt segment, checksum mismatch, ...), which are server errors.
+ */
+export class DeclarativeQueryError extends Error {
+  readonly clientError: boolean;
+  constructor(message: string, clientError: boolean) {
+    super(message);
+    this.name = "DeclarativeQueryError";
+    this.clientError = clientError;
+  }
+}
+
+const SERVER_FAULT_PREFIXES = [
+  "corrupt segment",
+  "checksum mismatch",
+  "unexpected eof",
+  "invalid wire tag",
+  "object not found",
+  "storage error",
+  "segment_blobs[",
+];
+
+function toDeclarativeQueryError(err: unknown): DeclarativeQueryError {
+  const message = err instanceof Error ? err.message : String(err);
+  const serverFault = SERVER_FAULT_PREFIXES.some((p) => message.startsWith(p));
+  return new DeclarativeQueryError(message, !serverFault);
+}
+
+/** `SchemaDescriptor` JSON for the Rust engine (the TS descriptor is already serde-shaped). */
+export function schemaToRustJson(schema: SchemaDescriptor): string {
+  return JSON.stringify(schema);
+}
+
+/** `[RowKey, RowState][]` JSON (tombstones and partial rows included) for `SegmentSnapshot`. */
+export function hotRowsToRustJson(hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>): string {
+  return JSON.stringify(hotRows.map(({ key, row }) => [key, rowStateToRustJson(row)]));
+}
+
+/**
+ * Rust `SyncFilter` JSON for an authenticated caller. Rows with empty
+ * `syncGroups` stay public; every other row needs one of `syncGroups`, so an
+ * empty list only sees public rows. `undefined` means trusted (no filter).
+ */
+export function syncFilterJson(syncGroups: readonly string[] | undefined): string | null {
+  if (syncGroups === undefined) return null;
+  return JSON.stringify({ syncGroups: [...syncGroups], subscriptions: [] });
+}
+
+type DeclarativeSegmentsModule = Required<
+  Pick<
+    SyncbaseWasmCodecModule,
+    | "executeDeclarativeQueryOnSegments"
+    | "executeDeclarativeAggregateOnSegments"
+    | "explainDeclarativeQueryOnSegments"
+  >
+>;
+
+async function requireDeclarativeWasm(
+  wasm?: SyncbaseWasmCodecModule,
+): Promise<DeclarativeSegmentsModule> {
+  const mod = wasm ?? (await loadDefaultWasmModule());
+  if (
+    !mod ||
+    typeof mod.executeDeclarativeQueryOnSegments !== "function" ||
+    typeof mod.executeDeclarativeAggregateOnSegments !== "function" ||
+    typeof mod.explainDeclarativeQueryOnSegments !== "function"
+  ) {
+    throw new Error("syncbase-wasm bundle does not export the declarative *OnSegments helpers");
+  }
+  return mod as DeclarativeSegmentsModule;
+}
+
+function runDeclarative(fn: () => string): unknown {
+  let json: string;
+  try {
+    json = fn();
+  } catch (err) {
+    throw toDeclarativeQueryError(err);
+  }
+  return JSON.parse(json);
+}
+
+function wireSpecJson(spec: QuerySpec): string {
+  try {
+    return JSON.stringify(toWireQuerySpec(spec));
+  } catch (err) {
+    throw new DeclarativeQueryError(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+/**
+ * Run a declarative `QuerySpec` over immutable segment blobs (any order and
+ * segment version) with `hotRows` merged over their segment state, using the
+ * same Rust planner and executor as `WasmEngine`. Pass the caller's
+ * `syncGroups` to enforce row-level authorization inside the engine.
+ */
+export async function querySegmentsDeclarative(
+  schema: SchemaDescriptor,
+  segmentBlobs: Uint8Array[],
+  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
+  spec: QuerySpec,
+  syncGroups?: readonly string[],
+  wasm?: SyncbaseWasmCodecModule,
+): Promise<QueryResult> {
+  const mod = await requireDeclarativeWasm(wasm);
+  const specJson = wireSpecJson(spec);
+  const wire = runDeclarative(() =>
+    mod.executeDeclarativeQueryOnSegments(
+      schemaToRustJson(schema),
+      segmentBlobs,
+      hotRowsToRustJson(hotRows),
+      specJson,
+      syncFilterJson(syncGroups),
+    ),
+  ) as WireQueryResult;
+  return fromWireQueryResult(wire);
+}
+
+/** Grouped aggregate (`spec.aggregate`) over segment blobs plus hot rows. */
+export async function aggregateSegmentsDeclarative(
+  schema: SchemaDescriptor,
+  segmentBlobs: Uint8Array[],
+  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
+  spec: QuerySpec,
+  syncGroups?: readonly string[],
+  wasm?: SyncbaseWasmCodecModule,
+): Promise<AggregateResult> {
+  if (!spec.aggregate) {
+    throw new DeclarativeQueryError("invalid query: aggregate requires spec.aggregate", true);
+  }
+  const mod = await requireDeclarativeWasm(wasm);
+  const specJson = wireSpecJson(spec);
+  const wire = runDeclarative(() =>
+    mod.executeDeclarativeAggregateOnSegments(
+      schemaToRustJson(schema),
+      segmentBlobs,
+      hotRowsToRustJson(hotRows),
+      specJson,
+      syncFilterJson(syncGroups),
+    ),
+  ) as WireAggregateResult;
+  return fromWireAggregateResult(wire);
+}
+
+/** `EXPLAIN` (or `EXPLAIN ANALYZE` with `analyze`) over segment blobs plus hot rows. */
+export async function explainSegmentsDeclarative(
+  schema: SchemaDescriptor,
+  segmentBlobs: Uint8Array[],
+  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
+  spec: QuerySpec,
+  syncGroups?: readonly string[],
+  analyze = false,
+  wasm?: SyncbaseWasmCodecModule,
+): Promise<ExplainReport> {
+  const mod = await requireDeclarativeWasm(wasm);
+  const specJson = wireSpecJson(spec);
+  const report = runDeclarative(() =>
+    mod.explainDeclarativeQueryOnSegments(
+      schemaToRustJson(schema),
+      segmentBlobs,
+      hotRowsToRustJson(hotRows),
+      specJson,
+      syncFilterJson(syncGroups),
+      analyze,
+    ),
+  ) as ExplainReport;
+  return fromWireExplainReport(report);
 }

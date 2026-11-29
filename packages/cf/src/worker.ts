@@ -3,6 +3,7 @@ import {
   type MigrationRegistry,
   type PartitionCursorMap,
   type PendingMutation,
+  type QuerySpec,
   type RowKey,
   type RowState,
   SYNCBASE_BINARY_MIME,
@@ -19,6 +20,7 @@ import type {
   FanoutHotRowsLookupResult,
 } from "./fanout.ts";
 import { PartitionedEdgeSegmentReader } from "./partitioned-sequencer.ts";
+import { DeclarativeQueryError } from "./wasm-codec.ts";
 import type { CommitBatchEntry, WorkspaceMigrationStatus } from "./sequencer.ts";
 
 export interface AuthenticatedUser {
@@ -105,6 +107,8 @@ export interface SyncbaseWorkerConfig<TEnv> {
  * - `/sync/partial`   -> R2 indexed partial loads (single or partitioned, bypassing Sequencer DO when possible)
  * - `/sync/delta`     -> Fan-out hot-tail mirror first, falling back to Sequencer DO
  * - `/sync/mutate`    -> Fan-out coalescing batcher when configured, falling back to Sequencer DO
+ * - `POST /sync/query` | `/sync/aggregate` | `/sync/explain` -> declarative `QuerySpec`
+ *   pushdown into the Rust engine over R2 segments + hot rows (sync groups enforced in Rust)
  */
 export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
   return {
@@ -274,6 +278,55 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         return wireOrJsonResponse(result, wantsBinary);
       }
 
+      if (
+        request.method === "POST" &&
+        (url.pathname === "/sync/query" ||
+          url.pathname === "/sync/aggregate" ||
+          url.pathname === "/sync/explain")
+      ) {
+        let parsed: { spec: QuerySpec; analyze: boolean };
+        try {
+          parsed = await readDeclarativeBody(request);
+        } catch (err) {
+          return wireOrJsonResponse({ error: errorMessage(err) }, wantsBinary, 400);
+        }
+        const { spec, analyze } = parsed;
+        if (!Object.hasOwn(config.schema.models, spec.model)) {
+          return wireOrJsonResponse({ error: `unknown model: ${spec.model}` }, wantsBinary, 400);
+        }
+        if (url.pathname === "/sync/aggregate" && !spec.aggregate) {
+          return wireOrJsonResponse(
+            { error: "invalid query: POST /sync/aggregate requires spec.aggregate" },
+            wantsBinary,
+            400,
+          );
+        }
+        try {
+          // Hot rows carry unflushed tombstones and metadata-only shadows, so the
+          // Rust snapshot shadows stale R2 copies before filtering by `syncGroups`.
+          const hotRows = await loadHotRows(spec.model);
+          const base = {
+            workspaceId: auth.workspaceId,
+            schema: config.schema,
+            spec,
+            syncGroups: auth.syncGroups,
+            hotRows,
+          };
+          const result =
+            url.pathname === "/sync/query"
+              ? await reader.readDeclarativeQuery(base)
+              : url.pathname === "/sync/aggregate"
+                ? await reader.readDeclarativeAggregate(base)
+                : await reader.readDeclarativeExplain({ ...base, analyze });
+          return wireOrJsonResponse(result, wantsBinary);
+        } catch (err) {
+          if (err instanceof DeclarativeQueryError && err.clientError) {
+            return wireOrJsonResponse({ error: err.message }, wantsBinary, 400);
+          }
+          throw err;
+        }
+      }
+
       if (url.pathname === "/sync/delta" && request.method === "GET") {
         const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
         const limitParam = url.searchParams.get("limit");
@@ -341,6 +394,51 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       return new Response("Not Found", { status: 404 });
     },
   };
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Parse a declarative request body (`{ spec, analyze? }` or a bare
+ * `QuerySpec` with optional `analyze`), as JSON or `SBW1` binary.
+ */
+async function readDeclarativeBody(
+  request: Request,
+): Promise<{ spec: QuerySpec; analyze: boolean }> {
+  const ct = request.headers.get("content-type") ?? "";
+  let body: unknown;
+  if (ct.includes(SYNCBASE_BINARY_MIME)) {
+    body = decodeWire<unknown>(new Uint8Array(await request.arrayBuffer()));
+  } else {
+    const text = await request.text();
+    try {
+      body = JSON.parse(text);
+    } catch {
+      throw new Error("invalid JSON body");
+    }
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("request body must be a JSON object");
+  }
+  const obj = body as Record<string, unknown>;
+  let spec: Record<string, unknown>;
+  if (typeof obj.model === "string") {
+    const { analyze: _analyze, ...rest } = obj;
+    spec = rest;
+  } else if (obj.spec && typeof obj.spec === "object" && !Array.isArray(obj.spec)) {
+    spec = obj.spec as Record<string, unknown>;
+  } else {
+    throw new Error("request body must be a QuerySpec or { spec: QuerySpec }");
+  }
+  if (typeof spec.model !== "string" || spec.model.length === 0) {
+    throw new Error("spec.model must be a non-empty string");
+  }
+  if (obj.analyze !== undefined && typeof obj.analyze !== "boolean") {
+    throw new Error("analyze must be a boolean");
+  }
+  return { spec: spec as unknown as QuerySpec, analyze: obj.analyze === true };
 }
 
 function wireOrJsonResponse(payload: unknown, binary: boolean, status = 200): Response {
