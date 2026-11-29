@@ -440,6 +440,67 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
         Ok(self.scan_index(model, index_name, key_value, filter)?.len())
     }
 
+    pub fn schema(&self) -> &'a SchemaDescriptor {
+        self.schema
+    }
+
+    pub fn manifest(&self) -> &'a Manifest {
+        self.manifest
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.manifest.segments.len()
+    }
+
+    pub fn overlay_count(&self) -> usize {
+        self.overlays.len()
+    }
+
+    /// Execute a declarative [`QuerySpec`](crate::query::QuerySpec) across this view's
+    /// full LSM stack (segments + confirmed memtable + optimistic/fork overlays).
+    pub fn query(
+        &self,
+        spec: &crate::query::QuerySpec,
+        filter: Option<&SyncFilter>,
+    ) -> Result<crate::query::QueryResult> {
+        crate::query::execute_query(self, spec, filter, &crate::query::QueryLimits::default())
+    }
+
+    /// Execute a count-only [`QuerySpec`](crate::query::QuerySpec) across this view.
+    pub fn count_query(
+        &self,
+        spec: &crate::query::QuerySpec,
+        filter: Option<&SyncFilter>,
+    ) -> Result<usize> {
+        crate::query::execute_count(self, spec, filter, &crate::query::QueryLimits::default())
+    }
+
+    /// Execute a grouped aggregate [`QuerySpec`](crate::query::QuerySpec) across this view.
+    pub fn aggregate(
+        &self,
+        spec: &crate::query::QuerySpec,
+        filter: Option<&SyncFilter>,
+    ) -> Result<crate::query::AggregateResult> {
+        crate::query::execute_aggregate(self, spec, filter, &crate::query::QueryLimits::default())
+    }
+
+    /// Generate a dry or analyzed [`ExplainReport`](crate::query::ExplainReport) for `spec`.
+    pub fn explain(
+        &self,
+        spec: &crate::query::QuerySpec,
+        filter: Option<&SyncFilter>,
+        analyze: bool,
+    ) -> Result<crate::query::ExplainReport> {
+        crate::query::explain_query(
+            self,
+            spec,
+            filter,
+            &crate::query::QueryLimits::default(),
+            analyze,
+            false,
+        )
+    }
+
     fn ordered_segments(&self) -> Vec<&SegmentMeta> {
         let mut segs: Vec<&SegmentMeta> = self.manifest.segments.iter().collect();
         segs.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.max_seq.cmp(&b.max_seq)));

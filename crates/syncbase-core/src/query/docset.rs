@@ -1,0 +1,570 @@
+use std::collections::BTreeMap;
+
+/// Number of low document ID bits addressed within one container (16 bits = 65,536 docs).
+/// Matches Postindex's `docset.CONTAINER_BITS`.
+pub const CONTAINER_BITS: u32 = 16;
+
+/// Number of 64-bit words in a bitmap container (`65536 / 64 = 1024`, 8 KiB).
+/// Matches Postindex's `docset.BITMAP_WORDS`.
+pub const BITMAP_WORDS: usize = 1024;
+
+/// Maximum entries retained in a sorted `u16` array container before promoting to
+/// a bitmap (`4096 * 2 B = 8 KiB`, equal to the bitmap footprint).
+/// Matches Postindex's `docset.ARRAY_CONTAINER_LIMIT`.
+pub const ARRAY_CONTAINER_LIMIT: usize = 4096;
+
+/// One 16-bit chunk of a Roaring-style `DocSet`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Container {
+    /// Sorted, deduplicated low 16-bit doc IDs (`len <= ARRAY_CONTAINER_LIMIT`).
+    Array(Vec<u16>),
+    /// Dense 65,536-bit bitset (`BITMAP_WORDS * 8 = 8 KiB`) with cached cardinality.
+    Bitmap {
+        words: Box<[u64; BITMAP_WORDS]>,
+        cardinality: u32,
+    },
+    /// Sorted, disjoint, non-adjacent inclusive runs `(start, end)`.
+    Run(Vec<(u16, u16)>),
+}
+
+impl Container {
+    pub fn empty() -> Self {
+        Container::Array(Vec::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Container::Array(a) => a.len(),
+            Container::Bitmap { cardinality, .. } => *cardinality as usize,
+            Container::Run(runs) => runs.iter().map(|(s, e)| (*e as usize) - (*s as usize) + 1).sum(),
+        }
+    }
+
+    pub fn contains(&self, low: u16) -> bool {
+        match self {
+            Container::Array(a) => a.binary_search(&low).is_ok(),
+            Container::Bitmap { words, .. } => {
+                let w = (low >> 6) as usize;
+                let bit = 1u64 << (low & 63);
+                (words[w] & bit) != 0
+            }
+            Container::Run(runs) => {
+                let idx = runs.partition_point(|(_, e)| *e < low);
+                idx < runs.len() && low >= runs[idx].0 && low <= runs[idx].1
+            }
+        }
+    }
+
+    pub fn insert(&mut self, low: u16) -> bool {
+        match self {
+            Container::Array(a) => match a.binary_search(&low) {
+                Ok(_) => false,
+                Err(pos) => {
+                    a.insert(pos, low);
+                    if a.len() > ARRAY_CONTAINER_LIMIT {
+                        *self = Self::array_to_bitmap(a);
+                    }
+                    true
+                }
+            },
+            Container::Bitmap { words, cardinality } => {
+                let w = (low >> 6) as usize;
+                let bit = 1u64 << (low & 63);
+                if (words[w] & bit) != 0 {
+                    false
+                } else {
+                    words[w] |= bit;
+                    *cardinality += 1;
+                    true
+                }
+            }
+            Container::Run(runs) => {
+                let idx = runs.partition_point(|(_, e)| *e < low);
+                if idx < runs.len() && low >= runs[idx].0 && low <= runs[idx].1 {
+                    return false;
+                }
+                let merge_left = idx > 0 && runs[idx - 1].1.checked_add(1) == Some(low);
+                let merge_right = idx < runs.len() && low.checked_add(1) == Some(runs[idx].0);
+                match (merge_left, merge_right) {
+                    (true, true) => {
+                        let new_end = runs[idx].1;
+                        runs[idx - 1].1 = new_end;
+                        runs.remove(idx);
+                    }
+                    (true, false) => {
+                        runs[idx - 1].1 = low;
+                    }
+                    (false, true) => {
+                        runs[idx].0 = low;
+                    }
+                    (false, false) => {
+                        runs.insert(idx, (low, low));
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub fn remove(&mut self, low: u16) -> bool {
+        match self {
+            Container::Array(a) => match a.binary_search(&low) {
+                Ok(pos) => {
+                    a.remove(pos);
+                    true
+                }
+                Err(_) => false,
+            },
+            Container::Bitmap { words, cardinality } => {
+                let w = (low >> 6) as usize;
+                let bit = 1u64 << (low & 63);
+                if (words[w] & bit) == 0 {
+                    false
+                } else {
+                    words[w] &= !bit;
+                    *cardinality -= 1;
+                    if (*cardinality as usize) <= ARRAY_CONTAINER_LIMIT {
+                        *self = Self::bitmap_to_array(words, *cardinality as usize);
+                    }
+                    true
+                }
+            }
+            Container::Run(runs) => {
+                let idx = runs.partition_point(|(_, e)| *e < low);
+                if idx >= runs.len() || low < runs[idx].0 || low > runs[idx].1 {
+                    return false;
+                }
+                let (s, e) = runs[idx];
+                if s == e {
+                    runs.remove(idx);
+                } else if low == s {
+                    runs[idx].0 = s + 1;
+                } else if low == e {
+                    runs[idx].1 = e - 1;
+                } else {
+                    runs[idx].1 = low - 1;
+                    runs.insert(idx + 1, (low + 1, e));
+                }
+                true
+            }
+        }
+    }
+
+    /// Compress this container into `Run` representation if run encoding uses fewer
+    /// bytes than its current `Array` or `Bitmap` representation.
+    pub fn optimize_runs(&mut self) {
+        let current_bytes = match self {
+            Container::Array(a) => a.len() * 2,
+            Container::Bitmap { .. } => BITMAP_WORDS * 8,
+            Container::Run(_) => return,
+        };
+        let mut runs: Vec<(u16, u16)> = Vec::new();
+        for v in self.iter_low() {
+            if let Some(last) = runs.last_mut() {
+                if last.1.checked_add(1) == Some(v) {
+                    last.1 = v;
+                    continue;
+                }
+            }
+            runs.push((v, v));
+        }
+        if runs.len() * 4 < current_bytes {
+            *self = Container::Run(runs);
+        }
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Container::Array(a), Container::Array(b)) => {
+                let mut out = Vec::with_capacity(a.len().min(b.len()));
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            out.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                Container::Array(out)
+            }
+            (Container::Bitmap { words: wa, .. }, Container::Bitmap { words: wb, .. }) => {
+                let mut out = Box::new([0u64; BITMAP_WORDS]);
+                let mut card = 0u32;
+                for k in 0..BITMAP_WORDS {
+                    let w = wa[k] & wb[k];
+                    out[k] = w;
+                    card += w.count_ones();
+                }
+                Self::from_bitmap_words(out, card)
+            }
+            (Container::Array(a), Container::Bitmap { .. }) => {
+                let out: Vec<u16> = a.iter().copied().filter(|&v| other.contains(v)).collect();
+                Container::Array(out)
+            }
+            (Container::Bitmap { .. }, Container::Array(b)) => {
+                let out: Vec<u16> = b.iter().copied().filter(|&v| self.contains(v)).collect();
+                Container::Array(out)
+            }
+            (Container::Run(ra), Container::Run(rb)) => {
+                let mut out = Vec::new();
+                let (mut i, mut j) = (0, 0);
+                while i < ra.len() && j < rb.len() {
+                    let s = ra[i].0.max(rb[j].0);
+                    let e = ra[i].1.min(rb[j].1);
+                    if s <= e {
+                        out.push((s, e));
+                    }
+                    if ra[i].1 < rb[j].1 {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                Self::normalize_runs(out)
+            }
+            (a, b) => {
+                let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                let mut res = Container::empty();
+                for v in small.iter_low() {
+                    if large.contains(v) {
+                        res.insert(v);
+                    }
+                }
+                res
+            }
+        }
+    }
+
+    pub fn union(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Container::Bitmap { words: wa, .. }, Container::Bitmap { words: wb, .. }) => {
+                let mut out = Box::new([0u64; BITMAP_WORDS]);
+                let mut card = 0u32;
+                for k in 0..BITMAP_WORDS {
+                    let w = wa[k] | wb[k];
+                    out[k] = w;
+                    card += w.count_ones();
+                }
+                Self::from_bitmap_words(out, card)
+            }
+            (Container::Array(a), Container::Array(b)) => {
+                let mut out = Vec::with_capacity(a.len() + b.len());
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => {
+                            out.push(a[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            out.push(b[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            out.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                out.extend_from_slice(&a[i..]);
+                out.extend_from_slice(&b[j..]);
+                if out.len() > ARRAY_CONTAINER_LIMIT {
+                    Self::array_to_bitmap(&out)
+                } else {
+                    Container::Array(out)
+                }
+            }
+            (a, b) => {
+                let mut out = a.to_bitmap_words();
+                let wb = b.to_bitmap_words();
+                let mut card = 0u32;
+                for k in 0..BITMAP_WORDS {
+                    out[k] |= wb[k];
+                    card += out[k].count_ones();
+                }
+                Self::from_bitmap_words(out, card)
+            }
+        }
+    }
+
+    pub fn difference(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Container::Array(a), _) => {
+                let out: Vec<u16> = a.iter().copied().filter(|&v| !other.contains(v)).collect();
+                Container::Array(out)
+            }
+            (Container::Bitmap { words: wa, .. }, Container::Bitmap { words: wb, .. }) => {
+                let mut out = Box::new([0u64; BITMAP_WORDS]);
+                let mut card = 0u32;
+                for k in 0..BITMAP_WORDS {
+                    let w = wa[k] & !wb[k];
+                    out[k] = w;
+                    card += w.count_ones();
+                }
+                Self::from_bitmap_words(out, card)
+            }
+            (a, b) => {
+                let mut out = a.to_bitmap_words();
+                let wb = b.to_bitmap_words();
+                let mut card = 0u32;
+                for k in 0..BITMAP_WORDS {
+                    out[k] &= !wb[k];
+                    card += out[k].count_ones();
+                }
+                Self::from_bitmap_words(out, card)
+            }
+        }
+    }
+
+    pub fn iter_low(&self) -> Vec<u16> {
+        match self {
+            Container::Array(a) => a.clone(),
+            Container::Bitmap { words, cardinality } => {
+                let mut out = Vec::with_capacity(*cardinality as usize);
+                for (wi, &word) in words.iter().enumerate() {
+                    let mut w = word;
+                    let base = (wi as u16) << 6;
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as u16;
+                        out.push(base + tz);
+                        w &= w - 1;
+                    }
+                }
+                out
+            }
+            Container::Run(runs) => {
+                let mut out = Vec::with_capacity(self.len());
+                for &(s, e) in runs {
+                    for v in s..=e {
+                        out.push(v);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    fn array_to_bitmap(a: &[u16]) -> Self {
+        let mut words = Box::new([0u64; BITMAP_WORDS]);
+        for &v in a {
+            words[(v >> 6) as usize] |= 1u64 << (v & 63);
+        }
+        Container::Bitmap {
+            words,
+            cardinality: a.len() as u32,
+        }
+    }
+
+    fn bitmap_to_array(words: &[u64; BITMAP_WORDS], cap: usize) -> Self {
+        let mut out = Vec::with_capacity(cap);
+        for (wi, &word) in words.iter().enumerate() {
+            let mut w = word;
+            let base = (wi as u16) << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as u16;
+                out.push(base + tz);
+                w &= w - 1;
+            }
+        }
+        Container::Array(out)
+    }
+
+    fn from_bitmap_words(words: Box<[u64; BITMAP_WORDS]>, cardinality: u32) -> Self {
+        if (cardinality as usize) <= ARRAY_CONTAINER_LIMIT {
+            Self::bitmap_to_array(&words, cardinality as usize)
+        } else {
+            Container::Bitmap { words, cardinality }
+        }
+    }
+
+    fn to_bitmap_words(&self) -> Box<[u64; BITMAP_WORDS]> {
+        match self {
+            Container::Bitmap { words, .. } => words.clone(),
+            Container::Array(a) => {
+                let mut words = Box::new([0u64; BITMAP_WORDS]);
+                for &v in a {
+                    words[(v >> 6) as usize] |= 1u64 << (v & 63);
+                }
+                words
+            }
+            Container::Run(runs) => {
+                let mut words = Box::new([0u64; BITMAP_WORDS]);
+                for &(s, e) in runs {
+                    for v in s..=e {
+                        words[(v >> 6) as usize] |= 1u64 << (v & 63);
+                    }
+                }
+                words
+            }
+        }
+    }
+
+    fn normalize_runs(runs: Vec<(u16, u16)>) -> Self {
+        let card: usize = runs.iter().map(|(s, e)| (*e as usize) - (*s as usize) + 1).sum();
+        if card == 0 {
+            return Container::empty();
+        }
+        if runs.len() * 4 < card * 2 {
+            Container::Run(runs)
+        } else if card <= ARRAY_CONTAINER_LIMIT {
+            let mut out = Vec::with_capacity(card);
+            for (s, e) in runs {
+                for v in s..=e {
+                    out.push(v);
+                }
+            }
+            Container::Array(out)
+        } else {
+            let mut words = Box::new([0u64; BITMAP_WORDS]);
+            for (s, e) in runs {
+                for v in s..=e {
+                    words[(v >> 6) as usize] |= 1u64 << (v & 63);
+                }
+            }
+            Container::Bitmap {
+                words,
+                cardinality: card as u32,
+            }
+        }
+    }
+}
+
+/// Roaring-style hybrid compressed 32-bit document ID set (`Array` / `Bitmap` / `Run`),
+/// inspired by Postindex's `crates/postindex-core/src/docset`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DocSet {
+    containers: BTreeMap<u16, Container>,
+}
+
+impl DocSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.containers.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.containers.values().map(Container::len).sum()
+    }
+
+    pub fn container_count(&self) -> usize {
+        self.containers.len()
+    }
+
+    pub fn insert(&mut self, doc_id: u32) -> bool {
+        let hi = (doc_id >> CONTAINER_BITS) as u16;
+        let lo = doc_id as u16;
+        self.containers
+            .entry(hi)
+            .or_insert_with(Container::empty)
+            .insert(lo)
+    }
+
+    pub fn remove(&mut self, doc_id: u32) -> bool {
+        let hi = (doc_id >> CONTAINER_BITS) as u16;
+        let lo = doc_id as u16;
+        let Some(c) = self.containers.get_mut(&hi) else {
+            return false;
+        };
+        let removed = c.remove(lo);
+        if c.is_empty() {
+            self.containers.remove(&hi);
+        }
+        removed
+    }
+
+    pub fn contains(&self, doc_id: u32) -> bool {
+        let hi = (doc_id >> CONTAINER_BITS) as u16;
+        let lo = doc_id as u16;
+        self.containers.get(&hi).is_some_and(|c| c.contains(lo))
+    }
+
+    pub fn optimize_runs(&mut self) {
+        for c in self.containers.values_mut() {
+            c.optimize_runs();
+        }
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        let mut out = BTreeMap::new();
+        let (small, large) = if self.containers.len() <= other.containers.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        for (&hi, c_a) in &small.containers {
+            if let Some(c_b) = large.containers.get(&hi) {
+                let merged = c_a.intersect(c_b);
+                if !merged.is_empty() {
+                    out.insert(hi, merged);
+                }
+            }
+        }
+        Self { containers: out }
+    }
+
+    pub fn union(&self, other: &Self) -> Self {
+        let mut out = self.containers.clone();
+        for (&hi, c_b) in &other.containers {
+            out.entry(hi)
+                .and_modify(|c_a| *c_a = c_a.union(c_b))
+                .or_insert_with(|| c_b.clone());
+        }
+        Self { containers: out }
+    }
+
+    pub fn difference(&self, other: &Self) -> Self {
+        let mut out = BTreeMap::new();
+        for (&hi, c_a) in &self.containers {
+            match other.containers.get(&hi) {
+                None => {
+                    out.insert(hi, c_a.clone());
+                }
+                Some(c_b) => {
+                    let diff = c_a.difference(c_b);
+                    if !diff.is_empty() {
+                        out.insert(hi, diff);
+                    }
+                }
+            }
+        }
+        Self { containers: out }
+    }
+
+    pub fn to_vec(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.len());
+        for (&hi, c) in &self.containers {
+            let base = (hi as u32) << CONTAINER_BITS;
+            for lo in c.iter_low() {
+                out.push(base | (lo as u32));
+            }
+        }
+        out
+    }
+
+    /// Expose containers for inspection/tests.
+    pub fn containers(&self) -> &BTreeMap<u16, Container> {
+        &self.containers
+    }
+}
+
+impl FromIterator<u32> for DocSet {
+    fn from_iter<T: IntoIterator<Item = u32>>(iter: T) -> Self {
+        let mut set = DocSet::new();
+        for id in iter {
+            set.insert(id);
+        }
+        set
+    }
+}

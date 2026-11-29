@@ -1,0 +1,714 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::engine::SyncbaseEngine;
+use crate::mutation::{CommittedEvent, MutationOp};
+use crate::protocol::{ServerBatch, SyncFilter};
+use crate::query::ast::{
+    AggregateSpec, FilterExpr, GroupForm, GroupKey, MeasureKind, MeasureSpec, NullsOrder,
+    QueryLimits, QuerySpec, SortDirection, SortField, TimeBucket,
+};
+use crate::query::canonical::{
+    compare_values, date_trunc_utc_ms, encode_canonical_value, format_iso8601_utc_ms,
+    parse_iso8601_utc_ms,
+};
+use crate::query::docset::{Container, DocSet, ARRAY_CONTAINER_LIMIT};
+use crate::query::planner::{
+    plan_query, CandidateStrategy, PlannerOutcome, SelectionStrategy,
+};
+use crate::schema::{FieldSchema, FieldType, IndexSchema, ModelSchema, SchemaDescriptor};
+use crate::storage::{MemoryObjectStore, MemoryWalStore};
+use crate::value::Value;
+
+fn issue_schema() -> SchemaDescriptor {
+    let mut schema = SchemaDescriptor::new();
+    schema.add_model(ModelSchema {
+        name: "Issue".into(),
+        load_strategy: Default::default(),
+        fields: vec![
+            FieldSchema {
+                name: "teamId".into(),
+                field_type: FieldType::String,
+                indexed: true,
+                lazy: false,
+            },
+            FieldSchema {
+                name: "status".into(),
+                field_type: FieldType::String,
+                indexed: true,
+                lazy: false,
+            },
+            FieldSchema {
+                name: "assigneeId".into(),
+                field_type: FieldType::String,
+                indexed: true,
+                lazy: false,
+            },
+            FieldSchema {
+                name: "priority".into(),
+                field_type: FieldType::Number,
+                indexed: false,
+                lazy: false,
+            },
+            FieldSchema {
+                name: "estimate".into(),
+                field_type: FieldType::Number,
+                indexed: false,
+                lazy: false,
+            },
+            FieldSchema {
+                name: "title".into(),
+                field_type: FieldType::String,
+                indexed: false,
+                lazy: false,
+            },
+            FieldSchema {
+                name: "labels".into(),
+                field_type: FieldType::Json,
+                indexed: false,
+                lazy: false,
+            },
+            FieldSchema {
+                name: "createdAt".into(),
+                field_type: FieldType::String,
+                indexed: false,
+                lazy: false,
+            },
+        ],
+        indexes: vec![IndexSchema {
+            name: "by_team_status".into(),
+            fields: vec!["teamId".into(), "status".into()],
+        }],
+        allowed_sync_group_prefixes: vec![],
+    });
+    schema
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_issue(
+    id: &str,
+    team: &str,
+    status: &str,
+    assignee: Option<&str>,
+    priority: i64,
+    estimate: Option<f64>,
+    title: &str,
+    labels: &[&str],
+    created_at: &str,
+) -> MutationOp {
+    let mut fields = BTreeMap::new();
+    fields.insert("teamId".into(), Value::String(team.into()));
+    fields.insert("status".into(), Value::String(status.into()));
+    if let Some(a) = assignee {
+        fields.insert("assigneeId".into(), Value::String(a.into()));
+    }
+    fields.insert("priority".into(), Value::I64(priority));
+    if let Some(est) = estimate {
+        fields.insert("estimate".into(), Value::F64(est));
+    }
+    fields.insert("title".into(), Value::String(title.into()));
+    let labels_json = serde_json::to_string(labels).unwrap();
+    fields.insert("labels".into(), Value::Json(labels_json));
+    fields.insert("createdAt".into(), Value::String(created_at.into()));
+    MutationOp::Put {
+        model: "Issue".into(),
+        id: id.into(),
+        fields,
+        sync_groups: vec![format!("team:{team}")],
+    }
+}
+
+fn seed_engine() -> SyncbaseEngine<MemoryObjectStore, MemoryWalStore> {
+    let mut engine = SyncbaseEngine::open(
+        issue_schema(),
+        MemoryObjectStore::new(),
+        MemoryWalStore::new(),
+    )
+    .unwrap();
+
+    // Commit first batch and flush to an immutable SBSEG001 segment!
+    let batch1 = ServerBatch {
+        events: vec![
+            CommittedEvent::new(
+                1,
+                Some("seed-1".into()),
+                make_issue(
+                    "iss-1",
+                    "eng",
+                    "todo",
+                    Some("u1"),
+                    2,
+                    Some(3.0),
+                    "Fix query planner crash on empty range",
+                    &["bug", "query"],
+                    "2026-08-20T10:15:00Z",
+                ),
+            ),
+            CommittedEvent::new(
+                2,
+                Some("seed-2".into()),
+                make_issue(
+                    "iss-2",
+                    "eng",
+                    "in_progress",
+                    Some("u1"),
+                    1,
+                    Some(5.0),
+                    "Build roaring docset container for query engine",
+                    &["feature", "query"],
+                    "2026-08-20T18:45:00Z",
+                ),
+            ),
+            CommittedEvent::new(
+                3,
+                Some("seed-3".into()),
+                make_issue(
+                    "iss-3",
+                    "eng",
+                    "done",
+                    Some("u2"),
+                    3,
+                    Some(2.0),
+                    "Add compound index fusion rewrite",
+                    &["query", "perf"],
+                    "2026-08-21T09:00:00Z",
+                ),
+            ),
+            CommittedEvent::new(
+                4,
+                Some("seed-4".into()),
+                make_issue(
+                    "iss-4",
+                    "design",
+                    "todo",
+                    None,
+                    4,
+                    None,
+                    "Design explain trace inspector panel",
+                    &["ui"],
+                    "2026-08-21T12:30:00Z",
+                ),
+            ),
+        ],
+        rejected: vec![],
+        head_seq: 4,
+    };
+    engine.apply_server_batch(&batch1).unwrap();
+    engine.flush_l0().unwrap();
+
+    // Commit second batch into the confirmed MemLayer (unflushed!).
+    let mut patch_fields = BTreeMap::new();
+    patch_fields.insert("status".into(), Value::String("done".into()));
+    let batch2 = ServerBatch {
+        events: vec![
+            CommittedEvent::new(
+                5,
+                Some("seed-5".into()),
+                make_issue(
+                    "iss-5",
+                    "eng",
+                    "todo",
+                    Some("u2"),
+                    1,
+                    Some(8.0),
+                    "Optimize query query query BM25 scoring",
+                    &["perf", "query"],
+                    "2026-08-21T16:00:00Z",
+                ),
+            ),
+            // Update iss-1 status from "todo" -> "done" in memtable (shadows segment posting!)
+            CommittedEvent::new(
+                6,
+                Some("seed-6".into()),
+                MutationOp::Patch {
+                    model: "Issue".into(),
+                    id: "iss-1".into(),
+                    fields: patch_fields,
+                    sync_groups: None,
+                },
+            ),
+        ],
+        rejected: vec![],
+        head_seq: 6,
+    };
+    engine.apply_server_batch(&batch2).unwrap();
+    engine
+}
+
+#[test]
+fn canonical_encoding_preserves_total_order() {
+    let ints = [i64::MIN, -1_000_000, -1, 0, 1, 42, i64::MAX];
+    let encoded_ints: Vec<String> = ints
+        .iter()
+        .map(|&v| encode_canonical_value(&Value::I64(v)).unwrap())
+        .collect();
+    for pair in encoded_ints.windows(2) {
+        assert!(pair[0] < pair[1], "{} should be < {}", pair[0], pair[1]);
+    }
+
+    let floats = [-1e100, -10.5, -0.0001, -0.0, 0.0, 0.0001, 1.5, 1e100];
+    let encoded_floats: Vec<String> = floats
+        .iter()
+        .map(|&v| encode_canonical_value(&Value::F64(v)).unwrap())
+        .collect();
+    // -0.0 and +0.0 normalize identically; all strictly increasing pairs stay strictly increasing.
+    assert_eq!(encoded_floats[3], encoded_floats[4]);
+    for i in [0, 1, 2, 4, 5, 6] {
+        assert!(
+            encoded_floats[i] < encoded_floats[i + 1],
+            "{} < {}",
+            encoded_floats[i],
+            encoded_floats[i + 1]
+        );
+    }
+
+    // Cross-numeric comparison: I64(5) == F64(5.0) and I64(5) < F64(5.5).
+    assert_eq!(
+        compare_values(&Value::I64(5), &Value::F64(5.0)),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        compare_values(&Value::I64(5), &Value::F64(5.5)),
+        std::cmp::Ordering::Less
+    );
+
+    // ISO-8601 parsing + date_trunc across hour, day, week (Mon), month.
+    // 2026-08-20 is a Thursday -> week starts Monday 2026-08-17.
+    let ms = parse_iso8601_utc_ms("2026-08-20T14:35:22.500Z").unwrap();
+    assert_eq!(
+        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Hour)),
+        "2026-08-20T14:00:00Z"
+    );
+    assert_eq!(
+        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Day)),
+        "2026-08-20T00:00:00Z"
+    );
+    assert_eq!(
+        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Week)),
+        "2026-08-17T00:00:00Z"
+    );
+    assert_eq!(
+        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Month)),
+        "2026-08-01T00:00:00Z"
+    );
+}
+
+#[test]
+fn docset_array_bitmap_run_transitions_and_set_algebra() {
+    let mut a = DocSet::new();
+    let mut oracle_a = BTreeSet::new();
+    // Insert > 4096 elements into container 0 to force Array -> Bitmap promotion.
+    for i in (0..10_000u32).step_by(2) {
+        a.insert(i);
+        oracle_a.insert(i);
+    }
+    assert!(matches!(
+        a.containers().get(&0),
+        Some(Container::Bitmap { .. })
+    ));
+    assert_eq!(a.len(), oracle_a.len());
+
+    // Add a contiguous run in container 2 and compress to Run.
+    let mut b = DocSet::new();
+    let mut oracle_b = BTreeSet::new();
+    for i in 2_000..6_000u32 {
+        b.insert(i);
+        oracle_b.insert(i);
+    }
+    for i in 140_000..140_500u32 {
+        b.insert(i);
+        oracle_b.insert(i);
+    }
+    b.optimize_runs();
+    assert!(matches!(b.containers().get(&0), Some(Container::Run(_))));
+
+    // Verify intersect, union, difference against BTreeSet oracle.
+    let inter = a.intersect(&b);
+    let oracle_inter: Vec<u32> = oracle_a.intersection(&oracle_b).copied().collect();
+    assert_eq!(inter.to_vec(), oracle_inter);
+
+    let uni = a.union(&b);
+    let oracle_uni: Vec<u32> = oracle_a.union(&oracle_b).copied().collect();
+    assert_eq!(uni.to_vec(), oracle_uni);
+
+    let diff = a.difference(&b);
+    let oracle_diff: Vec<u32> = oracle_a.difference(&oracle_b).copied().collect();
+    assert_eq!(diff.to_vec(), oracle_diff);
+
+    // Removing below ARRAY_CONTAINER_LIMIT demotes Bitmap -> Array cleanly.
+    let mut demote = a.clone();
+    for i in (0..10_000u32).step_by(2).skip(ARRAY_CONTAINER_LIMIT - 10) {
+        assert!(demote.remove(i));
+    }
+    assert!(matches!(
+        demote.containers().get(&0),
+        Some(Container::Array(_))
+    ));
+    assert_eq!(demote.len(), ARRAY_CONTAINER_LIMIT - 10);
+}
+
+#[test]
+fn planner_rewrites_compound_fusion_and_contradictions() {
+    let schema = issue_schema();
+    let limits = QueryLimits::default();
+
+    // 1. Compound index fusion: teamId == "eng" AND status == "todo" -> IndexAccess(by_team_status)!
+    let spec = QuerySpec::new("Issue").with_filter(FilterExpr::and(vec![
+        FilterExpr::eq("teamId", Value::String("eng".into())),
+        FilterExpr::eq("status", Value::String("todo".into())),
+        FilterExpr::All, // eliminated by intersect-all
+        FilterExpr::eq("teamId", Value::String("eng".into())), // deduplicated by intersect-self
+    ]));
+    let plan = plan_query(&spec, &schema, &limits, false);
+    assert_eq!(plan.stats.outcome, PlannerOutcome::Saturated);
+    assert!(plan
+        .stats
+        .rewrites
+        .iter()
+        .any(|r| r.rule.starts_with("compound-index-fusion")));
+    match &plan.candidates {
+        CandidateStrategy::IndexAccess { probe, residual } => {
+            assert_eq!(probe.index_name, "by_team_status");
+            assert_eq!(probe.key_values, vec!["eng\x1ftodo"]);
+            assert!(residual.is_none());
+        }
+        other => panic!("expected fused IndexAccess, got {other:?}"),
+    }
+
+    // 2. Staged conjunction across multiple non-compound indexed fields + Top-K selection.
+    let staged_spec = QuerySpec::new("Issue")
+        .with_filter(FilterExpr::and(vec![
+            FilterExpr::eq("teamId", Value::String("eng".into())),
+            FilterExpr::eq("assigneeId", Value::String("u1".into())),
+        ]))
+        .with_sort(vec![SortField::asc("priority")])
+        .with_limit(2);
+    let staged_plan = plan_query(&staged_spec, &schema, &limits, false);
+    assert!(matches!(
+        staged_plan.candidates,
+        CandidateStrategy::StagedConjunction { .. }
+    ));
+    assert_eq!(
+        staged_plan.selection,
+        SelectionStrategy::CandidateFirstTopK { k: 3 }
+    );
+
+    // 3. Contradictory range (`priority > 5 AND priority < 3`) short-circuits to Empty.
+    let empty_spec = QuerySpec::new("Issue").with_filter(FilterExpr::Range {
+        field: "priority".into(),
+        gt: Some(Value::I64(5)),
+        gte: None,
+        lt: Some(Value::I64(3)),
+        lte: None,
+    });
+    let empty_plan = plan_query(&empty_spec, &schema, &limits, false);
+    assert!(matches!(empty_plan.candidates, CandidateStrategy::Empty));
+
+    // 4. Double negation (`NOT(NOT(teamId == "eng"))`) simplifies to IndexAccess(teamId).
+    let dbl_neg = QuerySpec::new("Issue").with_filter(FilterExpr::negate(FilterExpr::negate(
+        FilterExpr::eq("teamId", Value::String("eng".into())),
+    )));
+    let dbl_plan = plan_query(&dbl_neg, &schema, &limits, false);
+    assert!(matches!(
+        dbl_plan.candidates,
+        CandidateStrategy::IndexAccess { .. }
+    ));
+}
+
+#[test]
+fn end_to_end_query_across_segments_memtable_optimistic_and_fork_overlays() {
+    let mut engine = seed_engine();
+
+    // Confirmed state: iss-1 was updated in memtable from "todo" -> "done".
+    // Querying `teamId == "eng" AND status == "todo"` uses fused `by_team_status` index
+    // and must NOT return shadowed `iss-1`, only `iss-5`!
+    let todo_spec = QuerySpec::new("Issue").with_filter(FilterExpr::and(vec![
+        FilterExpr::eq("teamId", Value::String("eng".into())),
+        FilterExpr::eq("status", Value::String("todo".into())),
+    ]));
+    let res = engine.view().query(&todo_spec, None).unwrap();
+    let ids: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(ids, vec!["iss-5"]);
+
+    // Now apply an UNCONFIRMED optimistic edit moving `iss-2` to `status = "todo"`
+    // and deleting `iss-5`. Querying through `engine.view()` must immediately reflect
+    // both edits via the top LSM MemLayer posting index!
+    let mut opt_patch = BTreeMap::new();
+    opt_patch.insert("status".into(), Value::String("todo".into()));
+    engine
+        .apply_local(
+            "opt-1",
+            MutationOp::Patch {
+                model: "Issue".into(),
+                id: "iss-2".into(),
+                fields: opt_patch,
+                sync_groups: None,
+            },
+        )
+        .unwrap();
+    engine
+        .apply_local(
+            "opt-2",
+            MutationOp::Delete {
+                model: "Issue".into(),
+                id: "iss-5".into(),
+                sync_groups: None,
+            },
+        )
+        .unwrap();
+
+    let opt_res = engine.view().query(&todo_spec, None).unwrap();
+    let opt_ids: Vec<&str> = opt_res.hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(opt_ids, vec!["iss-2"]);
+
+    // Confirmed view still sees `iss-5` untouched!
+    let conf_res = engine.confirmed_view().query(&todo_spec, None).unwrap();
+    let conf_ids: Vec<&str> = conf_res.hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(conf_ids, vec!["iss-5"]);
+
+    // Named fork overlay ("draft-branch") starts clean and adds a brand-new issue `iss-6`.
+    engine.create_overlay("draft-branch", false).unwrap();
+    engine
+        .apply_local_to_overlay(
+            "draft-branch",
+            "fork-1",
+            make_issue(
+                "iss-6",
+                "eng",
+                "todo",
+                Some("u3"),
+                1,
+                Some(1.0),
+                "Draft branch issue",
+                &["draft"],
+                "2026-08-22T08:00:00Z",
+            ),
+        )
+        .unwrap();
+
+    let fork_res = engine
+        .overlay_view("draft-branch")
+        .unwrap()
+        .query(&todo_spec, None)
+        .unwrap();
+    let fork_ids: Vec<&str> = fork_res.hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(fork_ids, vec!["iss-5", "iss-6"]);
+
+    // SyncFilter scopes results cleanly.
+    let mut design_groups = BTreeSet::new();
+    design_groups.insert("team:design".to_string());
+    let design_filter = SyncFilter {
+        sync_groups: design_groups,
+        subscriptions: BTreeSet::new(),
+    };
+    let all_design = engine
+        .confirmed_view()
+        .query(&QuerySpec::new("Issue"), Some(&design_filter))
+        .unwrap();
+    assert_eq!(all_design.hits.len(), 1);
+    assert_eq!(all_design.hits[0].id, "iss-4");
+}
+
+#[test]
+fn keyset_cursor_pagination_and_bm25_text_search() {
+    let engine = seed_engine();
+
+    // Sort all issues by priority ASC, _id ASC (implicit tie-breaker), page size 2.
+    let base_spec = QuerySpec::new("Issue")
+        .with_sort(vec![SortField::asc("priority")])
+        .with_limit(2)
+        .with_total();
+
+    let page1 = engine.view().query(&base_spec, None).unwrap();
+    assert_eq!(page1.total, Some(5));
+    assert!(page1.has_next);
+    let p1_ids: Vec<&str> = page1.hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(p1_ids, vec!["iss-2", "iss-5"]); // both priority 1, ordered by _id
+
+    let page2 = engine
+        .view()
+        .query(&base_spec.clone().with_after(page1.next_cursor.unwrap()), None)
+        .unwrap();
+    assert!(page2.has_next);
+    let p2_ids: Vec<&str> = page2.hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(p2_ids, vec!["iss-1", "iss-3"]); // priorities 2 and 3
+
+    let page3 = engine
+        .view()
+        .query(&base_spec.clone().with_after(page2.next_cursor.unwrap()), None)
+        .unwrap();
+    assert!(!page3.has_next);
+    assert!(page3.next_cursor.is_none());
+    let p3_ids: Vec<&str> = page3.hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(p3_ids, vec!["iss-4"]); // priority 4
+
+    // BM25 text search: `iss-5` repeats "query" 3x so it should outrank single-hit docs!
+    let search_spec = QuerySpec::new("Issue")
+        .with_filter(FilterExpr::text(Some("title".into()), "query"))
+        .with_sort(vec![SortField::desc("_score")]);
+    let search_res = engine.view().query(&search_spec, None).unwrap();
+    assert_eq!(search_res.hits.len(), 3); // iss-1, iss-2, iss-5
+    assert_eq!(search_res.hits[0].id, "iss-5");
+    assert!(search_res.hits[0].score.unwrap() > search_res.hits[1].score.unwrap());
+}
+
+#[test]
+fn aggregates_group_by_unnest_date_trunc_having_and_explain_analyze() {
+    let engine = seed_engine();
+
+    // 1. Rollup by status: count(*), sum(estimate), avg(priority), HAVING count >= 2.
+    let status_rollup = QuerySpec::new("Issue")
+        .with_filter(FilterExpr::eq("teamId", Value::String("eng".into())))
+        .with_aggregate(AggregateSpec {
+            groups: vec![GroupKey {
+                name: "status".into(),
+                field: "status".into(),
+                form: GroupForm::Value,
+            }],
+            measures: vec![
+                MeasureSpec {
+                    name: "issues".into(),
+                    kind: MeasureKind::CountAll,
+                    field: None,
+                    elements: false,
+                },
+                MeasureSpec {
+                    name: "points".into(),
+                    kind: MeasureKind::Sum,
+                    field: Some("estimate".into()),
+                    elements: false,
+                },
+                MeasureSpec {
+                    name: "avgPriority".into(),
+                    kind: MeasureKind::Avg,
+                    field: Some("priority".into()),
+                    elements: false,
+                },
+            ],
+            having: Some(FilterExpr::Range {
+                field: "issues".into(),
+                gt: None,
+                gte: Some(Value::I64(2)),
+                lt: None,
+                lte: None,
+            }),
+            order_by: vec![SortField::desc("points")],
+            limit: None,
+        });
+
+    let agg_res = engine.view().aggregate(&status_rollup, None).unwrap();
+    // In team "eng": done has iss-1 (3.0) + iss-3 (2.0) => 2 issues, 5.0 pts!
+    // in_progress has 1 (iss-2), todo has 1 (iss-5) -> filtered out by HAVING >= 2.
+    assert_eq!(agg_res.groups.len(), 1);
+    assert_eq!(
+        agg_res.groups[0].columns.get("status"),
+        Some(&Value::String("done".into()))
+    );
+    assert_eq!(
+        agg_res.groups[0].columns.get("issues"),
+        Some(&Value::I64(2))
+    );
+    assert_eq!(
+        agg_res.groups[0].columns.get("points"),
+        Some(&Value::F64(5.0))
+    );
+
+    // 2. Unnest JSON array (`labels`) + orderBy count DESC.
+    let label_rollup = QuerySpec::new("Issue").with_aggregate(AggregateSpec {
+        groups: vec![GroupKey {
+            name: "label".into(),
+            field: "labels".into(),
+            form: GroupForm::Expand,
+        }],
+        measures: vec![MeasureSpec {
+            name: "n".into(),
+            kind: MeasureKind::CountAll,
+            field: None,
+            elements: false,
+        }],
+        having: None,
+        order_by: vec![SortField::desc("n")],
+        limit: Some(2),
+    });
+    let label_res = engine.view().aggregate(&label_rollup, None).unwrap();
+    assert_eq!(label_res.groups.len(), 2);
+    assert!(label_res.has_next);
+    assert_eq!(
+        label_res.groups[0].columns.get("label"),
+        Some(&Value::String("query".into()))
+    );
+    assert_eq!(label_res.groups[0].columns.get("n"), Some(&Value::I64(4)));
+    assert_eq!(
+        label_res.groups[1].columns.get("label"),
+        Some(&Value::String("perf".into()))
+    );
+    assert_eq!(label_res.groups[1].columns.get("n"), Some(&Value::I64(2)));
+
+    // 3. Time-bucket (`dateTrunc` by day) rollup.
+    let day_rollup = QuerySpec::new("Issue").with_aggregate(AggregateSpec {
+        groups: vec![GroupKey {
+            name: "day".into(),
+            field: "createdAt".into(),
+            form: GroupForm::Bucket {
+                bucket: TimeBucket::Day,
+            },
+        }],
+        measures: vec![MeasureSpec {
+            name: "n".into(),
+            kind: MeasureKind::CountAll,
+            field: None,
+            elements: false,
+        }],
+        having: None,
+        order_by: vec![SortField {
+            field: "day".into(),
+            direction: SortDirection::Asc,
+            nulls: NullsOrder::Last,
+        }],
+        limit: None,
+    });
+    let day_res = engine.view().aggregate(&day_rollup, None).unwrap();
+    assert_eq!(day_res.groups.len(), 2);
+    assert_eq!(
+        day_res.groups[0].columns.get("day"),
+        Some(&Value::String("2026-08-20T00:00:00Z".into()))
+    );
+    assert_eq!(day_res.groups[0].columns.get("n"), Some(&Value::I64(2)));
+    assert_eq!(
+        day_res.groups[1].columns.get("day"),
+        Some(&Value::String("2026-08-21T00:00:00Z".into()))
+    );
+    assert_eq!(day_res.groups[1].columns.get("n"), Some(&Value::I64(3)));
+
+    // 4. EXPLAIN ANALYZE on a staged conjunction that short-circuits!
+    let staged_short_circuit = QuerySpec::new("Issue").with_filter(FilterExpr::and(vec![
+        FilterExpr::eq("teamId", Value::String("eng".into())),
+        FilterExpr::eq("assigneeId", Value::String("nobody".into())),
+    ]));
+    let report = engine
+        .view()
+        .explain(&staged_short_circuit, None, true)
+        .unwrap();
+    assert!(report.analyzed);
+    let act = report.actual.as_ref().unwrap();
+    assert!(act.short_circuited);
+    assert_eq!(act.rows_returned, 0);
+    assert_eq!(act.segments_consulted, 1);
+    let rendered = report.format_text();
+    assert!(rendered.contains("StagedConjunction"));
+    assert!(rendered.contains("short_circuit=true"));
+
+    // 5. Validation enforces QueryLimits.
+    let tight = QueryLimits {
+        max_membership_values: 2,
+        ..Default::default()
+    };
+    let too_many = QuerySpec::new("Issue").with_filter(FilterExpr::is_in(
+        "status",
+        vec![
+            Value::String("a".into()),
+            Value::String("b".into()),
+            Value::String("c".into()),
+        ],
+    ));
+    assert!(too_many.validate(&tight).is_err());
+}

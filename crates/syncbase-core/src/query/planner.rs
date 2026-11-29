@@ -1,0 +1,1450 @@
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::query::ast::{FilterExpr, MeasureKind, QueryLimits, QuerySpec, SortDirection};
+use crate::query::canonical::compare_values;
+use crate::schema::{ModelSchema, SchemaDescriptor};
+use crate::value::Value;
+
+/// Normalized set-algebra intermediate representation modeled on Postindex's
+/// `SET_KINDS` (`all-documents`, `empty`, `exact`, `in`, `range`, `intersect`, `union`, `difference`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetExpr {
+    AllRows,
+    Empty,
+    /// Primary key lookup (`_id == value` or `_id IN [...]`).
+    PrimaryIds(Vec<String>),
+    /// Single secondary posting-list equality lookup (single-field or fused compound index).
+    IndexEq {
+        index_name: String,
+        key_value: String,
+        /// Original predicate preserved for post-lookup verification against LSM top layers.
+        verify: FilterExpr,
+    },
+    /// Secondary posting-list membership lookup (`field IN [...]` on an indexed field).
+    IndexIn {
+        index_name: String,
+        key_values: Vec<String>,
+        verify: FilterExpr,
+    },
+    /// Predicate that must be evaluated against materialized rows.
+    Residual(FilterExpr),
+    /// Intersection (logical AND) of sub-expressions.
+    Intersect(Vec<SetExpr>),
+    /// Union (logical OR) of sub-expressions.
+    Union(Vec<SetExpr>),
+    /// Set difference (`base \ subtract`).
+    Difference {
+        base: Box<SetExpr>,
+        subtract: Box<SetExpr>,
+    },
+}
+
+impl SetExpr {
+    /// Human-readable one-line plan summary used in `ExplainReport`.
+    pub fn describe(&self) -> String {
+        match self {
+            SetExpr::AllRows => "AllRows".to_string(),
+            SetExpr::Empty => "Empty".to_string(),
+            SetExpr::PrimaryIds(ids) => format!("PrimaryIds(count={})", ids.len()),
+            SetExpr::IndexEq {
+                index_name,
+                key_value,
+                ..
+            } => format!("IndexEq({index_name}={key_value:?})"),
+            SetExpr::IndexIn {
+                index_name,
+                key_values,
+                ..
+            } => format!("IndexIn({index_name}, values={})", key_values.len()),
+            SetExpr::Residual(f) => format!("Residual({})", describe_filter(f)),
+            SetExpr::Intersect(items) => {
+                let parts: Vec<String> = items.iter().map(SetExpr::describe).collect();
+                format!("Intersect({})", parts.join(", "))
+            }
+            SetExpr::Union(items) => {
+                let parts: Vec<String> = items.iter().map(SetExpr::describe).collect();
+                format!("Union({})", parts.join(", "))
+            }
+            SetExpr::Difference { base, subtract } => {
+                format!("Difference({}, {})", base.describe(), subtract.describe())
+            }
+        }
+    }
+}
+
+pub fn describe_filter(f: &FilterExpr) -> String {
+    match f {
+        FilterExpr::All => "all".to_string(),
+        FilterExpr::Eq { field, value } => format!("eq({field}, {value:?})"),
+        FilterExpr::Ne { field, value } => format!("ne({field}, {value:?})"),
+        FilterExpr::In { field, values } => format!("in({field}, len={})", values.len()),
+        FilterExpr::NotIn { field, values } => format!("notIn({field}, len={})", values.len()),
+        FilterExpr::Range {
+            field,
+            gt,
+            gte,
+            lt,
+            lte,
+        } => {
+            let mut bounds = Vec::new();
+            if let Some(v) = gt {
+                bounds.push(format!("gt={v:?}"));
+            }
+            if let Some(v) = gte {
+                bounds.push(format!("gte={v:?}"));
+            }
+            if let Some(v) = lt {
+                bounds.push(format!("lt={v:?}"));
+            }
+            if let Some(v) = lte {
+                bounds.push(format!("lte={v:?}"));
+            }
+            format!("range({field}, {})", bounds.join(", "))
+        }
+        FilterExpr::Exists { field } => format!("exists({field})"),
+        FilterExpr::Prefix { field, prefix } => format!("prefix({field}, {prefix:?})"),
+        FilterExpr::Text { field, query } => match field {
+            Some(name) => format!("text({name}, {query:?})"),
+            None => format!("text(*, {query:?})"),
+        },
+        FilterExpr::And { clauses } => {
+            let parts: Vec<String> = clauses.iter().map(describe_filter).collect();
+            format!("and({})", parts.join(", "))
+        }
+        FilterExpr::Or { clauses } => {
+            let parts: Vec<String> = clauses.iter().map(describe_filter).collect();
+            format!("or({})", parts.join(", "))
+        }
+        FilterExpr::Not { clause } => format!("not({})", describe_filter(clause)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlannerOutcome {
+    Saturated,
+    IterationLimit,
+    WorkLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewriteStep {
+    pub iteration: usize,
+    pub rule: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannerStats {
+    pub outcome: PlannerOutcome,
+    pub iterations: usize,
+    pub work_units: usize,
+    pub rewrites: Vec<RewriteStep>,
+}
+
+/// One index lookup probe within a physical candidate plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexProbe {
+    pub index_name: String,
+    pub key_values: Vec<String>,
+    pub verify: FilterExpr,
+}
+
+/// Physical candidate generation strategy chosen by the planner.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CandidateStrategy {
+    /// Query proved statically empty (e.g., `x == 1 AND FALSE` or contradictory range).
+    Empty,
+    /// Direct primary-key point lookups (`_id == X` or `_id IN [...]`).
+    PrimaryKeyLookup {
+        ids: Vec<String>,
+        residual: Option<FilterExpr>,
+    },
+    /// Single secondary index equality or membership probe.
+    IndexAccess {
+        probe: IndexProbe,
+        residual: Option<FilterExpr>,
+    },
+    /// Postindex-inspired staged conjunction: execute multiple secondary index probes
+    /// ordered by estimated posting-list cardinality (smallest first), short-circuiting
+    /// as soon as the intersection becomes empty.
+    StagedConjunction {
+        stages: Vec<IndexProbe>,
+        residual: Option<FilterExpr>,
+    },
+    /// Union of multiple index-backed branches (e.g., `status = 'a' OR assignee = 'u1'`).
+    IndexUnion {
+        branches: Vec<IndexProbe>,
+        residual: Option<FilterExpr>,
+    },
+    /// Full scan over all live rows of the model.
+    ModelScan { residual: Option<FilterExpr> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScoringStrategy {
+    NoScoring,
+    Bm25 { clauses: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SelectionStrategy {
+    /// Already ordered by primary `_id ASC` (no sorting needed).
+    KeyOrder,
+    /// Candidate-first Top-K bounded heap selection (avoids sorting the full candidate set).
+    CandidateFirstTopK { k: usize },
+    /// Full in-memory sort of matching candidates.
+    FullSort,
+    /// Count-only sink (no sorting or field projection).
+    CountSink,
+    /// Hash aggregate with optional posting-list count shortcut.
+    HashAggregate { posting_shortcut: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysicalPlan {
+    pub model: String,
+    pub logical_description: String,
+    pub normalized_description: String,
+    pub candidates: CandidateStrategy,
+    pub scoring: ScoringStrategy,
+    pub selection: SelectionStrategy,
+    pub stats: PlannerStats,
+    pub operators: Vec<ExplainOperator>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainAlternative {
+    pub operator: String,
+    pub eligible: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainOperator {
+    pub id: usize,
+    pub category: String,
+    pub operator: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<ExplainAlternative>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionStats {
+    pub segments_consulted: usize,
+    pub overlays_consulted: usize,
+    pub posting_lookups: usize,
+    pub stages_planned: usize,
+    pub stages_entered: usize,
+    pub short_circuited: bool,
+    pub candidates_examined: usize,
+    pub rows_matched: usize,
+    pub rows_returned: usize,
+}
+
+/// Structured query plan & execution report modeled on Postindex's `EXPLAIN` v2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainReport {
+    pub analyzed: bool,
+    pub model: String,
+    pub logical_plan: String,
+    pub normalized_plan: String,
+    pub selected_plan: String,
+    pub planner: PlannerStats,
+    pub operators: Vec<ExplainOperator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<ExecutionStats>,
+}
+
+impl ExplainReport {
+    /// Render a concise, human-readable explain summary (similar to Postindex's `explain.text()`).
+    pub fn format_text(&self) -> String {
+        let mut lines = Vec::new();
+        let mode = if self.analyzed { "analyzed" } else { "dry" };
+        lines.push(format!("explain {} ({mode})", self.model));
+        lines.push(format!("  logical:    {}", self.logical_plan));
+        lines.push(format!("  normalized: {}", self.normalized_plan));
+        lines.push(format!("  selected:   {}", self.selected_plan));
+        lines.push(format!(
+            "  planner:    {:?} iterations={} work={} rewrites={}",
+            self.planner.outcome,
+            self.planner.iterations,
+            self.planner.work_units,
+            self.planner.rewrites.len()
+        ));
+        lines.push("  operators:".to_string());
+        for op in &self.operators {
+            lines.push(format!(
+                "    #{} {} [{}] {}",
+                op.id, op.operator, op.category, op.detail
+            ));
+            for alt in &op.alternatives {
+                let status = if alt.eligible {
+                    format!("not-selected({})", alt.reason.as_deref().unwrap_or("cost"))
+                } else {
+                    format!("rejected({})", alt.reason.as_deref().unwrap_or("ineligible"))
+                };
+                lines.push(format!("      - {} {}", alt.operator, status));
+            }
+        }
+        if let Some(act) = &self.actual {
+            lines.push(format!(
+                "  actual:     candidates={} matched={} returned={} postings={} stages={}/{} short_circuit={} segments={} overlays={}",
+                act.candidates_examined,
+                act.rows_matched,
+                act.rows_returned,
+                act.posting_lookups,
+                act.stages_entered,
+                act.stages_planned,
+                act.short_circuited,
+                act.segments_consulted,
+                act.overlays_consulted
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Compile, normalize, rewrite, and physically plan a `QuerySpec` against `schema`.
+pub fn plan_query(
+    spec: &QuerySpec,
+    schema: &SchemaDescriptor,
+    limits: &QueryLimits,
+    count_only: bool,
+) -> PhysicalPlan {
+    let model_schema = schema.get_model(&spec.model);
+    let raw_filter = spec.filter.clone().unwrap_or(FilterExpr::All);
+    let logical_description = describe_filter(&raw_filter);
+
+    // 1. Lower FilterExpr -> SetExpr.
+    let initial = lower_filter(&raw_filter, model_schema);
+
+    // 2. Bounded fixed-point set-algebra rewrite pass (deterministic work budget).
+    let (normalized, stats) = rewrite_fixed_point(initial, model_schema, limits);
+    let normalized_description = normalized.describe();
+
+    // 3. Lower SetExpr -> physical CandidateStrategy.
+    let (candidates, candidate_op) = select_candidates(&normalized, &raw_filter);
+
+    // 4. Scoring strategy.
+    let text_clauses = count_text_clauses(&raw_filter);
+    let wants_score = spec.sort.iter().any(|s| s.field == "_score") || text_clauses > 0;
+    let scoring = if wants_score && text_clauses > 0 {
+        ScoringStrategy::Bm25 {
+            clauses: text_clauses,
+        }
+    } else {
+        ScoringStrategy::NoScoring
+    };
+    let scoring_op = ExplainOperator {
+        id: 2,
+        category: "scoring".to_string(),
+        operator: match scoring {
+            ScoringStrategy::Bm25 { .. } => "Bm25".to_string(),
+            ScoringStrategy::NoScoring => "NoScoring".to_string(),
+        },
+        detail: match scoring {
+            ScoringStrategy::Bm25 { clauses } => format!("clauses={clauses}"),
+            ScoringStrategy::NoScoring => "none".to_string(),
+        },
+        alternatives: Vec::new(),
+    };
+
+    // 5. Result selection strategy.
+    let (selection, selection_op) = select_result_operator(spec, model_schema, &candidates, count_only);
+
+    let operators = vec![candidate_op, scoring_op, selection_op];
+
+    PhysicalPlan {
+        model: spec.model.clone(),
+        logical_description,
+        normalized_description,
+        candidates,
+        scoring,
+        selection,
+        stats,
+        operators,
+    }
+}
+
+pub fn describe_physical_plan(plan: &PhysicalPlan) -> String {
+    let cand = match &plan.candidates {
+        CandidateStrategy::Empty => "Empty".to_string(),
+        CandidateStrategy::PrimaryKeyLookup { ids, residual } => format!(
+            "PrimaryKeyLookup(ids={}{})",
+            ids.len(),
+            if residual.is_some() { " +Residual" } else { "" }
+        ),
+        CandidateStrategy::IndexAccess { probe, residual } => format!(
+            "IndexAccess(index={}, keys={}{})",
+            probe.index_name,
+            probe.key_values.len(),
+            if residual.is_some() { " +Residual" } else { "" }
+        ),
+        CandidateStrategy::StagedConjunction { stages, residual } => {
+            let names: Vec<&str> = stages.iter().map(|s| s.index_name.as_str()).collect();
+            format!(
+                "StagedConjunction(stages=[{}]{})",
+                names.join(", "),
+                if residual.is_some() { " +Residual" } else { "" }
+            )
+        }
+        CandidateStrategy::IndexUnion { branches, residual } => {
+            let names: Vec<&str> = branches.iter().map(|s| s.index_name.as_str()).collect();
+            format!(
+                "IndexUnion(branches=[{}]{})",
+                names.join(", "),
+                if residual.is_some() { " +Residual" } else { "" }
+            )
+        }
+        CandidateStrategy::ModelScan { residual } => format!(
+            "ModelScan({})",
+            if residual.is_some() { "filtered" } else { "all" }
+        ),
+    };
+    let sel = match &plan.selection {
+        SelectionStrategy::KeyOrder => "KeyOrder".to_string(),
+        SelectionStrategy::CandidateFirstTopK { k } => format!("CandidateFirstTopK(k={k})"),
+        SelectionStrategy::FullSort => "FullSort".to_string(),
+        SelectionStrategy::CountSink => "CountSink".to_string(),
+        SelectionStrategy::HashAggregate { posting_shortcut } => {
+            if *posting_shortcut {
+                "HashAggregate(postingShortcut=true)".to_string()
+            } else {
+                "HashAggregate".to_string()
+            }
+        }
+    };
+    format!("{cand} -> {sel}")
+}
+
+fn is_single_field_indexed(model: Option<&ModelSchema>, field: &str) -> bool {
+    let Some(m) = model else {
+        return false;
+    };
+    m.fields.iter().any(|f| f.name == field && f.indexed)
+        || m.indexes
+            .iter()
+            .any(|idx| idx.fields.len() == 1 && idx.fields[0] == field)
+}
+
+fn single_field_index_name(model: Option<&ModelSchema>, field: &str) -> Option<String> {
+    let m = model?;
+    if m.fields.iter().any(|f| f.name == field && f.indexed) {
+        return Some(field.to_string());
+    }
+    m.indexes
+        .iter()
+        .find(|idx| idx.fields.len() == 1 && idx.fields[0] == field)
+        .map(|idx| idx.name.clone())
+}
+
+fn lower_filter(expr: &FilterExpr, model: Option<&ModelSchema>) -> SetExpr {
+    match expr {
+        FilterExpr::All => SetExpr::AllRows,
+        FilterExpr::Eq { field, value } => {
+            if field == "_id" {
+                return match value {
+                    Value::String(id) => SetExpr::PrimaryIds(vec![id.clone()]),
+                    _ => SetExpr::Empty,
+                };
+            }
+            if let Some(index_name) = single_field_index_name(model, field) {
+                if let Some(key_value) = value.to_index_key() {
+                    return SetExpr::IndexEq {
+                        index_name,
+                        key_value,
+                        verify: expr.clone(),
+                    };
+                }
+            }
+            SetExpr::Residual(expr.clone())
+        }
+        FilterExpr::Ne { field, value } => {
+            if is_single_field_indexed(model, field) && value.to_index_key().is_some() {
+                let inner = lower_filter(
+                    &FilterExpr::Eq {
+                        field: field.clone(),
+                        value: value.clone(),
+                    },
+                    model,
+                );
+                return SetExpr::Difference {
+                    base: Box::new(SetExpr::AllRows),
+                    subtract: Box::new(inner),
+                };
+            }
+            SetExpr::Residual(expr.clone())
+        }
+        FilterExpr::In { field, values } => {
+            if values.is_empty() {
+                return SetExpr::Empty;
+            }
+            if field == "_id" {
+                let mut ids: Vec<String> = values
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                return if ids.is_empty() {
+                    SetExpr::Empty
+                } else {
+                    SetExpr::PrimaryIds(ids)
+                };
+            }
+            if let Some(index_name) = single_field_index_name(model, field) {
+                let mut keys = Vec::new();
+                let mut all_indexable = true;
+                for v in values {
+                    if let Some(k) = v.to_index_key() {
+                        keys.push(k);
+                    } else {
+                        all_indexable = false;
+                        break;
+                    }
+                }
+                if all_indexable {
+                    keys.sort();
+                    keys.dedup();
+                    if keys.len() == 1 {
+                        return SetExpr::IndexEq {
+                            index_name,
+                            key_value: keys.pop().unwrap(),
+                            verify: expr.clone(),
+                        };
+                    }
+                    return SetExpr::IndexIn {
+                        index_name,
+                        key_values: keys,
+                        verify: expr.clone(),
+                    };
+                }
+            }
+            SetExpr::Residual(expr.clone())
+        }
+        FilterExpr::NotIn { values, .. } if values.is_empty() => SetExpr::AllRows,
+        FilterExpr::Range {
+            gt, gte, lt, lte, ..
+        } => {
+            if is_contradictory_range(gt.as_ref(), gte.as_ref(), lt.as_ref(), lte.as_ref()) {
+                SetExpr::Empty
+            } else {
+                SetExpr::Residual(expr.clone())
+            }
+        }
+        FilterExpr::And { clauses } => {
+            if clauses.is_empty() {
+                SetExpr::AllRows
+            } else {
+                SetExpr::Intersect(clauses.iter().map(|c| lower_filter(c, model)).collect())
+            }
+        }
+        FilterExpr::Or { clauses } => {
+            if clauses.is_empty() {
+                SetExpr::Empty
+            } else {
+                SetExpr::Union(clauses.iter().map(|c| lower_filter(c, model)).collect())
+            }
+        }
+        FilterExpr::Not { clause } => SetExpr::Difference {
+            base: Box::new(SetExpr::AllRows),
+            subtract: Box::new(lower_filter(clause, model)),
+        },
+        _ => SetExpr::Residual(expr.clone()),
+    }
+}
+
+fn is_contradictory_range(
+    gt: Option<&Value>,
+    gte: Option<&Value>,
+    lt: Option<&Value>,
+    lte: Option<&Value>,
+) -> bool {
+    let lower = match (gt, gte) {
+        (Some(v), _) => Some((v, false)),
+        (None, Some(v)) => Some((v, true)),
+        (None, None) => None,
+    };
+    let upper = match (lt, lte) {
+        (Some(v), _) => Some((v, false)),
+        (None, Some(v)) => Some((v, true)),
+        (None, None) => None,
+    };
+    if let (Some((lv, l_inc)), Some((uv, u_inc))) = (lower, upper) {
+        match compare_values(lv, uv) {
+            Ordering::Greater => true,
+            Ordering::Equal => !(l_inc && u_inc),
+            Ordering::Less => false,
+        }
+    } else {
+        false
+    }
+}
+
+fn rewrite_fixed_point(
+    mut expr: SetExpr,
+    model: Option<&ModelSchema>,
+    limits: &QueryLimits,
+) -> (SetExpr, PlannerStats) {
+    let mut rewrites = Vec::new();
+    let mut work_units = 0usize;
+    let mut iterations = 0usize;
+    let mut outcome = PlannerOutcome::Saturated;
+
+    for iter in 0..limits.max_rewrite_iterations {
+        iterations = iter + 1;
+        let mut changed = false;
+        expr = rewrite_once(
+            expr,
+            model,
+            iter,
+            &mut changed,
+            &mut work_units,
+            limits.max_rewrite_work,
+            &mut rewrites,
+        );
+        if work_units >= limits.max_rewrite_work {
+            outcome = PlannerOutcome::WorkLimit;
+            break;
+        }
+        if !changed {
+            outcome = PlannerOutcome::Saturated;
+            break;
+        }
+        if iter + 1 == limits.max_rewrite_iterations {
+            outcome = PlannerOutcome::IterationLimit;
+        }
+    }
+
+    (
+        expr,
+        PlannerStats {
+            outcome,
+            iterations,
+            work_units,
+            rewrites,
+        },
+    )
+}
+
+fn rewrite_once(
+    expr: SetExpr,
+    model: Option<&ModelSchema>,
+    iteration: usize,
+    changed: &mut bool,
+    work: &mut usize,
+    max_work: usize,
+    rewrites: &mut Vec<RewriteStep>,
+) -> SetExpr {
+    *work += 1;
+    if *work >= max_work {
+        return expr;
+    }
+
+    match expr {
+        SetExpr::Intersect(children) => {
+            // Rewrite children bottom-up first.
+            let mut flat = Vec::with_capacity(children.len());
+            for c in children {
+                let rc = rewrite_once(c, model, iteration, changed, work, max_work, rewrites);
+                match rc {
+                    SetExpr::Intersect(nested) => {
+                        *changed = true;
+                        rewrites.push(RewriteStep {
+                            iteration,
+                            rule: "flatten-intersect".to_string(),
+                        });
+                        flat.extend(nested);
+                    }
+                    other => flat.push(other),
+                }
+            }
+
+            // intersect-empty: A ∩ ∅ -> ∅
+            if flat.iter().any(|c| matches!(c, SetExpr::Empty)) {
+                *changed = true;
+                rewrites.push(RewriteStep {
+                    iteration,
+                    rule: "intersect-empty".to_string(),
+                });
+                return SetExpr::Empty;
+            }
+
+            // intersect-all: remove AllRows operands
+            let before_len = flat.len();
+            flat.retain(|c| !matches!(c, SetExpr::AllRows));
+            if flat.len() < before_len {
+                *changed = true;
+                rewrites.push(RewriteStep {
+                    iteration,
+                    rule: "intersect-all".to_string(),
+                });
+            }
+
+            // intersect-self: deduplicate identical children
+            let mut deduped: Vec<SetExpr> = Vec::with_capacity(flat.len());
+            for item in flat {
+                if deduped.contains(&item) {
+                    *changed = true;
+                    rewrites.push(RewriteStep {
+                        iteration,
+                        rule: "intersect-self".to_string(),
+                    });
+                } else {
+                    deduped.push(item);
+                }
+            }
+
+            // compound-index-fusion: fuse matching Eq clauses into a declared compound IndexSchema.
+            if let Some(m) = model {
+                deduped = fuse_compound_indexes(deduped, m, iteration, changed, rewrites);
+            }
+
+            // Contradictory equality on the same index: IndexEq(a=1) ∩ IndexEq(a=2) -> Empty.
+            let mut seen_eq: BTreeMap<&str, &str> = BTreeMap::new();
+            for item in &deduped {
+                if let SetExpr::IndexEq {
+                    index_name,
+                    key_value,
+                    ..
+                } = item
+                {
+                    if let Some(&prev) = seen_eq.get(index_name.as_str()) {
+                        if prev != key_value.as_str() {
+                            *changed = true;
+                            rewrites.push(RewriteStep {
+                                iteration,
+                                rule: "contradictory-equality".to_string(),
+                            });
+                            return SetExpr::Empty;
+                        }
+                    } else {
+                        seen_eq.insert(index_name.as_str(), key_value.as_str());
+                    }
+                }
+            }
+
+            match deduped.len() {
+                0 => SetExpr::AllRows,
+                1 => deduped.pop().unwrap(),
+                _ => SetExpr::Intersect(deduped),
+            }
+        }
+        SetExpr::Union(children) => {
+            let mut flat = Vec::with_capacity(children.len());
+            for c in children {
+                let rc = rewrite_once(c, model, iteration, changed, work, max_work, rewrites);
+                match rc {
+                    SetExpr::Union(nested) => {
+                        *changed = true;
+                        rewrites.push(RewriteStep {
+                            iteration,
+                            rule: "flatten-union".to_string(),
+                        });
+                        flat.extend(nested);
+                    }
+                    other => flat.push(other),
+                }
+            }
+
+            // union-all: A ∪ All -> All
+            if flat.iter().any(|c| matches!(c, SetExpr::AllRows)) {
+                *changed = true;
+                rewrites.push(RewriteStep {
+                    iteration,
+                    rule: "union-all".to_string(),
+                });
+                return SetExpr::AllRows;
+            }
+
+            // union-empty: remove Empty operands
+            let before_len = flat.len();
+            flat.retain(|c| !matches!(c, SetExpr::Empty));
+            if flat.len() < before_len {
+                *changed = true;
+                rewrites.push(RewriteStep {
+                    iteration,
+                    rule: "union-empty".to_string(),
+                });
+            }
+
+            // union-self: deduplicate identical children
+            let mut deduped: Vec<SetExpr> = Vec::with_capacity(flat.len());
+            for item in flat {
+                if deduped.contains(&item) {
+                    *changed = true;
+                    rewrites.push(RewriteStep {
+                        iteration,
+                        rule: "union-self".to_string(),
+                    });
+                } else {
+                    deduped.push(item);
+                }
+            }
+
+            match deduped.len() {
+                0 => SetExpr::Empty,
+                1 => deduped.pop().unwrap(),
+                _ => SetExpr::Union(deduped),
+            }
+        }
+        SetExpr::Difference { base, subtract } => {
+            let b = rewrite_once(*base, model, iteration, changed, work, max_work, rewrites);
+            let s = rewrite_once(
+                *subtract, model, iteration, changed, work, max_work, rewrites,
+            );
+
+            // difference-empty-left: ∅ \ S -> ∅
+            if matches!(b, SetExpr::Empty) {
+                *changed = true;
+                rewrites.push(RewriteStep {
+                    iteration,
+                    rule: "difference-empty-left".to_string(),
+                });
+                return SetExpr::Empty;
+            }
+            // difference-empty-right: B \ ∅ -> B
+            if matches!(s, SetExpr::Empty) {
+                *changed = true;
+                rewrites.push(RewriteStep {
+                    iteration,
+                    rule: "difference-empty-right".to_string(),
+                });
+                return b;
+            }
+            // difference-all: B \ All -> ∅
+            if matches!(s, SetExpr::AllRows) {
+                *changed = true;
+                rewrites.push(RewriteStep {
+                    iteration,
+                    rule: "difference-all".to_string(),
+                });
+                return SetExpr::Empty;
+            }
+            // difference-self: A \ A -> ∅
+            if b == s {
+                *changed = true;
+                rewrites.push(RewriteStep {
+                    iteration,
+                    rule: "difference-self".to_string(),
+                });
+                return SetExpr::Empty;
+            }
+            // double-negation: All \ (All \ X) -> X
+            if matches!(b, SetExpr::AllRows) {
+                if let SetExpr::Difference {
+                    base: inner_base,
+                    subtract: inner_sub,
+                } = &s
+                {
+                    if matches!(inner_base.as_ref(), SetExpr::AllRows) {
+                        *changed = true;
+                        rewrites.push(RewriteStep {
+                            iteration,
+                            rule: "double-negation".to_string(),
+                        });
+                        return inner_sub.as_ref().clone();
+                    }
+                }
+            }
+            SetExpr::Difference {
+                base: Box::new(b),
+                subtract: Box::new(s),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Fuse multiple single-field equality predicates inside a conjunction into a
+/// single compound `IndexEq` when `model.indexes` declares a multi-field index
+/// covering those exact fields.
+fn fuse_compound_indexes(
+    items: Vec<SetExpr>,
+    model: &ModelSchema,
+    iteration: usize,
+    changed: &mut bool,
+    rewrites: &mut Vec<RewriteStep>,
+) -> Vec<SetExpr> {
+    // Collect single-field equality predicates by field name.
+    let mut eq_by_field: BTreeMap<String, (usize, String, FilterExpr)> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            SetExpr::IndexEq {
+                verify: FilterExpr::Eq { field, value },
+                ..
+            }
+            | SetExpr::Residual(FilterExpr::Eq { field, value }) => {
+                if let Some(encoded) = value.to_index_key() {
+                    eq_by_field.entry(field.clone()).or_insert_with(|| {
+                        (
+                            idx,
+                            encoded,
+                            FilterExpr::Eq {
+                                field: field.clone(),
+                                value: value.clone(),
+                            },
+                        )
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Prefer the widest matching compound index first.
+    let mut compound_indexes: Vec<_> = model.indexes.iter().filter(|i| i.fields.len() > 1).collect();
+    compound_indexes.sort_by_key(|b| std::cmp::Reverse(b.fields.len()));
+
+    let mut consumed = vec![false; items.len()];
+    let mut fused: Vec<SetExpr> = Vec::new();
+
+    for idx_schema in compound_indexes {
+        let mut positions = Vec::with_capacity(idx_schema.fields.len());
+        let mut parts = Vec::with_capacity(idx_schema.fields.len());
+        let mut verifies = Vec::with_capacity(idx_schema.fields.len());
+        let mut all_matched = true;
+        for f in &idx_schema.fields {
+            if let Some((pos, val, vf)) = eq_by_field.get(f) {
+                if !consumed[*pos] {
+                    positions.push(*pos);
+                    parts.push(val.clone());
+                    verifies.push(vf.clone());
+                    continue;
+                }
+            }
+            all_matched = false;
+            break;
+        }
+        if all_matched {
+            for pos in positions {
+                consumed[pos] = true;
+            }
+            *changed = true;
+            rewrites.push(RewriteStep {
+                iteration,
+                rule: format!("compound-index-fusion({})", idx_schema.name),
+            });
+            fused.push(SetExpr::IndexEq {
+                index_name: idx_schema.name.clone(),
+                key_value: parts.join("\x1f"),
+                verify: FilterExpr::And { clauses: verifies },
+            });
+        }
+    }
+
+    if fused.is_empty() {
+        return items;
+    }
+    let mut out = fused;
+    for (idx, item) in items.into_iter().enumerate() {
+        if !consumed[idx] {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn select_candidates(
+    expr: &SetExpr,
+    raw_filter: &FilterExpr,
+) -> (CandidateStrategy, ExplainOperator) {
+    match expr {
+        SetExpr::Empty => (
+            CandidateStrategy::Empty,
+            ExplainOperator {
+                id: 1,
+                category: "candidate".to_string(),
+                operator: "Empty".to_string(),
+                detail: "short-circuited by rewrite".to_string(),
+                alternatives: Vec::new(),
+            },
+        ),
+        SetExpr::AllRows => (
+            CandidateStrategy::ModelScan { residual: None },
+            ExplainOperator {
+                id: 1,
+                category: "candidate".to_string(),
+                operator: "ModelScan".to_string(),
+                detail: "unfiltered full model scan".to_string(),
+                alternatives: Vec::new(),
+            },
+        ),
+        SetExpr::PrimaryIds(ids) => (
+            CandidateStrategy::PrimaryKeyLookup {
+                ids: ids.clone(),
+                residual: None,
+            },
+            ExplainOperator {
+                id: 1,
+                category: "candidate".to_string(),
+                operator: "PrimaryKeyLookup".to_string(),
+                detail: format!("ids={}", ids.len()),
+                alternatives: vec![ExplainAlternative {
+                    operator: "ModelScan".to_string(),
+                    eligible: true,
+                    reason: Some("primary-key-lookup-cheaper".to_string()),
+                }],
+            },
+        ),
+        SetExpr::IndexEq {
+            index_name,
+            key_value,
+            verify,
+        } => {
+            let probe = IndexProbe {
+                index_name: index_name.clone(),
+                key_values: vec![key_value.clone()],
+                verify: verify.clone(),
+            };
+            (
+                CandidateStrategy::IndexAccess {
+                    probe,
+                    residual: None,
+                },
+                ExplainOperator {
+                    id: 1,
+                    category: "candidate".to_string(),
+                    operator: "IndexAccess".to_string(),
+                    detail: format!("index={index_name}"),
+                    alternatives: vec![ExplainAlternative {
+                        operator: "ModelScan".to_string(),
+                        eligible: true,
+                        reason: Some("index-access-cheaper".to_string()),
+                    }],
+                },
+            )
+        }
+        SetExpr::IndexIn {
+            index_name,
+            key_values,
+            verify,
+        } => {
+            let probe = IndexProbe {
+                index_name: index_name.clone(),
+                key_values: key_values.clone(),
+                verify: verify.clone(),
+            };
+            (
+                CandidateStrategy::IndexAccess {
+                    probe,
+                    residual: None,
+                },
+                ExplainOperator {
+                    id: 1,
+                    category: "candidate".to_string(),
+                    operator: "IndexAccess".to_string(),
+                    detail: format!("index={index_name} keys={}", key_values.len()),
+                    alternatives: vec![ExplainAlternative {
+                        operator: "ModelScan".to_string(),
+                        eligible: true,
+                        reason: Some("index-access-cheaper".to_string()),
+                    }],
+                },
+            )
+        }
+        SetExpr::Intersect(children) => {
+            let mut primary_ids: Option<Vec<String>> = None;
+            let mut stages: Vec<IndexProbe> = Vec::new();
+            let mut residuals: Vec<FilterExpr> = Vec::new();
+
+            for c in children {
+                match c {
+                    SetExpr::PrimaryIds(ids) => {
+                        primary_ids = Some(match primary_ids {
+                            None => ids.clone(),
+                            Some(prev) => prev
+                                .into_iter()
+                                .filter(|id| ids.binary_search(id).is_ok())
+                                .collect(),
+                        });
+                    }
+                    SetExpr::IndexEq {
+                        index_name,
+                        key_value,
+                        verify,
+                    } => {
+                        stages.push(IndexProbe {
+                            index_name: index_name.clone(),
+                            key_values: vec![key_value.clone()],
+                            verify: verify.clone(),
+                        });
+                    }
+                    SetExpr::IndexIn {
+                        index_name,
+                        key_values,
+                        verify,
+                    } => {
+                        stages.push(IndexProbe {
+                            index_name: index_name.clone(),
+                            key_values: key_values.clone(),
+                            verify: verify.clone(),
+                        });
+                    }
+                    other => {
+                        if let Some(f) = set_expr_to_filter(other) {
+                            residuals.push(f);
+                        }
+                    }
+                }
+            }
+
+            if let Some(ids) = primary_ids {
+                if ids.is_empty() {
+                    return (
+                        CandidateStrategy::Empty,
+                        ExplainOperator {
+                            id: 1,
+                            category: "candidate".to_string(),
+                            operator: "Empty".to_string(),
+                            detail: "disjoint primary key intersection".to_string(),
+                            alternatives: Vec::new(),
+                        },
+                    );
+                }
+                // Include any index verifies in residual when driving from PrimaryIds.
+                for s in &stages {
+                    residuals.push(s.verify.clone());
+                }
+                let residual = combine_and(residuals);
+                return (
+                    CandidateStrategy::PrimaryKeyLookup {
+                        ids: ids.clone(),
+                        residual,
+                    },
+                    ExplainOperator {
+                        id: 1,
+                        category: "candidate".to_string(),
+                        operator: "PrimaryKeyLookup".to_string(),
+                        detail: format!("ids={} +residual", ids.len()),
+                        alternatives: Vec::new(),
+                    },
+                );
+            }
+
+            let residual = combine_and(residuals);
+            if stages.is_empty() {
+                return (
+                    CandidateStrategy::ModelScan { residual },
+                    ExplainOperator {
+                        id: 1,
+                        category: "candidate".to_string(),
+                        operator: "ModelScan".to_string(),
+                        detail: "no indexed equality/in clause in conjunction".to_string(),
+                        alternatives: vec![ExplainAlternative {
+                            operator: "StagedConjunction".to_string(),
+                            eligible: false,
+                            reason: Some("no-indexed-clauses".to_string()),
+                        }],
+                    },
+                );
+            }
+            if stages.len() == 1 {
+                let probe = stages.pop().unwrap();
+                let idx_name = probe.index_name.clone();
+                return (
+                    CandidateStrategy::IndexAccess { probe, residual },
+                    ExplainOperator {
+                        id: 1,
+                        category: "candidate".to_string(),
+                        operator: "IndexAccess".to_string(),
+                        detail: format!("index={idx_name}"),
+                        alternatives: vec![ExplainAlternative {
+                            operator: "ModelScan".to_string(),
+                            eligible: true,
+                            reason: Some("index-access-cheaper".to_string()),
+                        }],
+                    },
+                );
+            }
+            let names: Vec<String> = stages.iter().map(|s| s.index_name.clone()).collect();
+            (
+                CandidateStrategy::StagedConjunction { stages, residual },
+                ExplainOperator {
+                    id: 1,
+                    category: "candidate".to_string(),
+                    operator: "StagedConjunction".to_string(),
+                    detail: format!("stages=[{}]", names.join(", ")),
+                    alternatives: vec![
+                        ExplainAlternative {
+                            operator: "EagerSourceAccess".to_string(),
+                            eligible: true,
+                            reason: Some("staged-pruning-preferred".to_string()),
+                        },
+                        ExplainAlternative {
+                            operator: "ModelScan".to_string(),
+                            eligible: true,
+                            reason: Some("staged-conjunction-cheaper".to_string()),
+                        },
+                    ],
+                },
+            )
+        }
+        SetExpr::Union(children) => {
+            let mut branches = Vec::new();
+            let mut all_indexed = true;
+            for c in children {
+                match c {
+                    SetExpr::IndexEq {
+                        index_name,
+                        key_value,
+                        verify,
+                    } => branches.push(IndexProbe {
+                        index_name: index_name.clone(),
+                        key_values: vec![key_value.clone()],
+                        verify: verify.clone(),
+                    }),
+                    SetExpr::IndexIn {
+                        index_name,
+                        key_values,
+                        verify,
+                    } => branches.push(IndexProbe {
+                        index_name: index_name.clone(),
+                        key_values: key_values.clone(),
+                        verify: verify.clone(),
+                    }),
+                    _ => {
+                        all_indexed = false;
+                        break;
+                    }
+                }
+            }
+            if all_indexed && !branches.is_empty() {
+                let names: Vec<String> = branches.iter().map(|b| b.index_name.clone()).collect();
+                return (
+                    CandidateStrategy::IndexUnion {
+                        branches,
+                        residual: None,
+                    },
+                    ExplainOperator {
+                        id: 1,
+                        category: "candidate".to_string(),
+                        operator: "IndexUnion".to_string(),
+                        detail: format!("branches=[{}]", names.join(", ")),
+                        alternatives: vec![ExplainAlternative {
+                            operator: "ModelScan".to_string(),
+                            eligible: true,
+                            reason: Some("index-union-cheaper".to_string()),
+                        }],
+                    },
+                );
+            }
+            (
+                CandidateStrategy::ModelScan {
+                    residual: Some(raw_filter.clone()),
+                },
+                ExplainOperator {
+                    id: 1,
+                    category: "candidate".to_string(),
+                    operator: "ModelScan".to_string(),
+                    detail: "union contains non-indexed branch".to_string(),
+                    alternatives: vec![ExplainAlternative {
+                        operator: "IndexUnion".to_string(),
+                        eligible: false,
+                        reason: Some("non-indexed-union-branch".to_string()),
+                    }],
+                },
+            )
+        }
+        SetExpr::Difference { .. } | SetExpr::Residual(_) => (
+            CandidateStrategy::ModelScan {
+                residual: set_expr_to_filter(expr),
+            },
+            ExplainOperator {
+                id: 1,
+                category: "candidate".to_string(),
+                operator: "ModelScan".to_string(),
+                detail: "residual predicate requires row evaluation".to_string(),
+                alternatives: vec![ExplainAlternative {
+                    operator: "IndexAccess".to_string(),
+                    eligible: false,
+                    reason: Some("predicate-not-index-driven".to_string()),
+                }],
+            },
+        ),
+    }
+}
+
+fn select_result_operator(
+    spec: &QuerySpec,
+    model: Option<&ModelSchema>,
+    candidates: &CandidateStrategy,
+    count_only: bool,
+) -> (SelectionStrategy, ExplainOperator) {
+    if count_only {
+        return (
+            SelectionStrategy::CountSink,
+            ExplainOperator {
+                id: 3,
+                category: "selection".to_string(),
+                operator: "CountSink".to_string(),
+                detail: "count-only aggregation".to_string(),
+                alternatives: Vec::new(),
+            },
+        );
+    }
+
+    if let Some(agg) = &spec.aggregate {
+        // Check if posting-list count shortcut is eligible:
+        // - no filter (ModelScan with no residual)
+        // - exactly 1 group key on a single-field indexed field with GroupForm::Value
+        // - all measures are CountAll
+        let posting_shortcut = matches!(candidates, CandidateStrategy::ModelScan { residual: None })
+            && agg.groups.len() == 1
+            && matches!(agg.groups[0].form, crate::query::ast::GroupForm::Value)
+            && is_single_field_indexed(model, &agg.groups[0].field)
+            && agg.measures.iter().all(|m| m.kind == MeasureKind::CountAll);
+        return (
+            SelectionStrategy::HashAggregate { posting_shortcut },
+            ExplainOperator {
+                id: 3,
+                category: "aggregate".to_string(),
+                operator: "HashAggregate".to_string(),
+                detail: format!(
+                    "groups={} measures={} postingShortcut={posting_shortcut}",
+                    agg.groups.len(),
+                    agg.measures.len()
+                ),
+                alternatives: Vec::new(),
+            },
+        );
+    }
+
+    let is_natural_key_order = spec.sort.is_empty()
+        || (spec.sort.len() == 1
+            && spec.sort[0].field == "_id"
+            && spec.sort[0].direction == SortDirection::Asc);
+
+    if is_natural_key_order {
+        return (
+            SelectionStrategy::KeyOrder,
+            ExplainOperator {
+                id: 3,
+                category: "selection".to_string(),
+                operator: "KeyOrder".to_string(),
+                detail: "natural primary _id asc order".to_string(),
+                alternatives: vec![ExplainAlternative {
+                    operator: "CandidateFirstTopK".to_string(),
+                    eligible: false,
+                    reason: Some("already-in-key-order".to_string()),
+                }],
+            },
+        );
+    }
+
+    if let Some(limit) = spec.limit {
+        // Need `offset + limit + 1` rows so we can accurately compute `has_next`.
+        let k = spec.offset.unwrap_or(0).saturating_add(limit).saturating_add(1);
+        return (
+            SelectionStrategy::CandidateFirstTopK { k },
+            ExplainOperator {
+                id: 3,
+                category: "selection".to_string(),
+                operator: "CandidateFirstTopK".to_string(),
+                detail: format!("heap k={k} sort_fields={}", spec.sort.len()),
+                alternatives: vec![
+                    ExplainAlternative {
+                        operator: "OrderFirst".to_string(),
+                        eligible: false,
+                        reason: Some("ordered-sort-column-unavailable".to_string()),
+                    },
+                    ExplainAlternative {
+                        operator: "FullSort".to_string(),
+                        eligible: true,
+                        reason: Some("top-k-heap-cheaper".to_string()),
+                    },
+                ],
+            },
+        );
+    }
+
+    (
+        SelectionStrategy::FullSort,
+        ExplainOperator {
+            id: 3,
+            category: "selection".to_string(),
+            operator: "FullSort".to_string(),
+            detail: format!("sort_fields={}", spec.sort.len()),
+            alternatives: vec![ExplainAlternative {
+                operator: "CandidateFirstTopK".to_string(),
+                eligible: false,
+                reason: Some("unbounded-limit".to_string()),
+            }],
+        },
+    )
+}
+
+fn set_expr_to_filter(expr: &SetExpr) -> Option<FilterExpr> {
+    match expr {
+        SetExpr::AllRows => None,
+        SetExpr::Empty => Some(FilterExpr::Not {
+            clause: Box::new(FilterExpr::All),
+        }),
+        SetExpr::PrimaryIds(ids) => Some(FilterExpr::In {
+            field: "_id".to_string(),
+            values: ids.iter().cloned().map(Value::String).collect(),
+        }),
+        SetExpr::IndexEq { verify, .. } | SetExpr::IndexIn { verify, .. } => Some(verify.clone()),
+        SetExpr::Residual(f) => Some(f.clone()),
+        SetExpr::Intersect(items) => {
+            let clauses: Vec<FilterExpr> = items.iter().filter_map(set_expr_to_filter).collect();
+            combine_and(clauses)
+        }
+        SetExpr::Union(items) => {
+            let clauses: Vec<FilterExpr> = items.iter().filter_map(set_expr_to_filter).collect();
+            if clauses.is_empty() {
+                None
+            } else if clauses.len() == 1 {
+                clauses.into_iter().next()
+            } else {
+                Some(FilterExpr::Or { clauses })
+            }
+        }
+        SetExpr::Difference { base, subtract } => {
+            let sub_f = set_expr_to_filter(subtract).unwrap_or(FilterExpr::All);
+            let neg = FilterExpr::Not {
+                clause: Box::new(sub_f),
+            };
+            match set_expr_to_filter(base) {
+                None => Some(neg),
+                Some(bf) => Some(FilterExpr::And {
+                    clauses: vec![bf, neg],
+                }),
+            }
+        }
+    }
+}
+
+fn combine_and(mut clauses: Vec<FilterExpr>) -> Option<FilterExpr> {
+    match clauses.len() {
+        0 => None,
+        1 => clauses.pop(),
+        _ => Some(FilterExpr::And { clauses }),
+    }
+}
+
+fn count_text_clauses(expr: &FilterExpr) -> usize {
+    match expr {
+        FilterExpr::Text { .. } => 1,
+        FilterExpr::And { clauses } | FilterExpr::Or { clauses } => {
+            clauses.iter().map(count_text_clauses).sum()
+        }
+        FilterExpr::Not { clause } => count_text_clauses(clause),
+        _ => 0,
+    }
+}

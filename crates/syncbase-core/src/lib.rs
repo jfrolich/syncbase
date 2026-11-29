@@ -8,6 +8,7 @@ pub mod manifest;
 pub mod mutation;
 pub mod overlay;
 pub mod protocol;
+pub mod query;
 pub mod schema;
 pub mod schema_ir;
 pub mod segment;
@@ -28,6 +29,12 @@ pub use mutation::{
 pub use overlay::OptimisticOverlay;
 pub use protocol::{
     subscription_hash, AffectedRow, AwarenessFrame, RejectedEvent, ServerBatch, SyncFilter,
+};
+pub use query::{
+    execute_aggregate, execute_count, execute_query, explain_query, plan_query, AggregateResult,
+    AggregateRow, AggregateSpec, DocSet, ExplainReport, FilterExpr, GroupForm, GroupKey,
+    MeasureKind, MeasureSpec, NullsOrder, PhysicalPlan, QueryCursor, QueryHit, QueryLimits,
+    QueryResult, QuerySpec, SortDirection, SortField, TimeBucket,
 };
 pub use schema::{
     FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor,
