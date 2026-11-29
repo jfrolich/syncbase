@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/syncbase-core",
   "crates/syncbase-wasm",
+  "crates/syncbase-ffi",
 ]
 
 [workspace.package]

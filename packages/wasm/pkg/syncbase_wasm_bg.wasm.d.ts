@@ -16,9 +16,12 @@ export const evalSyncGroups: (a: number, b: number, c: number, d: number) => [nu
 export const mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+export const querySegmentFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const querySegmentIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+export const querySegmentIndexRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number, number];
 export const readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
 export const subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
+export const tokenizeFullText: (a: number, b: number) => [number, number, number, number];
 export const wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
@@ -49,6 +52,7 @@ export const wasmengine_purgeUnauthorizedRows: (a: number, b: number, c: number)
 export const wasmengine_resetConfirmedState: (a: number) => [number, number, number, number];
 export const wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
+export const wasmengine_scanIndexRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number, number, number];
 export const wasmengine_scanModel: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_scanModelInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const wasmengine_scanRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
@@ -56,6 +60,7 @@ export const wasmengine_scanRangeInOverlay: (a: number, b: number, c: number, d:
 export const wasmengine_scanSyncGroup: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const wasmengine_schemaVersion: (a: number) => number;
+export const wasmengine_searchFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
 export const wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;

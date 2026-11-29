@@ -5,7 +5,8 @@ use crate::error::Result;
 use crate::manifest::{Manifest, SegmentMeta};
 use crate::protocol::SyncFilter;
 use crate::schema::SchemaDescriptor;
-use crate::segment::{PostingKey, SegmentFooter, SegmentReader};
+use crate::schema::full_text_index_name;
+use crate::segment::{PostingKey, PostingRange, SegmentFooter, SegmentReader};
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState};
 
@@ -109,6 +110,19 @@ impl MemLayer {
     /// O(log P) posting-list lookup for an index or sync-group key in this layer.
     pub fn scan_posting(&self, pk: &PostingKey) -> Option<&BTreeSet<RowKey>> {
         self.postings.get(pk)
+    }
+
+    /// O(log P + K) ordered scan of posting lists whose key lies in `range`.
+    pub fn scan_posting_range(
+        &self,
+        range: &PostingRange<'_>,
+    ) -> Vec<(&PostingKey, &BTreeSet<RowKey>)> {
+        let start = PostingKey::index(range.model, range.index_name, range.min_key.unwrap_or(""));
+        self.postings
+            .range((Bound::Included(start), Bound::Unbounded))
+            .take_while(|(pk, _)| pk.model == range.model && pk.index_name == range.index_name)
+            .filter(|(pk, _)| range.contains_value(&pk.key_value))
+            .collect()
     }
 
     /// Insert or replace a row and incrementally update its posting-list entries.
@@ -398,6 +412,152 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
                 }
             }
             results.push((key, row));
+        }
+        Ok(results)
+    }
+
+    /// Ordered range scan over a single-field or composite posting-list index:
+    /// live rows whose current `index_name` key lies between `min_key` and
+    /// `max_key`, sorted by `(key, RowKey)` (reversed when `descending`).
+    ///
+    /// Candidates are gathered from every LSM layer's posting lists, then each
+    /// is re-verified against its highest visible row state, so stale keys in
+    /// lower layers (rows edited or deleted above) are never returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_index_range(
+        &self,
+        model: &str,
+        index_name: &str,
+        min_key: Option<&str>,
+        max_key: Option<&str>,
+        inclusive_min: bool,
+        inclusive_max: bool,
+        limit: Option<usize>,
+        descending: bool,
+        filter: Option<&SyncFilter>,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        let range = PostingRange {
+            model,
+            index_name,
+            min_key,
+            max_key,
+            inclusive_min,
+            inclusive_max,
+        };
+        let mut candidates: BTreeSet<RowKey> = BTreeSet::new();
+        for seg in &self.manifest.segments {
+            let footer = self.load_footer(&seg.id)?;
+            for (_, rk) in SegmentReader::scan_posting_range(
+                self.objects,
+                &seg.id,
+                &footer,
+                model,
+                index_name,
+                min_key,
+                max_key,
+                inclusive_min,
+                inclusive_max,
+                None,
+                false,
+            )? {
+                candidates.insert(rk);
+            }
+        }
+        for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
+            for (_, keys) in layer.scan_posting_range(&range) {
+                candidates.extend(keys.iter().cloned());
+            }
+        }
+
+        let mut hits: Vec<(String, RowKey, RowState)> = Vec::new();
+        for key in candidates {
+            let Some(row) = self.get(&key.model, &key.id)? else {
+                continue;
+            };
+            if filter.is_some_and(|f| !f.allows_sync_groups(&row.sync_groups)) {
+                continue;
+            }
+            let matching = self
+                .schema
+                .extract_index_keys(&key.model, &row)
+                .into_iter()
+                .filter(|(n, v)| n == index_name && range.contains_value(v))
+                .map(|(_, v)| v);
+            let sort_key = if descending {
+                matching.max()
+            } else {
+                matching.min()
+            };
+            if let Some(v) = sort_key {
+                hits.push((v, key, row));
+            }
+        }
+        hits.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        if descending {
+            hits.reverse();
+        }
+        Ok(hits
+            .into_iter()
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|(_, k, r)| (k, r))
+            .collect())
+    }
+
+    /// AND full-text search over `field_name` (declared `full_text`): live rows
+    /// whose current text contains every token of `query`, sorted by `RowKey`.
+    ///
+    /// Each token's posting lists are unioned across all LSM layers before
+    /// intersecting, and every hit is re-verified against its current visible
+    /// text, so edited or deleted rows never match stale tokens.
+    pub fn search_full_text(
+        &self,
+        model: &str,
+        field_name: &str,
+        query: &str,
+        limit: Option<usize>,
+        filter: Option<&SyncFilter>,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        let tokens = crate::schema::tokenize_full_text(query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index_name = full_text_index_name(field_name);
+        let mut candidates: Option<BTreeSet<RowKey>> = None;
+        for token in &tokens {
+            let pk = PostingKey::index(model, index_name.as_str(), token.as_str());
+            let keys = self.scan_posting_keys(&pk)?;
+            let next: BTreeSet<RowKey> = match candidates {
+                None => keys,
+                Some(prev) => prev.intersection(&keys).cloned().collect(),
+            };
+            if next.is_empty() {
+                return Ok(Vec::new());
+            }
+            candidates = Some(next);
+        }
+
+        let n = limit.unwrap_or(usize::MAX);
+        let mut results = Vec::new();
+        for key in candidates.unwrap_or_default() {
+            if results.len() >= n {
+                break;
+            }
+            let Some(row) = self.get(&key.model, &key.id)? else {
+                continue;
+            };
+            if filter.is_some_and(|f| !f.allows_sync_groups(&row.sync_groups)) {
+                continue;
+            }
+            let current: BTreeSet<String> = self
+                .schema
+                .extract_index_keys(&key.model, &row)
+                .into_iter()
+                .filter(|(name, _)| *name == index_name)
+                .map(|(_, v)| v)
+                .collect();
+            if tokens.iter().all(|t| current.contains(t)) {
+                results.push((key, row));
+            }
         }
         Ok(results)
     }

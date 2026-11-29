@@ -23,6 +23,7 @@ import {
   type SchemaIR,
   compileSchemaToIR,
   diffSchemaIR,
+  extractSchemaIRFromModels,
   generateTargets,
   schemaIRToDescriptor,
 } from "@syncbase/schema";
@@ -55,6 +56,7 @@ export async function runCli(argv: string[]): Promise<number> {
         "",
         "Commands:",
         "  codegen <schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust] [--allow-breaking]",
+        "  diff <prev.ir.json> <next.ts|next.ir.json> [--version <n>]  Check schema breaking changes in CI",
         "  migrate <dataDir> --schema <schema.ts> [--workspace <id>] [--apply]",
         "  inspect <dataDir>                                     Inspect SQLite WAL & R2 segments",
         "  token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]",
@@ -121,6 +123,62 @@ export async function runCli(argv: string[]): Promise<number> {
       ),
     );
     return 0;
+  }
+
+  if (cmd === "diff") {
+    const prevPath = rest[0];
+    const nextPath = rest[1];
+    const flags = parseFlags(rest.slice(2));
+    if (!prevPath || !nextPath) {
+      console.error("Usage: syncbase diff <prev.ir.json> <next.ts|next.ir.json> [--version <n>]");
+      return 1;
+    }
+    const prevIr = JSON.parse(readFileSync(path.resolve(prevPath), "utf8")) as SchemaIR;
+    let nextIr: SchemaIR;
+    const absNext = path.resolve(nextPath);
+    if (absNext.endsWith(".json")) {
+      nextIr = JSON.parse(readFileSync(absNext, "utf8")) as SchemaIR;
+    } else {
+      const mod = (await import(absNext)) as {
+        default?: SchemaDefinition | any[];
+        schema?: SchemaDefinition;
+        models?: any[];
+      };
+      if (mod.schema) {
+        nextIr = compileSchemaToIR(mod.schema);
+      } else if (mod.default && !Array.isArray(mod.default) && "models" in mod.default) {
+        nextIr = compileSchemaToIR(mod.default);
+      } else {
+        const modelList = Array.isArray(mod.models)
+          ? mod.models
+          : Array.isArray(mod.default)
+            ? mod.default
+            : null;
+        if (!modelList) {
+          console.error(`Module '${nextPath}' must export 'schema', 'models', or default SchemaDefinition/ModelClass[]`);
+          return 1;
+        }
+        nextIr = extractSchemaIRFromModels(modelList, {
+          version: flags.version ? Number(flags.version) : prevIr.schemaVersion,
+        });
+      }
+    }
+
+    const diff = diffSchemaIR(prevIr, nextIr);
+    console.log(
+      JSON.stringify(
+        {
+          compatible: diff.compatible,
+          prevVersion: prevIr.schemaVersion,
+          nextVersion: nextIr.schemaVersion,
+          breaking: diff.breaking,
+          additive: diff.additive,
+        },
+        null,
+        2,
+      ),
+    );
+    return diff.compatible ? 0 : 1;
   }
 
   if (cmd === "migrate") {

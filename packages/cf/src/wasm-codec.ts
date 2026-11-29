@@ -4,10 +4,12 @@ import {
   type RowState,
   type RustRowStateJson,
   type RustWasmModule,
+  type ScanIndexRangeOptions,
   type SchemaDescriptor,
   isRowDeleted,
   rowStateToRustJson,
   rustJsonToRowState,
+  tokenizeFullText,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { JsonFallbackSegmentCodec, type R2BucketLike, type SegmentCodec } from "./bindings.ts";
@@ -116,6 +118,31 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     model: string,
     indexName: string,
     keyValue: string,
+  ): Promise<Array<{ key: RowKey; row: RowState }>>;
+
+  /**
+   * Serve an index range or composite-prefix query via HTTP Range reads on
+   * ONLY the overlapping posting & data blocks in an R2 `SBSEG001` segment.
+   */
+  queryIndexBoundsRange?(
+    r2: R2BucketLike,
+    r2Key: string,
+    model: string,
+    indexName: string,
+    options?: ScanIndexRangeOptions,
+  ): Promise<Array<{ key: RowKey; row: RowState; indexValue: string }>>;
+
+  /**
+   * Serve a multi-token full-text search via HTTP Range reads on ONLY the
+   * exact `__ft:<fieldName>` posting blocks for the query tokens.
+   */
+  queryFullTextRange?(
+    r2: R2BucketLike,
+    r2Key: string,
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
   ): Promise<Array<{ key: RowKey; row: RowState }>>;
 
   compactBlobs(
@@ -295,6 +322,132 @@ export function createWasmSegmentCodec(
       const match = entries.find(([pk]) => cmpPostingKey(pk, target) === 0);
       if (!match || match[1].length === 0) return [];
       return fetchRowsByKeys(r2, r2Key, footer, match[1]);
+    },
+
+    async queryIndexBoundsRange(r2, r2Key, model, indexName, rangeOpts) {
+      const footer = await loadFooter(r2, r2Key);
+      if (!footer) return [];
+
+      const minKey = rangeOpts?.minKey;
+      const maxKey = rangeOpts?.maxKey;
+      const incMin = rangeOpts?.inclusiveMin ?? true;
+      const incMax = rangeOpts?.inclusiveMax ?? true;
+      const lowerBound: RustPostingKey = {
+        model,
+        index_name: indexName,
+        key_value: minKey ?? "",
+      };
+      const upperBound: RustPostingKey | null =
+        maxKey !== undefined ? { model, index_name: indexName, key_value: maxKey } : null;
+
+      // Read ONLY posting blocks whose [min_key, max_key] overlaps (model, indexName, min..max).
+      const candidateBlocks = footer.posting_blocks.filter((b) => {
+        if (b.max_key.model < model) return false;
+        if (b.min_key.model > model) return false;
+        if (b.max_key.model === model && b.max_key.index_name < indexName) return false;
+        if (b.min_key.model === model && b.min_key.index_name > indexName) return false;
+        if (minKey !== undefined && cmpPostingKey(b.max_key, lowerBound) < 0) return false;
+        if (upperBound !== null && cmpPostingKey(b.min_key, upperBound) > 0) return false;
+        return true;
+      });
+      if (candidateBlocks.length === 0) return [];
+
+      const pairs: Array<{ indexValue: string; key: RowKey }> = [];
+      for (const block of candidateBlocks) {
+        const pObj = await r2.get(r2Key, { range: { offset: block.offset, length: block.len } });
+        if (!pObj) continue;
+        const pBytes = new Uint8Array(await pObj.arrayBuffer());
+        const entries = JSON.parse(
+          wasm.decodePostingBlockBytes(pBytes, block.crc32, block.compressed ?? false),
+        ) as Array<[RustPostingKey, RowKey[]]>;
+        for (const [pk, keys] of entries) {
+          if (pk.model !== model || pk.index_name !== indexName) continue;
+          if (minKey !== undefined && (incMin ? pk.key_value < minKey : pk.key_value <= minKey)) {
+            continue;
+          }
+          if (maxKey !== undefined && (incMax ? pk.key_value > maxKey : pk.key_value >= maxKey)) {
+            continue;
+          }
+          for (const k of keys) {
+            pairs.push({ indexValue: pk.key_value, key: k });
+          }
+        }
+      }
+      if (pairs.length === 0) return [];
+
+      const dir = rangeOpts?.descending ? -1 : 1;
+      pairs.sort((a, b) => {
+        if (a.indexValue !== b.indexValue) return (a.indexValue < b.indexValue ? -1 : 1) * dir;
+        return cmpRowKey(a.key, b.key) * dir;
+      });
+
+      const limited =
+        rangeOpts?.limit !== undefined ? pairs.slice(0, rangeOpts.limit) : pairs;
+      const fetched = await fetchRowsByKeys(
+        r2,
+        r2Key,
+        footer,
+        limited.map((p) => p.key),
+      );
+      const rowMap = new Map(fetched.map((r) => [`${r.key.model}\x1f${r.key.id}`, r.row]));
+      const out: Array<{ key: RowKey; row: RowState; indexValue: string }> = [];
+      const seen = new Set<string>();
+      for (const p of limited) {
+        const rk = `${p.key.model}\x1f${p.key.id}`;
+        if (seen.has(rk)) continue;
+        const row = rowMap.get(rk);
+        if (!row) continue;
+        seen.add(rk);
+        out.push({ key: p.key, row, indexValue: p.indexValue });
+      }
+      return out;
+    },
+
+    async queryFullTextRange(r2, r2Key, model, fieldName, query, limit) {
+      const tokens = tokenizeFullText(query);
+      if (tokens.length === 0) return [];
+      const footer = await loadFooter(r2, r2Key);
+      if (!footer) return [];
+
+      const ftIndex = `__ft:${fieldName}`;
+      const blockCache = new Map<RustPostingBlockEntry, Array<[RustPostingKey, RowKey[]]>>();
+      let intersected: Map<string, RowKey> | null = null;
+
+      for (const tok of tokens) {
+        const target: RustPostingKey = { model, index_name: ftIndex, key_value: tok };
+        const block = footer.posting_blocks.find(
+          (b) => cmpPostingKey(target, b.min_key) >= 0 && cmpPostingKey(target, b.max_key) <= 0,
+        );
+        if (!block) return [];
+
+        let entries = blockCache.get(block);
+        if (!entries) {
+          const pObj = await r2.get(r2Key, { range: { offset: block.offset, length: block.len } });
+          if (!pObj) return [];
+          const pBytes = new Uint8Array(await pObj.arrayBuffer());
+          entries = JSON.parse(
+            wasm.decodePostingBlockBytes(pBytes, block.crc32, block.compressed ?? false),
+          ) as Array<[RustPostingKey, RowKey[]]>;
+          blockCache.set(block, entries);
+        }
+
+        const match = entries.find(([pk]) => cmpPostingKey(pk, target) === 0);
+        if (!match || match[1].length === 0) return [];
+
+        const nextSet = new Map<string, RowKey>();
+        for (const k of match[1]) {
+          const rk = `${k.model}\x1f${k.id}`;
+          if (intersected === null || intersected.has(rk)) {
+            nextSet.set(rk, k);
+          }
+        }
+        intersected = nextSet;
+        if (intersected.size === 0) return [];
+      }
+
+      const keys = Array.from(intersected!.values()).sort(cmpRowKey);
+      const sliced = limit !== undefined ? keys.slice(0, limit) : keys;
+      return fetchRowsByKeys(r2, r2Key, footer, sliced);
     },
 
     compactBlobs(schema, blobs, tombstoneWatermark, outSegmentId, targetLevel) {

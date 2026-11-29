@@ -8,6 +8,7 @@ import {
   isRowDeleted,
   mergeRowStates,
   toMigrationRegistry,
+  tokenizeFullText,
 } from "@syncbase/client";
 import {
   type R2BucketLike,
@@ -391,6 +392,197 @@ export class EdgeSegmentReader {
     );
     return { rows, firstSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }
+
+  /**
+   * Serve a paginated server-side range, composite-prefix, or full-text query
+   * directly off R2 `SBSEG001` posting indexes + hot rows.
+   */
+  async readQuery(params: {
+    workspaceId: string;
+    model: string;
+    schema?: SchemaDescriptor;
+    syncGroups: string[];
+    hotRows?: Array<{ key: RowKey; row: RowState }>;
+    /** Range / composite-prefix index query options. */
+    indexName?: string;
+    minKey?: string;
+    maxKey?: string;
+    prefix?: string;
+    inclusiveMin?: boolean;
+    inclusiveMax?: boolean;
+    descending?: boolean;
+    /** Full-text search query options (`fullText: true` field). */
+    fullTextField?: string;
+    searchQuery?: string;
+    /** Opaque pagination cursor (last returned `sortKey\x1fid`). */
+    cursor?: string;
+    limit?: number;
+  }): Promise<{
+    rows: Array<{ key: RowKey; row: RowState }>;
+    nextCursor: string | null;
+    hasMore: boolean;
+    headSeq: number;
+    schemaVersion: number;
+  }> {
+    const codec = await this.getCodec();
+    const allowed = new Set(params.syncGroups);
+    const manifest = await this.readManifest(params.workspaceId);
+    const merged = new Map<string, { key: RowKey; row: RowState }>();
+
+    const effectiveMin =
+      params.prefix !== undefined ? params.prefix : params.minKey;
+    const effectiveMax =
+      params.prefix !== undefined ? `${params.prefix}\u{10ffff}` : params.maxKey;
+    const incMin = params.inclusiveMin ?? true;
+    const incMax = params.inclusiveMax ?? true;
+
+    const addItem = (item: { key: RowKey; row: RowState }) => {
+      if (item.key.model !== params.model) return;
+      const k = `${item.key.model}\x1f${item.key.id}`;
+      const prev = merged.get(k);
+      const itemAllowed =
+        item.row.syncGroups.length === 0 ||
+        item.row.syncGroups.some((g) => allowed.has(g));
+      if (!prev && !itemAllowed) return;
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+    };
+
+    if (manifest) {
+      const ordered = [...manifest.segments].sort(
+        (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
+      );
+      for (const seg of ordered) {
+        const r2Key = `workspaces/${params.workspaceId}/segments/${seg.id}.sbseg`;
+        const segVer = seg.schemaVersion ?? 1;
+        const needsMigration =
+          segVer < this._schemaVersion && this._migrations.canMigrate(segVer, this._schemaVersion);
+
+        let items: Array<{ key: RowKey; row: RowState }>;
+        if (!needsMigration && params.fullTextField && params.searchQuery && isRangeReadableCodec(codec) && codec.queryFullTextRange) {
+          items = await codec.queryFullTextRange(
+            this._r2,
+            r2Key,
+            params.model,
+            params.fullTextField,
+            params.searchQuery,
+          );
+        } else if (!needsMigration && params.indexName && isRangeReadableCodec(codec) && codec.queryIndexBoundsRange) {
+          const hits = await codec.queryIndexBoundsRange(
+            this._r2,
+            r2Key,
+            params.model,
+            params.indexName,
+            {
+              minKey: effectiveMin,
+              maxKey: effectiveMax,
+              inclusiveMin: incMin,
+              inclusiveMax: incMax,
+              descending: params.descending,
+            },
+          );
+          items = hits.map(({ key, row }) => ({ key, row }));
+        } else {
+          const obj = await this._r2.get(r2Key);
+          if (!obj) continue;
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          items = codec.readRows(bytes);
+          if (needsMigration) {
+            items = this._migrations.migrateRows(items, segVer, this._schemaVersion);
+          }
+        }
+        for (const item of items) addItem(item);
+      }
+    }
+
+    for (const item of params.hotRows ?? []) {
+      addItem(item);
+    }
+
+    // Re-verify live merged rows against exact query predicate so updated/deleted
+    // hot rows never leak stale lower-segment matches.
+    const live = Array.from(merged.values()).filter(
+      (r) =>
+        !isRowDeleted(r.row) &&
+        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
+    );
+
+    const ftTokens =
+      params.fullTextField && params.searchQuery
+        ? tokenizeFullText(params.searchQuery)
+        : null;
+
+    const scored: Array<{ sortKey: string; key: RowKey; row: RowState }> = [];
+    for (const item of live) {
+      if (ftTokens !== null) {
+        if (ftTokens.length === 0) continue;
+        const fEntry = item.row.fields[params.fullTextField!];
+        if (!fEntry || fEntry.kind !== "scalar" || typeof fEntry.value !== "string") continue;
+        const rowToks = new Set(tokenizeFullText(fEntry.value));
+        if (!ftTokens.every((t) => rowToks.has(t))) continue;
+      }
+
+      let sortKey = item.key.id;
+      if (params.indexName) {
+        const idxVal = extractIndexKeyFromRow(item.row, params.model, params.indexName, params.schema);
+        if (idxVal === undefined) continue;
+        if (effectiveMin !== undefined && (incMin ? idxVal < effectiveMin : idxVal <= effectiveMin)) {
+          continue;
+        }
+        if (effectiveMax !== undefined && (incMax ? idxVal > effectiveMax : idxVal >= effectiveMax)) {
+          continue;
+        }
+        sortKey = `${idxVal}\x1f${item.key.id}`;
+      }
+      scored.push({ sortKey, key: item.key, row: item.row });
+    }
+
+    const dir = params.descending ? -1 : 1;
+    scored.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0) * dir);
+
+    const afterCursor = params.cursor
+      ? scored.filter((item) =>
+          params.descending ? item.sortKey < params.cursor! : item.sortKey > params.cursor!,
+        )
+      : scored;
+
+    const limit = params.limit !== undefined && params.limit > 0 ? params.limit : afterCursor.length;
+    const hasMore = afterCursor.length > limit;
+    const page = afterCursor.slice(0, limit);
+    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1]!.sortKey : null;
+
+    return {
+      rows: page.map(({ key, row }) => ({ key, row })),
+      nextCursor,
+      hasMore,
+      headSeq: manifest?.headSeq ?? 0,
+      schemaVersion: this._schemaVersion,
+    };
+  }
+}
+
+function extractIndexKeyFromRow(
+  row: RowState,
+  modelName: string,
+  indexName: string,
+  schema?: SchemaDescriptor,
+): string | undefined {
+  const composite = schema?.models[modelName]?.indexes.find((i) => i.name === indexName);
+  if (composite && composite.fields.length > 0) {
+    const parts: string[] = [];
+    for (const fname of composite.fields) {
+      const entry = row.fields[fname];
+      if (!entry || entry.kind !== "scalar" || entry.value === null || entry.value === undefined) {
+        return undefined;
+      }
+      parts.push(typeof entry.value === "boolean" ? (entry.value ? "1" : "0") : String(entry.value));
+    }
+    return parts.join("\x1f");
+  }
+  const entry = row.fields[indexName];
+  if (!entry || entry.kind !== "scalar" || entry.value === null || entry.value === undefined) {
+    return undefined;
+  }
+  return typeof entry.value === "boolean" ? (entry.value ? "1" : "0") : String(entry.value);
 }
 
 function matchesPartialPredicate(

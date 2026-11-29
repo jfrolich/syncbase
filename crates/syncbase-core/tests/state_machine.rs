@@ -43,6 +43,8 @@ fn field(name: &str, field_type: FieldType, indexed: bool) -> FieldSchema {
         field_type,
         indexed,
         lazy: false,
+        crdt_codec: None,
+        full_text: false,
     }
 }
 

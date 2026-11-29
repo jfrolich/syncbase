@@ -1,5 +1,5 @@
 import type { CommandDefinition } from "./command.ts";
-import type { LocalEngineAdapter, ScanRangeOptions } from "./storage.ts";
+import type { LocalEngineAdapter, ScanIndexRangeOptions, ScanRangeOptions } from "./storage.ts";
 import {
   type AffectedRow,
   type CrdtFieldState,
@@ -13,6 +13,7 @@ import {
   type SchemaDescriptor,
   type ServerBatch,
   isRowDeleted,
+  subscriptionHash,
 } from "./types.ts";
 
 /**
@@ -38,6 +39,24 @@ export interface RustWasmEngineInstance {
   pendingMutations?(): string;
   scanModel(model: string, filterJson?: string | null): string;
   scanIndex(model: string, indexName: string, keyValue: string, filterJson?: string | null): string;
+  scanIndexRange?(
+    model: string,
+    indexName: string,
+    minKey?: string | null,
+    maxKey?: string | null,
+    inclusiveMin?: boolean,
+    inclusiveMax?: boolean,
+    limit?: number | null,
+    descending?: boolean,
+    filterJson?: string | null,
+  ): string;
+  searchFullText?(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number | null,
+    filterJson?: string | null,
+  ): string;
   scanRange?(
     model: string,
     startId?: string | null,
@@ -327,7 +346,14 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   }
 
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean {
-    return this._wasm.isPartialLoaded(model, indexName, keyValue);
+    const h = subscriptionHash(model, indexName, keyValue);
+    return this._loadedSubs.has(h) && this._wasm.isPartialLoaded(model, indexName, keyValue);
+  }
+
+  unmarkPartialLoaded(model: string, indexName: string, keyValue: string): void {
+    const h = subscriptionHash(model, indexName, keyValue);
+    this._loadedSubs.delete(h);
+    this._loadedPartialSlices.delete(h);
   }
 
   loadedSubscriptionHashes(): number[] {
@@ -597,6 +623,45 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   ): Array<{ key: RowKey; row: RowState }> {
     const pairs = JSON.parse(
       this._wasm.scanIndex(model, indexName, keyValue),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  scanIndexRange(
+    model: string,
+    indexName: string,
+    opts?: ScanIndexRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.scanIndexRange) {
+      throw new Error("WasmEngine bundle does not export scanIndexRange");
+    }
+    const pairs = JSON.parse(
+      this._wasm.scanIndexRange(
+        model,
+        indexName,
+        opts?.minKey ?? null,
+        opts?.maxKey ?? null,
+        opts?.inclusiveMin ?? true,
+        opts?.inclusiveMax ?? true,
+        opts?.limit ?? null,
+        opts?.descending ?? false,
+        null,
+      ),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  searchFullText(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
+  ): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.searchFullText) {
+      throw new Error("WasmEngine bundle does not export searchFullText");
+    }
+    const pairs = JSON.parse(
+      this._wasm.searchFullText(model, fieldName, query, limit ?? null, null),
     ) as Array<[RowKey, RustRowStateJson]>;
     return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
   }

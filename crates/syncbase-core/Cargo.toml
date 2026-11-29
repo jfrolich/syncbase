@@ -10,6 +10,12 @@ serde_json.workspace = true
 crc32fast.workspace = true
 thiserror.workspace = true
 lz4_flex.workspace = true
+yrs = { version = "0.21", optional = true }
+
+[features]
+default = []
+# Fold `yrs` CRDT field update logs into checkpoints during compaction.
+yrs = ["dep:yrs"]
 
 [dev-dependencies]
 proptest = "1"

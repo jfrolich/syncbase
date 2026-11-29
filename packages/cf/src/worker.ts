@@ -246,6 +246,34 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         return wireOrJsonResponse(result, wantsBinary);
       }
 
+      if (url.pathname === "/sync/query" && request.method === "GET") {
+        const model = url.searchParams.get("model");
+        if (!model) {
+          return new Response("Missing model query param", { status: 400 });
+        }
+        const hotRows = await loadHotRows(model);
+        const limitRaw = url.searchParams.get("limit");
+        const result = await reader.readQuery({
+          workspaceId: auth.workspaceId,
+          model,
+          schema: config.schema,
+          syncGroups: auth.syncGroups,
+          hotRows,
+          indexName: url.searchParams.get("index") ?? undefined,
+          minKey: url.searchParams.get("min") ?? undefined,
+          maxKey: url.searchParams.get("max") ?? undefined,
+          prefix: url.searchParams.get("prefix") ?? undefined,
+          inclusiveMin: url.searchParams.get("inclusiveMin") !== "false",
+          inclusiveMax: url.searchParams.get("inclusiveMax") !== "false",
+          descending: url.searchParams.get("desc") === "true" || url.searchParams.get("desc") === "1",
+          fullTextField: url.searchParams.get("fullTextField") ?? undefined,
+          searchQuery: url.searchParams.get("q") ?? undefined,
+          cursor: url.searchParams.get("cursor") ?? undefined,
+          limit: limitRaw ? Number(limitRaw) : undefined,
+        });
+        return wireOrJsonResponse(result, wantsBinary);
+      }
+
       if (url.pathname === "/sync/delta" && request.method === "GET") {
         const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
         const limitParam = url.searchParams.get("limit");

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::RowState;
+use crate::value::{RowState, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +36,36 @@ pub struct FieldSchema {
     pub indexed: bool,
     #[serde(default)]
     pub lazy: bool,
+    /// Built-in CRDT codec for `FieldType::Crdt` fields (`pn_counter`,
+    /// `lww_set`, `fractional_order`, `yrs`; dashed spellings accepted). Used by
+    /// `BuiltInCrdtMerger` to fold update logs into a checkpoint on compaction.
+    #[serde(default)]
+    pub crdt_codec: Option<String>,
+    /// Maintain a full-text token posting list (`__ft:<field>`) for this
+    /// string field (see `tokenize_full_text`).
+    #[serde(default)]
+    pub full_text: bool,
+}
+
+/// Index-name prefix for full-text token posting lists.
+pub const FULL_TEXT_INDEX_PREFIX: &str = "__ft:";
+
+/// Posting-list index name holding full-text tokens for `field_name`.
+pub fn full_text_index_name(field_name: &str) -> String {
+    format!("{FULL_TEXT_INDEX_PREFIX}{field_name}")
+}
+
+/// Split `text` on non-alphanumeric Unicode chars, lowercase each token, and
+/// return the sorted, deduplicated, non-empty tokens.
+pub fn tokenize_full_text(text: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +144,18 @@ impl SchemaDescriptor {
             }
             if all_present {
                 keys.push((idx.name.clone(), parts.join("\x1f")));
+            }
+        }
+
+        for f in &model.fields {
+            if !f.full_text {
+                continue;
+            }
+            if let Some(Value::String(s)) = row.scalar_field(&f.name) {
+                let index_name = full_text_index_name(&f.name);
+                for token in tokenize_full_text(s) {
+                    keys.push((index_name.clone(), token));
+                }
             }
         }
 

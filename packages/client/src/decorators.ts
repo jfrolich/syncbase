@@ -1,5 +1,5 @@
 import type { CrdtCodec } from "./crdt.ts";
-import type { FieldType, LoadStrategy, ModelSchema, SchemaDescriptor } from "./types.ts";
+import type { FieldType, IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor } from "./types.ts";
 
 // Polyfill Symbol.metadata for browsers (Chrome/Safari/Firefox) that haven't shipped it natively yet,
 // so TypeScript's emitted Stage 3 decorator helper always allocates a shared metadata object per class.
@@ -19,6 +19,9 @@ export interface FieldMeta {
   type: FieldType;
   indexed: boolean;
   lazy: boolean;
+  fullText: boolean;
+  optional: boolean;
+  enumValues?: string[];
   defaultValue?: () => unknown;
 }
 
@@ -51,7 +54,9 @@ export interface ModelMeta {
   belongsTo: Map<string, BelongsToMeta>;
   hasMany: Map<string, HasManyMeta>;
   crdtFields: Map<string, CrdtFieldMeta>;
+  indexes: IndexSchema[];
   allowedSyncGroupPrefixes: string[];
+  syncGroupTemplates: string[];
   syncGroupsFn?: (instance: any) => string[];
 }
 
@@ -134,6 +139,7 @@ export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {
         fieldType: f.type,
         indexed: f.indexed,
         lazy: f.lazy,
+        ...(f.fullText ? { fullText: true } : {}),
       });
     }
     for (const rel of meta.belongsTo.values()) {
@@ -155,6 +161,7 @@ export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {
           fieldType: "crdt",
           indexed: false,
           lazy: cf.lazy,
+          ...(cf.codec.name ? { crdtCodec: cf.codec.name } : {}),
         });
       }
     }
@@ -163,7 +170,7 @@ export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {
       name: meta.name,
       loadStrategy: meta.loadStrategy,
       fields,
-      indexes: [],
+      indexes: meta.indexes.map((idx) => ({ name: idx.name, fields: [...idx.fields] })),
       allowedSyncGroupPrefixes: meta.allowedSyncGroupPrefixes,
     };
   }
@@ -173,7 +180,10 @@ export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {
 export interface ModelOptions<T = any> {
   name?: string;
   loadStrategy?: LoadStrategy;
+  indexes?: IndexSchema[];
   allowedSyncGroupPrefixes?: string[];
+  /** Declarative `{field}` sync-group templates (used by SchemaIR extraction & diffing). */
+  syncGroupTemplates?: string[];
   syncGroups?: (instance: T) => string[];
 }
 
@@ -197,7 +207,9 @@ export function model<T = any>(options: ModelOptions<T> = {}) {
       belongsTo: new Map(pending.belongsTo),
       hasMany: new Map(pending.hasMany),
       crdtFields: new Map(pending.crdtFields),
+      indexes: (options.indexes ?? []).map((i) => ({ name: i.name, fields: [...i.fields] })),
       allowedSyncGroupPrefixes: options.allowedSyncGroupPrefixes ?? [],
+      syncGroupTemplates: [...(options.syncGroupTemplates ?? [])],
       syncGroupsFn: options.syncGroups,
     };
     classMetaMap.set(target, modelMeta);
@@ -210,6 +222,9 @@ export interface FieldOptions<T = unknown> {
   type?: FieldType;
   indexed?: boolean;
   lazy?: boolean;
+  fullText?: boolean;
+  optional?: boolean;
+  enumValues?: readonly string[];
   default?: () => T;
 }
 
@@ -231,6 +246,9 @@ export function field<T = unknown>(options: FieldOptions<T> = {}) {
       type: options.type ?? "string",
       indexed: options.indexed ?? false,
       lazy: options.lazy ?? false,
+      fullText: options.fullText ?? false,
+      optional: options.optional ?? false,
+      ...(options.enumValues ? { enumValues: [...options.enumValues] } : {}),
       defaultValue: options.default,
     });
 

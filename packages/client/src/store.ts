@@ -53,6 +53,13 @@ export interface SyncedStoreOptions {
   /** Soft memory cap on hydrated models before LRU dehydration of unwatched collections. */
   maxCachedModels?: number;
   /**
+   * Idle grace period (ms) after a partial/lazy collection becomes unwatched
+   * before automatic LRU dehydration evicts cold slices. When explicitly set,
+   * unwatched partial slices dehydrate after this delay; otherwise dehydration
+   * triggers automatically when hydrated models exceed `maxCachedModels` (default: 30_000 ms).
+   */
+  dehydrateAfterMs?: number;
+  /**
    * Enable durable offline persistence across reloads. Pass a string database
    * name to automatically use OPFS (with IndexedDB fallback) in the browser,
    * or pass a custom `SyncPersistence` adapter.
@@ -108,6 +115,9 @@ export class SyncedStore {
   private readonly _transport?: SyncTransport;
   private readonly _persistence?: SyncPersistence;
   private readonly _maxCachedModels: number;
+  private readonly _dehydrateAfterMs: number;
+  private readonly _alwaysDehydrateOnIdle: boolean;
+  private readonly _dehydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private _syncGroups: string[];
   private _unsubTransport: Array<() => void> = [];
   private _unsubPeer?: () => void;
@@ -145,6 +155,8 @@ export class SyncedStore {
     this._syncGroups = [...(options.syncGroups ?? [])];
     this._transport = options.transport;
     this._maxCachedModels = options.maxCachedModels ?? 50_000;
+    this._alwaysDehydrateOnIdle = options.dehydrateAfterMs !== undefined;
+    this._dehydrateAfterMs = options.dehydrateAfterMs ?? 30_000;
     if (typeof options.persistence === "string") {
       this._persistence = new BrowserPersistenceAdapter(options.persistence);
     } else if (options.persistence) {
@@ -665,6 +677,8 @@ export class SyncedStore {
       clearTimeout(this._persistTimer);
       this._persistTimer = null;
     }
+    for (const t of this._dehydrateTimers.values()) clearTimeout(t);
+    this._dehydrateTimers.clear();
     this._unsubPeer?.();
     this._persistence?.close?.();
     for (const u of this._unsubTransport) u();
@@ -772,6 +786,11 @@ export class SyncedStore {
           await this.loadPartialSlice(meta.name, indexName, keyValue);
         },
         onWatched: () => {
+          const pendingTimer = this._dehydrateTimers.get(colKey);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            this._dehydrateTimers.delete(colKey);
+          }
           const prev = this._activeSubscriptions.get(subHash) ?? 0;
           this._activeSubscriptions.set(subHash, prev + 1);
           if (prev === 0 && this._transport) {
@@ -791,6 +810,27 @@ export class SyncedStore {
             }
           } else {
             this._activeSubscriptions.set(subHash, prev - 1);
+          }
+
+          if (
+            (meta.loadStrategy === "partial" || meta.loadStrategy === "lazy") &&
+            this._transport &&
+            this._dehydrateAfterMs >= 0
+          ) {
+            const existingTimer = this._dehydrateTimers.get(colKey);
+            if (existingTimer) clearTimeout(existingTimer);
+            const timer = setTimeout(() => {
+              this._dehydrateTimers.delete(colKey);
+              const curCol = this._collections.get(colKey);
+              if (!curCol || curCol.isWatched) return;
+              if (this._alwaysDehydrateOnIdle || this.totalPoolSize() > this._maxCachedModels) {
+                this.dehydrateSlice(curCol);
+              }
+            }, this._dehydrateAfterMs);
+            if (typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") {
+              timer.unref();
+            }
+            this._dehydrateTimers.set(colKey, timer);
           }
         },
       },
@@ -945,10 +985,53 @@ export class SyncedStore {
     return next;
   }
 
-  /** Evict least-recently-used unwatched model instances when over memory budget. */
-  dehydrateUnused(targetLimit = this._maxCachedModels): number {
+  /**
+   * Dehydrate one cold unwatched partial/lazy collection slice, freeing its
+   * unreferenced, clean model instances from both the object pool and local
+   * engine so revisiting smoothly re-suspends and rehydrates from server/R2.
+   */
+  dehydrateSlice(col: ReactiveCollection<any>): number {
+    if (col.isWatched) return 0;
+    const pool = this._pool.get(col.modelName);
+    if (!pool) return 0;
+
+    // Protect rows still referenced by any currently watched collection of the same model.
+    const protectedIds = new Set<string>();
+    for (const other of this._collections.values()) {
+      if (other !== col && other.isWatched && other.modelName === col.modelName) {
+        for (const item of other.current) protectedIds.add(item.id);
+      }
+    }
+    // Protect rows with unconfirmed pending mutations so offline writes are never evicted.
+    for (const pending of this.engine.pendingMutations()) {
+      if (pending.op.model === col.modelName) protectedIds.add(pending.op.id);
+    }
+
+    const evictKeys: RowKey[] = [];
+    for (const item of col.current) {
+      if (item.isDirty || protectedIds.has(item.id)) continue;
+      item._dispose();
+      pool.delete(item.id);
+      evictKeys.push({ model: col.modelName, id: item.id });
+    }
+
+    if (evictKeys.length > 0 && this.engine.evictRows) {
+      this.engine.evictRows(evictKeys);
+    }
+    this.engine.unmarkPartialLoaded?.(col.modelName, col.indexName, col.keyValue);
+    col.notifyChanged();
+    return evictKeys.length;
+  }
+
+  private totalPoolSize(): number {
     let total = 0;
     for (const m of this._pool.values()) total += m.size;
+    return total;
+  }
+
+  /** Evict least-recently-used unwatched model instances & cold slices when over memory budget. */
+  dehydrateUnused(targetLimit = this._maxCachedModels): number {
+    const total = this.totalPoolSize();
     if (total <= targetLimit) return 0;
 
     const unwatched = Array.from(this._collections.values())
@@ -958,15 +1041,7 @@ export class SyncedStore {
     let evicted = 0;
     for (const col of unwatched) {
       if (total - evicted <= targetLimit) break;
-      const pool = this._pool.get(col.modelName);
-      if (!pool) continue;
-      for (const item of col.current) {
-        if (!item.isDirty) {
-          item._dispose();
-          pool.delete(item.id);
-          evicted++;
-        }
-      }
+      evicted += this.dehydrateSlice(col);
     }
     return evicted;
   }
@@ -1076,6 +1151,7 @@ export class SyncedStore {
         result.partitionSeqs,
       );
       this.syncAffectedModels(affected);
+      this.maybeDehydrateLru();
     } else {
       this.notifyCollectionsForModel(modelName);
     }
@@ -1094,6 +1170,9 @@ export class SyncedStore {
       instance = new ModelCtor(this, undefined, { id, isNew: false });
       pool.set(id, instance);
       instance._hydrateFromRow(row, false);
+      if (this.totalPoolSize() > this._maxCachedModels) {
+        this.dehydrateUnused(this._maxCachedModels);
+      }
     }
     return instance;
   }

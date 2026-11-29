@@ -28,6 +28,8 @@ import {
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 
+export * from "./s3-r2.ts";
+
 export function openDiskSqlite(dbPath: string): { sql: SqlStorageLike; close(): void } {
   mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);

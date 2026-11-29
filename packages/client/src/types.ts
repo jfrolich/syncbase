@@ -17,6 +17,10 @@ export interface FieldSchema {
   fieldType: FieldType;
   indexed: boolean;
   lazy: boolean;
+  /** Tokenize string values into full-text posting lists (`__ft:<name>`) inside SBSEG001 segments. */
+  fullText?: boolean;
+  /** Built-in CRDT codec identifier (`pn_counter`, `lww_set`, `fractional_order`, `yrs`) for Rust compaction. */
+  crdtCodec?: string;
 }
 
 export interface IndexSchema {

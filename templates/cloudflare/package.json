@@ -1,0 +1,19 @@
+{
+  "name": "syncbase-cloudflare-template",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@syncbase/cf": "workspace:*",
+    "@syncbase/client": "workspace:*",
+    "@syncbase/wasm": "workspace:*"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

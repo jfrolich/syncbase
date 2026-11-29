@@ -21,6 +21,32 @@ export interface ScanRangeOptions {
   limit?: number;
 }
 
+export interface ScanIndexRangeOptions {
+  minKey?: string;
+  maxKey?: string;
+  inclusiveMin?: boolean;
+  inclusiveMax?: boolean;
+  limit?: number;
+  descending?: boolean;
+}
+
+/**
+ * Deterministic Unicode alphanumeric full-text tokenizer matching Rust
+ * `syncbase_core::tokenize_full_text`.
+ */
+export function tokenizeFullText(text: string): string[] {
+  const tokens = new Set<string>();
+  for (const raw of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+    if (raw.length > 0) tokens.add(raw);
+  }
+  return Array.from(tokens).sort();
+}
+
+/** Encode multi-field composite index values with the `\x1f` unit separator matching Rust `SchemaDescriptor`. */
+export function encodeCompositeIndexKey(parts: readonly (string | number | boolean)[]): string {
+  return parts.map((p) => String(p)).join("\x1f");
+}
+
 /**
  * Storage + optimistic-overlay engine contract implemented by both:
  * 1. `WasmLocalEngine` / `OpfsWorkerClient` (Rust `syncbase-wasm` LSM engine over OPFS)
@@ -48,12 +74,24 @@ export interface LocalEngineAdapter {
   get(model: string, id: string): RowState | null;
   scanModel(model: string): Array<{ key: RowKey; row: RowState }>;
   scanIndex(model: string, indexName: string, keyValue: string): Array<{ key: RowKey; row: RowState }>;
+  scanIndexRange?(
+    model: string,
+    indexName: string,
+    opts?: ScanIndexRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }>;
+  searchFullText?(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
+  ): Array<{ key: RowKey; row: RowState }>;
   scanRange?(model: string, opts?: ScanRangeOptions): Array<{ key: RowKey; row: RowState }>;
   scanSyncGroup?(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }>;
   getConfirmed?(model: string, id: string): RowState | null;
   /** Raw confirmed lookup including tombstones (used by Sequencer L0 flushes). */
   getRawConfirmed?(model: string, id: string): RowState | null;
   markPartialLoaded(model: string, indexName: string, keyValue: string): number;
+  unmarkPartialLoaded?(model: string, indexName: string, keyValue: string): void;
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   loadedSubscriptionHashes(): number[];
   pendingMutations(): PendingMutation[];
@@ -158,6 +196,16 @@ function extractIndexEntries(
     }
     if (allPresent) {
       out.push([idx.name, parts.join("\x1f")]);
+    }
+  }
+
+  for (const f of model.fields) {
+    if (!f.fullText) continue;
+    const entry = row.fields[f.name];
+    if (entry?.kind === "scalar" && typeof entry.value === "string") {
+      for (const tok of tokenizeFullText(entry.value)) {
+        out.push([`__ft:${f.name}`, tok]);
+      }
     }
   }
 
@@ -928,6 +976,86 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     keyValue: string,
   ): Array<{ key: RowKey; row: RowState }> {
     return this.scanIndexWithOverlay(this._overlay, model, indexName, keyValue);
+  }
+
+  scanIndexRange(
+    model: string,
+    indexName: string,
+    opts?: ScanIndexRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    const minKey = opts?.minKey;
+    const maxKey = opts?.maxKey;
+    const incMin = opts?.inclusiveMin ?? true;
+    const incMax = opts?.inclusiveMax ?? true;
+    const rows = this.scanModel(model);
+    const matched: Array<{ sortKey: string; key: RowKey; row: RowState }> = [];
+
+    for (const item of rows) {
+      const entries = extractIndexEntries(this._schema, model, item.row);
+      let idxVal: string | undefined;
+      for (const [name, val] of entries) {
+        if (name === indexName) {
+          idxVal = val;
+          break;
+        }
+      }
+      if (idxVal === undefined) {
+        const raw = item.row.fields[indexName];
+        if (raw?.kind === "scalar" && raw.value !== null && raw.value !== undefined) {
+          idxVal = String(raw.value);
+        }
+      }
+      if (idxVal === undefined) continue;
+      if (minKey !== undefined && (incMin ? idxVal < minKey : idxVal <= minKey)) continue;
+      if (maxKey !== undefined && (incMax ? idxVal > maxKey : idxVal >= maxKey)) continue;
+      matched.push({ sortKey: idxVal, key: item.key, row: item.row });
+    }
+
+    const dir = opts?.descending ? -1 : 1;
+    matched.sort((a, b) => {
+      if (a.sortKey !== b.sortKey) return (a.sortKey < b.sortKey ? -1 : 1) * dir;
+      return (a.key.id < b.key.id ? -1 : a.key.id > b.key.id ? 1 : 0) * dir;
+    });
+
+    const sliced = opts?.limit !== undefined ? matched.slice(0, opts.limit) : matched;
+    return sliced.map(({ key, row }) => ({ key, row }));
+  }
+
+  searchFullText(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
+  ): Array<{ key: RowKey; row: RowState }> {
+    const tokens = tokenizeFullText(query);
+    if (tokens.length === 0) return [];
+    const ftIndex = `__ft:${fieldName}`;
+    const rows = this.scanModel(model);
+    const matched: Array<{ key: RowKey; row: RowState }> = [];
+
+    for (const item of rows) {
+      const entry = item.row.fields[fieldName];
+      if (!entry || entry.kind !== "scalar" || typeof entry.value !== "string") continue;
+      const rowTokens = new Set(tokenizeFullText(entry.value));
+      if (tokens.every((t) => rowTokens.has(t))) {
+        matched.push(item);
+      } else {
+        // Also support posting-list match when pre-indexed
+        const posting = this._confirmed.postings.get(postingKeyIndex(model, ftIndex, tokens[0]!));
+        if (posting && tokens.every((t) => rowTokens.has(t))) {
+          matched.push(item);
+        }
+      }
+    }
+
+    matched.sort((a, b) => (a.key.id < b.key.id ? -1 : a.key.id > b.key.id ? 1 : 0));
+    return limit !== undefined ? matched.slice(0, limit) : matched;
+  }
+
+  unmarkPartialLoaded(model: string, indexName: string, keyValue: string): void {
+    const hash = subscriptionHash(model, indexName, keyValue);
+    this._loadedPartials.delete(hash);
+    this._loadedPartialSlices.delete(hash);
   }
 
   scanSyncGroup(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }> {

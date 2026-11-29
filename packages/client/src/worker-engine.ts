@@ -297,6 +297,27 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
     return this._mirror.scanIndex(model, indexName, keyValue);
   }
 
+  scanIndexRange(
+    model: string,
+    indexName: string,
+    options?: import("./storage.ts").ScanIndexRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this._mirror.scanIndexRange(model, indexName, options);
+  }
+
+  searchFullText(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this._mirror.searchFullText(model, fieldName, query, limit);
+  }
+
+  unmarkPartialLoaded(model: string, indexName: string, keyValue: string): void {
+    this._mirror.unmarkPartialLoaded(model, indexName, keyValue);
+  }
+
   scanRange(
     model: string,
     options?: ScanRangeOptions,

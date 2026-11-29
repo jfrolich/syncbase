@@ -77,10 +77,14 @@ export class ReactiveCollection<T extends Model> {
 
   /** Preload this partial slice without suspending. */
   load(): Promise<T[]> {
+    this._lastAccessedAt = Date.now();
     if (this._hydrator.isHydrated()) {
       return Promise.resolve(this._getItems());
     }
-    return this.startLoad().then(() => this._getItems());
+    return this.startLoad().then(() => {
+      this._lastAccessedAt = Date.now();
+      return this._getItems();
+    });
   }
 
   private startLoad(): Promise<void> {
