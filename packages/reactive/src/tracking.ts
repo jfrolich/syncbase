@@ -11,6 +11,12 @@ export interface DependencySource {
 export interface DependencyObserver {
   onDependencyChanged(): void;
   recordDependency(source: DependencySource): void;
+  /**
+   * True for derived nodes (`Computed`) whose `onDependencyChanged()` only marks
+   * downstream nodes stale without running user side effects. Staleness always
+   * propagates eagerly before any leaf reaction executes, preventing diamond glitches.
+   */
+  readonly isComputed?: boolean;
 }
 
 const trackerStack: Array<DependencyObserver | null> = [];
@@ -42,6 +48,12 @@ export function untrack<T>(fn: () => T): T {
 }
 
 export function notifyObserver(observer: DependencyObserver): void {
+  if (observer.isComputed) {
+    // Propagate staleness eagerly through derived graphs so no reaction can ever
+    // observe a mix of stale and fresh computed values (diamond glitch-freedom).
+    observer.onDependencyChanged();
+    return;
+  }
   if (batchDepth > 0) {
     pendingNotifications.add(observer);
   } else {

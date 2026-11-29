@@ -1,6 +1,7 @@
 import {
   type DependencyObserver,
   type DependencySource,
+  batch,
   getCurrentTracker,
   notifyObserver,
   popTracker,
@@ -89,11 +90,14 @@ export class Signal<T> implements DependencySource {
   }
 
   private notify(): void {
-    // Snapshot to protect against mutations during notification.
-    const snapshot = Array.from(this._observers);
-    for (const obs of snapshot) {
-      notifyObserver(obs);
-    }
+    // Wrap in batch() so every transitive Computed is marked stale before any
+    // leaf Reaction fires (prevents diamond glitches even outside explicit batch()).
+    batch(() => {
+      const snapshot = Array.from(this._observers);
+      for (const obs of snapshot) {
+        notifyObserver(obs);
+      }
+    });
   }
 }
 
@@ -124,6 +128,7 @@ export type ComputedStatus = "empty" | "stale" | "fresh" | "computing";
  * Upstream subscriptions stay active while at least one observer watches this computed.
  */
 export class Computed<T> implements DependencySource, DependencyObserver {
+  readonly isComputed = true;
   private readonly _fn: () => T;
   private readonly _equals: (a: T, b: T) => boolean;
   private readonly _observers = new Set<DependencyObserver>();
