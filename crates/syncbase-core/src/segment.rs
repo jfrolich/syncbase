@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -5,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::codec::{BinReader, BinWriter};
 use crate::error::{Error, Result};
 use crate::manifest::SegmentMeta;
-use crate::schema::SchemaDescriptor;
+use crate::schema::{full_text_index_name, tokenize_full_text, SchemaDescriptor};
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState};
 
@@ -72,6 +73,75 @@ fn unpack_block(
     lz4_flex::block::decompress_size_prepended(bytes)
         .map(std::borrow::Cow::Owned)
         .map_err(|e| Error::CorruptSegment(format!("lz4 block decode failed: {e}")))
+}
+
+/// Key-value range over a single `(model, index_name)` posting list.
+#[derive(Debug, Clone, Copy)]
+pub struct PostingRange<'a> {
+    pub model: &'a str,
+    pub index_name: &'a str,
+    pub min_key: Option<&'a str>,
+    pub max_key: Option<&'a str>,
+    pub inclusive_min: bool,
+    pub inclusive_max: bool,
+}
+
+impl PostingRange<'_> {
+    fn cmp_index(&self, pk: &PostingKey) -> Ordering {
+        (pk.model.as_str(), pk.index_name.as_str()).cmp(&(self.model, self.index_name))
+    }
+
+    /// Whether `key_value` lies within the value bounds.
+    pub fn contains_value(&self, key_value: &str) -> bool {
+        let above_min = match self.min_key {
+            None => true,
+            Some(m) if self.inclusive_min => key_value >= m,
+            Some(m) => key_value > m,
+        };
+        let below_max = match self.max_key {
+            None => true,
+            Some(m) if self.inclusive_max => key_value <= m,
+            Some(m) => key_value < m,
+        };
+        above_min && below_max
+    }
+
+    /// Whether `pk` belongs to this index and lies within the value bounds.
+    pub fn contains(&self, pk: &PostingKey) -> bool {
+        self.cmp_index(pk) == Ordering::Equal && self.contains_value(&pk.key_value)
+    }
+
+    /// Whether `pk` sorts below every key in the range.
+    fn is_below(&self, pk: &PostingKey) -> bool {
+        match self.cmp_index(pk) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => match self.min_key {
+                None => false,
+                Some(m) if self.inclusive_min => pk.key_value.as_str() < m,
+                Some(m) => pk.key_value.as_str() <= m,
+            },
+        }
+    }
+
+    /// Whether `pk` sorts above every key in the range.
+    fn is_above(&self, pk: &PostingKey) -> bool {
+        match self.cmp_index(pk) {
+            Ordering::Less => false,
+            Ordering::Greater => true,
+            Ordering::Equal => match self.max_key {
+                None => false,
+                Some(m) if self.inclusive_max => pk.key_value.as_str() > m,
+                Some(m) => pk.key_value.as_str() >= m,
+            },
+        }
+    }
+
+    /// Whether a posting block spanning `[block_min, block_max]` may hold keys
+    /// in this range.
+    pub fn overlaps_block(&self, block_min: &PostingKey, block_max: &PostingKey) -> bool {
+        !self.is_below(block_max) && !self.is_above(block_min)
+    }
 }
 
 /// Key inside a posting-list index block.
@@ -717,6 +787,102 @@ impl SegmentReader {
         Ok(Vec::new())
     }
 
+    /// Range scan over one posting-list index: every `(key_value, RowKey)` with
+    /// `key_value` between `min_key` and `max_key` (each optional, inclusive or
+    /// exclusive). Only posting blocks whose `[min_key, max_key]` footer bounds
+    /// overlap the range are read. Results are deduplicated and sorted by
+    /// `(key_value, RowKey)` (reversed when `descending`), then truncated to `limit`.
+    ///
+    /// Composite indexes (`\x1f`-joined parts) support prefix + range queries,
+    /// e.g. `min_key = "eng\x1f"`, `max_key = "eng\x1f\u{10ffff}"`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_posting_range<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        model: &str,
+        index_name: &str,
+        min_key: Option<&str>,
+        max_key: Option<&str>,
+        inclusive_min: bool,
+        inclusive_max: bool,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<Vec<(String, RowKey)>> {
+        let bounds = PostingRange {
+            model,
+            index_name,
+            min_key,
+            max_key,
+            inclusive_min,
+            inclusive_max,
+        };
+        let mut out: BTreeSet<(String, RowKey)> = BTreeSet::new();
+        for entry in &footer.posting_blocks {
+            if !bounds.overlaps_block(&entry.min_key, &entry.max_key) {
+                continue;
+            }
+            for (pk, keys) in Self::read_posting_block(store, segment_id, entry)? {
+                if bounds.contains(&pk) {
+                    for rk in keys {
+                        out.insert((pk.key_value.clone(), rk));
+                    }
+                }
+            }
+        }
+        let n = limit.unwrap_or(usize::MAX);
+        Ok(if descending {
+            out.into_iter().rev().take(n).collect()
+        } else {
+            out.into_iter().take(n).collect()
+        })
+    }
+
+    /// AND full-text search over `field_name`'s `__ft:` token posting lists:
+    /// rows containing every token of `query`, sorted by `RowKey`, truncated to
+    /// `limit`. An empty (token-less) query matches nothing.
+    pub fn search_full_text<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        model: &str,
+        field_name: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<RowKey>> {
+        let tokens = tokenize_full_text(query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index_name = full_text_index_name(field_name);
+        let mut acc: Option<BTreeSet<RowKey>> = None;
+        for token in tokens {
+            let pk = PostingKey::index(model, index_name.as_str(), token);
+            let keys: BTreeSet<RowKey> =
+                Self::scan_posting(store, segment_id, footer, &pk)?.into_iter().collect();
+            let next = match acc {
+                None => keys,
+                Some(prev) => prev.intersection(&keys).cloned().collect(),
+            };
+            if next.is_empty() {
+                return Ok(Vec::new());
+            }
+            acc = Some(next);
+        }
+        let n = limit.unwrap_or(usize::MAX);
+        Ok(acc.unwrap_or_default().into_iter().take(n).collect())
+    }
+
+    /// Range-read and decode one posting block.
+    fn read_posting_block<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        entry: &PostingBlockEntry,
+    ) -> Result<Vec<(PostingKey, Vec<RowKey>)>> {
+        let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
+        Self::decode_posting_block_checked(&bytes, entry.crc32, entry.compressed)
+    }
+
     /// Scan rows belonging to a model within optional `[start_id, end_id)` bounds
     /// by range-reading only overlapping data blocks.
     pub fn scan_range<O: ObjectStore + ?Sized>(
@@ -852,6 +1018,8 @@ mod tests {
                 field_type: FieldType::String,
                 indexed: true,
                 lazy: false,
+                crdt_codec: None,
+                full_text: false,
             }],
             indexes: vec![],
             allowed_sync_group_prefixes: vec![],

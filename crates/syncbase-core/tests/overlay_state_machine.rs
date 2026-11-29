@@ -45,6 +45,8 @@ fn schema() -> SchemaDescriptor {
         field_type,
         indexed,
         lazy: false,
+        crdt_codec: None,
+        full_text: false,
     };
     let mut s = SchemaDescriptor::new();
     s.add_model(ModelSchema {

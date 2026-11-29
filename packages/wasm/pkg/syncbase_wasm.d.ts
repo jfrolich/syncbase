@@ -60,6 +60,11 @@ export class WasmEngine {
      */
     resetConfirmedState(): string;
     scanIndexInOverlay(name: string, model: string, index_name: string, key_value: string, filter_json?: string | null): string;
+    /**
+     * Ordered range scan over a single-field or composite (`\x1f`-joined)
+     * index across segments, memtable, and optimistic overlay.
+     */
+    scanIndexRange(model: string, index_name: string, min_key: string | null | undefined, max_key: string | null | undefined, inclusive_min: boolean, inclusive_max: boolean, limit: number | null | undefined, descending: boolean, filter_json?: string | null): string;
     scanIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): string;
     scanModelInOverlay(name: string, model: string, filter_json?: string | null): string;
     scanModel(model: string, filter_json?: string | null): string;
@@ -68,6 +73,10 @@ export class WasmEngine {
     scanSyncGroupInOverlay(name: string, sync_group: string, model?: string | null): string;
     scanSyncGroup(sync_group: string, model?: string | null): string;
     schemaVersion(): number;
+    /**
+     * AND full-text search over a `fullText` field across every layer.
+     */
+    searchFullText(model: string, field_name: string, query: string, limit?: number | null, filter_json?: string | null): string;
     setSchemaVersion(version: number): void;
 }
 
@@ -152,9 +161,22 @@ export function migratePendingOpJson(op_json: string, from_version: number, to_v
 export function migrateRowsJson(rows_json: string, from_version: number, to_version: number, migrations_json: string): string;
 
 /**
+ * Stateless helper: AND full-text search in a single segment blob. Returns
+ * JSON `RowKey[]`.
+ */
+export function querySegmentFullText(segment_bytes: Uint8Array | number[], model: string, field_name: string, query: string, limit?: number | null): string;
+
+/**
  * Stateless helper: query a posting-list index in a single segment blob.
  */
 export function querySegmentIndex(segment_bytes: Uint8Array | number[], model: string, index_name: string, key_value: string): string;
+
+/**
+ * Stateless helper: ordered range scan over one posting-list index in a
+ * single segment blob, reading only overlapping posting blocks. Returns JSON
+ * `[keyValue, RowKey][]`.
+ */
+export function querySegmentIndexRange(segment_bytes: Uint8Array | number[], model: string, index_name: string, min_key: string | null | undefined, max_key: string | null | undefined, inclusive_min: boolean, inclusive_max: boolean, limit: number | null | undefined, descending: boolean): string;
 
 /**
  * Stateless helper: decode all rows from a complete segment blob.
@@ -165,6 +187,12 @@ export function readAllSegmentRows(segment_bytes: Uint8Array | number[]): string
  * 30-bit FNV-1a subscription hash matching Linear's compact subscription key.
  */
 export function subscription_hash(model: string, index_name: string, key_value: string): number;
+
+/**
+ * Lowercased, deduplicated, sorted full-text tokens (JSON string array),
+ * identical to the tokens indexed for `fullText` fields.
+ */
+export function tokenizeFullText(text: string): string;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -185,9 +213,12 @@ export interface InitOutput {
     readonly mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly querySegmentFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly querySegmentIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly querySegmentIndexRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number, number];
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
     readonly subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
+    readonly tokenizeFullText: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
@@ -218,6 +249,7 @@ export interface InitOutput {
     readonly wasmengine_resetConfirmedState: (a: number) => [number, number, number, number];
     readonly wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
+    readonly wasmengine_scanIndexRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number, number, number];
     readonly wasmengine_scanModel: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_scanModelInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_scanRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
@@ -225,6 +257,7 @@ export interface InitOutput {
     readonly wasmengine_scanSyncGroup: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_schemaVersion: (a: number) => number;
+    readonly wasmengine_searchFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

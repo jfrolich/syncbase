@@ -22,7 +22,7 @@ pub use error::{Error, Result};
 pub use layer::{extract_posting_keys, MemLayer, ReadView};
 pub use manifest::{Manifest, SegmentMeta};
 pub use mutation::{
-    AppendOnlyCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
+    normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     PendingMutation,
 };
 pub use overlay::OptimisticOverlay;
@@ -30,15 +30,18 @@ pub use protocol::{
     subscription_hash, AffectedRow, AwarenessFrame, RejectedEvent, ServerBatch, SyncFilter,
 };
 pub use schema::{
-    FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor,
+    full_text_index_name, tokenize_full_text, FieldSchema, FieldType, IndexSchema, LoadStrategy,
+    ModelSchema, SchemaDescriptor, FULL_TEXT_INDEX_PREFIX,
 };
 pub use schema_ir::{
     eval_declarative_command, eval_sync_groups, migrate_mutation_op, migrate_row, migrate_rows,
     CommandIR, CommandOpIR, MigrationCastKind, MigrationIR, MigrationStepIR, ModelIR, SchemaIR,
 };
 pub use segment::{
-    PostingKey, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer, SEGMENT_VERSION,
+    PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer, SEGMENT_VERSION,
 };
 pub use storage::{MemoryObjectStore, MemoryWalStore, ObjectStore, WalStore};
+#[cfg(not(target_arch = "wasm32"))]
+pub use storage::{FsObjectStore, FsWalStore};
 pub use value::{CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value};
 pub use wire::{decode_wire, encode_wire, is_syncbase_binary, WireValue, SBW1_MAGIC};

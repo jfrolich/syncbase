@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::layer::{get_confirmed_row, MemLayer, ReadView};
 use crate::manifest::{Manifest, SegmentMeta};
 use crate::mutation::{
-    apply_primitive_op, assign_sync_groups, AppendOnlyCrdtMerger, CommandHandler,
+    apply_primitive_op, assign_sync_groups, BuiltInCrdtMerger, CommandHandler,
     CommandRegistry, CommittedEvent, CrdtMerger, MutationOp, PendingMutation,
 };
 use crate::overlay::OptimisticOverlay;
@@ -598,7 +598,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         );
         self.next_segment_num += 1;
 
-        let default_merger = AppendOnlyCrdtMerger;
+        let default_merger = BuiltInCrdtMerger::new(&self.schema);
         let merger: &dyn CrdtMerger = crdt_merger.unwrap_or(&default_merger);
 
         let (bytes, meta) = compact_segments(
@@ -672,7 +672,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         );
         self.next_segment_num += 1;
 
-        let default_merger = AppendOnlyCrdtMerger;
+        let default_merger = BuiltInCrdtMerger::new(&self.schema);
         let merger: &dyn CrdtMerger = crdt_merger.unwrap_or(&default_merger);
 
         let (bytes, meta) = compact_segments_with_migrations(
@@ -987,6 +987,48 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .scan_index(model, index_name, key_value, filter)
     }
 
+    /// Ordered range scan over a single-field or composite index across every
+    /// LSM layer (see `ReadView::scan_index_range`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_index_range(
+        &self,
+        model: &str,
+        index_name: &str,
+        min_key: Option<&str>,
+        max_key: Option<&str>,
+        inclusive_min: bool,
+        inclusive_max: bool,
+        limit: Option<usize>,
+        descending: bool,
+        filter: Option<&SyncFilter>,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        self.view().scan_index_range(
+            model,
+            index_name,
+            min_key,
+            max_key,
+            inclusive_min,
+            inclusive_max,
+            limit,
+            descending,
+            filter,
+        )
+    }
+
+    /// AND full-text search over a `full_text` field across every LSM layer
+    /// (see `ReadView::search_full_text`).
+    pub fn search_full_text(
+        &self,
+        model: &str,
+        field_name: &str,
+        query: &str,
+        limit: Option<usize>,
+        filter: Option<&SyncFilter>,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        self.view()
+            .search_full_text(model, field_name, query, limit, filter)
+    }
+
     /// Scan all live rows belonging to `sync_group` using posting-list indexes
     /// across segments, confirmed memtable, and optimistic overlay.
     pub fn scan_sync_group(
@@ -1211,30 +1253,40 @@ mod tests {
                     field_type: FieldType::String,
                     indexed: false,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "teamId".into(),
                     field_type: FieldType::String,
                     indexed: true,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "status".into(),
                     field_type: FieldType::String,
                     indexed: true,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "votes".into(),
                     field_type: FieldType::Number,
                     indexed: false,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "body".into(),
                     field_type: FieldType::Crdt,
                     indexed: false,
                     lazy: true,
+                    crdt_codec: None,
+                    full_text: false,
                 },
             ],
             indexes: vec![IndexSchema {
@@ -1902,18 +1954,24 @@ mod tests {
                     field_type: FieldType::String,
                     indexed: false,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "priority".into(),
                     field_type: FieldType::String,
                     indexed: false,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "teamId".into(),
                     field_type: FieldType::String,
                     indexed: true,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
             ],
             indexes: vec![],
@@ -1951,18 +2009,24 @@ mod tests {
                     field_type: FieldType::String,
                     indexed: false,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "priority".into(),
                     field_type: FieldType::Number,
                     indexed: true,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "teamId".into(),
                     field_type: FieldType::String,
                     indexed: true,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
             ],
             indexes: vec![],

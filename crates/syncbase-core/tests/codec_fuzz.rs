@@ -42,12 +42,16 @@ fn schema() -> SchemaDescriptor {
                     field_type: FieldType::String,
                     indexed: true,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
                 FieldSchema {
                     name: "status".into(),
                     field_type: FieldType::String,
                     indexed: true,
                     lazy: false,
+                    crdt_codec: None,
+                    full_text: false,
                 },
             ],
             indexes: vec![IndexSchema {

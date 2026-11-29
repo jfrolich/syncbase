@@ -6,7 +6,8 @@ use syncbase_core::{
     eval_declarative_command as core_eval_declarative_command,
     eval_sync_groups as core_eval_sync_groups, merge_builtin_crdt as core_merge_builtin_crdt,
     migrate_mutation_op as core_migrate_mutation_op, migrate_rows as core_migrate_rows,
-    subscription_hash as core_subscription_hash, AppendOnlyCrdtMerger, CommandOpIR,
+    subscription_hash as core_subscription_hash, tokenize_full_text as core_tokenize_full_text,
+    BuiltInCrdtMerger, CommandOpIR,
     MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp, ObjectStore, PostingKey, RowKey,
     RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch, SEGMENT_VERSION, SyncFilter,
     SyncbaseEngine,
@@ -15,6 +16,20 @@ use wasm_bindgen::prelude::*;
 
 fn to_js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
+}
+
+fn parse_filter(filter_json: Option<String>) -> Result<Option<SyncFilter>, JsValue> {
+    match filter_json {
+        Some(ref s) if !s.is_empty() => Ok(Some(serde_json::from_str(s).map_err(to_js_err)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Lowercased, deduplicated, sorted full-text tokens (JSON string array),
+/// identical to the tokens indexed for `fullText` fields.
+#[wasm_bindgen(js_name = tokenizeFullText)]
+pub fn tokenize_full_text(text: &str) -> Result<String, JsValue> {
+    serde_json::to_string(&core_tokenize_full_text(text)).map_err(to_js_err)
 }
 
 /// 30-bit FNV-1a subscription hash matching Linear's compact subscription key.
@@ -213,6 +228,58 @@ impl WasmEngine {
                 limit.map(|n| n as usize),
                 filter.as_ref(),
             )
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    /// Ordered range scan over a single-field or composite (`\x1f`-joined)
+    /// index across segments, memtable, and optimistic overlay.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = scanIndexRange)]
+    pub fn scan_index_range(
+        &self,
+        model: &str,
+        index_name: &str,
+        min_key: Option<String>,
+        max_key: Option<String>,
+        inclusive_min: bool,
+        inclusive_max: bool,
+        limit: Option<u32>,
+        descending: bool,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter = parse_filter(filter_json)?;
+        let rows = self
+            .inner
+            .scan_index_range(
+                model,
+                index_name,
+                min_key.as_deref(),
+                max_key.as_deref(),
+                inclusive_min,
+                inclusive_max,
+                limit.map(|n| n as usize),
+                descending,
+                filter.as_ref(),
+            )
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    /// AND full-text search over a `fullText` field across every layer.
+    #[wasm_bindgen(js_name = searchFullText)]
+    pub fn search_full_text(
+        &self,
+        model: &str,
+        field_name: &str,
+        query: &str,
+        limit: Option<u32>,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter = parse_filter(filter_json)?;
+        let rows = self
+            .inner
+            .search_full_text(model, field_name, query, limit.map(|n| n as usize), filter.as_ref())
             .map_err(to_js_err)?;
         serde_json::to_string(&rows).map_err(to_js_err)
     }
@@ -595,6 +662,72 @@ pub fn query_segment_index(
     serde_json::to_string(&rows).map_err(to_js_err)
 }
 
+/// Stateless helper: ordered range scan over one posting-list index in a
+/// single segment blob, reading only overlapping posting blocks. Returns JSON
+/// `[keyValue, RowKey][]`.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen(js_name = querySegmentIndexRange)]
+pub fn query_segment_index_range(
+    segment_bytes: &[u8],
+    model: &str,
+    index_name: &str,
+    min_key: Option<String>,
+    max_key: Option<String>,
+    inclusive_min: bool,
+    inclusive_max: bool,
+    limit: Option<u32>,
+    descending: bool,
+) -> Result<String, JsValue> {
+    let store = MemoryObjectStore::new();
+    store
+        .put("seg", segment_bytes.to_vec())
+        .map_err(to_js_err)?;
+    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
+    let hits = SegmentReader::scan_posting_range(
+        &store,
+        "seg",
+        &footer,
+        model,
+        index_name,
+        min_key.as_deref(),
+        max_key.as_deref(),
+        inclusive_min,
+        inclusive_max,
+        limit.map(|n| n as usize),
+        descending,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&hits).map_err(to_js_err)
+}
+
+/// Stateless helper: AND full-text search in a single segment blob. Returns
+/// JSON `RowKey[]`.
+#[wasm_bindgen(js_name = querySegmentFullText)]
+pub fn query_segment_full_text(
+    segment_bytes: &[u8],
+    model: &str,
+    field_name: &str,
+    query: &str,
+    limit: Option<u32>,
+) -> Result<String, JsValue> {
+    let store = MemoryObjectStore::new();
+    store
+        .put("seg", segment_bytes.to_vec())
+        .map_err(to_js_err)?;
+    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
+    let keys = SegmentReader::search_full_text(
+        &store,
+        "seg",
+        &footer,
+        model,
+        field_name,
+        query,
+        limit.map(|n| n as usize),
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&keys).map_err(to_js_err)
+}
+
 /// Stateless streaming k-way compaction over multiple segment blobs.
 #[wasm_bindgen(js_name = compactSegmentBlobs)]
 pub fn compact_segment_blobs(
@@ -617,7 +750,7 @@ pub fn compact_segment_blobs(
         &ids,
         &schema,
         tombstone_watermark,
-        &AppendOnlyCrdtMerger,
+        &BuiltInCrdtMerger::new(&schema),
         out_segment_id,
         target_level,
     )
@@ -750,7 +883,7 @@ pub fn compact_segment_blobs_with_migrations(
         &ids,
         &schema,
         tombstone_watermark,
-        &AppendOnlyCrdtMerger,
+        &BuiltInCrdtMerger::new(&schema),
         out_segment_id,
         target_level,
         Some(target_schema_version),

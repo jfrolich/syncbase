@@ -724,6 +724,62 @@ export class WasmEngine {
         }
     }
     /**
+     * Ordered range scan over a single-field or composite (`\x1f`-joined)
+     * index across segments, memtable, and optimistic overlay.
+     * @param {string} model
+     * @param {string} index_name
+     * @param {string | null | undefined} min_key
+     * @param {string | null | undefined} max_key
+     * @param {boolean} inclusive_min
+     * @param {boolean} inclusive_max
+     * @param {number | null | undefined} limit
+     * @param {boolean} descending
+     * @param {string | null} [filter_json]
+     * @returns {string}
+     */
+    scanIndexRange(model, index_name, min_key, max_key, inclusive_min, inclusive_max, limit, descending, filter_json) {
+        let deferred11_0;
+        let deferred11_1;
+        try {
+            const val6 = +inclusive_min;
+            const val7 = +inclusive_max;
+            const val8 = +(isLikeNone(limit) ? Number.MAX_SAFE_INTEGER : (limit) >>> 0);
+            const val9 = +descending;
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+            try {
+                ptr0 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passStringToWasm0(index_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = isLikeNone(min_key) ? 0 : passStringToWasm0(min_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = isLikeNone(max_key) ? 0 : passStringToWasm0(max_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len3 = WASM_VECTOR_LEN;
+                ptr4 = isLikeNone(filter_json) ? 0 : passStringToWasm0(filter_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len4 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
+                if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.wasmengine_scanIndexRange(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, val6, val7, val8, val9, ptr4, len4);
+            var ptr10 = ret[0];
+            var len10 = ret[1];
+            if (ret[3]) {
+                ptr10 = 0; len10 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred11_0 = ptr10;
+            deferred11_1 = len10;
+            return getStringFromWasm0(ptr10, len10);
+        } finally {
+            wasm.__wbindgen_free(deferred11_0, deferred11_1, 1);
+        }
+    }
+    /**
      * @param {string} model
      * @param {string} index_name
      * @param {string} key_value
@@ -1007,6 +1063,51 @@ export class WasmEngine {
     schemaVersion() {
         const ret = wasm.wasmengine_schemaVersion(this.__wbg_ptr);
         return ret >>> 0;
+    }
+    /**
+     * AND full-text search over a `fullText` field across every layer.
+     * @param {string} model
+     * @param {string} field_name
+     * @param {string} query
+     * @param {number | null} [limit]
+     * @param {string | null} [filter_json]
+     * @returns {string}
+     */
+    searchFullText(model, field_name, query, limit, filter_json) {
+        let deferred7_0;
+        let deferred7_1;
+        try {
+            const val5 = +(isLikeNone(limit) ? Number.MAX_SAFE_INTEGER : (limit) >>> 0);
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+            try {
+                ptr0 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passStringToWasm0(field_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = passStringToWasm0(query, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = isLikeNone(filter_json) ? 0 : passStringToWasm0(filter_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len3 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.wasmengine_searchFullText(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, val5, ptr3, len3);
+            var ptr6 = ret[0];
+            var len6 = ret[1];
+            if (ret[3]) {
+                ptr6 = 0; len6 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred7_0 = ptr6;
+            deferred7_1 = len6;
+            return getStringFromWasm0(ptr6, len6);
+        } finally {
+            wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+        }
     }
     /**
      * @param {number} version
@@ -1492,6 +1593,53 @@ export function migrateRowsJson(rows_json, from_version, to_version, migrations_
 }
 
 /**
+ * Stateless helper: AND full-text search in a single segment blob. Returns
+ * JSON `RowKey[]`.
+ * @param {Uint8Array | number[]} segment_bytes
+ * @param {string} model
+ * @param {string} field_name
+ * @param {string} query
+ * @param {number | null} [limit]
+ * @returns {string}
+ */
+export function querySegmentFullText(segment_bytes, model, field_name, query, limit) {
+    let deferred7_0;
+    let deferred7_1;
+    try {
+        const val5 = +(isLikeNone(limit) ? Number.MAX_SAFE_INTEGER : (limit) >>> 0);
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            ptr0 = passArray8ToWasm0(segment_bytes, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(field_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(query, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.querySegmentFullText(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, val5);
+        var ptr6 = ret[0];
+        var len6 = ret[1];
+        if (ret[3]) {
+            ptr6 = 0; len6 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred7_0 = ptr6;
+        deferred7_1 = len6;
+        return getStringFromWasm0(ptr6, len6);
+    } finally {
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+    }
+}
+
+/**
  * Stateless helper: query a posting-list index in a single segment blob.
  * @param {Uint8Array | number[]} segment_bytes
  * @param {string} model
@@ -1532,6 +1680,64 @@ export function querySegmentIndex(segment_bytes, model, index_name, key_value) {
         return getStringFromWasm0(ptr5, len5);
     } finally {
         wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+    }
+}
+
+/**
+ * Stateless helper: ordered range scan over one posting-list index in a
+ * single segment blob, reading only overlapping posting blocks. Returns JSON
+ * `[keyValue, RowKey][]`.
+ * @param {Uint8Array | number[]} segment_bytes
+ * @param {string} model
+ * @param {string} index_name
+ * @param {string | null | undefined} min_key
+ * @param {string | null | undefined} max_key
+ * @param {boolean} inclusive_min
+ * @param {boolean} inclusive_max
+ * @param {number | null | undefined} limit
+ * @param {boolean} descending
+ * @returns {string}
+ */
+export function querySegmentIndexRange(segment_bytes, model, index_name, min_key, max_key, inclusive_min, inclusive_max, limit, descending) {
+    let deferred11_0;
+    let deferred11_1;
+    try {
+        const val6 = +inclusive_min;
+        const val7 = +inclusive_max;
+        const val8 = +(isLikeNone(limit) ? Number.MAX_SAFE_INTEGER : (limit) >>> 0);
+        const val9 = +descending;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+        try {
+            ptr0 = passArray8ToWasm0(segment_bytes, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(index_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = isLikeNone(min_key) ? 0 : passStringToWasm0(min_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+            ptr4 = isLikeNone(max_key) ? 0 : passStringToWasm0(max_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len4 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.querySegmentIndexRange(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, val6, val7, val8, val9);
+        var ptr10 = ret[0];
+        var len10 = ret[1];
+        if (ret[3]) {
+            ptr10 = 0; len10 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred11_0 = ptr10;
+        deferred11_1 = len10;
+        return getStringFromWasm0(ptr10, len10);
+    } finally {
+        wasm.__wbindgen_free(deferred11_0, deferred11_1, 1);
     }
 }
 
@@ -1585,6 +1791,33 @@ export function subscription_hash(model, index_name, key_value) {
     }
     const ret = wasm.subscription_hash(ptr0, len0, ptr1, len1, ptr2, len2);
     return ret >>> 0;
+}
+
+/**
+ * Lowercased, deduplicated, sorted full-text tokens (JSON string array),
+ * identical to the tokens indexed for `fullText` fields.
+ * @param {string} text
+ * @returns {string}
+ */
+export function tokenizeFullText(text) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.tokenizeFullText(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
 }
 function __wbg_get_imports() {
     const import0 = {
