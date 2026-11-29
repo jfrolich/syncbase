@@ -2,6 +2,7 @@ import {
   type CommandDefinition,
   type CommittedEvent,
   type DeclarativeMigration,
+  type LocalEngineAdapter,
   MemoryLocalEngine,
   type MigrationRegistry,
   type MutationOp,
@@ -12,6 +13,7 @@ import {
   type SchemaDescriptor,
   type SchemaMigration,
   type ServerBatch,
+  WasmLocalEngine,
   subscriptionHash,
   toMigrationRegistry,
 } from "@syncbase/client";
@@ -23,6 +25,11 @@ import {
   type SqlStorageLike,
   type WorkspaceManifest,
 } from "./bindings.ts";
+import {
+  type SyncbaseServerWasmModule,
+  createWasmSegmentCodec,
+  loadDefaultWasmModule,
+} from "./wasm-codec.ts";
 
 export interface WriteHookContext {
   workspaceId: string;
@@ -83,6 +90,10 @@ export interface WorkspaceSequencerOptions {
   sql?: SqlStorageLike;
   r2: R2BucketLike;
   segmentCodec?: SegmentCodec;
+  /** Optional pre-loaded `syncbase-wasm` module (used synchronously when provided; auto-loaded otherwise). */
+  wasm?: SyncbaseServerWasmModule;
+  /** Optional explicit storage engine (defaults to Rust `WasmLocalEngine` when WASM is available). */
+  engine?: LocalEngineAdapter;
   commands?: CommandDefinition<any>[];
   beforeWrite?: BeforeWriteHook;
   fanoutTargets?: FanoutTarget[];
@@ -151,7 +162,10 @@ export class WorkspaceSequencer {
 
   private readonly _sql?: SqlStorageLike;
   private readonly _r2: R2BucketLike;
-  private readonly _codec: SegmentCodec;
+  private readonly _explicitCodec: boolean;
+  private readonly _explicitEngine: boolean;
+  private readonly _commands: CommandDefinition<any>[];
+  private _codec: SegmentCodec;
   private readonly _beforeWrite?: BeforeWriteHook;
   private readonly _fanoutTargets: FanoutTarget[];
   private readonly _flushThreshold: number;
@@ -166,7 +180,8 @@ export class WorkspaceSequencer {
   private readonly _rateLimitPerSec: number;
   private readonly _onMetric?: (event: SyncbaseMetricEvent) => void;
   private readonly _rateBuckets = new Map<string, { tokens: number; lastMs: number }>();
-  private readonly _engine: MemoryLocalEngine;
+  private _engine: LocalEngineAdapter;
+  private _engineBackend: "wasm" | "memory";
 
   private _manifest: WorkspaceManifest;
   private _wal: CommittedEvent[] = [];
@@ -202,7 +217,12 @@ export class WorkspaceSequencer {
     this.migrations = toMigrationRegistry(options.migrations);
     this._sql = options.sql;
     this._r2 = options.r2;
-    this._codec = options.segmentCodec ?? JsonFallbackSegmentCodec;
+    this._explicitCodec = options.segmentCodec !== undefined;
+    this._explicitEngine = options.engine !== undefined || options.wasm !== undefined;
+    this._commands = [...(options.commands ?? [])];
+    this._codec =
+      options.segmentCodec ??
+      (options.wasm ? createWasmSegmentCodec(options.wasm) : JsonFallbackSegmentCodec);
     this._beforeWrite = options.beforeWrite;
     this._fanoutTargets = options.fanoutTargets ?? [];
     this._flushThreshold = options.flushThresholdEvents ?? 200;
@@ -216,9 +236,18 @@ export class WorkspaceSequencer {
     this._maxMutationsPerBatch = options.maxMutationsPerBatch ?? 500;
     this._rateLimitPerSec = options.rateLimitPerSec ?? 0;
     this._onMetric = options.onMetric;
-    this._engine = new MemoryLocalEngine(options.schema);
+    if (options.engine) {
+      this._engine = options.engine;
+      this._engineBackend = options.engine instanceof WasmLocalEngine ? "wasm" : "memory";
+    } else if (options.wasm) {
+      this._engine = new WasmLocalEngine(options.wasm, options.schema);
+      this._engineBackend = "wasm";
+    } else {
+      this._engine = new MemoryLocalEngine(options.schema);
+      this._engineBackend = "memory";
+    }
 
-    for (const cmd of options.commands ?? []) {
+    for (const cmd of this._commands) {
       this._engine.registerCommand(cmd);
     }
 
@@ -251,7 +280,28 @@ export class WorkspaceSequencer {
     return promise;
   }
 
+  /** Active storage engine backing this sequencer (`"wasm"` by default when available). */
+  get engineBackend(): "wasm" | "memory" {
+    return this._engineBackend;
+  }
+
   private async restoreFromStorage(): Promise<void> {
+    if (!this._explicitEngine || !this._explicitCodec) {
+      const wasm = await loadDefaultWasmModule();
+      if (wasm) {
+        if (!this._explicitEngine) {
+          this._engine = new WasmLocalEngine(wasm, this.schema);
+          this._engineBackend = "wasm";
+          for (const cmd of this._commands) {
+            this._engine.registerCommand(cmd);
+          }
+        }
+        if (!this._explicitCodec) {
+          this._codec = createWasmSegmentCodec(wasm);
+        }
+      }
+    }
+
     if (this._sql) {
       this._sql.exec(`
         CREATE TABLE IF NOT EXISTS sb_manifest (
@@ -810,7 +860,9 @@ export class WorkspaceSequencer {
 
     for (const compound of snapshotKeys) {
       const [model, id] = compound.split("\x1f") as [string, string];
-      const rawRow = this._engine.get(model, id);
+      const rawRow = this._engine.getRawConfirmed
+        ? this._engine.getRawConfirmed(model, id)
+        : this._engine.get(model, id);
       if (!rawRow) continue;
       const row = this._crdtCompactors
         ? compactRowCrdtFields(model, rawRow, this._crdtCompactors)
@@ -1052,30 +1104,50 @@ function computeRowSubHashes(
   return hashes;
 }
 
-function serializeOp(op: MutationOp): string {
+function serializeOpValue(op: MutationOp): unknown {
   if (op.op === "crdtUpdate") {
-    return JSON.stringify({ ...op, update: Array.from(op.update) });
+    return { ...op, update: Array.from(op.update) };
   }
   if (op.op === "crdtCheckpoint") {
-    return JSON.stringify({ ...op, checkpoint: Array.from(op.checkpoint) });
+    return { ...op, checkpoint: Array.from(op.checkpoint) };
   }
-  return JSON.stringify(op);
+  if (op.op === "batch") {
+    return { ...op, ops: op.ops.map(serializeOpValue) };
+  }
+  return op;
 }
 
-function deserializeOp(json: string): MutationOp {
-  const raw = JSON.parse(json) as MutationOp & { update?: number[]; checkpoint?: number[] };
+function serializeOp(op: MutationOp): string {
+  return JSON.stringify(serializeOpValue(op));
+}
+
+function deserializeOpValue(raw: MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] }): MutationOp {
   if (raw.op === "crdtUpdate" && Array.isArray(raw.update)) {
     return { ...raw, update: new Uint8Array(raw.update) };
   }
   if (raw.op === "crdtCheckpoint" && Array.isArray(raw.checkpoint)) {
     return { ...raw, checkpoint: new Uint8Array(raw.checkpoint) };
   }
+  if (raw.op === "batch" && Array.isArray(raw.ops)) {
+    return {
+      ...raw,
+      ops: raw.ops.map((inner) =>
+        deserializeOpValue(inner as MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] }),
+      ),
+    };
+  }
   return raw;
+}
+
+function deserializeOp(json: string): MutationOp {
+  const raw = JSON.parse(json) as MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] };
+  return deserializeOpValue(raw);
 }
 
 function estimateOpBytes(op: MutationOp): number {
   if (op.op === "crdtUpdate") return op.update.byteLength + 128;
   if (op.op === "crdtCheckpoint") return op.checkpoint.byteLength + 128;
+  if (op.op === "batch") return op.ops.reduce((acc, inner) => acc + estimateOpBytes(inner), 64);
   return JSON.stringify(op).length;
 }
 
@@ -1096,12 +1168,16 @@ export function compactRowCrdtFields(
     if (!merge) continue;
     const parts: Uint8Array[] = [];
     if (entry.value.checkpoint.length > 0) parts.push(entry.value.checkpoint);
-    for (const u of entry.value.updates) parts.push(u.bytes);
+    let maxFoldedSeq = entry.value.checkpointCoveredSeq ?? 0;
+    for (const u of entry.value.updates) {
+      parts.push(u.bytes);
+      if (u.seq > maxFoldedSeq) maxFoldedSeq = u.seq;
+    }
     const merged = merge(parts);
     nextFields[fieldName] = {
       seq: entry.seq,
       kind: "crdt",
-      value: { checkpoint: merged, updates: [] },
+      value: { checkpoint: merged, checkpointCoveredSeq: maxFoldedSeq, updates: [] },
     };
     mutated = true;
   }

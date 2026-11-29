@@ -3,11 +3,14 @@ import {
   type RowKey,
   type RowState,
   type RustRowStateJson,
+  type RustWasmModule,
   type SchemaDescriptor,
+  isRowDeleted,
   rowStateToRustJson,
   rustJsonToRowState,
 } from "@syncbase/client";
-import type { R2BucketLike, SegmentCodec } from "./bindings.ts";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { JsonFallbackSegmentCodec, type R2BucketLike, type SegmentCodec } from "./bindings.ts";
 
 /**
  * Structural interface matching the compiled Rust `syncbase-wasm` stateless
@@ -31,7 +34,12 @@ export interface SyncbaseWasmCodecModule {
   ): Uint8Array;
   decodeSegmentTrailer(trailer32: Uint8Array): string;
   decodeSegmentFooterBytes(footerBytes: Uint8Array, expectedCrc32: number): string;
-  decodeDataBlockBytes(blockBytes: Uint8Array, expectedCrc32: number, compressed?: boolean): string;
+  decodeDataBlockBytes(
+    blockBytes: Uint8Array,
+    expectedCrc32: number,
+    compressed?: boolean,
+    version?: number | null,
+  ): string;
   decodePostingBlockBytes(blockBytes: Uint8Array, expectedCrc32: number, compressed?: boolean): string;
   readAllSegmentRows(segmentBytes: Uint8Array): string;
   querySegmentIndex(
@@ -204,12 +212,12 @@ export function createWasmSegmentCodec(
       if (!obj) continue;
       const bytes = new Uint8Array(await obj.arrayBuffer());
       const decoded = JSON.parse(
-        wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false),
+        wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false, footer.version),
       ) as Array<[RowKey, RustRowStateJson]>;
       for (const [k, rawRow] of decoded) {
         if (wanted.has(`${k.model}\x1f${k.id}`)) {
           const row = rustJsonToRowState(rawRow);
-          if (row.deletedAt === null) {
+          if (!isRowDeleted(row)) {
             out.push({ key: k, row });
           }
         }
@@ -323,4 +331,37 @@ export function createWasmSegmentCodec(
         }
       : {}),
   };
+}
+
+export type SyncbaseServerWasmModule = RustWasmModule & SyncbaseWasmCodecModule;
+
+let defaultWasmPromise: Promise<SyncbaseServerWasmModule | null> | null = null;
+let defaultCodecPromise: Promise<SegmentCodec> | null = null;
+
+/**
+ * Lazily load the compiled Rust `syncbase-wasm` module once per runtime.
+ * Returns `null` only in environments where WASM cannot be initialized from disk/URL
+ * without an explicit `WebAssembly.Module` (e.g. Cloudflare Workers before `initSyncbaseWasmSync`).
+ */
+export function loadDefaultWasmModule(): Promise<SyncbaseServerWasmModule | null> {
+  if (!defaultWasmPromise) {
+    defaultWasmPromise = loadSyncbaseWasm()
+      .then((mod) => mod as unknown as SyncbaseServerWasmModule)
+      .catch(() => null);
+  }
+  return defaultWasmPromise;
+}
+
+/**
+ * Resolve the default `SegmentCodec`, preferring Rust `syncbase-wasm` `SBSEG001`
+ * binary segments and falling back to `JsonFallbackSegmentCodec` only if WASM
+ * cannot be loaded automatically.
+ */
+export function resolveDefaultSegmentCodec(): Promise<SegmentCodec> {
+  if (!defaultCodecPromise) {
+    defaultCodecPromise = loadDefaultWasmModule().then((wasm) =>
+      wasm ? createWasmSegmentCodec(wasm) : JsonFallbackSegmentCodec,
+    );
+  }
+  return defaultCodecPromise;
 }

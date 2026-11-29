@@ -11,6 +11,7 @@ import {
   type ScalarValue,
   type SchemaDescriptor,
   type ServerBatch,
+  isRowDeleted,
   subscriptionHash,
 } from "./types.ts";
 
@@ -46,6 +47,8 @@ export interface LocalEngineAdapter {
   scanRange?(model: string, opts?: ScanRangeOptions): Array<{ key: RowKey; row: RowState }>;
   scanSyncGroup?(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }>;
   getConfirmed?(model: string, id: string): RowState | null;
+  /** Raw confirmed lookup including tombstones (used by Sequencer L0 flushes). */
+  getRawConfirmed?(model: string, id: string): RowState | null;
   markPartialLoaded(model: string, indexName: string, keyValue: string): number;
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   loadedSubscriptionHashes(): number[];
@@ -56,6 +59,8 @@ export interface LocalEngineAdapter {
   loadedPartialSlices?(): Array<{ model: string; indexName: string; keyValue: string }>;
   /** Evict all rows whose non-empty `syncGroups` no longer intersect `allowedSyncGroups`. */
   purgeUnauthorizedRows?(allowedSyncGroups: ReadonlySet<string>): AffectedRow[];
+  /** Evict specific row keys from local confirmed + overlay state (e.g. when moved out of access). */
+  evictRows?(keys: RowKey[]): AffectedRow[];
   /** Clear confirmed rows + partial markers while keeping unconfirmed pending mutations (for re-bootstrap). */
   resetConfirmedState?(): AffectedRow[];
 
@@ -179,13 +184,17 @@ function cloneRow(row: RowState): RowState {
   const fields: RowState["fields"] = {};
   for (const [k, entry] of Object.entries(row.fields)) {
     if (entry.kind === "scalar") {
-      fields[k] = { ...entry };
+      fields[k] = {
+        ...entry,
+        value: entry.value instanceof Uint8Array ? new Uint8Array(entry.value) : entry.value,
+      };
     } else {
       fields[k] = {
         seq: entry.seq,
         kind: "crdt",
         value: {
           checkpoint: new Uint8Array(entry.value.checkpoint),
+          checkpointCoveredSeq: entry.value.checkpointCoveredSeq ?? 0,
           updates: entry.value.updates.map((u) => ({
             seq: u.seq,
             bytes: new Uint8Array(u.bytes),
@@ -197,18 +206,73 @@ function cloneRow(row: RowState): RowState {
   return {
     fields,
     deletedAt: row.deletedAt,
-    syncGroups: [...row.syncGroups],
+    recreatedSeq: row.recreatedSeq ?? 0,
+    syncGroupsSeq: row.syncGroupsSeq ?? 0,
+    syncGroups: Array.from(new Set(row.syncGroups)).sort(),
     updatedSeq: row.updatedSeq,
   };
 }
 
-function isRowDeleted(row: RowState): boolean {
-  if (row.deletedAt === null) return false;
-  let maxFieldSeq = 0;
-  for (const f of Object.values(row.fields)) {
-    if (f.seq > maxFieldSeq) maxFieldSeq = f.seq;
+function normalizeGroups(groups: readonly string[]): string[] {
+  return Array.from(new Set(groups)).sort();
+}
+
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i]! !== b[i]!) return a[i]! - b[i]!;
   }
-  return row.deletedAt >= maxFieldSeq;
+  return a.length - b.length;
+}
+
+function compareStringArrays(a: readonly string[], b: readonly string[]): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i]! !== b[i]!) return a[i]! < b[i]! ? -1 : 1;
+  }
+  return a.length - b.length;
+}
+
+function pushCrdtUpdate(state: CrdtFieldState, seq: number, bytes: Uint8Array): void {
+  const covered = state.checkpointCoveredSeq ?? 0;
+  if (seq <= covered) return;
+  if (!state.updates.some((u) => u.seq === seq && compareBytes(u.bytes, bytes) === 0)) {
+    state.updates.push({ seq, bytes: new Uint8Array(bytes) });
+    state.updates.sort((a, b) => a.seq - b.seq || compareBytes(a.bytes, b.bytes));
+  }
+}
+
+function mergeCrdtInPlace(target: CrdtFieldState, incoming: CrdtFieldState): void {
+  const tCov = target.checkpointCoveredSeq ?? 0;
+  const iCov = incoming.checkpointCoveredSeq ?? 0;
+  const tHas = target.checkpoint.length > 0 ? 1 : 0;
+  const iHas = incoming.checkpoint.length > 0 ? 1 : 0;
+  const incomingWins =
+    iCov > tCov ||
+    (iCov === tCov &&
+      (iHas > tHas || (iHas === tHas && compareBytes(incoming.checkpoint, target.checkpoint) > 0)));
+  if (incomingWins) {
+    target.checkpoint = new Uint8Array(incoming.checkpoint);
+    target.checkpointCoveredSeq = iCov;
+  } else {
+    target.checkpointCoveredSeq = tCov;
+  }
+  for (const u of incoming.updates) {
+    pushCrdtUpdate(target, u.seq, u.bytes);
+  }
+  const finalCovered = target.checkpointCoveredSeq ?? 0;
+  if (finalCovered > 0) {
+    target.updates = target.updates.filter((u) => u.seq > finalCovered);
+  }
+}
+
+function setRowSyncGroups(row: RowState, seq: number, groups: readonly string[]): void {
+  const curSeq = row.syncGroupsSeq ?? 0;
+  const next = normalizeGroups(groups);
+  if (seq > curSeq || (seq === curSeq && compareStringArrays(next, normalizeGroups(row.syncGroups)) >= 0)) {
+    row.syncGroups = next;
+    row.syncGroupsSeq = seq;
+  }
 }
 
 function applyPrimitiveToRow(row: RowState, seq: number, op: MutationOp): string[] {
@@ -217,16 +281,24 @@ function applyPrimitiveToRow(row: RowState, seq: number, op: MutationOp): string
 
   switch (op.op) {
     case "put": {
-      if (row.deletedAt !== null && seq > row.deletedAt) {
+      const wasDeleted = isRowDeleted(row);
+      const prevRec = row.recreatedSeq ?? 0;
+      if (seq > prevRec) row.recreatedSeq = seq;
+      if (row.deletedAt !== null && (row.recreatedSeq ?? 0) > row.deletedAt) {
         row.deletedAt = null;
+        if (wasDeleted) changed.push("__deleted");
       }
       if (op.syncGroups.length > 0) {
-        row.syncGroups = [...op.syncGroups];
+        setRowSyncGroups(row, seq, op.syncGroups);
       }
       for (const [k, v] of Object.entries(op.fields)) {
         const existing = row.fields[k];
         if (!existing || seq >= existing.seq) {
-          row.fields[k] = { seq, kind: "scalar", value: v };
+          row.fields[k] = {
+            seq,
+            kind: "scalar",
+            value: v instanceof Uint8Array ? new Uint8Array(v) : v,
+          };
           changed.push(k);
         }
       }
@@ -234,12 +306,16 @@ function applyPrimitiveToRow(row: RowState, seq: number, op: MutationOp): string
     }
     case "patch": {
       if (op.syncGroups) {
-        row.syncGroups = [...op.syncGroups];
+        setRowSyncGroups(row, seq, op.syncGroups);
       }
       for (const [k, v] of Object.entries(op.fields)) {
         const existing = row.fields[k];
         if (!existing || seq >= existing.seq) {
-          row.fields[k] = { seq, kind: "scalar", value: v };
+          row.fields[k] = {
+            seq,
+            kind: "scalar",
+            value: v instanceof Uint8Array ? new Uint8Array(v) : v,
+          };
           changed.push(k);
         }
       }
@@ -247,9 +323,10 @@ function applyPrimitiveToRow(row: RowState, seq: number, op: MutationOp): string
     }
     case "delete": {
       if (op.syncGroups) {
-        row.syncGroups = [...op.syncGroups];
+        setRowSyncGroups(row, seq, op.syncGroups);
       }
-      if (row.deletedAt === null || seq >= row.deletedAt) {
+      const rec = row.recreatedSeq ?? 0;
+      if (seq >= rec && (row.deletedAt === null || seq >= row.deletedAt)) {
         row.deletedAt = seq;
         changed.push("__deleted");
       }
@@ -257,80 +334,104 @@ function applyPrimitiveToRow(row: RowState, seq: number, op: MutationOp): string
     }
     case "crdtUpdate": {
       if (op.syncGroups) {
-        row.syncGroups = [...op.syncGroups];
+        setRowSyncGroups(row, seq, op.syncGroups);
       }
       const existing = row.fields[op.field];
       let state: CrdtFieldState;
       if (existing && existing.kind === "crdt") {
         state = existing.value;
       } else {
-        state = { checkpoint: new Uint8Array(0), updates: [] };
+        state = { checkpoint: new Uint8Array(0), checkpointCoveredSeq: 0, updates: [] };
         row.fields[op.field] = { seq, kind: "crdt", value: state };
       }
-      const dup = state.updates.some(
-        (u) => u.seq === seq && bytesEqual(u.bytes, op.update),
-      );
-      if (!dup) {
-        state.updates.push({ seq, bytes: new Uint8Array(op.update) });
-        state.updates.sort((a, b) => a.seq - b.seq);
-      }
+      pushCrdtUpdate(state, seq, op.update);
       row.fields[op.field]!.seq = Math.max(row.fields[op.field]!.seq, seq);
       changed.push(op.field);
       break;
     }
     case "crdtCheckpoint": {
-      const existing = row.fields[op.field];
-      const remaining =
-        existing && existing.kind === "crdt"
-          ? existing.value.updates.filter((u) => u.seq > op.coveredSeq)
-          : [];
-      row.fields[op.field] = {
-        seq: Math.max(existing?.seq ?? 0, seq),
-        kind: "crdt",
-        value: { checkpoint: new Uint8Array(op.checkpoint), updates: remaining },
+      const incoming: CrdtFieldState = {
+        checkpoint: new Uint8Array(op.checkpoint),
+        checkpointCoveredSeq: op.coveredSeq,
+        updates: [],
       };
+      const existing = row.fields[op.field];
+      if (existing && existing.kind === "crdt") {
+        mergeCrdtInPlace(existing.value, incoming);
+        existing.seq = Math.max(existing.seq, seq);
+      } else {
+        row.fields[op.field] = {
+          seq: Math.max(existing?.seq ?? 0, seq),
+          kind: "crdt",
+          value: incoming,
+        };
+      }
       changed.push(op.field);
       break;
     }
     case "command":
       throw new Error(`Command '${op.name}' must be expanded before primitive apply`);
+    case "batch":
+      throw new Error("Batch op must be expanded before primitive apply");
   }
   return changed;
 }
 
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
+function stableEntryTieKey(entry: RowState["fields"][string]): string {
+  if (entry.kind === "crdt") {
+    return `1:${entry.value.checkpointCoveredSeq ?? 0}:${Array.from(entry.value.checkpoint).join(",")}`;
   }
-  return true;
+  if (entry.value instanceof Uint8Array) {
+    return `0:u8:${Array.from(entry.value).join(",")}`;
+  }
+  return `0:${typeof entry.value}:${JSON.stringify(entry.value)}`;
 }
 
 function mergeRowsInPlace(target: RowState, incoming: RowState): void {
-  const incomingNewer = incoming.updatedSeq >= target.updatedSeq;
   if (incoming.updatedSeq > target.updatedSeq) {
     target.updatedSeq = incoming.updatedSeq;
   }
-  if (incoming.deletedAt !== null) {
-    target.deletedAt =
-      target.deletedAt === null
-        ? incoming.deletedAt
+  const nextRec = Math.max(target.recreatedSeq ?? 0, incoming.recreatedSeq ?? 0);
+  target.recreatedSeq = nextRec;
+
+  const maxDel =
+    target.deletedAt === null
+      ? incoming.deletedAt
+      : incoming.deletedAt === null
+        ? target.deletedAt
         : Math.max(target.deletedAt, incoming.deletedAt);
+  target.deletedAt = maxDel !== null && maxDel >= nextRec ? maxDel : null;
+
+  const tSgSeq = target.syncGroupsSeq ?? 0;
+  const iSgSeq = incoming.syncGroupsSeq ?? 0;
+  const tGroups = normalizeGroups(target.syncGroups);
+  const iGroups = normalizeGroups(incoming.syncGroups);
+  if (
+    iSgSeq > tSgSeq ||
+    (iSgSeq === tSgSeq && compareStringArrays(iGroups, tGroups) > 0)
+  ) {
+    target.syncGroups = iGroups;
+    target.syncGroupsSeq = iSgSeq;
+  } else {
+    target.syncGroups = tGroups;
+    target.syncGroupsSeq = tSgSeq;
   }
-  if ((incoming.syncGroups.length > 0 && incomingNewer) || target.syncGroups.length === 0) {
-    target.syncGroups = [...incoming.syncGroups];
-  }
+
   for (const [k, entry] of Object.entries(incoming.fields)) {
     const existing = target.fields[k];
     if (!existing) {
       target.fields[k] =
         entry.kind === "scalar"
-          ? { ...entry }
+          ? {
+              ...entry,
+              value: entry.value instanceof Uint8Array ? new Uint8Array(entry.value) : entry.value,
+            }
           : {
               seq: entry.seq,
               kind: "crdt",
               value: {
                 checkpoint: new Uint8Array(entry.value.checkpoint),
+                checkpointCoveredSeq: entry.value.checkpointCoveredSeq ?? 0,
                 updates: entry.value.updates.map((u) => ({
                   seq: u.seq,
                   bytes: new Uint8Array(u.bytes),
@@ -338,25 +439,24 @@ function mergeRowsInPlace(target: RowState, incoming: RowState): void {
               },
             };
     } else if (existing.kind === "crdt" && entry.kind === "crdt") {
-      if (entry.value.checkpoint.length > 0 && existing.value.checkpoint.length === 0) {
-        existing.value.checkpoint = new Uint8Array(entry.value.checkpoint);
-      }
-      for (const u of entry.value.updates) {
-        if (!existing.value.updates.some((e) => e.seq === u.seq && bytesEqual(e.bytes, u.bytes))) {
-          existing.value.updates.push({ seq: u.seq, bytes: new Uint8Array(u.bytes) });
-        }
-      }
-      existing.value.updates.sort((a, b) => a.seq - b.seq);
+      mergeCrdtInPlace(existing.value, entry.value);
       existing.seq = Math.max(existing.seq, entry.seq);
-    } else if (entry.seq >= existing.seq) {
+    } else if (
+      entry.seq > existing.seq ||
+      (entry.seq === existing.seq && stableEntryTieKey(entry) > stableEntryTieKey(existing))
+    ) {
       target.fields[k] =
         entry.kind === "scalar"
-          ? { ...entry }
+          ? {
+              ...entry,
+              value: entry.value instanceof Uint8Array ? new Uint8Array(entry.value) : entry.value,
+            }
           : {
               seq: entry.seq,
               kind: "crdt",
               value: {
                 checkpoint: new Uint8Array(entry.value.checkpoint),
+                checkpointCoveredSeq: entry.value.checkpointCoveredSeq ?? 0,
                 updates: entry.value.updates.map((u) => ({
                   seq: u.seq,
                   bytes: new Uint8Array(u.bytes),
@@ -365,6 +465,16 @@ function mergeRowsInPlace(target: RowState, incoming: RowState): void {
             };
     }
   }
+}
+
+/**
+ * Pure join-semilattice merge of two `RowState` snapshots matching Rust
+ * `syncbase_core::RowState::merge_from` (commutative, associative, idempotent).
+ */
+export function mergeRowStates(a: RowState, b: RowState): RowState {
+  const out = cloneRow(a);
+  mergeRowsInPlace(out, b);
+  return out;
 }
 
 /**
@@ -562,10 +672,13 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
     const slot = this._namedOverlays.get(name);
     if (!slot) throw new Error(`Overlay '${name}' not found`);
-    const localSeq = slot.nextLocalSeq++;
+    const localSeq = slot.nextLocalSeq;
+    const staged = slot.layer.clone(this._schema);
+    const touched = this.applyToLayer(staged, op, this._headSeq + localSeq);
+    slot.layer = staged;
+    slot.nextLocalSeq = localSeq + 1;
     const pending: PendingMutation = { localSeq, clientEventId, op };
     slot.pending.push(pending);
-    const touched = this.applyToLayer(slot.layer, op, this._headSeq + localSeq);
     return { pending, affected: this.buildAffectedForLayer(slot.layer, touched) };
   }
 
@@ -647,10 +760,16 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     clientEventId: string,
     op: MutationOp,
   ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
-    const localSeq = this._nextLocalSeq++;
+    const localSeq = this._nextLocalSeq;
+    const staged = this._overlay.clone(this._schema);
+    const touched = this.applyToLayer(staged, op, this._headSeq + localSeq);
+    this._overlay.clear();
+    for (const entry of staged.rows.values()) {
+      this._overlay.upsert(this._schema, entry.key, entry.row);
+    }
+    this._nextLocalSeq = localSeq + 1;
     const pending: PendingMutation = { localSeq, clientEventId, op };
     this._pending.push(pending);
-    const touched = this.applyToLayer(this._overlay, op, this._headSeq + localSeq);
     return { pending, affected: this.buildAffectedForLayer(this._overlay, touched) };
   }
 
@@ -701,12 +820,22 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     }
 
     // Discard overlay layer (rows + postings), prune confirmed/rejected pending ops, and replay!
+    // Isolate each pending op so a stale command failing against updated confirmed state
+    // never aborts the server batch or corrupts subsequent pending mutations.
     this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
-    this._overlay.clear();
+    const nextOverlay = new TsMemLayer();
 
     for (const p of this._pending) {
-      const sub = this.applyToLayer(this._overlay, p.op, this._headSeq + p.localSeq);
-      mergeTouched(touched, sub);
+      try {
+        const sub = this.applyToLayer(nextOverlay, p.op, this._headSeq + p.localSeq);
+        mergeTouched(touched, sub);
+      } catch {
+        // Stale pending command skipped from materialized overlay until server rejects it.
+      }
+    }
+    this._overlay.clear();
+    for (const entry of nextOverlay.rows.values()) {
+      this._overlay.upsert(this._schema, entry.key, entry.row);
     }
 
     this.rebaseNamedOverlays();
@@ -769,6 +898,11 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   getConfirmed(model: string, id: string): RowState | null {
     return this.getWithOverlay(null, model, id);
+  }
+
+  getRawConfirmed(model: string, id: string): RowState | null {
+    const entry = this._confirmed.get(rowKeyStr(model, id));
+    return entry ? cloneRow(entry.row) : null;
   }
 
   scanModel(model: string): Array<{ key: RowKey; row: RowState }> {
@@ -918,10 +1052,15 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   private rebaseNamedOverlays(): void {
     for (const slot of this._namedOverlays.values()) {
       if (slot.pending.length === 0 && slot.layer.rows.size === 0) continue;
-      slot.layer.clear();
+      const nextLayer = new TsMemLayer();
       for (const p of slot.pending) {
-        this.applyToLayer(slot.layer, p.op, this._headSeq + p.localSeq);
+        try {
+          this.applyToLayer(nextLayer, p.op, this._headSeq + p.localSeq);
+        } catch {
+          // Skip stale pending op cleanly.
+        }
       }
+      slot.layer = nextLayer;
     }
   }
 
@@ -929,6 +1068,13 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     op: MutationOp,
     lookup: (model: string, id: string) => RowState | null,
   ): MutationOp[] {
+    if (op.op === "batch") {
+      const out: MutationOp[] = [];
+      for (const inner of op.ops) {
+        out.push(...this.expandOp(inner, lookup));
+      }
+      return out;
+    }
     if (op.op !== "command") return [op];
     const def = this._commands.get(op.name);
     if (!def) {
@@ -957,7 +1103,14 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
       const changed = this._confirmed.mutateOrInsert(
         this._schema,
         key,
-        () => ({ fields: {}, deletedAt: null, syncGroups: [], updatedSeq: 0 }),
+        () => ({
+          fields: {},
+          deletedAt: null,
+          recreatedSeq: 0,
+          syncGroupsSeq: 0,
+          syncGroups: [],
+          updatedSeq: 0,
+        }),
         (row) => applyPrimitiveToRow(row, ev.seq, prim),
       );
       let t = touched.get(k);
@@ -966,6 +1119,24 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
         touched.set(k, t);
       }
       for (const f of changed) t.fields.add(f);
+    }
+    const eventGroups =
+      ev.syncGroups ?? (ev.op.op === "batch" ? ev.op.syncGroups : undefined);
+    if (eventGroups && eventGroups.length > 0) {
+      const key: RowKey = { model: ev.op.model, id: ev.op.id };
+      this._confirmed.mutateOrInsert(
+        this._schema,
+        key,
+        () => ({
+          fields: {},
+          deletedAt: null,
+          recreatedSeq: 0,
+          syncGroupsSeq: 0,
+          syncGroups: [],
+          updatedSeq: 0,
+        }),
+        (row) => setRowSyncGroups(row, ev.seq, eventGroups),
+      );
     }
   }
 
@@ -1035,6 +1206,25 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   loadedPartialSlices(): Array<{ model: string; indexName: string; keyValue: string }> {
     return Array.from(this._loadedPartialSlices.values());
+  }
+
+  evictRows(keys: RowKey[]): AffectedRow[] {
+    const affected: AffectedRow[] = [];
+    const seen = new Set<string>();
+    for (const key of keys) {
+      const k = rowKeyStr(key.model, key.id);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const cDel = this._confirmed.deleteKey(this._schema, k);
+      const oDel = this._overlay.deleteKey(this._schema, k);
+      for (const slot of this._namedOverlays.values()) {
+        slot.layer.deleteKey(this._schema, k);
+      }
+      if (cDel || oDel) {
+        affected.push({ key, changedFields: [], deleted: true });
+      }
+    }
+    return affected;
   }
 
   purgeUnauthorizedRows(allowedSyncGroups: ReadonlySet<string>): AffectedRow[] {
