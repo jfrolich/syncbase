@@ -35,8 +35,9 @@ import {
   stateClass,
 } from "@syncbase/ui";
 import { color, font, radius, shadow, text } from "@syncbase/ui/tokens.stylex";
-import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { createBrowserSyncbase } from "@syncbase/client";
 import {
+  SyncbaseDevTools,
   SyncbaseProvider,
   observer,
   useAwareness,
@@ -127,17 +128,16 @@ export function App() {
   const [operator] = useState(() => new URLSearchParams(window.location.search).get("user") ?? "jaap");
   const [ready, setReady] = useState(false);
 
-  const [store] = useState(() => {
-    const transport = new WebSocketSyncTransport({ baseUrl: SERVER_URL, userId: operator });
-    return new SyncedStore({
+  const [{ store, dispose }] = useState(() =>
+    createBrowserSyncbase({
       models: ORCHESTRATOR_MODELS,
       commands: ORCHESTRATOR_COMMANDS,
-      transport,
+      baseUrl: SERVER_URL,
       userId: operator,
       syncGroups: ["proj:syncbase"],
-      persistence: `orchestrator-${operator}`,
-    });
-  });
+      dbName: `orchestrator-${operator}`,
+    }),
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -146,15 +146,16 @@ export function App() {
     });
     return () => {
       cancelled = true;
-      store.disconnect();
+      dispose();
     };
-  }, [store]);
+  }, [store, dispose]);
 
   if (!ready) return <BootScreen label="Connecting to orchestrator" />;
 
   return (
     <SyncbaseProvider store={store}>
       <OrchestratorShell operator={operator} />
+      <SyncbaseDevTools />
     </SyncbaseProvider>
   );
 }

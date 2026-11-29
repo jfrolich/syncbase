@@ -16,6 +16,9 @@ export function syncbaseVitePlugin(options?: SyncbaseVitePluginOptions) {
   return {
     name: "syncbase-stage3-decorators",
     enforce: "pre" as const,
+    config() {
+      return { worker: { format: "es" as const } };
+    },
     transform(code: string, id: string) {
       if (!include.test(id) || id.includes("node_modules")) return null;
       if (!code.includes("@")) return null;

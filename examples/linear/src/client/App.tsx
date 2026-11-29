@@ -42,8 +42,9 @@ import {
   stateClass,
 } from "@syncbase/ui";
 import { color, font, radius, shadow, text } from "@syncbase/ui/tokens.stylex";
-import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { createBrowserSyncbase } from "@syncbase/client";
 import {
+  SyncbaseDevTools,
   SyncbaseProvider,
   observer,
   useAwareness,
@@ -163,17 +164,18 @@ export function App() {
   const [userHandle] = useState(() => new URLSearchParams(window.location.search).get("user") ?? "jaap");
   const [ready, setReady] = useState(false);
 
-  const store = useMemo(() => {
-    const transport = new WebSocketSyncTransport({ baseUrl: SERVER_URL, userId: userHandle });
-    return new SyncedStore({
-      models: LINEAR_MODELS,
-      commands: LINEAR_COMMANDS,
-      transport,
-      userId: userHandle,
-      syncGroups: ["team:eng", "team:des", "team:plt"],
-      persistence: `linear-${userHandle}`,
-    });
-  }, [userHandle]);
+  const { store, dispose } = useMemo(
+    () =>
+      createBrowserSyncbase({
+        models: LINEAR_MODELS,
+        commands: LINEAR_COMMANDS,
+        baseUrl: SERVER_URL,
+        userId: userHandle,
+        syncGroups: ["team:eng", "team:des", "team:plt"],
+        dbName: `linear-${userHandle}`,
+      }),
+    [userHandle],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -182,15 +184,16 @@ export function App() {
     });
     return () => {
       cancelled = true;
-      store.disconnect();
+      dispose();
     };
-  }, [store]);
+  }, [store, dispose]);
 
   if (!ready) return <BootScreen label="Syncing workspace" />;
 
   return (
     <SyncbaseProvider store={store}>
       <LinearWorkspace currentHandle={userHandle} />
+      <SyncbaseDevTools />
     </SyncbaseProvider>
   );
 }

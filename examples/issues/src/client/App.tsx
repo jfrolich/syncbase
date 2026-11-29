@@ -29,8 +29,9 @@ import {
   type WorkflowState,
 } from "@syncbase/ui";
 import { color, font, radius, text } from "@syncbase/ui/tokens.stylex";
-import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { createBrowserSyncbase } from "@syncbase/client";
 import {
+  SyncbaseDevTools,
   SyncbaseProvider,
   observer,
   useAwareness,
@@ -93,17 +94,16 @@ export function App() {
   const [{ userId, syncGroups }] = useState(getInitialUser);
   const [ready, setReady] = useState(false);
 
-  const [store] = useState(() => {
-    const transport = new WebSocketSyncTransport({ baseUrl: SERVER_URL, userId });
-    return new SyncedStore({
+  const [{ store, dispose }] = useState(() =>
+    createBrowserSyncbase({
       models: ISSUES_MODELS,
       commands: ISSUES_COMMANDS,
-      transport,
+      baseUrl: SERVER_URL,
       userId,
       syncGroups,
-      persistence: `issues-${userId}`,
-    });
-  });
+      dbName: `issues-${userId}`,
+    }),
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -112,15 +112,16 @@ export function App() {
     });
     return () => {
       cancelled = true;
-      store.disconnect();
+      dispose();
     };
-  }, [store]);
+  }, [store, dispose]);
 
   if (!ready) return <BootScreen label="Loading workspace from R2 segments" />;
 
   return (
     <SyncbaseProvider store={store}>
       <Workspace userId={userId} />
+      <SyncbaseDevTools />
     </SyncbaseProvider>
   );
 }

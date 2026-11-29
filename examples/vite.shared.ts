@@ -51,6 +51,7 @@ const WORKSPACE_ENTRIES: Record<string, string> = {
 export function exampleConfig({ port }: { port: number }): UserConfig {
   return defineConfig({
     base: "./",
+    worker: { format: "es" },
     plugins: [
       stage3DecoratorsPlugin(),
       stylex.vite({

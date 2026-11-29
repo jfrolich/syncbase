@@ -1,8 +1,8 @@
 /**
  * Main-thread `LocalEngineAdapter` that delegates durable Rust WASM `SBSEG001`
- * storage & OPFS I/O to a dedicated Web Worker (`OpfsWorkerHost`) while keeping
- * a synchronous in-memory read mirror for zero-latency React renders and using
- * the Web Locks API (`navigator.locks`) for safe multi-tab OPFS coordination.
+ * storage & OPFS I/O to an off-main-thread `OpfsWorkerHost` (inside either a
+ * `SharedWorker` leader or a Dedicated Worker / Web-Locks leader) while keeping
+ * a synchronous reactive read mirror for 0 ms React renders.
  */
 
 import type { CommandDefinition } from "./command.ts";
@@ -11,16 +11,25 @@ import {
   MemoryLocalEngine,
   type OpfsWorkerRequest,
   type OpfsWorkerResponse,
+  type ScanRangeOptions,
 } from "./storage.ts";
 import type {
   AffectedRow,
   MutationOp,
+  PartitionCursorMap,
   PendingMutation,
   RowKey,
   RowState,
   SchemaDescriptor,
   ServerBatch,
 } from "./types.ts";
+import {
+  type RustRowStateJson,
+  opToRustJson,
+  rowStateToRustJson,
+  rustJsonToRowState,
+} from "./wasm-engine.ts";
+import { decodeWire, encodeWire } from "./wire.ts";
 
 export interface WorkerPortLike {
   postMessage(message: unknown): void;
@@ -29,57 +38,128 @@ export interface WorkerPortLike {
   terminate?(): void;
 }
 
+/** Optional pluggable RPC sender used when sharing one multiplexed port with `SharedSyncbaseClient`. */
+export type OpfsEngineRpcSender = (
+  req: OpfsWorkerRequest,
+  localOp?: { clientEventId: string; op: MutationOp },
+) => Promise<OpfsWorkerResponse>;
+
+export interface OpfsWorkerClientOptions {
+  schema: SchemaDescriptor;
+  dbName: string;
+  /** Standalone Dedicated Worker port (legacy / single-tab mode). */
+  worker?: WorkerPortLike;
+  /** Multiplexed SharedWorker / Leader-tab RPC sender. */
+  sendRpc?: OpfsEngineRpcSender;
+  /** Human-readable backend label (e.g. `shared-worker:opfs`, `leader-tab:opfs`, `opfs-worker`). */
+  backendLabel?: string;
+}
+
 export class OpfsWorkerClient implements LocalEngineAdapter {
   private readonly _mirror: MemoryLocalEngine;
-  private readonly _worker: WorkerPortLike;
+  private readonly _worker?: WorkerPortLike;
+  private readonly _sendRpc?: OpfsEngineRpcSender;
   private readonly _dbName: string;
+  private _backendLabel: string;
   private readonly _pendingRpc = new Map<
     number,
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
   private _nextRpcId = 1;
+  private readonly _peerLocalListeners = new Set<(affected: AffectedRow[]) => void>();
   /**
    * `uninitialized --init()--> initializing --ok--> ready`
-   * (`--error--> uninitialized`, so a later `init()` retries). Until `ready`,
-   * writes only hit the in-memory mirror and OPFS flush/compaction are no-ops;
-   * concurrent `init()` calls share one worker round trip.
+   * (`--error--> uninitialized`, so a later `init()` retries). Concurrent
+   * `init()` calls share one worker round trip.
    */
   private _init:
     | { status: "uninitialized" }
     | { status: "initializing"; promise: Promise<{ headSeq: number }> }
     | { status: "ready" } = { status: "uninitialized" };
 
-  constructor(options: {
-    schema: SchemaDescriptor;
-    worker: WorkerPortLike;
-    dbName: string;
-  }) {
+  constructor(options: OpfsWorkerClientOptions) {
     this._mirror = new MemoryLocalEngine(options.schema);
     this._worker = options.worker;
+    this._sendRpc = options.sendRpc;
     this._dbName = options.dbName;
+    this._backendLabel = options.backendLabel ?? "opfs-worker";
 
-    this._worker.addEventListener("message", (ev) => {
-      const resp = ev.data;
-      const pending = this._pendingRpc.get(resp.id);
-      if (!pending) return;
-      this._pendingRpc.delete(resp.id);
-      if (resp.ok) pending.resolve(resp.result);
-      else pending.reject(new Error(resp.error ?? "Worker RPC failed"));
-    });
+    if (this._worker) {
+      this._worker.addEventListener("message", (ev) => {
+        const resp = ev.data;
+        const pending = this._pendingRpc.get(resp.id);
+        if (!pending) return;
+        this._pendingRpc.delete(resp.id);
+        if (resp.ok) pending.resolve(resp.result);
+        else pending.reject(new Error(resp.error ?? "Worker RPC failed"));
+      });
+    }
   }
 
-  /** Initialize the Rust WASM + OPFS worker under a Web Lock (if available). */
+  get backendName(): string {
+    return this._backendLabel;
+  }
+
+  /** Subscribe to 0 ms cross-tab optimistic writes pushed from sibling tabs via SharedWorker. */
+  onPeerLocal(listener: (affected: AffectedRow[]) => void): () => void {
+    this._peerLocalListeners.add(listener);
+    return () => this._peerLocalListeners.delete(listener);
+  }
+
+  /** Apply an optimistic local write echoed from a sibling tab into this tab's mirror. */
+  async receivePeerLocal(clientEventId: string, op: MutationOp): Promise<AffectedRow[]> {
+    const { affected } = await this._mirror.applyLocal(clientEventId, op);
+    for (const l of this._peerLocalListeners) l(affected);
+    return affected;
+  }
+
+  /**
+   * Initialize the off-main-thread Rust WASM + OPFS engine and warm this tab's
+   * synchronous read mirror from the single shared Rust memory image / OPFS segments.
+   */
   async init(): Promise<{ headSeq: number }> {
     if (this._init.status === "ready") return { headSeq: this._mirror.headSeq() };
     if (this._init.status === "initializing") return this._init.promise;
-    const promise = this.withTabLock(async () =>
-      this.rpc<{ headSeq: number }>({
+
+    const runInit = async () => {
+      const initRes = await this.rpc<{ headSeq: number; opfs?: boolean; hasSnapshot?: boolean }>({
         id: 0,
         type: "init",
         schemaJson: JSON.stringify(this._mirror.schema),
         dbName: this._dbName,
-      }),
-    ).then(
+      });
+      if (initRes.opfs === false && this._backendLabel.endsWith(":opfs")) {
+        this._backendLabel = this._backendLabel.replace(/:opfs$/, ":wasm-mem");
+      }
+
+      // Hydrate this tab's read mirror from the single shared Rust WASM engine when it has state!
+      if (initRes.hasSnapshot) {
+        try {
+          const snap = await this.rpc<{
+            headSeq: number;
+            confirmedJson: string;
+            pendingBytes: Uint8Array | null;
+          }>({ id: 0, type: "exportSnapshot" });
+
+          const rawPairs = JSON.parse(snap.confirmedJson) as Array<[RowKey, RustRowStateJson]>;
+          if (rawPairs.length > 0 || snap.headSeq > 0) {
+            const rows = rawPairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+            await this._mirror.hydrateRows(rows, snap.headSeq);
+          }
+          if (snap.pendingBytes && snap.pendingBytes.length > 0) {
+            const pending = decodeWire<PendingMutation[]>(snap.pendingBytes);
+            for (const p of pending) {
+              await this._mirror.applyLocal(p.clientEventId, p.op);
+            }
+          }
+        } catch {
+          // Standalone older OpfsWorkerHost without exportSnapshot still works cleanly.
+        }
+      }
+      return { headSeq: Math.max(initRes.headSeq, this._mirror.headSeq()) };
+    };
+
+    const promise = (this._sendRpc ? runInit() : this.withTabLock(runInit)).then(
       (result) => {
         this._init = { status: "ready" };
         return result;
@@ -101,6 +181,10 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
     return this._mirror.headSeq();
   }
 
+  partitionSeqs(): PartitionCursorMap {
+    return this._mirror.partitionSeqs();
+  }
+
   registerCommand(def: CommandDefinition<any>): void {
     this._mirror.registerCommand(def);
   }
@@ -111,12 +195,20 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
     const res = await this._mirror.applyLocal(clientEventId, op);
     if (this.isReady) {
-      void this.rpc({
-        id: 0,
-        type: "applyLocal",
-        clientEventId,
-        opJson: JSON.stringify(op),
-      }).catch(() => {});
+      const rustOp = this.expandOpForRust(op);
+      for (let i = 0; i < rustOp.length; i++) {
+        const subId = rustOp.length === 1 ? clientEventId : `${clientEventId}#${i}`;
+        void this.rpc(
+          {
+            id: 0,
+            type: "applyLocal",
+            clientEventId: subId,
+            opJson: JSON.stringify(opToRustJson(rustOp[i]!)),
+          },
+          i === 0 ? { clientEventId, op } : undefined,
+        ).catch(() => {});
+      }
+      void this.persistPendingQueue();
     }
     return res;
   }
@@ -124,11 +216,34 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
     const affected = await this._mirror.applyServerBatch(batch);
     if (this.isReady) {
+      const rustEvents: Array<{
+        seq: number;
+        clientEventId: string | null;
+        op: Record<string, unknown>;
+      }> = [];
+      for (const ev of batch.events) {
+        const expanded = this.expandOpForRust(ev.op);
+        for (let i = 0; i < expanded.length; i++) {
+          rustEvents.push({
+            seq: ev.seq,
+            clientEventId:
+              ev.clientEventId && expanded.length > 1
+                ? `${ev.clientEventId}#${i}`
+                : ev.clientEventId,
+            op: opToRustJson(expanded[i]!),
+          });
+        }
+      }
       await this.rpc({
         id: 0,
         type: "applyServerBatch",
-        batchJson: JSON.stringify(batch),
+        batchJson: JSON.stringify({
+          events: rustEvents,
+          rejected: batch.rejected,
+          headSeq: batch.headSeq,
+        }),
       }).catch(() => {});
+      void this.persistPendingQueue();
     }
     return affected;
   }
@@ -136,20 +251,38 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   async hydrateRows(
     rows: Array<{ key: RowKey; row: RowState }>,
     headSeq?: number,
+    partitionSeqs?: PartitionCursorMap,
   ): Promise<AffectedRow[]> {
-    return this._mirror.hydrateRows(rows, headSeq);
+    const affected = await this._mirror.hydrateRows(rows, headSeq, partitionSeqs);
+    if (this.isReady && (rows.length > 0 || headSeq !== undefined)) {
+      const pairs = rows.map(({ key, row }) => [key, rowStateToRustJson(row)]);
+      await this.rpc({
+        id: 0,
+        type: "hydrateRows",
+        rowsJson: JSON.stringify(pairs),
+        headSeq,
+      }).catch(() => {});
+    }
+    return affected;
   }
 
   async flushL0ToOpfs(): Promise<{ id: string } | null> {
     if (!this.isReady) return null;
-    return this.withTabLock(() => this.rpc<{ id: string } | null>({ id: 0, type: "flushL0" }));
+    await this.persistPendingQueue();
+    const call = () => this.rpc<{ id: string } | null>({ id: 0, type: "flushL0" });
+    return this._sendRpc ? call() : this.withTabLock(call);
   }
 
   async compactOpfs(tombstoneWatermark = 0): Promise<{ id: string } | null> {
     if (!this.isReady) return null;
-    return this.withTabLock(() =>
-      this.rpc<{ id: string } | null>({ id: 0, type: "compactAll", tombstoneWatermark }),
-    );
+    const call = () =>
+      this.rpc<{ id: string } | null>({ id: 0, type: "compactAll", tombstoneWatermark });
+    return this._sendRpc ? call() : this.withTabLock(call);
+  }
+
+  async clearOpfs(): Promise<void> {
+    if (!this.isReady) return;
+    await this.rpc({ id: 0, type: "clearOpfs" }).catch(() => {});
   }
 
   get(model: string, id: string): RowState | null {
@@ -162,6 +295,21 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
 
   scanIndex(model: string, indexName: string, keyValue: string): Array<{ key: RowKey; row: RowState }> {
     return this._mirror.scanIndex(model, indexName, keyValue);
+  }
+
+  scanRange(
+    model: string,
+    options?: ScanRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this._mirror.scanRange(model, options);
+  }
+
+  scanSyncGroup(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }> {
+    return this._mirror.scanSyncGroup(syncGroup, model);
+  }
+
+  countIndex(model: string, indexName: string, keyValue: string): number {
+    return this._mirror.scanIndex(model, indexName, keyValue).length;
   }
 
   markPartialLoaded(model: string, indexName: string, keyValue: string): number {
@@ -192,20 +340,62 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
     return this._mirror.purgeUnauthorizedRows(allowedSyncGroups);
   }
 
+  evictRows(keys: RowKey[]): AffectedRow[] {
+    return this._mirror.evictRows(keys);
+  }
+
   resetConfirmedState(): AffectedRow[] {
     return this._mirror.resetConfirmedState();
   }
 
   terminate(): void {
-    this._worker.terminate?.();
+    this._worker?.terminate?.();
   }
 
-  private rpc<T>(req: OpfsWorkerRequest): Promise<T> {
+  private async persistPendingQueue(): Promise<void> {
+    if (!this.isReady) return;
+    const bytes = encodeWire(this._mirror.pendingMutations());
+    await this.rpc({ id: 0, type: "savePending", bytes }).catch(() => {});
+  }
+
+  private expandOpForRust(op: MutationOp): MutationOp[] {
+    if (op.op !== "command") return [op];
+    // For semantic commands, snapshot the post-command fields from the mirror so Rust WASM
+    // stores the exact resulting scalar state even without custom JS callbacks inside WASM.
+    const row = this._mirror.get(op.model, op.id);
+    if (!row) return [];
+    const fields: Record<string, any> = {};
+    for (const [k, entry] of Object.entries(row.fields)) {
+      if (entry.kind === "scalar") fields[k] = entry.value;
+    }
+    return [
+      {
+        op: "patch",
+        model: op.model,
+        id: op.id,
+        fields,
+        syncGroups: row.syncGroups.length > 0 ? row.syncGroups : op.syncGroups,
+      },
+    ];
+  }
+
+  private async rpc<T>(
+    req: OpfsWorkerRequest,
+    localOp?: { clientEventId: string; op: MutationOp },
+  ): Promise<T> {
     const id = this._nextRpcId++;
     const msg = { ...req, id };
+    if (this._sendRpc) {
+      const resp = await this._sendRpc(msg, localOp);
+      if (resp.ok) return resp.result as T;
+      throw new Error(resp.error ?? "SharedWorker engine RPC failed");
+    }
+    if (!this._worker) {
+      throw new Error("OpfsWorkerClient requires either `worker` or `sendRpc`");
+    }
     return new Promise<T>((resolve, reject) => {
       this._pendingRpc.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this._worker.postMessage(msg);
+      this._worker!.postMessage(msg);
     });
   }
 
