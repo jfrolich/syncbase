@@ -1,0 +1,61 @@
+@import "@fontsource-variable/inter/wght.css";
+
+/*
+ * Document-level reset. Everything visual lives in StyleX; this file only
+ * covers what StyleX cannot target (html/body, ::selection, scrollbars).
+ * It sits in the lowest cascade layer so StyleX's layered rules always win.
+ */
+
+@layer reset;
+
+@layer reset {
+  :root {
+    color-scheme: light dark;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0;
+    height: 100%;
+  }
+
+  body {
+    background: #f4f4f5;
+    font-family: "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-size: 13px;
+    font-feature-settings: "cv01", "ss03", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    body {
+      background: #08090a;
+    }
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+
+  ::selection {
+    background: rgba(94, 106, 210, 0.32);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(128, 128, 140, 0.28) transparent;
+  }
+}

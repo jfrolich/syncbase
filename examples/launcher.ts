@@ -21,36 +21,29 @@ interface AppTarget {
   tagline: string;
   script: string;
   port: number;
-  badge: string;
 }
 
 const APPS: AppTarget[] = [
   {
     prefix: "/orchestrator",
     name: "Agent Orchestrator",
-    tagline:
-      "Multi-agent session tree with streaming Yjs chat, inline tool cards, human ApprovalGates, and ACP / Claude Code / Codex drivers.",
+    tagline: "Drive Claude Code and Codex sessions with live chat and approvals.",
     script: "examples/agent-orchestrator/server/dev-server.ts",
     port: Number(process.env.ORCHESTRATOR_INTERNAL_PORT ?? 18889),
-    badge: "ACP + Claude / Codex",
   },
   {
     prefix: "/linear",
-    name: "Linear Clone",
-    tagline:
-      "List & Kanban Board views, Cmd+K command palette, optimistic semantic mutations, Yjs collaborative specs, and Suspense comments.",
+    name: "Linear",
+    tagline: "Issue tracking with list and board views, a command menu, and live docs.",
     script: "examples/linear/server/dev-server.ts",
     port: Number(process.env.LINEAR_INTERNAL_PORT ?? 18888),
-    badge: "List + Kanban + Cmd+K",
   },
   {
     prefix: "/issues",
-    name: "Issues Demo",
-    tagline:
-      "Minimal Syncbase reference app showing Stage 3 model decorators, Yjs CRDT descriptions, upvote commands, and live R2/WASM metrics.",
+    name: "Issues",
+    tagline: "The minimal reference app, with engine and R2 telemetry.",
     script: "examples/issues/server/dev-server.ts",
     port: Number(process.env.ISSUES_INTERNAL_PORT ?? 18787),
-    badge: "Rust WASM + R2",
   },
 ];
 
@@ -111,53 +104,67 @@ const LANDING_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Syncbase — Example Apps</title>
+  <title>Syncbase examples</title>
   <style>
-    :root { color-scheme: dark; }
+    :root {
+      color-scheme: light dark;
+      --canvas: #f4f4f5; --panel: #ffffff; --border: rgba(15,16,20,0.08); --hover: rgba(15,16,20,0.035);
+      --text: #1b1c1f; --muted: #6b6f76; --faint: #9a9ea6; --accent: #5e6ad2;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #08090a; --panel: #0f1011; --border: rgba(255,255,255,0.07); --hover: rgba(255,255,255,0.03);
+        --text: #eeeff1; --muted: #8a8f98; --faint: #5d6168;
+      }
+    }
     * { box-sizing: border-box; }
     body {
-      margin: 0; min-height: 100vh; background: #090b10; color: #edf2f7;
-      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
-      display: flex; align-items: center; justify-content: center; padding: 24px;
+      margin: 0; min-height: 100vh; background: var(--canvas); color: var(--text);
+      font: 13px/1.5 "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased; display: grid; place-items: center; padding: 24px;
     }
-    .wrap { max-width: 920px; width: 100%; }
-    h1 { margin: 0 0 8px; font-size: 26px; letter-spacing: -0.02em; }
-    .sub { margin: 0 0 28px; color: #8b98b1; font-size: 14px; line-height: 1.5; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
-    a.card {
-      display: flex; flex-direction: column; gap: 10px; text-decoration: none; color: inherit;
-      background: #10141d; border: 1px solid #232b3b; border-radius: 12px; padding: 18px;
-      transition: border-color 0.15s, transform 0.15s;
+    main { width: 100%; max-width: 560px; }
+    .mark { width: 28px; height: 28px; border-radius: 8px; background: var(--accent); display: grid; place-items: center; margin-bottom: 20px; }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; letter-spacing: -0.015em; }
+    p { margin: 0 0 28px; color: var(--muted); font-size: 14px; }
+    code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+    .list { background: var(--panel); border-radius: 10px; box-shadow: 0 0 0 1px var(--border); overflow: hidden; }
+    a.row {
+      display: flex; align-items: center; gap: 14px; padding: 16px 18px; color: inherit; text-decoration: none;
+      border-top: 1px solid var(--border); transition: background-color 120ms;
     }
-    a.card:hover { border-color: #38bdf8; transform: translateY(-2px); }
-    .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .title { font-size: 16px; font-weight: 600; }
-    .badge {
-      font-size: 11px; color: #7dd3fc; background: rgba(56,189,248,0.12);
-      border: 1px solid rgba(56,189,248,0.35); border-radius: 999px; padding: 2px 8px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
-    .desc { font-size: 13px; color: #94a3b8; line-height: 1.5; flex: 1; }
-    .foot { font-size: 12px; color: #38bdf8; font-weight: 500; }
+    a.row:first-child { border-top: 0; }
+    a.row:hover { background: var(--hover); }
+    .text { flex: 1; min-width: 0; }
+    .name { font-size: 14px; font-weight: 500; }
+    .desc { color: var(--muted); }
+    .path { color: var(--faint); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .arrow { color: var(--faint); transition: transform 120ms, color 120ms; }
+    a.row:hover .arrow { color: var(--text); transform: translateX(2px); }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <h1>Syncbase Example Apps</h1>
-    <p class="sub">
-      Local-first real-time sync backed by Rust WASM immutable segments, R2 range reads, Yjs CRDT fields, and React 19 Suspense.
-      Open any app in two tabs (e.g. <code>?user=alice</code> and <code>?user=bob</code>) to test real-time multiplayer sync.
-    </p>
-    <div class="grid">
+  <main>
+    <div class="mark">
+      <svg width="16" height="16" viewBox="0 0 18 18" aria-hidden="true">
+        <path d="M5.2 10.4a3.9 3.9 0 0 1 6.9-3.6M12.8 7.6a3.9 3.9 0 0 1-6.9 3.6" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" />
+      </svg>
+    </div>
+    <h1>Syncbase examples</h1>
+    <p>Local-first apps on a Rust/WASM sync engine. Open one in two tabs with <code>?user=</code> set differently to watch edits sync.</p>
+    <div class="list">
       ${APPS.map(
-        (a) => `<a class="card" href="${a.prefix}/">
-          <div class="head"><span class="title">${a.name}</span><span class="badge">${a.badge}</span></div>
-          <div class="desc">${a.tagline}</div>
-          <div class="foot">Open ${a.prefix}/ →</div>
+        (a) => `<a class="row" href="${a.prefix}/">
+          <div class="text">
+            <div class="name">${a.name}</div>
+            <div class="desc">${a.tagline}</div>
+          </div>
+          <span class="path">${a.prefix}</span>
+          <svg class="arrow" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </a>`,
       ).join("")}
     </div>
-  </div>
+  </main>
 </body>
 </html>`;
 

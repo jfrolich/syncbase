@@ -1,5 +1,47 @@
-import { Suspense, useEffect, useMemo, useState } from "react";
-import type * as Y from "yjs";
+import { Autocomplete } from "@base-ui/react/autocomplete";
+import * as stylex from "@stylexjs/stylex";
+import {
+  AppShell,
+  Avatar,
+  BootScreen,
+  Button,
+  Chip,
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  Dot,
+  EmptyState,
+  Kbd,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuLabel,
+  MenuSeparator,
+  MenuTrigger,
+  NavItem,
+  PanelHeader,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  PriorityIcon,
+  ScrollArea,
+  SegmentedControl,
+  Select,
+  type SelectOption,
+  SidebarBody,
+  SidebarFooter,
+  SidebarHeader,
+  SidebarSection,
+  SidebarToggle,
+  StatusIcon,
+  SyncbaseMark,
+  TextArea,
+  TextInput,
+  Tooltip,
+  type WorkflowState,
+  stateClass,
+} from "@syncbase/ui";
+import { color, font, radius, shadow, text } from "@syncbase/ui/tokens.stylex";
 import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
 import {
   SyncbaseProvider,
@@ -10,6 +52,25 @@ import {
   useQuery,
   useSyncbase,
 } from "@syncbase/react";
+import {
+  ArrowRight,
+  Box,
+  ChevronDown,
+  ChevronRight,
+  Columns3,
+  Layers,
+  List,
+  Minus,
+  Plus,
+  RefreshCcw,
+  Search,
+  SquarePen,
+  Wifi,
+  WifiOff,
+  X,
+} from "lucide-react";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import type * as Y from "yjs";
 import {
   Comment,
   Cycle,
@@ -31,26 +92,72 @@ const SERVER_URL =
     ? "http://127.0.0.1:8888"
     : `${window.location.origin}${window.location.pathname.replace(/\/$/, "")}`);
 
-const STATUSES: Array<{ key: LinearStatus; label: string; icon: string; color: string }> = [
-  { key: "in_progress", label: "In Progress", icon: "◑", color: "#f59e0b" },
-  { key: "in_review", label: "In Review", icon: "◕", color: "#818cf8" },
-  { key: "todo", label: "Todo", icon: "○", color: "#9ca3af" },
-  { key: "backlog", label: "Backlog", icon: "◌", color: "#6b7280" },
-  { key: "done", label: "Done", icon: "●", color: "#5e6ad2" },
+/* ────────────────────────────── Domain ───────────────────────────── */
+
+const STATUSES: ReadonlyArray<{ key: LinearStatus; label: string; glyph: WorkflowState }> = [
+  { key: "in_progress", label: "In Progress", glyph: "progress" },
+  { key: "in_review", label: "In Review", glyph: "review" },
+  { key: "todo", label: "Todo", glyph: "todo" },
+  { key: "backlog", label: "Backlog", glyph: "backlog" },
+  { key: "done", label: "Done", glyph: "done" },
 ];
 
-const PRIORITIES: Record<LinearPriority, { label: string; icon: string; color: string }> = {
-  0: { label: "No priority", icon: "···", color: "#6b7280" },
-  1: { label: "Urgent", icon: "▲", color: "#ef4444" },
-  2: { label: "High", icon: "▆", color: "#f59e0b" },
-  3: { label: "Medium", icon: "▄", color: "#eab308" },
-  4: { label: "Low", icon: "▂", color: "#6b7280" },
+const statusMeta = (key: LinearStatus) => STATUSES.find((s) => s.key === key) ?? STATUSES[2]!;
+
+const STATUS_OPTIONS: SelectOption<LinearStatus>[] = STATUSES.map((s) => ({
+  value: s.key,
+  label: s.label,
+  icon: <StatusIcon state={s.glyph} />,
+}));
+
+const PRIORITY_LABEL: Record<LinearPriority, string> = {
+  0: "No priority",
+  1: "Urgent",
+  2: "High",
+  3: "Medium",
+  4: "Low",
 };
+
+const PRIORITY_OPTIONS: SelectOption<LinearPriority>[] = ([0, 1, 2, 3, 4] as const).map((p) => ({
+  value: p,
+  label: PRIORITY_LABEL[p],
+  icon: <PriorityIcon priority={p} />,
+  hint: String(p),
+}));
+
+const LABEL_TINTS = ["#eb5757", "#f2994a", "#f2c94c", "#4cb782", "#26b5ce", "#5e6ad2", "#bb87fc", "#e57fbe"];
+
+function labelTint(label: string): string {
+  let h = 0;
+  for (const ch of label) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return LABEL_TINTS[h % LABEL_TINTS.length]!;
+}
+
+function timeAgo(ts: number): string {
+  const s = Math.max(1, Math.round((Date.now() - ts) / 1000));
+  if (s < 60) return "just now";
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}
 
 type ViewScope =
   | { kind: "team"; teamId: string; filter: "all" | "active" | "backlog" }
   | { kind: "cycle"; cycleId: string }
   | { kind: "project"; projectId: string };
+
+type Layout = "list" | "board";
+
+type PaletteAction =
+  | { type: "create" }
+  | { type: "layout"; layout: Layout }
+  | { type: "team"; teamId: string }
+  | { type: "project"; projectId: string }
+  | { type: "issue"; issueId: string };
+
+/* ─────────────────────────────── App ─────────────────────────────── */
 
 export function App() {
   const [userHandle] = useState(() => new URLSearchParams(window.location.search).get("user") ?? "jaap");
@@ -79,14 +186,7 @@ export function App() {
     };
   }, [store]);
 
-  if (!ready) {
-    return (
-      <div className="boot">
-        <span className="spinner" />
-        <span>Syncing Linear workspace…</span>
-      </div>
-    );
-  }
+  if (!ready) return <BootScreen label="Syncing workspace" />;
 
   return (
     <SyncbaseProvider store={store}>
@@ -96,45 +196,45 @@ export function App() {
 }
 
 const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) => {
-  const store = useSyncbase();
   const teams = useQuery((s) => s.all(Team));
   const cycles = useQuery((s) => s.all(Cycle));
   const projects = useQuery((s) => s.all(Project));
   const users = useQuery((s) => s.all(User));
 
   const [scope, setScope] = useState<ViewScope>({ kind: "team", teamId: "eng", filter: "all" });
-  const [layout, setLayout] = useState<"list" | "board">("list");
+  const [layout, setLayout] = useState<Layout>("list");
   const [search, setSearch] = useState("");
   const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
-  const [showCreate, setShowCreate] = useState(false);
+  const [createStatus, setCreateStatus] = useState<LinearStatus | null>(null);
   const [showPalette, setShowPalette] = useState(false);
-  const [online, setOnline] = useState(true);
 
   const currentUser = users.find((u) => u.handle === currentHandle) ?? users[0];
+  const openCreate = (status: LinearStatus = "todo") => setCreateStatus(status);
 
-  // Global Linear-style keyboard shortcuts: Cmd/Ctrl+K, C to create, Escape to close.
+  const goTo = (next: ViewScope) => {
+    setScope(next);
+    setSelectedIssueId(null);
+  };
+
+  // Linear-style shortcuts: ⌘K palette, C create, B toggle board, Esc close.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const inInput =
-        target?.tagName === "INPUT" ||
-        target?.tagName === "TEXTAREA" ||
-        target?.tagName === "SELECT";
+      const typing =
+        target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable === true;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShowPalette((v) => !v);
         return;
       }
-      if (e.key === "Escape") {
-        setShowPalette(false);
-        setShowCreate(false);
-        return;
-      }
-      if (!inInput && e.key.toLowerCase() === "c" && !e.metaKey && !e.ctrlKey) {
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector("[role=dialog]")) return;
+      if (e.key === "Escape") setSelectedIssueId(null);
+      if (e.key.toLowerCase() === "c") {
         e.preventDefault();
-        setShowCreate(true);
+        openCreate();
       }
-      if (!inInput && e.key.toLowerCase() === "b" && !e.metaKey && !e.ctrlKey) {
+      if (e.key.toLowerCase() === "b") {
         e.preventDefault();
         setLayout((l) => (l === "list" ? "board" : "list"));
       }
@@ -143,7 +243,220 @@ const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) 
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const toggleOnline = async () => {
+  const sidebar = (
+    <>
+      <SidebarHeader>
+        <Menu>
+          <MenuTrigger render={<button type="button" {...stylex.props(s.workspace)} />}>
+            <SyncbaseMark size={20} />
+            <span {...stylex.props(s.workspaceName)}>Syncbase</span>
+            <ChevronDown size={13} {...stylex.props(s.faint)} />
+          </MenuTrigger>
+          <MenuContent width={220}>
+            <MenuLabel>{currentUser?.name ?? currentHandle}</MenuLabel>
+            <MenuItem icon={<SquarePen size={14} />} shortcut="C" onClick={() => openCreate()}>
+              New issue
+            </MenuItem>
+            <MenuItem icon={<Search size={14} />} shortcut="⌘K" onClick={() => setShowPalette(true)}>
+              Command menu
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem
+              icon={<ArrowRight size={14} />}
+              onClick={() =>
+                window.open(`${window.location.pathname}?user=${currentHandle === "elena" ? "marcus" : "elena"}`, "_blank")
+              }
+            >
+              Open as another user
+            </MenuItem>
+          </MenuContent>
+        </Menu>
+        <div {...stylex.props(s.headerActions)}>
+          <Tooltip content="Search" shortcut="⌘K">
+            <Button variant="ghost" size="sm" iconOnly aria-label="Search" onClick={() => setShowPalette(true)}>
+              <Search size={15} strokeWidth={1.75} />
+            </Button>
+          </Tooltip>
+          <Tooltip content="New issue" shortcut="C">
+            <Button variant="secondary" size="sm" iconOnly aria-label="New issue" onClick={() => openCreate()}>
+              <SquarePen size={14} strokeWidth={1.75} />
+            </Button>
+          </Tooltip>
+        </div>
+      </SidebarHeader>
+
+      <SidebarBody>
+        <SidebarSection title="Your teams">
+          {teams.map((team) => {
+            const isTeam = scope.kind === "team" && scope.teamId === team.id;
+            return (
+              <div key={team.id} {...stylex.props(s.teamGroup)}>
+                <NavItem
+                  icon={<TeamBadge team={team} />}
+                  label={team.name}
+                  trailing={isTeam ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  onClick={() => goTo({ kind: "team", teamId: team.id, filter: "all" })}
+                />
+                {isTeam && (
+                  <>
+                    <NavItem
+                      indent={1}
+                      icon={<Layers size={14} strokeWidth={1.75} />}
+                      label="Issues"
+                      active={scope.filter === "all"}
+                      onClick={() => goTo({ kind: "team", teamId: team.id, filter: "all" })}
+                    />
+                    <NavItem
+                      indent={1}
+                      icon={<StatusIcon state="progress" size={13} />}
+                      label="Active"
+                      active={scope.filter === "active"}
+                      onClick={() => goTo({ kind: "team", teamId: team.id, filter: "active" })}
+                    />
+                    <NavItem
+                      indent={1}
+                      icon={<StatusIcon state="backlog" size={13} />}
+                      label="Backlog"
+                      active={scope.filter === "backlog"}
+                      onClick={() => goTo({ kind: "team", teamId: team.id, filter: "backlog" })}
+                    />
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </SidebarSection>
+
+        <SidebarSection title="Cycles">
+          {cycles.map((c) => (
+            <NavItem
+              key={c.id}
+              icon={<RefreshCcw size={14} strokeWidth={1.75} />}
+              label={c.name}
+              active={scope.kind === "cycle" && scope.cycleId === c.id}
+              trailing={c.active ? <Chip tone="accent">Current</Chip> : undefined}
+              onClick={() => goTo({ kind: "cycle", cycleId: c.id })}
+            />
+          ))}
+        </SidebarSection>
+
+        <SidebarSection title="Projects">
+          {projects.map((p) => (
+            <NavItem
+              key={p.id}
+              icon={<Box size={14} strokeWidth={1.75} {...stylex.props(dyn.fg(p.color))} />}
+              label={p.name}
+              active={scope.kind === "project" && scope.projectId === p.id}
+              onClick={() => goTo({ kind: "project", projectId: p.id })}
+            />
+          ))}
+        </SidebarSection>
+      </SidebarBody>
+
+      <SidebarFooter>
+        <SyncStatus />
+        <span {...stylex.props(s.grow)} />
+        {currentUser && (
+          <Tooltip content={`Signed in as @${currentUser.handle}`} side="top">
+            <span {...stylex.props(s.inlineFlex)}>
+              <Avatar name={currentUser.name} tint={currentUser.color} size={22} />
+            </span>
+          </Tooltip>
+        )}
+      </SidebarFooter>
+    </>
+  );
+
+  return (
+    <AppShell sidebar={sidebar}>
+      <PanelHeader>
+        <SidebarToggle />
+        <ScopeTitle scope={scope} teams={teams} cycles={cycles} projects={projects} />
+        <span {...stylex.props(s.grow)} />
+        <TextInput
+          appearance="field"
+          icon={<Search size={13} />}
+          placeholder="Filter"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          xstyle={s.filter}
+        />
+        <SegmentedControl
+          label="Layout"
+          value={layout}
+          onValueChange={setLayout}
+          options={[
+            { value: "list", icon: <List size={14} />, title: "List" },
+            { value: "board", icon: <Columns3 size={14} />, title: "Board" },
+          ]}
+        />
+      </PanelHeader>
+
+      <div {...stylex.props(s.stage, selectedIssueId !== null && s.stageWithDetail)}>
+        <Suspense fallback={<EmptyState title="Loading issues…" />}>
+          <IssuesView
+            scope={scope}
+            layout={layout}
+            search={search}
+            selectedIssueId={selectedIssueId}
+            onSelectIssue={setSelectedIssueId}
+            onCreate={openCreate}
+          />
+        </Suspense>
+        {selectedIssueId && (
+          <IssueDetail
+            issueId={selectedIssueId}
+            currentUserId={currentUser?.id ?? "u-jaap"}
+            onClose={() => setSelectedIssueId(null)}
+          />
+        )}
+      </div>
+
+      <Dialog open={createStatus !== null} onOpenChange={(open) => !open && setCreateStatus(null)}>
+        {createStatus !== null && (
+          <CreateIssueDialog
+            defaultTeamId={scope.kind === "team" ? scope.teamId : "eng"}
+            defaultStatus={createStatus}
+            teams={teams}
+            users={users}
+            projects={projects}
+            onCreated={(id) => {
+              setCreateStatus(null);
+              setSelectedIssueId(id);
+            }}
+          />
+        )}
+      </Dialog>
+
+      <Dialog open={showPalette} onOpenChange={setShowPalette}>
+        {showPalette && (
+          <CommandPalette
+            teams={teams}
+            projects={projects}
+            onRun={(action) => {
+              setShowPalette(false);
+              if (action.type === "create") openCreate();
+              if (action.type === "layout") setLayout(action.layout);
+              if (action.type === "team") goTo({ kind: "team", teamId: action.teamId, filter: "all" });
+              if (action.type === "project") goTo({ kind: "project", projectId: action.projectId });
+              if (action.type === "issue") setSelectedIssueId(action.issueId);
+            }}
+          />
+        )}
+      </Dialog>
+    </AppShell>
+  );
+});
+
+function TeamBadge({ team }: { team: Team }) {
+  return <span {...stylex.props(s.teamBadge, dyn.tintBg(team.color))}>{team.name[0]}</span>;
+}
+
+/** Connection pill in the sidebar footer; opens engine details. */
+const SyncStatus = observer(() => {
+  const store = useSyncbase();
+  const [online, setOnline] = useState(true);
+  const toggle = async () => {
     if (online) {
       store.disconnect();
       setOnline(false);
@@ -152,231 +465,41 @@ const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) 
       setOnline(true);
     }
   };
-
   return (
-    <div className="linear-shell">
-      <aside className="sidebar">
-        <div className="ws-header">
-          <div className="ws-logo">S</div>
-          <div className="ws-title">
-            <strong>Syncbase</strong>
-            <span className="ws-sub">Linear Clone</span>
-          </div>
-          <button
-            type="button"
-            className="icon-btn"
-            title="New issue (C)"
-            onClick={() => setShowCreate(true)}
-          >
-            ✎
-          </button>
+    <Popover>
+      <PopoverTrigger render={<button type="button" {...stylex.props(s.syncPill)} />}>
+        <Dot tint={online ? "#4cb782" : "#f2a65a"} size={7} />
+        {online ? "Synced" : "Offline"}
+      </PopoverTrigger>
+      <PopoverContent side="top" xstyle={s.syncPop}>
+        <div {...stylex.props(s.syncTitle)}>{online ? "Connected" : "Working offline"}</div>
+        <div {...stylex.props(s.syncDesc)}>
+          {online
+            ? "Changes stream to the sequencer and fan out to everyone in your teams."
+            : "Edits apply optimistically and replay on reconnect."}
         </div>
-
-        <button
-          type="button"
-          className="cmd-trigger"
-          onClick={() => setShowPalette(true)}
+        <div {...stylex.props(s.kv)}>
+          <span>Head sequence</span>
+          <span {...stylex.props(s.kvValue)}>#{store.headSeq}</span>
+          <span>Pending mutations</span>
+          <span {...stylex.props(s.kvValue)}>{store.pendingCount}</span>
+          <span>Local storage</span>
+          <span {...stylex.props(s.kvValue)}>{store.persistenceBackend}</span>
+        </div>
+        <Button
+          size="sm"
+          icon={online ? <WifiOff size={13} /> : <Wifi size={13} />}
+          onClick={() => void toggle()}
+          xstyle={s.fullWidth}
         >
-          <span>Search or jump…</span>
-          <kbd>⌘K</kbd>
-        </button>
-
-        <div className="nav-section">
-          <div className="nav-heading">Your Teams</div>
-          {teams.map((team) => {
-            const isSelected = scope.kind === "team" && scope.teamId === team.id;
-            return (
-              <div key={team.id} className="team-group">
-                <button
-                  type="button"
-                  className={`nav-item ${isSelected && scope.filter === "all" ? "active" : ""}`}
-                  onClick={() => {
-                    setScope({ kind: "team", teamId: team.id, filter: "all" });
-                    setSelectedIssueId(null);
-                  }}
-                >
-                  <span className="team-icon" style={{ color: team.color }}>
-                    {team.icon}
-                  </span>
-                  <span className="nav-label">{team.name}</span>
-                  <span className="nav-key">{team.key}</span>
-                </button>
-                {isSelected && (
-                  <div className="sub-nav">
-                    <button
-                      type="button"
-                      className={`sub-item ${scope.filter === "active" ? "active" : ""}`}
-                      onClick={() => setScope({ kind: "team", teamId: team.id, filter: "active" })}
-                    >
-                      Active
-                    </button>
-                    <button
-                      type="button"
-                      className={`sub-item ${scope.filter === "backlog" ? "active" : ""}`}
-                      onClick={() => setScope({ kind: "team", teamId: team.id, filter: "backlog" })}
-                    >
-                      Backlog
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        <div className="nav-section">
-          <div className="nav-heading">Cycles</div>
-          {cycles.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              className={`nav-item ${scope.kind === "cycle" && scope.cycleId === c.id ? "active" : ""}`}
-              onClick={() => {
-                setScope({ kind: "cycle", cycleId: c.id });
-                setSelectedIssueId(null);
-              }}
-            >
-              <span className="cycle-dot" data-active={c.active} />
-              <span className="nav-label">{c.name}</span>
-              <span className="nav-key">{c.active ? "Active" : ""}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="nav-section">
-          <div className="nav-heading">Projects</div>
-          {projects.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              className={`nav-item ${scope.kind === "project" && scope.projectId === p.id ? "active" : ""}`}
-              onClick={() => {
-                setScope({ kind: "project", projectId: p.id });
-                setSelectedIssueId(null);
-              }}
-            >
-              <span className="proj-dot" style={{ background: p.color }} />
-              <span className="nav-label">{p.name}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="sidebar-footer">
-          <button
-            type="button"
-            className={`sync-pill ${online ? "online" : "offline"}`}
-            onClick={() => void toggleOnline()}
-          >
-            <span className="dot" />
-            {online ? `Synced · #${store.headSeq}` : "Offline · optimistic"}
-          </button>
-          <span className="user-tag">@{currentUser?.handle ?? currentHandle}</span>
-        </div>
-      </aside>
-
-      <main className="content">
-        <header className="view-bar">
-          <ScopeHeader scope={scope} teams={teams} cycles={cycles} projects={projects} />
-          <div className="view-controls">
-            <input
-              className="filter-input"
-              placeholder="Filter issues…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <div className="segmented">
-              <button
-                type="button"
-                className={layout === "list" ? "active" : ""}
-                onClick={() => setLayout("list")}
-              >
-                List
-              </button>
-              <button
-                type="button"
-                className={layout === "board" ? "active" : ""}
-                onClick={() => setLayout("board")}
-              >
-                Board
-              </button>
-            </div>
-            <button
-              type="button"
-              className="primary-btn"
-              onClick={() => setShowCreate(true)}
-            >
-              + Issue
-            </button>
-          </div>
-        </header>
-
-        <div className={`workspace-stage ${selectedIssueId ? "with-detail" : ""}`}>
-          <Suspense
-            fallback={
-              <div className="loading-pane">
-                Hydrating partial slice from R2 segments…
-              </div>
-            }
-          >
-            <IssuesView
-              scope={scope}
-              layout={layout}
-              search={search}
-              selectedIssueId={selectedIssueId}
-              onSelectIssue={setSelectedIssueId}
-            />
-          </Suspense>
-
-          {selectedIssueId && (
-            <IssueDetailPanel
-              issueId={selectedIssueId}
-              currentUserId={currentUser?.id ?? "u-jaap"}
-              onClose={() => setSelectedIssueId(null)}
-            />
-          )}
-        </div>
-      </main>
-
-      {showCreate && (
-        <CreateIssueModal
-          defaultTeamId={scope.kind === "team" ? scope.teamId : "eng"}
-          teams={teams}
-          users={users}
-          projects={projects}
-          onClose={() => setShowCreate(false)}
-          onCreated={(id) => {
-            setShowCreate(false);
-            setSelectedIssueId(id);
-          }}
-        />
-      )}
-
-      {showPalette && (
-        <CommandPalette
-          teams={teams}
-          projects={projects}
-          onClose={() => setShowPalette(false)}
-          onRun={(action) => {
-            setShowPalette(false);
-            if (action.type === "create") setShowCreate(true);
-            if (action.type === "board") setLayout("board");
-            if (action.type === "list") setLayout("list");
-            if (action.type === "team") {
-              setScope({ kind: "team", teamId: action.teamId, filter: "all" });
-              setSelectedIssueId(null);
-            }
-            if (action.type === "project") {
-              setScope({ kind: "project", projectId: action.projectId });
-              setSelectedIssueId(null);
-            }
-          }}
-        />
-      )}
-    </div>
+          {online ? "Go offline" : "Reconnect"}
+        </Button>
+      </PopoverContent>
+    </Popover>
   );
 });
 
-function ScopeHeader({
+function ScopeTitle({
   scope,
   teams,
   cycles,
@@ -387,34 +510,36 @@ function ScopeHeader({
   cycles: Cycle[];
   projects: Project[];
 }) {
+  let icon: React.ReactNode = null;
+  let parent: string | null = null;
+  let title = "";
   if (scope.kind === "team") {
-    const t = teams.find((x) => x.id === scope.teamId);
-    return (
-      <div className="scope-title">
-        <span style={{ color: t?.color }}>{t?.icon}</span>
-        <h1>{t?.name ?? "Team"}</h1>
-        {scope.filter !== "all" && <span className="scope-chip">{scope.filter}</span>}
-      </div>
-    );
+    const team = teams.find((t) => t.id === scope.teamId);
+    icon = team ? <TeamBadge team={team} /> : null;
+    parent = team?.name ?? "Team";
+    title = scope.filter === "all" ? "All issues" : scope.filter === "active" ? "Active" : "Backlog";
+  } else if (scope.kind === "cycle") {
+    const cycle = cycles.find((c) => c.id === scope.cycleId);
+    icon = <RefreshCcw size={14} strokeWidth={1.75} />;
+    parent = "Cycles";
+    title = cycle ? `${cycle.name} · ${cycle.rangeLabel}` : "Cycle";
+  } else {
+    const project = projects.find((p) => p.id === scope.projectId);
+    icon = <Box size={14} strokeWidth={1.75} {...stylex.props(dyn.fg(project?.color ?? "#888"))} />;
+    parent = "Projects";
+    title = project?.name ?? "Project";
   }
-  if (scope.kind === "cycle") {
-    const c = cycles.find((x) => x.id === scope.cycleId);
-    return (
-      <div className="scope-title">
-        <h1>{c?.name ?? "Cycle"}</h1>
-        <span className="scope-chip">{c?.rangeLabel}</span>
-      </div>
-    );
-  }
-  const p = projects.find((x) => x.id === scope.projectId);
   return (
-    <div className="scope-title">
-      <span className="proj-dot" style={{ background: p?.color }} />
-      <h1>{p?.name ?? "Project"}</h1>
-      <span className="scope-chip">{p?.targetDate}</span>
+    <div {...stylex.props(s.crumbs)}>
+      <span {...stylex.props(s.crumbIcon)}>{icon}</span>
+      <span {...stylex.props(s.crumbParent)}>{parent}</span>
+      <ChevronRight size={13} {...stylex.props(s.faint)} />
+      <span {...stylex.props(s.crumbTitle)}>{title}</span>
     </div>
   );
 }
+
+/* ─────────────────────────── Issue views ─────────────────────────── */
 
 function IssuesView({
   scope,
@@ -422,12 +547,14 @@ function IssuesView({
   search,
   selectedIssueId,
   onSelectIssue,
+  onCreate,
 }: {
   scope: ViewScope;
-  layout: "list" | "board";
+  layout: Layout;
   search: string;
   selectedIssueId: string | null;
   onSelectIssue: (id: string) => void;
+  onCreate: (status: LinearStatus) => void;
 }) {
   const store = useSyncbase();
   const collection =
@@ -445,29 +572,46 @@ function IssuesView({
       if (scope.kind === "team" && scope.filter === "active") {
         if (i.status === "backlog" || i.status === "done" || i.status === "canceled") return false;
       }
-      if (scope.kind === "team" && scope.filter === "backlog" && i.status !== "backlog") {
-        return false;
-      }
-      if (q && !i.title.toLowerCase().includes(q) && !i.identifier.toLowerCase().includes(q)) {
-        return false;
-      }
+      if (scope.kind === "team" && scope.filter === "backlog" && i.status !== "backlog") return false;
+      if (q && !i.title.toLowerCase().includes(q) && !i.identifier.toLowerCase().includes(q)) return false;
       return true;
     })
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
+  if (filtered.length === 0) {
+    return (
+      <EmptyState
+        icon={<Layers size={28} strokeWidth={1.25} />}
+        title={q ? "No matching issues" : "No issues here yet"}
+        description={q ? `Nothing matches “${search}”.` : "Issues you create sync instantly to every teammate."}
+        action={
+          !q && (
+            <Button size="sm" icon={<Plus size={14} />} onClick={() => onCreate("todo")}>
+              New issue
+            </Button>
+          )
+        }
+      />
+    );
+  }
+
   if (layout === "board") {
     return (
-      <div className="board-view">
+      <div {...stylex.props(s.board)}>
         {STATUSES.map((col) => {
           const items = filtered.filter((i) => i.status === col.key);
           return (
-            <div key={col.key} className="board-col">
-              <div className="board-col-header">
-                <span style={{ color: col.color }}>{col.icon}</span>
-                <span>{col.label}</span>
-                <span className="col-count">{items.length}</span>
-              </div>
-              <div className="board-col-body">
+            <section key={col.key} {...stylex.props(s.column)}>
+              <header {...stylex.props(s.columnHeader)}>
+                <StatusIcon state={col.glyph} />
+                <span {...stylex.props(s.groupLabel)}>{col.label}</span>
+                <span {...stylex.props(s.count)}>{items.length}</span>
+                <span {...stylex.props(s.grow)} />
+                <Button variant="ghost" size="sm" iconOnly aria-label={`New ${col.label} issue`} onClick={() => onCreate(col.key)}>
+                  <Plus size={14} />
+                </Button>
+              </header>
+              <div {...stylex.props(s.columnBody)}>
                 {items.map((issue) => (
                   <BoardCard
                     key={issue.id}
@@ -477,7 +621,7 @@ function IssuesView({
                   />
                 ))}
               </div>
-            </div>
+            </section>
           );
         })}
       </div>
@@ -485,80 +629,96 @@ function IssuesView({
   }
 
   return (
-    <div className="list-view">
+    <ScrollArea xstyle={s.listScroll}>
       {STATUSES.map((group) => {
         const items = filtered.filter((i) => i.status === group.key);
         if (items.length === 0) return null;
         return (
-          <div key={group.key} className="status-group">
-            <div className="group-header">
-              <span style={{ color: group.color }}>{group.icon}</span>
-              <span>{group.label}</span>
-              <span className="col-count">{items.length}</span>
-            </div>
+          <section key={group.key}>
+            <header {...stylex.props(s.groupHeader)}>
+              <StatusIcon state={group.glyph} />
+              <span {...stylex.props(s.groupLabel)}>{group.label}</span>
+              <span {...stylex.props(s.count)}>{items.length}</span>
+              <span {...stylex.props(s.grow)} />
+              <Button variant="ghost" size="sm" iconOnly aria-label={`New ${group.label} issue`} onClick={() => onCreate(group.key)}>
+                <Plus size={14} />
+              </Button>
+            </header>
             {items.map((issue) => (
-              <IssueListRow
+              <IssueRow
                 key={issue.id}
                 issue={issue}
                 selected={selectedIssueId === issue.id}
                 onSelect={() => onSelectIssue(issue.id)}
               />
             ))}
-          </div>
+          </section>
         );
       })}
-      {filtered.length === 0 && <div className="loading-pane">No matching issues</div>}
-    </div>
+    </ScrollArea>
   );
 }
 
-const IssueListRow = observer(
+function useIssueActions(issue: Issue) {
+  const store = useSyncbase();
+  return {
+    setStatus: (status: LinearStatus) => void store.runCommand(moveIssueStatus, issue, { status }),
+    setPriority: (priority: LinearPriority) => {
+      issue.priority = priority;
+      void issue.save();
+    },
+    setAssignee: (assigneeId: string) => {
+      issue.assigneeId = assigneeId;
+      void issue.save();
+    },
+  };
+}
+
+const IssueRow = observer(
   ({ issue, selected, onSelect }: { issue: Issue; selected: boolean; onSelect: () => void }) => {
-    const store = useSyncbase();
-    const prio = PRIORITIES[issue.priority] ?? PRIORITIES[0];
-    const st = STATUSES.find((s) => s.key === issue.status) ?? STATUSES[2]!;
+    const actions = useIssueActions(issue);
     const assignee = issue.assignee;
-
-    const cycleStatus = async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      const idx = STATUSES.findIndex((s) => s.key === issue.status);
-      const next = STATUSES[(idx + 1) % STATUSES.length]!.key;
-      await store.runCommand(moveIssueStatus, issue, { status: next });
-    };
-
     return (
-      <div className={`issue-row ${selected ? "selected" : ""}`} onClick={onSelect}>
-        <span className="prio-icon" style={{ color: prio.color }} title={prio.label}>
-          {prio.icon}
-        </span>
-        <span className="id-col">{issue.identifier}</span>
-        <button
-          type="button"
-          className="status-icon-btn"
-          style={{ color: st.color }}
-          title={`Status: ${st.label} (click to advance)`}
-          onClick={(e) => void cycleStatus(e)}
-        >
-          {st.icon}
-        </button>
-        <span className="title-col">{issue.title}</span>
-        <div className="labels-col">
-          {(issue.labels ?? []).slice(0, 2).map((lbl) => (
-            <span key={lbl} className="label-chip">
-              {lbl}
-            </span>
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={onSelect}
+        onKeyDown={(e) => e.key === "Enter" && onSelect()}
+        {...stylex.props(s.row, selected && s.rowSelected)}
+      >
+        <Select
+          appearance="icon"
+          hideLabel
+          label="Priority"
+          value={issue.priority}
+          onValueChange={actions.setPriority}
+          options={PRIORITY_OPTIONS}
+          width={200}
+        />
+        <span {...stylex.props(s.identifier, s.hideOnMobile)}>{issue.identifier}</span>
+        <Select
+          appearance="icon"
+          hideLabel
+          label="Status"
+          value={issue.status}
+          onValueChange={actions.setStatus}
+          options={STATUS_OPTIONS}
+          width={200}
+        />
+        <span {...stylex.props(s.rowTitle)}>{issue.title}</span>
+        <span {...stylex.props(s.rowMeta)}>
+          {(issue.labels ?? []).slice(0, 2).map((label) => (
+            <Chip key={label} dot={labelTint(label)} xstyle={s.hideOnMobile}>
+              {label}
+            </Chip>
           ))}
-        </div>
-        {issue.estimate > 0 && <span className="est-pill">{issue.estimate}pt</span>}
-        {assignee && (
-          <span
-            className="avatar-dot"
-            style={{ background: assignee.color }}
-            title={assignee.name}
-          >
-            {assignee.name[0]}
-          </span>
-        )}
+          {issue.estimate > 0 && <span {...stylex.props(s.estimate)}>{issue.estimate}</span>}
+          {assignee ? (
+            <Avatar name={assignee.name} tint={assignee.color} size={20} />
+          ) : (
+            <span {...stylex.props(s.avatarEmpty)} />
+          )}
+        </span>
       </div>
     );
   },
@@ -566,302 +726,309 @@ const IssueListRow = observer(
 
 const BoardCard = observer(
   ({ issue, selected, onSelect }: { issue: Issue; selected: boolean; onSelect: () => void }) => {
-    const store = useSyncbase();
-    const prio = PRIORITIES[issue.priority] ?? PRIORITIES[0];
+    const actions = useIssueActions(issue);
     const assignee = issue.assignee;
-
-    const advance = async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      const idx = STATUSES.findIndex((s) => s.key === issue.status);
-      const next = STATUSES[(idx + 1) % STATUSES.length]!.key;
-      await store.runCommand(moveIssueStatus, issue, { status: next });
-    };
-
     return (
-      <div className={`board-card ${selected ? "selected" : ""}`} onClick={onSelect}>
-        <div className="board-card-top">
-          <span className="id-col">{issue.identifier}</span>
-          {assignee && (
-            <span className="avatar-dot" style={{ background: assignee.color }}>
-              {assignee.name[0]}
-            </span>
-          )}
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={onSelect}
+        onKeyDown={(e) => e.key === "Enter" && onSelect()}
+        {...stylex.props(s.card, selected && s.cardSelected)}
+      >
+        <div {...stylex.props(s.cardTop)}>
+          <span {...stylex.props(s.identifier)}>{issue.identifier}</span>
+          {assignee && <Avatar name={assignee.name} tint={assignee.color} size={18} />}
         </div>
-        <div className="board-card-title">{issue.title}</div>
-        <div className="board-card-foot">
-          <span className="prio-icon" style={{ color: prio.color }}>
-            {prio.icon} {prio.label}
-          </span>
-          <button
-            type="button"
-            className="mini-move-btn"
-            onClick={(e) => void advance(e)}
-            title="Move to next column"
-          >
-            →
-          </button>
+        <div {...stylex.props(s.cardTitle)}>
+          <StatusIcon state={statusMeta(issue.status).glyph} />
+          <span>{issue.title}</span>
+        </div>
+        <div {...stylex.props(s.cardFoot)}>
+          <Select
+            appearance="pill"
+            hideLabel
+            label="Priority"
+            value={issue.priority}
+            onValueChange={actions.setPriority}
+            options={PRIORITY_OPTIONS}
+            width={200}
+            xstyle={s.cardPrio}
+          />
+          {(issue.labels ?? []).slice(0, 2).map((label) => (
+            <Chip key={label} dot={labelTint(label)}>
+              {label}
+            </Chip>
+          ))}
+          {issue.estimate > 0 && <span {...stylex.props(s.estimate)}>{issue.estimate}</span>}
         </div>
       </div>
     );
   },
 );
 
-const IssueDetailPanel = observer(
+/* ─────────────────────────── Issue detail ────────────────────────── */
+
+const IssueDetail = observer(
+  ({ issueId, currentUserId, onClose }: { issueId: string; currentUserId: string; onClose: () => void }) => {
+    const store = useSyncbase();
+    const issue = store.get(Issue, issueId);
+    const users = useQuery((st) => st.all(User));
+
+    if (!issue) {
+      return (
+        <aside {...stylex.props(s.detail)}>
+          <EmptyState title="Issue not found" />
+        </aside>
+      );
+    }
+    return <IssueDetailBody issue={issue} users={users} currentUserId={currentUserId} onClose={onClose} />;
+  },
+);
+
+const IssueDetailBody = observer(
   ({
-    issueId,
+    issue,
+    users,
     currentUserId,
     onClose,
   }: {
-    issueId: string;
+    issue: Issue;
+    users: User[];
     currentUserId: string;
     onClose: () => void;
   }) => {
     const store = useSyncbase();
-    const issue = store.get(Issue, issueId);
-    const users = useQuery((s) => s.all(User));
-
-    if (!issue) {
-      return (
-        <aside className="detail-drawer">
-          <div className="loading-pane">Issue not found</div>
-        </aside>
-      );
-    }
+    const actions = useIssueActions(issue);
+    const assigneeOptions: SelectOption<string>[] = [
+      { value: "", label: "Unassigned", icon: <span {...stylex.props(s.avatarEmpty)} /> },
+      ...users.map((u) => ({ value: u.id, label: u.name, icon: <Avatar name={u.name} tint={u.color} size={16} /> })),
+    ];
 
     return (
-      <aside className="detail-drawer">
-        <div className="detail-top">
-          <span className="id-col">{issue.identifier}</span>
-          <button type="button" className="icon-btn" onClick={onClose}>
-            ✕
-          </button>
-        </div>
+      <aside {...stylex.props(s.detail)}>
+        <header {...stylex.props(s.detailHeader)}>
+          {issue.team && <TeamBadge team={issue.team} />}
+          <span {...stylex.props(s.crumbParent)}>{issue.team?.name}</span>
+          <ChevronRight size={13} {...stylex.props(s.faint)} />
+          <span {...stylex.props(s.crumbTitle)}>{issue.identifier}</span>
+          <span {...stylex.props(s.grow)} />
+          <Tooltip content="Close" shortcut="Esc">
+            <Button variant="ghost" size="sm" iconOnly aria-label="Close" onClick={onClose}>
+              <X size={15} />
+            </Button>
+          </Tooltip>
+        </header>
 
-        <input
-          className="detail-title"
-          value={issue.title}
-          onChange={(e) => {
-            issue.title = e.target.value;
-          }}
-          onBlur={() => {
-            if (issue.isDirty) void issue.save();
-          }}
-        />
+        <ScrollArea xstyle={s.detailScroll}>
+          <div {...stylex.props(s.detailBody)}>
+            <TextArea
+              rows={1}
+              aria-label="Title"
+              xstyle={s.detailTitle}
+              value={issue.title}
+              onChange={(e) => {
+                issue.title = e.target.value;
+              }}
+              onBlur={() => {
+                if (issue.isDirty) void issue.save();
+              }}
+            />
 
-        <div className="props-grid">
-          <label>
-            Status
-            <select
-              value={issue.status}
-              onChange={(e) =>
-                void store.runCommand(moveIssueStatus, issue, {
-                  status: e.target.value as LinearStatus,
-                })
-              }
-            >
-              {STATUSES.map((s) => (
-                <option key={s.key} value={s.key}>
-                  {s.label}
-                </option>
+            <div {...stylex.props(s.props)}>
+              <Select label="Status" appearance="pill" value={issue.status} onValueChange={actions.setStatus} options={STATUS_OPTIONS} width={200} />
+              <Select label="Priority" appearance="pill" value={issue.priority} onValueChange={actions.setPriority} options={PRIORITY_OPTIONS} width={200} />
+              <Select label="Assignee" appearance="pill" value={issue.assigneeId} onValueChange={actions.setAssignee} options={assigneeOptions} width={200} />
+              <div {...stylex.props(s.stepper)}>
+                <button
+                  type="button"
+                  aria-label="Decrease estimate"
+                  {...stylex.props(s.stepperBtn)}
+                  onClick={() => void store.runCommand(bumpEstimate, issue, { delta: -1 })}
+                >
+                  <Minus size={12} />
+                </button>
+                <span {...stylex.props(s.stepperValue)}>{issue.estimate} pts</span>
+                <button
+                  type="button"
+                  aria-label="Increase estimate"
+                  {...stylex.props(s.stepperBtn)}
+                  onClick={() => void store.runCommand(bumpEstimate, issue, { delta: 1 })}
+                >
+                  <Plus size={12} />
+                </button>
+              </div>
+              {(issue.labels ?? []).map((label) => (
+                <Chip key={label} dot={labelTint(label)} xstyle={s.propChip}>
+                  {label}
+                </Chip>
               ))}
-            </select>
-          </label>
-          <label>
-            Priority
-            <select
-              value={issue.priority}
-              onChange={(e) => {
-                issue.priority = Number(e.target.value) as LinearPriority;
-                void issue.save();
-              }}
-            >
-              {([0, 1, 2, 3, 4] as LinearPriority[]).map((p) => (
-                <option key={p} value={p}>
-                  {PRIORITIES[p].label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Assignee
-            <select
-              value={issue.assigneeId}
-              onChange={(e) => {
-                issue.assigneeId = e.target.value;
-                void issue.save();
-              }}
-            >
-              <option value="">Unassigned</option>
-              {users.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Estimate
-            <div className="est-stepper">
-              <button
-                type="button"
-                onClick={() => void store.runCommand(bumpEstimate, issue, { delta: -1 })}
-              >
-                −
-              </button>
-              <span>{issue.estimate} pt</span>
-              <button
-                type="button"
-                onClick={() => void store.runCommand(bumpEstimate, issue, { delta: 1 })}
-              >
-                +
-              </button>
             </div>
-          </label>
-        </div>
 
-        <CollaborativeSpec issue={issue} />
+            <CollaborativeDescription issue={issue} />
 
-        <Suspense fallback={<div className="loading-pane">Loading comments…</div>}>
-          <CommentsSection issue={issue} currentUserId={currentUserId} />
-        </Suspense>
+            <Suspense fallback={<div {...stylex.props(s.muted)}>Loading activity…</div>}>
+              <Activity issue={issue} currentUserId={currentUserId} />
+            </Suspense>
+          </div>
+        </ScrollArea>
       </aside>
     );
   },
 );
 
-const CollaborativeSpec = observer(({ issue }: { issue: Issue }) => {
+const CollaborativeDescription = observer(({ issue }: { issue: Issue }) => {
   const store = useSyncbase();
   const { doc } = useCrdt<Y.Doc>(issue, "description");
   const { peers, setAwareness } = useAwareness(`linear-doc:${issue.id}`);
   const yText = doc.getText("content");
-  const text = yText.toString();
+  const value = yText.toString();
 
   const updateText = (next: string) => {
     const cur = yText.toString();
     if (cur === next) return;
-    let s = 0;
-    while (s < cur.length && s < next.length && cur[s] === next[s]) s++;
-    let eOld = cur.length;
-    let eNew = next.length;
-    while (eOld > s && eNew > s && cur[eOld - 1] === next[eNew - 1]) {
-      eOld--;
-      eNew--;
+    let start = 0;
+    while (start < cur.length && start < next.length && cur[start] === next[start]) start++;
+    let endOld = cur.length;
+    let endNew = next.length;
+    while (endOld > start && endNew > start && cur[endOld - 1] === next[endNew - 1]) {
+      endOld--;
+      endNew--;
     }
     doc.transact(() => {
-      if (eOld > s) yText.delete(s, eOld - s);
-      if (eNew > s) yText.insert(s, next.slice(s, eNew));
+      if (endOld > start) yText.delete(start, endOld - start);
+      if (endNew > start) yText.insert(start, next.slice(start, endNew));
     });
   };
 
-  const otherPeers = peers.filter((p) => p.clientId !== store.clientId);
+  const others = peers.filter((p) => p.clientId !== store.clientId);
 
   return (
-    <div className="spec-box">
-      <div className="spec-head">
-        <span>Description (Yjs CRDT)</span>
-        {otherPeers.length > 0 && (
-          <span className="presence-chip">
-            {otherPeers.map((p) => p.userId).join(", ")} editing
-          </span>
-        )}
-      </div>
-      <textarea
-        className="spec-editor"
-        rows={6}
-        value={text}
+    <section {...stylex.props(s.description)}>
+      <TextArea
+        aria-label="Description"
+        value={value}
         onChange={(e) => {
           updateText(e.target.value);
           setAwareness(new TextEncoder().encode(JSON.stringify({ pos: e.target.selectionStart })));
         }}
         placeholder="Add description…"
+        xstyle={s.descriptionInput}
       />
-    </div>
+      {others.length > 0 && (
+        <div {...stylex.props(s.presence)}>
+          {others.map((p) => (
+            <Avatar key={p.clientId} name={p.userId} size={16} tint="#4cb782" />
+          ))}
+          <span>{others.map((p) => p.userId).join(", ")} editing</span>
+        </div>
+      )}
+    </section>
   );
 });
 
-function CommentsSection({ issue, currentUserId }: { issue: Issue; currentUserId: string }) {
+function Activity({ issue, currentUserId }: { issue: Issue; currentUserId: string }) {
   const store = useSyncbase();
   const comments = useCollection(issue.comments);
   const [body, setBody] = useState("");
 
-  const addComment = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submit = async () => {
     const trimmed = body.trim();
     if (!trimmed) return;
     setBody("");
-    const c = store.create(Comment, {
+    const comment = store.create(Comment, {
       issueId: issue.id,
       teamId: issue.teamId,
       authorId: currentUserId,
       body: trimmed,
       createdAt: Date.now(),
     });
-    await c.save();
+    await comment.save();
   };
 
+  const ordered = comments.slice().sort((a, b) => a.createdAt - b.createdAt);
+
   return (
-    <div className="comments-box">
-      <div className="spec-head">
-        <span>Activity ({comments.length})</span>
-      </div>
-      <div className="comment-list">
-        {comments
-          .slice()
-          .sort((a, b) => a.createdAt - b.createdAt)
-          .map((c) => (
-            <div key={c.id} className="comment-item">
-              <div className="comment-author">{c.author?.name ?? "Teammate"}</div>
-              <div className="comment-body">{c.body}</div>
+    <section {...stylex.props(s.activity)}>
+      <div {...stylex.props(s.activityTitle)}>Activity</div>
+      {ordered.map((c) => (
+        <div key={c.id} {...stylex.props(s.comment)}>
+          <Avatar name={c.author?.name ?? "Teammate"} tint={c.author?.color} size={20} />
+          <div {...stylex.props(s.commentMain)}>
+            <div {...stylex.props(s.commentMeta)}>
+              <span {...stylex.props(s.commentAuthor)}>{c.author?.name ?? "Teammate"}</span>
+              <span>{timeAgo(c.createdAt)}</span>
             </div>
-          ))}
-      </div>
-      <form className="comment-form" onSubmit={(e) => void addComment(e)}>
-        <input
+            <div {...stylex.props(s.commentBody)}>{c.body}</div>
+          </div>
+        </div>
+      ))}
+      <form
+        {...stylex.props(s.composer)}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <TextArea
+          rows={2}
           placeholder="Leave a comment…"
           value={body}
           onChange={(e) => setBody(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              void submit();
+            }
+          }}
         />
-        <button type="submit">Post</button>
+        <div {...stylex.props(s.composerFoot)}>
+          <Button type="submit" size="sm" disabled={!body.trim()}>
+            Comment
+          </Button>
+        </div>
       </form>
-    </div>
+    </section>
   );
 }
 
-function CreateIssueModal({
+/* ───────────────────────────── Dialogs ───────────────────────────── */
+
+function CreateIssueDialog({
   defaultTeamId,
+  defaultStatus,
   teams,
   users,
   projects,
-  onClose,
   onCreated,
 }: {
   defaultTeamId: string;
+  defaultStatus: LinearStatus;
   teams: Team[];
   users: User[];
   projects: Project[];
-  onClose: () => void;
   onCreated: (id: string) => void;
 }) {
   const store = useSyncbase();
   const [title, setTitle] = useState("");
   const [teamId, setTeamId] = useState(defaultTeamId);
-  const [priority, setPriority] = useState<LinearPriority>(2);
-  const [assigneeId, setAssigneeId] = useState(users[0]?.id ?? "");
-  const [projectId, setProjectId] = useState(projects[0]?.id ?? "");
+  const [status, setStatus] = useState<LinearStatus>(defaultStatus);
+  const [priority, setPriority] = useState<LinearPriority>(0);
+  const [assigneeId, setAssigneeId] = useState("");
+  const [projectId, setProjectId] = useState("");
+  const team = teams.find((t) => t.id === teamId);
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submit = async () => {
     if (!title.trim()) return;
-    const team = teams.find((t) => t.id === teamId);
     const num = 110 + Math.floor(Math.random() * 80);
     const issue = store.create(Issue, {
       identifier: `${team?.key ?? "ISS"}-${num}`,
       title: title.trim(),
-      status: "todo",
+      status,
       priority,
-      estimate: 3,
+      estimate: 0,
       sortOrder: Date.now() % 10000,
-      labels: ["new"],
+      labels: [],
       teamId,
       assigneeId,
       projectId,
@@ -871,123 +1038,575 @@ function CreateIssueModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={(e) => void submit(e)}>
-        <div className="modal-head">
-          <strong>New issue</strong>
-          <button type="button" className="icon-btn" onClick={onClose}>
-            ✕
-          </button>
+    <DialogContent placement="top" width={640}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            void submit();
+          }
+        }}
+      >
+        <div {...stylex.props(s.createHead)}>
+          <Select
+            label="Team"
+            appearance="pill"
+            value={teamId}
+            onValueChange={setTeamId}
+            options={teams.map((t) => ({ value: t.id, label: t.key, icon: <TeamBadge team={t} /> }))}
+            width={200}
+          />
+          <ChevronRight size={13} {...stylex.props(s.faint)} />
+          <DialogTitle xstyle={s.createTitle}>New issue</DialogTitle>
         </div>
-        <input
-          autoFocus
-          className="modal-title-input"
-          placeholder="Issue title"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-        />
-        <div className="modal-row">
-          <select value={teamId} onChange={(e) => setTeamId(e.target.value)}>
-            {teams.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
-              </option>
-            ))}
-          </select>
-          <select
-            value={priority}
-            onChange={(e) => setPriority(Number(e.target.value) as LinearPriority)}
-          >
-            {([0, 1, 2, 3, 4] as LinearPriority[]).map((p) => (
-              <option key={p} value={p}>
-                {PRIORITIES[p].label}
-              </option>
-            ))}
-          </select>
-          <select value={assigneeId} onChange={(e) => setAssigneeId(e.target.value)}>
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.name}
-              </option>
-            ))}
-          </select>
-          <select value={projectId} onChange={(e) => setProjectId(e.target.value)}>
-            <option value="">No project</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+        <div {...stylex.props(s.createBody)}>
+          <TextInput
+            autoFocus
+            appearance="title"
+            placeholder="Issue title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            xstyle={s.createTitleInput}
+          />
+          <TextArea rows={3} placeholder="Add description…" />
         </div>
-        <div className="modal-foot">
-          <button type="submit" className="primary-btn">
+        <div {...stylex.props(s.createProps)}>
+          <Select label="Status" appearance="pill" value={status} onValueChange={setStatus} options={STATUS_OPTIONS} width={200} />
+          <Select label="Priority" appearance="pill" value={priority} onValueChange={setPriority} options={PRIORITY_OPTIONS} width={200} />
+          <Select
+            label="Assignee"
+            appearance="pill"
+            value={assigneeId}
+            onValueChange={setAssigneeId}
+            options={[
+              { value: "", label: "Assignee", icon: <span {...stylex.props(s.avatarEmpty)} /> },
+              ...users.map((u) => ({ value: u.id, label: u.name, icon: <Avatar name={u.name} tint={u.color} size={16} /> })),
+            ]}
+            width={200}
+          />
+          <Select
+            label="Project"
+            appearance="pill"
+            value={projectId}
+            onValueChange={setProjectId}
+            options={[
+              { value: "", label: "Project", icon: <Box size={14} strokeWidth={1.75} /> },
+              ...projects.map((p) => ({
+                value: p.id,
+                label: p.name,
+                icon: <Box size={14} strokeWidth={1.75} {...stylex.props(dyn.fg(p.color))} />,
+              })),
+            ]}
+            width={220}
+          />
+        </div>
+        <footer {...stylex.props(s.createFoot)}>
+          <span {...stylex.props(s.hint)}>
+            <Kbd>⌘</Kbd>
+            <Kbd>↵</Kbd> to create
+          </span>
+          <Button type="submit" variant="primary" disabled={!title.trim()}>
             Create issue
-          </button>
-        </div>
+          </Button>
+        </footer>
       </form>
-    </div>
+    </DialogContent>
   );
+}
+
+interface PaletteEntry {
+  id: string;
+  label: string;
+  icon: React.ReactNode;
+  shortcut?: string;
+  action: PaletteAction;
+}
+
+interface PaletteGroup {
+  value: string;
+  items: PaletteEntry[];
 }
 
 function CommandPalette({
   teams,
   projects,
-  onClose,
   onRun,
 }: {
   teams: Team[];
   projects: Project[];
-  onClose: () => void;
-  onRun: (
-    action:
-      | { type: "create" }
-      | { type: "board" }
-      | { type: "list" }
-      | { type: "team"; teamId: string }
-      | { type: "project"; projectId: string },
-  ) => void;
+  onRun: (action: PaletteAction) => void;
 }) {
-  const [query, setQuery] = useState("");
-  const entries = [
-    { label: "Create new issue", shortcut: "C", action: { type: "create" as const } },
-    { label: "Switch to Kanban board", shortcut: "B", action: { type: "board" as const } },
-    { label: "Switch to List view", shortcut: "B", action: { type: "list" as const } },
-    ...teams.map((t) => ({
-      label: `Go to team: ${t.name}`,
-      shortcut: t.key,
-      action: { type: "team" as const, teamId: t.id },
-    })),
-    ...projects.map((p) => ({
-      label: `Go to project: ${p.name}`,
-      shortcut: "PRJ",
-      action: { type: "project" as const, projectId: p.id },
-    })),
-  ].filter((e) => e.label.toLowerCase().includes(query.toLowerCase()));
+  const issues = useQuery((st) => st.all(Issue));
+  const groups: PaletteGroup[] = [
+    {
+      value: "Actions",
+      items: [
+        { id: "create", label: "Create new issue", icon: <SquarePen size={15} />, shortcut: "C", action: { type: "create" } },
+        { id: "list", label: "Show as list", icon: <List size={15} />, shortcut: "B", action: { type: "layout", layout: "list" } },
+        { id: "board", label: "Show as board", icon: <Columns3 size={15} />, shortcut: "B", action: { type: "layout", layout: "board" } },
+      ],
+    },
+    {
+      value: "Navigate",
+      items: [
+        ...teams.map((t) => ({
+          id: `team-${t.id}`,
+          label: `Go to ${t.name}`,
+          icon: <TeamBadge team={t} />,
+          action: { type: "team" as const, teamId: t.id },
+        })),
+        ...projects.map((p) => ({
+          id: `project-${p.id}`,
+          label: `Go to ${p.name}`,
+          icon: <Box size={15} strokeWidth={1.75} {...stylex.props(dyn.fg(p.color))} />,
+          action: { type: "project" as const, projectId: p.id },
+        })),
+      ],
+    },
+    {
+      value: "Issues",
+      items: issues.slice(0, 50).map((i) => ({
+        id: `issue-${i.id}`,
+        label: `${i.identifier} ${i.title}`,
+        icon: <StatusIcon state={statusMeta(i.status).glyph} />,
+        action: { type: "issue" as const, issueId: i.id },
+      })),
+    },
+  ];
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="palette" onClick={(e) => e.stopPropagation()}>
-        <input
-          autoFocus
-          placeholder="Type a command or search…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <div className="palette-list">
-          {entries.map((entry, idx) => (
-            <button
-              key={idx}
-              type="button"
-              className="palette-item"
-              onClick={() => onRun(entry.action)}
-            >
-              <span>{entry.label}</span>
-              <kbd>{entry.shortcut}</kbd>
-            </button>
-          ))}
+    <DialogContent placement="top" width={620} aria-label="Command menu">
+      <Autocomplete.Root items={groups} inline open autoHighlight="always" itemToStringValue={(item: PaletteEntry) => item.label}>
+        <div {...stylex.props(s.paletteInputRow)}>
+          <Search size={16} {...stylex.props(s.faint)} />
+          <Autocomplete.Input autoFocus placeholder="Type a command or search…" {...stylex.props(s.paletteInput)} />
+          <Kbd>Esc</Kbd>
         </div>
-      </div>
-    </div>
+        <Autocomplete.Empty {...stylex.props(s.paletteEmpty)}>No results</Autocomplete.Empty>
+        <Autocomplete.List {...stylex.props(s.paletteList)}>
+          {(group: PaletteGroup) => (
+            <Autocomplete.Group key={group.value} items={group.items} {...stylex.props(s.paletteGroup)}>
+              <Autocomplete.GroupLabel {...stylex.props(s.paletteGroupLabel)}>{group.value}</Autocomplete.GroupLabel>
+              <Autocomplete.Collection>
+                {(item: PaletteEntry) => (
+                  <Autocomplete.Item
+                    key={item.id}
+                    value={item}
+                    onClick={() => onRun(item.action)}
+                    className={stateClass((st: { highlighted: boolean }) => [s.paletteItem, st.highlighted && s.paletteItemActive])}
+                  >
+                    <span {...stylex.props(s.paletteIcon)}>{item.icon}</span>
+                    <span {...stylex.props(s.paletteLabel)}>{item.label}</span>
+                    {item.shortcut && <Kbd>{item.shortcut}</Kbd>}
+                  </Autocomplete.Item>
+                )}
+              </Autocomplete.Collection>
+            </Autocomplete.Group>
+          )}
+        </Autocomplete.List>
+      </Autocomplete.Root>
+    </DialogContent>
   );
 }
+
+/* ────────────────────────────── Styles ───────────────────────────── */
+
+const MOBILE = "@media (max-width: 760px)";
+
+const dyn = stylex.create({
+  fg: (c: string) => ({ color: c }),
+  tintBg: (c: string) => ({ backgroundColor: c }),
+});
+
+const s = stylex.create({
+  grow: { flexGrow: 1 },
+  faint: { color: color.textFaint, flexShrink: 0 },
+  muted: { color: color.textMuted, fontSize: text.sm },
+  inlineFlex: { display: "inline-flex" },
+  fullWidth: { width: "100%" },
+  hideOnMobile: { display: { default: "inline-flex", [MOBILE]: "none" } },
+
+  workspace: {
+    appearance: "none",
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    minWidth: 0,
+    height: 30,
+    marginLeft: -6,
+    paddingInline: 6,
+    borderWidth: 0,
+    borderStyle: "none",
+    borderRadius: radius.md,
+    backgroundColor: { default: "transparent", ":hover": color.hover },
+    color: color.text,
+    cursor: "pointer",
+    outline: "none",
+  },
+  workspaceName: { fontSize: text.md, fontWeight: 600, letterSpacing: "-0.01em" },
+  headerActions: { display: "flex", alignItems: "center", gap: 4, marginLeft: "auto" },
+  teamGroup: { display: "flex", flexDirection: "column", gap: 1 },
+  teamBadge: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: 16,
+    height: 16,
+    flexShrink: 0,
+    borderRadius: radius.xs,
+    color: "#fff",
+    fontSize: 9.5,
+    fontWeight: 700,
+  },
+  syncPill: {
+    appearance: "none",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 7,
+    height: 26,
+    paddingInline: 8,
+    borderWidth: 0,
+    borderStyle: "none",
+    borderRadius: radius.md,
+    backgroundColor: { default: "transparent", ":hover": color.hover },
+    color: color.textMuted,
+    fontSize: text.sm,
+    fontWeight: 500,
+    cursor: "pointer",
+    outline: "none",
+  },
+  syncPop: { width: 260, display: "flex", flexDirection: "column", gap: 10 },
+  syncTitle: { fontSize: text.md, fontWeight: 600 },
+  syncDesc: { marginTop: -4, color: color.textMuted, fontSize: text.sm, lineHeight: 1.5 },
+  kv: {
+    display: "grid",
+    gridTemplateColumns: "1fr auto",
+    rowGap: 6,
+    margin: 0,
+    paddingBlock: 10,
+    borderTopWidth: 1,
+    borderTopStyle: "solid",
+    borderTopColor: color.border,
+    color: color.textMuted,
+    fontSize: text.sm,
+  },
+  kvValue: { color: color.text, textAlign: "right", fontVariantNumeric: "tabular-nums" },
+
+  crumbs: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 },
+  crumbIcon: { display: "inline-flex", color: color.textMuted },
+  crumbParent: {
+    color: color.textMuted,
+    fontWeight: 500,
+    whiteSpace: "nowrap",
+    display: { default: "inline", [MOBILE]: "none" },
+  },
+  crumbTitle: { color: color.text, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
+  filter: { width: { default: 180, [MOBILE]: 110 } },
+
+  stage: {
+    position: "relative",
+    display: "grid",
+    gridTemplateColumns: "minmax(0, 1fr)",
+    flexGrow: 1,
+    minHeight: 0,
+  },
+  stageWithDetail: {
+    gridTemplateColumns: { default: "minmax(0, 1fr) minmax(400px, 42%)", [MOBILE]: "minmax(0, 1fr)" },
+  },
+  listScroll: { height: "100%", paddingBottom: 24 },
+
+  groupHeader: {
+    position: "sticky",
+    top: 0,
+    zIndex: 1,
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    height: 36,
+    paddingLeft: { default: 22, [MOBILE]: 14 },
+    paddingRight: { default: 14, [MOBILE]: 8 },
+    backgroundColor: color.sunken,
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: color.border,
+  },
+  groupLabel: { fontSize: text.md, fontWeight: 500, color: color.text },
+  count: { color: color.textFaint, fontSize: text.sm, fontVariantNumeric: "tabular-nums" },
+
+  row: {
+    display: "flex",
+    alignItems: "center",
+    gap: { default: 6, [MOBILE]: 4 },
+    height: 40,
+    paddingLeft: { default: 16, [MOBILE]: 8 },
+    paddingRight: { default: 20, [MOBILE]: 12 },
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: color.border,
+    backgroundColor: { default: "transparent", ":hover": color.hover },
+    cursor: "default",
+    outline: "none",
+    boxShadow: { default: null, ":focus-visible": `inset 2px 0 0 ${color.accent}` },
+  },
+  rowSelected: {
+    backgroundColor: { default: color.selected, ":hover": color.selected },
+    boxShadow: `inset 2px 0 0 ${color.accent}`,
+  },
+  identifier: {
+    width: 64,
+    flexShrink: 0,
+    color: color.textMuted,
+    fontSize: text.sm,
+    fontVariantNumeric: "tabular-nums",
+    whiteSpace: "nowrap",
+  },
+  rowTitle: {
+    flexGrow: 1,
+    minWidth: 0,
+    marginLeft: 4,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    color: color.text,
+    fontWeight: 500,
+  },
+  rowMeta: { display: "flex", alignItems: "center", gap: 8, flexShrink: 0, marginLeft: 12 },
+  estimate: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    minWidth: 20,
+    height: 20,
+    paddingInline: 5,
+    borderRadius: radius.xs,
+    boxShadow: `inset 0 0 0 1px ${color.border}`,
+    color: color.textMuted,
+    fontSize: text.xs,
+    fontVariantNumeric: "tabular-nums",
+  },
+  avatarEmpty: {
+    display: "inline-block",
+    width: 16,
+    height: 16,
+    borderRadius: radius.full,
+    borderWidth: 1.25,
+    borderStyle: "dashed",
+    borderColor: color.textFaint,
+    flexShrink: 0,
+  },
+
+  board: {
+    display: "flex",
+    gap: 12,
+    height: "100%",
+    paddingBlock: 12,
+    paddingInline: { default: 16, [MOBILE]: 12 },
+    overflowX: "auto",
+    overflowY: "hidden",
+  },
+  column: {
+    display: "flex",
+    flexDirection: "column",
+    width: 300,
+    flexShrink: 0,
+    minHeight: 0,
+  },
+  columnHeader: { display: "flex", alignItems: "center", gap: 10, height: 34, paddingLeft: 6, paddingRight: 2 },
+  columnBody: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+    flexGrow: 1,
+    minHeight: 0,
+    overflowY: "auto",
+    padding: 4,
+    margin: -4,
+  },
+  card: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+    padding: 12,
+    borderRadius: radius.lg,
+    backgroundColor: color.raised,
+    boxShadow: { default: shadow.button, ":hover": `0 0 0 1px ${color.borderStrong}` },
+    cursor: "default",
+    outline: "none",
+    transitionProperty: "box-shadow",
+    transitionDuration: "120ms",
+  },
+  cardSelected: {
+    boxShadow: { default: `0 0 0 1px ${color.borderFocus}`, ":hover": `0 0 0 1px ${color.borderFocus}` },
+  },
+  cardTop: { display: "flex", alignItems: "center", justifyContent: "space-between" },
+  cardTitle: {
+    display: "flex",
+    alignItems: "flex-start",
+    gap: 8,
+    color: color.text,
+    fontWeight: 500,
+    lineHeight: 1.45,
+  },
+  cardFoot: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 },
+  cardPrio: { height: 22, width: 24, paddingInline: 0, justifyContent: "center" },
+
+  detail: {
+    display: "flex",
+    flexDirection: "column",
+    minWidth: 0,
+    minHeight: 0,
+    borderLeftWidth: 1,
+    borderLeftStyle: "solid",
+    borderLeftColor: color.border,
+    backgroundColor: color.panel,
+    position: { default: "relative", [MOBILE]: "absolute" },
+    inset: { default: null, [MOBILE]: 0 },
+    zIndex: { default: null, [MOBILE]: 5 },
+  },
+  detailHeader: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    height: 44,
+    paddingLeft: 20,
+    paddingRight: 10,
+    flexShrink: 0,
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: color.border,
+  },
+  detailScroll: { flexGrow: 1, minHeight: 0 },
+  detailBody: { display: "flex", flexDirection: "column", gap: 18, paddingInline: 20, paddingTop: 20, paddingBottom: 40 },
+  detailTitle: {
+    fieldSizing: "content",
+    fontSize: text.xxl,
+    fontWeight: 600,
+    letterSpacing: "-0.012em",
+    lineHeight: 1.35,
+    color: color.text,
+  },
+  props: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: -6 },
+  propChip: { height: 26, paddingInline: 9 },
+  stepper: {
+    display: "inline-flex",
+    alignItems: "center",
+    height: 26,
+    borderRadius: radius.md,
+    boxShadow: `inset 0 0 0 1px ${color.border}`,
+    color: color.textSecondary,
+    fontSize: text.sm,
+    fontWeight: 500,
+  },
+  stepperBtn: {
+    appearance: "none",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: 24,
+    height: 24,
+    borderWidth: 0,
+    borderStyle: "none",
+    borderRadius: radius.sm,
+    backgroundColor: { default: "transparent", ":hover": color.hover },
+    color: color.textMuted,
+    cursor: "pointer",
+  },
+  stepperValue: { minWidth: 38, textAlign: "center", fontVariantNumeric: "tabular-nums" },
+  description: { display: "flex", flexDirection: "column", gap: 8 },
+  descriptionInput: { fieldSizing: "content", color: color.textSecondary, fontSize: text.lg, lineHeight: 1.65, minHeight: 96 },
+  presence: { display: "flex", alignItems: "center", gap: 6, color: color.textMuted, fontSize: text.xs },
+
+  activity: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 14,
+    paddingTop: 18,
+    borderTopWidth: 1,
+    borderTopStyle: "solid",
+    borderTopColor: color.border,
+  },
+  activityTitle: { fontSize: text.md, fontWeight: 600 },
+  comment: { display: "flex", gap: 10 },
+  commentMain: { display: "flex", flexDirection: "column", gap: 3, minWidth: 0 },
+  commentMeta: { display: "flex", alignItems: "baseline", gap: 8, color: color.textFaint, fontSize: text.xs },
+  commentAuthor: { color: color.text, fontSize: text.sm, fontWeight: 500 },
+  commentBody: { color: color.textSecondary, lineHeight: 1.55, whiteSpace: "pre-wrap" },
+  composer: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+    padding: 12,
+    borderRadius: radius.lg,
+    backgroundColor: color.raised,
+    boxShadow: shadow.button,
+  },
+  composerFoot: { display: "flex", justifyContent: "flex-end" },
+
+  createHead: { display: "flex", alignItems: "center", gap: 8, paddingInline: 16, paddingTop: 14 },
+  createTitle: { color: color.textSecondary },
+  createBody: { display: "flex", flexDirection: "column", gap: 10, paddingInline: 20, paddingTop: 16, paddingBottom: 8 },
+  createTitleInput: { fontSize: 18 },
+  createProps: { display: "flex", flexWrap: "wrap", gap: 6, paddingInline: 16, paddingBlock: 12 },
+  createFoot: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    paddingInline: 16,
+    paddingBlock: 12,
+    borderTopWidth: 1,
+    borderTopStyle: "solid",
+    borderTopColor: color.border,
+  },
+  hint: { display: "inline-flex", alignItems: "center", gap: 4, color: color.textFaint, fontSize: text.xs },
+
+  paletteInputRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+    height: 54,
+    paddingInline: 18,
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: color.border,
+  },
+  paletteInput: {
+    flexGrow: 1,
+    minWidth: 0,
+    borderWidth: 0,
+    borderStyle: "none",
+    backgroundColor: "transparent",
+    color: color.text,
+    fontFamily: font.sans,
+    fontSize: 15,
+    outline: "none",
+    "::placeholder": { color: color.textFaint },
+  },
+  paletteList: { maxHeight: "min(400px, 60vh)", overflowY: "auto", padding: 6, outline: "none" },
+  paletteGroup: { paddingBottom: 4 },
+  paletteGroupLabel: { paddingInline: 12, paddingTop: 8, paddingBottom: 6, color: color.textFaint, fontSize: text.xs, fontWeight: 500 },
+  paletteItem: {
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+    height: 40,
+    paddingInline: 12,
+    borderRadius: radius.md,
+    color: color.textSecondary,
+    cursor: "default",
+    outline: "none",
+  },
+  paletteItemActive: { backgroundColor: color.active, color: color.text },
+  paletteIcon: { display: "inline-flex", width: 16, justifyContent: "center", color: color.textMuted },
+  paletteLabel: { flexGrow: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  paletteEmpty: {
+    padding: { default: 24, ":empty": 0 },
+    textAlign: "center",
+    color: color.textMuted,
+    fontSize: text.sm,
+  },
+});
