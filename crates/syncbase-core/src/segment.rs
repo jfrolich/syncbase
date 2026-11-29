@@ -12,10 +12,15 @@ use crate::value::{RowKey, RowState};
 pub const SEGMENT_MAGIC: &[u8; 8] = b"SBSEG001";
 pub const TRAILER_LEN: usize = 32;
 pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
-/// Footer/trailer version written by `SegmentBuilder`. Version 2 adds a
-/// per-block `compressed` flag (LZ4 block, size-prepended); version 1
-/// segments (always uncompressed) remain readable.
-pub const SEGMENT_VERSION: u32 = 2;
+/// Footer/trailer version written by `SegmentBuilder`.
+/// - Version 1: raw uncompressed blocks, implicit `schema_version = 1`.
+/// - Version 2: per-block `compressed` flag (LZ4 block, size-prepended).
+/// - Version 3: records `schema_version: u32` in both the footer and trailer.
+pub const SEGMENT_VERSION: u32 = 3;
+
+fn default_schema_version() -> u32 {
+    1
+}
 /// Upper bound on a decompressed block, guarding against corrupt size prefixes.
 const MAX_DECOMPRESSED_BLOCK: usize = 256 * 1024 * 1024;
 
@@ -141,6 +146,8 @@ pub struct SegmentFooter {
     pub data_blocks: Vec<DataBlockEntry>,
     pub posting_blocks: Vec<PostingBlockEntry>,
     pub sync_groups: Vec<String>,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
 }
 
 impl SegmentFooter {
@@ -177,13 +184,16 @@ impl SegmentFooter {
         for sg in &self.sync_groups {
             w.write_str(sg);
         }
+        if self.version >= 3 {
+            w.write_u32(self.schema_version);
+        }
         w.into_bytes()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = BinReader::new(bytes);
         let version = r.read_u32()?;
-        if version != 1 && version != 2 {
+        if version != 1 && version != 2 && version != 3 {
             return Err(Error::CorruptSegment(format!(
                 "unsupported segment version {version}"
             )));
@@ -234,6 +244,7 @@ impl SegmentFooter {
         for _ in 0..sg_len {
             sync_groups.push(r.read_str()?);
         }
+        let schema_version = if version >= 3 { r.read_u32()? } else { 1 };
         Ok(Self {
             version,
             min_seq,
@@ -242,6 +253,7 @@ impl SegmentFooter {
             data_blocks,
             posting_blocks,
             sync_groups,
+            schema_version,
         })
     }
 }
@@ -249,13 +261,20 @@ impl SegmentFooter {
 /// Builds an immutable, block-based, range-readable segment file (`SBSEG001`).
 pub struct SegmentBuilder {
     block_size: usize,
+    schema_version: u32,
 }
 
 impl SegmentBuilder {
     pub fn new(block_size: usize) -> Self {
         Self {
             block_size: block_size.max(512),
+            schema_version: 1,
         }
+    }
+
+    pub fn with_schema_version(mut self, schema_version: u32) -> Self {
+        self.schema_version = schema_version.max(1);
+        self
     }
 
     /// Encode a sorted map of `(RowKey, RowState)` into immutable segment bytes
@@ -419,6 +438,7 @@ impl SegmentBuilder {
             data_blocks,
             posting_blocks,
             sync_groups: sync_groups.clone(),
+            schema_version: self.schema_version,
         };
         let footer_bytes = footer.encode();
         let footer_offset = out.len() as u64;
@@ -431,13 +451,13 @@ impl SegmentBuilder {
         // [8..12]  footer_len (u32)
         // [12..16] footer_crc32 (u32)
         // [16..20] version (u32)
-        // [20..24] reserved (u32)
+        // [20..24] schema_version (u32; 0 in v1/v2)
         // [24..32] magic (8 bytes)
         out.write_u64(footer_offset);
         out.write_u32(footer_len);
         out.write_u32(footer_crc32);
         out.write_u32(SEGMENT_VERSION);
-        out.write_u32(0);
+        out.write_u32(self.schema_version);
         out.write_raw(SEGMENT_MAGIC);
 
         let bytes = out.into_bytes();
@@ -451,6 +471,7 @@ impl SegmentBuilder {
             byte_size: bytes.len() as u64,
             row_count: rows.len() as u64,
             sync_groups,
+            schema_version: self.schema_version,
         };
         (bytes, meta)
     }
@@ -468,6 +489,8 @@ pub struct SegmentTrailer {
     pub footer_offset: u64,
     pub footer_len: u32,
     pub footer_crc32: u32,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
 }
 
 /// Range-read helper over an immutable segment stored in an `ObjectStore`.
@@ -489,10 +512,18 @@ impl SegmentReader {
         let footer_offset = tr.read_u64()?;
         let footer_len = tr.read_u32()?;
         let footer_crc32 = tr.read_u32()?;
+        let version = tr.read_u32()?;
+        let raw_schema_version = tr.read_u32()?;
+        let schema_version = if version >= 3 && raw_schema_version >= 1 {
+            raw_schema_version
+        } else {
+            1
+        };
         Ok(SegmentTrailer {
             footer_offset,
             footer_len,
             footer_crc32,
+            schema_version,
         })
     }
 

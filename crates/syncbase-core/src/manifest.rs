@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::value::RowKey;
 
+fn default_schema_version() -> u32 {
+    1
+}
+
 /// Metadata for one immutable segment file in object storage (R2 / S3 / OPFS).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,17 +21,34 @@ pub struct SegmentMeta {
     pub row_count: u64,
     #[serde(default)]
     pub sync_groups: Vec<String>,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
 }
 
 /// Authoritative manifest owned by the Sequencer (and cached on clients).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub generation: u64,
     pub head_seq: u64,
     pub flushed_seq: u64,
     pub tombstone_watermark: u64,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub segments: Vec<SegmentMeta>,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            head_seq: 0,
+            flushed_seq: 0,
+            tombstone_watermark: 0,
+            schema_version: 1,
+            segments: Vec::new(),
+        }
+    }
 }
 
 impl Manifest {

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::compaction::compact_segments;
+use crate::compaction::{compact_segments, compact_segments_with_migrations};
 use crate::error::{Error, Result};
 use crate::layer::{get_confirmed_row, MemLayer, ReadView};
 use crate::manifest::{Manifest, SegmentMeta};
@@ -11,6 +11,7 @@ use crate::mutation::{
 use crate::overlay::OptimisticOverlay;
 use crate::protocol::{subscription_hash, AffectedRow, ServerBatch, SyncFilter};
 use crate::schema::SchemaDescriptor;
+use crate::schema_ir::MigrationIR;
 use crate::segment::{SegmentBuilder, SegmentFooter, SegmentReader, DEFAULT_BLOCK_SIZE};
 use crate::storage::{ObjectStore, WalStore};
 use crate::value::{RowKey, RowState};
@@ -82,6 +83,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     pub fn head_seq(&self) -> u64 {
         self.manifest.head_seq
+    }
+
+    pub fn schema_version(&self) -> u32 {
+        self.manifest.schema_version
+    }
+
+    pub fn set_schema_version(&mut self, version: u32) -> Result<()> {
+        self.manifest.schema_version = version.max(1);
+        self.wal.save_manifest(&self.manifest)
     }
 
     pub fn pending_mutations(&self) -> &[PendingMutation] {
@@ -456,7 +466,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         );
         self.next_segment_num += 1;
 
-        let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE);
+        let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
+            .with_schema_version(self.manifest.schema_version);
         let (bytes, meta) = builder.build(&seg_id, 0, self.memtable.rows(), &self.schema);
         self.objects.put(&seg_id, bytes)?;
 
@@ -495,6 +506,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             byte_size,
             row_count: footer.row_count,
             sync_groups: footer.sync_groups.clone(),
+            schema_version: footer.schema_version,
         };
         self.footer_cache.insert(seg_id, footer);
         self.manifest.add_flushed_segment(meta.clone(), meta.max_seq);
@@ -556,6 +568,82 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
 
         // Rebuild any active overlays on top of the newly compacted confirmed state.
+        if self.overlay.pending_len() > 0 {
+            self.rebase_default_overlay(&BTreeSet::new())?;
+        }
+        self.rebase_named_overlays()?;
+
+        Ok(Some(meta))
+    }
+
+    /// Compact and forward-migrate all segments (even a single outdated segment)
+    /// to `target_schema_version`, rebuilding posting lists and sync-group indexes
+    /// under `new_schema`.
+    pub fn compact_all_with_migrations(
+        &mut self,
+        new_schema: SchemaDescriptor,
+        target_schema_version: u32,
+        migrations: &[MigrationIR],
+        tombstone_watermark: u64,
+        crdt_merger: Option<&dyn CrdtMerger>,
+    ) -> Result<Option<SegmentMeta>> {
+        let target_ver = target_schema_version.max(1);
+        self.schema = new_schema;
+        let has_outdated = self
+            .manifest
+            .segments
+            .iter()
+            .any(|s| s.schema_version < target_ver);
+        if self.manifest.segments.is_empty()
+            || (self.manifest.segments.len() < 2 && !has_outdated)
+        {
+            self.manifest.schema_version = target_ver;
+            self.wal.save_manifest(&self.manifest)?;
+            return Ok(None);
+        }
+
+        let expected_gen = self.manifest.generation;
+        let remove_ids: Vec<String> = self.manifest.segments.iter().map(|s| s.id.clone()).collect();
+        let out_id = format!(
+            "seg-l1-{:06}-g{}-v{}",
+            self.next_segment_num,
+            expected_gen + 1,
+            target_ver
+        );
+        self.next_segment_num += 1;
+
+        let default_merger = AppendOnlyCrdtMerger;
+        let merger: &dyn CrdtMerger = crdt_merger.unwrap_or(&default_merger);
+
+        let (bytes, meta) = compact_segments_with_migrations(
+            &self.objects,
+            &remove_ids,
+            &self.schema,
+            tombstone_watermark,
+            merger,
+            &out_id,
+            1,
+            Some(target_ver),
+            migrations,
+        )?;
+        self.objects.put(&out_id, bytes)?;
+        let footer = SegmentReader::read_footer(&self.objects, &out_id)?;
+        self.footer_cache.insert(out_id.clone(), footer);
+
+        self.manifest.apply_compaction(
+            expected_gen,
+            &remove_ids,
+            vec![meta.clone()],
+            Some(tombstone_watermark),
+        )?;
+        self.manifest.schema_version = target_ver;
+        self.wal.save_manifest(&self.manifest)?;
+
+        for old_id in &remove_ids {
+            let _ = self.objects.delete(old_id);
+            self.footer_cache.remove(old_id);
+        }
+
         if self.overlay.pending_len() > 0 {
             self.rebase_default_overlay(&BTreeSet::new())?;
         }
@@ -1436,6 +1524,137 @@ mod tests {
             Some(&Value::I64(19))
         );
         assert_eq!(engine.pending_mutations().len(), 2);
+    }
+
+    #[test]
+    fn compact_with_migrations_upgrades_old_segments_and_backfills_new_indexes() {
+        use crate::schema_ir::{MigrationCastKind, MigrationIR, MigrationStepIR};
+
+        // v1 schema: Todo has `label` (unindexed) and `priority` (string, unindexed).
+        let mut s1 = SchemaDescriptor::new();
+        s1.add_model(ModelSchema {
+            name: "Todo".into(),
+            load_strategy: LoadStrategy::Partial,
+            fields: vec![
+                FieldSchema {
+                    name: "label".into(),
+                    field_type: FieldType::String,
+                    indexed: false,
+                    lazy: false,
+                },
+                FieldSchema {
+                    name: "priority".into(),
+                    field_type: FieldType::String,
+                    indexed: false,
+                    lazy: false,
+                },
+                FieldSchema {
+                    name: "teamId".into(),
+                    field_type: FieldType::String,
+                    indexed: true,
+                    lazy: false,
+                },
+            ],
+            indexes: vec![],
+            allowed_sync_group_prefixes: vec![],
+        });
+
+        let mut engine =
+            SyncbaseEngine::open(s1, MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+        let mut f1 = BTreeMap::new();
+        f1.insert("label".into(), Value::String("Migrate segments".into()));
+        f1.insert("priority".into(), Value::String("1".into()));
+        f1.insert("teamId".into(), Value::String("eng".into()));
+        engine
+            .commit_authoritative(
+                None,
+                MutationOp::Put {
+                    model: "Todo".into(),
+                    id: "t1".into(),
+                    fields: f1,
+                    sync_groups: vec![],
+                },
+            )
+            .unwrap();
+        let seg1 = engine.flush_l0().unwrap().unwrap();
+        assert_eq!(seg1.schema_version, 1);
+
+        // v2 schema: `label` -> `title`, `priority` cast to Number and newly indexed, sync group `team:{teamId}` backfilled!
+        let mut s2 = SchemaDescriptor::new();
+        s2.add_model(ModelSchema {
+            name: "Todo".into(),
+            load_strategy: LoadStrategy::Partial,
+            fields: vec![
+                FieldSchema {
+                    name: "title".into(),
+                    field_type: FieldType::String,
+                    indexed: false,
+                    lazy: false,
+                },
+                FieldSchema {
+                    name: "priority".into(),
+                    field_type: FieldType::Number,
+                    indexed: true,
+                    lazy: false,
+                },
+                FieldSchema {
+                    name: "teamId".into(),
+                    field_type: FieldType::String,
+                    indexed: true,
+                    lazy: false,
+                },
+            ],
+            indexes: vec![],
+            allowed_sync_group_prefixes: vec!["team:".into()],
+        });
+
+        let migrations = vec![MigrationIR {
+            from_version: 1,
+            to_version: 2,
+            steps: vec![
+                MigrationStepIR::RenameField {
+                    model: "Todo".into(),
+                    from: "label".into(),
+                    to: "title".into(),
+                },
+                MigrationStepIR::CastField {
+                    model: "Todo".into(),
+                    field: "priority".into(),
+                    to_kind: MigrationCastKind::Int,
+                },
+                MigrationStepIR::RecomputeSyncGroups {
+                    model: "Todo".into(),
+                    templates: vec!["team:{teamId}".into()],
+                },
+                MigrationStepIR::Reindex {
+                    model: "Todo".into(),
+                },
+            ],
+        }];
+
+        // Single-segment migration compaction rewrites & re-indexes to v2!
+        let compacted = engine
+            .compact_all_with_migrations(s2, 2, &migrations, 0, None)
+            .unwrap()
+            .expect("single outdated segment should compact to v2");
+        assert_eq!(compacted.schema_version, 2);
+        assert_eq!(engine.schema_version(), 2);
+
+        let row = engine.get("Todo", "t1").unwrap().unwrap();
+        assert_eq!(
+            row.scalar_field("title"),
+            Some(&Value::String("Migrate segments".into()))
+        );
+        assert_eq!(row.scalar_field("priority"), Some(&Value::I64(1)));
+        assert!(row.sync_groups.contains("team:eng"));
+
+        // Newly added posting index on `priority` AND backfilled sync-group posting work immediately!
+        let by_prio = engine.scan_index("Todo", "priority", "1", None).unwrap();
+        assert_eq!(by_prio.len(), 1);
+        assert_eq!(by_prio[0].0.id, "t1");
+        let by_sg = engine.scan_sync_group("team:eng", Some("Todo")).unwrap();
+        assert_eq!(by_sg.len(), 1);
+        assert_eq!(by_sg[0].0.id, "t1");
     }
 
     #[test]

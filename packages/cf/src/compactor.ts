@@ -1,4 +1,12 @@
-import type { RowKey, RowState, SchemaDescriptor } from "@syncbase/client";
+import {
+  type DeclarativeMigration,
+  type MigrationRegistry,
+  type RowKey,
+  type RowState,
+  type SchemaDescriptor,
+  type SchemaMigration,
+  toMigrationRegistry,
+} from "@syncbase/client";
 import {
   JsonFallbackSegmentCodec,
   type R2BucketLike,
@@ -10,27 +18,53 @@ import type { WorkspaceSequencer } from "./sequencer.ts";
 import { isRangeReadableCodec } from "./wasm-codec.ts";
 
 /**
- * Out-of-band R2 segment compactor.
+ * Out-of-band R2 segment compactor with optional forward schema migration &
+ * posting-list index backfill.
  *
- * Reads L0/L1 immutable segments from R2, merges per-field LWW entries and CRDT
- * update lists into a single compacted level-1 segment, writes it to R2, and
- * atomically swaps the manifest on the Sequencer DO (never blocking writes!).
+ * Reads L0/L1 immutable segments from R2, migrates any outdated segments up to
+ * `schemaVersion`, merges per-field LWW entries and CRDT update lists into a
+ * single compacted level-1 segment (rebuilding posting indexes & sync-group
+ * postings under the current `schema`), writes it to R2, and atomically swaps
+ * the manifest on the Sequencer DO (never blocking writes!).
  */
 export async function compactWorkspaceR2(params: {
   workspaceId: string;
   schema: SchemaDescriptor;
   r2: R2BucketLike;
-  sequencer: Pick<WorkspaceSequencer, "manifest" | "commitCompaction" | "segmentR2Key">;
+  sequencer: Pick<WorkspaceSequencer, "manifest" | "commitCompaction" | "segmentR2Key"> & {
+    schemaVersion?: number;
+    migrations?: MigrationRegistry;
+  };
   codec?: SegmentCodec;
   tombstoneWatermark?: number;
+  /** Target schema version for the compacted segment (defaults to `sequencer.schemaVersion` or max input). */
+  schemaVersion?: number;
+  /** Forward schema migrations to upgrade outdated segments during compaction. */
+  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
 }): Promise<SegmentMeta | null> {
   const codec = params.codec ?? JsonFallbackSegmentCodec;
   const manifest = params.sequencer.manifest;
-  if (manifest.segments.length < 2) {
+  if (manifest.segments.length === 0) {
     return null;
   }
 
-  const outId = `seg-l1-g${manifest.generation + 1}-s${manifest.headSeq}`;
+  const maxSegVer = manifest.segments.reduce((m, s) => Math.max(m, s.schemaVersion ?? 1), 1);
+  const targetSchemaVersion = Math.max(
+    1,
+    params.schemaVersion ?? params.sequencer.schemaVersion ?? manifest.schemaVersion ?? maxSegVer,
+  );
+  const registry = params.migrations
+    ? toMigrationRegistry(params.migrations)
+    : (params.sequencer.migrations ?? toMigrationRegistry());
+
+  const hasOutdated = manifest.segments.some((s) => (s.schemaVersion ?? 1) < targetSchemaVersion);
+  if (manifest.segments.length < 2 && !hasOutdated) {
+    return null;
+  }
+
+  const outId = hasOutdated
+    ? `seg-l1-g${manifest.generation + 1}-s${manifest.headSeq}-v${targetSchemaVersion}`
+    : `seg-l1-g${manifest.generation + 1}-s${manifest.headSeq}`;
   const watermark = params.tombstoneWatermark ?? manifest.tombstoneWatermark;
   let outBytes: Uint8Array;
   let rowCount = 0;
@@ -38,13 +72,30 @@ export async function compactWorkspaceR2(params: {
   let maxSeq = 0;
   const syncGroups = new Set<string>();
 
-  if (isRangeReadableCodec(codec)) {
+  const declarativeIR = registry.declarativeIR();
+  const canUseWasmMigrationCompact =
+    isRangeReadableCodec(codec) &&
+    (!hasOutdated || (declarativeIR !== null && typeof codec.compactBlobsWithMigrations === "function"));
+
+  if (canUseWasmMigrationCompact && isRangeReadableCodec(codec)) {
     const blobs: Uint8Array[] = [];
     for (const seg of manifest.segments) {
       const obj = await params.r2.get(params.sequencer.segmentR2Key(seg.id));
       if (obj) blobs.push(new Uint8Array(await obj.arrayBuffer()));
     }
-    outBytes = codec.compactBlobs(params.schema, blobs, watermark, outId, 1);
+    if (hasOutdated && codec.compactBlobsWithMigrations && declarativeIR !== null) {
+      outBytes = codec.compactBlobsWithMigrations(
+        params.schema,
+        blobs,
+        watermark,
+        outId,
+        1,
+        targetSchemaVersion,
+        declarativeIR,
+      );
+    } else {
+      outBytes = codec.compactBlobs(params.schema, blobs, watermark, outId, 1);
+    }
     const compactedRows = codec.readRows(outBytes);
     rowCount = compactedRows.length;
     for (const item of compactedRows) {
@@ -53,7 +104,8 @@ export async function compactWorkspaceR2(params: {
       for (const g of item.row.syncGroups) syncGroups.add(g);
     }
   } else {
-    // Merge segments oldest-to-newest so higher seq wins per field.
+    // Merge segments oldest-to-newest, upgrading any outdated segment rows first
+    // so renamed models/fields merge cleanly and get fresh posting indexes.
     const ordered = [...manifest.segments].sort(
       (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
     );
@@ -63,7 +115,12 @@ export async function compactWorkspaceR2(params: {
       const obj = await params.r2.get(params.sequencer.segmentR2Key(seg.id));
       if (!obj) continue;
       const bytes = new Uint8Array(await obj.arrayBuffer());
-      for (const { key, row } of codec.readRows(bytes)) {
+      let rows = codec.readRows(bytes);
+      const segVer = seg.schemaVersion ?? 1;
+      if (segVer < targetSchemaVersion) {
+        rows = registry.migrateRows(rows, segVer, targetSchemaVersion);
+      }
+      for (const { key, row } of rows) {
         const k = `${key.model}\x1f${key.id}`;
         const existing = merged.get(k);
         if (!existing) {
@@ -89,7 +146,7 @@ export async function compactWorkspaceR2(params: {
       (a, b) => a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
     );
     rowCount = liveRows.length;
-    outBytes = codec.buildSegment(params.schema, liveRows, outId, 1);
+    outBytes = codec.buildSegment(params.schema, liveRows, outId, 1, targetSchemaVersion);
   }
 
   await params.r2.put(params.sequencer.segmentR2Key(outId), outBytes, {
@@ -107,6 +164,7 @@ export async function compactWorkspaceR2(params: {
     byteSize: outBytes.byteLength,
     rowCount,
     syncGroups: Array.from(syncGroups),
+    schemaVersion: targetSchemaVersion,
   };
 
   const removeIds = manifest.segments.map((s) => s.id);
@@ -115,6 +173,7 @@ export async function compactWorkspaceR2(params: {
     removeIds,
     addSegments: [newMeta],
     tombstoneWatermark: watermark,
+    schemaVersion: targetSchemaVersion,
   });
 
   // Delete superseded segment blobs from R2 after manifest swap commits.
@@ -125,17 +184,37 @@ export async function compactWorkspaceR2(params: {
   return newMeta;
 }
 
+export interface EdgeSegmentReaderOptions {
+  /** Authoritative server schema version; older R2 segments are migrated on read. */
+  schemaVersion?: number;
+  /** Forward schema migrations applied on read for outdated segments prior to compaction. */
+  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
+}
+
 /**
  * Stateless Edge Worker reader serving `/sync/bootstrap` and `/sync/partial`
  * directly from R2 immutable segments (bypassing the Sequencer DO for cold data).
+ *
+ * When a workspace upgrades to a newer `schemaVersion`, `EdgeSegmentReader`
+ * transparently migrates any not-yet-compacted older segments on the fly so
+ * zero-downtime deploys serve the new schema immediately while background
+ * compaction backfills R2 segments and posting indexes.
  */
 export class EdgeSegmentReader {
   private readonly _r2: R2BucketLike;
   private readonly _codec: SegmentCodec;
+  private readonly _schemaVersion: number;
+  private readonly _migrations: MigrationRegistry;
 
-  constructor(r2: R2BucketLike, codec: SegmentCodec = JsonFallbackSegmentCodec) {
+  constructor(
+    r2: R2BucketLike,
+    codec: SegmentCodec = JsonFallbackSegmentCodec,
+    options?: EdgeSegmentReaderOptions,
+  ) {
     this._r2 = r2;
     this._codec = codec;
+    this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
+    this._migrations = toMigrationRegistry(options?.migrations);
   }
 
   async readManifest(workspaceId: string): Promise<WorkspaceManifest | null> {
@@ -149,7 +228,7 @@ export class EdgeSegmentReader {
     workspaceId: string,
     syncGroups: string[],
     hotRows: Array<{ key: RowKey; row: RowState }> = [],
-  ): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number }> {
+  ): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; schemaVersion: number }> {
     const allowed = new Set(syncGroups);
     const manifest = await this.readManifest(workspaceId);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
@@ -159,7 +238,14 @@ export class EdgeSegmentReader {
         (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
       );
       for (const seg of ordered) {
+        const segVer = seg.schemaVersion ?? 1;
+        const needsMigration =
+          segVer < this._schemaVersion && this._migrations.canMigrate(segVer, this._schemaVersion);
+        const mayRecomputeGroups =
+          needsMigration && this._migrations.needsReindex(segVer, this._schemaVersion);
+
         if (
+          !mayRecomputeGroups &&
           seg.syncGroups.length > 0 &&
           !seg.syncGroups.some((g) => allowed.has(g))
         ) {
@@ -170,7 +256,11 @@ export class EdgeSegmentReader {
         );
         if (!obj) continue;
         const bytes = new Uint8Array(await obj.arrayBuffer());
-        for (const item of this._codec.readRows(bytes)) {
+        let rows = this._codec.readRows(bytes);
+        if (needsMigration) {
+          rows = this._migrations.migrateRows(rows, segVer, this._schemaVersion);
+        }
+        for (const item of rows) {
           if (
             item.row.syncGroups.length > 0 &&
             !item.row.syncGroups.some((g) => allowed.has(g))
@@ -197,7 +287,7 @@ export class EdgeSegmentReader {
     }
 
     const rows = Array.from(merged.values()).filter((r) => r.row.deletedAt === null);
-    return { rows, headSeq: manifest?.headSeq ?? 0 };
+    return { rows, headSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }
 
   /** Serve an indexed partial slice (`model`, `indexName`, `keyValue`) from R2 segments. */
@@ -208,7 +298,7 @@ export class EdgeSegmentReader {
     keyValue: string;
     syncGroups: string[];
     hotRows?: Array<{ key: RowKey; row: RowState }>;
-  }): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; firstSeq: number }> {
+  }): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; firstSeq: number; schemaVersion: number }> {
     const allowed = new Set(params.syncGroups);
     const manifest = await this.readManifest(params.workspaceId);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
@@ -219,8 +309,26 @@ export class EdgeSegmentReader {
       );
       for (const seg of ordered) {
         const r2Key = `workspaces/${params.workspaceId}/segments/${seg.id}.sbseg`;
+        const segVer = seg.schemaVersion ?? 1;
+        const needsMigration =
+          segVer < this._schemaVersion && this._migrations.canMigrate(segVer, this._schemaVersion);
+
         let items: Array<{ key: RowKey; row: RowState }>;
-        if (isRangeReadableCodec(this._codec)) {
+        if (needsMigration) {
+          // Outdated segment may have pre-migration field/model names or missing new posting lists:
+          // migrate rows on the fly and evaluate the index predicate directly until compacted.
+          const obj = await this._r2.get(r2Key);
+          if (!obj) continue;
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          const migrated = this._migrations.migrateRows(
+            this._codec.readRows(bytes),
+            segVer,
+            this._schemaVersion,
+          );
+          items = migrated.filter((item) =>
+            matchesPartialPredicate(item, params.model, params.indexName, params.keyValue),
+          );
+        } else if (isRangeReadableCodec(this._codec)) {
           items = await this._codec.queryIndexRange(
             this._r2,
             r2Key,
@@ -254,13 +362,7 @@ export class EdgeSegmentReader {
     }
 
     for (const item of params.hotRows ?? []) {
-      if (item.key.model !== params.model) continue;
-      const matches =
-        params.indexName === "id"
-          ? item.key.id === params.keyValue
-          : item.row.fields[params.indexName]?.kind === "scalar" &&
-            String(item.row.fields[params.indexName]!.value) === params.keyValue;
-      if (!matches) continue;
+      if (!matchesPartialPredicate(item, params.model, params.indexName, params.keyValue)) continue;
       if (
         item.row.syncGroups.length > 0 &&
         !item.row.syncGroups.some((g) => allowed.has(g))
@@ -273,8 +375,26 @@ export class EdgeSegmentReader {
     }
 
     const rows = Array.from(merged.values()).filter((r) => r.row.deletedAt === null);
-    return { rows, firstSeq: manifest?.headSeq ?? 0 };
+    return { rows, firstSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }
+}
+
+function matchesPartialPredicate(
+  item: { key: RowKey; row: RowState },
+  model: string,
+  indexName: string,
+  keyValue: string,
+): boolean {
+  if (item.key.model !== model) return false;
+  if (indexName === "id") return item.key.id === keyValue;
+  const entry = item.row.fields[indexName];
+  if (!entry || entry.kind !== "scalar" || entry.value === null || entry.value === undefined) {
+    return false;
+  }
+  if (typeof entry.value === "boolean") {
+    return (entry.value ? "1" : "0") === keyValue || String(entry.value) === keyValue;
+  }
+  return String(entry.value) === keyValue;
 }
 
 function mergeRowStates(a: RowState, b: RowState): RowState {

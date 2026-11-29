@@ -15,7 +15,7 @@ pub mod storage;
 pub mod value;
 pub mod wire;
 
-pub use compaction::compact_segments;
+pub use compaction::{compact_segments, compact_segments_with_migrations};
 pub use crdt::{fractional_key_between, merge_builtin_crdt, FractionalOrder, LwwSet, PnCounter};
 pub use engine::SyncbaseEngine;
 pub use error::{Error, Result};
@@ -33,7 +33,8 @@ pub use schema::{
     FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor,
 };
 pub use schema_ir::{
-    eval_declarative_command, eval_sync_groups, CommandIR, CommandOpIR, ModelIR, SchemaIR,
+    eval_declarative_command, eval_sync_groups, migrate_mutation_op, migrate_row, migrate_rows,
+    CommandIR, CommandOpIR, MigrationCastKind, MigrationIR, MigrationStepIR, ModelIR, SchemaIR,
 };
 pub use segment::{PostingKey, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer};
 pub use storage::{MemoryObjectStore, MemoryWalStore, ObjectStore, WalStore};

@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 
 use js_sys::Uint8Array;
 use syncbase_core::{
-    compact_segments, eval_declarative_command as core_eval_declarative_command,
+    compact_segments, compact_segments_with_migrations,
+    eval_declarative_command as core_eval_declarative_command,
     eval_sync_groups as core_eval_sync_groups, merge_builtin_crdt as core_merge_builtin_crdt,
+    migrate_mutation_op as core_migrate_mutation_op, migrate_rows as core_migrate_rows,
     subscription_hash as core_subscription_hash, AppendOnlyCrdtMerger, CommandOpIR,
-    MemoryObjectStore, MemoryWalStore, MutationOp, ObjectStore, PostingKey, RowKey, RowState,
-    SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch, SyncFilter, SyncbaseEngine,
+    MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp, ObjectStore, PostingKey, RowKey,
+    RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch, SyncFilter,
+    SyncbaseEngine,
 };
 use wasm_bindgen::prelude::*;
 
@@ -40,6 +43,16 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = headSeq)]
     pub fn head_seq(&self) -> u64 {
         self.inner.head_seq()
+    }
+
+    #[wasm_bindgen(js_name = schemaVersion)]
+    pub fn schema_version(&self) -> u32 {
+        self.inner.schema_version()
+    }
+
+    #[wasm_bindgen(js_name = setSchemaVersion)]
+    pub fn set_schema_version(&mut self, version: u32) -> Result<(), JsValue> {
+        self.inner.set_schema_version(version).map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = manifestJson)]
@@ -602,4 +615,91 @@ pub fn eval_declarative_command(
         core_eval_declarative_command(&op, current.as_ref().filter(|v| !v.is_null()), &payload)
             .map_err(to_js_err)?;
     serde_json::to_string(&patch).map_err(to_js_err)
+}
+
+/// Stateless helper: build a schema-versioned immutable segment blob from
+/// `[RowKey, RowState]` pairs.
+#[wasm_bindgen(js_name = buildSegmentFromRowsWithVersion)]
+pub fn build_segment_from_rows_with_version(
+    schema_json: &str,
+    rows_json: &str,
+    segment_id: &str,
+    level: u8,
+    block_size: Option<usize>,
+    schema_version: u32,
+) -> Result<Uint8Array, JsValue> {
+    let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
+    let pairs: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
+    let rows: BTreeMap<RowKey, RowState> = pairs.into_iter().collect();
+    let builder = match block_size {
+        Some(bs) => SegmentBuilder::new(bs),
+        None => SegmentBuilder::default(),
+    }
+    .with_schema_version(schema_version);
+    let (bytes, _meta) = builder.build(segment_id, level, &rows, &schema);
+    Ok(Uint8Array::from(bytes.as_slice()))
+}
+
+/// Stateless helper: run declarative `MigrationIR[]` steps across `[RowKey, RowState]` pairs.
+#[wasm_bindgen(js_name = migrateRowsJson)]
+pub fn migrate_rows_json(
+    rows_json: &str,
+    from_version: u32,
+    to_version: u32,
+    migrations_json: &str,
+) -> Result<String, JsValue> {
+    let rows: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
+    let migrations: Vec<MigrationIR> = serde_json::from_str(migrations_json).map_err(to_js_err)?;
+    let out = core_migrate_rows(rows, from_version, to_version, &migrations).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+/// Stateless helper: upgrade a single offline `MutationOp` via declarative `MigrationIR[]`.
+#[wasm_bindgen(js_name = migratePendingOpJson)]
+pub fn migrate_pending_op_json(
+    op_json: &str,
+    from_version: u32,
+    to_version: u32,
+    migrations_json: &str,
+) -> Result<String, JsValue> {
+    let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+    let migrations: Vec<MigrationIR> = serde_json::from_str(migrations_json).map_err(to_js_err)?;
+    let out =
+        core_migrate_mutation_op(op, from_version, to_version, &migrations).map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+/// Stateless streaming compaction with forward schema migrations & index backfill.
+#[wasm_bindgen(js_name = compactSegmentBlobsWithMigrations)]
+pub fn compact_segment_blobs_with_migrations(
+    schema_json: &str,
+    blobs: Vec<Uint8Array>,
+    tombstone_watermark: u64,
+    out_segment_id: &str,
+    target_level: u8,
+    target_schema_version: u32,
+    migrations_json: &str,
+) -> Result<Uint8Array, JsValue> {
+    let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
+    let migrations: Vec<MigrationIR> = serde_json::from_str(migrations_json).map_err(to_js_err)?;
+    let store = MemoryObjectStore::new();
+    let mut ids = Vec::with_capacity(blobs.len());
+    for (i, arr) in blobs.iter().enumerate() {
+        let id = format!("in-{i}");
+        store.put(&id, arr.to_vec()).map_err(to_js_err)?;
+        ids.push(id);
+    }
+    let (bytes, _meta) = compact_segments_with_migrations(
+        &store,
+        &ids,
+        &schema,
+        tombstone_watermark,
+        &AppendOnlyCrdtMerger,
+        out_segment_id,
+        target_level,
+        Some(target_schema_version),
+        &migrations,
+    )
+    .map_err(to_js_err)?;
+    Ok(Uint8Array::from(bytes.as_slice()))
 }

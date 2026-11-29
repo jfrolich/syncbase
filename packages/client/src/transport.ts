@@ -16,14 +16,31 @@ import {
 
 export type ConnectionState = "disconnected" | "connecting" | "connected";
 
+export interface UpgradeRequiredInfo {
+  serverSchemaVersion: number;
+  minClientSchemaVersion: number;
+  reason: string;
+}
+
+export class UpgradeRequiredError extends Error {
+  readonly info: UpgradeRequiredInfo;
+  constructor(info: UpgradeRequiredInfo) {
+    super(info.reason);
+    this.name = "UpgradeRequiredError";
+    this.info = info;
+  }
+}
+
 export interface PartialLoadResult {
   rows: Array<{ key: RowKey; row: RowState }>;
   firstSeq: number;
+  schemaVersion?: number;
 }
 
 export interface BootstrapResult {
   rows: Array<{ key: RowKey; row: RowState }>;
   headSeq: number;
+  schemaVersion?: number;
 }
 
 /**
@@ -37,21 +54,23 @@ export interface SyncTransport {
     syncGroups: string[];
     lastSeq: number;
     subscriptions: number[];
+    schemaVersion?: number;
   }): Promise<void>;
   disconnect(): void;
   sendMutations(mutations: PendingMutation[]): Promise<void>;
   updateSubscriptions(subscriptions: number[]): Promise<void>;
-  fetchBootstrap(syncGroups: string[]): Promise<BootstrapResult>;
+  fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult>;
   fetchPartial(params: {
     model: string;
     indexName: string;
     keyValue: string;
     syncGroups: string[];
+    schemaVersion?: number;
   }): Promise<PartialLoadResult>;
   fetchDelta?(
     lastSeq: number,
     syncGroups: string[],
-    options?: { limit?: number },
+    options?: { limit?: number; schemaVersion?: number },
   ): Promise<ServerBatch>;
   sendAwareness(frame: AwarenessFrame): void;
   onServerBatch(listener: (batch: ServerBatch) => void): () => void;
@@ -59,6 +78,7 @@ export interface SyncTransport {
   onConnectionState?(listener: (state: ConnectionState) => void): () => void;
   onReconnect?(listener: () => void): () => void;
   onRevoke?(listener: (removedGroups: string[]) => void): () => void;
+  onUpgradeRequired?(listener: (info: UpgradeRequiredInfo) => void): () => void;
 }
 
 /**
@@ -76,6 +96,8 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _autoReconnect: boolean;
   private _ws: WebSocket | null = null;
   private _closedByUser = false;
+  private _upgradeBlocked = false;
+  private _schemaVersion = 1;
   private _reconnectAttempt = 0;
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private _lastConnectParams: {
@@ -84,6 +106,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     syncGroups: string[];
     lastSeq: number;
     subscriptions: number[];
+    schemaVersion?: number;
   } | null = null;
   private _hasConnectedOnce = false;
   private _onlineHandler: (() => void) | null = null;
@@ -93,11 +116,13 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
   private readonly _reconnectListeners = new Set<() => void>();
   private readonly _revokeListeners = new Set<(removedGroups: string[]) => void>();
+  private readonly _upgradeListeners = new Set<(info: UpgradeRequiredInfo) => void>();
 
   constructor(options: {
     baseUrl: string;
     token?: string;
     userId?: string;
+    schemaVersion?: number;
     /** Prefer compact `SBW1` binary frames on WS & HTTP (default: true). */
     binary?: boolean;
     /** Automatically reconnect WebSocket with exponential backoff (default: true). */
@@ -106,6 +131,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     this._baseUrl = options.baseUrl.replace(/\/+$/, "");
     this._token = options.token;
     this._userId = options.userId;
+    this._schemaVersion = options.schemaVersion ?? 1;
     this._useBinary = options.binary ?? true;
     this._autoReconnect = options.autoReconnect ?? true;
   }
@@ -116,9 +142,18 @@ export class WebSocketSyncTransport implements SyncTransport {
     syncGroups: string[];
     lastSeq: number;
     subscriptions: number[];
+    schemaVersion?: number;
   }): Promise<void> {
     this._closedByUser = false;
-    this._lastConnectParams = { ...params, subscriptions: [...params.subscriptions] };
+    this._upgradeBlocked = false;
+    if (params.schemaVersion !== undefined) {
+      this._schemaVersion = params.schemaVersion;
+    }
+    this._lastConnectParams = {
+      ...params,
+      schemaVersion: this._schemaVersion,
+      subscriptions: [...params.subscriptions],
+    };
     this.installOnlineListener();
     await this.openSocket(this._lastConnectParams);
   }
@@ -140,12 +175,15 @@ export class WebSocketSyncTransport implements SyncTransport {
     syncGroups: string[];
     lastSeq: number;
     subscriptions: number[];
+    schemaVersion?: number;
   }): Promise<void> {
     this.emitConn("connecting");
     const wsUrl = this._baseUrl.replace(/^http/, "ws") + "/sync/ws";
     const url = new URL(wsUrl);
+    const schemaVer = params.schemaVersion ?? this._schemaVersion;
     url.searchParams.set("clientId", params.clientId);
     url.searchParams.set("lastSeq", String(params.lastSeq));
+    url.searchParams.set("schemaVersion", String(schemaVer));
     if (this._userId || params.userId) {
       url.searchParams.set("user", this._userId ?? params.userId);
     }
@@ -168,6 +206,7 @@ export class WebSocketSyncTransport implements SyncTransport {
           syncGroups: params.syncGroups,
           lastSeq: params.lastSeq,
           subscriptions: params.subscriptions,
+          schemaVersion: schemaVer,
         };
         this.sendFrame(ws, hello);
         this.emitConn("connected");
@@ -190,9 +229,17 @@ export class WebSocketSyncTransport implements SyncTransport {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         this.emitConn("disconnected");
-        if (!this._closedByUser && this._autoReconnect && this._lastConnectParams) {
+        if (ev.code === 4426) {
+          this._upgradeBlocked = true;
+        }
+        if (
+          !this._closedByUser &&
+          !this._upgradeBlocked &&
+          this._autoReconnect &&
+          this._lastConnectParams
+        ) {
           const delay = Math.min(5_000, 250 * 2 ** this._reconnectAttempt);
           this._reconnectAttempt++;
           this.scheduleReconnect(delay);
@@ -203,7 +250,8 @@ export class WebSocketSyncTransport implements SyncTransport {
         let msg:
           | { type: "delta"; batch: ServerBatch }
           | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
-          | { type: "revoke"; removedGroups: string[] };
+          | { type: "revoke"; removedGroups: string[] }
+          | ({ type: "upgrade_required" } & UpgradeRequiredInfo);
         if (ev.data instanceof ArrayBuffer) {
           const u8 = new Uint8Array(ev.data);
           msg = isSyncbaseBinary(u8)
@@ -237,6 +285,14 @@ export class WebSocketSyncTransport implements SyncTransport {
           for (const l of this._awarenessListeners) l(frame);
         } else if (msg.type === "revoke" && Array.isArray(msg.removedGroups)) {
           for (const l of this._revokeListeners) l(msg.removedGroups);
+        } else if (msg.type === "upgrade_required") {
+          this._upgradeBlocked = true;
+          const info: UpgradeRequiredInfo = {
+            serverSchemaVersion: msg.serverSchemaVersion,
+            minClientSchemaVersion: msg.minClientSchemaVersion,
+            reason: msg.reason,
+          };
+          for (const l of this._upgradeListeners) l(info);
         }
       };
     });
@@ -297,12 +353,12 @@ export class WebSocketSyncTransport implements SyncTransport {
     this.sendFrame(this._ws, { type: "subscribe", subscriptions });
   }
 
-  async fetchBootstrap(syncGroups: string[]): Promise<BootstrapResult> {
+  async fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult> {
     const res = await fetch(
       `${this._baseUrl}/sync/bootstrap?syncGroups=${encodeURIComponent(syncGroups.join(","))}`,
-      { headers: this.authHeaders() },
+      { headers: this.authHeaders(schemaVersion) },
     );
-    if (!res.ok) throw new Error(`Bootstrap failed (${res.status})`);
+    await this.checkHttpOk(res, "Bootstrap");
     return this.decodeResponse<BootstrapResult>(res);
   }
 
@@ -311,6 +367,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     indexName: string;
     keyValue: string;
     syncGroups: string[];
+    schemaVersion?: number;
   }): Promise<PartialLoadResult> {
     const qs = new URLSearchParams({
       model: params.model,
@@ -319,16 +376,16 @@ export class WebSocketSyncTransport implements SyncTransport {
       syncGroups: params.syncGroups.join(","),
     });
     const res = await fetch(`${this._baseUrl}/sync/partial?${qs.toString()}`, {
-      headers: this.authHeaders(),
+      headers: this.authHeaders(params.schemaVersion),
     });
-    if (!res.ok) throw new Error(`Partial load failed (${res.status})`);
+    await this.checkHttpOk(res, "Partial load");
     return this.decodeResponse<PartialLoadResult>(res);
   }
 
   async fetchDelta(
     lastSeq: number,
     syncGroups: string[],
-    options?: { limit?: number },
+    options?: { limit?: number; schemaVersion?: number },
   ): Promise<ServerBatch> {
     const qs = new URLSearchParams({
       lastSeq: String(lastSeq),
@@ -336,9 +393,9 @@ export class WebSocketSyncTransport implements SyncTransport {
     });
     if (options?.limit) qs.set("limit", String(options.limit));
     const res = await fetch(`${this._baseUrl}/sync/delta?${qs.toString()}`, {
-      headers: this.authHeaders(),
+      headers: this.authHeaders(options?.schemaVersion),
     });
-    if (!res.ok) throw new Error(`Delta catchup failed (${res.status})`);
+    await this.checkHttpOk(res, "Delta catchup");
     const batch = await this.decodeResponse<ServerBatch>(res);
     return {
       ...batch,
@@ -385,8 +442,34 @@ export class WebSocketSyncTransport implements SyncTransport {
     return () => this._revokeListeners.delete(listener);
   }
 
+  onUpgradeRequired(listener: (info: UpgradeRequiredInfo) => void): () => void {
+    this._upgradeListeners.add(listener);
+    return () => this._upgradeListeners.delete(listener);
+  }
+
   private emitConn(state: ConnectionState): void {
     for (const l of this._connListeners) l(state);
+  }
+
+  private async checkHttpOk(res: Response, label: string): Promise<void> {
+    if (res.ok) return;
+    if (res.status === 426) {
+      let body: Partial<UpgradeRequiredInfo> = {};
+      try {
+        body = await this.decodeResponse<Partial<UpgradeRequiredInfo>>(res);
+      } catch {
+        // ignore parse failure
+      }
+      const info: UpgradeRequiredInfo = {
+        serverSchemaVersion: body.serverSchemaVersion ?? 0,
+        minClientSchemaVersion: body.minClientSchemaVersion ?? 0,
+        reason: body.reason ?? `Client schema version is no longer supported`,
+      };
+      this._upgradeBlocked = true;
+      for (const l of this._upgradeListeners) l(info);
+      throw new UpgradeRequiredError(info);
+    }
+    throw new Error(`${label} failed (${res.status})`);
   }
 
   private async decodeResponse<T>(res: Response): Promise<T> {
@@ -397,8 +480,10 @@ export class WebSocketSyncTransport implements SyncTransport {
     return JSON.parse(await res.text(), reviveBytes) as T;
   }
 
-  private authHeaders(): Record<string, string> {
-    const h: Record<string, string> = {};
+  private authHeaders(schemaVersion?: number): Record<string, string> {
+    const h: Record<string, string> = {
+      "x-syncbase-schema-version": String(schemaVersion ?? this._schemaVersion),
+    };
     if (this._useBinary) h.accept = `${SYNCBASE_BINARY_MIME}, application/json`;
     if (this._token) h.authorization = `Bearer ${this._token}`;
     if (this._userId) h["x-user"] = this._userId;

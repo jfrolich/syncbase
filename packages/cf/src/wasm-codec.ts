@@ -1,4 +1,5 @@
 import {
+  type DeclarativeMigration,
   type RowKey,
   type RowState,
   type RustRowStateJson,
@@ -20,6 +21,14 @@ export interface SyncbaseWasmCodecModule {
     level: number,
     blockSize?: number | null,
   ): Uint8Array;
+  buildSegmentFromRowsWithVersion?(
+    schemaJson: string,
+    rowsJson: string,
+    segmentId: string,
+    level: number,
+    blockSize: number | null | undefined,
+    schemaVersion: number,
+  ): Uint8Array;
   decodeSegmentTrailer(trailer32: Uint8Array): string;
   decodeSegmentFooterBytes(footerBytes: Uint8Array, expectedCrc32: number): string;
   decodeDataBlockBytes(blockBytes: Uint8Array, expectedCrc32: number, compressed?: boolean): string;
@@ -37,6 +46,15 @@ export interface SyncbaseWasmCodecModule {
     tombstoneWatermark: bigint,
     outSegmentId: string,
     targetLevel: number,
+  ): Uint8Array;
+  compactSegmentBlobsWithMigrations?(
+    schemaJson: string,
+    blobs: Uint8Array[],
+    tombstoneWatermark: bigint,
+    outSegmentId: string,
+    targetLevel: number,
+    targetSchemaVersion: number,
+    migrationsJson: string,
   ): Uint8Array;
 }
 
@@ -98,6 +116,16 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     tombstoneWatermark: number,
     outSegmentId: string,
     targetLevel: number,
+  ): Uint8Array;
+
+  compactBlobsWithMigrations?(
+    schema: SchemaDescriptor,
+    blobs: Uint8Array[],
+    tombstoneWatermark: number,
+    outSegmentId: string,
+    targetLevel: number,
+    targetSchemaVersion: number,
+    migrations: readonly DeclarativeMigration[],
   ): Uint8Array;
 }
 
@@ -191,8 +219,18 @@ export function createWasmSegmentCodec(
   }
 
   return {
-    buildSegment(schema, rows, segmentId, level) {
+    buildSegment(schema, rows, segmentId, level, schemaVersion) {
       const pairs = rows.map(({ key, row }) => [key, rowStateToRustJson(row)]);
+      if (wasm.buildSegmentFromRowsWithVersion && schemaVersion !== undefined) {
+        return wasm.buildSegmentFromRowsWithVersion(
+          JSON.stringify(schema),
+          JSON.stringify(pairs),
+          segmentId,
+          level,
+          options?.blockSize ?? null,
+          schemaVersion,
+        );
+      }
       return wasm.buildSegmentFromRows(
         JSON.stringify(schema),
         JSON.stringify(pairs),
@@ -260,5 +298,29 @@ export function createWasmSegmentCodec(
         targetLevel,
       );
     },
+
+    ...(wasm.compactSegmentBlobsWithMigrations
+      ? {
+          compactBlobsWithMigrations(
+            schema: SchemaDescriptor,
+            blobs: Uint8Array[],
+            tombstoneWatermark: number,
+            outSegmentId: string,
+            targetLevel: number,
+            targetSchemaVersion: number,
+            migrations: readonly DeclarativeMigration[],
+          ) {
+            return wasm.compactSegmentBlobsWithMigrations!(
+              JSON.stringify(schema),
+              blobs,
+              BigInt(tombstoneWatermark),
+              outSegmentId,
+              targetLevel,
+              targetSchemaVersion,
+              JSON.stringify(migrations),
+            );
+          },
+        }
+      : {}),
   };
 }

@@ -115,6 +115,8 @@ export interface SegmentMeta {
   byteSize: number;
   rowCount: number;
   syncGroups: string[];
+  /** Schema version that produced this segment (defaults to 1 for legacy segments). */
+  schemaVersion?: number;
 }
 
 export interface WorkspaceManifest {
@@ -122,6 +124,8 @@ export interface WorkspaceManifest {
   headSeq: number;
   flushedSeq: number;
   tombstoneWatermark: number;
+  /** Schema version of the workspace (defaults to 1 for legacy manifests). */
+  schemaVersion?: number;
   segments: SegmentMeta[];
 }
 
@@ -138,6 +142,7 @@ export interface SegmentCodec {
     rows: Array<{ key: RowKey; row: RowState }>,
     segmentId: string,
     level: number,
+    schemaVersion?: number,
   ): Uint8Array;
   readRows(segmentBytes: Uint8Array): Array<{ key: RowKey; row: RowState }>;
   queryIndex(

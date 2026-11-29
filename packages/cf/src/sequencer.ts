@@ -1,15 +1,19 @@
 import {
   type CommandDefinition,
   type CommittedEvent,
+  type DeclarativeMigration,
   MemoryLocalEngine,
+  type MigrationRegistry,
   type MutationOp,
   type PendingMutation,
   type RejectedEvent,
   type RowKey,
   type RowState,
   type SchemaDescriptor,
+  type SchemaMigration,
   type ServerBatch,
   subscriptionHash,
+  toMigrationRegistry,
 } from "@syncbase/client";
 import {
   JsonFallbackSegmentCodec,
@@ -47,6 +51,18 @@ export interface SyncbaseMetricEvent {
   reason?: string;
 }
 
+export interface WorkspaceMigrationStatus {
+  workspaceId: string;
+  schemaVersion: number;
+  minClientSchemaVersion: number;
+  manifestSchemaVersion: number;
+  manifestGeneration: number;
+  totalSegments: number;
+  outdatedSegments: number;
+  outdatedSegmentIds: string[];
+  needsBackfill: boolean;
+}
+
 export interface WorkspaceSequencerOptions {
   workspaceId: string;
   schema: SchemaDescriptor;
@@ -70,6 +86,12 @@ export interface WorkspaceSequencerOptions {
   maxMutationsPerBatch?: number;
   /** Guardrail: optional per-user sustained writes/sec rate limit (0 = unlimited). */
   rateLimitPerSec?: number;
+  /** Authoritative server schema version stamped on new segments & manifests (default: 1). */
+  schemaVersion?: number;
+  /** Minimum client schema version allowed to sync (default: 1). */
+  minClientSchemaVersion?: number;
+  /** Forward migrations from older schema versions to `schemaVersion`. */
+  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
   /** Optional structured observability sink for commit latency, flushes, and rejections. */
   onMetric?: (event: SyncbaseMetricEvent) => void;
 }
@@ -86,6 +108,9 @@ export interface WorkspaceSequencerOptions {
 export class WorkspaceSequencer {
   readonly workspaceId: string;
   readonly schema: SchemaDescriptor;
+  readonly schemaVersion: number;
+  readonly minClientSchemaVersion: number;
+  readonly migrations: MigrationRegistry;
 
   private readonly _sql?: SqlStorageLike;
   private readonly _r2: R2BucketLike;
@@ -111,6 +136,12 @@ export class WorkspaceSequencer {
   constructor(options: WorkspaceSequencerOptions) {
     this.workspaceId = options.workspaceId;
     this.schema = options.schema;
+    this.schemaVersion = Math.max(1, options.schemaVersion ?? 1);
+    this.minClientSchemaVersion = Math.max(
+      1,
+      Math.min(this.schemaVersion, options.minClientSchemaVersion ?? 1),
+    );
+    this.migrations = toMigrationRegistry(options.migrations);
     this._sql = options.sql;
     this._r2 = options.r2;
     this._codec = options.segmentCodec ?? JsonFallbackSegmentCodec;
@@ -133,6 +164,7 @@ export class WorkspaceSequencer {
       headSeq: 0,
       flushedSeq: 0,
       tombstoneWatermark: 0,
+      schemaVersion: this.schemaVersion,
       segments: [],
     };
   }
@@ -181,7 +213,11 @@ export class WorkspaceSequencer {
           const obj = await this._r2.get(this.segmentR2Key(seg.id));
           if (!obj) continue;
           const bytes = new Uint8Array(await obj.arrayBuffer());
-          const rows = this._codec.readRows(bytes);
+          let rows = this._codec.readRows(bytes);
+          const segVer = seg.schemaVersion ?? 1;
+          if (segVer < this.schemaVersion && this.migrations.canMigrate(segVer, this.schemaVersion)) {
+            rows = this.migrations.migrateRows(rows, segVer, this.schemaVersion);
+          }
           if (rows.length > 0) {
             await this._engine.hydrateRows(rows, seg.maxSeq);
           }
@@ -232,6 +268,25 @@ export class WorkspaceSequencer {
     return this._wal.length;
   }
 
+  /** Inspect whether any persisted R2 segments predate the current `schemaVersion`. */
+  async getMigrationStatus(): Promise<WorkspaceMigrationStatus> {
+    await this.ensureInitialized();
+    const outdated = this._manifest.segments.filter(
+      (s) => (s.schemaVersion ?? 1) < this.schemaVersion,
+    );
+    return {
+      workspaceId: this.workspaceId,
+      schemaVersion: this.schemaVersion,
+      minClientSchemaVersion: this.minClientSchemaVersion,
+      manifestSchemaVersion: this._manifest.schemaVersion ?? 1,
+      manifestGeneration: this._manifest.generation,
+      totalSegments: this._manifest.segments.length,
+      outdatedSegments: outdated.length,
+      outdatedSegmentIds: outdated.map((s) => s.id),
+      needsBackfill: outdated.length > 0,
+    };
+  }
+
   /**
    * Commit a batch of client mutations (potentially coalesced by a Fan-out DO
    * from many clients). Each mutation is validated independently so one bad
@@ -241,6 +296,7 @@ export class WorkspaceSequencer {
     userId: string;
     syncGroups: string[];
     mutations: PendingMutation[];
+    clientSchemaVersion?: number;
   }): Promise<ServerBatch> {
     const startMs = Date.now();
     await this.ensureInitialized();
@@ -249,6 +305,17 @@ export class WorkspaceSequencer {
     const committed: CommittedEvent[] = [];
     const rejected: RejectedEvent[] = [];
     const subHashesBySeq: Record<number, number[]> = {};
+    const clientVer = params.clientSchemaVersion;
+
+    if (clientVer !== undefined && clientVer < this.minClientSchemaVersion) {
+      for (const mut of params.mutations) {
+        rejected.push({
+          clientEventId: mut.clientEventId,
+          reason: `upgrade_required: client schema v${clientVer} < min v${this.minClientSchemaVersion}`,
+        });
+      }
+      return { events: [], rejected, headSeq: this._manifest.headSeq };
+    }
 
     for (let idx = 0; idx < params.mutations.length; idx++) {
       const mut = params.mutations[idx]!;
@@ -298,6 +365,28 @@ export class WorkspaceSequencer {
       }
 
       let opToApply = mut.op;
+      if (clientVer !== undefined && clientVer < this.schemaVersion) {
+        if (!this.migrations.canMigrate(clientVer, this.schemaVersion)) {
+          rejected.push({
+            clientEventId: mut.clientEventId,
+            reason: `no migration path from client schema v${clientVer} to v${this.schemaVersion}`,
+          });
+          continue;
+        }
+        const upgraded = this.migrations.migrateMutationOp(
+          opToApply,
+          clientVer,
+          this.schemaVersion,
+        );
+        if (!upgraded) {
+          rejected.push({
+            clientEventId: mut.clientEventId,
+            reason: `mutation dropped by schema migration v${clientVer}->v${this.schemaVersion}`,
+          });
+          continue;
+        }
+        opToApply = upgraded;
+      }
       const currentRow = this._engine.get(opToApply.model, opToApply.id);
 
       // Default authorization check: if the existing row has syncGroups, user must intersect them.
@@ -463,7 +552,7 @@ export class WorkspaceSequencer {
     );
 
     const segId = `seg-l0-${String(this._nextSegmentNum++).padStart(6, "0")}-s${this._manifest.headSeq}`;
-    const bytes = this._codec.buildSegment(this.schema, rows, segId, 0);
+    const bytes = this._codec.buildSegment(this.schema, rows, segId, 0, this.schemaVersion);
     const r2Key = this.segmentR2Key(segId);
 
     await this._r2.put(r2Key, bytes, {
@@ -481,10 +570,12 @@ export class WorkspaceSequencer {
       byteSize: bytes.byteLength,
       rowCount: rows.length,
       syncGroups: Array.from(syncGroupSet),
+      schemaVersion: this.schemaVersion,
     };
 
     this._manifest.generation += 1;
     this._manifest.flushedSeq = this._manifest.headSeq;
+    this._manifest.schemaVersion = this.schemaVersion;
     this._manifest.segments.push(meta);
     this._dirtyKeys.clear();
     this._wal = this._wal.filter((e) => e.seq > this._manifest.flushedSeq);
@@ -514,6 +605,7 @@ export class WorkspaceSequencer {
     removeIds: string[];
     addSegments: SegmentMeta[];
     tombstoneWatermark?: number;
+    schemaVersion?: number;
   }): Promise<WorkspaceManifest> {
     await this.ensureInitialized();
     if (this._manifest.generation !== params.expectedGeneration) {
@@ -528,6 +620,12 @@ export class WorkspaceSequencer {
       this._manifest.tombstoneWatermark = Math.max(
         this._manifest.tombstoneWatermark,
         params.tombstoneWatermark,
+      );
+    }
+    if (params.schemaVersion !== undefined) {
+      this._manifest.schemaVersion = Math.max(
+        this._manifest.schemaVersion ?? 1,
+        params.schemaVersion,
       );
     }
     this._manifest.generation += 1;

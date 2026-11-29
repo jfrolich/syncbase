@@ -8,8 +8,15 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { signSyncbaseToken, type WorkspaceManifest } from "@syncbase/cf";
-import { openDiskSqlite } from "@syncbase/node";
+import {
+  WorkspaceSequencer,
+  type WorkspaceManifest,
+  compactWorkspaceR2,
+  createWasmSegmentCodec,
+  signSyncbaseToken,
+} from "@syncbase/cf";
+import { MigrationRegistry } from "@syncbase/client";
+import { FileSystemObjectStore, openDiskSqlite } from "@syncbase/node";
 import {
   type CodegenTarget,
   type SchemaDefinition,
@@ -17,7 +24,9 @@ import {
   compileSchemaToIR,
   diffSchemaIR,
   generateTargets,
+  schemaIRToDescriptor,
 } from "@syncbase/schema";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 
 function parseFlags(args: string[]): Record<string, string> {
   const out: Record<string, string> = {};
@@ -46,6 +55,7 @@ export async function runCli(argv: string[]): Promise<number> {
         "",
         "Commands:",
         "  codegen <schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust] [--allow-breaking]",
+        "  migrate <dataDir> --schema <schema.ts> [--workspace <id>] [--apply]",
         "  inspect <dataDir>                                     Inspect SQLite WAL & R2 segments",
         "  token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]",
       ].join("\n"),
@@ -111,6 +121,115 @@ export async function runCli(argv: string[]): Promise<number> {
       ),
     );
     return 0;
+  }
+
+  if (cmd === "migrate") {
+    const dir = rest[0];
+    const flags = parseFlags(rest.slice(1));
+    const schemaPath = flags.schema;
+    const workspaceId = flags.workspace ?? "default";
+    const apply = flags.apply === "true";
+
+    if (!dir || !schemaPath) {
+      console.error(
+        "Usage: syncbase migrate <dataDir> --schema <schema.ts> [--workspace <id>] [--apply]",
+      );
+      return 1;
+    }
+
+    const dbPath = path.resolve(dir, "sequencer.sqlite");
+    if (!existsSync(dbPath)) {
+      console.error(`No sequencer.sqlite found in ${dir}`);
+      return 1;
+    }
+
+    const absSchema = path.resolve(schemaPath);
+    const mod = (await import(absSchema)) as { default?: SchemaDefinition; schema?: SchemaDefinition };
+    const def = mod.default ?? mod.schema;
+    if (!def) {
+      console.error(`Schema module '${schemaPath}' must export default or named 'schema'`);
+      return 1;
+    }
+
+    const ir = compileSchemaToIR(def);
+    const descriptor = schemaIRToDescriptor(ir);
+    const registry = new MigrationRegistry(ir.migrations);
+    const wasm = await loadSyncbaseWasm();
+    const codec = createWasmSegmentCodec(wasm);
+    const db = openDiskSqlite(dbPath);
+    const r2 = new FileSystemObjectStore(path.resolve(dir, "r2"));
+
+    try {
+      const seq = new WorkspaceSequencer({
+        workspaceId,
+        schema: descriptor,
+        sql: db.sql,
+        r2,
+        segmentCodec: codec,
+        schemaVersion: ir.schemaVersion,
+        minClientSchemaVersion: ir.minClientVersion,
+        migrations: registry,
+      });
+      const before = await seq.getMigrationStatus();
+      const missingPaths: string[] = [];
+      for (const seg of seq.manifest.segments) {
+        const segVer = seg.schemaVersion ?? 1;
+        if (segVer < ir.schemaVersion && !registry.canMigrate(segVer, ir.schemaVersion)) {
+          missingPaths.push(`${seg.id} (v${segVer} -> v${ir.schemaVersion})`);
+        }
+      }
+      if (missingPaths.length > 0) {
+        console.error(
+          `Cannot migrate outdated segments (missing migration path):\n` +
+            missingPaths.map((x) => `  - ${x}`).join("\n"),
+        );
+        return 1;
+      }
+
+      if (!apply) {
+        console.log(
+          JSON.stringify(
+            {
+              mode: "dry-run",
+              targetSchemaVersion: ir.schemaVersion,
+              minClientSchemaVersion: ir.minClientVersion,
+              status: before,
+            },
+            null,
+            2,
+          ),
+        );
+        return 0;
+      }
+
+      // Flush any hot WAL rows first, then compact + forward-migrate + re-index all segments.
+      await seq.flushL0ToR2();
+      const compacted = await compactWorkspaceR2({
+        workspaceId,
+        schema: descriptor,
+        r2,
+        sequencer: seq,
+        codec,
+        schemaVersion: ir.schemaVersion,
+        migrations: registry,
+      });
+      const after = await seq.getMigrationStatus();
+      console.log(
+        JSON.stringify(
+          {
+            mode: "applied",
+            compactedSegment: compacted,
+            before,
+            after,
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    } finally {
+      db.close();
+    }
   }
 
   if (cmd === "inspect") {

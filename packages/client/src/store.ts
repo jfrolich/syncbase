@@ -7,7 +7,12 @@ import {
   getModelMeta,
 } from "./decorators.ts";
 import { Model } from "./model.ts";
-import { MigrationRegistry, type SchemaMigration } from "./migration.ts";
+import {
+  type DeclarativeMigration,
+  MigrationRegistry,
+  type SchemaMigration,
+  toMigrationRegistry,
+} from "./migration.ts";
 import {
   BrowserPersistenceAdapter,
   type PersistedStoreSnapshot,
@@ -15,7 +20,12 @@ import {
 } from "./persistence.ts";
 import { SyncbaseQuery } from "./query.ts";
 import { type LocalEngineAdapter, MemoryLocalEngine } from "./storage.ts";
-import type { ConnectionState, SyncTransport } from "./transport.ts";
+import {
+  type ConnectionState,
+  type SyncTransport,
+  UpgradeRequiredError,
+  type UpgradeRequiredInfo,
+} from "./transport.ts";
 import {
   type AffectedRow,
   type AwarenessFrame,
@@ -47,8 +57,10 @@ export interface SyncedStoreOptions {
   persistence?: SyncPersistence | string;
   /** Monotonic client schema version used for forward migrations across OPFS/R2 snapshots (default: 1). */
   schemaVersion?: number;
-  /** Forward row migrations from older schema versions to `schemaVersion`. */
-  migrations?: SchemaMigration[];
+  /** Forward row & pending-op migrations from older schema versions to `schemaVersion`. */
+  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
+  /** Invoked when the server rejects this client because `schemaVersion < minClientSchemaVersion`. */
+  onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
 }
 
 export interface StoreDiagnostics {
@@ -87,6 +99,8 @@ export class SyncedStore {
   private readonly _connectionState = signal<ConnectionState>("disconnected");
   private readonly _pendingCount = signal<number>(0);
   private readonly _persistenceBackend = signal<string>("memory");
+  private readonly _upgradeRequired = signal<UpgradeRequiredInfo | null>(null);
+  private readonly _onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
   private readonly _transport?: SyncTransport;
   private readonly _persistence?: SyncPersistence;
   private readonly _maxCachedModels: number;
@@ -106,7 +120,8 @@ export class SyncedStore {
     this.clientId = options.clientId ?? generateId();
     this.userId = options.userId ?? "anonymous";
     this.schemaVersion = options.schemaVersion ?? 1;
-    this._migrations = new MigrationRegistry(options.migrations ?? []);
+    this._migrations = toMigrationRegistry(options.migrations);
+    this._onUpgradeRequired = options.onUpgradeRequired;
     this._syncGroups = [...(options.syncGroups ?? [])];
     this._transport = options.transport;
     this._maxCachedModels = options.maxCachedModels ?? 50_000;
@@ -171,10 +186,23 @@ export class SyncedStore {
         }),
       );
     }
+    if (this._transport.onUpgradeRequired) {
+      this._unsubTransport.push(
+        this._transport.onUpgradeRequired((info) => {
+          this._upgradeRequired.set(info);
+          this._onUpgradeRequired?.(info);
+        }),
+      );
+    }
   }
 
   get connectionState(): ConnectionState {
     return this._connectionState.get();
+  }
+
+  /** Reactive upgrade notice when the server requires a newer client schema version. */
+  get upgradeRequired(): UpgradeRequiredInfo | null {
+    return this._upgradeRequired.get();
   }
 
   /** Reactive count of locally persisted mutations waiting for server confirmation. */
@@ -223,6 +251,7 @@ export class SyncedStore {
         syncGroups: this._syncGroups,
         lastSeq: this.engine.headSeq(),
         subscriptions: this.engine.loadedSubscriptionHashes(),
+        schemaVersion: this.schemaVersion,
       });
 
       const pending = this.engine.pendingMutations();
@@ -231,6 +260,11 @@ export class SyncedStore {
       }
       await this._batchQueue;
     } catch (err) {
+      if (err instanceof UpgradeRequiredError) {
+        this._upgradeRequired.set(err.info);
+        this._onUpgradeRequired?.(err.info);
+        throw err;
+      }
       // If we already restored durable local state, stay usable offline and let
       // transport reconnect automatically when network returns.
       if (!this._restoredFromPersistence) {
@@ -241,7 +275,7 @@ export class SyncedStore {
 
   private async fetchInitialBootstrap(): Promise<void> {
     if (!this._transport) return;
-    const boot = await this._transport.fetchBootstrap(this._syncGroups);
+    const boot = await this._transport.fetchBootstrap(this._syncGroups, this.schemaVersion);
     if (boot.rows.length > 0 || boot.headSeq > 0) {
       const affected = await this.engine.hydrateRows(boot.rows, boot.headSeq);
       this.syncAffectedModels(affected);
@@ -252,7 +286,10 @@ export class SyncedStore {
     if (!this._transport?.fetchDelta) return;
     let cursor = this.engine.headSeq();
     for (let page = 0; page < 50; page++) {
-      const delta = await this._transport.fetchDelta(cursor, this._syncGroups, { limit: 250 });
+      const delta = await this._transport.fetchDelta(cursor, this._syncGroups, {
+        limit: 250,
+        schemaVersion: this.schemaVersion,
+      });
       if (delta.rebootstrapRequired || delta.headSeq < cursor) {
         await this.performRebootstrap();
         return;
@@ -330,9 +367,15 @@ export class SyncedStore {
 
     const snapVer = snap.schemaVersion ?? 1;
     let rowsToHydrate = snap.rows;
+    let pendingToReplay = snap.pendingMutations;
     if (snapVer !== this.schemaVersion) {
       if (this._migrations.canMigrate(snapVer, this.schemaVersion)) {
         rowsToHydrate = this._migrations.migrateRows(snap.rows, snapVer, this.schemaVersion);
+        pendingToReplay = this._migrations.migratePendingMutations(
+          snap.pendingMutations,
+          snapVer,
+          this.schemaVersion,
+        );
       } else {
         // Incompatible schema version (e.g. downgrade or breaking change without migration): clear stale cache.
         await this._persistence.clear();
@@ -347,7 +390,7 @@ export class SyncedStore {
     for (const s of snap.loadedSlices) {
       this.engine.markPartialLoaded(s.model, s.indexName, s.keyValue);
     }
-    for (const p of snap.pendingMutations) {
+    for (const p of pendingToReplay) {
       const { affected } = await this.engine.applyLocal(p.clientEventId, p.op);
       this.syncAffectedModels(affected);
     }
@@ -812,6 +855,7 @@ export class SyncedStore {
       indexName,
       keyValue,
       syncGroups: this._syncGroups,
+      schemaVersion: this.schemaVersion,
     });
     this.engine.markPartialLoaded(modelName, indexName, keyValue);
     if (result.rows.length > 0) {

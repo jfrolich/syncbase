@@ -55,10 +55,31 @@ export interface CommandDef {
   readonly serverOnly?: boolean;
 }
 
+export type MigrationCastKind = "string" | "int" | "float" | "bool";
+
+export type MigrationStepIR =
+  | { kind: "addField"; model: string; field: string; defaultValue: string | number | boolean | null }
+  | { kind: "renameField"; model: string; from: string; to: string }
+  | { kind: "dropField"; model: string; field: string }
+  | { kind: "castField"; model: string; field: string; toKind: MigrationCastKind }
+  | { kind: "renameModel"; from: string; to: string }
+  | { kind: "dropModel"; model: string }
+  | { kind: "recomputeSyncGroups"; model: string; templates: string[] }
+  | { kind: "reindex"; model: string };
+
+export interface MigrationIR {
+  fromVersion: number;
+  toVersion: number;
+  steps: MigrationStepIR[];
+}
+
 export interface SchemaDefinition {
   readonly version: number;
+  /** Oldest client schema version allowed to sync with this server (default: 1). */
+  readonly minClientVersion?: number;
   readonly models: Record<string, ModelDef>;
   readonly commands?: Record<string, CommandDef>;
+  readonly migrations?: readonly MigrationIR[];
 }
 
 export class FieldBuilder<T extends ScalarKind = ScalarKind> {
@@ -168,6 +189,63 @@ export const cmd = {
   }),
 };
 
+export const mig = {
+  step: (
+    fromVersion: number,
+    toVersion: number,
+    steps: MigrationStepIR[],
+  ): MigrationIR => ({
+    fromVersion,
+    toVersion,
+    steps,
+  }),
+  addField: (
+    model: string,
+    field: string,
+    defaultValue: string | number | boolean | null,
+  ): MigrationStepIR => ({
+    kind: "addField",
+    model,
+    field,
+    defaultValue,
+  }),
+  renameField: (model: string, from: string, to: string): MigrationStepIR => ({
+    kind: "renameField",
+    model,
+    from,
+    to,
+  }),
+  dropField: (model: string, field: string): MigrationStepIR => ({
+    kind: "dropField",
+    model,
+    field,
+  }),
+  castField: (model: string, field: string, toKind: MigrationCastKind): MigrationStepIR => ({
+    kind: "castField",
+    model,
+    field,
+    toKind,
+  }),
+  renameModel: (from: string, to: string): MigrationStepIR => ({
+    kind: "renameModel",
+    from,
+    to,
+  }),
+  dropModel: (model: string): MigrationStepIR => ({
+    kind: "dropModel",
+    model,
+  }),
+  recomputeSyncGroups: (model: string, templates: readonly string[]): MigrationStepIR => ({
+    kind: "recomputeSyncGroups",
+    model,
+    templates: [...templates],
+  }),
+  reindex: (model: string): MigrationStepIR => ({
+    kind: "reindex",
+    model,
+  }),
+};
+
 export function defineSchema(def: SchemaDefinition): SchemaDefinition {
   return def;
 }
@@ -215,9 +293,11 @@ export interface CommandIR {
 export interface SchemaIR {
   irVersion: 1;
   schemaVersion: number;
+  minClientVersion: number;
   schemaHash: string;
   models: ModelIR[];
   commands: CommandIR[];
+  migrations: MigrationIR[];
 }
 
 function unwrapField(name: string, raw: FieldBuilder<any> | FieldDef): FieldIR {
@@ -250,6 +330,12 @@ function fnv1aHex(input: string): string {
 export function compileSchemaToIR(def: SchemaDefinition): SchemaIR {
   if (!Number.isInteger(def.version) || def.version < 1) {
     throw new Error(`Schema version must be an integer >= 1 (got ${def.version})`);
+  }
+  const minClientVersion = def.minClientVersion ?? 1;
+  if (!Number.isInteger(minClientVersion) || minClientVersion < 1 || minClientVersion > def.version) {
+    throw new Error(
+      `Schema minClientVersion must be an integer in [1, ${def.version}] (got ${minClientVersion})`,
+    );
   }
 
   const modelNames = new Set(Object.keys(def.models));
@@ -359,13 +445,50 @@ export function compileSchemaToIR(def: SchemaDefinition): SchemaIR {
     });
   }
 
-  const canonical = JSON.stringify({ version: def.version, models, commands });
+  // Validate declarative migrations
+  const migrations: MigrationIR[] = [];
+  for (const m of def.migrations ?? []) {
+    if (!Number.isInteger(m.fromVersion) || m.fromVersion < 1) {
+      throw new Error(`Migration fromVersion must be an integer >= 1 (got ${m.fromVersion})`);
+    }
+    if (!Number.isInteger(m.toVersion) || m.toVersion <= m.fromVersion) {
+      throw new Error(
+        `Migration toVersion (${m.toVersion}) must be > fromVersion (${m.fromVersion})`,
+      );
+    }
+    if (m.toVersion > def.version) {
+      throw new Error(
+        `Migration toVersion (${m.toVersion}) exceeds schema version (${def.version})`,
+      );
+    }
+    if (!m.steps || m.steps.length === 0) {
+      throw new Error(`Migration v${m.fromVersion}->v${m.toVersion} must include at least one step`);
+    }
+    migrations.push({
+      fromVersion: m.fromVersion,
+      toVersion: m.toVersion,
+      steps: m.steps.map((s) =>
+        s.kind === "recomputeSyncGroups" ? { ...s, templates: [...s.templates] } : { ...s },
+      ),
+    });
+  }
+  migrations.sort((a, b) => a.fromVersion - b.fromVersion || a.toVersion - b.toVersion);
+
+  const canonical = JSON.stringify({
+    version: def.version,
+    minClientVersion,
+    models,
+    commands,
+    migrations,
+  });
   return {
     irVersion: 1,
     schemaVersion: def.version,
+    minClientVersion,
     schemaHash: fnv1aHex(canonical),
     models,
     commands,
+    migrations,
   };
 }
 
@@ -424,4 +547,64 @@ export function diffSchemaIR(prev: SchemaIR, next: SchemaIR): SchemaDiffResult {
 
   const compatible = breaking.length === 0 || next.schemaVersion > prev.schemaVersion;
   return { compatible, breaking, additive };
+}
+
+/**
+ * Convert a compiled `SchemaIR` into the runtime `SchemaDescriptor` format
+ * consumed by `SyncbaseEngine`, `WorkspaceSequencer`, and `compactWorkspaceR2`.
+ */
+export function schemaIRToDescriptor(ir: SchemaIR): {
+  models: Record<
+    string,
+    {
+      name: string;
+      loadStrategy: LoadStrategy;
+      fields: Array<{
+        name: string;
+        fieldType: "string" | "number" | "boolean" | "bytes" | "json" | "crdt";
+        indexed: boolean;
+        lazy: boolean;
+      }>;
+      indexes: Array<{ name: string; fields: string[] }>;
+      allowedSyncGroupPrefixes: string[];
+    }
+  >;
+} {
+  const models: Record<string, any> = {};
+  for (const model of ir.models) {
+    const fields: Array<{
+      name: string;
+      fieldType: "string" | "number" | "boolean" | "bytes" | "json" | "crdt";
+      indexed: boolean;
+      lazy: boolean;
+    }> = model.fields.map((fld) => ({
+      name: fld.name,
+      fieldType:
+        fld.kind === "int" || fld.kind === "float"
+          ? ("number" as const)
+          : fld.kind === "bool"
+            ? ("boolean" as const)
+            : fld.kind === "json"
+              ? ("json" as const)
+              : ("string" as const),
+      indexed: fld.indexed,
+      lazy: false,
+    }));
+    for (const c of model.crdtFields) {
+      fields.push({
+        name: c.name,
+        fieldType: "crdt" as const,
+        indexed: false,
+        lazy: true,
+      });
+    }
+    models[model.name] = {
+      name: model.name,
+      loadStrategy: model.loadStrategy,
+      fields,
+      indexes: [],
+      allowedSyncGroupPrefixes: [],
+    };
+  }
+  return { models };
 }

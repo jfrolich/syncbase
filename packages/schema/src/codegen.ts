@@ -107,6 +107,7 @@ export function emitTypeScript(ir: SchemaIR): string {
   const usesCrdt = ir.models.some((m) => m.crdtFields.length > 0);
   const usesHasMany = ir.models.some((m) => m.hasMany.length > 0);
   const usesCmd = ir.commands.length > 0;
+  const usesMigrations = ir.migrations.length > 0;
   const builtinImports = new Set<string>();
   for (const m of ir.models) {
     for (const c of m.crdtFields) {
@@ -130,6 +131,7 @@ export function emitTypeScript(ir: SchemaIR): string {
   if (usesCrdt) clientImports.push("crdtField", "type CrdtFieldController");
   if (usesYjs) clientImports.push("createYjsCodec");
   if (usesCmd) clientImports.push("defineCommand");
+  if (usesMigrations) clientImports.push("type DeclarativeMigration", "compileDeclarativeMigrations");
   for (const bi of builtinImports) clientImports.push(bi);
 
   lines.push(`import {\n  ${clientImports.join(",\n  ")},\n} from "@syncbase/client";`);
@@ -140,7 +142,17 @@ export function emitTypeScript(ir: SchemaIR): string {
   }
 
   lines.push(`export const SCHEMA_VERSION = ${ir.schemaVersion} as const;`);
+  lines.push(`export const MIN_CLIENT_SCHEMA_VERSION = ${ir.minClientVersion} as const;`);
   lines.push(`export const SCHEMA_HASH = ${JSON.stringify(ir.schemaHash)} as const;`);
+  if (usesMigrations) {
+    lines.push(
+      `export const SCHEMA_MIGRATION_IR: DeclarativeMigration[] = ${JSON.stringify(ir.migrations, null, 2)};`,
+    );
+    lines.push(`export const SCHEMA_MIGRATIONS = compileDeclarativeMigrations(SCHEMA_MIGRATION_IR);`);
+  } else {
+    lines.push(`export const SCHEMA_MIGRATION_IR = [] as const;`);
+    lines.push(`export const SCHEMA_MIGRATIONS = [] as const;`);
+  }
   lines.push("");
 
   // Enum union types
@@ -459,6 +471,7 @@ export function emitRust(ir: SchemaIR): string {
     `// Schema v${ir.schemaVersion} (hash: ${ir.schemaHash})`,
     "",
     `pub const SCHEMA_VERSION: u32 = ${ir.schemaVersion};`,
+    `pub const MIN_CLIENT_SCHEMA_VERSION: u32 = ${ir.minClientVersion};`,
     `pub const SCHEMA_HASH: &str = ${JSON.stringify(ir.schemaHash)};`,
     `pub const SCHEMA_IR_JSON: &str = r#"${irJson}"#;`,
     "",

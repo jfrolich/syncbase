@@ -42,6 +42,8 @@ export class WasmEngine {
     scanRange(model: string, start_id?: string | null, end_id?: string | null, limit?: number | null, filter_json?: string | null): string;
     scanSyncGroupInOverlay(name: string, sync_group: string, model?: string | null): string;
     scanSyncGroup(sync_group: string, model?: string | null): string;
+    schemaVersion(): number;
+    setSchemaVersion(version: number): void;
 }
 
 /**
@@ -51,9 +53,20 @@ export class WasmEngine {
 export function buildSegmentFromRows(schema_json: string, rows_json: string, segment_id: string, level: number, block_size?: number | null): Uint8Array;
 
 /**
+ * Stateless helper: build a schema-versioned immutable segment blob from
+ * `[RowKey, RowState]` pairs.
+ */
+export function buildSegmentFromRowsWithVersion(schema_json: string, rows_json: string, segment_id: string, level: number, block_size: number | null | undefined, schema_version: number): Uint8Array;
+
+/**
  * Stateless streaming k-way compaction over multiple segment blobs.
  */
 export function compactSegmentBlobs(schema_json: string, blobs: Uint8Array[], tombstone_watermark: bigint, out_segment_id: string, target_level: number): Uint8Array;
+
+/**
+ * Stateless streaming compaction with forward schema migrations & index backfill.
+ */
+export function compactSegmentBlobsWithMigrations(schema_json: string, blobs: Uint8Array[], tombstone_watermark: bigint, out_segment_id: string, target_level: number, target_schema_version: number, migrations_json: string): Uint8Array;
 
 /**
  * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
@@ -103,6 +116,16 @@ export function evalSyncGroups(templates_json: string, row_json: string): string
 export function mergeBuiltinCrdt(codec_name: string, updates: Uint8Array[]): Uint8Array;
 
 /**
+ * Stateless helper: upgrade a single offline `MutationOp` via declarative `MigrationIR[]`.
+ */
+export function migratePendingOpJson(op_json: string, from_version: number, to_version: number, migrations_json: string): string;
+
+/**
+ * Stateless helper: run declarative `MigrationIR[]` steps across `[RowKey, RowState]` pairs.
+ */
+export function migrateRowsJson(rows_json: string, from_version: number, to_version: number, migrations_json: string): string;
+
+/**
  * Stateless helper: query a posting-list index in a single segment blob.
  */
 export function querySegmentIndex(segment_bytes: Uint8Array | number[], model: string, index_name: string, key_value: string): string;
@@ -123,7 +146,9 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_wasmengine_free: (a: number, b: number) => void;
     readonly buildSegmentFromRows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+    readonly buildSegmentFromRowsWithVersion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly compactSegmentBlobs: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number) => [number, number, number];
+    readonly compactSegmentBlobsWithMigrations: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
     readonly decodeDataBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly decodePostingBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly decodeSegmentFooter: (a: number, b: number) => [number, number, number, number];
@@ -132,6 +157,8 @@ export interface InitOutput {
     readonly evalDeclarativeCommand: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly evalSyncGroups: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly querySegmentIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
     readonly subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
@@ -165,6 +192,8 @@ export interface InitOutput {
     readonly wasmengine_scanRangeInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly wasmengine_scanSyncGroup: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly wasmengine_schemaVersion: (a: number) => number;
+    readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

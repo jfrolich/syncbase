@@ -3,7 +3,9 @@
 export const memory: WebAssembly.Memory;
 export const __wbg_wasmengine_free: (a: number, b: number) => void;
 export const buildSegmentFromRows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+export const buildSegmentFromRowsWithVersion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
 export const compactSegmentBlobs: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number) => [number, number, number];
+export const compactSegmentBlobsWithMigrations: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
 export const decodeDataBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const decodePostingBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const decodeSegmentFooter: (a: number, b: number) => [number, number, number, number];
@@ -12,6 +14,8 @@ export const decodeSegmentTrailer: (a: number, b: number) => [number, number, nu
 export const evalDeclarativeCommand: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const evalSyncGroups: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+export const migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const querySegmentIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
 export const readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
 export const subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
@@ -45,6 +49,8 @@ export const wasmengine_scanRange: (a: number, b: number, c: number, d: number, 
 export const wasmengine_scanRangeInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
 export const wasmengine_scanSyncGroup: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+export const wasmengine_schemaVersion: (a: number) => number;
+export const wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

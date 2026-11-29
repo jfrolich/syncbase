@@ -1,16 +1,19 @@
 import {
+  type DeclarativeMigration,
+  type MigrationRegistry,
   type PendingMutation,
   type RowKey,
   type RowState,
   SYNCBASE_BINARY_MIME,
   type SchemaDescriptor,
+  type SchemaMigration,
   type ServerBatch,
   decodeWire,
   encodeWire,
 } from "@syncbase/client";
 import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bindings.ts";
 import { EdgeSegmentReader } from "./compactor.ts";
-import type { WorkspaceSequencer } from "./sequencer.ts";
+import type { WorkspaceMigrationStatus, WorkspaceSequencer } from "./sequencer.ts";
 
 export interface AuthenticatedUser {
   workspaceId: string;
@@ -25,6 +28,7 @@ export interface SequencerWorkerClient {
     syncGroups: string[],
     modelFilter?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
+  getMigrationStatus?(): WorkspaceMigrationStatus | Promise<WorkspaceMigrationStatus>;
 }
 
 export interface SyncbaseWorkerConfig<TEnv> {
@@ -40,6 +44,12 @@ export interface SyncbaseWorkerConfig<TEnv> {
     shardKey: string,
   ): Promise<Response>;
   segmentCodec?: SegmentCodec;
+  /** Authoritative server schema version for on-read migrations & version negotiation (default: 1). */
+  schemaVersion?: number;
+  /** Minimum client schema version allowed to sync; older clients receive HTTP 426 (default: 1). */
+  minClientSchemaVersion?: number;
+  /** Forward schema migrations applied on read for not-yet-compacted R2 segments. */
+  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
 }
 
 /**
@@ -60,8 +70,65 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
       const url = new URL(request.url);
       const r2 = createEdgeCachedR2(config.getR2(env));
-      const reader = new EdgeSegmentReader(r2, config.segmentCodec);
+      const serverSchemaVersion = Math.max(1, config.schemaVersion ?? 1);
+      const minClientSchemaVersion = Math.max(
+        1,
+        Math.min(serverSchemaVersion, config.minClientSchemaVersion ?? 1),
+      );
+      const reader = new EdgeSegmentReader(r2, config.segmentCodec, {
+        schemaVersion: serverSchemaVersion,
+        migrations: config.migrations,
+      });
       const wantsBinary = (request.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME);
+
+      const rawClientSchemaVer =
+        request.headers.get("x-syncbase-schema-version") ?? url.searchParams.get("schemaVersion");
+      const clientSchemaVersion =
+        rawClientSchemaVer !== null && rawClientSchemaVer !== ""
+          ? Number(rawClientSchemaVer)
+          : undefined;
+      if (
+        clientSchemaVersion !== undefined &&
+        Number.isFinite(clientSchemaVersion) &&
+        clientSchemaVersion < minClientSchemaVersion
+      ) {
+        return wireOrJsonResponse(
+          {
+            error: "upgrade_required",
+            serverSchemaVersion,
+            minClientSchemaVersion,
+            reason: `Client schema v${clientSchemaVersion} is below minimum supported v${minClientSchemaVersion}`,
+          },
+          wantsBinary,
+          426,
+        );
+      }
+
+      if (url.pathname === "/sync/migration-status" && request.method === "GET") {
+        const seq = config.getSequencer(env, auth.workspaceId);
+        if (seq.getMigrationStatus) {
+          const status = await seq.getMigrationStatus();
+          return wireOrJsonResponse(status, wantsBinary);
+        }
+        const manifest = await reader.readManifest(auth.workspaceId);
+        const outdated = (manifest?.segments ?? []).filter(
+          (s) => (s.schemaVersion ?? 1) < serverSchemaVersion,
+        );
+        return wireOrJsonResponse(
+          {
+            workspaceId: auth.workspaceId,
+            schemaVersion: serverSchemaVersion,
+            minClientSchemaVersion,
+            manifestSchemaVersion: manifest?.schemaVersion ?? 1,
+            manifestGeneration: manifest?.generation ?? 0,
+            totalSegments: manifest?.segments.length ?? 0,
+            outdatedSegments: outdated.length,
+            outdatedSegmentIds: outdated.map((s) => s.id),
+            needsBackfill: outdated.length > 0,
+          },
+          wantsBinary,
+        );
+      }
 
       if (url.pathname === "/sync/ws") {
         const shardKey = url.searchParams.get("shard") ?? auth.syncGroups[0] ?? "default";
@@ -114,6 +181,9 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           userId: auth.userId,
           syncGroups: auth.syncGroups,
           mutations: body.mutations,
+          ...(clientSchemaVersion !== undefined && Number.isFinite(clientSchemaVersion)
+            ? { clientSchemaVersion }
+            : {}),
         });
         return wireOrJsonResponse(batch, wantsBinary);
       }

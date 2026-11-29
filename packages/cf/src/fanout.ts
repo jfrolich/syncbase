@@ -16,6 +16,8 @@ export interface SocketAttachment {
   subscriptions: number[];
   /** True when the client speaks compact `SBW1` binary WebSocket frames. */
   binary?: boolean;
+  /** Client schema version declared in the `hello` handshake. */
+  schemaVersion?: number;
 }
 
 export interface SequencerRpcClient {
@@ -23,7 +25,15 @@ export interface SequencerRpcClient {
     userId: string;
     syncGroups: string[];
     mutations: PendingMutation[];
+    clientSchemaVersion?: number;
   }): Promise<ServerBatch>;
+}
+
+export interface WorkspaceFanoutOptions {
+  /** Server schema version advertised during WebSocket handshake (default: 1). */
+  schemaVersion?: number;
+  /** Minimum client schema version permitted on WebSockets (default: 1). */
+  minClientSchemaVersion?: number;
 }
 
 interface BufferedWrite {
@@ -31,6 +41,7 @@ interface BufferedWrite {
   userId: string;
   syncGroups: string[];
   mutations: PendingMutation[];
+  clientSchemaVersion?: number;
 }
 
 /**
@@ -49,15 +60,26 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _ctx: DurableObjectStateLike;
   private readonly _sequencer: SequencerRpcClient;
   private readonly _sockets = new Set<HibernatableWebSocket>();
+  private readonly _schemaVersion: number;
+  private readonly _minClientSchemaVersion: number;
 
   private _inFlight = false;
   private _writeQueue: BufferedWrite[] = [];
   /** Metric: total RPCs sent to Sequencer (useful for verifying batch coalescing). */
   public sequencerRpcCount = 0;
 
-  constructor(ctx: DurableObjectStateLike, sequencer: SequencerRpcClient) {
+  constructor(
+    ctx: DurableObjectStateLike,
+    sequencer: SequencerRpcClient,
+    options?: WorkspaceFanoutOptions,
+  ) {
     this._ctx = ctx;
     this._sequencer = sequencer;
+    this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
+    this._minClientSchemaVersion = Math.max(
+      1,
+      Math.min(this._schemaVersion, options?.minClientSchemaVersion ?? 1),
+    );
   }
 
   acceptClient(ws: HibernatableWebSocket, initialAttachment: SocketAttachment): void {
@@ -77,7 +99,7 @@ export class WorkspaceFanout implements FanoutTarget {
     const att = this.readAttachment(ws);
     let isBinaryFrame = false;
     let msg:
-      | { type: "hello"; subscriptions?: number[] }
+      | { type: "hello"; subscriptions?: number[]; schemaVersion?: number }
       | { type: "subscribe"; subscriptions: number[] }
       | { type: "mutate"; mutations: Array<PendingMutation & { op: any }> }
       | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } };
@@ -102,8 +124,23 @@ export class WorkspaceFanout implements FanoutTarget {
     if (msg.type === "hello" || msg.type === "subscribe") {
       if (msg.subscriptions) {
         att.subscriptions = [...msg.subscriptions];
-        ws.serializeAttachment(att);
       }
+      if (msg.type === "hello" && msg.schemaVersion !== undefined) {
+        att.schemaVersion = msg.schemaVersion;
+        if (msg.schemaVersion < this._minClientSchemaVersion) {
+          const payload = {
+            type: "upgrade_required",
+            serverSchemaVersion: this._schemaVersion,
+            minClientSchemaVersion: this._minClientSchemaVersion,
+            reason: `Client schema v${msg.schemaVersion} is below minimum supported v${this._minClientSchemaVersion}`,
+          };
+          ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
+          ws.close(4426, "upgrade_required");
+          this._sockets.delete(ws);
+          return;
+        }
+      }
+      ws.serializeAttachment(att);
       return;
     }
 
@@ -155,6 +192,7 @@ export class WorkspaceFanout implements FanoutTarget {
         userId: att.userId,
         syncGroups: att.syncGroups,
         mutations,
+        clientSchemaVersion: att.schemaVersion,
       });
       await this.pumpWriteQueue();
     }
@@ -249,27 +287,32 @@ export class WorkspaceFanout implements FanoutTarget {
       while (this._writeQueue.length > 0) {
         const pending = this._writeQueue.splice(0, this._writeQueue.length);
 
-        // Coalesce entries sharing the same userId into one RPC batch.
+        // Coalesce entries sharing the same userId + clientSchemaVersion into one RPC batch.
         const byUser = new Map<
           string,
           {
             userId: string;
             syncGroups: string[];
             mutations: PendingMutation[];
+            clientSchemaVersion?: number;
             ownerByEventId: Map<string, HibernatableWebSocket>;
           }
         >();
 
         for (const item of pending) {
-          let group = byUser.get(item.userId);
+          const gk = `${item.userId}\x1f${item.clientSchemaVersion ?? ""}`;
+          let group = byUser.get(gk);
           if (!group) {
             group = {
               userId: item.userId,
               syncGroups: item.syncGroups,
               mutations: [],
+              ...(item.clientSchemaVersion !== undefined
+                ? { clientSchemaVersion: item.clientSchemaVersion }
+                : {}),
               ownerByEventId: new Map(),
             };
-            byUser.set(item.userId, group);
+            byUser.set(gk, group);
           }
           for (const m of item.mutations) {
             group.mutations.push(m);
@@ -283,6 +326,9 @@ export class WorkspaceFanout implements FanoutTarget {
             userId: group.userId,
             syncGroups: group.syncGroups,
             mutations: group.mutations,
+            ...(group.clientSchemaVersion !== undefined
+              ? { clientSchemaVersion: group.clientSchemaVersion }
+              : {}),
           });
           // Route any per-event rejections directly to the originating socket.
           for (const rej of res.rejected) {

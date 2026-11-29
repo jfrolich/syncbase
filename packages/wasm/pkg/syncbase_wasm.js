@@ -854,6 +854,22 @@ export class WasmEngine {
             wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
+    /**
+     * @returns {number}
+     */
+    schemaVersion() {
+        const ret = wasm.wasmengine_schemaVersion(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @param {number} version
+     */
+    setSchemaVersion(version) {
+        const ret = wasm.wasmengine_setSchemaVersion(this.__wbg_ptr, version);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
 }
 if (Symbol.dispose) WasmEngine.prototype[Symbol.dispose] = WasmEngine.prototype.free;
 
@@ -892,6 +908,42 @@ export function buildSegmentFromRows(schema_json, rows_json, segment_id, level, 
 }
 
 /**
+ * Stateless helper: build a schema-versioned immutable segment blob from
+ * `[RowKey, RowState]` pairs.
+ * @param {string} schema_json
+ * @param {string} rows_json
+ * @param {string} segment_id
+ * @param {number} level
+ * @param {number | null | undefined} block_size
+ * @param {number} schema_version
+ * @returns {Uint8Array}
+ */
+export function buildSegmentFromRowsWithVersion(schema_json, rows_json, segment_id, level, block_size, schema_version) {
+    const val4 = +level;
+    const val5 = +(isLikeNone(block_size) ? Number.MAX_SAFE_INTEGER : (block_size) >>> 0);
+    const val6 = +schema_version;
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(rows_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(segment_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.buildSegmentFromRowsWithVersion(ptr0, len0, ptr1, len1, ptr2, len2, val4, val5, val6);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Stateless streaming k-way compaction over multiple segment blobs.
  * @param {string} schema_json
  * @param {Uint8Array[]} blobs
@@ -918,6 +970,45 @@ export function compactSegmentBlobs(schema_json, blobs, tombstone_watermark, out
         throw e;
     }
     const ret = wasm.compactSegmentBlobs(ptr0, len0, ptr1, len1, val4, ptr2, len2, val5);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Stateless streaming compaction with forward schema migrations & index backfill.
+ * @param {string} schema_json
+ * @param {Uint8Array[]} blobs
+ * @param {bigint} tombstone_watermark
+ * @param {string} out_segment_id
+ * @param {number} target_level
+ * @param {number} target_schema_version
+ * @param {string} migrations_json
+ * @returns {Uint8Array}
+ */
+export function compactSegmentBlobsWithMigrations(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, target_schema_version, migrations_json) {
+    const val5 = BigInt.asIntN(64, tombstone_watermark);
+    const val6 = +target_level;
+    const val7 = +target_schema_version;
+    let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+    try {
+        ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArrayJsValueToWasm0(blobs, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(out_segment_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+        ptr3 = passStringToWasm0(migrations_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len3 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__externref_drop_slice(ptr1, len1); wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.compactSegmentBlobsWithMigrations(ptr0, len0, ptr1, len1, val5, ptr2, len2, val6, val7, ptr3, len3);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -1168,6 +1259,86 @@ export function mergeBuiltinCrdt(codec_name, updates) {
         throw takeFromExternrefTable0(ret[1]);
     }
     return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Stateless helper: upgrade a single offline `MutationOp` via declarative `MigrationIR[]`.
+ * @param {string} op_json
+ * @param {number} from_version
+ * @param {number} to_version
+ * @param {string} migrations_json
+ * @returns {string}
+ */
+export function migratePendingOpJson(op_json, from_version, to_version, migrations_json) {
+    let deferred6_0;
+    let deferred6_1;
+    try {
+        const val3 = +from_version;
+        const val4 = +to_version;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(op_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(migrations_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.migratePendingOpJson(ptr0, len0, val3, val4, ptr1, len1);
+        var ptr5 = ret[0];
+        var len5 = ret[1];
+        if (ret[3]) {
+            ptr5 = 0; len5 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred6_0 = ptr5;
+        deferred6_1 = len5;
+        return getStringFromWasm0(ptr5, len5);
+    } finally {
+        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+    }
+}
+
+/**
+ * Stateless helper: run declarative `MigrationIR[]` steps across `[RowKey, RowState]` pairs.
+ * @param {string} rows_json
+ * @param {number} from_version
+ * @param {number} to_version
+ * @param {string} migrations_json
+ * @returns {string}
+ */
+export function migrateRowsJson(rows_json, from_version, to_version, migrations_json) {
+    let deferred6_0;
+    let deferred6_1;
+    try {
+        const val3 = +from_version;
+        const val4 = +to_version;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(rows_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(migrations_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.migrateRowsJson(ptr0, len0, val3, val4, ptr1, len1);
+        var ptr5 = ret[0];
+        var len5 = ret[1];
+        if (ret[3]) {
+            ptr5 = 0; len5 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred6_0 = ptr5;
+        deferred6_1 = len5;
+        return getStringFromWasm0(ptr5, len5);
+    } finally {
+        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+    }
 }
 
 /**

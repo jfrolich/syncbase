@@ -7,7 +7,9 @@
   },
   "dependencies": {
     "@syncbase/cf": "workspace:*",
+    "@syncbase/client": "workspace:*",
     "@syncbase/node": "workspace:*",
-    "@syncbase/schema": "workspace:*"
+    "@syncbase/schema": "workspace:*",
+    "@syncbase/wasm": "workspace:*"
   }
 }
