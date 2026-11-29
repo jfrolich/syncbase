@@ -19,6 +19,22 @@ import {
   type SyncPersistence,
 } from "./persistence.ts";
 import { SyncbaseQuery } from "./query.ts";
+import {
+  type QueryReadView,
+  executeAggregate,
+  executeCount,
+  executeQuery,
+  explainQuery,
+} from "./query-engine.ts";
+import type {
+  AggregateResult,
+  AggregateSpec,
+  ExplainReport,
+  FilterExpr,
+  QueryHit,
+  QueryResult,
+  QuerySpec,
+} from "./query-types.ts";
 import { type LocalEngineAdapter, MemoryLocalEngine } from "./storage.ts";
 import {
   type ConnectionState,
@@ -103,6 +119,10 @@ export class SyncedStore {
   private readonly _modelCtors = new Map<string, ModelClass>();
   private readonly _pool = new Map<string, Map<string, Model>>();
   private readonly _modelVersions = new Map<string, Signal<number>>();
+  /** Bumped on every write into a named overlay (create / apply / promote / discard). */
+  private readonly _overlayVersions = new Map<string, Signal<number>>();
+  /** Detached model instances showing a named overlay's rows (`query.inOverlay(name)`). */
+  private readonly _overlayPools = new Map<string, Map<string, { model: Model; token: string }>>();
   private readonly _collections = new Map<string, ReactiveCollection<any>>();
   private readonly _activeSubscriptions = new Map<number, number>();
   private readonly _inFlightLoads = new Map<string, Promise<void>>();
@@ -615,6 +635,140 @@ export class SyncedStore {
     return new SyncbaseQuery(this, ModelCtor);
   }
 
+  /**
+   * Reactive grouped aggregate over `ModelCtor` rows matching `options.filter`
+   * (in the optimistic view, or the named `options.overlay`).
+   */
+  aggregate<T extends Model>(
+    ModelCtor: ModelClass<T>,
+    spec: AggregateSpec,
+    options?: { filter?: FilterExpr; overlay?: string },
+  ): AggregateResult {
+    const model = getModelMeta(ModelCtor).name;
+    this._trackQuery(model, options?.overlay);
+    const query: QuerySpec = { model, aggregate: spec };
+    if (options?.filter) query.filter = options.filter;
+    return this._aggregateQuery(query, options?.overlay);
+  }
+
+  /** Planner report for a query over `ModelCtor` (`analyze: true` also executes it). */
+  explain<T extends Model>(
+    ModelCtor: ModelClass<T>,
+    spec: Omit<QuerySpec, "model"> = {},
+    options?: { analyze?: boolean; overlay?: string },
+  ): ExplainReport {
+    const model = getModelMeta(ModelCtor).name;
+    return this._explainQuery({ ...spec, model }, options, options?.overlay);
+  }
+
+  /** @internal Register reactive dependencies of a query over `model` (and `overlay`). */
+  _trackQuery(model: string, overlay?: string): void {
+    this._modelVersions.get(model)?.get();
+    if (overlay !== undefined) this.overlayVersion(overlay).get();
+  }
+
+  /** @internal Run `spec` through the engine's query pushdown (TS executor fallback). */
+  _runQuery(spec: QuerySpec, overlay?: string): QueryResult {
+    const eng = this.engine;
+    if (overlay !== undefined) {
+      return eng.queryInOverlay
+        ? eng.queryInOverlay(overlay, spec)
+        : executeQuery(this.fallbackView(overlay), spec);
+    }
+    return eng.query ? eng.query(spec) : executeQuery(this.fallbackView(), spec);
+  }
+
+  /** @internal */
+  _countQuery(spec: QuerySpec, overlay?: string): number {
+    const eng = this.engine;
+    if (overlay !== undefined) {
+      return eng.countQueryInOverlay
+        ? eng.countQueryInOverlay(overlay, spec)
+        : executeCount(this.fallbackView(overlay), spec);
+    }
+    return eng.countQuery ? eng.countQuery(spec) : executeCount(this.fallbackView(), spec);
+  }
+
+  /** @internal */
+  _aggregateQuery(spec: QuerySpec, overlay?: string): AggregateResult {
+    const eng = this.engine;
+    if (overlay !== undefined) {
+      return eng.aggregateInOverlay
+        ? eng.aggregateInOverlay(overlay, spec)
+        : executeAggregate(this.fallbackView(overlay), spec);
+    }
+    return eng.aggregate ? eng.aggregate(spec) : executeAggregate(this.fallbackView(), spec);
+  }
+
+  /** @internal */
+  _explainQuery(spec: QuerySpec, opts?: { analyze?: boolean }, overlay?: string): ExplainReport {
+    const eng = this.engine;
+    const analyze = { analyze: opts?.analyze ?? false };
+    if (overlay !== undefined) {
+      return eng.explainInOverlay
+        ? eng.explainInOverlay(overlay, spec, analyze)
+        : explainQuery(this.fallbackView(overlay), spec, analyze);
+    }
+    return eng.explain ? eng.explain(spec, analyze) : explainQuery(this.fallbackView(), spec, analyze);
+  }
+
+  /**
+   * @internal Live model for a query hit: the pooled instance in the optimistic
+   * view, or a detached instance mirroring the overlay row for `overlay`.
+   */
+  _hydrateHit<T extends Model>(ModelCtor: ModelClass<T>, hit: QueryHit, overlay?: string): T | undefined {
+    const meta = getModelMeta(ModelCtor);
+    if (overlay === undefined) {
+      const pooled = this._pool.get(meta.name)?.get(hit.id) as T | undefined;
+      if (pooled) return pooled;
+      const row = hit.row ?? this.engine.get(meta.name, hit.id);
+      return row ? this.materializeModel(ModelCtor, hit.id, row) : undefined;
+    }
+    let pool = this._overlayPools.get(overlay);
+    if (!pool) {
+      pool = new Map();
+      this._overlayPools.set(overlay, pool);
+    }
+    const key = `${meta.name}\x1f${hit.id}`;
+    const token = `${this.overlayVersion(overlay).peek()}:${this._modelVersions.get(meta.name)?.peek() ?? 0}`;
+    const cached = pool.get(key);
+    if (cached && cached.token === token) return cached.model as T;
+    const row = hit.row ?? this.engine.getInOverlay?.(overlay, meta.name, hit.id) ?? null;
+    if (!row) return undefined;
+    const instance = (cached?.model as T | undefined) ?? new ModelCtor(this, undefined, { id: hit.id, isNew: false });
+    instance._hydrateFromRow(row, false);
+    pool.set(key, { model: instance, token });
+    return instance;
+  }
+
+  private overlayVersion(name: string): Signal<number> {
+    let sig = this._overlayVersions.get(name);
+    if (!sig) {
+      sig = signal(0);
+      this._overlayVersions.set(name, sig);
+    }
+    return sig;
+  }
+
+  private bumpOverlay(name: string): void {
+    this._overlayVersions.get(name)?.bump();
+  }
+
+  /** Read view over `engine.scanModel*` for adapters without query pushdown. */
+  private fallbackView(overlay?: string): QueryReadView {
+    const eng = this.engine;
+    return {
+      schema: this.schema,
+      scanModel: (model) => {
+        if (overlay === undefined) return eng.scanModel(model);
+        if (!eng.scanModelInOverlay) {
+          throw new Error("LocalEngineAdapter does not support named overlays");
+        }
+        return eng.scanModelInOverlay(overlay, model);
+      },
+    };
+  }
+
   private async mergePeerSnapshot(snap: PersistedStoreSnapshot): Promise<void> {
     if (snap.rows.length > 0 && snap.headSeq >= this.engine.headSeq()) {
       const affected = await this.engine.hydrateRows(
@@ -872,6 +1026,8 @@ export class SyncedStore {
       throw new Error("LocalEngineAdapter does not support named overlays");
     }
     this.engine.createOverlay(name, opts);
+    this._overlayPools.delete(name);
+    this.bumpOverlay(name);
   }
 
   /** List active named overlays on the underlying engine. */
@@ -882,7 +1038,10 @@ export class SyncedStore {
   /** Discard a named overlay in O(1), leaving confirmed state untouched. */
   discardOverlay(name: string): boolean {
     if (!this.engine.discardOverlay) return false;
-    return this.engine.discardOverlay(name);
+    const discarded = this.engine.discardOverlay(name);
+    this._overlayPools.delete(name);
+    this.bumpOverlay(name);
+    return discarded;
   }
 
   /** Apply a mutation into a named overlay without affecting the live reactive view. */
@@ -892,6 +1051,7 @@ export class SyncedStore {
     }
     const clientEventId = `${this.clientId}:${generateId()}`;
     await this.engine.applyLocalToOverlay(name, clientEventId, op);
+    runInTransition(() => this.bumpOverlay(name));
   }
 
   /**
@@ -904,7 +1064,11 @@ export class SyncedStore {
     }
     const applied = this._localQueue.then(async () => {
       const { pending, affected } = await this.engine.promoteOverlay!(name);
-      this.syncAffectedModels(affected);
+      this._overlayPools.delete(name);
+      batch(() => {
+        this.syncAffectedModels(affected);
+        this.bumpOverlay(name);
+      });
       this._pendingCount.set(this.engine.pendingMutations().length);
       this.schedulePersist();
       return pending;

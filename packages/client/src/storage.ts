@@ -1,5 +1,13 @@
 import type { CommandDefinition } from "./command.ts";
 import {
+  type QueryReadView,
+  executeAggregate,
+  executeCount,
+  executeQuery,
+  explainQuery,
+} from "./query-engine.ts";
+import type { AggregateResult, ExplainReport, QueryResult, QuerySpec } from "./query-types.ts";
+import {
   type AffectedRow,
   type CommittedEvent,
   type CrdtFieldState,
@@ -134,6 +142,18 @@ export interface LocalEngineAdapter {
     syncGroup: string,
     model?: string,
   ): Array<{ key: RowKey; row: RowState }>;
+
+  // Declarative query pushdown (`crates/syncbase-core/src/query`), over the
+  // optimistic view or a named overlay. Errors carry Rust's messages
+  // (`invalid query: ...`, `query limit exceeded: ...`, `unknown model: ...`).
+  query?(spec: QuerySpec): QueryResult;
+  queryInOverlay?(overlay: string, spec: QuerySpec): QueryResult;
+  countQuery?(spec: QuerySpec): number;
+  countQueryInOverlay?(overlay: string, spec: QuerySpec): number;
+  aggregate?(spec: QuerySpec): AggregateResult;
+  aggregateInOverlay?(overlay: string, spec: QuerySpec): AggregateResult;
+  explain?(spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport;
+  explainInOverlay?(overlay: string, spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport;
 }
 
 function rowKeyStr(model: string, id: string): string {
@@ -1333,6 +1353,49 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     return this._schema;
   }
 
+  // ---------------------------------------------------------------------------
+  // Declarative queries (TS port of `syncbase-core::query`)
+  // ---------------------------------------------------------------------------
+
+  query(spec: QuerySpec): QueryResult {
+    return executeQuery(this.queryView(this._overlay), spec);
+  }
+
+  queryInOverlay(overlay: string, spec: QuerySpec): QueryResult {
+    return executeQuery(this.queryView(this.requireOverlay(overlay).layer), spec);
+  }
+
+  countQuery(spec: QuerySpec): number {
+    return executeCount(this.queryView(this._overlay), spec);
+  }
+
+  countQueryInOverlay(overlay: string, spec: QuerySpec): number {
+    return executeCount(this.queryView(this.requireOverlay(overlay).layer), spec);
+  }
+
+  aggregate(spec: QuerySpec): AggregateResult {
+    return executeAggregate(this.queryView(this._overlay), spec);
+  }
+
+  aggregateInOverlay(overlay: string, spec: QuerySpec): AggregateResult {
+    return executeAggregate(this.queryView(this.requireOverlay(overlay).layer), spec);
+  }
+
+  explain(spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    return explainQuery(this.queryView(this._overlay), spec, opts);
+  }
+
+  explainInOverlay(overlay: string, spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    return explainQuery(this.queryView(this.requireOverlay(overlay).layer), spec, opts);
+  }
+
+  private queryView(overlay: TsMemLayer): QueryReadView {
+    return {
+      schema: this._schema,
+      scanModel: (model) => this.scanRangeWithOverlay(overlay, model),
+    };
+  }
+
   exportConfirmedRows(): Array<{ key: RowKey; row: RowState }> {
     const out: Array<{ key: RowKey; row: RowState }> = [];
     for (const entry of this._confirmed.rows.values()) {
@@ -1457,6 +1520,8 @@ function mergeTouched(
   }
 }
 
+export type OpfsWorkerQueryKind = "query" | "count" | "aggregate" | "explain";
+
 /**
  * Protocol messages for running `syncbase-wasm` inside a dedicated browser Web Worker
  * backed by OPFS (`FileSystemSyncAccessHandle`).
@@ -1473,6 +1538,17 @@ export type OpfsWorkerRequest =
   | { id: number; type: "scanModel"; model: string }
   | { id: number; type: "scanIndex"; model: string; indexName: string; keyValue: string }
   | { id: number; type: "exportSnapshot" }
+  | {
+      id: number;
+      type: "query";
+      /** Which `WasmEngine` query export to run (`queryJson`, `countQueryJson`, ...). */
+      kind: OpfsWorkerQueryKind;
+      /** Wire `QuerySpec` JSON (`toWireQuerySpec`). */
+      specJson: string;
+      /** Named overlay inside the worker's engine (default: optimistic view). */
+      overlay?: string;
+      analyze?: boolean;
+    }
   | { id: number; type: "savePending"; bytes: Uint8Array }
   | { id: number; type: "clearOpfs" };
 

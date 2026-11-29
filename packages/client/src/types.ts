@@ -2,6 +2,8 @@
  * Wire & engine types mirroring `crates/syncbase-core`.
  */
 
+export * from "./query-types.ts";
+
 export type LoadStrategy =
   | "instant"
   | "placeholder"

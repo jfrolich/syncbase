@@ -1,4 +1,15 @@
 export * from "./types.ts";
+export * from "./query-types.ts";
+export {
+  QueryError,
+  type QueryReadView,
+  executeAggregate,
+  executeCount,
+  executeQuery,
+  explainQuery,
+  compareWireValues,
+  validateQuerySpec,
+} from "./query-engine.ts";
 export * from "./wire.ts";
 export * from "./migration.ts";
 export * from "./persistence.ts";

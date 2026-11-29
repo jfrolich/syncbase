@@ -175,6 +175,10 @@ export class OpfsWorkerHost {
           const json = eng.scanIndex(req.model, req.indexName, req.keyValue);
           return { id: req.id, ok: true, result: JSON.parse(json) };
         }
+        case "query": {
+          const { engine: eng } = this.requireReady();
+          return { id: req.id, ok: true, result: runWorkerQuery(eng, req) };
+        }
         case "exportSnapshot": {
           const ready = this.requireReady();
           const confirmedJson = ready.engine.exportConfirmedRows
@@ -392,6 +396,46 @@ export class OpfsWorkerHost {
     } catch {
       return null;
     }
+  }
+}
+
+/** Run one declarative query RPC against the worker's Rust engine; returns parsed wire JSON. */
+function runWorkerQuery(
+  eng: RustWasmEngineInstance,
+  req: Extract<OpfsWorkerRequest, { type: "query" }>,
+): unknown {
+  const missing = (name: string): never => {
+    throw new Error(`WasmEngine bundle does not export ${name}`);
+  };
+  const { overlay, specJson } = req;
+  const analyze = req.analyze ?? false;
+  try {
+    switch (req.kind) {
+      case "query":
+        return JSON.parse(
+          overlay !== undefined
+            ? (eng.queryInOverlayJson ?? missing("queryInOverlayJson")).call(eng, overlay, specJson, null)
+            : (eng.queryJson ?? missing("queryJson")).call(eng, specJson, null),
+        );
+      case "count":
+        return overlay !== undefined
+          ? (eng.countQueryInOverlayJson ?? missing("countQueryInOverlayJson")).call(eng, overlay, specJson, null)
+          : (eng.countQueryJson ?? missing("countQueryJson")).call(eng, specJson, null);
+      case "aggregate":
+        return JSON.parse(
+          overlay !== undefined
+            ? (eng.aggregateInOverlayJson ?? missing("aggregateInOverlayJson")).call(eng, overlay, specJson, null)
+            : (eng.aggregateJson ?? missing("aggregateJson")).call(eng, specJson, null),
+        );
+      case "explain":
+        return JSON.parse(
+          overlay !== undefined
+            ? (eng.explainInOverlayJson ?? missing("explainInOverlayJson")).call(eng, overlay, specJson, null, analyze)
+            : (eng.explainJson ?? missing("explainJson")).call(eng, specJson, null, analyze),
+        );
+    }
+  } catch (err) {
+    throw err instanceof Error ? err : new Error(String(err));
   }
 }
 

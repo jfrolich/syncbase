@@ -9,10 +9,23 @@ import type { CommandDefinition } from "./command.ts";
 import {
   type LocalEngineAdapter,
   MemoryLocalEngine,
+  type OpfsWorkerQueryKind,
   type OpfsWorkerRequest,
   type OpfsWorkerResponse,
   type ScanRangeOptions,
 } from "./storage.ts";
+import {
+  type AggregateResult,
+  type ExplainReport,
+  type QueryResult,
+  type QuerySpec,
+  type WireAggregateResult,
+  type WireQueryResult,
+  fromWireAggregateResult,
+  fromWireExplainReport,
+  fromWireQueryResult,
+  toWireQuerySpec,
+} from "./query-types.ts";
 import type {
   AffectedRow,
   MutationOp,
@@ -195,22 +208,27 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
     const res = await this._mirror.applyLocal(clientEventId, op);
     if (this.isReady) {
-      const rustOp = this.expandOpForRust(op);
-      for (let i = 0; i < rustOp.length; i++) {
-        const subId = rustOp.length === 1 ? clientEventId : `${clientEventId}#${i}`;
-        void this.rpc(
-          {
-            id: 0,
-            type: "applyLocal",
-            clientEventId: subId,
-            opJson: JSON.stringify(opToRustJson(rustOp[i]!)),
-          },
-          i === 0 ? { clientEventId, op } : undefined,
-        ).catch(() => {});
-      }
+      this.forwardLocalOp(clientEventId, op);
       void this.persistPendingQueue();
     }
     return res;
+  }
+
+  /** Ship one optimistic mutation (already applied to the mirror) to the worker's engine. */
+  private forwardLocalOp(clientEventId: string, op: MutationOp): void {
+    const rustOp = this.expandOpForRust(op);
+    for (let i = 0; i < rustOp.length; i++) {
+      const subId = rustOp.length === 1 ? clientEventId : `${clientEventId}#${i}`;
+      void this.rpc(
+        {
+          id: 0,
+          type: "applyLocal",
+          clientEventId: subId,
+          opJson: JSON.stringify(opToRustJson(rustOp[i]!)),
+        },
+        i === 0 ? { clientEventId, op } : undefined,
+      ).catch(() => {});
+    }
   }
 
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
@@ -367,6 +385,157 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
 
   resetConfirmedState(): AffectedRow[] {
     return this._mirror.resetConfirmedState();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Declarative queries: served synchronously by this tab's read mirror, which
+  // holds the same confirmed rows + optimistic overlay as the worker's engine.
+  // ---------------------------------------------------------------------------
+
+  query(spec: QuerySpec): QueryResult {
+    return this._mirror.query(spec);
+  }
+
+  queryInOverlay(overlay: string, spec: QuerySpec): QueryResult {
+    return this._mirror.queryInOverlay(overlay, spec);
+  }
+
+  countQuery(spec: QuerySpec): number {
+    return this._mirror.countQuery(spec);
+  }
+
+  countQueryInOverlay(overlay: string, spec: QuerySpec): number {
+    return this._mirror.countQueryInOverlay(overlay, spec);
+  }
+
+  aggregate(spec: QuerySpec): AggregateResult {
+    return this._mirror.aggregate(spec);
+  }
+
+  aggregateInOverlay(overlay: string, spec: QuerySpec): AggregateResult {
+    return this._mirror.aggregateInOverlay(overlay, spec);
+  }
+
+  explain(spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    return this._mirror.explain(spec, opts);
+  }
+
+  explainInOverlay(overlay: string, spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    return this._mirror.explainInOverlay(overlay, spec, opts);
+  }
+
+  /**
+   * Run a query inside the worker's Rust engine (segments + confirmed memtable +
+   * optimistic overlay) instead of this tab's mirror, e.g. for an `EXPLAIN
+   * ANALYZE` with real posting / Bloom IO counters. `overlay` names an overlay
+   * inside the worker's engine, not a tab-local mirror overlay.
+   */
+  async queryInWorker(spec: QuerySpec, opts?: { overlay?: string }): Promise<QueryResult> {
+    const raw = await this.workerQuery<WireQueryResult>("query", spec, opts?.overlay);
+    return fromWireQueryResult(raw);
+  }
+
+  async countQueryInWorker(spec: QuerySpec, opts?: { overlay?: string }): Promise<number> {
+    return this.workerQuery<number>("count", spec, opts?.overlay);
+  }
+
+  async aggregateInWorker(spec: QuerySpec, opts?: { overlay?: string }): Promise<AggregateResult> {
+    const raw = await this.workerQuery<WireAggregateResult>("aggregate", spec, opts?.overlay);
+    return fromWireAggregateResult(raw);
+  }
+
+  async explainInWorker(
+    spec: QuerySpec,
+    opts?: { overlay?: string; analyze?: boolean },
+  ): Promise<ExplainReport> {
+    const raw = await this.workerQuery<ExplainReport>("explain", spec, opts?.overlay, opts?.analyze);
+    return fromWireExplainReport(raw);
+  }
+
+  private async workerQuery<T>(
+    kind: OpfsWorkerQueryKind,
+    spec: QuerySpec,
+    overlay?: string,
+    analyze?: boolean,
+  ): Promise<T> {
+    if (!this.isReady) throw new Error("OpfsWorkerClient not initialized");
+    return this.rpc<T>({
+      id: 0,
+      type: "query",
+      kind,
+      specJson: JSON.stringify(toWireQuerySpec(spec)),
+      ...(overlay !== undefined ? { overlay } : {}),
+      ...(analyze !== undefined ? { analyze } : {}),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Named overlays: tab-local drafts in the read mirror. Promoting one forwards
+  // its mutations to the worker exactly like `applyLocal`.
+  // ---------------------------------------------------------------------------
+
+  createOverlay(name: string, opts?: { fromOptimistic?: boolean }): void {
+    this._mirror.createOverlay(name, opts);
+  }
+
+  listOverlays(): string[] {
+    return this._mirror.listOverlays();
+  }
+
+  discardOverlay(name: string): boolean {
+    return this._mirror.discardOverlay(name);
+  }
+
+  applyLocalToOverlay(
+    name: string,
+    clientEventId: string,
+    op: MutationOp,
+  ): Promise<{ pending: PendingMutation; affected: AffectedRow[] }> {
+    return this._mirror.applyLocalToOverlay(name, clientEventId, op);
+  }
+
+  async promoteOverlay(
+    name: string,
+  ): Promise<{ pending: PendingMutation[]; affected: AffectedRow[] }> {
+    const res = await this._mirror.promoteOverlay(name);
+    if (this.isReady && res.pending.length > 0) {
+      for (const p of res.pending) this.forwardLocalOp(p.clientEventId, p.op);
+      void this.persistPendingQueue();
+    }
+    return res;
+  }
+
+  getInOverlay(name: string, model: string, id: string): RowState | null {
+    return this._mirror.getInOverlay(name, model, id);
+  }
+
+  scanModelInOverlay(name: string, model: string): Array<{ key: RowKey; row: RowState }> {
+    return this._mirror.scanModelInOverlay(name, model);
+  }
+
+  scanIndexInOverlay(
+    name: string,
+    model: string,
+    indexName: string,
+    keyValue: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this._mirror.scanIndexInOverlay(name, model, indexName, keyValue);
+  }
+
+  scanRangeInOverlay(
+    name: string,
+    model: string,
+    options?: ScanRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this._mirror.scanRangeInOverlay(name, model, options);
+  }
+
+  scanSyncGroupInOverlay(
+    name: string,
+    syncGroup: string,
+    model?: string,
+  ): Array<{ key: RowKey; row: RowState }> {
+    return this._mirror.scanSyncGroupInOverlay(name, syncGroup, model);
   }
 
   terminate(): void {

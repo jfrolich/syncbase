@@ -1,8 +1,20 @@
 import { type ModelClass, getModelMeta } from "./decorators.ts";
 import type { Model } from "./model.ts";
+import type {
+  AggregateResult,
+  AggregateSpec,
+  ExplainReport,
+  FilterExpr,
+  NullsOrder,
+  QueryCursor,
+  QuerySpec,
+  QueryValue,
+  SortDirection,
+  SortField,
+} from "./query-types.ts";
 import type { SyncedStore } from "./store.ts";
 
-export type SortDirection = "asc" | "desc";
+export type { SortDirection } from "./query-types.ts";
 
 export interface RangeBounds<T = number | string> {
   gt?: T;
@@ -11,85 +23,148 @@ export interface RangeBounds<T = number | string> {
   lte?: T;
 }
 
+/** One page of a `SyncbaseQuery`. */
+export interface QueryPage<T> {
+  items: T[];
+  /** Matches before `offset` / `after` / `limit` (only with `.withTotal()`). */
+  total?: number;
+  hasNext: boolean;
+  /** Keyset cursor for `.after(cursor)` (absent when the query has a JS `.filter()`). */
+  nextCursor?: QueryCursor;
+  /** BM25 relevance by model id (present when the query has a text clause). */
+  scores?: ReadonlyMap<string, number>;
+}
+
+type SortableField<T> = (keyof T & string) | "_id" | "_score";
+
 /**
- * Chainable, reactive query builder over `SyncedStore`.
+ * Chainable, reactive query builder over `SyncedStore`, executed by the local
+ * engine's declarative query pushdown (`engine.query` / `countQuery` /
+ * `aggregate` / `explain`, Rust `syncbase-core::query` under `syncbase-wasm`).
  *
- * - `.where(indexField, value)` automatically hooks into Syncbase's indexed
- *   partial-load `ReactiveCollection` (triggering React `<Suspense>` if not yet hydrated).
- * - `.whereIn()`, `.whereRange()`, `.filter()`, `.search()`, `.orderBy()`,
- *   `.offset()`, and `.limit()` compose locally with fine-grained reactivity.
+ * - The first `.where(field, stringValue)` also binds the indexed partial-load
+ *   slice `store.where(ctor, field, value)`: it subscribes to that slice and,
+ *   with `{ suspend: true }`, throws its hydration Promise for `<Suspense>`.
+ * - Every execution tracks the model's row version (and the named overlay's
+ *   version for `.inOverlay(name)`), so `observer()` / `autorun()` /
+ *   `useQuery()` re-run when rows change optimistically, in the overlay, or
+ *   through a server batch.
+ * - Declarative clauses run in the engine. Opaque `.filter(fn)` predicates run
+ *   afterwards in JS over the engine's sorted matches, followed by `offset` /
+ *   `limit` (keyset `.after()` and `.aggregate()` reject them).
  */
 export class SyncbaseQuery<T extends Model> {
   private readonly _store: SyncedStore;
   private readonly _ctor: ModelClass<T>;
-  private _indexClause: { field: string; value: string } | null = null;
+  private _slice: { field: string; value: string } | null = null;
+  private readonly _filters: FilterExpr[] = [];
   private readonly _predicates: Array<(item: T) => boolean> = [];
-  private readonly _sorts: Array<{ field: keyof T & string; dir: SortDirection }> = [];
-  private _searchSpec: { tokens: string[]; fields?: Array<keyof T & string> } | null = null;
+  private readonly _sorts: SortField[] = [];
   private _offset = 0;
   private _limit: number | null = null;
+  private _after: QueryCursor | null = null;
+  private _includeTotal = false;
+  private _overlay: string | null = null;
 
   constructor(store: SyncedStore, ctor: ModelClass<T>) {
     this._store = store;
     this._ctor = ctor;
   }
 
-  /** Filter by an equality predicate (uses indexed partial-load slice for the first clause). */
+  /** Equality filter; the first string equality also binds the partial-load slice. */
   where<K extends keyof T & string>(field: K, value: T[K]): this {
-    if (!this._indexClause && typeof value === "string") {
-      this._indexClause = { field, value };
-    } else {
-      this._predicates.push((item) => item[field] === value);
+    if (!this._slice && typeof value === "string") {
+      this._slice = { field, value };
     }
+    this._filters.push({ type: "eq", field, value: value as QueryValue });
+    return this;
+  }
+
+  whereNe<K extends keyof T & string>(field: K, value: T[K]): this {
+    this._filters.push({ type: "ne", field, value: value as QueryValue });
     return this;
   }
 
   /** Filter where `item[field]` is in `values`. */
   whereIn<K extends keyof T & string>(field: K, values: readonly T[K][]): this {
-    const set = new Set<unknown>(values);
-    this._predicates.push((item) => set.has(item[field]));
+    this._filters.push({ type: "in", field, values: values as readonly QueryValue[] });
     return this;
   }
 
-  /** Filter where a comparable scalar field falls within numeric or lexicographic bounds. */
+  whereNotIn<K extends keyof T & string>(field: K, values: readonly T[K][]): this {
+    this._filters.push({ type: "notIn", field, values: values as readonly QueryValue[] });
+    return this;
+  }
+
+  /** Numeric or lexicographic bounds (`null` values never match). */
   whereRange<K extends keyof T & string>(field: K, bounds: RangeBounds): this {
-    this._predicates.push((item) => {
-      const v = item[field] as unknown as number | string | null | undefined;
-      if (v === null || v === undefined) return false;
-      if (bounds.gt !== undefined && !(v > bounds.gt)) return false;
-      if (bounds.gte !== undefined && !(v >= bounds.gte)) return false;
-      if (bounds.lt !== undefined && !(v < bounds.lt)) return false;
-      if (bounds.lte !== undefined && !(v <= bounds.lte)) return false;
-      return true;
-    });
+    const clause: Extract<FilterExpr, { type: "range" }> = { type: "range", field };
+    if (bounds.gt !== undefined) clause.gt = bounds.gt;
+    if (bounds.gte !== undefined) clause.gte = bounds.gte;
+    if (bounds.lt !== undefined) clause.lt = bounds.lt;
+    if (bounds.lte !== undefined) clause.lte = bounds.lte;
+    this._filters.push(clause);
     return this;
   }
 
-  /** Arbitrary predicate filter evaluated reactively against live model getters. */
+  /** Field is present and not `null`. */
+  whereExists<K extends keyof T & string>(field: K): this {
+    this._filters.push({ type: "exists", field });
+    return this;
+  }
+
+  /** String prefix match. */
+  wherePrefix<K extends keyof T & string>(field: K, prefix: string): this {
+    this._filters.push({ type: "prefix", field, prefix });
+    return this;
+  }
+
+  /** Negate an arbitrary `FilterExpr`. */
+  whereNot(filter: FilterExpr): this {
+    this._filters.push({ type: "not", clause: filter });
+    return this;
+  }
+
+  /** AND an arbitrary `FilterExpr` (`or`, nested `and` / `not`, `text`, ...). */
+  whereExpr(filter: FilterExpr): this {
+    this._filters.push(filter);
+    return this;
+  }
+
+  /** Opaque JS predicate, evaluated after the engine over live models. */
   filter(predicate: (item: T) => boolean): this {
     this._predicates.push(predicate);
     return this;
   }
 
   /**
-   * Case-insensitive tokenized full-text search across scalar string fields
-   * (or an explicit list of `fields`). Every whitespace-separated token must match.
+   * Case-insensitive text search: token match on `fullText` fields, substring
+   * match elsewhere; scores hits with BM25 (sort with `orderBy("_score", "desc")`).
+   * Without `fields` every string / JSON field is searched; with several
+   * fields every query term must appear in at least one of them.
    */
   search(query: string, fields?: Array<keyof T & string>): this {
-    const tokens = query
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
-    if (tokens.length > 0) {
-      this._searchSpec = { tokens, fields };
+    if (query.trim().length === 0) return this;
+    if (!fields || fields.length === 0) {
+      this._filters.push({ type: "text", query });
+    } else if (fields.length === 1) {
+      this._filters.push({ type: "text", field: fields[0]!, query });
+    } else {
+      const terms = query.trim().split(/\s+/);
+      this._filters.push({
+        type: "and",
+        clauses: terms.map((term) => ({
+          type: "or",
+          clauses: fields.map((field) => ({ type: "text", field, query: term })),
+        })),
+      });
     }
     return this;
   }
 
-  /** Append a sort key (`asc` or `desc`). Multiple `.orderBy()` calls act as tie-breakers. */
-  orderBy<K extends keyof T & string>(field: K, direction: SortDirection = "asc"): this {
-    this._sorts.push({ field, dir: direction });
+  /** Append a sort key; later calls break ties (`_id` asc always breaks the rest). */
+  orderBy(field: SortableField<T>, direction: SortDirection = "asc", nulls: NullsOrder = "last"): this {
+    this._sorts.push({ field, direction, nulls });
     return this;
   }
 
@@ -103,112 +178,170 @@ export class SyncbaseQuery<T extends Model> {
     return this;
   }
 
+  /** Keyset pagination: continue after `cursor` (from `page().nextCursor`). */
+  after(cursor: QueryCursor | null | undefined): this {
+    this._after = cursor ?? null;
+    return this;
+  }
+
+  /** Report the pre-pagination match count in `page().total`. */
+  withTotal(include = true): this {
+    this._includeTotal = include;
+    return this;
+  }
+
+  /** Read from the named overlay (fork / draft) instead of the optimistic view. */
+  inOverlay(name: string | null): this {
+    this._overlay = name;
+    return this;
+  }
+
   /**
-   * Execute the query reactively and return matching live models.
-   * When backed by an unhydrated partial `.where()` slice and `suspend` is true,
-   * throws the hydration Promise for React `<Suspense>`.
+   * The `QuerySpec` sent to the engine. With JS `.filter()` predicates the
+   * engine only receives the filter and sort: paging then happens in JS.
    */
+  toSpec(): QuerySpec {
+    const model = getModelMeta(this._ctor).name;
+    const spec: QuerySpec = { model };
+    const filter = this.filterExpr();
+    if (filter) spec.filter = filter;
+    if (this._sorts.length > 0) spec.sort = this._sorts.map((s) => ({ ...s }));
+    if (this._predicates.length > 0) return spec;
+    if (this._limit !== null) spec.limit = this._limit;
+    if (this._offset > 0) spec.offset = this._offset;
+    if (this._after) spec.after = this._after;
+    if (this._includeTotal) spec.includeTotal = true;
+    return spec;
+  }
+
+  /**
+   * Execute reactively and return one page of live models. With an unhydrated
+   * partial `.where()` slice and `suspend: true`, throws its hydration Promise.
+   */
+  page(options?: { suspend?: boolean }): QueryPage<T> {
+    this.track(options);
+    if (this._predicates.length > 0) return this.pageWithPredicates();
+    if (this._limit === 0) {
+      const page: QueryPage<T> = { items: [], hasNext: false };
+      if (this._includeTotal) {
+        page.total = this._store._countQuery(this.countSpec(), this._overlay ?? undefined);
+      }
+      return page;
+    }
+    const result = this._store._runQuery(this.toSpec(), this._overlay ?? undefined);
+    const items: T[] = [];
+    let scores: Map<string, number> | undefined;
+    for (const hit of result.hits) {
+      const item = this._store._hydrateHit(this._ctor, hit, this._overlay ?? undefined);
+      if (item) items.push(item);
+      if (hit.score !== undefined) (scores ??= new Map()).set(hit.id, hit.score);
+    }
+    const page: QueryPage<T> = { items, hasNext: result.hasNext };
+    if (result.total !== undefined) page.total = result.total;
+    if (result.nextCursor) page.nextCursor = result.nextCursor;
+    if (scores) page.scores = scores;
+    return page;
+  }
+
+  /** Matching live models (reactive). */
   all(options?: { suspend?: boolean }): T[] {
-    let items: T[];
-    if (this._indexClause) {
-      const col = this._store.where(this._ctor, this._indexClause.field, this._indexClause.value);
-      items = options?.suspend ? [...col.items] : [...col.current];
-    } else {
-      items = this._store.all(this._ctor);
-    }
-
-    if (this._predicates.length > 0) {
-      items = items.filter((item) => {
-        for (const pred of this._predicates) {
-          if (!pred(item)) return false;
-        }
-        return true;
-      });
-    }
-
-    if (this._searchSpec) {
-      const { tokens, fields } = this._searchSpec;
-      items = items.filter((item) => {
-        const haystack = buildSearchHaystack(item, fields);
-        for (const tok of tokens) {
-          if (!haystack.includes(tok)) return false;
-        }
-        return true;
-      });
-    }
-
-    if (this._sorts.length > 0) {
-      const sorts = this._sorts;
-      items.sort((a, b) => {
-        for (const s of sorts) {
-          const av = a[s.field];
-          const bv = b[s.field];
-          const cmp = compareValues(av, bv);
-          if (cmp !== 0) return s.dir === "asc" ? cmp : -cmp;
-        }
-        return 0;
-      });
-    }
-
-    if (this._offset > 0 || this._limit !== null) {
-      const end = this._limit !== null ? this._offset + this._limit : undefined;
-      items = items.slice(this._offset, end);
-    }
-
-    return items;
+    return this.page(options).items;
   }
 
   first(options?: { suspend?: boolean }): T | undefined {
     const prevLimit = this._limit;
     this._limit = 1;
     try {
-      return this.all(options)[0];
+      return this.page(options).items[0];
     } finally {
       this._limit = prevLimit;
     }
   }
 
+  /** Number of matches, ignoring `offset`, `limit`, and `after`. */
   count(options?: { suspend?: boolean }): number {
-    const prevOffset = this._offset;
-    const prevLimit = this._limit;
-    this._offset = 0;
-    this._limit = null;
-    try {
-      return this.all(options).length;
-    } finally {
-      this._offset = prevOffset;
-      this._limit = prevLimit;
+    this.track(options);
+    if (this._predicates.length > 0) {
+      return this.matchesWithPredicates().items.length;
     }
+    return this._store._countQuery(this.countSpec(), this._overlay ?? undefined);
   }
-}
 
-function buildSearchHaystack(item: Model, fields?: string[]): string {
-  const parts: string[] = [];
-  if (fields && fields.length > 0) {
-    for (const f of fields) {
-      const val = (item as unknown as Record<string, unknown>)[f];
-      if (typeof val === "string" || typeof val === "number") {
-        parts.push(String(val));
-      }
+  /** Grouped aggregate over the matching rows (row sort / paging do not apply). */
+  aggregate(spec: AggregateSpec, options?: { suspend?: boolean }): AggregateResult {
+    if (this._predicates.length > 0) {
+      throw new Error(
+        "SyncbaseQuery.aggregate() cannot run with a JS .filter() predicate: express the filter with where*/whereExpr",
+      );
     }
-  } else {
-    const meta = getModelMeta(item.constructor);
-    for (const fieldName of meta.fields.keys()) {
-      const val = (item as unknown as Record<string, unknown>)[fieldName];
-      if (typeof val === "string" || typeof val === "number") {
-        parts.push(String(val));
-      } else if (Array.isArray(val)) {
-        parts.push(val.map((v) => String(v)).join(" "));
-      }
+    if (this._after) {
+      throw new Error("SyncbaseQuery.aggregate() cannot be combined with .after(cursor)");
     }
+    this.track(options);
+    return this._store._aggregateQuery(
+      { ...this.countSpec(), aggregate: spec },
+      this._overlay ?? undefined,
+    );
   }
-  return parts.join(" ").toLowerCase();
-}
 
-function compareValues(a: unknown, b: unknown): number {
-  if (a === b) return 0;
-  if (a === null || a === undefined) return 1;
-  if (b === null || b === undefined) return -1;
-  if (typeof a === "number" && typeof b === "number") return a - b;
-  return String(a).localeCompare(String(b));
+  /** Planner report for `toSpec()` (`analyze: true` also executes it). */
+  explain(options?: { analyze?: boolean }): ExplainReport {
+    return this._store._explainQuery(this.toSpec(), options, this._overlay ?? undefined);
+  }
+
+  private filterExpr(): FilterExpr | null {
+    if (this._filters.length === 0) return null;
+    if (this._filters.length === 1) return this._filters[0]!;
+    return { type: "and", clauses: [...this._filters] };
+  }
+
+  private countSpec(): QuerySpec {
+    const spec: QuerySpec = { model: getModelMeta(this._ctor).name };
+    const filter = this.filterExpr();
+    if (filter) spec.filter = filter;
+    return spec;
+  }
+
+  private track(options?: { suspend?: boolean }): void {
+    if (this._slice) {
+      this._store.where(this._ctor, this._slice.field, this._slice.value).track(options);
+    }
+    this._store._trackQuery(getModelMeta(this._ctor).name, this._overlay ?? undefined);
+  }
+
+  /** Engine filter + sort, then JS predicates (order preserved). */
+  private matchesWithPredicates(): { items: T[]; scores?: Map<string, number> } {
+    if (this._after) {
+      throw new Error(
+        "SyncbaseQuery.after(cursor) cannot be combined with a JS .filter() predicate: express the filter with where*/whereExpr",
+      );
+    }
+    const result = this._store._runQuery(this.toSpec(), this._overlay ?? undefined);
+    const items: T[] = [];
+    let scores: Map<string, number> | undefined;
+    for (const hit of result.hits) {
+      const item = this._store._hydrateHit(this._ctor, hit, this._overlay ?? undefined);
+      if (!item || !this._predicates.every((p) => p(item))) continue;
+      items.push(item);
+      if (hit.score !== undefined) (scores ??= new Map()).set(hit.id, hit.score);
+    }
+    return scores ? { items, scores } : { items };
+  }
+
+  private pageWithPredicates(): QueryPage<T> {
+    const { items: matches, scores } = this.matchesWithPredicates();
+    const end = this._limit !== null ? this._offset + this._limit : matches.length;
+    const items = matches.slice(this._offset, end);
+    const page: QueryPage<T> = { items, hasNext: matches.length > end };
+    if (this._includeTotal) page.total = matches.length;
+    if (scores) {
+      const kept = new Map<string, number>();
+      for (const item of items) {
+        const s = scores.get(item.id);
+        if (s !== undefined) kept.set(item.id, s);
+      }
+      page.scores = kept;
+    }
+    return page;
+  }
 }

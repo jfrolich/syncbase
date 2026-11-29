@@ -1,4 +1,16 @@
 import type { CommandDefinition } from "./command.ts";
+import {
+  type AggregateResult,
+  type ExplainReport,
+  type QueryResult,
+  type QuerySpec,
+  type WireAggregateResult,
+  type WireQueryResult,
+  fromWireAggregateResult,
+  fromWireExplainReport,
+  fromWireQueryResult,
+  toWireQuerySpec,
+} from "./query-types.ts";
 import type { LocalEngineAdapter, ScanIndexRangeOptions, ScanRangeOptions } from "./storage.ts";
 import {
   type AffectedRow,
@@ -89,9 +101,42 @@ export interface RustWasmEngineInstance {
     filterJson?: string | null,
   ): string;
   scanSyncGroupInOverlay?(name: string, syncGroup: string, model?: string | null): string;
+  queryJson?(specJson: string, filterJson?: string | null): string;
+  queryInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): string;
+  countQueryJson?(specJson: string, filterJson?: string | null): number;
+  countQueryInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): number;
+  aggregateJson?(specJson: string, filterJson?: string | null): string;
+  aggregateInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): string;
+  explainJson?(specJson: string, filterJson: string | null | undefined, analyze: boolean): string;
+  explainInOverlayJson?(
+    overlay: string,
+    specJson: string,
+    filterJson: string | null | undefined,
+    analyze: boolean,
+  ): string;
   markPartialLoaded(model: string, indexName: string, keyValue: string): number;
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   free?(): void;
+}
+
+/** `wasm-bindgen` throws Rust errors as plain strings; surface them as `Error`s. */
+function callWasm<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+function requireExport<K extends keyof RustWasmEngineInstance>(
+  wasm: RustWasmEngineInstance,
+  name: K,
+): NonNullable<RustWasmEngineInstance[K]> {
+  const fn = wasm[name];
+  if (typeof fn !== "function") {
+    throw new Error(`WasmEngine bundle does not export ${String(name)}`);
+  }
+  return (fn as (...args: unknown[]) => unknown).bind(wasm) as NonNullable<RustWasmEngineInstance[K]>;
 }
 
 export interface RustWasmModule {
@@ -812,6 +857,60 @@ export class WasmLocalEngine implements LocalEngineAdapter {
       this._wasm.scanSyncGroupInOverlay(name, syncGroup, model ?? null),
     ) as Array<[RowKey, RustRowStateJson]>;
     return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Declarative queries (Rust `syncbase-core::query`)
+  // ---------------------------------------------------------------------------
+
+  query(spec: QuerySpec): QueryResult {
+    const run = requireExport(this._wasm, "queryJson");
+    const json = callWasm(() => run(JSON.stringify(toWireQuerySpec(spec)), null));
+    return fromWireQueryResult(JSON.parse(json) as WireQueryResult);
+  }
+
+  queryInOverlay(overlay: string, spec: QuerySpec): QueryResult {
+    const run = requireExport(this._wasm, "queryInOverlayJson");
+    const json = callWasm(() => run(overlay, JSON.stringify(toWireQuerySpec(spec)), null));
+    return fromWireQueryResult(JSON.parse(json) as WireQueryResult);
+  }
+
+  countQuery(spec: QuerySpec): number {
+    const run = requireExport(this._wasm, "countQueryJson");
+    return callWasm(() => run(JSON.stringify(toWireQuerySpec(spec)), null));
+  }
+
+  countQueryInOverlay(overlay: string, spec: QuerySpec): number {
+    const run = requireExport(this._wasm, "countQueryInOverlayJson");
+    return callWasm(() => run(overlay, JSON.stringify(toWireQuerySpec(spec)), null));
+  }
+
+  aggregate(spec: QuerySpec): AggregateResult {
+    const run = requireExport(this._wasm, "aggregateJson");
+    const json = callWasm(() => run(JSON.stringify(toWireQuerySpec(spec)), null));
+    return fromWireAggregateResult(JSON.parse(json) as WireAggregateResult);
+  }
+
+  aggregateInOverlay(overlay: string, spec: QuerySpec): AggregateResult {
+    const run = requireExport(this._wasm, "aggregateInOverlayJson");
+    const json = callWasm(() => run(overlay, JSON.stringify(toWireQuerySpec(spec)), null));
+    return fromWireAggregateResult(JSON.parse(json) as WireAggregateResult);
+  }
+
+  explain(spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    const run = requireExport(this._wasm, "explainJson");
+    const json = callWasm(() =>
+      run(JSON.stringify(toWireQuerySpec(spec)), null, opts?.analyze ?? false),
+    );
+    return fromWireExplainReport(JSON.parse(json) as ExplainReport);
+  }
+
+  explainInOverlay(overlay: string, spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    const run = requireExport(this._wasm, "explainInOverlayJson");
+    const json = callWasm(() =>
+      run(overlay, JSON.stringify(toWireQuerySpec(spec)), null, opts?.analyze ?? false),
+    );
+    return fromWireExplainReport(JSON.parse(json) as ExplainReport);
   }
 
   private expandIfCommand(

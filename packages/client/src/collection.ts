@@ -119,6 +119,19 @@ export class ReactiveCollection<T extends Model> {
     return this._getItems();
   }
 
+  /**
+   * Subscribe the caller to this slice (and its sync subscription) without
+   * materializing items; with `suspend`, throw the hydration Promise when the
+   * slice is not loaded yet.
+   */
+  track(options?: { suspend?: boolean }): void {
+    this._lastAccessedAt = Date.now();
+    this._version.get();
+    if (options?.suspend && !this._hydrator.isHydrated()) {
+      throw this.startLoad();
+    }
+  }
+
   get count(): number {
     return this.items.length;
   }
