@@ -4,20 +4,21 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::layer::ReadView;
+use crate::layer::{ReadCounterSnapshot, ReadView};
 use crate::protocol::SyncFilter;
 use crate::query::ast::{
     AggregateSpec, FilterExpr, GroupForm, MeasureKind, NullsOrder, QueryCursor, QueryLimits,
     QuerySpec, SortDirection, SortField,
 };
 use crate::query::canonical::{
-    compare_values, date_trunc_utc_ms, encode_canonical_value, format_iso8601_utc_ms,
-    value_as_f64, value_as_timestamp_ms, values_equal,
+    compare_values, date_trunc_utc_ms, encode_canonical_value, encode_ordered_index_key,
+    format_iso8601_utc_ms, value_as_f64, value_as_timestamp_ms, values_equal,
 };
 use crate::query::planner::{
     describe_physical_plan, plan_query, CandidateStrategy, ExecutionStats, ExplainReport,
-    IndexProbe, PhysicalPlan, ScoringStrategy, SelectionStrategy,
+    IndexProbe, KeyRange, PhysicalPlan, ProbeKind, ScoringStrategy, SelectionStrategy,
 };
+use crate::schema::{ordered_index_name, tokenize_full_text, ModelSchema, ORDERED_INDEX_PREFIX};
 use crate::segment::PostingKey;
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState, Value};
@@ -111,6 +112,18 @@ pub fn execute_count<O: ObjectStore>(
     Ok(matched.len())
 }
 
+/// Copy read-path IO counters accumulated since `before` into `stats`.
+fn record_io<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    before: &ReadCounterSnapshot,
+    stats: &mut ExecutionStats,
+) {
+    let io = view.counters().since(before);
+    stats.bloom_skips = io.bloom_skips;
+    stats.posting_blocks_read = io.posting_blocks_read;
+    stats.posting_blocks_pruned = io.posting_blocks_pruned;
+}
+
 /// Execute a grouped aggregate query (`QuerySpec::aggregate` must be `Some`).
 pub fn execute_aggregate<O: ObjectStore>(
     view: &ReadView<'_, O>,
@@ -138,10 +151,12 @@ pub fn explain_query<O: ObjectStore>(
 
     let actual = if analyze {
         if count_only {
+            let before = view.counters();
             let mut stats = init_stats(view);
             let matched = collect_matching_rows(view, &plan, sync_filter, &mut stats)?;
             stats.rows_returned = 1;
             stats.rows_matched = matched.len();
+            record_io(view, &before, &mut stats);
             Some(stats)
         } else if spec.aggregate.is_some() {
             let (_, stats) = execute_aggregate_internal(view, spec, sync_filter, limits)?;
@@ -205,10 +220,99 @@ fn execute_query_internal<O: ObjectStore>(
     }
 
     let plan = plan_query(spec, view.schema(), limits, false);
-    let mut stats = init_stats(view);
+    execute_query_planned(view, spec, &plan, sync_filter)
+}
 
+/// Execute a validated hit query under an explicit `plan` (tests use this to
+/// run one query under every selection strategy).
+pub(crate) fn execute_query_planned<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec: &QuerySpec,
+    plan: &PhysicalPlan,
+    sync_filter: Option<&SyncFilter>,
+) -> Result<(QueryResult, ExecutionStats)> {
+    let binding = query_binding_hash(spec);
+    let before = view.counters();
+    let mut stats = init_stats(view);
+    let offset = spec.offset.unwrap_or(0);
+    let limit = spec.limit;
+
+    // 1-4. Result selection: OrderFirst walks the ordered index; everything
+    // else (and an exhausted OrderFirst walk) is candidate-first.
+    let order_first = match (&plan.selection, limit) {
+        (SelectionStrategy::OrderFirst { field, direction }, Some(lim)) => {
+            let need = offset.saturating_add(lim).saturating_add(1);
+            let rows = order_first_select(
+                view,
+                plan,
+                spec,
+                field,
+                *direction == SortDirection::Desc,
+                need,
+                sync_filter,
+                &mut stats,
+            )?;
+            stats.order_first_fallback = rows.is_none();
+            rows
+        }
+        _ => None,
+    };
+    let (selected, total) = match order_first {
+        Some(rows) => (rows, None),
+        None => candidate_first_select(view, plan, spec, sync_filter, &mut stats)?,
+    };
+
+    // 5. Windowing (`offset`, `limit`) + cursor emission.
+    let after_offset: Vec<ScoredRow> = selected.into_iter().skip(offset).collect();
+    let (page, has_next) = match limit {
+        Some(lim) if after_offset.len() > lim => {
+            (after_offset.into_iter().take(lim).collect(), true)
+        }
+        _ => (after_offset, false),
+    };
+
+    let next_cursor = if has_next {
+        page.last().map(|last| QueryCursor {
+            version: 1,
+            model: spec.model.clone(),
+            binding_hash: binding,
+            sort_values: last.sort_values.clone(),
+            last_id: last.id.clone(),
+        })
+    } else {
+        None
+    };
+
+    stats.rows_returned = page.len();
+    record_io(view, &before, &mut stats);
+    let hits = page
+        .into_iter()
+        .map(|item| materialize_hit(item, spec.select.as_deref()))
+        .collect();
+
+    Ok((
+        QueryResult {
+            hits,
+            total,
+            has_next,
+            next_cursor,
+        },
+        stats,
+    ))
+}
+
+/// Candidate-first selection: materialize every match, score, apply the
+/// cursor, then select (`KeyOrder`, Top-K heap, or full sort). Returns the
+/// ordered rows and the pre-cursor total when requested.
+fn candidate_first_select<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    plan: &PhysicalPlan,
+    spec: &QuerySpec,
+    sync_filter: Option<&SyncFilter>,
+    stats: &mut ExecutionStats,
+) -> Result<(Vec<ScoredRow>, Option<usize>)> {
     // 1. Candidate generation + residual evaluation.
-    let matched = collect_matching_rows(view, &plan, sync_filter, &mut stats)?;
+    let matched = collect_matching_rows(view, plan, sync_filter, stats)?;
     stats.rows_matched = matched.len();
 
     // 2. BM25 scoring when requested or when Text clauses are present.
@@ -236,27 +340,13 @@ fn execute_query_internal<O: ObjectStore>(
         })
         .collect();
 
-    let total = if spec.include_total {
-        Some(scored_rows.len())
-    } else {
-        None
-    };
+    let total = spec.include_total.then_some(scored_rows.len());
 
     if let Some(cursor) = &spec.after {
-        scored_rows.retain(|r| {
-            compare_sort_tuples(
-                &r.sort_values,
-                &r.id,
-                &cursor.sort_values,
-                &cursor.last_id,
-                &spec.sort,
-            ) == Ordering::Greater
-        });
+        scored_rows.retain(|r| is_after_cursor(r, cursor, &spec.sort));
     }
 
     // 4. Result selection: KeyOrder / CandidateFirstTopK / FullSort.
-    let offset = spec.offset.unwrap_or(0);
-    let limit = spec.limit;
     let selected = match plan.selection {
         SelectionStrategy::KeyOrder => {
             // Ensure ascending `_id` order (already true from BTreeMap/BTreeSet, but keep safe).
@@ -273,41 +363,198 @@ fn execute_query_internal<O: ObjectStore>(
             scored_rows
         }
     };
+    Ok((selected, total))
+}
 
-    // 5. Windowing (`offset`, `limit`) + cursor emission.
-    let after_offset: Vec<ScoredRow> = selected.into_iter().skip(offset).collect();
-    let (page, has_next) = match limit {
-        Some(lim) if after_offset.len() > lim => (after_offset.into_iter().take(lim).collect(), true),
-        _ => (after_offset, false),
+fn is_after_cursor(row: &ScoredRow, cursor: &QueryCursor, sort: &[SortField]) -> bool {
+    compare_sort_tuples(
+        &row.sort_values,
+        &row.id,
+        &cursor.sort_values,
+        &cursor.last_id,
+        sort,
+    ) == Ordering::Greater
+}
+
+/// `OrderFirst`: walk `__ord:<field>` in output order across every LSM layer,
+/// keeping rows whose *visible* value still has the walked key (stale postings
+/// from shadowed layers are skipped), that pass the sync filter, the query
+/// filter, candidate membership, and the cursor. Rows sharing one ordered key
+/// form a tie group that is always finished before stopping, so the first
+/// `need` rows after an exact sort equal a full sort's.
+///
+/// Returns `None` when the walk ends with fewer than `need` rows: rows with a
+/// null sort value (absent from the ordered index) may complete the page, so
+/// the caller falls back to candidate-first selection.
+#[allow(clippy::too_many_arguments)]
+fn order_first_select<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    plan: &PhysicalPlan,
+    spec: &QuerySpec,
+    field: &str,
+    descending: bool,
+    need: usize,
+    sync_filter: Option<&SyncFilter>,
+    stats: &mut ExecutionStats,
+) -> Result<Option<Vec<ScoredRow>>> {
+    let model_schema = view.schema().get_model(&plan.model);
+    let membership = candidate_key_superset(view, plan, stats)?;
+    if membership.as_ref().is_some_and(BTreeSet::is_empty) {
+        stats.short_circuited = true;
+        return Ok(Some(Vec::new()));
+    }
+
+    // Seek past rows that sort before the cursor's primary value.
+    let mut range = KeyRange {
+        min: None,
+        max: None,
+        inclusive_min: true,
+        inclusive_max: true,
     };
+    if let Some(cursor) = &spec.after {
+        match cursor.sort_values.first().map(encode_ordered_index_key) {
+            // The cursor sits among null sort values: only nulls can follow.
+            Some(None) => return Ok(None),
+            Some(Some(key)) if descending => range.max = Some(key),
+            Some(Some(key)) => range.min = Some(key),
+            None => {}
+        }
+    }
+    let index_name = ordered_index_name(field);
+    let walk = view.walk_posting_range(
+        &range.as_posting_range(&plan.model, &index_name),
+        descending,
+    )?;
+    stats.posting_lookups += walk.source_count();
 
-    let next_cursor = if has_next {
-        page.last().map(|last| QueryCursor {
-            version: 1,
-            model: spec.model.clone(),
-            binding_hash: binding,
-            sort_values: last.sort_values.clone(),
-            last_id: last.id.clone(),
-        })
-    } else {
-        None
-    };
+    // Rows already emitted or rejected at their current key, and the current
+    // key of rows found through a stale posting.
+    let mut settled: BTreeSet<RowKey> = BTreeSet::new();
+    let mut current_keys: BTreeMap<RowKey, Option<String>> = BTreeMap::new();
+    let mut collected: Vec<ScoredRow> = Vec::new();
+    let mut group: Option<String> = None;
+    let mut exhausted = true;
+    for entry in walk {
+        let (key, row_key) = entry?;
+        if group.as_deref() != Some(key.as_str()) {
+            if collected.len() >= need {
+                exhausted = false;
+                break;
+            }
+            group = Some(key.clone());
+        }
+        if settled.contains(&row_key)
+            || membership.as_ref().is_some_and(|m| !m.contains(&row_key))
+            || current_keys
+                .get(&row_key)
+                .is_some_and(|cur| cur.as_deref() != Some(key.as_str()))
+        {
+            continue;
+        }
+        stats.candidates_examined += 1;
+        let Some(row) = view.get(&row_key.model, &row_key.id)? else {
+            settled.insert(row_key);
+            continue;
+        };
+        let current = row.scalar_field(field).and_then(encode_ordered_index_key);
+        if current.as_deref() != Some(key.as_str()) {
+            current_keys.insert(row_key, current);
+            continue;
+        }
+        settled.insert(row_key.clone());
+        if !allows_sync_filter(&row, sync_filter) {
+            continue;
+        }
+        if let Some(filter) = &spec.filter {
+            if !eval_filter_in(filter, &row_key.id, &row, model_schema) {
+                continue;
+            }
+        }
+        let sort_values = extract_sort_values(&spec.sort, &row_key.id, &row, None);
+        let scored = ScoredRow {
+            id: row_key.id,
+            row,
+            score: None,
+            sort_values,
+        };
+        if spec
+            .after
+            .as_ref()
+            .is_some_and(|c| !is_after_cursor(&scored, c, &spec.sort))
+        {
+            continue;
+        }
+        stats.rows_matched += 1;
+        collected.push(scored);
+    }
+    if exhausted && collected.len() < need {
+        return Ok(None);
+    }
+    collected.sort_by(|a, b| {
+        compare_sort_tuples(&a.sort_values, &a.id, &b.sort_values, &b.id, &spec.sort)
+    });
+    collected.truncate(need);
+    Ok(Some(collected))
+}
 
-    stats.rows_returned = page.len();
-    let hits = page
-        .into_iter()
-        .map(|item| materialize_hit(item, spec.select.as_deref()))
-        .collect();
+/// Unverified candidate `RowKey` superset produced by the plan's index probes
+/// (`None` for a model scan, which has no index-driven candidates).
+fn candidate_key_superset<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    plan: &PhysicalPlan,
+    stats: &mut ExecutionStats,
+) -> Result<Option<BTreeSet<RowKey>>> {
+    let model = plan.model.as_str();
+    Ok(Some(match &plan.candidates {
+        CandidateStrategy::ModelScan { .. } => return Ok(None),
+        CandidateStrategy::Empty => BTreeSet::new(),
+        CandidateStrategy::PrimaryKeyLookup { ids, .. } => {
+            ids.iter().map(|id| RowKey::new(model, id)).collect()
+        }
+        CandidateStrategy::IndexAccess { probe, .. } => {
+            stats.stages_planned = 1;
+            stats.stages_entered = 1;
+            load_probe_keys(view, model, probe, stats)?
+        }
+        CandidateStrategy::StagedConjunction { stages, .. } => {
+            stats.stages_planned = stages.len();
+            staged_intersection(view, model, stages, stats)?
+        }
+        CandidateStrategy::IndexUnion { branches, .. } => {
+            stats.stages_planned = branches.len();
+            let mut keys = BTreeSet::new();
+            for branch in branches {
+                stats.stages_entered += 1;
+                keys.extend(load_probe_keys(view, model, branch, stats)?);
+            }
+            keys
+        }
+    }))
+}
 
-    Ok((
-        QueryResult {
-            hits,
-            total,
-            has_next,
-            next_cursor,
-        },
-        stats,
-    ))
+/// Intersect stage posting sets in planned order, stopping at the first empty
+/// intersection.
+fn staged_intersection<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    model: &str,
+    stages: &[IndexProbe],
+    stats: &mut ExecutionStats,
+) -> Result<BTreeSet<RowKey>> {
+    let mut acc: Option<BTreeSet<RowKey>> = None;
+    for stage in stages {
+        stats.stages_entered += 1;
+        let keys = load_probe_keys(view, model, stage, stats)?;
+        let next = match acc {
+            None => keys,
+            Some(prev) => prev.intersection(&keys).cloned().collect(),
+        };
+        if next.is_empty() {
+            stats.short_circuited = true;
+            return Ok(next);
+        }
+        acc = Some(next);
+    }
+    Ok(acc.unwrap_or_default())
 }
 
 struct ScoredRow {
@@ -410,6 +657,7 @@ fn collect_matching_rows<O: ObjectStore>(
     sync_filter: Option<&SyncFilter>,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<(RowKey, RowState)>> {
+    let model = view.schema().get_model(&plan.model);
     match &plan.candidates {
         CandidateStrategy::Empty => {
             stats.short_circuited = true;
@@ -426,7 +674,7 @@ fn collect_matching_rows<O: ObjectStore>(
                     continue;
                 }
                 if let Some(res) = residual {
-                    if !eval_filter(res, id, &row) {
+                    if !eval_filter_in(res, id, &row, model) {
                         continue;
                     }
                 }
@@ -438,45 +686,35 @@ fn collect_matching_rows<O: ObjectStore>(
             stats.stages_planned = 1;
             stats.stages_entered = 1;
             let keys = load_probe_keys(view, &plan.model, probe, stats)?;
+            if keys.is_empty() {
+                stats.short_circuited = true;
+            }
             verify_and_filter_keys(
                 view,
                 keys,
                 &[&probe.verify],
                 residual.as_ref(),
                 sync_filter,
+                model,
                 stats,
             )
         }
         CandidateStrategy::StagedConjunction { stages, residual } => {
+            // Stages arrive ordered by estimated posting fan-out (smallest
+            // first); the intersection short-circuits on the first empty stage.
             stats.stages_planned = stages.len();
-            // Load each stage's posting set, ordered smallest-key-fanout first;
-            // short-circuit immediately if any stage produces an empty intersection.
-            let mut ordered: Vec<&IndexProbe> = stages.iter().collect();
-            ordered.sort_by_key(|p| p.key_values.len());
-
-            let mut candidate_keys: Option<BTreeSet<RowKey>> = None;
-            let mut verifies: Vec<&FilterExpr> = Vec::with_capacity(ordered.len());
-
-            for stage in ordered {
-                stats.stages_entered += 1;
-                verifies.push(&stage.verify);
-                let stage_keys = load_probe_keys(view, &plan.model, stage, stats)?;
-                candidate_keys = Some(match candidate_keys {
-                    None => stage_keys,
-                    Some(prev) => prev.intersection(&stage_keys).cloned().collect(),
-                });
-                if candidate_keys.as_ref().is_some_and(BTreeSet::is_empty) {
-                    stats.short_circuited = true;
-                    return Ok(Vec::new());
-                }
+            let keys = staged_intersection(view, &plan.model, stages, stats)?;
+            if keys.is_empty() {
+                return Ok(Vec::new());
             }
-
+            let verifies: Vec<&FilterExpr> = stages.iter().map(|s| &s.verify).collect();
             verify_and_filter_keys(
                 view,
-                candidate_keys.unwrap_or_default(),
+                keys,
                 &verifies,
                 residual.as_ref(),
                 sync_filter,
+                model,
                 stats,
             )
         }
@@ -499,6 +737,7 @@ fn collect_matching_rows<O: ObjectStore>(
                 &[&union_verify],
                 residual.as_ref(),
                 sync_filter,
+                model,
                 stats,
             )
         }
@@ -509,26 +748,82 @@ fn collect_matching_rows<O: ObjectStore>(
                 None => Ok(rows),
                 Some(res) => Ok(rows
                     .into_iter()
-                    .filter(|(k, r)| eval_filter(res, &k.id, r))
+                    .filter(|(k, r)| eval_filter_in(res, &k.id, r, model))
                     .collect()),
             }
         }
     }
 }
 
+/// Unverified candidate keys of one probe across every LSM layer.
 fn load_probe_keys<O: ObjectStore>(
     view: &ReadView<'_, O>,
     model: &str,
     probe: &IndexProbe,
     stats: &mut ExecutionStats,
 ) -> Result<BTreeSet<RowKey>> {
-    let mut keys = BTreeSet::new();
-    for val in &probe.key_values {
-        stats.posting_lookups += 1;
-        let pk = PostingKey::index(model, &probe.index_name, val);
-        keys.extend(view.scan_posting_keys(&pk)?);
+    match &probe.kind {
+        ProbeKind::AnyKey(values) => {
+            let mut keys = BTreeSet::new();
+            for value in values {
+                keys.extend(lookup_posting(
+                    view,
+                    model,
+                    &probe.index_name,
+                    value,
+                    stats,
+                )?);
+            }
+            Ok(keys)
+        }
+        ProbeKind::AllKeys(values) => {
+            let mut acc: Option<BTreeSet<RowKey>> = None;
+            for value in values {
+                let keys = lookup_posting(view, model, &probe.index_name, value, stats)?;
+                let next = match acc {
+                    None => keys,
+                    Some(prev) => prev.intersection(&keys).cloned().collect(),
+                };
+                if next.is_empty() {
+                    return Ok(next);
+                }
+                acc = Some(next);
+            }
+            Ok(acc.unwrap_or_default())
+        }
+        ProbeKind::Range(range) => scan_posting_range_keys(
+            view,
+            &range.as_posting_range(model, &probe.index_name),
+            stats,
+        ),
     }
-    Ok(keys)
+}
+
+/// Exact posting lookup. `__ord:` keys go through the ordered walk, which also
+/// covers pre-v5 segments that lack ordered postings.
+fn lookup_posting<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    model: &str,
+    index_name: &str,
+    value: &str,
+    stats: &mut ExecutionStats,
+) -> Result<BTreeSet<RowKey>> {
+    if index_name.starts_with(ORDERED_INDEX_PREFIX) {
+        let point = KeyRange::point(value.to_string());
+        return scan_posting_range_keys(view, &point.as_posting_range(model, index_name), stats);
+    }
+    stats.posting_lookups += 1;
+    view.scan_posting_keys(&PostingKey::index(model, index_name, value))
+}
+
+fn scan_posting_range_keys<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    range: &crate::segment::PostingRange<'_>,
+    stats: &mut ExecutionStats,
+) -> Result<BTreeSet<RowKey>> {
+    let walk = view.walk_posting_range(range, false)?;
+    stats.posting_lookups += walk.source_count();
+    walk.map(|entry| entry.map(|(_, key)| key)).collect()
 }
 
 fn verify_and_filter_keys<O: ObjectStore>(
@@ -537,6 +832,7 @@ fn verify_and_filter_keys<O: ObjectStore>(
     verifies: &[&FilterExpr],
     residual: Option<&FilterExpr>,
     sync_filter: Option<&SyncFilter>,
+    model: Option<&ModelSchema>,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<(RowKey, RowState)>> {
     let mut out = Vec::new();
@@ -548,11 +844,14 @@ fn verify_and_filter_keys<O: ObjectStore>(
         if !allows_sync_filter(&row, sync_filter) {
             continue;
         }
-        if !verifies.iter().all(|v| eval_filter(v, &key.id, &row)) {
+        if !verifies
+            .iter()
+            .all(|v| eval_filter_in(v, &key.id, &row, model))
+        {
             continue;
         }
         if let Some(res) = residual {
-            if !eval_filter(res, &key.id, &row) {
+            if !eval_filter_in(res, &key.id, &row, model) {
                 continue;
             }
         }
@@ -567,8 +866,22 @@ fn allows_sync_filter(row: &RowState, sync_filter: Option<&SyncFilter>) -> bool 
         .unwrap_or(true)
 }
 
-/// Evaluate a `FilterExpr` against a live row `(id, row)`.
+/// Evaluate a `FilterExpr` against a live row `(id, row)` without schema
+/// knowledge (`Text` clauses use substring matching on every field).
 pub fn eval_filter(expr: &FilterExpr, id: &str, row: &RowState) -> bool {
+    eval_filter_in(expr, id, row, None)
+}
+
+/// Schema-aware [`eval_filter`]: a `Text` clause on a `full_text` field uses
+/// the field's analyzer (every query token of `tokenize_full_text` must be a
+/// token of the field's string value), matching the `__ft:` inverted index
+/// exactly; other `Text` clauses keep substring matching.
+pub fn eval_filter_in(
+    expr: &FilterExpr,
+    id: &str,
+    row: &RowState,
+    model: Option<&ModelSchema>,
+) -> bool {
     match expr {
         FilterExpr::All => true,
         FilterExpr::Eq { field, value } => match get_row_field(field, id, row) {
@@ -629,6 +942,20 @@ pub fn eval_filter(expr: &FilterExpr, id: &str, row: &RowState) -> bool {
             Some(Value::String(s)) => s.starts_with(prefix),
             _ => false,
         },
+        FilterExpr::Text {
+            field: Some(f),
+            query,
+        } if model.is_some_and(|m| m.fields.iter().any(|fs| fs.name == *f && fs.full_text)) => {
+            let wanted = tokenize_full_text(query);
+            if wanted.is_empty() {
+                return true;
+            }
+            let Some(Value::String(text)) = row.scalar_field(f) else {
+                return false;
+            };
+            let have = tokenize_full_text(text);
+            wanted.iter().all(|t| have.binary_search(t).is_ok())
+        }
         FilterExpr::Text { field, query } => {
             let tokens = tokenize_text(query);
             if tokens.is_empty() {
@@ -637,9 +964,9 @@ pub fn eval_filter(expr: &FilterExpr, id: &str, row: &RowState) -> bool {
             let hay = row_text_haystack(row, field.as_deref());
             tokens.iter().all(|tok| hay.contains(tok))
         }
-        FilterExpr::And { clauses } => clauses.iter().all(|c| eval_filter(c, id, row)),
-        FilterExpr::Or { clauses } => clauses.iter().any(|c| eval_filter(c, id, row)),
-        FilterExpr::Not { clause } => !eval_filter(clause, id, row),
+        FilterExpr::And { clauses } => clauses.iter().all(|c| eval_filter_in(c, id, row, model)),
+        FilterExpr::Or { clauses } => clauses.iter().any(|c| eval_filter_in(c, id, row, model)),
+        FilterExpr::Not { clause } => !eval_filter_in(clause, id, row, model),
     }
 }
 
@@ -1030,6 +1357,7 @@ fn execute_aggregate_internal<O: ObjectStore>(
     };
 
     let plan = plan_query(spec, view.schema(), limits, false);
+    let before = view.counters();
     let mut stats = init_stats(view);
 
     let matched = collect_matching_rows(view, &plan, sync_filter, &mut stats)?;
@@ -1037,10 +1365,11 @@ fn execute_aggregate_internal<O: ObjectStore>(
 
     let result = fold_aggregate(&matched, agg, limits)?;
     stats.rows_returned = result.groups.len();
+    record_io(view, &before, &mut stats);
     Ok((result, stats))
 }
 
-fn fold_aggregate(
+pub(crate) fn fold_aggregate(
     rows: &[(RowKey, RowState)],
     agg: &AggregateSpec,
     limits: &QueryLimits,

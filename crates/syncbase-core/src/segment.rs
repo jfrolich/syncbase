@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::codec::{BinReader, BinWriter};
 use crate::error::{Error, Result};
 use crate::manifest::SegmentMeta;
+use crate::query::bloom::KeyBloomFilter;
 use crate::schema::{full_text_index_name, tokenize_full_text, SchemaDescriptor};
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState};
@@ -19,7 +20,14 @@ pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
 /// - Version 3: records `schema_version: u32` in both the footer and trailer.
 /// - Version 4: rows carry `recreated_seq` + `sync_groups_seq`, CRDT fields
 ///   carry `checkpoint_covered_seq` (older versions decode them as 0).
-pub const SEGMENT_VERSION: u32 = 4;
+/// - Version 5: the footer carries a 256-bit split-block `KeyBloomFilter`
+///   over every `RowKey`, and `indexed` fields gain ordered `__ord:<field>`
+///   postings. Data and posting block layouts are unchanged from v4.
+pub const SEGMENT_VERSION: u32 = 5;
+
+/// First segment version whose footer carries `key_bloom` and whose posting
+/// blocks hold `__ord:<field>` ordered postings.
+pub const ORDERED_POSTINGS_VERSION: u32 = 5;
 
 /// Minimum encoded size of a `RowKey` (two u32 length prefixes).
 const MIN_ROW_KEY_BYTES: usize = 8;
@@ -227,9 +235,29 @@ pub struct SegmentFooter {
     pub sync_groups: Vec<String>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    /// Bloom filter over every `RowKey` in the segment (v5+, `None` before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_bloom: Option<KeyBloomFilter>,
 }
 
 impl SegmentFooter {
+    /// `false` when the segment definitely holds no row (live or tombstone)
+    /// for `key`: outside the data-block key span or rejected by `key_bloom`.
+    pub fn may_contain_key(&self, key: &RowKey) -> bool {
+        let (Some(first), Some(last)) = (self.data_blocks.first(), self.data_blocks.last()) else {
+            return false;
+        };
+        if key < &first.min_key || key > &last.max_key {
+            return false;
+        }
+        self.key_bloom.as_ref().is_none_or(|b| b.may_contain(key))
+    }
+
+    /// Whether posting blocks include `__ord:<field>` ordered postings.
+    pub fn has_ordered_postings(&self) -> bool {
+        self.version >= ORDERED_POSTINGS_VERSION
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = BinWriter::new();
         w.write_u32(self.version);
@@ -265,6 +293,12 @@ impl SegmentFooter {
         }
         if self.version >= 3 {
             w.write_u32(self.schema_version);
+        }
+        if self.version >= ORDERED_POSTINGS_VERSION {
+            w.write_bool(self.key_bloom.is_some());
+            if let Some(bloom) = &self.key_bloom {
+                bloom.encode(&mut w);
+            }
         }
         w.into_bytes()
     }
@@ -327,6 +361,11 @@ impl SegmentFooter {
             sync_groups.push(r.read_str()?);
         }
         let schema_version = if version >= 3 { r.read_u32()? } else { 1 };
+        let key_bloom = if version >= ORDERED_POSTINGS_VERSION && r.read_bool()? {
+            Some(KeyBloomFilter::decode(&mut r)?)
+        } else {
+            None
+        };
         Ok(Self {
             version,
             min_seq,
@@ -336,6 +375,7 @@ impl SegmentFooter {
             posting_blocks,
             sync_groups,
             schema_version,
+            key_bloom,
         })
     }
 }
@@ -521,6 +561,7 @@ impl SegmentBuilder {
             posting_blocks,
             sync_groups: sync_groups.clone(),
             schema_version: self.schema_version,
+            key_bloom: Some(KeyBloomFilter::from_keys(rows.keys())),
         };
         let footer_bytes = footer.encode();
         let footer_offset = out.len() as u64;
@@ -635,7 +676,7 @@ impl SegmentReader {
     }
 
     /// Like `decode_data_block_checked`, decoding rows written by segment
-    /// format `version` (the footer's `version`, 1..=4).
+    /// format `version` (the footer's `version`, 1..=5).
     pub fn decode_data_block_checked_versioned(
         bytes: &[u8],
         expected_crc32: u32,
@@ -736,6 +777,13 @@ impl SegmentReader {
         footer: &SegmentFooter,
         key: &RowKey,
     ) -> Result<Option<RowState>> {
+        if footer
+            .key_bloom
+            .as_ref()
+            .is_some_and(|b| !b.may_contain(key))
+        {
+            return Ok(None);
+        }
         let idx = footer.data_blocks.partition_point(|b| &b.max_key < key);
         if idx >= footer.data_blocks.len() {
             return Ok(None);
@@ -874,7 +922,7 @@ impl SegmentReader {
     }
 
     /// Range-read and decode one posting block.
-    fn read_posting_block<O: ObjectStore + ?Sized>(
+    pub fn read_posting_block<O: ObjectStore + ?Sized>(
         store: &O,
         segment_id: &str,
         entry: &PostingBlockEntry,
@@ -1179,7 +1227,7 @@ mod tests {
         );
         let (bytes, _) = SegmentBuilder::default().build("seg", 0, &rows, &schema());
         let (footer, all, _) = read_everything(&bytes);
-        assert_eq!(footer.version, 4);
+        assert_eq!(footer.version, SEGMENT_VERSION);
         assert_eq!(all, rows.clone().into_iter().collect::<Vec<_>>());
 
         let b = &footer.data_blocks[0];

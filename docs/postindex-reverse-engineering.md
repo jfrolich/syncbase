@@ -141,5 +141,12 @@ Postindex is an LSM-like embedded inverted+columnar index:
     - Order-preserving canonical range/sort value columns (FoR / Dictionary / Run-End / Delta encoded) with per-block min/max statistics for `OrderFirst` scans and block pruning
     - Inverted text posting blocks for sub-millisecond BM25 search without scanning row bodies
     - Cross-segment exact-term router + pinned index cache + 64 KiB OPFS span coalescing.
+- **Phase 3 status (implemented as segment v5, `SEGMENT_VERSION = 5`)**:
+  - `query::bloom::KeyBloomFilter`: 256-bit, 8-lane split-block filter over every segment `RowKey` (40 bits/key, seeded SplitMix64 hash pinned by tests) stored in the v5 footer; `SegmentReader::get` and the `ReadView` point-lookup path skip segments it rules out (`ExecutionStats.bloomSkips`).
+  - `__ord:<field>` ordered postings for every `indexed` field (`encode_ordered_index_key`): type tags in `compare_values` rank order (`b:` < `n:` < `s:` < `x:` < `z:`), one exact numeric encoding shared by `I64` and `F64` (largest-`f64`-floor + integer residual, so `I64(5)` and `F64(5.0)` share a key and values beyond 2^53 order exactly), uniform 1023-char truncation of long strings (monotone, verified on the row). Pre-v5 segments derive these keys from their rows, so mixed v1..v5 stacks stay exact.
+  - Planner: `Range`, `Prefix`, and inexact numeric `Eq`/`In` lower to `SetExpr::IndexRange`; `Text` on a `fullText` field lowers to `SetExpr::IndexFullText` (token-intersection, same analyzer semantics in the row evaluator); `OrderFirst` walks `__ord:<sortField>` lazily across segments, memtable, and overlays (nulls-last, no total, no BM25), finishing tie groups before stopping and falling back to a full sort when the index runs out.
+  - `DocSet::encode`/`decode` (Array/Bitmap/Run, strict canonical validation).
+  - Differential proptests in `query/tests.rs` compare every strategy (`OrderFirst`, `CandidateFirstTopK`, `FullSort`, `KeyOrder`), cursor pagination, counts, and aggregates against a brute-force oracle over `ReadView::scan_model`.
+  - Not yet: columnar FoR/Dictionary/Run-End value columns, cross-segment term router, pinned cache / span coalescing.
 - **Phase 4 (Edge & Server Query Pushdown)**:
   - Reuse the exact same `crates/syncbase-core/src/query` planner & executor inside Cloudflare Workers / `EdgeSegmentReader` so remote `/sync/query` and partial hydration queries share identical semantics and explain plans with the local client.
