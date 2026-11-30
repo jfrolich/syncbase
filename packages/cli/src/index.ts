@@ -1,12 +1,15 @@
 #!/usr/bin/env bun
 /**
  * Syncbase CLI:
- * - `syncbase codegen <schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust] [--allow-breaking]`
+ * - `syncbase lock <models.ts> [--out syncbase.lock.json] [--version <n>] [--check] [--allow-breaking]`
+ * - `syncbase codegen <models.ts|schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust] [--allow-breaking]`
+ * - `syncbase diff <prev.lock.json> <next.ts|next.lock.json> [--version <n>]`
+ * - `syncbase migrate <dataDir> --schema <models.ts|schema.ts> [--workspace <id>] [--apply]`
  * - `syncbase inspect <dataDir>` — inspect persisted SQLite WAL & R2 SBSEG001 segments
  * - `syncbase token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]` — mint HS256 JWT
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   WorkspaceSequencer,
@@ -21,13 +24,43 @@ import {
   type CodegenTarget,
   type SchemaDefinition,
   type SchemaIR,
+  checkLockfile,
   compileSchemaToIR,
+  createLockfile,
   diffSchemaIR,
-  extractSchemaIRFromModels,
   generateTargets,
+  parseSchemaFromTypeScript,
+  readLockfile,
   schemaIRToDescriptor,
+  writeLockfile,
 } from "@syncbase/schema";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+
+async function loadSchemaIRFromInput(
+  inputPath: string,
+  options: { version?: number; minClientVersion?: number } = {},
+): Promise<SchemaIR> {
+  const abs = path.resolve(inputPath);
+  if (abs.endsWith(".json")) {
+    return readLockfile(abs).ir;
+  }
+
+  // Prefer static TypeScript AST + TypeChecker parsing of @model classes (zero separate DSL needed!).
+  try {
+    return parseSchemaFromTypeScript(abs, {
+      version: options.version,
+      minClientVersion: options.minClientVersion,
+    });
+  } catch (tsErr) {
+    // Fallback for declarative `defineSchema(...)` modules without `@model` classes.
+    const mod = (await import(abs)) as { default?: SchemaDefinition; schema?: SchemaDefinition };
+    const def = mod.default ?? mod.schema;
+    if (def && typeof def === "object" && "models" in def) {
+      return compileSchemaToIR(def);
+    }
+    throw tsErr;
+  }
+}
 
 function parseFlags(args: string[]): Record<string, string> {
   const out: Record<string, string> = {};
@@ -55,12 +88,76 @@ export async function runCli(argv: string[]): Promise<number> {
         "Syncbase CLI",
         "",
         "Commands:",
-        "  codegen <schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust] [--allow-breaking]",
-        "  diff <prev.ir.json> <next.ts|next.ir.json> [--version <n>]  Check schema breaking changes in CI",
-        "  migrate <dataDir> --schema <schema.ts> [--workspace <id>] [--apply]",
+        "  lock <models.ts> [--out syncbase.lock.json] [--version <n>] [--check] [--allow-breaking]",
+        "  codegen <models.ts|schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust] [--allow-breaking]",
+        "  diff <prev.lock.json> <next.ts|next.lock.json> [--version <n>]  Check schema breaking changes in CI",
+        "  migrate <dataDir> --schema <models.ts|schema.ts> [--workspace <id>] [--apply]",
         "  inspect <dataDir>                                     Inspect SQLite WAL & R2 segments",
         "  token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]",
       ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (cmd === "lock") {
+    const schemaPath = rest[0];
+    const flags = parseFlags(rest.slice(1));
+    if (!schemaPath) {
+      console.error(
+        "Usage: syncbase lock <models.ts> [--out syncbase.lock.json] [--version <n>] [--check] [--allow-breaking]",
+      );
+      return 1;
+    }
+
+    const outPath = path.resolve(flags.out ?? "syncbase.lock.json");
+    const checkOnly = flags.check === "true";
+    const allowBreaking = flags["allow-breaking"] === "true";
+    const ir = await loadSchemaIRFromInput(schemaPath, {
+      version: flags.version ? Number(flags.version) : undefined,
+      minClientVersion: flags["min-client-version"]
+        ? Number(flags["min-client-version"])
+        : undefined,
+    });
+
+    if (existsSync(outPath)) {
+      const prevLock = readLockfile(outPath);
+      const check = checkLockfile(prevLock, ir);
+      if (check.status === "breaking" && !allowBreaking) {
+        console.error(
+          `Breaking schema change detected without bumping schemaVersion (${check.prevVersion} -> ${check.nextVersion}):\n` +
+            check.diff.breaking.map((b) => `  - ${b}`).join("\n"),
+        );
+        return 1;
+      }
+      if (checkOnly) {
+        console.log(JSON.stringify(check, null, 2));
+        if (check.status === "up-to-date") return 0;
+        console.error(
+          `Lockfile '${path.relative(process.cwd(), outPath)}' is out of date (${check.prevHash} -> ${check.nextHash}). Run 'syncbase lock ${schemaPath}' to update it.`,
+        );
+        return 1;
+      }
+    } else if (checkOnly) {
+      console.error(`Lockfile not found at '${outPath}'. Run 'syncbase lock ${schemaPath}' first.`);
+      return 1;
+    }
+
+    const relSource = path.relative(path.dirname(outPath), path.resolve(schemaPath));
+    const lockfile = createLockfile(ir, { source: relSource });
+    writeLockfile(outPath, lockfile);
+    console.log(
+      JSON.stringify(
+        {
+          lockfile: outPath,
+          source: relSource,
+          schemaVersion: ir.schemaVersion,
+          schemaHash: ir.schemaHash,
+          models: ir.models.map((m) => m.name),
+          commands: ir.commands.map((c) => c.name),
+        },
+        null,
+        2,
+      ),
     );
     return 0;
   }
@@ -75,23 +172,22 @@ export async function runCli(argv: string[]): Promise<number> {
       .filter(Boolean) as CodegenTarget[];
 
     if (!schemaPath) {
-      console.error("Usage: syncbase codegen <schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust]");
+      console.error("Usage: syncbase codegen <models.ts|schema.ts> --out <dir> [--targets ir,ts,swift,kotlin,rust]");
       return 1;
     }
 
-    const absSchema = path.resolve(schemaPath);
-    const mod = (await import(absSchema)) as { default?: SchemaDefinition; schema?: SchemaDefinition };
-    const def = mod.default ?? mod.schema;
-    if (!def) {
-      console.error(`Schema module '${schemaPath}' must export default or named 'schema'`);
-      return 1;
-    }
-
-    const ir = compileSchemaToIR(def);
+    const ir = await loadSchemaIRFromInput(schemaPath, {
+      version: flags.version ? Number(flags.version) : undefined,
+      minClientVersion: flags["min-client-version"]
+        ? Number(flags["min-client-version"])
+        : undefined,
+    });
     const absOut = path.resolve(outDir);
-    const prevIrPath = path.join(absOut, "schema.ir.json");
+    const prevIrPath = flags.lock
+      ? path.resolve(flags.lock)
+      : path.join(absOut, "schema.ir.json");
     if (existsSync(prevIrPath) && flags["allow-breaking"] !== "true") {
-      const prevIr = JSON.parse(readFileSync(prevIrPath, "utf8")) as SchemaIR;
+      const prevIr = readLockfile(prevIrPath).ir;
       const diff = diffSchemaIR(prevIr, ir);
       if (!diff.compatible) {
         console.error(
@@ -130,39 +226,13 @@ export async function runCli(argv: string[]): Promise<number> {
     const nextPath = rest[1];
     const flags = parseFlags(rest.slice(2));
     if (!prevPath || !nextPath) {
-      console.error("Usage: syncbase diff <prev.ir.json> <next.ts|next.ir.json> [--version <n>]");
+      console.error("Usage: syncbase diff <prev.lock.json> <next.ts|next.lock.json> [--version <n>]");
       return 1;
     }
-    const prevIr = JSON.parse(readFileSync(path.resolve(prevPath), "utf8")) as SchemaIR;
-    let nextIr: SchemaIR;
-    const absNext = path.resolve(nextPath);
-    if (absNext.endsWith(".json")) {
-      nextIr = JSON.parse(readFileSync(absNext, "utf8")) as SchemaIR;
-    } else {
-      const mod = (await import(absNext)) as {
-        default?: SchemaDefinition | any[];
-        schema?: SchemaDefinition;
-        models?: any[];
-      };
-      if (mod.schema) {
-        nextIr = compileSchemaToIR(mod.schema);
-      } else if (mod.default && !Array.isArray(mod.default) && "models" in mod.default) {
-        nextIr = compileSchemaToIR(mod.default);
-      } else {
-        const modelList = Array.isArray(mod.models)
-          ? mod.models
-          : Array.isArray(mod.default)
-            ? mod.default
-            : null;
-        if (!modelList) {
-          console.error(`Module '${nextPath}' must export 'schema', 'models', or default SchemaDefinition/ModelClass[]`);
-          return 1;
-        }
-        nextIr = extractSchemaIRFromModels(modelList, {
-          version: flags.version ? Number(flags.version) : prevIr.schemaVersion,
-        });
-      }
-    }
+    const prevIr = readLockfile(prevPath).ir;
+    const nextIr = await loadSchemaIRFromInput(nextPath, {
+      version: flags.version ? Number(flags.version) : prevIr.schemaVersion,
+    });
 
     const diff = diffSchemaIR(prevIr, nextIr);
     console.log(
@@ -201,15 +271,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return 1;
     }
 
-    const absSchema = path.resolve(schemaPath);
-    const mod = (await import(absSchema)) as { default?: SchemaDefinition; schema?: SchemaDefinition };
-    const def = mod.default ?? mod.schema;
-    if (!def) {
-      console.error(`Schema module '${schemaPath}' must export default or named 'schema'`);
-      return 1;
-    }
-
-    const ir = compileSchemaToIR(def);
+    const ir = await loadSchemaIRFromInput(schemaPath);
     const descriptor = schemaIRToDescriptor(ir);
     const registry = new MigrationRegistry(ir.migrations);
     const wasm = await loadSyncbaseWasm();
