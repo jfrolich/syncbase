@@ -1,6 +1,6 @@
 //! Native Swift / Kotlin bindings (UniFFI, proc-macro mode) for the Syncbase
-//! storage + sync engine, the built-in CRDT codecs, the `SBW1` wire codec,
-//! and a `yrs` rich-text document.
+//! storage + sync engine (including the declarative query engine), the
+//! built-in CRDT codecs, the `SBW1` wire codec, and a `yrs` rich-text document.
 //!
 //! Regenerate bindings after building the library:
 //!
@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use syncbase_core::{
     CommandOpIR, CommittedEvent, Manifest, MemoryObjectStore, MemoryWalStore, MutationOp,
-    ObjectStore, RowKey, RowState, SchemaDescriptor, ServerBatch, SyncbaseEngine, WalStore,
+    ObjectStore, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor, ServerBatch, SyncFilter,
+    SyncbaseEngine, WalStore,
 };
 
 mod wire_json;
@@ -62,6 +63,67 @@ type FfiResult<T> = Result<T, FfiError>;
 
 fn to_json<T: serde::Serialize + ?Sized>(value: &T) -> FfiResult<String> {
     Ok(serde_json::to_string(value)?)
+}
+
+// ---------------------------------------------------------------------------
+// Declarative queries (same JSON shapes and semantics as `WasmEngine`)
+// ---------------------------------------------------------------------------
+
+/// Optional `SyncFilter` JSON; `None` or `""` means trusted (no filter).
+fn parse_filter(filter_json: Option<String>) -> FfiResult<Option<SyncFilter>> {
+    match filter_json {
+        Some(ref s) if !s.is_empty() => Ok(Some(serde_json::from_str(s)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Declarative query over `view`: JSON `QueryResult`.
+fn query_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> FfiResult<String> {
+    let spec: QuerySpec = serde_json::from_str(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    to_json(&view.query(&spec, filter.as_ref())?)
+}
+
+/// Count of rows matching `spec.filter` over `view`.
+fn count_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> FfiResult<u64> {
+    let spec: QuerySpec = serde_json::from_str(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    Ok(view.count_query(&spec, filter.as_ref())? as u64)
+}
+
+/// Grouped aggregate over `view`: JSON `AggregateResult`.
+fn aggregate_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> FfiResult<String> {
+    let spec: QuerySpec = serde_json::from_str(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    to_json(&view.aggregate(&spec, filter.as_ref())?)
+}
+
+/// Dry (or analyzed) plan over `view`: JSON `ExplainReport` plus its
+/// rendered `text`.
+fn explain_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+    analyze: bool,
+) -> FfiResult<String> {
+    let spec: QuerySpec = serde_json::from_str(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    let report = view.explain(&spec, filter.as_ref(), analyze)?;
+    let mut json = serde_json::to_value(&report)?;
+    json["text"] = serde_json::Value::String(report.format_text());
+    to_json(&json)
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +326,101 @@ impl SyncbaseNativeEngine {
             limit.map(|n| n as usize),
             None,
         )?)
+    }
+
+    /// Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
+    /// `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+    /// `filter_json` is an optional `SyncFilter` (`None` = trusted).
+    pub fn query_json(&self, spec_json: String, filter_json: Option<String>) -> FfiResult<String> {
+        query_view(&self.lock()?.view(), &spec_json, filter_json)
+    }
+
+    /// Declarative query over the named fork overlay `overlay`.
+    pub fn query_in_overlay_json(
+        &self,
+        overlay: String,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<String> {
+        query_view(
+            &self.lock()?.overlay_view(&overlay)?,
+            &spec_json,
+            filter_json,
+        )
+    }
+
+    /// Number of rows matching `spec.filter` over the optimistic view.
+    pub fn count_query_json(
+        &self,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<u64> {
+        count_view(&self.lock()?.view(), &spec_json, filter_json)
+    }
+
+    /// Number of rows matching `spec.filter` in the named fork overlay.
+    pub fn count_query_in_overlay_json(
+        &self,
+        overlay: String,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<u64> {
+        count_view(
+            &self.lock()?.overlay_view(&overlay)?,
+            &spec_json,
+            filter_json,
+        )
+    }
+
+    /// Grouped aggregate (`QuerySpec.aggregate`) over the optimistic view:
+    /// JSON `AggregateResult`.
+    pub fn aggregate_json(
+        &self,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<String> {
+        aggregate_view(&self.lock()?.view(), &spec_json, filter_json)
+    }
+
+    /// Grouped aggregate over the named fork overlay.
+    pub fn aggregate_in_overlay_json(
+        &self,
+        overlay: String,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<String> {
+        aggregate_view(
+            &self.lock()?.overlay_view(&overlay)?,
+            &spec_json,
+            filter_json,
+        )
+    }
+
+    /// `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
+    /// view: JSON `ExplainReport` plus a rendered `text` field.
+    pub fn explain_json(
+        &self,
+        spec_json: String,
+        filter_json: Option<String>,
+        analyze: bool,
+    ) -> FfiResult<String> {
+        explain_view(&self.lock()?.view(), &spec_json, filter_json, analyze)
+    }
+
+    /// `EXPLAIN` / `EXPLAIN ANALYZE` over the named fork overlay.
+    pub fn explain_in_overlay_json(
+        &self,
+        overlay: String,
+        spec_json: String,
+        filter_json: Option<String>,
+        analyze: bool,
+    ) -> FfiResult<String> {
+        explain_view(
+            &self.lock()?.overlay_view(&overlay)?,
+            &spec_json,
+            filter_json,
+            analyze,
+        )
     }
 
     /// Unconfirmed local mutations as `PendingMutation[]`.

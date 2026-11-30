@@ -394,3 +394,454 @@ fn stateless_helpers_match_core() {
     let bare = eval_declarative_command(ir["op"].to_string(), None, r#"{"by":3}"#.into()).unwrap();
     assert_eq!(bare, r#"{"votes":3}"#);
 }
+
+// ---------------------------------------------------------------------------
+// Declarative queries
+// ---------------------------------------------------------------------------
+
+/// Team of issue `i`: a rare `qa` team (3 issues), then `eng` / `design`.
+fn query_team(i: usize) -> &'static str {
+    match i {
+        0..=2 => "qa",
+        _ if i.is_multiple_of(3) => "eng",
+        _ => "design",
+    }
+}
+
+fn query_put(i: usize) -> String {
+    let id = format!("q{i:03}");
+    let groups = if i.is_multiple_of(5) {
+        vec!["private".to_string()]
+    } else {
+        vec![format!("team:{}", query_team(i))]
+    };
+    json!({
+        "op": "put", "model": "Issue", "id": id,
+        "fields": {
+            "title": { "t": "String", "v": format!("issue {i} login flow") },
+            "priority": { "t": "I64", "v": ((i * 7) % 20) as i64 },
+            "teamId": { "t": "String", "v": query_team(i) }
+        },
+        "sync_groups": groups
+    })
+    .to_string()
+}
+
+/// File-backed engine with issues `q000..q079` spread over two flushed v5
+/// segments and the hot memtable, an optimistic edit, and a named `fork`
+/// overlay (cloned from the optimistic one) holding one extra issue.
+fn query_engine(path: &str) -> Arc<SyncbaseNativeEngine> {
+    let e = SyncbaseNativeEngine::open(schema_json(), Some(path.to_string())).unwrap();
+    let mut seq = 0;
+    for (n, chunk) in [0..30usize, 30..60, 60..80].into_iter().enumerate() {
+        let events = chunk
+            .map(|i| {
+                seq += 1;
+                event(seq, &query_put(i))
+            })
+            .collect();
+        e.apply_server_batch(batch(seq, events)).unwrap();
+        if n < 2 {
+            assert!(e.flush_l0().unwrap().is_some());
+        }
+    }
+    // Optimistic: move q004 (design) onto eng with top priority.
+    e.apply_local(
+        "local-1".into(),
+        json!({
+            "op": "patch", "model": "Issue", "id": "q004",
+            "fields": {
+                "teamId": { "t": "String", "v": "eng" },
+                "priority": { "t": "I64", "v": -1 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    {
+        let mut engine = e.lock().unwrap();
+        engine.create_overlay("fork", true).unwrap();
+        let op: MutationOp = serde_json::from_str(
+            &json!({
+                "op": "put", "model": "Issue", "id": "fork-1",
+                "fields": {
+                    "title": { "t": "String", "v": "forked login draft" },
+                    "priority": { "t": "I64", "v": -5 },
+                    "teamId": { "t": "String", "v": "eng" }
+                },
+                "sync_groups": ["team:eng"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        engine
+            .apply_local_to_overlay("fork", "fork-local-1", op)
+            .unwrap();
+    }
+    e
+}
+
+fn spec_json(team: &str, limit: usize) -> String {
+    json!({
+        "model": "Issue",
+        "filter": { "type": "eq", "field": "teamId", "value": { "t": "String", "v": team } },
+        "sort": [{ "field": "priority", "direction": "asc" }],
+        "limit": limit
+    })
+    .to_string()
+}
+
+fn eng_filter() -> String {
+    json!({ "syncGroups": ["team:eng"], "subscriptions": [] }).to_string()
+}
+
+/// Brute-force oracle: ids of `rows` on `team` visible under `groups`
+/// (`None` = trusted), by `(priority, _id)` ascending.
+fn oracle(rows: &[(RowKey, RowState)], team: &str, groups: Option<&[&str]>) -> Vec<String> {
+    let mut hits: Vec<(i64, String)> = rows
+        .iter()
+        .filter(|(_, r)| {
+            r.scalar_field("teamId") == Some(&syncbase_core::Value::String(team.into()))
+        })
+        .filter(|(_, r)| {
+            groups.is_none_or(|g| {
+                r.sync_groups.is_empty() || r.sync_groups.iter().any(|s| g.contains(&s.as_str()))
+            })
+        })
+        .map(|(k, r)| match r.scalar_field("priority") {
+            Some(syncbase_core::Value::I64(p)) => (*p, k.id.clone()),
+            other => panic!("priority: {other:?}"),
+        })
+        .collect();
+    hits.sort();
+    hits.into_iter().map(|(_, id)| id).collect()
+}
+
+fn hit_ids(result_json: &str) -> (Vec<String>, Json) {
+    let v: Json = serde_json::from_str(result_json).unwrap();
+    let ids = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect();
+    (ids, v)
+}
+
+/// Every page of `spec` (following `nextCursor`) concatenated.
+fn all_pages(run: impl Fn(String) -> String, spec: &str) -> Vec<String> {
+    let base: Json = serde_json::from_str(spec).unwrap();
+    let mut page_spec = base.clone();
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        let (ids, v) = hit_ids(&run(page_spec.to_string()));
+        seen.extend(ids);
+        match v.get("nextCursor") {
+            Some(c) if !c.is_null() => {
+                page_spec = base.clone();
+                page_spec["after"] = c.clone();
+            }
+            _ => return seen,
+        }
+    }
+    panic!("pagination did not terminate");
+}
+
+#[test]
+fn query_json_matches_oracle_across_segments_memtable_and_overlays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let e = query_engine(&path);
+    let rows: Vec<(RowKey, RowState)> =
+        serde_json::from_str(&e.scan_model("Issue".into()).unwrap()).unwrap();
+    let fork_rows = e
+        .lock()
+        .unwrap()
+        .overlay_view("fork")
+        .unwrap()
+        .scan_model("Issue", None)
+        .unwrap();
+    assert_eq!(rows.len(), 80);
+    assert_eq!(fork_rows.len(), 81);
+
+    for team in ["eng", "design", "qa"] {
+        for limit in [1, 4, 10] {
+            let spec = spec_json(team, limit);
+            // Optimistic view, trusted.
+            let want = oracle(&rows, team, None);
+            let (ids, v) = hit_ids(&e.query_json(spec.clone(), None).unwrap());
+            assert_eq!(ids, want.iter().take(limit).cloned().collect::<Vec<_>>());
+            assert_eq!(v["hasNext"], want.len() > limit);
+            assert_eq!(all_pages(|s| e.query_json(s, None).unwrap(), &spec), want);
+            // `""` is the same as no filter.
+            assert_eq!(
+                e.query_json(spec.clone(), Some(String::new())).unwrap(),
+                e.query_json(spec.clone(), None).unwrap()
+            );
+            // SyncFilter hides `private` and other teams' groups.
+            let want = oracle(&rows, team, Some(&["team:eng"]));
+            assert_eq!(
+                all_pages(|s| e.query_json(s, Some(eng_filter())).unwrap(), &spec),
+                want
+            );
+            // Named fork overlay.
+            let want = oracle(&fork_rows, team, None);
+            assert_eq!(
+                all_pages(
+                    |s| e.query_in_overlay_json("fork".into(), s, None).unwrap(),
+                    &spec
+                ),
+                want
+            );
+            let want = oracle(&fork_rows, team, Some(&["team:eng"]));
+            assert_eq!(
+                all_pages(
+                    |s| e
+                        .query_in_overlay_json("fork".into(), s, Some(eng_filter()))
+                        .unwrap(),
+                    &spec
+                ),
+                want
+            );
+        }
+    }
+    // The optimistic edit and the fork row lead their pages.
+    let (ids, _) = hit_ids(&e.query_json(spec_json("eng", 2), None).unwrap());
+    assert_eq!(ids[0], "q004");
+    let (ids, _) = hit_ids(
+        &e.query_in_overlay_json("fork".into(), spec_json("eng", 2), None)
+            .unwrap(),
+    );
+    assert_eq!(ids[..2], ["fork-1", "q004"]);
+
+    // Projection, offset and total.
+    let spec = json!({
+        "model": "Issue",
+        "filter": { "type": "text", "field": "title", "query": "LOGIN flow" },
+        "sort": [{ "field": "priority", "direction": "desc" }, { "field": "_id" }],
+        "limit": 3, "offset": 2, "includeTotal": true, "select": ["teamId"]
+    })
+    .to_string();
+    let v: Json = serde_json::from_str(&e.query_json(spec, None).unwrap()).unwrap();
+    assert_eq!(v["total"], 80);
+    assert_eq!(v["hits"].as_array().unwrap().len(), 3);
+    let fields = v["hits"][0]["fields"].as_object().unwrap();
+    assert_eq!(fields.keys().collect::<Vec<_>>(), ["teamId"]);
+}
+
+#[test]
+fn count_and_aggregate_json_match_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let e = query_engine(&path);
+    let rows: Vec<(RowKey, RowState)> =
+        serde_json::from_str(&e.scan_model("Issue".into()).unwrap()).unwrap();
+
+    for team in ["eng", "design", "qa", "nobody"] {
+        let spec = spec_json(team, 1);
+        assert_eq!(
+            e.count_query_json(spec.clone(), None).unwrap(),
+            oracle(&rows, team, None).len() as u64
+        );
+        assert_eq!(
+            e.count_query_json(spec.clone(), Some(eng_filter()))
+                .unwrap(),
+            oracle(&rows, team, Some(&["team:eng"])).len() as u64
+        );
+    }
+    let eng = spec_json("eng", 1);
+    assert_eq!(
+        e.count_query_in_overlay_json("fork".into(), eng.clone(), None)
+            .unwrap(),
+        e.count_query_json(eng.clone(), None).unwrap() + 1
+    );
+    assert_eq!(
+        e.count_query_in_overlay_json("fork".into(), eng, Some(eng_filter()))
+            .unwrap(),
+        oracle(&rows, "eng", Some(&["team:eng"])).len() as u64 + 1
+    );
+
+    let agg = json!({
+        "model": "Issue",
+        "aggregate": {
+            "groups": [{ "name": "team", "field": "teamId", "form": "value" }],
+            "measures": [
+                { "name": "n", "kind": "countAll" },
+                { "name": "maxPriority", "kind": "max", "field": "priority" }
+            ],
+            "orderBy": [{ "field": "team" }]
+        }
+    })
+    .to_string();
+    let check = |result: String, rows: &[(RowKey, RowState)], groups: Option<&[&str]>| {
+        let v: Json = serde_json::from_str(&result).unwrap();
+        let got: Vec<(String, u64)> = v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| {
+                let c = &g["columns"];
+                (
+                    c["team"]["v"].as_str().unwrap().to_string(),
+                    c["n"]["v"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        let want: Vec<(String, u64)> = ["design", "eng", "qa"]
+            .iter()
+            .map(|t| (t.to_string(), oracle(rows, t, groups).len() as u64))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        assert_eq!(got, want, "{v}");
+        assert_eq!(v["totalGroups"], want.len());
+        v
+    };
+    let v = check(e.aggregate_json(agg.clone(), None).unwrap(), &rows, None);
+    assert_eq!(v["groups"][1]["columns"]["maxPriority"]["v"], 19);
+    check(
+        e.aggregate_json(agg.clone(), Some(eng_filter())).unwrap(),
+        &rows,
+        Some(&["team:eng"]),
+    );
+    let fork_rows = e
+        .lock()
+        .unwrap()
+        .overlay_view("fork")
+        .unwrap()
+        .scan_model("Issue", None)
+        .unwrap();
+    check(
+        e.aggregate_in_overlay_json("fork".into(), agg.clone(), None)
+            .unwrap(),
+        &fork_rows,
+        None,
+    );
+    check(
+        e.aggregate_in_overlay_json("fork".into(), agg, Some(eng_filter()))
+            .unwrap(),
+        &fork_rows,
+        Some(&["team:eng"]),
+    );
+}
+
+#[test]
+fn explain_json_renders_text_and_costs_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let e = query_engine(&path);
+
+    // 3 `qa` candidates out of ~80 rows: candidate-first heap wins.
+    let v: Json =
+        serde_json::from_str(&e.explain_json(spec_json("qa", 2), None, false).unwrap()).unwrap();
+    assert_eq!(v["analyzed"], false);
+    assert!(v.get("actual").is_none());
+    assert_eq!(
+        v["selectedPlan"],
+        "IndexAccess(teamId keys=1) -> CandidateFirstTopK(k=3)"
+    );
+    let text = v["text"].as_str().unwrap();
+    assert!(text.starts_with("explain Issue (dry)"), "{text}");
+    assert!(
+        text.contains("OrderFirst not-selected(selective-candidates-cheaper)"),
+        "{text}"
+    );
+
+    // ~50 `design` candidates, k = 2: walking `__ord:priority` wins.
+    let v: Json = serde_json::from_str(
+        &e.explain_json(spec_json("design", 1), Some(eng_filter()), true)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["analyzed"], true);
+    assert_eq!(
+        v["selectedPlan"],
+        "IndexAccess(teamId keys=1) -> OrderFirst(priority Asc)"
+    );
+    let text = v["text"].as_str().unwrap();
+    assert!(text.starts_with("explain Issue (analyzed)"), "{text}");
+    assert!(
+        text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"),
+        "{text}"
+    );
+    assert!(text.contains("  actual:"), "{text}");
+    assert_eq!(v["actual"]["segmentsConsulted"], 2);
+    assert_eq!(v["actual"]["overlaysConsulted"], 1);
+    // The rendered text is exactly the core `format_text` of the same report.
+    let mut report = v.clone();
+    report.as_object_mut().unwrap().remove("text");
+    let report: syncbase_core::ExplainReport = serde_json::from_value(report).unwrap();
+    assert_eq!(report.format_text(), text);
+
+    let v: Json = serde_json::from_str(
+        &e.explain_in_overlay_json("fork".into(), spec_json("eng", 3), None, true)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["actual"]["rowsReturned"], 3);
+    assert_eq!(v["actual"]["overlaysConsulted"], 1);
+    assert!(v["text"].as_str().unwrap().contains("returned=3"));
+    let dry = e
+        .explain_in_overlay_json("fork".into(), spec_json("qa", 2), Some(eng_filter()), false)
+        .unwrap();
+    assert!(dry.contains("CandidateFirstTopK(k=3)"));
+}
+
+#[test]
+fn query_methods_report_errors_and_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let confirmed_eng = {
+        let e = query_engine(&path);
+        let missing = e.query_in_overlay_json("nope".into(), spec_json("eng", 1), None);
+        assert!(
+            matches!(missing, Err(FfiError::Engine { .. })),
+            "{missing:?}"
+        );
+        assert!(matches!(
+            e.count_query_in_overlay_json("nope".into(), spec_json("eng", 1), None),
+            Err(FfiError::Engine { .. })
+        ));
+        assert!(matches!(
+            e.query_json("{".into(), None),
+            Err(FfiError::InvalidJson { .. })
+        ));
+        assert!(matches!(
+            e.explain_json(spec_json("eng", 1), Some("[]".into()), false),
+            Err(FfiError::InvalidJson { .. })
+        ));
+        let unknown = json!({ "model": "Nope", "limit": 1 }).to_string();
+        assert!(matches!(
+            e.aggregate_json(unknown.clone(), None),
+            Err(FfiError::Engine { .. })
+        ));
+        assert!(matches!(
+            e.count_query_json(unknown, None),
+            Err(FfiError::Engine { .. })
+        ));
+        // Query limits are engine errors (`query limit exceeded`).
+        let zero_limit = json!({ "model": "Issue", "limit": 0 }).to_string();
+        assert!(matches!(
+            e.query_json(zero_limit, None),
+            Err(FfiError::Engine { .. })
+        ));
+        // Confirmed (non-optimistic) eng issues, in query order.
+        let rows: Vec<(RowKey, RowState)> = e
+            .lock()
+            .unwrap()
+            .confirmed_view()
+            .scan_model("Issue", None)
+            .unwrap();
+        oracle(&rows, "eng", None)
+    };
+    // Optimistic and fork state are in-memory only; segments + WAL replay remain.
+    let e = SyncbaseNativeEngine::open(schema_json(), Some(path)).unwrap();
+    assert_eq!(
+        all_pages(|s| e.query_json(s, None).unwrap(), &spec_json("eng", 4)),
+        confirmed_eng
+    );
+    assert!(!confirmed_eng.contains(&"q004".to_string()));
+    assert!(matches!(
+        e.explain_in_overlay_json("fork".into(), spec_json("eng", 1), None, false),
+        Err(FfiError::Engine { .. })
+    ));
+}

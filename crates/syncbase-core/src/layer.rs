@@ -7,6 +7,7 @@ use std::ops::Bound;
 use crate::error::Result;
 use crate::manifest::{Manifest, SegmentMeta};
 use crate::protocol::SyncFilter;
+use crate::query::planner::{CandidateStrategy, IndexProbe, ProbeKind};
 use crate::schema::{full_text_index_name, SchemaDescriptor, ORDERED_INDEX_PREFIX};
 use crate::segment::{PostingBlockEntry, PostingKey, PostingRange, SegmentFooter, SegmentReader};
 use crate::storage::ObjectStore;
@@ -775,6 +776,105 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             entries.reverse();
         }
         Ok(Box::new(entries.into_iter().map(Ok)))
+    }
+
+    /// Planner estimate of live rows of `model`, read only from segment
+    /// footers and in-memory layers (never a data block): the `row_count` of
+    /// every segment data block whose `[min_key, max_key]` spans `model`, plus
+    /// the memtable and overlay rows of `model`. Shadowed versions, tombstones,
+    /// and blocks shared with neighbouring models are counted, so this is an
+    /// upper bound.
+    pub fn estimate_model_rows(&self, model: &str) -> usize {
+        let mut rows = 0usize;
+        for seg in &self.manifest.segments {
+            // An unreadable footer contributes nothing here; execution
+            // surfaces the storage error itself.
+            let Ok(footer) = self.load_footer(&seg.id) else {
+                continue;
+            };
+            rows += footer
+                .data_blocks
+                .iter()
+                .filter(|b| {
+                    b.min_key.model.as_str() <= model && model <= b.max_key.model.as_str()
+                })
+                .map(|b| b.row_count as usize)
+                .sum::<usize>();
+        }
+        for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
+            rows += layer.scan_range(model, None, None).len();
+        }
+        rows
+    }
+
+    /// Planner estimate of how many candidate rows an index-driven
+    /// `candidates` strategy yields, from posting-list key sets only (never a
+    /// data block), or `None` when there is no cheap estimate:
+    ///
+    /// - `Empty` -> `Some(0)`; `PrimaryKeyLookup` -> `Some(ids.len())`.
+    /// - `IndexAccess` -> the probe's estimate.
+    /// - `StagedConjunction` -> the smallest stage estimate (an upper bound on
+    ///   the intersection), `None` when no stage has one.
+    /// - `IndexUnion` and `ModelScan` -> `None`.
+    ///
+    /// A probe's estimate is the size of the union (`AnyKey`) or intersection
+    /// (`AllKeys`) of its exact posting lists across every layer; `Range`
+    /// probes and `__ord:` indexes (whose postings may need an ordered walk
+    /// over pre-v5 segment rows) have none. Stale postings of shadowed rows
+    /// are counted, so estimates are upper bounds.
+    pub fn estimate_candidate_count(
+        &self,
+        model: &str,
+        candidates: &CandidateStrategy,
+    ) -> Result<Option<usize>> {
+        Ok(match candidates {
+            CandidateStrategy::Empty => Some(0),
+            CandidateStrategy::PrimaryKeyLookup { ids, .. } => Some(ids.len()),
+            CandidateStrategy::IndexAccess { probe, .. } => self.estimate_probe(model, probe)?,
+            CandidateStrategy::StagedConjunction { stages, .. } => {
+                let mut best: Option<usize> = None;
+                for stage in stages {
+                    if let Some(n) = self.estimate_probe(model, stage)? {
+                        best = Some(best.map_or(n, |b| b.min(n)));
+                    }
+                }
+                best
+            }
+            CandidateStrategy::IndexUnion { .. } | CandidateStrategy::ModelScan { .. } => None,
+        })
+    }
+
+    fn estimate_probe(&self, model: &str, probe: &IndexProbe) -> Result<Option<usize>> {
+        if probe.index_name.starts_with(ORDERED_INDEX_PREFIX) {
+            return Ok(None);
+        }
+        let posting =
+            |key: &str| self.scan_posting_keys(&PostingKey::index(model, &probe.index_name, key));
+        Ok(match &probe.kind {
+            ProbeKind::AnyKey(keys) => {
+                let mut union = BTreeSet::new();
+                for key in keys {
+                    union.extend(posting(key)?);
+                }
+                Some(union.len())
+            }
+            ProbeKind::AllKeys(keys) => {
+                let mut acc: Option<BTreeSet<RowKey>> = None;
+                for key in keys {
+                    let next = posting(key)?;
+                    let next = match acc {
+                        None => next,
+                        Some(prev) => prev.intersection(&next).cloned().collect(),
+                    };
+                    if next.is_empty() {
+                        return Ok(Some(0));
+                    }
+                    acc = Some(next);
+                }
+                Some(acc.map_or(0, |s| s.len()))
+            }
+            ProbeKind::Range(_) => None,
+        })
     }
 
     pub fn schema(&self) -> &'a SchemaDescriptor {

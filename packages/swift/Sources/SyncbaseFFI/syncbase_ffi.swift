@@ -525,6 +525,17 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 public protocol SyncbaseNativeEngineProtocol : AnyObject {
     
     /**
+     * Grouped aggregate over the named fork overlay.
+     */
+    func aggregateInOverlayJson(overlay: String, specJson: String, filterJson: String?) throws  -> String
+    
+    /**
+     * Grouped aggregate (`QuerySpec.aggregate`) over the optimistic view:
+     * JSON `AggregateResult`.
+     */
+    func aggregateJson(specJson: String, filterJson: String?) throws  -> String
+    
+    /**
      * Apply an optimistic local `MutationOp`. Returns `{"pending", "affected"}`.
      */
     func applyLocal(clientEventId: String, opJson: String) throws  -> String
@@ -540,9 +551,30 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func compactAll(tombstoneWatermark: UInt64) throws  -> String?
     
     /**
+     * Number of rows matching `spec.filter` in the named fork overlay.
+     */
+    func countQueryInOverlayJson(overlay: String, specJson: String, filterJson: String?) throws  -> UInt64
+    
+    /**
+     * Number of rows matching `spec.filter` over the optimistic view.
+     */
+    func countQueryJson(specJson: String, filterJson: String?) throws  -> UInt64
+    
+    /**
      * Durably evict `RowKey[]` from every layer. Returns `AffectedRow[]`.
      */
     func evictRows(keysJson: String) throws  -> String
+    
+    /**
+     * `EXPLAIN` / `EXPLAIN ANALYZE` over the named fork overlay.
+     */
+    func explainInOverlayJson(overlay: String, specJson: String, filterJson: String?, analyze: Bool) throws  -> String
+    
+    /**
+     * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
+     * view: JSON `ExplainReport` plus a rendered `text` field.
+     */
+    func explainJson(specJson: String, filterJson: String?, analyze: Bool) throws  -> String
     
     /**
      * Flush the confirmed memtable to an L0 segment. Returns `SegmentMeta`.
@@ -574,6 +606,18 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      * Evict rows outside `allowed_groups`. Returns `AffectedRow[]`.
      */
     func purgeUnauthorizedRows(allowedGroups: [String]) throws  -> String
+    
+    /**
+     * Declarative query over the named fork overlay `overlay`.
+     */
+    func queryInOverlayJson(overlay: String, specJson: String, filterJson: String?) throws  -> String
+    
+    /**
+     * Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
+     * `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+     * `filter_json` is an optional `SyncFilter` (`None` = trusted).
+     */
+    func queryJson(specJson: String, filterJson: String?) throws  -> String
     
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
@@ -676,6 +720,32 @@ public static func `open`(schemaJson: String, storageDir: String?)throws  -> Syn
 
     
     /**
+     * Grouped aggregate over the named fork overlay.
+     */
+open func aggregateInOverlayJson(overlay: String, specJson: String, filterJson: String?)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_in_overlay_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(overlay),
+        FfiConverterString.lower(specJson),
+        FfiConverterOptionString.lower(filterJson),$0
+    )
+})
+}
+    
+    /**
+     * Grouped aggregate (`QuerySpec.aggregate`) over the optimistic view:
+     * JSON `AggregateResult`.
+     */
+open func aggregateJson(specJson: String, filterJson: String?)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(specJson),
+        FfiConverterOptionString.lower(filterJson),$0
+    )
+})
+}
+    
+    /**
      * Apply an optimistic local `MutationOp`. Returns `{"pending", "affected"}`.
      */
 open func applyLocal(clientEventId: String, opJson: String)throws  -> String {
@@ -710,12 +780,65 @@ open func compactAll(tombstoneWatermark: UInt64)throws  -> String? {
 }
     
     /**
+     * Number of rows matching `spec.filter` in the named fork overlay.
+     */
+open func countQueryInOverlayJson(overlay: String, specJson: String, filterJson: String?)throws  -> UInt64 {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_in_overlay_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(overlay),
+        FfiConverterString.lower(specJson),
+        FfiConverterOptionString.lower(filterJson),$0
+    )
+})
+}
+    
+    /**
+     * Number of rows matching `spec.filter` over the optimistic view.
+     */
+open func countQueryJson(specJson: String, filterJson: String?)throws  -> UInt64 {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(specJson),
+        FfiConverterOptionString.lower(filterJson),$0
+    )
+})
+}
+    
+    /**
      * Durably evict `RowKey[]` from every layer. Returns `AffectedRow[]`.
      */
 open func evictRows(keysJson: String)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_evict_rows(self.uniffiClonePointer(),
         FfiConverterString.lower(keysJson),$0
+    )
+})
+}
+    
+    /**
+     * `EXPLAIN` / `EXPLAIN ANALYZE` over the named fork overlay.
+     */
+open func explainInOverlayJson(overlay: String, specJson: String, filterJson: String?, analyze: Bool)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_in_overlay_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(overlay),
+        FfiConverterString.lower(specJson),
+        FfiConverterOptionString.lower(filterJson),
+        FfiConverterBool.lower(analyze),$0
+    )
+})
+}
+    
+    /**
+     * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
+     * view: JSON `ExplainReport` plus a rendered `text` field.
+     */
+open func explainJson(specJson: String, filterJson: String?, analyze: Bool)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(specJson),
+        FfiConverterOptionString.lower(filterJson),
+        FfiConverterBool.lower(analyze),$0
     )
 })
 }
@@ -782,6 +905,33 @@ open func purgeUnauthorizedRows(allowedGroups: [String])throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_purge_unauthorized_rows(self.uniffiClonePointer(),
         FfiConverterSequenceString.lower(allowedGroups),$0
+    )
+})
+}
+    
+    /**
+     * Declarative query over the named fork overlay `overlay`.
+     */
+open func queryInOverlayJson(overlay: String, specJson: String, filterJson: String?)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_in_overlay_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(overlay),
+        FfiConverterString.lower(specJson),
+        FfiConverterOptionString.lower(filterJson),$0
+    )
+})
+}
+    
+    /**
+     * Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
+     * `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+     * `filter_json` is an optional `SyncFilter` (`None` = trusted).
+     */
+open func queryJson(specJson: String, filterJson: String?)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(specJson),
+        FfiConverterOptionString.lower(filterJson),$0
     )
 })
 }
@@ -1526,6 +1676,12 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_func_subscription_hash() != 18135) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_in_overlay_json() != 1789) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_json() != 46408) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local() != 55220) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1535,7 +1691,19 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all() != 52160) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json() != 15391) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_json() != 4111) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_evict_rows() != 31129) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_in_overlay_json() != 39127) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json() != 59530) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0() != 45865) {
@@ -1554,6 +1722,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_purge_unauthorized_rows() != 51409) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_in_overlay_json() != 63802) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json() != 33095) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index() != 29904) {
