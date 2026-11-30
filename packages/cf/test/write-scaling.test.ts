@@ -944,4 +944,72 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     expect(store2.get(Issue, "des-after-reload")?.title).toBe("After reload");
     store2.dispose();
   });
+
+  test("POST /sync/partial-batch serves multiple partial slices in one request with hot-row dedup and sync-group enforcement", async () => {
+    const r2 = new MemoryR2Bucket();
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-batch",
+      schema,
+      r2,
+      flushThresholdEvents: 100,
+    });
+    await seq.commitBatch({
+      userId: "alice",
+      syncGroups: ["team:eng", "team:design"],
+      mutations: [
+        { localSeq: 1, clientEventId: "p1", op: { op: "put", model: "Issue", id: "i1", fields: { title: "Eng 1", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 2, clientEventId: "p2", op: { op: "put", model: "Issue", id: "i2", fields: { title: "Design 1", teamId: "design" }, syncGroups: ["team:design"] } },
+        { localSeq: 3, clientEventId: "p3", op: { op: "put", model: "Issue", id: "i3", fields: { title: "Secret", teamId: "secret" }, syncGroups: ["team:secret"] } },
+      ],
+    });
+
+    let hotReadCalls = 0;
+    const worker = createSyncbaseWorker<{ R2: MemoryR2Bucket }>({
+      schema,
+      getR2: (env) => env.R2,
+      authenticate: async () => ({
+        userId: "alice",
+        workspaceId: "ws-batch",
+        syncGroups: ["team:eng", "team:design"],
+      }),
+      getSequencer: () => ({
+        readHotRows: (groups, model) => {
+          hotReadCalls++;
+          return seq.readHotRows(groups, model);
+        },
+        readDelta: (afterSeq, groups, opts) => seq.readDelta(afterSeq, groups, opts),
+        commitBatch: (req) => seq.commitBatch(req),
+        getManifest: () => seq.manifest,
+        triggerCompaction: async () => ({ manifest: seq.manifest }),
+      }),
+      upgradeToFanout: async () => new Response("ws"),
+    });
+
+    const res = await worker.fetch(
+      new Request("https://sync.example/sync/partial-batch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          requests: [
+            { model: "Issue", indexName: "teamId", keyValue: "eng" },
+            { model: "Issue", indexName: "teamId", keyValue: "design" },
+            { model: "Issue", indexName: "teamId", keyValue: "secret" },
+          ],
+        }),
+      }),
+      { R2: r2 },
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      results: Array<{ rows: Array<{ key: { id: string } }> }>;
+    };
+    expect(body.results.length).toBe(3);
+    expect(body.results[0]!.rows.map((r) => r.key.id)).toEqual(["i1"]);
+    expect(body.results[1]!.rows.map((r) => r.key.id)).toEqual(["i2"]);
+    // Unauthorized sync group returns empty rows!
+    expect(body.results[2]!.rows).toEqual([]);
+    // Hot rows for "Issue" were fetched ONCE across all 3 requests!
+    expect(hotReadCalls).toBe(1);
+  });
 });

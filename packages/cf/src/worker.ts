@@ -250,6 +250,54 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         return wireOrJsonResponse(result, wantsBinary);
       }
 
+      if (url.pathname === "/sync/partial-batch" && request.method === "POST") {
+        const ct = request.headers.get("content-type") ?? "";
+        const body = ct.includes(SYNCBASE_BINARY_MIME)
+          ? decodeWire<{
+              requests: Array<{ model: string; indexName: string; keyValue: string }>;
+            }>(new Uint8Array(await request.arrayBuffer()))
+          : ((await request.json()) as {
+              requests?: Array<{ model: string; indexName: string; keyValue: string }>;
+            });
+        const reqs = Array.isArray(body?.requests) ? body.requests : [];
+        if (reqs.length === 0) {
+          return wireOrJsonResponse({ results: [] }, wantsBinary);
+        }
+        // Deduplicate hot-row fetches per unique model across the whole batch.
+        const hotByModel = new Map<string, Promise<Array<{ key: RowKey; row: RowState }>>>();
+        for (const r of reqs) {
+          if (!hotByModel.has(r.model)) {
+            hotByModel.set(r.model, loadHotRows(r.model));
+          }
+        }
+        const partitions = config.resolvePartitions?.(auth);
+        const results = await Promise.all(
+          reqs.map(async (r) => {
+            const hotRows = await hotByModel.get(r.model)!;
+            if (partitions && partitions.length > 0) {
+              return partReader.readPartial({
+                workspaceId: auth.workspaceId,
+                partitionIds: partitions,
+                model: r.model,
+                indexName: r.indexName,
+                keyValue: r.keyValue,
+                syncGroups: auth.syncGroups,
+                hotRows,
+              });
+            }
+            return reader.readPartial({
+              workspaceId: auth.workspaceId,
+              model: r.model,
+              indexName: r.indexName,
+              keyValue: r.keyValue,
+              syncGroups: auth.syncGroups,
+              hotRows,
+            });
+          }),
+        );
+        return wireOrJsonResponse({ results }, wantsBinary);
+      }
+
       if (url.pathname === "/sync/query" && request.method === "GET") {
         const model = url.searchParams.get("model");
         if (!model) {

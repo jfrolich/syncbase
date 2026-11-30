@@ -1133,6 +1133,10 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     indexName: string,
     keyValue: string,
   ): Array<{ key: RowKey; row: RowState }> {
+    if (indexName === "id") {
+      const row = this.getWithOverlay(overlay, model, keyValue);
+      return row ? [{ key: { model, id: keyValue }, row }] : [];
+    }
     // Use O(1)/O(log P) posting-list indexes across confirmed + overlay for declared indexes.
     if (isDeclaredIndex(this._schema, model, indexName)) {
       const pk = postingKeyIndex(model, indexName, keyValue);

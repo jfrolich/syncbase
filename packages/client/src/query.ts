@@ -47,7 +47,7 @@ type SortableField<T> = (keyof T & string) | "_id" | "_score";
  *   slice `store.where(ctor, field, value)`: it subscribes to that slice and,
  *   with `{ suspend: true }`, throws its hydration Promise for `<Suspense>`.
  * - Every execution tracks the model's row version (and the named overlay's
- *   version for `.inOverlay(name)`), so `observer()` / `autorun()` /
+ *   version for `.inOverlay(name)`), so `useQuery()` / `autorun()` /
  *   `useQuery()` re-run when rows change optimistically, in the overlay, or
  *   through a server batch.
  * - Declarative clauses run in the engine. Opaque `.filter(fn)` predicates run

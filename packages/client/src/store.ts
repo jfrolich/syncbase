@@ -6,7 +6,7 @@ import {
   buildSchemaDescriptor,
   getModelMeta,
 } from "./decorators.ts";
-import { Model } from "./model.ts";
+import { Model, unwrapModel } from "./model.ts";
 import {
   type DeclarativeMigration,
   MigrationRegistry,
@@ -38,6 +38,8 @@ import type {
 import { type LocalEngineAdapter, MemoryLocalEngine } from "./storage.ts";
 import {
   type ConnectionState,
+  type PartialLoadRequest,
+  type PartialLoadResult,
   type SyncTransport,
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
@@ -126,6 +128,16 @@ export class SyncedStore {
   private readonly _collections = new Map<string, ReactiveCollection<any>>();
   private readonly _activeSubscriptions = new Map<number, number>();
   private readonly _inFlightLoads = new Map<string, Promise<void>>();
+  /** Per-tick microtask DataLoader queue collapsing horizontal Suspense partial fetches. */
+  private _partialBatchQueue: Array<{
+    key: string;
+    model: string;
+    indexName: string;
+    keyValue: string;
+    resolve: () => void;
+    reject: (err: unknown) => void;
+  }> = [];
+  private _partialBatchScheduled = false;
   private readonly _awareness = new Map<string, Signal<Map<string, AwarenessFrame>>>();
   private readonly _connectionState = signal<ConnectionState>("disconnected");
   private readonly _pendingCount = signal<number>(0);
@@ -894,7 +906,14 @@ export class SyncedStore {
   get<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
     const meta = getModelMeta(ModelCtor);
     this._modelVersions.get(meta.name)?.get();
-    const pool = this._pool.get(meta.name)!;
+    return this._peekModel(ModelCtor, id);
+  }
+
+  /** @internal Non-tracking point lookup (used by per-row `useModel` & snapshot proxies). */
+  _peekModel<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
+    const meta = getModelMeta(ModelCtor);
+    const pool = this._pool.get(meta.name);
+    if (!pool) return undefined;
     const existing = pool.get(id);
     if (existing) {
       return existing.isDeleted ? undefined : (existing as T);
@@ -904,16 +923,26 @@ export class SyncedStore {
     return this.materializeModel(ModelCtor, id, row);
   }
 
+  /** @internal Model-level version signal (watched when a row is missing/unhydrated). */
+  _modelVersionSignal(modelName: string): Signal<number> | undefined {
+    return this._modelVersions.get(modelName);
+  }
+
   /**
    * Suspense-aware point lookup: returns the model synchronously if already
    * hydrated, or triggers a partial fetch by primary key and throws the Promise.
    */
   getSuspense<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
-    const found = this.get(ModelCtor, id);
-    if (found) return found;
+    const found = this._peekModel(ModelCtor, id);
+    if (found) {
+      // O(1) per-row tracking: watch only this row's lifecycle, not every row in the table.
+      found._lifecycleSignal.get();
+      return found;
+    }
+    const meta = getModelMeta(ModelCtor);
+    this._modelVersions.get(meta.name)?.get();
     if (!this._transport) return undefined;
 
-    const meta = getModelMeta(ModelCtor);
     if (this.engine.isPartialLoaded(meta.name, "id", id)) {
       return undefined;
     }
@@ -1253,36 +1282,39 @@ export class SyncedStore {
   // --- Internal hooks called by Model ---
 
   async _saveNewModel(instance: Model, fields: Record<string, ScalarValue>): Promise<void> {
-    const modelName = getModelMeta(instance.constructor).name;
+    const live = unwrapModel(instance);
+    const modelName = getModelMeta(live.constructor).name;
     const pool = this._pool.get(modelName);
-    pool?.set(instance.id, instance);
+    pool?.set(live.id, live);
     await this.commitLocalOp({
       op: "put",
       model: modelName,
-      id: instance.id,
+      id: live.id,
       fields,
-      syncGroups: instance.syncGroups,
+      syncGroups: live.syncGroups,
     });
   }
 
   async _patchModel(instance: Model, fields: Record<string, ScalarValue>): Promise<void> {
-    const modelName = getModelMeta(instance.constructor).name;
+    const live = unwrapModel(instance);
+    const modelName = getModelMeta(live.constructor).name;
     await this.commitLocalOp({
       op: "patch",
       model: modelName,
-      id: instance.id,
+      id: live.id,
       fields,
-      syncGroups: instance.syncGroups.length > 0 ? instance.syncGroups : undefined,
+      syncGroups: live.syncGroups.length > 0 ? live.syncGroups : undefined,
     });
   }
 
   async _deleteModel(instance: Model): Promise<void> {
-    const modelName = getModelMeta(instance.constructor).name;
+    const live = unwrapModel(instance);
+    const modelName = getModelMeta(live.constructor).name;
     await this.commitLocalOp({
       op: "delete",
       model: modelName,
-      id: instance.id,
-      syncGroups: instance.syncGroups.length > 0 ? instance.syncGroups : undefined,
+      id: live.id,
+      syncGroups: live.syncGroups.length > 0 ? live.syncGroups : undefined,
     });
   }
 
@@ -1291,14 +1323,15 @@ export class SyncedStore {
     field: string,
     update: Uint8Array,
   ): Promise<void> {
-    const modelName = getModelMeta(instance.constructor).name;
+    const live = unwrapModel(instance);
+    const modelName = getModelMeta(live.constructor).name;
     await this.commitLocalOp({
       op: "crdtUpdate",
       model: modelName,
-      id: instance.id,
+      id: live.id,
       field,
       update,
-      syncGroups: instance.syncGroups.length > 0 ? instance.syncGroups : undefined,
+      syncGroups: live.syncGroups.length > 0 ? live.syncGroups : undefined,
     });
   }
 
@@ -1340,30 +1373,134 @@ export class SyncedStore {
       this.engine.markPartialLoaded(modelName, indexName, keyValue);
       return;
     }
-    const result = await this._transport.fetchPartial({
-      model: modelName,
-      indexName,
-      keyValue,
-      syncGroups: this._syncGroups,
-      schemaVersion: this.schemaVersion,
+
+    // Coalesce concurrent partial fetches triggered within the same microtask tick
+    // (e.g. 50 sibling React 19 Suspense rows loading lazy relations) into ONE
+    // `fetchPartialBatch` round-trip when supported by the transport.
+    return new Promise<void>((resolve, reject) => {
+      const key = `${modelName}\x1f${indexName}\x1f${keyValue}`;
+      this._partialBatchQueue.push({
+        key,
+        model: modelName,
+        indexName,
+        keyValue,
+        resolve,
+        reject,
+      });
+      if (!this._partialBatchScheduled) {
+        this._partialBatchScheduled = true;
+        queueMicrotask(() => {
+          void this.flushPartialBatchQueue();
+        });
+      }
     });
-    this.engine.markPartialLoaded(modelName, indexName, keyValue);
-    if (result.rows.length > 0 || (result.partitionSeqs && Object.keys(result.partitionSeqs).length > 0)) {
-      const affected = await this.engine.hydrateRows(
-        result.rows,
-        result.firstSeq,
-        result.partitionSeqs,
-      );
-      runInTransition(() => {
-        this.syncAffectedModels(affected);
-      });
-      this.maybeDehydrateLru();
-    } else {
-      runInTransition(() => {
-        this.notifyCollectionsForModel(modelName);
-      });
+  }
+
+  private async flushPartialBatchQueue(): Promise<void> {
+    this._partialBatchScheduled = false;
+    const queued = this._partialBatchQueue.splice(0, this._partialBatchQueue.length);
+    if (queued.length === 0) return;
+    const transport = this._transport;
+    if (!transport) {
+      for (const item of queued) {
+        this.engine.markPartialLoaded(item.model, item.indexName, item.keyValue);
+        item.resolve();
+      }
+      return;
     }
-    this.schedulePersist();
+
+    // Deduplicate identical `(model, indexName, keyValue)` entries within the tick.
+    const grouped = new Map<
+      string,
+      {
+        model: string;
+        indexName: string;
+        keyValue: string;
+        waiters: Array<{ resolve: () => void; reject: (err: unknown) => void }>;
+      }
+    >();
+    for (const item of queued) {
+      let g = grouped.get(item.key);
+      if (!g) {
+        g = {
+          model: item.model,
+          indexName: item.indexName,
+          keyValue: item.keyValue,
+          waiters: [],
+        };
+        grouped.set(item.key, g);
+      }
+      g.waiters.push({ resolve: item.resolve, reject: item.reject });
+    }
+    const unique = Array.from(grouped.values());
+
+    try {
+      let results: PartialLoadResult[];
+      if (unique.length === 1 || !transport.fetchPartialBatch) {
+        results = await Promise.all(
+          unique.map((u) =>
+            transport.fetchPartial({
+              model: u.model,
+              indexName: u.indexName,
+              keyValue: u.keyValue,
+              syncGroups: this._syncGroups,
+              schemaVersion: this.schemaVersion,
+            }),
+          ),
+        );
+      } else {
+        const reqs: PartialLoadRequest[] = unique.map((u) => ({
+          model: u.model,
+          indexName: u.indexName,
+          keyValue: u.keyValue,
+          syncGroups: this._syncGroups,
+          schemaVersion: this.schemaVersion,
+        }));
+        results = await transport.fetchPartialBatch(reqs);
+      }
+
+      const allAffected: AffectedRow[] = [];
+      const emptyModels = new Set<string>();
+      for (let i = 0; i < unique.length; i++) {
+        const u = unique[i]!;
+        const result = results[i] ?? { rows: [], firstSeq: 0 };
+        this.engine.markPartialLoaded(u.model, u.indexName, u.keyValue);
+        if (
+          result.rows.length > 0 ||
+          (result.partitionSeqs && Object.keys(result.partitionSeqs).length > 0)
+        ) {
+          const affected = await this.engine.hydrateRows(
+            result.rows,
+            result.firstSeq,
+            result.partitionSeqs,
+          );
+          allAffected.push(...affected);
+        } else {
+          emptyModels.add(u.model);
+        }
+      }
+
+      runInTransition(() => {
+        if (allAffected.length > 0) {
+          this.syncAffectedModels(allAffected);
+        }
+        for (const m of emptyModels) {
+          this.notifyCollectionsForModel(m);
+        }
+      });
+      if (allAffected.length > 0) {
+        this.maybeDehydrateLru();
+      }
+      this.schedulePersist();
+
+      for (const u of unique) {
+        for (const w of u.waiters) w.resolve();
+      }
+    } catch (err) {
+      for (const u of unique) {
+        for (const w of u.waiters) w.reject(err);
+      }
+    }
   }
 
   private materializeModel<T extends Model>(

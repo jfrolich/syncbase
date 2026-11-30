@@ -258,6 +258,37 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           );
         }
 
+        if (url.pathname === "/sync/partial-batch" && req.method === "POST") {
+          const ct = req.headers.get("content-type") ?? "";
+          const body = ct.includes(SYNCBASE_BINARY_MIME)
+            ? decodeWire<{
+                requests: Array<{ model: string; indexName: string; keyValue: string }>;
+              }>(new Uint8Array(await req.arrayBuffer()))
+            : ((await req.json()) as {
+                requests?: Array<{ model: string; indexName: string; keyValue: string }>;
+              });
+          const reqs = Array.isArray(body?.requests) ? body.requests : [];
+          const hotByModel = new Map<string, ReturnType<typeof sequencer.readHotRows>>();
+          for (const r of reqs) {
+            if (!hotByModel.has(r.model)) {
+              hotByModel.set(r.model, sequencer.readHotRows(auth.syncGroups, r.model));
+            }
+          }
+          const results = await Promise.all(
+            reqs.map((r) =>
+              reader.readPartial({
+                workspaceId: options.workspaceId,
+                model: r.model,
+                indexName: r.indexName,
+                keyValue: r.keyValue,
+                syncGroups: auth.syncGroups,
+                hotRows: hotByModel.get(r.model)!,
+              }),
+            ),
+          );
+          return respond(req, { results });
+        }
+
         if (url.pathname === "/sync/delta") {
           const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
           const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;

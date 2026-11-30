@@ -301,7 +301,7 @@ export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): Comp
 
 /**
  * One-shot tracking reaction designed for both `autorun()` and React's
- * `useSyncExternalStore` / `observer()` integration.
+ * React 19 concurrent hooks integration.
  *
  * Calling `track(fn)` records all reactive reads during `fn`. When any tracked
  * source later mutates, `onInvalidate()` fires once. If `fn` throws a React

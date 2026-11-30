@@ -121,20 +121,20 @@ await store.connect();                   // bootstrap / catch up, then live
 
 ```tsx
 import { Suspense } from "react";
-import { SyncbaseProvider, observer, useCollection } from "@syncbase/react";
+import { SyncbaseProvider, useCollection } from "@syncbase/react";
 
-const IssueList = observer(({ team }: { team: Team }) => {
+function IssueList({ team }: { team: Team }) {
   const issues = useCollection(team.issues); // suspends until the slice is hydrated
   return (
     <ul>
       {issues.map((issue) => (
-        <li key={issue.id} onClick={() => { issue.status = "done"; issue.save(); }}>
+        <li key={issue.id} onClick={() => void issue.update({ status: "done" })}>
           {issue.title} — {issue.status}
         </li>
       ))}
     </ul>
   );
-});
+}
 
 export const App = () => (
   <SyncbaseProvider store={store}>
@@ -143,7 +143,7 @@ export const App = () => (
 );
 ```
 
-`issue.save()` re-renders every observer immediately, sends a field-level patch, and every other client viewing that issue updates within one round trip to the edge.
+`issue.update({ status: "done" })` re-renders immediately, sends a field-level patch, and every other client viewing that issue updates within one round trip to the edge.
 
 ## Models
 
@@ -437,12 +437,12 @@ for (const peer of store.awareness(`run:${run.id}`).values()) {
 
 ## React
 
-All bindings are built on `useSyncExternalStore` and support Suspense and transitions.
+All bindings use React 19 concurrent hooks (`useState` + `startTransition` + `use(promise)`) and return read-only tracking snapshot proxies with per-row `===` structural sharing — no `observer()` HOC required.
 
 ```tsx
 import {
-  SyncbaseProvider, useSyncbase, observer,
-  useModel, useCollection, useQuery, useCrdt, useAwareness, SyncbaseDevTools,
+  SyncbaseProvider, useSyncbase,
+  useModel, useCollection, useQuery, useReactive, useCrdt, useAwareness, SyncbaseDevTools,
 } from "@syncbase/react";
 ```
 
@@ -450,15 +450,15 @@ import {
 | --- | --- |
 | `<SyncbaseProvider store>` | Provides the store. |
 | `useSyncbase()` | Returns the store. |
-| `observer(Component)` | Tracks every model field, relation, collection and CRDT read during render; re-renders on exactly those. Unhydrated reads suspend. |
-| `useModel(Model, id, { suspense = true })` | One row by id. |
-| `useCollection(collection, { suspense = true })` | Rows of a `ReactiveCollection`. |
-| `useQuery(store => expr)` | Any reactive expression, e.g. a `store.query(…).all()`. |
+| `useModel(Model, id, { suspense = true })` | One row by id (or `useModel(instance)` to isolate a heavy child component's subscriptions). Returns a read-only tracking snapshot proxy. |
+| `useCollection(collection, { suspense = true })` | Rows of a `ReactiveCollection` as read-only tracking snapshot proxies with `React.memo` structural sharing. |
+| `useQuery(store => expr)` | Any reactive expression, e.g. a `store.query(…).all()`, wrapping returned models in tracking proxies. |
+| `useReactive(() => expr)` | Subscribe to standalone `@syncbase/reactive` signals/computeds without `<SyncbaseProvider>`. |
 | `useCrdt(model, field)` | `{ doc, controller, version }`; re-renders on local and remote updates. |
 | `useAwareness(channel)` | `{ peers, setAwareness }`. |
 | `<SyncbaseDevTools />` | Inspector for overlay, pending ops, subscriptions and connection. |
 
-`observer` and hooks can be mixed. Prefer `observer` for components that read many fields.
+Read fields, `@belongsTo`, `@hasMany`, and `@crdtField` properties directly in JSX — dependencies are tracked automatically. Mutate via `model.update(patch)` in event handlers or effects.
 
 ## Agents
 

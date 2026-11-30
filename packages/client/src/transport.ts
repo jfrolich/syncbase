@@ -49,6 +49,14 @@ export class RemoteQueryError extends Error {
   }
 }
 
+export interface PartialLoadRequest {
+  model: string;
+  indexName: string;
+  keyValue: string;
+  syncGroups: string[];
+  schemaVersion?: number;
+}
+
 export interface PartialLoadResult {
   rows: Array<{ key: RowKey; row: RowState }>;
   firstSeq: number;
@@ -81,13 +89,12 @@ export interface SyncTransport {
   sendMutations(mutations: PendingMutation[]): Promise<void>;
   updateSubscriptions(subscriptions: number[]): Promise<void>;
   fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult>;
-  fetchPartial(params: {
-    model: string;
-    indexName: string;
-    keyValue: string;
-    syncGroups: string[];
-    schemaVersion?: number;
-  }): Promise<PartialLoadResult>;
+  fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult>;
+  /**
+   * Optional per-tick batched partial load (`POST /sync/partial-batch`) collapsing
+   * N horizontal Suspense reads in the same microtask into a single round trip.
+   */
+  fetchPartialBatch?(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]>;
   fetchDelta?(
     lastSeq: number,
     syncGroups: string[],
@@ -468,13 +475,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     return this.decodeResponse<BootstrapResult>(res);
   }
 
-  async fetchPartial(params: {
-    model: string;
-    indexName: string;
-    keyValue: string;
-    syncGroups: string[];
-    schemaVersion?: number;
-  }): Promise<PartialLoadResult> {
+  async fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult> {
     const qs = new URLSearchParams({
       model: params.model,
       index: params.indexName,
@@ -486,6 +487,35 @@ export class WebSocketSyncTransport implements SyncTransport {
     });
     await this.checkHttpOk(res, "Partial load");
     return this.decodeResponse<PartialLoadResult>(res);
+  }
+
+  async fetchPartialBatch(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]> {
+    if (requests.length === 0) return [];
+    if (requests.length === 1) return [await this.fetchPartial(requests[0]!)];
+    const schemaVersion = requests[0]!.schemaVersion;
+    const payload = {
+      requests: requests.map((r) => ({
+        model: r.model,
+        indexName: r.indexName,
+        keyValue: r.keyValue,
+      })),
+    };
+    const headers: Record<string, string> = {
+      ...this.authHeaders(schemaVersion),
+      "content-type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json",
+    };
+    const res = await fetch(`${this._baseUrl}/sync/partial-batch`, {
+      method: "POST",
+      headers,
+      body: this._useBinary ? encodeWire(payload) : JSON.stringify(payload),
+    });
+    if (res.status === 404) {
+      // Backwards-compatible fallback when talking to an older server without /sync/partial-batch.
+      return Promise.all(requests.map((r) => this.fetchPartial(r)));
+    }
+    await this.checkHttpOk(res, "Partial batch load");
+    const body = await this.decodeResponse<{ results: PartialLoadResult[] }>(res);
+    return body.results;
   }
 
   async fetchDelta(
@@ -716,6 +746,7 @@ export interface InMemoryServerBackend {
     keyValue: string;
     syncGroups: string[];
   }): Promise<PartialLoadResult>;
+  fetchPartialBatch?(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]>;
   fetchDelta(afterSeq: number, syncGroups: string[]): Promise<ServerBatch>;
 }
 
@@ -824,14 +855,18 @@ export class InMemorySyncTransport implements SyncTransport {
     return this._backend.fetchBootstrap(syncGroups);
   }
 
-  async fetchPartial(params: {
-    model: string;
-    indexName: string;
-    keyValue: string;
-    syncGroups: string[];
-  }): Promise<PartialLoadResult> {
+  async fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult> {
     if (this.delayMs > 0) await sleep(this.delayMs);
     return this._backend.fetchPartial(params);
+  }
+
+  async fetchPartialBatch(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]> {
+    if (requests.length === 0) return [];
+    if (this.delayMs > 0) await sleep(this.delayMs);
+    if (this._backend.fetchPartialBatch) {
+      return this._backend.fetchPartialBatch(requests);
+    }
+    return Promise.all(requests.map((r) => this._backend.fetchPartial(r)));
   }
 
   sendAwareness(frame: AwarenessFrame): void {

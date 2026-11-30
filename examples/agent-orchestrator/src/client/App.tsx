@@ -39,7 +39,6 @@ import { createBrowserSyncbase } from "@syncbase/client";
 import {
   SyncbaseDevTools,
   SyncbaseProvider,
-  observer,
   useAwareness,
   useCollection,
   useCrdt,
@@ -160,7 +159,7 @@ export function App() {
   );
 }
 
-const OrchestratorShell = observer(({ operator }: { operator: string }) => {
+function OrchestratorShell({ operator }: { operator: string }) {
   const projects = useQuery((st) => st.all(Project));
   const gates = useQuery((st) => st.all(ApprovalGate));
   const project = projects[0];
@@ -264,7 +263,7 @@ const OrchestratorShell = observer(({ operator }: { operator: string }) => {
       </Dialog>
     </AppShell>
   );
-});
+}
 
 /* ───────────────────────────── Sidebar ───────────────────────────── */
 
@@ -297,8 +296,18 @@ function RunsNav({
   );
 }
 
-const RunNavItem = observer(
-  ({ run, indent, active, onSelect }: { run: AgentRun; indent?: boolean; active: boolean; onSelect: () => void }) => (
+function RunNavItem({
+  run,
+  indent,
+  active,
+  onSelect,
+}: {
+  run: AgentRun;
+  indent?: boolean;
+  active: boolean;
+  onSelect: () => void;
+}) {
+  return (
     <NavItem
       icon={<RunGlyph status={run.status} />}
       label={run.title}
@@ -307,8 +316,8 @@ const RunNavItem = observer(
       trailing={indent ? <span {...stylex.props(s.role)}>{run.role}</span> : undefined}
       onClick={onSelect}
     />
-  ),
-);
+  );
+}
 
 /** Run state glyph: dashed ring, live spinner, amber hand, check, cross, slash. */
 function RunGlyph({ status, size = 14 }: { status: RunStatus; size?: number }) {
@@ -353,15 +362,20 @@ function RunGlyph({ status, size = 14 }: { status: RunStatus; size?: number }) {
   }
 }
 
-const ConnectionStatus = observer(() => {
-  const store = useSyncbase();
-  const connected = store.connectionState === "connected";
+function ConnectionStatus() {
+  const { connectionState, headSeq, pendingCount, persistenceBackend } = useQuery((st) => ({
+    connectionState: st.connectionState,
+    headSeq: st.headSeq,
+    pendingCount: st.pendingCount,
+    persistenceBackend: st.persistenceBackend,
+  }));
+  const connected = connectionState === "connected";
   return (
     <Popover>
       <PopoverTrigger render={<button type="button" {...stylex.props(s.syncPill)} />}>
         <Dot tint={connected ? "#4cb782" : "#f2a65a"} size={7} />
-        {connected ? "Live" : store.connectionState}
-        {store.pendingCount > 0 && <span {...stylex.props(s.fgFaint)}>· {store.pendingCount} pending</span>}
+        {connected ? "Live" : connectionState}
+        {pendingCount > 0 && <span {...stylex.props(s.fgFaint)}>· {pendingCount} pending</span>}
       </PopoverTrigger>
       <PopoverContent side="top" xstyle={s.syncPop}>
         <div {...stylex.props(s.syncTitle)}>Local-first sync</div>
@@ -370,18 +384,18 @@ const ConnectionStatus = observer(() => {
         </div>
         <div {...stylex.props(s.kv)}>
           <span>Connection</span>
-          <span {...stylex.props(s.kvValue)}>{store.connectionState}</span>
+          <span {...stylex.props(s.kvValue)}>{connectionState}</span>
           <span>Head sequence</span>
-          <span {...stylex.props(s.kvValue)}>#{store.headSeq}</span>
+          <span {...stylex.props(s.kvValue)}>#{headSeq}</span>
           <span>Pending mutations</span>
-          <span {...stylex.props(s.kvValue)}>{store.pendingCount}</span>
+          <span {...stylex.props(s.kvValue)}>{pendingCount}</span>
           <span>Local storage</span>
-          <span {...stylex.props(s.kvValue)}>{store.persistenceBackend}</span>
+          <span {...stylex.props(s.kvValue)}>{persistenceBackend}</span>
         </div>
       </PopoverContent>
     </Popover>
   );
-});
+}
 
 /* ───────────────────────────── Workspace ─────────────────────────── */
 
@@ -439,34 +453,33 @@ function RunWorkspace({
   );
 }
 
-const RunView = observer(
-  ({
-    run,
-    operator,
-    gates,
-    childRuns,
-    parentRun,
-    drivers,
-    onSelectRun,
-  }: {
-    run: AgentRun;
-    operator: string;
-    gates: ApprovalGate[];
-    childRuns: AgentRun[];
-    parentRun: AgentRun | undefined;
-    drivers: DriverOption[];
-    onSelectRun: (id: string) => void;
-  }) => {
-    const [driver, setDriver] = useState<AgentDriverId>(run.driver);
-    const [showInspector, setShowInspector] = useState(() => window.innerWidth > 1100);
-    const pendingGates = gates.filter((g) => g.status === "pending");
-    const live = run.status === "running" || run.status === "waiting_approval";
+function RunView({
+  run,
+  operator,
+  gates,
+  childRuns,
+  parentRun,
+  drivers,
+  onSelectRun,
+}: {
+  run: AgentRun;
+  operator: string;
+  gates: ApprovalGate[];
+  childRuns: AgentRun[];
+  parentRun: AgentRun | undefined;
+  drivers: DriverOption[];
+  onSelectRun: (id: string) => void;
+}) {
+  const [driver, setDriver] = useState<AgentDriverId>(run.driver);
+  const [showInspector, setShowInspector] = useState(() => window.innerWidth > 1100);
+  const pendingGates = gates.filter((g) => g.status === "pending");
+  const live = run.status === "running" || run.status === "waiting_approval";
 
-    useEffect(() => setDriver(run.driver), [run.id, run.driver]);
+  useEffect(() => setDriver(run.driver), [run.id, run.driver]);
 
-    const cancelRun = () => void fetch(`${SERVER_URL}/api/runs/${run.id}/cancel`, { method: "POST" });
+  const cancelRun = () => void fetch(`${SERVER_URL}/api/runs/${run.id}/cancel`, { method: "POST" });
 
-    return (
+  return (
       <>
         <PanelHeader>
           <SidebarToggle />
@@ -525,8 +538,7 @@ const RunView = observer(
         </div>
       </>
     );
-  },
-);
+}
 
 function RunIntro({
   run,
@@ -592,7 +604,7 @@ function ChatThread({ run }: { run: AgentRun }) {
   );
 }
 
-const Message = observer(({ message }: { message: ChatMessage }) => {
+function Message({ message }: { message: ChatMessage }) {
   const { doc } = useCrdt<Y.Doc>(message, "body");
   const body = doc.getText("content").toString();
   const streaming = message.status === "streaming";
@@ -627,7 +639,7 @@ const Message = observer(({ message }: { message: ChatMessage }) => {
       </div>
     </article>
   );
-});
+}
 
 function ToolCall({ call }: { call: InlineToolCall }) {
   return (
@@ -850,7 +862,7 @@ function Inspector({ run, operator, onClose }: { run: AgentRun; operator: string
   );
 }
 
-const Scratchpad = observer(({ run, operator }: { run: AgentRun; operator: string }) => {
+function Scratchpad({ run, operator }: { run: AgentRun; operator: string }) {
   const store = useSyncbase();
   const { doc } = useCrdt<Y.Doc>(run, "scratchpad");
   const { peers, setAwareness } = useAwareness(`run:${run.id}`);
@@ -900,7 +912,7 @@ const Scratchpad = observer(({ run, operator }: { run: AgentRun; operator: strin
       </div>
     </div>
   );
-});
+}
 
 const STEP_ICON: Record<StepKind, ReactNode> = {
   thought: <Brain size={13} />,

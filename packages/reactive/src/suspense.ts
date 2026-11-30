@@ -29,7 +29,7 @@ export function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 /**
  * Suspense-ready async resource backed by a reactive `Signal`.
  *
- * Calling `read()` inside a React render (or `observer()` component):
+ * Calling `read()` inside a React render (or reactive hook):
  * - starts `loader` if idle, then throws the in-flight `Promise` for `<Suspense>`
  * - rethrows the error if rejected (caught by an ErrorBoundary)
  * - returns the loaded value synchronously once ready and subscribes the reader

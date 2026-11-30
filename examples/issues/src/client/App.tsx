@@ -33,7 +33,6 @@ import { createBrowserSyncbase } from "@syncbase/client";
 import {
   SyncbaseDevTools,
   SyncbaseProvider,
-  observer,
   useAwareness,
   useCollection,
   useCrdt,
@@ -126,7 +125,7 @@ export function App() {
   );
 }
 
-const Workspace = observer(({ userId }: { userId: string }) => {
+function Workspace({ userId }: { userId: string }) {
   const store = useSyncbase();
   const teams = useQuery((st) => st.all(Team));
   const [teamId, setTeamId] = useState(() => (userId === "carol" ? "design" : "eng"));
@@ -256,7 +255,7 @@ const Workspace = observer(({ userId }: { userId: string }) => {
       )}
     </AppShell>
   );
-});
+}
 
 function Metric({ label, value }: { label: string; value: string }) {
   return (
@@ -364,53 +363,58 @@ function TeamView({
   );
 }
 
-const IssueRow = observer(
-  ({ issue, selected, onSelect }: { issue: Issue; selected: boolean; onSelect: () => void }) => {
-    const store = useSyncbase();
-    return (
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={onSelect}
-        onKeyDown={(e) => e.key === "Enter" && onSelect()}
-        {...stylex.props(s.row, selected && s.rowSelected)}
-      >
-        <Tooltip content={`${STATUS[issue.status].label} · click to advance`}>
-          <button
-            type="button"
-            aria-label="Advance status"
-            {...stylex.props(s.statusBtn)}
-            onClick={(e) => {
-              e.stopPropagation();
-              issue.status = NEXT_STATUS[issue.status] ?? "backlog";
-              void issue.save();
-            }}
-          >
-            <StatusIcon state={STATUS[issue.status].glyph} />
-          </button>
-        </Tooltip>
-        <span {...stylex.props(s.identifier)}>{issue.identifier}</span>
-        <span {...stylex.props(s.rowTitle)}>{issue.title}</span>
+function IssueRow({
+  issue,
+  selected,
+  onSelect,
+}: {
+  issue: Issue;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const store = useSyncbase();
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onSelect}
+      onKeyDown={(e) => e.key === "Enter" && onSelect()}
+      {...stylex.props(s.row, selected && s.rowSelected)}
+    >
+      <Tooltip content={`${STATUS[issue.status].label} · click to advance`}>
         <button
           type="button"
-          aria-label="Upvote"
-          {...stylex.props(s.vote)}
+          aria-label="Advance status"
+          {...stylex.props(s.statusBtn)}
           onClick={(e) => {
             e.stopPropagation();
-            void store.runCommand(upvoteIssue, issue, { delta: 1 });
+            void issue.update({ status: NEXT_STATUS[issue.status] ?? "backlog" });
           }}
         >
-          <ChevronUp size={13} strokeWidth={2} />
-          {issue.votes}
+          <StatusIcon state={STATUS[issue.status].glyph} />
         </button>
-      </div>
-    );
-  },
-);
+      </Tooltip>
+      <span {...stylex.props(s.identifier)}>{issue.identifier}</span>
+      <span {...stylex.props(s.rowTitle)}>{issue.title}</span>
+      <button
+        type="button"
+        aria-label="Upvote"
+        {...stylex.props(s.vote)}
+        onClick={(e) => {
+          e.stopPropagation();
+          void store.runCommand(upvoteIssue, issue, { delta: 1 });
+        }}
+      >
+        <ChevronUp size={13} strokeWidth={2} />
+        {issue.votes}
+      </button>
+    </div>
+  );
+}
 
 /* ────────────────────────────── Detail ───────────────────────────── */
 
-const IssueDetail = observer(({ issue, onClose }: { issue: Issue; onClose: () => void }) => {
+function IssueDetail({ issue, onClose }: { issue: Issue; onClose: () => void }) {
   const store = useSyncbase();
   const { doc } = useCrdt<Y.Doc>(issue, "description");
   const { peers, setAwareness } = useAwareness(`doc:${issue.id}`);
@@ -491,10 +495,7 @@ const IssueDetail = observer(({ issue, onClose }: { issue: Issue; onClose: () =>
             aria-label="Title"
             value={issue.title}
             onChange={(e) => {
-              issue.title = e.target.value;
-            }}
-            onBlur={() => {
-              if (issue.isDirty) void issue.save();
+              void issue.update({ title: e.target.value });
             }}
             xstyle={s.detailTitle}
           />
@@ -504,8 +505,7 @@ const IssueDetail = observer(({ issue, onClose }: { issue: Issue; onClose: () =>
               appearance="pill"
               value={issue.status}
               onValueChange={(next) => {
-                issue.status = next;
-                void issue.save();
+                void issue.update({ status: next });
               }}
               options={STATUS_OPTIONS}
               width={180}
@@ -542,7 +542,7 @@ const IssueDetail = observer(({ issue, onClose }: { issue: Issue; onClose: () =>
       </footer>
     </aside>
   );
-});
+}
 
 /* ────────────────────────────── Styles ───────────────────────────── */
 

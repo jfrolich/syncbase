@@ -1,6 +1,4 @@
-import * as React from "react";
 import {
-  type FunctionComponent,
   type ReactNode,
   createContext,
   startTransition,
@@ -18,20 +16,27 @@ import {
   type ModelClass,
   type ReactiveCollection,
   type SyncedStore,
+  getModelMeta,
+  unwrapModel,
 } from "@syncbase/client";
 import {
-  type DependencySource,
   Reaction,
   type UpdatePriority,
   isPromiseLike,
 } from "@syncbase/reactive";
+import {
+  type ReactiveTracker,
+  type RenderSession,
+  suspendWithPromise,
+  unwrapCollection,
+  wrapModelForSession,
+  wrapResultForSession,
+} from "./snapshot.ts";
 
 const SyncbaseContext = createContext<SyncedStore | null>(null);
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
-
-const reactUse = (React as { use?: <T>(usable: PromiseLike<T>) => T }).use;
 
 export interface SyncbaseProviderProps {
   store: SyncedStore;
@@ -52,12 +57,6 @@ export function useSyncbase(): SyncedStore {
   return store;
 }
 
-interface ReactiveTracker {
-  reaction: Reaction;
-  mounted: boolean;
-  scheduleUpdate: (priority: UpdatePriority) => void;
-}
-
 function createReactiveTracker(
   scheduleUpdate: (priority: UpdatePriority) => void,
 ): ReactiveTracker {
@@ -65,6 +64,8 @@ function createReactiveTracker(
     reaction: null as unknown as Reaction,
     mounted: false,
     scheduleUpdate,
+    committedProxyCache: new Map(),
+    activeSession: null,
   };
   tracker.reaction = new Reaction((priority) => {
     if (!tracker.mounted) return;
@@ -81,13 +82,15 @@ function createReactiveTracker(
  *   instead of forcing `SyncLane` renders and flashing `<Suspense fallback>`.
  * - Local optimistic edits (`priority === "urgent"`) still schedule immediately for
  *   0 ms UI feedback.
- * - Captures read dependencies purely during render (`Reaction.capture`) and commits
- *   subscriptions in `useLayoutEffect` (`Reaction.commitDeps`), so suspended or aborted
- *   concurrent renders never hijack subscriptions from the currently visible tree, and
- *   any mutation between render and commit is caught via version comparison.
+ * - Captures dependencies read both inside `renderFn` AND later during the calling
+ *   component's JSX (and hookless children) via read-only tracking snapshot proxies,
+ *   then commits subscriptions atomically in `useLayoutEffect`.
  * - Suspends via React 19's `use(promise)` when a read throws a loading Promise.
  */
-function useTrackedRender<T>(renderFn: () => T): T {
+function useTrackedRender<T>(
+  renderFn: (tracker: ReactiveTracker, session: RenderSession) => T,
+  wrapResult = true,
+): T {
   const [, setTick] = useState(0);
   const trackerRef = useRef<ReactiveTracker | null>(null);
   if (!trackerRef.current) {
@@ -103,29 +106,57 @@ function useTrackedRender<T>(renderFn: () => T): T {
   }
   const tracker = trackerRef.current;
 
-  let captured: { result: T; deps: Map<DependencySource, number> };
+  const session: RenderSession = {
+    deps: new Map(),
+    nextProxyCache: new Map(),
+  };
+  tracker.activeSession = session;
+
+  const runCapture = (): { result: T; deps: Map<any, number> } => {
+    const captured = tracker.reaction.capture(() => renderFn(tracker, session));
+    for (const [dep, ver] of captured.deps) {
+      if (!session.deps.has(dep)) {
+        session.deps.set(dep, ver);
+      }
+    }
+    const finalResult = wrapResult
+      ? wrapResultForSession(tracker, session, captured.result)
+      : captured.result;
+    return { result: finalResult, deps: session.deps };
+  };
+
+  let captured: { result: T; deps: Map<any, number> };
   try {
-    captured = tracker.reaction.capture(renderFn);
+    captured = runCapture();
   } catch (err) {
-    if (isPromiseLike(err) && reactUse) {
-      reactUse(err);
-      // Only reached if `err` was already fulfilled (React 19 cached promise): retry once.
-      captured = tracker.reaction.capture(renderFn);
+    if (tracker.activeSession === session) {
+      tracker.activeSession = null;
+    }
+    if (isPromiseLike(err)) {
+      // Uses React 19 `use(promise)` when available; if already fulfilled, retries once.
+      suspendWithPromise(err);
+      tracker.activeSession = session;
+      captured = runCapture();
     } else {
       throw err;
     }
   }
 
-  // Commit captured dependencies strictly on commit (never during aborted/suspended renders).
+  // Commit captured dependencies and staged proxy cache strictly on commit
+  // (never during aborted/suspended concurrent renders).
   useIsomorphicLayoutEffect(() => {
     tracker.mounted = true;
+    if (tracker.activeSession === session) {
+      tracker.activeSession = null;
+    }
+    tracker.committedProxyCache = session.nextProxyCache;
     if (tracker.reaction.status === "disposed") {
       tracker.reaction = new Reaction((priority) => {
         if (!tracker.mounted) return;
         tracker.scheduleUpdate(priority);
       });
     }
-    const changedSinceRender = tracker.reaction.commitDeps(captured.deps);
+    const changedSinceRender = tracker.reaction.commitDeps(session.deps);
     if (changedSinceRender) {
       startTransition(() => {
         setTick((t) => t + 1);
@@ -137,6 +168,7 @@ function useTrackedRender<T>(renderFn: () => T): T {
   useIsomorphicLayoutEffect(() => {
     return () => {
       tracker.mounted = false;
+      tracker.activeSession = null;
       tracker.reaction.dispose();
     };
   }, [tracker]);
@@ -145,59 +177,104 @@ function useTrackedRender<T>(renderFn: () => T): T {
 }
 
 /**
- * Linear/MobX-style HOC backed by `@syncbase/reactive` + concurrent React 19 hooks.
- *
- * Automatically tracks every model field, relation, CRDT doc, and collection read
- * during render and commits subscriptions on commit. Reading an unhydrated
- * partial/lazy relation suspends cleanly via React 19 `use(promise)`.
+ * Subscribe to any `@syncbase/reactive` expression (signals, computeds, or model reads)
+ * without requiring an `observer()` HOC wrapper. Cooperates with React 19 transitions
+ * and `<Suspense>`.
  */
-export function observer<P extends object>(
-  Component: FunctionComponent<P>,
-): FunctionComponent<P> {
-  const Observed: FunctionComponent<P> = (props: P) => {
-    return useTrackedRender(() => Component(props)) as ReactNode;
-  };
-  Observed.displayName = `observer(${Component.displayName || Component.name || "Component"})`;
-  return Observed;
+export function useReactive<T>(compute: () => T): T {
+  return useTrackedRender(() => compute(), true);
 }
 
 /**
- * Run any reactive query/selector expression with automatic dependency tracking
- * and transition-safe React Suspense support.
+ * Run any reactive query/selector expression with automatic dependency tracking,
+ * read-only snapshot proxies for returned models/collections, and transition-safe
+ * React 19 Suspense support.
  */
 export function useQuery<T>(selector: (store: SyncedStore) => T): T {
   const store = useSyncbase();
-  return useTrackedRender(() => selector(store));
+  return useTrackedRender(() => selector(store), true);
 }
 
 /**
- * Subscribe to a single model by primary key.
- * With `suspense: true` (default), suspends while fetching an unhydrated record.
+ * Subscribe to a single model by primary key (with `suspense: true` by default)
+ * OR isolate a child component's subscriptions to an existing model instance.
+ *
+ * Returns a read-only tracking snapshot Proxy: reading fields, `@belongsTo`,
+ * `@hasMany`, or `@crdtField` properties in JSX automatically subscribes this
+ * component without needing `observer()`. Use `model.update(patch)` to mutate.
  */
 export function useModel<T extends Model>(
   ModelCtor: ModelClass<T>,
   id: string | null | undefined,
   options?: { suspense?: boolean },
+): T | undefined;
+export function useModel<T extends Model>(instance: T): T;
+export function useModel<T extends Model>(
+  instance: T | null | undefined,
+): T | undefined;
+export function useModel<T extends Model>(
+  modelOrCtor: ModelClass<T> | T | null | undefined,
+  id?: string | null | undefined,
+  options?: { suspense?: boolean },
 ): T | undefined {
-  const suspense = options?.suspense ?? true;
-  return useQuery((store) => {
+  const store = useContext(SyncbaseContext);
+  const isCtor = typeof modelOrCtor === "function";
+
+  return useTrackedRender((tracker, session) => {
+    if (!modelOrCtor) return undefined;
+
+    if (!isCtor) {
+      // Overload 2: `useModel(instance)` — re-render isolation for a child component.
+      const live = unwrapModel(modelOrCtor);
+      // Subscribe to lifecycle (deletion) on this row.
+      live._lifecycleSignal.get();
+      return wrapModelForSession(tracker, session, live);
+    }
+
+    // Overload 1: `useModel(ModelCtor, id, options?)`
+    if (!store) {
+      throw new Error("useModel(ModelClass, id) must be called inside a <SyncbaseProvider>");
+    }
     if (!id) return undefined;
-    return suspense ? store.getSuspense(ModelCtor, id) : store.get(ModelCtor, id);
-  });
+
+    const ModelCtor = modelOrCtor as ModelClass<T>;
+    const suspense = options?.suspense ?? true;
+    const live = store._peekModel(ModelCtor, id);
+    if (live) {
+      // O(1) per-row subscription: watch this row's lifecycle + only the fields read in JSX,
+      // rather than re-rendering on every unrelated row mutation in the same model table!
+      live._lifecycleSignal.get();
+      return wrapModelForSession(tracker, session, live);
+    }
+
+    // Row is not yet present locally: trigger Suspense hydration or watch model version.
+    if (suspense) {
+      const fetched = store.getSuspense(ModelCtor, id);
+      return fetched ? wrapModelForSession(tracker, session, fetched) : undefined;
+    }
+    const meta = getModelMeta(ModelCtor);
+    store._modelVersionSignal(meta.name)?.get();
+    return undefined;
+  }, false);
 }
 
 /**
  * Subscribe to a `ReactiveCollection<T>` (e.g. `team.todos` or `store.where(...)`).
  * With `suspense: true` (default), suspends until the partial slice is hydrated.
+ *
+ * Returns read-only tracking snapshot proxies with per-row `===` structural
+ * sharing so `React.memo` child rows skip re-rendering when unchanged.
  */
 export function useCollection<T extends Model>(
   collection: ReactiveCollection<T>,
   options?: { suspense?: boolean },
 ): T[] {
   const suspense = options?.suspense ?? true;
-  return useTrackedRender(() =>
-    suspense ? collection.items : collection.current,
-  );
+  const liveCollection = unwrapCollection(collection);
+  return useTrackedRender((tracker, session) => {
+    const items = suspense ? liveCollection.items : liveCollection.current;
+    return items.map((m) => wrapModelForSession(tracker, session, m));
+  }, false);
 }
 
 /**
@@ -208,12 +285,13 @@ export function useCrdt<TDoc = unknown>(
   model: Model,
   fieldName: string,
 ): { doc: TDoc; controller: CrdtFieldController<TDoc>; version: number } {
+  const live = unwrapModel(model);
   return useTrackedRender(() => {
-    const controller = model._readCrdtField<TDoc>(fieldName);
+    const controller = live._readCrdtField<TDoc>(fieldName);
     const version = controller.version;
     const doc = controller.doc;
     return { doc, controller, version };
-  });
+  }, false);
 }
 
 /**
@@ -224,8 +302,9 @@ export function useAwareness(channel: string): {
   setAwareness: (payload: Uint8Array) => void;
 } {
   const store = useSyncbase();
-  const peers = useTrackedRender(() =>
-    Array.from(store.awareness(channel).values()),
+  const peers = useTrackedRender(
+    () => Array.from(store.awareness(channel).values()),
+    false,
   );
   const setAwareness = useCallback(
     (payload: Uint8Array) => store.setAwareness(channel, payload),
