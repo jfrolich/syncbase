@@ -2,12 +2,15 @@ export * from "./types.ts";
 export * from "./query-types.ts";
 export {
   QueryError,
+  type PlanFacts,
+  type QueryPlanStatsSource,
   type QueryReadView,
   executeAggregate,
   executeCount,
   executeQuery,
   explainQuery,
   compareWireValues,
+  orderFirstIsCheaper,
   validateQuerySpec,
 } from "./query-engine.ts";
 export * from "./wire.ts";

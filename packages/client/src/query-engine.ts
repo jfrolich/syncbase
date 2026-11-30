@@ -54,6 +54,34 @@ export interface QueryReadView {
   readonly segmentCount?: number;
   /** Reported as `overlaysConsulted` (default 1, like every Rust read view). */
   readonly overlayCount?: number;
+  /**
+   * Cheap storage statistics for costing `OrderFirst` against
+   * `CandidateFirstTopK` (Rust `ReadView::estimate_*`). Without it no facts
+   * are available and the planner keeps its rule-based choice.
+   */
+  readonly planStats?: QueryPlanStatsSource;
+}
+
+/** Layer-aware statistics source mirroring Rust `ReadView::estimate_*` inputs. */
+export interface QueryPlanStatsSource {
+  /**
+   * Upper bound on rows of `model` across every layer of the view, counting
+   * shadowed versions and tombstones once per layer that holds them (Rust
+   * `estimate_model_rows`: data-block `row_count`s + memtable + overlay rows).
+   */
+  modelRows(model: string): number;
+  /**
+   * Row identifiers (any string unique per row) listed under the exact posting
+   * key `(model, indexName, keyValue)` in any layer of the view, stale postings
+   * of shadowed rows included (Rust `scan_posting_keys`).
+   */
+  postingIds(model: string, indexName: string, keyValue: string): Iterable<string>;
+}
+
+/** Rust `PlanFacts`: `undefined` fields are unavailable facts. */
+export interface PlanFacts {
+  modelRows?: number;
+  estimatedCandidates?: number;
 }
 
 class Doc {
@@ -1603,12 +1631,36 @@ function orderFirstRejection(
 
 const debugDirection = (d: SortDirection) => (d === "asc" ? "Asc" : "Desc");
 
+/**
+ * Rust `order_first_is_cheaper`: `null` when the cost rule does not apply
+ * (unfiltered scan or a missing / zero fact), else whether `OrderFirst` beats
+ * `CandidateFirstTopK` for `k = offset + limit + 1`. `CandidateFirstTopK` wins
+ * when `c <= 2k` or `c * c < k * m` (exact, in bigint like Rust's `u128`).
+ */
+export function orderFirstIsCheaper(
+  unfilteredScan: boolean,
+  facts: PlanFacts,
+  k: number,
+): boolean | null {
+  if (unfilteredScan) return null;
+  if (facts.estimatedCandidates === undefined) return null;
+  if (facts.modelRows === undefined || facts.modelRows <= 0) return null;
+  const c = BigInt(facts.estimatedCandidates);
+  const kk = BigInt(k);
+  const m = BigInt(facts.modelRows);
+  const candidateFirst = c <= kk * 2n || c * c < kk * m;
+  return !candidateFirst;
+}
+
+const isUnfilteredScan = (c: CandidateStrategy) => c.k === "scan" && c.residual === null;
+
 function selectResultOperator(
   spec: WireQuerySpec,
   model: ModelSchema | undefined,
   candidates: CandidateStrategy,
   scoring: ScoringStrategy,
   countOnly: boolean,
+  facts: PlanFacts,
 ): [SelectionStrategy, ExplainOperator] {
   if (countOnly) {
     return [{ k: "countSink" }, op(3, "selection", "CountSink", "count-only aggregation")];
@@ -1646,8 +1698,10 @@ function selectResultOperator(
   if (spec.limit !== null) {
     const k = (spec.offset ?? 0) + spec.limit + 1;
     const rejection = orderFirstRejection(spec, model, candidates, scoring);
-    if (rejection === null) {
+    const cost = orderFirstIsCheaper(isUnfilteredScan(candidates), facts, k);
+    if (rejection === null && cost !== false) {
       const primary = spec.sort[0]!;
+      const topKReason = cost === true ? "order-first-cheaper" : "order-first-early-termination";
       return [
         { k: "orderFirst", field: primary.field, direction: primary.direction },
         op(
@@ -1656,7 +1710,7 @@ function selectResultOperator(
           "OrderFirst",
           `index=${orderedIndexName(primary.field)} direction=${debugDirection(primary.direction)} k=${k} sort_fields=${spec.sort.length}`,
           [
-            alt("CandidateFirstTopK", true, "order-first-early-termination"),
+            alt("CandidateFirstTopK", true, topKReason),
             alt("FullSort", true, "order-first-early-termination"),
           ],
         ),
@@ -1665,7 +1719,9 @@ function selectResultOperator(
     return [
       { k: "topK", n: k },
       op(3, "selection", "CandidateFirstTopK", `heap k=${k} sort_fields=${spec.sort.length}`, [
-        alt("OrderFirst", false, rejection),
+        rejection === null
+          ? alt("OrderFirst", true, "selective-candidates-cheaper")
+          : alt("OrderFirst", false, rejection),
         alt("FullSort", true, "top-k-heap-cheaper"),
       ]),
     ];
@@ -1741,12 +1797,13 @@ function describePhysicalPlan(plan: PhysicalPlan): string {
   return `${cand} -> ${sel}`;
 }
 
-/** `plan_query`. */
+/** `plan_query_with_facts` (`plan_query` when `facts` is empty). */
 function planQuery(
   spec: WireQuerySpec,
   schema: SchemaDescriptor,
   limits: QueryLimits,
   countOnly: boolean,
+  facts: PlanFacts = {},
 ): PhysicalPlan {
   const model = schema.models[spec.model];
   const rawFilter: WireFilterExpr = spec.filter ?? { type: "all" };
@@ -1761,7 +1818,14 @@ function planQuery(
     scoring.k === "bm25" ? "Bm25" : "NoScoring",
     scoring.k === "bm25" ? `clauses=${scoring.clauses}` : "none",
   );
-  const [selection, selectionOp] = selectResultOperator(spec, model, candidates, scoring, countOnly);
+  const [selection, selectionOp] = selectResultOperator(
+    spec,
+    model,
+    candidates,
+    scoring,
+    countOnly,
+    facts,
+  );
   return {
     model: spec.model,
     logicalDescription,
@@ -1772,6 +1836,83 @@ function planQuery(
     stats,
     operators: [candidateOp, scoringOp, selectionOp],
   };
+}
+
+/** Size of a probe's posting key set (Rust `ReadView::estimate_probe`). */
+function estimateProbe(stats: QueryPlanStatsSource, model: string, probe: IndexProbe): number | null {
+  if (probe.indexName.startsWith("__ord:")) return null;
+  switch (probe.kind.k) {
+    case "anyKey": {
+      const union = new Set<string>();
+      for (const key of probe.kind.keys) {
+        for (const id of stats.postingIds(model, probe.indexName, key)) union.add(id);
+      }
+      return union.size;
+    }
+    case "allKeys": {
+      let acc: Set<string> | null = null;
+      for (const key of probe.kind.keys) {
+        const next = new Set<string>();
+        for (const id of stats.postingIds(model, probe.indexName, key)) {
+          if (acc === null || acc.has(id)) next.add(id);
+        }
+        if (next.size === 0) return 0;
+        acc = next;
+      }
+      return acc === null ? 0 : acc.size;
+    }
+    case "range":
+      return null;
+  }
+}
+
+/** Rust `ReadView::estimate_candidate_count`. */
+function estimateCandidateCount(
+  stats: QueryPlanStatsSource,
+  model: string,
+  candidates: CandidateStrategy,
+): number | null {
+  switch (candidates.k) {
+    case "empty":
+      return 0;
+    case "pk":
+      return candidates.ids.length;
+    case "index":
+      return estimateProbe(stats, model, candidates.probe);
+    case "staged": {
+      let best: number | null = null;
+      for (const stage of candidates.stages) {
+        const n = estimateProbe(stats, model, stage);
+        if (n !== null) best = best === null ? n : Math.min(best, n);
+      }
+      return best;
+    }
+    case "union":
+    case "scan":
+      return null;
+  }
+}
+
+/**
+ * Rust `plan_query_for_view`: facts are gathered only when the fact-free plan
+ * picks `OrderFirst` over an index-driven candidate set.
+ */
+function planQueryForView(
+  view: QueryReadView,
+  spec: WireQuerySpec,
+  limits: QueryLimits,
+  countOnly: boolean,
+): PhysicalPlan {
+  const plan = planQuery(spec, view.schema, limits, countOnly);
+  if (plan.selection.k !== "orderFirst" || isUnfilteredScan(plan.candidates)) return plan;
+  const stats = view.planStats;
+  if (!stats) return plan;
+  const estimated = estimateCandidateCount(stats, spec.model, plan.candidates);
+  if (estimated === null) return plan;
+  return planQuery(spec, view.schema, limits, countOnly, {
+    modelRows: stats.modelRows(spec.model),
+    estimatedCandidates: estimated,
+  });
 }
 
 // =============================================================================
@@ -1970,7 +2111,7 @@ function executeQueryInternal(
   if (spec.after && (spec.after.model !== spec.model || spec.after.bindingHash !== binding)) {
     throw invalidQuery("query cursor does not match query model/filter/sort binding");
   }
-  const plan = planQuery(spec, view.schema, limits, false);
+  const plan = planQueryForView(view, spec, limits, false);
   const stats = emptyStats(view);
   const matched = collectMatchingRows(view, plan, spec, model, stats);
   stats.rowsMatched = matched.length;
@@ -2345,7 +2486,7 @@ export function explainQuery(
   const countOnly = opts.countOnly ?? false;
   validateQuerySpec(wire, limits);
   const model = ensureModelExists(view, wire.model);
-  const plan = planQuery(wire, view.schema, limits, countOnly);
+  const plan = planQueryForView(view, wire, limits, countOnly);
   let actual: ExecutionStats | undefined;
   if (analyze) {
     if (countOnly) {

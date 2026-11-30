@@ -20,11 +20,14 @@ import {
   SyncedStore,
   WasmLocalEngine,
   buildSchemaDescriptor,
+  executeQuery,
+  explainQuery,
   field,
   formatF64Ryu,
   fromWireQueryResult,
   jsValueToWireValue,
   model,
+  orderFirstIsCheaper,
   queryBindingHash,
   toWireQuerySpec,
   wireValueToJsValue,
@@ -1046,5 +1049,202 @@ describe("worker-backed engines (OpfsWorkerClient / SharedSyncbaseClient)", () =
     const top: QuerySpec = { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 1 };
     expect(client.query(top).hits[0]!.id).toBe(id(3));
     expect((await client.queryInWorker(top)).hits[0]!.id).toBe(id(3));
+  });
+});
+
+// =============================================================================
+// OrderFirst vs CandidateFirstTopK cost model (Rust `order_first_is_cheaper`)
+// =============================================================================
+
+describe("OrderFirst cost model parity", () => {
+  test("cost rule boundaries", () => {
+    // k = 5, m = 60: CandidateFirstTopK when c <= 10 or c * c < 300.
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: 10, modelRows: 60 }, 5)).toBe(false);
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: 17, modelRows: 60 }, 5)).toBe(false);
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: 18, modelRows: 60 }, 5)).toBe(true);
+    // c * c == k * m is not strictly cheaper: OrderFirst wins.
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: 20, modelRows: 80 }, 5)).toBe(true);
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: 19, modelRows: 80 }, 5)).toBe(false);
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: 0, modelRows: 60 }, 5)).toBe(false);
+    // Exact beyond 2^53 (Rust evaluates in u128).
+    const big = 2 ** 40;
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: big, modelRows: big * 2 ** 10 }, 2 ** 30)).toBe(true);
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: big - 1, modelRows: big * 2 ** 10 }, 2 ** 30)).toBe(false);
+    // Unavailable facts and unfiltered scans keep the rule-based choice.
+    expect(orderFirstIsCheaper(true, { estimatedCandidates: 1, modelRows: 60 }, 5)).toBeNull();
+    expect(orderFirstIsCheaper(false, { modelRows: 60 }, 5)).toBeNull();
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: 3 }, 5)).toBeNull();
+    expect(orderFirstIsCheaper(false, { estimatedCandidates: 3, modelRows: 0 }, 5)).toBeNull();
+  });
+
+  const TASK_SCHEMA: SchemaDescriptor = {
+    models: {
+      Task: {
+        name: "Task",
+        loadStrategy: "instant",
+        fields: [
+          { name: "status", fieldType: "string", indexed: true, lazy: false },
+          { name: "rank", fieldType: "number", indexed: true, lazy: false },
+          { name: "title", fieldType: "string", indexed: false, lazy: false, fullText: true },
+        ],
+        indexes: [],
+        allowedSyncGroupPrefixes: [],
+      },
+    },
+  };
+  // 60 rows: 3 `rare` (i % 20 == 0), 15 `mid` (i % 4 == 1), 42 `common`.
+  const taskStatus = (i: number) => (i % 20 === 0 ? "rare" : i % 4 === 1 ? "mid" : "common");
+  const taskPut = (i: number, status = taskStatus(i)): MutationOp => ({
+    op: "put",
+    model: "Task",
+    id: `t-${String(i).padStart(3, "0")}`,
+    fields: { status, rank: i, title: i % 15 === 0 ? "alpha beta" : "alpha gamma" },
+    syncGroups: [],
+  });
+  const tid = (i: number) => `t-${String(i).padStart(3, "0")}`;
+
+  let tm: MemoryLocalEngine;
+  let tw: WasmLocalEngine;
+
+  beforeAll(async () => {
+    tm = new MemoryLocalEngine(TASK_SCHEMA);
+    tw = new WasmLocalEngine(wasmMod, TASK_SCHEMA);
+    const batch = (from: number, to: number) => ({
+      events: Array.from({ length: to - from }, (_, j) => ({
+        seq: from + j + 1,
+        clientEventId: null,
+        op: taskPut(from + j),
+      })),
+      rejected: [],
+      headSeq: to,
+    });
+    for (const e of [tm, tw]) await e.applyServerBatch(batch(0, 40));
+    expect(tw.flushL0()).not.toBeNull(); // rows 0..39 in an SBSEG001 segment
+    for (const e of [tm, tw]) await e.applyServerBatch(batch(40, 60)); // memtable
+    for (const e of [tm, tw]) e.createOverlay!("fork");
+  });
+
+  const byStatus = (status: string, limit = 4): QuerySpec => ({
+    model: "Task",
+    filter: { type: "eq", field: "status", value: status },
+    sort: [{ field: "rank", direction: "desc" }],
+    limit,
+  });
+
+  /** Selection operator of both engines (identical), with results checked equal. */
+  function selection(spec: QuerySpec, overlay?: string) {
+    const em = overlay ? tm.explainInOverlay(overlay, spec) : tm.explain(spec);
+    const ew = overlay ? tw.explainInOverlay(overlay, spec) : tw.explain(spec);
+    expect(em).toEqual(ew);
+    const rm = overlay ? tm.queryInOverlay(overlay, spec) : tm.query(spec);
+    const rw = overlay ? tw.queryInOverlay(overlay, spec) : tw.query(spec);
+    expectSameResult(rm, rw);
+    const analyzed = overlay ? tw.explainInOverlay(overlay, spec, { analyze: true }) : tw.explain(spec, { analyze: true });
+    expect(analyzed.selectedPlan).toBe(ew.selectedPlan);
+    const sel = ew.operators[2]!;
+    return {
+      operator: sel.operator,
+      alternatives: Object.fromEntries((sel.alternatives ?? []).map((a) => [a.operator, [a.eligible, a.reason]])),
+    };
+  }
+
+  test("selective candidates switch to CandidateFirstTopK, broad ones keep OrderFirst", () => {
+    // c = 3 <= 2k (k = 5).
+    expect(selection(byStatus("rare"))).toEqual({
+      operator: "CandidateFirstTopK",
+      alternatives: { OrderFirst: [true, "selective-candidates-cheaper"], FullSort: [true, "top-k-heap-cheaper"] },
+    });
+    // c = 15 > 2k but 15 * 15 < 5 * 60.
+    expect(selection(byStatus("mid")).operator).toBe("CandidateFirstTopK");
+    // c = 42: OrderFirst, costed.
+    expect(selection(byStatus("common"))).toEqual({
+      operator: "OrderFirst",
+      alternatives: {
+        CandidateFirstTopK: [true, "order-first-cheaper"],
+        FullSort: [true, "order-first-early-termination"],
+      },
+    });
+    // A larger page raises k (31): `common` (c = 42) falls under c <= 2k.
+    expect(selection(byStatus("common", 30)).operator).toBe("CandidateFirstTopK");
+    // Staged conjunction takes the smallest available stage estimate (range stages have none).
+    const staged: QuerySpec = {
+      model: "Task",
+      filter: {
+        type: "and",
+        clauses: [
+          { type: "eq", field: "status", value: "mid" },
+          { type: "range", field: "rank", gte: 0 },
+        ],
+      },
+      sort: [{ field: "rank" }],
+      limit: 4,
+    };
+    expect(tw.explain(staged).operators[0]!.operator).toBe("StagedConjunction");
+    expect(selection(staged).operator).toBe("CandidateFirstTopK");
+  });
+
+  test("unavailable facts keep OrderFirst with the rule-based reason", () => {
+    const early = {
+      operator: "OrderFirst",
+      alternatives: {
+        CandidateFirstTopK: [true, "order-first-early-termination"],
+        FullSort: [true, "order-first-early-termination"],
+      },
+    };
+    // `__ord:` range probe: no estimate even though only 10 rows match.
+    expect(selection({ model: "Task", filter: { type: "range", field: "rank", gte: 50 }, sort: [{ field: "rank" }], limit: 4 })).toEqual(early);
+    // Numeric equality lowers to an `__ord:` point range: no estimate.
+    expect(selection({ model: "Task", filter: { type: "eq", field: "rank", value: 0 }, sort: [{ field: "rank" }], limit: 4 })).toEqual(early);
+    // IndexUnion: no estimate.
+    const union: QuerySpec = {
+      model: "Task",
+      filter: { type: "or", clauses: [{ type: "eq", field: "status", value: "rare" }, { type: "eq", field: "status", value: "mid" }] },
+      sort: [{ field: "rank" }],
+      limit: 4,
+    };
+    expect(tw.explain(union).operators[0]!.operator).toBe("IndexUnion");
+    expect(selection(union)).toEqual(early);
+    // Unfiltered scan: the rule does not apply.
+    expect(selection({ model: "Task", sort: [{ field: "rank" }], limit: 4 })).toEqual(early);
+    // A filtered scan (residual only) has no index-driven estimate either.
+    expect(selection({ model: "Task", filter: { type: "prefix", field: "title", prefix: "alpha b" }, sort: [{ field: "rank" }], limit: 4 })).toEqual(early);
+    // A read view without plan statistics never gathers facts.
+    const bare = {
+      schema: TASK_SCHEMA,
+      scanModel: (m: string) => tm.scanModel(m),
+    };
+    const sel = explainQuery(bare, byStatus("rare")).operators[2]!;
+    expect(sel.operator).toBe("OrderFirst");
+    expect(sel.alternatives![0]).toEqual({ operator: "CandidateFirstTopK", eligible: true, reason: "order-first-early-termination" });
+    expect(executeQuery(bare, byStatus("rare")).hits.map((h) => h.id)).toEqual(tm.query(byStatus("rare")).hits.map((h) => h.id));
+  });
+
+  test("facts are layer-aware: optimistic and fork edits, stale postings, and tombstones", async () => {
+    // Optimistically move 10 `common` rows to `mid` and back one `mid` row to `common`:
+    // mid postings = 15 confirmed (one now stale) + 10 overlay = 25; model rows = 60 + 11.
+    let n = 0;
+    for (let i = 0; i < 60 && n < 10; i++) {
+      if (taskStatus(i) !== "common") continue;
+      n++;
+      for (const e of [tm, tw]) await e.applyLocal(`m${i}`, { op: "patch", model: "Task", id: tid(i), fields: { status: "mid" } });
+    }
+    for (const e of [tm, tw]) await e.applyLocal("back", { op: "patch", model: "Task", id: tid(1), fields: { status: "common" } });
+    // 25 * 25 >= 5 * 71: OrderFirst in the optimistic view...
+    expect(selection(byStatus("mid")).operator).toBe("OrderFirst");
+    expect(tm.countQuery(byStatus("mid"))).toBe(24);
+    // ...while the fork (confirmed + its own empty layer) still sees c = 15.
+    expect(selection(byStatus("mid"), "fork").operator).toBe("CandidateFirstTopK");
+
+    // Fork tombstones count toward model rows and leave stale postings:
+    // rare c = 3 + 8 fork puts = 11 > 2k; m = 60 + 8 puts + 30 tombstones = 98; 121 < 490.
+    for (let i = 60; i < 68; i++) {
+      for (const e of [tm, tw]) await e.applyLocalToOverlay!("fork", `f${i}`, taskPut(i, "rare"));
+    }
+    for (let i = 2; i < 60 && i < 2 + 30; i++) {
+      for (const e of [tm, tw]) await e.applyLocalToOverlay!("fork", `d${i}`, { op: "delete", model: "Task", id: tid(i) });
+    }
+    expect(selection(byStatus("rare"), "fork").operator).toBe("CandidateFirstTopK");
+    // A small page over a broad fork status: common c = 42 (stale postings of deleted rows included).
+    expect(selection(byStatus("common", 1), "fork").operator).toBe("OrderFirst");
   });
 });

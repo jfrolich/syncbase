@@ -1394,9 +1394,25 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
   }
 
   private queryView(overlay: TsMemLayer): QueryReadView {
+    const layers = [this._confirmed, overlay];
     return {
       schema: this._schema,
       scanModel: (model) => this.scanRangeWithOverlay(overlay, model),
+      planStats: {
+        // Rust `estimate_model_rows`: every layer's rows of `model`, tombstones
+        // and shadowed versions included (the confirmed layer plays the memtable).
+        modelRows: (model) => {
+          let rows = 0;
+          for (const layer of layers) {
+            for (const entry of layer.rows.values()) if (entry.key.model === model) rows++;
+          }
+          return rows;
+        },
+        postingIds: function* (model, indexName, keyValue) {
+          const pk = postingKeyIndex(model, indexName, keyValue);
+          for (const layer of layers) yield* layer.scanPosting(pk) ?? [];
+        },
+      },
     };
   }
 
