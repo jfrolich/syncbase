@@ -204,6 +204,95 @@ public final class SyncbaseClient {
         )
     }
 
+    // MARK: - Declarative Queries
+    //
+    // `specJSON` is a `QuerySpec`; `filterJSON` an optional `SyncFilter`
+    // (`nil` = trusted). Results use the same JSON shapes as the web client.
+    // The `*InOverlay` variants read the named fork overlay `overlay`.
+
+    /// `QueryResult` JSON (`hits`, `hasNext`, optional `total` / `nextCursor`).
+    public func queryJson(specJSON: String, filterJSON: String? = nil) throws -> String {
+        _ = revision
+        return try engine.queryJson(specJson: specJSON, filterJson: filterJSON)
+    }
+
+    public func queryInOverlayJson(
+        overlay: String,
+        specJSON: String,
+        filterJSON: String? = nil
+    ) throws -> String {
+        _ = revision
+        return try engine.queryInOverlayJson(
+            overlay: overlay,
+            specJson: specJSON,
+            filterJson: filterJSON
+        )
+    }
+
+    /// Number of rows matching `spec.filter`.
+    public func countQueryJson(specJSON: String, filterJSON: String? = nil) throws -> UInt64 {
+        _ = revision
+        return try engine.countQueryJson(specJson: specJSON, filterJson: filterJSON)
+    }
+
+    public func countQueryInOverlayJson(
+        overlay: String,
+        specJSON: String,
+        filterJSON: String? = nil
+    ) throws -> UInt64 {
+        _ = revision
+        return try engine.countQueryInOverlayJson(
+            overlay: overlay,
+            specJson: specJSON,
+            filterJson: filterJSON
+        )
+    }
+
+    /// `AggregateResult` JSON for a spec with `aggregate` set.
+    public func aggregateJson(specJSON: String, filterJSON: String? = nil) throws -> String {
+        _ = revision
+        return try engine.aggregateJson(specJson: specJSON, filterJson: filterJSON)
+    }
+
+    public func aggregateInOverlayJson(
+        overlay: String,
+        specJSON: String,
+        filterJSON: String? = nil
+    ) throws -> String {
+        _ = revision
+        return try engine.aggregateInOverlayJson(
+            overlay: overlay,
+            specJson: specJSON,
+            filterJson: filterJSON
+        )
+    }
+
+    /// `ExplainReport` JSON plus a rendered `text`; `analyze` also executes
+    /// the query and reports `actual` counters.
+    public func explainJson(
+        specJSON: String,
+        filterJSON: String? = nil,
+        analyze: Bool = false
+    ) throws -> String {
+        _ = revision
+        return try engine.explainJson(specJson: specJSON, filterJson: filterJSON, analyze: analyze)
+    }
+
+    public func explainInOverlayJson(
+        overlay: String,
+        specJSON: String,
+        filterJSON: String? = nil,
+        analyze: Bool = false
+    ) throws -> String {
+        _ = revision
+        return try engine.explainInOverlayJson(
+            overlay: overlay,
+            specJson: specJSON,
+            filterJson: filterJSON,
+            analyze: analyze
+        )
+    }
+
     // MARK: - Optimistic Mutations
 
     @discardableResult

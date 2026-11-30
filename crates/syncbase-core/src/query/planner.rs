@@ -482,12 +482,40 @@ impl ExplainReport {
     }
 }
 
-/// Compile, normalize, rewrite, and physically plan a `QuerySpec` against `schema`.
+/// Cheap storage statistics that let the planner cost `OrderFirst` against
+/// `CandidateFirstTopK`. Collected from a `ReadView` without reading row data
+/// blocks (see `ReadView::estimate_model_rows` and
+/// `ReadView::estimate_candidate_count`). `PlanFacts::default()` (no facts)
+/// keeps the purely rule-based choice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanFacts {
+    /// Estimated total live rows for `spec.model` (sum of segment data-block row_counts
+    /// whose [min_key, max_key] overlaps `spec.model`, plus memtable + overlay rows for `spec.model`).
+    pub model_rows: Option<usize>,
+    /// Estimated candidate row count for the chosen candidate strategy when index-driven
+    /// (e.g. from posting-list key counts or exact primary ID count; `None` for unfiltered scan).
+    pub estimated_candidates: Option<usize>,
+}
+
+/// Compile, normalize, rewrite, and physically plan a `QuerySpec` against
+/// `schema` without storage statistics (`PlanFacts::default()`).
 pub fn plan_query(
     spec: &QuerySpec,
     schema: &SchemaDescriptor,
     limits: &QueryLimits,
     count_only: bool,
+) -> PhysicalPlan {
+    plan_query_with_facts(spec, schema, limits, count_only, &PlanFacts::default())
+}
+
+/// [`plan_query`] with storage statistics; `facts` only affect the
+/// `OrderFirst` vs `CandidateFirstTopK` choice (see [`order_first_is_cheaper`]).
+pub fn plan_query_with_facts(
+    spec: &QuerySpec,
+    schema: &SchemaDescriptor,
+    limits: &QueryLimits,
+    count_only: bool,
+    facts: &PlanFacts,
 ) -> PhysicalPlan {
     let model_schema = schema.get_model(&spec.model);
     let raw_filter = spec.filter.clone().unwrap_or(FilterExpr::All);
@@ -529,7 +557,7 @@ pub fn plan_query(
 
     // 5. Result selection strategy.
     let (selection, selection_op) =
-        select_result_operator(spec, model_schema, &candidates, &scoring, count_only);
+        select_result_operator(spec, model_schema, &candidates, &scoring, count_only, facts);
 
     let operators = vec![candidate_op, scoring_op, selection_op];
 
@@ -1521,12 +1549,44 @@ fn order_first_rejection(
     }
 }
 
+/// Cost rule between two eligible selections for a limited query, given
+/// `k = offset + limit + 1`. Returns `None` when the rule does not apply
+/// (`OrderFirst` stays, as without facts), else whether `OrderFirst` wins.
+///
+/// The rule applies only when `candidates` is not an unfiltered
+/// `ModelScan { residual: None }`, `facts.estimated_candidates == Some(c)`,
+/// and `facts.model_rows == Some(m)` with `m > 0`:
+///
+/// - `OrderFirst` walks the ordered index until `k` candidates match. With
+///   matches spread uniformly over the `m` ordered entries it expects to
+///   inspect `expected_walk = min(k * m / max(c, 1), m)` entries.
+/// - `CandidateFirstTopK` reads and heap-selects all `c` candidates.
+///
+/// `CandidateFirstTopK` wins when `c <= 2 * k` or `c < expected_walk`,
+/// evaluated exactly (no integer division) as `c * c < k * m` in `u128`;
+/// otherwise `OrderFirst` wins. Mirrored by `packages/client/src/query-engine.ts`.
+pub fn order_first_is_cheaper(
+    candidates: &CandidateStrategy,
+    facts: &PlanFacts,
+    k: usize,
+) -> Option<bool> {
+    if matches!(candidates, CandidateStrategy::ModelScan { residual: None }) {
+        return None;
+    }
+    let c = facts.estimated_candidates?;
+    let m = facts.model_rows.filter(|&m| m > 0)?;
+    let (c, k, m) = (c as u128, k as u128, m as u128);
+    let candidate_first = c <= k * 2 || c * c < k * m;
+    Some(!candidate_first)
+}
+
 fn select_result_operator(
     spec: &QuerySpec,
     model: Option<&ModelSchema>,
     candidates: &CandidateStrategy,
     scoring: &ScoringStrategy,
     count_only: bool,
+    facts: &PlanFacts,
 ) -> (SelectionStrategy, ExplainOperator) {
     if count_only {
         return (
@@ -1593,8 +1653,14 @@ fn select_result_operator(
         // Need `offset + limit + 1` rows so we can accurately compute `has_next`.
         let k = spec.offset.unwrap_or(0).saturating_add(limit).saturating_add(1);
         let rejection = order_first_rejection(spec, model, candidates, scoring);
-        if rejection.is_none() {
+        let cost = order_first_is_cheaper(candidates, facts, k);
+        if rejection.is_none() && cost != Some(false) {
             let primary = &spec.sort[0];
+            let top_k_reason = if cost == Some(true) {
+                "order-first-cheaper"
+            } else {
+                "order-first-early-termination"
+            };
             return (
                 SelectionStrategy::OrderFirst {
                     field: primary.field.clone(),
@@ -1614,7 +1680,7 @@ fn select_result_operator(
                         ExplainAlternative {
                             operator: "CandidateFirstTopK".to_string(),
                             eligible: true,
-                            reason: Some("order-first-early-termination".to_string()),
+                            reason: Some(top_k_reason.to_string()),
                         },
                         ExplainAlternative {
                             operator: "FullSort".to_string(),
@@ -1633,10 +1699,17 @@ fn select_result_operator(
                 operator: "CandidateFirstTopK".to_string(),
                 detail: format!("heap k={k} sort_fields={}", spec.sort.len()),
                 alternatives: vec![
-                    ExplainAlternative {
-                        operator: "OrderFirst".to_string(),
-                        eligible: false,
-                        reason: rejection.map(str::to_string),
+                    match rejection {
+                        Some(reason) => ExplainAlternative {
+                            operator: "OrderFirst".to_string(),
+                            eligible: false,
+                            reason: Some(reason.to_string()),
+                        },
+                        None => ExplainAlternative {
+                            operator: "OrderFirst".to_string(),
+                            eligible: true,
+                            reason: Some("selective-candidates-cheaper".to_string()),
+                        },
                     },
                     ExplainAlternative {
                         operator: "FullSort".to_string(),

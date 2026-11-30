@@ -185,6 +185,47 @@ class SyncbaseClient(
         limit: UInt? = null,
     ): String = engine.searchFullText(model, fieldName, query, limit)
 
+    // --- Declarative Queries ---
+    //
+    // `specJson` is a `QuerySpec`; `filterJson` an optional `SyncFilter`
+    // (`null` = trusted). Results use the same JSON shapes as the web client.
+    // The `*InOverlay` variants read the named fork overlay `overlay`.
+
+    /** `QueryResult` JSON (`hits`, `hasNext`, optional `total` / `nextCursor`). */
+    fun queryJson(specJson: String, filterJson: String? = null): String =
+        engine.queryJson(specJson, filterJson)
+
+    fun queryInOverlayJson(overlay: String, specJson: String, filterJson: String? = null): String =
+        engine.queryInOverlayJson(overlay, specJson, filterJson)
+
+    /** Number of rows matching `spec.filter`. */
+    fun countQueryJson(specJson: String, filterJson: String? = null): ULong =
+        engine.countQueryJson(specJson, filterJson)
+
+    fun countQueryInOverlayJson(overlay: String, specJson: String, filterJson: String? = null): ULong =
+        engine.countQueryInOverlayJson(overlay, specJson, filterJson)
+
+    /** `AggregateResult` JSON for a spec with `aggregate` set. */
+    fun aggregateJson(specJson: String, filterJson: String? = null): String =
+        engine.aggregateJson(specJson, filterJson)
+
+    fun aggregateInOverlayJson(overlay: String, specJson: String, filterJson: String? = null): String =
+        engine.aggregateInOverlayJson(overlay, specJson, filterJson)
+
+    /**
+     * `ExplainReport` JSON plus a rendered `text`; `analyze` also executes the
+     * query and reports `actual` counters.
+     */
+    fun explainJson(specJson: String, filterJson: String? = null, analyze: Boolean = false): String =
+        engine.explainJson(specJson, filterJson, analyze)
+
+    fun explainInOverlayJson(
+        overlay: String,
+        specJson: String,
+        filterJson: String? = null,
+        analyze: Boolean = false,
+    ): String = engine.explainInOverlayJson(overlay, specJson, filterJson, analyze)
+
     suspend fun mutate(opJson: String): String = withContext(Dispatchers.IO) {
         val eventId = "$clientId:${UUID.randomUUID()}"
         val res = engine.applyLocal(eventId, opJson)

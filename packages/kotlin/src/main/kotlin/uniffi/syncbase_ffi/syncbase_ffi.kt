@@ -784,6 +784,22 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -809,13 +825,25 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open(`schemaJson`: RustBuffer.ByValue,`storageDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_in_overlay_json(`ptr`: Pointer,`overlay`: RustBuffer.ByValue,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_json(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_local(`ptr`: Pointer,`clientEventId`: RustBuffer.ByValue,`opJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_server_batch(`ptr`: Pointer,`batchJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_compact_all(`ptr`: Pointer,`tombstoneWatermark`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_in_overlay_json(`ptr`: Pointer,`overlay`: RustBuffer.ByValue,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_json(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_evict_rows(`ptr`: Pointer,`keysJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_in_overlay_json(`ptr`: Pointer,`overlay`: RustBuffer.ByValue,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,`analyze`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_json(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,`analyze`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_flush_l0(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -828,6 +856,10 @@ internal interface UniffiLib : Library {
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_mutations_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_purge_unauthorized_rows(`ptr`: Pointer,`allowedGroups`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_in_overlay_json(`ptr`: Pointer,`overlay`: RustBuffer.ByValue,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_index(`ptr`: Pointer,`model`: RustBuffer.ByValue,`indexName`: RustBuffer.ByValue,`keyValue`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1005,13 +1037,25 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_func_subscription_hash(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_in_overlay_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_json(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_server_batch(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_json(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_evict_rows(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_in_overlay_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0(
     ): Short
@@ -1024,6 +1068,10 @@ internal interface UniffiLib : Library {
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_purge_unauthorized_rows(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_in_overlay_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index(
     ): Short
@@ -1097,6 +1145,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_func_subscription_hash() != 18135.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_in_overlay_json() != 1789.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_json() != 46408.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local() != 55220.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1106,7 +1160,19 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all() != 52160.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json() != 15391.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_json() != 4111.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_evict_rows() != 31129.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_in_overlay_json() != 39127.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json() != 59530.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0() != 45865.toShort()) {
@@ -1125,6 +1191,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_purge_unauthorized_rows() != 51409.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_in_overlay_json() != 63802.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json() != 33095.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index() != 29904.toShort()) {
@@ -1543,6 +1615,17 @@ private class JavaLangRefCleanable(
 public interface SyncbaseNativeEngineInterface {
     
     /**
+     * Grouped aggregate over the named fork overlay.
+     */
+    fun `aggregateInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String
+    
+    /**
+     * Grouped aggregate (`QuerySpec.aggregate`) over the optimistic view:
+     * JSON `AggregateResult`.
+     */
+    fun `aggregateJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String
+    
+    /**
      * Apply an optimistic local `MutationOp`. Returns `{"pending", "affected"}`.
      */
     fun `applyLocal`(`clientEventId`: kotlin.String, `opJson`: kotlin.String): kotlin.String
@@ -1558,9 +1641,30 @@ public interface SyncbaseNativeEngineInterface {
     fun `compactAll`(`tombstoneWatermark`: kotlin.ULong): kotlin.String?
     
     /**
+     * Number of rows matching `spec.filter` in the named fork overlay.
+     */
+    fun `countQueryInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.ULong
+    
+    /**
+     * Number of rows matching `spec.filter` over the optimistic view.
+     */
+    fun `countQueryJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.ULong
+    
+    /**
      * Durably evict `RowKey[]` from every layer. Returns `AffectedRow[]`.
      */
     fun `evictRows`(`keysJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `EXPLAIN` / `EXPLAIN ANALYZE` over the named fork overlay.
+     */
+    fun `explainInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?, `analyze`: kotlin.Boolean): kotlin.String
+    
+    /**
+     * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
+     * view: JSON `ExplainReport` plus a rendered `text` field.
+     */
+    fun `explainJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?, `analyze`: kotlin.Boolean): kotlin.String
     
     /**
      * Flush the confirmed memtable to an L0 segment. Returns `SegmentMeta`.
@@ -1592,6 +1696,18 @@ public interface SyncbaseNativeEngineInterface {
      * Evict rows outside `allowed_groups`. Returns `AffectedRow[]`.
      */
     fun `purgeUnauthorizedRows`(`allowedGroups`: List<kotlin.String>): kotlin.String
+    
+    /**
+     * Declarative query over the named fork overlay `overlay`.
+     */
+    fun `queryInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String
+    
+    /**
+     * Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
+     * `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+     * `filter_json` is an optional `SyncFilter` (`None` = trusted).
+     */
+    fun `queryJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String
     
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
@@ -1715,6 +1831,39 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
+     * Grouped aggregate over the named fork overlay.
+     */
+    @Throws(FfiException::class)override fun `aggregateInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_in_overlay_json(
+        it, FfiConverterString.lower(`overlay`),FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Grouped aggregate (`QuerySpec.aggregate`) over the optimistic view:
+     * JSON `AggregateResult`.
+     */
+    @Throws(FfiException::class)override fun `aggregateJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_json(
+        it, FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Apply an optimistic local `MutationOp`. Returns `{"pending", "affected"}`.
      */
     @Throws(FfiException::class)override fun `applyLocal`(`clientEventId`: kotlin.String, `opJson`: kotlin.String): kotlin.String {
@@ -1763,6 +1912,38 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
+     * Number of rows matching `spec.filter` in the named fork overlay.
+     */
+    @Throws(FfiException::class)override fun `countQueryInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_in_overlay_json(
+        it, FfiConverterString.lower(`overlay`),FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Number of rows matching `spec.filter` over the optimistic view.
+     */
+    @Throws(FfiException::class)override fun `countQueryJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_json(
+        it, FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Durably evict `RowKey[]` from every layer. Returns `AffectedRow[]`.
      */
     @Throws(FfiException::class)override fun `evictRows`(`keysJson`: kotlin.String): kotlin.String {
@@ -1771,6 +1952,39 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_evict_rows(
         it, FfiConverterString.lower(`keysJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `EXPLAIN` / `EXPLAIN ANALYZE` over the named fork overlay.
+     */
+    @Throws(FfiException::class)override fun `explainInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?, `analyze`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_in_overlay_json(
+        it, FfiConverterString.lower(`overlay`),FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),FfiConverterBoolean.lower(`analyze`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
+     * view: JSON `ExplainReport` plus a rendered `text` field.
+     */
+    @Throws(FfiException::class)override fun `explainJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?, `analyze`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_json(
+        it, FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),FfiConverterBoolean.lower(`analyze`),_status)
 }
     }
     )
@@ -1867,6 +2081,40 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_purge_unauthorized_rows(
         it, FfiConverterSequenceString.lower(`allowedGroups`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Declarative query over the named fork overlay `overlay`.
+     */
+    @Throws(FfiException::class)override fun `queryInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_in_overlay_json(
+        it, FfiConverterString.lower(`overlay`),FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
+     * `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+     * `filter_json` is an optional `SyncFilter` (`None` = trusted).
+     */
+    @Throws(FfiException::class)override fun `queryJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json(
+        it, FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),_status)
 }
     }
     )

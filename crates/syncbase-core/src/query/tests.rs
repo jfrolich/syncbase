@@ -758,7 +758,10 @@ mod differential {
     };
     use crate::query::docset::DocSet;
     use crate::query::exec::{eval_filter_in, execute_query_planned, fold_aggregate};
-    use crate::query::planner::{plan_query, CandidateStrategy, SelectionStrategy};
+    use crate::query::planner::{
+        order_first_is_cheaper, plan_query, plan_query_with_facts, CandidateStrategy, PlanFacts,
+        SelectionStrategy,
+    };
     use crate::schema::{
         FieldSchema, FieldType, IndexSchema, ModelSchema, SchemaDescriptor, ORDERED_INDEX_PREFIX,
     };
@@ -2107,5 +2110,270 @@ mod differential {
             .format_text()
             .contains("OrderFirst rejected(nulls-first-unindexed)"));
         check_query(&view, &nulls_first).unwrap();
+    }
+
+    // ---- cost-based OrderFirst vs CandidateFirstTopK ---------------------------
+
+    /// `total` tasks: the first `rare` (by id) are on team `rare`, the rest on
+    /// `eng`, with ranks shuffled so rank order is unrelated to id order. Rows
+    /// are spread over two flushed segments, the memtable, and the optimistic
+    /// overlay (which moves one `eng` row onto `rare` and deletes another).
+    fn engine_with_rare_team(total: usize, rare: usize) -> Engine {
+        let mut engine =
+            SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new())
+                .unwrap();
+        let put = |i: usize| {
+            let team = if i < rare { "rare" } else { "eng" };
+            let mut op = task(i, team, Value::I64(((i * 37) % total) as i64), "2026-08-20");
+            if let MutationOp::Put { fields, .. } = &mut op {
+                fields.insert("done".into(), Value::Bool(i.is_multiple_of(3)));
+            }
+            op
+        };
+        let mut seq = 0;
+        let chunks = [0..total * 2 / 5, total * 2 / 5..total * 4 / 5, total * 4 / 5..total];
+        for (n, chunk) in chunks.into_iter().enumerate() {
+            let events = chunk
+                .map(|i| {
+                    seq += 1;
+                    CommittedEvent::new(seq, None, put(i))
+                })
+                .collect();
+            engine
+                .apply_server_batch(&ServerBatch {
+                    events,
+                    rejected: vec![],
+                    head_seq: seq,
+                })
+                .unwrap();
+            if n < 2 {
+                engine.flush_l0().unwrap();
+            }
+        }
+        let mut patch = BTreeMap::new();
+        patch.insert("team".into(), Value::String("rare".into()));
+        engine
+            .apply_local(
+                "move",
+                MutationOp::Patch {
+                    model: MODEL.into(),
+                    id: format!("task-{:04}", total - 1),
+                    fields: patch,
+                    sync_groups: None,
+                },
+            )
+            .unwrap();
+        engine
+            .apply_local(
+                "del",
+                MutationOp::Delete {
+                    model: MODEL.into(),
+                    id: format!("task-{:04}", total - 2),
+                    sync_groups: None,
+                },
+            )
+            .unwrap();
+        engine
+    }
+
+    fn team_spec(team: &str, limit: usize) -> QuerySpec {
+        QuerySpec::new(MODEL)
+            .with_filter(FilterExpr::eq("team", Value::String(team.into())))
+            .with_sort(vec![SortField::asc("rank")])
+            .with_limit(limit)
+    }
+
+    #[test]
+    fn order_first_cost_rule_formula() {
+        let index = CandidateStrategy::IndexAccess {
+            probe: Box::new(crate::query::planner::IndexProbe {
+                index_name: "team".into(),
+                kind: crate::query::planner::ProbeKind::AnyKey(vec!["x".into()]),
+                verify: FilterExpr::All,
+            }),
+            residual: None,
+        };
+        let facts = |c: Option<usize>, m: Option<usize>| PlanFacts {
+            model_rows: m,
+            estimated_candidates: c,
+        };
+        // No facts / unfiltered scan / empty model: rule does not apply.
+        assert_eq!(order_first_is_cheaper(&index, &PlanFacts::default(), 6), None);
+        assert_eq!(order_first_is_cheaper(&index, &facts(None, Some(500)), 6), None);
+        assert_eq!(order_first_is_cheaper(&index, &facts(Some(5), None), 6), None);
+        assert_eq!(order_first_is_cheaper(&index, &facts(Some(5), Some(0)), 6), None);
+        let scan = CandidateStrategy::ModelScan { residual: None };
+        assert_eq!(order_first_is_cheaper(&scan, &facts(Some(5), Some(500)), 6), None);
+        // c <= 2k always prefers the heap.
+        assert_eq!(order_first_is_cheaper(&index, &facts(Some(12), Some(13)), 6), Some(false));
+        assert_eq!(order_first_is_cheaper(&index, &facts(Some(13), Some(13)), 6), Some(true));
+        // c * c < k * m (k = 6, m = 500 -> k * m = 3000; 54^2 = 2916, 55^2 = 3025).
+        assert_eq!(order_first_is_cheaper(&index, &facts(Some(54), Some(500)), 6), Some(false));
+        assert_eq!(order_first_is_cheaper(&index, &facts(Some(55), Some(500)), 6), Some(true));
+        assert_eq!(order_first_is_cheaper(&index, &facts(Some(400), Some(500)), 6), Some(true));
+        // u128 arithmetic: no overflow at usize::MAX.
+        assert_eq!(
+            order_first_is_cheaper(&index, &facts(Some(usize::MAX), Some(usize::MAX)), 6),
+            Some(true)
+        );
+        assert_eq!(
+            order_first_is_cheaper(&index, &facts(Some(usize::MAX / 4), Some(usize::MAX)), usize::MAX / 2),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn selective_index_filter_picks_candidate_first_top_k() {
+        let engine = engine_with_rare_team(500, 4);
+        let view = engine.view();
+        let limits = QueryLimits::default();
+        let spec = team_spec("rare", 10);
+
+        // Facts come from footers, memtable/overlay counts and posting lists:
+        // 400 segment rows + 100 memtable rows + 2 optimistic overlay rows
+        // (the patched row and the tombstone are both counted).
+        assert_eq!(view.estimate_model_rows(MODEL), 500 + 2);
+        let plan = plan_query(&spec, view.schema(), &limits, false);
+        assert!(matches!(plan.selection, SelectionStrategy::OrderFirst { .. }));
+        // 4 committed rare rows + the overlay row moved onto `rare`.
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(5)
+        );
+        let costed = plan_query_with_facts(
+            &spec,
+            view.schema(),
+            &limits,
+            false,
+            &PlanFacts {
+                model_rows: Some(500),
+                estimated_candidates: Some(5),
+            },
+        );
+        assert_eq!(costed.selection, SelectionStrategy::CandidateFirstTopK { k: 11 });
+
+        let report = view.explain(&spec, None, true).unwrap();
+        assert_eq!(
+            report.selected_plan,
+            "IndexAccess(team keys=1) -> CandidateFirstTopK(k=11)"
+        );
+        let text = report.format_text();
+        assert!(
+            text.contains("OrderFirst not-selected(selective-candidates-cheaper)"),
+            "{text}"
+        );
+        assert!(text.contains("FullSort not-selected(top-k-heap-cheaper)"), "{text}");
+        let act = report.actual.unwrap();
+        assert_eq!(act.rows_returned, 5);
+        assert_eq!(act.posting_blocks_read, 0, "{act:?}");
+        check_query(&view, &spec).unwrap();
+        let ids: Vec<String> = view.query(&spec, None).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(ids.len(), 5);
+        assert!(ids.contains(&"task-0499".to_string()));
+
+        // A staged conjunction is costed by its smallest stage.
+        let staged = QuerySpec::new(MODEL)
+            .with_filter(FilterExpr::and(vec![
+                FilterExpr::eq("team", Value::String("rare".into())),
+                FilterExpr::eq("done", Value::Bool(false)),
+            ]))
+            .with_sort(vec![SortField::asc("rank")])
+            .with_limit(2);
+        let plan = plan_query(&staged, view.schema(), &limits, false);
+        assert!(matches!(plan.candidates, CandidateStrategy::StagedConjunction { .. }));
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(5)
+        );
+        let report = view.explain(&staged, None, false).unwrap();
+        assert!(report.selected_plan.ends_with("CandidateFirstTopK(k=3)"), "{}", report.selected_plan);
+        check_query(&view, &staged).unwrap();
+
+        // Named fork overlays (cloned from the optimistic one, which they
+        // replace in their view) are counted too.
+        let mut engine = engine;
+        engine.create_overlay("fork", true).unwrap();
+        let mut op = task(9000, "rare", Value::I64(-1), "2026-08-20");
+        if let MutationOp::Put { id, .. } = &mut op {
+            *id = "fork-1".into();
+        }
+        engine.apply_local_to_overlay("fork", "fork-1", op).unwrap();
+        let forked = engine.overlay_view("fork").unwrap();
+        assert_eq!(forked.estimate_model_rows(MODEL), 500 + 3);
+        let plan = plan_query(&spec, forked.schema(), &limits, false);
+        assert_eq!(
+            forked.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(6)
+        );
+        let report = forked.explain(&spec, None, false).unwrap();
+        assert!(report.selected_plan.ends_with("CandidateFirstTopK(k=11)"));
+        let res = forked.query(&spec, None).unwrap();
+        assert_eq!(res.hits[0].id, "fork-1");
+        assert_eq!(res.hits.len(), 6);
+        check_query(&forked, &spec).unwrap();
+    }
+
+    #[test]
+    fn broad_index_filter_keeps_order_first() {
+        let engine = engine_with_rare_team(500, 400);
+        let view = engine.view();
+        let spec = team_spec("rare", 5);
+        let plan = plan_query(&spec, view.schema(), &QueryLimits::default(), false);
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(401)
+        );
+        let report = view.explain(&spec, None, true).unwrap();
+        assert_eq!(
+            report.selected_plan,
+            "IndexAccess(team keys=1) -> OrderFirst(rank Asc)"
+        );
+        let text = report.format_text();
+        assert!(
+            text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("FullSort not-selected(order-first-early-termination)"),
+            "{text}"
+        );
+        let act = report.actual.unwrap();
+        assert!(!act.order_first_fallback);
+        assert!(act.candidates_examined < 50, "{act:?}");
+        check_query(&view, &spec).unwrap();
+
+        // Just across the c * c < k * m boundary (k = 6, m = 502 -> 3012):
+        // 54 candidates (2916) pick the heap, 55 (3025) keep OrderFirst.
+        for (rare, want_top_k) in [(53, true), (54, false)] {
+            let engine = engine_with_rare_team(500, rare);
+            let view = engine.view();
+            let report = view.explain(&spec, None, false).unwrap();
+            assert_eq!(
+                report.selected_plan.ends_with("CandidateFirstTopK(k=6)"),
+                want_top_k,
+                "rare={rare}: {}",
+                report.selected_plan
+            );
+            check_query(&view, &spec).unwrap();
+        }
+
+        // Unfiltered and non-index-driven queries never consult facts.
+        for spec in [
+            QuerySpec::new(MODEL)
+                .with_sort(vec![SortField::asc("rank")])
+                .with_limit(5),
+            QuerySpec::new(MODEL)
+                .with_filter(FilterExpr::eq("weight", Value::I64(1)))
+                .with_sort(vec![SortField::asc("rank")])
+                .with_limit(5),
+        ] {
+            let text = view.explain(&spec, None, false).unwrap().format_text();
+            assert!(text.contains("OrderFirst(rank Asc)"), "{text}");
+            assert!(
+                text.contains("CandidateFirstTopK not-selected(order-first-early-termination)"),
+                "{text}"
+            );
+            check_query(&view, &spec).unwrap();
+        }
     }
 }

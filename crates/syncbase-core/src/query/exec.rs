@@ -15,8 +15,8 @@ use crate::query::canonical::{
     format_iso8601_utc_ms, value_as_f64, value_as_timestamp_ms, values_equal,
 };
 use crate::query::planner::{
-    describe_physical_plan, plan_query, CandidateStrategy, ExecutionStats, ExplainReport,
-    IndexProbe, KeyRange, PhysicalPlan, ProbeKind, ScoringStrategy, SelectionStrategy,
+    describe_physical_plan, plan_query, plan_query_with_facts, CandidateStrategy, ExecutionStats,
+    ExplainReport, IndexProbe, KeyRange, PhysicalPlan, PlanFacts, ProbeKind, ScoringStrategy, SelectionStrategy,
 };
 use crate::schema::{ordered_index_name, tokenize_full_text, ModelSchema, ORDERED_INDEX_PREFIX};
 use crate::segment::PostingKey;
@@ -147,7 +147,7 @@ pub fn explain_query<O: ObjectStore>(
 ) -> Result<ExplainReport> {
     spec.validate(limits)?;
     ensure_model_exists(view, &spec.model)?;
-    let plan = plan_query(spec, view.schema(), limits, count_only);
+    let plan = plan_query_for_view(view, spec, limits, count_only)?;
 
     let actual = if analyze {
         if count_only {
@@ -219,8 +219,34 @@ fn execute_query_internal<O: ObjectStore>(
         }
     }
 
-    let plan = plan_query(spec, view.schema(), limits, false);
+    let plan = plan_query_for_view(view, spec, limits, false)?;
     execute_query_planned(view, spec, &plan, sync_filter)
+}
+
+/// Plan `spec`, costing `OrderFirst` against `CandidateFirstTopK` with
+/// [`PlanFacts`] from `view` when it matters. Facts (posting-list sizes and
+/// footer row counts, never data blocks) are only gathered when the
+/// fact-free plan picks `OrderFirst` over an index-driven candidate set.
+fn plan_query_for_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec: &QuerySpec,
+    limits: &QueryLimits,
+    count_only: bool,
+) -> Result<PhysicalPlan> {
+    let plan = plan_query(spec, view.schema(), limits, count_only);
+    if !matches!(plan.selection, SelectionStrategy::OrderFirst { .. })
+        || matches!(plan.candidates, CandidateStrategy::ModelScan { residual: None })
+    {
+        return Ok(plan);
+    }
+    let Some(estimated) = view.estimate_candidate_count(&spec.model, &plan.candidates)? else {
+        return Ok(plan);
+    };
+    let facts = PlanFacts {
+        model_rows: Some(view.estimate_model_rows(&spec.model)),
+        estimated_candidates: Some(estimated),
+    };
+    Ok(plan_query_with_facts(spec, view.schema(), limits, count_only, &facts))
 }
 
 /// Execute a validated hit query under an explicit `plan` (tests use this to

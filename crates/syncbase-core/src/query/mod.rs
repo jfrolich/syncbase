@@ -46,7 +46,7 @@ pub use exec::{
     query_binding_hash, AggregateResult, AggregateRow, QueryHit, QueryResult,
 };
 pub use planner::{
-    describe_physical_plan, plan_query, CandidateStrategy, ExecutionStats, ExplainAlternative,
-    ExplainOperator, ExplainReport, IndexProbe, KeyRange, PhysicalPlan, PlannerOutcome,
-    PlannerStats, ProbeKind, RewriteStep, ScoringStrategy, SelectionStrategy, SetExpr,
+    describe_physical_plan, order_first_is_cheaper, plan_query, plan_query_with_facts,
+    CandidateStrategy, ExecutionStats, ExplainAlternative, ExplainOperator, ExplainReport,
+    IndexProbe, KeyRange, PhysicalPlan, PlanFacts, PlannerOutcome, PlannerStats, ProbeKind, RewriteStep, ScoringStrategy, SelectionStrategy, SetExpr,
 };
