@@ -21,6 +21,8 @@ import {
   buildSchemaDescriptor,
   decodeWire,
   field,
+  mergeRowStates,
+  isRowDeleted,
   model,
   SYNCBASE_BINARY_MIME,
 } from "@syncbase/client";
@@ -28,12 +30,16 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   EdgeSegmentReader,
   MemoryR2Bucket,
+  PartitionedEdgeSegmentReader,
+  PartitionedWorkspaceSequencer,
   type SqlStorageLike,
   WorkspaceSequencer,
+  aggregateSegmentsDeclarative,
   createSyncbaseWorker,
   createWasmSegmentCodec,
   querySegmentsDeclarative,
   syncFilterJson,
+  syncGroupPartitionResolver,
 } from "../src/index.ts";
 
 function createMemorySql(): SqlStorageLike {
@@ -865,5 +871,536 @@ describe("on-read migration, HTTP 426, and HTTP 400", () => {
       expect({ path, body, status: res.status }).toEqual({ path, body, status: 400 });
       expect(res.body.error).toMatch(pattern);
     }
+  });
+});
+
+/**
+ * Partitioned workspace (`syncGroupPartitionResolver`): `team:eng` (busy) and
+ * `team:design` (quiet) each run their own Sequencer, seq counter, and R2
+ * prefix. Every op is mirrored into a single-sequencer oracle workspace, so the
+ * partitioned endpoints must return exactly what the unpartitioned ones do.
+ */
+const PWS = "ws-query-partitioned";
+const EMPTY_PARTITION = "team:archive";
+
+async function seedPartitionedWorkspace() {
+  const r2 = new MemoryR2Bucket();
+  const codec = createWasmSegmentCodec(wasm, { blockSize: 512 });
+  const parts = new Map<string, WorkspaceSequencer>();
+  const resolver = syncGroupPartitionResolver();
+  const sharded = new PartitionedWorkspaceSequencer({
+    workspaceId: PWS,
+    resolver,
+    getPartition: (pid) => {
+      let s = parts.get(pid);
+      if (!s) {
+        s = new WorkspaceSequencer({
+          workspaceId: PWS,
+          partitionId: pid,
+          schema: SCHEMA,
+          sql: createMemorySql(),
+          r2,
+          wasm,
+          segmentCodec: codec,
+          flushThresholdEvents: 100_000,
+        });
+        parts.set(pid, s);
+      }
+      return s;
+    },
+  });
+  const oracleSeq = new WorkspaceSequencer({
+    workspaceId: WS,
+    schema: SCHEMA,
+    sql: createMemorySql(),
+    r2: new MemoryR2Bucket(),
+    wasm,
+    segmentCodec: codec,
+  });
+  let n = 0;
+  const commit = async (ops: MutationOp[], groups = USERS.admin!, mirror = true) => {
+    const mutations = ops.map((op) => ({ localSeq: ++n, clientEventId: `pc${n}`, op }));
+    const batch = await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations });
+    expect(batch.rejected).toEqual([]);
+    if (!mirror) return;
+    const oracleBatch = await oracleSeq.commitBatch({ userId: "admin", syncGroups: groups, mutations });
+    expect(oracleBatch.rejected).toEqual([]);
+  };
+  const flush = async () => {
+    await sharded.flushAllL0ToR2();
+    await oracleSeq.flushL0ToR2();
+  };
+  const makeWorker = (
+    getSequencer: () => { readHotRows: WorkspaceSequencer["readHotRows"] } & Record<string, unknown>,
+    options?: { partitioned?: boolean; r2Only?: boolean; r2?: MemoryR2Bucket },
+  ) =>
+    createSyncbaseWorker({
+      schema: SCHEMA,
+      segmentCodec: codec,
+      hotReadSource: options?.r2Only ? "r2-only" : undefined,
+      authenticate: async (req) => {
+        const user = req.headers.get("x-user") ?? "admin";
+        const groups = USERS[user];
+        return groups
+          ? { workspaceId: options?.partitioned ? PWS : WS, userId: user, syncGroups: groups }
+          : null;
+      },
+      getR2: () => options?.r2 ?? r2,
+      getSequencer: getSequencer as never,
+      ...(options?.partitioned
+        ? {
+            resolvePartitions: (auth: { syncGroups: string[] }) => [
+              ...resolver.partitionsForUser(auth.syncGroups),
+              EMPTY_PARTITION,
+            ],
+          }
+        : {}),
+      upgradeToFanout: async () => new Response("ws"),
+    });
+
+  const worker = makeWorker(() => sharded as never, { partitioned: true });
+  const r2OnlyWorker = makeWorker(() => sharded as never, { partitioned: true, r2Only: true });
+  const partReader = new PartitionedEdgeSegmentReader(r2, codec);
+  const r2Heads = async () => ({
+    "team:eng": (await partReader.readManifest(PWS, "team:eng"))?.headSeq ?? 0,
+    "team:design": (await partReader.readManifest(PWS, "team:design"))?.headSeq ?? 0,
+    [EMPTY_PARTITION]: 0,
+  });
+  return { r2, codec, sharded, parts, oracleSeq, commit, flush, makeWorker, worker, r2OnlyWorker, partReader, r2Heads };
+}
+
+type PartitionedSeed = Awaited<ReturnType<typeof seedPartitionedWorkspace>>;
+
+/** Rows 0..39 flushed in two R2 generations per partition, plus hot writes on both partitions. */
+async function seedPartitionedIssues(): Promise<PartitionedSeed & { oracle: Worker }> {
+  const seed = await seedPartitionedWorkspace();
+  const { commit, flush } = seed;
+  await commit(Array.from({ length: 20 }, (_, i) => put(i)));
+  await flush();
+  // Busy eng partition: 25 extra writes on iss-000.
+  await commit(Array.from({ length: 25 }, (_, k) => ({ op: "patch", model: "Issue", id: id(0), fields: { estimate: k } }) as MutationOp));
+  await commit(Array.from({ length: 20 }, (_, i) => put(i + 20)));
+  await flush();
+  // Unflushed hot writes on both partitions (tombstones included).
+  await commit([
+    { op: "patch", model: "Issue", id: id(2), fields: { title: "hot patched rust storage", priority: 9 } },
+    { op: "delete", model: "Issue", id: id(4) },
+    put(50, { ...issueFields(50), title: "hot eng rust newcomer", priority: 8 }),
+    put(60, { ...issueFields(60), teamId: "", title: "public rust roadmap" }),
+  ], ["team:eng"]);
+  await commit([
+    { op: "patch", model: "Issue", id: id(1), fields: { priority: 9, title: "hot design rust secret" }, syncGroups: ["team:design"] },
+    { op: "delete", model: "Issue", id: id(3), syncGroups: ["team:design"] },
+    put(51, { ...issueFields(51), title: "hot design rust newcomer", priority: 8 }),
+  ], ["team:design"]);
+  const oracle = seed.makeWorker(() => seed.oracleSeq as never);
+  return { ...seed, oracle };
+}
+
+const stripSeqs = <T extends { headSeq?: number; partitionSeqs?: unknown }>(r: T) => {
+  const { headSeq: _h, partitionSeqs: _p, ...rest } = r;
+  return rest;
+};
+/** Logical query result: hit rows carry per-partition seqs, which differ from the oracle's. */
+const logical = (r: QueryResult) => ({
+  hits: r.hits.map((h) => ({ id: h.id, fields: h.fields, score: h.score })),
+  nextCursor: r.nextCursor,
+  hasNext: r.hasNext,
+  total: r.total,
+});
+
+describe("partitioned workspaces (resolvePartitions): query / aggregate / explain pushdown", () => {
+  test("query + keyset pagination across partitions equals the single-sequencer oracle; partitionSeqs reported", async () => {
+    const { worker, oracle, r2Heads, parts, r2 } = await seedPartitionedIssues();
+    expect(r2.keys()).toContain(`workspaces/${PWS}/partitions/team%3Aeng/manifest.json`);
+    expect(r2.keys()).toContain(`workspaces/${PWS}/partitions/team%3Adesign/manifest.json`);
+    expect(r2.keys().some((k) => k.includes("team%3Aarchive"))).toBe(false);
+    const heads = await r2Heads();
+    expect(heads["team:eng"]).toBeGreaterThan(heads["team:design"]);
+
+    const res = await post<QueryResult & { headSeq: number; partitionSeqs: Record<string, number> }>(
+      worker, "/sync/query", { spec: { model: "Issue", includeTotal: true } },
+    );
+    expect(res.status).toBe(200);
+    // 40 flushed + 3 hot puts - 2 hot deletes.
+    expect(res.body.total).toBe(41);
+    expect(new Set(ids(res.body)).size).toBe(41);
+    expect(res.body.partitionSeqs).toEqual(heads);
+    const hotHead = Math.max(parts.get("team:eng")!.manifest.headSeq, parts.get("team:design")!.manifest.headSeq);
+    expect(res.body.headSeq).toBe(hotHead);
+    expect(res.body.headSeq).toBeGreaterThan(heads["team:eng"]);
+
+    const byId = await query(worker, { model: "Issue", filter: { type: "in", field: "_id", values: [id(1), id(2), id(3), id(4), id(51)] } });
+    expect(ids(byId)).toEqual([id(1), id(2), id(51)]);
+    expect(byId.hits[0]!.fields).toMatchObject({ priority: 9, title: "hot design rust secret", teamId: "design" });
+    expect(byId.hits[1]!.fields).toMatchObject({ priority: 9, title: "hot patched rust storage", teamId: "eng" });
+    expect(byId.hits.find((h) => h.id === id(0))).toBeUndefined();
+    const busy = await query(worker, { model: "Issue", filter: { type: "eq", field: "_id", value: id(0) } });
+    expect(busy.hits[0]!.fields.estimate).toBe(24);
+
+    const orderFirst: QuerySpec = { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 4 };
+    expect((await explain(worker, orderFirst, false)).selectedPlan).toContain("OrderFirst(priority Desc)");
+    const shapes: QuerySpec[] = [
+      orderFirst,
+      { model: "Issue", sort: [{ field: "estimate", direction: "desc" }], limit: 3 },
+      { model: "Issue", filter: { type: "text", field: "title", query: "rust" }, sort: [{ field: "_score", direction: "desc" }], limit: 3 },
+      { model: "Issue", filter: { type: "and", clauses: [{ type: "eq", field: "teamId", value: "eng" }, { type: "eq", field: "status", value: "todo" }] } },
+      { model: "Issue", filter: { type: "range", field: "priority", gte: 1, lt: 9 }, sort: [{ field: "priority", direction: "desc" }, { field: "_id" }], limit: 5 },
+      { model: "Issue", filter: { type: "prefix", field: "createdAt", prefix: "2026-02" }, select: ["_id", "priority"], limit: 6 },
+      { model: "Issue", filter: { type: "ne", field: "status", value: "done" }, sort: [{ field: "createdAt" }], limit: 7, includeTotal: true },
+    ];
+    for (const user of ["admin", "eng"]) {
+      for (const shape of shapes) {
+        const got = logical(await query(worker, shape, user));
+        const want = logical(await query(oracle, shape, user));
+        expect(got).toEqual(want);
+        // Keyset pages walk rows from both partitions in one global order; cursors are interchangeable.
+        const full = await query(oracle, { ...shape, limit: null }, user);
+        expect(await walk((s) => query(worker, s, user), shape)).toEqual(ids(full));
+        let flip = 0;
+        expect(await walk((s) => query(++flip % 2 ? worker : oracle, s, user), shape)).toEqual(ids(full));
+      }
+    }
+    // Pages really mix partitions.
+    const page = await query(worker, orderFirst);
+    expect(new Set(page.hits.map((h) => h.fields.teamId))).toEqual(new Set(["eng", "design"]));
+  });
+
+  test("aggregate rollups combine every partition exactly", async () => {
+    const { worker, oracle, r2Heads } = await seedPartitionedIssues();
+    const heads = await r2Heads();
+    const total = await post<AggregateResult & { partitionSeqs: Record<string, number> }>(
+      worker, "/sync/aggregate", { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }, { name: "s", kind: "sum", field: "priority" }] } },
+    );
+    expect(total.status).toBe(200);
+    expect(total.body.partitionSeqs).toEqual(heads);
+    const allRows = await query(oracle, { model: "Issue" });
+    const expectedSum = allRows.hits.reduce((s, h) => s + (h.fields.priority as number), 0);
+    expect(total.body.groups).toEqual([{ columns: { n: 41, s: expectedSum } }]);
+
+    const specs: AggregateSpec[] = [
+      {
+        groups: [{ name: "team", field: "teamId", form: "value" }],
+        measures: [
+          { name: "n", kind: "countAll" },
+          { name: "sumPri", kind: "sum", field: "priority" },
+          { name: "avgEst", kind: "avg", field: "estimate" },
+          { name: "minPri", kind: "min", field: "priority" },
+          { name: "maxPri", kind: "max", field: "priority" },
+        ],
+      },
+      { groups: [{ name: "status", field: "status", form: "value" }], measures: [{ name: "n", kind: "countAll" }], orderBy: [{ field: "n", direction: "desc" }, { field: "status" }] },
+      { groups: [{ name: "tag", field: "tags", form: "expand" }], measures: [{ name: "n", kind: "countAll" }] },
+      { groups: [{ name: "m", field: "createdAt", form: "bucket", bucket: "month" }], measures: [{ name: "n", kind: "countAll" }, { name: "s", kind: "sum", field: "estimate" }] },
+      { groups: [{ name: "d", field: "createdAt", form: "bucket", bucket: "day" }], measures: [{ name: "n", kind: "countAll" }], having: { type: "range", field: "n", gte: 2 }, orderBy: [{ field: "n", direction: "desc" }, { field: "d" }], limit: 3 },
+    ];
+    for (const user of ["admin", "eng"]) {
+      for (const agg of specs) {
+        const spec: QuerySpec = { model: "Issue", aggregate: agg };
+        expect(stripSeqs(await aggregate(worker, spec, user))).toEqual(stripSeqs(await aggregate(oracle, spec, user)));
+      }
+    }
+    const byTeam = await aggregate(worker, { model: "Issue", aggregate: specs[0]! });
+    expect(byTeam.groups.map((g) => [g.columns.team, g.columns.n])).toEqual([["", 1], ["design", 20], ["eng", 20]]);
+  });
+
+  test("explain analyze reports partitionSeqs and exact counts across partitions", async () => {
+    const { worker, oracle, r2Heads } = await seedPartitionedIssues();
+    const heads = await r2Heads();
+    const specs: QuerySpec[] = [
+      { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 3 },
+      { model: "Issue", filter: { type: "eq", field: "status", value: "todo" } },
+      { model: "Issue", filter: { type: "text", field: "title", query: "rust cache" } },
+    ];
+    for (const spec of specs) {
+      const dry = await post<ExplainReport & { partitionSeqs: Record<string, number> }>(worker, "/sync/explain", { spec });
+      expect(dry.status).toBe(200);
+      expect(dry.body.analyzed).toBe(false);
+      expect(dry.body.partitionSeqs).toEqual(heads);
+      const want = await explain(oracle, spec, false);
+      expect(dry.body.selectedPlan).toBe(want.selectedPlan);
+
+      const analyzed = await post<ExplainReport & { partitionSeqs: Record<string, number> }>(worker, "/sync/explain", { spec, analyze: true });
+      expect(analyzed.body.analyzed).toBe(true);
+      expect(analyzed.body.partitionSeqs).toEqual(heads);
+      // 2 segments per partition; the empty partition contributes none.
+      expect(analyzed.body.actual!.segmentsConsulted).toBe(4);
+      const rows = await query(oracle, { ...spec, limit: spec.limit ?? null });
+      expect(analyzed.body.actual!.rowsReturned).toBe(rows.hits.length);
+      const oracleAnalyzed = await explain(oracle, spec, true);
+      expect(analyzed.body.actual!.rowsMatched).toBe(oracleAnalyzed.actual!.rowsMatched);
+    }
+  });
+
+  test("team:eng user over a partitioned workspace never sees, counts, or explains team:design rows", async () => {
+    const { worker, r2Heads, r2, sharded, codec } = await seedPartitionedIssues();
+    const engAll = await post<QueryResult & { partitionSeqs: Record<string, number> }>(
+      worker, "/sync/query", { model: "Issue", includeTotal: true }, { user: "eng" },
+    );
+    // eng user resolves only its own partition (+ the empty one).
+    const heads = await r2Heads();
+    expect(engAll.body.partitionSeqs).toEqual({ "team:eng": heads["team:eng"], [EMPTY_PARTITION]: 0 });
+    // 20 eng rows - 1 hot delete + hot eng put + public row.
+    expect(engAll.body.total).toBe(21);
+    expect(engAll.body.hits.every((h) => h.fields.teamId === "eng" || h.fields.teamId === "")).toBe(true);
+    const secret = await query(worker, { model: "Issue", filter: { type: "text", field: "title", query: "secret" } }, "eng");
+    expect(secret.hits).toEqual([]);
+    const engAgg = await aggregate(worker, { model: "Issue", aggregate: { groups: [{ name: "team", field: "teamId", form: "value" }], measures: [{ name: "n", kind: "countAll" }] } }, "eng");
+    expect(engAgg.groups.map((g) => g.columns.team)).toEqual(["", "eng"]);
+    expect(engAgg.groups.reduce((s, g) => s + (g.columns.n as number), 0)).toBe(21);
+    const analyzed = await explain(worker, { model: "Issue", filter: { type: "text", field: "title", query: "rust" } }, true, "eng");
+    const engRust = await query(worker, { model: "Issue", filter: { type: "text", field: "title", query: "rust" } }, "eng");
+    expect(analyzed.actual!.rowsMatched).toBe(engRust.hits.length);
+    expect(analyzed.actual!.segmentsConsulted).toBe(2);
+    expect(engRust.hits.every((h) => h.fields.teamId !== "design")).toBe(true);
+
+    // Even when an eng user is (mis)configured to read the design partition, SyncFilter still hides its rows.
+    const leaky = createSyncbaseWorker({
+      schema: SCHEMA,
+      segmentCodec: codec,
+      authenticate: async () => ({ workspaceId: PWS, userId: "eng", syncGroups: USERS.eng! }),
+      getR2: () => r2,
+      getSequencer: () => sharded as never,
+      resolvePartitions: () => ["team:eng", "team:design"],
+      upgradeToFanout: async () => new Response("ws"),
+    });
+    const leakyAll = await query(leaky, { model: "Issue" }, "eng");
+    expect(ids(leakyAll)).toEqual(ids(engAll.body));
+    const leakyAgg = await aggregate(leaky, { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, "eng");
+    expect(leakyAgg.groups[0]!.columns.n).toBe(21);
+  });
+
+  test("cross-partition move (busy team:eng -> quiet team:design): one live version, no duplicates, no stale values", async () => {
+    const seed = await seedPartitionedWorkspace();
+    const { commit, flush, sharded, worker, r2OnlyWorker, r2Heads } = seed;
+    const MV = id(100);
+    const others = [0, 2, 6, 8, 1, 3];
+    await commit(others.map((i) => put(i)));
+    await commit([put(100, { ...issueFields(100), teamId: "eng", title: "movable rust original", priority: 3, estimate: 5 })]);
+    await commit(Array.from({ length: 30 }, (_, k) => ({ op: "patch", model: "Issue", id: id(0), fields: { estimate: k } }) as MutationOp), ["team:eng"]);
+    await flush();
+    const before = await r2Heads();
+    expect(before["team:eng"]).toBeGreaterThan(before["team:design"] + 20);
+
+    const moved = await sharded.moveRowPartition({
+      userId: "admin",
+      syncGroups: USERS.admin!,
+      model: "Issue",
+      id: MV,
+      fromPartition: "team:eng",
+      toPartition: "team:design",
+      newSyncGroups: ["team:design"],
+    });
+    expect(moved.partitionSeqs["team:design"]!).toBeGreaterThan(moved.partitionSeqs["team:eng"]!);
+
+    const otherPri = others.reduce((s, i) => s + (issueFields(i).priority as number), 0);
+    const check = async (
+      w: Worker,
+      expected: null | { title: string; priority: number; teamId: string },
+    ) => {
+      const all = await query(w, { model: "Issue", includeTotal: true });
+      expect(new Set(ids(all)).size).toBe(all.hits.length);
+      expect(all.total).toBe(others.length + (expected ? 1 : 0));
+      const one = await query(w, { model: "Issue", filter: { type: "eq", field: "_id", value: MV } });
+      if (expected) {
+        expect(one.hits.length).toBe(1);
+        expect(one.hits[0]!.fields).toMatchObject(expected);
+      } else {
+        expect(one.hits).toEqual([]);
+      }
+      // Stale R2 postings of the source copy never match.
+      const stale = await query(w, { model: "Issue", filter: { type: "text", field: "title", query: "original" } });
+      expect(ids(stale)).toEqual(expected?.title.includes("original") ? [MV] : []);
+      const byPri = await query(w, { model: "Issue", filter: { type: "eq", field: "priority", value: 3 } });
+      expect(ids(byPri).filter((x) => x === MV)).toEqual(expected?.priority === 3 ? [MV] : []);
+      const agg = await aggregate(w, {
+        model: "Issue",
+        aggregate: { measures: [{ name: "n", kind: "countAll" }, { name: "s", kind: "sum", field: "priority" }] },
+      });
+      expect(agg.groups).toEqual([
+        { columns: { n: others.length + (expected ? 1 : 0), s: otherPri + (expected?.priority ?? 0) } },
+      ]);
+      // A design-only user sees the moved row; an eng-only user never does.
+      const design = await query(w, { model: "Issue", filter: { type: "eq", field: "_id", value: MV } }, "design");
+      expect(ids(design)).toEqual(expected ? [MV] : []);
+      const eng = await query(w, { model: "Issue", filter: { type: "eq", field: "_id", value: MV } }, "eng");
+      expect(eng.hits).toEqual([]);
+      const engCount = await aggregate(w, { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, "eng");
+      expect(engCount.groups[0]!.columns.n).toBe(others.filter((i) => team(i) === "eng").length);
+    };
+    USERS.design = ["team:design"];
+    try {
+      // 1. Source tombstone + destination copy both unflushed (hot rows from two partitions merge).
+      const original = { title: "movable rust original", priority: 3, teamId: "eng" };
+      await check(worker, original);
+      // 2. Both flushed: R2 segments of both partitions alone.
+      await flush();
+      await check(r2OnlyWorker, original);
+      await check(worker, original);
+      // 3. Hot update on the destination partition.
+      await commit([{ op: "patch", model: "Issue", id: MV, fields: { title: "moved rust updated", priority: 42, teamId: "design" }, syncGroups: ["team:design"] }], ["team:design"], false);
+      const updated = { title: "moved rust updated", priority: 42, teamId: "design" };
+      await check(worker, updated);
+      await flush();
+      await check(r2OnlyWorker, updated);
+      // 4. Delete on the destination partition: hot, then flushed.
+      await commit([{ op: "delete", model: "Issue", id: MV, syncGroups: ["team:design"] }], ["team:design"], false);
+      await check(worker, null);
+      await flush();
+      await check(r2OnlyWorker, null);
+      await check(worker, null);
+    } finally {
+      delete USERS.design;
+    }
+  });
+
+  test("cross-partition row merge is order-independent, including equal-seq ties", async () => {
+    const codec = createWasmSegmentCodec(wasm);
+    const scalar = (value: ScalarValue, seqNo: number) => ({ kind: "scalar" as const, value, seq: seqNo });
+    const row = (over: Partial<RowState>): RowState => ({
+      fields: {},
+      deletedAt: null,
+      recreatedSeq: 0,
+      syncGroupsSeq: 0,
+      syncGroups: [],
+      updatedSeq: 0,
+      ...over,
+    });
+    const k = (i: number): RowKey => ({ model: "Issue", id: id(i) });
+    // Partition A (busy) and B (quiet) independently hold the same keys.
+    const a: Array<{ key: RowKey; row: RowState }> = [
+      // Equal-seq scalar tie: canonical-bytes LWW picks one value deterministically.
+      { key: k(1), row: row({ fields: { title: scalar("alpha", 10), priority: scalar(1, 10) }, syncGroups: ["team:eng"], syncGroupsSeq: 10, recreatedSeq: 10, updatedSeq: 10 }) },
+      // Tombstone vs recreate at the SAME seq: the tombstone wins (deletedAt >= recreatedSeq).
+      { key: k(2), row: row({ fields: { title: scalar("old", 5) }, syncGroups: ["team:eng"], syncGroupsSeq: 5, recreatedSeq: 5, deletedAt: 11, updatedSeq: 11 }) },
+      // Moved row: source tombstone older than the destination copy -> live.
+      { key: k(3), row: row({ fields: { title: scalar("src", 40), priority: scalar(7, 40) }, syncGroups: ["team:eng"], syncGroupsSeq: 40, recreatedSeq: 40, deletedAt: 41, updatedSeq: 41 }) },
+      // Equal-seq sync-group tie: lexicographically larger group list wins.
+      { key: k(4), row: row({ fields: { title: scalar("groups", 5) }, syncGroups: ["team:design"], syncGroupsSeq: 5, recreatedSeq: 5, updatedSeq: 5 }) },
+    ];
+    const b: Array<{ key: RowKey; row: RowState }> = [
+      { key: k(1), row: row({ fields: { title: scalar("beta", 10), priority: scalar(2, 10) }, syncGroups: ["team:eng"], syncGroupsSeq: 10, recreatedSeq: 10, updatedSeq: 10 }) },
+      { key: k(2), row: row({ fields: { title: scalar("new", 11) }, syncGroups: ["team:eng"], syncGroupsSeq: 11, recreatedSeq: 11, updatedSeq: 11 }) },
+      { key: k(3), row: row({ fields: { title: scalar("dst", 42), priority: scalar(7, 42) }, syncGroups: ["team:design"], syncGroupsSeq: 42, recreatedSeq: 42, updatedSeq: 42 }) },
+      { key: k(4), row: row({ fields: { title: scalar("groups", 5) }, syncGroups: ["team:eng"], syncGroupsSeq: 5, recreatedSeq: 5, updatedSeq: 5 }) },
+    ];
+    const blobA = codec.buildSegment(SCHEMA, a, "seg-a", 0, 1);
+    const blobB = codec.buildSegment(SCHEMA, b, "seg-b", 0, 1);
+    const spec: QuerySpec = { model: "Issue", select: ["_id", "title", "priority"] };
+    const aggSpec: QuerySpec = { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }, { name: "s", kind: "sum", field: "priority" }] } };
+    // Every layout the reader can produce: both partitions as R2 blobs (either
+    // order), or one partition's rows unflushed as hot rows.
+    const layouts: Array<[Uint8Array[], Array<{ key: RowKey; row: RowState }>]> = [
+      [[blobA, blobB], []],
+      [[blobB, blobA], []],
+      [[blobA], b],
+      [[blobB], a],
+    ];
+    const run = async (blobs: Uint8Array[], hot: Array<{ key: RowKey; row: RowState }>, groups: string[]) => {
+      const q = await querySegmentsDeclarative(SCHEMA, blobs, hot, spec, groups, wasm);
+      const g = await aggregateSegmentsDeclarative(SCHEMA, blobs, hot, aggSpec, groups, wasm);
+      return { hits: q.hits.map((h) => [h.id, h.fields] as const), groups: g.groups };
+    };
+    for (const groups of [USERS.admin!, USERS.eng!, ["team:design"]]) {
+      const results = [];
+      for (const [blobs, hot] of layouts) results.push(await run(blobs, hot, groups));
+      for (const r of results) expect(r).toEqual(results[0]!);
+
+      // Both partitions unflushed: the hot rows of a key are pre-merged in TS
+      // (`mergeRowStates`, Rust `MemLayer::upsert` would keep only one). TS
+      // breaks an equal-seq scalar tie with a different key than Rust's
+      // `canonical_bytes` (KNOWN GAP in `packages/client` `stableEntryTieKey`),
+      // so only that tie (iss-001 title "alpha" vs "beta") may differ.
+      const premerged = new Map<string, { key: RowKey; row: RowState }>();
+      for (const item of [...a, ...b]) {
+        const prev = premerged.get(item.key.id);
+        premerged.set(item.key.id, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+      }
+      const hotOnly = await run([], [...premerged.values()], groups);
+      const dropTieTitle = (r: typeof hotOnly) =>
+        r.hits.map(([hid, f]) => [hid, hid === id(1) ? { ...f, title: "<tie>" } : f]);
+      expect(dropTieTitle(hotOnly)).toEqual(dropTieTitle(results[0]!));
+      expect(hotOnly.groups).toEqual(results[0]!.groups);
+    }
+    const admin = await querySegmentsDeclarative(SCHEMA, [blobB, blobA], [], spec, USERS.admin!, wasm);
+    expect(ids(admin)).toEqual([id(1), id(3), id(4)]);
+    // TS mergeRowStates agrees with the Rust merge in both orders.
+    for (let i = 0; i < a.length; i++) {
+      const ab = mergeRowStates(a[i]!.row, b[i]!.row);
+      const ba = mergeRowStates(b[i]!.row, a[i]!.row);
+      expect(isRowDeleted(ab)).toBe(isRowDeleted(ba));
+      expect(ab.syncGroups).toEqual(ba.syncGroups);
+      expect(ab.fields.title).toEqual(ba.fields.title);
+    }
+    expect(isRowDeleted(mergeRowStates(a[1]!.row, b[1]!.row))).toBe(true);
+    expect(mergeRowStates(a[3]!.row, b[3]!.row).syncGroups).toEqual(["team:eng"]);
+    // Rust: canonical bytes are length-prefixed, so "alpha" (len 5) beats "beta" (len 4).
+    expect(admin.hits.find((h) => h.id === id(1))!.fields.title).toBe("alpha");
+    expect(admin.hits.find((h) => h.id === id(3))!.fields.title).toBe("dst");
+  });
+
+  test("outdated schemaVersion segments are migrated per partition on read; empty partitions are skipped", async () => {
+    @model({ name: "Task", loadStrategy: "instant" })
+    class TaskV1 extends Model {
+      @field({ fullText: true }) accessor label = "";
+      @field({ indexed: true }) accessor teamId = "";
+    }
+    const schemaV1 = buildSchemaDescriptor([TaskV1]);
+    const schemaV2 = JSON.parse(JSON.stringify(schemaV1));
+    schemaV2.models.Task.fields.title = { ...schemaV2.models.Task.fields.label, name: "title" };
+    delete schemaV2.models.Task.fields.label;
+    if (Array.isArray(schemaV2.models.Task.fieldOrder)) schemaV2.models.Task.fieldOrder = ["title", "teamId"];
+    const migrations: DeclarativeMigration[] = [
+      { fromVersion: 1, toVersion: 2, steps: [{ kind: "renameField", model: "Task", from: "label", to: "title" }, { kind: "reindex", model: "Task" }] },
+    ];
+    const r2 = new MemoryR2Bucket();
+    const codec = createWasmSegmentCodec(wasm);
+    const sharded = new PartitionedWorkspaceSequencer({
+      workspaceId: PWS,
+      resolver: syncGroupPartitionResolver(),
+      getPartition: (() => {
+        const parts = new Map<string, WorkspaceSequencer>();
+        return (pid: string) => {
+          let s = parts.get(pid);
+          if (!s) {
+            s = new WorkspaceSequencer({ workspaceId: PWS, partitionId: pid, schema: schemaV1, sql: createMemorySql(), r2, wasm, segmentCodec: codec });
+            parts.set(pid, s);
+          }
+          return s;
+        };
+      })(),
+    });
+    const t = (tid: string, label: string, teamId: string): MutationOp => ({ op: "put", model: "Task", id: tid, fields: { label, teamId }, syncGroups: [`team:${teamId}`] });
+    await sharded.commitBatch({
+      userId: "admin",
+      syncGroups: USERS.admin!,
+      mutations: [t("t1", "migrate rust segments", "eng"), t("t2", "design rust secret", "design"), t("t3", "plain web task", "eng")].map((op, i) => ({ localSeq: i + 1, clientEventId: `m${i}`, op })),
+    });
+    await sharded.flushAllL0ToR2();
+    const reader = new PartitionedEdgeSegmentReader(r2, codec, { schemaVersion: 2, migrations });
+    const base = {
+      workspaceId: PWS,
+      partitionIds: ["team:eng", "team:design", EMPTY_PARTITION],
+      schema: schemaV2,
+      spec: { model: "Task", filter: { type: "text", field: "title", query: "rust" } } as QuerySpec,
+      syncGroups: USERS.admin!,
+    };
+    const res = await reader.readDeclarativeQuery(base);
+    expect(ids(res)).toEqual(["t1", "t2"]);
+    expect(res.hits[0]!.fields.title).toBe("migrate rust segments");
+    expect(res.partitionSeqs).toEqual({ "team:eng": 2, "team:design": 1, [EMPTY_PARTITION]: 0 });
+    expect(res.headSeq).toBe(2);
+    expect(ids(await reader.readDeclarativeQuery({ ...base, syncGroups: USERS.eng! }))).toEqual(["t1"]);
+    // Per-call overrides win over the reader defaults.
+    const raw = new PartitionedEdgeSegmentReader(r2, codec);
+    expect((await raw.readDeclarativeQuery(base)).hits).toEqual([]);
+    expect(ids(await raw.readDeclarativeQuery({ ...base, migrations, targetSchemaVersion: 2 }))).toEqual(["t1", "t2"]);
+    const count = await raw.readDeclarativeAggregate({ ...base, spec: { model: "Task", aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, migrations, targetSchemaVersion: 2 });
+    expect(count.groups[0]!.columns.n).toBe(3);
+    // Nothing flushed at all: every partition is empty.
+    const empty = await raw.readDeclarativeExplain({ ...base, workspaceId: "ws-none", analyze: true });
+    expect(empty.actual!.rowsReturned).toBe(0);
+    expect(empty.partitionSeqs).toEqual({ "team:eng": 0, "team:design": 0, [EMPTY_PARTITION]: 0 });
+    expect(empty.headSeq).toBe(0);
   });
 });

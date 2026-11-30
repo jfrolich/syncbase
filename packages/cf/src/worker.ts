@@ -312,6 +312,24 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             syncGroups: auth.syncGroups,
             hotRows,
           };
+          const partitions = config.resolvePartitions?.(auth);
+          if (partitions && partitions.length > 0) {
+            // Every partition's R2 prefix feeds one Rust snapshot (row merge is
+            // commutative), with pruning and on-read migration per partition.
+            const partBase = {
+              ...base,
+              partitionIds: partitions,
+              migrations: config.migrations,
+              targetSchemaVersion: serverSchemaVersion,
+            };
+            const result =
+              url.pathname === "/sync/query"
+                ? await partReader.readDeclarativeQuery(partBase)
+                : url.pathname === "/sync/aggregate"
+                  ? await partReader.readDeclarativeAggregate(partBase)
+                  : await partReader.readDeclarativeExplain({ ...partBase, analyze });
+            return wireOrJsonResponse(result, wantsBinary);
+          }
           const result =
             url.pathname === "/sync/query"
               ? await reader.readDeclarativeQuery(base)

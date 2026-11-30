@@ -211,6 +211,86 @@ export async function compactWorkspaceR2(params: {
   return newMeta;
 }
 
+/** Max of a manifest `headSeq` and the `updatedSeq` of every unflushed hot row. */
+export function headSeqWithHotRows(
+  headSeq: number,
+  hotRows: ReadonlyArray<{ row: RowState }>,
+): number {
+  let max = headSeq;
+  for (const { row } of hotRows) if (row.updatedSeq > max) max = row.updatedSeq;
+  return max;
+}
+
+/**
+ * Gather the segment blobs of one manifest (a workspace or one partition) that
+ * a declarative query needs, oldest first:
+ * - an oldest-first run of segments whose `syncGroups` are all outside the
+ *   caller's groups is skipped (once a segment is included, every newer one
+ *   is too, since it may tombstone or move a row the caller can see; flushes
+ *   write full row states, so a newer segment supersedes the skipped copy);
+ * - outdated segments (`schemaVersion < target`) are decoded, migrated, and
+ *   rebuilt at the target version so the engine indexes the new schema.
+ */
+export async function loadDeclarativeSegmentBlobs(params: {
+  r2: R2BucketLike;
+  manifest: WorkspaceManifest | null;
+  segmentKey: (segmentId: string) => string;
+  schema: SchemaDescriptor;
+  syncGroups: readonly string[];
+  targetSchemaVersion: number;
+  migrations: MigrationRegistry;
+  getCodec: () => Promise<SegmentCodec>;
+}): Promise<Uint8Array[]> {
+  const { manifest, migrations: registry } = params;
+  if (!manifest || manifest.segments.length === 0) return [];
+  const target = Math.max(1, params.targetSchemaVersion);
+  const allowed = new Set(params.syncGroups);
+  const ordered = [...manifest.segments].sort(
+    (a, b) => a.minSeq - b.minSeq || a.maxSeq - b.maxSeq,
+  );
+
+  const selected: SegmentMeta[] = [];
+  for (const seg of ordered) {
+    const segVer = seg.schemaVersion ?? 1;
+    const mayRecomputeGroups =
+      segVer < target &&
+      registry.canMigrate(segVer, target) &&
+      registry.needsReindex(segVer, target);
+    if (
+      selected.length === 0 &&
+      !mayRecomputeGroups &&
+      seg.syncGroups.length > 0 &&
+      !seg.syncGroups.some((g) => allowed.has(g))
+    ) {
+      continue;
+    }
+    selected.push(seg);
+  }
+
+  const codec = selected.some((s) => (s.schemaVersion ?? 1) < target)
+    ? await params.getCodec()
+    : null;
+  const blobs = await Promise.all(
+    selected.map(async (seg) => {
+      const obj = await params.r2.get(params.segmentKey(seg.id));
+      if (!obj) return null;
+      const bytes = new Uint8Array(await obj.arrayBuffer());
+      const segVer = seg.schemaVersion ?? 1;
+      if (codec && segVer < target && registry.canMigrate(segVer, target)) {
+        const migrated = registry
+          .migrateRows(codec.readRows(bytes), segVer, target)
+          .sort(
+            (a, b) =>
+              a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
+          );
+        return codec.buildSegment(params.schema, migrated, `${seg.id}-v${target}`, seg.level, target);
+      }
+      return bytes;
+    }),
+  );
+  return blobs.filter((b): b is Uint8Array => b !== null);
+}
+
 export interface EdgeSegmentReaderOptions {
   /** Authoritative server schema version; older R2 segments are migrated on read. */
   schemaVersion?: number;
@@ -257,83 +337,32 @@ export class EdgeSegmentReader {
     return JSON.parse(await obj.text()) as WorkspaceManifest;
   }
 
-  /**
-   * Gather the segment blobs a declarative query needs, oldest first:
-   * - an oldest-first run of segments whose `syncGroups` are all outside the
-   *   caller's groups is skipped (once a segment is included, every newer one
-   *   is too, since it may tombstone or move a row the caller can see);
-   * - outdated segments (`schemaVersion < target`) are decoded, migrated, and
-   *   rebuilt at the target version so the engine indexes the new schema.
-   */
+  /** Segment blobs for a declarative query (see `loadDeclarativeSegmentBlobs`). */
   private async loadDeclarativeSegments(
     opts: DeclarativeReadOptions,
   ): Promise<{ blobs: Uint8Array[]; headSeq: number }> {
     const manifest = await this.readManifest(opts.workspaceId);
-    if (!manifest || manifest.segments.length === 0) {
-      return { blobs: [], headSeq: manifest?.headSeq ?? 0 };
-    }
     const target = Math.max(1, opts.targetSchemaVersion ?? this._schemaVersion);
     const registry =
       opts.migrations !== undefined ? toMigrationRegistry(opts.migrations) : this._migrations;
-    const allowed = new Set(opts.syncGroups);
-    const ordered = [...manifest.segments].sort(
-      (a, b) => a.minSeq - b.minSeq || a.maxSeq - b.maxSeq,
-    );
-
-    const selected: SegmentMeta[] = [];
-    for (const seg of ordered) {
-      const segVer = seg.schemaVersion ?? 1;
-      const mayRecomputeGroups =
-        segVer < target &&
-        registry.canMigrate(segVer, target) &&
-        registry.needsReindex(segVer, target);
-      if (
-        selected.length === 0 &&
-        !mayRecomputeGroups &&
-        seg.syncGroups.length > 0 &&
-        !seg.syncGroups.some((g) => allowed.has(g))
-      ) {
-        continue;
-      }
-      selected.push(seg);
-    }
-
-    const codec = selected.some((s) => (s.schemaVersion ?? 1) < target)
-      ? await this.getCodec()
-      : null;
-    const blobs = await Promise.all(
-      selected.map(async (seg) => {
-        const obj = await this._r2.get(
-          `workspaces/${opts.workspaceId}/segments/${seg.id}.sbseg`,
-        );
-        if (!obj) return null;
-        const bytes = new Uint8Array(await obj.arrayBuffer());
-        const segVer = seg.schemaVersion ?? 1;
-        if (codec && segVer < target && registry.canMigrate(segVer, target)) {
-          const migrated = registry
-            .migrateRows(codec.readRows(bytes), segVer, target)
-            .sort(
-              (a, b) =>
-                a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
-            );
-          return codec.buildSegment(opts.schema, migrated, `${seg.id}-v${target}`, seg.level, target);
-        }
-        return bytes;
-      }),
-    );
-    return {
-      blobs: blobs.filter((b): b is Uint8Array => b !== null),
-      headSeq: manifest.headSeq,
-    };
+    const blobs = await loadDeclarativeSegmentBlobs({
+      r2: this._r2,
+      manifest,
+      segmentKey: (id) => `workspaces/${opts.workspaceId}/segments/${id}.sbseg`,
+      schema: opts.schema,
+      syncGroups: opts.syncGroups,
+      targetSchemaVersion: target,
+      migrations: registry,
+      getCodec: () => this.getCodec(),
+    });
+    return { blobs, headSeq: manifest?.headSeq ?? 0 };
   }
 
   private static headSeqWith(
     headSeq: number,
     hotRows: ReadonlyArray<{ row: RowState }>,
   ): number {
-    let max = headSeq;
-    for (const { row } of hotRows) if (row.updatedSeq > max) max = row.updatedSeq;
-    return max;
+    return headSeqWithHotRows(headSeq, hotRows);
   }
 
   /** Declarative `QuerySpec` over R2 segments + hot rows, sync groups enforced in Rust. */
