@@ -308,6 +308,54 @@ public final class SyncbaseClient {
         try engine.flushL0()
     }
 
+    // MARK: - Named Overlays
+    //
+    // Forks / drafts sharing the confirmed base. Writes stay local to the
+    // overlay (never sent to the server) until `promoteOverlay` moves them
+    // into the default optimistic overlay.
+
+    /// Create the named overlay `name`: empty, or a copy of the current
+    /// optimistic edits when `fromOptimistic`. Throws on an empty or taken name.
+    public func createOverlay(name: String, fromOptimistic: Bool = false) throws {
+        try engine.createOverlay(name: name, fromOptimistic: fromOptimistic)
+        revision &+= 1
+    }
+
+    /// Names of the named overlays, sorted.
+    public func listOverlays() throws -> [String] {
+        _ = revision
+        return try engine.listOverlays()
+    }
+
+    /// Apply `opJSON` (a `MutationOp`) to the named overlay only. Returns
+    /// `{"pending", "affected"}` JSON.
+    @discardableResult
+    public func mutateInOverlay(name: String, opJSON: String) throws -> String {
+        let eventId = "\(clientId):\(UUID().uuidString.lowercased())"
+        let res = try engine.applyLocalToOverlay(name: name, clientEventId: eventId, opJson: opJSON)
+        revision &+= 1
+        return res
+    }
+
+    /// Move the named overlay's mutations into the default optimistic
+    /// overlay, remove the overlay, and push them to the server. Returns
+    /// `{"pending", "affected"}` JSON.
+    @discardableResult
+    public func promoteOverlay(name: String) async throws -> String {
+        let res = try engine.promoteOverlay(name: name)
+        revision &+= 1
+        try? await flushPendingMutations()
+        return res
+    }
+
+    /// Drop the named overlay and its edits. Returns whether it existed.
+    @discardableResult
+    public func discardOverlay(name: String) throws -> Bool {
+        let existed = try engine.discardOverlay(name: name)
+        revision &+= 1
+        return existed
+    }
+
     // MARK: - Server HTTP & WebSocket Transport
 
     private func authorizedRequest(path: String, method: String = "GET") -> URLRequest {
