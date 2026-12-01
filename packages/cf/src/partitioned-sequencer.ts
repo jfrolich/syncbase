@@ -169,6 +169,8 @@ export interface PartitionSequencerTarget {
     model?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
   getAuthoritativeRow?(model: string, id: string): RowState | null | Promise<RowState | null>;
+  /** Like `getAuthoritativeRow`, loading a cold row first (read-through sequencers). */
+  loadAuthoritativeRow?(model: string, id: string): Promise<RowState | null>;
   /** Optional Lamport clock floor bump so cross-shard moves get destSeq > srcDeleteSeq. */
   ensureSeqFloor?(minSeq: number): void | Promise<void>;
   /** Optional current manifest snapshot (used to read source headSeq before move). */
@@ -410,7 +412,9 @@ export class PartitionedWorkspaceSequencer {
     const dest = this.getPartition(params.toPartition);
 
     let row: RowState | null = null;
-    if (source.getAuthoritativeRow) {
+    if (source.loadAuthoritativeRow) {
+      row = await source.loadAuthoritativeRow(params.model, params.id);
+    } else if (source.getAuthoritativeRow) {
       row = await source.getAuthoritativeRow(params.model, params.id);
     } else {
       const hot = await source.readHotRows(params.syncGroups, params.model);

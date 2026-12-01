@@ -1,0 +1,498 @@
+/**
+ * RFC 0002 Phase 2: lazy row read-through. A `RowSource` answers "what is the
+ * raw state of this row" without hydrating the workspace: hot overlay first,
+ * then a row LRU, then point lookups in the segments whose key range can hold
+ * the row (range reads of one data block each, skipped by the segment's key
+ * Bloom filter when the row is not there).
+ *
+ * It also owns the `__sb_dedup` system rows: committed client event ids are
+ * written into segments at consolidation, so idempotency survives a cold
+ * restart after the WAL (and its dedup table) was trimmed.
+ */
+
+import {
+  type CommittedEvent,
+  type RowKey,
+  type RowState,
+  mergeRowStates,
+} from "@syncbase/client";
+import type { R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
+import type { ObjectStoreLike, SegmentBlockCache } from "./object-store.ts";
+import { type RangeReadableSegmentCodec, SegmentObjectMissingError } from "./wasm-codec.ts";
+
+/** Models starting with this prefix are engine-internal and never reach a client. */
+export const SYSTEM_MODEL_PREFIX = "__sb_";
+/** System model holding one row per committed client event id. */
+export const DEDUP_MODEL = "__sb_dedup";
+
+export function isSystemModel(model: string): boolean {
+  return model.startsWith(SYSTEM_MODEL_PREFIX);
+}
+
+/** Drop system rows (`__sb_*`) from rows about to leave the server. */
+export function withoutSystemRows<T extends { key: RowKey }>(rows: T[]): T[] {
+  for (const r of rows) {
+    if (isSystemModel(r.key.model)) return rows.filter((x) => !isSystemModel(x.key.model));
+  }
+  return rows;
+}
+
+export interface DedupEntry {
+  clientEventId: string;
+  seq: number;
+  createdAt: number;
+}
+
+/** `__sb_dedup` row for one committed client event id. */
+export function encodeDedupRow(
+  clientEventId: string,
+  seq: number,
+  createdAt: number,
+): { key: RowKey; row: RowState } {
+  return {
+    key: { model: DEDUP_MODEL, id: clientEventId },
+    row: {
+      fields: {
+        seq: { seq, kind: "scalar", value: seq },
+        createdAt: { seq, kind: "scalar", value: createdAt },
+      },
+      deletedAt: null,
+      recreatedSeq: 0,
+      syncGroupsSeq: 0,
+      syncGroups: [],
+      updatedSeq: seq,
+    },
+  };
+}
+
+export function decodeDedupRow(item: { key: RowKey; row: RowState }): DedupEntry | null {
+  if (item.key.model !== DEDUP_MODEL) return null;
+  const seq = item.row.fields.seq;
+  const createdAt = item.row.fields.createdAt;
+  const seqValue = seq && seq.kind === "scalar" ? Number(seq.value) : item.row.updatedSeq;
+  return {
+    clientEventId: item.key.id,
+    seq: Number.isFinite(seqValue) ? seqValue : item.row.updatedSeq,
+    createdAt: createdAt && createdAt.kind === "scalar" ? Number(createdAt.value) || 0 : 0,
+  };
+}
+
+function cmpRowKey(a: RowKey, b: RowKey): number {
+  return a.model < b.model ? -1 : a.model > b.model ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/** Smallest and largest key of `rows` in segment key order, for `SegmentMeta.minKey` / `maxKey`. */
+export function rowKeyBounds(
+  rows: ReadonlyArray<{ key: RowKey }>,
+): { minKey: RowKey; maxKey: RowKey } | null {
+  if (rows.length === 0) return null;
+  let min = rows[0]!.key;
+  let max = rows[0]!.key;
+  for (const { key } of rows) {
+    if (cmpRowKey(key, min) < 0) min = key;
+    if (cmpRowKey(key, max) > 0) max = key;
+  }
+  return { minKey: { ...min }, maxKey: { ...max } };
+}
+
+function compound(model: string, id: string): string {
+  return `${model}\x1f${id}`;
+}
+
+function hasPointLookups(
+  codec: SegmentCodec,
+): codec is SegmentCodec & Required<Pick<RangeReadableSegmentCodec, "getRawRowsRange">> {
+  return typeof (codec as Partial<RangeReadableSegmentCodec>).getRawRowsRange === "function";
+}
+
+export interface RowSourceOptions {
+  /** Where segment objects live. Any `ObjectStoreLike` or `R2BucketLike`. */
+  store: R2BucketLike | ObjectStoreLike;
+  codec: SegmentCodec;
+  /** Current segment list (`l0` plus compacted levels). Read on every lookup. */
+  segments: () => readonly SegmentMeta[];
+  /** Object key of a segment id. */
+  segmentKey: (segmentId: string) => string;
+  /** Cache for immutable segment footers and data blocks (memory, or local disk on multi-node). */
+  blockCache?: SegmentBlockCache;
+  /** Rows kept in the row LRU (default 10 000). */
+  maxCachedRows?: number;
+  /** Schema version segment rows are read at. Older segments are read whole and migrated. */
+  schemaVersion?: number;
+  /** Upgrade the rows of a segment written at `fromVersion` (< `schemaVersion`). */
+  migrateRows?: (
+    rows: Array<{ key: RowKey; row: RowState }>,
+    fromVersion: number,
+  ) => Array<{ key: RowKey; row: RowState }>;
+  /**
+   * Called when a listed segment object is gone (a compaction deleted it).
+   * Reload the manifest here; the lookup is then retried once.
+   */
+  onSegmentMissing?: () => Promise<void> | void;
+}
+
+export interface RowSourceStats {
+  /** Point lookups answered by the hot overlay. */
+  overlayHits: number;
+  /** Point lookups answered by the row LRU. */
+  rowCacheHits: number;
+  /** Keys that had to be looked up in segments. */
+  segmentKeyLookups: number;
+  /** `(segment, key batch)` range lookups issued. */
+  segmentLookups: number;
+  /** Segments read whole (no range-readable codec, or older schema version). */
+  fullSegmentReads: number;
+}
+
+/**
+ * Raw row lookups over hot overlay + row LRU + segments.
+ *
+ * Rows are RAW: tombstones are returned, since a caller folding WAL events on
+ * top needs them (a patch must not revive a deleted row).
+ */
+export class RowSource {
+  readonly stats: RowSourceStats = {
+    overlayHits: 0,
+    rowCacheHits: 0,
+    segmentKeyLookups: 0,
+    segmentLookups: 0,
+    fullSegmentReads: 0,
+  };
+
+  private readonly _store: R2BucketLike;
+  private readonly _codec: SegmentCodec;
+  private readonly _segments: () => readonly SegmentMeta[];
+  private readonly _segmentKey: (segmentId: string) => string;
+  private readonly _blockCache?: SegmentBlockCache;
+  private readonly _maxCachedRows: number;
+  private readonly _schemaVersion?: number;
+  private readonly _migrateRows?: RowSourceOptions["migrateRows"];
+  private readonly _onSegmentMissing?: () => Promise<void> | void;
+
+  /** Full state of rows changed by committed batches that are not in a segment yet. */
+  private readonly _overlay = new Map<string, RowState>();
+  /** Client event ids of committed batches that are not in a segment yet. */
+  private readonly _hotDedup = new Map<string, number>();
+  /** Merged segment state per key (`null`: in no segment). Insertion order is recency. */
+  private readonly _rowCache = new Map<string, RowState | null>();
+  /** Segments that can only be read whole, decoded once. */
+  private readonly _fullSegments = new Map<string, Promise<Map<string, RowState> | null>>();
+
+  constructor(options: RowSourceOptions) {
+    // An `ObjectStoreLike` only returns "not-modified" for a conditional get,
+    // which this class never issues, so it reads like an `R2BucketLike`.
+    this._store = options.store as R2BucketLike;
+    this._codec = options.codec;
+    this._segments = options.segments;
+    this._segmentKey = options.segmentKey;
+    this._blockCache = options.blockCache;
+    this._maxCachedRows = Math.max(0, options.maxCachedRows ?? 10_000);
+    this._schemaVersion = options.schemaVersion;
+    this._migrateRows = options.migrateRows;
+    this._onSegmentMissing = options.onSegmentMissing;
+  }
+
+  /** Rows in the row LRU. */
+  get cachedRowCount(): number {
+    return this._rowCache.size;
+  }
+
+  /** Rows in the hot overlay. */
+  get overlayRowCount(): number {
+    return this._overlay.size;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lookups
+  // ---------------------------------------------------------------------------
+
+  /** Raw state of one row (tombstones included), or null when it never existed. */
+  async getRawRow(model: string, id: string): Promise<RowState | null> {
+    const k = compound(model, id);
+    const hot = this._overlay.get(k);
+    if (hot) {
+      this.stats.overlayHits++;
+      return hot;
+    }
+    const rows = await this.getSegmentRows([{ model, id }]);
+    return rows.get(k) ?? null;
+  }
+
+  /** Raw state of many rows, keyed by `model\x1fid`. Keys that never existed are absent. */
+  async getRawRows(keys: readonly RowKey[]): Promise<Map<string, RowState>> {
+    const out = new Map<string, RowState>();
+    const cold: RowKey[] = [];
+    for (const key of keys) {
+      const hot = this._overlay.get(compound(key.model, key.id));
+      if (hot) {
+        this.stats.overlayHits++;
+        out.set(compound(key.model, key.id), hot);
+      } else {
+        cold.push(key);
+      }
+    }
+    for (const [k, row] of await this.getSegmentRows(cold)) out.set(k, row);
+    return out;
+  }
+
+  /** Warm the row LRU for `keys` with one batched lookup per segment, in parallel. */
+  async prefetchRows(keys: readonly RowKey[]): Promise<void> {
+    const cold = keys.filter((key) => !this._overlay.has(compound(key.model, key.id)));
+    if (cold.length > 0) await this.getSegmentRows(cold);
+  }
+
+  /**
+   * Merged SEGMENT state of `keys` (hot overlay not consulted), keyed by
+   * `model\x1fid`. One batched point lookup per overlapping segment, all
+   * segments in parallel; states of a key found in several segments are
+   * joined with `mergeRowStates`.
+   */
+  async getSegmentRows(keys: readonly RowKey[]): Promise<Map<string, RowState>> {
+    const out = new Map<string, RowState>();
+    const missing = new Map<string, RowKey>();
+    for (const key of keys) {
+      const k = compound(key.model, key.id);
+      if (this._rowCache.has(k)) {
+        this.stats.rowCacheHits++;
+        const cached = this._rowCache.get(k)!;
+        // Refresh recency.
+        this._rowCache.delete(k);
+        this._rowCache.set(k, cached);
+        if (cached) out.set(k, cached);
+      } else {
+        missing.set(k, key);
+      }
+    }
+    if (missing.size === 0) return out;
+
+    this.stats.segmentKeyLookups += missing.size;
+    const wanted = Array.from(missing.values());
+    let found: Map<string, RowState>;
+    try {
+      found = await this.lookupInSegments(wanted, false);
+    } catch (err) {
+      if (!(err instanceof SegmentObjectMissingError)) throw err;
+      // A compaction swapped the segment list under us: reload it and retry once.
+      await this._onSegmentMissing?.();
+      found = await this.lookupInSegments(wanted, true);
+    }
+    for (const k of missing.keys()) {
+      const row = found.get(k) ?? null;
+      this.cacheRow(k, row);
+      if (row) out.set(k, row);
+    }
+    return out;
+  }
+
+  private async lookupInSegments(
+    keys: RowKey[],
+    skipMissingSegments: boolean,
+  ): Promise<Map<string, RowState>> {
+    const segments = this._segments();
+    const perSegment = await Promise.all(
+      segments.map(async (seg) => {
+        const candidates = keys.filter(
+          (key) =>
+            (!seg.minKey || cmpRowKey(key, seg.minKey) >= 0) &&
+            (!seg.maxKey || cmpRowKey(key, seg.maxKey) <= 0),
+        );
+        if (candidates.length === 0) return [];
+        try {
+          return await this.lookupInSegment(seg, candidates);
+        } catch (err) {
+          if (skipMissingSegments && err instanceof SegmentObjectMissingError) return [];
+          throw err;
+        }
+      }),
+    );
+    const merged = new Map<string, RowState>();
+    for (const rows of perSegment) {
+      for (const { key, row } of rows) {
+        const k = compound(key.model, key.id);
+        const prev = merged.get(k);
+        merged.set(k, prev ? mergeRowStates(prev, row) : row);
+      }
+    }
+    return merged;
+  }
+
+  private async lookupInSegment(
+    seg: SegmentMeta,
+    keys: RowKey[],
+  ): Promise<Array<{ key: RowKey; row: RowState }>> {
+    const objectKey = this._segmentKey(seg.id);
+    const segVersion = seg.schemaVersion ?? 1;
+    const outdated =
+      this._schemaVersion !== undefined && this._migrateRows !== undefined && segVersion < this._schemaVersion;
+    const codec = this._codec;
+    if (!outdated && hasPointLookups(codec)) {
+      this.stats.segmentLookups++;
+      return codec.getRawRowsRange(this._store, objectKey, keys, this._blockCache);
+    }
+
+    // No point lookups for this segment: a migration may rename models and
+    // fields, so its keys are only known after reading and upgrading it whole.
+    let loading = this._fullSegments.get(seg.id);
+    if (!loading) {
+      loading = this.readWholeSegment(seg, objectKey, outdated ? segVersion : null);
+      this._fullSegments.set(seg.id, loading);
+      loading.catch(() => this._fullSegments.delete(seg.id));
+    }
+    const rows = await loading;
+    if (!rows) {
+      this._fullSegments.delete(seg.id);
+      throw new SegmentObjectMissingError(objectKey);
+    }
+    const out: Array<{ key: RowKey; row: RowState }> = [];
+    for (const key of keys) {
+      const row = rows.get(compound(key.model, key.id));
+      if (row) out.push({ key, row });
+    }
+    return out;
+  }
+
+  private async readWholeSegment(
+    seg: SegmentMeta,
+    objectKey: string,
+    migrateFrom: number | null,
+  ): Promise<Map<string, RowState> | null> {
+    this.stats.fullSegmentReads++;
+    const obj = await this._store.get(objectKey);
+    if (!obj) return null;
+    let rows = this._codec.readRows(new Uint8Array(await obj.arrayBuffer()));
+    if (migrateFrom !== null && this._migrateRows) {
+      rows = this._migrateRows(rows, migrateFrom);
+    }
+    const map = new Map<string, RowState>();
+    for (const { key, row } of rows) {
+      const k = compound(key.model, key.id);
+      const prev = map.get(k);
+      map.set(k, prev ? mergeRowStates(prev, row) : row);
+    }
+    return map;
+  }
+
+  private cacheRow(k: string, row: RowState | null): void {
+    if (this._maxCachedRows === 0) return;
+    // An unseen client event id is the common case and costs no read (Bloom
+    // filter), so it is not worth a cache slot.
+    if (row === null && k.startsWith(`${DEDUP_MODEL}\x1f`)) return;
+    this._rowCache.delete(k);
+    this._rowCache.set(k, row);
+    while (this._rowCache.size > this._maxCachedRows) {
+      const oldest = this._rowCache.keys().next();
+      if (oldest.done) break;
+      this._rowCache.delete(oldest.value);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hot overlay
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Record a committed batch that is durable in the WAL but in no segment yet:
+   * its client event ids go into the hot dedup map and every row it touched
+   * leaves the row LRU (the cached segment state is no longer the row's
+   * state). Pass `rows`, the full post-commit raw state of the touched rows,
+   * to serve them from the hot overlay; a caller with its own overlay (the
+   * sequencer's engine) omits it.
+   */
+  recordCommittedBatch(
+    events: readonly CommittedEvent[],
+    rows?: ReadonlyArray<{ key: RowKey; row: RowState }>,
+  ): void {
+    for (const ev of events) {
+      if (ev.clientEventId) this.recordDedup(ev.clientEventId, ev.seq);
+      for (const cid of ev.coalescedClientEventIds ?? []) this.recordDedup(cid, ev.seq);
+      this._rowCache.delete(compound(ev.op.model, ev.op.id));
+      if (ev.op.op === "batch") {
+        for (const inner of ev.op.ops) this._rowCache.delete(compound(inner.model, inner.id));
+      }
+    }
+    for (const { key, row } of rows ?? []) {
+      const k = compound(key.model, key.id);
+      this._rowCache.delete(k);
+      this._overlay.set(k, row);
+    }
+  }
+
+  /** Record client event ids restored from a durable dedup table. */
+  recordDedup(clientEventId: string, seq: number): void {
+    this._rowCache.delete(compound(DEDUP_MODEL, clientEventId));
+    this._hotDedup.set(clientEventId, seq);
+  }
+
+  /**
+   * Call once a consolidation covering everything `<= upToSeq` has committed
+   * to the manifest (with `__sb_dedup` rows for the covered events): hot dedup
+   * ids and overlay rows it covers are dropped, since segments answer for them
+   * now.
+   */
+  markFlushed(upToSeq: number): void {
+    for (const [cid, seq] of this._hotDedup) {
+      if (seq <= upToSeq) this._hotDedup.delete(cid);
+    }
+    for (const [k, row] of this._overlay) {
+      if (row.updatedSeq <= upToSeq) {
+        this._overlay.delete(k);
+        // The overlay row is the row's full state, so it stays valid as cache.
+        this.cacheRow(k, row);
+      }
+    }
+  }
+
+  /** Forget cached segment state, e.g. after another process rewrote the segment list. */
+  invalidate(keys?: readonly RowKey[]): void {
+    if (keys) {
+      for (const key of keys) this._rowCache.delete(compound(key.model, key.id));
+      return;
+    }
+    this._rowCache.clear();
+    this._fullSegments.clear();
+  }
+
+  /** Drop whole-segment caches of segments that left the segment list. */
+  pruneSegments(): void {
+    if (this._fullSegments.size === 0) return;
+    const live = new Set(this._segments().map((s) => s.id));
+    for (const id of this._fullSegments.keys()) {
+      if (!live.has(id)) this._fullSegments.delete(id);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Dedup
+  // ---------------------------------------------------------------------------
+
+  /** Client event ids committed but not yet in a segment. */
+  get hotDedupSize(): number {
+    return this._hotDedup.size;
+  }
+
+  hasHotClientEventId(clientEventId: string): boolean {
+    return this._hotDedup.has(clientEventId);
+  }
+
+  /** Seq a client event id was committed at, or null when it was never committed. */
+  async lookupClientEventSeq(clientEventId: string): Promise<number | null> {
+    const hot = this._hotDedup.get(clientEventId);
+    if (hot !== undefined) return hot;
+    const row = await this.getRawRow(DEDUP_MODEL, clientEventId);
+    if (!row) return null;
+    return decodeDedupRow({ key: { model: DEDUP_MODEL, id: clientEventId }, row })?.seq ?? null;
+  }
+
+  /** Hot dedup map first, then the `__sb_dedup` row in segments. */
+  async hasClientEventId(clientEventId: string): Promise<boolean> {
+    return (await this.lookupClientEventSeq(clientEventId)) !== null;
+  }
+
+  /** True when every id was committed before. One batched segment lookup for the ids not hot. */
+  async hasClientEventIds(clientEventIds: readonly string[]): Promise<boolean> {
+    const cold = clientEventIds.filter((id) => !this._hotDedup.has(id));
+    if (cold.length === 0) return true;
+    const rows = await this.getSegmentRows(cold.map((id) => ({ model: DEDUP_MODEL, id })));
+    return cold.every((id) => rows.has(compound(DEDUP_MODEL, id)));
+  }
+}

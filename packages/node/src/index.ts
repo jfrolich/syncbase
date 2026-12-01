@@ -1,5 +1,16 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, unlinkSync } from "node:fs";
+import {
+  type Dirent,
+  closeSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import path from "node:path";
 import {
   type CommandDefinition,
@@ -16,9 +27,17 @@ import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
   type HibernatableWebSocket,
+  type ObjectStoreBody,
+  type ObjectStoreBytes,
+  type ObjectStoreGetOptions,
+  type ObjectStoreHead,
+  type ObjectStoreLike,
+  type ObjectStoreListOptions,
+  type ObjectStoreListResult,
+  type ObjectStorePutOptions,
   type R2BucketLike,
   type R2GetOptionsLike,
-  type R2ObjectBodyLike,
+  type SegmentBlockCache,
   type SqlStorageLike,
   type SyncbaseMetricEvent,
   WorkspaceFanout,
@@ -47,30 +66,100 @@ export function openDiskSqlite(dbPath: string): { sql: SqlStorageLike; close(): 
   return { sql, close: () => db.close() };
 }
 
+const TMP_DIR = ".sb-tmp";
+
 /**
- * Filesystem-backed `R2BucketLike` for self-hosted Node/Bun deployments with
- * true byte-offset Range slicing for immutable `SBSEG001` segments.
+ * Filesystem-backed `ObjectStoreLike` + `R2BucketLike` for self-hosted
+ * Node/Bun deployments, with true byte-offset Range slicing for immutable
+ * `SBSEG001` segments.
+ *
+ * - Every write lands in a temp file first and becomes visible atomically:
+ *   create-if-absent by `link()` (fails with `EEXIST`, the `O_CREAT | O_EXCL`
+ *   guarantee without exposing a half-written file), everything else by
+ *   `rename()`.
+ * - The etag is `<inode>-<mtime ns>-<size>` of the visible file. Each write is
+ *   a new inode, so the etag changes on every write, and reading it never
+ *   reads the object (a content hash would cost a full read per range read).
+ * - `If-Match` swaps compare and rename in one synchronous section under a
+ *   per-key lock file, so they are atomic inside the process and across
+ *   processes sharing the directory (local disk; not safe on NFS).
  */
-export class FileSystemObjectStore implements R2BucketLike {
+export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
   readonly rootDir: string;
   public rangeReadCount = 0;
+  private readonly _tmpDir: string;
+  private _tmpSeq = 0;
 
   constructor(rootDir: string) {
     this.rootDir = path.resolve(rootDir);
-    mkdirSync(this.rootDir, { recursive: true });
+    this._tmpDir = path.join(this.rootDir, TMP_DIR);
+    mkdirSync(this._tmpDir, { recursive: true });
   }
 
   private resolveKey(key: string): string {
     const abs = path.resolve(this.rootDir, key.replace(/^\/+/, ""));
-    if (!abs.startsWith(this.rootDir)) throw new Error(`Invalid object key: ${key}`);
+    if (abs !== this.rootDir && !abs.startsWith(this.rootDir + path.sep)) {
+      throw new Error(`Invalid object key: ${key}`);
+    }
+    if (abs === this._tmpDir || abs.startsWith(this._tmpDir + path.sep)) {
+      throw new Error(`Invalid object key: ${key}`);
+    }
     return abs;
   }
 
-  async get(key: string, options?: R2GetOptionsLike): Promise<R2ObjectBodyLike | null> {
+  private statObject(filePath: string): { size: number; etag: string } | null {
+    try {
+      const st = statSync(filePath, { bigint: true });
+      if (!st.isFile()) return null;
+      return {
+        size: Number(st.size),
+        etag: `${st.ino.toString(36)}-${st.mtimeNs.toString(36)}-${st.size.toString(36)}`,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Run `fn` holding the cross-process lock of `filePath`. `fn` must be synchronous. */
+  private withKeyLock<T>(filePath: string, fn: () => T): T {
+    const lockPath = path.join(this._tmpDir, `${Bun.hash(filePath).toString(36)}.lock`);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        closeSync(openSync(lockPath, "wx"));
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        // Holders only stat and rename, so a lock this old was left by a crash.
+        try {
+          if (Date.now() - statSync(lockPath).mtimeMs > 10_000) unlinkSync(lockPath);
+        } catch {}
+        if (attempt > 200_000) throw new Error(`Timed out locking ${filePath}`);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      try {
+        unlinkSync(lockPath);
+      } catch {}
+    }
+  }
+
+  get(key: string, options?: R2GetOptionsLike): Promise<ObjectStoreBody | null>;
+  get(key: string, options?: ObjectStoreGetOptions): Promise<ObjectStoreBody | "not-modified" | null>;
+  async get(
+    key: string,
+    options?: ObjectStoreGetOptions,
+  ): Promise<ObjectStoreBody | "not-modified" | null> {
     const filePath = this.resolveKey(key);
-    if (!existsSync(filePath)) return null;
+    const stat = this.statObject(filePath);
+    if (!stat) return null;
+    if (options?.ifNoneMatch !== undefined && options.ifNoneMatch === stat.etag) {
+      return "not-modified";
+    }
+    // Read now: the object may be replaced or deleted before the body is consumed.
     const file = Bun.file(filePath);
-    const total = file.size;
+    const total = stat.size;
     let blob: Blob = file;
     if (options?.range) {
       this.rangeReadCount++;
@@ -83,30 +172,244 @@ export class FileSystemObjectStore implements R2BucketLike {
         blob = file.slice(start, end);
       }
     }
+    let buf: ArrayBuffer;
+    try {
+      buf = await blob.arrayBuffer();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    }
     return {
       key,
-      size: blob.size,
-      arrayBuffer: () => blob.arrayBuffer(),
-      text: () => blob.text(),
+      size: total,
+      etag: stat.etag,
+      arrayBuffer: async () => buf.slice(0),
+      text: async () => new TextDecoder().decode(buf),
     };
   }
 
-  async put(key: string, value: ArrayBuffer | ArrayBufferView | string): Promise<void> {
+  async head(key: string): Promise<ObjectStoreHead | null> {
+    const stat = this.statObject(this.resolveKey(key));
+    return stat ? { key, ...stat } : null;
+  }
+
+  async put(
+    key: string,
+    value: ObjectStoreBytes,
+    options?: ObjectStorePutOptions,
+  ): Promise<{ etag: string } | "conflict"> {
     const filePath = this.resolveKey(key);
     mkdirSync(path.dirname(filePath), { recursive: true });
-    if (typeof value === "string") await Bun.write(filePath, value);
-    else if (value instanceof ArrayBuffer) await Bun.write(filePath, new Uint8Array(value));
-    else await Bun.write(filePath, new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    mkdirSync(this._tmpDir, { recursive: true });
+    const tmpPath = path.join(
+      this._tmpDir,
+      `${process.pid}-${Date.now().toString(36)}-${(this._tmpSeq++).toString(36)}-${Math.random().toString(36).slice(2)}.tmp`,
+    );
+    if (typeof value === "string") await Bun.write(tmpPath, value);
+    else if (value instanceof ArrayBuffer) await Bun.write(tmpPath, new Uint8Array(value));
+    else await Bun.write(tmpPath, new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+
+    const cond = options?.onlyIf;
+    try {
+      if (cond && "absent" in cond) {
+        try {
+          // Atomic create-if-absent: `link` never replaces an existing name.
+          linkSync(tmpPath, filePath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EEXIST") return "conflict";
+          throw err;
+        }
+        return { etag: this.statObject(filePath)!.etag };
+      }
+      return this.withKeyLock(filePath, () => {
+        if (cond && this.statObject(filePath)?.etag !== cond.etag) return "conflict";
+        // The etag of the temp file is the etag after the rename (same inode).
+        const etag = this.statObject(tmpPath)!.etag;
+        renameSync(tmpPath, filePath);
+        return { etag };
+      });
+    } finally {
+      try {
+        unlinkSync(tmpPath);
+      } catch {}
+    }
   }
 
   async delete(key: string | string[]): Promise<void> {
     for (const k of Array.isArray(key) ? key : [key]) {
       const p = this.resolveKey(k);
-      if (existsSync(p)) {
+      if (!existsSync(p)) continue;
+      this.withKeyLock(p, () => {
         try {
           unlinkSync(p);
         } catch {}
+      });
+    }
+  }
+
+  /** Objects under `prefix`, sorted by key, with sizes and etags. */
+  async list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult> {
+    const prefix = opts.prefix.replace(/^\/+/, "");
+    // Only the directory part of the prefix needs walking.
+    const dirPart = prefix.includes("/") ? prefix.slice(0, prefix.lastIndexOf("/")) : "";
+    const startDir = dirPart ? this.resolveKey(dirPart) : this.rootDir;
+    const keys: string[] = [];
+    const walk = (dir: string, rel: string) => {
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
       }
+      for (const entry of entries) {
+        const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+        if (childRel === TMP_DIR) continue;
+        if (entry.isDirectory()) {
+          // Skip subtrees that cannot hold a key with this prefix.
+          if (prefix.startsWith(`${childRel}/`) || childRel.startsWith(prefix)) {
+            walk(path.join(dir, entry.name), childRel);
+          }
+        } else if (entry.isFile() && childRel.startsWith(prefix)) {
+          if (opts.startAfter === undefined || childRel > opts.startAfter) keys.push(childRel);
+        }
+      }
+    };
+    walk(startDir, dirPart);
+    keys.sort();
+
+    const limit = opts.limit !== undefined && opts.limit > 0 ? opts.limit : keys.length;
+    const objects: ObjectStoreListResult["objects"] = [];
+    let truncated = false;
+    for (const k of keys) {
+      const stat = this.statObject(path.join(this.rootDir, k));
+      if (!stat) continue; // deleted while listing
+      if (objects.length >= limit) {
+        truncated = true;
+        break;
+      }
+      objects.push({ key: k, size: stat.size, etag: stat.etag });
+    }
+    return {
+      objects,
+      truncated,
+      ...(truncated && objects.length > 0 ? { nextCursor: objects[objects.length - 1]!.key } : {}),
+    };
+  }
+}
+
+/**
+ * `SegmentBlockCache` on local disk (NVMe on multi-node owners): one file per
+ * cached footer or data block under `cacheDir`, named by the SHA-256 of the
+ * cache key. Byte-bounded; the least recently used files are deleted first.
+ * Segment bytes are immutable, so entries survive restarts and never go stale.
+ */
+export class DiskSegmentBlockCache implements SegmentBlockCache {
+  readonly cacheDir: string;
+  readonly maxBytes: number;
+  public hits = 0;
+  public misses = 0;
+  /** File name -> size, in least-recently-used order. */
+  private readonly _index = new Map<string, number>();
+  private _bytes = 0;
+
+  constructor(cacheDir: string, options: { maxBytes?: number } = {}) {
+    this.cacheDir = path.resolve(cacheDir);
+    this.maxBytes = options.maxBytes ?? 1024 * 1024 * 1024;
+    mkdirSync(this.cacheDir, { recursive: true });
+    // Adopt what an earlier process left behind, oldest first.
+    const existing: Array<{ name: string; size: number; mtimeMs: number }> = [];
+    for (const name of readdirSync(this.cacheDir)) {
+      if (!name.endsWith(".blk")) {
+        // Temp file of a write that never finished.
+        try {
+          unlinkSync(path.join(this.cacheDir, name));
+        } catch {}
+        continue;
+      }
+      try {
+        const st = statSync(path.join(this.cacheDir, name));
+        existing.push({ name, size: st.size, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    existing.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const e of existing) {
+      this._index.set(e.name, e.size);
+      this._bytes += e.size;
+    }
+    this.evict();
+  }
+
+  get byteSize(): number {
+    return this._bytes;
+  }
+
+  get size(): number {
+    return this._index.size;
+  }
+
+  private fileName(key: string): string {
+    return `${new Bun.CryptoHasher("sha256").update(key).digest("hex")}.blk`;
+  }
+
+  async get(key: string): Promise<Uint8Array | undefined> {
+    const name = this.fileName(key);
+    const size = this._index.get(name);
+    if (size === undefined) {
+      this.misses++;
+      return undefined;
+    }
+    try {
+      const bytes = new Uint8Array(await Bun.file(path.join(this.cacheDir, name)).arrayBuffer());
+      this._index.delete(name);
+      this._index.set(name, size);
+      this.hits++;
+      return bytes;
+    } catch {
+      // The file was removed behind our back.
+      this._index.delete(name);
+      this._bytes -= size;
+      this.misses++;
+      return undefined;
+    }
+  }
+
+  async set(key: string, bytes: Uint8Array): Promise<void> {
+    if (bytes.byteLength > this.maxBytes) return;
+    const name = this.fileName(key);
+    const tmp = path.join(
+      this.cacheDir,
+      `${name}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`,
+    );
+    await Bun.write(tmp, bytes);
+    renameSync(tmp, path.join(this.cacheDir, name));
+    const prev = this._index.get(name);
+    if (prev !== undefined) {
+      this._bytes -= prev;
+      this._index.delete(name);
+    }
+    this._index.set(name, bytes.byteLength);
+    this._bytes += bytes.byteLength;
+    this.evict();
+  }
+
+  async delete(key: string): Promise<void> {
+    this.remove(this.fileName(key));
+  }
+
+  private remove(name: string): void {
+    const size = this._index.get(name);
+    if (size === undefined) return;
+    this._index.delete(name);
+    this._bytes -= size;
+    try {
+      unlinkSync(path.join(this.cacheDir, name));
+    } catch {}
+  }
+
+  private evict(): void {
+    for (const name of this._index.keys()) {
+      if (this._bytes <= this.maxBytes) break;
+      this.remove(name);
     }
   }
 }

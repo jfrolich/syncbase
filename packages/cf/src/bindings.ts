@@ -1,5 +1,7 @@
 import type { RowKey, RowState, SchemaDescriptor } from "@syncbase/client";
 
+export * from "./object-store.ts";
+
 /** Minimal Cloudflare DO SQLite storage interface (`ctx.storage.sql`). */
 export interface SqlCursorLike<T = Record<string, unknown>> {
   toArray(): T[];
@@ -11,7 +13,13 @@ export interface SqlStorageLike {
   transactionSync?<T>(fn: () => T): T;
 }
 
-/** Minimal Cloudflare R2 object & bucket interfaces (supporting byte-range reads). */
+/**
+ * Minimal Cloudflare R2 object & bucket interfaces (supporting byte-range reads).
+ *
+ * New storage code should take `ObjectStoreLike` (`object-store.ts`), which adds
+ * etags, conditional writes and listing. `R2BucketLike` stays supported, and
+ * every `ObjectStoreLike` implementation in this repo also satisfies it.
+ */
 export interface R2ObjectBodyLike {
   readonly key: string;
   readonly size: number;
@@ -121,6 +129,10 @@ export interface SegmentMeta {
   syncGroups: string[];
   /** Schema version that produced this segment (defaults to 1 for legacy segments). */
   schemaVersion?: number;
+  /** Smallest row key in the segment (absent on segments written before key bounds were recorded). */
+  minKey?: RowKey;
+  /** Largest row key in the segment. */
+  maxKey?: RowKey;
 }
 
 export interface WorkspaceManifest {

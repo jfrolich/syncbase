@@ -1,13 +1,26 @@
 /**
  * Zero-dependency AWS Signature Version 4 (SigV4) S3 / Cloudflare R2 / MinIO
- * `R2BucketLike` adapter using standard WebCrypto (`crypto.subtle` HMAC-SHA256).
+ * `ObjectStoreLike` + `R2BucketLike` adapter using standard WebCrypto (`crypto.subtle` HMAC-SHA256).
  *
  * Supports true HTTP `Range: bytes=...` reads so self-hosted `@syncbase/node`
  * servers can serve partial & range queries straight off immutable `SBSEG001`
  * segments stored in AWS S3, Cloudflare R2, or MinIO.
  */
 
-import type { R2BucketLike, R2GetOptionsLike, R2ObjectBodyLike } from "@syncbase/cf";
+import {
+  type ObjectStoreBody,
+  type ObjectStoreBytes,
+  ObjectStoreError,
+  type ObjectStoreGetOptions,
+  type ObjectStoreHead,
+  type ObjectStoreLike,
+  type ObjectStoreListOptions,
+  type ObjectStoreListResult,
+  type ObjectStorePutOptions,
+  type R2BucketLike,
+  type R2GetOptionsLike,
+  normalizeEtag,
+} from "@syncbase/cf";
 
 export interface S3ObjectStoreOptions {
   /** S3 endpoint URL, e.g. `https://<account>.r2.cloudflarestorage.com`, `https://s3.us-east-1.amazonaws.com`, or `http://127.0.0.1:9000` (MinIO). */
@@ -24,6 +37,10 @@ export interface S3ObjectStoreOptions {
   forcePathStyle?: boolean;
   /** Custom `fetch` implementation (handy for tests or custom TLS/proxy agents). */
   fetch?: typeof globalThis.fetch;
+  /** Attempts per request when the store answers 409, 429 or 5xx (default 5). */
+  retryAttempts?: number;
+  /** First backoff delay in ms, doubled per attempt (default 50). */
+  retryBaseDelayMs?: number;
 }
 
 const textEncoder = new TextEncoder();
@@ -154,11 +171,55 @@ export async function signAwsV4Request(params: {
   return { url: parsed.toString(), headers: hdrs };
 }
 
+function decodeXmlText(text: string): string {
+  return text
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(Number(dec)))
+    .replace(/&amp;/g, "&");
+}
+
+function xmlTag(xml: string, tag: string): string | undefined {
+  const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(xml);
+  return m ? decodeXmlText(m[1]!) : undefined;
+}
+
+/** Parse the `<Contents>` entries and truncation flag of a `ListObjectsV2` response. */
+export function parseListObjectsV2(xml: string): {
+  objects: Array<{ key: string; size: number; etag?: string }>;
+  truncated: boolean;
+} {
+  const objects: Array<{ key: string; size: number; etag?: string }> = [];
+  for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+    const body = m[1]!;
+    const key = xmlTag(body, "Key");
+    if (key === undefined) continue;
+    const etag = xmlTag(body, "ETag");
+    objects.push({
+      key,
+      size: Number(xmlTag(body, "Size") ?? "0") || 0,
+      ...(etag ? { etag: normalizeEtag(etag) } : {}),
+    });
+  }
+  return { objects, truncated: xmlTag(xml, "IsTruncated") === "true" };
+}
+
 /**
- * Production S3 / Cloudflare R2 / MinIO object store implementing `R2BucketLike`
- * with AWS SigV4 signing and byte-offset HTTP Range reads.
+ * Production S3 / Cloudflare R2 / MinIO object store implementing
+ * `ObjectStoreLike` (etags, `If-Match`, `If-None-Match`, `ListObjectsV2`) and
+ * `R2BucketLike`, with AWS SigV4 signing and byte-offset HTTP Range reads.
+ *
+ * - Conditional `put`: `onlyIf: { absent: true }` sends `If-None-Match: *`,
+ *   `onlyIf: { etag }` sends `If-Match`; HTTP 412 is `"conflict"`.
+ * - Conditional `get`: `ifNoneMatch` sends `If-None-Match`; HTTP 304 is `"not-modified"`.
+ * - HTTP 409 (S3 `ConditionalRequestConflict`, a delete racing a conditional
+ *   put), 429 and 5xx are retried with exponential backoff, then thrown as a
+ *   retryable `ObjectStoreError`.
  */
-export class S3ObjectStore implements R2BucketLike {
+export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
   readonly bucket: string;
   readonly region: string;
   public rangeReadCount = 0;
@@ -170,6 +231,8 @@ export class S3ObjectStore implements R2BucketLike {
   private readonly _keyPrefix: string;
   private readonly _forcePathStyle: boolean;
   private readonly _fetch: typeof globalThis.fetch;
+  private readonly _retryAttempts: number;
+  private readonly _retryBaseDelayMs: number;
 
   constructor(options: S3ObjectStoreOptions) {
     this._endpoint = options.endpoint.replace(/\/+$/, "");
@@ -181,11 +244,19 @@ export class S3ObjectStore implements R2BucketLike {
     this._keyPrefix = (options.keyPrefix ?? "").replace(/^\/+|\/+$/g, "");
     this._forcePathStyle = options.forcePathStyle ?? true;
     this._fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this._retryAttempts = Math.max(1, options.retryAttempts ?? 5);
+    this._retryBaseDelayMs = options.retryBaseDelayMs ?? 50;
   }
 
   private fullKey(key: string): string {
     const clean = key.replace(/^\/+/, "");
     return this._keyPrefix ? `${this._keyPrefix}/${clean}` : clean;
+  }
+
+  private stripPrefix(fullKey: string): string {
+    return this._keyPrefix && fullKey.startsWith(`${this._keyPrefix}/`)
+      ? fullKey.slice(this._keyPrefix.length + 1)
+      : fullKey;
   }
 
   private objectUrl(key: string): URL {
@@ -203,7 +274,66 @@ export class S3ObjectStore implements R2BucketLike {
     return base;
   }
 
-  async get(key: string, options?: R2GetOptionsLike): Promise<R2ObjectBodyLike | null> {
+  private bucketUrl(): URL {
+    if (this._forcePathStyle) {
+      return new URL(`${this._endpoint}/${encodeRfc3986(this.bucket)}`);
+    }
+    const u = new URL(this._endpoint);
+    u.hostname = `${this.bucket}.${u.hostname}`;
+    return u;
+  }
+
+  /**
+   * Sign and send one request, retrying 409 / 429 / 5xx with backoff. Every
+   * attempt is signed again (the signature covers the timestamp).
+   */
+  private async send(
+    method: string,
+    url: URL,
+    headers: Record<string, string>,
+    body: Uint8Array | undefined,
+    label: string,
+  ): Promise<Response> {
+    for (let attempt = 1; ; attempt++) {
+      const signed = await signAwsV4Request({
+        method,
+        url,
+        region: this.region,
+        accessKeyId: this._accessKeyId,
+        secretAccessKey: this._secretAccessKey,
+        sessionToken: this._sessionToken,
+        headers,
+        ...(body ? { body } : {}),
+      });
+      let bodyCopy: Uint8Array<ArrayBuffer> | undefined;
+      if (body) {
+        bodyCopy = new Uint8Array(body.byteLength);
+        bodyCopy.set(body);
+      }
+      const res = await this._fetch(signed.url, {
+        method,
+        headers: signed.headers,
+        ...(bodyCopy ? { body: bodyCopy } : {}),
+      });
+      const retryable = res.status === 409 || res.status === 429 || res.status >= 500;
+      if (!retryable) return res;
+      const detail = await res.text();
+      if (attempt >= this._retryAttempts) {
+        throw new ObjectStoreError(`S3 ${label} failed (${res.status}): ${detail}`, {
+          status: res.status,
+          retryable: true,
+        });
+      }
+      await new Promise<void>((r) => setTimeout(r, this._retryBaseDelayMs * 2 ** (attempt - 1)));
+    }
+  }
+
+  get(key: string, options?: R2GetOptionsLike): Promise<ObjectStoreBody | null>;
+  get(key: string, options?: ObjectStoreGetOptions): Promise<ObjectStoreBody | "not-modified" | null>;
+  async get(
+    key: string,
+    options?: ObjectStoreGetOptions,
+  ): Promise<ObjectStoreBody | "not-modified" | null> {
     const headers: Record<string, string> = {};
     if (options?.range) {
       this.rangeReadCount++;
@@ -216,32 +346,48 @@ export class S3ObjectStore implements R2BucketLike {
         headers["range"] = `bytes=${start}-${end}`;
       }
     }
+    if (options?.ifNoneMatch !== undefined) {
+      headers["if-none-match"] = `"${normalizeEtag(options.ifNoneMatch)}"`;
+    }
 
-    const signed = await signAwsV4Request({
-      method: "GET",
-      url: this.objectUrl(key),
-      region: this.region,
-      accessKeyId: this._accessKeyId,
-      secretAccessKey: this._secretAccessKey,
-      sessionToken: this._sessionToken,
-      headers,
-    });
-
-    const res = await this._fetch(signed.url, { method: "GET", headers: signed.headers });
+    const res = await this.send("GET", this.objectUrl(key), headers, undefined, `GET ${key}`);
     if (res.status === 404) return null;
+    if (res.status === 304) return "not-modified";
     if (!res.ok) {
-      throw new Error(`S3 GET ${key} failed (${res.status}): ${await res.text()}`);
+      throw new ObjectStoreError(`S3 GET ${key} failed (${res.status}): ${await res.text()}`, {
+        status: res.status,
+      });
     }
     const buf = new Uint8Array(await res.arrayBuffer());
+    // On a range read the object's size is the total after the slash in `Content-Range`.
+    const total = /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "");
     return {
       key,
-      size: buf.byteLength,
+      size: total ? Number(total[1]) : buf.byteLength,
+      etag: normalizeEtag(res.headers.get("etag")),
       arrayBuffer: async () => buf.slice().buffer,
       text: async () => new TextDecoder().decode(buf),
     };
   }
 
-  async put(key: string, value: ArrayBuffer | ArrayBufferView | string): Promise<void> {
+  async head(key: string): Promise<ObjectStoreHead | null> {
+    const res = await this.send("HEAD", this.objectUrl(key), {}, undefined, `HEAD ${key}`);
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw new ObjectStoreError(`S3 HEAD ${key} failed (${res.status})`, { status: res.status });
+    }
+    return {
+      key,
+      size: Number(res.headers.get("content-length") ?? "0") || 0,
+      etag: normalizeEtag(res.headers.get("etag")),
+    };
+  }
+
+  async put(
+    key: string,
+    value: ObjectStoreBytes,
+    options?: ObjectStorePutOptions,
+  ): Promise<{ etag: string } | "conflict"> {
     const bytes =
       typeof value === "string"
         ? textEncoder.encode(value)
@@ -249,81 +395,81 @@ export class S3ObjectStore implements R2BucketLike {
           ? new Uint8Array(value)
           : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
 
-    const signed = await signAwsV4Request({
-      method: "PUT",
-      url: this.objectUrl(key),
-      region: this.region,
-      accessKeyId: this._accessKeyId,
-      secretAccessKey: this._secretAccessKey,
-      sessionToken: this._sessionToken,
-      headers: { "content-type": "application/octet-stream" },
-      body: bytes,
-    });
-
-    const bodyCopy = new Uint8Array(bytes.byteLength);
-    bodyCopy.set(bytes);
-    const res = await this._fetch(signed.url, {
-      method: "PUT",
-      headers: signed.headers,
-      body: bodyCopy,
-    });
-    if (!res.ok) {
-      throw new Error(`S3 PUT ${key} failed (${res.status}): ${await res.text()}`);
+    const headers: Record<string, string> = {
+      "content-type": options?.httpMetadata?.contentType ?? "application/octet-stream",
+    };
+    if (options?.httpMetadata?.cacheControl) {
+      headers["cache-control"] = options.httpMetadata.cacheControl;
     }
+    const cond = options?.onlyIf;
+    if (cond) {
+      if ("absent" in cond) headers["if-none-match"] = "*";
+      else headers["if-match"] = `"${normalizeEtag(cond.etag)}"`;
+    }
+
+    const res = await this.send("PUT", this.objectUrl(key), headers, bytes, `PUT ${key}`);
+    if (res.status === 412) {
+      await res.arrayBuffer();
+      return "conflict";
+    }
+    // `If-Match` on a key that does not exist answers 404 on S3.
+    if (res.status === 404 && cond && "etag" in cond) {
+      await res.arrayBuffer();
+      return "conflict";
+    }
+    if (!res.ok) {
+      throw new ObjectStoreError(`S3 PUT ${key} failed (${res.status}): ${await res.text()}`, {
+        status: res.status,
+      });
+    }
+    await res.arrayBuffer();
+    return { etag: normalizeEtag(res.headers.get("etag")) };
   }
 
   async delete(key: string | string[]): Promise<void> {
     const keys = Array.isArray(key) ? key : [key];
     for (const k of keys) {
-      const signed = await signAwsV4Request({
-        method: "DELETE",
-        url: this.objectUrl(k),
-        region: this.region,
-        accessKeyId: this._accessKeyId,
-        secretAccessKey: this._secretAccessKey,
-        sessionToken: this._sessionToken,
-      });
-      const res = await this._fetch(signed.url, { method: "DELETE", headers: signed.headers });
+      const res = await this.send("DELETE", this.objectUrl(k), {}, undefined, `DELETE ${k}`);
       if (!res.ok && res.status !== 404) {
-        throw new Error(`S3 DELETE ${k} failed (${res.status}): ${await res.text()}`);
+        throw new ObjectStoreError(`S3 DELETE ${k} failed (${res.status}): ${await res.text()}`, {
+          status: res.status,
+        });
       }
     }
   }
 
-  /** List object keys matching `prefix` via S3 ListObjectsV2. */
-  async list(prefix = ""): Promise<string[]> {
-    const fullPrefix = this.fullKey(prefix);
-    const url = this._forcePathStyle
-      ? new URL(`${this._endpoint}/${encodeRfc3986(this.bucket)}`)
-      : (() => {
-          const u = new URL(this._endpoint);
-          u.hostname = `${this.bucket}.${u.hostname}`;
-          return u;
-        })();
+  /** List object keys matching `prefix` via S3 ListObjectsV2 (first page). */
+  list(prefix?: string): Promise<string[]>;
+  /** List objects with sizes and etags via S3 ListObjectsV2 (`prefix`, `start-after`, `max-keys`). */
+  list(options: ObjectStoreListOptions): Promise<ObjectStoreListResult>;
+  async list(arg: string | ObjectStoreListOptions = ""): Promise<string[] | ObjectStoreListResult> {
+    const opts: ObjectStoreListOptions = typeof arg === "string" ? { prefix: arg } : arg;
+    const url = this.bucketUrl();
     url.searchParams.set("list-type", "2");
+    const fullPrefix = this.fullKey(opts.prefix);
     if (fullPrefix) url.searchParams.set("prefix", fullPrefix);
+    if (opts.startAfter !== undefined) {
+      url.searchParams.set("start-after", this.fullKey(opts.startAfter));
+    }
+    if (opts.limit !== undefined && opts.limit > 0) {
+      url.searchParams.set("max-keys", String(opts.limit));
+    }
 
-    const signed = await signAwsV4Request({
-      method: "GET",
-      url,
-      region: this.region,
-      accessKeyId: this._accessKeyId,
-      secretAccessKey: this._secretAccessKey,
-      sessionToken: this._sessionToken,
-    });
-    const res = await this._fetch(signed.url, { method: "GET", headers: signed.headers });
+    const res = await this.send("GET", url, {}, undefined, "LIST");
     if (!res.ok) {
-      throw new Error(`S3 LIST failed (${res.status}): ${await res.text()}`);
+      throw new ObjectStoreError(`S3 LIST failed (${res.status}): ${await res.text()}`, {
+        status: res.status,
+      });
     }
-    const xml = await res.text();
-    const keys: string[] = [];
-    for (const m of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) {
-      let k = m[1]!;
-      if (this._keyPrefix && k.startsWith(`${this._keyPrefix}/`)) {
-        k = k.slice(this._keyPrefix.length + 1);
-      }
-      keys.push(k);
-    }
-    return keys;
+    const parsed = parseListObjectsV2(await res.text());
+    const objects = parsed.objects.map((o) => ({ ...o, key: this.stripPrefix(o.key) }));
+    if (typeof arg === "string") return objects.map((o) => o.key);
+    return {
+      objects,
+      truncated: parsed.truncated,
+      ...(parsed.truncated && objects.length > 0
+        ? { nextCursor: objects[objects.length - 1]!.key }
+        : {}),
+    };
   }
 }

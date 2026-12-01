@@ -20,6 +20,7 @@ import {
   type SegmentMeta,
   type WorkspaceManifest,
 } from "./bindings.ts";
+import { decodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
 import {
   aggregateSegmentsDeclarative,
@@ -68,7 +69,28 @@ export async function compactWorkspaceR2(params: {
   schemaVersion?: number;
   /** Forward schema migrations to upgrade outdated segments during compaction. */
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
+  /**
+   * Dedup window: drop `__sb_dedup` system rows committed at or before
+   * `beforeSeq`, or consolidated before `beforeCreatedAtMs`. A retry of a
+   * dropped client event id is applied again, so keep the window longer than
+   * any client stays offline with pending mutations. Default: keep all.
+   */
+  dedupRetention?: { beforeSeq?: number; beforeCreatedAtMs?: number };
 }): Promise<SegmentMeta | null> {
+  const retention = params.dedupRetention;
+  const dedupExpired = (item: { key: RowKey; row: RowState }): boolean => {
+    if (!retention) return false;
+    const dedup = decodeDedupRow(item);
+    if (!dedup) return false;
+    return (
+      (retention.beforeSeq !== undefined && dedup.seq <= retention.beforeSeq) ||
+      (retention.beforeCreatedAtMs !== undefined && dedup.createdAt < retention.beforeCreatedAtMs)
+    );
+  };
+  let keyBounds: ReturnType<typeof rowKeyBounds> = null;
+  // A row without sync groups is visible to everyone, so a segment holding one
+  // must never be skipped by sync group: its list stays empty ("do not skip").
+  let hasPublicRow = false;
   const codec = params.codec ?? (await resolveDefaultSegmentCodec());
   const manifest = params.sequencer.manifest;
   if (manifest.segments.length === 0) {
@@ -123,12 +145,19 @@ export async function compactWorkspaceR2(params: {
     } else {
       outBytes = codec.compactBlobs(params.schema, blobs, watermark, outId, 1);
     }
-    const compactedRows = codec.readRows(outBytes);
+    let compactedRows = codec.readRows(outBytes);
+    if (retention && compactedRows.some(dedupExpired)) {
+      // The Rust merge keeps every row: rebuild without the expired dedup rows.
+      compactedRows = compactedRows.filter((item) => !dedupExpired(item));
+      outBytes = codec.buildSegment(params.schema, compactedRows, outId, 1, targetSchemaVersion);
+    }
+    keyBounds = rowKeyBounds(compactedRows);
     rowCount = compactedRows.length;
     for (const item of compactedRows) {
       if (item.row.updatedSeq < minSeq) minSeq = item.row.updatedSeq;
       if (item.row.updatedSeq > maxSeq) maxSeq = item.row.updatedSeq;
       for (const g of item.row.syncGroups) syncGroups.add(g);
+      if (item.row.syncGroups.length === 0 && !isSystemModel(item.key.model)) hasPublicRow = true;
     }
   } else {
     // Merge segments oldest-to-newest, upgrading any outdated segment rows first
@@ -163,16 +192,19 @@ export async function compactWorkspaceR2(params: {
       if (isRowDeleted(item.row) && item.row.deletedAt !== null && item.row.deletedAt <= watermark) {
         continue;
       }
+      if (dedupExpired(item)) continue;
       liveRows.push(item);
       if (item.row.updatedSeq < minSeq) minSeq = item.row.updatedSeq;
       if (item.row.updatedSeq > maxSeq) maxSeq = item.row.updatedSeq;
       for (const g of item.row.syncGroups) syncGroups.add(g);
+      if (item.row.syncGroups.length === 0 && !isSystemModel(item.key.model)) hasPublicRow = true;
     }
 
     liveRows.sort(
       (a, b) => a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
     );
     rowCount = liveRows.length;
+    keyBounds = rowKeyBounds(liveRows);
     outBytes = codec.buildSegment(params.schema, liveRows, outId, 1, targetSchemaVersion);
   }
 
@@ -190,8 +222,9 @@ export async function compactWorkspaceR2(params: {
     maxSeq,
     byteSize: outBytes.byteLength,
     rowCount,
-    syncGroups: Array.from(syncGroups),
+    syncGroups: hasPublicRow ? [] : Array.from(syncGroups),
     schemaVersion: targetSchemaVersion,
+    ...(keyBounds ?? {}),
   };
 
   const removeIds = manifest.segments.map((s) => s.id);
@@ -481,6 +514,7 @@ export class EdgeSegmentReader {
     const rows = Array.from(merged.values()).filter(
       (r) =>
         !isRowDeleted(r.row) &&
+        !isSystemModel(r.key.model) &&
         (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
     );
     return { rows, headSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
@@ -570,6 +604,7 @@ export class EdgeSegmentReader {
     const rows = Array.from(merged.values()).filter(
       (r) =>
         !isRowDeleted(r.row) &&
+        !isSystemModel(r.key.model) &&
         (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
     );
     return { rows, firstSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
@@ -685,6 +720,7 @@ export class EdgeSegmentReader {
     const live = Array.from(merged.values()).filter(
       (r) =>
         !isRowDeleted(r.row) &&
+        !isSystemModel(r.key.model) &&
         (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
     );
 

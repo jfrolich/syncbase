@@ -23,6 +23,7 @@ import {
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { JsonFallbackSegmentCodec, type R2BucketLike, type SegmentCodec } from "./bindings.ts";
+import { type SegmentBlockCache, segmentBlockCacheKey } from "./object-store.ts";
 
 /**
  * Structural interface matching the compiled Rust `syncbase-wasm` stateless
@@ -141,6 +142,95 @@ interface RustSegmentFooter {
   data_blocks: RustDataBlockEntry[];
   posting_blocks: RustPostingBlockEntry[];
   sync_groups: string[];
+  /** v5+ split-block Bloom filter over every row key (`seed` loses precision in JSON; see `bloomSeed`). */
+  key_bloom?: { seed: number; lanes: number[] } | null;
+  /** Exact `key_bloom.seed`, parsed from the footer JSON text. */
+  bloomSeed?: bigint;
+}
+
+/** Thrown by `getRawRowsRange` when the segment object is gone (e.g. deleted by compaction). */
+export class SegmentObjectMissingError extends Error {
+  readonly objectKey: string;
+  constructor(objectKey: string) {
+    super(`segment object not found: ${objectKey}`);
+    this.name = "SegmentObjectMissingError";
+    this.objectKey = objectKey;
+  }
+}
+
+const U64 = (1n << 64n) - 1n;
+const BLOOM_SALT = [
+  0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31,
+];
+const bloomUtf8 = new TextEncoder();
+
+function splitmix64(input: bigint): bigint {
+  let z = (input + 0x9e3779b97f4a7c15n) & U64;
+  z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & U64;
+  z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & U64;
+  return z ^ (z >> 31n);
+}
+
+/** Port of `syncbase_core::query::bloom::row_key_hash` (seeded SplitMix64 over `u32 len(model) || model || id`). */
+function rowKeyBloomHash(seed: bigint, key: RowKey): bigint {
+  const model = bloomUtf8.encode(key.model);
+  const id = bloomUtf8.encode(key.id);
+  const bytes = new Uint8Array(4 + model.length + id.length);
+  new DataView(bytes.buffer).setUint32(0, model.length, true);
+  bytes.set(model, 4);
+  bytes.set(id, 4 + model.length);
+
+  let h = splitmix64(seed ^ ((BigInt(bytes.length) * 0xff51afd7ed558ccdn) & U64));
+  const full = bytes.length - (bytes.length % 8);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < full; i += 8) {
+    h = splitmix64(h ^ view.getBigUint64(i, true));
+  }
+  if (full < bytes.length) {
+    let word = 0n;
+    for (let i = bytes.length - 1; i >= full; i--) word = (word << 8n) | BigInt(bytes[i]!);
+    h = splitmix64(h ^ word ^ 0x8000000000000000n);
+  }
+  return splitmix64(h);
+}
+
+/**
+ * `false` when the segment definitely holds no row (live or tombstone) for
+ * `key`: outside the data-block key span or rejected by the v5 key Bloom
+ * filter. Mirrors `SegmentFooter::may_contain_key`.
+ */
+function footerMayContainKey(footer: RustSegmentFooter, key: RowKey): boolean {
+  const blocks = footer.data_blocks;
+  if (blocks.length === 0) return false;
+  if (cmpRowKey(key, blocks[0]!.min_key) < 0) return false;
+  if (cmpRowKey(key, blocks[blocks.length - 1]!.max_key) > 0) return false;
+  const bloom = footer.key_bloom;
+  if (!bloom || footer.bloomSeed === undefined) return true;
+  const lanes = bloom.lanes;
+  if (lanes.length === 0) return false;
+  const hash = rowKeyBloomHash(footer.bloomSeed, key);
+  const numBlocks = BigInt(lanes.length / 8);
+  const base = Number(((hash >> 32n) * numBlocks) >> 32n) * 8;
+  const x = Number(hash & 0xffffffffn);
+  for (let lane = 0; lane < 8; lane++) {
+    const bit = (Math.imul(x, BLOOM_SALT[lane]!) >>> 0) >>> 27;
+    if (((lanes[base + lane]! >>> bit) & 1) === 0) return false;
+  }
+  return true;
+}
+
+/** Index of the data block whose `[min_key, max_key]` holds `key`, or -1 (binary search). */
+function findDataBlock(blocks: RustDataBlockEntry[], key: RowKey): number {
+  let lo = 0;
+  let hi = blocks.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const block = blocks[mid]!;
+    if (cmpRowKey(key, block.min_key) < 0) hi = mid - 1;
+    else if (cmpRowKey(key, block.max_key) > 0) lo = mid + 1;
+    else return mid;
+  }
+  return -1;
 }
 
 export interface RangeReadableSegmentCodec extends SegmentCodec {
@@ -176,6 +266,29 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     query: string,
     limit?: number,
   ): Promise<Array<{ key: RowKey; row: RowState }>>;
+
+  /**
+   * Point lookups: the RAW stored state of each of `keys` found in the
+   * segment, tombstones included (nothing is filtered, unlike
+   * `queryIndexRange`). Reads only the footer (cached) and the data blocks
+   * holding the keys, skipping keys the footer's key span or key Bloom filter
+   * rules out. `cache` (or the codec's own `blockCache`) holds the immutable
+   * trailer, footer and data block bytes. Throws `SegmentObjectMissingError`
+   * when the segment object does not exist.
+   */
+  getRawRowsRange?(
+    r2: R2BucketLike,
+    r2Key: string,
+    keys: readonly RowKey[],
+    cache?: SegmentBlockCache,
+  ): Promise<Array<{ key: RowKey; row: RowState }>>;
+
+  /** Smallest and largest row key of a segment, from its footer (null for an empty or missing segment). */
+  readSegmentKeyBounds?(
+    r2: R2BucketLike,
+    r2Key: string,
+    cache?: SegmentBlockCache,
+  ): Promise<{ minKey: RowKey; maxKey: RowKey } | null>;
 
   compactBlobs(
     schema: SchemaDescriptor,
@@ -219,27 +332,61 @@ function cmpPostingKey(a: RustPostingKey, b: RustPostingKey): number {
  */
 export function createWasmSegmentCodec(
   wasm: SyncbaseWasmCodecModule,
-  options?: { blockSize?: number },
+  options?: { blockSize?: number; blockCache?: SegmentBlockCache },
 ): RangeReadableSegmentCodec {
   const footerCache = new Map<string, RustSegmentFooter>();
+  const defaultBlockCache = options?.blockCache;
 
-  async function loadFooter(r2: R2BucketLike, r2Key: string): Promise<RustSegmentFooter | null> {
+  /** Range read through `cache` (segment bytes are immutable, so a hit is always valid). */
+  async function readCached(
+    r2: R2BucketLike,
+    r2Key: string,
+    cache: SegmentBlockCache | undefined,
+    cacheKey: string,
+    range: { offset?: number; length?: number; suffix?: number },
+  ): Promise<Uint8Array | null> {
+    if (cache) {
+      const hit = await cache.get(cacheKey);
+      if (hit) return hit;
+    }
+    const obj = await r2.get(r2Key, { range });
+    if (!obj) return null;
+    const bytes = new Uint8Array(await obj.arrayBuffer());
+    if (cache) await cache.set(cacheKey, bytes);
+    return bytes;
+  }
+
+  async function loadFooter(
+    r2: R2BucketLike,
+    r2Key: string,
+    cache: SegmentBlockCache | undefined = defaultBlockCache,
+  ): Promise<RustSegmentFooter | null> {
     const cached = footerCache.get(r2Key);
     if (cached) return cached;
 
-    const trailerObj = await r2.get(r2Key, { range: { suffix: 32 } });
-    if (!trailerObj) return null;
-    const trailerBytes = new Uint8Array(await trailerObj.arrayBuffer());
+    const trailerBytes = await readCached(
+      r2,
+      r2Key,
+      cache,
+      segmentBlockCacheKey(r2Key, "trailer"),
+      { suffix: 32 },
+    );
+    if (!trailerBytes) return null;
     const trailer = JSON.parse(wasm.decodeSegmentTrailer(trailerBytes)) as RustTrailer;
 
-    const footerObj = await r2.get(r2Key, {
-      range: { offset: trailer.footerOffset, length: trailer.footerLen },
-    });
-    if (!footerObj) return null;
-    const footerBytes = new Uint8Array(await footerObj.arrayBuffer());
-    const footer = JSON.parse(
-      wasm.decodeSegmentFooterBytes(footerBytes, trailer.footerCrc32),
-    ) as RustSegmentFooter;
+    const footerBytes = await readCached(
+      r2,
+      r2Key,
+      cache,
+      segmentBlockCacheKey(r2Key, "footer", trailer.footerOffset, trailer.footerLen),
+      { offset: trailer.footerOffset, length: trailer.footerLen },
+    );
+    if (!footerBytes) return null;
+    const footerJson = wasm.decodeSegmentFooterBytes(footerBytes, trailer.footerCrc32);
+    const footer = JSON.parse(footerJson) as RustSegmentFooter;
+    // The u64 seed does not survive `JSON.parse`; read its exact digits.
+    const seed = /"key_bloom":\{"seed":(\d+)/.exec(footerJson);
+    if (seed) footer.bloomSeed = BigInt(seed[1]!);
     footerCache.set(r2Key, footer);
     return footer;
   }
@@ -324,6 +471,59 @@ export function createWasmSegmentCodec(
         wasm.querySegmentIndex(segmentBytes, model, indexName, keyValue),
       ) as Array<[RowKey, RustRowStateJson]>;
       return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+    },
+
+    async getRawRowsRange(r2, r2Key, keys, cache = defaultBlockCache) {
+      if (keys.length === 0) return [];
+      const footer = await loadFooter(r2, r2Key, cache);
+      if (!footer) throw new SegmentObjectMissingError(r2Key);
+
+      const byBlock = new Map<number, Set<string>>();
+      for (const key of keys) {
+        if (!footerMayContainKey(footer, key)) continue;
+        const idx = findDataBlock(footer.data_blocks, key);
+        if (idx < 0) continue;
+        let wanted = byBlock.get(idx);
+        if (!wanted) {
+          wanted = new Set();
+          byBlock.set(idx, wanted);
+        }
+        wanted.add(`${key.model}\x1f${key.id}`);
+      }
+
+      const perBlock = await Promise.all(
+        Array.from(byBlock, async ([idx, wanted]) => {
+          const block = footer.data_blocks[idx]!;
+          const bytes = await readCached(
+            r2,
+            r2Key,
+            cache,
+            segmentBlockCacheKey(r2Key, "block", block.offset, block.len),
+            { offset: block.offset, length: block.len },
+          );
+          if (!bytes) throw new SegmentObjectMissingError(r2Key);
+          const decoded = JSON.parse(
+            wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false, footer.version),
+          ) as Array<[RowKey, RustRowStateJson]>;
+          const found: Array<{ key: RowKey; row: RowState }> = [];
+          for (const [k, rawRow] of decoded) {
+            if (wanted.has(`${k.model}\x1f${k.id}`)) {
+              found.push({ key: k, row: rustJsonToRowState(rawRow) });
+            }
+          }
+          return found;
+        }),
+      );
+      return perBlock.flat();
+    },
+
+    async readSegmentKeyBounds(r2, r2Key, cache = defaultBlockCache) {
+      const footer = await loadFooter(r2, r2Key, cache);
+      if (!footer || footer.data_blocks.length === 0) return null;
+      return {
+        minKey: footer.data_blocks[0]!.min_key,
+        maxKey: footer.data_blocks[footer.data_blocks.length - 1]!.max_key,
+      };
     },
 
     async queryIndexRange(r2, r2Key, model, indexName, keyValue) {

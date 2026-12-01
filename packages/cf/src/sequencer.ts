@@ -5,18 +5,12 @@ import {
   type LocalEngineAdapter,
   MemoryLocalEngine,
   type MigrationRegistry,
-  type MutationOp,
-  type PendingMutation,
-  type RejectedEvent,
   type RowKey,
   type RowState,
   type SchemaDescriptor,
-  type ScalarValue,
   type SchemaMigration,
   type ServerBatch,
   WasmLocalEngine,
-  isRowDeleted,
-  subscriptionHash,
   toMigrationRegistry,
 } from "@syncbase/client";
 import {
@@ -28,28 +22,38 @@ import {
   type WorkspaceManifest,
 } from "./bindings.ts";
 import {
+  type BeforeWriteHook,
+  type CommitBatchEntry,
+  type CommitPipelineContext,
+  type RowEviction,
+  type SyncbaseMetricEvent,
+  extractOpSyncGroups,
+  planCommit,
+} from "./commit-pipeline.ts";
+import { DoSqliteWalStore } from "./host-adapters.ts";
+import { type SegmentBlockCache, workspaceStoragePrefix } from "./object-store.ts";
+import { RowSource, decodeDedupRow, encodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import {
   type SyncbaseServerWasmModule,
   createWasmSegmentCodec,
   loadDefaultWasmModule,
 } from "./wasm-codec.ts";
 
-export interface WriteHookContext {
-  workspaceId: string;
-  userId: string;
-  userSyncGroups: ReadonlySet<string>;
-  op: MutationOp;
-  currentRow: RowState | null;
-}
+/**
+ * How a sequencer gets flushed rows back into memory after a wake:
+ * - `"eager"`: download and hydrate every segment in `restoreFromStorage()`.
+ * - `"read-through"`: restore only manifest + hot WAL + dedup, and load the
+ *   rows a commit touches on demand through a `RowSource`.
+ */
+export type HydrationMode = "eager" | "read-through";
 
-export type BeforeWriteHook = (
-  ctx: WriteHookContext,
-) => Promise<{ ok: true; op?: MutationOp } | { ok: false; reason: string }> | { ok: true; op?: MutationOp } | { ok: false; reason: string };
-
-export interface RowEviction {
-  key: RowKey;
-  removedFromGroups: string[];
-  keptGroups: string[];
-}
+export type {
+  BeforeWriteHook,
+  CommitBatchEntry,
+  RowEviction,
+  SyncbaseMetricEvent,
+  WriteHookContext,
+} from "./commit-pipeline.ts";
 
 export interface FanoutTarget {
   broadcastDelta(
@@ -64,14 +68,6 @@ export type CrdtMergeFn = (updates: Uint8Array[]) => Uint8Array;
 export type FlushMode = "inline" | "background" | "alarm";
 export type FanoutMode = "inline" | "background";
 
-export interface CommitBatchEntry {
-  userId: string;
-  syncGroups: string[];
-  mutations: PendingMutation[];
-  /** Optional client schema version for expand/contract migration & min-version enforcement. */
-  clientSchemaVersion?: number;
-}
-
 export interface WorkspaceMigrationStatus {
   workspaceId: string;
   schemaVersion: number;
@@ -82,16 +78,6 @@ export interface WorkspaceMigrationStatus {
   outdatedSegments: number;
   outdatedSegmentIds: string[];
   needsBackfill: boolean;
-}
-
-export interface SyncbaseMetricEvent {
-  type: "commit" | "flush_l0" | "compact" | "reject";
-  workspaceId: string;
-  partitionId?: string;
-  durationMs: number;
-  count: number;
-  bytes?: number;
-  reason?: string;
 }
 
 export interface WorkspaceSequencerOptions {
@@ -150,6 +136,30 @@ export interface WorkspaceSequencerOptions {
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
   /** Optional structured observability sink for commit latency, flushes, and rejections. */
   onMetric?: (event: SyncbaseMetricEvent) => void;
+  /**
+   * `"eager"` (default) hydrates every segment on wake. `"read-through"`
+   * (RFC 0002 Phase 2) loads only the rows commits touch, so wake time and
+   * memory no longer grow with workspace size. In read-through mode
+   * `getAuthoritativeRow` only sees rows already loaded: use
+   * `loadAuthoritativeRow` for a row that may still be cold.
+   */
+  hydrationMode?: HydrationMode;
+  /**
+   * Write committed client event ids as `__sb_dedup` system rows into each L0
+   * segment and trim them from `sb_dedup` (default: on in read-through mode,
+   * off in eager mode). System rows never reach clients.
+   */
+  dedupRows?: boolean;
+  /** Read-through: cache for immutable segment footers and data blocks. */
+  blockCache?: SegmentBlockCache;
+  /** Read-through: rows kept in the `RowSource` LRU (default 2 000). */
+  rowCacheSize?: number;
+  /**
+   * Read-through: once more than this many rows are loaded, flushed rows are
+   * evicted from memory after an L0 flush (default 20 000; needs an engine
+   * with `evictRows`).
+   */
+  maxLoadedRows?: number;
 }
 
 /**
@@ -195,6 +205,19 @@ export class WorkspaceSequencer {
   private readonly _rateBuckets = new Map<string, { tokens: number; lastMs: number }>();
   private _engine: LocalEngineAdapter;
   private _engineBackend: "wasm" | "memory";
+
+  private readonly _hydrationMode: HydrationMode;
+  private readonly _dedupRows: boolean;
+  private readonly _blockCache?: SegmentBlockCache;
+  private readonly _rowCacheSize: number;
+  private readonly _maxLoadedRows: number;
+  private readonly _walStore?: DoSqliteWalStore;
+  /** Read-through only: point lookups into segments plus cold `__sb_dedup` checks. */
+  private _rowSource?: RowSource;
+  /** Read-through only: keys whose segment state is merged into the engine. */
+  private readonly _loadedKeys = new Set<string>();
+  private _commitsInFlight = 0;
+  private readonly _commitCtx: CommitPipelineContext;
 
   private _manifest: WorkspaceManifest;
   private _wal: CommittedEvent[] = [];
@@ -249,6 +272,14 @@ export class WorkspaceSequencer {
     this._maxMutationsPerBatch = options.maxMutationsPerBatch ?? 500;
     this._rateLimitPerSec = options.rateLimitPerSec ?? 0;
     this._onMetric = options.onMetric;
+    this._hydrationMode = options.hydrationMode ?? "eager";
+    this._dedupRows = options.dedupRows ?? this._hydrationMode === "read-through";
+    this._blockCache = options.blockCache;
+    this._rowCacheSize = options.rowCacheSize ?? 2_000;
+    this._maxLoadedRows = options.maxLoadedRows ?? 20_000;
+    this._walStore = options.sql
+      ? new DoSqliteWalStore(options.sql, { partitionId: options.partitionId })
+      : undefined;
     if (options.engine) {
       this._engine = options.engine;
       this._engineBackend = options.engine instanceof WasmLocalEngine ? "wasm" : "memory";
@@ -274,6 +305,134 @@ export class WorkspaceSequencer {
       segments: [],
       ...(options.partitionId ? { partitionId: options.partitionId } : {}),
     };
+
+    this._commitCtx = {
+      workspaceId: this.workspaceId,
+      partitionId: this.partitionId,
+      schema: this.schema,
+      schemaVersion: this.schemaVersion,
+      minClientSchemaVersion: this.minClientSchemaVersion,
+      migrations: this.migrations,
+      commands: this._commandMap,
+      beforeWrite: this._beforeWrite,
+      maxMutationBytes: this._maxMutationBytes,
+      maxMutationsPerBatch: this._maxMutationsPerBatch,
+      rateLimitPerSec: this._rateLimitPerSec,
+      consumeRateToken: (userId) => this.consumeRateToken(userId),
+      onMetric: this._onMetric,
+      view: {
+        headSeq: () => this._manifest.headSeq,
+        getRow: (model, id) => this._engine.get(model, id),
+        getRawRow: (model, id) => this.rawRow(model, id),
+        prefetchRows: (keys) => this.ensureRowsLoaded(keys),
+        hasClientEventIds: (ids) => {
+          if (ids.every((id) => this._dedup.has(id))) return true;
+          // Ids trimmed from the hot map live on as `__sb_dedup` segment rows.
+          if (!this._rowSource || !this._dedupRows) return false;
+          return this._rowSource.hasClientEventIds(ids);
+        },
+        applyEvent: async (ev) => {
+          await this._engine.applyServerBatch({
+            events: [ev],
+            rejected: [],
+            headSeq: ev.seq,
+            ...(this.partitionId
+              ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: ev.seq } }
+              : {}),
+          });
+        },
+        recordCommitted: (ev, clientEventIds) => {
+          this._manifest.headSeq = ev.seq;
+          this._wal.push(ev);
+          for (const cid of clientEventIds) {
+            this._dedup.set(cid, ev.seq);
+            this._rowSource?.recordDedup(cid, ev.seq);
+          }
+          this.markDirty(ev);
+          this._rowSource?.recordCommittedBatch([ev]);
+        },
+      },
+    };
+  }
+
+  /** Hydration mode in effect (`"eager"` unless `hydrationMode: "read-through"` was set). */
+  get hydrationMode(): HydrationMode {
+    return this._hydrationMode;
+  }
+
+  /** Read-through row source (undefined in eager mode or before initialization). */
+  get rowSource(): RowSource | undefined {
+    return this._rowSource;
+  }
+
+  /** Rows currently merged into the in-memory engine from segments (read-through mode). */
+  get loadedRowCount(): number {
+    return this._loadedKeys.size;
+  }
+
+  private rawRow(model: string, id: string): RowState | null {
+    return this._engine.getRawConfirmed
+      ? this._engine.getRawConfirmed(model, id)
+      : this._engine.get(model, id);
+  }
+
+  private markDirty(ev: CommittedEvent): void {
+    this._dirtyKeys.add(`${ev.op.model}\x1f${ev.op.id}`);
+    if (ev.op.op === "batch") {
+      for (const inner of ev.op.ops) {
+        this._dirtyKeys.add(`${inner.model}\x1f${inner.id}`);
+      }
+    }
+  }
+
+  /**
+   * Read-through: merge the segment state of `keys` into the engine unless it
+   * is there already. Returns nothing (no await needed) when all are loaded.
+   */
+  private ensureRowsLoaded(keys: readonly RowKey[]): Promise<void> | void {
+    if (!this._rowSource) return;
+    const missing = keys.filter(
+      (key) => !isSystemModel(key.model) && !this._loadedKeys.has(`${key.model}\x1f${key.id}`),
+    );
+    if (missing.length === 0) return;
+    return this.loadRows(this._rowSource, missing);
+  }
+
+  private async loadRows(source: RowSource, missing: RowKey[]): Promise<void> {
+    const found = await source.getSegmentRows(missing);
+    const rows: Array<{ key: RowKey; row: RowState }> = [];
+    for (const key of missing) {
+      const k = `${key.model}\x1f${key.id}`;
+      if (this._loadedKeys.has(k)) continue;
+      this._loadedKeys.add(k);
+      const row = found.get(k);
+      if (row) rows.push({ key, row });
+    }
+    // `hydrateRows` joins with what the engine holds, so a row that got a WAL
+    // event before its segment state arrived still converges.
+    if (rows.length > 0) await this._engine.hydrateRows(rows);
+  }
+
+  /**
+   * Read-through: drop flushed rows from memory once more than `maxLoadedRows`
+   * are loaded. Only rows that are not dirty are dropped (their state is in
+   * segments), and never while a commit is between reading and applying.
+   */
+  private evictColdRows(): void {
+    if (!this._rowSource || this._commitsInFlight > 0) return;
+    if (this._loadedKeys.size <= this._maxLoadedRows || !this._engine.evictRows) return;
+    const evict: RowKey[] = [];
+    let excess = this._loadedKeys.size - this._maxLoadedRows;
+    for (const k of this._loadedKeys) {
+      if (excess <= 0) break;
+      if (this._dirtyKeys.has(k)) continue;
+      const [model, id] = k.split("\x1f") as [string, string];
+      evict.push({ model, id });
+      excess--;
+    }
+    if (evict.length === 0) return;
+    for (const key of evict) this._loadedKeys.delete(`${key.model}\x1f${key.id}`);
+    this._engine.evictRows(evict);
   }
 
   /** Initialize DO SQLite tables (idempotent) and restore manifest + hot WAL. */
@@ -316,26 +475,30 @@ export class WorkspaceSequencer {
       }
     }
 
-    if (this._sql) {
+    if (this._hydrationMode === "read-through") {
+      this._rowSource = new RowSource({
+        store: this._r2,
+        codec: this._codec,
+        segments: () => this._manifest.segments,
+        segmentKey: (id) => this.segmentR2Key(id),
+        blockCache: this._blockCache,
+        maxCachedRows: this._rowCacheSize,
+        schemaVersion: this.schemaVersion,
+        migrateRows: (rows, fromVersion) =>
+          this.migrations.canMigrate(fromVersion, this.schemaVersion)
+            ? this.migrations.migrateRows(rows, fromVersion, this.schemaVersion)
+            : rows,
+      });
+    }
+
+    if (this._sql && this._walStore) {
       this._sql.exec(`
         CREATE TABLE IF NOT EXISTS sb_manifest (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           json TEXT NOT NULL
         );
       `);
-      this._sql.exec(`
-        CREATE TABLE IF NOT EXISTS sb_wal (
-          seq INTEGER PRIMARY KEY,
-          client_event_id TEXT,
-          op_json TEXT NOT NULL
-        );
-      `);
-      this._sql.exec(`
-        CREATE TABLE IF NOT EXISTS sb_dedup (
-          client_event_id TEXT PRIMARY KEY,
-          seq INTEGER NOT NULL
-        );
-      `);
+      this._walStore.ensureSchema();
 
       const mRows = this._sql
         .exec<{ json: string }>("SELECT json FROM sb_manifest WHERE id = 1")
@@ -345,9 +508,11 @@ export class WorkspaceSequencer {
         this._nextSegmentNum = this._manifest.generation + this._manifest.segments.length + 1;
       }
 
-      // Hydrate flushed R2 segments into the in-memory sequencer view before replaying hot WAL,
-      // so semantic commands (e.g. recordUsage / upvoteIssue) and beforeWrite hooks see full state after DO wake/restart.
-      if (this._manifest.segments.length > 0) {
+      // Eager mode: hydrate flushed R2 segments into the in-memory sequencer view before
+      // replaying hot WAL, so semantic commands (e.g. recordUsage / upvoteIssue) and
+      // beforeWrite hooks see full state after DO wake/restart. Read-through mode skips
+      // this and loads rows on demand (`ensureRowsLoaded`).
+      if (!this._rowSource && this._manifest.segments.length > 0) {
         const ordered = [...this._manifest.segments].sort(
           (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
         );
@@ -356,6 +521,15 @@ export class WorkspaceSequencer {
           if (!obj) continue;
           const bytes = new Uint8Array(await obj.arrayBuffer());
           let rows = this._codec.readRows(bytes);
+          // `__sb_dedup` rows (written by a read-through sequencer) restore the
+          // dedup map and never enter the engine.
+          if (rows.some((r) => isSystemModel(r.key.model))) {
+            for (const item of rows) {
+              const dedup = decodeDedupRow(item);
+              if (dedup) this._dedup.set(dedup.clientEventId, dedup.seq);
+            }
+            rows = rows.filter((r) => !isSystemModel(r.key.model));
+          }
           const segVer = seg.schemaVersion ?? 1;
           if (segVer < this.schemaVersion && this.migrations.canMigrate(segVer, this.schemaVersion)) {
             rows = this.migrations.migrateRows(rows, segVer, this.schemaVersion);
@@ -366,39 +540,23 @@ export class WorkspaceSequencer {
         }
       }
 
-      const dRows = this._sql
-        .exec<{ client_event_id: string; seq: number }>(
-          "SELECT client_event_id, seq FROM sb_dedup",
-        )
-        .toArray();
-      for (const d of dRows) {
-        this._dedup.set(d.client_event_id, d.seq);
+      for (const d of this._walStore.readDedup()) {
+        this._dedup.set(d.clientEventId, d.seq);
+        this._rowSource?.recordDedup(d.clientEventId, d.seq);
       }
 
-      const wRows = this._sql
-        .exec<{ seq: number; client_event_id: string | null; op_json: string }>(
-          "SELECT seq, client_event_id, op_json FROM sb_wal ORDER BY seq ASC",
-        )
-        .toArray();
-      for (const w of wRows) {
-        const parsed = deserializeWalPayload(w.op_json);
-        const ev: CommittedEvent = {
-          seq: w.seq,
-          clientEventId: w.client_event_id,
-          op: parsed.op,
-          ...(parsed.syncGroups ? { syncGroups: parsed.syncGroups } : {}),
-          ...(parsed.removedSyncGroups ? { removedSyncGroups: parsed.removedSyncGroups } : {}),
-          ...(this.partitionId ? { partitionId: this.partitionId } : {}),
-        };
+      for (const ev of this._walStore.readEvents()) {
         this._wal.push(ev);
-        this._dirtyKeys.add(`${ev.op.model}\x1f${ev.op.id}`);
-        if (ev.op.op === "batch") {
-          for (const inner of ev.op.ops) {
-            this._dirtyKeys.add(`${inner.model}\x1f${inner.id}`);
-          }
-        }
+        this.markDirty(ev);
       }
       if (this._wal.length > 0) {
+        // Read-through: the WAL folds over the segment state of just the rows it touches.
+        const touched: RowKey[] = [];
+        for (const compound of this._dirtyKeys) {
+          const [model, id] = compound.split("\x1f") as [string, string];
+          touched.push({ model, id });
+        }
+        await this.ensureRowsLoaded(touched);
         await this._engine.applyServerBatch({
           events: this._wal,
           rejected: [],
@@ -477,369 +635,17 @@ export class WorkspaceSequencer {
     const startMs = Date.now();
     await this.ensureInitialized();
 
-    const committed: CommittedEvent[] = [];
-    const rejected: RejectedEvent[] = [];
-    const ackedClientEventIds: string[] = [];
-    const subHashesBySeq: Record<number, number[]> = {};
-    const evictionsBySeq: Record<number, RowEviction[]> = {};
-    const walRowsToPersist: Array<{ seq: number; clientEventId: string; opJson: string }> = [];
-    const dedupRowsToPersist: Array<{ clientEventId: string; seq: number }> = [];
-
-    for (const entry of entries) {
-      const allowedGroups = new Set(entry.syncGroups);
-      const clientVer = entry.clientSchemaVersion;
-
-      if (clientVer !== undefined && clientVer < this.minClientSchemaVersion) {
-        for (const mut of entry.mutations) {
-          const ids = mut.coalescedClientEventIds?.length
-            ? Array.from(new Set([mut.clientEventId, ...mut.coalescedClientEventIds]))
-            : [mut.clientEventId];
-          for (const cid of ids) {
-            rejected.push({
-              clientEventId: cid,
-              reason: `upgrade_required: client schema v${clientVer} < min v${this.minClientSchemaVersion}`,
-            });
-          }
-        }
-        continue;
-      }
-
-      for (let idx = 0; idx < entry.mutations.length; idx++) {
-        const mut = entry.mutations[idx]!;
-        const allEventIds = mut.coalescedClientEventIds?.length
-          ? Array.from(new Set([mut.clientEventId, ...mut.coalescedClientEventIds]))
-          : [mut.clientEventId];
-
-        // Idempotency check for client retries: do not re-apply, but acknowledge
-        // the already-committed IDs so clients whose original delta was dropped
-        // (or who rebootstrapped from R2) can drain their pending queue cleanly.
-        if (allEventIds.every((id) => this._dedup.has(id))) {
-          for (const cid of allEventIds) ackedClientEventIds.push(cid);
-          continue;
-        }
-
-        if (idx >= this._maxMutationsPerBatch) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: `batch limit exceeded (max ${this._maxMutationsPerBatch})`,
-            });
-          }
-          continue;
-        }
-
-        if (this._rateLimitPerSec > 0 && !this.consumeRateToken(entry.userId)) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: "rate limit exceeded",
-            });
-          }
-          this._onMetric?.({
-            type: "reject",
-            workspaceId: this.workspaceId,
-            partitionId: this.partitionId,
-            durationMs: 0,
-            count: allEventIds.length,
-            reason: "rate_limit",
-          });
-          continue;
-        }
-
-        const estBytes = estimateOpBytes(mut.op);
-        if (estBytes > this._maxMutationBytes) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: `mutation payload too large (${estBytes} > ${this._maxMutationBytes} bytes)`,
-            });
-          }
-          this._onMetric?.({
-            type: "reject",
-            workspaceId: this.workspaceId,
-            partitionId: this.partitionId,
-            durationMs: 0,
-            count: allEventIds.length,
-            bytes: estBytes,
-            reason: "payload_too_large",
-          });
-          continue;
-        }
-
-        let opToApply = mut.op;
-        if (clientVer !== undefined && clientVer < this.schemaVersion) {
-          if (!this.migrations.canMigrate(clientVer, this.schemaVersion)) {
-            for (const cid of allEventIds) {
-              rejected.push({
-                clientEventId: cid,
-                reason: `no migration path from client schema v${clientVer} to v${this.schemaVersion}`,
-              });
-            }
-            continue;
-          }
-          const upgraded = this.migrations.migrateMutationOp(
-            opToApply,
-            clientVer,
-            this.schemaVersion,
-          );
-          if (!upgraded) {
-            for (const cid of allEventIds) {
-              rejected.push({
-                clientEventId: cid,
-                reason: `mutation dropped by schema migration v${clientVer}->v${this.schemaVersion}`,
-              });
-            }
-            continue;
-          }
-          opToApply = upgraded;
-        }
-        const currentRow = this._engine.get(opToApply.model, opToApply.id);
-        const prevRawRow = this._engine.getRawConfirmed
-          ? this._engine.getRawConfirmed(opToApply.model, opToApply.id)
-          : currentRow;
-
-        // Default authorization check #1: if the existing row has syncGroups, user must intersect them.
-        if (
-          currentRow &&
-          currentRow.syncGroups.length > 0 &&
-          !currentRow.syncGroups.some((g) => allowedGroups.has(g))
-        ) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: "forbidden: user lacks sync group access to target row",
-            });
-          }
-          continue;
-        }
-
-        // Default authorization check #2: user cannot create rows in, or move rows into,
-        // syncGroups they do not belong to (unless explicitly rewritten by a beforeWrite hook).
-        const requestedTargetGroups = extractOpSyncGroups(opToApply);
-        if (
-          requestedTargetGroups.length > 0 &&
-          !requestedTargetGroups.every((g) => allowedGroups.has(g))
-        ) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: "forbidden: user lacks sync group access to target sync groups",
-            });
-          }
-          continue;
-        }
-
-        if (this._beforeWrite) {
-          const verdict = await this._beforeWrite({
-            workspaceId: this.workspaceId,
-            userId: entry.userId,
-            userSyncGroups: allowedGroups,
-            op: opToApply,
-            currentRow,
-          });
-          if (!verdict.ok) {
-            for (const cid of allEventIds) {
-              rejected.push({
-                clientEventId: cid,
-                reason: verdict.reason,
-              });
-            }
-            continue;
-          }
-          if (verdict.op) {
-            opToApply = verdict.op;
-          }
-        }
-
-        // Bug 5 fix: expand semantic Command ops authoritatively on the Sequencer so
-        // WAL and broadcast deltas carry deterministic primitive ops (clients with
-        // partial/filtered state never re-run commands against incomplete views).
-        if (opToApply.op === "command") {
-          const def = this._commandMap.get(opToApply.name);
-          if (!def) {
-            for (const cid of allEventIds) {
-              rejected.push({
-                clientEventId: cid,
-                reason: `unknown command '${opToApply.name}'`,
-              });
-            }
-            continue;
-          }
-          let expanded: MutationOp[];
-          try {
-            expanded = def.apply({
-              model: opToApply.model,
-              id: opToApply.id,
-              current: currentRow,
-              payload: opToApply.payload,
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            for (const cid of allEventIds) {
-              rejected.push({
-                clientEventId: cid,
-                reason: `command '${opToApply.name}' failed: ${msg}`,
-              });
-            }
-            continue;
-          }
-          if (expanded.length === 0) {
-            for (const cid of allEventIds) {
-              rejected.push({
-                clientEventId: cid,
-                reason: `command '${opToApply.name}' produced no operations`,
-              });
-            }
-            continue;
-          }
-          const cmdGroups = opToApply.syncGroups;
-          if (expanded.length === 1) {
-            const single = expanded[0]!;
-            opToApply =
-              cmdGroups && cmdGroups.length > 0 && extractOpSyncGroups(single).length === 0
-                ? withOpSyncGroups(single, cmdGroups)
-                : single;
-          } else {
-            opToApply = {
-              op: "batch",
-              model: opToApply.model,
-              id: opToApply.id,
-              ops: expanded,
-              ...(cmdGroups && cmdGroups.length > 0 ? { syncGroups: cmdGroups } : {}),
-            };
-          }
-        }
-
-        // Decision 1A guard: Patch and CrdtUpdate never revive a deleted row.
-        // Rejecting them at the Sequencer prevents broadcasting dead-row patches that
-        // would create ghost partial rows on freshly bootstrapped clients (which do not
-        // hold server-side tombstones).
-        if (
-          prevRawRow &&
-          isRowDeleted(prevRawRow) &&
-          (opToApply.op === "patch" || opToApply.op === "crdtUpdate")
-        ) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: "conflict: cannot patch or update a deleted row",
-            });
-          }
-          continue;
-        }
-
-        const seq = this._manifest.headSeq + 1;
-        const ev: CommittedEvent = {
-          seq,
-          clientEventId: mut.clientEventId,
-          op: opToApply,
-          ...(this.partitionId ? { partitionId: this.partitionId } : {}),
-          ...(mut.coalescedClientEventIds?.length
-            ? { coalescedClientEventIds: [...allEventIds] }
-            : {}),
-        };
-
-        await this._engine.applyServerBatch({
-          events: [ev],
-          rejected: [],
-          headSeq: seq,
-          ...(this.partitionId
-            ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: seq } }
-            : {}),
-        });
-
-        // Attach the row's effective syncGroups onto the committed event so Fan-out and
-        // /sync/delta never leak Patch/Delete/CrdtUpdate ops that omitted syncGroups.
-        const updatedRaw = this._engine.getRawConfirmed
-          ? this._engine.getRawConfirmed(opToApply.model, opToApply.id)
-          : this._engine.get(opToApply.model, opToApply.id);
-        const effectiveGroups =
-          updatedRaw && updatedRaw.syncGroups.length > 0
-            ? [...updatedRaw.syncGroups]
-            : prevRawRow && prevRawRow.syncGroups.length > 0
-              ? [...prevRawRow.syncGroups]
-              : extractOpSyncGroups(opToApply);
-        if (effectiveGroups.length > 0) {
-          ev.syncGroups = effectiveGroups;
-        }
-
-        // Detect row sync-group transitions:
-        // (1) Removal: record removedSyncGroups so Fan-out and /sync/delta evict stale copies.
-        // (2) Addition: when an existing row becomes visible to new syncGroups, materialize
-        //     its full live scalar + CRDT state on ev.op so newly-authorized online clients
-        //     receive prior fields (like CRDT counters/docs) instead of a partial delta.
-        const prevGroups = prevRawRow?.syncGroups ?? [];
-        if (prevGroups.length > 0) {
-          const nextGroupSet = new Set(effectiveGroups);
-          const removedFromGroups = prevGroups.filter((g) => !nextGroupSet.has(g));
-          if (removedFromGroups.length > 0) {
-            ev.removedSyncGroups = removedFromGroups;
-            evictionsBySeq[seq] = [
-              {
-                key: { model: opToApply.model, id: opToApply.id },
-                removedFromGroups,
-                keptGroups: effectiveGroups,
-              },
-            ];
-          }
-        }
-        if (
-          prevRawRow &&
-          updatedRaw &&
-          !isRowDeleted(updatedRaw) &&
-          (isRowDeleted(prevRawRow) ||
-            (prevGroups.length > 0 &&
-              (effectiveGroups.length === 0 ||
-                effectiveGroups.some((g) => !prevGroups.includes(g)))))
-        ) {
-          const materialized = buildFullRowSyncOp(
-            opToApply.model,
-            opToApply.id,
-            updatedRaw,
-            effectiveGroups,
-            opToApply.op === "put" ? "put" : "patch",
-          );
-          if (materialized) {
-            opToApply = materialized;
-            ev.op = materialized;
-          }
-        }
-
-        this._manifest.headSeq = seq;
-        this._wal.push(ev);
-        for (const cid of allEventIds) {
-          this._dedup.set(cid, seq);
-          dedupRowsToPersist.push({ clientEventId: cid, seq });
-        }
-        this._dirtyKeys.add(`${opToApply.model}\x1f${opToApply.id}`);
-        if (opToApply.op === "batch") {
-          for (const inner of opToApply.ops) {
-            this._dirtyKeys.add(`${inner.model}\x1f${inner.id}`);
-          }
-        }
-        committed.push(ev);
-
-        // Compute FNV-1a subscription hashes for Fan-out DO filtering.
-        const updatedRow = this._engine.get(opToApply.model, opToApply.id);
-        subHashesBySeq[seq] = computeRowSubHashes(
-          this.schema,
-          opToApply.model,
-          opToApply.id,
-          updatedRow ?? currentRow,
-        );
-
-        if (this._sql) {
-          walRowsToPersist.push({
-            seq,
-            clientEventId: mut.clientEventId,
-            opJson: serializeWalPayload(opToApply, ev.syncGroups, ev.removedSyncGroups),
-          });
-        }
-      }
+    this._commitsInFlight++;
+    let plan: Awaited<ReturnType<typeof planCommit>>;
+    try {
+      plan = await planCommit(this._commitCtx, entries);
+    } finally {
+      this._commitsInFlight--;
     }
+    const { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq } = plan;
 
     if (committed.length > 0 && this._sql) {
-      this.persistBatchToSql(walRowsToPersist, dedupRowsToPersist);
+      this.persistBatchToSql(committed);
     }
 
     // Flush hot WAL into an immutable R2 L0 segment when threshold reached.
@@ -984,52 +790,13 @@ export class WorkspaceSequencer {
    * Persist WAL rows, dedup entries, and updated manifest in one synchronous SQLite
    * transaction using multi-row INSERTs chunked to Cloudflare's 100-param limit.
    */
-  private persistBatchToSql(
-    walRows: Array<{ seq: number; clientEventId: string; opJson: string }>,
-    dedupRows: Array<{ clientEventId: string; seq: number }>,
-  ): void {
-    const sql = this._sql;
-    if (!sql) return;
-
-    const run = () => {
-      // 3 params per row -> max 33 rows = 99 bound params (< 100 DO SQLite limit).
-      const WAL_CHUNK = 33;
-      for (let i = 0; i < walRows.length; i += WAL_CHUNK) {
-        const slice = walRows.slice(i, i + WAL_CHUNK);
-        const placeholders = slice.map(() => "(?, ?, ?)").join(", ");
-        const params: unknown[] = [];
-        for (const r of slice) {
-          params.push(r.seq, r.clientEventId, r.opJson);
-        }
-        sql.exec(
-          `INSERT INTO sb_wal (seq, client_event_id, op_json) VALUES ${placeholders}`,
-          ...params,
-        );
-      }
-
-      // 2 params per row -> max 50 rows = 100 bound params (<= 100 DO SQLite limit).
-      const DEDUP_CHUNK = 50;
-      for (let i = 0; i < dedupRows.length; i += DEDUP_CHUNK) {
-        const slice = dedupRows.slice(i, i + DEDUP_CHUNK);
-        const placeholders = slice.map(() => "(?, ?)").join(", ");
-        const params: unknown[] = [];
-        for (const r of slice) {
-          params.push(r.clientEventId, r.seq);
-        }
-        sql.exec(
-          `INSERT OR IGNORE INTO sb_dedup (client_event_id, seq) VALUES ${placeholders}`,
-          ...params,
-        );
-      }
-
+  private persistBatchToSql(events: CommittedEvent[]): void {
+    const wal = this._walStore;
+    if (!wal) return;
+    wal.transaction(() => {
+      wal.insertEvents(events);
       this.persistManifestToSql();
-    };
-
-    if (sql.transactionSync) {
-      sql.transactionSync(run);
-    } else {
-      run();
-    }
+    });
   }
 
   private consumeRateToken(userId: string): boolean {
@@ -1079,13 +846,38 @@ export class WorkspaceSequencer {
     await this.ensureInitialized();
     if (this._dirtyKeys.size === 0) return null;
 
+    if (this._rowSource) {
+      // Read-through: a segment row is the row's full state, so every dirty row
+      // must have its flushed state merged in first. Commits and WAL replay load
+      // what they touch already; this only reads when one of them did not.
+      const dirty: RowKey[] = [];
+      for (const compound of this._dirtyKeys) {
+        const [model, id] = compound.split("\x1f") as [string, string];
+        dirty.push({ model, id });
+      }
+      const loading = this.ensureRowsLoaded(dirty);
+      if (loading) await loading;
+      if (this._dirtyKeys.size === 0) return null;
+    }
+
     // Double-buffer snapshot BEFORE any async I/O so concurrent commits remain intact.
     const flushUpToSeq = this._manifest.headSeq;
     const snapshotKeys = new Set(this._dirtyKeys);
     this._dirtyKeys.clear();
+    // Client event ids this flush covers, written as `__sb_dedup` rows so they
+    // outlive the WAL trim. `createdAt` is the consolidation time.
+    const dedupSnapshot: Array<[string, number]> = [];
+    if (this._dedupRows) {
+      for (const [cid, seq] of this._dedup) {
+        if (seq <= flushUpToSeq) dedupSnapshot.push([cid, seq]);
+      }
+    }
 
     const rows: Array<{ key: RowKey; row: RowState }> = [];
     const syncGroupSet = new Set<string>();
+    // A row without sync groups is visible to everyone, so a segment holding one
+    // must never be skipped by sync group: its list stays empty ("do not skip").
+    let hasPublicRow = false;
     let minSeq = Number.MAX_SAFE_INTEGER;
     let maxSeq = 0;
 
@@ -1102,7 +894,10 @@ export class WorkspaceSequencer {
       if (row.updatedSeq < minSeq) minSeq = row.updatedSeq;
       if (row.updatedSeq > maxSeq) maxSeq = row.updatedSeq;
       for (const g of row.syncGroups) syncGroupSet.add(g);
+      if (row.syncGroups.length === 0) hasPublicRow = true;
     }
+    const userRowCount = rows.length;
+    for (const [cid, seq] of dedupSnapshot) rows.push(encodeDedupRow(cid, seq, startMs));
     rows.sort((a, b) =>
       a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
     );
@@ -1131,8 +926,9 @@ export class WorkspaceSequencer {
       maxSeq: maxSeq || flushUpToSeq,
       byteSize: bytes.byteLength,
       rowCount: rows.length,
-      syncGroups: Array.from(syncGroupSet),
+      syncGroups: hasPublicRow ? [] : Array.from(syncGroupSet),
       schemaVersion: this.schemaVersion,
+      ...(rowKeyBounds(rows) ?? {}),
     };
 
     this._manifest.generation += 1;
@@ -1145,6 +941,9 @@ export class WorkspaceSequencer {
       const sql = this._sql;
       const commitSql = () => {
         sql.exec("DELETE FROM sb_wal WHERE seq <= ?", flushUpToSeq);
+        if (this._dedupRows) {
+          sql.exec("DELETE FROM sb_dedup WHERE seq <= ?", flushUpToSeq);
+        }
         this.persistManifestToSql();
       };
       if (sql.transactionSync) {
@@ -1153,14 +952,22 @@ export class WorkspaceSequencer {
         commitSql();
       }
     }
+    if (this._dedupRows) {
+      // The segment answers for these ids from here on.
+      for (const [cid, seq] of dedupSnapshot) {
+        if (this._dedup.get(cid) === seq) this._dedup.delete(cid);
+      }
+      this._rowSource?.markFlushed(flushUpToSeq);
+    }
     await this.publishManifestToR2();
+    this.evictColdRows();
 
     this._onMetric?.({
       type: "flush_l0",
       workspaceId: this.workspaceId,
       partitionId: this.partitionId,
       durationMs: Date.now() - startMs,
-      count: rows.length,
+      count: userRowCount,
       bytes: bytes.byteLength,
     });
 
@@ -1205,6 +1012,7 @@ export class WorkspaceSequencer {
       );
     }
     this._manifest.generation += 1;
+    this._rowSource?.pruneSegments();
 
     this.persistManifestToSql();
     await this.publishManifestToR2();
@@ -1332,15 +1140,24 @@ export class WorkspaceSequencer {
     return out;
   }
 
-  /** Look up one authoritative row directly (used by partition migration handoffs). */
+  /**
+   * Look up one authoritative row directly (used by partition migration handoffs).
+   * In read-through mode this only sees rows already loaded into memory; use
+   * `loadAuthoritativeRow` for a row that may still be cold.
+   */
   getAuthoritativeRow(model: string, id: string): RowState | null {
     return this._engine.get(model, id);
   }
 
+  /** Like `getAuthoritativeRow`, loading the row from segments first when it is cold. */
+  async loadAuthoritativeRow(model: string, id: string): Promise<RowState | null> {
+    await this.ensureInitialized();
+    await this.ensureRowsLoaded([{ model, id }]);
+    return this._engine.get(model, id);
+  }
+
   r2Prefix(): string {
-    return this.partitionId
-      ? `workspaces/${this.workspaceId}/partitions/${encodeURIComponent(this.partitionId)}`
-      : `workspaces/${this.workspaceId}`;
+    return workspaceStoragePrefix(this.workspaceId, this.partitionId, "plain");
   }
 
   segmentR2Key(segId: string): string {
@@ -1367,190 +1184,6 @@ export class WorkspaceSequencer {
       },
     });
   }
-}
-
-function computeRowSubHashes(
-  schema: SchemaDescriptor,
-  model: string,
-  id: string,
-  row: RowState | null,
-): number[] {
-  const hashes = [subscriptionHash(model, "id", id)];
-  const m = schema.models[model];
-  if (!m || !row) return hashes;
-  for (const f of m.fields) {
-    if (!f.indexed) continue;
-    const entry = row.fields[f.name];
-    if (entry && entry.kind === "scalar" && entry.value !== null && entry.value !== undefined) {
-      hashes.push(subscriptionHash(model, f.name, String(entry.value)));
-    }
-  }
-  return hashes;
-}
-
-function buildFullRowSyncOp(
-  model: string,
-  id: string,
-  row: RowState,
-  syncGroups: string[],
-  scalarKind: "put" | "patch",
-): MutationOp | null {
-  const scalarFields: Record<string, ScalarValue> = {};
-  const crdtOps: MutationOp[] = [];
-  for (const [name, fv] of Object.entries(row.fields)) {
-    if (fv.kind === "scalar") {
-      scalarFields[name] = fv.value;
-    } else if (fv.kind === "crdt") {
-      const updates = fv.value.updates;
-      const checkpoint = fv.value.checkpoint;
-      if (checkpoint && checkpoint.byteLength > 0) {
-        crdtOps.push({
-          op: "crdtUpdate",
-          model,
-          id,
-          field: name,
-          update: new Uint8Array(checkpoint),
-          ...(syncGroups.length > 0 ? { syncGroups: [...syncGroups] } : {}),
-        });
-      }
-      for (const u of updates) {
-        crdtOps.push({
-          op: "crdtUpdate",
-          model,
-          id,
-          field: name,
-          update: new Uint8Array(u.bytes),
-          ...(syncGroups.length > 0 ? { syncGroups: [...syncGroups] } : {}),
-        });
-      }
-    }
-  }
-  const scalarOp: MutationOp =
-    scalarKind === "put"
-      ? {
-          op: "put",
-          model,
-          id,
-          fields: scalarFields,
-          syncGroups: [...syncGroups],
-        }
-      : {
-          op: "patch",
-          model,
-          id,
-          fields: scalarFields,
-          ...(syncGroups.length > 0 ? { syncGroups: [...syncGroups] } : {}),
-        };
-  if (crdtOps.length === 0) return scalarOp;
-  return {
-    op: "batch",
-    model,
-    id,
-    ops: [scalarOp, ...crdtOps],
-    ...(syncGroups.length > 0 ? { syncGroups: [...syncGroups] } : {}),
-  };
-}
-
-function extractOpSyncGroups(op: MutationOp): string[] {
-  if ("syncGroups" in op && Array.isArray(op.syncGroups)) {
-    return op.syncGroups;
-  }
-  return [];
-}
-
-function withOpSyncGroups(op: MutationOp, groups: string[]): MutationOp {
-  if (op.op === "crdtCheckpoint") return op;
-  return { ...op, syncGroups: [...groups] };
-}
-
-function serializeWalPayload(
-  op: MutationOp,
-  syncGroups?: string[],
-  removedSyncGroups?: string[],
-): string {
-  if ((syncGroups && syncGroups.length > 0) || (removedSyncGroups && removedSyncGroups.length > 0)) {
-    return JSON.stringify({
-      __sbEv: 1,
-      op: serializeOpValue(op),
-      ...(syncGroups && syncGroups.length > 0 ? { syncGroups } : {}),
-      ...(removedSyncGroups && removedSyncGroups.length > 0 ? { removedSyncGroups } : {}),
-    });
-  }
-  return serializeOp(op);
-}
-
-function deserializeWalPayload(json: string): {
-  op: MutationOp;
-  syncGroups?: string[];
-  removedSyncGroups?: string[];
-} {
-  const raw = JSON.parse(json) as
-    | {
-        __sbEv: 1;
-        op: MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] };
-        syncGroups?: string[];
-        removedSyncGroups?: string[];
-      }
-    | (MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] });
-  if (raw && typeof raw === "object" && "__sbEv" in raw && raw.__sbEv === 1) {
-    return {
-      op: deserializeOpValue(raw.op),
-      ...(Array.isArray(raw.syncGroups) && raw.syncGroups.length > 0
-        ? { syncGroups: raw.syncGroups }
-        : {}),
-      ...(Array.isArray(raw.removedSyncGroups) && raw.removedSyncGroups.length > 0
-        ? { removedSyncGroups: raw.removedSyncGroups }
-        : {}),
-    };
-  }
-  return { op: deserializeOpValue(raw as MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] }) };
-}
-
-function serializeOpValue(op: MutationOp): unknown {
-  if (op.op === "crdtUpdate") {
-    return { ...op, update: Array.from(op.update) };
-  }
-  if (op.op === "crdtCheckpoint") {
-    return { ...op, checkpoint: Array.from(op.checkpoint) };
-  }
-  if (op.op === "batch") {
-    return { ...op, ops: op.ops.map(serializeOpValue) };
-  }
-  return op;
-}
-
-function serializeOp(op: MutationOp): string {
-  return JSON.stringify(serializeOpValue(op));
-}
-
-function deserializeOpValue(raw: MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] }): MutationOp {
-  if (raw.op === "crdtUpdate" && Array.isArray(raw.update)) {
-    return { ...raw, update: new Uint8Array(raw.update) };
-  }
-  if (raw.op === "crdtCheckpoint" && Array.isArray(raw.checkpoint)) {
-    return { ...raw, checkpoint: new Uint8Array(raw.checkpoint) };
-  }
-  if (raw.op === "batch" && Array.isArray(raw.ops)) {
-    return {
-      ...raw,
-      ops: raw.ops.map((inner) =>
-        deserializeOpValue(inner as MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] }),
-      ),
-    };
-  }
-  return raw;
-}
-
-function deserializeOp(json: string): MutationOp {
-  const raw = JSON.parse(json) as MutationOp & { update?: number[]; checkpoint?: number[]; ops?: unknown[] };
-  return deserializeOpValue(raw);
-}
-
-function estimateOpBytes(op: MutationOp): number {
-  if (op.op === "crdtUpdate") return op.update.byteLength + 128;
-  if (op.op === "crdtCheckpoint") return op.checkpoint.byteLength + 128;
-  if (op.op === "batch") return op.ops.reduce((acc, inner) => acc + estimateOpBytes(inner), 64);
-  return JSON.stringify(op).length;
 }
 
 /**

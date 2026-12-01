@@ -1,0 +1,753 @@
+/**
+ * RFC 0002 Phase 0: `ObjectStoreLike`, the conditional-write object store
+ * contract shared by R2, S3, GCS, MinIO, and local disk, plus an in-memory
+ * store, a fault-injecting wrapper, an R2 binding adapter, an immutable
+ * segment block cache, and storage prefix helpers.
+ *
+ * `ObjectStoreLike` is a separate interface from `R2BucketLike`: existing
+ * `R2BucketLike` callers are untouched. Stores in this module implement both
+ * (through overloads), so one instance can back a `WorkspaceSequencer` (which
+ * takes `R2BucketLike`) and the conditional-write protocols at the same time.
+ */
+
+import type { R2BucketLike, R2GetOptionsLike, R2ObjectBodyLike } from "./bindings.ts";
+
+export type ObjectStoreRange = NonNullable<R2GetOptionsLike["range"]>;
+export type ObjectStoreBytes = ArrayBuffer | ArrayBufferView | string;
+
+/** Body of a stored object. `size` is the size of the whole object, also on range reads. */
+export interface ObjectStoreBody {
+  readonly key: string;
+  readonly size: number;
+  readonly etag: string;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  text(): Promise<string>;
+}
+
+export interface ObjectStoreGetOptions {
+  range?: ObjectStoreRange;
+  /** Return `"not-modified"` when the stored etag equals this one (HTTP `If-None-Match`). */
+  ifNoneMatch?: string;
+}
+
+export interface ObjectStorePutOptions {
+  httpMetadata?: { contentType?: string; cacheControl?: string };
+  /**
+   * `{ absent: true }`: create only if the key does not exist (`If-None-Match: *`).
+   * `{ etag }`: replace only if the stored etag still equals `etag` (`If-Match`).
+   */
+  onlyIf?: { absent: true } | { etag: string };
+}
+
+export interface ObjectStoreListOptions {
+  prefix: string;
+  /** Return only keys strictly greater than this key. */
+  startAfter?: string;
+  limit?: number;
+}
+
+export interface ObjectStoreListEntry {
+  key: string;
+  size: number;
+  etag?: string;
+}
+
+export interface ObjectStoreListResult {
+  /** Sorted by key (UTF-16 code unit order in the in-memory and disk stores). */
+  objects: ObjectStoreListEntry[];
+  truncated: boolean;
+  /** Pass as `startAfter` to read the next page when `truncated`. */
+  nextCursor?: string;
+}
+
+export interface ObjectStoreHead {
+  key: string;
+  size: number;
+  etag: string;
+}
+
+/**
+ * Object store with etags, conditional writes, conditional reads, and listing.
+ * Needs strong read-after-write consistency. A failed precondition is the
+ * value `"conflict"`, never an exception.
+ */
+export interface ObjectStoreLike {
+  get(key: string, opts?: ObjectStoreGetOptions): Promise<ObjectStoreBody | "not-modified" | null>;
+  head?(key: string): Promise<ObjectStoreHead | null>;
+  put(
+    key: string,
+    body: ObjectStoreBytes,
+    opts?: ObjectStorePutOptions,
+  ): Promise<{ etag: string } | "conflict">;
+  list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult>;
+  delete(keys: string | string[]): Promise<void>;
+}
+
+export function isNotModified(value: unknown): value is "not-modified" {
+  return value === "not-modified";
+}
+
+/** Error from an object store call. `status` is the HTTP status when there is one. */
+export class ObjectStoreError extends Error {
+  readonly status?: number;
+  /** True for throttling and races the caller should retry with backoff (`409`, `429`, `5xx`). */
+  readonly retryable: boolean;
+  /** True when the request may have been applied even though it failed (timeout, dropped response). */
+  readonly ambiguous: boolean;
+  constructor(message: string, opts: { status?: number; retryable?: boolean; ambiguous?: boolean } = {}) {
+    super(message);
+    this.name = "ObjectStoreError";
+    this.status = opts.status;
+    this.retryable = opts.retryable ?? false;
+    this.ambiguous = opts.ambiguous ?? false;
+  }
+}
+
+/**
+ * Run `fn`, retrying retryable, unambiguous `ObjectStoreError`s (`409`, `429`)
+ * with exponential backoff. Ambiguous failures are rethrown at once: the
+ * caller has to read the object back to learn whether its write landed.
+ */
+export async function withObjectStoreRetry<T>(
+  fn: () => Promise<T>,
+  opts: { attempts?: number; baseDelayMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<T> {
+  const attempts = opts.attempts ?? 5;
+  const base = opts.baseDelayMs ?? 20;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const retry = err instanceof ObjectStoreError && err.retryable && !err.ambiguous;
+      if (!retry || attempt >= attempts) throw err;
+      await sleep(base * 2 ** (attempt - 1));
+    }
+  }
+}
+
+export function objectStoreBytes(value: ObjectStoreBytes): Uint8Array {
+  if (typeof value === "string") return new TextEncoder().encode(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+  return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+}
+
+export function sliceObjectRange(buf: Uint8Array, range: ObjectStoreRange | undefined): Uint8Array {
+  if (!range) return buf;
+  if (range.suffix !== undefined) return buf.subarray(Math.max(0, buf.length - range.suffix));
+  const start = range.offset ?? 0;
+  const end = range.length !== undefined ? start + range.length : buf.length;
+  return buf.subarray(start, end);
+}
+
+function bodyOf(key: string, size: number, etag: string, bytes: Uint8Array): ObjectStoreBody {
+  return {
+    key,
+    size,
+    etag,
+    async arrayBuffer() {
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    },
+    async text() {
+      return new TextDecoder().decode(bytes);
+    },
+  };
+}
+
+/** Strip the quotes and weak marker of an HTTP `ETag` header value. */
+export function normalizeEtag(etag: string | null | undefined): string {
+  if (!etag) return "";
+  return etag.replace(/^W\//, "").replace(/^"|"$/g, "");
+}
+
+// -----------------------------------------------------------------------------
+// In-memory store
+// -----------------------------------------------------------------------------
+
+/**
+ * In-memory `ObjectStoreLike` that is also a valid `R2BucketLike`. Every
+ * operation is atomic (no await between check and write), so concurrent
+ * conditional writes have exactly one winner.
+ */
+export class MemoryObjectStore implements ObjectStoreLike, R2BucketLike {
+  private readonly _objects = new Map<string, { bytes: Uint8Array; etag: string }>();
+  private _version = 0;
+  public rangeReadCount = 0;
+  public fullReadCount = 0;
+  public bytesRead = 0;
+
+  resetStats(): void {
+    this.rangeReadCount = 0;
+    this.fullReadCount = 0;
+    this.bytesRead = 0;
+  }
+
+  get(key: string, opts?: R2GetOptionsLike): Promise<ObjectStoreBody | null>;
+  get(key: string, opts?: ObjectStoreGetOptions): Promise<ObjectStoreBody | "not-modified" | null>;
+  async get(
+    key: string,
+    opts?: ObjectStoreGetOptions,
+  ): Promise<ObjectStoreBody | "not-modified" | null> {
+    const obj = this._objects.get(key);
+    if (!obj) return null;
+    if (opts?.ifNoneMatch !== undefined && opts.ifNoneMatch === obj.etag) return "not-modified";
+    if (opts?.range) this.rangeReadCount++;
+    else this.fullReadCount++;
+    const slice = new Uint8Array(sliceObjectRange(obj.bytes, opts?.range));
+    this.bytesRead += slice.byteLength;
+    return bodyOf(key, obj.bytes.length, obj.etag, slice);
+  }
+
+  async head(key: string): Promise<ObjectStoreHead | null> {
+    const obj = this._objects.get(key);
+    return obj ? { key, size: obj.bytes.length, etag: obj.etag } : null;
+  }
+
+  async put(
+    key: string,
+    body: ObjectStoreBytes,
+    opts?: ObjectStorePutOptions,
+  ): Promise<{ etag: string } | "conflict"> {
+    const existing = this._objects.get(key);
+    const cond = opts?.onlyIf;
+    if (cond) {
+      if ("absent" in cond) {
+        if (existing) return "conflict";
+      } else if (!existing || existing.etag !== cond.etag) {
+        return "conflict";
+      }
+    }
+    const etag = `m${(++this._version).toString(16).padStart(8, "0")}`;
+    this._objects.set(key, { bytes: objectStoreBytes(body), etag });
+    return { etag };
+  }
+
+  async list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult> {
+    const keys = Array.from(this._objects.keys())
+      .filter((k) => k.startsWith(opts.prefix) && (opts.startAfter === undefined || k > opts.startAfter))
+      .sort();
+    const limit = opts.limit !== undefined && opts.limit > 0 ? opts.limit : keys.length;
+    const page = keys.slice(0, limit);
+    const truncated = keys.length > page.length;
+    return {
+      objects: page.map((k) => {
+        const o = this._objects.get(k)!;
+        return { key: k, size: o.bytes.length, etag: o.etag };
+      }),
+      truncated,
+      ...(truncated ? { nextCursor: page[page.length - 1]! } : {}),
+    };
+  }
+
+  async delete(keys: string | string[]): Promise<void> {
+    for (const k of Array.isArray(keys) ? keys : [keys]) this._objects.delete(k);
+  }
+
+  keys(): string[] {
+    return Array.from(this._objects.keys());
+  }
+
+  /** This store already satisfies `R2BucketLike`; kept for call sites that want the narrower type. */
+  asR2Bucket(): R2BucketLike {
+    return this;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Fault injection
+// -----------------------------------------------------------------------------
+
+export type ObjectStoreOp = "get" | "head" | "put" | "list" | "delete";
+
+/**
+ * - `"conflict-409"` / `"throttle-429"`: the request fails before it is applied
+ *   (S3 delete-vs-conditional-put race, R2 `10058` throttling). Retryable.
+ * - `"timeout"`: the request is not applied and fails as ambiguous.
+ * - `"dropped-after-write"`: the request IS applied, then the response is lost.
+ */
+export type ObjectStoreFaultKind = "conflict-409" | "throttle-429" | "timeout" | "dropped-after-write";
+
+export interface ObjectStoreFault {
+  op: ObjectStoreOp;
+  kind: ObjectStoreFaultKind;
+  /** Only requests on a matching key (for `list`: the prefix). Default: every key. */
+  key?: string | RegExp;
+  /** How many matching requests fail (default 1). */
+  times?: number;
+  /** Let this many matching requests through first (default 0). */
+  skip?: number;
+}
+
+export interface FaultInjectingObjectStoreOptions {
+  /** Artificial latency per operation, in ms, or a function of the operation. */
+  delayMs?: number | ((op: ObjectStoreOp, key: string) => number);
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export type ObjectStoreCounters = Record<ObjectStoreOp, number> & {
+  conditionalPuts: number;
+  conflicts: number;
+  notModified: number;
+  rangeReads: number;
+  faults: number;
+};
+
+function zeroCounters(): ObjectStoreCounters {
+  return {
+    get: 0,
+    head: 0,
+    put: 0,
+    list: 0,
+    delete: 0,
+    conditionalPuts: 0,
+    conflicts: 0,
+    notModified: 0,
+    rangeReads: 0,
+    faults: 0,
+  };
+}
+
+/**
+ * Wraps any `ObjectStoreLike` with artificial delays, injected faults, and
+ * operation counters. Without faults or delays it behaves exactly like the
+ * wrapped store, so it passes the same conformance suite.
+ */
+export class FaultInjectingObjectStore implements ObjectStoreLike, R2BucketLike {
+  readonly inner: ObjectStoreLike;
+  counters: ObjectStoreCounters = zeroCounters();
+  private readonly _faults: Array<{ fault: ObjectStoreFault; remaining: number; skip: number }> = [];
+  private readonly _delay?: FaultInjectingObjectStoreOptions["delayMs"];
+  private readonly _sleep: (ms: number) => Promise<void>;
+
+  constructor(inner: ObjectStoreLike, options: FaultInjectingObjectStoreOptions = {}) {
+    this.inner = inner;
+    this._delay = options.delayMs;
+    this._sleep = options.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)));
+  }
+
+  /** Queue a fault. Faults are matched in the order they were injected. */
+  inject(fault: ObjectStoreFault): this {
+    this._faults.push({ fault, remaining: fault.times ?? 1, skip: fault.skip ?? 0 });
+    return this;
+  }
+
+  clearFaults(): void {
+    this._faults.length = 0;
+  }
+
+  resetCounters(): void {
+    this.counters = zeroCounters();
+  }
+
+  private takeFault(op: ObjectStoreOp, key: string): ObjectStoreFaultKind | null {
+    for (let i = 0; i < this._faults.length; i++) {
+      const f = this._faults[i]!;
+      if (f.fault.op !== op) continue;
+      const k = f.fault.key;
+      if (k !== undefined && !(typeof k === "string" ? k === key : k.test(key))) continue;
+      if (f.skip > 0) {
+        f.skip--;
+        return null;
+      }
+      if (--f.remaining <= 0) this._faults.splice(i, 1);
+      this.counters.faults++;
+      return f.fault.kind;
+    }
+    return null;
+  }
+
+  private async run<T>(op: ObjectStoreOp, key: string, fn: () => Promise<T>): Promise<T> {
+    this.counters[op]++;
+    const delay = typeof this._delay === "function" ? this._delay(op, key) : this._delay;
+    if (delay && delay > 0) await this._sleep(delay);
+    const fault = this.takeFault(op, key);
+    if (fault === "conflict-409") {
+      throw new ObjectStoreError(`injected 409 on ${op} ${key}`, { status: 409, retryable: true });
+    }
+    if (fault === "throttle-429") {
+      throw new ObjectStoreError(`injected 429 on ${op} ${key}`, { status: 429, retryable: true });
+    }
+    if (fault === "timeout") {
+      throw new ObjectStoreError(`injected timeout on ${op} ${key}`, { retryable: true, ambiguous: true });
+    }
+    const result = await fn();
+    if (fault === "dropped-after-write") {
+      throw new ObjectStoreError(`injected dropped response on ${op} ${key}`, {
+        retryable: true,
+        ambiguous: true,
+      });
+    }
+    return result;
+  }
+
+  get(key: string, opts?: R2GetOptionsLike): Promise<ObjectStoreBody | null>;
+  get(key: string, opts?: ObjectStoreGetOptions): Promise<ObjectStoreBody | "not-modified" | null>;
+  async get(
+    key: string,
+    opts?: ObjectStoreGetOptions,
+  ): Promise<ObjectStoreBody | "not-modified" | null> {
+    if (opts?.range) this.counters.rangeReads++;
+    const res = await this.run("get", key, () => this.inner.get(key, opts));
+    if (res === "not-modified") this.counters.notModified++;
+    return res;
+  }
+
+  async head(key: string): Promise<ObjectStoreHead | null> {
+    return this.run("head", key, async () => {
+      if (this.inner.head) return this.inner.head(key);
+      const obj = await this.inner.get(key, { range: { offset: 0, length: 0 } });
+      return obj && obj !== "not-modified" ? { key, size: obj.size, etag: obj.etag } : null;
+    });
+  }
+
+  async put(
+    key: string,
+    body: ObjectStoreBytes,
+    opts?: ObjectStorePutOptions,
+  ): Promise<{ etag: string } | "conflict"> {
+    if (opts?.onlyIf) this.counters.conditionalPuts++;
+    const res = await this.run("put", key, () => this.inner.put(key, body, opts));
+    if (res === "conflict") this.counters.conflicts++;
+    return res;
+  }
+
+  list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult> {
+    return this.run("list", opts.prefix, () => this.inner.list(opts));
+  }
+
+  delete(keys: string | string[]): Promise<void> {
+    const first = Array.isArray(keys) ? (keys[0] ?? "") : keys;
+    return this.run("delete", first, () => this.inner.delete(keys));
+  }
+}
+
+// -----------------------------------------------------------------------------
+// R2 binding adapter
+// -----------------------------------------------------------------------------
+
+/** The parts of a Cloudflare R2 bucket binding that `wrapR2Bucket` uses. */
+export interface R2ConditionalBucketLike {
+  get(
+    key: string,
+    options?: {
+      range?: ObjectStoreRange;
+      onlyIf?: { etagDoesNotMatch?: string; etagMatches?: string } | Headers;
+    },
+  ): Promise<unknown>;
+  put(
+    key: string,
+    value: ArrayBuffer | ArrayBufferView | string,
+    options?: {
+      httpMetadata?: { contentType?: string; cacheControl?: string };
+      onlyIf?: { etagMatches?: string } | Headers;
+    },
+  ): Promise<unknown>;
+  delete(key: string | string[]): Promise<unknown>;
+  head?(key: string): Promise<unknown>;
+  list?(options?: {
+    prefix?: string;
+    startAfter?: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<unknown>;
+}
+
+interface R2ObjectShape {
+  key?: string;
+  size?: number;
+  etag?: string;
+  httpEtag?: string;
+  arrayBuffer?: () => Promise<ArrayBuffer>;
+  text?: () => Promise<string>;
+}
+
+function r2Etag(obj: R2ObjectShape | null | undefined): string {
+  return obj?.etag ?? normalizeEtag(obj?.httpEtag);
+}
+
+/** Map an exception thrown by an R2 binding onto the store contract. */
+function classifyR2Error(err: unknown): "conflict" | ObjectStoreError {
+  const message = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number } | null)?.status;
+  if (status === 412 || /\b412\b|precondition/i.test(message)) return "conflict";
+  if (status === 429 || /\b429\b|\b10058\b|concurrent request rate/i.test(message)) {
+    return new ObjectStoreError(message, { status: 429, retryable: true });
+  }
+  if (status === 409 || /\b409\b/.test(message)) {
+    return new ObjectStoreError(message, { status: 409, retryable: true });
+  }
+  return new ObjectStoreError(message, { status, retryable: status !== undefined && status >= 500 });
+}
+
+/**
+ * Adapt a Cloudflare R2 bucket binding to `ObjectStoreLike`.
+ *
+ * - `onlyIf: { absent: true }` becomes `onlyIf: new Headers({ "If-None-Match": "*" })`
+ *   and `onlyIf: { etag }` becomes `onlyIf: { etagMatches: etag }` (RFC 0002 section 11).
+ * - A conditional `put` that resolves `null`, or fails with 412, is `"conflict"`.
+ * - 409 and 429 (`10058`) are retried with backoff, then thrown as `ObjectStoreError`.
+ *
+ * `list` needs a binding with `list` (every real R2 binding has one).
+ */
+export function wrapR2Bucket(
+  r2: R2ConditionalBucketLike | R2BucketLike,
+  options: { retryAttempts?: number; retryBaseDelayMs?: number } = {},
+): ObjectStoreLike {
+  const bucket = r2 as R2ConditionalBucketLike;
+  const retry = { attempts: options.retryAttempts ?? 4, baseDelayMs: options.retryBaseDelayMs ?? 25 };
+
+  async function call<T>(fn: () => Promise<T>): Promise<T | "conflict"> {
+    try {
+      return await withObjectStoreRetry(async () => {
+        try {
+          return await fn();
+        } catch (err) {
+          if (err instanceof ObjectStoreError) throw err;
+          const mapped = classifyR2Error(err);
+          if (mapped === "conflict") throw new PreconditionSignal();
+          throw mapped;
+        }
+      }, retry);
+    } catch (err) {
+      if (err instanceof PreconditionSignal) return "conflict";
+      throw err;
+    }
+  }
+
+  return {
+    async get(key, opts) {
+      const res = await call(() =>
+        bucket.get(key, {
+          ...(opts?.range ? { range: opts.range } : {}),
+          ...(opts?.ifNoneMatch !== undefined
+            ? { onlyIf: { etagDoesNotMatch: opts.ifNoneMatch } }
+            : {}),
+        }),
+      );
+      if (res === "conflict") return opts?.ifNoneMatch !== undefined ? "not-modified" : null;
+      const obj = res as R2ObjectShape | null;
+      if (!obj) return null;
+      const etag = r2Etag(obj);
+      // A failed `onlyIf` on get resolves to object metadata without a body.
+      if (typeof obj.arrayBuffer !== "function") {
+        return opts?.ifNoneMatch !== undefined ? "not-modified" : null;
+      }
+      if (opts?.ifNoneMatch !== undefined && etag !== "" && etag === opts.ifNoneMatch) {
+        return "not-modified";
+      }
+      return {
+        key,
+        size: obj.size ?? 0,
+        etag,
+        arrayBuffer: () => obj.arrayBuffer!(),
+        text: async () =>
+          obj.text ? obj.text() : new TextDecoder().decode(await obj.arrayBuffer!()),
+      };
+    },
+
+    async head(key) {
+      if (!bucket.head) {
+        const obj = await this.get(key, { range: { offset: 0, length: 0 } });
+        return obj && obj !== "not-modified" ? { key, size: obj.size, etag: obj.etag } : null;
+      }
+      const res = await call(() => bucket.head!(key));
+      const obj = res === "conflict" ? null : (res as R2ObjectShape | null);
+      return obj ? { key, size: obj.size ?? 0, etag: r2Etag(obj) } : null;
+    },
+
+    async put(key, body, opts) {
+      const cond = opts?.onlyIf;
+      const onlyIf = cond
+        ? "absent" in cond
+          ? new Headers({ "If-None-Match": "*" })
+          : { etagMatches: cond.etag }
+        : undefined;
+      const res = await call(() =>
+        bucket.put(key, body, {
+          ...(opts?.httpMetadata ? { httpMetadata: opts.httpMetadata } : {}),
+          ...(onlyIf ? { onlyIf } : {}),
+        }),
+      );
+      if (res === "conflict") return "conflict";
+      // R2 resolves `null` when a conditional put's precondition fails.
+      if (cond && (res === null || res === undefined)) return "conflict";
+      return { etag: r2Etag(res as R2ObjectShape | null) };
+    },
+
+    async list(opts) {
+      if (!bucket.list) {
+        throw new ObjectStoreError("this R2 binding has no list(): cannot list objects");
+      }
+      const res = await call(() =>
+        bucket.list!({
+          prefix: opts.prefix,
+          ...(opts.startAfter !== undefined ? { startAfter: opts.startAfter } : {}),
+          ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        }),
+      );
+      const listed = (res === "conflict" ? null : res) as {
+        objects?: R2ObjectShape[];
+        truncated?: boolean;
+      } | null;
+      const objects = (listed?.objects ?? []).map((o) => ({
+        key: o.key ?? "",
+        size: o.size ?? 0,
+        ...(r2Etag(o) ? { etag: r2Etag(o) } : {}),
+      }));
+      const truncated = listed?.truncated === true;
+      return {
+        objects,
+        truncated,
+        ...(truncated && objects.length > 0 ? { nextCursor: objects[objects.length - 1]!.key } : {}),
+      };
+    },
+
+    async delete(keys) {
+      await call(async () => {
+        await bucket.delete(keys);
+      });
+    },
+  };
+}
+
+class PreconditionSignal extends Error {}
+
+/**
+ * View an `ObjectStoreLike` as an `R2BucketLike` for code that only reads and
+ * writes unconditionally (`WorkspaceSequencer`, `EdgeSegmentReader`).
+ */
+export function objectStoreAsR2Bucket(store: ObjectStoreLike): R2BucketLike {
+  return {
+    async get(key, options): Promise<R2ObjectBodyLike | null> {
+      const res = await store.get(key, options?.range ? { range: options.range } : undefined);
+      return res === "not-modified" ? null : res;
+    },
+    put: (key, value, options) =>
+      store.put(key, value, options?.httpMetadata ? { httpMetadata: options.httpMetadata } : undefined),
+    delete: (key) => store.delete(key),
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Segment block cache
+// -----------------------------------------------------------------------------
+
+/**
+ * Cache for immutable segment footers and data blocks. Segment objects never
+ * change, so an entry never needs invalidation, only eviction. Keys are built
+ * with `segmentBlockCacheKey`.
+ */
+export interface SegmentBlockCache {
+  get(key: string): Uint8Array | undefined | Promise<Uint8Array | undefined>;
+  set(key: string, bytes: Uint8Array): void | Promise<void>;
+  delete?(key: string): void | Promise<void>;
+}
+
+/** `kind` is `"trailer"`, `"footer"`, or `"block"`. */
+export function segmentBlockCacheKey(
+  objectKey: string,
+  kind: "trailer" | "footer" | "block",
+  offset = 0,
+  length = 0,
+): string {
+  return `${objectKey}#${kind}:${offset}+${length}`;
+}
+
+/** Byte-bounded LRU `SegmentBlockCache` held in memory. */
+export class MemorySegmentBlockCache implements SegmentBlockCache {
+  readonly maxBytes: number;
+  private readonly _entries = new Map<string, Uint8Array>();
+  private _bytes = 0;
+  public hits = 0;
+  public misses = 0;
+
+  constructor(maxBytes = 32 * 1024 * 1024) {
+    this.maxBytes = maxBytes;
+  }
+
+  get byteSize(): number {
+    return this._bytes;
+  }
+
+  get size(): number {
+    return this._entries.size;
+  }
+
+  get(key: string): Uint8Array | undefined {
+    const hit = this._entries.get(key);
+    if (!hit) {
+      this.misses++;
+      return undefined;
+    }
+    this.hits++;
+    // Re-insert so the entry becomes the most recently used.
+    this._entries.delete(key);
+    this._entries.set(key, hit);
+    return hit;
+  }
+
+  set(key: string, bytes: Uint8Array): void {
+    const prev = this._entries.get(key);
+    if (prev) {
+      this._bytes -= prev.byteLength;
+      this._entries.delete(key);
+    }
+    if (bytes.byteLength > this.maxBytes) return;
+    this._entries.set(key, bytes);
+    this._bytes += bytes.byteLength;
+    for (const [k, v] of this._entries) {
+      if (this._bytes <= this.maxBytes) break;
+      this._entries.delete(k);
+      this._bytes -= v.byteLength;
+    }
+  }
+
+  delete(key: string): void {
+    const prev = this._entries.get(key);
+    if (!prev) return;
+    this._bytes -= prev.byteLength;
+    this._entries.delete(key);
+  }
+
+  clear(): void {
+    this._entries.clear();
+    this._bytes = 0;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Storage prefixes
+// -----------------------------------------------------------------------------
+
+export type KeyPrefixMode = "plain" | "hashed";
+
+function fnv1a32(input: string): number {
+  const bytes = new TextEncoder().encode(input);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i]!;
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/**
+ * Object-store prefix of one workspace (or one of its partitions).
+ *
+ * - `"plain"` (default): `workspaces/<ws>[/partitions/<part>]`, today's layout.
+ * - `"hashed"`: the same path behind `<2-hex>/`, the low byte of FNV-1a 32 of
+ *   the workspace id, so tenants spread over 256 S3 key prefixes. Every
+ *   partition of a workspace shares its workspace's hash.
+ */
+export function workspaceStoragePrefix(
+  workspaceId: string,
+  partitionId?: string,
+  keyPrefixMode: KeyPrefixMode = "plain",
+): string {
+  const plain = partitionId
+    ? `workspaces/${workspaceId}/partitions/${encodeURIComponent(partitionId)}`
+    : `workspaces/${workspaceId}`;
+  if (keyPrefixMode !== "hashed") return plain;
+  const hex = (fnv1a32(workspaceId) & 0xff).toString(16).padStart(2, "0");
+  return `${hex}/${plain}`;
+}
