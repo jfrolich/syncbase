@@ -30,5 +30,10 @@ let package = Package(
             dependencies: ["SyncbaseFFI"],
             path: "Sources/Syncbase"
         ),
+        .testTarget(
+            name: "SyncbaseTests",
+            dependencies: ["Syncbase", "SyncbaseFFI"],
+            path: "Tests/SyncbaseTests"
+        ),
     ]
 )

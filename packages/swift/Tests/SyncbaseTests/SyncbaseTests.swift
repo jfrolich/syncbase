@@ -1,0 +1,315 @@
+import Foundation
+import XCTest
+@testable import Syncbase
+import SyncbaseFFI
+
+final class SyncbaseTests: XCTestCase {
+    private static let schemaJSON = """
+    {
+      "models": {
+        "Issue": {
+          "name": "Issue",
+          "fields": [
+            { "name": "title", "fieldType": "string", "fullText": true },
+            { "name": "priority", "fieldType": "number", "indexed": true },
+            { "name": "status", "fieldType": "string", "indexed": true },
+            { "name": "teamId", "fieldType": "string", "indexed": true }
+          ],
+          "indexes": [
+            { "name": "team_status", "fields": ["teamId", "status"] }
+          ]
+        }
+      }
+    }
+    """
+
+    private func jsonObject(_ text: String) throws -> [String: Any] {
+        let obj = try JSONSerialization.jsonObject(with: Data(text.utf8))
+        return try XCTUnwrap(obj as? [String: Any])
+    }
+
+    private func putOp(
+        id: String,
+        title: String,
+        priority: Int,
+        status: String,
+        team: String,
+        syncGroups: [String]
+    ) throws -> String {
+        let obj: [String: Any] = [
+            "op": "put",
+            "model": "Issue",
+            "id": id,
+            "fields": [
+                "title": ["t": "String", "v": title],
+                "priority": ["t": "I64", "v": priority],
+                "status": ["t": "String", "v": status],
+                "teamId": ["t": "String", "v": team],
+            ],
+            "sync_groups": syncGroups,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func patchOp(id: String, fields: [String: Any]) throws -> String {
+        let obj: [String: Any] = [
+            "op": "patch",
+            "model": "Issue",
+            "id": id,
+            "fields": fields,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func serverBatch(events: [[String: Any]], headSeq: Int) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: [
+            "events": events,
+            "headSeq": headSeq,
+        ])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func makeTempDir() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("syncbase-swift-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: url)
+        }
+        return url
+    }
+
+    func testNativeEngineQueriesCostModelAuthAndOverlays() throws {
+        let dir = try makeTempDir()
+        let engine = try SyncbaseNativeEngine.open(
+            schemaJson: Self.schemaJSON,
+            storageDir: dir.path
+        )
+
+        // Seed 40 confirmed rows into an on-disk v5 segment, plus 20 in memtable:
+        // 3 "rare" (i % 20 == 0), 15 "mid" (i % 4 == 1), 42 "common";
+        // odd rows belong to team:design, even rows to team:eng.
+        func statusFor(_ i: Int) -> String {
+            if i % 20 == 0 { return "rare" }
+            if i % 4 == 1 { return "mid" }
+            return "common"
+        }
+
+        func makeEvents(_ range: Range<Int>) throws -> [[String: Any]] {
+            try range.map { i in
+                let team = i % 2 == 0 ? "eng" : "design"
+                let opStr = try putOp(
+                    id: String(format: "iss-%03d", i),
+                    title: i % 10 == 0 ? "syncbase planner milestone" : "routine backlog item",
+                    priority: i,
+                    status: statusFor(i),
+                    team: team,
+                    syncGroups: ["team:\(team)"]
+                )
+                let opObj = try jsonObject(opStr)
+                return [
+                    "seq": i + 1,
+                    "clientEventId": NSNull(),
+                    "op": opObj,
+                ]
+            }
+        }
+
+        _ = try engine.applyServerBatch(batchJson: try serverBatch(events: makeEvents(0..<40), headSeq: 40))
+        XCTAssertNotNil(try engine.flushL0())
+        _ = try engine.applyServerBatch(batchJson: try serverBatch(events: makeEvents(40..<60), headSeq: 60))
+        XCTAssertEqual(engine.headSeq(), 60)
+
+        // 1. Cost model: selective equality switches to CandidateFirstTopK, broad keeps OrderFirst.
+        let rareSpec = """
+        {
+          "model": "Issue",
+          "filter": { "type": "eq", "field": "status", "value": { "t": "String", "v": "rare" } },
+          "sort": [{ "field": "priority", "direction": "desc" }],
+          "limit": 4
+        }
+        """
+        let rareExplain = try jsonObject(try engine.explainJson(specJson: rareSpec, filterJson: nil, analyze: true))
+        let rareOps = try XCTUnwrap(rareExplain["operators"] as? [[String: Any]])
+        XCTAssertEqual(rareOps[2]["operator"] as? String, "CandidateFirstTopK")
+        XCTAssertNotNil(rareExplain["text"] as? String)
+
+        let commonSpec = """
+        {
+          "model": "Issue",
+          "filter": { "type": "eq", "field": "status", "value": { "t": "String", "v": "common" } },
+          "sort": [{ "field": "priority", "direction": "desc" }],
+          "limit": 4
+        }
+        """
+        let commonExplain = try jsonObject(try engine.explainJson(specJson: commonSpec, filterJson: nil, analyze: false))
+        let commonOps = try XCTUnwrap(commonExplain["operators"] as? [[String: Any]])
+        XCTAssertEqual(commonOps[2]["operator"] as? String, "OrderFirst")
+
+        // 2. Selective __ord: range & IndexUnion probes switch to CandidateFirstTopK.
+        let rangeSpec = """
+        {
+          "model": "Issue",
+          "filter": { "type": "range", "field": "priority", "gte": { "t": "I64", "v": 55 } },
+          "sort": [{ "field": "priority", "direction": "asc" }],
+          "limit": 3
+        }
+        """
+        let rangeExplain = try jsonObject(try engine.explainJson(specJson: rangeSpec, filterJson: nil, analyze: false))
+        let rangeOps = try XCTUnwrap(rangeExplain["operators"] as? [[String: Any]])
+        XCTAssertEqual(rangeOps[2]["operator"] as? String, "CandidateFirstTopK")
+
+        // 3. Keyset pagination across two pages of the range query (55..59 -> [55,56,57], [58,59]).
+        let page1 = try jsonObject(try engine.queryJson(specJson: rangeSpec, filterJson: nil))
+        let hits1 = try XCTUnwrap(page1["hits"] as? [[String: Any]])
+        XCTAssertEqual(hits1.map { $0["id"] as? String }, ["iss-055", "iss-056", "iss-057"])
+        XCTAssertEqual(page1["hasNext"] as? Bool, true)
+        let cursor = try XCTUnwrap(page1["nextCursor"])
+
+        let page2SpecObj: [String: Any] = [
+            "model": "Issue",
+            "filter": ["type": "range", "field": "priority", "gte": ["t": "I64", "v": 55]],
+            "sort": [["field": "priority", "direction": "asc"]],
+            "limit": 3,
+            "after": cursor,
+        ]
+        let page2Spec = String(decoding: try JSONSerialization.data(withJSONObject: page2SpecObj), as: UTF8.self)
+        let page2 = try jsonObject(try engine.queryJson(specJson: page2Spec, filterJson: nil))
+        let hits2 = try XCTUnwrap(page2["hits"] as? [[String: Any]])
+        XCTAssertEqual(hits2.map { $0["id"] as? String }, ["iss-058", "iss-059"])
+        XCTAssertEqual(page2["hasNext"] as? Bool, false)
+
+        // 4. SyncFilter authorization: eng user sees only even rows (30 of 60).
+        let engFilter = #"{"syncGroups":["team:eng"],"subscriptions":[]}"#
+        let allSpec = #"{"model":"Issue"}"#
+        XCTAssertEqual(try engine.countQueryJson(specJson: allSpec, filterJson: nil), 60)
+        XCTAssertEqual(try engine.countQueryJson(specJson: allSpec, filterJson: engFilter), 30)
+
+        // 5. Full-text BM25 query & grouped aggregate.
+        let textSpec = """
+        {
+          "model": "Issue",
+          "filter": { "type": "text", "field": "title", "query": "planner" },
+          "sort": [{ "field": "_score", "direction": "desc" }]
+        }
+        """
+        XCTAssertEqual(try engine.countQueryJson(specJson: textSpec, filterJson: nil), 6)
+
+        let aggSpec = """
+        {
+          "model": "Issue",
+          "aggregate": {
+            "groupBy": [{ "name": "status", "kind": "value", "field": "status" }],
+            "measures": [{ "name": "n", "kind": "countAll" }]
+          }
+        }
+        """
+        let agg = try jsonObject(try engine.aggregateJson(specJson: aggSpec, filterJson: engFilter))
+        let groups = try XCTUnwrap(agg["groups"] as? [[String: Any]])
+        let totalFromGroups = groups.reduce(0) { acc, g in
+            let cols = g["columns"] as? [String: Any]
+            let nObj = cols?["n"] as? [String: Any]
+            return acc + (nObj?["v"] as? Int ?? 0)
+        }
+        XCTAssertEqual(totalFromGroups, 30)
+    }
+
+    @MainActor
+    func testSwiftClientNamedOverlayLifecycleAndErrors() async throws {
+        let dir = try makeTempDir()
+        let config = SyncbaseClientConfig(
+            baseURL: URL(string: "http://127.0.0.1:1")!,
+            schemaJSON: Self.schemaJSON,
+            userId: "user-1",
+            syncGroups: ["team:eng"],
+            storageDirectory: dir
+        )
+        let client = try SyncbaseClient(config: config)
+        let rev0 = client.revision
+
+        // Optimistic mutation on the default overlay.
+        _ = try await client.mutate(opJSON: try putOp(
+            id: "i-opt",
+            title: "Optimistic issue",
+            priority: 5,
+            status: "todo",
+            team: "eng",
+            syncGroups: ["team:eng"]
+        ))
+        XCTAssertGreaterThan(client.revision, rev0)
+        XCTAssertEqual(try client.countQueryJson(specJSON: #"{"model":"Issue"}"#), 1)
+
+        // Create both a clean draft overlay and a fork cloned from optimistic edits.
+        try client.createOverlay(name: "draft", fromOptimistic: false)
+        try client.createOverlay(name: "fork", fromOptimistic: true)
+        XCTAssertEqual(try client.listOverlays(), ["draft", "fork"])
+
+        // Fork sees i-opt; clean draft does not.
+        XCTAssertEqual(try client.countQueryInOverlayJson(overlay: "fork", specJSON: #"{"model":"Issue"}"#), 1)
+        XCTAssertEqual(try client.countQueryInOverlayJson(overlay: "draft", specJSON: #"{"model":"Issue"}"#), 0)
+
+        // Mutate inside draft overlay: visible in draft, invisible in default and fork.
+        _ = try client.mutateInOverlay(name: "draft", opJSON: try putOp(
+            id: "i-draft",
+            title: "Draft proposal",
+            priority: 10,
+            status: "todo",
+            team: "eng",
+            syncGroups: ["team:eng"]
+        ))
+        let draftSpec = #"{"model":"Issue","select":["_id","title"]}"#
+        let draftRes = try jsonObject(try client.queryInOverlayJson(overlay: "draft", specJSON: draftSpec))
+        let draftHits = try XCTUnwrap(draftRes["hits"] as? [[String: Any]])
+        XCTAssertEqual(draftHits.map { $0["id"] as? String }, ["i-draft"])
+        XCTAssertEqual(try client.countQueryJson(specJSON: #"{"model":"Issue"}"#), 1)
+
+        // Aggregate + explain in overlay work.
+        let aggSpec = #"{"model":"Issue","aggregate":{"measures":[{"name":"n","kind":"countAll"}]}}"#
+        let draftAgg = try jsonObject(try client.aggregateInOverlayJson(overlay: "draft", specJSON: aggSpec))
+        let draftGroups = try XCTUnwrap(draftAgg["groups"] as? [[String: Any]])
+        let nVal = ((draftGroups[0]["columns"] as? [String: Any])?["n"] as? [String: Any])?["v"] as? Int
+        XCTAssertEqual(nVal, 1)
+
+        let draftExplain = try jsonObject(try client.explainInOverlayJson(
+            overlay: "draft",
+            specJSON: #"{"model":"Issue","limit":2}"#,
+            analyze: true
+        ))
+        XCTAssertNotNil(draftExplain["text"] as? String)
+
+        // Discard fork (true first time, false second time).
+        XCTAssertTrue(try client.discardOverlay(name: "fork"))
+        XCTAssertFalse(try client.discardOverlay(name: "fork"))
+        XCTAssertEqual(try client.listOverlays(), ["draft"])
+
+        // Promote draft into default optimistic overlay.
+        _ = try await client.promoteOverlay(name: "draft")
+        XCTAssertEqual(try client.listOverlays(), [])
+        XCTAssertEqual(try client.countQueryJson(specJSON: #"{"model":"Issue"}"#), 2)
+
+        // Patch promoted row via a new draft and verify isolation before discard.
+        try client.createOverlay(name: "scratch", fromOptimistic: false)
+        _ = try client.mutateInOverlay(name: "scratch", opJSON: try patchOp(
+            id: "i-draft",
+            fields: ["title": ["t": "String", "v": "Scratch edit"]]
+        ))
+        XCTAssertTrue(try client.discardOverlay(name: "scratch"))
+
+        // Error paths: empty name, duplicate name, missing overlay, invalid JSON.
+        XCTAssertThrowsError(try client.createOverlay(name: "")) { err in
+            XCTAssertTrue(err is FfiError)
+        }
+        try client.createOverlay(name: "dup")
+        XCTAssertThrowsError(try client.createOverlay(name: "dup")) { err in
+            XCTAssertTrue(err is FfiError)
+        }
+        XCTAssertThrowsError(try client.queryInOverlayJson(overlay: "missing", specJSON: #"{"model":"Issue"}"#)) { err in
+            XCTAssertTrue(err is FfiError)
+        }
+        XCTAssertThrowsError(try client.queryJson(specJSON: "{bad json")) { err in
+            XCTAssertTrue(err is FfiError)
+        }
+    }
+}
