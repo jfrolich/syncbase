@@ -77,28 +77,28 @@ Per workspace partition, under the existing prefix (`workspaces/<ws>` or `worksp
 ```ts
 interface Head {
   formatVersion: 2;
-  version: number;              // +1 on every swap, for logs and monotonic checks; the ETag is the CAS token
-  headSeq: number;              // last committed seq
-  flushedSeq: number;           // segments cover everything <= this
-  segments: SegmentMeta[];      // as in today's manifest
-  wal: WalFileRef[];            // unconsolidated WAL files, in seq order: { key, firstSeq, lastSeq, bytes, events }
-  packs: PackRef[];             // { key, firstSeq, lastSeq, bytes }
-  packsFromSeq: number;         // deltas are available for every seq > this; older cursors must re-bootstrap
-  packIndex?: string;           // key of an immutable object listing older packs, when history is kept forever
-  tombstoneWatermark: number;
-  schemaVersion: number;
-  pendingDelete: { key: string; removedAtVersion: number; at: string }[];
-  writer?: { id: string; epoch: number; mode: "exclusive" }; // only set by a staged host (section 6)
-  partitionId?: string;
+  flushedSeq: number;         // segments cover everything <= this
+  segments: SegmentMeta[];    // as in today's manifest
+  wal: WalFileRef[];          // unconsolidated WAL files, in seq order: { key, firstSeq, lastSeq, bytes, events }
+  packs: PackRef[];           // consolidated deltas, in seq order: { key, firstSeq, lastSeq, bytes }
+  tombstoneWatermark: number; // as in today's manifest
+  schemaVersion: number;      // as in today's manifest
+  writer?: { id: string; epoch: number }; // present only while a staged host owns the workspace (section 6)
 }
 ```
+
+Compared with today's manifest, only `wal` and `packs` are new (plus `writer` for staged hosts). Everything else a worker needs is derived rather than stored, so it cannot disagree with the lists:
+
+- `headSeq` is the `lastSeq` of the last WAL file, or `flushedSeq` when `wal` is empty.
+- The oldest delta still available is `packs[0].firstSeq`, or `flushedSeq + 1` when there are no packs. A client cursor below that must re-bootstrap.
+- The ETag is the version. The head carries no generation counter.
 
 Properties of this layout:
 
 - **The head holds pointers, not data.** It stays a few kilobytes however much is retained.
 - **Everything except the head is immutable.** WAL files, segments and packs can be cached forever, by workers and by the CDN.
 - **A worker catches up incrementally.** When the head's ETag changes it downloads only the WAL files it does not have yet.
-- **Invariant:** state at `headSeq` = segments (covering `<= flushedSeq`) folded with the events in `head.wal` (covering `flushedSeq + 1 .. headSeq`). Deltas for any cursor `> packsFromSeq` = `packs` followed by `wal`.
+- **Invariant:** state at `headSeq` = segments (covering `<= flushedSeq`) folded with the events in `head.wal` (covering `flushedSeq + 1 .. headSeq`). The deltas from any cursor at or after the oldest delta = `packs` followed by `wal`.
 - WAL files and packs contain every sync group's events. They are never served to clients directly; workers filter by sync group as today.
 
 ### 4.1 Storage contract
@@ -132,8 +132,8 @@ commit(entries):
   view = cache[workspace] ?? load()             # head + its WAL files; rows are loaded lazily
   loop (bounded, jittered):
     plan = planCommit(view, entries)            # pure: validation, ACL, hooks, commands, LWW, evictions
-    file = put("wal/<firstSeq>-<batchId>.sbwal", batch(plan, firstSeq = view.head.headSeq + 1))
-    next = view.head with { wal: [...wal, ref(file)], headSeq: plan.lastSeq, version: +1 }
+    file = put("wal/<firstSeq>-<batchId>.sbwal", batch(plan, firstSeq = view.headSeq + 1))
+    next = view.head with { wal: [...wal, ref(file)] }
     switch headStore.swap(view.etag, next):
       "ok"       -> view.apply(batch); push(batch); return plan.result
       "conflict" -> view.refresh(); continue    # the uploaded file is now an orphan; re-plan
@@ -165,7 +165,7 @@ Consolidation turns a prefix of `head.wal` into a segment and a pack.
 
 - **Trigger: only when there is enough.** Unconsolidated WAL bytes reach a target (to be tuned; start near 256 KB), or the file count or event count reaches a cap (they bound cold-start GETs and fold cost). There is no timer. An idle workspace simply leaves its few WAL files listed in the head, where they are already durable.
 - **Work:** read the WAL files `W1..Wk`, build an L0 segment from the touched rows (read-through, as in 5.1), and write a pack with their events in seq order.
-- **Edit:** `{ remove W1..Wk from wal, add the segment, add the pack, flushedSeq = lastSeq(Wk) }`, applied with a head swap. The WAL files move to `pendingDelete`.
+- **Edit:** `{ remove W1..Wk from wal, add the segment, add the pack, flushedSeq = lastSeq(Wk) }`, applied with a head swap. The WAL files are deleted after the swap.
 - **The edit is rebasable.** It commutes with commits that were appended meanwhile. On a lost swap the worker reloads the head, checks `W1..Wk` are still listed, re-applies the same edit and retries. No work is redone.
 - **Who runs it:** the worker that commits. A long-lived writer folds the edit into its own next commit swap, so it never competes with itself. Above a soft threshold it runs in the background; above a hard threshold (twice the soft one) a committer consolidates before committing, which is the backpressure that makes starvation impossible.
 - **No merge tree for packs.** If a consolidation was forced by the file or event cap and its pack is under the size target, the next consolidation rewrites that one open pack with the new deltas appended. At most one undersized pack exists; every other pack is full size.
@@ -173,9 +173,9 @@ Consolidation turns a prefix of `head.wal` into a segment and a pack.
 ### 5.3 Segment compaction and garbage collection
 
 - **Compaction:** `compactWorkspaceR2` stops calling `sequencer.commitCompaction`. It merges segments, uploads the result, and applies the rebasable edit `{ remove segment ids, add segment }` through a head swap. The usual writer runs it, or delivers the result of an out-of-band compactor in its next swap; other replicas never recompact, they read the new head.
-- **Pack retention:** a setting. `window` (default) drops packs older than a period or an event count and advances `packsFromSeq`. `forever` keeps them as history; older pack references roll into an immutable `packIndex` object so the head stays small. Squashing superseded field writes and merging CRDT updates inside a pack is a later optimization for `window` mode.
-- **Deleting objects:** anything removed from the head goes to `pendingDelete` and is deleted after a grace period. A reader that gets a 404 reloads the head once.
-- **Orphans:** a sweeper deletes objects under `wal/`, `segments/` and `packs/` that no head references and that are older than the grace period.
+- **Pack retention:** a setting. `window` (default) drops packs older than a period or an event count. `forever` keeps them as history; when that is built, older pack references roll into an immutable pack-index object (one extra optional field) so the head stays small. Squashing superseded field writes and merging CRDT updates inside a pack is a later optimization for `window` mode.
+- **Deleting objects:** the worker whose swap removed an object from the head deletes it afterwards, as the compactor does today. A reader still holding the old head gets a 404, reloads the head and retries. If retries prove costly, a grace list can be added to the head later.
+- **Orphans:** a sweeper deletes objects under `wal/`, `segments/` and `packs/` that the head does not reference and that are older than a safety margin (they are leftovers of lost swaps and of workers that died before deleting).
 - **Limits to design for:** compaction on a 128 MB isolate needs a streaming k-way merge with range reads and multipart upload; today it materializes rows.
 
 ### 5.4 Reads
@@ -183,7 +183,7 @@ Consolidation turns a prefix of `head.wal` into a segment and a pack.
 Every read starts with `headStore.load(knownEtag)`. `not-modified` means the worker's view is current. Otherwise it takes the new head and fetches only the WAL files it has not seen.
 
 - `/sync/bootstrap`, `/sync/partial`, `/sync/query`: `EdgeSegmentReader` over `head.segments`, with hot rows folded from `head.wal` instead of `seq.readHotRows()`.
-- `/sync/delta`: events after the cursor from `packs` (range reads through the footer index) and then `wal`. `rebootstrapRequired` only when the cursor is `<= packsFromSeq`, instead of today's `afterSeq < flushedSeq`.
+- `/sync/delta`: events after the cursor from `packs` (range reads through the footer index) and then `wal`. `rebootstrapRequired` only when the cursor is older than the oldest delta, instead of today's `afterSeq < flushedSeq`.
 
 Reads verified this way are consistent with the head as of the check, from any worker. A deployment may trade that for fewer requests with a bounded-staleness setting (skip the check if the view was verified within N ms); a stale read is still a consistent snapshot at some `headSeq`, and the client catches up from there.
 
@@ -207,7 +207,7 @@ Presence, awareness and CRDT coalescing are ephemeral state inside `WorkspaceFan
 | **Ambiguous swap** | The PUT times out; it may or may not have landed. | Reload the head and look for the `batchId`. |
 | **Upload succeeded, swap lost** | A WAL file, segment or pack exists but nothing references it. | Invisible to readers by construction; the orphan sweeper removes it. |
 | **Ack lost after a successful swap** | The client retries a mutation that is already committed. | Dedup (5.1). |
-| **Reader holds a deleted object** | Consolidation or compaction removed it. | `pendingDelete` grace period; on 404 reload the head once. |
+| **Reader holds a deleted object** | Consolidation or compaction removed it. | On 404, reload the head and retry against the objects it lists now. |
 | **Same-key throttling on the head** | The store limits writes to one key. | The head is only written conditionally. R2 did not throttle sequential or contended conditional swaps (section 11). GCS documents one write per second per object: there, commit at most once per second or use the alternative publish mode (section 8). S3 can return `409`; retry. |
 | **Consolidation starved by commits** | A background swap keeps losing to back-to-back commits. | Rebasable edits, the committer folds them into its own swap, and the hard threshold forces it (5.2). |
 | **Lost push** | A notification never arrives. | Reads are verified against the head; `prevSeq` gap detection and `/sync/delta` already repair it. |
@@ -305,7 +305,7 @@ Each phase leaves `main` shippable and the deployed examples working.
 ### Phase 3: The new layout on Durable Objects (staged mode)
 
 - `head.json` replaces `manifest.json`, with a one-time migration that writes a head from the current manifest.
-- The sequencer publishes from its DO SQLite staging log: WAL files, head swaps, consolidation into segments and packs, `pendingDelete`, orphan sweep. `sb_manifest` goes away; `sb_wal` and `sb_dedup` hold only what is not yet published.
+- The sequencer publishes from its DO SQLite staging log: WAL files, head swaps, consolidation into segments and packs, orphan sweep. `sb_manifest` goes away; `sb_wal` and `sb_dedup` hold only what is not yet published.
 - Edge reads verify against the head and take hot rows from `head.wal` plus the DO's unpublished tail. `/sync/delta` reads packs, so offline clients catch up without a bootstrap.
 - Compaction through rebasable head edits; streaming merge.
 
@@ -334,13 +334,13 @@ Each phase leaves `main` shippable and the deployed examples working.
 
 ### Phase 7: Options
 
-- Pack retention `forever` with `packIndex`; pack squashing for `window` mode.
+- Pack retention `forever` with a pack-index object; pack squashing for `window` mode.
 - The key-as-claim publish mode (section 8), if GCS needs it.
 - Local-disk staging for single-node deployments.
 
 ### Phase 8: Verification, run alongside phases 3–6
 
-- **Quint:** new `SharedHead` module in `specs/syncbase.qnt` with actions `refresh`, `uploadWal`, `swapCommit`, `consolidate` (with rebase), `compact`, `expirePacks`, `stagedAck`, `publish`, `crash`. Invariants: the log is gap-free; no acknowledged write is lost (published: it is in the head; staged: it is in the head or the staging log); segments folded with `wal` equal the oracle; packs followed by `wal` reproduce the oracle from any cursor above `packsFromSeq`.
+- **Quint:** new `SharedHead` module in `specs/syncbase.qnt` with actions `refresh`, `uploadWal`, `swapCommit`, `consolidate` (with rebase), `compact`, `expirePacks`, `stagedAck`, `publish`, `crash`. Invariants: the log is gap-free; no acknowledged write is lost (published: it is in the head; staged: it is in the head or the staging log); segments folded with `wal` equal the oracle; packs followed by `wal` reproduce the oracle from any cursor at or after the oldest delta.
 - **Simulation:** extend `crash-consistency.test.ts` and `network-sim.test.ts` with the fault-injecting store; add the Rust equivalent next to `tests/crash_consistency.rs`.
 - **Real stores:** a soak test against MinIO with process kills, and a billed smoke run against R2 and S3.
 - **Benchmarks:** commits per second and delivery delay p50/p99 per host and store, conflict rate against writer count, cold-start time against workspace size, conditional-GET latency on R2 (not measured yet).
