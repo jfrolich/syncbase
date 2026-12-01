@@ -1,0 +1,611 @@
+import { describe, expect, test } from "bun:test";
+import { WalFencedError } from "../src/epoch-wal.ts";
+import {
+  FOLLOWER_PATH_PREFIX,
+  FileFollowerStorage,
+  type FollowerFileSystem,
+  FollowerReplica,
+  FollowerTailUnavailableError,
+  FollowerWalStore,
+  type FollowerWalStoreOptions,
+  HttpFollowerTransport,
+  InMemoryFollowerTransport,
+  MemoryFollowerStorage,
+  type NodeWalFrame,
+  NodeWalBundler,
+  recoveredTailKey,
+  sealNodeBundleLog,
+} from "../src/follower-wal.ts";
+import { OutputGate, type WalBatch, nodeBundleKeyPrefix, nodeLeaseKey, walBundleKey } from "../src/host-adapters.ts";
+import { FaultInjectingObjectStore, MemoryObjectStore, type ObjectStoreLike } from "../src/object-store.ts";
+import { PausableStore, ev, listing, mkBatch, seqsOf, tick } from "./wal-test-helpers.ts";
+
+const WS1 = "workspaces/ws1";
+const urlOf = (nodeId: string) => `http://${nodeId}:8787`;
+
+/** A cluster of nodes that all follow each other, over one object store and an in-process transport. */
+function cluster(store: ObjectStoreLike = new MemoryObjectStore(), nodeIds = ["a", "b", "c"]) {
+  const transport = new InMemoryFollowerTransport();
+  for (const nodeId of nodeIds) {
+    void store.put(nodeLeaseKey(nodeId), JSON.stringify({ nodeId, ownerUrl: urlOf(nodeId), expiresAt: 0 }));
+  }
+  const dead = new Set<string>();
+  const nodes = new Map(
+    nodeIds.map((nodeId) => {
+      const storage = new MemoryFollowerStorage();
+      const replica = new FollowerReplica({ storage });
+      transport.register(urlOf(nodeId), replica);
+      const followerUrls = nodeIds.filter((id) => id !== nodeId).map(urlOf);
+      const fenced: string[] = [];
+      const bundler = new NodeWalBundler({
+        store,
+        nodeId,
+        flushIntervalMs: null, // tests flush by hand
+        transport,
+        followerUrls,
+        retryBaseDelayMs: 1,
+        onFenced: () => fenced.push(nodeId),
+      });
+      const wal = (workspaceKey: string, extra: Partial<FollowerWalStoreOptions> = {}) =>
+        new FollowerWalStore({
+          store,
+          bundler,
+          workspaceKey,
+          transport,
+          followerUrls,
+          // Every node follows every other one, the recovering node included.
+          followersOf: (deadId) => nodeIds.filter((id) => id !== deadId).map(urlOf),
+          isNodeDead: (id) => dead.has(id),
+          retryBaseDelayMs: 1,
+          ...extra,
+        });
+      return [nodeId, { nodeId, storage, replica, bundler, wal, followerUrls, fenced }] as const;
+    }),
+  );
+  return { store, transport, dead, node: (id: string) => nodes.get(id)! };
+}
+
+const bundlesOf = (store: ObjectStoreLike, nodeId: string) => listing(store, nodeBundleKeyPrefix(nodeId));
+
+describe("FollowerWalStore: durability through follower fsync", () => {
+  test("append resolves, and the output gate releases, before the slow bucket PUT finishes", async () => {
+    const store = new PausableStore(new MemoryObjectStore());
+    const c = cluster(store);
+    const a = c.node("a");
+    const wal = a.wal(WS1);
+    expect(await wal.recover(1, 0, 0)).toEqual([]);
+
+    // The object store accepts no bundle until we say so.
+    const letBucketFinish = store.pausePuts(/^nodes\/a\/bundles\//);
+    const gate = new OutputGate();
+    const released: string[] = [];
+    const out = gate.gate(
+      wal.append(1, 1, mkBatch("b1", 1, 2)).then((r) => {
+        if (r !== "ok") throw new WalFencedError();
+      }),
+      () => released.push("ack b1"),
+    );
+    const upload = a.bundler.flush(); // the bundler starts its PUT, which hangs
+    await out;
+
+    expect(released).toEqual(["ack b1"]);
+    // Durable on both followers, nothing in the bucket yet.
+    expect(c.node("b").storage.frameCount("a")).toBe(1);
+    expect(c.node("c").storage.frameCount("a")).toBe(1);
+    expect(await bundlesOf(store, "a")).toEqual({});
+    expect(a.bundler.pendingBundles).toBe(1);
+
+    letBucketFinish();
+    await upload;
+    expect(Object.keys(await bundlesOf(store, "a"))).toEqual(["0000000001.sbwal"]);
+    // The followers were told and dropped the frame.
+    expect(c.node("b").storage.frameCount("a")).toBe(0);
+    expect(c.node("c").storage.frameCount("a")).toBe(0);
+    expect(c.transport.calls.ack).toBe(2);
+  });
+
+  test("resolves after the first follower fsync when quorum is 1, without waiting for a slow follower", async () => {
+    const c = cluster();
+    const a = c.node("a");
+    c.node("c").storage.fsyncDelayMs = 60;
+    const wal = a.wal(WS1);
+    const started = performance.now();
+    expect(await wal.append(1, 1, mkBatch("b1", 1))).toBe("ok");
+    expect(performance.now() - started).toBeLessThan(40);
+    expect(c.node("b").storage.frameCount("a")).toBe(1);
+    expect(c.node("c").storage.frameCount("a")).toBe(0); // still fsyncing
+
+    // With quorum 2 the same append waits for both.
+    const strict = a.wal("workspaces/ws2", { quorum: 2 });
+    const t2 = performance.now();
+    expect(await strict.append(1, 1, mkBatch("b2", 1))).toBe("ok");
+    expect(performance.now() - t2).toBeGreaterThanOrEqual(55);
+    expect(c.node("c").storage.frameCount("a")).toBe(2);
+  });
+
+  test("with too few followers reachable, append falls back to waiting for the bucket", async () => {
+    const store = new PausableStore(new MemoryObjectStore());
+    const c = cluster(store);
+    const a = c.node("a");
+    c.transport.setDown(urlOf("b"));
+    c.transport.setDown(urlOf("c"));
+    const release = store.pausePuts(/^nodes\/a\/bundles\//);
+    let done = false;
+    const appended = a.wal(WS1).append(1, 1, mkBatch("b1", 1)).then((r) => {
+      done = true;
+      return r;
+    });
+    await tick(10);
+    expect(done).toBe(false); // no follower has it, and the bucket has not confirmed
+    release();
+    expect(await appended).toBe("ok");
+    expect(Object.keys(await bundlesOf(store, "a"))).toEqual(["0000000001.sbwal"]);
+  });
+
+  test("the owner's local copy is written with every frame and trimmed after the upload", async () => {
+    const store = new MemoryObjectStore();
+    const c = cluster(store);
+    const a = c.node("a");
+    const local = new MemoryFollowerStorage();
+    const bundler = new NodeWalBundler({ store, nodeId: "a2", flushIntervalMs: null, localStorage: local });
+    const wal = a.wal(WS1, { bundler, localStorage: local });
+    await wal.append(1, 1, mkBatch("b1", 1));
+    await wal.append(1, 2, mkBatch("b2", 2));
+    expect(local.frameCount("a2")).toBe(2);
+    await bundler.flush();
+    expect(local.frameCount("a2")).toBe(0);
+  });
+});
+
+describe("NodeWalBundler: cross-workspace bundles", () => {
+  test("frames of several workspaces go to the bucket in one PUT", async () => {
+    const fi = new FaultInjectingObjectStore(new MemoryObjectStore());
+    const c = cluster(fi);
+    const a = c.node("a");
+    const workspaces = ["workspaces/ws1", "workspaces/ws2", "workspaces/ws3"];
+    const wals = workspaces.map((ws) => a.wal(ws));
+    await a.bundler.ready();
+    fi.resetCounters();
+
+    // Two batches per workspace, interleaved, each acknowledged by follower fsync.
+    for (let n = 1; n <= 2; n++) {
+      for (const [i, wal] of wals.entries()) expect(await wal.append(1, n, mkBatch(`w${i}-b${n}`, n))).toBe("ok");
+    }
+    expect(fi.counters.put).toBe(0); // six durable commits, zero object-store writes so far
+    await a.bundler.flush();
+    expect(fi.counters.put).toBe(1);
+    expect(fi.counters.conditionalPuts).toBe(1); // If-None-Match: *
+    expect(a.bundler.stats).toMatchObject({ bundlesUploaded: 1, framesUploaded: 6 });
+
+    const key = walBundleKey(nodeBundleKeyPrefix("a"), 1);
+    expect(key).toBe("nodes/a/bundles/0000000001.sbwal");
+    const bundle = JSON.parse(await (await fi.inner.get(key) as { text(): Promise<string> }).text());
+    expect(bundle).toMatchObject({ nodeId: "a", bundleSeq: 1 });
+    expect(bundle.frames.map((f: NodeWalFrame) => [f.workspaceKey, f.batch.batchId, f.frameSeq])).toEqual([
+      ["workspaces/ws1", "w0-b1", 1],
+      ["workspaces/ws2", "w1-b1", 2],
+      ["workspaces/ws3", "w2-b1", 3],
+      ["workspaces/ws1", "w0-b2", 4],
+      ["workspaces/ws2", "w1-b2", 5],
+      ["workspaces/ws3", "w2-b2", 6],
+    ]);
+
+    // The next window is the next object; nothing to upload means no PUT.
+    await a.bundler.flush();
+    expect(fi.counters.put).toBe(1);
+    await wals[0]!.append(1, 3, mkBatch("w0-b3", 3));
+    await a.bundler.flush();
+    expect(Object.keys(await bundlesOf(fi, "a"))).toEqual(["0000000001.sbwal", "0000000002.sbwal"]);
+  });
+
+  test("flushes on its timer and when a bundle reaches its size or frame cap", async () => {
+    const store = new MemoryObjectStore();
+    const timers: Array<() => void> = [];
+    const bundler = new NodeWalBundler({
+      store,
+      nodeId: "n",
+      flushIntervalMs: 100,
+      maxBundleFrames: 3,
+      setTimer: (fn) => timers.push(fn),
+      clearTimer: () => {},
+    });
+    await bundler.ready();
+    const frame = (seq: number) => ({ workspaceKey: WS1, batch: { ...mkBatch(`b${seq}`, seq), epoch: 1, batchNum: seq } });
+    const first = bundler.enqueue(frame(1));
+    expect(timers).toHaveLength(1);
+    expect(bundler.openBundleSeq).toBe(1);
+    timers[0]!(); // the flush window elapses
+    await first.uploaded;
+    expect(Object.keys(await bundlesOf(store, "n"))).toEqual(["0000000001.sbwal"]);
+
+    // Three frames hit the cap: uploaded without waiting for the timer.
+    const more = [2, 3, 4].map((s) => bundler.enqueue(frame(s)));
+    expect(more.map((m) => m.frame.bundleSeq)).toEqual([2, 2, 2]);
+    await Promise.all(more.map((m) => m.uploaded));
+    expect(Object.keys(await bundlesOf(store, "n"))).toEqual(["0000000001.sbwal", "0000000002.sbwal"]);
+    expect(bundler.openBundleSeq).toBe(3);
+
+    const small = new NodeWalBundler({ store, nodeId: "m", flushIntervalMs: null, maxBundleBytes: 10 });
+    await small.ready();
+    await small.enqueue(frame(1)).uploaded; // one frame is already over 10 bytes
+    expect(Object.keys(await bundlesOf(store, "m"))).toEqual(["0000000001.sbwal"]);
+  });
+
+  test("an upload whose response was dropped is recognized on read-back, not uploaded twice", async () => {
+    const fi = new FaultInjectingObjectStore(new MemoryObjectStore());
+    const bundler = new NodeWalBundler({ store: fi, nodeId: "n", flushIntervalMs: null, retryBaseDelayMs: 1 });
+    await bundler.ready();
+    fi.inject({ op: "put", kind: "timeout" });
+    fi.inject({ op: "put", kind: "dropped-after-write" });
+    const e = bundler.enqueue({ workspaceKey: WS1, batch: { ...mkBatch("b1", 1), epoch: 1, batchNum: 1 } });
+    await bundler.flush();
+    await e.uploaded;
+    expect(bundler.fenced).toBe(false);
+    expect(Object.keys(await bundlesOf(fi, "n"))).toEqual(["0000000001.sbwal"]);
+  });
+
+  test("a restarted bundler continues after the last bundle of its log", async () => {
+    const store = new MemoryObjectStore();
+    const c = cluster(store);
+    await c.node("a").wal(WS1).append(1, 1, mkBatch("b1", 1));
+    await c.node("a").bundler.flush();
+    const again = new NodeWalBundler({ store, nodeId: "a", flushIntervalMs: null });
+    await again.ready();
+    expect(again.openBundleSeq).toBe(2);
+    expect(() => new NodeWalBundler({ store, nodeId: "x" }).enqueue({ workspaceKey: WS1, batch: mkBatch("b", 1) })).toThrow(
+      /ready\(\)/,
+    );
+  });
+
+  test("trim deletes bundles whose every workspace is consolidated, keeping the newest", async () => {
+    const store = new MemoryObjectStore();
+    const c = cluster(store);
+    const a = c.node("a");
+    const [w1, w2] = [a.wal("workspaces/ws1"), a.wal("workspaces/ws2")];
+    await w1.append(1, 1, mkBatch("w1-1", 1));
+    await w2.append(1, 1, mkBatch("w2-1", 1));
+    await a.bundler.flush(); // bundle 1: ws1 seq 1, ws2 seq 1
+    await w1.append(1, 2, mkBatch("w1-2", 2));
+    await a.bundler.flush(); // bundle 2: ws1 seq 2
+    await w2.append(1, 2, mkBatch("w2-2", 2));
+    await a.bundler.flush(); // bundle 3: ws2 seq 2
+
+    await w1.trim(2);
+    await tick();
+    // Bundle 1 still holds an unconsolidated ws2 frame.
+    expect(Object.keys(await bundlesOf(store, "a"))).toHaveLength(3);
+    await w2.trim(1);
+    await tick();
+    expect(Object.keys(await bundlesOf(store, "a"))).toEqual(["0000000003.sbwal"]);
+    await w2.trim(2);
+    await tick();
+    // The newest bundle marks the end of the log and stays.
+    expect(Object.keys(await bundlesOf(store, "a"))).toEqual(["0000000003.sbwal"]);
+    expect(a.bundler.stats.bundlesDeleted).toBe(2);
+    expect(await w1.readFrom(0)).toEqual([]);
+
+    // A seal after such a trim still lands at the end of the log.
+    expect((await sealNodeBundleLog(store, "a")).sealSeq).toBe(4);
+  });
+});
+
+describe("FollowerWalStore: dead-node failover", () => {
+  async function ownerDiesWithUnuploadedTail() {
+    const fi = new FaultInjectingObjectStore(new MemoryObjectStore());
+    const c = cluster(fi);
+    const a = c.node("a");
+    const ws1 = a.wal(WS1);
+    const ws2 = a.wal("workspaces/ws2");
+    await ws1.recover(1, 0, 0);
+    // Batch 1 of each workspace reaches the bucket in bundle 1.
+    await ws1.append(1, 1, mkBatch("a-1", 1, 2));
+    await ws2.append(1, 1, mkBatch("x-1", 1));
+    await a.bundler.flush();
+    // The next batches are acknowledged through follower fsync only. Then node a dies.
+    await ws1.append(1, 2, mkBatch("a-2", 3));
+    const crdt = mkBatch("a-3", 4);
+    crdt.events = [ev(4, { op: { op: "crdtUpdate", model: "Issue", id: "i4", field: "notes", update: new Uint8Array([9, 255, 0]) } })];
+    await ws1.append(1, 3, crdt);
+    await ws2.append(1, 2, mkBatch("x-2", 2));
+    c.dead.add("a");
+    return { c, fi, a, ws1, ws2 };
+  }
+
+  test("seals the dead node's bundle log, recovers the fsynced tail from followers, and loses nothing", async () => {
+    const { c, fi, a, ws1 } = await ownerDiesWithUnuploadedTail();
+    expect(Object.keys(await bundlesOf(fi, "a"))).toEqual(["0000000001.sbwal"]);
+    expect(c.node("b").storage.frameCount("a")).toBe(3);
+
+    const b = c.node("b");
+    const recovered = await b.wal(WS1).recover(2, 1, 0);
+    expect(recovered.map((x) => [x.batchId, x.epoch, x.batchNum])).toEqual([["a-1", 1, 1], ["a-2", 1, 2], ["a-3", 1, 3]]);
+    expect(seqsOf(recovered)).toEqual([1, 2, 3, 4]);
+    expect((recovered[2]!.events[0]!.op as { update: Uint8Array }).update).toEqual(new Uint8Array([9, 255, 0]));
+
+    // 1. The dead node's log is sealed with a 0-byte object at its first gap.
+    expect(await bundlesOf(fi, "a")).toEqual({ "0000000001.sbwal": expect.any(Number), "0000000002.sbwal": 0 });
+    // 3. The tail the followers held is in the bucket now, for every workspace of the dead node.
+    const tail = JSON.parse(await (await fi.inner.get(recoveredTailKey("a", 2)) as { text(): Promise<string> }).text());
+    expect(tail.frames.map((f: NodeWalFrame) => f.batch.batchId)).toEqual(["a-2", "a-3", "x-2"]);
+    // ... so the followers no longer need to keep it.
+    expect(c.node("b").storage.frameCount("a")).toBe(0);
+    expect(c.node("c").storage.frameCount("a")).toBe(0);
+
+    // The zombie cannot acknowledge anything any more: followers refuse it and its log is sealed.
+    expect(await ws1.append(1, 4, mkBatch("zombie", 5))).toBe("fenced");
+    expect(ws1.fenced).toBe(true);
+    await expect(a.bundler.flush()).rejects.toBeInstanceOf(WalFencedError);
+    expect(a.fenced).toEqual(["a"]);
+    expect(await a.wal("workspaces/ws2").append(1, 3, mkBatch("zombie2", 3))).toBe("fenced");
+    // Nothing of the zombie's tail was uploaded past the seal.
+    expect(Object.keys(await bundlesOf(fi, "a"))).toEqual(["0000000001.sbwal", "0000000002.sbwal"]);
+
+    // The new owner carries on in its own bundle log.
+    const wb = b.wal(WS1);
+    await wb.recover(2, 1, 0);
+    expect(await wb.append(2, 1, mkBatch("b-1", 5))).toBe("ok");
+    await b.bundler.flush();
+    expect(seqsOf(await c.node("c").wal(WS1).recover(3, 2, 0))).toEqual([1, 2, 3, 4, 5]);
+    expect(seqsOf(await c.node("c").wal(WS1).recover(3, 2, 4))).toEqual([5]);
+  });
+
+  test("a second recovery reads the stored tail and needs no follower", async () => {
+    const { c } = await ownerDiesWithUnuploadedTail();
+    const first = await c.node("b").wal(WS1).recover(2, 1, 0);
+    // Another node takes over the dead node's other workspace while every follower is unreachable.
+    c.transport.setDown(urlOf("a"));
+    c.transport.setDown(urlOf("b"));
+    c.transport.setDown(urlOf("c"));
+    const fetches = c.transport.calls.fetchTail;
+    const other = await c.node("c").wal("workspaces/ws2").recover(2, 1, 0);
+    expect(other.map((x) => x.batchId)).toEqual(["x-1", "x-2"]);
+    expect(await c.node("c").wal(WS1).recover(3, 1, 0)).toEqual(first);
+    expect(c.transport.calls.fetchTail).toBe(fetches);
+  });
+
+  test("recovery refuses to guess when too few followers answer", async () => {
+    const { c, fi } = await ownerDiesWithUnuploadedTail();
+    // Quorum 1 of two followers: both must answer, or an acknowledged frame could be missed.
+    c.transport.setDown(urlOf("c"));
+    await expect(c.node("b").wal(WS1).recover(2, 1, 0)).rejects.toBeInstanceOf(FollowerTailUnavailableError);
+    expect(await fi.inner.get(recoveredTailKey("a", 2))).toBeNull();
+    c.transport.setDown(urlOf("c"), false);
+    expect(seqsOf(await c.node("b").wal(WS1).recover(2, 1, 0))).toEqual([1, 2, 3, 4]);
+  });
+
+  test("a pipelined frame past a lost one is not recovered: it was never acknowledged", async () => {
+    const c = cluster();
+    await c.node("a").wal(WS1).append(1, 1, mkBatch("a-1", 1));
+    // The owner dies while sending frames 2 and 3: frame 2 reaches no follower, frame 3 reaches one.
+    await c.transport.replicateFrame(urlOf("b"), {
+      workspaceKey: WS1,
+      nodeId: "a",
+      bundleSeq: 1,
+      frameSeq: 3,
+      batch: { ...mkBatch("a-3", 3), epoch: 1, batchNum: 3 },
+    });
+    c.dead.add("a");
+    // Node a never uploaded a bundle: it is found through its lease record.
+    expect(await bundlesOf(c.store, "a")).toEqual({});
+    const recovered = await c.node("b").wal(WS1).recover(2, 1, 0);
+    expect(recovered.map((x) => x.batchId)).toEqual(["a-1"]);
+  });
+
+  test("a seal that races the dying node's last upload moves to the next slot", async () => {
+    const store = new PausableStore(new MemoryObjectStore());
+    const c = cluster(store);
+    const a = c.node("a");
+    const wal = a.wal(WS1);
+    await wal.append(1, 1, mkBatch("a-1", 1));
+    // Between the recoverer's list and its seal, node a still manages to upload bundle 1.
+    store.afterNextList(/^nodes\/a\/bundles\//, async () => {
+      await a.bundler.flush();
+    });
+    c.dead.add("a");
+    const recovered = await c.node("b").wal(WS1).recover(2, 1, 0);
+    expect(recovered.map((x) => x.batchId)).toEqual(["a-1"]);
+    expect(await bundlesOf(store, "a")).toEqual({ "0000000001.sbwal": expect.any(Number), "0000000002.sbwal": 0 });
+  });
+
+  test("the default liveness check reads the node lease", async () => {
+    const store = new MemoryObjectStore();
+    const c = cluster(store);
+    const clock = { now: 10_000 };
+    await store.put(nodeLeaseKey("a"), JSON.stringify({ nodeId: "a", ownerUrl: urlOf("a"), expiresAt: 20_000 }));
+    await c.node("a").wal(WS1).append(1, 1, mkBatch("a-1", 1));
+    await c.node("a").bundler.flush();
+    await c.node("a").wal(WS1).append(1, 2, mkBatch("a-2", 2));
+    const viaLease = () => c.node("b").wal(WS1, { isNodeDead: undefined, now: () => clock.now });
+
+    // Lease still valid: a live node handed the workspace over, so only its uploaded bundles are read.
+    expect((await viaLease().recover(2, 1, 0)).map((x) => x.batchId)).toEqual(["a-1"]);
+    expect(Object.keys(await bundlesOf(store, "a"))).toEqual(["0000000001.sbwal"]);
+    // Lease expired: the node is dead, its log is sealed and its tail recovered.
+    clock.now = 20_001;
+    expect((await viaLease().recover(2, 1, 0)).map((x) => x.batchId)).toEqual(["a-1", "a-2"]);
+    expect(await bundlesOf(store, "a")).toMatchObject({ "0000000002.sbwal": 0 });
+  });
+});
+
+describe("FollowerReplica", () => {
+  const frame = (bundleSeq: number, frameSeq: number, epoch = 1, nodeId = "a"): NodeWalFrame => ({
+    workspaceKey: WS1,
+    nodeId,
+    bundleSeq,
+    frameSeq,
+    batch: { ...mkBatch(`f${frameSeq}`, frameSeq), epoch, batchNum: frameSeq },
+  });
+
+  test("trims by bundle on ackBundleUploaded and serves the rest as the tail", async () => {
+    const replica = new FollowerReplica({ now: () => 42 });
+    expect(await replica.replicate(frame(1, 1))).toEqual({ ok: true, fsyncedAtMs: 42 });
+    await replica.replicate(frame(1, 2));
+    await replica.replicate(frame(2, 3));
+    await replica.replicate(frame(3, 4));
+    await replica.replicate(frame(1, 1, 1, "z"));
+    const storage = replica.storage as MemoryFollowerStorage;
+    expect(storage.frameCount("a")).toBe(4);
+
+    await replica.ackBundle("a", 1);
+    expect(storage.frameCount("a")).toBe(2);
+    expect(storage.frameCount("z")).toBe(1); // another node's frames are untouched
+    await replica.ackBundle("a", 2);
+    expect((await replica.storage.tail("a", 0)).map((f) => f.frameSeq)).toEqual([4]);
+    // A frame of an already acknowledged bundle that arrives late goes with the next acknowledgement.
+    await replica.replicate(frame(2, 3));
+    await replica.ackBundle("a", 3);
+    expect(storage.frameCount("a")).toBe(0);
+  });
+
+  test("fetchTail fences the node: later frames from it are refused, also one that was mid-fsync", async () => {
+    const storage = new MemoryFollowerStorage();
+    const replica = new FollowerReplica({ storage });
+    await replica.replicate(frame(1, 1));
+    storage.fsyncDelayMs = 20;
+    const midFlight = replica.replicate(frame(1, 2));
+    const tail = await replica.fetchTail("a", 0);
+    // The tail was read while frame 2 was still being written, so its sender must not count it.
+    expect(tail.map((f) => f.frameSeq)).toEqual([1]);
+    expect(await midFlight).toEqual({ ok: false, reason: "fenced" });
+    expect(await replica.replicate(frame(1, 3))).toEqual({ ok: false, reason: "fenced" });
+    // The fence survives a restart of the follower process.
+    expect(await new FollowerReplica({ storage }).replicate(frame(1, 4))).toEqual({ ok: false, reason: "fenced" });
+  });
+
+  test("refuses a frame from an older owner epoch of the same workspace", async () => {
+    const replica = new FollowerReplica();
+    expect((await replica.replicate(frame(1, 1, 5, "b"))).ok).toBe(true);
+    expect(await replica.replicate(frame(1, 1, 4, "a"))).toEqual({ ok: false, reason: "fenced" });
+    expect((await replica.replicate(frame(1, 2, 5, "b"))).ok).toBe(true);
+  });
+
+  test("HttpFollowerTransport and handleRequest carry frames, tails and acknowledgements over HTTP", async () => {
+    const replica = new FollowerReplica();
+    const seen: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(String(input), init);
+      seen.push(`${request.method} ${new URL(request.url).pathname} ${request.headers.get("authorization")}`);
+      return (await replica.handleRequest(request)) ?? new Response("not found", { status: 404 });
+    }) as typeof fetch;
+    const transport = new HttpFollowerTransport({ fetch: fetchImpl, headers: { authorization: "Bearer cluster" } });
+    const url = "http://b:8787/";
+
+    const binary = frame(1, 1);
+    binary.batch.events = [ev(1, { op: { op: "crdtUpdate", model: "Issue", id: "i1", field: "notes", update: new Uint8Array([1, 2, 250]) } })];
+    expect((await transport.replicateFrame(url, binary)).ok).toBe(true);
+    expect((await transport.replicateFrame(url, frame(2, 2))).ok).toBe(true);
+    await transport.ackBundleUploaded(url, "a", 1);
+    const tail = await transport.fetchTail(url, "a", 0);
+    expect(tail.map((f) => f.frameSeq)).toEqual([2]);
+    expect(await transport.replicateFrame(url, frame(2, 3))).toEqual({ ok: false, reason: "fenced" });
+    expect(seen).toEqual([
+      `POST ${FOLLOWER_PATH_PREFIX}/replicate Bearer cluster`,
+      `POST ${FOLLOWER_PATH_PREFIX}/replicate Bearer cluster`,
+      `POST ${FOLLOWER_PATH_PREFIX}/ack Bearer cluster`,
+      `POST ${FOLLOWER_PATH_PREFIX}/tail Bearer cluster`,
+      `POST ${FOLLOWER_PATH_PREFIX}/replicate Bearer cluster`,
+    ]);
+
+    // Binary payloads survive the wire.
+    const replica2 = new FollowerReplica();
+    const t2 = new HttpFollowerTransport({ fetch: (async (i: string | URL | Request, init?: RequestInit) => (await replica2.handleRequest(new Request(String(i), init)))!) as typeof fetch });
+    await t2.replicateFrame("http://c", binary);
+    const back = await t2.fetchTail("http://c", "a", 0);
+    expect((back[0]!.batch.events[0]!.op as { update: Uint8Array }).update).toEqual(new Uint8Array([1, 2, 250]));
+
+    // Other routes are not ours; a failing follower is a refusal, not an exception.
+    expect(await replica.handleRequest(new Request("http://b:8787/sync/mutate", { method: "POST" }))).toBeNull();
+    expect((await replica.handleRequest(new Request(`http://b:8787${FOLLOWER_PATH_PREFIX}/replicate`)))!.status).toBe(405);
+    const broken = new HttpFollowerTransport({ fetch: (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch });
+    expect(await broken.replicateFrame(url, frame(1, 9))).toMatchObject({ ok: false });
+    await expect(broken.fetchTail(url, "a", 0)).rejects.toThrow(/500/);
+  });
+
+  test("FileFollowerStorage keeps one append-only file per bundle and ignores a torn last line", async () => {
+    const files = new Map<string, string>();
+    const appends: string[] = [];
+    const fs: FollowerFileSystem = {
+      async append(path, data) {
+        appends.push(path);
+        files.set(path, (files.get(path) ?? "") + data);
+      },
+      async read(path) {
+        return files.get(path) ?? null;
+      },
+      async list(dir) {
+        const prefix = `${dir}/`;
+        return Array.from(files.keys()).filter((p) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/")).map((p) => p.slice(prefix.length));
+      },
+      async remove(path) {
+        files.delete(path);
+      },
+    };
+    const storage = new FileFollowerStorage(fs, "/var/lib/syncbase/follower/");
+    const replica = new FollowerReplica({ storage });
+    const binary = frame(1, 1);
+    binary.batch.events = [ev(1, { op: { op: "crdtUpdate", model: "Issue", id: "i1", field: "notes", update: new Uint8Array([7, 8]) } })];
+    await replica.replicate(binary);
+    await replica.replicate(frame(1, 2));
+    await replica.replicate(frame(2, 3));
+    expect(Array.from(files.keys())).toEqual([
+      "/var/lib/syncbase/follower/a/0000000001.log",
+      "/var/lib/syncbase/follower/a/0000000002.log",
+    ]);
+    // The process died halfway through a line: that frame was never acknowledged.
+    files.set("/var/lib/syncbase/follower/a/0000000002.log", `${files.get("/var/lib/syncbase/follower/a/0000000002.log")}{"workspaceKey":"work`);
+
+    const tail = await storage.tail("a", 0);
+    expect(tail.map((f) => f.frameSeq)).toEqual([1, 2, 3]);
+    expect((tail[0]!.batch.events[0]!.op as { update: Uint8Array }).update).toEqual(new Uint8Array([7, 8]));
+    await replica.ackBundle("a", 1);
+    expect(Array.from(files.keys())).toEqual(["/var/lib/syncbase/follower/a/0000000002.log"]);
+    expect((await replica.fetchTail("a", 1)).map((f) => f.frameSeq)).toEqual([3]);
+    expect(await storage.isFenced("a")).toBe(true);
+    expect(await storage.isFenced("b")).toBe(false);
+    expect(await new FollowerReplica({ storage }).replicate(frame(2, 4))).toEqual({ ok: false, reason: "fenced" });
+  });
+});
+
+describe("sealNodeBundleLog", () => {
+  test("is idempotent and seals an empty log at slot 1", async () => {
+    const store = new MemoryObjectStore();
+    expect(await sealNodeBundleLog(store, "ghost")).toEqual({ sealSeq: 1, bundleKeys: [] });
+    expect(await sealNodeBundleLog(store, "ghost")).toEqual({ sealSeq: 1, bundleKeys: [] });
+    expect(await bundlesOf(store, "ghost")).toEqual({ "0000000001.sbwal": 0 });
+    // A node that starts on a sealed log is fenced from its first frame.
+    const fenced: string[] = [];
+    const bundler = new NodeWalBundler({ store, nodeId: "ghost", flushIntervalMs: null, onFenced: () => fenced.push("ghost") });
+    await bundler.ready();
+    expect(bundler.fenced).toBe(true);
+    expect(fenced).toEqual(["ghost"]);
+    const batch: WalBatch = { ...mkBatch("b", 1), epoch: 1, batchNum: 1 };
+    await expect(bundler.enqueue({ workspaceKey: WS1, batch }).uploaded).rejects.toBeInstanceOf(WalFencedError);
+  });
+
+  test("a seal that landed in a slot the node had used and deleted does not count", async () => {
+    const store = new PausableStore(new MemoryObjectStore());
+    const c = cluster(store);
+    const a = c.node("a");
+    const wal = a.wal(WS1);
+    await wal.append(1, 1, mkBatch("a-1", 1));
+    await a.bundler.flush(); // bundle 1
+    // The sealer lists (end of log: slot 2). Before its seal lands, the node
+    // uploads bundles 2 and 3 and deletes 1 and 2 after consolidation.
+    store.afterNextList(/^nodes\/a\/bundles\//, async () => {
+      await wal.append(1, 2, mkBatch("a-2", 2));
+      await a.bundler.flush();
+      await wal.append(1, 3, mkBatch("a-3", 3));
+      await a.bundler.flush();
+      await wal.trim(2);
+      await tick();
+    });
+    const sealed = await sealNodeBundleLog(store, "a");
+    expect(sealed.sealSeq).toBe(4);
+    expect(await bundlesOf(store, "a")).toEqual({
+      "0000000002.sbwal": 0, // the stray seal
+      "0000000003.sbwal": expect.any(Number),
+      "0000000004.sbwal": 0,
+    });
+    expect(sealed.bundleKeys).toEqual(["nodes/a/bundles/0000000003.sbwal"]);
+  });
+});
