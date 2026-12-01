@@ -11,6 +11,7 @@ import {
   type SchemaMigration,
   type ServerBatch,
   WasmLocalEngine,
+  generateId,
   toMigrationRegistry,
 } from "@syncbase/client";
 import {
@@ -30,7 +31,15 @@ import {
   planCommit,
 } from "./commit-pipeline.ts";
 import { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
-import { DoSqliteWalStore } from "./host-adapters.ts";
+import { WalFencedError } from "./epoch-wal.ts";
+import {
+  DoSqliteWalStore,
+  type FanoutBus,
+  OutputGate,
+  type WalBatch,
+  type WalStore,
+  eventClientIds,
+} from "./host-adapters.ts";
 import {
   DEFAULT_L0_FAN_IN,
   type LeveledCompactionOptions,
@@ -243,6 +252,28 @@ export interface WorkspaceSequencerOptions {
    * with `evictRows`).
    */
   maxLoadedRows?: number;
+  /**
+   * Hot WAL of a multi-node owner (`ObjectEpochWalStore`, `FollowerWalStore`,
+   * `PostgresWalStore`, ...), replacing the default `DoSqliteWalStore`. Needs
+   * `manifestFormat: "v2"`; `sql` is not used. A commit is acknowledged and
+   * fanned out only once `append` resolved for it and every earlier batch
+   * (see `speculativeRelay`). On wake the sequencer calls `recover`, makes
+   * what it returns durable in a segment and a pack, and only then raises
+   * `manifest.epoch` to `ownerEpoch`, in that one manifest swap.
+   */
+  walStore?: WalStore;
+  /** Owner epoch from `own.json` (default 0). Must be > 0 for a fenced `walStore`. */
+  ownerEpoch?: number;
+  /**
+   * With `walStore`: fan a committed batch out at once, stamped with
+   * `durableSeq`, and follow up with a watermark batch when its WAL append
+   * lands (RFC 0002 section 8.1). Default false: hold everything until durable.
+   */
+  speculativeRelay?: boolean;
+  /** Committed batches are also published here, for fan-out shards in other processes. */
+  fanoutBus?: FanoutBus;
+  /** A newer owner fenced this one. The sequencer accepts nothing more; the host must drop it. */
+  onFenced?: () => void;
 }
 
 /**
@@ -312,6 +343,23 @@ export class WorkspaceSequencer {
   private readonly _rowCacheSize: number;
   private readonly _maxLoadedRows: number;
   private readonly _walStore?: DoSqliteWalStore;
+  /** Multi-node hot WAL (`walStore` option). When set, `_sql` and `_walStore` are unset. */
+  private readonly _extWal?: WalStore;
+  private readonly _ownerEpoch: number;
+  private readonly _speculativeRelay: boolean;
+  private readonly _fanoutBus?: FanoutBus;
+  private readonly _onFenced?: () => void;
+  private readonly _gate: OutputGate;
+  /** Everything `<= _durableSeq` is in the external WAL or in segments. */
+  private _durableSeq = 0;
+  private _nextBatchNum = 1;
+  /** Set once an append failed or was fenced: memory is ahead of the WAL and nothing more is accepted. */
+  private _walBroken: unknown = null;
+  private _fencedNotified = false;
+  /** Serializes planning (and durable snapshots) so WAL batches are contiguous in seq. */
+  private _commitLock: Promise<void> = Promise.resolve();
+  private _watermarkQueued = false;
+  private _busTail: Promise<unknown> = Promise.resolve();
   /** Read-through only: point lookups into segments plus cold `__sb_dedup` checks. */
   private _rowSource?: RowSource;
   /** Read-through only: keys whose segment state is merged into the engine. */
@@ -351,8 +399,17 @@ export class WorkspaceSequencer {
       Math.min(this.schemaVersion, options.minClientSchemaVersion ?? 1),
     );
     this.migrations = toMigrationRegistry(options.migrations);
-    this._sql = options.sql;
+    this._extWal = options.walStore;
+    this._ownerEpoch = Math.max(0, options.ownerEpoch ?? 0);
+    this._speculativeRelay = options.walStore !== undefined && options.speculativeRelay === true;
+    this._fanoutBus = options.fanoutBus;
+    this._onFenced = options.onFenced;
+    this._gate = new OutputGate({ speculativeRelay: this._speculativeRelay });
+    this._sql = options.walStore ? undefined : options.sql;
     this._manifestFormat = options.manifestFormat ?? "v1";
+    if (options.walStore && this._manifestFormat !== "v2") {
+      throw new Error("WorkspaceSequencer: `walStore` needs manifestFormat \"v2\"");
+    }
     this._deltaPacks = options.deltaPacks ?? this._manifestFormat === "v2";
     const needsObjectStore = this._manifestFormat === "v2" || this._deltaPacks;
     this._objectStore =
@@ -397,12 +454,14 @@ export class WorkspaceSequencer {
     this._rateLimitPerSec = options.rateLimitPerSec ?? 0;
     this._onMetric = options.onMetric;
     this._hydrationMode = options.hydrationMode ?? "eager";
-    this._dedupRows = options.dedupRows ?? this._hydrationMode === "read-through";
+    // Without DO SQLite, `__sb_dedup` segment rows are the only dedup record that outlives a consolidation.
+    this._dedupRows =
+      options.dedupRows ?? (this._hydrationMode === "read-through" || options.walStore !== undefined);
     this._blockCache = options.blockCache;
     this._rowCacheSize = options.rowCacheSize ?? 2_000;
     this._maxLoadedRows = options.maxLoadedRows ?? 20_000;
-    this._walStore = options.sql
-      ? new DoSqliteWalStore(options.sql, { partitionId: options.partitionId })
+    this._walStore = this._sql
+      ? new DoSqliteWalStore(this._sql, { partitionId: options.partitionId })
       : undefined;
     if (options.engine) {
       this._engine = options.engine;
@@ -637,37 +696,7 @@ export class WorkspaceSequencer {
       // v2: the segment list comes from the object store, before anything reads it.
       if (this._manifestFormat === "v2") await this.restoreRootFromStore(mRows[0] !== undefined);
 
-      // Eager mode: hydrate flushed R2 segments into the in-memory sequencer view before
-      // replaying hot WAL, so semantic commands (e.g. recordUsage / upvoteIssue) and
-      // beforeWrite hooks see full state after DO wake/restart. Read-through mode skips
-      // this and loads rows on demand (`ensureRowsLoaded`).
-      if (!this._rowSource && this._manifest.segments.length > 0) {
-        const ordered = [...this._manifest.segments].sort(
-          (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
-        );
-        for (const seg of ordered) {
-          const obj = await this._r2.get(this.segmentR2Key(seg.id));
-          if (!obj) continue;
-          const bytes = new Uint8Array(await obj.arrayBuffer());
-          let rows = this._codec.readRows(bytes);
-          // `__sb_dedup` rows (written by a read-through sequencer) restore the
-          // dedup map and never enter the engine.
-          if (rows.some((r) => isSystemModel(r.key.model))) {
-            for (const item of rows) {
-              const dedup = decodeDedupRow(item);
-              if (dedup) this._dedup.set(dedup.clientEventId, dedup.seq);
-            }
-            rows = rows.filter((r) => !isSystemModel(r.key.model));
-          }
-          const segVer = seg.schemaVersion ?? 1;
-          if (segVer < this.schemaVersion && this.migrations.canMigrate(segVer, this.schemaVersion)) {
-            rows = this.migrations.migrateRows(rows, segVer, this.schemaVersion);
-          }
-          if (rows.length > 0) {
-            await this._engine.hydrateRows(rows, seg.maxSeq);
-          }
-        }
-      }
+      await this.hydrateAllSegments();
 
       for (const d of this._walStore.readDedup()) {
         this._dedup.set(d.clientEventId, d.seq);
@@ -695,6 +724,111 @@ export class WorkspaceSequencer {
       }
     } else if (this._manifestFormat === "v2") {
       await this.restoreRootFromStore(false);
+      if (this._extWal) {
+        await this.hydrateAllSegments();
+        await this.recoverExternalWal(this._extWal);
+      }
+    }
+  }
+
+  /**
+   * Eager mode: hydrate flushed segments into the in-memory view before the
+   * hot WAL is replayed, so semantic commands and `beforeWrite` hooks see full
+   * state after a wake. Read-through mode loads rows on demand instead
+   * (`ensureRowsLoaded`).
+   */
+  private async hydrateAllSegments(): Promise<void> {
+    if (this._rowSource || this._manifest.segments.length === 0) return;
+    const ordered = [...this._manifest.segments].sort(
+      (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
+    );
+    for (const seg of ordered) {
+      const obj = await this._r2.get(this.segmentR2Key(seg.id));
+      if (!obj) continue;
+      const bytes = new Uint8Array(await obj.arrayBuffer());
+      let rows = this._codec.readRows(bytes);
+      // `__sb_dedup` rows restore the dedup map and never enter the engine.
+      if (rows.some((r) => isSystemModel(r.key.model))) {
+        for (const item of rows) {
+          const dedup = decodeDedupRow(item);
+          if (dedup) this._dedup.set(dedup.clientEventId, dedup.seq);
+        }
+        rows = rows.filter((r) => !isSystemModel(r.key.model));
+      }
+      const segVer = seg.schemaVersion ?? 1;
+      if (segVer < this.schemaVersion && this.migrations.canMigrate(segVer, this.schemaVersion)) {
+        rows = this.migrations.migrateRows(rows, segVer, this.schemaVersion);
+      }
+      if (rows.length > 0) {
+        await this._engine.hydrateRows(rows, seg.maxSeq);
+      }
+    }
+  }
+
+  /**
+   * Multi-node wake. `recover` seals the WAL of every earlier epoch and
+   * returns the batches the manifest does not cover yet. They are consolidated
+   * into a segment and a pack in the same manifest swap that raises
+   * `manifest.epoch` to this owner's epoch: later recoveries only look at
+   * epochs `>= manifest.epoch`, so the epoch must never be raised first.
+   */
+  private async recoverExternalWal(wal: WalStore): Promise<void> {
+    const root = this._root!;
+    const epoch = this._ownerEpoch;
+    if (epoch > 0 && root.epoch > epoch) {
+      this.failWal(new WalFencedError(`manifest epoch ${root.epoch} is ahead of owner epoch ${epoch}`));
+      throw this._walBroken;
+    }
+    const flushedSeq = root.flushedSeq;
+    this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, flushedSeq);
+    let batches: WalBatch[];
+    try {
+      batches = await wal.recover(epoch, root.epoch, flushedSeq);
+    } catch (err) {
+      if (err instanceof WalFencedError) this.failWal(err);
+      throw err;
+    }
+    // A retry of this wake starts from a clean hot tail.
+    this._wal = [];
+    this._dirtyKeys.clear();
+    this._nextBatchNum = 1;
+    for (const b of batches) {
+      if (b.epoch === epoch && b.batchNum >= this._nextBatchNum) this._nextBatchNum = b.batchNum + 1;
+      for (const ev of b.events) {
+        if (ev.seq <= Math.max(flushedSeq, this._wal[this._wal.length - 1]?.seq ?? 0)) continue;
+        this._wal.push(ev);
+        this.markDirty(ev);
+        for (const cid of eventClientIds(ev)) {
+          this._dedup.set(cid, ev.seq);
+          this._rowSource?.recordDedup(cid, ev.seq);
+        }
+      }
+    }
+    if (this._wal.length > 0) {
+      this._manifest.headSeq = Math.max(this._manifest.headSeq, this._wal[this._wal.length - 1]!.seq);
+      const touched: RowKey[] = [];
+      for (const compound of this._dirtyKeys) {
+        const [model, id] = compound.split("\x1f") as [string, string];
+        touched.push({ model, id });
+      }
+      await this.ensureRowsLoaded(touched);
+      await this._engine.applyServerBatch({
+        events: this._wal,
+        rejected: [],
+        headSeq: this._manifest.headSeq,
+      });
+      this._rowSource?.recordCommittedBatch(this._wal);
+    }
+    if (this._flushThresholdBytes > 0) this._walBytes = this.sumWalBytes();
+    this._durableSeq = this._manifest.headSeq;
+
+    if (epoch > root.epoch) {
+      if (this._dirtyKeys.size > 0) await this.performFlushL0ToR2(true);
+      if ((this._root?.epoch ?? 0) < epoch) {
+        await this.withManifestLock(() =>
+          this.swapRoot((current) => (current.epoch >= epoch ? null : { ...current, epoch })),
+        );
+      }
     }
   }
 
@@ -824,10 +958,14 @@ export class WorkspaceSequencer {
         this._rootEtag = null;
         continue;
       }
-      if (latest.manifest.epoch > (this._root?.epoch ?? 0)) {
-        throw new Error(
-          `Manifest fenced: epoch ${latest.manifest.epoch} took over from ${this._root?.epoch ?? 0}`,
-        );
+      const ownEpoch = Math.max(this._root?.epoch ?? 0, this._ownerEpoch);
+      if (latest.manifest.epoch > ownEpoch) {
+        const message = `Manifest fenced: epoch ${latest.manifest.epoch} took over from ${ownEpoch}`;
+        if (this._extWal) {
+          this.failWal(new WalFencedError(message));
+          throw this._walBroken;
+        }
+        throw new Error(message);
       }
       await this.adoptRoot(latest.manifest, latest.etag);
     }
@@ -913,6 +1051,7 @@ export class WorkspaceSequencer {
   async ensureSeqFloor(minSeq: number): Promise<void> {
     await this.ensureInitialized();
     if (minSeq > this._manifest.headSeq) {
+      if (this._durableSeq === this._manifest.headSeq) this._durableSeq = minSeq;
       this._manifest.headSeq = minSeq;
       if (this._sql) {
         this.persistManifestToSql();
@@ -966,6 +1105,7 @@ export class WorkspaceSequencer {
   async commitMultiUserBatch(entries: CommitBatchEntry[]): Promise<ServerBatch> {
     const startMs = Date.now();
     await this.ensureInitialized();
+    if (this._extWal) return this.commitToExternalWal(this._extWal, entries, startMs);
 
     this._commitsInFlight++;
     let plan: Awaited<ReturnType<typeof planCommit>>;
@@ -1047,6 +1187,293 @@ export class WorkspaceSequencer {
     return result;
   }
 
+  // ---------------------------------------------------------------------------
+  // Multi-node hot WAL (`walStore`): output gate, speculative relay, fencing
+  // ---------------------------------------------------------------------------
+
+  /** Highest seq in the durable WAL or in segments (`headSeq` without `walStore`). */
+  get durableSeq(): number {
+    return this._extWal ? this._durableSeq : this._manifest.headSeq;
+  }
+
+  /**
+   * Highest seq a reader may be shown: `headSeq`, except with a multi-node
+   * WAL and no speculative relay, where events still waiting for their append
+   * are held back.
+   */
+  get visibleHeadSeq(): number {
+    return this._extWal && !this._speculativeRelay
+      ? Math.max(this._durableSeq, this._manifest.flushedSeq)
+      : this._manifest.headSeq;
+  }
+
+  get ownerEpoch(): number {
+    return this._ownerEpoch;
+  }
+
+  get speculativeRelay(): boolean {
+    return this._speculativeRelay;
+  }
+
+  /** True once a newer owner fenced this sequencer. */
+  get fenced(): boolean {
+    return this._walBroken instanceof WalFencedError;
+  }
+
+  /** True once a WAL append failed or was fenced: the host must drop this sequencer. */
+  get walBroken(): boolean {
+    return this._walBroken !== null;
+  }
+
+  private failWal(err: unknown): void {
+    this._walBroken ??= err;
+    if (err instanceof WalFencedError && !this._fencedNotified) {
+      this._fencedNotified = true;
+      this._onFenced?.();
+    }
+  }
+
+  private assertWalHealthy(): void {
+    if (this._walBroken === null) return;
+    if (this._walBroken instanceof WalFencedError) throw new WalFencedError(this._walBroken.message);
+    throw new Error(
+      `WorkspaceSequencer stopped after a failed WAL append: ${
+        this._walBroken instanceof Error ? this._walBroken.message : String(this._walBroken)
+      }`,
+    );
+  }
+
+  /** Resolves with the unlock function once every earlier holder has released. */
+  private lockCommits(): Promise<() => void> {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prev = this._commitLock;
+    this._commitLock = prev.then(() => held);
+    return prev.then(() => release);
+  }
+
+  /**
+   * Run `fn` at a moment when everything in memory is durable: commits are
+   * held back and every WAL append in flight has resolved. Hosts read hot rows
+   * and the head through this, so a bootstrap never shows a write that a crash
+   * could still take back. Without `walStore` it just runs `fn`.
+   */
+  async withDurableSnapshot<T>(fn: () => T | Promise<T>): Promise<T> {
+    await this.ensureInitialized();
+    if (!this._extWal) return fn();
+    const unlock = await this.lockCommits();
+    try {
+      await this._gate.idle();
+      this.assertWalHealthy();
+      return await fn();
+    } finally {
+      unlock();
+    }
+  }
+
+  private async commitToExternalWal(
+    wal: WalStore,
+    entries: CommitBatchEntry[],
+    startMs: number,
+  ): Promise<ServerBatch> {
+    this.assertWalHealthy();
+    const unlock = await this.lockCommits();
+    let gated: Promise<ServerBatch>;
+    let committedCount = 0;
+    let acked = false;
+    try {
+      this.assertWalHealthy();
+      this._commitsInFlight++;
+      let plan: Awaited<ReturnType<typeof planCommit>>;
+      const headBefore = this._manifest.headSeq;
+      try {
+        plan = await planCommit(this._commitCtx, entries);
+      } catch (err) {
+        // Events planned before the failure are in memory but not in the WAL.
+        if (this._manifest.headSeq !== headBefore) this.failWal(err);
+        throw err;
+      } finally {
+        this._commitsInFlight--;
+      }
+      const { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq } = plan;
+      committedCount = committed.length;
+      acked = ackedClientEventIds.length > 0;
+      const headSeq = this._manifest.headSeq;
+      const hasEvictions = Object.keys(evictionsBySeq).length > 0;
+      const partitionFields = this.partitionId
+        ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: headSeq } }
+        : {};
+
+      let durability: Promise<unknown> = Promise.resolve();
+      let walBatch: WalBatch | null = null;
+      if (committed.length > 0) {
+        const batchNum = this._nextBatchNum++;
+        walBatch = {
+          batchId: generateId(),
+          epoch: this._ownerEpoch,
+          batchNum,
+          firstSeq: committed[0]!.seq,
+          lastSeq: committed[committed.length - 1]!.seq,
+          events: committed,
+          ...(Object.keys(subHashesBySeq).length > 0 ? { subHashesBySeq } : {}),
+          ...(hasEvictions ? { evictionsBySeq } : {}),
+        };
+        durability = wal.append(this._ownerEpoch, batchNum, walBatch).then((res) => {
+          if (res === "fenced") throw new WalFencedError();
+        });
+        durability.catch((err: unknown) => this.failWal(err));
+      }
+      const lastSeq = walBatch?.lastSeq ?? 0;
+      const batch = walBatch;
+
+      gated = this._gate.gate(
+        durability,
+        async () => {
+          // Read at release time: with speculative relay this is the watermark
+          // the batch goes out with; everything above it is provisional.
+          const stamp = this._speculativeRelay ? { durableSeq: this._durableSeq } : {};
+          if (batch) {
+            await this.fanOutCommitted(
+              { events: committed, rejected: [], headSeq, ...partitionFields, ...stamp },
+              subHashesBySeq,
+              hasEvictions ? evictionsBySeq : undefined,
+              batch,
+            );
+          }
+          return {
+            events: committed,
+            rejected,
+            headSeq,
+            ...(ackedClientEventIds.length > 0 ? { ackedClientEventIds } : {}),
+            ...partitionFields,
+            ...stamp,
+          } satisfies ServerBatch;
+        },
+        () => {
+          if (lastSeq > this._durableSeq) {
+            this._durableSeq = lastSeq;
+            if (this._speculativeRelay) this.scheduleWatermark();
+          }
+        },
+      );
+      gated.catch(() => {});
+    } finally {
+      unlock();
+    }
+
+    if (this.shouldFlush()) {
+      if (this._flushMode === "inline") await this.flushL0ToR2();
+      else if (this._flushMode === "background") this.scheduleBackgroundFlush();
+      else await this.scheduleAlarmFlush();
+    }
+
+    let result: ServerBatch;
+    try {
+      result = await gated;
+    } catch (err) {
+      if (this._walBroken !== null) this.assertWalHealthy();
+      throw err;
+    }
+    if (this._speculativeRelay && acked) {
+      // An idempotent retry is acknowledged for good: the original must be durable first.
+      await this._gate.idle();
+      this.assertWalHealthy();
+      result = { ...result, durableSeq: this._durableSeq };
+    }
+    if (committedCount > 0) {
+      this._onMetric?.({
+        type: "commit",
+        workspaceId: this.workspaceId,
+        partitionId: this.partitionId,
+        durationMs: Date.now() - startMs,
+        count: committedCount,
+      });
+    }
+    return result;
+  }
+
+  /** Push a committed batch to the fan-out targets and the fan-out bus. */
+  private async fanOutCommitted(
+    broadcastBatch: ServerBatch,
+    subHashesBySeq: Record<number, number[]>,
+    evictionsBySeq: Record<number, RowEviction[]> | undefined,
+    walBatch: WalBatch,
+  ): Promise<void> {
+    if (this._fanoutBus) {
+      this.publishToBus({
+        workspaceKey: this.r2Prefix(),
+        batch: walBatch,
+        ...(broadcastBatch.durableSeq !== undefined ? { durableSeq: broadcastBatch.durableSeq } : {}),
+      });
+    }
+    if (this._fanoutTargets.length === 0) return;
+    if (this._fanoutMode === "background") {
+      this.enqueueBackgroundFanout(broadcastBatch, subHashesBySeq, evictionsBySeq);
+    } else {
+      await Promise.all(
+        this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch, subHashesBySeq, evictionsBySeq)),
+      );
+    }
+  }
+
+  /** Not awaited by commits: a slow shard must not hold acknowledgements back. */
+  private publishToBus(message: Parameters<FanoutBus["publish"]>[0]): void {
+    const sent = this._fanoutBus!.publish(message).catch((err: unknown) => {
+      this._onMetric?.({
+        type: "reject",
+        workspaceId: this.workspaceId,
+        partitionId: this.partitionId,
+        durationMs: 0,
+        count: message.batch.events.length,
+        reason: `fanout_bus_error: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    });
+    this._busTail = Promise.all([this._busTail, sent]);
+  }
+
+  /**
+   * Speculative relay: tell every socket how far the WAL is durable now, so
+   * authors release the mutations they held and collaborators stop treating
+   * those events as provisional. Several advances in one tick send one batch.
+   */
+  private scheduleWatermark(): void {
+    if (this._watermarkQueued) return;
+    this._watermarkQueued = true;
+    const send = this._fanoutQueue.then(async () => {
+      this._watermarkQueued = false;
+      const headSeq = this._manifest.headSeq;
+      const durableSeq = this._durableSeq;
+      const watermark: ServerBatch = {
+        events: [],
+        rejected: [],
+        headSeq,
+        ...(this.partitionId
+          ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: headSeq } }
+          : {}),
+        durableSeq,
+      };
+      if (this._fanoutBus) {
+        this.publishToBus({
+          workspaceKey: this.r2Prefix(),
+          batch: {
+            batchId: `watermark-${durableSeq}`,
+            epoch: this._ownerEpoch,
+            batchNum: 0,
+            firstSeq: headSeq + 1,
+            lastSeq: headSeq,
+            events: [],
+          },
+          durableSeq,
+        });
+      }
+      await Promise.allSettled(this._fanoutTargets.map((t) => t.broadcastDelta(watermark, {})));
+    });
+    this._fanoutQueue = send.catch(() => {});
+    this._waitUntil?.(send);
+  }
+
   /** Handler to call from Cloudflare DO `alarm()` when `flushMode === "alarm"`. */
   async onAlarm(): Promise<SegmentMeta | null> {
     this._alarm = "unscheduled";
@@ -1060,6 +1487,11 @@ export class WorkspaceSequencer {
       if (this._compaction) await this._compaction;
     }
     await this._fanoutQueue;
+    if (this._extWal) {
+      await this._gate.idle();
+      await this._fanoutQueue;
+      await this._busTail;
+    }
   }
 
   private scheduleBackgroundFlush(): void {
@@ -1174,10 +1606,31 @@ export class WorkspaceSequencer {
     }
   }
 
-  private async performFlushL0ToR2(): Promise<SegmentMeta | null> {
+  /** `duringInit`: the takeover consolidation, run from inside `ensureInitialized()`. */
+  private async performFlushL0ToR2(duringInit = false): Promise<SegmentMeta | null> {
     const startMs = Date.now();
-    await this.ensureInitialized();
+    if (!duringInit) await this.ensureInitialized();
     if (this._dirtyKeys.size === 0) return null;
+    // Multi-node WAL: only durable events may reach a segment, or a fenced
+    // owner could publish writes the new owner never recovered. Hold commits
+    // until the snapshot below is taken and every append in flight has landed.
+    const unlockCommits = this._extWal && !duringInit ? await this.lockCommits() : null;
+    try {
+      return await this.flushSnapshotToR2(startMs, unlockCommits);
+    } finally {
+      unlockCommits?.();
+    }
+  }
+
+  private async flushSnapshotToR2(
+    startMs: number,
+    unlockCommits: (() => void) | null,
+  ): Promise<SegmentMeta | null> {
+    if (unlockCommits) {
+      await this._gate.idle();
+      this.assertWalHealthy();
+      if (this._dirtyKeys.size === 0) return null;
+    }
 
     if (this._rowSource) {
       // Read-through: a segment row is the row's full state, so every dirty row
@@ -1258,6 +1711,8 @@ export class WorkspaceSequencer {
       cacheControl: "public, max-age=31536000, immutable",
     };
 
+    // The snapshot is taken: commits may go on while it uploads.
+    unlockCommits?.();
     try {
       await this._r2.put(r2Key, bytes, { httpMetadata: immutable });
       if (packEvents) {
@@ -1278,6 +1733,8 @@ export class WorkspaceSequencer {
               ? null
               : {
                   ...current,
+                  // A takeover raises the epoch in the swap that makes its recovered batches durable.
+                  epoch: Math.max(current.epoch, this._ownerEpoch),
                   flushedSeq: Math.max(current.flushedSeq, flushUpToSeq),
                   l0: [...current.l0, meta],
                   schemaVersion: Math.max(current.schemaVersion, this.schemaVersion),
@@ -1294,6 +1751,12 @@ export class WorkspaceSequencer {
 
     this._manifest.generation += 1;
     this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, flushUpToSeq);
+    if (this._extWal && this._root) {
+      // A consolidation by the previous owner may have landed just before the takeover swap.
+      this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, this._root.flushedSeq);
+      this._manifest.headSeq = Math.max(this._manifest.headSeq, this._manifest.flushedSeq);
+      this._durableSeq = Math.max(this._durableSeq, this._manifest.flushedSeq);
+    }
     this._manifest.schemaVersion = this.schemaVersion;
     // v2: `swapRoot` already adopted the new segment list.
     if (this._manifestFormat !== "v2") this._manifest.segments.push(meta);
@@ -1315,12 +1778,27 @@ export class WorkspaceSequencer {
         commitSql();
       }
     }
-    if (this._dedupRows) {
-      // The segment answers for these ids from here on.
+    if (this._extWal) {
+      try {
+        await this._extWal.trim(flushUpToSeq);
+      } catch (err) {
+        // The manifest already covers these batches; the next trim removes them.
+        this._onMetric?.({
+          type: "reject",
+          workspaceId: this.workspaceId,
+          partitionId: this.partitionId,
+          durationMs: 0,
+          count: 0,
+          reason: `wal_trim_error: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+    if (this._dedupRows && this._rowSource) {
+      // The segment answers for these ids from here on (eager mode keeps them in memory).
       for (const [cid, seq] of dedupSnapshot) {
         if (this._dedup.get(cid) === seq) this._dedup.delete(cid);
       }
-      this._rowSource?.markFlushed(flushUpToSeq);
+      this._rowSource.markFlushed(flushUpToSeq);
     }
     if (this._manifestFormat !== "v2") await this.publishManifestToR2();
     this.evictColdRows();
@@ -1480,8 +1958,13 @@ export class WorkspaceSequencer {
       fold = caughtUp.fold;
     }
 
-    // The hot tail. `fold` skips whatever a pack already delivered.
-    for (const ev of this._wal) fold.push(ev);
+    // The hot tail. `fold` skips whatever a pack already delivered. With a
+    // multi-node WAL and no speculative relay, events still waiting for their
+    // append are not visible yet.
+    const visibleHead = this.visibleHeadSeq;
+    for (const ev of this._wal) {
+      if (ev.seq <= visibleHead) fold.push(ev);
+    }
     const matching = fold.events;
     const evictedKeys = fold.evictedKeys;
 
@@ -1491,11 +1974,14 @@ export class WorkspaceSequencer {
     return {
       events,
       rejected: [],
-      headSeq: this._manifest.headSeq,
-      ...partitionFields,
+      headSeq: visibleHead,
+      ...(this.partitionId
+        ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: visibleHead } }
+        : {}),
       rebootstrapRequired: false,
       hasMore,
       ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
+      ...(this._speculativeRelay && this._durableSeq < visibleHead ? { durableSeq: this._durableSeq } : {}),
     };
   }
 

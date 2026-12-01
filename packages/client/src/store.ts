@@ -51,6 +51,7 @@ import {
   type CrdtRelayFrame,
   type MutationOp,
   type PartitionCursorMap,
+  type PendingMutation,
   type RowKey,
   type RowState,
   type ScalarValue,
@@ -180,6 +181,24 @@ export class SyncedStore {
     | { status: "needed" }
     | { status: "bootstrapping"; promise: Promise<void> }
     | { status: "done" } = { status: "needed" };
+  /**
+   * Speculative relay: the highest seq the server reported as durable
+   * (`null` until a batch carries `durableSeq`, which means "all of it").
+   */
+  private _durableSeq: number | null = null;
+  /** Highest seq applied while it was above the durable watermark. */
+  private _provisionalHead = 0;
+  /**
+   * This client's own mutations that the server committed above its durable
+   * watermark, by client event id. The engine dropped them from its pending
+   * queue when the event arrived; they are kept here until `durableSeq`
+   * covers them, and replayed if the provisional events are rolled back.
+   */
+  private readonly _provisional = new Map<string, { seq: number; mutation: PendingMutation }>();
+  /** Original queue position of replayed mutations, so resends keep the order they were made in. */
+  private readonly _replayOrder = new Map<string, number>();
+  private _rollback: Promise<void> | null = null;
+  private _disposed = false;
   private _batchDepth = 0;
   private _batchQueue: Promise<unknown> = Promise.resolve();
   private _localQueue: Promise<unknown> = Promise.resolve();
@@ -337,6 +356,21 @@ export class SyncedStore {
     return this.engine.partitionSeqs ? this.engine.partitionSeqs() : {};
   }
 
+  /**
+   * Highest seq known to be durable on the server. Equals `headSeq` unless the
+   * server relays speculatively and events above its durable watermark have
+   * been applied here.
+   */
+  get durableSeq(): number {
+    const head = this.engine.headSeq();
+    return this._durableSeq === null ? head : Math.min(this._durableSeq, head);
+  }
+
+  /** Own mutations committed above the durable watermark and still held for a possible replay. */
+  get provisionalMutationCount(): number {
+    return this._provisional.size;
+  }
+
   private _localRestore: Promise<boolean> | null = null;
 
   /**
@@ -397,7 +431,7 @@ export class SyncedStore {
       });
       if (!this._transport.onConnectionState) this.announceAwareness();
 
-      const pending = this.engine.pendingMutations();
+      const pending = this.orderedPending();
       if (pending.length > 0) {
         await this._transport.sendMutations(pending);
       }
@@ -475,6 +509,9 @@ export class SyncedStore {
         (!hasPartitions && delta.headSeq < cursor)
       ) {
         await this.performRebootstrap();
+        // The server's log is shorter than what was applied here: provisional
+        // events are gone with it, so whatever this client wrote in them is sent again.
+        await this.replayProvisional();
         return;
       }
       const hasNewPartitionSeqs = Boolean(
@@ -515,8 +552,14 @@ export class SyncedStore {
     try {
       // Transports that report connection state announce from there.
       if (!this._transport.onConnectionState) this.announceAwareness();
-      await this.catchUpDeltasOrRebootstrap();
-      const pending = this.engine.pendingMutations();
+      if (this.hasProvisionalState()) {
+        // The connection dropped while events above the durable watermark were
+        // applied. Whether the owner made them durable is unknown from here.
+        await this.rollbackProvisional();
+      } else {
+        await this.catchUpDeltasOrRebootstrap();
+      }
+      const pending = this.orderedPending();
       if (pending.length > 0) {
         await this._transport.sendMutations(pending);
       }
@@ -894,7 +937,11 @@ export class SyncedStore {
       headSeq: this.engine.headSeq(),
       partitionSeqs: Object.keys(pSeqs).length > 0 ? pSeqs : undefined,
       rows: this.engine.exportConfirmedRows ? this.engine.exportConfirmedRows() : [],
-      pendingMutations: this.engine.pendingMutations(),
+      // Provisional mutations are not durable on the server yet: a reload must send them again.
+      pendingMutations: [
+        ...Array.from(this._provisional.values(), (p) => p.mutation),
+        ...this.engine.pendingMutations(),
+      ],
       loadedSlices: this.engine.loadedPartialSlices ? this.engine.loadedPartialSlices() : [],
       savedAt: Date.now(),
     };
@@ -917,6 +964,7 @@ export class SyncedStore {
   }
 
   dispose(): void {
+    this._disposed = true;
     this.disconnect();
     if (this._persistTimer) {
       clearTimeout(this._persistTimer);
@@ -1258,7 +1306,27 @@ export class SyncedStore {
   }
 
   private async applyServerBatchImmediate(srvBatch: ServerBatch): Promise<AffectedRow[]> {
-    const affected = await this.engine.applyServerBatch(srvBatch);
+    const tracksDurability =
+      srvBatch.durableSeq !== undefined && !srvBatch.partitionId && !srvBatch.partitionSeqs;
+    let engineBatch = srvBatch;
+    if (tracksDurability) {
+      this.retainProvisional(srvBatch, srvBatch.durableSeq!);
+      // Engines (the Rust one included) only know the base batch shape.
+      const { durableSeq: _durableSeq, ...rest } = srvBatch;
+      engineBatch = rest;
+    }
+    const affected = await this.engine.applyServerBatch(engineBatch);
+    if (tracksDurability) {
+      this.advanceDurableSeq(srvBatch.durableSeq!);
+    } else if (
+      this._durableSeq !== null &&
+      !srvBatch.partitionId &&
+      !srvBatch.partitionSeqs &&
+      srvBatch.headSeq > 0
+    ) {
+      // No watermark on the batch: all of it is durable.
+      this.advanceDurableSeq(srvBatch.headSeq);
+    }
     runInTransition(() => {
       this.syncAffectedModels(affected);
       if (srvBatch.evictedKeys && srvBatch.evictedKeys.length > 0) {
@@ -1271,14 +1339,155 @@ export class SyncedStore {
     return affected;
   }
 
+  // ---------------------------------------------------------------------------
+  // Speculative relay: provisional events above the server's durable watermark
+  // ---------------------------------------------------------------------------
+
+  /** True while events above the durable watermark are applied, or own mutations wait for it. */
+  private hasProvisionalState(): boolean {
+    return (
+      this._provisional.size > 0 ||
+      (this._durableSeq !== null && this._provisionalHead > this._durableSeq)
+    );
+  }
+
+  /**
+   * Before a batch reaches the engine: keep a copy of every own pending
+   * mutation the batch commits above `durableSeq`. The engine drops them from
+   * its queue on commit, but the commit is not durable yet.
+   */
+  private retainProvisional(srvBatch: ServerBatch, durableSeq: number): void {
+    let pendingById: Map<string, PendingMutation> | null = null;
+    for (const ev of srvBatch.events) {
+      if (ev.seq <= durableSeq) continue;
+      if (ev.seq > this._provisionalHead) this._provisionalHead = ev.seq;
+      const ids = ev.coalescedClientEventIds?.length
+        ? [ev.clientEventId, ...ev.coalescedClientEventIds]
+        : [ev.clientEventId];
+      for (const cid of ids) {
+        if (!cid || this._provisional.has(cid)) continue;
+        if (!pendingById) {
+          pendingById = new Map();
+          for (const p of this.engine.pendingMutations()) pendingById.set(p.clientEventId, p);
+        }
+        const mutation = pendingById.get(cid);
+        if (mutation) this._provisional.set(cid, { seq: ev.seq, mutation });
+      }
+    }
+  }
+
+  private advanceDurableSeq(durableSeq: number): void {
+    if (this._durableSeq === null || durableSeq > this._durableSeq) this._durableSeq = durableSeq;
+    if (this._provisional.size === 0) return;
+    for (const [cid, held] of this._provisional) {
+      if (held.seq <= this._durableSeq) this._provisional.delete(cid);
+    }
+  }
+
+  /** Pending mutations in the order they were made, replayed ones in their original place. */
+  private orderedPending(): PendingMutation[] {
+    const pending = this.engine.pendingMutations();
+    if (this._replayOrder.size === 0) return pending;
+    const live = new Set(pending.map((p) => p.clientEventId));
+    for (const cid of this._replayOrder.keys()) {
+      if (!live.has(cid)) this._replayOrder.delete(cid);
+    }
+    if (this._replayOrder.size === 0) return pending;
+    const order = (p: PendingMutation) => this._replayOrder.get(p.clientEventId) ?? p.localSeq;
+    return pending
+      .map((p, i) => ({ p, i }))
+      .sort((a, b) => order(a.p) - order(b.p) || a.i - b.i)
+      .map((x) => x.p);
+  }
+
+  /**
+   * Put the held mutations back into the engine's pending queue (and the
+   * optimistic overlay). Their client event ids are unchanged, so a server
+   * that did make them durable acknowledges the resend instead of applying it twice.
+   */
+  private async replayProvisional(): Promise<void> {
+    this._durableSeq = null;
+    this._provisionalHead = 0;
+    if (this._provisional.size === 0) return;
+    const held = Array.from(this._provisional.values()).sort(
+      (a, b) => a.mutation.localSeq - b.mutation.localSeq,
+    );
+    this._provisional.clear();
+    const pendingIds = new Set(this.engine.pendingMutations().map((p) => p.clientEventId));
+    const replay = this._localQueue.then(async () => {
+      for (const { mutation } of held) {
+        if (pendingIds.has(mutation.clientEventId)) continue;
+        this._replayOrder.set(mutation.clientEventId, mutation.localSeq);
+        const { affected } = await this.engine.applyLocal(mutation.clientEventId, mutation.op);
+        this.syncAffectedModels(affected);
+      }
+      this._pendingCount.set(this.engine.pendingMutations().length);
+    });
+    this._localQueue = replay.catch(() => {});
+    await replay;
+    this.schedulePersist();
+  }
+
+  /**
+   * Drop provisional state: replace confirmed rows with a fresh bootstrap
+   * (reads only see durable state) and replay the held mutations. The
+   * bootstrap is fetched before anything is cleared, and retried while a new
+   * owner is still taking over.
+   */
+  private rollbackProvisional(): Promise<void> {
+    this._rollback ??= (async () => {
+      const transport = this._transport;
+      if (!transport) return;
+      let boot: Awaited<ReturnType<SyncTransport["fetchBootstrap"]>> | null = null;
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 8 && !this._disposed; attempt++) {
+        try {
+          boot = await transport.fetchBootstrap(this._syncGroups, this.schemaVersion);
+          break;
+        } catch (err) {
+          if (err instanceof UpgradeRequiredError) throw err;
+          lastErr = err;
+          await new Promise<void>((r) => setTimeout(r, Math.min(1_000, 100 * 2 ** attempt)));
+        }
+      }
+      if (!boot) throw lastErr ?? new Error("store disposed");
+      const fetched = boot;
+      // In line with server batches, so none of them is applied halfway through the swap.
+      const applied = this.enqueueBatchWork(async () => {
+        const watchedSlices = this.engine.loadedPartialSlices ? this.engine.loadedPartialSlices() : [];
+        const cleared = this.engine.resetConfirmedState ? this.engine.resetConfirmedState() : [];
+        if (cleared.length > 0) this.syncAffectedModels(cleared);
+        const affected = await this.engine.hydrateRows(fetched.rows, fetched.headSeq, fetched.partitionSeqs);
+        this.syncAffectedModels(affected);
+        return watchedSlices;
+      });
+      for (const s of await applied) {
+        await this.loadPartialSlice(s.model, s.indexName, s.keyValue);
+      }
+      await this.replayProvisional();
+      // Durable events newer than the bootstrap that were applied before the swap.
+      await this.catchUpDeltasOrRebootstrap().catch(() => {});
+    })().finally(() => {
+      this._rollback = null;
+    });
+    return this._rollback;
+  }
+
   /** Apply an authoritative server batch sequentially and update touched models atomically. */
   applyServerBatch(srvBatch: ServerBatch): Promise<AffectedRow[]> {
+    return this.enqueueBatchWork(async () => {
+      if (this.hasSequenceGap(srvBatch) && this._transport?.fetchDelta) {
+        await this.catchUpDeltasOrRebootstrap(true);
+      }
+      return this.applyServerBatchImmediate(srvBatch);
+    });
+  }
+
+  /** Run `fn` after every server batch queued so far (at once when none is). */
+  private enqueueBatchWork<T>(fn: () => Promise<T>): Promise<T> {
     const run = async () => {
       try {
-        if (this.hasSequenceGap(srvBatch) && this._transport?.fetchDelta) {
-          await this.catchUpDeltasOrRebootstrap(true);
-        }
-        return await this.applyServerBatchImmediate(srvBatch);
+        return await fn();
       } finally {
         this._batchDepth--;
       }

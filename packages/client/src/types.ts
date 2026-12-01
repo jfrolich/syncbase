@@ -192,6 +192,14 @@ export interface ServerBatch {
   evictedKeys?: RowKey[];
   /** Already-committed clientEventIds acknowledged on idempotent retry so clients can drain pending queues. */
   ackedClientEventIds?: string[];
+  /**
+   * Speculative relay (RFC 0002 section 8.1): everything `<= durableSeq` is in
+   * the owner's durable WAL. Events with `seq > durableSeq` are provisional:
+   * rendered at once, rolled back if the owner dies before its WAL write
+   * lands. Absent means the whole batch is durable (`durableSeq = headSeq`).
+   * Not used on partitioned workspaces.
+   */
+  durableSeq?: number;
 }
 
 export interface AffectedRow {

@@ -161,6 +161,12 @@ The Rust traits in `crates/syncbase-core/src/storage.rs` get matching conditiona
 
 After consolidating `wal/e<e>/1..g-1`, the data files are deleted; the single 0-byte seal file is kept (or expired by a multi-day bucket lifecycle rule), eliminating any slot-reuse (ABA) hazard.
 
+Three rules found while implementing and simulating this protocol (TypeScript fault tests, the Rust seed soak and the Quint model) are part of it:
+
+- **Floor marker before trim:** `trim` writes a `wal/e<e>/<batch, 10d>.floor` marker naming the last consolidated batch *before* it deletes any data file, and "first gap" always means the first gap **above the floor**. Without the marker a trimmed prefix looks exactly like "batch 1 never landed": the next takeover would seal slot 1 and drop the batches that are still unflushed.
+- **A seal counts only when a fresh listing confirms it:** deleting data files reopens their slots, so a seal written from a stale listing can land in a slot the owner already used and trimmed, where it fences nothing. After writing a seal (whatever the PUT answered) the new owner lists again, and only a 0-byte object sitting at the first gap above the floor of that fresh listing is the seal; otherwise it repeats. The node bundle log follows the same rule (a seal counts only at the end of a fresh listing).
+- **Carry-over before the epoch bump:** later recoveries only look at epochs `>= manifest.epoch`, so the batches a takeover recovered must be durable under the new epoch **before** `manifest.epoch` is raised: either consolidated into an L0 segment and a delta pack in the same manifest swap that sets the new epoch (what `WorkspaceSequencer` does), or re-appended first as slot 1 of the new epoch. A takeover that is retried within the same epoch therefore inspects its own slot 1 before appending: it may already hold that carry-over from the earlier attempt.
+
 On **Cloudflare Durable Objects**, none of steps 1–3 run on normal wakes because Cloudflare guarantees a single instance per DO id; `manifest.json` still uses `If-Match` so a workspace can be cleanly handed off between a DO and multi-node if needed.
 
 ### 6.2 Commit & Batching
@@ -218,7 +224,12 @@ On **Cloudflare Durable Objects**, none of steps 1–3 run on normal wakes becau
 | **Ambiguous WAL PUT (timeout)** | Network drops after PUT may have landed. | Owner reads back `wal/e<epoch>/<batchNum>.sbwal`; if it contains its own `batchId` it succeeded, if 0-byte seal it is fenced. |
 | **Reader hits deleted segment** | Compaction deletes superseded segment while a reader holds an old manifest. | On `404`, reader reloads `manifest.json` once and retries. |
 | **R2 / GCS / S3 conditional quirks** | R2 returns `429` (10058) on overlapping *unconditional* puts; S3 returns `409` when delete races conditional put; GCS documents 1 write/s per key. | All shared mutable keys (`lease.json`, `manifest.json`) are written conditionally and at low frequency (<= 0.1/s for leases, per consolidation/compaction for manifests), well below every vendor's limits. Retry `409`/`429` with backoff. |
-| **Lost delta push** | Fan-out node misses a pushed batch. | Existing `prevSeq` gap detection + `/sync/delta` repairs it automatically. |
+| **Trimmed prefix mistaken for a missing batch 1** | A takeover lists `wal/e<e>/`, finds no slot 1 (it was consolidated and deleted) and seals there, losing the unflushed batches after it. | `trim` writes `<batch>.floor` before deleting data files; the first gap is searched above the floor (6.1). |
+| **Stale seal in a trimmed slot** | A seal written from an old listing lands in a slot the owner already used and trimmed; the owner is not fenced and keeps appending. | A seal only counts once a fresh listing shows it at the first gap above the floor; the new owner re-lists after every seal write (6.1). |
+| **Epoch raised before carry-over** | The new owner bumps `manifest.epoch`, then dies before the recovered batches are durable; the next recovery skips the old epoch and loses them. | Recovered batches are consolidated in the swap that raises `manifest.epoch` (or re-appended as slot 1 of the new epoch first); a same-epoch retry inspects its own slot 1 (6.1). |
+| **Consolidating a batch that is not durable yet** | A fenced owner writes relayed-but-unacknowledged events into a segment the new owner never recovered. | Consolidation holds commits and waits for every WAL append in flight, so a segment and its pack only ever cover durable events. |
+| **Provisional events after an owner change** (speculative relay) | A client keeps events above `durableSeq` that the new owner never saw, while their seqs are reused. | Fan-out nodes close their sockets when the owner (node or epoch) changes; a reconnecting client with provisional state re-bootstraps and replays the mutations it held. |
+| **Lost delta push** | Fan-out node misses a pushed batch. | Existing `prevSeq` gap detection + `/sync/delta` repairs it automatically; a fan-out node also reports the owner's head when it (re)registers, so sockets behind it catch up even on a quiet workspace. |
 
 ---
 

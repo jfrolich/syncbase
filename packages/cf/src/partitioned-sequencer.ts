@@ -26,15 +26,23 @@ import {
 import {
   type DeclarativeReadOptions,
   type EdgeSegmentReaderOptions,
+  type PackDeltaOptions,
   headSeqWithHotRows,
   loadDeclarativeSegmentBlobs,
+  readDeltaFromPacksAt,
 } from "./compactor.ts";
 import {
   type LevelsManifestCache,
   MemoryLevelsManifestCache,
   readResolvedManifest,
 } from "./manifest-v2.ts";
-import { type KeyPrefixMode, workspaceStoragePrefix } from "./object-store.ts";
+import {
+  type KeyPrefixMode,
+  type ObjectStoreLike,
+  type SegmentBlockCache,
+  workspaceStoragePrefix,
+  wrapR2Bucket,
+} from "./object-store.ts";
 import type { CommitBatchEntry, WorkspaceSequencer } from "./sequencer.ts";
 import {
   aggregateSegmentsDeclarative,
@@ -43,6 +51,17 @@ import {
   querySegmentsDeclarative,
   resolveDefaultSegmentCodec,
 } from "./wasm-codec.ts";
+
+/** Inputs for `PartitionedEdgeSegmentReader.readPartial`. */
+export interface PartitionedPartialParams {
+  workspaceId: string;
+  partitionIds: string[];
+  model: string;
+  indexName: string;
+  keyValue: string;
+  syncGroups: string[];
+  hotRows?: Array<{ key: RowKey; row: RowState }>;
+}
 
 /** Inputs for `PartitionedEdgeSegmentReader.readDeclarative*`. */
 export interface PartitionedDeclarativeReadOptions extends DeclarativeReadOptions {
@@ -565,6 +584,10 @@ export class PartitionedEdgeSegmentReader {
 
   private readonly _keyPrefixMode: KeyPrefixMode;
   private readonly _levelsCache: LevelsManifestCache;
+  private readonly _packStore: ObjectStoreLike | null;
+  private readonly _blockCache?: SegmentBlockCache;
+  /** Reads that reloaded the manifests because a listed segment object was gone. */
+  public manifestReloads = 0;
 
   constructor(r2: R2BucketLike, codec?: SegmentCodec, options?: EdgeSegmentReaderOptions) {
     this._r2 = r2;
@@ -573,6 +596,79 @@ export class PartitionedEdgeSegmentReader {
     this._migrations = toMigrationRegistry(options?.migrations);
     this._keyPrefixMode = options?.keyPrefixMode ?? "plain";
     this._levelsCache = options?.levelsCache ?? new MemoryLevelsManifestCache();
+    this._packStore =
+      options?.objectStore ??
+      (typeof (r2 as { list?: unknown }).list === "function" ? wrapR2Bucket(r2) : null);
+    this._blockCache = options?.blockCache;
+  }
+
+  /**
+   * Run a read that loads each partition's manifest and then its segments. A
+   * compaction deletes the segments it replaced right after its manifest swap,
+   * so a read holding the older manifest can hit a missing object: the read is
+   * then repeated once against freshly loaded manifests (unless those still
+   * list the missing segments, which are then simply gone and skipped as before).
+   */
+  private async withManifestRetry<T>(
+    workspaceId: string,
+    partitionIds: readonly string[],
+    read: (r2: R2BucketLike) => Promise<T>,
+  ): Promise<T> {
+    const missing: string[] = [];
+    const tracking: R2BucketLike = {
+      get: async (key, options) => {
+        const obj = await this._r2.get(key, options);
+        if (!obj && key.endsWith(".sbseg")) missing.push(key);
+        return obj;
+      },
+      put: (key, value, options) => this._r2.put(key, value, options),
+      delete: (key) => this._r2.delete(key),
+    };
+    const first = await read(tracking);
+    if (missing.length === 0) return first;
+    const live = new Set<string>();
+    await Promise.all(
+      Array.from(new Set(partitionIds), async (pid) => {
+        const manifest = await this.readManifest(workspaceId, pid);
+        const prefix = this.partitionPrefix(workspaceId, pid);
+        for (const seg of manifest?.segments ?? []) live.add(`${prefix}/segments/${seg.id}.sbseg`);
+      }),
+    );
+    if (missing.every((key) => live.has(key))) return first;
+    this.manifestReloads++;
+    return read(this._r2);
+  }
+
+  /**
+   * Delta catch-up of one partition from its delta packs, for a client whose
+   * cursor fell behind that partition's hot WAL. Same cutoff and result as
+   * `EdgeSegmentReader.readDeltaFromPacks`; events carry `partitionId`.
+   */
+  async readDeltaFromPacks(
+    workspaceId: string,
+    partitionId: string,
+    afterSeq: number,
+    syncGroups: string[],
+    options: PackDeltaOptions = {},
+  ): Promise<ServerBatch> {
+    const batch = await readDeltaFromPacksAt(
+      {
+        r2: this._r2,
+        packStore: this._packStore,
+        prefix: this.partitionPrefix(workspaceId, partitionId),
+        levelsCache: this._levelsCache,
+        blockCache: this._blockCache,
+      },
+      afterSeq,
+      syncGroups,
+      options,
+    );
+    return {
+      ...batch,
+      events: batch.events.map((ev) => (ev.partitionId ? ev : { ...ev, partitionId })),
+      partitionId,
+      partitionSeqs: { [partitionId]: batch.headSeq },
+    };
   }
 
   private async getCodec(): Promise<SegmentCodec> {
@@ -611,7 +707,21 @@ export class PartitionedEdgeSegmentReader {
    * across partitions) cannot change a row. Pruning and on-read migration run
    * per partition against that partition's own manifest.
    */
-  private async loadDeclarative(opts: PartitionedDeclarativeReadOptions): Promise<{
+  private loadDeclarative(opts: PartitionedDeclarativeReadOptions): Promise<{
+    blobs: Uint8Array[];
+    hotRows: Array<{ key: RowKey; row: RowState }>;
+    headSeq: number;
+    partitionSeqs: PartitionCursorMap;
+  }> {
+    return this.withManifestRetry(opts.workspaceId, opts.partitionIds, (r2) =>
+      this.loadDeclarativeWith(r2, opts),
+    );
+  }
+
+  private async loadDeclarativeWith(
+    r2: R2BucketLike,
+    opts: PartitionedDeclarativeReadOptions,
+  ): Promise<{
     blobs: Uint8Array[];
     hotRows: Array<{ key: RowKey; row: RowState }>;
     headSeq: number;
@@ -626,7 +736,7 @@ export class PartitionedEdgeSegmentReader {
         const manifest = await this.readManifest(opts.workspaceId, pid);
         const prefix = this.partitionPrefix(opts.workspaceId, pid);
         const blobs = await loadDeclarativeSegmentBlobs({
-          r2: this._r2,
+          r2,
           manifest,
           segmentKey: (id) => `${prefix}/segments/${id}.sbseg`,
           schema: opts.schema,
@@ -705,11 +815,27 @@ export class PartitionedEdgeSegmentReader {
     return { ...report, headSeq, partitionSeqs };
   }
 
-  async readBootstrap(
+  readBootstrap(
     workspaceId: string,
     partitionIds: string[],
     syncGroups: string[],
     hotRows: Array<{ key: RowKey; row: RowState }> = [],
+  ): Promise<{
+    rows: Array<{ key: RowKey; row: RowState }>;
+    headSeq: number;
+    partitionSeqs: PartitionCursorMap;
+  }> {
+    return this.withManifestRetry(workspaceId, partitionIds, (r2) =>
+      this.readBootstrapWith(r2, workspaceId, partitionIds, syncGroups, hotRows),
+    );
+  }
+
+  private async readBootstrapWith(
+    r2: R2BucketLike,
+    workspaceId: string,
+    partitionIds: string[],
+    syncGroups: string[],
+    hotRows: Array<{ key: RowKey; row: RowState }>,
   ): Promise<{
     rows: Array<{ key: RowKey; row: RowState }>;
     headSeq: number;
@@ -741,7 +867,7 @@ export class PartitionedEdgeSegmentReader {
             ) {
               continue;
             }
-            const obj = await this._r2.get(`${prefix}/segments/${seg.id}.sbseg`);
+            const obj = await r2.get(`${prefix}/segments/${seg.id}.sbseg`);
             if (!obj) continue;
             const bytes = new Uint8Array(await obj.arrayBuffer());
             for (const item of codec.readRows(bytes)) {
@@ -790,15 +916,20 @@ export class PartitionedEdgeSegmentReader {
     return { rows, headSeq: maxHeadSeq, partitionSeqs };
   }
 
-  async readPartial(params: {
-    workspaceId: string;
-    partitionIds: string[];
-    model: string;
-    indexName: string;
-    keyValue: string;
-    syncGroups: string[];
-    hotRows?: Array<{ key: RowKey; row: RowState }>;
-  }): Promise<{
+  readPartial(params: PartitionedPartialParams): Promise<{
+    rows: Array<{ key: RowKey; row: RowState }>;
+    firstSeq: number;
+    partitionSeqs: PartitionCursorMap;
+  }> {
+    return this.withManifestRetry(params.workspaceId, params.partitionIds, (r2) =>
+      this.readPartialWith(r2, params),
+    );
+  }
+
+  private async readPartialWith(
+    r2: R2BucketLike,
+    params: PartitionedPartialParams,
+  ): Promise<{
     rows: Array<{ key: RowKey; row: RowState }>;
     firstSeq: number;
     partitionSeqs: PartitionCursorMap;
@@ -823,14 +954,14 @@ export class PartitionedEdgeSegmentReader {
             let found: Array<{ key: RowKey; row: RowState }>;
             if (isRangeReadableCodec(codec)) {
               found = await codec.queryIndexRange(
-                this._r2,
+                r2,
                 r2Key,
                 params.model,
                 params.indexName,
                 params.keyValue,
               );
             } else {
-              const obj = await this._r2.get(r2Key);
+              const obj = await r2.get(r2Key);
               if (!obj) continue;
               const bytes = new Uint8Array(await obj.arrayBuffer());
               found = codec.queryIndex(

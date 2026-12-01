@@ -105,8 +105,9 @@ export interface SyncbaseWorkerConfig<TEnv> {
    * `/sync/delta` for a client behind the hot WAL: when the sequencer answers
    * `rebootstrapRequired`, try to catch the client up from delta packs
    * (`packs/`) in this Worker before passing that on (default: true; it only
-   * has an effect on workspaces that write packs). Partitioned workspaces are
-   * always answered by their sequencers.
+   * has an effect on workspaces that write packs). On a partitioned workspace
+   * each partition named in `rebootstrapPartitions` is caught up from its own
+   * packs; if one of them cannot be, the client re-bootstraps.
    */
   packCatchUp?: boolean;
   /** Catch-up cutoff factor for `packCatchUp` (default 1.0, see `shouldCatchUpFromPacks`). */
@@ -160,6 +161,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       const partReader = new PartitionedEdgeSegmentReader(r2, config.segmentCodec, {
         keyPrefixMode: config.keyPrefixMode,
         levelsCache,
+        ...(packStore ? { objectStore: packStore } : {}),
       });
       const wantsBinary = (request.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME);
       const shardKey = url.searchParams.get("shard") ?? auth.syncGroups[0] ?? "default";
@@ -467,6 +469,58 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             hotTail: (flushedSeq) => seq.readDelta(flushedSeq, auth.syncGroups),
           });
           if (!packed.rebootstrapRequired) return wireOrJsonResponse(packed, wantsBinary);
+        }
+        const behind = delta.rebootstrapPartitions ?? [];
+        if (delta.rebootstrapRequired && packStore && config.packCatchUp !== false && partitioned && behind.length > 0) {
+          // Partitioned: catch each partition that fell behind up from its own
+          // packs, and keep what the other partitions answered. One partition
+          // that cannot be caught up sends the client to a bootstrap, as before.
+          const packed = await Promise.all(
+            behind.map(async (pid) => {
+              const cursor = partitionSeqs?.[pid] ?? afterSeq;
+              const batch = await partReader.readDeltaFromPacks(auth.workspaceId, pid, cursor, auth.syncGroups, {
+                factor: config.catchUpFactor,
+                hotTail: async (flushedSeq) => {
+                  const tail = await seq.readDelta(flushedSeq, auth.syncGroups, {
+                    partitionSeqs: { [pid]: flushedSeq },
+                  });
+                  const stillBehind = tail.rebootstrapPartitions
+                    ? tail.rebootstrapPartitions.includes(pid)
+                    : tail.rebootstrapRequired === true;
+                  return {
+                    events: tail.events.filter((ev) => (ev.partitionId ?? tail.partitionId) === pid),
+                    rejected: [],
+                    headSeq: tail.partitionSeqs?.[pid] ?? flushedSeq,
+                    rebootstrapRequired: stillBehind,
+                    hasMore: false,
+                  };
+                },
+              });
+              return { pid, batch };
+            }),
+          );
+          if (packed.every((p) => !p.batch.rebootstrapRequired)) {
+            const caughtUp = new Set(behind);
+            const mergedSeqs: PartitionCursorMap = { ...(delta.partitionSeqs ?? {}) };
+            const events = delta.events.filter((ev) => !caughtUp.has(ev.partitionId ?? ""));
+            const evicted = new Map((delta.evictedKeys ?? []).map((k) => [`${k.model}\x1f${k.id}`, k]));
+            for (const { pid, batch } of packed) {
+              events.push(...batch.events);
+              mergedSeqs[pid] = batch.headSeq;
+              for (const k of batch.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
+            }
+            const evictedKeys = Array.from(evicted.values());
+            const merged: ServerBatch = {
+              events,
+              rejected: [],
+              headSeq: Math.max(0, ...Object.values(mergedSeqs)),
+              partitionSeqs: mergedSeqs,
+              rebootstrapRequired: false,
+              hasMore: delta.hasMore === true,
+              ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
+            };
+            return wireOrJsonResponse(merged, wantsBinary);
+          }
         }
         return wireOrJsonResponse(delta, wantsBinary);
       }

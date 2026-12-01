@@ -373,6 +373,83 @@ export interface PackDeltaOptions {
   limit?: number;
 }
 
+/** Where `readDeltaFromPacksAt` reads one workspace partition's manifest and packs. */
+export interface PackDeltaContext {
+  r2: R2BucketLike;
+  /** `null`: the bucket cannot list, so nothing can be served from packs. */
+  packStore: ObjectStoreLike | null;
+  /** Storage prefix of the workspace or workspace partition. */
+  prefix: string;
+  levelsCache?: LevelsManifestCache;
+  blockCache?: SegmentBlockCache;
+}
+
+/**
+ * Delta catch-up from the delta packs under `ctx.prefix`, shared by
+ * `EdgeSegmentReader` and `PartitionedEdgeSegmentReader`.
+ */
+export async function readDeltaFromPacksAt(
+  ctx: PackDeltaContext,
+  afterSeq: number,
+  syncGroups: string[],
+  options: PackDeltaOptions = {},
+): Promise<ServerBatch> {
+  const resolved = await readResolvedManifest(ctx.r2, ctx.prefix, { cache: ctx.levelsCache });
+  const flushedSeq = resolved?.manifest.flushedSeq ?? 0;
+  const rebootstrap = (headSeq: number): ServerBatch => ({
+    events: [],
+    rejected: [],
+    headSeq,
+    rebootstrapRequired: true,
+    hasMore: false,
+  });
+
+  let fold = new DeltaFold(syncGroups, afterSeq);
+  if (afterSeq < flushedSeq) {
+    if (!ctx.packStore || !resolved) return rebootstrap(flushedSeq);
+    const caughtUp = await catchUpFromPacks(ctx.packStore, ctx.prefix, {
+      afterSeq,
+      flushedSeq,
+      syncGroups,
+      walBytes: options.walBytes ?? 0,
+      visibleSegmentBytes: visibleSegmentBytes(resolved.segments.all, syncGroups),
+      factor: options.factor,
+      cache: ctx.blockCache,
+    });
+    if (caughtUp.status !== "ok") return rebootstrap(flushedSeq);
+    fold = caughtUp.fold;
+  }
+
+  let headSeq = Math.max(flushedSeq, fold.lastSeq);
+  const events: CommittedEvent[] = fold.events;
+  const evicted = new Map(fold.evictedKeys.map((k) => [`${k.model}\x1f${k.id}`, k]));
+  let tailHasMore = false;
+  if (options.hotTail) {
+    const tail = await options.hotTail(Math.max(flushedSeq, afterSeq));
+    if (tail.rebootstrapRequired) return rebootstrap(Math.max(headSeq, tail.headSeq));
+    for (const ev of tail.events) {
+      if (ev.seq <= fold.lastSeq) continue;
+      events.push(ev);
+      // Visible again after a pack event evicted it.
+      evicted.delete(`${ev.op.model}\x1f${ev.op.id}`);
+    }
+    for (const k of tail.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
+    headSeq = Math.max(headSeq, tail.headSeq);
+    tailHasMore = tail.hasMore === true;
+  }
+  const limit = options.limit ?? 0;
+  const sliced = limit > 0 && events.length > limit;
+  const evictedKeys = Array.from(evicted.values());
+  return {
+    events: sliced ? events.slice(0, limit) : events,
+    rejected: [],
+    headSeq,
+    rebootstrapRequired: false,
+    hasMore: sliced || tailHasMore,
+    ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
+  };
+}
+
 /**
  * Stateless Edge Worker reader serving `/sync/bootstrap` and `/sync/partial`
  * directly from R2 immutable segments (bypassing the Sequencer DO for cold data).
@@ -476,60 +553,18 @@ export class EdgeSegmentReader {
     syncGroups: string[],
     options: PackDeltaOptions = {},
   ): Promise<ServerBatch> {
-    const resolved = await this.readManifestResolved(workspaceId);
-    const flushedSeq = resolved?.manifest.flushedSeq ?? 0;
-    const rebootstrap = (headSeq: number): ServerBatch => ({
-      events: [],
-      rejected: [],
-      headSeq,
-      rebootstrapRequired: true,
-      hasMore: false,
-    });
-
-    let fold = new DeltaFold(syncGroups, afterSeq);
-    if (afterSeq < flushedSeq) {
-      if (!this._packStore || !resolved) return rebootstrap(flushedSeq);
-      const caughtUp = await catchUpFromPacks(this._packStore, this.prefix(workspaceId), {
-        afterSeq,
-        flushedSeq,
-        syncGroups,
-        walBytes: options.walBytes ?? 0,
-        visibleSegmentBytes: visibleSegmentBytes(resolved.segments.all, syncGroups),
-        factor: options.factor,
-        cache: this._blockCache,
-      });
-      if (caughtUp.status !== "ok") return rebootstrap(flushedSeq);
-      fold = caughtUp.fold;
-    }
-
-    let headSeq = Math.max(flushedSeq, fold.lastSeq);
-    const events: CommittedEvent[] = fold.events;
-    const evicted = new Map(fold.evictedKeys.map((k) => [`${k.model}\x1f${k.id}`, k]));
-    let tailHasMore = false;
-    if (options.hotTail) {
-      const tail = await options.hotTail(Math.max(flushedSeq, afterSeq));
-      if (tail.rebootstrapRequired) return rebootstrap(Math.max(headSeq, tail.headSeq));
-      for (const ev of tail.events) {
-        if (ev.seq <= fold.lastSeq) continue;
-        events.push(ev);
-        // Visible again after a pack event evicted it.
-        evicted.delete(`${ev.op.model}\x1f${ev.op.id}`);
-      }
-      for (const k of tail.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
-      headSeq = Math.max(headSeq, tail.headSeq);
-      tailHasMore = tail.hasMore === true;
-    }
-    const limit = options.limit ?? 0;
-    const sliced = limit > 0 && events.length > limit;
-    const evictedKeys = Array.from(evicted.values());
-    return {
-      events: sliced ? events.slice(0, limit) : events,
-      rejected: [],
-      headSeq,
-      rebootstrapRequired: false,
-      hasMore: sliced || tailHasMore,
-      ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
-    };
+    return readDeltaFromPacksAt(
+      {
+        r2: this._r2,
+        packStore: this._packStore,
+        prefix: this.prefix(workspaceId),
+        levelsCache: this._levelsCache,
+        blockCache: this._blockCache,
+      },
+      afterSeq,
+      syncGroups,
+      options,
+    );
   }
 
   private async getCodec(): Promise<SegmentCodec> {

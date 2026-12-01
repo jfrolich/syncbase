@@ -151,7 +151,13 @@ export type { SegmentMeta };
 
 export interface FanoutMessage {
   workspaceKey: string;
+  /** A committed batch, or an empty one (`events: []`) carrying only a `durableSeq` advance. */
   batch: WalBatch;
+  /**
+   * Speculative relay: the owner's durable watermark when it published this.
+   * Events above it are provisional. Absent: the batch is durable.
+   */
+  durableSeq?: number;
 }
 
 /** Carries committed batches from an owner to the nodes holding WebSockets. */

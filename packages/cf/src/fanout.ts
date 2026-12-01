@@ -14,6 +14,7 @@ import {
   isSyncbaseBinary,
 } from "@syncbase/client";
 import type { DurableObjectStateLike, HibernatableWebSocket } from "./bindings.ts";
+import type { FanoutBus } from "./host-adapters.ts";
 import {
   type CrdtCoalescerOptions,
   type CrdtCoalescerStats,
@@ -440,6 +441,10 @@ export class WorkspaceFanout implements FanoutTarget {
     eventSubHashes: Record<number, number[]>,
     evictionsBySeq?: Record<number, RowEviction[]>,
   ): Promise<void> {
+    if (batch.events.length === 0 && batch.durableSeq !== undefined) {
+      this.broadcastDurableSeq(batch.durableSeq);
+      return;
+    }
     await this.recordHotTail(batch);
 
     for (const ws of this.allSockets()) {
@@ -481,7 +486,8 @@ export class WorkspaceFanout implements FanoutTarget {
           att.lastSentPartitionSeqs = nextMap;
         }
 
-        const prevSeq = att.lastSentSeq ?? 0;
+        // `batch.prevSeq`: the sender knows the stream skipped events before this batch.
+        const prevSeq = Math.max(att.lastSentSeq ?? 0, isPartitioned ? 0 : (batch.prevSeq ?? 0));
         att.lastSentSeq = Math.max(prevSeq, batch.headSeq);
         ws.serializeAttachment(att);
 
@@ -493,6 +499,7 @@ export class WorkspaceFanout implements FanoutTarget {
           ...(prevPartitionSeqs ? { prevPartitionSeqs } : {}),
           ...(batch.partitionId ? { partitionId: batch.partitionId } : {}),
           ...(batch.partitionSeqs ? { partitionSeqs: batch.partitionSeqs } : {}),
+          ...(batch.durableSeq !== undefined ? { durableSeq: batch.durableSeq } : {}),
         };
         if (att.binary) {
           ws.send(encodeWire({ type: "delta", batch: outBatch }));
@@ -538,6 +545,111 @@ export class WorkspaceFanout implements FanoutTarget {
         }
       }
     }
+  }
+
+  /**
+   * Speculative relay: a watermark-only batch. Every socket hears it, with
+   * `headSeq: 0` so it never moves a cursor past events still on their way.
+   */
+  private broadcastDurableSeq(durableSeq: number): void {
+    let cachedBin: Uint8Array | null = null;
+    let cachedJson: string | null = null;
+    const payload = { type: "delta", batch: { events: [], rejected: [], headSeq: 0, durableSeq } };
+    for (const ws of this.allSockets()) {
+      try {
+        if (this.readAttachment(ws).binary) {
+          cachedBin ??= encodeWire(payload);
+          ws.send(cachedBin);
+        } else {
+          cachedJson ??= JSON.stringify(payload);
+          ws.send(cachedJson);
+        }
+      } catch {
+        // A socket closing at the same moment must not stop the others hearing.
+      }
+    }
+  }
+
+  /**
+   * Receive this workspace's committed batches from a `FanoutBus` (an owner
+   * in another process) and broadcast them to the sockets held here. Returns
+   * a function that detaches. A batch that fails to broadcast is dropped;
+   * clients repair the gap through `prevSeq` and `/sync/delta`.
+   */
+  attachFanoutBus(bus: FanoutBus, workspaceKey: string): () => void {
+    let tail: Promise<void> = Promise.resolve();
+    /** Last seq received over the bus (`null` before the first batch). */
+    let lastSeq: number | null = null;
+    return bus.subscribe(workspaceKey, (message) => {
+      const { batch } = message;
+      const partitionId = batch.events[0]?.partitionId;
+      // The first batch, or one that does not follow the previous one (a push
+      // was lost, or the owner changed): sockets behind it must catch up, so
+      // they are told where the stream really was before this batch.
+      const skipped = batch.events.length > 0 && (lastSeq === null || batch.firstSeq !== lastSeq + 1);
+      if (batch.events.length > 0) lastSeq = batch.lastSeq;
+      const run = tail.then(() =>
+        this.broadcastDelta(
+          {
+            events: batch.events,
+            rejected: [],
+            headSeq: batch.lastSeq,
+            ...(skipped && !partitionId ? { prevSeq: batch.firstSeq - 1 } : {}),
+            ...(partitionId ? { partitionId, partitionSeqs: { [partitionId]: batch.lastSeq } } : {}),
+            ...(message.durableSeq !== undefined ? { durableSeq: message.durableSeq } : {}),
+          },
+          batch.subHashesBySeq ?? {},
+          batch.evictionsBySeq,
+        ),
+      );
+      tail = run.catch(() => {});
+      return run;
+    });
+  }
+
+  /**
+   * Tell every socket that has been sent less than `headSeq` that the stream
+   * is at `headSeq`: the client sees a `prevSeq` gap and catches up through
+   * `/sync/delta`. For a shard that just joined a stream (events committed
+   * between a client's bootstrap and the shard's registration were never
+   * pushed here) and to repair a lost push on a quiet workspace.
+   */
+  announceHead(headSeq: number): number {
+    let nudged = 0;
+    for (const ws of this.allSockets()) {
+      const att = this.readAttachment(ws);
+      if ((att.lastSentSeq ?? 0) >= headSeq) continue;
+      att.lastSentSeq = headSeq;
+      ws.serializeAttachment(att);
+      const payload = { type: "delta", batch: { events: [], rejected: [], headSeq: 0, prevSeq: headSeq } };
+      try {
+        ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
+        nudged++;
+      } catch {
+        // Closing: it resyncs when it reconnects.
+      }
+    }
+    return nudged;
+  }
+
+  /** Close every socket held here, so clients reconnect and resync (e.g. after the owner changed). */
+  closeAllSockets(code = 1012, reason = "owner changed"): number {
+    let closed = 0;
+    for (const ws of this.allSockets()) {
+      try {
+        ws.close(code, reason);
+        closed++;
+      } catch {
+        // Already closing.
+      }
+      this._sockets.delete(ws);
+    }
+    return closed;
+  }
+
+  /** Sockets currently held by this shard. */
+  get socketCount(): number {
+    return this.allSockets().length;
   }
 
   /**
@@ -998,6 +1110,7 @@ export class WorkspaceFanout implements FanoutTarget {
         headSeq: res.headSeq,
         ...(res.partitionId ? { partitionId: res.partitionId } : {}),
         ...(res.partitionSeqs ? { partitionSeqs: res.partitionSeqs } : {}),
+        ...(res.durableSeq !== undefined ? { durableSeq: res.durableSeq } : {}),
       });
     }
   }
