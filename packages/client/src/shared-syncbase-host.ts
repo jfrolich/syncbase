@@ -161,6 +161,8 @@ interface TabSession {
   readonly port: SharedPortLike;
   subscriptions: number[];
   connected: boolean;
+  /** Channels this tab has awareness state on, so peers can be told when the tab goes away. */
+  presence: Map<string, { clientId: string; userId: string }>;
   unsubscribePort: () => void;
 }
 
@@ -251,6 +253,7 @@ export class SharedSyncbaseHost {
       port,
       subscriptions: [],
       connected: false,
+      presence: new Map(),
       unsubscribePort: () => port.removeEventListener?.("message", listener),
     };
     this._tabs.set(tabId, session);
@@ -266,6 +269,13 @@ export class SharedSyncbaseHost {
     try {
       tab.port.close?.();
     } catch {}
+
+    // The connection stays open for the other tabs, so the server cannot report this one gone.
+    for (const [channel, from] of tab.presence) {
+      const leave: AwarenessFrame = { channel, ...from, payload: new Uint8Array(0), timestampMs: Date.now() };
+      this.broadcast({ type: "awareness", frame: leave });
+      this._transport?.sendAwareness(leave);
+    }
 
     void this.syncUnionSubscriptions();
 
@@ -365,6 +375,11 @@ export class SharedSyncbaseHost {
     }
 
     if (msg.type === "awareness") {
+      const { frame } = msg;
+      if ((frame.kind ?? "state") === "state") {
+        if (frame.payload.byteLength === 0) tab.presence.delete(frame.channel);
+        else tab.presence.set(frame.channel, { clientId: frame.clientId, userId: frame.userId });
+      }
       for (const peer of this._tabs.values()) {
         if (peer.id !== tabId) {
           this.sendToTab(peer, { type: "awareness", frame: msg.frame });

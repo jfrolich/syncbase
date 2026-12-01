@@ -83,6 +83,7 @@
         "@syncbase/ui": "workspace:*",
         "@syncbase/wasm": "workspace:*",
         "@tiptap/extension-collaboration": "^3.35.1",
+        "@tiptap/extension-collaboration-caret": "^3.35.1",
         "@tiptap/extensions": "^3.35.1",
         "@tiptap/pm": "^3.35.1",
         "@tiptap/react": "^3.35.1",
@@ -430,6 +431,8 @@
     "@tiptap/extension-code-block": ["@tiptap/extension-code-block@3.35.1", "", { "peerDependencies": { "@tiptap/core": "3.35.1", "@tiptap/pm": "3.35.1" } }, "sha512-e2BCHIzMqwinvYYyccNBruhfQ4Nu6/ELtPNGcLEIpQwnGiwJ0C2+DizFOX8ppqGLA0jEKHGesrqKuET7iB5L9g=="],
 
     "@tiptap/extension-collaboration": ["@tiptap/extension-collaboration@3.35.1", "", { "peerDependencies": { "@tiptap/core": "3.35.1", "@tiptap/pm": "3.35.1", "@tiptap/y-tiptap": "^3.0.7", "yjs": "^13" } }, "sha512-Y4rMrV7dTjQ6MIEMnllfST8qR8avLQ/BFw9iphXDp52F6maXLmZrsFxiKUzAjcJALC30yFFz7SeSlyeG7xTgJg=="],
+
+    "@tiptap/extension-collaboration-caret": ["@tiptap/extension-collaboration-caret@3.35.1", "", { "peerDependencies": { "@tiptap/core": "3.35.1", "@tiptap/pm": "3.35.1", "@tiptap/y-tiptap": "^3.0.7" } }, "sha512-dZ1xWO4H7A45LyZ51gejBagrBvocrCToQMmHwLbaR0p+yq2W92g9lW0U4HRhbkFZE15v0Cfwn29NeT2vm1CN7Q=="],
 
     "@tiptap/extension-document": ["@tiptap/extension-document@3.35.1", "", { "peerDependencies": { "@tiptap/core": "3.35.1" } }, "sha512-pIhcGJ4o/L7VNdnDzoFD8YWFp0kMwRvpzBy82LF/GRoFC2GP3iGwHzDxVX6jyBSVSkCg0YaH6cOWPMxmsQg2zw=="],
 

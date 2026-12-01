@@ -4,32 +4,38 @@
  * A `@crdtField(yjsCodec)` field is a plain `Y.Doc`. Tiptap's Collaboration extension edits a
  * `Y.XmlFragment` inside that document, and the field turns every local Yjs update into a
  * `crdtUpdate` mutation: optimistic locally, merged on the server, pushed to the other clients.
+ * Remote cursors travel on a syncbase awareness channel (`useYjsAwareness`).
  * No Yjs provider or second connection is involved.
  */
 import * as stylex from "@stylexjs/stylex";
 import { color, font, radius, text } from "@syncbase/ui/tokens.stylex";
+import type { SyncbaseYjsAwareness } from "@syncbase/client";
 import { Collaboration } from "@tiptap/extension-collaboration";
+import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
 import { Placeholder } from "@tiptap/extensions";
 import { type Editor, EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import { StarterKit } from "@tiptap/starter-kit";
-import { ySyncPluginKey } from "@tiptap/y-tiptap";
 import { Bold, Code, Heading2, Italic, List, ListOrdered, type LucideIcon, TextQuote } from "lucide-react";
+import { useEffect, useReducer } from "react";
 import type * as Y from "yjs";
 import { DESCRIPTION_FRAGMENT } from "../shared/rich-text.ts";
 import "./rich-text.css";
 
 export function RichTextEditor({
   doc,
+  awareness,
+  user,
   label,
   placeholder,
-  onLocalEdit,
 }: {
   /** The CRDT field's document (`useCrdt(model, "field").doc`). */
   doc: Y.Doc;
+  /** Where cursors are shared (`useYjsAwareness(channel, doc)`). */
+  awareness: SyncbaseYjsAwareness;
+  /** How this user's cursor is labelled for the others. */
+  user: { name: string; color: string };
   label: string;
   placeholder: string;
-  /** Called for edits made in this editor, not for edits arriving from other clients. */
-  onLocalEdit?: () => void;
 }) {
   const editor = useEditor(
     {
@@ -39,16 +45,18 @@ export function RichTextEditor({
         // an issue a write, and two clients opening it at once would each add one.
         StarterKit.configure({ undoRedo: false, link: false, trailingNode: false }),
         Collaboration.configure({ document: doc, field: DESCRIPTION_FRAGMENT }),
+        CollaborationCaret.configure({ provider: { awareness }, user }),
         Placeholder.configure({ placeholder }),
       ],
       editorProps: { attributes: { class: "sb-rich-text", "aria-label": label, role: "textbox" } },
-      onUpdate: ({ transaction }) => {
-        const sync = transaction.getMeta(ySyncPluginKey) as { isChangeOrigin?: boolean } | undefined;
-        if (!sync?.isChangeOrigin) onLocalEdit?.();
-      },
     },
-    [doc],
+    [doc, awareness],
   );
+
+  // A changed name or colour relabels the cursor without rebuilding the editor.
+  useEffect(() => {
+    editor?.commands.updateUser(user);
+  }, [editor, user.name, user.color]);
 
   return (
     <div {...stylex.props(s.root)}>
@@ -56,6 +64,23 @@ export function RichTextEditor({
       <EditorContent editor={editor} />
     </div>
   );
+}
+
+/** The other users whose cursor is in the document right now, by server-verified user id. */
+export function useEditingPeers(awareness: SyncbaseYjsAwareness | null): string[] {
+  const [, changed] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (!awareness) return;
+    awareness.on("change", changed);
+    return () => awareness.off("change", changed);
+  }, [awareness]);
+  if (!awareness) return [];
+  const users = new Set<string>();
+  for (const [clientID, state] of awareness.getStates()) {
+    const userId = awareness.userIdOf(clientID);
+    if (userId && state.cursor != null) users.add(userId);
+  }
+  return [...users];
 }
 
 type Action = { name: string; icon: LucideIcon; active: (e: Editor) => boolean; run: (e: Editor) => void };

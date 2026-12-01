@@ -309,6 +309,69 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     host2.dispose();
   });
 
+  test("awareness between tabs: a closed tab leaves, for the other tabs and for remote peers", async () => {
+    const wasm = await loadSyncbaseWasm();
+    const schema = buildSchemaDescriptor([Card]);
+    const hub = createTestHub();
+    const opfs = createMemoryOpfsRoot();
+    const upstream = hub.createTransport();
+    const host = new SharedSyncbaseHost({
+      loadWasm: () => wasm,
+      opfsOptions: { getOpfsRoot: async () => opfs.root },
+      transport: upstream,
+    });
+    const tab = async (clientId: string) => {
+      const [port, hostPort] = createPortPair();
+      host.attachPort(hostPort);
+      const client = new SharedPortClient({ port, schema, dbName: "presence-db" });
+      const store = new SyncedStore({
+        models: [Card],
+        localEngine: client.engine,
+        transport: client.transport,
+        clientId,
+        userId: "alice",
+      });
+      await store.connect();
+      return { store, client };
+    };
+    const tabA = await tab("tab-a");
+    const tabB = await tab("tab-b");
+    const remote = new SyncedStore({ models: [Card], transport: hub.createTransport(), clientId: "remote", userId: "bob" });
+    await remote.connect();
+    const payload = (n: number) => new Uint8Array([n]);
+
+    tabA.store.setAwareness("doc:1", payload(1));
+    tabB.store.setAwareness("doc:1", payload(2));
+    remote.setAwareness("doc:1", payload(3));
+    await Bun.sleep(20);
+    const present = (store: SyncedStore) => [...store.awareness("doc:1").keys()].sort();
+    expect(present(tabA.store)).toEqual(["remote", "tab-a", "tab-b"]);
+    expect(present(tabB.store)).toEqual(["remote", "tab-a", "tab-b"]);
+    expect(present(remote)).toEqual(["remote", "tab-a", "tab-b"]);
+
+    // The shared connection drops and comes back: remote peers lose both tabs, then see them again.
+    upstream.disconnect();
+    await Bun.sleep(20);
+    expect(present(remote)).toEqual(["remote"]);
+    expect(present(tabA.store)).toEqual(["tab-a", "tab-b"]);
+    await upstream.connect({ clientId: "host", userId: "alice", syncGroups: [], lastSeq: 0, subscriptions: [] });
+    await Bun.sleep(20);
+    expect(present(remote)).toEqual(["remote", "tab-a", "tab-b"]);
+    expect(present(tabA.store)).toEqual(["remote", "tab-a", "tab-b"]);
+
+    // Tab A goes away without its store saying anything; the shared connection stays open for tab B.
+    tabA.client.disconnect();
+    await Bun.sleep(20);
+    expect(present(tabB.store)).toEqual(["remote", "tab-b"]);
+    expect(present(remote)).toEqual(["remote", "tab-b"]);
+
+    // The last tab closes the connection: the server reports everything on it gone.
+    tabB.client.disconnect();
+    await Bun.sleep(20);
+    expect(present(remote)).toEqual(["remote"]);
+    remote.dispose();
+  });
+
   test("a returning session starts from OPFS without an explicit flush: bootstrapped rows and cursor", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Card]);

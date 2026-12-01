@@ -16,6 +16,8 @@ import {
   type ModelClass,
   type ReactiveCollection,
   type SyncedStore,
+  type SyncbaseYjsAwareness,
+  createYjsAwareness,
   getModelMeta,
   unwrapModel,
 } from "@syncbase/client";
@@ -309,22 +311,57 @@ export function useCrdt<TDoc = unknown>(
 }
 
 /**
- * Subscribe to ephemeral awareness/presence frames on a channel (e.g. `doc:<id>`).
+ * Ephemeral presence on a channel (e.g. `doc:<id>`): `peers` are the clients that currently
+ * have state on it, this one included. `setAwareness(null)` leaves the channel, and so does
+ * unmounting the component that set a state.
  */
 export function useAwareness(channel: string): {
   peers: AwarenessFrame[];
-  setAwareness: (payload: Uint8Array) => void;
+  setAwareness: (payload: Uint8Array | null) => void;
 } {
   const store = useSyncbase();
   const peers = useTrackedRender(
     () => Array.from(store.awareness(channel).values()),
     false,
   );
+  const published = useRef(false);
   const setAwareness = useCallback(
-    (payload: Uint8Array) => store.setAwareness(channel, payload),
+    (payload: Uint8Array | null) => {
+      published.current = payload !== null && payload.byteLength > 0;
+      store.setAwareness(channel, payload);
+    },
+    [store, channel],
+  );
+  useEffect(
+    () => () => {
+      if (published.current) store.setAwareness(channel, null);
+      published.current = false;
+    },
     [store, channel],
   );
   return { peers, setAwareness };
+}
+
+/**
+ * A Yjs `Awareness` for a `@crdtField(yjsCodec)` document, carried by a syncbase awareness
+ * channel: pass it to an editor binding that draws remote cursors, e.g.
+ * `CollaborationCaret.configure({ provider: { awareness }, user })`.
+ *
+ * `null` on the first render; the client leaves the channel when the component unmounts.
+ */
+export function useYjsAwareness(
+  channel: string,
+  doc: { readonly clientID: number },
+): SyncbaseYjsAwareness | null {
+  const store = useSyncbase();
+  const [awareness, setAwareness] = useState<SyncbaseYjsAwareness | null>(null);
+  useIsomorphicLayoutEffect(() => {
+    const created = createYjsAwareness(store, channel, doc);
+    setAwareness(created);
+    return () => created.destroy();
+  }, [store, channel, doc]);
+  // Never hand out the previous channel's awareness after `channel` or `doc` changed.
+  return awareness?.doc === doc && awareness.channel === channel ? awareness : null;
 }
 
 export { SyncbaseDevTools, type SyncbaseDevToolsProps } from "./devtools.tsx";

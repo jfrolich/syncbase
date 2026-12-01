@@ -622,6 +622,39 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
   mode: MultiTabMode;
   dispose: () => void;
 } {
+  const created = openBrowserSyncbase(options);
+  const unbindPage = pauseAwarenessWhilePageHidden(created.store);
+  return {
+    ...created,
+    dispose: () => {
+      unbindPage();
+      created.dispose();
+    },
+  };
+}
+
+/**
+ * A tab that is closed or navigated away says so itself: its browser's other tabs can keep
+ * the shared connection open, so the server would not notice. `pageshow` covers a page that
+ * comes back from the back/forward cache.
+ */
+function pauseAwarenessWhilePageHidden(store: SyncedStore): () => void {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return () => {};
+  const hide = () => store.pauseAwareness();
+  const show = () => store.resumeAwareness();
+  window.addEventListener("pagehide", hide);
+  window.addEventListener("pageshow", show);
+  return () => {
+    window.removeEventListener("pagehide", hide);
+    window.removeEventListener("pageshow", show);
+  };
+}
+
+function openBrowserSyncbase(options: BrowserSyncbaseOptions): {
+  store: SyncedStore;
+  mode: MultiTabMode;
+  dispose: () => void;
+} {
   const dbName = options.dbName ?? `syncbase-${options.userId ?? "default"}`;
   const schema = buildSchemaDescriptor(options.models);
   const loadDefaultWasm =

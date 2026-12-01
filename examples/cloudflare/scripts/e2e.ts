@@ -174,6 +174,28 @@ async function issuesSuite() {
   const dIss = dave.get(Issue, "e2e-1");
   check("a cold client loads the converged row", dIss?.votes === 27 && dIss?.title === "Edited offline by bob" && text(dIss!) === text(aIss), dIss && [dIss.votes, dIss.title]);
 
+  // Presence: ephemeral state on a channel, relayed by the fan-out object and never stored.
+  const seqBeforePresence = (await debug(room)).sequencer.manifest.headSeq + (await debug(room)).sequencer.walSize;
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+  const on = (store: SyncedStore) => [...store.awareness("doc:e2e-1").values()].map((f) => `${f.userId}/${f.clientId === store.clientId ? "me" : "peer"}`).sort();
+  bob.awareness("doc:e2e-1");
+  alice.setAwareness("doc:e2e-1", bytes({ cursor: 3 }));
+  check("presence reaches a peer watching the channel", await until("presence", () => on(bob).includes("alice/peer")), on(bob));
+  // dave has been connected all along but only looks now: he asks, alice answers.
+  check("a peer that starts watching later sees who is there", await until("late presence", () => on(dave).includes("alice/peer")), on(dave));
+  // The server says who a frame is from, whatever the sender wrote in it.
+  const impostor = new WebSocketSyncTransport({ baseUrl: `${BASE}${room}`, userId: "mallory" });
+  await impostor.connect({ clientId: "forged-client", userId: "mallory", syncGroups: ALL, lastSeq: 0, subscriptions: [] });
+  impostor.sendAwareness({ channel: "doc:e2e-1", clientId: "forged-client", userId: "alice", payload: bytes({ cursor: 9 }), timestampMs: Date.now() });
+  check("a forged user id is replaced by the connection's", await until("forged", () => on(bob).includes("mallory/peer")) && !on(bob).includes("alice/me"), on(bob));
+  // A dropped connection (no goodbye from the client) is reported by the server.
+  impostor.disconnect();
+  check("a closed connection disappears for its peers", await until("gone", () => !on(bob).includes("mallory/peer")), on(bob));
+  alice.setAwareness("doc:e2e-1", null);
+  check("leaving a channel removes the state for everyone", await until("leave", () => on(bob).length === 0 && on(dave).length === 0), [on(bob), on(dave)]);
+  const seqAfterPresence = (await debug(room)).sequencer.manifest.headSeq + (await debug(room)).sequencer.walSize;
+  check("presence never reaches the sequencer", seqAfterPresence === seqBeforePresence, [seqBeforePresence, seqAfterPresence]);
+
   console.log(`       room: ${room}`);
   return { room, alice, bob, aIss, bIss };
 }

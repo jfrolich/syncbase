@@ -253,7 +253,7 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 | `query(Model)` | Fluent query builder. See [Queries](#queries). |
 | `runCommand(cmd, target, payload)` | Run a semantic command. See [Commands](#commands). |
 | `createOverlay`, `applyLocalToOverlay`, `promoteOverlay`, `discardOverlay`, `listOverlays` | Named drafts. See [Overlays](#overlays). |
-| `setAwareness(channel, bytes)`, `awareness(channel)` | Ephemeral presence. See [Presence](#presence). |
+| `setAwareness(channel, bytes \| null)`, `awareness(channel)`, `pauseAwareness()`, `resumeAwareness()` | Ephemeral presence. See [Presence](#presence). |
 | `setSyncGroups(groups)`, `revokeSyncGroups(groups)` | Change subscriptions; revoked rows are purged locally. |
 | `getDiagnostics()` | `{ connectionState, headSeq, pendingCount, hydratedModels, activeSubscriptions, … }`. |
 
@@ -424,7 +424,7 @@ store.discardOverlay("agent:triage");
 
 ## Presence
 
-Awareness frames are ephemeral bytes on a channel — cursors, selections, "agent is reading file X". They travel through fan-out DOs only, are never persisted and never reach the sequencer.
+Awareness is ephemeral state on a channel — cursors, selections, "agent is reading file X". It travels through fan-out DOs only, is never persisted and never reaches the sequencer.
 
 ```ts
 const enc = new TextEncoder();
@@ -433,7 +433,46 @@ store.setAwareness(`run:${run.id}`, enc.encode(JSON.stringify({ step: "running t
 for (const peer of store.awareness(`run:${run.id}`).values()) {
   // { channel, clientId, userId, payload: Uint8Array, timestampMs }
 }
+
+store.setAwareness(`run:${run.id}`, null); // leave the channel
 ```
+
+Each client has at most one state per channel; a new `setAwareness` replaces it. `awareness(channel)` is a reactive map of the clients that have state on the channel right now, this client included.
+
+| Situation | What happens |
+|---|---|
+| A client starts reading a channel | It asks, and clients with state on the channel send it again. No state is kept on the server. |
+| `setAwareness(channel, null)`, or the component that called `useAwareness().setAwareness` unmounts | The state is removed for everyone. |
+| The page is closed or navigated away | The client leaves every channel (`pauseAwareness()` on `pagehide`, wired by `createBrowserSyncbase`). |
+| The connection closes for any reason | The fan-out DO tells the other clients, which drop every state that came through that connection. |
+| The client reconnects | It sends its states again and asks for the others'. |
+
+`userId` on a frame is set by the server from the connection, so a client cannot publish presence under another user's name. `clientId` identifies the sending store; several tabs can share one connection. There are no heartbeats or timers, so an idle channel costs nothing. The one case that is not instant: a connection that dies without closing (a phone going into a tunnel) is only removed once the server sees the socket close.
+
+Frames are relayed to every connection that shares a sync group with the sender, not per channel, so keep payloads small and throttle fast-changing state (the Yjs adapter below sends at most one update per 50 ms).
+
+### Editor cursors (Yjs awareness)
+
+`createYjsAwareness(store, channel, doc)` exposes a channel through the Yjs `Awareness` interface that editor bindings expect, for a `@crdtField(yjsCodec)` document. No Yjs provider or second connection is involved.
+
+```tsx
+import { useCrdt, useYjsAwareness } from "@syncbase/react";
+import { Collaboration } from "@tiptap/extension-collaboration";
+import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
+
+const { doc } = useCrdt<Y.Doc>(issue, "description");
+const awareness = useYjsAwareness(`doc:${issue.id}`, doc); // null on the first render
+
+const editor = useEditor({
+  extensions: [
+    StarterKit.configure({ undoRedo: false, trailingNode: false }),
+    Collaboration.configure({ document: doc, field: "body" }),
+    CollaborationCaret.configure({ provider: { awareness }, user: { name, color } }),
+  ],
+}, [doc, awareness]);
+```
+
+States are keyed by Yjs client id. `awareness.userIdOf(clientID)` is the user the server saw the state come from; the `user` object inside a state is whatever the sender wrote. Outside React, call `awareness.destroy()` when the editor goes away. Turn off Tiptap's `trailingNode`: it appends a paragraph on load, which makes opening a document a write.
 
 ## React
 
@@ -442,7 +481,7 @@ All bindings use React 19 concurrent hooks (`useState` + `startTransition` + `us
 ```tsx
 import {
   SyncbaseProvider, useSyncbase,
-  useModel, useCollection, useQuery, useReactive, useCrdt, useAwareness, SyncbaseDevTools,
+  useModel, useCollection, useQuery, useReactive, useCrdt, useAwareness, useYjsAwareness, SyncbaseDevTools,
 } from "@syncbase/react";
 ```
 
@@ -455,7 +494,8 @@ import {
 | `useQuery(store => expr)` | Any reactive expression, e.g. a `store.query(…).all()`, wrapping returned models in tracking proxies. |
 | `useReactive(() => expr)` | Subscribe to standalone `@syncbase/reactive` signals/computeds without `<SyncbaseProvider>`. |
 | `useCrdt(model, field)` | `{ doc, controller, version }`; re-renders on local and remote updates. |
-| `useAwareness(channel)` | `{ peers, setAwareness }`. |
+| `useAwareness(channel)` | `{ peers, setAwareness }`. Leaves the channel on unmount. |
+| `useYjsAwareness(channel, doc)` | A Yjs `Awareness` for editor cursors on a Yjs CRDT field. See [Editor cursors](#editor-cursors-yjs-awareness). |
 | `<SyncbaseDevTools />` | Inspector for overlay, pending ops, subscriptions and connection. |
 
 Read fields, `@belongsTo`, `@hasMany`, and `@crdtField` properties directly in JSX — dependencies are tracked automatically, and unchanged rows keep their `===` proxy identity so `React.memo` children skip re-rendering. Mutate directly (`issue.status = "done"; issue.save()`) inside event handlers or effects; mutating during render throws a `TypeError` to keep render pure. Remote sync updates and `runInTransition` invalidations schedule on React transitions so live deltas never flash `<Suspense>` fallbacks during navigation; concurrent unhydrated partial reads within the same microtask batch automatically into a single `POST /sync/partial-batch` request.

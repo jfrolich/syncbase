@@ -212,6 +212,27 @@ export class WorkspaceFanout implements FanoutTarget {
 
   onWebSocketClose(ws: HibernatableWebSocket): void {
     this._sockets.delete(ws);
+    const att = this.readAttachment(ws);
+    if (!att.clientId) return;
+    // A client that reconnected before the old socket was seen to close is still here.
+    const others = this.allSockets().filter((peer) => peer !== ws);
+    if (
+      others.some((peer) => {
+        const p = this.readAttachment(peer);
+        return p.clientId === att.clientId && p.userId === att.userId;
+      })
+    ) {
+      return;
+    }
+    this.relayAwareness(ws, att.syncGroups, {
+      kind: "gone",
+      channel: "",
+      clientId: "",
+      userId: att.userId,
+      connectionId: att.clientId,
+      payload: new Uint8Array(0),
+      timestampMs: Date.now(),
+    });
   }
 
   /**
@@ -308,37 +329,18 @@ export class WorkspaceFanout implements FanoutTarget {
     }
 
     if (msg.type === "awareness") {
-      // Relay immediately to all other sockets in this Fan-out DO sharing any sync group.
-      const senderGroups = new Set(att.syncGroups);
-      const payloadU8 =
-        msg.frame.payload instanceof Uint8Array
-          ? msg.frame.payload
-          : new Uint8Array(msg.frame.payload);
-      let cachedBin: Uint8Array | null = null;
-      let cachedJson: string | null = null;
-
-      for (const peer of this.allSockets()) {
-        if (peer === ws) continue;
-        const peerAtt = this.readAttachment(peer);
-        if (
-          senderGroups.size === 0 ||
-          peerAtt.syncGroups.some((g) => senderGroups.has(g))
-        ) {
-          if (peerAtt.binary) {
-            cachedBin ??= encodeWire({
-              type: "awareness",
-              frame: { ...msg.frame, payload: payloadU8 },
-            });
-            peer.send(cachedBin);
-          } else {
-            cachedJson ??= JSON.stringify({
-              type: "awareness",
-              frame: { ...msg.frame, payload: Array.from(payloadU8) },
-            });
-            peer.send(cachedJson);
-          }
-        }
-      }
+      // Only the server reports a closed connection.
+      if (msg.frame.kind === "gone") return;
+      this.relayAwareness(ws, att.syncGroups, {
+        ...msg.frame,
+        payload:
+          msg.frame.payload instanceof Uint8Array
+            ? msg.frame.payload
+            : new Uint8Array(msg.frame.payload),
+        // Who a frame is from comes from the socket, not from what the client wrote in it.
+        userId: att.userId,
+        connectionId: att.clientId,
+      });
       return;
     }
 
@@ -728,6 +730,39 @@ export class WorkspaceFanout implements FanoutTarget {
     if (this._hotRowEngine && batch.events.length > 0) {
       await this._hotRowEngine.applyServerBatch(batch);
       this._hotRowMirrorWarm = true;
+    }
+  }
+
+  /** Relay immediately to every other socket that shares a sync group with the sender. */
+  private relayAwareness(
+    sender: HibernatableWebSocket,
+    senderGroupList: string[],
+    frame: AwarenessFrame,
+  ): void {
+    const senderGroups = new Set(senderGroupList);
+    let cachedBin: Uint8Array | null = null;
+    let cachedJson: string | null = null;
+
+    for (const peer of this.allSockets()) {
+      if (peer === sender) continue;
+      const peerAtt = this.readAttachment(peer);
+      if (senderGroups.size > 0 && !peerAtt.syncGroups.some((g) => senderGroups.has(g))) {
+        continue;
+      }
+      try {
+        if (peerAtt.binary) {
+          cachedBin ??= encodeWire({ type: "awareness", frame });
+          peer.send(cachedBin);
+        } else {
+          cachedJson ??= JSON.stringify({
+            type: "awareness",
+            frame: { ...frame, payload: Array.from(frame.payload) },
+          });
+          peer.send(cachedJson);
+        }
+      } catch {
+        // A peer that is closing at the same moment must not stop the others hearing.
+      }
     }
   }
 

@@ -46,7 +46,7 @@ import { createBrowserSyncbase } from "@syncbase/client";
 import {
   SyncbaseDevTools,
   SyncbaseProvider,
-  useAwareness,
+  useYjsAwareness,
   useCollection,
   useCrdt,
   useModel,
@@ -88,7 +88,7 @@ import {
   moveIssueStatus,
 } from "../shared/models.ts";
 import { convertLegacyDescription } from "../shared/rich-text.ts";
-import { RichTextEditor } from "./RichText.tsx";
+import { RichTextEditor, useEditingPeers } from "./RichText.tsx";
 import { APP_BASE, type Layout, type ViewScope, useLinearRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
@@ -898,7 +898,7 @@ function IssueDetailBody({
             ))}
           </div>
 
-          <CollaborativeDescription issue={issue} />
+          <CollaborativeDescription issue={issue} user={users.find((u) => u.id === currentUserId)} />
 
           <Suspense fallback={<div {...stylex.props(s.muted)}>Loading activity…</div>}>
             <Activity issue={issue} currentUserId={currentUserId} />
@@ -909,28 +909,31 @@ function IssueDetailBody({
   );
 }
 
-function CollaborativeDescription({ issue }: { issue: Issue }) {
-  const store = useSyncbase();
+function CollaborativeDescription({ issue, user }: { issue: Issue; user: User | undefined }) {
   const { doc, version } = useCrdt<Y.Doc>(issue, "description");
-  const { peers, setAwareness } = useAwareness(`linear-doc:${issue.id}`);
+  // Cursors and selections are shared on an awareness channel per issue.
+  const awareness = useYjsAwareness(`linear-doc:${issue.id}`, doc);
   // `version` changes when the field's state arrives, which can be after the first render.
   useEffect(() => convertLegacyDescription(doc), [doc, version]);
-  const others = peers.filter((p) => p.clientId !== store.clientId);
+  const editing = useEditingPeers(awareness);
 
   return (
     <section {...stylex.props(s.description)}>
-      <RichTextEditor
-        doc={doc}
-        label="Description"
-        placeholder="Add description…"
-        onLocalEdit={() => setAwareness(new TextEncoder().encode(JSON.stringify({ editing: true })))}
-      />
-      {others.length > 0 && (
+      {awareness && (
+        <RichTextEditor
+          doc={doc}
+          awareness={awareness}
+          user={{ name: user?.name ?? "Someone", color: user?.color ?? "#6366f1" }}
+          label="Description"
+          placeholder="Add description…"
+        />
+      )}
+      {editing.length > 0 && (
         <div {...stylex.props(s.presence)}>
-          {others.map((p) => (
-            <Avatar key={p.clientId} name={p.userId} size={16} tint="#4cb782" />
+          {editing.map((userId) => (
+            <Avatar key={userId} name={userId} size={16} tint="#4cb782" />
           ))}
-          <span>{others.map((p) => p.userId).join(", ")} editing</span>
+          <span>{editing.join(", ")} editing</span>
         </div>
       )}
     </section>

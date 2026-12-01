@@ -200,12 +200,27 @@ export interface AffectedRow {
   deleted: boolean;
 }
 
+/**
+ * Ephemeral presence on a channel (cursors, selections, "agent is reading file X").
+ * Relayed by the server to the other clients, never stored.
+ *
+ * - `state` (the default): `payload` is the sender's current state on `channel`.
+ *   An empty payload means the sender has left the channel.
+ * - `query`: the sender has just started watching `channel`; clients with state on it send it again.
+ * - `gone`: sent by the server when a connection closes. Every state that arrived
+ *   through `connectionId` is dropped, on every channel.
+ */
 export interface AwarenessFrame {
   channel: string;
+  /** The sending store. Several stores (tabs) can share one connection. */
   clientId: string;
+  /** Set by the server from the authenticated connection, not by the sender. */
   userId: string;
   payload: Uint8Array;
   timestampMs: number;
+  kind?: "state" | "query" | "gone";
+  /** Set by the server: the connection the frame came through. Absent between tabs of one browser. */
+  connectionId?: string;
 }
 
 /**

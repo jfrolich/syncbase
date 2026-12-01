@@ -3,6 +3,7 @@ import { getSchema } from "@tiptap/react";
 import { StarterKit } from "@tiptap/starter-kit";
 import { yXmlFragmentToProseMirrorRootNode } from "@tiptap/y-tiptap";
 import * as Y from "yjs";
+import { InMemorySyncHub, SyncedStore, createYjsAwareness } from "@syncbase/client";
 import { DESCRIPTION_FRAGMENT, convertLegacyDescription, writeRichText } from "../src/shared/rich-text.ts";
 
 const schema = getSchema([StarterKit.configure({ undoRedo: false, link: false, trailingNode: false })]);
@@ -52,5 +53,41 @@ describe("Linear rich-text descriptions", () => {
     // Opening it again changes nothing.
     convertLegacyDescription(alice);
     expect(editorView(alice)).toEqual(["heading:Plan", "paragraph:Ship it."]);
+  });
+
+  test("a cursor shared over a syncbase awareness channel points at the same text for the other user", async () => {
+    const hub = new InMemorySyncHub({
+      submitMutations: async () => ({ events: [], rejected: [], headSeq: 0 }),
+      fetchBootstrap: async () => ({ rows: [], headSeq: 0 }),
+      fetchPartial: async () => ({ rows: [], firstSeq: 0 }),
+      fetchDelta: async () => ({ events: [], rejected: [], headSeq: 0 }),
+    });
+    const open = async (userId: string) => {
+      const store = new SyncedStore({ models: [], transport: hub.createTransport(), userId });
+      await store.connect();
+      return store;
+    };
+    const [alice, bob] = [await open("alice"), await open("bob")];
+    const docA = new Y.Doc();
+    const docB = new Y.Doc();
+    writeRichText(docA.getXmlFragment(DESCRIPTION_FRAGMENT), "Hello world");
+    Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
+    const awA = createYjsAwareness(alice, "doc:1", docA, { throttleMs: 0 });
+    const awB = createYjsAwareness(bob, "doc:1", docB, { throttleMs: 0 });
+
+    // Alice's caret sits after "Hello" (a Yjs relative position, as the editor publishes it).
+    const textA = (docA.getXmlFragment(DESCRIPTION_FRAGMENT).get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    const at = Y.createRelativePositionFromTypeIndex(textA, 5);
+    awA.setLocalState({ user: { name: "Alice", color: "#5e6ad2" }, cursor: { anchor: at, head: at } });
+
+    // Bob types at the start before looking: the position still points after "Hello".
+    const textB = (docB.getXmlFragment(DESCRIPTION_FRAGMENT).get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    textB.insert(0, ">> ");
+    const remote = awB.getStates().get(docA.clientID) as { user: { name: string }; cursor: { head: unknown } };
+    expect(remote.user.name).toBe("Alice");
+    const head = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(remote.cursor.head), docB);
+    expect(head?.index).toBe(8);
+    expect(textB.toString().slice(0, head!.index)).toBe(">> Hello");
+    expect(awB.userIdOf(docA.clientID)).toBe("alice");
   });
 });

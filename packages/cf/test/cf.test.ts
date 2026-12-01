@@ -208,6 +208,57 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     expect(binBody.rows.map((r) => r.key.id)).toEqual(["t2"]);
   });
 
+  test("Fan-out DO says who an awareness frame is from and reports closed connections", async () => {
+    const fanout = new WorkspaceFanout(
+      { storage: { sql: createBunSqliteStorage() } },
+      { commitBatch: async () => ({ events: [], rejected: [], headSeq: 0 }) },
+    );
+    const accept = (clientId: string, userId: string, syncGroups: string[]) => {
+      const ws = new MockHibernatableSocket();
+      fanout.acceptClient(ws, { clientId, userId, syncGroups, subscriptions: [] });
+      return ws;
+    };
+    const frames = (ws: MockHibernatableSocket) =>
+      ws.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === "awareness").map((m) => m.frame);
+    const wsAlice = accept("conn-alice", "alice", ["team:eng"]);
+    const wsBob = accept("conn-bob", "bob", ["team:eng"]);
+    const wsCarol = accept("conn-carol", "carol", ["team:design"]);
+
+    // Alice's browser has two tabs on one connection; one of them claims to be Bob.
+    await fanout.onWebSocketMessage(
+      wsAlice,
+      JSON.stringify({
+        type: "awareness",
+        frame: { channel: "doc:1", clientId: "tab-1", userId: "bob", connectionId: "conn-bob", payload: [1], timestampMs: 1 },
+      }),
+    );
+    expect(frames(wsBob)).toEqual([
+      { channel: "doc:1", clientId: "tab-1", userId: "alice", connectionId: "conn-alice", payload: [1], timestampMs: 1 },
+    ]);
+
+    // A query is relayed like a state; a client's own "gone" is not.
+    await fanout.onWebSocketMessage(
+      wsAlice,
+      JSON.stringify({ type: "awareness", frame: { kind: "query", channel: "doc:1", clientId: "tab-2", userId: "alice", payload: [], timestampMs: 2 } }),
+    );
+    await fanout.onWebSocketMessage(
+      wsAlice,
+      JSON.stringify({ type: "awareness", frame: { kind: "gone", channel: "", clientId: "", userId: "bob", connectionId: "conn-bob", payload: [], timestampMs: 3 } }),
+    );
+    expect(frames(wsBob).map((f) => f.kind ?? "state")).toEqual(["state", "query"]);
+    expect(frames(wsAlice)).toEqual([]);
+
+    // A client that reconnected before its old socket closed is not reported gone.
+    const wsAliceAgain = accept("conn-alice", "alice", ["team:eng"]);
+    fanout.onWebSocketClose(wsAlice);
+    expect(frames(wsBob).length).toBe(2);
+
+    fanout.onWebSocketClose(wsAliceAgain);
+    expect(frames(wsBob).at(-1)).toMatchObject({ kind: "gone", userId: "alice", connectionId: "conn-alice" });
+    // Only sockets that could have seen the client hear that it left.
+    expect(frames(wsCarol)).toEqual([]);
+  });
+
   test("Fan-out DO filters by sync group + subscription hash, relays awareness, and adaptively batches writes", async () => {
     const r2 = new MemoryR2Bucket();
     const doState: DurableObjectStateLike = { storage: { sql: createBunSqliteStorage() } };

@@ -770,11 +770,29 @@ export class InMemorySyncHub {
     }
   }
 
+  /** Relays like the server does: it sets who the frame is from, and never accepts a client's `gone`. */
   _broadcastAwareness(sender: InMemorySyncTransport, frame: AwarenessFrame): void {
+    if (frame.kind === "gone") return;
+    const stamped = { ...frame, userId: sender._userId, connectionId: sender._connectionId };
     for (const client of this._clients) {
       if (client !== sender) {
-        client._deliverAwareness(frame);
+        client._deliverAwareness(stamped);
       }
+    }
+  }
+
+  _connectionClosed(closed: InMemorySyncTransport): void {
+    const gone: AwarenessFrame = {
+      kind: "gone",
+      channel: "",
+      clientId: "",
+      userId: closed._userId,
+      connectionId: closed._connectionId,
+      payload: new Uint8Array(0),
+      timestampMs: Date.now(),
+    };
+    for (const client of this._clients) {
+      if (client !== closed) client._deliverAwareness(gone);
     }
   }
 
@@ -787,7 +805,10 @@ export class InMemorySyncTransport implements SyncTransport {
   private readonly _hub: InMemorySyncHub;
   private readonly _backend: InMemoryServerBackend;
   private _connected = false;
-  private _userId = "";
+  /** @internal */
+  _userId = "";
+  /** @internal One id per connection, as the server assigns. */
+  _connectionId = "";
   private _syncGroups: string[] = [];
   private readonly _batchListeners = new Set<(batch: ServerBatch) => void>();
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
@@ -808,6 +829,7 @@ export class InMemorySyncTransport implements SyncTransport {
     subscriptions: number[];
   }): Promise<void> {
     this._userId = params.userId;
+    this._connectionId = params.clientId;
     this._syncGroups = [...params.syncGroups];
     this._connected = true;
     for (const l of this._connListeners) l("connected");
@@ -818,6 +840,7 @@ export class InMemorySyncTransport implements SyncTransport {
   }
 
   disconnect(): void {
+    if (this._connected) this._hub._connectionClosed(this);
     this._connected = false;
     for (const l of this._connListeners) l("disconnected");
   }

@@ -105,6 +105,8 @@ export interface StoreDiagnostics {
   hydratedModels: Record<string, number>;
 }
 
+const EMPTY_PAYLOAD = new Uint8Array(0);
+
 /**
  * Central client store owning the model object pool, optimistic overlay engine,
  * partial-load / Suspense coordination, FNV-1a subscription refcounting,
@@ -139,6 +141,11 @@ export class SyncedStore {
   }> = [];
   private _partialBatchScheduled = false;
   private readonly _awareness = new Map<string, Signal<Map<string, AwarenessFrame>>>();
+  /** This client's own state per channel, kept so it can be sent again (query, reconnect). */
+  private readonly _awarenessLocal = new Map<string, Uint8Array>();
+  /** Channels this client reads; peers are asked for their state once per connection. */
+  private readonly _awarenessWatched = new Set<string>();
+  private _awarenessPaused = false;
   private readonly _connectionState = signal<ConnectionState>("disconnected");
   private readonly _pendingCount = signal<number>(0);
   private readonly _persistenceBackend = signal<string>("memory");
@@ -259,7 +266,12 @@ export class SyncedStore {
     if (this._transport.onConnectionState) {
       this._unsubTransport.push(
         this._transport.onConnectionState((st) =>
-          runInTransition(() => this._connectionState.set(st)),
+          runInTransition(() => {
+            const was = this._connectionState.peek();
+            this._connectionState.set(st);
+            if (st === "connected" && was !== "connected") this.announceAwareness();
+            if (st !== "connected" && was === "connected") this.dropRemoteAwareness();
+          }),
         ),
       );
     }
@@ -383,6 +395,7 @@ export class SyncedStore {
         subscriptions: this.engine.loadedSubscriptionHashes(),
         schemaVersion: this.schemaVersion,
       });
+      if (!this._transport.onConnectionState) this.announceAwareness();
 
       const pending = this.engine.pendingMutations();
       if (pending.length > 0) {
@@ -500,6 +513,8 @@ export class SyncedStore {
   private async resyncAfterReconnect(): Promise<void> {
     if (!this._transport) return;
     try {
+      // Transports that report connection state announce from there.
+      if (!this._transport.onConnectionState) this.announceAwareness();
       await this.catchUpDeltasOrRebootstrap();
       const pending = this.engine.pendingMutations();
       if (pending.length > 0) {
@@ -892,6 +907,12 @@ export class SyncedStore {
   }
 
   disconnect(): void {
+    // Tell peers now: tabs that share this browser's connection do not see it close.
+    if (!this._awarenessPaused) {
+      for (const channel of this._awarenessLocal.keys()) {
+        this._transport?.sendAwareness(this.awarenessFrame(channel, EMPTY_PAYLOAD));
+      }
+    }
     this._transport?.disconnect();
   }
 
@@ -1168,22 +1189,53 @@ export class SyncedStore {
     }
   }
 
-  /** Publish an ephemeral awareness update (e.g. rich-text cursor / selection). */
-  setAwareness(channel: string, payload: Uint8Array): void {
-    const frame: AwarenessFrame = {
-      channel,
-      clientId: this.clientId,
-      userId: this.userId,
-      payload,
-      timestampMs: Date.now(),
-    };
+  /**
+   * Publish this client's ephemeral state on a channel (e.g. a rich-text cursor), replacing
+   * the previous one. `null` (or an empty payload) leaves the channel.
+   *
+   * The state is sent again when a peer starts watching the channel and after a reconnect,
+   * and peers drop it when this client leaves, closes the page or loses its connection.
+   */
+  setAwareness(channel: string, payload: Uint8Array | null): void {
+    const state = payload ?? EMPTY_PAYLOAD;
+    if (state.byteLength === 0) {
+      if (!this._awarenessLocal.delete(channel)) return;
+    } else {
+      this._awarenessLocal.set(channel, state);
+    }
+    const frame = this.awarenessFrame(channel, state);
     this.handleIncomingAwareness(frame);
-    this._transport?.sendAwareness(frame);
+    if (!this._awarenessPaused) this._transport?.sendAwareness(frame);
   }
 
-  /** Reactive map of active peers' awareness frames on a channel (e.g. `doc:<id>`). */
+  /**
+   * Reactive map of the clients that currently have state on a channel (e.g. `doc:<id>`),
+   * by client id, this client included. Reading a channel starts watching it.
+   */
   awareness(channel: string): Map<string, AwarenessFrame> {
+    if (!this._awarenessWatched.has(channel)) {
+      this._awarenessWatched.add(channel);
+      this._transport?.sendAwareness(this.awarenessFrame(channel, EMPTY_PAYLOAD, "query"));
+    }
     return this.ensureAwarenessSignal(channel).get();
+  }
+
+  /**
+   * Hide this client from its peers without forgetting its state, e.g. while the page is
+   * hidden for good (`pagehide`). `resumeAwareness()` shows it again.
+   */
+  pauseAwareness(): void {
+    if (this._awarenessPaused) return;
+    this._awarenessPaused = true;
+    for (const channel of this._awarenessLocal.keys()) {
+      this._transport?.sendAwareness(this.awarenessFrame(channel, EMPTY_PAYLOAD));
+    }
+  }
+
+  resumeAwareness(): void {
+    if (!this._awarenessPaused) return;
+    this._awarenessPaused = false;
+    this.announceAwareness();
   }
 
   private hasSequenceGap(srvBatch: ServerBatch): boolean {
@@ -1596,9 +1648,78 @@ export class SyncedStore {
     return sig;
   }
 
+  private awarenessFrame(
+    channel: string,
+    payload: Uint8Array,
+    kind?: AwarenessFrame["kind"],
+  ): AwarenessFrame {
+    const frame: AwarenessFrame = {
+      channel,
+      clientId: this.clientId,
+      userId: this.userId,
+      payload,
+      timestampMs: Date.now(),
+    };
+    if (kind) frame.kind = kind;
+    return frame;
+  }
+
+  /** A new connection knows nothing about us: send our states, and ask for the peers'. */
+  private announceAwareness(): void {
+    if (!this._transport) return;
+    for (const channel of this._awarenessWatched) {
+      this._transport.sendAwareness(this.awarenessFrame(channel, EMPTY_PAYLOAD, "query"));
+    }
+    if (this._awarenessPaused) return;
+    for (const [channel, payload] of this._awarenessLocal) {
+      this._transport.sendAwareness(this.awarenessFrame(channel, payload));
+    }
+  }
+
+  /** Remove peers' states that match `gone`. A channel's signal only changes if something was removed. */
+  private removeAwareness(gone: (frame: AwarenessFrame) => boolean): void {
+    for (const sig of this._awareness.values()) {
+      const current = sig.peek();
+      let next: Map<string, AwarenessFrame> | null = null;
+      for (const [clientId, frame] of current) {
+        if (clientId === this.clientId || !gone(frame)) continue;
+        next ??= new Map(current);
+        next.delete(clientId);
+      }
+      if (next) sig.set(next);
+    }
+  }
+
+  /** Without a connection we would not hear peers leave. Tabs of this browser are not affected. */
+  private dropRemoteAwareness(): void {
+    this.removeAwareness((frame) => frame.connectionId !== undefined);
+  }
+
   private handleIncomingAwareness(frame: AwarenessFrame): void {
+    if (frame.kind === "gone") {
+      if (!frame.connectionId) return;
+      this.removeAwareness(
+        (f) => f.connectionId === frame.connectionId && f.userId === frame.userId,
+      );
+      return;
+    }
+    if (frame.kind === "query") {
+      const mine = this._awarenessLocal.get(frame.channel);
+      if (mine && frame.clientId !== this.clientId && !this._awarenessPaused) {
+        this._transport?.sendAwareness(this.awarenessFrame(frame.channel, mine));
+      }
+      return;
+    }
     const sig = this.ensureAwarenessSignal(frame.channel);
-    const next = new Map(sig.peek());
+    const current = sig.peek();
+    if (frame.payload.byteLength === 0) {
+      if (!current.has(frame.clientId)) return;
+      const next = new Map(current);
+      next.delete(frame.clientId);
+      sig.set(next);
+      return;
+    }
+    const next = new Map(current);
     next.set(frame.clientId, frame);
     sig.set(next);
   }

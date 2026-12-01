@@ -77,6 +77,27 @@
   border: 0;
   border-top: 1px solid var(--rt-border);
 }
+/* Remote cursors (Tiptap CollaborationCaret): a thin caret in the user's colour with a name tag. */
+.sb-rich-text .collaboration-carets__caret {
+  position: relative;
+  margin-inline: -1px;
+  border-inline: 1px solid;
+  pointer-events: none;
+  word-break: normal;
+}
+.sb-rich-text .collaboration-carets__label {
+  position: absolute;
+  top: -1.45em;
+  left: -1px;
+  padding: 1px 5px;
+  border-radius: 4px 4px 4px 0;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  user-select: none;
+}
 /* Placeholder: Tiptap marks the empty first node and passes the text in an attribute. */
 .sb-rich-text p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);

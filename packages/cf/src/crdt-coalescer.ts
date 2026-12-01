@@ -332,6 +332,26 @@ export class DocumentCrdtRoom {
 
   async onWebSocketClose(ws: HibernatableWebSocket): Promise<void> {
     this._sockets.delete(ws);
+    const att = this.readAttachment(ws);
+    const stillHere = this.allSockets().some((peer) => {
+      if (peer === ws) return false;
+      const p = this.readAttachment(peer);
+      return p.clientId === att.clientId && p.userId === att.userId;
+    });
+    if (att.clientId && !stillHere) {
+      this.relayToPeers(ws, att.syncGroups, {
+        type: "awareness",
+        frame: {
+          kind: "gone",
+          channel: "",
+          clientId: "",
+          userId: att.userId,
+          connectionId: att.clientId,
+          payload: new Uint8Array(0),
+          timestampMs: Date.now(),
+        },
+      });
+    }
     if (this.allSockets().length === 0) {
       await this._coalescer.flushAll();
     }
@@ -365,13 +385,16 @@ export class DocumentCrdtRoom {
     }
 
     if (msg.type === "awareness") {
+      // Only the server reports a closed connection.
+      if (msg.frame.kind === "gone") return;
       const payloadU8 =
         msg.frame.payload instanceof Uint8Array
           ? msg.frame.payload
           : new Uint8Array(msg.frame.payload);
       this.relayToPeers(ws, att.syncGroups, {
         type: "awareness",
-        frame: { ...msg.frame, payload: payloadU8 },
+        // Who a frame is from comes from the socket, not from what the client wrote in it.
+        frame: { ...msg.frame, payload: payloadU8, userId: att.userId, connectionId: att.clientId },
       });
       return;
     }

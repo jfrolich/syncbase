@@ -410,6 +410,11 @@ export class RoomFanoutDO {
       for (const ws of this.ctx.getWebSockets()) ws.close(4410, "room expired");
       return new Response("ok");
     }
+    if (url.pathname === "/drop-sockets" && request.method === "POST") {
+      // Test hook (the Worker only routes here with TEST_HOOKS set): 1012 is "service restart".
+      for (const ws of this.ctx.getWebSockets()) ws.close(1012, "dropped for a test");
+      return new Response("ok");
+    }
     if (url.pathname === "/stats") {
       return Response.json({
         sockets: this.ctx.getWebSockets().length,
