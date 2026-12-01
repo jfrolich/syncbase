@@ -7,12 +7,19 @@
 //   2. `PartitionedRowMoves`: `PartitionedWorkspaceSequencer` cross-shard row
 //      migration (`moveRowPartition`: copy-to-dst then tombstone-on-src) +
 //      per-partition vector-clock (`partitionSeqs`) client catch-up & reconnect.
+//   3. `SingleOwnerFencing` (RFC 0002): per-node leases + `own.json` CAS
+//      takeover, pipelined epoch WAL with an output gate, seal at first gap,
+//      manifest epoch fencing, consolidation into segments + forever packs,
+//      leveled compaction, zombie owners and crashes mid-takeover.
 //
 // Run:
 //   bunx @informalsystems/quint typecheck specs/syncbase.qnt
-//   bunx @informalsystems/quint test specs/syncbase.qnt
+//   bunx @informalsystems/quint test specs/syncbase.qnt --main=SequencerCompactor
+//   bunx @informalsystems/quint test specs/syncbase.qnt --main=PartitionedRowMoves
+//   bunx @informalsystems/quint test specs/syncbase.qnt --main=SingleOwnerFencing
 //   bunx @informalsystems/quint run specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=2000 --max-steps=25
 //   bunx @informalsystems/quint run specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=2000 --max-steps=25
+//   bunx @informalsystems/quint run specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=300000 --max-steps=80
 
 // ============================================================================
 // Module 1: L0 Flush + WAL Trim + Compactor CAS + readDelta / Bootstrap
@@ -675,4 +682,763 @@ module PartitionedRowMoves {
       .then(clientCatchupShard("p1"))
       .then(clientCatchupShard("p2"))
       .expect(allInvariants and clientView.get("r1").value == 42 and not(clientView.get("r1").deleted))
+}
+
+// ============================================================================
+// Module 3: Single-Owner Fencing over a Conditional-Write Object Store (RFC 0002)
+// ============================================================================
+//
+// Mirrors `crates/syncbase-core/src/epoch_wal.rs`. Every action is one
+// object-store request (or one request plus local bookkeeping), so the
+// simulator interleaves nodes between any two requests. That interleaving is
+// the model of an arbitrary pause: a node that is not scheduled for a while is
+// a GC-paused or partitioned owner, and when it runs again it acts on what it
+// remembers (a zombie). Nothing in the protocol reads a clock; lease expiry is
+// a flag that may flip at any time and only gates who may *try* to take over.
+//
+// A conditional write is modelled as an atomic check-and-write, which is what
+// `If-Match` / `If-None-Match: *` give. A retry loop around a lost race (the
+// sealer whose gap was filled, the manifest swap that lost to a consolidation)
+// is modelled by its final, successful round.
+module SingleOwnerFencing {
+  type Node = str
+  type Row = str
+
+  // `writer` and `epoch` make events of different owners distinguishable even
+  // when they carry the same seq, row and value.
+  type Event = { seq: int, row: Row, value: int, writer: Node, epoch: int }
+
+  // One object under `wal/e<epoch>/<slot>.sbwal`: a batch, or a 0-byte seal.
+  type WalObj = { seal: bool, events: List[Event] }
+
+  type RowVal = { value: int, seq: int }
+
+  // `manifest.json` v2. `levels` stands for the immutable `manifests/<id>.json`
+  // listing the compacted L1+ segments.
+  type Manifest = { epoch: int, flushedSeq: int, l0: Set[int], levels: Set[int] }
+
+  // Everything in the shared object store.
+  type Store = {
+    own: { nodeId: Node, epoch: int },   // own.json ("" = released / never owned)
+    wal: (int, int) -> WalObj,           // (epoch, slot) -> object
+    walFloor: int -> int,                // epoch -> highest `trim-<n>` marker
+    manifest: Manifest,
+    manifestVersion: int,                // etag of manifest.json
+    segments: int -> (Row -> RowVal),
+    nextSegId: int,
+    packs: (int, int) -> List[Event],    // (lastSeq, firstSeq) -> events, kept forever
+  }
+
+  type PendingBatch = { num: int, ev: Event, uploaded: bool }
+
+  type Staged = { active: bool, segId: int, flushedSeq: int, throughBatch: int }
+
+  // What one node process remembers. Lost on crash.
+  type NodeState = {
+    phase: str,               // "idle" | "sealing" | "carried" | "owner"
+    epoch: int,               // epoch claimed in own.json
+    scanEpoch: int,           // next older epoch to seal while "sealing"
+    readFlushed: int,         // manifest.flushedSeq as read when claiming (may go stale)
+    recovered: List[Event],   // events collected below the seals
+    headSeq: int,             // last seq assigned
+    nextBatch: int,
+    ackedBatch: int,          // output gate: every batch <= this was acknowledged
+    pending: Set[PendingBatch],
+    unflushed: List[Event],   // acknowledged or recovered, above manifest.flushedSeq
+    seenVersion: int,         // manifest etag this owner last read or wrote
+    staged: Staged,           // consolidation uploaded, manifest swap pending
+    trimThrough: int,         // WAL slots to trim after a committed consolidation
+  }
+
+  // Ghost state: the one committed history and what was acknowledged.
+  type Ghost = {
+    committed: List[Event],   // index i holds seq i + 1
+    ackedSeq: int,            // every seq <= this was acknowledged to a client
+    splitBrain: bool,         // two different events were committed at one seq, or a seq was skipped
+  }
+
+  pure val NODES: Set[Node] = Set("n1", "n2", "n3")
+  pure val ROWS: Set[Row] = Set("r1", "r2")
+  pure val MAX_SEQ: int = 5
+  pure val MAX_EPOCH: int = 5
+  pure val MAX_PIPELINE: int = 3
+  // A carry-over batch plus one batch per seq, plus room for a seal.
+  pure val MAX_SLOT: int = 7
+
+  pure def maxInt(a: int, b: int): int = if (a >= b) a else b
+
+  pure val noStaged: Staged = { active: false, segId: 0, flushedSeq: 0, throughBatch: 0 }
+
+  pure val idleNode: NodeState = {
+    phase: "idle", epoch: 0, scanEpoch: 0, readFlushed: 0, recovered: List(),
+    headSeq: 0, nextBatch: 1, ackedBatch: 0, pending: Set(), unflushed: List(),
+    seenVersion: 0, staged: noStaged, trimThrough: 0,
+  }
+
+  // --- WAL reading -----------------------------------------------------------
+
+  pure def hasBatch(w: (int, int) -> WalObj, e: int, s: int): bool =
+    (e, s).in(w.keys()) and not(w.get((e, s)).seal)
+
+  // First slot after the trim floor that holds no batch (it is empty or a seal).
+  pure def firstGap(w: (int, int) -> WalObj, floor: int, e: int): int =
+    (floor + 1).to(MAX_SLOT + 1).fold(MAX_SLOT + 1, (m, g) =>
+      if (not(hasBatch(w, e, g)) and g < m) g else m
+    )
+
+  // Events of the contiguous batches before the first gap. A batch uploaded
+  // past the gap (pipelined, never acknowledged) is not read.
+  pure def prefixEvents(w: (int, int) -> WalObj, floor: int, e: int): List[Event] =
+    range(floor + 1, firstGap(w, floor, e)).foldl(List(), (acc, s) =>
+      acc.concat(w.get((e, s)).events)
+    )
+
+  pure def lastSeqOf(evs: List[Event], base: int): int =
+    if (evs.length() == 0) base else evs[evs.length() - 1].seq
+
+  // Append the events of `evs` above what `acc` already holds (a later epoch
+  // starts with a copy of what its takeover recovered).
+  pure def appendNew(acc: List[Event], evs: List[Event], base: int): List[Event] =
+    evs.foldl(acc, (a, ev) => if (ev.seq > lastSeqOf(a, base)) a.append(ev) else a)
+
+  // What a takeover starting now would recover: the unflushed events below the
+  // first gap of every epoch from `manifest.epoch` on.
+  pure def hotTail(s: Store): List[Event] =
+    range(s.manifest.epoch, MAX_EPOCH + 1).foldl(List(), (acc, e) =>
+      appendNew(acc, prefixEvents(s.wal, s.walFloor.get(e), e), s.manifest.flushedSeq)
+    )
+
+  // What a catching-up client reads from `packs/` alone with cursor `cursor`:
+  // packs in key order (lastSeq, then firstSeq), already seen seqs skipped.
+  pure def packsReplay(packs: (int, int) -> List[Event], cursor: int): List[Event] =
+    range(1, MAX_SEQ + 1).foldl(List(), (acc, last) =>
+      range(1, MAX_SEQ + 1).foldl(acc, (a, first) =>
+        if ((last, first).in(packs.keys()) and last > cursor)
+          appendNew(a, packs.get((last, first)), cursor)
+        else a
+      )
+    )
+
+  pure def contiguousFrom(evs: List[Event], base: int): bool =
+    evs.indices().forall(i => evs[i].seq == base + 1 + i)
+
+  pure def isPrefix(a: List[Event], b: List[Event]): bool =
+    a.length() <= b.length() and a.indices().forall(i => a[i] == b[i])
+
+  // --- Row state -------------------------------------------------------------
+
+  pure def applyEvents(rows: Row -> RowVal, evs: List[Event]): Row -> RowVal =
+    evs.foldl(rows, (r, ev) => r.put(ev.row, { value: ev.value, seq: ev.seq }))
+
+  pure def mergeRows(a: Row -> RowVal, b: Row -> RowVal): Row -> RowVal =
+    a.keys().union(b.keys()).mapBy(k =>
+      if (k.in(a.keys()) and k.in(b.keys()))
+        (if (b.get(k).seq > a.get(k).seq) b.get(k) else a.get(k))
+      else if (k.in(a.keys())) a.get(k)
+      else b.get(k)
+    )
+
+  pure def foldSegs(segments: int -> (Row -> RowVal), ids: Set[int]): Row -> RowVal =
+    ids.fold(Map(), (acc, id) => mergeRows(acc, segments.get(id)))
+
+  // --- Ghost bookkeeping -----------------------------------------------------
+
+  // Record `evs` as committed. A different event at an existing seq, or a
+  // skipped seq, is a split brain.
+  pure def adopt(g: Ghost, evs: List[Event]): Ghost =
+    evs.foldl(g, (st, ev) =>
+      if (ev.seq <= st.committed.length())
+        { ...st, splitBrain: st.splitBrain or st.committed[ev.seq - 1] != ev }
+      else if (ev.seq == st.committed.length() + 1)
+        { ...st, committed: st.committed.append(ev) }
+      else
+        { ...st, splitBrain: true }
+    )
+
+  var store: Store
+  var nodes: Node -> NodeState
+  // The process exists. A dead node does nothing until it restarts with empty memory.
+  var nodeAlive: Node -> bool
+  // `nodes/<id>.json` is past its expiry: the node died, or is alive but
+  // paused or cut off (then it may still act as owner: a zombie).
+  var nodeLeaseExpired: Node -> bool
+  var ghost: Ghost
+
+  action init = all {
+    store' = {
+      own: { nodeId: "", epoch: 0 },
+      wal: Map(),
+      walFloor: 0.to(MAX_EPOCH).mapBy(_ => 0),
+      manifest: { epoch: 0, flushedSeq: 0, l0: Set(), levels: Set() },
+      manifestVersion: 0,
+      segments: Map(),
+      nextSegId: 1,
+      packs: Map(),
+    },
+    nodes' = NODES.mapBy(_ => idleNode),
+    nodeAlive' = NODES.mapBy(_ => true),
+    nodeLeaseExpired' = NODES.mapBy(_ => false),
+    ghost' = { committed: List(), ackedSeq: 0, splitBrain: false },
+  }
+
+  // --- Node lifecycle and leases --------------------------------------------
+
+  action crash(n: Node): bool = all {
+    nodeAlive.get(n),
+    nodeAlive' = nodeAlive.set(n, false),
+    nodes' = nodes.set(n, idleNode),
+    store' = store,
+    nodeLeaseExpired' = nodeLeaseExpired,
+    ghost' = ghost,
+  }
+
+  action restart(n: Node): bool = all {
+    not(nodeAlive.get(n)),
+    nodeAlive' = nodeAlive.set(n, true),
+    nodeLeaseExpired' = nodeLeaseExpired.set(n, false),
+    nodes' = nodes,
+    store' = store,
+    ghost' = ghost,
+  }
+
+  // Time passes without a renewal: the node is dead, paused or partitioned.
+  action expireLease(n: Node): bool = all {
+    not(nodeLeaseExpired.get(n)),
+    nodeLeaseExpired' = nodeLeaseExpired.set(n, true),
+    nodeAlive' = nodeAlive,
+    nodes' = nodes,
+    store' = store,
+    ghost' = ghost,
+  }
+
+  action renewLease(n: Node): bool = all {
+    nodeAlive.get(n),
+    nodeLeaseExpired.get(n),
+    nodeLeaseExpired' = nodeLeaseExpired.set(n, false),
+    nodeAlive' = nodeAlive,
+    nodes' = nodes,
+    store' = store,
+    ghost' = ghost,
+  }
+
+  // --- Takeover step 1: claim own.json --------------------------------------
+
+  // CAS own.json to `{ self, epoch + 1 }`. Allowed when the workspace is
+  // unowned or released, recorded under this node's own id, or its owner's
+  // node lease expired. `force` is the health hook reporting the owner dead,
+  // which may be wrong: safety must hold for any claim at any time.
+  action claimOwnership(n: Node, force: bool): bool = all {
+    nodeAlive.get(n),
+    nodes.get(n).phase == "idle",
+    store.own.epoch < MAX_EPOCH,
+    force or store.own.nodeId == "" or store.own.nodeId == n
+      or nodeLeaseExpired.get(store.own.nodeId),
+    store' = { ...store, own: { nodeId: n, epoch: store.own.epoch + 1 } },
+    nodes' = nodes.set(n, {
+      ...idleNode,
+      phase: "sealing",
+      epoch: store.own.epoch + 1,
+      // The claimer's reading of manifest.json. It may be stale by the time
+      // the seals are written; step 3 reads it again.
+      scanEpoch: maxInt(store.manifest.epoch, 1),
+      readFlushed: store.manifest.flushedSeq,
+    }),
+    nodeAlive' = nodeAlive,
+    nodeLeaseExpired' = nodeLeaseExpired,
+    ghost' = ghost,
+  }
+
+  // --- Takeover step 2: seal every epoch in manifest.epoch ..< my epoch ------
+
+  // Seal one older epoch at its first gap (create-if-absent of a 0-byte
+  // object) and read the batches before it.
+  action sealNextEpoch(n: Node): bool = {
+    val me = nodes.get(n)
+    val e = me.scanEpoch
+    val floor = store.walFloor.get(e)
+    val g = firstGap(store.wal, floor, e)
+    all {
+      nodeAlive.get(n),
+      me.phase == "sealing",
+      me.scanEpoch < me.epoch,
+      store' = {
+        ...store,
+        wal: if ((e, g).in(store.wal.keys())) store.wal
+             else store.wal.put((e, g), { seal: true, events: List() }),
+      },
+      nodes' = nodes.set(n, {
+        ...me,
+        scanEpoch: e + 1,
+        recovered: appendNew(me.recovered, prefixEvents(store.wal, floor, e), me.readFlushed),
+      }),
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  // Copy the recovered events into slot 1 of the new epoch, so they stay
+  // reachable once `manifest.epoch` moves past the epochs they came from.
+  action writeCarryOver(n: Node): bool = {
+    val me = nodes.get(n)
+    val slot = (me.epoch, 1)
+    all {
+      nodeAlive.get(n),
+      me.phase == "sealing",
+      me.scanEpoch == me.epoch,
+      if (slot.in(store.wal.keys())) all {
+        // A newer owner already sealed this epoch: fenced before serving.
+        nodes' = nodes.set(n, idleNode),
+        store' = store,
+      } else if (me.recovered.length() > 0) all {
+        store' = { ...store, wal: store.wal.put(slot, { seal: false, events: me.recovered }) },
+        nodes' = nodes.set(n, { ...me, phase: "carried", nextBatch: 2, ackedBatch: 1 }),
+      } else all {
+        store' = store,
+        nodes' = nodes.set(n, { ...me, phase: "carried" }),
+      },
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  // --- Takeover step 3: fence manifest.json ---------------------------------
+
+  // CAS `manifest.epoch` to the new epoch. From here every manifest swap of an
+  // older epoch fails. Recovered events a late consolidation of the old epoch
+  // flushed in the meantime are dropped.
+  action fenceManifest(n: Node): bool = {
+    val me = nodes.get(n)
+    val fl = store.manifest.flushedSeq
+    val hot = me.recovered.select(ev => ev.seq > fl)
+    all {
+      nodeAlive.get(n),
+      me.phase == "carried",
+      if (store.manifest.epoch > me.epoch) all {
+        nodes' = nodes.set(n, idleNode),
+        store' = store,
+        ghost' = ghost,
+      } else all {
+        store' = {
+          ...store,
+          manifest: { ...store.manifest, epoch: me.epoch },
+          manifestVersion: store.manifestVersion + 1,
+        },
+        nodes' = nodes.set(n, {
+          ...me,
+          phase: "owner",
+          unflushed: hot,
+          headSeq: lastSeqOf(hot, fl),
+          seenVersion: store.manifestVersion + 1,
+        }),
+        // Durable batches whose writer never acknowledged them become part of
+        // the history the new owner builds on.
+        ghost' = adopt(ghost, hot),
+      },
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+    }
+  }
+
+  // --- Commit: pipelined WAL appends behind an output gate -------------------
+
+  // Assign the next seq and queue the batch for upload.
+  action prepareBatch(n: Node, row: Row, v: int): bool = {
+    val me = nodes.get(n)
+    val ev: Event = { seq: me.headSeq + 1, row: row, value: v, writer: n, epoch: me.epoch }
+    all {
+      nodeAlive.get(n),
+      me.phase == "owner",
+      me.headSeq < MAX_SEQ,
+      me.nextBatch < MAX_SLOT,
+      me.pending.size() < MAX_PIPELINE,
+      nodes' = nodes.set(n, {
+        ...me,
+        headSeq: me.headSeq + 1,
+        nextBatch: me.nextBatch + 1,
+        pending: me.pending.union(Set({ num: me.nextBatch, ev: ev, uploaded: false })),
+      }),
+      store' = store,
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  // Create-if-absent PUT of any queued batch, in any order (pipelining). A
+  // taken slot is a seal: the owner is fenced and drops everything it has not
+  // acknowledged.
+  action uploadBatch(n: Node, num: int): bool = {
+    val me = nodes.get(n)
+    val slot = (me.epoch, num)
+    all {
+      nodeAlive.get(n),
+      me.phase == "owner",
+      me.pending.exists(b => b.num == num and not(b.uploaded)),
+      if (slot.in(store.wal.keys())) all {
+        nodes' = nodes.set(n, idleNode),
+        store' = store,
+      } else all {
+        store' = {
+          ...store,
+          wal: store.wal.put(slot, {
+            seal: false,
+            events: me.pending.filter(b => b.num == num).fold(List(), (acc, b) => acc.append(b.ev)),
+          }),
+        },
+        nodes' = nodes.set(n, {
+          ...me,
+          pending: me.pending.map(b => if (b.num == num) { ...b, uploaded: true } else b),
+        }),
+      },
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  // Output gate: batch k is acknowledged (response, broadcast) only once the
+  // PUTs of 1..k all succeeded.
+  action ackBatch(n: Node): bool = {
+    val me = nodes.get(n)
+    val ready = me.pending.filter(b => b.num == me.ackedBatch + 1 and b.uploaded)
+    val evs = ready.fold(List(), (acc, b) => acc.append(b.ev))
+    all {
+      nodeAlive.get(n),
+      me.phase == "owner",
+      ready.size() == 1,
+      nodes' = nodes.set(n, {
+        ...me,
+        ackedBatch: me.ackedBatch + 1,
+        pending: me.pending.exclude(ready),
+        unflushed: me.unflushed.concat(evs),
+      }),
+      ghost' = {
+        ...adopt(ghost, evs),
+        ackedSeq: maxInt(ghost.ackedSeq, lastSeqOf(evs, 0)),
+      },
+      store' = store,
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+    }
+  }
+
+  // --- Consolidation: segment + forever pack, then manifest swap -------------
+
+  // Upload one L0 segment and one pack holding every acknowledged, unflushed
+  // event. Nothing is visible until the manifest swap.
+  action stageConsolidation(n: Node): bool = {
+    val me = nodes.get(n)
+    val firstSeq = if (me.unflushed.length() > 0) me.unflushed[0].seq else 0
+    val lastSeq = lastSeqOf(me.unflushed, 0)
+    val sid = store.nextSegId
+    all {
+      nodeAlive.get(n),
+      me.phase == "owner",
+      me.unflushed.length() > 0,
+      not(me.staged.active),
+      me.trimThrough == 0,
+      store' = {
+        ...store,
+        segments: store.segments.put(sid, applyEvents(Map(), me.unflushed)),
+        nextSegId: sid + 1,
+        // Create-if-absent: an existing pack with this key holds the same events.
+        packs: if ((lastSeq, firstSeq).in(store.packs.keys())) store.packs
+               else store.packs.put((lastSeq, firstSeq), me.unflushed),
+      },
+      nodes' = nodes.set(n, {
+        ...me,
+        staged: { active: true, segId: sid, flushedSeq: lastSeq, throughBatch: me.ackedBatch },
+      }),
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  // `If-Match` swap of manifest.json. A zombie's late swap fails here: the new
+  // owner's fence changed the etag.
+  action commitConsolidation(n: Node): bool = {
+    val me = nodes.get(n)
+    all {
+      nodeAlive.get(n),
+      me.phase == "owner",
+      me.staged.active,
+      if (store.manifestVersion == me.seenVersion) all {
+        store' = {
+          ...store,
+          manifest: {
+            ...store.manifest,
+            flushedSeq: me.staged.flushedSeq,
+            l0: store.manifest.l0.union(Set(me.staged.segId)),
+          },
+          manifestVersion: store.manifestVersion + 1,
+        },
+        nodes' = nodes.set(n, {
+          ...me,
+          unflushed: me.unflushed.select(ev => ev.seq > me.staged.flushedSeq),
+          seenVersion: store.manifestVersion + 1,
+          staged: noStaged,
+          trimThrough: me.staged.throughBatch,
+        }),
+      } else all {
+        nodes' = nodes.set(n, idleNode),
+        store' = store,
+      },
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  // Delete the consolidated WAL batches behind a trim marker. Runs any time
+  // after the swap, also on an owner that was fenced in the WAL meanwhile.
+  action trimWal(n: Node): bool = {
+    val me = nodes.get(n)
+    val e = me.epoch
+    val through = me.trimThrough
+    val sealInside = 1.to(through).exists(s => (e, s).in(store.wal.keys()) and store.wal.get((e, s)).seal)
+    all {
+      nodeAlive.get(n),
+      me.phase == "owner",
+      through > 0,
+      store' = if (sealInside) store else {
+        ...store,
+        walFloor: store.walFloor.set(e, maxInt(store.walFloor.get(e), through)),
+        wal: store.wal.keys().filter(k => not(k._1 == e and k._2 <= through)).mapBy(k => store.wal.get(k)),
+      },
+      nodes' = nodes.set(n, { ...me, trimThrough: 0 }),
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  // --- Leveled compaction ----------------------------------------------------
+
+  // Merge `l0` into the levels: upload the merged segment and a new immutable
+  // levels list, then swap manifest.json with `If-Match`.
+  action compactLevels(n: Node): bool = {
+    val me = nodes.get(n)
+    val inputs = store.manifest.l0.union(store.manifest.levels)
+    val sid = store.nextSegId
+    all {
+      nodeAlive.get(n),
+      me.phase == "owner",
+      not(me.staged.active),
+      if (store.manifestVersion == me.seenVersion) all {
+        store.manifest.l0.size() >= 2,
+        store' = {
+          ...store,
+          segments: store.segments.put(sid, foldSegs(store.segments, inputs)),
+          nextSegId: sid + 1,
+          manifest: { ...store.manifest, l0: Set(), levels: Set(sid) },
+          manifestVersion: store.manifestVersion + 1,
+        },
+        nodes' = nodes.set(n, { ...me, seenVersion: store.manifestVersion + 1 }),
+      } else all {
+        nodes' = nodes.set(n, idleNode),
+        store' = store,
+      },
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  // --- Graceful handoff ------------------------------------------------------
+
+  action releaseOwnership(n: Node): bool = {
+    val me = nodes.get(n)
+    all {
+      nodeAlive.get(n),
+      me.phase == "owner",
+      me.pending.size() == 0,
+      not(me.staged.active),
+      store' = if (store.own == { nodeId: n, epoch: me.epoch })
+                 { ...store, own: { nodeId: "", epoch: me.epoch } }
+               else store,
+      nodes' = nodes.set(n, idleNode),
+      nodeAlive' = nodeAlive,
+      nodeLeaseExpired' = nodeLeaseExpired,
+      ghost' = ghost,
+    }
+  }
+
+  action step = {
+    nondet n = NODES.oneOf()
+    nondet force = Set(true, false).oneOf()
+    nondet row = ROWS.oneOf()
+    nondet v = Set(1, 2).oneOf()
+    nondet num = 1.to(MAX_SLOT).oneOf()
+    // Disruptions are enabled in one step out of four only. This changes how
+    // often the random simulator picks them, not which states are reachable:
+    // without it nearly every trace is cut short before an owner gets as far
+    // as a consolidation or a compaction.
+    nondet calm = 0.to(3).oneOf()
+    any {
+      all { calm == 0, crash(n) },
+      restart(n),
+      all { calm == 0, expireLease(n) },
+      renewLease(n),
+      all { calm == 0, claimOwnership(n, force) },
+      sealNextEpoch(n),
+      writeCarryOver(n),
+      fenceManifest(n),
+      prepareBatch(n, row, v),
+      uploadBatch(n, num),
+      ackBatch(n),
+      stageConsolidation(n),
+      commitConsolidation(n),
+      trimWal(n),
+      compactLevels(n),
+      releaseOwnership(n),
+    }
+  }
+
+  // --- FORMAL SAFETY INVARIANTS ---
+
+  val flushed: int = store.manifest.flushedSeq
+  val coldRows: Row -> RowVal =
+    foldSegs(store.segments, store.manifest.l0.union(store.manifest.levels))
+  // The durable log as any reader can rebuild it: packs up to flushedSeq, then
+  // the WAL below the first gaps.
+  val durableLog: List[Event] =
+    packsReplay(store.packs, 0).slice(0, flushed).concat(hotTail(store))
+
+  // 1. Strictly contiguous log: the committed history and the recoverable WAL
+  //    tail carry consecutive seqs, with no gap and no repeat.
+  val invContiguousLog: bool =
+    contiguousFrom(ghost.committed, 0) and
+    contiguousFrom(hotTail(store), flushed) and
+    flushed <= ghost.committed.length()
+
+  // 2. Zero lost acknowledged writes: every acknowledged event is in the
+  //    durable log, at its seq, whatever crashed or was fenced since.
+  val invNoLostAckedWrite: bool =
+    ghost.ackedSeq <= ghost.committed.length() and
+    isPrefix(ghost.committed.slice(0, ghost.ackedSeq), durableLog)
+
+  // 3. Zero split-brain commits: no seq was ever committed with two different
+  //    events, and no two nodes serve the same epoch.
+  val invNoSplitBrain: bool =
+    not(ghost.splitBrain) and
+    NODES.forall(a => NODES.forall(b =>
+      a == b or nodes.get(a).phase != "owner" or nodes.get(b).phase != "owner"
+        or nodes.get(a).epoch != nodes.get(b).epoch
+    ))
+
+  // 4. Segments + WAL equal the oracle: the segments named by manifest.json
+  //    hold exactly the committed state at flushedSeq, and the committed
+  //    events above it are the start of the recoverable WAL tail (which may
+  //    run further: durable batches nobody acknowledged yet).
+  val invStateMatchesOracle: bool =
+    coldRows == applyEvents(Map(), ghost.committed.slice(0, flushed)) and
+    isPrefix(ghost.committed.slice(flushed, ghost.committed.length()), hotTail(store))
+
+  // 5. Packs reproduce the oracle from any cursor: listing `packs/` after the
+  //    cursor yields committed events only, in order, at least up to flushedSeq.
+  val invPacksReproduceOracle: bool =
+    0.to(flushed).forall(cursor => {
+      val replay = packsReplay(store.packs, cursor)
+      and {
+        cursor + replay.length() >= flushed,
+        cursor + replay.length() <= ghost.committed.length(),
+        replay == ghost.committed.slice(cursor, cursor + replay.length()),
+      }
+    })
+
+  val allInvariants: bool =
+    invContiguousLog and
+    invNoLostAckedWrite and
+    invNoSplitBrain and
+    invStateMatchesOracle and
+    invPacksReproduceOracle
+
+  // Complete takeover by `n` when exactly `older` (1 or more) older epochs are
+  // still open.
+  run takeover(n: Node, older: int): bool =
+    claimOwnership(n, true)
+      .then(older.reps(_ => sealNextEpoch(n)))
+      .then(writeCarryOver(n))
+      .then(fenceManifest(n))
+
+  // First activation: there is no older epoch to seal.
+  run activate(n: Node): bool =
+    claimOwnership(n, true)
+      .then(writeCarryOver(n))
+      .then(fenceManifest(n))
+
+  // Witness: a zombie is fenced at the first gap. n1 acknowledged batch 1 and
+  // uploaded batch 3 ahead of batch 2 when n2 takes over. n2 recovers batch 1
+  // only, n1's batch 2 hits the seal, and batch 3 is never acknowledged.
+  run zombiePipelinedFencingTest =
+    init
+      .then(activate("n1"))
+      .then(prepareBatch("n1", "r1", 1))
+      .then(prepareBatch("n1", "r2", 2))
+      .then(prepareBatch("n1", "r1", 2))
+      .then(uploadBatch("n1", 1))
+      .then(ackBatch("n1"))
+      .then(uploadBatch("n1", 3))
+      .then(expireLease("n1"))
+      .then(takeover("n2", 1))
+      .expect(allInvariants and store.wal.get((1, 2)).seal and nodes.get("n2").headSeq == 1)
+      // The new owner commits its own seq 2 while the zombie still holds one.
+      .then(prepareBatch("n2", "r2", 1))
+      .then(uploadBatch("n2", 2))
+      .then(ackBatch("n2"))
+      .then(uploadBatch("n1", 2))
+      .expect(allInvariants and nodes.get("n1").phase == "idle"
+        and ghost.committed.length() == 2 and ghost.committed[1].writer == "n2")
+
+  // Witness: a takeover that died after claiming leaves two open epochs; the
+  // next one seals both before it raises manifest.epoch.
+  run crashMidTakeoverTest =
+    init
+      .then(activate("n1"))
+      .then(prepareBatch("n1", "r1", 1))
+      .then(uploadBatch("n1", 1))
+      .then(ackBatch("n1"))
+      .then(claimOwnership("n2", true))
+      .then(crash("n2"))
+      .expect(allInvariants and store.manifest.epoch == 1 and store.own.epoch == 2)
+      .then(takeover("n3", 2))
+      .expect(allInvariants and store.manifest.epoch == 3
+        and store.wal.get((1, 2)).seal and store.wal.get((2, 1)).seal
+        and nodes.get("n3").unflushed.length() == 1)
+      .then(prepareBatch("n1", "r1", 2))
+      .then(uploadBatch("n1", 2))
+      .expect(allInvariants and nodes.get("n1").phase == "idle")
+
+  // Witness: a zombie's consolidation staged before the takeover loses the
+  // manifest swap, while one that lands before the fence is honoured.
+  run lateManifestSwapTest =
+    init
+      .then(activate("n1"))
+      .then(prepareBatch("n1", "r1", 1))
+      .then(uploadBatch("n1", 1))
+      .then(ackBatch("n1"))
+      .then(stageConsolidation("n1"))
+      .then(claimOwnership("n2", true))
+      .then(sealNextEpoch("n2"))
+      .then(writeCarryOver("n2"))
+      // The old owner's swap lands between the seal and the fence.
+      .then(commitConsolidation("n1"))
+      .then(trimWal("n1"))
+      .then(fenceManifest("n2"))
+      .expect(allInvariants and flushed == 1 and nodes.get("n2").unflushed.length() == 0
+        and nodes.get("n2").headSeq == 1)
+      .then(prepareBatch("n2", "r1", 2))
+      .then(uploadBatch("n2", 2))
+      .then(ackBatch("n2"))
+      .then(stageConsolidation("n2"))
+      .then(commitConsolidation("n2"))
+      .then(compactLevels("n2"))
+      .expect(allInvariants and flushed == 2 and store.manifest.l0 == Set()
+        and store.manifest.levels.size() == 1)
+      // n1 still believes it owns epoch 1; its next manifest swap is fenced.
+      .then(compactLevels("n1"))
+      .expect(allInvariants and nodes.get("n1").phase == "idle")
 }

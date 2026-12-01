@@ -46,6 +46,17 @@ pub enum Error {
 
     #[error("serialization error: {0}")]
     Serialization(String),
+
+    /// A conditional write (`PutCondition`) lost: the object exists
+    /// (`IfAbsent`) or its etag no longer matches (`IfMatch`).
+    #[error("conditional write conflict: {0}")]
+    Conflict(String),
+
+    /// The caller's ownership epoch was fenced by a newer owner (sealed epoch
+    /// WAL, lost ownership record, or a manifest carrying a higher epoch). The
+    /// caller must stop serving and never acknowledge the write that hit this.
+    #[error("owner epoch {epoch} is fenced by a newer owner")]
+    Fenced { epoch: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
