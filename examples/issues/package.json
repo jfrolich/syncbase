@@ -20,6 +20,7 @@
     "lucide-react": "^1.84.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "react-router": "^7",
     "yjs": "^13.6.24"
   },
   "devDependencies": {

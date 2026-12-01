@@ -425,6 +425,26 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     await Bun.sleep(25);
     expect(s2.get(Card, "m2")?.title).toBe("After failover");
 
+    // The old leader closed before anything reached OPFS, so the new host's engine started empty.
+    // Tab 2 re-seeds it: a tab attaching now must get the rows from before the failover too.
+    const port3 = new LeaderElectedPort({
+      channelName: "mobile-fallback",
+      loadWasm: () => wasm,
+      opfsOptions: { getOpfsRoot: async () => opfs.root },
+      createUpstream,
+      createChannel: env.createChannel,
+      locks: env.locks,
+    });
+    await Bun.sleep(10);
+    expect(port3.role).toBe("follower");
+    const c3 = new SharedPortClient({ port: port3, schema, dbName: "mobile-fallback", backendLabel: "follower-tab:opfs" });
+    const s3 = new SyncedStore({ models: [Card], localEngine: c3.engine, transport: c3.transport, userId: "alice" });
+    await c3.engine.init();
+    expect(s3.get(Card, "m1")?.title).toBe("Before failover");
+    expect(s3.get(Card, "m2")?.title).toBe("After failover");
+    s3.dispose();
+    c3.disconnect();
+
     s2.dispose();
     c2.disconnect();
   });

@@ -1061,7 +1061,10 @@ const server = Bun.serve<WsData>({
     }
 
     if (existsSync(DIST_DIR)) {
-      const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+      // Asset URLs in the build are relative, so under a deep link (`/team/eng/issue/x`) they are requested below it.
+      const assets = url.pathname.lastIndexOf("/assets/");
+      const rel =
+        url.pathname === "/" ? "index.html" : url.pathname.slice(Math.max(assets, 0)).replace(/^\/+/, "");
       const filePath = path.resolve(DIST_DIR, rel);
       if (filePath.startsWith(DIST_DIR) && existsSync(filePath)) {
         return new Response(Bun.file(filePath));

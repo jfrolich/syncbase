@@ -62,7 +62,8 @@ import {
   TriangleAlert,
   Wrench,
 } from "lucide-react";
-import { Fragment, type ReactNode, Suspense, memo, startTransition, useEffect, useRef, useState } from "react";
+import { Fragment, type ReactNode, Suspense, memo, useEffect, useRef, useState } from "react";
+import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
 import {
   type AgentDriverId,
@@ -77,6 +78,7 @@ import {
   type RunStatus,
   type StepKind,
 } from "../shared/models.ts";
+import { APP_BASE, useOrchestratorRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
 const ROOM_SUFFIX = (() => {
@@ -88,7 +90,7 @@ const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_ORCHESTRATOR_URL ??
   (window.location.port === "5181"
     ? "http://127.0.0.1:8889"
-    : `${window.location.origin}${window.location.pathname.replace(/\/$/, "")}`);
+    : `${window.location.origin}${APP_BASE}`);
 
 interface DriverOption {
   id: AgentDriverId;
@@ -163,7 +165,9 @@ export function App() {
 
   return (
     <SyncbaseProvider store={store}>
-      <OrchestratorShell operator={operator} />
+      <BrowserRouter basename={APP_BASE}>
+        <OrchestratorShell operator={operator} />
+      </BrowserRouter>
       <SyncbaseDevTools />
     </SyncbaseProvider>
   );
@@ -177,8 +181,9 @@ function OrchestratorShell({ operator }: { operator: string }) {
 
   const [drivers, setDrivers] = useState<DriverOption[]>([]);
   const [defaultDriver, setDefaultDriver] = useState<AgentDriverId>("local");
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const selectRun = (id: string) => startTransition(() => setSelectedRunId(id));
+  // The URL is the navigation state: `/run/<id>`.
+  const { runId: selectedRunId, openRun } = useOrchestratorRoute();
+  const selectRun = (id: string) => void openRun(id);
   const [showNew, setShowNew] = useState(false);
 
   useEffect(() => {

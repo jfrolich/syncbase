@@ -618,7 +618,54 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
     ];
   }
 
+  /** Requests wait here while a replacement host is re-seeded, so they apply on top of the seed. */
+  private _hostGate: Promise<void> = Promise.resolve();
+
+  /**
+   * The shared host was replaced (the leader tab closed and another took over). The new
+   * host rebuilt its engine from OPFS, which can be behind this tab or empty. Hand it
+   * everything this tab has confirmed, so it does not apply new batches on top of a gap,
+   * pass that gap on to tabs that attach later, or save it as a complete replica.
+   */
+  reseedHost(): Promise<void> {
+    if (!this.isReady) return Promise.resolve();
+    const seed = async () => {
+      const initRes = await this.rpcNow<{ resetEpoch?: number }>({
+        id: 0,
+        type: "init",
+        schemaJson: JSON.stringify(this._mirror.schema),
+        dbName: this._dbName,
+      });
+      this._resetEpoch = initRes.resetEpoch;
+      const pairs = this._mirror.exportConfirmedRows().map(({ key, row }) => [key, rowStateToRustJson(row)]);
+      await this.rpcNow({
+        id: 0,
+        type: "hydrateRows",
+        rowsJson: JSON.stringify(pairs),
+        headSeq: this._mirror.headSeq(),
+      });
+      await this.rpcNow({
+        id: 0,
+        type: "saveSlices",
+        slicesJson: JSON.stringify(this._mirror.loadedPartialSlices()),
+        resetEpoch: this._resetEpoch,
+      });
+      await this.rpcNow({ id: 0, type: "savePending", bytes: encodeWire(this._mirror.pendingMutations()) });
+    };
+    const run = this._hostGate.then(seed).catch(() => {});
+    this._hostGate = run;
+    return run;
+  }
+
   private async rpc<T>(
+    req: OpfsWorkerRequest,
+    localOp?: { clientEventId: string; op: MutationOp },
+  ): Promise<T> {
+    await this._hostGate;
+    return this.rpcNow<T>(req, localOp);
+  }
+
+  private async rpcNow<T>(
     req: OpfsWorkerRequest,
     localOp?: { clientEventId: string; op: MutationOp },
   ): Promise<T> {

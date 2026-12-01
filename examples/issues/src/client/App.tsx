@@ -40,9 +40,11 @@ import {
   useSyncbase,
 } from "@syncbase/react";
 import { ArrowLeft, ChevronUp, Ellipsis, Layers, Lock, Merge, Plus, Trash2, Wifi, WifiOff } from "lucide-react";
-import { Suspense, memo, startTransition, useEffect, useState } from "react";
+import { Suspense, memo, useEffect, useState } from "react";
+import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
 import { ISSUES_COMMANDS, ISSUES_MODELS, Issue, type IssueStatus, Team, upvoteIssue } from "../shared/models.ts";
+import { APP_BASE, useIssuesRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
 const ROOM_SUFFIX = (() => {
@@ -54,7 +56,7 @@ const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_SYNCBASE_URL ??
   (window.location.port === "5179"
     ? "http://127.0.0.1:8787"
-    : `${window.location.origin}${window.location.pathname.replace(/\/$/, "")}`);
+    : `${window.location.origin}${APP_BASE}`);
 
 const STATUS: Record<IssueStatus, { label: string; glyph: WorkflowState }> = {
   backlog: { label: "Backlog", glyph: "backlog" },
@@ -129,7 +131,9 @@ export function App() {
 
   return (
     <SyncbaseProvider store={store}>
-      <Workspace userId={userId} />
+      <BrowserRouter basename={APP_BASE}>
+        <Workspace userId={userId} />
+      </BrowserRouter>
       <SyncbaseDevTools />
     </SyncbaseProvider>
   );
@@ -138,8 +142,8 @@ export function App() {
 function Workspace({ userId }: { userId: string }) {
   const store = useSyncbase();
   const teams = useQuery((st) => st.all(Team));
-  const [teamId, setTeamId] = useState(() => (userId === "carol" ? "design" : "eng"));
-  const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
+  // The URL is the navigation state: `/team/eng`, `/team/eng/issue/<id>`.
+  const { teamId, issueId: selectedIssueId, openTeam, openIssue } = useIssuesRoute(userId === "carol" ? "design" : "eng");
   const [online, setOnline] = useState(true);
   const [stats, setStats] = useState<EngineStats | null>(null);
   const [compacting, setCompacting] = useState(false);
@@ -205,12 +209,7 @@ function Workspace({ userId }: { userId: string }) {
                 label={t.name}
                 active={team?.id === t.id}
                 trailing={allowed ? t.key : <Lock size={12} />}
-                onClick={() => {
-                  startTransition(() => {
-                    setTeamId(t.id);
-                    setSelectedIssueId(null);
-                  });
-                }}
+                onClick={() => void openTeam(t.id)}
               />
             );
           })}
@@ -266,7 +265,7 @@ function Workspace({ userId }: { userId: string }) {
             />
           }
         >
-          <TeamView team={team} selectedIssueId={selectedIssueId} onSelect={setSelectedIssueId} />
+          <TeamView team={team} selectedIssueId={selectedIssueId} onSelect={(id) => void openIssue(id)} />
         </Suspense>
       ) : (
         <EmptyState title="Select a team" />

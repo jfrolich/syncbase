@@ -133,6 +133,8 @@ export type SharedHostMessage =
   | { type: "crdtRelay"; frame: CrdtRelayFrame }
   | { type: "connectionState"; state: ConnectionState }
   | { type: "reconnect" }
+  /** Local to a tab: the shared host it talks to was replaced by a new one (leader failover). */
+  | { type: "hostReplaced" }
   | { type: "revoke"; removedGroups: string[] }
   | { type: "evict"; keys: RowKey[] }
   | { type: "upgradeRequired"; info: UpgradeRequiredInfo };

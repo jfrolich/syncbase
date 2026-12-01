@@ -295,6 +295,10 @@ export class SharedPortClient {
       case "connectionState":
         for (const l of this._connListeners) l(msg.state);
         break;
+      case "hostReplaced":
+        // The new host rebuilt its engine from OPFS, which may be behind this tab or empty.
+        void this.engine.reseedHost();
+        break;
       case "reconnect":
         for (const l of this._reconnectListeners) l();
         break;
@@ -487,6 +491,8 @@ export class LeaderElectedPort implements SharedPortLike {
         if (this._lastConfigMsg) localPair.a.postMessage(this._lastConfigMsg);
         if (this._lastInitMsg) localPair.a.postMessage(this._lastInitMsg);
         if (this._lastConnectMsg) localPair.a.postMessage(this._lastConnectMsg);
+        const replaced = encodeWire({ type: "hostReplaced" } satisfies SharedHostMessage);
+        for (const l of this._listeners) l({ data: replaced });
         const recon = encodeWire({ type: "reconnect" } satisfies SharedHostMessage);
         for (const l of this._listeners) l({ data: recon });
       }
@@ -541,6 +547,8 @@ export class LeaderElectedPort implements SharedPortLike {
         if (this._lastConfigMsg) this.dispatchOutbound(this._lastConfigMsg);
         if (this._lastInitMsg) this.dispatchOutbound(this._lastInitMsg);
         if (this._lastConnectMsg) this.dispatchOutbound(this._lastConnectMsg);
+        const replaced = encodeWire({ type: "hostReplaced" } satisfies SharedHostMessage);
+        for (const l of this._listeners) l({ data: replaced });
         const recon = encodeWire({ type: "reconnect" } satisfies SharedHostMessage);
         for (const l of this._listeners) l({ data: recon });
       }

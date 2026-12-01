@@ -70,7 +70,8 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { Suspense, memo, startTransition, useEffect, useMemo, useState } from "react";
+import { Suspense, memo, useEffect, useEffectEvent, useMemo, useState } from "react";
+import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
 import {
   Comment,
@@ -86,6 +87,7 @@ import {
   bumpEstimate,
   moveIssueStatus,
 } from "../shared/models.ts";
+import { APP_BASE, type Layout, type ViewScope, useLinearRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
 const ROOM_SUFFIX = (() => {
@@ -97,7 +99,7 @@ const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_LINEAR_URL ??
   (window.location.port === "5180"
     ? "http://127.0.0.1:8888"
-    : `${window.location.origin}${window.location.pathname.replace(/\/$/, "")}`);
+    : `${window.location.origin}${APP_BASE}`);
 
 /* ────────────────────────────── Domain ───────────────────────────── */
 
@@ -150,13 +152,6 @@ function timeAgo(ts: number): string {
   return `${Math.round(h / 24)}d ago`;
 }
 
-type ViewScope =
-  | { kind: "team"; teamId: string; filter: "all" | "active" | "backlog" }
-  | { kind: "cycle"; cycleId: string }
-  | { kind: "project"; projectId: string };
-
-type Layout = "list" | "board";
-
 type PaletteAction =
   | { type: "create" }
   | { type: "layout"; layout: Layout }
@@ -202,7 +197,9 @@ export function App() {
 
   return (
     <SyncbaseProvider store={store}>
-      <LinearWorkspace currentHandle={userHandle} />
+      <BrowserRouter basename={APP_BASE}>
+        <LinearWorkspace currentHandle={userHandle} />
+      </BrowserRouter>
       <SyncbaseDevTools />
     </SyncbaseProvider>
   );
@@ -214,24 +211,27 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
   const projects = useQuery((s) => s.all(Project));
   const users = useQuery((s) => s.all(User));
 
-  const [scope, setScope] = useState<ViewScope>({ kind: "team", teamId: "eng", filter: "all" });
-  const [layout, setLayout] = useState<Layout>("list");
+  // The URL is the navigation state: `/team/eng/all?issue=<id>&layout=board`.
+  const { scope, layout, issueId: selectedIssueId, goTo, openIssue, setLayout } = useLinearRoute();
   const [search, setSearch] = useState("");
-  const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
   const [createStatus, setCreateStatus] = useState<LinearStatus | null>(null);
   const [showPalette, setShowPalette] = useState(false);
 
   const currentUser = users.find((u) => u.handle === currentHandle) ?? users[0];
   const openCreate = (status: LinearStatus = "todo") => setCreateStatus(status);
 
-  const goTo = (next: ViewScope) => {
-    startTransition(() => {
-      setScope(next);
-      setSelectedIssueId(null);
-    });
-  };
-
   // Linear-style shortcuts: ⌘K palette, C create, B toggle board, Esc close.
+  const onShortcut = useEffectEvent((e: KeyboardEvent) => {
+    if (e.key === "Escape" && selectedIssueId) void openIssue(null);
+    if (e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      openCreate();
+    }
+    if (e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      void setLayout(layout === "list" ? "board" : "list");
+    }
+  });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -244,15 +244,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
       }
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
       if (document.querySelector("[role=dialog]")) return;
-      if (e.key === "Escape") setSelectedIssueId(null);
-      if (e.key.toLowerCase() === "c") {
-        e.preventDefault();
-        openCreate();
-      }
-      if (e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        setLayout((l) => (l === "list" ? "board" : "list"));
-      }
+      onShortcut(e);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -399,7 +391,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
         <SegmentedControl
           label="Layout"
           value={layout}
-          onValueChange={setLayout}
+          onValueChange={(next) => void setLayout(next)}
           options={[
             { value: "list", icon: <List size={14} />, title: "List" },
             { value: "board", icon: <Columns3 size={14} />, title: "Board" },
@@ -414,7 +406,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
             layout={layout}
             search={search}
             selectedIssueId={selectedIssueId}
-            onSelectIssue={setSelectedIssueId}
+            onSelectIssue={(id) => void openIssue(id)}
             onCreate={openCreate}
           />
         </Suspense>
@@ -422,7 +414,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
           <IssueDetail
             issueId={selectedIssueId}
             currentUserId={currentUser?.id ?? "u-jaap"}
-            onClose={() => setSelectedIssueId(null)}
+            onClose={() => void openIssue(null)}
           />
         )}
       </div>
@@ -437,7 +429,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
             projects={projects}
             onCreated={(id) => {
               setCreateStatus(null);
-              setSelectedIssueId(id);
+              void openIssue(id);
             }}
           />
         )}
@@ -451,10 +443,10 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
             onRun={(action) => {
               setShowPalette(false);
               if (action.type === "create") openCreate();
-              if (action.type === "layout") setLayout(action.layout);
+              if (action.type === "layout") void setLayout(action.layout);
               if (action.type === "team") goTo({ kind: "team", teamId: action.teamId, filter: "all" });
               if (action.type === "project") goTo({ kind: "project", projectId: action.projectId });
-              if (action.type === "issue") setSelectedIssueId(action.issueId);
+              if (action.type === "issue") void openIssue(action.issueId);
             }}
           />
         )}
