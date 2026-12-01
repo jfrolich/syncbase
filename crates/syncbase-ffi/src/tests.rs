@@ -458,26 +458,22 @@ fn query_engine(path: &str) -> Arc<SyncbaseNativeEngine> {
         .to_string(),
     )
     .unwrap();
-    {
-        let mut engine = e.lock().unwrap();
-        engine.create_overlay("fork", true).unwrap();
-        let op: MutationOp = serde_json::from_str(
-            &json!({
-                "op": "put", "model": "Issue", "id": "fork-1",
-                "fields": {
-                    "title": { "t": "String", "v": "forked login draft" },
-                    "priority": { "t": "I64", "v": -5 },
-                    "teamId": { "t": "String", "v": "eng" }
-                },
-                "sync_groups": ["team:eng"]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        engine
-            .apply_local_to_overlay("fork", "fork-local-1", op)
-            .unwrap();
-    }
+    e.create_overlay("fork".into(), true).unwrap();
+    e.apply_local_to_overlay(
+        "fork".into(),
+        "fork-local-1".into(),
+        json!({
+            "op": "put", "model": "Issue", "id": "fork-1",
+            "fields": {
+                "title": { "t": "String", "v": "forked login draft" },
+                "priority": { "t": "I64", "v": -5 },
+                "teamId": { "t": "String", "v": "eng" }
+            },
+            "sync_groups": ["team:eng"]
+        })
+        .to_string(),
+    )
+    .unwrap();
     e
 }
 
@@ -844,4 +840,175 @@ fn query_methods_report_errors_and_survive_reopen() {
         e.explain_in_overlay_json("fork".into(), spec_json("eng", 1), None, false),
         Err(FfiError::Engine { .. })
     ));
+}
+
+fn overlay_ids(e: &SyncbaseNativeEngine, overlay: Option<&str>, team: &str) -> Vec<String> {
+    let spec = spec_json(team, 100);
+    let result = match overlay {
+        Some(name) => e.query_in_overlay_json(name.into(), spec, None).unwrap(),
+        None => e.query_json(spec, None).unwrap(),
+    };
+    hit_ids(&result).0
+}
+
+#[test]
+fn named_overlay_lifecycle_through_native_engine() {
+    let e = SyncbaseNativeEngine::open(schema_json(), None).unwrap();
+    let events = (0..40)
+        .map(|i| event(i as u64 + 1, &query_put(i)))
+        .collect();
+    e.apply_server_batch(batch(40, events)).unwrap();
+    assert!(e.flush_l0().unwrap().is_some());
+    // Optimistic: move q004 (design) onto eng with top priority.
+    e.apply_local(
+        "local-1".into(),
+        json!({
+            "op": "patch", "model": "Issue", "id": "q004",
+            "fields": { "teamId": { "t": "String", "v": "eng" }, "priority": { "t": "I64", "v": -1 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let base_eng = overlay_ids(&e, None, "eng");
+    assert_eq!(base_eng[0], "q004");
+    assert!(e.list_overlays().unwrap().is_empty());
+
+    // Create: a clean draft and a fork of the optimistic overlay.
+    e.create_overlay("fork".into(), true).unwrap();
+    e.create_overlay("draft".into(), false).unwrap();
+    assert_eq!(e.list_overlays().unwrap(), ["draft", "fork"]);
+    for (name, from_optimistic) in [("", false), ("fork", false), ("draft", true)] {
+        let err = e.create_overlay(name.into(), from_optimistic);
+        assert!(matches!(err, Err(FfiError::Engine { .. })), "{name:?}: {err:?}");
+    }
+    assert_eq!(e.list_overlays().unwrap(), ["draft", "fork"]);
+
+    // The fork starts with the optimistic edit, the draft without it.
+    assert_eq!(overlay_ids(&e, Some("fork"), "eng"), base_eng);
+    let confirmed_eng: Vec<String> = base_eng[1..].to_vec();
+    assert_eq!(overlay_ids(&e, Some("draft"), "eng"), confirmed_eng);
+
+    // Writes land in one overlay only.
+    let out: Json = serde_json::from_str(
+        &e.apply_local_to_overlay("draft".into(), "draft-1".into(), put("d1", "draft login", -9, "eng"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out["pending"]["clientEventId"], "draft-1");
+    assert_eq!(out["pending"]["op"]["id"], "d1");
+    let affected = out["affected"].as_array().unwrap();
+    assert_eq!(affected.len(), 1, "{out}");
+    assert_eq!(affected[0]["key"]["id"], "d1");
+    assert_eq!(affected[0]["deleted"], false);
+    let out: Json = serde_json::from_str(
+        &e.apply_local_to_overlay("fork".into(), "fork-1".into(), put("f1", "fork login", -7, "eng"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out["pending"]["clientEventId"], "fork-1");
+
+    let mut want_draft = vec!["d1".to_string()];
+    want_draft.extend(confirmed_eng.iter().cloned());
+    assert_eq!(overlay_ids(&e, Some("draft"), "eng"), want_draft);
+    let mut want_fork = vec!["f1".to_string()];
+    want_fork.extend(base_eng.iter().cloned());
+    assert_eq!(overlay_ids(&e, Some("fork"), "eng"), want_fork);
+    assert_eq!(overlay_ids(&e, None, "eng"), base_eng);
+    assert_eq!(
+        serde_json::from_str::<Vec<Json>>(&e.pending_mutations_json().unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Count / aggregate / explain see each overlay's own rows.
+    let eng = spec_json("eng", 1);
+    let base_count = e.count_query_json(eng.clone(), None).unwrap();
+    assert_eq!(base_count, base_eng.len() as u64);
+    assert_eq!(
+        e.count_query_in_overlay_json("draft".into(), eng.clone(), None).unwrap(),
+        base_count
+    );
+    assert_eq!(
+        e.count_query_in_overlay_json("fork".into(), eng.clone(), None).unwrap(),
+        base_count + 1
+    );
+    let agg = json!({
+        "model": "Issue",
+        "filter": { "type": "eq", "field": "teamId", "value": { "t": "String", "v": "eng" } },
+        "aggregate": {
+            "groups": [],
+            "measures": [
+                { "name": "n", "kind": "countAll" },
+                { "name": "minPriority", "kind": "min", "field": "priority" }
+            ]
+        }
+    })
+    .to_string();
+    let agg_row = |result: String| -> (u64, i64) {
+        let v: Json = serde_json::from_str(&result).unwrap();
+        let c = &v["groups"][0]["columns"];
+        (c["n"]["v"].as_u64().unwrap(), c["minPriority"]["v"].as_i64().unwrap())
+    };
+    assert_eq!(
+        agg_row(e.aggregate_in_overlay_json("draft".into(), agg.clone(), None).unwrap()),
+        (base_count, -9)
+    );
+    assert_eq!(
+        agg_row(e.aggregate_in_overlay_json("fork".into(), agg.clone(), None).unwrap()),
+        (base_count + 1, -7)
+    );
+    let v: Json = serde_json::from_str(
+        &e.explain_in_overlay_json("draft".into(), spec_json("eng", 2), None, true)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["actual"]["rowsReturned"], 2);
+    assert_eq!(v["actual"]["overlaysConsulted"], 1);
+
+    // Missing overlays and malformed ops are errors.
+    assert!(matches!(
+        e.apply_local_to_overlay("nope".into(), "x".into(), put("x", "x", 1, "eng")),
+        Err(FfiError::Engine { .. })
+    ));
+    assert!(matches!(
+        e.apply_local_to_overlay("draft".into(), "x".into(), "{".into()),
+        Err(FfiError::InvalidJson { .. })
+    ));
+    assert!(matches!(e.promote_overlay("nope".into()), Err(FfiError::Engine { .. })));
+    assert!(matches!(
+        e.count_query_in_overlay_json("nope".into(), eng.clone(), None),
+        Err(FfiError::Engine { .. })
+    ));
+
+    // Discard drops the fork (and its write) without touching anything else.
+    assert!(e.discard_overlay("fork".into()).unwrap());
+    assert!(!e.discard_overlay("fork".into()).unwrap());
+    assert_eq!(e.list_overlays().unwrap(), ["draft"]);
+    assert!(matches!(
+        e.query_in_overlay_json("fork".into(), eng.clone(), None),
+        Err(FfiError::Engine { .. })
+    ));
+    assert!(e.get("Issue".into(), "f1".into()).unwrap().is_none());
+
+    // Promote moves the draft's mutations into the default optimistic overlay.
+    let out: Json = serde_json::from_str(&e.promote_overlay("draft".into()).unwrap()).unwrap();
+    let pending = out["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "{out}");
+    assert_eq!(pending[0]["clientEventId"], "draft-1");
+    assert_eq!(out["affected"][0]["key"]["id"], "d1");
+    assert!(e.list_overlays().unwrap().is_empty());
+    assert!(!e.discard_overlay("draft".into()).unwrap());
+    assert!(matches!(e.promote_overlay("draft".into()), Err(FfiError::Engine { .. })));
+    let pending: Vec<Json> = serde_json::from_str(&e.pending_mutations_json().unwrap()).unwrap();
+    let events: Vec<&str> = pending
+        .iter()
+        .map(|p| p["clientEventId"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["local-1", "draft-1"]);
+    assert_eq!(title(&e.get("Issue".into(), "d1".into()).unwrap().unwrap()), "draft login");
+    let mut want = vec!["d1".to_string()];
+    want.extend(base_eng.iter().cloned());
+    assert_eq!(overlay_ids(&e, None, "eng"), want);
+    assert_eq!(e.count_query_json(eng, None).unwrap(), base_count + 1);
 }

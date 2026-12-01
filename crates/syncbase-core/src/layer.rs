@@ -808,44 +808,117 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
     }
 
     /// Planner estimate of how many candidate rows an index-driven
-    /// `candidates` strategy yields, from posting-list key sets only (never a
-    /// data block), or `None` when there is no cheap estimate:
-    ///
-    /// - `Empty` -> `Some(0)`; `PrimaryKeyLookup` -> `Some(ids.len())`.
-    /// - `IndexAccess` -> the probe's estimate.
-    /// - `StagedConjunction` -> the smallest stage estimate (an upper bound on
-    ///   the intersection), `None` when no stage has one.
-    /// - `IndexUnion` and `ModelScan` -> `None`.
-    ///
-    /// A probe's estimate is the size of the union (`AnyKey`) or intersection
-    /// (`AllKeys`) of its exact posting lists across every layer; `Range`
-    /// probes and `__ord:` indexes (whose postings may need an ordered walk
-    /// over pre-v5 segment rows) have none. Stale postings of shadowed rows
-    /// are counted, so estimates are upper bounds.
+    /// `candidates` strategy yields, from footers and posting lists only
+    /// (never a data block), or `None` when there is no cheap estimate. Same
+    /// as [`Self::estimate_candidate_count_bounded`] with no bound.
     pub fn estimate_candidate_count(
         &self,
         model: &str,
         candidates: &CandidateStrategy,
     ) -> Result<Option<usize>> {
+        self.estimate_candidate_count_bounded(model, candidates, None)
+    }
+
+    /// Planner estimate of how many candidate rows an index-driven
+    /// `candidates` strategy yields, from segment footers and posting lists
+    /// only (never a data block), or `None` when there is no cheap estimate:
+    ///
+    /// - `Empty` -> `Some(0)`; `PrimaryKeyLookup` -> `Some(ids.len())`.
+    /// - `IndexAccess` -> the probe's estimate.
+    /// - `StagedConjunction` -> the smallest stage estimate (an upper bound on
+    ///   the intersection), `None` when no stage has one.
+    /// - `IndexUnion` -> the sum of its branch estimates (an upper bound on
+    ///   the union), `None` when any branch has none.
+    /// - `ModelScan` -> `None`.
+    ///
+    /// Probe estimates count distinct `RowKey`s across every layer (segments,
+    /// memtable, overlays):
+    ///
+    /// - `AnyKey` / `AllKeys` -> union / intersection of the exact posting
+    ///   lists (`None` on an `__ord:` index, which only takes range probes).
+    /// - `Range` -> postings whose key lies in the range (this covers `__ord:`
+    ///   ranges, prefixes and exact-numeric points). On an `__ord:` index the
+    ///   estimate is `None` as soon as any segment is older than v5 (or its
+    ///   footer is unreadable): those segments have no `__ord:` postings, and
+    ///   deriving them would read data blocks.
+    ///
+    /// Stale postings of shadowed rows are counted, so estimates are upper
+    /// bounds.
+    ///
+    /// `stop_at` bounds the work: once a count reaches `stop_at` the result
+    /// is some value `>= stop_at` (range probes stop reading posting blocks
+    /// there, a union stops adding branches), while every count below
+    /// `stop_at` is exact. Whether an estimate is `None` never depends on
+    /// `stop_at`. The planner passes the smallest candidate count at which
+    /// `OrderFirst` wins (see `order_first_stop_at`); since that rule is
+    /// monotone in the count, a bounded estimate plans exactly like the full
+    /// one.
+    pub fn estimate_candidate_count_bounded(
+        &self,
+        model: &str,
+        candidates: &CandidateStrategy,
+        stop_at: Option<usize>,
+    ) -> Result<Option<usize>> {
         Ok(match candidates {
             CandidateStrategy::Empty => Some(0),
             CandidateStrategy::PrimaryKeyLookup { ids, .. } => Some(ids.len()),
-            CandidateStrategy::IndexAccess { probe, .. } => self.estimate_probe(model, probe)?,
+            CandidateStrategy::IndexAccess { probe, .. } => {
+                self.estimate_probe(model, probe, stop_at)?
+            }
             CandidateStrategy::StagedConjunction { stages, .. } => {
                 let mut best: Option<usize> = None;
                 for stage in stages {
-                    if let Some(n) = self.estimate_probe(model, stage)? {
+                    if let Some(n) = self.estimate_probe(model, stage, stop_at)? {
                         best = Some(best.map_or(n, |b| b.min(n)));
                     }
                 }
                 best
             }
-            CandidateStrategy::IndexUnion { .. } | CandidateStrategy::ModelScan { .. } => None,
+            CandidateStrategy::IndexUnion { branches, .. } => {
+                // Decide estimability up front so an early stop can never
+                // hide a later branch without an estimate.
+                for branch in branches {
+                    if !self.probe_is_estimable(branch) {
+                        return Ok(None);
+                    }
+                }
+                let mut sum = 0usize;
+                for branch in branches {
+                    if stop_at.is_some_and(|s| sum >= s) {
+                        break;
+                    }
+                    let remaining = stop_at.map(|s| s - sum);
+                    let Some(n) = self.estimate_probe(model, branch, remaining)? else {
+                        return Ok(None);
+                    };
+                    sum = sum.saturating_add(n);
+                }
+                Some(sum)
+            }
+            CandidateStrategy::ModelScan { .. } => None,
         })
     }
 
-    fn estimate_probe(&self, model: &str, probe: &IndexProbe) -> Result<Option<usize>> {
-        if probe.index_name.starts_with(ORDERED_INDEX_PREFIX) {
+    /// Whether [`Self::estimate_probe`] returns `Some` for `probe`, decided
+    /// from segment footers alone.
+    fn probe_is_estimable(&self, probe: &IndexProbe) -> bool {
+        if !probe.index_name.starts_with(ORDERED_INDEX_PREFIX) {
+            return true;
+        }
+        matches!(probe.kind, ProbeKind::Range(_))
+            && self.manifest.segments.iter().all(|seg| {
+                self.load_footer(&seg.id)
+                    .is_ok_and(|footer| footer.has_ordered_postings())
+            })
+    }
+
+    fn estimate_probe(
+        &self,
+        model: &str,
+        probe: &IndexProbe,
+        stop_at: Option<usize>,
+    ) -> Result<Option<usize>> {
+        if !self.probe_is_estimable(probe) {
             return Ok(None);
         }
         let posting =
@@ -873,8 +946,45 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
                 }
                 Some(acc.map_or(0, |s| s.len()))
             }
-            ProbeKind::Range(_) => None,
+            ProbeKind::Range(range) => Some(self.count_posting_range(
+                &range.as_posting_range(model, &probe.index_name),
+                stop_at,
+            )?),
         })
+    }
+
+    /// Distinct `RowKey`s with a posting in `range` across every layer,
+    /// stopping (without reading further posting blocks) once the count
+    /// reaches `stop_at`. Callers ensure every segment holds postings for
+    /// `range.index_name` (see [`Self::probe_is_estimable`]).
+    fn count_posting_range(&self, range: &PostingRange<'_>, stop_at: Option<usize>) -> Result<usize> {
+        let mut union: BTreeSet<RowKey> = BTreeSet::new();
+        let reached = |union: &BTreeSet<RowKey>| stop_at.is_some_and(|s| union.len() >= s);
+        // In-memory layers first: they cost no IO.
+        'layers: for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
+            for (_, key) in layer.iter_posting_range(range, false) {
+                if reached(&union) {
+                    break 'layers;
+                }
+                union.insert(key.clone());
+            }
+        }
+        for seg in &self.manifest.segments {
+            if reached(&union) {
+                break;
+            }
+            let footer = self.load_footer(&seg.id)?;
+            let read = SegmentReader::collect_posting_range_keys(
+                self.objects,
+                &seg.id,
+                &footer,
+                range,
+                &mut union,
+                stop_at,
+            )?;
+            ReadCounters::add(&self.counters.posting_blocks_read, read);
+        }
+        Ok(union.len())
     }
 
     pub fn schema(&self) -> &'a SchemaDescriptor {

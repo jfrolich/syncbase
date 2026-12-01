@@ -236,6 +236,45 @@ class SyncbaseClient(
 
     fun flushL0(): String? = engine.flushL0()
 
+    // Named overlays: forks / drafts sharing the confirmed base. Writes stay
+    // local to the overlay (never sent to the server) until `promoteOverlay`
+    // moves them into the default optimistic overlay.
+
+    /** Create the named overlay [name]: empty, or a copy of the current optimistic edits. */
+    fun createOverlay(name: String, fromOptimistic: Boolean = false) {
+        engine.createOverlay(name, fromOptimistic)
+        _revision.value += 1
+    }
+
+    /** Names of the named overlays, sorted. */
+    fun listOverlays(): List<String> = engine.listOverlays()
+
+    /** Apply [opJson] (a `MutationOp`) to overlay [name] only. Returns `{"pending", "affected"}` JSON. */
+    fun mutateInOverlay(name: String, opJson: String): String {
+        val eventId = "$clientId:${UUID.randomUUID()}"
+        val res = engine.applyLocalToOverlay(name, eventId, opJson)
+        _revision.value += 1
+        return res
+    }
+
+    /**
+     * Move overlay [name]'s mutations into the default optimistic overlay, remove
+     * the overlay, and push them to the server. Returns `{"pending", "affected"}` JSON.
+     */
+    suspend fun promoteOverlay(name: String): String = withContext(Dispatchers.IO) {
+        val res = engine.promoteOverlay(name)
+        _revision.value += 1
+        runCatching { flushPendingMutations() }
+        res
+    }
+
+    /** Drop overlay [name] and its edits. Returns whether it existed. */
+    fun discardOverlay(name: String): Boolean {
+        val existed = engine.discardOverlay(name)
+        _revision.value += 1
+        return existed
+    }
+
     fun subscribe(model: String, indexName: String, keyValue: String) {
         val hash = subscriptionHash(model, indexName, keyValue)
         if (activeSubscriptions.add(hash)) {

@@ -1580,6 +1580,22 @@ pub fn order_first_is_cheaper(
     Some(!candidate_first)
 }
 
+/// Smallest candidate count `c` at which [`order_first_is_cheaper`] picks
+/// `OrderFirst` for `k` and `m > 0` model rows: `max(2k + 1, ceil(sqrt(k * m)))`,
+/// computed in `u128` and clamped to `usize::MAX`. The rule is monotone in
+/// `c` (every count `>=` this one also picks `OrderFirst`, every smaller one
+/// picks `CandidateFirstTopK`), so a candidate estimate may stop counting
+/// here without changing the plan.
+pub fn order_first_stop_at(k: usize, model_rows: usize) -> usize {
+    let (k, m) = (k as u128, model_rows as u128);
+    let product = k * m;
+    let mut root = product.isqrt();
+    if root * root < product {
+        root += 1;
+    }
+    usize::try_from((2 * k + 1).max(root)).unwrap_or(usize::MAX)
+}
+
 fn select_result_operator(
     spec: &QuerySpec,
     model: Option<&ModelSchema>,

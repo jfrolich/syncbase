@@ -244,6 +244,47 @@ impl SyncbaseNativeEngine {
         to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
     }
 
+    /// Create a named fork/draft overlay: empty, or a copy of the default
+    /// optimistic overlay when `from_optimistic`. Fails on an empty or taken
+    /// name.
+    pub fn create_overlay(&self, name: String, from_optimistic: bool) -> FfiResult<()> {
+        Ok(self.lock()?.create_overlay(name, from_optimistic)?)
+    }
+
+    /// Names of the named overlays, sorted.
+    pub fn list_overlays(&self) -> FfiResult<Vec<String>> {
+        Ok(self.lock()?.list_overlays())
+    }
+
+    /// Apply a local `MutationOp` to the named overlay only (confirmed state,
+    /// the default optimistic overlay and other overlays are untouched).
+    /// Returns `{"pending", "affected"}` like `apply_local`.
+    pub fn apply_local_to_overlay(
+        &self,
+        name: String,
+        client_event_id: String,
+        op_json: String,
+    ) -> FfiResult<String> {
+        let op: MutationOp = serde_json::from_str(&op_json)?;
+        let (pending, affected) = self
+            .lock()?
+            .apply_local_to_overlay(&name, client_event_id, op)?;
+        to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
+    }
+
+    /// Move the named overlay's pending mutations into the default
+    /// optimistic overlay and remove it. Returns `{"pending", "affected"}`
+    /// with the newly enqueued `PendingMutation[]`.
+    pub fn promote_overlay(&self, name: String) -> FfiResult<String> {
+        let (pending, affected) = self.lock()?.promote_overlay(&name)?;
+        to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
+    }
+
+    /// Drop the named overlay. Returns whether it existed.
+    pub fn discard_overlay(&self, name: String) -> FfiResult<bool> {
+        Ok(self.lock()?.discard_overlay(&name))
+    }
+
     /// Apply an authoritative `ServerBatch`. Returns `AffectedRow[]`.
     pub fn apply_server_batch(&self, batch_json: String) -> FfiResult<String> {
         let batch: ServerBatch = serde_json::from_str(&batch_json)?;

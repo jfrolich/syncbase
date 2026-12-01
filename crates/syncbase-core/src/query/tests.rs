@@ -739,7 +739,7 @@ fn aggregates_group_by_unnest_date_trunc_having_and_explain_analyze() {
 
 mod differential {
     use std::cmp::Ordering;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
 
@@ -759,8 +759,8 @@ mod differential {
     use crate::query::docset::DocSet;
     use crate::query::exec::{eval_filter_in, execute_query_planned, fold_aggregate};
     use crate::query::planner::{
-        order_first_is_cheaper, plan_query, plan_query_with_facts, CandidateStrategy, PlanFacts,
-        SelectionStrategy,
+        describe_physical_plan, order_first_is_cheaper, order_first_stop_at, plan_query,
+        plan_query_with_facts, CandidateStrategy, PlanFacts, SelectionStrategy,
     };
     use crate::schema::{
         FieldSchema, FieldType, IndexSchema, ModelSchema, SchemaDescriptor, ORDERED_INDEX_PREFIX,
@@ -2119,12 +2119,17 @@ mod differential {
     /// are spread over two flushed segments, the memtable, and the optimistic
     /// overlay (which moves one `eng` row onto `rare` and deletes another).
     fn engine_with_rare_team(total: usize, rare: usize) -> Engine {
+        engine_with_ranks(total, rare, |i| Value::I64(((i * 37) % total) as i64))
+    }
+
+    /// [`engine_with_rare_team`] with task `i` ranked `rank(i)`.
+    fn engine_with_ranks(total: usize, rare: usize, rank: impl Fn(usize) -> Value) -> Engine {
         let mut engine =
             SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new())
                 .unwrap();
         let put = |i: usize| {
             let team = if i < rare { "rare" } else { "eng" };
-            let mut op = task(i, team, Value::I64(((i * 37) % total) as i64), "2026-08-20");
+            let mut op = task(i, team, rank(i), "2026-08-20");
             if let MutationOp::Put { fields, .. } = &mut op {
                 fields.insert("done".into(), Value::Bool(i.is_multiple_of(3)));
             }
@@ -2375,5 +2380,533 @@ mod differential {
             );
             check_query(&view, &spec).unwrap();
         }
+    }
+
+    // ---- cost model: IndexUnion and `__ord:` range / prefix / point probes ----
+
+    fn rank_range(lo: i64, hi: i64) -> FilterExpr {
+        FilterExpr::Range {
+            field: "rank".into(),
+            gt: None,
+            gte: Some(Value::I64(lo)),
+            lt: None,
+            lte: Some(Value::I64(hi)),
+        }
+    }
+
+    fn ranked(filter: FilterExpr, limit: usize) -> QuerySpec {
+        QuerySpec::new(MODEL)
+            .with_filter(filter)
+            .with_sort(vec![SortField::asc("rank")])
+            .with_limit(limit)
+    }
+
+    /// The plan `view` would get from unbounded candidate estimation (the
+    /// rule as stated, without the `stop_at` shortcut).
+    fn unbounded_plan<O: ObjectStore>(
+        view: &ReadView<'_, O>,
+        spec: &QuerySpec,
+    ) -> crate::query::planner::PhysicalPlan {
+        let limits = QueryLimits::default();
+        let plan = plan_query(spec, view.schema(), &limits, false);
+        if !matches!(plan.selection, SelectionStrategy::OrderFirst { .. })
+            || matches!(plan.candidates, CandidateStrategy::ModelScan { residual: None })
+        {
+            return plan;
+        }
+        let Some(c) = view.estimate_candidate_count(MODEL, &plan.candidates).unwrap() else {
+            return plan;
+        };
+        let facts = PlanFacts {
+            model_rows: Some(view.estimate_model_rows(MODEL)),
+            estimated_candidates: Some(c),
+        };
+        plan_query_with_facts(spec, view.schema(), &limits, false, &facts)
+    }
+
+    /// Dry explain of `spec` equals the unbounded-estimate plan exactly, the
+    /// results match the oracle (under every strategy) and the unbounded
+    /// plan's own execution. Returns the dry explain text.
+    fn assert_bounded_matches_unbounded<O: ObjectStore>(
+        view: &ReadView<'_, O>,
+        spec: &QuerySpec,
+    ) -> String {
+        let want = unbounded_plan(view, spec);
+        let report = view.explain(spec, None, false).unwrap();
+        assert_eq!(report.selected_plan, describe_physical_plan(&want), "{spec:?}");
+        assert_eq!(report.operators, want.operators, "{spec:?}");
+        assert_eq!(report.normalized_plan, want.normalized_description);
+        let got = view.query(spec, None).unwrap();
+        let (unbounded, _) = execute_query_planned(view, spec, &want, None).unwrap();
+        assert_eq!(got, unbounded, "{spec:?}");
+        check_query(view, spec).unwrap();
+        report.format_text()
+    }
+
+    #[test]
+    fn order_first_stop_at_is_the_exact_rule_threshold() {
+        let scan = CandidateStrategy::IndexAccess {
+            probe: Box::new(crate::query::planner::IndexProbe {
+                index_name: "team".into(),
+                kind: crate::query::planner::ProbeKind::AnyKey(vec!["x".into()]),
+                verify: FilterExpr::All,
+            }),
+            residual: None,
+        };
+        let cheaper = |c: usize, m: usize, k: usize| {
+            order_first_is_cheaper(
+                &scan,
+                &PlanFacts {
+                    model_rows: Some(m),
+                    estimated_candidates: Some(c),
+                },
+                k,
+            )
+        };
+        for k in 1..40 {
+            for m in 1..400 {
+                let stop = order_first_stop_at(k, m);
+                assert_eq!(cheaper(stop, m, k), Some(true), "k={k} m={m} stop={stop}");
+                assert_eq!(cheaper(stop - 1, m, k), Some(false), "k={k} m={m} stop={stop}");
+                assert_eq!(cheaper(stop + 17, m, k), Some(true));
+            }
+        }
+        // k = 6, m = 502: 2k + 1 = 13, ceil(sqrt(3012)) = 55.
+        assert_eq!(order_first_stop_at(6, 502), 55);
+        assert_eq!(order_first_stop_at(6, 1), 13);
+        // u128 arithmetic: no overflow, clamped to usize::MAX.
+        assert_eq!(order_first_stop_at(usize::MAX, usize::MAX), usize::MAX);
+        let big = order_first_stop_at(1 << 20, usize::MAX);
+        assert_eq!(cheaper(big, usize::MAX, 1 << 20), Some(true));
+        assert_eq!(cheaper(big - 1, usize::MAX, 1 << 20), Some(false));
+    }
+
+    #[test]
+    fn range_and_prefix_probes_are_costed_on_v5_segments() {
+        let engine = engine_with_rare_team(500, 4);
+        let view = engine.view();
+        let limits = QueryLimits::default();
+        assert_eq!(view.estimate_model_rows(MODEL), 502);
+
+        // 20 ranks in [100, 119] (ranks are a permutation of 0..500).
+        let selective = ranked(rank_range(100, 119), 5);
+        let plan = plan_query(&selective, view.schema(), &limits, false);
+        assert!(matches!(plan.selection, SelectionStrategy::OrderFirst { .. }));
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(20)
+        );
+        let text = assert_bounded_matches_unbounded(&view, &selective);
+        assert!(text.contains("IndexAccess(__ord:rank range="), "{text}");
+        assert!(text.contains("CandidateFirstTopK(k=6)"), "{text}");
+        assert!(text.contains("OrderFirst not-selected(selective-candidates-cheaper)"), "{text}");
+
+        // 400 ranks: bounded at the k = 6, m = 502 threshold of 55.
+        let broad = ranked(rank_range(0, 399), 5);
+        let plan = plan_query(&broad, view.schema(), &limits, false);
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(400)
+        );
+        assert_eq!(
+            view.estimate_candidate_count_bounded(MODEL, &plan.candidates, Some(55))
+                .unwrap(),
+            Some(55)
+        );
+        let text = assert_bounded_matches_unbounded(&view, &broad);
+        assert!(text.contains("-> OrderFirst(rank Asc)"), "{text}");
+        assert!(text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"), "{text}");
+
+        // Exactly at the threshold: 54 candidates pick the heap, 55 OrderFirst.
+        for (hi, top_k) in [(153, true), (154, false)] {
+            let text = assert_bounded_matches_unbounded(&view, &ranked(rank_range(100, hi), 5));
+            assert_eq!(text.contains("CandidateFirstTopK(k=6)"), top_k, "{text}");
+        }
+
+        // Prefix over `__ord:team`: 4 committed + 1 overlay row on `rare`.
+        let rare = ranked(FilterExpr::prefix("team", "ra"), 5);
+        let plan = plan_query(&rare, view.schema(), &limits, false);
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(5)
+        );
+        let text = assert_bounded_matches_unbounded(&view, &rare);
+        assert!(text.contains("IndexAccess(__ord:team range="), "{text}");
+        assert!(text.contains("CandidateFirstTopK(k=6)"), "{text}");
+        let eng = ranked(FilterExpr::prefix("team", "en"), 5);
+        let text = assert_bounded_matches_unbounded(&view, &eng);
+        assert!(text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"), "{text}");
+
+        // Named overlays add their own postings.
+        let mut engine = engine;
+        engine.create_overlay("fork", true).unwrap();
+        let mut op = task(9000, "rare", Value::I64(110), "2026-08-20");
+        if let MutationOp::Put { id, .. } = &mut op {
+            *id = "fork-1".into();
+        }
+        engine.apply_local_to_overlay("fork", "fork-1", op).unwrap();
+        let forked = engine.overlay_view("fork").unwrap();
+        let plan = plan_query(&selective, forked.schema(), &limits, false);
+        assert_eq!(
+            forked.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(21)
+        );
+        let plan = plan_query(&rare, forked.schema(), &limits, false);
+        assert_eq!(
+            forked.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(6)
+        );
+        assert_bounded_matches_unbounded(&forked, &selective);
+        assert_bounded_matches_unbounded(&forked, &rare);
+    }
+
+    #[test]
+    fn exact_numeric_point_probes_are_costed() {
+        const BIG: i64 = 1 << 53;
+        // 10 rows at -0.0 / 0, ~300 at 2^53 (as I64 and F64), the rest distinct.
+        let engine = engine_with_ranks(500, 4, |i| match i % 10 {
+            _ if i % 50 == 0 => {
+                if i % 100 == 0 {
+                    Value::F64(-0.0)
+                } else {
+                    Value::I64(0)
+                }
+            }
+            1..=3 => Value::I64(BIG),
+            4..=6 => Value::F64(BIG as f64),
+            _ => Value::I64(1_000 + i as i64),
+        });
+        let view = engine.view();
+        let limits = QueryLimits::default();
+        let by_status = |filter: FilterExpr| {
+            QuerySpec::new(MODEL)
+                .with_filter(filter)
+                .with_sort(vec![SortField::asc("status")])
+                .with_limit(5)
+        };
+        let zero = by_status(FilterExpr::eq("rank", Value::F64(-0.0)));
+        let plan = plan_query(&zero, view.schema(), &limits, false);
+        assert!(matches!(plan.selection, SelectionStrategy::OrderFirst { .. }));
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(10)
+        );
+        let text = assert_bounded_matches_unbounded(&view, &zero);
+        assert!(text.contains("IndexAccess(__ord:rank range="), "{text}");
+        assert!(text.contains("CandidateFirstTopK(k=6)"), "{text}");
+        assert_eq!(view.query(&zero, None).unwrap().hits.len(), 5);
+
+        for value in [Value::F64(BIG as f64), Value::I64(BIG), Value::F64(2f64.powi(60))] {
+            let spec = by_status(FilterExpr::eq("rank", value.clone()));
+            let text = assert_bounded_matches_unbounded(&view, &spec);
+            if matches!(value, Value::F64(f) if f > BIG as f64) {
+                // No row has 2^60: an empty point is the cheapest heap.
+                assert!(text.contains("CandidateFirstTopK(k=6)"), "{text}");
+                assert!(view.query(&spec, None).unwrap().hits.is_empty());
+            } else {
+                assert!(text.contains("-> OrderFirst(status Asc)"), "{text}");
+                assert!(
+                    text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn index_union_is_costed_by_summed_branches() {
+        let engine = engine_with_rare_team(500, 4);
+        let view = engine.view();
+        let limits = QueryLimits::default();
+
+        // 5 `rare` + 5 ranks in [100, 104] = 10 <= 2k.
+        let selective = ranked(
+            FilterExpr::or(vec![
+                FilterExpr::eq("team", Value::String("rare".into())),
+                rank_range(100, 104),
+            ]),
+            5,
+        );
+        let plan = plan_query(&selective, view.schema(), &limits, false);
+        assert!(matches!(plan.candidates, CandidateStrategy::IndexUnion { .. }));
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(10)
+        );
+        let text = assert_bounded_matches_unbounded(&view, &selective);
+        assert!(text.contains("IndexUnion(branches=[team, __ord:rank])"), "{text}");
+        assert!(text.contains("CandidateFirstTopK(k=6)"), "{text}");
+        assert!(text.contains("OrderFirst not-selected(selective-candidates-cheaper)"), "{text}");
+
+        // `status = todo` alone holds ~250 rows: OrderFirst.
+        let broad = ranked(
+            FilterExpr::or(vec![
+                FilterExpr::eq("team", Value::String("rare".into())),
+                FilterExpr::eq("status", Value::String("todo".into())),
+            ]),
+            5,
+        );
+        let plan = plan_query(&broad, view.schema(), &limits, false);
+        let full = view
+            .estimate_candidate_count(MODEL, &plan.candidates)
+            .unwrap()
+            .unwrap();
+        assert!(full > 250, "{full}");
+        assert_eq!(
+            view.estimate_candidate_count_bounded(MODEL, &plan.candidates, Some(55))
+                .unwrap(),
+            Some(full)
+        );
+        // A stop after the first branch skips the rest.
+        assert_eq!(
+            view.estimate_candidate_count_bounded(MODEL, &plan.candidates, Some(3))
+                .unwrap(),
+            Some(5)
+        );
+        let text = assert_bounded_matches_unbounded(&view, &broad);
+        assert!(text.contains("-> OrderFirst(rank Asc)"), "{text}");
+        assert!(text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"), "{text}");
+
+        // Range-heavy union: the broad range branch is bounded.
+        let ranges = ranked(
+            FilterExpr::or(vec![rank_range(0, 299), rank_range(400, 499)]),
+            5,
+        );
+        let plan = plan_query(&ranges, view.schema(), &limits, false);
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(400)
+        );
+        assert_eq!(
+            view.estimate_candidate_count_bounded(MODEL, &plan.candidates, Some(55))
+                .unwrap(),
+            Some(55)
+        );
+        let text = assert_bounded_matches_unbounded(&view, &ranges);
+        assert!(text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"), "{text}");
+    }
+
+    #[test]
+    fn staged_conjunction_uses_a_selective_range_stage() {
+        let engine = engine_with_rare_team(500, 4);
+        let view = engine.view();
+        let limits = QueryLimits::default();
+        // `team = eng` (~496) AND 10 ranks: the range stage bounds the estimate.
+        let spec = ranked(
+            FilterExpr::and(vec![
+                FilterExpr::eq("team", Value::String("eng".into())),
+                rank_range(200, 209),
+            ]),
+            5,
+        );
+        let plan = plan_query(&spec, view.schema(), &limits, false);
+        assert!(matches!(plan.candidates, CandidateStrategy::StagedConjunction { .. }));
+        assert_eq!(
+            view.estimate_candidate_count(MODEL, &plan.candidates).unwrap(),
+            Some(10)
+        );
+        let text = assert_bounded_matches_unbounded(&view, &spec);
+        assert!(text.contains("StagedConjunction(stages=[team, __ord:rank])"), "{text}");
+        assert!(text.contains("-> CandidateFirstTopK(k=6)"), "{text}");
+        assert!(text.contains("OrderFirst not-selected(selective-candidates-cheaper)"), "{text}");
+        // Both stages broad: OrderFirst.
+        let broad = ranked(
+            FilterExpr::and(vec![
+                FilterExpr::eq("team", Value::String("eng".into())),
+                rank_range(0, 449),
+            ]),
+            5,
+        );
+        let text = assert_bounded_matches_unbounded(&view, &broad);
+        assert!(text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"), "{text}");
+    }
+
+    /// Object store that logs every range read.
+    struct LoggingStore<'a> {
+        inner: &'a MemoryObjectStore,
+        reads: std::sync::Mutex<Vec<(String, u64)>>,
+    }
+
+    impl ObjectStore for LoggingStore<'_> {
+        fn put(&self, key: &str, data: Vec<u8>) -> crate::error::Result<()> {
+            self.inner.put(key, data)
+        }
+        fn get(&self, key: &str) -> crate::error::Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::error::Result<Vec<u8>> {
+            self.reads.lock().unwrap().push((key.to_string(), offset));
+            self.inner.get_range(key, offset, len)
+        }
+        fn len(&self, key: &str) -> crate::error::Result<u64> {
+            self.inner.len(key)
+        }
+        fn delete(&self, key: &str) -> crate::error::Result<()> {
+            self.inner.delete(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> crate::error::Result<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    impl LoggingStore<'_> {
+        /// Range reads so far that hit a segment data block.
+        fn data_block_reads(&self, manifest: &crate::manifest::Manifest) -> usize {
+            let data: BTreeSet<(String, u64)> = manifest
+                .segments
+                .iter()
+                .flat_map(|s| {
+                    let footer = SegmentReader::read_footer(self.inner, &s.id).unwrap();
+                    footer
+                        .data_blocks
+                        .iter()
+                        .map(|b| (s.id.clone(), b.offset))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            self.reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| data.contains(r))
+                .count()
+        }
+    }
+
+    #[test]
+    fn pre_v5_segments_disable_ord_estimates_without_reading_data_blocks() {
+        let engine = engine_with_rare_team(500, 4);
+        let blobs: Vec<Vec<u8>> = engine
+            .manifest()
+            .segments
+            .iter()
+            .map(|s| engine.objects().get(&s.id).unwrap())
+            .collect();
+        let mut mixed_blobs = blobs.clone();
+        mixed_blobs[1] = downgrade_to_v4(&mixed_blobs[1]);
+        let hot: Vec<(RowKey, RowState)> = engine
+            .view()
+            .scan_model(MODEL, None)
+            .unwrap()
+            .into_iter()
+            .filter(|(k, _)| k.id.as_str() >= "task-0400")
+            .collect();
+        let v5 = SegmentSnapshot::new(schema(), blobs, hot.clone()).unwrap();
+        let mixed = SegmentSnapshot::new(schema(), mixed_blobs, hot.clone()).unwrap();
+
+        let selective_range = ranked(rank_range(100, 119), 5);
+        let union_with_range = ranked(
+            FilterExpr::or(vec![
+                FilterExpr::eq("team", Value::String("rare".into())),
+                rank_range(100, 104),
+            ]),
+            5,
+        );
+        let staged = ranked(
+            FilterExpr::and(vec![
+                FilterExpr::eq("team", Value::String("rare".into())),
+                rank_range(0, 449),
+            ]),
+            5,
+        );
+
+        let mut memtable = crate::layer::MemLayer::new();
+        for (k, r) in &hot {
+            memtable.upsert(k.clone(), r.clone(), v5.view().schema());
+        }
+        let no_footers = BTreeMap::new();
+        let schema = schema();
+        for (snapshot, has_estimates) in [(&v5, true), (&mixed, false)] {
+            let store = LoggingStore {
+                inner: snapshot.objects(),
+                reads: Default::default(),
+            };
+            let view = ReadView::new(
+                &schema,
+                &store,
+                snapshot.manifest(),
+                &no_footers,
+                &memtable,
+                Vec::new(),
+            );
+            let limits = QueryLimits::default();
+            for spec in [&selective_range, &union_with_range] {
+                let plan = plan_query(spec, view.schema(), &limits, false);
+                let estimate = view.estimate_candidate_count(MODEL, &plan.candidates).unwrap();
+                assert_eq!(estimate.is_some(), has_estimates, "{spec:?}");
+                let text = view.explain(spec, None, false).unwrap().format_text();
+                if has_estimates {
+                    assert!(text.contains("CandidateFirstTopK(k=6)"), "{text}");
+                } else {
+                    assert!(text.contains("-> OrderFirst(rank Asc)"), "{text}");
+                    assert!(
+                        text.contains(
+                            "CandidateFirstTopK not-selected(order-first-early-termination)"
+                        ),
+                        "{text}"
+                    );
+                }
+            }
+            // A conjunction still costs its estimable stage (`team`).
+            let text = view.explain(&staged, None, false).unwrap().format_text();
+            assert!(text.contains("CandidateFirstTopK(k=6)"), "{text}");
+            // Planning (dry explain) never read a data block.
+            assert_eq!(store.data_block_reads(snapshot.manifest()), 0);
+            // Execution does (sanity check of the logging store).
+            for spec in [&selective_range, &union_with_range, &staged] {
+                assert_eq!(
+                    view.query(spec, None).unwrap(),
+                    v5.view().query(spec, None).unwrap(),
+                    "{spec:?}"
+                );
+                check_query(&view, spec).unwrap();
+            }
+            assert!(store.data_block_reads(snapshot.manifest()) > 0);
+        }
+    }
+
+    #[test]
+    fn bounded_range_estimate_stops_reading_posting_blocks() {
+        // Two wide segments only (no hot rows), so one `__ord:rank` range
+        // spans many posting blocks.
+        let engine = engine_with_rare_team(6000, 4);
+        let blobs: Vec<Vec<u8>> = engine
+            .manifest()
+            .segments
+            .iter()
+            .map(|s| engine.objects().get(&s.id).unwrap())
+            .collect();
+        let snapshot = SegmentSnapshot::new(schema(), blobs, Vec::new()).unwrap();
+        let view = snapshot.view();
+        let limits = QueryLimits::default();
+        let spec = ranked(rank_range(0, 5999), 5);
+        let plan = plan_query(&spec, view.schema(), &limits, false);
+        let m = view.estimate_model_rows(MODEL);
+        assert_eq!(m, 4800);
+        let stop_at = order_first_stop_at(6, m);
+        assert_eq!(stop_at, 170);
+
+        let before = view.counters();
+        let full = view.estimate_candidate_count(MODEL, &plan.candidates).unwrap();
+        let full_reads = view.counters().since(&before).posting_blocks_read;
+        let before = view.counters();
+        let bounded = view
+            .estimate_candidate_count_bounded(MODEL, &plan.candidates, Some(stop_at))
+            .unwrap();
+        let bounded_reads = view.counters().since(&before).posting_blocks_read;
+        assert_eq!(full, Some(4800));
+        assert_eq!(bounded, Some(stop_at));
+        assert!(full_reads > 4, "{full_reads}");
+        assert!(
+            bounded_reads * 4 < full_reads,
+            "bounded={bounded_reads} full={full_reads}"
+        );
+
+        // Planning through the bound picks the same plan and results.
+        let text = assert_bounded_matches_unbounded(&view, &spec);
+        assert!(text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"), "{text}");
+        let narrow = ranked(rank_range(1000, 1099), 5);
+        let text = assert_bounded_matches_unbounded(&view, &narrow);
+        assert!(text.contains("OrderFirst not-selected(selective-candidates-cheaper)"), "{text}");
     }
 }

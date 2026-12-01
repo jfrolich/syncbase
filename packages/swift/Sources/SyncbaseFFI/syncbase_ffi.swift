@@ -541,6 +541,13 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func applyLocal(clientEventId: String, opJson: String) throws  -> String
     
     /**
+     * Apply a local `MutationOp` to the named overlay only (confirmed state,
+     * the default optimistic overlay and other overlays are untouched).
+     * Returns `{"pending", "affected"}` like `apply_local`.
+     */
+    func applyLocalToOverlay(name: String, clientEventId: String, opJson: String) throws  -> String
+    
+    /**
      * Apply an authoritative `ServerBatch`. Returns `AffectedRow[]`.
      */
     func applyServerBatch(batchJson: String) throws  -> String
@@ -559,6 +566,18 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      * Number of rows matching `spec.filter` over the optimistic view.
      */
     func countQueryJson(specJson: String, filterJson: String?) throws  -> UInt64
+    
+    /**
+     * Create a named fork/draft overlay: empty, or a copy of the default
+     * optimistic overlay when `from_optimistic`. Fails on an empty or taken
+     * name.
+     */
+    func createOverlay(name: String, fromOptimistic: Bool) throws 
+    
+    /**
+     * Drop the named overlay. Returns whether it existed.
+     */
+    func discardOverlay(name: String) throws  -> Bool
     
     /**
      * Durably evict `RowKey[]` from every layer. Returns `AffectedRow[]`.
@@ -598,9 +617,21 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func hydrateRows(rowsJson: String, headSeq: UInt64?) throws  -> String
     
     /**
+     * Names of the named overlays, sorted.
+     */
+    func listOverlays() throws  -> [String]
+    
+    /**
      * Unconfirmed local mutations as `PendingMutation[]`.
      */
     func pendingMutationsJson() throws  -> String
+    
+    /**
+     * Move the named overlay's pending mutations into the default
+     * optimistic overlay and remove it. Returns `{"pending", "affected"}`
+     * with the newly enqueued `PendingMutation[]`.
+     */
+    func promoteOverlay(name: String) throws  -> String
     
     /**
      * Evict rows outside `allowed_groups`. Returns `AffectedRow[]`.
@@ -758,6 +789,21 @@ open func applyLocal(clientEventId: String, opJson: String)throws  -> String {
 }
     
     /**
+     * Apply a local `MutationOp` to the named overlay only (confirmed state,
+     * the default optimistic overlay and other overlays are untouched).
+     * Returns `{"pending", "affected"}` like `apply_local`.
+     */
+open func applyLocalToOverlay(name: String, clientEventId: String, opJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_local_to_overlay(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(clientEventId),
+        FfiConverterString.lower(opJson),$0
+    )
+})
+}
+    
+    /**
      * Apply an authoritative `ServerBatch`. Returns `AffectedRow[]`.
      */
 open func applyServerBatch(batchJson: String)throws  -> String {
@@ -800,6 +846,30 @@ open func countQueryJson(specJson: String, filterJson: String?)throws  -> UInt64
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_json(self.uniffiClonePointer(),
         FfiConverterString.lower(specJson),
         FfiConverterOptionString.lower(filterJson),$0
+    )
+})
+}
+    
+    /**
+     * Create a named fork/draft overlay: empty, or a copy of the default
+     * optimistic overlay when `from_optimistic`. Fails on an empty or taken
+     * name.
+     */
+open func createOverlay(name: String, fromOptimistic: Bool)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_create_overlay(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterBool.lower(fromOptimistic),$0
+    )
+}
+}
+    
+    /**
+     * Drop the named overlay. Returns whether it existed.
+     */
+open func discardOverlay(name: String)throws  -> Bool {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_discard_overlay(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
     )
 })
 }
@@ -889,11 +959,34 @@ open func hydrateRows(rowsJson: String, headSeq: UInt64?)throws  -> String {
 }
     
     /**
+     * Names of the named overlays, sorted.
+     */
+open func listOverlays()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_list_overlays(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Unconfirmed local mutations as `PendingMutation[]`.
      */
 open func pendingMutationsJson()throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_mutations_json(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Move the named overlay's pending mutations into the default
+     * optimistic overlay and remove it. Returns `{"pending", "affected"}`
+     * with the newly enqueued `PendingMutation[]`.
+     */
+open func promoteOverlay(name: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_promote_overlay(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
     )
 })
 }
@@ -1685,6 +1778,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local() != 55220) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local_to_overlay() != 37198) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_server_batch() != 9767) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1695,6 +1791,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_json() != 4111) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_create_overlay() != 28003) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_discard_overlay() != 17944) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_evict_rows() != 31129) {
@@ -1718,7 +1820,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows() != 52163) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays() != 4750) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json() != 33901) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_promote_overlay() != 41208) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_purge_unauthorized_rows() != 51409) {

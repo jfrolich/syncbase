@@ -886,6 +886,44 @@ impl SegmentReader {
         })
     }
 
+    /// Add the `RowKey` of every posting in `range` to `out`, reading the
+    /// overlapping posting blocks one at a time in key order. Once `out.len()`
+    /// reaches `stop_at` no further posting (and no further block) is read, so
+    /// a bounded count over a huge range reads only the blocks needed to reach
+    /// the bound. Returns the number of posting blocks read.
+    pub fn collect_posting_range_keys<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        range: &PostingRange<'_>,
+        out: &mut BTreeSet<RowKey>,
+        stop_at: Option<usize>,
+    ) -> Result<usize> {
+        let reached = |out: &BTreeSet<RowKey>| stop_at.is_some_and(|s| out.len() >= s);
+        let mut blocks_read = 0;
+        for entry in &footer.posting_blocks {
+            if reached(out) {
+                break;
+            }
+            if !range.overlaps_block(&entry.min_key, &entry.max_key) {
+                continue;
+            }
+            blocks_read += 1;
+            'block: for (pk, keys) in Self::read_posting_block(store, segment_id, entry)? {
+                if !range.contains(&pk) {
+                    continue;
+                }
+                for rk in keys {
+                    out.insert(rk);
+                    if reached(out) {
+                        break 'block;
+                    }
+                }
+            }
+        }
+        Ok(blocks_read)
+    }
+
     /// AND full-text search over `field_name`'s `__ft:` token posting lists:
     /// rows containing every token of `query`, sorted by `RowKey`, truncated to
     /// `limit`. An empty (token-less) query matches nothing.
