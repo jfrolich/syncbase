@@ -4,6 +4,7 @@
 - **Date:** 2026-11-29
 - **Target Packages:** `@syncbase/cf`, `@syncbase/schema`, `@syncbase/postgres` (new), `@syncbase/dynamodb` (new)
 - **Client / Wire Impact:** None (`@syncbase/client` and `syncbase-core` require zero protocol changes)
+- **Related:** [RFC 0002](./0002-stateless-workers-wal-cas.md) covers how the segment backend itself is hosted (stateless workers, WAL + CAS); its Phase 1 is this RFC's Phase 1
 
 ---
 
