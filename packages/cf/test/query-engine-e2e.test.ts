@@ -1306,21 +1306,16 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
       for (const [blobs, hot] of layouts) results.push(await run(blobs, hot, groups));
       for (const r of results) expect(r).toEqual(results[0]!);
 
-      // Both partitions unflushed: the hot rows of a key are pre-merged in TS
-      // (`mergeRowStates`, Rust `MemLayer::upsert` would keep only one). TS
-      // breaks an equal-seq scalar tie with a different key than Rust's
-      // `canonical_bytes` (KNOWN GAP in `packages/client` `stableEntryTieKey`),
-      // so only that tie (iss-001 title "alpha" vs "beta") may differ.
+      // Both partitions unflushed: hot rows of a key are pre-merged in TS
+      // (`mergeRowStates`), whose canonical-bytes tie-breaker matches Rust
+      // `FieldValue::canonical_bytes()` byte-for-byte (including "alpha" vs "beta").
       const premerged = new Map<string, { key: RowKey; row: RowState }>();
       for (const item of [...a, ...b]) {
         const prev = premerged.get(item.key.id);
         premerged.set(item.key.id, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
       }
       const hotOnly = await run([], [...premerged.values()], groups);
-      const dropTieTitle = (r: typeof hotOnly) =>
-        r.hits.map(([hid, f]) => [hid, hid === id(1) ? { ...f, title: "<tie>" } : f]);
-      expect(dropTieTitle(hotOnly)).toEqual(dropTieTitle(results[0]!));
-      expect(hotOnly.groups).toEqual(results[0]!.groups);
+      expect(hotOnly).toEqual(results[0]!);
     }
     const admin = await querySegmentsDeclarative(SCHEMA, [blobB, blobA], [], spec, USERS.admin!, wasm);
     expect(ids(admin)).toEqual([id(1), id(3), id(4)]);
@@ -1336,7 +1331,58 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(mergeRowStates(a[3]!.row, b[3]!.row).syncGroups).toEqual(["team:eng"]);
     // Rust: canonical bytes are length-prefixed, so "alpha" (len 5) beats "beta" (len 4).
     expect(admin.hits.find((h) => h.id === id(1))!.fields.title).toBe("alpha");
+    expect(mergeRowStates(a[0]!.row, b[0]!.row).fields.title).toEqual({ kind: "scalar", seq: 10, value: "alpha" });
     expect(admin.hits.find((h) => h.id === id(3))!.fields.title).toBe("dst");
+  });
+
+  test("TS mergeRowStates equal-seq tie-breaker matches Rust FieldValue::canonical_bytes across all scalar types", async () => {
+    const codec = createWasmSegmentCodec(wasm);
+    const makeRow = (fields: RowState["fields"]): RowState => ({
+      fields,
+      deletedAt: null,
+      recreatedSeq: 10,
+      syncGroupsSeq: 10,
+      syncGroups: ["team:eng"],
+      updatedSeq: 10,
+    });
+    const scalar = (value: ScalarValue) => ({ kind: "scalar" as const, value, seq: 10 });
+    const pairs: Array<[string, ScalarValue, ScalarValue]> = [
+      ["str_len", "alpha", "beta"],
+      ["str_same_len", "abc", "abd"],
+      ["str_utf8", "é", "z"],
+      ["bool", false, true],
+      ["i64_pos", 1, 256],
+      ["i64_neg", -1, 1],
+      ["f64", 1.5, 2.25],
+      ["bytes", new Uint8Array([1, 2, 3]), new Uint8Array([9, 9])],
+      ["json", { a: 1 }, { z: 99 }],
+      ["null_vs_bool", null, false],
+      ["i64_vs_f64", 5, 5.5],
+      ["num_vs_str", 999, "a"],
+      ["str_vs_bytes", "zzz", new Uint8Array([0])],
+    ];
+    const fieldsA: RowState["fields"] = {};
+    const fieldsB: RowState["fields"] = {};
+    for (const [name, va, vb] of pairs) {
+      fieldsA[name] = scalar(va);
+      fieldsB[name] = scalar(vb);
+    }
+    const key: RowKey = { model: "Issue", id: id(99) };
+    const rowA = makeRow(fieldsA);
+    const rowB = makeRow(fieldsB);
+    const blobA = codec.buildSegment(SCHEMA, [{ key, row: rowA }], "tie-a", 0, 1);
+    const blobB = codec.buildSegment(SCHEMA, [{ key, row: rowB }], "tie-b", 0, 1);
+    const spec: QuerySpec = { model: "Issue" };
+    const rustAB = await querySegmentsDeclarative(SCHEMA, [blobA, blobB], [], spec, USERS.admin!, wasm);
+    const rustBA = await querySegmentsDeclarative(SCHEMA, [blobB, blobA], [], spec, USERS.admin!, wasm);
+    expect(rustAB.hits).toEqual(rustBA.hits);
+
+    const tsAB = mergeRowStates(rowA, rowB);
+    const tsBA = mergeRowStates(rowB, rowA);
+    const tsHotAB = await querySegmentsDeclarative(SCHEMA, [], [{ key, row: tsAB }], spec, USERS.admin!, wasm);
+    const tsHotBA = await querySegmentsDeclarative(SCHEMA, [], [{ key, row: tsBA }], spec, USERS.admin!, wasm);
+    expect(tsHotAB.hits).toEqual(rustAB.hits);
+    expect(tsHotBA.hits).toEqual(rustAB.hits);
   });
 
   test("outdated schemaVersion segments are migrated per partition on read; empty partitions are skipped", async () => {
