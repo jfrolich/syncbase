@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { Reaction, SuspenseResource, autorun, computed, signal } from "../src/index.ts";
+import {
+  Reaction,
+  SuspenseResource,
+  type UpdatePriority,
+  autorun,
+  batch,
+  computed,
+  runInTransition,
+  signal,
+} from "../src/index.ts";
 
 describe("explicit reactive state machines", () => {
   test("Computed moves empty -> fresh while observed, stale on change or when unobserved", () => {
@@ -107,5 +116,64 @@ describe("explicit reactive state machines", () => {
     await load;
     expect(res.status).toBe("ready");
     expect(res.read()).toBe(42);
+  });
+
+  test("Reaction.capture/commitDeps isolates uncommitted renders and detects render->commit changes", () => {
+    const a = signal(1);
+    const b = signal(10);
+    const derived = computed(() => b.get() * 2);
+    const priorities: UpdatePriority[] = [];
+    const reaction = new Reaction((p) => priorities.push(p));
+
+    // Commit initial subscription to `a`.
+    const c1 = reaction.capture(() => a.get());
+    expect(c1.result).toBe(1);
+    expect(a.subscriberCount).toBe(0); // pure capture does not subscribe during render
+    expect(reaction.commitDeps(c1.deps)).toBe(false);
+    expect(a.subscriberCount).toBe(1);
+
+    // Uncommitted concurrent capture reading `b` + `derived` does NOT touch committed `a` subscription.
+    const cUncommitted = reaction.capture(() => derived.get());
+    expect(cUncommitted.result).toBe(20);
+    expect(a.subscriberCount).toBe(1);
+    expect(b.subscriberCount).toBe(0);
+
+    // Mutate `b` between render capture and commit -> commitDeps detects the version mismatch!
+    b.set(11);
+    expect(reaction.commitDeps(cUncommitted.deps)).toBe(true);
+    expect(a.subscriberCount).toBe(0);
+    expect(b.subscriberCount).toBe(1);
+
+    // Priority propagation: runInTransition -> "transition", direct write -> "urgent", mixed -> "urgent".
+    runInTransition(() => b.set(12));
+    expect(priorities).toEqual(["transition"]);
+
+    const c2 = reaction.capture(() => derived.get());
+    expect(reaction.commitDeps(c2.deps)).toBe(false);
+    batch(() => {
+      runInTransition(() => b.set(13));
+      b.set(14);
+    });
+    expect(priorities).toEqual(["transition", "urgent"]);
+    reaction.dispose();
+  });
+
+  test("SuspenseResource.preload() transitions idle -> pending silently and settles with transition priority", async () => {
+    let resolveLoad!: (v: string) => void;
+    const res = new SuspenseResource(() => new Promise<string>((r) => (resolveLoad = r)));
+    const events: Array<{ status: string; priority: UpdatePriority }> = [];
+    const reaction = new Reaction((priority) => {
+      events.push({ status: res.status, priority });
+    });
+    reaction.track(() => res.status);
+
+    const p = res.preload();
+    expect(res.status).toBe("pending");
+    expect(events).toEqual([]); // no mid-render synchronous invalidation
+
+    resolveLoad("ok");
+    await p;
+    expect(events).toEqual([{ status: "ready", priority: "transition" }]);
+    reaction.dispose();
   });
 });

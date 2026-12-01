@@ -1,4 +1,18 @@
 export * from "./types.ts";
+export * from "./query-types.ts";
+export {
+  QueryError,
+  type PlanFacts,
+  type QueryPlanStatsSource,
+  type QueryReadView,
+  executeAggregate,
+  executeCount,
+  executeQuery,
+  explainQuery,
+  compareWireValues,
+  orderFirstIsCheaper,
+  validateQuerySpec,
+} from "./query-engine.ts";
 export * from "./wire.ts";
 export * from "./migration.ts";
 export * from "./persistence.ts";
@@ -14,5 +28,7 @@ export * from "./storage.ts";
 export * from "./wasm-engine.ts";
 export * from "./opfs-worker.ts";
 export * from "./worker-engine.ts";
+export * from "./shared-syncbase-host.ts";
+export * from "./shared-syncbase-client.ts";
 export * from "./transport.ts";
 export * from "./store.ts";

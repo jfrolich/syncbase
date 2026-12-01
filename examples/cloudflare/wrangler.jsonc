@@ -1,0 +1,32 @@
+// Hosted syncbase examples: one Worker, two Durable Object classes, one R2 bucket, static assets.
+// Build and deploy:  bun run build && bunx wrangler@4 deploy
+{
+  "name": "syncbase-examples",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "routes": [{ "pattern": "examples.syncbase.org", "custom_domain": true }],
+  "assets": {
+    "directory": "./site",
+    "binding": "ASSETS",
+    // Exact paths only: `/issues/` must reach the Worker (it redirects to a room), not an index.html.
+    "html_handling": "none",
+    "not_found_handling": "none"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "SEQUENCER", "class_name": "RoomSequencerDO" },
+      { "name": "FANOUT", "class_name": "RoomFanoutDO" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomSequencerDO", "RoomFanoutDO"] }],
+  "r2_buckets": [{ "binding": "SEGMENTS", "bucket_name": "syncbase-examples-segments" }],
+  "observability": { "enabled": true },
+  // Workspace packages resolve straight to source, as in the Vite examples.
+  "alias": {
+    "@syncbase/reactive": "../../packages/reactive/src/index.ts",
+    "@syncbase/client": "../../packages/client/src/index.ts",
+    "@syncbase/cf": "../../packages/cf/src/index.ts",
+    "@syncbase/wasm": "../../packages/wasm/src/index.ts"
+  }
+}

@@ -74,6 +74,8 @@ fn bytes_index_keys_are_lowercase_hex() {
             field_type: FieldType::Bytes,
             indexed: true,
             lazy: false,
+            crdt_codec: None,
+            full_text: false,
         }],
         indexes: vec![],
         allowed_sync_group_prefixes: vec![],
@@ -119,6 +121,8 @@ fn crdt_engine() -> MemEngine {
             field_type: FieldType::Crdt,
             indexed: false,
             lazy: false,
+            crdt_codec: None,
+            full_text: false,
         }],
         indexes: vec![],
         allowed_sync_group_prefixes: vec![],
@@ -289,6 +293,8 @@ mod segment {
                 field_type: FieldType::String,
                 indexed: true,
                 lazy: false,
+                crdt_codec: None,
+                full_text: false,
             }],
             indexes: Vec::<IndexSchema>::new(),
             allowed_sync_group_prefixes: vec![],
@@ -367,6 +373,8 @@ mod segment {
             total += SegmentReader::decode_posting_block_checked(&raw, p.crc32, p.compressed)
                 .unwrap()
                 .iter()
+                // v5 segments also carry `__ord:f` ordered postings.
+                .filter(|(pk, _)| pk.index_name == "f")
                 .map(|(_, keys)| keys.len())
                 .sum::<usize>();
         }
@@ -520,6 +528,8 @@ mod engine {
                 field_type: FieldType::String,
                 indexed: false,
                 lazy: false,
+                crdt_codec: None,
+                full_text: false,
             }],
             indexes: vec![],
             allowed_sync_group_prefixes: vec![],

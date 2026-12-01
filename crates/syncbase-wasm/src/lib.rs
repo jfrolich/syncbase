@@ -1,20 +1,161 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use js_sys::Uint8Array;
+use js_sys::{Array, Uint8Array};
 use syncbase_core::{
     compact_segments, compact_segments_with_migrations,
     eval_declarative_command as core_eval_declarative_command,
     eval_sync_groups as core_eval_sync_groups, merge_builtin_crdt as core_merge_builtin_crdt,
     migrate_mutation_op as core_migrate_mutation_op, migrate_rows as core_migrate_rows,
-    subscription_hash as core_subscription_hash, AppendOnlyCrdtMerger, CommandOpIR,
-    MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp, ObjectStore, PostingKey, RowKey,
-    RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch, SEGMENT_VERSION, SyncFilter,
-    SyncbaseEngine,
+    subscription_hash as core_subscription_hash, tokenize_full_text as core_tokenize_full_text,
+    BuiltInCrdtMerger, CommandOpIR, MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp,
+    ObjectStore, PostingKey, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor,
+    SegmentBuilder, SegmentReader, SegmentSnapshot, ServerBatch, SyncFilter, SyncbaseEngine,
+    SEGMENT_VERSION,
 };
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 
 fn to_js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
+}
+
+fn parse_filter(filter_json: Option<String>) -> Result<Option<SyncFilter>, JsValue> {
+    match filter_json {
+        Some(ref s) if !s.is_empty() => Ok(Some(serde_json::from_str(s).map_err(to_js_err)?)),
+        _ => Ok(None),
+    }
+}
+
+fn parse_spec(spec_json: &str) -> Result<QuerySpec, JsValue> {
+    serde_json::from_str(spec_json).map_err(to_js_err)
+}
+
+/// Declarative query over `view`: JSON `QueryResult`.
+fn query_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> Result<String, JsValue> {
+    let spec = parse_spec(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    let result = view.query(&spec, filter.as_ref()).map_err(to_js_err)?;
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+/// Count of rows matching `spec.filter` over `view`.
+fn count_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> Result<u32, JsValue> {
+    let spec = parse_spec(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    let count = view
+        .count_query(&spec, filter.as_ref())
+        .map_err(to_js_err)?;
+    u32::try_from(count).map_err(to_js_err)
+}
+
+/// Grouped aggregate over `view`: JSON `AggregateResult`.
+fn aggregate_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> Result<String, JsValue> {
+    let spec = parse_spec(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    let result = view.aggregate(&spec, filter.as_ref()).map_err(to_js_err)?;
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+/// Dry (or analyzed) plan over `view`: JSON `ExplainReport` plus its
+/// rendered `text`.
+fn explain_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+    analyze: bool,
+) -> Result<String, JsValue> {
+    let spec = parse_spec(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    let report = view
+        .explain(&spec, filter.as_ref(), analyze)
+        .map_err(to_js_err)?;
+    let mut json = serde_json::to_value(&report).map_err(to_js_err)?;
+    json["text"] = serde_json::Value::String(report.format_text());
+    serde_json::to_string(&json).map_err(to_js_err)
+}
+
+/// Assemble a read-only snapshot from segment blobs (`Uint8Array[]`, any
+/// order and any segment version) plus `[RowKey, RowState][]` hot rows.
+fn load_snapshot(
+    schema_json: &str,
+    segment_blobs: &Array,
+    hot_rows_json: &str,
+) -> Result<SegmentSnapshot, JsValue> {
+    let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
+    let mut blobs = Vec::with_capacity(segment_blobs.length() as usize);
+    for (idx, blob) in segment_blobs.iter().enumerate() {
+        let bytes = blob
+            .dyn_into::<Uint8Array>()
+            .map_err(|_| JsValue::from_str(&format!("segment_blobs[{idx}] is not a Uint8Array")))?;
+        blobs.push(bytes.to_vec());
+    }
+    let hot_rows: Vec<(RowKey, RowState)> = if hot_rows_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(hot_rows_json).map_err(to_js_err)?
+    };
+    SegmentSnapshot::new(schema, blobs, hot_rows).map_err(to_js_err)
+}
+
+/// Stateless edge query: run a declarative `QuerySpec` over immutable segment
+/// blobs (merged oldest-to-newest by `min_seq`/`max_seq`) with `hot_rows`
+/// layered on top, using the same planner and executor as `WasmEngine`.
+#[wasm_bindgen(js_name = executeDeclarativeQueryOnSegments)]
+pub fn execute_declarative_query_on_segments(
+    schema_json: &str,
+    segment_blobs: Array,
+    hot_rows_json: &str,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> Result<String, JsValue> {
+    let snapshot = load_snapshot(schema_json, &segment_blobs, hot_rows_json)?;
+    query_view(&snapshot.view(), spec_json, filter_json)
+}
+
+/// Stateless edge aggregate over segment blobs plus hot rows.
+#[wasm_bindgen(js_name = executeDeclarativeAggregateOnSegments)]
+pub fn execute_declarative_aggregate_on_segments(
+    schema_json: &str,
+    segment_blobs: Array,
+    hot_rows_json: &str,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> Result<String, JsValue> {
+    let snapshot = load_snapshot(schema_json, &segment_blobs, hot_rows_json)?;
+    aggregate_view(&snapshot.view(), spec_json, filter_json)
+}
+
+/// Stateless edge `EXPLAIN` / `EXPLAIN ANALYZE` over segment blobs plus hot rows.
+#[wasm_bindgen(js_name = explainDeclarativeQueryOnSegments)]
+pub fn explain_declarative_query_on_segments(
+    schema_json: &str,
+    segment_blobs: Array,
+    hot_rows_json: &str,
+    spec_json: &str,
+    filter_json: Option<String>,
+    analyze: bool,
+) -> Result<String, JsValue> {
+    let snapshot = load_snapshot(schema_json, &segment_blobs, hot_rows_json)?;
+    explain_view(&snapshot.view(), spec_json, filter_json, analyze)
+}
+
+/// Lowercased, deduplicated, sorted full-text tokens (JSON string array),
+/// identical to the tokens indexed for `fullText` fields.
+#[wasm_bindgen(js_name = tokenizeFullText)]
+pub fn tokenize_full_text(text: &str) -> Result<String, JsValue> {
+    serde_json::to_string(&core_tokenize_full_text(text)).map_err(to_js_err)
 }
 
 /// 30-bit FNV-1a subscription hash matching Linear's compact subscription key.
@@ -213,6 +354,58 @@ impl WasmEngine {
                 limit.map(|n| n as usize),
                 filter.as_ref(),
             )
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    /// Ordered range scan over a single-field or composite (`\x1f`-joined)
+    /// index across segments, memtable, and optimistic overlay.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = scanIndexRange)]
+    pub fn scan_index_range(
+        &self,
+        model: &str,
+        index_name: &str,
+        min_key: Option<String>,
+        max_key: Option<String>,
+        inclusive_min: bool,
+        inclusive_max: bool,
+        limit: Option<u32>,
+        descending: bool,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter = parse_filter(filter_json)?;
+        let rows = self
+            .inner
+            .scan_index_range(
+                model,
+                index_name,
+                min_key.as_deref(),
+                max_key.as_deref(),
+                inclusive_min,
+                inclusive_max,
+                limit.map(|n| n as usize),
+                descending,
+                filter.as_ref(),
+            )
+            .map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
+    /// AND full-text search over a `fullText` field across every layer.
+    #[wasm_bindgen(js_name = searchFullText)]
+    pub fn search_full_text(
+        &self,
+        model: &str,
+        field_name: &str,
+        query: &str,
+        limit: Option<u32>,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let filter = parse_filter(filter_json)?;
+        let rows = self
+            .inner
+            .search_full_text(model, field_name, query, limit.map(|n| n as usize), filter.as_ref())
             .map_err(to_js_err)?;
         serde_json::to_string(&rows).map_err(to_js_err)
     }
@@ -456,6 +649,99 @@ impl WasmEngine {
         serde_json::to_string(&rows).map_err(to_js_err)
     }
 
+    /// Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
+    /// `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+    #[wasm_bindgen(js_name = queryJson)]
+    pub fn query_json(
+        &self,
+        spec_json: &str,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        query_view(&self.inner.view(), spec_json, filter_json)
+    }
+
+    /// Declarative query over the named fork overlay `overlay`.
+    #[wasm_bindgen(js_name = queryInOverlayJson)]
+    pub fn query_in_overlay_json(
+        &self,
+        overlay: &str,
+        spec_json: &str,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let view = self.inner.overlay_view(overlay).map_err(to_js_err)?;
+        query_view(&view, spec_json, filter_json)
+    }
+
+    /// Number of rows matching `spec.filter` over the optimistic view.
+    #[wasm_bindgen(js_name = countQueryJson)]
+    pub fn count_query_json(
+        &self,
+        spec_json: &str,
+        filter_json: Option<String>,
+    ) -> Result<u32, JsValue> {
+        count_view(&self.inner.view(), spec_json, filter_json)
+    }
+
+    /// Number of rows matching `spec.filter` in the named fork overlay.
+    #[wasm_bindgen(js_name = countQueryInOverlayJson)]
+    pub fn count_query_in_overlay_json(
+        &self,
+        overlay: &str,
+        spec_json: &str,
+        filter_json: Option<String>,
+    ) -> Result<u32, JsValue> {
+        let view = self.inner.overlay_view(overlay).map_err(to_js_err)?;
+        count_view(&view, spec_json, filter_json)
+    }
+
+    /// Grouped aggregate (`QuerySpec.aggregate`) over the optimistic view:
+    /// JSON `AggregateResult`.
+    #[wasm_bindgen(js_name = aggregateJson)]
+    pub fn aggregate_json(
+        &self,
+        spec_json: &str,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        aggregate_view(&self.inner.view(), spec_json, filter_json)
+    }
+
+    /// Grouped aggregate over the named fork overlay.
+    #[wasm_bindgen(js_name = aggregateInOverlayJson)]
+    pub fn aggregate_in_overlay_json(
+        &self,
+        overlay: &str,
+        spec_json: &str,
+        filter_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let view = self.inner.overlay_view(overlay).map_err(to_js_err)?;
+        aggregate_view(&view, spec_json, filter_json)
+    }
+
+    /// `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
+    /// view: JSON `ExplainReport` plus a rendered `text` field.
+    #[wasm_bindgen(js_name = explainJson)]
+    pub fn explain_json(
+        &self,
+        spec_json: &str,
+        filter_json: Option<String>,
+        analyze: bool,
+    ) -> Result<String, JsValue> {
+        explain_view(&self.inner.view(), spec_json, filter_json, analyze)
+    }
+
+    /// `EXPLAIN` / `EXPLAIN ANALYZE` over the named fork overlay.
+    #[wasm_bindgen(js_name = explainInOverlayJson)]
+    pub fn explain_in_overlay_json(
+        &self,
+        overlay: &str,
+        spec_json: &str,
+        filter_json: Option<String>,
+        analyze: bool,
+    ) -> Result<String, JsValue> {
+        let view = self.inner.overlay_view(overlay).map_err(to_js_err)?;
+        explain_view(&view, spec_json, filter_json, analyze)
+    }
+
     #[wasm_bindgen(js_name = markPartialLoaded)]
     pub fn mark_partial_loaded(&mut self, model: &str, index_name: &str, key_value: &str) -> u32 {
         self.inner.mark_partial_loaded(model, index_name, key_value)
@@ -508,7 +794,7 @@ pub fn decode_segment_footer_bytes(
 
 /// Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
 /// entry is `compressed`, and decode one data block range. Pass the footer's
-/// `version` to read v1/v2/v3 segments (defaults to the current version).
+/// `version` to read v1..v4 segments (defaults to the current version).
 #[wasm_bindgen(js_name = decodeDataBlockBytes)]
 pub fn decode_data_block_bytes(
     block_bytes: &[u8],
@@ -595,6 +881,72 @@ pub fn query_segment_index(
     serde_json::to_string(&rows).map_err(to_js_err)
 }
 
+/// Stateless helper: ordered range scan over one posting-list index in a
+/// single segment blob, reading only overlapping posting blocks. Returns JSON
+/// `[keyValue, RowKey][]`.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen(js_name = querySegmentIndexRange)]
+pub fn query_segment_index_range(
+    segment_bytes: &[u8],
+    model: &str,
+    index_name: &str,
+    min_key: Option<String>,
+    max_key: Option<String>,
+    inclusive_min: bool,
+    inclusive_max: bool,
+    limit: Option<u32>,
+    descending: bool,
+) -> Result<String, JsValue> {
+    let store = MemoryObjectStore::new();
+    store
+        .put("seg", segment_bytes.to_vec())
+        .map_err(to_js_err)?;
+    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
+    let hits = SegmentReader::scan_posting_range(
+        &store,
+        "seg",
+        &footer,
+        model,
+        index_name,
+        min_key.as_deref(),
+        max_key.as_deref(),
+        inclusive_min,
+        inclusive_max,
+        limit.map(|n| n as usize),
+        descending,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&hits).map_err(to_js_err)
+}
+
+/// Stateless helper: AND full-text search in a single segment blob. Returns
+/// JSON `RowKey[]`.
+#[wasm_bindgen(js_name = querySegmentFullText)]
+pub fn query_segment_full_text(
+    segment_bytes: &[u8],
+    model: &str,
+    field_name: &str,
+    query: &str,
+    limit: Option<u32>,
+) -> Result<String, JsValue> {
+    let store = MemoryObjectStore::new();
+    store
+        .put("seg", segment_bytes.to_vec())
+        .map_err(to_js_err)?;
+    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
+    let keys = SegmentReader::search_full_text(
+        &store,
+        "seg",
+        &footer,
+        model,
+        field_name,
+        query,
+        limit.map(|n| n as usize),
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&keys).map_err(to_js_err)
+}
+
 /// Stateless streaming k-way compaction over multiple segment blobs.
 #[wasm_bindgen(js_name = compactSegmentBlobs)]
 pub fn compact_segment_blobs(
@@ -617,7 +969,7 @@ pub fn compact_segment_blobs(
         &ids,
         &schema,
         tombstone_watermark,
-        &AppendOnlyCrdtMerger,
+        &BuiltInCrdtMerger::new(&schema),
         out_segment_id,
         target_level,
     )
@@ -750,7 +1102,7 @@ pub fn compact_segment_blobs_with_migrations(
         &ids,
         &schema,
         tombstone_watermark,
-        &AppendOnlyCrdtMerger,
+        &BuiltInCrdtMerger::new(&schema),
         out_segment_id,
         target_level,
         Some(target_schema_version),

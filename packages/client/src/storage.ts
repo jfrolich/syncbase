@@ -1,5 +1,13 @@
 import type { CommandDefinition } from "./command.ts";
 import {
+  type QueryReadView,
+  executeAggregate,
+  executeCount,
+  executeQuery,
+  explainQuery,
+} from "./query-engine.ts";
+import type { AggregateResult, ExplainReport, QueryResult, QuerySpec } from "./query-types.ts";
+import {
   type AffectedRow,
   type CommittedEvent,
   type CrdtFieldState,
@@ -21,12 +29,42 @@ export interface ScanRangeOptions {
   limit?: number;
 }
 
+export interface ScanIndexRangeOptions {
+  minKey?: string;
+  maxKey?: string;
+  inclusiveMin?: boolean;
+  inclusiveMax?: boolean;
+  limit?: number;
+  descending?: boolean;
+}
+
+/**
+ * Deterministic Unicode alphanumeric full-text tokenizer matching Rust
+ * `syncbase_core::tokenize_full_text`.
+ */
+export function tokenizeFullText(text: string): string[] {
+  const tokens = new Set<string>();
+  for (const raw of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+    if (raw.length > 0) tokens.add(raw);
+  }
+  return Array.from(tokens).sort();
+}
+
+/** Encode multi-field composite index values with the `\x1f` unit separator matching Rust `SchemaDescriptor`. */
+export function encodeCompositeIndexKey(parts: readonly (string | number | boolean)[]): string {
+  return parts.map((p) => String(p)).join("\x1f");
+}
+
 /**
  * Storage + optimistic-overlay engine contract implemented by both:
  * 1. `WasmLocalEngine` / `OpfsWorkerClient` (Rust `syncbase-wasm` LSM engine over OPFS)
  * 2. `MemoryLocalEngine` (pure TS implementation with identical layered semantics for SSR & tests)
  */
 export interface LocalEngineAdapter {
+  /** Optional async initialization (e.g., booting Rust WASM + OPFS in a SharedWorker). */
+  init?(): Promise<{ headSeq: number }>;
+  /** Human-readable backend label for diagnostics/DevTools (e.g. `shared-worker:opfs`). */
+  readonly backendName?: string;
   headSeq(): number;
   partitionSeqs?(): PartitionCursorMap;
   registerCommand(def: CommandDefinition<any>): void;
@@ -44,12 +82,24 @@ export interface LocalEngineAdapter {
   get(model: string, id: string): RowState | null;
   scanModel(model: string): Array<{ key: RowKey; row: RowState }>;
   scanIndex(model: string, indexName: string, keyValue: string): Array<{ key: RowKey; row: RowState }>;
+  scanIndexRange?(
+    model: string,
+    indexName: string,
+    opts?: ScanIndexRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }>;
+  searchFullText?(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
+  ): Array<{ key: RowKey; row: RowState }>;
   scanRange?(model: string, opts?: ScanRangeOptions): Array<{ key: RowKey; row: RowState }>;
   scanSyncGroup?(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }>;
   getConfirmed?(model: string, id: string): RowState | null;
   /** Raw confirmed lookup including tombstones (used by Sequencer L0 flushes). */
   getRawConfirmed?(model: string, id: string): RowState | null;
   markPartialLoaded(model: string, indexName: string, keyValue: string): number;
+  unmarkPartialLoaded?(model: string, indexName: string, keyValue: string): void;
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   loadedSubscriptionHashes(): number[];
   pendingMutations(): PendingMutation[];
@@ -92,6 +142,18 @@ export interface LocalEngineAdapter {
     syncGroup: string,
     model?: string,
   ): Array<{ key: RowKey; row: RowState }>;
+
+  // Declarative query pushdown (`crates/syncbase-core/src/query`), over the
+  // optimistic view or a named overlay. Errors carry Rust's messages
+  // (`invalid query: ...`, `query limit exceeded: ...`, `unknown model: ...`).
+  query?(spec: QuerySpec): QueryResult;
+  queryInOverlay?(overlay: string, spec: QuerySpec): QueryResult;
+  countQuery?(spec: QuerySpec): number;
+  countQueryInOverlay?(overlay: string, spec: QuerySpec): number;
+  aggregate?(spec: QuerySpec): AggregateResult;
+  aggregateInOverlay?(overlay: string, spec: QuerySpec): AggregateResult;
+  explain?(spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport;
+  explainInOverlay?(overlay: string, spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport;
 }
 
 function rowKeyStr(model: string, id: string): string {
@@ -154,6 +216,16 @@ function extractIndexEntries(
     }
     if (allPresent) {
       out.push([idx.name, parts.join("\x1f")]);
+    }
+  }
+
+  for (const f of model.fields) {
+    if (!f.fullText) continue;
+    const entry = row.fields[f.name];
+    if (entry?.kind === "scalar" && typeof entry.value === "string") {
+      for (const tok of tokenizeFullText(entry.value)) {
+        out.push([`__ft:${f.name}`, tok]);
+      }
     }
   }
 
@@ -377,14 +449,90 @@ function applyPrimitiveToRow(row: RowState, seq: number, op: MutationOp): string
   return changed;
 }
 
-function stableEntryTieKey(entry: RowState["fields"][string]): string {
+const tieKeyUtf8 = new TextEncoder();
+
+/**
+ * Exact byte encoding of Rust `syncbase_core::FieldValue::canonical_bytes()`,
+ * so equal-seq LWW tie-breaks in `mergeRowStates` agree identically with Rust.
+ */
+function fieldEntryCanonicalBytes(entry: RowState["fields"][string]): Uint8Array {
   if (entry.kind === "crdt") {
-    return `1:${entry.value.checkpointCoveredSeq ?? 0}:${Array.from(entry.value.checkpoint).join(",")}`;
+    const ckpt = entry.value.checkpoint;
+    const updates = [...entry.value.updates].sort(
+      (a, b) => a.seq - b.seq || compareBytes(a.bytes, b.bytes),
+    );
+    let total = 1 + 8 + 4 + ckpt.length + 4;
+    for (const u of updates) total += 8 + 4 + u.bytes.length;
+    const out = new Uint8Array(total);
+    const view = new DataView(out.buffer);
+    let off = 0;
+    out[off++] = 1;
+    view.setBigUint64(off, BigInt(entry.value.checkpointCoveredSeq ?? 0), true);
+    off += 8;
+    view.setUint32(off, ckpt.length, true);
+    off += 4;
+    out.set(ckpt, off);
+    off += ckpt.length;
+    view.setUint32(off, updates.length, true);
+    off += 4;
+    for (const u of updates) {
+      view.setBigUint64(off, BigInt(u.seq), true);
+      off += 8;
+      view.setUint32(off, u.bytes.length, true);
+      off += 4;
+      out.set(u.bytes, off);
+      off += u.bytes.length;
+    }
+    return out;
   }
-  if (entry.value instanceof Uint8Array) {
-    return `0:u8:${Array.from(entry.value).join(",")}`;
+
+  const v = entry.value;
+  if (v === null || v === undefined) {
+    return new Uint8Array([0, 0]);
   }
-  return `0:${typeof entry.value}:${JSON.stringify(entry.value)}`;
+  if (typeof v === "boolean") {
+    return new Uint8Array([0, 1, v ? 1 : 0]);
+  }
+  if (typeof v === "number") {
+    const out = new Uint8Array(10);
+    const view = new DataView(out.buffer);
+    out[0] = 0;
+    if (Number.isInteger(v) && v >= -9223372036854775808 && v < 9223372036854775808) {
+      out[1] = 2;
+      view.setBigInt64(2, BigInt(v), true);
+    } else {
+      out[1] = 3;
+      view.setFloat64(2, v, true);
+    }
+    return out;
+  }
+  if (typeof v === "string") {
+    const bytes = tieKeyUtf8.encode(v);
+    const out = new Uint8Array(6 + bytes.length);
+    const view = new DataView(out.buffer);
+    out[0] = 0;
+    out[1] = 4;
+    view.setUint32(2, bytes.length, true);
+    out.set(bytes, 6);
+    return out;
+  }
+  if (v instanceof Uint8Array) {
+    const out = new Uint8Array(6 + v.length);
+    const view = new DataView(out.buffer);
+    out[0] = 0;
+    out[1] = 5;
+    view.setUint32(2, v.length, true);
+    out.set(v, 6);
+    return out;
+  }
+  const jsonBytes = tieKeyUtf8.encode(JSON.stringify(v));
+  const out = new Uint8Array(6 + jsonBytes.length);
+  const view = new DataView(out.buffer);
+  out[0] = 0;
+  out[1] = 6;
+  view.setUint32(2, jsonBytes.length, true);
+  out.set(jsonBytes, 6);
+  return out;
 }
 
 function mergeRowsInPlace(target: RowState, incoming: RowState): void {
@@ -443,7 +591,8 @@ function mergeRowsInPlace(target: RowState, incoming: RowState): void {
       existing.seq = Math.max(existing.seq, entry.seq);
     } else if (
       entry.seq > existing.seq ||
-      (entry.seq === existing.seq && stableEntryTieKey(entry) > stableEntryTieKey(existing))
+      (entry.seq === existing.seq &&
+        compareBytes(fieldEntryCanonicalBytes(entry), fieldEntryCanonicalBytes(existing)) > 0)
     ) {
       target.fields[k] =
         entry.kind === "scalar"
@@ -780,6 +929,11 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     for (const rej of batch.rejected) {
       doneIds.add(rej.clientEventId);
     }
+    if (batch.ackedClientEventIds) {
+      for (const cid of batch.ackedClientEventIds) {
+        doneIds.add(cid);
+      }
+    }
 
     // Track previously overlaid rows so dropped/reverted optimistic writes notify listeners.
     for (const [k, entry] of this._overlay.rows) {
@@ -921,6 +1075,86 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     return this.scanIndexWithOverlay(this._overlay, model, indexName, keyValue);
   }
 
+  scanIndexRange(
+    model: string,
+    indexName: string,
+    opts?: ScanIndexRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    const minKey = opts?.minKey;
+    const maxKey = opts?.maxKey;
+    const incMin = opts?.inclusiveMin ?? true;
+    const incMax = opts?.inclusiveMax ?? true;
+    const rows = this.scanModel(model);
+    const matched: Array<{ sortKey: string; key: RowKey; row: RowState }> = [];
+
+    for (const item of rows) {
+      const entries = extractIndexEntries(this._schema, model, item.row);
+      let idxVal: string | undefined;
+      for (const [name, val] of entries) {
+        if (name === indexName) {
+          idxVal = val;
+          break;
+        }
+      }
+      if (idxVal === undefined) {
+        const raw = item.row.fields[indexName];
+        if (raw?.kind === "scalar" && raw.value !== null && raw.value !== undefined) {
+          idxVal = String(raw.value);
+        }
+      }
+      if (idxVal === undefined) continue;
+      if (minKey !== undefined && (incMin ? idxVal < minKey : idxVal <= minKey)) continue;
+      if (maxKey !== undefined && (incMax ? idxVal > maxKey : idxVal >= maxKey)) continue;
+      matched.push({ sortKey: idxVal, key: item.key, row: item.row });
+    }
+
+    const dir = opts?.descending ? -1 : 1;
+    matched.sort((a, b) => {
+      if (a.sortKey !== b.sortKey) return (a.sortKey < b.sortKey ? -1 : 1) * dir;
+      return (a.key.id < b.key.id ? -1 : a.key.id > b.key.id ? 1 : 0) * dir;
+    });
+
+    const sliced = opts?.limit !== undefined ? matched.slice(0, opts.limit) : matched;
+    return sliced.map(({ key, row }) => ({ key, row }));
+  }
+
+  searchFullText(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
+  ): Array<{ key: RowKey; row: RowState }> {
+    const tokens = tokenizeFullText(query);
+    if (tokens.length === 0) return [];
+    const ftIndex = `__ft:${fieldName}`;
+    const rows = this.scanModel(model);
+    const matched: Array<{ key: RowKey; row: RowState }> = [];
+
+    for (const item of rows) {
+      const entry = item.row.fields[fieldName];
+      if (!entry || entry.kind !== "scalar" || typeof entry.value !== "string") continue;
+      const rowTokens = new Set(tokenizeFullText(entry.value));
+      if (tokens.every((t) => rowTokens.has(t))) {
+        matched.push(item);
+      } else {
+        // Also support posting-list match when pre-indexed
+        const posting = this._confirmed.postings.get(postingKeyIndex(model, ftIndex, tokens[0]!));
+        if (posting && tokens.every((t) => rowTokens.has(t))) {
+          matched.push(item);
+        }
+      }
+    }
+
+    matched.sort((a, b) => (a.key.id < b.key.id ? -1 : a.key.id > b.key.id ? 1 : 0));
+    return limit !== undefined ? matched.slice(0, limit) : matched;
+  }
+
+  unmarkPartialLoaded(model: string, indexName: string, keyValue: string): void {
+    const hash = subscriptionHash(model, indexName, keyValue);
+    this._loadedPartials.delete(hash);
+    this._loadedPartialSlices.delete(hash);
+  }
+
   scanSyncGroup(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }> {
     return this.scanSyncGroupWithOverlay(this._overlay, syncGroup, model);
   }
@@ -976,6 +1210,10 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     indexName: string,
     keyValue: string,
   ): Array<{ key: RowKey; row: RowState }> {
+    if (indexName === "id") {
+      const row = this.getWithOverlay(overlay, model, keyValue);
+      return row ? [{ key: { model, id: keyValue }, row }] : [];
+    }
     // Use O(1)/O(log P) posting-list indexes across confirmed + overlay for declared indexes.
     if (isDeclaredIndex(this._schema, model, indexName)) {
       const pk = postingKeyIndex(model, indexName, keyValue);
@@ -1196,6 +1434,65 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     return this._schema;
   }
 
+  // ---------------------------------------------------------------------------
+  // Declarative queries (TS port of `syncbase-core::query`)
+  // ---------------------------------------------------------------------------
+
+  query(spec: QuerySpec): QueryResult {
+    return executeQuery(this.queryView(this._overlay), spec);
+  }
+
+  queryInOverlay(overlay: string, spec: QuerySpec): QueryResult {
+    return executeQuery(this.queryView(this.requireOverlay(overlay).layer), spec);
+  }
+
+  countQuery(spec: QuerySpec): number {
+    return executeCount(this.queryView(this._overlay), spec);
+  }
+
+  countQueryInOverlay(overlay: string, spec: QuerySpec): number {
+    return executeCount(this.queryView(this.requireOverlay(overlay).layer), spec);
+  }
+
+  aggregate(spec: QuerySpec): AggregateResult {
+    return executeAggregate(this.queryView(this._overlay), spec);
+  }
+
+  aggregateInOverlay(overlay: string, spec: QuerySpec): AggregateResult {
+    return executeAggregate(this.queryView(this.requireOverlay(overlay).layer), spec);
+  }
+
+  explain(spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    return explainQuery(this.queryView(this._overlay), spec, opts);
+  }
+
+  explainInOverlay(overlay: string, spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    return explainQuery(this.queryView(this.requireOverlay(overlay).layer), spec, opts);
+  }
+
+  private queryView(overlay: TsMemLayer): QueryReadView {
+    const layers = [this._confirmed, overlay];
+    return {
+      schema: this._schema,
+      scanModel: (model) => this.scanRangeWithOverlay(overlay, model),
+      planStats: {
+        // Rust `estimate_model_rows`: every layer's rows of `model`, tombstones
+        // and shadowed versions included (the confirmed layer plays the memtable).
+        modelRows: (model) => {
+          let rows = 0;
+          for (const layer of layers) {
+            for (const entry of layer.rows.values()) if (entry.key.model === model) rows++;
+          }
+          return rows;
+        },
+        postingIds: function* (model, indexName, keyValue) {
+          const pk = postingKeyIndex(model, indexName, keyValue);
+          for (const layer of layers) yield* layer.scanPosting(pk) ?? [];
+        },
+      },
+    };
+  }
+
   exportConfirmedRows(): Array<{ key: RowKey; row: RowState }> {
     const out: Array<{ key: RowKey; row: RowState }> = [];
     for (const entry of this._confirmed.rows.values()) {
@@ -1210,44 +1507,77 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   evictRows(keys: RowKey[]): AffectedRow[] {
     const affected: AffectedRow[] = [];
-    const seen = new Set<string>();
+    const evictedSet = new Set<string>();
     for (const key of keys) {
       const k = rowKeyStr(key.model, key.id);
-      if (seen.has(k)) continue;
-      seen.add(k);
+      if (evictedSet.has(k)) continue;
+      evictedSet.add(k);
       const cDel = this._confirmed.deleteKey(this._schema, k);
-      const oDel = this._overlay.deleteKey(this._schema, k);
-      for (const slot of this._namedOverlays.values()) {
-        slot.layer.deleteKey(this._schema, k);
-      }
-      if (cDel || oDel) {
+      const oHad = this._overlay.get(k) !== undefined;
+      if (cDel || oHad) {
         affected.push({ key, changedFields: [], deleted: true });
       }
+    }
+    if (evictedSet.size > 0) {
+      const touchesEvicted = (op: MutationOp): boolean => {
+        if (evictedSet.has(rowKeyStr(op.model, op.id))) return true;
+        if (op.op === "batch") return op.ops.some(touchesEvicted);
+        return false;
+      };
+      this._pending = this._pending.filter((p) => !touchesEvicted(p.op));
+      for (const slot of this._namedOverlays.values()) {
+        slot.pending = slot.pending.filter((p) => !touchesEvicted(p.op));
+      }
+      this.rebaseDefaultOverlay();
+      this.rebaseNamedOverlays();
     }
     return affected;
   }
 
   purgeUnauthorizedRows(allowedSyncGroups: ReadonlySet<string>): AffectedRow[] {
-    const affected: AffectedRow[] = [];
-    const removeFrom = (layer: TsMemLayer, recordAffected: boolean) => {
-      for (const [k, entry] of Array.from(layer.rows.entries())) {
+    const unauthorizedKeys = new Map<string, RowKey>();
+    const collect = (layer: TsMemLayer) => {
+      for (const [k, entry] of layer.rows.entries()) {
         if (
           entry.row.syncGroups.length > 0 &&
           !entry.row.syncGroups.some((g) => allowedSyncGroups.has(g))
         ) {
-          layer.deleteKey(this._schema, k);
-          if (recordAffected) {
-            affected.push({ key: entry.key, changedFields: [], deleted: true });
-          }
+          unauthorizedKeys.set(k, entry.key);
         }
       }
     };
-    removeFrom(this._confirmed, true);
-    removeFrom(this._overlay, true);
+    collect(this._confirmed);
+    collect(this._overlay);
     for (const slot of this._namedOverlays.values()) {
-      removeFrom(slot.layer, false);
+      collect(slot.layer);
     }
-    return affected;
+    const opUnauthorized = (op: MutationOp): boolean => {
+      if (unauthorizedKeys.has(rowKeyStr(op.model, op.id))) return true;
+      const groups = "syncGroups" in op && Array.isArray(op.syncGroups) ? op.syncGroups : [];
+      if (groups.length > 0 && !groups.some((g) => allowedSyncGroups.has(g))) return true;
+      if (op.op === "batch") return op.ops.some(opUnauthorized);
+      return false;
+    };
+    this._pending = this._pending.filter((p) => !opUnauthorized(p.op));
+    for (const slot of this._namedOverlays.values()) {
+      slot.pending = slot.pending.filter((p) => !opUnauthorized(p.op));
+    }
+    return this.evictRows(Array.from(unauthorizedKeys.values()));
+  }
+
+  private rebaseDefaultOverlay(): void {
+    const nextOverlay = new TsMemLayer();
+    for (const p of this._pending) {
+      try {
+        this.applyToLayer(nextOverlay, p.op, this._headSeq + p.localSeq);
+      } catch {
+        // Skip stale pending op cleanly.
+      }
+    }
+    this._overlay.clear();
+    for (const entry of nextOverlay.rows.values()) {
+      this._overlay.upsert(this._schema, entry.key, entry.row);
+    }
   }
 
   resetConfirmedState(): AffectedRow[] {
@@ -1287,6 +1617,8 @@ function mergeTouched(
   }
 }
 
+export type OpfsWorkerQueryKind = "query" | "count" | "aggregate" | "explain";
+
 /**
  * Protocol messages for running `syncbase-wasm` inside a dedicated browser Web Worker
  * backed by OPFS (`FileSystemSyncAccessHandle`).
@@ -1295,11 +1627,30 @@ export type OpfsWorkerRequest =
   | { id: number; type: "init"; schemaJson: string; dbName: string }
   | { id: number; type: "applyLocal"; clientEventId: string; opJson: string }
   | { id: number; type: "applyServerBatch"; batchJson: string }
+  | { id: number; type: "hydrateRows"; rowsJson: string; headSeq?: number }
   | { id: number; type: "importSegment"; segmentId: string; level: number; bytes: Uint8Array }
   | { id: number; type: "flushL0" }
   | { id: number; type: "compactAll"; tombstoneWatermark: number }
   | { id: number; type: "get"; model: string; rowId: string }
-  | { id: number; type: "scanIndex"; model: string; indexName: string; keyValue: string };
+  | { id: number; type: "scanModel"; model: string }
+  | { id: number; type: "scanIndex"; model: string; indexName: string; keyValue: string }
+  | { id: number; type: "exportSnapshot" }
+  | {
+      id: number;
+      type: "query";
+      /** Which `WasmEngine` query export to run (`queryJson`, `countQueryJson`, ...). */
+      kind: OpfsWorkerQueryKind;
+      /** Wire `QuerySpec` JSON (`toWireQuerySpec`). */
+      specJson: string;
+      /** Named overlay inside the worker's engine (default: optimistic view). */
+      overlay?: string;
+      analyze?: boolean;
+    }
+  | { id: number; type: "savePending"; bytes: Uint8Array }
+  /** Loaded partial-slice markers (`[{model,indexName,keyValue}]` JSON), persisted with the next flush. */
+  | { id: number; type: "saveSlices"; slicesJson: string; resetEpoch?: number }
+  /** `keepPending` clears confirmed state only (re-bootstrap) and leaves the offline queue alone. */
+  | { id: number; type: "clearOpfs"; keepPending?: boolean };
 
 export type OpfsWorkerResponse =
   | { id: number; ok: true; result: unknown }

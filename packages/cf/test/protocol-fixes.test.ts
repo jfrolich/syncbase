@@ -116,8 +116,8 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     });
     await seq.flushL0ToR2();
 
-    // 2. Delete i1, then Patch i1 (must NOT resurrect under 1A), then flush L0 #2 (tombstone MUST flush!)
-    await seq.commitBatch({
+    // 2. Delete i1, then Patch i1 (must be rejected under 1A & NOT resurrect), then flush L0 #2 (tombstone MUST flush!)
+    const delPatchRes = await seq.commitBatch({
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
@@ -129,6 +129,8 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
         },
       ],
     });
+    expect(delPatchRes.events).toHaveLength(1);
+    expect(delPatchRes.rejected.map((r) => r.clientEventId)).toEqual(["c-3"]);
     await seq.flushL0ToR2();
 
     // Restart Sequencer from SQLite + R2: deleted row must NOT resurrect!
@@ -178,7 +180,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     const bootRevived = await edge.readBootstrap("ws-tomb", ["team:eng"]);
     expect(bootRevived.rows).toHaveLength(1);
     expect(bootRevived.rows[0]!.row.fields.title).toEqual({
-      seq: 4,
+      seq: 3,
       kind: "scalar",
       value: "Revived",
     });

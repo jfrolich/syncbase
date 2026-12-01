@@ -1,11 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::Bound;
 
 use crate::error::Result;
 use crate::manifest::{Manifest, SegmentMeta};
 use crate::protocol::SyncFilter;
-use crate::schema::SchemaDescriptor;
-use crate::segment::{PostingKey, SegmentFooter, SegmentReader};
+use crate::query::planner::{CandidateStrategy, IndexProbe, ProbeKind};
+use crate::schema::{full_text_index_name, SchemaDescriptor, ORDERED_INDEX_PREFIX};
+use crate::segment::{PostingBlockEntry, PostingKey, PostingRange, SegmentFooter, SegmentReader};
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState};
 
@@ -111,6 +115,59 @@ impl MemLayer {
         self.postings.get(pk)
     }
 
+    /// O(log P + K) ordered scan of posting lists whose key lies in `range`.
+    pub fn scan_posting_range(
+        &self,
+        range: &PostingRange<'_>,
+    ) -> Vec<(&PostingKey, &BTreeSet<RowKey>)> {
+        let start = PostingKey::index(range.model, range.index_name, range.min_key.unwrap_or(""));
+        self.postings
+            .range((Bound::Included(start), Bound::Unbounded))
+            .take_while(|(pk, _)| pk.model == range.model && pk.index_name == range.index_name)
+            .filter(|(pk, _)| range.contains_value(&pk.key_value))
+            .collect()
+    }
+
+    /// Lazy ordered iteration over `(key_value, RowKey)` postings of one index
+    /// within `range`, ascending (or descending) by `(key_value, RowKey)`.
+    pub fn iter_posting_range<'s>(
+        &'s self,
+        range: &PostingRange<'_>,
+        descending: bool,
+    ) -> Box<dyn Iterator<Item = (&'s str, &'s RowKey)> + 's> {
+        if range_is_empty(range) {
+            return Box::new(std::iter::empty());
+        }
+        let key = |v: &str| PostingKey::index(range.model, range.index_name, v);
+        let lower = match range.min_key {
+            None => Bound::Included(key("")),
+            Some(m) if range.inclusive_min => Bound::Included(key(m)),
+            Some(m) => Bound::Excluded(key(m)),
+        };
+        let upper = match range.max_key {
+            // `index_name + "\0"` is the immediate successor of `index_name`.
+            None => Bound::Excluded(PostingKey::index(
+                range.model,
+                format!("{}\0", range.index_name),
+                "",
+            )),
+            Some(m) if range.inclusive_max => Bound::Included(key(m)),
+            Some(m) => Bound::Excluded(key(m)),
+        };
+        let entries = self.postings.range((lower, upper));
+        if descending {
+            Box::new(
+                entries.rev().flat_map(|(pk, keys)| {
+                    keys.iter().rev().map(move |k| (pk.key_value.as_str(), k))
+                }),
+            )
+        } else {
+            Box::new(
+                entries.flat_map(|(pk, keys)| keys.iter().map(move |k| (pk.key_value.as_str(), k))),
+            )
+        }
+    }
+
     /// Insert or replace a row and incrementally update its posting-list entries.
     pub fn upsert(&mut self, key: RowKey, row: RowState, schema: &SchemaDescriptor) {
         let old_pks = self
@@ -204,6 +261,51 @@ pub struct ReadView<'a, O: ObjectStore> {
     memtable: &'a MemLayer,
     /// Stacked overlay layers ordered bottom-to-top (last layer has highest precedence).
     overlays: Vec<&'a MemLayer>,
+    counters: ReadCounters,
+}
+
+/// Cumulative read-path counters of one `ReadView` (used by `EXPLAIN ANALYZE`).
+#[derive(Debug, Default)]
+pub struct ReadCounters {
+    bloom_skips: Cell<usize>,
+    posting_blocks_read: Cell<usize>,
+    posting_blocks_pruned: Cell<usize>,
+}
+
+/// Point-in-time copy of [`ReadCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadCounterSnapshot {
+    /// Segment point lookups answered "absent" by the key Bloom filter.
+    pub bloom_skips: usize,
+    /// Posting blocks range-read by ordered/range posting walks.
+    pub posting_blocks_read: usize,
+    /// Posting blocks skipped by footer `[min_key, max_key]` bounds.
+    pub posting_blocks_pruned: usize,
+}
+
+impl ReadCounterSnapshot {
+    /// Counter increments from `earlier` to `self`.
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            bloom_skips: self.bloom_skips - earlier.bloom_skips,
+            posting_blocks_read: self.posting_blocks_read - earlier.posting_blocks_read,
+            posting_blocks_pruned: self.posting_blocks_pruned - earlier.posting_blocks_pruned,
+        }
+    }
+}
+
+impl ReadCounters {
+    fn add(cell: &Cell<usize>, n: usize) {
+        cell.set(cell.get() + n);
+    }
+
+    pub fn snapshot(&self) -> ReadCounterSnapshot {
+        ReadCounterSnapshot {
+            bloom_skips: self.bloom_skips.get(),
+            posting_blocks_read: self.posting_blocks_read.get(),
+            posting_blocks_pruned: self.posting_blocks_pruned.get(),
+        }
+    }
 }
 
 impl<'a, O: ObjectStore> ReadView<'a, O> {
@@ -222,6 +324,7 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             footer_cache,
             memtable,
             overlays,
+            counters: ReadCounters::default(),
         }
     }
 
@@ -236,7 +339,13 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             footer_cache: self.footer_cache,
             memtable: self.memtable,
             overlays,
+            counters: ReadCounters::default(),
         }
+    }
+
+    /// Read-path counters accumulated by this view.
+    pub fn counters(&self) -> ReadCounterSnapshot {
+        self.counters.snapshot()
     }
 
     /// Raw point lookup returning the resolved `RowState` (including tombstones).
@@ -247,12 +356,13 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
                 return Ok(Some(row.clone()));
             }
         }
-        get_confirmed_row(
+        get_confirmed_row_counted(
             self.memtable,
             self.objects,
             self.manifest,
             self.footer_cache,
             key,
+            Some(&self.counters),
         )
     }
 
@@ -402,6 +512,152 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
         Ok(results)
     }
 
+    /// Ordered range scan over a single-field or composite posting-list index:
+    /// live rows whose current `index_name` key lies between `min_key` and
+    /// `max_key`, sorted by `(key, RowKey)` (reversed when `descending`).
+    ///
+    /// Candidates are gathered from every LSM layer's posting lists, then each
+    /// is re-verified against its highest visible row state, so stale keys in
+    /// lower layers (rows edited or deleted above) are never returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_index_range(
+        &self,
+        model: &str,
+        index_name: &str,
+        min_key: Option<&str>,
+        max_key: Option<&str>,
+        inclusive_min: bool,
+        inclusive_max: bool,
+        limit: Option<usize>,
+        descending: bool,
+        filter: Option<&SyncFilter>,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        let range = PostingRange {
+            model,
+            index_name,
+            min_key,
+            max_key,
+            inclusive_min,
+            inclusive_max,
+        };
+        let mut candidates: BTreeSet<RowKey> = BTreeSet::new();
+        for seg in &self.manifest.segments {
+            let footer = self.load_footer(&seg.id)?;
+            for (_, rk) in SegmentReader::scan_posting_range(
+                self.objects,
+                &seg.id,
+                &footer,
+                model,
+                index_name,
+                min_key,
+                max_key,
+                inclusive_min,
+                inclusive_max,
+                None,
+                false,
+            )? {
+                candidates.insert(rk);
+            }
+        }
+        for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
+            for (_, keys) in layer.scan_posting_range(&range) {
+                candidates.extend(keys.iter().cloned());
+            }
+        }
+
+        let mut hits: Vec<(String, RowKey, RowState)> = Vec::new();
+        for key in candidates {
+            let Some(row) = self.get(&key.model, &key.id)? else {
+                continue;
+            };
+            if filter.is_some_and(|f| !f.allows_sync_groups(&row.sync_groups)) {
+                continue;
+            }
+            let matching = self
+                .schema
+                .extract_index_keys(&key.model, &row)
+                .into_iter()
+                .filter(|(n, v)| n == index_name && range.contains_value(v))
+                .map(|(_, v)| v);
+            let sort_key = if descending {
+                matching.max()
+            } else {
+                matching.min()
+            };
+            if let Some(v) = sort_key {
+                hits.push((v, key, row));
+            }
+        }
+        hits.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        if descending {
+            hits.reverse();
+        }
+        Ok(hits
+            .into_iter()
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|(_, k, r)| (k, r))
+            .collect())
+    }
+
+    /// AND full-text search over `field_name` (declared `full_text`): live rows
+    /// whose current text contains every token of `query`, sorted by `RowKey`.
+    ///
+    /// Each token's posting lists are unioned across all LSM layers before
+    /// intersecting, and every hit is re-verified against its current visible
+    /// text, so edited or deleted rows never match stale tokens.
+    pub fn search_full_text(
+        &self,
+        model: &str,
+        field_name: &str,
+        query: &str,
+        limit: Option<usize>,
+        filter: Option<&SyncFilter>,
+    ) -> Result<Vec<(RowKey, RowState)>> {
+        let tokens = crate::schema::tokenize_full_text(query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index_name = full_text_index_name(field_name);
+        let mut candidates: Option<BTreeSet<RowKey>> = None;
+        for token in &tokens {
+            let pk = PostingKey::index(model, index_name.as_str(), token.as_str());
+            let keys = self.scan_posting_keys(&pk)?;
+            let next: BTreeSet<RowKey> = match candidates {
+                None => keys,
+                Some(prev) => prev.intersection(&keys).cloned().collect(),
+            };
+            if next.is_empty() {
+                return Ok(Vec::new());
+            }
+            candidates = Some(next);
+        }
+
+        let n = limit.unwrap_or(usize::MAX);
+        let mut results = Vec::new();
+        for key in candidates.unwrap_or_default() {
+            if results.len() >= n {
+                break;
+            }
+            let Some(row) = self.get(&key.model, &key.id)? else {
+                continue;
+            };
+            if filter.is_some_and(|f| !f.allows_sync_groups(&row.sync_groups)) {
+                continue;
+            }
+            let current: BTreeSet<String> = self
+                .schema
+                .extract_index_keys(&key.model, &row)
+                .into_iter()
+                .filter(|(name, _)| *name == index_name)
+                .map(|(_, v)| v)
+                .collect();
+            if tokens.iter().all(|t| current.contains(t)) {
+                results.push((key, row));
+            }
+        }
+        Ok(results)
+    }
+
     /// Scan all live rows belonging to `sync_group` (optionally restricted to `model`)
     /// using the `PostingKey::sync_group` posting lists across all LSM layers.
     pub fn scan_sync_group(
@@ -440,17 +696,450 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
         Ok(self.scan_index(model, index_name, key_value, filter)?.len())
     }
 
+    /// Lazy k-way merge of one index's postings within `range` across every
+    /// LSM layer (segments, memtable, overlays), ordered by `(key_value,
+    /// RowKey)` ascending or descending.
+    ///
+    /// Entries are raw postings: a `RowKey` may repeat (several layers) or be
+    /// stale (shadowed by a newer layer), so callers verify each candidate
+    /// against its visible row. Segment posting blocks are read lazily, one at a
+    /// time, and blocks outside `range` are never read. Segments older than
+    /// v5 have no `__ord:` postings, so for those the keys are derived from the
+    /// segment's own rows instead.
+    pub fn walk_posting_range<'v>(
+        &'v self,
+        range: &PostingRange<'_>,
+        descending: bool,
+    ) -> Result<OrderedPostingWalk<'v>> {
+        let mut sources: Vec<PostingSource<'v>> = Vec::new();
+        if !range_is_empty(range) {
+            for seg in &self.manifest.segments {
+                let footer = self.load_footer(&seg.id)?;
+                if range.index_name.starts_with(ORDERED_INDEX_PREFIX)
+                    && !footer.has_ordered_postings()
+                {
+                    sources.push(self.legacy_ordered_source(&seg.id, &footer, range, descending)?);
+                    continue;
+                }
+                let (mut blocks, pruned): (Vec<_>, Vec<_>) = footer
+                    .posting_blocks
+                    .iter()
+                    .partition(|b| range.overlaps_block(&b.min_key, &b.max_key));
+                ReadCounters::add(&self.counters.posting_blocks_pruned, pruned.len());
+                if blocks.is_empty() {
+                    continue;
+                }
+                if descending {
+                    blocks.reverse();
+                }
+                sources.push(Box::new(SegmentPostingSource {
+                    objects: self.objects,
+                    counters: &self.counters,
+                    segment_id: seg.id.clone(),
+                    blocks: blocks.into_iter().cloned().collect(),
+                    next_block: 0,
+                    range: OwnedRange::from(range),
+                    descending,
+                    buffered: Vec::new().into_iter(),
+                }));
+            }
+        }
+        for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
+            sources.push(Box::new(
+                layer
+                    .iter_posting_range(range, descending)
+                    .map(|(k, rk)| Ok((k.to_string(), rk.clone()))),
+            ));
+        }
+        OrderedPostingWalk::new(sources, descending)
+    }
+
+    /// Derive `(key, RowKey)` postings for a pre-v5 segment from its rows.
+    fn legacy_ordered_source<'v>(
+        &'v self,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        range: &PostingRange<'_>,
+        descending: bool,
+    ) -> Result<PostingSource<'v>> {
+        let mut entries = Vec::new();
+        for (key, row) in SegmentReader::scan_model(self.objects, segment_id, footer, range.model)?
+        {
+            for (name, value) in self.schema.extract_index_keys(&key.model, &row) {
+                if name == range.index_name && range.contains_value(&value) {
+                    entries.push((value, key.clone()));
+                }
+            }
+        }
+        entries.sort();
+        if descending {
+            entries.reverse();
+        }
+        Ok(Box::new(entries.into_iter().map(Ok)))
+    }
+
+    /// Planner estimate of live rows of `model`, read only from segment
+    /// footers and in-memory layers (never a data block): the `row_count` of
+    /// every segment data block whose `[min_key, max_key]` spans `model`, plus
+    /// the memtable and overlay rows of `model`. Shadowed versions, tombstones,
+    /// and blocks shared with neighbouring models are counted, so this is an
+    /// upper bound.
+    pub fn estimate_model_rows(&self, model: &str) -> usize {
+        let mut rows = 0usize;
+        for seg in &self.manifest.segments {
+            // An unreadable footer contributes nothing here; execution
+            // surfaces the storage error itself.
+            let Ok(footer) = self.load_footer(&seg.id) else {
+                continue;
+            };
+            rows += footer
+                .data_blocks
+                .iter()
+                .filter(|b| {
+                    b.min_key.model.as_str() <= model && model <= b.max_key.model.as_str()
+                })
+                .map(|b| b.row_count as usize)
+                .sum::<usize>();
+        }
+        for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
+            rows += layer.scan_range(model, None, None).len();
+        }
+        rows
+    }
+
+    /// Planner estimate of how many candidate rows an index-driven
+    /// `candidates` strategy yields, from posting-list key sets only (never a
+    /// data block), or `None` when there is no cheap estimate:
+    ///
+    /// - `Empty` -> `Some(0)`; `PrimaryKeyLookup` -> `Some(ids.len())`.
+    /// - `IndexAccess` -> the probe's estimate.
+    /// - `StagedConjunction` -> the smallest stage estimate (an upper bound on
+    ///   the intersection), `None` when no stage has one.
+    /// - `IndexUnion` and `ModelScan` -> `None`.
+    ///
+    /// A probe's estimate is the size of the union (`AnyKey`) or intersection
+    /// (`AllKeys`) of its exact posting lists across every layer; `Range`
+    /// probes and `__ord:` indexes (whose postings may need an ordered walk
+    /// over pre-v5 segment rows) have none. Stale postings of shadowed rows
+    /// are counted, so estimates are upper bounds.
+    pub fn estimate_candidate_count(
+        &self,
+        model: &str,
+        candidates: &CandidateStrategy,
+    ) -> Result<Option<usize>> {
+        Ok(match candidates {
+            CandidateStrategy::Empty => Some(0),
+            CandidateStrategy::PrimaryKeyLookup { ids, .. } => Some(ids.len()),
+            CandidateStrategy::IndexAccess { probe, .. } => self.estimate_probe(model, probe)?,
+            CandidateStrategy::StagedConjunction { stages, .. } => {
+                let mut best: Option<usize> = None;
+                for stage in stages {
+                    if let Some(n) = self.estimate_probe(model, stage)? {
+                        best = Some(best.map_or(n, |b| b.min(n)));
+                    }
+                }
+                best
+            }
+            CandidateStrategy::IndexUnion { .. } | CandidateStrategy::ModelScan { .. } => None,
+        })
+    }
+
+    fn estimate_probe(&self, model: &str, probe: &IndexProbe) -> Result<Option<usize>> {
+        if probe.index_name.starts_with(ORDERED_INDEX_PREFIX) {
+            return Ok(None);
+        }
+        let posting =
+            |key: &str| self.scan_posting_keys(&PostingKey::index(model, &probe.index_name, key));
+        Ok(match &probe.kind {
+            ProbeKind::AnyKey(keys) => {
+                let mut union = BTreeSet::new();
+                for key in keys {
+                    union.extend(posting(key)?);
+                }
+                Some(union.len())
+            }
+            ProbeKind::AllKeys(keys) => {
+                let mut acc: Option<BTreeSet<RowKey>> = None;
+                for key in keys {
+                    let next = posting(key)?;
+                    let next = match acc {
+                        None => next,
+                        Some(prev) => prev.intersection(&next).cloned().collect(),
+                    };
+                    if next.is_empty() {
+                        return Ok(Some(0));
+                    }
+                    acc = Some(next);
+                }
+                Some(acc.map_or(0, |s| s.len()))
+            }
+            ProbeKind::Range(_) => None,
+        })
+    }
+
+    pub fn schema(&self) -> &'a SchemaDescriptor {
+        self.schema
+    }
+
+    pub fn manifest(&self) -> &'a Manifest {
+        self.manifest
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.manifest.segments.len()
+    }
+
+    pub fn overlay_count(&self) -> usize {
+        self.overlays.len()
+    }
+
+    /// Execute a declarative [`QuerySpec`](crate::query::QuerySpec) across this view's
+    /// full LSM stack (segments + confirmed memtable + optimistic/fork overlays).
+    pub fn query(
+        &self,
+        spec: &crate::query::QuerySpec,
+        filter: Option<&SyncFilter>,
+    ) -> Result<crate::query::QueryResult> {
+        crate::query::execute_query(self, spec, filter, &crate::query::QueryLimits::default())
+    }
+
+    /// Execute a count-only [`QuerySpec`](crate::query::QuerySpec) across this view.
+    pub fn count_query(
+        &self,
+        spec: &crate::query::QuerySpec,
+        filter: Option<&SyncFilter>,
+    ) -> Result<usize> {
+        crate::query::execute_count(self, spec, filter, &crate::query::QueryLimits::default())
+    }
+
+    /// Execute a grouped aggregate [`QuerySpec`](crate::query::QuerySpec) across this view.
+    pub fn aggregate(
+        &self,
+        spec: &crate::query::QuerySpec,
+        filter: Option<&SyncFilter>,
+    ) -> Result<crate::query::AggregateResult> {
+        crate::query::execute_aggregate(self, spec, filter, &crate::query::QueryLimits::default())
+    }
+
+    /// Generate a dry or analyzed [`ExplainReport`](crate::query::ExplainReport) for `spec`.
+    pub fn explain(
+        &self,
+        spec: &crate::query::QuerySpec,
+        filter: Option<&SyncFilter>,
+        analyze: bool,
+    ) -> Result<crate::query::ExplainReport> {
+        crate::query::explain_query(
+            self,
+            spec,
+            filter,
+            &crate::query::QueryLimits::default(),
+            analyze,
+            false,
+        )
+    }
+
     fn ordered_segments(&self) -> Vec<&SegmentMeta> {
         let mut segs: Vec<&SegmentMeta> = self.manifest.segments.iter().collect();
         segs.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.max_seq.cmp(&b.max_seq)));
         segs
     }
 
-    fn load_footer(&self, seg_id: &str) -> Result<SegmentFooter> {
-        if let Some(f) = self.footer_cache.get(seg_id) {
-            return Ok(f.clone());
+    fn load_footer(&self, seg_id: &str) -> Result<Cow<'a, SegmentFooter>> {
+        load_footer(self.footer_cache, self.objects, seg_id)
+    }
+}
+
+/// Borrow a cached footer, or read it from the object store.
+fn load_footer<'f, O: ObjectStore>(
+    footer_cache: &'f BTreeMap<String, SegmentFooter>,
+    objects: &O,
+    seg_id: &str,
+) -> Result<Cow<'f, SegmentFooter>> {
+    match footer_cache.get(seg_id) {
+        Some(f) => Ok(Cow::Borrowed(f)),
+        None => SegmentReader::read_footer(objects, seg_id).map(Cow::Owned),
+    }
+}
+
+/// Whether `range` provably holds no key (`BTreeMap::range` would panic).
+fn range_is_empty(range: &PostingRange<'_>) -> bool {
+    match (range.min_key, range.max_key) {
+        (Some(lo), Some(hi)) => match lo.cmp(hi) {
+            Ordering::Greater => true,
+            Ordering::Equal => !(range.inclusive_min && range.inclusive_max),
+            Ordering::Less => false,
+        },
+        _ => false,
+    }
+}
+
+type PostingSource<'v> = Box<dyn Iterator<Item = Result<(String, RowKey)>> + 'v>;
+
+#[derive(Debug, Clone)]
+struct OwnedRange {
+    model: String,
+    index_name: String,
+    min_key: Option<String>,
+    max_key: Option<String>,
+    inclusive_min: bool,
+    inclusive_max: bool,
+}
+
+impl From<&PostingRange<'_>> for OwnedRange {
+    fn from(r: &PostingRange<'_>) -> Self {
+        Self {
+            model: r.model.to_string(),
+            index_name: r.index_name.to_string(),
+            min_key: r.min_key.map(str::to_string),
+            max_key: r.max_key.map(str::to_string),
+            inclusive_min: r.inclusive_min,
+            inclusive_max: r.inclusive_max,
         }
-        SegmentReader::read_footer(self.objects, seg_id)
+    }
+}
+
+impl OwnedRange {
+    fn as_range(&self) -> PostingRange<'_> {
+        PostingRange {
+            model: &self.model,
+            index_name: &self.index_name,
+            min_key: self.min_key.as_deref(),
+            max_key: self.max_key.as_deref(),
+            inclusive_min: self.inclusive_min,
+            inclusive_max: self.inclusive_max,
+        }
+    }
+}
+
+/// Lazily range-reads one overlapping posting block at a time.
+struct SegmentPostingSource<'v, O: ObjectStore> {
+    objects: &'v O,
+    counters: &'v ReadCounters,
+    segment_id: String,
+    /// Overlapping blocks in walk order.
+    blocks: Vec<PostingBlockEntry>,
+    next_block: usize,
+    range: OwnedRange,
+    descending: bool,
+    buffered: std::vec::IntoIter<(String, RowKey)>,
+}
+
+impl<O: ObjectStore> Iterator for SegmentPostingSource<'_, O> {
+    type Item = Result<(String, RowKey)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.buffered.next() {
+                return Some(Ok(item));
+            }
+            let entry = self.blocks.get(self.next_block)?;
+            self.next_block += 1;
+            ReadCounters::add(&self.counters.posting_blocks_read, 1);
+            let decoded =
+                match SegmentReader::read_posting_block(self.objects, &self.segment_id, entry) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.next_block = self.blocks.len();
+                        return Some(Err(e));
+                    }
+                };
+            let range = self.range.as_range();
+            let mut items: Vec<(String, RowKey)> = decoded
+                .into_iter()
+                .filter(|(pk, _)| range.contains(pk))
+                .flat_map(|(pk, keys)| {
+                    let value = pk.key_value;
+                    keys.into_iter().map(move |k| (value.clone(), k))
+                })
+                .collect();
+            if self.descending {
+                items.reverse();
+            }
+            self.buffered = items.into_iter();
+        }
+    }
+}
+
+struct WalkHead {
+    key: String,
+    row: RowKey,
+    source: usize,
+    descending: bool,
+}
+
+impl PartialEq for WalkHead {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for WalkHead {}
+impl PartialOrd for WalkHead {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for WalkHead {
+    /// Max-heap order: the entry to emit next compares greatest.
+    fn cmp(&self, other: &Self) -> Ordering {
+        let natural =
+            (&self.key, &self.row, self.source).cmp(&(&other.key, &other.row, other.source));
+        if self.descending {
+            natural
+        } else {
+            natural.reverse()
+        }
+    }
+}
+
+/// Ordered k-way merge over per-layer posting sources (see
+/// [`ReadView::walk_posting_range`]).
+pub struct OrderedPostingWalk<'v> {
+    sources: Vec<PostingSource<'v>>,
+    heap: BinaryHeap<WalkHead>,
+    descending: bool,
+}
+
+impl<'v> OrderedPostingWalk<'v> {
+    fn new(sources: Vec<PostingSource<'v>>, descending: bool) -> Result<Self> {
+        let mut walk = Self {
+            heap: BinaryHeap::with_capacity(sources.len()),
+            sources,
+            descending,
+        };
+        for source in 0..walk.sources.len() {
+            walk.refill(source)?;
+        }
+        Ok(walk)
+    }
+
+    fn refill(&mut self, source: usize) -> Result<()> {
+        if let Some(item) = self.sources[source].next() {
+            let (key, row) = item?;
+            self.heap.push(WalkHead {
+                key,
+                row,
+                source,
+                descending: self.descending,
+            });
+        }
+        Ok(())
+    }
+
+    /// Number of layers feeding this walk.
+    pub fn source_count(&self) -> usize {
+        self.sources.len()
+    }
+}
+
+impl Iterator for OrderedPostingWalk<'_> {
+    type Item = Result<(String, RowKey)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let head = self.heap.pop()?;
+        if let Err(e) = self.refill(head.source) {
+            return Some(Err(e));
+        }
+        Some(Ok((head.key, head.row)))
     }
 }
 
@@ -462,6 +1151,17 @@ pub(crate) fn get_confirmed_row<O: ObjectStore>(
     manifest: &Manifest,
     footer_cache: &BTreeMap<String, SegmentFooter>,
     key: &RowKey,
+) -> Result<Option<RowState>> {
+    get_confirmed_row_counted(memtable, objects, manifest, footer_cache, key, None)
+}
+
+fn get_confirmed_row_counted<O: ObjectStore>(
+    memtable: &MemLayer,
+    objects: &O,
+    manifest: &Manifest,
+    footer_cache: &BTreeMap<String, SegmentFooter>,
+    key: &RowKey,
+    counters: Option<&ReadCounters>,
 ) -> Result<Option<RowState>> {
     let mut acc: Option<RowState> = None;
 
@@ -475,10 +1175,17 @@ pub(crate) fn get_confirmed_row<O: ObjectStore>(
                 continue;
             }
         }
-        let footer = match footer_cache.get(&seg.id) {
-            Some(f) => f.clone(),
-            None => SegmentReader::read_footer(objects, &seg.id)?,
-        };
+        let footer = load_footer(footer_cache, objects, &seg.id)?;
+        if footer
+            .key_bloom
+            .as_ref()
+            .is_some_and(|b| !b.may_contain(key))
+        {
+            if let Some(c) = counters {
+                ReadCounters::add(&c.bloom_skips, 1);
+            }
+            continue;
+        }
         if let Some(row) = SegmentReader::get(objects, &seg.id, &footer, key)? {
             match &mut acc {
                 None => acc = Some(row),

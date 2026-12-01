@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: TypeScript & Bun tests + Example builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test
+      - run: bun run --cwd examples/issues build:web
+      - run: bun run --cwd examples/linear build:web
+      - run: bun run --cwd examples/agent-orchestrator build:web
+
+  rust:
+    name: Rust tests, clippy & wasm32 check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo check -p syncbase-wasm --target wasm32-unknown-unknown
+      - name: Verify reproducible WASM build
+        run: chmod +x scripts/build-wasm.sh && ./scripts/build-wasm.sh --check
+
+  quint:
+    name: Quint formal protocol specs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - run: bunx @informalsystems/quint typecheck specs/syncbase.qnt
+      - run: bunx @informalsystems/quint test --main=SequencerCompactor specs/syncbase.qnt
+      - run: bunx @informalsystems/quint test --main=PartitionedRowMoves specs/syncbase.qnt
+      - run: bunx @informalsystems/quint run specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      - run: bunx @informalsystems/quint run specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+
+  nightly-soak:
+    name: Heavy property & simulator soak
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - run: bun install --frozen-lockfile
+      - name: TS network simulator soak (100 seeds)
+        run: SIM_SEEDS=100 bun test packages/cf/test/network-sim.test.ts
+      - name: Rust proptest soak (1500 cases, release)
+        run: PROPTEST_CASES=1500 cargo test -p syncbase-core --release --tests
+      - name: Quint extended trace soak (20k traces x 40 steps)
+        run: |
+          bunx @informalsystems/quint run specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1

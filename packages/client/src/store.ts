@@ -1,4 +1,4 @@
-import { Signal, batch, signal } from "@syncbase/reactive";
+import { Signal, batch, runInTransition, signal } from "@syncbase/reactive";
 import { ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
 import {
@@ -6,7 +6,7 @@ import {
   buildSchemaDescriptor,
   getModelMeta,
 } from "./decorators.ts";
-import { Model } from "./model.ts";
+import { Model, unwrapModel } from "./model.ts";
 import {
   type DeclarativeMigration,
   MigrationRegistry,
@@ -19,9 +19,27 @@ import {
   type SyncPersistence,
 } from "./persistence.ts";
 import { SyncbaseQuery } from "./query.ts";
+import {
+  type QueryReadView,
+  executeAggregate,
+  executeCount,
+  executeQuery,
+  explainQuery,
+} from "./query-engine.ts";
+import type {
+  AggregateResult,
+  AggregateSpec,
+  ExplainReport,
+  FilterExpr,
+  QueryHit,
+  QueryResult,
+  QuerySpec,
+} from "./query-types.ts";
 import { type LocalEngineAdapter, MemoryLocalEngine } from "./storage.ts";
 import {
   type ConnectionState,
+  type PartialLoadRequest,
+  type PartialLoadResult,
   type SyncTransport,
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
@@ -52,6 +70,13 @@ export interface SyncedStoreOptions {
   syncGroups?: string[];
   /** Soft memory cap on hydrated models before LRU dehydration of unwatched collections. */
   maxCachedModels?: number;
+  /**
+   * Idle grace period (ms) after a partial/lazy collection becomes unwatched
+   * before automatic LRU dehydration evicts cold slices. When explicitly set,
+   * unwatched partial slices dehydrate after this delay; otherwise dehydration
+   * triggers automatically when hydrated models exceed `maxCachedModels` (default: 30_000 ms).
+   */
+  dehydrateAfterMs?: number;
   /**
    * Enable durable offline persistence across reloads. Pass a string database
    * name to automatically use OPFS (with IndexedDB fallback) in the browser,
@@ -96,9 +121,23 @@ export class SyncedStore {
   private readonly _modelCtors = new Map<string, ModelClass>();
   private readonly _pool = new Map<string, Map<string, Model>>();
   private readonly _modelVersions = new Map<string, Signal<number>>();
+  /** Bumped on every write into a named overlay (create / apply / promote / discard). */
+  private readonly _overlayVersions = new Map<string, Signal<number>>();
+  /** Detached model instances showing a named overlay's rows (`query.inOverlay(name)`). */
+  private readonly _overlayPools = new Map<string, Map<string, { model: Model; token: string }>>();
   private readonly _collections = new Map<string, ReactiveCollection<any>>();
   private readonly _activeSubscriptions = new Map<number, number>();
   private readonly _inFlightLoads = new Map<string, Promise<void>>();
+  /** Per-tick microtask DataLoader queue collapsing horizontal Suspense partial fetches. */
+  private _partialBatchQueue: Array<{
+    key: string;
+    model: string;
+    indexName: string;
+    keyValue: string;
+    resolve: () => void;
+    reject: (err: unknown) => void;
+  }> = [];
+  private _partialBatchScheduled = false;
   private readonly _awareness = new Map<string, Signal<Map<string, AwarenessFrame>>>();
   private readonly _connectionState = signal<ConnectionState>("disconnected");
   private readonly _pendingCount = signal<number>(0);
@@ -108,6 +147,9 @@ export class SyncedStore {
   private readonly _transport?: SyncTransport;
   private readonly _persistence?: SyncPersistence;
   private readonly _maxCachedModels: number;
+  private readonly _dehydrateAfterMs: number;
+  private readonly _alwaysDehydrateOnIdle: boolean;
+  private readonly _dehydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private _syncGroups: string[];
   private _unsubTransport: Array<() => void> = [];
   private _unsubPeer?: () => void;
@@ -145,6 +187,8 @@ export class SyncedStore {
     this._syncGroups = [...(options.syncGroups ?? [])];
     this._transport = options.transport;
     this._maxCachedModels = options.maxCachedModels ?? 50_000;
+    this._alwaysDehydrateOnIdle = options.dehydrateAfterMs !== undefined;
+    this._dehydrateAfterMs = options.dehydrateAfterMs ?? 30_000;
     if (typeof options.persistence === "string") {
       this._persistence = new BrowserPersistenceAdapter(options.persistence);
     } else if (options.persistence) {
@@ -173,6 +217,24 @@ export class SyncedStore {
         void this.mergePeerSnapshot(snap);
       });
     }
+    if (typeof (this.engine as { onPeerLocal?: unknown }).onPeerLocal === "function") {
+      const unsub = (
+        this.engine as unknown as {
+          onPeerLocal: (cb: (affected: AffectedRow[]) => void) => () => void;
+        }
+      ).onPeerLocal((affected) => {
+        this.syncAffectedModels(affected);
+        this._pendingCount.set(this.engine.pendingMutations().length);
+      });
+      const prev = this._unsubPeer;
+      this._unsubPeer = () => {
+        prev?.();
+        unsub();
+      };
+    }
+    if (this.engine.backendName) {
+      this._persistenceBackend.set(this.engine.backendName);
+    }
   }
 
   private attachTransportListeners(): void {
@@ -184,19 +246,21 @@ export class SyncedStore {
     );
     this._unsubTransport.push(
       this._transport.onAwareness((frame) => {
-        this.handleIncomingAwareness(frame);
+        runInTransition(() => this.handleIncomingAwareness(frame));
       }),
     );
     if (this._transport.onCrdtRelay) {
       this._unsubTransport.push(
         this._transport.onCrdtRelay((frame) => {
-          this.handleIncomingCrdtRelay(frame);
+          runInTransition(() => this.handleIncomingCrdtRelay(frame));
         }),
       );
     }
     if (this._transport.onConnectionState) {
       this._unsubTransport.push(
-        this._transport.onConnectionState((st) => this._connectionState.set(st)),
+        this._transport.onConnectionState((st) =>
+          runInTransition(() => this._connectionState.set(st)),
+        ),
       );
     }
     if (this._transport.onReconnect) {
@@ -215,8 +279,8 @@ export class SyncedStore {
     }
     if (this._transport.onEvict) {
       this._unsubTransport.push(
-        this._transport.onEvict((keys) => {
-          this.evictRows(keys);
+        this._transport.onEvict((keys, seq) => {
+          this.evictRows(keys, seq);
         }),
       );
     }
@@ -261,13 +325,47 @@ export class SyncedStore {
     return this.engine.partitionSeqs ? this.engine.partitionSeqs() : {};
   }
 
+  private _localRestore: Promise<boolean> | null = null;
+
+  /**
+   * Open the local replica without touching the network. Resolves `true` when a
+   * snapshot from an earlier session was restored, so an app can render from it
+   * at once and let `connect()` catch up in the background. `connect()` calls this itself.
+   */
+  restoreLocal(): Promise<boolean> {
+    this._localRestore ??= (async () => {
+      if (this.engine.init) {
+        const initRes = await this.engine.init();
+        if (this.engine.backendName) {
+          this._persistenceBackend.set(this.engine.backendName);
+        }
+        if (initRes.headSeq > 0 || this.engine.pendingMutations().length > 0) {
+          this._restore = { status: "restored" };
+          this._pendingCount.set(this.engine.pendingMutations().length);
+          for (const modelName of this._modelCtors.keys()) {
+            this._modelVersions.get(modelName)?.bump();
+            this.notifyCollectionsForModel(modelName);
+          }
+        }
+      }
+      await this.restoreFromPersistence();
+      return this._restore.status === "restored";
+    })();
+    const attempt = this._localRestore;
+    // A failed attempt (e.g. worker not ready) must not be cached: the next call retries.
+    attempt.catch(() => {
+      if (this._localRestore === attempt) this._localRestore = null;
+    });
+    return attempt;
+  }
+
   /**
    * Restore any durable OPFS/IndexedDB snapshot (confirmed rows + unconfirmed
    * pending mutations) before connecting, connect transport, catch up, and flush
    * offline mutations. Resolves even if offline when local data was restored!
    */
   async connect(): Promise<void> {
-    await this.restoreFromPersistence();
+    await this.restoreLocal();
 
     if (!this._transport) return;
     this.attachTransportListeners();
@@ -438,10 +536,26 @@ export class SyncedStore {
     return this.setSyncGroups(this._syncGroups.filter((g) => !removed.has(g)));
   }
 
-  /** Evict specific rows locally (e.g. when a row's syncGroups moved out of this client's access). */
-  evictRows(keys: RowKey[]): number {
+  /**
+   * Evict specific rows locally (e.g. when a row's syncGroups moved out of this client's access).
+   * When `atSeq` is provided, rows that already received a newer authoritative update
+   * (`updatedSeq > atSeq`) are preserved so delayed/duplicated eviction frames cannot
+   * clobber a row that subsequently moved back into this client's syncGroups.
+   */
+  evictRows(keys: RowKey[], atSeq?: number): number {
     if (keys.length === 0) return 0;
-    const evicted = this.engine.evictRows ? this.engine.evictRows(keys) : [];
+    const filtered =
+      atSeq === undefined
+        ? keys
+        : keys.filter((k) => {
+            const cur = this.engine.getRawConfirmed
+              ? this.engine.getRawConfirmed(k.model, k.id)
+              : this.engine.get(k.model, k.id);
+            if (!cur) return true;
+            return cur.updatedSeq <= atSeq;
+          });
+    if (filtered.length === 0) return 0;
+    const evicted = this.engine.evictRows ? this.engine.evictRows(filtered) : [];
     if (evicted.length > 0) {
       this.syncAffectedModels(evicted);
       for (const item of evicted) {
@@ -519,6 +633,9 @@ export class SyncedStore {
 
   /** Clear durable browser persistence (e.g. on sign-out or DevTools reset). */
   async clearPersistence(): Promise<void> {
+    if (typeof (this.engine as { clearOpfs?: unknown }).clearOpfs === "function") {
+      await (this.engine as unknown as { clearOpfs: () => Promise<void> }).clearOpfs();
+    }
     if (this._persistence) {
       await this._persistence.clear();
     }
@@ -550,6 +667,176 @@ export class SyncedStore {
     return new SyncbaseQuery(this, ModelCtor);
   }
 
+  /**
+   * Reactive grouped aggregate over `ModelCtor` rows matching `options.filter`
+   * (in the optimistic view, or the named `options.overlay`).
+   */
+  aggregate<T extends Model>(
+    ModelCtor: ModelClass<T>,
+    spec: AggregateSpec,
+    options?: { filter?: FilterExpr; overlay?: string },
+  ): AggregateResult {
+    const model = getModelMeta(ModelCtor).name;
+    this._trackQuery(model, options?.overlay);
+    const query: QuerySpec = { model, aggregate: spec };
+    if (options?.filter) query.filter = options.filter;
+    return this._aggregateQuery(query, options?.overlay);
+  }
+
+  /** Planner report for a query over `ModelCtor` (`analyze: true` also executes it). */
+  explain<T extends Model>(
+    ModelCtor: ModelClass<T>,
+    spec: Omit<QuerySpec, "model"> = {},
+    options?: { analyze?: boolean; overlay?: string },
+  ): ExplainReport {
+    const model = getModelMeta(ModelCtor).name;
+    return this._explainQuery({ ...spec, model }, options, options?.overlay);
+  }
+
+  /**
+   * Run a declarative `QuerySpec` on the server over every authorized row
+   * (R2 segments + hot rows), not just the locally hydrated ones. Cursors are
+   * interchangeable with local `query()` cursors for the same spec.
+   */
+  async remoteQuery(spec: QuerySpec): Promise<QueryResult & { headSeq: number }> {
+    const transport = this.requireRemote("remoteQuery");
+    return transport.remoteQuery!(spec, this.schemaVersion);
+  }
+
+  /** Grouped aggregate (`spec.aggregate`) computed on the server. */
+  async remoteAggregate(spec: QuerySpec): Promise<AggregateResult & { headSeq: number }> {
+    const transport = this.requireRemote("remoteAggregate");
+    return transport.remoteAggregate!(spec, this.schemaVersion);
+  }
+
+  /** Server planner report for `spec` (`analyze: true` also executes it there). */
+  async remoteExplain(
+    spec: QuerySpec,
+    opts?: { analyze?: boolean },
+  ): Promise<ExplainReport & { headSeq: number }> {
+    const transport = this.requireRemote("remoteExplain");
+    return transport.remoteExplain!(spec, {
+      analyze: opts?.analyze ?? false,
+      schemaVersion: this.schemaVersion,
+    });
+  }
+
+  private requireRemote(method: "remoteQuery" | "remoteAggregate" | "remoteExplain"): SyncTransport {
+    const transport = this._transport;
+    if (!transport || typeof transport[method] !== "function") {
+      throw new Error(`SyncedStore.${method}() requires a transport that implements ${method}`);
+    }
+    return transport;
+  }
+
+  /** @internal Register reactive dependencies of a query over `model` (and `overlay`). */
+  _trackQuery(model: string, overlay?: string): void {
+    this._modelVersions.get(model)?.get();
+    if (overlay !== undefined) this.overlayVersion(overlay).get();
+  }
+
+  /** @internal Run `spec` through the engine's query pushdown (TS executor fallback). */
+  _runQuery(spec: QuerySpec, overlay?: string): QueryResult {
+    const eng = this.engine;
+    if (overlay !== undefined) {
+      return eng.queryInOverlay
+        ? eng.queryInOverlay(overlay, spec)
+        : executeQuery(this.fallbackView(overlay), spec);
+    }
+    return eng.query ? eng.query(spec) : executeQuery(this.fallbackView(), spec);
+  }
+
+  /** @internal */
+  _countQuery(spec: QuerySpec, overlay?: string): number {
+    const eng = this.engine;
+    if (overlay !== undefined) {
+      return eng.countQueryInOverlay
+        ? eng.countQueryInOverlay(overlay, spec)
+        : executeCount(this.fallbackView(overlay), spec);
+    }
+    return eng.countQuery ? eng.countQuery(spec) : executeCount(this.fallbackView(), spec);
+  }
+
+  /** @internal */
+  _aggregateQuery(spec: QuerySpec, overlay?: string): AggregateResult {
+    const eng = this.engine;
+    if (overlay !== undefined) {
+      return eng.aggregateInOverlay
+        ? eng.aggregateInOverlay(overlay, spec)
+        : executeAggregate(this.fallbackView(overlay), spec);
+    }
+    return eng.aggregate ? eng.aggregate(spec) : executeAggregate(this.fallbackView(), spec);
+  }
+
+  /** @internal */
+  _explainQuery(spec: QuerySpec, opts?: { analyze?: boolean }, overlay?: string): ExplainReport {
+    const eng = this.engine;
+    const analyze = { analyze: opts?.analyze ?? false };
+    if (overlay !== undefined) {
+      return eng.explainInOverlay
+        ? eng.explainInOverlay(overlay, spec, analyze)
+        : explainQuery(this.fallbackView(overlay), spec, analyze);
+    }
+    return eng.explain ? eng.explain(spec, analyze) : explainQuery(this.fallbackView(), spec, analyze);
+  }
+
+  /**
+   * @internal Live model for a query hit: the pooled instance in the optimistic
+   * view, or a detached instance mirroring the overlay row for `overlay`.
+   */
+  _hydrateHit<T extends Model>(ModelCtor: ModelClass<T>, hit: QueryHit, overlay?: string): T | undefined {
+    const meta = getModelMeta(ModelCtor);
+    if (overlay === undefined) {
+      const pooled = this._pool.get(meta.name)?.get(hit.id) as T | undefined;
+      if (pooled) return pooled;
+      const row = hit.row ?? this.engine.get(meta.name, hit.id);
+      return row ? this.materializeModel(ModelCtor, hit.id, row) : undefined;
+    }
+    let pool = this._overlayPools.get(overlay);
+    if (!pool) {
+      pool = new Map();
+      this._overlayPools.set(overlay, pool);
+    }
+    const key = `${meta.name}\x1f${hit.id}`;
+    const token = `${this.overlayVersion(overlay).peek()}:${this._modelVersions.get(meta.name)?.peek() ?? 0}`;
+    const cached = pool.get(key);
+    if (cached && cached.token === token) return cached.model as T;
+    const row = hit.row ?? this.engine.getInOverlay?.(overlay, meta.name, hit.id) ?? null;
+    if (!row) return undefined;
+    const instance = (cached?.model as T | undefined) ?? new ModelCtor(this, undefined, { id: hit.id, isNew: false });
+    instance._hydrateFromRow(row, false);
+    pool.set(key, { model: instance, token });
+    return instance;
+  }
+
+  private overlayVersion(name: string): Signal<number> {
+    let sig = this._overlayVersions.get(name);
+    if (!sig) {
+      sig = signal(0);
+      this._overlayVersions.set(name, sig);
+    }
+    return sig;
+  }
+
+  private bumpOverlay(name: string): void {
+    this._overlayVersions.get(name)?.bump();
+  }
+
+  /** Read view over `engine.scanModel*` for adapters without query pushdown. */
+  private fallbackView(overlay?: string): QueryReadView {
+    const eng = this.engine;
+    return {
+      schema: this.schema,
+      scanModel: (model) => {
+        if (overlay === undefined) return eng.scanModel(model);
+        if (!eng.scanModelInOverlay) {
+          throw new Error("LocalEngineAdapter does not support named overlays");
+        }
+        return eng.scanModelInOverlay(overlay, model);
+      },
+    };
+  }
+
   private async mergePeerSnapshot(snap: PersistedStoreSnapshot): Promise<void> {
     if (snap.rows.length > 0 && snap.headSeq >= this.engine.headSeq()) {
       const affected = await this.engine.hydrateRows(
@@ -572,6 +859,12 @@ export class SyncedStore {
 
   /** Immediately write current confirmed state + pending offline queue to durable persistence. */
   async flushPersistence(): Promise<void> {
+    if (typeof (this.engine as { flushL0ToOpfs?: unknown }).flushL0ToOpfs === "function") {
+      await this._localQueue;
+      await (
+        this.engine as unknown as { flushL0ToOpfs: () => Promise<unknown> }
+      ).flushL0ToOpfs();
+    }
     if (!this._persistence) return;
     if (this._persistTimer) {
       clearTimeout(this._persistTimer);
@@ -608,6 +901,8 @@ export class SyncedStore {
       clearTimeout(this._persistTimer);
       this._persistTimer = null;
     }
+    for (const t of this._dehydrateTimers.values()) clearTimeout(t);
+    this._dehydrateTimers.clear();
     this._unsubPeer?.();
     this._persistence?.close?.();
     for (const u of this._unsubTransport) u();
@@ -631,7 +926,14 @@ export class SyncedStore {
   get<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
     const meta = getModelMeta(ModelCtor);
     this._modelVersions.get(meta.name)?.get();
-    const pool = this._pool.get(meta.name)!;
+    return this._peekModel(ModelCtor, id);
+  }
+
+  /** @internal Non-tracking point lookup (used by per-row `useModel` & snapshot proxies). */
+  _peekModel<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
+    const meta = getModelMeta(ModelCtor);
+    const pool = this._pool.get(meta.name);
+    if (!pool) return undefined;
     const existing = pool.get(id);
     if (existing) {
       return existing.isDeleted ? undefined : (existing as T);
@@ -641,16 +943,26 @@ export class SyncedStore {
     return this.materializeModel(ModelCtor, id, row);
   }
 
+  /** @internal Model-level version signal (watched when a row is missing/unhydrated). */
+  _modelVersionSignal(modelName: string): Signal<number> | undefined {
+    return this._modelVersions.get(modelName);
+  }
+
   /**
    * Suspense-aware point lookup: returns the model synchronously if already
    * hydrated, or triggers a partial fetch by primary key and throws the Promise.
    */
   getSuspense<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
-    const found = this.get(ModelCtor, id);
-    if (found) return found;
+    const found = this._peekModel(ModelCtor, id);
+    if (found) {
+      // O(1) per-row tracking: watch only this row's lifecycle, not every row in the table.
+      found._lifecycleSignal.get();
+      return found;
+    }
+    const meta = getModelMeta(ModelCtor);
+    this._modelVersions.get(meta.name)?.get();
     if (!this._transport) return undefined;
 
-    const meta = getModelMeta(ModelCtor);
     if (this.engine.isPartialLoaded(meta.name, "id", id)) {
       return undefined;
     }
@@ -715,6 +1027,11 @@ export class SyncedStore {
           await this.loadPartialSlice(meta.name, indexName, keyValue);
         },
         onWatched: () => {
+          const pendingTimer = this._dehydrateTimers.get(colKey);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            this._dehydrateTimers.delete(colKey);
+          }
           const prev = this._activeSubscriptions.get(subHash) ?? 0;
           this._activeSubscriptions.set(subHash, prev + 1);
           if (prev === 0 && this._transport) {
@@ -734,6 +1051,27 @@ export class SyncedStore {
             }
           } else {
             this._activeSubscriptions.set(subHash, prev - 1);
+          }
+
+          if (
+            (meta.loadStrategy === "partial" || meta.loadStrategy === "lazy") &&
+            this._transport &&
+            this._dehydrateAfterMs >= 0
+          ) {
+            const existingTimer = this._dehydrateTimers.get(colKey);
+            if (existingTimer) clearTimeout(existingTimer);
+            const timer = setTimeout(() => {
+              this._dehydrateTimers.delete(colKey);
+              const curCol = this._collections.get(colKey);
+              if (!curCol || curCol.isWatched) return;
+              if (this._alwaysDehydrateOnIdle || this.totalPoolSize() > this._maxCachedModels) {
+                this.dehydrateSlice(curCol);
+              }
+            }, this._dehydrateAfterMs);
+            if (typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") {
+              timer.unref();
+            }
+            this._dehydrateTimers.set(colKey, timer);
           }
         },
       },
@@ -773,6 +1111,8 @@ export class SyncedStore {
       throw new Error("LocalEngineAdapter does not support named overlays");
     }
     this.engine.createOverlay(name, opts);
+    this._overlayPools.delete(name);
+    this.bumpOverlay(name);
   }
 
   /** List active named overlays on the underlying engine. */
@@ -783,7 +1123,10 @@ export class SyncedStore {
   /** Discard a named overlay in O(1), leaving confirmed state untouched. */
   discardOverlay(name: string): boolean {
     if (!this.engine.discardOverlay) return false;
-    return this.engine.discardOverlay(name);
+    const discarded = this.engine.discardOverlay(name);
+    this._overlayPools.delete(name);
+    this.bumpOverlay(name);
+    return discarded;
   }
 
   /** Apply a mutation into a named overlay without affecting the live reactive view. */
@@ -793,6 +1136,7 @@ export class SyncedStore {
     }
     const clientEventId = `${this.clientId}:${generateId()}`;
     await this.engine.applyLocalToOverlay(name, clientEventId, op);
+    runInTransition(() => this.bumpOverlay(name));
   }
 
   /**
@@ -805,7 +1149,11 @@ export class SyncedStore {
     }
     const applied = this._localQueue.then(async () => {
       const { pending, affected } = await this.engine.promoteOverlay!(name);
-      this.syncAffectedModels(affected);
+      this._overlayPools.delete(name);
+      batch(() => {
+        this.syncAffectedModels(affected);
+        this.bumpOverlay(name);
+      });
       this._pendingCount.set(this.engine.pendingMutations().length);
       this.schedulePersist();
       return pending;
@@ -859,8 +1207,13 @@ export class SyncedStore {
 
   private async applyServerBatchImmediate(srvBatch: ServerBatch): Promise<AffectedRow[]> {
     const affected = await this.engine.applyServerBatch(srvBatch);
-    this.syncAffectedModels(affected);
-    this._pendingCount.set(this.engine.pendingMutations().length);
+    runInTransition(() => {
+      this.syncAffectedModels(affected);
+      if (srvBatch.evictedKeys && srvBatch.evictedKeys.length > 0) {
+        this.evictRows(srvBatch.evictedKeys, srvBatch.headSeq > 0 ? srvBatch.headSeq : undefined);
+      }
+      this._pendingCount.set(this.engine.pendingMutations().length);
+    });
     this.schedulePersist();
     this.maybeDehydrateLru();
     return affected;
@@ -885,10 +1238,53 @@ export class SyncedStore {
     return next;
   }
 
-  /** Evict least-recently-used unwatched model instances when over memory budget. */
-  dehydrateUnused(targetLimit = this._maxCachedModels): number {
+  /**
+   * Dehydrate one cold unwatched partial/lazy collection slice, freeing its
+   * unreferenced, clean model instances from both the object pool and local
+   * engine so revisiting smoothly re-suspends and rehydrates from server/R2.
+   */
+  dehydrateSlice(col: ReactiveCollection<any>): number {
+    if (col.isWatched) return 0;
+    const pool = this._pool.get(col.modelName);
+    if (!pool) return 0;
+
+    // Protect rows still referenced by any currently watched collection of the same model.
+    const protectedIds = new Set<string>();
+    for (const other of this._collections.values()) {
+      if (other !== col && other.isWatched && other.modelName === col.modelName) {
+        for (const item of other.current) protectedIds.add(item.id);
+      }
+    }
+    // Protect rows with unconfirmed pending mutations so offline writes are never evicted.
+    for (const pending of this.engine.pendingMutations()) {
+      if (pending.op.model === col.modelName) protectedIds.add(pending.op.id);
+    }
+
+    const evictKeys: RowKey[] = [];
+    for (const item of col.current) {
+      if (item.isDirty || protectedIds.has(item.id)) continue;
+      item._dispose();
+      pool.delete(item.id);
+      evictKeys.push({ model: col.modelName, id: item.id });
+    }
+
+    if (evictKeys.length > 0 && this.engine.evictRows) {
+      this.engine.evictRows(evictKeys);
+    }
+    this.engine.unmarkPartialLoaded?.(col.modelName, col.indexName, col.keyValue);
+    col.notifyChanged();
+    return evictKeys.length;
+  }
+
+  private totalPoolSize(): number {
     let total = 0;
     for (const m of this._pool.values()) total += m.size;
+    return total;
+  }
+
+  /** Evict least-recently-used unwatched model instances & cold slices when over memory budget. */
+  dehydrateUnused(targetLimit = this._maxCachedModels): number {
+    const total = this.totalPoolSize();
     if (total <= targetLimit) return 0;
 
     const unwatched = Array.from(this._collections.values())
@@ -898,15 +1294,7 @@ export class SyncedStore {
     let evicted = 0;
     for (const col of unwatched) {
       if (total - evicted <= targetLimit) break;
-      const pool = this._pool.get(col.modelName);
-      if (!pool) continue;
-      for (const item of col.current) {
-        if (!item.isDirty) {
-          item._dispose();
-          pool.delete(item.id);
-          evicted++;
-        }
-      }
+      evicted += this.dehydrateSlice(col);
     }
     return evicted;
   }
@@ -914,36 +1302,39 @@ export class SyncedStore {
   // --- Internal hooks called by Model ---
 
   async _saveNewModel(instance: Model, fields: Record<string, ScalarValue>): Promise<void> {
-    const modelName = getModelMeta(instance.constructor).name;
+    const live = unwrapModel(instance);
+    const modelName = getModelMeta(live.constructor).name;
     const pool = this._pool.get(modelName);
-    pool?.set(instance.id, instance);
+    pool?.set(live.id, live);
     await this.commitLocalOp({
       op: "put",
       model: modelName,
-      id: instance.id,
+      id: live.id,
       fields,
-      syncGroups: instance.syncGroups,
+      syncGroups: live.syncGroups,
     });
   }
 
   async _patchModel(instance: Model, fields: Record<string, ScalarValue>): Promise<void> {
-    const modelName = getModelMeta(instance.constructor).name;
+    const live = unwrapModel(instance);
+    const modelName = getModelMeta(live.constructor).name;
     await this.commitLocalOp({
       op: "patch",
       model: modelName,
-      id: instance.id,
+      id: live.id,
       fields,
-      syncGroups: instance.syncGroups.length > 0 ? instance.syncGroups : undefined,
+      syncGroups: live.syncGroups.length > 0 ? live.syncGroups : undefined,
     });
   }
 
   async _deleteModel(instance: Model): Promise<void> {
-    const modelName = getModelMeta(instance.constructor).name;
+    const live = unwrapModel(instance);
+    const modelName = getModelMeta(live.constructor).name;
     await this.commitLocalOp({
       op: "delete",
       model: modelName,
-      id: instance.id,
-      syncGroups: instance.syncGroups.length > 0 ? instance.syncGroups : undefined,
+      id: live.id,
+      syncGroups: live.syncGroups.length > 0 ? live.syncGroups : undefined,
     });
   }
 
@@ -952,14 +1343,15 @@ export class SyncedStore {
     field: string,
     update: Uint8Array,
   ): Promise<void> {
-    const modelName = getModelMeta(instance.constructor).name;
+    const live = unwrapModel(instance);
+    const modelName = getModelMeta(live.constructor).name;
     await this.commitLocalOp({
       op: "crdtUpdate",
       model: modelName,
-      id: instance.id,
+      id: live.id,
       field,
       update,
-      syncGroups: instance.syncGroups.length > 0 ? instance.syncGroups : undefined,
+      syncGroups: live.syncGroups.length > 0 ? live.syncGroups : undefined,
     });
   }
 
@@ -1001,25 +1393,134 @@ export class SyncedStore {
       this.engine.markPartialLoaded(modelName, indexName, keyValue);
       return;
     }
-    const result = await this._transport.fetchPartial({
-      model: modelName,
-      indexName,
-      keyValue,
-      syncGroups: this._syncGroups,
-      schemaVersion: this.schemaVersion,
+
+    // Coalesce concurrent partial fetches triggered within the same microtask tick
+    // (e.g. 50 sibling React 19 Suspense rows loading lazy relations) into ONE
+    // `fetchPartialBatch` round-trip when supported by the transport.
+    return new Promise<void>((resolve, reject) => {
+      const key = `${modelName}\x1f${indexName}\x1f${keyValue}`;
+      this._partialBatchQueue.push({
+        key,
+        model: modelName,
+        indexName,
+        keyValue,
+        resolve,
+        reject,
+      });
+      if (!this._partialBatchScheduled) {
+        this._partialBatchScheduled = true;
+        queueMicrotask(() => {
+          void this.flushPartialBatchQueue();
+        });
+      }
     });
-    this.engine.markPartialLoaded(modelName, indexName, keyValue);
-    if (result.rows.length > 0 || (result.partitionSeqs && Object.keys(result.partitionSeqs).length > 0)) {
-      const affected = await this.engine.hydrateRows(
-        result.rows,
-        result.firstSeq,
-        result.partitionSeqs,
-      );
-      this.syncAffectedModels(affected);
-    } else {
-      this.notifyCollectionsForModel(modelName);
+  }
+
+  private async flushPartialBatchQueue(): Promise<void> {
+    this._partialBatchScheduled = false;
+    const queued = this._partialBatchQueue.splice(0, this._partialBatchQueue.length);
+    if (queued.length === 0) return;
+    const transport = this._transport;
+    if (!transport) {
+      for (const item of queued) {
+        this.engine.markPartialLoaded(item.model, item.indexName, item.keyValue);
+        item.resolve();
+      }
+      return;
     }
-    this.schedulePersist();
+
+    // Deduplicate identical `(model, indexName, keyValue)` entries within the tick.
+    const grouped = new Map<
+      string,
+      {
+        model: string;
+        indexName: string;
+        keyValue: string;
+        waiters: Array<{ resolve: () => void; reject: (err: unknown) => void }>;
+      }
+    >();
+    for (const item of queued) {
+      let g = grouped.get(item.key);
+      if (!g) {
+        g = {
+          model: item.model,
+          indexName: item.indexName,
+          keyValue: item.keyValue,
+          waiters: [],
+        };
+        grouped.set(item.key, g);
+      }
+      g.waiters.push({ resolve: item.resolve, reject: item.reject });
+    }
+    const unique = Array.from(grouped.values());
+
+    try {
+      let results: PartialLoadResult[];
+      if (unique.length === 1 || !transport.fetchPartialBatch) {
+        results = await Promise.all(
+          unique.map((u) =>
+            transport.fetchPartial({
+              model: u.model,
+              indexName: u.indexName,
+              keyValue: u.keyValue,
+              syncGroups: this._syncGroups,
+              schemaVersion: this.schemaVersion,
+            }),
+          ),
+        );
+      } else {
+        const reqs: PartialLoadRequest[] = unique.map((u) => ({
+          model: u.model,
+          indexName: u.indexName,
+          keyValue: u.keyValue,
+          syncGroups: this._syncGroups,
+          schemaVersion: this.schemaVersion,
+        }));
+        results = await transport.fetchPartialBatch(reqs);
+      }
+
+      const allAffected: AffectedRow[] = [];
+      const emptyModels = new Set<string>();
+      for (let i = 0; i < unique.length; i++) {
+        const u = unique[i]!;
+        const result = results[i] ?? { rows: [], firstSeq: 0 };
+        this.engine.markPartialLoaded(u.model, u.indexName, u.keyValue);
+        if (
+          result.rows.length > 0 ||
+          (result.partitionSeqs && Object.keys(result.partitionSeqs).length > 0)
+        ) {
+          const affected = await this.engine.hydrateRows(
+            result.rows,
+            result.firstSeq,
+            result.partitionSeqs,
+          );
+          allAffected.push(...affected);
+        } else {
+          emptyModels.add(u.model);
+        }
+      }
+
+      runInTransition(() => {
+        if (allAffected.length > 0) {
+          this.syncAffectedModels(allAffected);
+        }
+        for (const m of emptyModels) {
+          this.notifyCollectionsForModel(m);
+        }
+      });
+      if (allAffected.length > 0) {
+        this.maybeDehydrateLru();
+      }
+      this.schedulePersist();
+
+      for (const u of unique) {
+        for (const w of u.waiters) w.resolve();
+      }
+    } catch (err) {
+      for (const u of unique) {
+        for (const w of u.waiters) w.reject(err);
+      }
+    }
   }
 
   private materializeModel<T extends Model>(
@@ -1034,6 +1535,9 @@ export class SyncedStore {
       instance = new ModelCtor(this, undefined, { id, isNew: false });
       pool.set(id, instance);
       instance._hydrateFromRow(row, false);
+      if (this.totalPoolSize() > this._maxCachedModels) {
+        this.dehydrateUnused(this._maxCachedModels);
+      }
     }
     return instance;
   }

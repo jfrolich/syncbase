@@ -28,11 +28,22 @@ export interface ModelInitOptions {
  */
 export type ModelLifecycle = "new" | "persisted" | "deleted";
 
+/**
+ * Unwrap a tracking snapshot Proxy back to its underlying live `Model`
+ * instance (or return the model as-is if already live).
+ */
+export function unwrapModel<T extends Model>(model: T): T {
+  const live = (model as unknown as { _liveModel?: T })._liveModel;
+  return live ?? model;
+}
+
 export abstract class Model {
   readonly id: string;
   private _store: SyncedStore | null;
   /** Reactive so `isDeleted` readers re-render when a tombstone arrives. */
   private readonly _lifecycle: Signal<ModelLifecycle>;
+  /** Monotonic per-row version signal driving structural-sharing snapshots & `useModel`. */
+  private readonly _rowVersion = signal(0);
   private readonly _fieldSignals = new Map<string, Signal<unknown>>();
   private readonly _dirtyFields = new Map<string, ScalarValue>();
   private readonly _crdtControllers = new Map<string, CrdtFieldController<any>>();
@@ -75,6 +86,32 @@ export abstract class Model {
 
   get isDeleted(): boolean {
     return this._lifecycle.get() === "deleted";
+  }
+
+  /** Internal per-row version signal used by React snapshot proxies & `useModel`. */
+  get _rowVersionSignal(): Signal<number> {
+    return this._rowVersion;
+  }
+
+  /** Internal lifecycle signal (`new` | `persisted` | `deleted`) for React proxies. */
+  get _lifecycleSignal(): Signal<ModelLifecycle> {
+    return this._lifecycle;
+  }
+
+  /** Underlying live `Model` instance (used to unwrap read-only snapshot proxies). */
+  get _liveModel(): this {
+    return this;
+  }
+
+  /** Internal helper returning (or initializing) a field's Signal without tracking. */
+  _getFieldSignal(name: string): Signal<unknown> {
+    let sig = this._fieldSignals.get(name);
+    if (!sig) {
+      const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
+      sig = signal(defaultVal);
+      this._fieldSignals.set(name, sig);
+    }
+    return sig;
   }
 
   get syncGroups(): string[] {
@@ -126,7 +163,9 @@ export abstract class Model {
         fields[name] = val;
       }
       this._dirtyFields.clear();
-      this._lifecycle.set("persisted");
+      if (this._lifecycle.set("persisted")) {
+        this._rowVersion.bump();
+      }
       await store._saveNewModel(this, fields);
       return this;
     }
@@ -146,8 +185,12 @@ export abstract class Model {
   /** Optimistically delete this model (tombstone) and enqueue sync. */
   async delete(): Promise<void> {
     const store = this.requireStore();
-    this._lifecycle.set("deleted");
-    this._dirtyFields.clear();
+    batch(() => {
+      if (this._lifecycle.set("deleted")) {
+        this._rowVersion.bump();
+      }
+      this._dirtyFields.clear();
+    });
     await store._deleteModel(this);
   }
 
@@ -177,16 +220,30 @@ export abstract class Model {
     return sig.get();
   }
 
-  /** Internal helper called by `@field` setter. Marks field dirty for `save()`. */
-  _writeField(name: string, value: unknown): void {
+  /** Non-tracking field read used when freezing immutable per-row snapshots. */
+  _peekField(name: string): unknown {
     let sig = this._fieldSignals.get(name);
     if (!sig) {
-      sig = signal(value);
+      const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
+      sig = signal(defaultVal);
       this._fieldSignals.set(name, sig);
-    } else {
-      sig.set(value);
     }
-    this._dirtyFields.set(name, value as ScalarValue);
+    return sig.peek();
+  }
+
+  /** Internal helper called by `@field` setter. Marks field dirty for `save()`. */
+  _writeField(name: string, value: unknown): void {
+    batch(() => {
+      let sig = this._fieldSignals.get(name);
+      if (!sig) {
+        sig = signal(value);
+        this._fieldSignals.set(name, sig);
+        this._rowVersion.bump();
+      } else if (sig.set(value)) {
+        this._rowVersion.bump();
+      }
+      this._dirtyFields.set(name, value as ScalarValue);
+    });
   }
 
   /** Internal helper called by `@belongsTo` getter (supports Suspense hydration). */
@@ -201,6 +258,17 @@ export abstract class Model {
     return rel.load === "lazy"
       ? store.getSuspense(targetCtor, fkValue)
       : store.get(targetCtor, fkValue);
+  }
+
+  /** Non-tracking `@belongsTo` lookup (never suspends; used for snapshot cache key checks). */
+  _peekBelongsTo(propName: string): Model | undefined {
+    const rel = this.modelMeta.belongsTo.get(propName);
+    if (!rel) return undefined;
+    const fkValue = this._peekField(rel.foreignKey) as string | null | undefined;
+    if (!fkValue) return undefined;
+    const store = this._store;
+    if (!store) return undefined;
+    return store._peekModel(rel.target(), fkValue);
   }
 
   /** Internal helper called by `@belongsTo` setter (updates the FK field). */
@@ -255,7 +323,7 @@ export abstract class Model {
   /** Apply materialized row state from the engine into this model's signals atomically. */
   _hydrateFromRow(row: RowState, isDeleted: boolean): void {
     batch(() => {
-      this._lifecycle.set(isDeleted ? "deleted" : "persisted");
+      let changed = this._lifecycle.set(isDeleted ? "deleted" : "persisted");
       if (row.syncGroups.length > 0) {
         this._explicitSyncGroups = [...row.syncGroups];
       }
@@ -269,15 +337,23 @@ export abstract class Model {
           if (!sig) {
             sig = signal<unknown>(entry.value);
             this._fieldSignals.set(fieldName, sig);
-          } else {
-            sig.set(entry.value);
+            changed = true;
+          } else if (sig.set(entry.value)) {
+            changed = true;
           }
         } else if (entry.kind === "crdt") {
           const ctrl = this._crdtControllers.get(fieldName);
           if (ctrl) {
+            const prevVer = ctrl._versionSignal.peek();
             ctrl.syncFromState(entry.value);
+            if (ctrl._versionSignal.peek() !== prevVer) {
+              changed = true;
+            }
           }
         }
+      }
+      if (changed) {
+        this._rowVersion.bump();
       }
     });
   }

@@ -1,0 +1,327 @@
+<main>
+  <!-- ───────────── hero -->
+  <section class="section hero">
+    <div class="frame">
+      <div class="grid hero-grid">
+        <div class="hero-copy">
+          <span class="label"><span class="num">●</span>&nbsp; Sync engine <b>v0.1</b> · local-first · edge-native</span>
+          <h1 class="h-display">Shared state for people <em>and their agents.</em></h1>
+          <p class="lede">syncbase is a database that runs inside your app and at the edge. Reads come from local memory. Writes apply instantly. Every change reaches every collaborator — browser tab, phone or agent — in one hop.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="/docs">Read the docs <span class="arrow">→</span></a>
+            <a class="btn" href="https://examples.syncbase.org">Live examples</a>
+            <span class="cmd"><span class="prompt">$</span><span data-copy-src>bun add @syncbase/client</span><button class="copy" aria-label="Copy install command" data-copy>{{icon:copy}}</button></span>
+          </div>
+          <div class="hero-foot">
+            <span class="label"><span class="dot"></span> Rust core · WASM + OPFS</span>
+            <span class="label"><span class="dot"></span> Durable Objects + R2</span>
+            <span class="label"><span class="dot accent"></span> <a href="/docs.md">docs.md for agents</a></span>
+          </div>
+        </div>
+        <div class="hero-visual" aria-hidden="true">
+          <div class="trace" id="trace">
+            <div class="trace-bar">
+              <span>workspace/acme</span><span>·</span><span>proj:42</span>
+              <span class="live"><span class="dot"></span>live</span>
+            </div>
+            <div class="record">
+              <div class="record-title"><span><b>Run</b> r_8f2c</span><span id="t-seq">seq 18,230</span></div>
+              <dl class="kv">
+                <dt>title</dt><dd><span class="v" id="f-title">Fix checkout on Safari</span><span class="by" id="b-title"></span></dd>
+                <dt>status</dt><dd><span class="v" id="f-status"><span class="status-chip" data-s="doing"><i></i><span>running</span></span></span><span class="by" id="b-status"></span></dd>
+                <dt>tokens</dt><dd><span class="v" id="f-tokens">12,480</span><span class="by" id="b-tokens"></span></dd>
+                <dt>agents</dt><dd><span class="v">builder, reviewer</span></dd>
+              </dl>
+            </div>
+            <div class="body-doc">
+              <div class="label"><span>plan · crdt</span><span class="peers" id="t-peers"></span></div>
+              <div id="doc"></div>
+            </div>
+            <div class="log" id="log">
+              <div class="log-head"><span>seq</span><span>actor</span><span>op</span><span style="text-align:right">ms</span></div>
+            </div>
+            <div class="trace-foot"><span>local apply <b>0 ms</b></span><span>edge round trip <b id="t-rtt">21 ms</b></span><span>pending <b id="t-pend">0</b></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="frame">
+      <div class="grid metrics">
+        <div class="metric reveal"><div class="v">0<small>ms</small></div><p>Reads and optimistic writes resolve against the local replica. No spinner, no loading state.</p></div>
+        <div class="metric reveal"><div class="v">1<small>hop</small></div><p>From one client's write to every subscriber: edge fan-out, sequencer, push. No polling.</p></div>
+        <div class="metric reveal"><div class="v">&lt;1<small>MB</small></div><p>Memory to answer a lookup from immutable segments with HTTP range reads.</p></div>
+        <div class="metric reveal"><div class="v">0<small>DBs</small></div><p>Durable Objects and R2 are the whole backend. Nothing to provision, replicate or vacuum.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 01 problem -->
+  <section class="section" id="why">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">01</span> — The problem</span><span class="label">Why a sync engine</span></div>
+      <div class="grid intro">
+        <h2 class="h-section reveal">Your app no longer has one user per screen.</h2>
+        <div class="side reveal">
+          <p>A person opens a task. Three agents start working on it. A teammate leaves a comment while the person rewrites the plan the agents are executing. Everyone is a writer, and the agents write fast, in parallel, for minutes at a time.</p>
+          <p>Request–response apps were built for one writer who waits. Bolt agents onto them and four things break.</p>
+        </div>
+      </div>
+      <div class="grid cells cells-4">
+        <div class="cell reveal">
+          <span class="label">01.1</span>
+          <h3 class="h-card">Stale views</h3>
+          <p>The agent finished two minutes ago. The tab still says running, until someone refreshes.</p>
+          <div class="mini">GET /runs/8f2c   <span class="x">status: running</span>
+<span class="a">agent</span>  status → done
+GET /runs/8f2c   <span class="x">(cached)</span></div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">01.2</span>
+          <h3 class="h-card">Lost writes</h3>
+          <p>The agent saves the row with its new status. The person saves the same row with a new title. The last request wins the whole row.</p>
+          <div class="mini"><span class="h">alice</span>  PUT {title, status:running}
+<span class="a">agent</span>  PUT {title:old, status:done}
+       <span class="x">alice's title is gone</span></div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">01.3</span>
+          <h3 class="h-card">Waiting</h3>
+          <p>Every click is a round trip. Every agent step triggers a refetch of everything that might have changed.</p>
+          <div class="mini">click ─── 240 ms ───▶ render
+step  ─── refetch ×6 ──▶ render</div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">01.4</span>
+          <h3 class="h-card">Glue</h3>
+          <p>Cache keys, polling, sockets, retry queues and an offline mode: five systems, each slightly wrong about the current state.</p>
+          <div class="mini">cache ∪ poll ∪ ws ∪ retry ∪ offline
+       <span class="x">≠ truth</span></div>
+        </div>
+      </div>
+      <div class="statement">
+        <span class="label">The fix</span>
+        <p class="reveal">A sync engine replaces all of it with one primitive: <b>a replicated database with a single order of events.</b> Every client holds the data it may see, writes locally, and converges on the same sequence — people and agents alike.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 02 how it works -->
+  <section class="section" id="architecture">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">02</span> — Architecture</span><span class="label">Client · Edge · Sequencer · Storage</span></div>
+      <div class="grid intro">
+        <h2 class="h-section reveal">The database lives where the user is.</h2>
+        <div class="side reveal"><p>The same Rust engine runs in the browser, in Workers and on mobile. One sequencer per workspace orders writes; fan-out servers at the edge push them out; immutable segments in R2 hold everything else.</p></div>
+      </div>
+      <div class="arch reveal">
+        <div class="arch-row">
+          <div class="node hot">
+            <span class="label">Client</span>
+            <h4>Replica</h4>
+            <ul><li>Rust → WASM in a Worker</li><li>Segments + WAL on OPFS</li><li>Optimistic overlay</li><li>Reactive models</li></ul>
+          </div>
+          <div class="wire"><span>SBW1 / ws</span></div>
+          <div class="node">
+            <span class="label">Edge · Durable Object</span>
+            <h4>Fan-out</h4>
+            <ul><li>Hibernated sockets</li><li>Sync-group filtering</li><li>Presence · CRDT relay</li><li>Write coalescing</li></ul>
+          </div>
+          <div class="wire"><span>batch</span></div>
+          <div class="node">
+            <span class="label">Durable Object</span>
+            <h4>Sequencer</h4>
+            <ul><li>One per workspace</li><li>Validate · run commands</li><li>Assign seq · hot WAL</li><li>Flush L0 segments</li></ul>
+          </div>
+          <div class="wire"><span>range read</span></div>
+          <div class="node">
+            <span class="label">R2 · edge cache</span>
+            <h4>Segments</h4>
+            <ul><li>Immutable SBSEG001</li><li>Posting-list indexes</li><li>Compacted out of band</li><li>Bootstrap by range read</li></ul>
+          </div>
+        </div>
+      </div>
+      <div class="grid steps" style="margin-top:32px">
+        <div class="step"><span class="label">1</span><h4>Write locally</h4><p>The mutation lands in the optimistic overlay and the UI renders it in the same frame.</p><code>issue.save()</code></div>
+        <div class="step"><span class="label">2</span><h4>Sequence</h4><p>The sequencer checks sync groups and policies, runs commands authoritatively and assigns the next <code>seq</code>.</p><code>validate · apply · seq++</code></div>
+        <div class="step"><span class="label">3</span><h4>Fan out</h4><p>Fan-out pushes the batch only to clients whose sync groups and loaded slices match.</p><code>groups ∩ row.groups</code></div>
+        <div class="step"><span class="label">4</span><h4>Rebase</h4><p>Each client drops its overlay, applies the batch in order and replays what is still pending. Intent survives.</p><code>drop · apply · replay</code></div>
+        <div class="step"><span class="label">5</span><h4>Compact</h4><p>Hot rows flush to immutable segments in R2. New clients bootstrap from the edge cache, never from a database.</p><code>L0 → L1 · CAS manifest</code></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 03 agents -->
+  <section class="section" id="agents">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">03</span> — Built for agents</span><span class="label">Six primitives</span></div>
+      <div class="grid intro">
+        <h2 class="h-section reveal">Agents are clients, not cron jobs.</h2>
+        <div class="side reveal"><p>An agent holds a scoped replica, writes through the same API as the UI, and shows up live in front of the person who started it. syncbase gives it the primitives to do that without stepping on anyone.</p></div>
+      </div>
+      <div class="grid cells cells-3">
+        <div class="cell reveal">
+          <span class="label">03.1 · Same SDK</span>
+          <h3 class="h-card">One client, every runtime</h3>
+          <p>Browser, Bun, Node or a Worker. The agent's writes render in the user's tab the moment they are sequenced.</p>
+          <div class="mini">new SyncedStore({ userId: <span class="a">"agent:reviewer"</span> })</div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">03.2 · Overlays</span>
+          <h3 class="h-card">Propose, then promote</h3>
+          <p>Agents draft into a named overlay on top of live data. A person reviews the diff; promote or discard it in O(1).</p>
+          <div class="mini">createOverlay(<span class="a">"triage"</span>) → promoteOverlay()</div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">03.3 · Commands</span>
+          <h3 class="h-card">Intent, not values</h3>
+          <p>Named commands run optimistically on the client and authoritatively on the server. Ten agents incrementing a counter get the right sum.</p>
+          <div class="mini">runCommand(recordUsage, run, { tokens: <span class="a">1840</span> })</div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">03.4 · CRDT fields</span>
+          <h3 class="h-card">Stream while they edit</h3>
+          <p>Token streams go into a CRDT field while a person edits the same text. Deltas merge commutatively and relay peer-to-peer.</p>
+          <div class="mini">@crdtField(yjs) accessor plan</div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">03.5 · Presence</span>
+          <h3 class="h-card">See what it is doing</h3>
+          <p>Ephemeral awareness frames — cursors, "running tests", "reading auth.ts" — travel through the edge and never touch storage.</p>
+          <div class="mini">setAwareness(<span class="a">"run:8f2c"</span>, bytes)</div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">03.6 · Sync groups</span>
+          <h3 class="h-card">Least privilege by routing</h3>
+          <p>Every row carries sync groups. An agent's token lists the groups it may touch; it never receives anything else.</p>
+          <div class="mini">syncGroups: [<span class="a">"proj:42"</span>]</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 04 code -->
+  <section class="section" id="code">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">04</span> — The API</span><span class="label">TypeScript · Stage 3 decorators</span></div>
+      <div class="code-wrap" data-tabs>
+        <div class="code-side">
+          <h2 class="h-section">Models in, live objects out.</h2>
+          <p>Declare classes. Mutate fields. Call <code>save()</code>. The rest — persistence, ordering, conflict resolution, fan-out — is the engine's job.</p>
+          <button class="tab" role="tab" aria-selected="true" data-tab="0"><span class="label">01</span><span><strong>Model</strong><small>Fields, relations, CRDT fields, sync groups.</small></span></button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="1"><span class="label">02</span><span><strong>React</strong><small>Fine-grained hooks with Suspense.</small></span></button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="2"><span class="label">03</span><span><strong>Agent</strong><small>Overlays, commands and streaming text.</small></span></button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="3"><span class="label">04</span><span><strong>Server</strong><small>A Worker, two Durable Objects, one bucket.</small></span></button>
+        </div>
+        <div class="code-main">
+          <div class="panel on" data-panel="0"><div class="file-bar">models.ts<button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>{{code:models.ts}}</div>
+          <div class="panel" data-panel="1"><div class="file-bar">RunView.tsx<button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>{{code:react.tsx}}</div>
+          <div class="panel" data-panel="2"><div class="file-bar">agent.ts<button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>{{code:agent.ts}}</div>
+          <div class="panel" data-panel="3"><div class="file-bar">worker.ts<button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>{{code:server.ts}}</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 05 difference -->
+  <section class="section" id="different">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">05</span> — Why syncbase</span><span class="label">Differences that matter</span></div>
+      <div class="grid intro">
+        <h2 class="h-section reveal">Linear's architecture, in the open.</h2>
+        <div class="side reveal"><p>Linear showed that a sync engine with partial loading, sync groups and a purpose-built segment store makes software feel instant. Nobody shipped that design as a library. syncbase does — and builds it on the edge instead of a database.</p></div>
+      </div>
+      <div class="grid cells cells-3 diffs">
+        <div class="cell reveal"><span class="label">05.1</span><h3 class="h-card">One format, edge to disk</h3><p>The same immutable segments live in R2 and in the browser's OPFS. A cold start is a cacheable range read, not a query.</p></div>
+        <div class="cell reveal"><span class="label">05.2</span><h3 class="h-card">No database to run</h3><p>Durable Objects hold the order of events; R2 holds the data. No Postgres, no logical replication, no connection pool.</p></div>
+        <div class="cell reveal"><span class="label">05.3</span><h3 class="h-card">Three merge rules, one model</h3><p>Per-field last-writer-wins for records, semantic commands for intent, CRDT fields for text. Chosen per field, not per product.</p></div>
+        <div class="cell reveal"><span class="label">05.4</span><h3 class="h-card">Partial by design</h3><p>Sync groups decide what a client may see; index subscriptions decide what it has loaded. Large workspaces stay light.</p></div>
+        <div class="cell reveal"><span class="label">05.5</span><h3 class="h-card">Drafts are a primitive</h3><p>Named overlays share the confirmed base without copying it. Agent proposals and previews cost nothing until promoted.</p></div>
+        <div class="cell reveal"><span class="label">05.6</span><h3 class="h-card">One Rust core, verified</h3><p>The engine runs as WASM in browsers and Workers, and through UniFFI on iOS and Android. Checked with state-machine property tests, crash-consistency tests and Quint specs.</p></div>
+      </div>
+      <div class="table-wrap reveal">
+        <table class="compare">
+          <thead>
+            <tr>
+              <th></th>
+              <th class="us">syncbase</th>
+              <th>Postgres sync<small>Zero · Electric</small></th>
+              <th>Document CRDTs<small>Jazz · Automerge · Liveblocks</small></th>
+              <th>Event-sourced SQLite<small>LiveStore</small></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th>Source of truth</th><td class="us">Its own engine on Durable Objects + R2</td><td>Your Postgres</td><td>Documents merged on every peer</td><td>An event log per store</td></tr>
+            <tr><th>Writes</th><td class="us">Optimistic and offline, rebased by <code>seq</code></td><td>Through server mutators or your API</td><td>Local, merged commutatively</td><td>Local events, rebased</td></tr>
+            <tr><th>Conflicts</th><td class="us">Per-field LWW · commands · CRDT fields</td><td>Server decides</td><td>A CRDT for every value</td><td>Event reducers</td></tr>
+            <tr><th>Partial sync</th><td class="us">Sync groups + index subscriptions</td><td>Queries or shapes</td><td>Per document</td><td>Per store</td></tr>
+            <tr><th>Cold start</th><td class="us">Range reads of immutable segments from edge cache</td><td>Replicate query results</td><td>Load documents</td><td>Replay or snapshot</td></tr>
+            <tr><th>To operate</th><td class="us">A Worker and a bucket</td><td>Postgres + sync service</td><td>Sync server or hosted</td><td>Sync backend</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 06 spec -->
+  <section class="section" id="spec">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">06</span> — Specification</span><span class="label">Datenblatt</span></div>
+      <div class="grid spec">
+        <div class="spec-intro">
+          <h2 class="h-section" style="font-size:clamp(28px,3vw,40px)">Every part has a name and a number.</h2>
+          <p>No magic, no hidden service. Each layer is a documented format or a class you can read.</p>
+        </div>
+        <dl>
+          <div><dt>Core</dt><dd>Rust · <code>syncbase-core</code></dd></div>
+          <div><dt>Client runtime</dt><dd>WASM in a dedicated Worker · OPFS · SharedWorker leader across tabs</dd></div>
+          <div><dt>Server runtime</dt><dd>Cloudflare Workers · SQLite Durable Objects · R2 — or Bun/Node + S3</dd></div>
+          <div><dt>Segment format</dt><dd><code>SBSEG001</code> · block-based · posting lists · CRC32 trailer</dd></div>
+          <div><dt>Wire format</dt><dd><code>SBW1</code> binary frames · JSON fallback</dd></div>
+          <div><dt>Merge</dt><dd>Per-field LWW by <code>seq</code> · commands · Yjs/yrs, fractional order, PN-counter, LWW-set</dd></div>
+          <div><dt>Authorization</dt><dd>Sync groups in HS256 JWTs · per-model write policies</dd></div>
+          <div><dt>Subscriptions</dt><dd>FNV-1a slice hashes per <code>(model, index, key)</code></dd></div>
+          <div><dt>Platforms</dt><dd>Web · React · React Native · Swift · Kotlin</dd></div>
+          <div><dt>Verification</dt><dd>proptest state machines · crash consistency · network simulation · Quint</dd></div>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 07 not yet -->
+  <section class="section" id="limits">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">07</span> — Honest limits</span><span class="label">v0.1</span></div>
+      <div class="grid cells cells-4 limits" style="border-top:0">
+        <div class="cell"><span class="label">Not yet</span><h3 class="h-card">No SQL engine</h3><p>Queries compose over indexed slices in memory. No joins planner, no incremental view maintenance.</p></div>
+        <div class="cell"><span class="label">Not yet</span><h3 class="h-card">No Postgres ingest</h3><p>syncbase is the database of record. There is no CDC bridge from an existing database.</p></div>
+        <div class="cell"><span class="label">By design</span><h3 class="h-card">One sequencer per workspace</h3><p>About 1,000 requests/s per Durable Object, batched by fan-out. Shard hot workspaces with partitioned sequencers.</p></div>
+        <div class="cell"><span class="label">Not yet</span><h3 class="h-card">Policies are code</h3><p>Write rules are TypeScript hooks. A declarative permission language is not part of 0.1.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── cta -->
+  <section class="section" id="for-agents">
+    <div class="frame">
+      <div class="grid cta">
+        <h2 class="h-display reveal">Hand the docs to your agent.</h2>
+        <div class="cta-box reveal">
+          <div class="row"><span class="prompt">$</span><span data-copy-src>curl -s {{origin}}/docs.md</span><button class="copy" data-copy aria-label="Copy">{{icon:copy}}</button></div>
+          <div class="row"><span class="prompt">$</span><span data-copy-src>curl -sH "Accept: text/markdown" {{origin}}/docs</span><button class="copy" data-copy aria-label="Copy">{{icon:copy}}</button></div>
+          <div class="row"><span class="c"># every page has a Markdown twin: append .md or send Accept: text/markdown</span></div>
+        </div>
+        <div class="cta-side">
+          <ul>
+            <li><span>Full reference</span><a href="/docs.md">/docs.md</a></li>
+            <li><span>Index for LLMs</span><a href="/llms.txt">/llms.txt</a></li>
+            <li><span>This page</span><a href="/index.md">/index.md</a></li>
+            <li><span>Read as HTML</span><a href="/docs">/docs</a></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>

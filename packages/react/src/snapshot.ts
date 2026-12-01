@@ -1,0 +1,552 @@
+import * as React from "react";
+import {
+  Model,
+  ReactiveCollection,
+  unwrapModel,
+} from "@syncbase/client";
+import {
+  type DependencySource,
+  type Reaction,
+  type UpdatePriority,
+  isPromiseLike,
+} from "@syncbase/reactive";
+
+const reactUse = (React as { use?: <T>(usable: PromiseLike<T>) => T }).use;
+
+/**
+ * Suspend the active React render with a loading Promise using React 19's
+ * `use(promise)` when available (falling back to throwing the Promise).
+ * Only returns if React 19 already resolved the cached Promise synchronously.
+ */
+export function suspendWithPromise(promise: PromiseLike<unknown>): void {
+  if (reactUse) {
+    reactUse(promise);
+    return;
+  }
+  throw promise;
+}
+
+export interface RenderSession {
+  /** Dependencies captured during this render (hook body + JSX snapshot proxy reads). */
+  readonly deps: Map<DependencySource, number>;
+  /** Proxy cache staged for this render; promoted to `tracker.committedProxyCache` on commit. */
+  readonly nextProxyCache: Map<Model, ModelProxyEntry>;
+}
+
+export interface ReactiveTracker {
+  reaction: Reaction;
+  mounted: boolean;
+  scheduleUpdate: (priority: UpdatePriority) => void;
+  /** Proxy cache from the last committed render (never mutated by aborted renders). */
+  committedProxyCache: Map<Model, ModelProxyEntry>;
+  /** Currently rendering session (cleared on commit or error inside hook). */
+  activeSession: RenderSession | null;
+  /**
+   * True synchronously during the active render turn (cleared on commit, throw,
+   * unmount, and microtask boundary so suspended transitions never false-positive
+   * on user event handlers). Blocks direct mutations during render.
+   */
+  inRenderTurn: boolean;
+}
+
+interface ModelProxyEntry {
+  readonly live: Model;
+  readonly proxy: Model;
+  readonly lifecycleVersion: number;
+  /** All reactive signals read through this proxy and its nested relation proxies. */
+  readonly deps: Map<DependencySource, number>;
+  /** Frozen scalar field snapshots captured on first read (tear-free during render). */
+  readonly snapshotValues: Map<string, unknown>;
+  /** Cached nested `@belongsTo` child proxies scoped to this entry. */
+  readonly childProxies: Map<string, { target: Model; proxy: Model }>;
+  /** Cached nested `@hasMany` collection proxies scoped to this entry. */
+  readonly collectionProxies: Map<string, ReactiveCollection<any>>;
+  /** Cached bound methods so method references stay stable on the proxy. */
+  readonly boundMethods: Map<PropertyKey, Function>;
+}
+
+const LIVE_COLLECTION_KEY = Symbol.for("syncbase.liveCollection");
+
+/** Unwrap a tracking collection proxy back to its underlying `ReactiveCollection`. */
+export function unwrapCollection<T extends Model>(
+  collection: ReactiveCollection<T>,
+): ReactiveCollection<T> {
+  const live = (
+    collection as unknown as Record<symbol, ReactiveCollection<T> | undefined>
+  )[LIVE_COLLECTION_KEY];
+  return live ?? collection;
+}
+
+function recordDep(
+  source: DependencySource,
+  version: number,
+  ownerEntry: ModelProxyEntry | null,
+  session: RenderSession | null,
+): void {
+  if (ownerEntry && !ownerEntry.deps.has(source)) {
+    ownerEntry.deps.set(source, version);
+  }
+  if (session && !session.deps.has(source)) {
+    session.deps.set(source, version);
+  }
+}
+
+function isEntryValid(entry: ModelProxyEntry): boolean {
+  if (entry.live._lifecycleSignal.version !== entry.lifecycleVersion) {
+    return false;
+  }
+  for (const [dep, ver] of entry.deps) {
+    if (dep.version !== ver) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findPropertyDescriptor(
+  obj: object,
+  prop: PropertyKey,
+): PropertyDescriptor | undefined {
+  let cur: object | null = obj;
+  while (cur && cur !== Object.prototype) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc) return desc;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return undefined;
+}
+
+/**
+ * Execute `fn` while capturing every `DependencySource` read into `ownerEntry.deps`
+ * and `session.deps`, without mutating the tracker Reaction's live subscriptions.
+ */
+function captureReadsInto<T>(
+  tracker: ReactiveTracker,
+  ownerEntry: ModelProxyEntry | null,
+  session: RenderSession | null,
+  fn: () => T,
+): T {
+  const { result, deps } = tracker.reaction.capture(fn);
+  for (const [source, ver] of deps) {
+    recordDep(source, ver, ownerEntry, session);
+  }
+  return result;
+}
+
+function createModelProxyEntry(
+  tracker: ReactiveTracker,
+  live: Model,
+  rootOwnerEntry: ModelProxyEntry | null,
+): ModelProxyEntry {
+  const entry: ModelProxyEntry = {
+    live,
+    proxy: null as unknown as Model,
+    lifecycleVersion: live._lifecycleSignal.version,
+    deps: new Map(),
+    snapshotValues: new Map(),
+    childProxies: new Map(),
+    collectionProxies: new Map(),
+    boundMethods: new Map(),
+  };
+
+  // Nested relation proxies record deps into the ROOT entry in `proxyCache` so
+  // mutating `issue.assignee.name` invalidates `issue`'s cached proxy reference
+  // and triggers `React.memo(IssueRow)` to re-render!
+  const depTarget = rootOwnerEntry ?? entry;
+  const meta = live.modelMeta;
+
+  const proxy = new Proxy(live, {
+    get(_target, prop, receiver) {
+      if (prop === "_liveModel") return live;
+      if (prop === "id") return live.id;
+      if (prop === "modelMeta" || prop === "modelName" || prop === "syncGroups") {
+        return Reflect.get(live, prop, live);
+      }
+      if (prop === "isDirty") {
+        return live.isDirty;
+      }
+
+      const session = tracker.activeSession;
+
+      if (prop === "lifecycle" || prop === "isNew" || prop === "isDeleted") {
+        const sig = live._lifecycleSignal;
+        recordDep(sig, sig.version, depTarget, session);
+        return Reflect.get(live, prop, live);
+      }
+
+      if (typeof prop === "string") {
+        // 1. Scalar @field — frozen on first render read for tear-free snapshots;
+        // outside render (event handlers / effects), reads live value so post-write reads reflect writes.
+        if (meta.fields.has(prop)) {
+          if (session) {
+            if (entry.snapshotValues.has(prop)) {
+              const sig = live._getFieldSignal(prop);
+              recordDep(sig, entry.deps.get(sig) ?? sig.version, depTarget, session);
+              return entry.snapshotValues.get(prop);
+            }
+            const sig = live._getFieldSignal(prop);
+            const ver = sig.version;
+            const val = sig.peek();
+            entry.snapshotValues.set(prop, val);
+            recordDep(sig, ver, depTarget, session);
+            return val;
+          }
+          return live._getFieldSignal(prop).peek();
+        }
+
+        // 2. @belongsTo relation — tracks FK + target row, supports React 19 Suspense.
+        if (meta.belongsTo.has(prop)) {
+          const rel = meta.belongsTo.get(prop)!;
+          const fkSig = live._getFieldSignal(rel.foreignKey);
+          const fkVer = fkSig.version;
+          const fkVal = fkSig.peek() as string | null | undefined;
+          if (session) {
+            recordDep(fkSig, fkVer, depTarget, session);
+          }
+          if (!fkVal) return undefined;
+
+          let related: Model | undefined;
+          if (session) {
+            try {
+              related = captureReadsInto(tracker, depTarget, session, () =>
+                live._readBelongsTo(prop),
+              );
+            } catch (err) {
+              if (isPromiseLike(err)) {
+                suspendWithPromise(err);
+                related = captureReadsInto(tracker, depTarget, session, () =>
+                  live._readBelongsTo(prop),
+                );
+              } else {
+                throw err;
+              }
+            }
+          } else {
+            related = live._peekBelongsTo(prop);
+          }
+
+          if (!related) return undefined;
+
+          const cached = entry.childProxies.get(prop);
+          if (cached && cached.target === related) {
+            recordDep(
+              related._lifecycleSignal,
+              related._lifecycleSignal.version,
+              depTarget,
+              session,
+            );
+            return cached.proxy;
+          }
+          const childEntry = createModelProxyEntry(tracker, related, depTarget);
+          recordDep(
+            related._lifecycleSignal,
+            childEntry.lifecycleVersion,
+            depTarget,
+            session,
+          );
+          entry.childProxies.set(prop, { target: related, proxy: childEntry.proxy });
+          return childEntry.proxy;
+        }
+
+        // 3. @hasMany relation — wraps ReactiveCollection so `.items` / `.length` track & suspend.
+        if (meta.hasMany.has(prop)) {
+          const cached = entry.collectionProxies.get(prop);
+          if (cached) return cached;
+          const col = live._readHasMany(prop);
+          const wrapped = wrapCollection(tracker, col, depTarget);
+          entry.collectionProxies.set(prop, wrapped);
+          return wrapped;
+        }
+
+        // 4. @crdtField — tracks CRDT version signal and returns controller.
+        if (meta.crdtFields.has(prop)) {
+          const ctrl = live._readCrdtField(prop);
+          if (session) {
+            recordDep(
+              ctrl._versionSignal,
+              ctrl._versionSignal.version,
+              depTarget,
+              session,
+            );
+          }
+          return ctrl;
+        }
+      }
+
+      // 5. Custom getters & methods on Model or subclass prototype.
+      const desc = findPropertyDescriptor(live, prop);
+      if (desc?.get) {
+        // Invoke custom getters with `receiver = proxy` so `this.field` inside
+        // derived getters tracks automatically!
+        return desc.get.call(receiver);
+      }
+
+      const value = Reflect.get(live, prop, live);
+      if (typeof value === "function") {
+        let bound = entry.boundMethods.get(prop);
+        if (!bound) {
+          const fn: Function = (value as Function).bind(live);
+          entry.boundMethods.set(prop, fn);
+          bound = fn;
+        }
+        return bound;
+      }
+      return value;
+    },
+
+    set(_target, prop, value) {
+      if (tracker.inRenderTurn) {
+        throw new TypeError(
+          `Cannot mutate Syncbase model "${live.modelName}" property "${String(prop)}" during render. ` +
+            `Mutate models inside event handlers or effects instead.`,
+        );
+      }
+      // Forward to the underlying live model without mutating `entry.snapshotValues`
+      // so the rendered snapshot stays immutable and React re-renders with a fresh proxy.
+      return Reflect.set(live, prop, value, live);
+    },
+
+    deleteProperty(_target, prop) {
+      if (tracker.inRenderTurn) {
+        throw new TypeError(
+          `Cannot delete property "${String(prop)}" on Syncbase model "${live.modelName}" during render.`,
+        );
+      }
+      return Reflect.deleteProperty(live, prop);
+    },
+  });
+
+  (entry as { proxy: Model }).proxy = proxy;
+  return entry;
+}
+
+/**
+ * Wrap a live `Model` in a read-only tracking Proxy scoped to `tracker` and its
+ * active `session`, preserving `===` identity across renders when none of the
+ * fields/relations read through this row changed (`React.memo` structural sharing).
+ */
+export function wrapModelForSession<T extends Model>(
+  tracker: ReactiveTracker,
+  session: RenderSession,
+  model: T,
+  ownerEntry: ModelProxyEntry | null = null,
+): T {
+  const live = unwrapModel(model);
+
+  // Nested models inside an owning entry (e.g. items of `team.issues`) attach
+  // their dependencies to the owning entry so parent memoization stays accurate.
+  if (ownerEntry) {
+    const child = createModelProxyEntry(tracker, live, ownerEntry);
+    recordDep(live._lifecycleSignal, child.lifecycleVersion, ownerEntry, session);
+    return child.proxy as T;
+  }
+
+  // Already staged in this render pass? Reuse it.
+  const staged = session.nextProxyCache.get(live);
+  if (staged) {
+    return staged.proxy as T;
+  }
+
+  // Check committed proxy cache for structural sharing (`===` for `React.memo`).
+  const committed = tracker.committedProxyCache.get(live);
+  if (committed && isEntryValid(committed)) {
+    // Carry forward all dependencies previously read through this memo-skipped row!
+    recordDep(
+      live._lifecycleSignal,
+      committed.lifecycleVersion,
+      null,
+      session,
+    );
+    for (const [dep, ver] of committed.deps) {
+      if (!session.deps.has(dep)) {
+        session.deps.set(dep, ver);
+      }
+    }
+    session.nextProxyCache.set(live, committed);
+    return committed.proxy as T;
+  }
+
+  // Create a fresh snapshot proxy (`!==` previous reference so `React.memo` re-renders).
+  const fresh = createModelProxyEntry(tracker, live, null);
+  recordDep(live._lifecycleSignal, fresh.lifecycleVersion, null, session);
+  session.nextProxyCache.set(live, fresh);
+  return fresh.proxy as T;
+}
+
+/**
+ * Wrap a `ReactiveCollection<T>` so reading `.items`, `.current`, `.length`,
+ * `.isHydrated`, or iterating records dependencies into `tracker`'s active
+ * session and wraps yielded models in read-only tracking proxies.
+ */
+export function wrapCollection<T extends Model>(
+  tracker: ReactiveTracker,
+  collection: ReactiveCollection<T>,
+  ownerEntry: ModelProxyEntry | null = null,
+): ReactiveCollection<T> {
+  const live = unwrapCollection(collection);
+  let cachedItemsVer = -1;
+  let cachedItemsSession: RenderSession | null = null;
+  let cachedItems: T[] | null = null;
+  let cachedCurrentVer = -1;
+  let cachedCurrentSession: RenderSession | null = null;
+  let cachedCurrent: T[] | null = null;
+
+  const wrapList = (list: T[], session: RenderSession | null): T[] => {
+    if (!session) {
+      return list;
+    }
+    return list.map((m) => wrapModelForSession(tracker, session, m, ownerEntry));
+  };
+
+  const readItems = (): T[] => {
+    const session = tracker.activeSession;
+    const verSig = live._versionSignal;
+    if (session) {
+      recordDep(verSig, verSig.version, ownerEntry, session);
+    }
+    let raw: T[];
+    try {
+      raw = captureReadsInto(tracker, ownerEntry, session, () => live.items);
+    } catch (err) {
+      if (session && isPromiseLike(err)) {
+        suspendWithPromise(err);
+        raw = captureReadsInto(tracker, ownerEntry, session, () => live.items);
+      } else {
+        throw err;
+      }
+    }
+    if (
+      session &&
+      cachedItems &&
+      cachedItemsSession === session &&
+      cachedItemsVer === verSig.version
+    ) {
+      return cachedItems;
+    }
+    const wrapped = wrapList(raw, session);
+    if (session) {
+      cachedItemsVer = verSig.version;
+      cachedItemsSession = session;
+      cachedItems = wrapped;
+    }
+    return wrapped;
+  };
+
+  const readCurrent = (): T[] => {
+    const session = tracker.activeSession;
+    const verSig = live._versionSignal;
+    if (session) {
+      recordDep(verSig, verSig.version, ownerEntry, session);
+    }
+    const raw = captureReadsInto(tracker, ownerEntry, session, () => live.current);
+    if (
+      session &&
+      cachedCurrent &&
+      cachedCurrentSession === session &&
+      cachedCurrentVer === verSig.version
+    ) {
+      return cachedCurrent;
+    }
+    const wrapped = wrapList(raw, session);
+    if (session) {
+      cachedCurrentVer = verSig.version;
+      cachedCurrentSession = session;
+      cachedCurrent = wrapped;
+    }
+    return wrapped;
+  };
+
+  return new Proxy(live, {
+    get(_target, prop) {
+      if (prop === LIVE_COLLECTION_KEY) return live;
+      if (prop === "items") return readItems();
+      if (prop === "current") return readCurrent();
+
+      const session = tracker.activeSession;
+      if (prop === "length") {
+        return readItems().length;
+      }
+      if (prop === "isHydrated") {
+        if (session) {
+          recordDep(
+            live._versionSignal,
+            live._versionSignal.version,
+            ownerEntry,
+            session,
+          );
+        }
+        return live.isHydrated;
+      }
+      if (prop === Symbol.iterator) {
+        return () => readItems()[Symbol.iterator]();
+      }
+      if (prop === "map") {
+        return <U>(fn: (item: T, index: number) => U) => readItems().map(fn);
+      }
+      if (prop === "filter") {
+        return (fn: (item: T, index: number) => boolean) => readItems().filter(fn);
+      }
+      if (prop === "find") {
+        return (fn: (item: T, index: number) => boolean) => readItems().find(fn);
+      }
+
+      const value = Reflect.get(live, prop, live);
+      return typeof value === "function" ? value.bind(live) : value;
+    },
+  });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  if ("$$typeof" in value) return false; // Never recurse into React elements
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Wrap any `Model` or `ReactiveCollection` values inside a selector result
+ * (single model, array of models, or plain object containing models) so JSX
+ * reads outside the selector automatically track dependencies & stay tear-free.
+ */
+export function wrapResultForSession<T>(
+  tracker: ReactiveTracker,
+  session: RenderSession,
+  value: T,
+  seen = new WeakSet<object>(),
+): T {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (value instanceof Model) {
+    return wrapModelForSession(tracker, session, value) as unknown as T;
+  }
+  if (value instanceof ReactiveCollection) {
+    return wrapCollection(tracker, value) as unknown as T;
+  }
+  if (seen.has(value)) return value;
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const wrapped = wrapResultForSession(tracker, session, item, seen);
+      if (wrapped !== item) changed = true;
+      return wrapped;
+    });
+    return (changed ? out : value) as unknown as T;
+  }
+
+  if (isPlainObject(value)) {
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      const orig = value[key];
+      const wrapped = wrapResultForSession(tracker, session, orig, seen);
+      if (wrapped !== orig) changed = true;
+      out[key] = wrapped;
+    }
+    return (changed ? out : value) as unknown as T;
+  }
+
+  return value;
+}

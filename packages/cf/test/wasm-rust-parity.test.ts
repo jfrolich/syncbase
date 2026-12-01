@@ -126,7 +126,7 @@ describe("Rust syncbase-core parity with TypeScript (SBW1, built-in CRDTs, Schem
     ]);
     const bytes = wasm.buildSegmentFromRows(schema, JSON.stringify(rows), "seg-1", 0, 2048);
     const footer = JSON.parse(wasm.decodeSegmentFooter(bytes));
-    expect(footer.version).toBe(4);
+    expect(footer.version).toBe(5);
     expect(footer.schema_version).toBe(1);
     expect(footer.data_blocks.length).toBeGreaterThan(1);
     expect(footer.data_blocks.every((b: { compressed: boolean }) => b.compressed)).toBe(true);

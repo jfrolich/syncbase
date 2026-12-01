@@ -42,13 +42,14 @@ import {
   stateClass,
 } from "@syncbase/ui";
 import { color, font, radius, shadow, text } from "@syncbase/ui/tokens.stylex";
-import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { createBrowserSyncbase } from "@syncbase/client";
 import {
+  SyncbaseDevTools,
   SyncbaseProvider,
-  observer,
   useAwareness,
   useCollection,
   useCrdt,
+  useModel,
   useQuery,
   useSyncbase,
 } from "@syncbase/react";
@@ -69,7 +70,8 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, memo, useEffect, useEffectEvent, useMemo, useState } from "react";
+import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
 import {
   Comment,
@@ -85,12 +87,21 @@ import {
   bumpEstimate,
   moveIssueStatus,
 } from "../shared/models.ts";
+import { convertLegacyDescription } from "../shared/rich-text.ts";
+import { RichTextEditor } from "./RichText.tsx";
+import { APP_BASE, type Layout, type ViewScope, useLinearRoute } from "./routes.ts";
+
+/** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
+const ROOM_SUFFIX = (() => {
+  const room = /\/r\/([^/]+)/.exec(window.location.pathname)?.[1];
+  return room ? `-${room}` : "";
+})();
 
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_LINEAR_URL ??
   (window.location.port === "5180"
     ? "http://127.0.0.1:8888"
-    : `${window.location.origin}${window.location.pathname.replace(/\/$/, "")}`);
+    : `${window.location.origin}${APP_BASE}`);
 
 /* ────────────────────────────── Domain ───────────────────────────── */
 
@@ -143,13 +154,6 @@ function timeAgo(ts: number): string {
   return `${Math.round(h / 24)}d ago`;
 }
 
-type ViewScope =
-  | { kind: "team"; teamId: string; filter: "all" | "active" | "backlog" }
-  | { kind: "cycle"; cycleId: string }
-  | { kind: "project"; projectId: string };
-
-type Layout = "list" | "board";
-
 type PaletteAction =
   | { type: "create" }
   | { type: "layout"; layout: Layout }
@@ -163,60 +167,73 @@ export function App() {
   const [userHandle] = useState(() => new URLSearchParams(window.location.search).get("user") ?? "jaap");
   const [ready, setReady] = useState(false);
 
-  const store = useMemo(() => {
-    const transport = new WebSocketSyncTransport({ baseUrl: SERVER_URL, userId: userHandle });
-    return new SyncedStore({
-      models: LINEAR_MODELS,
-      commands: LINEAR_COMMANDS,
-      transport,
-      userId: userHandle,
-      syncGroups: ["team:eng", "team:des", "team:plt"],
-      persistence: `linear-${userHandle}`,
-    });
-  }, [userHandle]);
+  const { store, dispose } = useMemo(
+    () =>
+      createBrowserSyncbase({
+        models: LINEAR_MODELS,
+        commands: LINEAR_COMMANDS,
+        baseUrl: SERVER_URL,
+        userId: userHandle,
+        syncGroups: ["team:eng", "team:des", "team:plt"],
+        dbName: `linear-${userHandle}${ROOM_SUFFIX}`,
+      }),
+    [userHandle],
+  );
 
   useEffect(() => {
     let cancelled = false;
+    // A replica saved by an earlier visit renders at once; the server catch-up runs behind it.
+    void store.restoreLocal().then((restored) => {
+      if (restored && !cancelled) setReady(true);
+    });
     void store.connect().then(() => {
       if (!cancelled) setReady(true);
     });
     return () => {
       cancelled = true;
-      store.disconnect();
+      dispose();
     };
-  }, [store]);
+  }, [store, dispose]);
 
   if (!ready) return <BootScreen label="Syncing workspace" />;
 
   return (
     <SyncbaseProvider store={store}>
-      <LinearWorkspace currentHandle={userHandle} />
+      <BrowserRouter basename={APP_BASE}>
+        <LinearWorkspace currentHandle={userHandle} />
+      </BrowserRouter>
+      <SyncbaseDevTools />
     </SyncbaseProvider>
   );
 }
 
-const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) => {
+function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
   const teams = useQuery((s) => s.all(Team));
   const cycles = useQuery((s) => s.all(Cycle));
   const projects = useQuery((s) => s.all(Project));
   const users = useQuery((s) => s.all(User));
 
-  const [scope, setScope] = useState<ViewScope>({ kind: "team", teamId: "eng", filter: "all" });
-  const [layout, setLayout] = useState<Layout>("list");
+  // The URL is the navigation state: `/team/eng/all?issue=<id>&layout=board`.
+  const { scope, layout, issueId: selectedIssueId, goTo, openIssue, setLayout } = useLinearRoute();
   const [search, setSearch] = useState("");
-  const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
   const [createStatus, setCreateStatus] = useState<LinearStatus | null>(null);
   const [showPalette, setShowPalette] = useState(false);
 
   const currentUser = users.find((u) => u.handle === currentHandle) ?? users[0];
   const openCreate = (status: LinearStatus = "todo") => setCreateStatus(status);
 
-  const goTo = (next: ViewScope) => {
-    setScope(next);
-    setSelectedIssueId(null);
-  };
-
   // Linear-style shortcuts: ⌘K palette, C create, B toggle board, Esc close.
+  const onShortcut = useEffectEvent((e: KeyboardEvent) => {
+    if (e.key === "Escape" && selectedIssueId) void openIssue(null);
+    if (e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      openCreate();
+    }
+    if (e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      void setLayout(layout === "list" ? "board" : "list");
+    }
+  });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -229,15 +246,7 @@ const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) 
       }
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
       if (document.querySelector("[role=dialog]")) return;
-      if (e.key === "Escape") setSelectedIssueId(null);
-      if (e.key.toLowerCase() === "c") {
-        e.preventDefault();
-        openCreate();
-      }
-      if (e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        setLayout((l) => (l === "list" ? "board" : "list"));
-      }
+      onShortcut(e);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -384,7 +393,7 @@ const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) 
         <SegmentedControl
           label="Layout"
           value={layout}
-          onValueChange={setLayout}
+          onValueChange={(next) => void setLayout(next)}
           options={[
             { value: "list", icon: <List size={14} />, title: "List" },
             { value: "board", icon: <Columns3 size={14} />, title: "Board" },
@@ -399,7 +408,7 @@ const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) 
             layout={layout}
             search={search}
             selectedIssueId={selectedIssueId}
-            onSelectIssue={setSelectedIssueId}
+            onSelectIssue={(id) => void openIssue(id)}
             onCreate={openCreate}
           />
         </Suspense>
@@ -407,7 +416,7 @@ const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) 
           <IssueDetail
             issueId={selectedIssueId}
             currentUserId={currentUser?.id ?? "u-jaap"}
-            onClose={() => setSelectedIssueId(null)}
+            onClose={() => void openIssue(null)}
           />
         )}
       </div>
@@ -422,7 +431,7 @@ const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) 
             projects={projects}
             onCreated={(id) => {
               setCreateStatus(null);
-              setSelectedIssueId(id);
+              void openIssue(id);
             }}
           />
         )}
@@ -436,25 +445,30 @@ const LinearWorkspace = observer(({ currentHandle }: { currentHandle: string }) 
             onRun={(action) => {
               setShowPalette(false);
               if (action.type === "create") openCreate();
-              if (action.type === "layout") setLayout(action.layout);
+              if (action.type === "layout") void setLayout(action.layout);
               if (action.type === "team") goTo({ kind: "team", teamId: action.teamId, filter: "all" });
               if (action.type === "project") goTo({ kind: "project", projectId: action.projectId });
-              if (action.type === "issue") setSelectedIssueId(action.issueId);
+              if (action.type === "issue") void openIssue(action.issueId);
             }}
           />
         )}
       </Dialog>
     </AppShell>
   );
-});
+}
 
 function TeamBadge({ team }: { team: Team }) {
   return <span {...stylex.props(s.teamBadge, dyn.tintBg(team.color))}>{team.name[0]}</span>;
 }
 
 /** Connection pill in the sidebar footer; opens engine details. */
-const SyncStatus = observer(() => {
+function SyncStatus() {
   const store = useSyncbase();
+  const { headSeq, pendingCount, persistenceBackend } = useQuery((st) => ({
+    headSeq: st.headSeq,
+    pendingCount: st.pendingCount,
+    persistenceBackend: st.persistenceBackend,
+  }));
   const [online, setOnline] = useState(true);
   const toggle = async () => {
     if (online) {
@@ -480,11 +494,11 @@ const SyncStatus = observer(() => {
         </div>
         <div {...stylex.props(s.kv)}>
           <span>Head sequence</span>
-          <span {...stylex.props(s.kvValue)}>#{store.headSeq}</span>
+          <span {...stylex.props(s.kvValue)}>#{headSeq}</span>
           <span>Pending mutations</span>
-          <span {...stylex.props(s.kvValue)}>{store.pendingCount}</span>
+          <span {...stylex.props(s.kvValue)}>{pendingCount}</span>
           <span>Local storage</span>
-          <span {...stylex.props(s.kvValue)}>{store.persistenceBackend}</span>
+          <span {...stylex.props(s.kvValue)}>{persistenceBackend}</span>
         </div>
         <Button
           size="sm"
@@ -497,7 +511,7 @@ const SyncStatus = observer(() => {
       </PopoverContent>
     </Popover>
   );
-});
+}
 
 function ScopeTitle({
   scope,
@@ -674,246 +688,242 @@ function useIssueActions(issue: Issue) {
   };
 }
 
-const IssueRow = observer(
-  ({ issue, selected, onSelect }: { issue: Issue; selected: boolean; onSelect: () => void }) => {
-    const actions = useIssueActions(issue);
-    const assignee = issue.assignee;
-    return (
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={onSelect}
-        onKeyDown={(e) => e.key === "Enter" && onSelect()}
-        {...stylex.props(s.row, selected && s.rowSelected)}
-      >
+const IssueRow = memo(function IssueRow({
+  issue,
+  selected,
+  onSelect,
+}: {
+  issue: Issue;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const actions = useIssueActions(issue);
+  const assignee = issue.assignee;
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onSelect}
+      onKeyDown={(e) => e.key === "Enter" && onSelect()}
+      {...stylex.props(s.row, selected && s.rowSelected)}
+    >
+      <Select
+        appearance="icon"
+        hideLabel
+        label="Priority"
+        value={issue.priority}
+        onValueChange={actions.setPriority}
+        options={PRIORITY_OPTIONS}
+        width={200}
+      />
+      <span {...stylex.props(s.identifier, s.hideOnMobile)}>{issue.identifier}</span>
+      <Select
+        appearance="icon"
+        hideLabel
+        label="Status"
+        value={issue.status}
+        onValueChange={actions.setStatus}
+        options={STATUS_OPTIONS}
+        width={200}
+      />
+      <span {...stylex.props(s.rowTitle)}>{issue.title}</span>
+      <span {...stylex.props(s.rowLabels)}>
+        <span {...stylex.props(s.rowLabelsAnchor)} />
+        {(issue.labels ?? []).slice(0, 2).map((label) => (
+          <Chip key={label} dot={labelTint(label)}>
+            {label}
+          </Chip>
+        ))}
+      </span>
+      <span {...stylex.props(s.rowMeta)}>
+        {issue.estimate > 0 && <span {...stylex.props(s.estimate)}>{issue.estimate}</span>}
+        {assignee ? (
+          <Avatar name={assignee.name} tint={assignee.color} size={20} />
+        ) : (
+          <span {...stylex.props(s.avatarEmpty)} />
+        )}
+      </span>
+    </div>
+  );
+});
+
+const BoardCard = memo(function BoardCard({
+  issue,
+  selected,
+  onSelect,
+}: {
+  issue: Issue;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const actions = useIssueActions(issue);
+  const assignee = issue.assignee;
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onSelect}
+      onKeyDown={(e) => e.key === "Enter" && onSelect()}
+      {...stylex.props(s.card, selected && s.cardSelected)}
+    >
+      <div {...stylex.props(s.cardTop)}>
+        <span {...stylex.props(s.identifier)}>{issue.identifier}</span>
+        {assignee && <Avatar name={assignee.name} tint={assignee.color} size={18} />}
+      </div>
+      <div {...stylex.props(s.cardTitle)}>
+        <StatusIcon state={statusMeta(issue.status).glyph} />
+        <span>{issue.title}</span>
+      </div>
+      <div {...stylex.props(s.cardFoot)}>
         <Select
-          appearance="icon"
+          appearance="pill"
           hideLabel
           label="Priority"
           value={issue.priority}
           onValueChange={actions.setPriority}
           options={PRIORITY_OPTIONS}
           width={200}
+          xstyle={s.cardPrio}
         />
-        <span {...stylex.props(s.identifier, s.hideOnMobile)}>{issue.identifier}</span>
-        <Select
-          appearance="icon"
-          hideLabel
-          label="Status"
-          value={issue.status}
-          onValueChange={actions.setStatus}
-          options={STATUS_OPTIONS}
-          width={200}
-        />
-        <span {...stylex.props(s.rowTitle)}>{issue.title}</span>
-        <span {...stylex.props(s.rowMeta)}>
-          {(issue.labels ?? []).slice(0, 2).map((label) => (
-            <Chip key={label} dot={labelTint(label)} xstyle={s.hideOnMobile}>
-              {label}
-            </Chip>
-          ))}
-          {issue.estimate > 0 && <span {...stylex.props(s.estimate)}>{issue.estimate}</span>}
-          {assignee ? (
-            <Avatar name={assignee.name} tint={assignee.color} size={20} />
-          ) : (
-            <span {...stylex.props(s.avatarEmpty)} />
-          )}
-        </span>
+        {(issue.labels ?? []).slice(0, 2).map((label) => (
+          <Chip key={label} dot={labelTint(label)}>
+            {label}
+          </Chip>
+        ))}
+        {issue.estimate > 0 && <span {...stylex.props(s.estimate)}>{issue.estimate}</span>}
       </div>
-    );
-  },
-);
-
-const BoardCard = observer(
-  ({ issue, selected, onSelect }: { issue: Issue; selected: boolean; onSelect: () => void }) => {
-    const actions = useIssueActions(issue);
-    const assignee = issue.assignee;
-    return (
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={onSelect}
-        onKeyDown={(e) => e.key === "Enter" && onSelect()}
-        {...stylex.props(s.card, selected && s.cardSelected)}
-      >
-        <div {...stylex.props(s.cardTop)}>
-          <span {...stylex.props(s.identifier)}>{issue.identifier}</span>
-          {assignee && <Avatar name={assignee.name} tint={assignee.color} size={18} />}
-        </div>
-        <div {...stylex.props(s.cardTitle)}>
-          <StatusIcon state={statusMeta(issue.status).glyph} />
-          <span>{issue.title}</span>
-        </div>
-        <div {...stylex.props(s.cardFoot)}>
-          <Select
-            appearance="pill"
-            hideLabel
-            label="Priority"
-            value={issue.priority}
-            onValueChange={actions.setPriority}
-            options={PRIORITY_OPTIONS}
-            width={200}
-            xstyle={s.cardPrio}
-          />
-          {(issue.labels ?? []).slice(0, 2).map((label) => (
-            <Chip key={label} dot={labelTint(label)}>
-              {label}
-            </Chip>
-          ))}
-          {issue.estimate > 0 && <span {...stylex.props(s.estimate)}>{issue.estimate}</span>}
-        </div>
-      </div>
-    );
-  },
-);
+    </div>
+  );
+});
 
 /* ─────────────────────────── Issue detail ────────────────────────── */
 
-const IssueDetail = observer(
-  ({ issueId, currentUserId, onClose }: { issueId: string; currentUserId: string; onClose: () => void }) => {
-    const store = useSyncbase();
-    const issue = store.get(Issue, issueId);
-    const users = useQuery((st) => st.all(User));
+function IssueDetail({
+  issueId,
+  currentUserId,
+  onClose,
+}: {
+  issueId: string;
+  currentUserId: string;
+  onClose: () => void;
+}) {
+  const issue = useModel(Issue, issueId, { suspense: false });
+  const users = useQuery((st) => st.all(User));
 
-    if (!issue) {
-      return (
-        <aside {...stylex.props(s.detail)}>
-          <EmptyState title="Issue not found" />
-        </aside>
-      );
-    }
-    return <IssueDetailBody issue={issue} users={users} currentUserId={currentUserId} onClose={onClose} />;
-  },
-);
-
-const IssueDetailBody = observer(
-  ({
-    issue,
-    users,
-    currentUserId,
-    onClose,
-  }: {
-    issue: Issue;
-    users: User[];
-    currentUserId: string;
-    onClose: () => void;
-  }) => {
-    const store = useSyncbase();
-    const actions = useIssueActions(issue);
-    const assigneeOptions: SelectOption<string>[] = [
-      { value: "", label: "Unassigned", icon: <span {...stylex.props(s.avatarEmpty)} /> },
-      ...users.map((u) => ({ value: u.id, label: u.name, icon: <Avatar name={u.name} tint={u.color} size={16} /> })),
-    ];
-
+  if (!issue) {
     return (
       <aside {...stylex.props(s.detail)}>
-        <header {...stylex.props(s.detailHeader)}>
-          {issue.team && <TeamBadge team={issue.team} />}
-          <span {...stylex.props(s.crumbParent)}>{issue.team?.name}</span>
-          <ChevronRight size={13} {...stylex.props(s.faint)} />
-          <span {...stylex.props(s.crumbTitle)}>{issue.identifier}</span>
-          <span {...stylex.props(s.grow)} />
-          <Tooltip content="Close" shortcut="Esc">
-            <Button variant="ghost" size="sm" iconOnly aria-label="Close" onClick={onClose}>
-              <X size={15} />
-            </Button>
-          </Tooltip>
-        </header>
-
-        <ScrollArea xstyle={s.detailScroll}>
-          <div {...stylex.props(s.detailBody)}>
-            <TextArea
-              rows={1}
-              aria-label="Title"
-              xstyle={s.detailTitle}
-              value={issue.title}
-              onChange={(e) => {
-                issue.title = e.target.value;
-              }}
-              onBlur={() => {
-                if (issue.isDirty) void issue.save();
-              }}
-            />
-
-            <div {...stylex.props(s.props)}>
-              <Select label="Status" appearance="pill" value={issue.status} onValueChange={actions.setStatus} options={STATUS_OPTIONS} width={200} />
-              <Select label="Priority" appearance="pill" value={issue.priority} onValueChange={actions.setPriority} options={PRIORITY_OPTIONS} width={200} />
-              <Select label="Assignee" appearance="pill" value={issue.assigneeId} onValueChange={actions.setAssignee} options={assigneeOptions} width={200} />
-              <div {...stylex.props(s.stepper)}>
-                <button
-                  type="button"
-                  aria-label="Decrease estimate"
-                  {...stylex.props(s.stepperBtn)}
-                  onClick={() => void store.runCommand(bumpEstimate, issue, { delta: -1 })}
-                >
-                  <Minus size={12} />
-                </button>
-                <span {...stylex.props(s.stepperValue)}>{issue.estimate} pts</span>
-                <button
-                  type="button"
-                  aria-label="Increase estimate"
-                  {...stylex.props(s.stepperBtn)}
-                  onClick={() => void store.runCommand(bumpEstimate, issue, { delta: 1 })}
-                >
-                  <Plus size={12} />
-                </button>
-              </div>
-              {(issue.labels ?? []).map((label) => (
-                <Chip key={label} dot={labelTint(label)} xstyle={s.propChip}>
-                  {label}
-                </Chip>
-              ))}
-            </div>
-
-            <CollaborativeDescription issue={issue} />
-
-            <Suspense fallback={<div {...stylex.props(s.muted)}>Loading activity…</div>}>
-              <Activity issue={issue} currentUserId={currentUserId} />
-            </Suspense>
-          </div>
-        </ScrollArea>
+        <EmptyState title="Issue not found" />
       </aside>
     );
-  },
-);
+  }
+  return <IssueDetailBody issue={issue} users={users} currentUserId={currentUserId} onClose={onClose} />;
+}
 
-const CollaborativeDescription = observer(({ issue }: { issue: Issue }) => {
+function IssueDetailBody({
+  issue,
+  users,
+  currentUserId,
+  onClose,
+}: {
+  issue: Issue;
+  users: User[];
+  currentUserId: string;
+  onClose: () => void;
+}) {
   const store = useSyncbase();
-  const { doc } = useCrdt<Y.Doc>(issue, "description");
+  const actions = useIssueActions(issue);
+  const assigneeOptions: SelectOption<string>[] = [
+    { value: "", label: "Unassigned", icon: <span {...stylex.props(s.avatarEmpty)} /> },
+    ...users.map((u) => ({ value: u.id, label: u.name, icon: <Avatar name={u.name} tint={u.color} size={16} /> })),
+  ];
+
+  return (
+    <aside {...stylex.props(s.detail)}>
+      <header {...stylex.props(s.detailHeader)}>
+        {issue.team && <TeamBadge team={issue.team} />}
+        <span {...stylex.props(s.crumbParent)}>{issue.team?.name}</span>
+        <ChevronRight size={13} {...stylex.props(s.faint)} />
+        <span {...stylex.props(s.crumbTitle)}>{issue.identifier}</span>
+        <span {...stylex.props(s.grow)} />
+        <Tooltip content="Close" shortcut="Esc">
+          <Button variant="ghost" size="sm" iconOnly aria-label="Close" onClick={onClose}>
+            <X size={15} />
+          </Button>
+        </Tooltip>
+      </header>
+
+      <ScrollArea xstyle={s.detailScroll}>
+        <div {...stylex.props(s.detailBody)}>
+          <TextArea
+            rows={1}
+            aria-label="Title"
+            xstyle={s.detailTitle}
+            value={issue.title}
+            onChange={(e) => {
+              issue.title = e.target.value;
+            }}
+            onBlur={() => {
+              if (issue.isDirty) void issue.save();
+            }}
+          />
+
+          <div {...stylex.props(s.props)}>
+            <Select label="Status" appearance="pill" value={issue.status} onValueChange={actions.setStatus} options={STATUS_OPTIONS} width={200} />
+            <Select label="Priority" appearance="pill" value={issue.priority} onValueChange={actions.setPriority} options={PRIORITY_OPTIONS} width={200} />
+            <Select label="Assignee" appearance="pill" value={issue.assigneeId} onValueChange={actions.setAssignee} options={assigneeOptions} width={200} />
+            <div {...stylex.props(s.stepper)}>
+              <button
+                type="button"
+                aria-label="Decrease estimate"
+                {...stylex.props(s.stepperBtn)}
+                onClick={() => void store.runCommand(bumpEstimate, issue, { delta: -1 })}
+              >
+                <Minus size={12} />
+              </button>
+              <span {...stylex.props(s.stepperValue)}>{issue.estimate} pts</span>
+              <button
+                type="button"
+                aria-label="Increase estimate"
+                {...stylex.props(s.stepperBtn)}
+                onClick={() => void store.runCommand(bumpEstimate, issue, { delta: 1 })}
+              >
+                <Plus size={12} />
+              </button>
+            </div>
+            {(issue.labels ?? []).map((label) => (
+              <Chip key={label} dot={labelTint(label)} xstyle={s.propChip}>
+                {label}
+              </Chip>
+            ))}
+          </div>
+
+          <CollaborativeDescription issue={issue} />
+
+          <Suspense fallback={<div {...stylex.props(s.muted)}>Loading activity…</div>}>
+            <Activity issue={issue} currentUserId={currentUserId} />
+          </Suspense>
+        </div>
+      </ScrollArea>
+    </aside>
+  );
+}
+
+function CollaborativeDescription({ issue }: { issue: Issue }) {
+  const store = useSyncbase();
+  const { doc, version } = useCrdt<Y.Doc>(issue, "description");
   const { peers, setAwareness } = useAwareness(`linear-doc:${issue.id}`);
-  const yText = doc.getText("content");
-  const value = yText.toString();
-
-  const updateText = (next: string) => {
-    const cur = yText.toString();
-    if (cur === next) return;
-    let start = 0;
-    while (start < cur.length && start < next.length && cur[start] === next[start]) start++;
-    let endOld = cur.length;
-    let endNew = next.length;
-    while (endOld > start && endNew > start && cur[endOld - 1] === next[endNew - 1]) {
-      endOld--;
-      endNew--;
-    }
-    doc.transact(() => {
-      if (endOld > start) yText.delete(start, endOld - start);
-      if (endNew > start) yText.insert(start, next.slice(start, endNew));
-    });
-  };
-
+  // `version` changes when the field's state arrives, which can be after the first render.
+  useEffect(() => convertLegacyDescription(doc), [doc, version]);
   const others = peers.filter((p) => p.clientId !== store.clientId);
 
   return (
     <section {...stylex.props(s.description)}>
-      <TextArea
-        aria-label="Description"
-        value={value}
-        onChange={(e) => {
-          updateText(e.target.value);
-          setAwareness(new TextEncoder().encode(JSON.stringify({ pos: e.target.selectionStart })));
-        }}
+      <RichTextEditor
+        doc={doc}
+        label="Description"
         placeholder="Add description…"
-        xstyle={s.descriptionInput}
+        onLocalEdit={() => setAwareness(new TextEncoder().encode(JSON.stringify({ editing: true })))}
       />
       {others.length > 0 && (
         <div {...stylex.props(s.presence)}>
@@ -925,7 +935,7 @@ const CollaborativeDescription = observer(({ issue }: { issue: Issue }) => {
       )}
     </section>
   );
-});
+}
 
 function Activity({ issue, currentUserId }: { issue: Issue; currentUserId: string }) {
   const store = useSyncbase();
@@ -1216,6 +1226,8 @@ function CommandPalette({
 /* ────────────────────────────── Styles ───────────────────────────── */
 
 const MOBILE = "@media (max-width: 760px)";
+/** Below this width an open issue covers the list instead of squeezing it into a sliver. */
+const COMPACT = "@media (max-width: 1080px)";
 
 const dyn = stylex.create({
   fg: (c: string) => ({ color: c }),
@@ -1315,7 +1327,7 @@ const s = stylex.create({
     minHeight: 0,
   },
   stageWithDetail: {
-    gridTemplateColumns: { default: "minmax(0, 1fr) minmax(400px, 42%)", [MOBILE]: "minmax(0, 1fr)" },
+    gridTemplateColumns: { default: "minmax(0, 1fr) minmax(400px, 42%)", [COMPACT]: "minmax(0, 1fr)" },
   },
   listScroll: { height: "100%", paddingBottom: 24 },
 
@@ -1366,7 +1378,9 @@ const s = stylex.create({
   },
   rowTitle: {
     flexGrow: 1,
-    minWidth: 0,
+    // The title gives up width first, down to a readable minimum; after that the label chips go.
+    flexShrink: 1000,
+    minWidth: 120,
     marginLeft: 4,
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -1374,7 +1388,22 @@ const s = stylex.create({
     color: color.text,
     fontWeight: 500,
   },
-  rowMeta: { display: "flex", alignItems: "center", gap: 8, flexShrink: 0, marginLeft: 12 },
+  rowMeta: { display: "flex", alignItems: "center", gap: 8, flexShrink: 0, marginLeft: 8 },
+  // One line of chips, clipped: a chip that does not fit wraps to a second line and is hidden whole.
+  // The zero-width first child makes that true for the first chip as well.
+  rowLabels: {
+    display: { default: "flex", [MOBILE]: "none" },
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    columnGap: 8,
+    rowGap: 20,
+    height: 20,
+    overflow: "hidden",
+    flexShrink: 1,
+    minWidth: 0,
+    marginLeft: 12,
+  },
+  rowLabelsAnchor: { width: 0, height: 20 },
   estimate: {
     display: "inline-flex",
     alignItems: "center",
@@ -1463,9 +1492,9 @@ const s = stylex.create({
     borderLeftStyle: "solid",
     borderLeftColor: color.border,
     backgroundColor: color.panel,
-    position: { default: "relative", [MOBILE]: "absolute" },
-    inset: { default: null, [MOBILE]: 0 },
-    zIndex: { default: null, [MOBILE]: 5 },
+    position: { default: "relative", [COMPACT]: "absolute" },
+    inset: { default: null, [COMPACT]: 0 },
+    zIndex: { default: null, [COMPACT]: 5 },
   },
   detailHeader: {
     display: "flex",
@@ -1517,7 +1546,6 @@ const s = stylex.create({
   },
   stepperValue: { minWidth: 38, textAlign: "center", fontVariantNumeric: "tabular-nums" },
   description: { display: "flex", flexDirection: "column", gap: 8 },
-  descriptionInput: { fieldSizing: "content", color: color.textSecondary, fontSize: text.lg, lineHeight: 1.65, minHeight: 96 },
   presence: { display: "flex", alignItems: "center", gap: 6, color: color.textMuted, fontSize: text.xs },
 
   activity: {

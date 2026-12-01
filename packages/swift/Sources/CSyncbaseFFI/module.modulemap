@@ -1,0 +1,4 @@
+module syncbase_ffiFFI {
+    header "syncbase_ffiFFI.h"
+    export *
+}

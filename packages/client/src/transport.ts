@@ -1,4 +1,10 @@
 import type {
+  AggregateResult,
+  ExplainReport,
+  QueryResult,
+  QuerySpec,
+} from "./query-types.ts";
+import type {
   AwarenessFrame,
   CommittedEvent,
   CrdtRelayFrame,
@@ -33,6 +39,24 @@ export class UpgradeRequiredError extends Error {
   }
 }
 
+/** HTTP 400 from a remote declarative query (invalid spec, limits, unknown model, bad cursor). */
+export class RemoteQueryError extends Error {
+  readonly status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "RemoteQueryError";
+    this.status = status;
+  }
+}
+
+export interface PartialLoadRequest {
+  model: string;
+  indexName: string;
+  keyValue: string;
+  syncGroups: string[];
+  schemaVersion?: number;
+}
+
 export interface PartialLoadResult {
   rows: Array<{ key: RowKey; row: RowState }>;
   firstSeq: number;
@@ -65,18 +89,29 @@ export interface SyncTransport {
   sendMutations(mutations: PendingMutation[]): Promise<void>;
   updateSubscriptions(subscriptions: number[]): Promise<void>;
   fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult>;
-  fetchPartial(params: {
-    model: string;
-    indexName: string;
-    keyValue: string;
-    syncGroups: string[];
-    schemaVersion?: number;
-  }): Promise<PartialLoadResult>;
+  fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult>;
+  /**
+   * Optional per-tick batched partial load (`POST /sync/partial-batch`) collapsing
+   * N horizontal Suspense reads in the same microtask into a single round trip.
+   */
+  fetchPartialBatch?(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]>;
   fetchDelta?(
     lastSeq: number,
     syncGroups: string[],
     options?: { limit?: number; partitionSeqs?: PartitionCursorMap; schemaVersion?: number },
   ): Promise<ServerBatch>;
+  /** Run a declarative `QuerySpec` on the server (`POST /sync/query`). */
+  remoteQuery?(spec: QuerySpec, schemaVersion?: number): Promise<QueryResult & { headSeq: number }>;
+  /** Run a grouped aggregate (`spec.aggregate`) on the server (`POST /sync/aggregate`). */
+  remoteAggregate?(
+    spec: QuerySpec,
+    schemaVersion?: number,
+  ): Promise<AggregateResult & { headSeq: number }>;
+  /** Server `EXPLAIN` / `EXPLAIN ANALYZE` (`POST /sync/explain`). */
+  remoteExplain?(
+    spec: QuerySpec,
+    opts?: { analyze?: boolean; schemaVersion?: number },
+  ): Promise<ExplainReport & { headSeq: number }>;
   sendAwareness(frame: AwarenessFrame): void;
   onServerBatch(listener: (batch: ServerBatch) => void): () => void;
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void;
@@ -84,7 +119,7 @@ export interface SyncTransport {
   onConnectionState?(listener: (state: ConnectionState) => void): () => void;
   onReconnect?(listener: () => void): () => void;
   onRevoke?(listener: (removedGroups: string[]) => void): () => void;
-  onEvict?(listener: (keys: RowKey[]) => void): () => void;
+  onEvict?(listener: (keys: RowKey[], seq?: number) => void): () => void;
   onUpgradeRequired?(listener: (info: UpgradeRequiredInfo) => void): () => void;
 }
 
@@ -136,7 +171,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
   private readonly _reconnectListeners = new Set<() => void>();
   private readonly _revokeListeners = new Set<(removedGroups: string[]) => void>();
-  private readonly _evictListeners = new Set<(keys: RowKey[]) => void>();
+  private readonly _evictListeners = new Set<(keys: RowKey[], seq?: number) => void>();
   private readonly _upgradeListeners = new Set<(info: UpgradeRequiredInfo) => void>();
 
   constructor(options: {
@@ -284,7 +319,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
       | { type: "crdtRelay"; frame: CrdtRelayFrame & { update: number[] | Uint8Array } }
       | { type: "revoke"; removedGroups: string[] }
-      | { type: "evict"; keys: RowKey[]; headSeq?: number }
+      | { type: "evict"; keys: RowKey[]; seq?: number; headSeq?: number }
       | ({ type: "upgrade_required" } & UpgradeRequiredInfo);
     if (ev.data instanceof ArrayBuffer) {
       const u8 = new Uint8Array(ev.data);
@@ -329,7 +364,13 @@ export class WebSocketSyncTransport implements SyncTransport {
     } else if (msg.type === "revoke" && Array.isArray(msg.removedGroups)) {
       for (const l of this._revokeListeners) l(msg.removedGroups);
     } else if (msg.type === "evict" && Array.isArray(msg.keys)) {
-      for (const l of this._evictListeners) l(msg.keys);
+      const seq =
+        typeof msg.seq === "number"
+          ? msg.seq
+          : typeof msg.headSeq === "number"
+            ? msg.headSeq
+            : undefined;
+      for (const l of this._evictListeners) l(msg.keys, seq);
     } else if (msg.type === "upgrade_required") {
       const info: UpgradeRequiredInfo = {
         serverSchemaVersion: msg.serverSchemaVersion,
@@ -434,13 +475,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     return this.decodeResponse<BootstrapResult>(res);
   }
 
-  async fetchPartial(params: {
-    model: string;
-    indexName: string;
-    keyValue: string;
-    syncGroups: string[];
-    schemaVersion?: number;
-  }): Promise<PartialLoadResult> {
+  async fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult> {
     const qs = new URLSearchParams({
       model: params.model,
       index: params.indexName,
@@ -452,6 +487,35 @@ export class WebSocketSyncTransport implements SyncTransport {
     });
     await this.checkHttpOk(res, "Partial load");
     return this.decodeResponse<PartialLoadResult>(res);
+  }
+
+  async fetchPartialBatch(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]> {
+    if (requests.length === 0) return [];
+    if (requests.length === 1) return [await this.fetchPartial(requests[0]!)];
+    const schemaVersion = requests[0]!.schemaVersion;
+    const payload = {
+      requests: requests.map((r) => ({
+        model: r.model,
+        indexName: r.indexName,
+        keyValue: r.keyValue,
+      })),
+    };
+    const headers: Record<string, string> = {
+      ...this.authHeaders(schemaVersion),
+      "content-type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json",
+    };
+    const res = await fetch(`${this._baseUrl}/sync/partial-batch`, {
+      method: "POST",
+      headers,
+      body: this._useBinary ? encodeWire(payload) : JSON.stringify(payload),
+    });
+    if (res.status === 404) {
+      // Backwards-compatible fallback when talking to an older server without /sync/partial-batch.
+      return Promise.all(requests.map((r) => this.fetchPartial(r)));
+    }
+    await this.checkHttpOk(res, "Partial batch load");
+    const body = await this.decodeResponse<{ results: PartialLoadResult[] }>(res);
+    return body.results;
   }
 
   async fetchDelta(
@@ -476,6 +540,57 @@ export class WebSocketSyncTransport implements SyncTransport {
       ...batch,
       events: batch.events.map((e) => ({ ...e, op: normalizeOpBytes(e.op) })),
     };
+  }
+
+  async remoteQuery(
+    spec: QuerySpec,
+    schemaVersion?: number,
+  ): Promise<QueryResult & { headSeq: number }> {
+    return this.postDeclarative("/sync/query", { spec }, "Remote query", schemaVersion);
+  }
+
+  async remoteAggregate(
+    spec: QuerySpec,
+    schemaVersion?: number,
+  ): Promise<AggregateResult & { headSeq: number }> {
+    return this.postDeclarative("/sync/aggregate", { spec }, "Remote aggregate", schemaVersion);
+  }
+
+  async remoteExplain(
+    spec: QuerySpec,
+    opts?: { analyze?: boolean; schemaVersion?: number },
+  ): Promise<ExplainReport & { headSeq: number }> {
+    return this.postDeclarative(
+      "/sync/explain",
+      { spec, analyze: opts?.analyze ?? false },
+      "Remote explain",
+      opts?.schemaVersion,
+    );
+  }
+
+  private async postDeclarative<T>(
+    path: string,
+    body: unknown,
+    label: string,
+    schemaVersion?: number,
+  ): Promise<T> {
+    const res = await fetch(`${this._baseUrl}${path}`, {
+      method: "POST",
+      headers: { ...this.authHeaders(schemaVersion), "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 400) {
+      let message = `${label} failed (400)`;
+      try {
+        const err = await this.decodeResponse<{ error?: string }>(res);
+        if (err.error) message = err.error;
+      } catch {
+        // keep the generic message
+      }
+      throw new RemoteQueryError(message);
+    }
+    await this.checkHttpOk(res, label);
+    return this.decodeResponse<T>(res);
   }
 
   sendAwareness(frame: AwarenessFrame): void {
@@ -523,7 +638,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     return () => this._revokeListeners.delete(listener);
   }
 
-  onEvict(listener: (keys: RowKey[]) => void): () => void {
+  onEvict(listener: (keys: RowKey[], seq?: number) => void): () => void {
     this._evictListeners.add(listener);
     return () => this._evictListeners.delete(listener);
   }
@@ -631,6 +746,7 @@ export interface InMemoryServerBackend {
     keyValue: string;
     syncGroups: string[];
   }): Promise<PartialLoadResult>;
+  fetchPartialBatch?(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]>;
   fetchDelta(afterSeq: number, syncGroups: string[]): Promise<ServerBatch>;
 }
 
@@ -739,14 +855,18 @@ export class InMemorySyncTransport implements SyncTransport {
     return this._backend.fetchBootstrap(syncGroups);
   }
 
-  async fetchPartial(params: {
-    model: string;
-    indexName: string;
-    keyValue: string;
-    syncGroups: string[];
-  }): Promise<PartialLoadResult> {
+  async fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult> {
     if (this.delayMs > 0) await sleep(this.delayMs);
     return this._backend.fetchPartial(params);
+  }
+
+  async fetchPartialBatch(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]> {
+    if (requests.length === 0) return [];
+    if (this.delayMs > 0) await sleep(this.delayMs);
+    if (this._backend.fetchPartialBatch) {
+      return this._backend.fetchPartialBatch(requests);
+    }
+    return Promise.all(requests.map((r) => this._backend.fetchPartial(r)));
   }
 
   sendAwareness(frame: AwarenessFrame): void {

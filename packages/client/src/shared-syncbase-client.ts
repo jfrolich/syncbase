@@ -1,0 +1,772 @@
+/**
+ * Tab-side multi-tab client connecting a browser tab to ONE shared Rust WASM +
+ * OPFS `SBSEG001` engine and ONE shared WebSocket:
+ *
+ * 1. **Desktop (`SharedWorker` available):** connects over `SharedWorker.port`
+ *    to `syncbase-shared.worker.ts` (`SharedSyncbaseHost`).
+ * 2. **Mobile / fallback (Android Chrome / mobile Safari without `SharedWorker`):**
+ *    Web Locks (`navigator.locks`) + `BroadcastChannel` elects ONE leader tab
+ *    running `SharedSyncbaseHost` in-tab and proxies follower tabs cleanly with
+ *    automatic failover when the leader tab closes.
+ * 3. **SSR / Node fallback:** direct `MemoryLocalEngine` + `WebSocketSyncTransport`.
+ */
+
+import type { CommandDefinition } from "./command.ts";
+import { type ModelClass, buildSchemaDescriptor } from "./decorators.ts";
+import type { DeclarativeMigration, MigrationRegistry, SchemaMigration } from "./migration.ts";
+import type { OpfsWorkerHostOptions } from "./opfs-worker.ts";
+import {
+  type BroadcastChannelLike,
+  type SharedHostMessage,
+  type SharedPortLike,
+  SharedSyncbaseHost,
+  type SharedTabMessage,
+  type WebLocksLike,
+} from "./shared-syncbase-host.ts";
+import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
+import { SyncedStore } from "./store.ts";
+import {
+  type BootstrapResult,
+  type ConnectionState,
+  type PartialLoadResult,
+  type SyncTransport,
+  UpgradeRequiredError,
+  type UpgradeRequiredInfo,
+  WebSocketSyncTransport,
+} from "./transport.ts";
+import type {
+  AwarenessFrame,
+  CrdtRelayFrame,
+  MutationOp,
+  PartitionCursorMap,
+  PendingMutation,
+  RowKey,
+  SchemaDescriptor,
+  ServerBatch,
+} from "./types.ts";
+import type { RustWasmModule } from "./wasm-engine.ts";
+import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
+import { OpfsWorkerClient } from "./worker-engine.ts";
+
+export type MultiTabMode = "shared-worker" | "leader-tab" | "follower-tab" | "direct";
+
+export interface SharedPortClientOptions {
+  port: SharedPortLike;
+  schema: SchemaDescriptor;
+  dbName: string;
+  baseUrl?: string;
+  token?: string;
+  userId?: string;
+  binary?: boolean;
+  autoReconnect?: boolean;
+  backendLabel?: string;
+}
+
+/**
+ * Multiplexed tab-side client over ONE `SharedPortLike` exposing both:
+ * - `engine`: `OpfsWorkerClient` (talking to the single shared Rust WASM + OPFS host)
+ * - `transport`: `SyncTransport` (talking to the single shared WebSocket host)
+ */
+export class SharedPortClient {
+  readonly engine: OpfsWorkerClient;
+  readonly transport: SyncTransport;
+
+  private readonly _port: SharedPortLike;
+  private readonly _config?: {
+    baseUrl: string;
+    token?: string;
+    userId?: string;
+    binary?: boolean;
+    autoReconnect?: boolean;
+  };
+  private _configured: Promise<void> | null = null;
+  private _nextRpcId = 1;
+  private readonly _pendingTransport = new Map<
+    number,
+    { resolve: (v: any) => void; reject: (e: Error) => void }
+  >();
+  private readonly _pendingEngine = new Map<
+    number,
+    { resolve: (v: OpfsWorkerResponse) => void; reject: (e: Error) => void }
+  >();
+
+  private readonly _batchListeners = new Set<(b: ServerBatch) => void>();
+  private readonly _awarenessListeners = new Set<(f: AwarenessFrame) => void>();
+  private readonly _crdtRelayListeners = new Set<(f: CrdtRelayFrame) => void>();
+  private readonly _connListeners = new Set<(s: ConnectionState) => void>();
+  private readonly _reconnectListeners = new Set<() => void>();
+  private readonly _revokeListeners = new Set<(g: string[]) => void>();
+  private readonly _evictListeners = new Set<(k: RowKey[]) => void>();
+  private readonly _upgradeListeners = new Set<(i: UpgradeRequiredInfo) => void>();
+  private readonly _onMessage: (ev: { data: unknown }) => void;
+
+  constructor(options: SharedPortClientOptions) {
+    this._port = options.port;
+    if (options.baseUrl) {
+      this._config = {
+        baseUrl: options.baseUrl,
+        token: options.token,
+        userId: options.userId,
+        binary: options.binary,
+        autoReconnect: options.autoReconnect,
+      };
+    }
+
+    this.engine = new OpfsWorkerClient({
+      schema: options.schema,
+      dbName: options.dbName,
+      backendLabel: options.backendLabel ?? "shared-worker:opfs",
+      sendRpc: (req, localOp) => this.sendEngineRpc(req, localOp),
+    });
+
+    this.transport = {
+      connect: async (params) => {
+        await this.ensureConfigured();
+        await this.sendTransportRpc<null>({ type: "connect", rpcId: 0, params });
+      },
+      disconnect: () => this.disconnect(),
+      sendMutations: async (mutations) => {
+        await this.ensureConfigured();
+        await this.sendTransportRpc<null>({ type: "mutate", rpcId: 0, mutations });
+      },
+      updateSubscriptions: async (subscriptions) => {
+        await this.ensureConfigured();
+        await this.sendTransportRpc<null>({ type: "subscribe", rpcId: 0, subscriptions });
+      },
+      fetchBootstrap: async (syncGroups, schemaVersion) => {
+        await this.ensureConfigured();
+        return this.sendTransportRpc<BootstrapResult>({
+          type: "fetchBootstrap",
+          rpcId: 0,
+          syncGroups,
+          schemaVersion,
+        });
+      },
+      fetchPartial: async (params) => {
+        await this.ensureConfigured();
+        return this.sendTransportRpc<PartialLoadResult>({ type: "fetchPartial", rpcId: 0, params });
+      },
+      fetchDelta: async (lastSeq, syncGroups, opts) => {
+        await this.ensureConfigured();
+        return this.sendTransportRpc<ServerBatch>({
+          type: "fetchDelta",
+          rpcId: 0,
+          lastSeq,
+          syncGroups,
+          options: opts,
+        });
+      },
+      sendAwareness: (frame) => {
+        this._port.postMessage(encodeWire({ type: "awareness", frame } satisfies SharedTabMessage));
+      },
+      onServerBatch: (l) => {
+        this._batchListeners.add(l);
+        return () => this._batchListeners.delete(l);
+      },
+      onAwareness: (l) => {
+        this._awarenessListeners.add(l);
+        return () => this._awarenessListeners.delete(l);
+      },
+      onCrdtRelay: (l) => {
+        this._crdtRelayListeners.add(l);
+        return () => this._crdtRelayListeners.delete(l);
+      },
+      onConnectionState: (l) => {
+        this._connListeners.add(l);
+        return () => this._connListeners.delete(l);
+      },
+      onReconnect: (l) => {
+        this._reconnectListeners.add(l);
+        return () => this._reconnectListeners.delete(l);
+      },
+      onRevoke: (l) => {
+        this._revokeListeners.add(l);
+        return () => this._revokeListeners.delete(l);
+      },
+      onEvict: (l) => {
+        this._evictListeners.add(l);
+        return () => this._evictListeners.delete(l);
+      },
+      onUpgradeRequired: (l) => {
+        this._upgradeListeners.add(l);
+        return () => this._upgradeListeners.delete(l);
+      },
+    };
+
+    this._onMessage = (ev) => {
+      const msg = decodeHostMsg(ev.data);
+      if (msg) this.handleHostMessage(msg);
+    };
+    this._port.addEventListener("message", this._onMessage);
+    this._port.start?.();
+  }
+
+  disconnect(): void {
+    try {
+      this._port.postMessage(encodeWire({ type: "bye" } satisfies SharedTabMessage));
+    } catch {}
+    this._port.removeEventListener?.("message", this._onMessage);
+    try {
+      this._port.close?.();
+    } catch {}
+    for (const p of this._pendingTransport.values()) {
+      p.reject(new Error("SharedPortClient disconnected"));
+    }
+    this._pendingTransport.clear();
+    for (const p of this._pendingEngine.values()) {
+      p.reject(new Error("SharedPortClient disconnected"));
+    }
+    this._pendingEngine.clear();
+  }
+
+  private async ensureConfigured(): Promise<void> {
+    if (!this._config) return;
+    if (!this._configured) {
+      const cfg = this._config;
+      this._configured = this.sendTransportRpc<null>({
+        type: "configure",
+        rpcId: 0,
+        baseUrl: cfg.baseUrl,
+        token: cfg.token,
+        userId: cfg.userId,
+        binary: cfg.binary,
+        autoReconnect: cfg.autoReconnect,
+      })
+        .then(() => undefined)
+        .catch((err) => {
+          this._configured = null;
+          throw err;
+        });
+    }
+    return this._configured;
+  }
+
+  private sendEngineRpc(
+    req: OpfsWorkerRequest,
+    localOp?: { clientEventId: string; op: MutationOp },
+  ): Promise<OpfsWorkerResponse> {
+    const rpcId = this._nextRpcId++;
+    const msg: SharedTabMessage = { type: "engine", rpcId, req, localOp };
+    return new Promise((resolve, reject) => {
+      this._pendingEngine.set(rpcId, { resolve, reject });
+      this._port.postMessage(encodeWire(msg));
+    });
+  }
+
+  private sendTransportRpc<T>(msg: Extract<SharedTabMessage, { rpcId: number }>): Promise<T> {
+    const rpcId = this._nextRpcId++;
+    const packet = { ...msg, rpcId };
+    return new Promise<T>((resolve, reject) => {
+      this._pendingTransport.set(rpcId, { resolve, reject });
+      this._port.postMessage(encodeWire(packet));
+    });
+  }
+
+  private handleHostMessage(msg: SharedHostMessage): void {
+    switch (msg.type) {
+      case "engineResult": {
+        const pending = this._pendingEngine.get(msg.rpcId);
+        if (!pending) return;
+        this._pendingEngine.delete(msg.rpcId);
+        pending.resolve(msg.response);
+        break;
+      }
+      case "rpcResult": {
+        const pending = this._pendingTransport.get(msg.rpcId);
+        if (!pending) return;
+        this._pendingTransport.delete(msg.rpcId);
+        if (msg.ok) pending.resolve(msg.result);
+        else if (msg.upgradeRequired) pending.reject(new UpgradeRequiredError(msg.upgradeRequired));
+        else pending.reject(new Error(msg.error));
+        break;
+      }
+      case "peerLocal":
+        void this.engine.receivePeerLocal(msg.clientEventId, msg.op);
+        break;
+      case "delta":
+        for (const l of this._batchListeners) l(msg.batch);
+        break;
+      case "awareness":
+        for (const l of this._awarenessListeners) l(msg.frame);
+        break;
+      case "crdtRelay":
+        for (const l of this._crdtRelayListeners) l(msg.frame);
+        break;
+      case "connectionState":
+        for (const l of this._connListeners) l(msg.state);
+        break;
+      case "hostReplaced":
+        // The new host rebuilt its engine from OPFS, which may be behind this tab or empty.
+        void this.engine.reseedHost();
+        break;
+      case "reconnect":
+        for (const l of this._reconnectListeners) l();
+        break;
+      case "revoke":
+        for (const l of this._revokeListeners) l(msg.removedGroups);
+        break;
+      case "evict":
+        for (const l of this._evictListeners) l(msg.keys);
+        break;
+      case "upgradeRequired":
+        for (const l of this._upgradeListeners) l(msg.info);
+        break;
+    }
+  }
+}
+
+// ──────────────────── Web-Locks Leader Election + BroadcastChannel Fallback ────────────────────
+
+type LeaderEnvelope =
+  | { kind: "leader-up"; leaderId: string }
+  | { kind: "tab-to-leader"; tabId: string; payload: Uint8Array }
+  | { kind: "leader-to-tab"; targetTabId: string; payload: Uint8Array };
+
+class InProcessPortPair {
+  readonly a: SharedPortLike;
+  readonly b: SharedPortLike;
+  private readonly _aListeners = new Set<(ev: { data: unknown }) => void>();
+  private readonly _bListeners = new Set<(ev: { data: unknown }) => void>();
+
+  constructor() {
+    this.a = {
+      postMessage: (data) => {
+        for (const l of this._bListeners) l({ data });
+      },
+      addEventListener: (_t, l) => this._aListeners.add(l),
+      removeEventListener: (_t, l) => this._aListeners.delete(l),
+    };
+    this.b = {
+      postMessage: (data) => {
+        for (const l of this._aListeners) l({ data });
+      },
+      addEventListener: (_t, l) => this._bListeners.add(l),
+      removeEventListener: (_t, l) => this._bListeners.delete(l),
+    };
+  }
+}
+
+export interface LeaderElectedPortOptions {
+  channelName: string;
+  loadWasm: () => Promise<RustWasmModule> | RustWasmModule;
+  opfsOptions?: OpfsWorkerHostOptions;
+  createUpstream?: () => SyncTransport;
+  createChannel?: (name: string) => BroadcastChannelLike;
+  locks?: WebLocksLike;
+}
+
+/**
+ * Virtual `SharedPortLike` backed by **Web Locks leader election + BroadcastChannel**
+ * for browsers without `SharedWorker` (Android Chrome / mobile Safari).
+ *
+ * The elected leader tab runs ONE `SharedSyncbaseHost` (1 Rust WASM + OPFS + 1 WS);
+ * follower tabs proxy every engine & transport message over `BroadcastChannel`.
+ * When the leader tab closes, a waiting follower immediately acquires the Web Lock,
+ * boots the single `SharedSyncbaseHost`, and triggers seamless reconnect!
+ */
+export class LeaderElectedPort implements SharedPortLike {
+  readonly tabId = `tab-${Math.random().toString(36).slice(2, 10)}`;
+  private readonly _channelName: string;
+  private readonly _loadWasm: () => Promise<RustWasmModule> | RustWasmModule;
+  private readonly _opfsOptions?: OpfsWorkerHostOptions;
+  private readonly _createUpstream?: () => SyncTransport;
+  private readonly _channel: BroadcastChannelLike;
+  private readonly _locks?: WebLocksLike;
+  private readonly _listeners = new Set<(ev: { data: unknown }) => void>();
+  private readonly _outboundQueue: unknown[] = [];
+
+  private _role:
+    | { status: "electing" }
+    | {
+        status: "leader";
+        host: SharedSyncbaseHost;
+        localPair: InProcessPortPair;
+        followerPairs: Map<string, InProcessPortPair>;
+        releaseLock: () => void;
+      }
+    | { status: "follower"; leaderId: string }
+    | { status: "closed" } = { status: "electing" };
+
+  private _lastConfigMsg: unknown = null;
+  private _lastInitMsg: unknown = null;
+  private _lastConnectMsg: unknown = null;
+  private readonly _onChannelMsg: (ev: { data: unknown }) => void;
+
+  constructor(options: LeaderElectedPortOptions) {
+    this._channelName = options.channelName;
+    this._loadWasm = options.loadWasm;
+    this._opfsOptions = options.opfsOptions;
+    this._createUpstream = options.createUpstream;
+    const createChannel = options.createChannel ?? ((n) => new BroadcastChannel(n));
+    this._channel = createChannel(`syncbase-leader:${this._channelName}`);
+    this._locks =
+      options.locks ??
+      (typeof navigator !== "undefined"
+        ? ((navigator as { locks?: WebLocksLike }).locks ?? undefined)
+        : undefined);
+
+    this._onChannelMsg = (ev) => {
+      const env = decodeEnvelope(ev.data);
+      if (env) this.handleEnvelope(env);
+    };
+    this._channel.addEventListener("message", this._onChannelMsg);
+    this.startElection();
+  }
+
+  get role(): "electing" | "leader" | "follower" | "closed" {
+    return this._role.status;
+  }
+
+  postMessage(data: unknown): void {
+    const decoded = decodeTabMsg(data);
+    if (decoded?.type === "configure") this._lastConfigMsg = data;
+    if (decoded?.type === "engine" && decoded.req.type === "init") this._lastInitMsg = data;
+    if (decoded?.type === "connect") this._lastConnectMsg = data;
+
+    if (this._role.status === "electing") {
+      this._outboundQueue.push(data);
+      return;
+    }
+    this.dispatchOutbound(data);
+  }
+
+  addEventListener(_type: "message", listener: (ev: { data: unknown }) => void): void {
+    this._listeners.add(listener);
+  }
+
+  removeEventListener(_type: "message", listener: (ev: { data: unknown }) => void): void {
+    this._listeners.delete(listener);
+  }
+
+  close(): void {
+    if (this._role.status === "closed") return;
+    const prev = this._role;
+    this._role = { status: "closed" };
+    if (prev.status === "leader") {
+      prev.host.dispose();
+      prev.releaseLock();
+    }
+    this._channel.removeEventListener("message", this._onChannelMsg);
+    this._channel.close();
+    this._listeners.clear();
+  }
+
+  private startElection(): void {
+    const promoteToLeader = (releaseLock: () => void) => {
+      if (this._role.status === "closed") {
+        releaseLock();
+        return;
+      }
+      const wasFollower = this._role.status === "follower";
+      const host = new SharedSyncbaseHost({
+        loadWasm: this._loadWasm,
+        opfsOptions: this._opfsOptions,
+        transport: this._createUpstream?.(),
+      });
+      const localPair = new InProcessPortPair();
+      localPair.a.addEventListener("message", (ev) => {
+        for (const l of this._listeners) l(ev);
+      });
+      host.attachPort(localPair.b);
+
+      this._role = {
+        status: "leader",
+        host,
+        localPair,
+        followerPairs: new Map(),
+        releaseLock,
+      };
+
+      this._channel.postMessage(
+        encodeWire({ kind: "leader-up", leaderId: this.tabId } satisfies LeaderEnvelope),
+      );
+
+      // Flush queued messages from election window.
+      while (this._outboundQueue.length > 0) {
+        this.dispatchOutbound(this._outboundQueue.shift()!);
+      }
+
+      // If promoted after a previous leader closed, re-initialize & reconnect seamlessly!
+      if (wasFollower) {
+        if (this._lastConfigMsg) localPair.a.postMessage(this._lastConfigMsg);
+        if (this._lastInitMsg) localPair.a.postMessage(this._lastInitMsg);
+        if (this._lastConnectMsg) localPair.a.postMessage(this._lastConnectMsg);
+        const replaced = encodeWire({ type: "hostReplaced" } satisfies SharedHostMessage);
+        for (const l of this._listeners) l({ data: replaced });
+        const recon = encodeWire({ type: "reconnect" } satisfies SharedHostMessage);
+        for (const l of this._listeners) l({ data: recon });
+      }
+    };
+
+    if (!this._locks) {
+      promoteToLeader(() => {});
+      return;
+    }
+
+    const lockName = `syncbase-shared-leader:${this._channelName}`;
+    const waitForFailover = () => {
+      void this._locks!.request(lockName, async () => {
+        if (this._role.status === "closed") return;
+        await new Promise<void>((release) => promoteToLeader(release));
+      });
+    };
+
+    void this._locks.request(lockName, { ifAvailable: true, mode: "exclusive" }, async (lock) => {
+      if (this._role.status === "closed") return;
+      if (lock) {
+        await new Promise<void>((release) => promoteToLeader(release));
+      } else {
+        this._role = { status: "follower", leaderId: "active" };
+        while (this._outboundQueue.length > 0) {
+          this.dispatchOutbound(this._outboundQueue.shift()!);
+        }
+        waitForFailover();
+      }
+    });
+  }
+
+  private dispatchOutbound(data: unknown): void {
+    const bytes = data instanceof Uint8Array ? data : encodeWire(data);
+    if (this._role.status === "leader") {
+      this._role.localPair.a.postMessage(bytes);
+    } else if (this._role.status === "follower") {
+      this._channel.postMessage(
+        encodeWire({
+          kind: "tab-to-leader",
+          tabId: this.tabId,
+          payload: bytes,
+        } satisfies LeaderEnvelope),
+      );
+    }
+  }
+
+  private handleEnvelope(env: LeaderEnvelope): void {
+    if (env.kind === "leader-up") {
+      if (this._role.status === "follower") {
+        this._role = { status: "follower", leaderId: env.leaderId };
+        if (this._lastConfigMsg) this.dispatchOutbound(this._lastConfigMsg);
+        if (this._lastInitMsg) this.dispatchOutbound(this._lastInitMsg);
+        if (this._lastConnectMsg) this.dispatchOutbound(this._lastConnectMsg);
+        const replaced = encodeWire({ type: "hostReplaced" } satisfies SharedHostMessage);
+        for (const l of this._listeners) l({ data: replaced });
+        const recon = encodeWire({ type: "reconnect" } satisfies SharedHostMessage);
+        for (const l of this._listeners) l({ data: recon });
+      }
+      return;
+    }
+
+    if (env.kind === "tab-to-leader") {
+      if (this._role.status !== "leader") return;
+      const leader = this._role;
+      let pair = leader.followerPairs.get(env.tabId);
+      if (!pair) {
+        pair = new InProcessPortPair();
+        pair.a.addEventListener("message", (ev) => {
+          const payload = ev.data instanceof Uint8Array ? ev.data : encodeWire(ev.data);
+          this._channel.postMessage(
+            encodeWire({
+              kind: "leader-to-tab",
+              targetTabId: env.tabId,
+              payload,
+            } satisfies LeaderEnvelope),
+          );
+        });
+        leader.host.attachPort(pair.b);
+        leader.followerPairs.set(env.tabId, pair);
+      }
+      pair.a.postMessage(env.payload);
+      const decoded = decodeTabMsg(env.payload);
+      if (decoded?.type === "bye") {
+        leader.followerPairs.delete(env.tabId);
+      }
+      return;
+    }
+
+    if (env.kind === "leader-to-tab") {
+      if (env.targetTabId !== this.tabId) return;
+      for (const l of this._listeners) l({ data: env.payload });
+    }
+  }
+}
+
+// ──────────────────── Default Browser Backend Factory ────────────────────
+
+export interface BrowserSyncbaseOptions {
+  models: ModelClass[];
+  commands?: CommandDefinition<any>[];
+  baseUrl: string;
+  userId?: string;
+  token?: string;
+  syncGroups?: string[];
+  /** Database & SharedWorker/lock namespace (default: `"default"`). */
+  dbName?: string;
+  schemaVersion?: number;
+  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
+  onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
+  /** Optional custom SharedWorker constructor (defaults to bundling `syncbase-shared.worker.ts`). */
+  createSharedWorker?: () => { port: SharedPortLike };
+  /** Optional WASM loader used in Web-Locks leader fallback when `SharedWorker` isn't available. */
+  loadWasm?: () => Promise<RustWasmModule>;
+}
+
+/**
+ * Default browser backend factory creating a `SyncedStore` backed by:
+ * 1. **`SharedWorker` + `OpfsWorkerClient`** (1 Rust WASM + OPFS `SBSEG001` engine
+ *    and 1 WebSocket shared across all browser tabs) where `SharedWorker` is supported.
+ * 2. **Web-Locks leader tab + `BroadcastChannel`** fallback on mobile browsers
+ *    (Android Chrome / mobile Safari) where `SharedWorker` is absent.
+ * 3. Direct `WebSocketSyncTransport` + `BrowserPersistenceAdapter` fallback in SSR/Node.
+ */
+export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
+  store: SyncedStore;
+  mode: MultiTabMode;
+  dispose: () => void;
+} {
+  const dbName = options.dbName ?? `syncbase-${options.userId ?? "default"}`;
+  const schema = buildSchemaDescriptor(options.models);
+  const loadDefaultWasm =
+    options.loadWasm ??
+    (async () => {
+      const mod = (await import("@syncbase/wasm")) as {
+        loadSyncbaseWasm: () => Promise<RustWasmModule>;
+      };
+      return mod.loadSyncbaseWasm();
+    });
+
+  // 1. Prefer native SharedWorker (desktop Chrome, Firefox, Edge, desktop Safari).
+  if (typeof SharedWorker !== "undefined" && typeof window !== "undefined") {
+    try {
+      const worker = options.createSharedWorker
+        ? options.createSharedWorker()
+        : new SharedWorker(new URL("./syncbase-shared.worker.ts", import.meta.url), {
+            type: "module",
+            name: `syncbase:${dbName}`,
+          });
+      const shared = new SharedPortClient({
+        port: worker.port as unknown as SharedPortLike,
+        schema,
+        dbName,
+        baseUrl: options.baseUrl,
+        token: options.token,
+        userId: options.userId,
+        backendLabel: "shared-worker:opfs",
+      });
+      const store = new SyncedStore({
+        models: options.models,
+        commands: options.commands,
+        localEngine: shared.engine,
+        transport: shared.transport,
+        userId: options.userId,
+        syncGroups: options.syncGroups,
+        schemaVersion: options.schemaVersion,
+        migrations: options.migrations,
+        onUpgradeRequired: options.onUpgradeRequired,
+      });
+      return {
+        store,
+        mode: "shared-worker",
+        dispose: () => {
+          store.dispose();
+          shared.disconnect();
+        },
+      };
+    } catch {
+      // Fall through cleanly to Web-Locks leader election if bundler/CSP blocks SharedWorker URL.
+    }
+  }
+
+  // 2. Fallback: Web-Locks leader election + BroadcastChannel (Android Chrome / mobile Safari).
+  if (typeof BroadcastChannel !== "undefined" && typeof window !== "undefined") {
+    const leaderPort = new LeaderElectedPort({
+      channelName: dbName,
+      loadWasm: loadDefaultWasm,
+    });
+    const shared = new SharedPortClient({
+      port: leaderPort,
+      schema,
+      dbName,
+      baseUrl: options.baseUrl,
+      token: options.token,
+      userId: options.userId,
+      backendLabel: "leader-tab:opfs",
+    });
+    const store = new SyncedStore({
+      models: options.models,
+      commands: options.commands,
+      localEngine: shared.engine,
+      transport: shared.transport,
+      userId: options.userId,
+      syncGroups: options.syncGroups,
+      schemaVersion: options.schemaVersion,
+      migrations: options.migrations,
+      onUpgradeRequired: options.onUpgradeRequired,
+    });
+    return {
+      store,
+      mode: leaderPort.role === "follower" ? "follower-tab" : "leader-tab",
+      dispose: () => {
+        store.dispose();
+        shared.disconnect();
+      },
+    };
+  }
+
+  // 3. Direct fallback (SSR / Node / headless non-browser tests).
+  const transport = new WebSocketSyncTransport({
+    baseUrl: options.baseUrl,
+    token: options.token,
+    userId: options.userId,
+  });
+  const store = new SyncedStore({
+    models: options.models,
+    commands: options.commands,
+    transport,
+    userId: options.userId,
+    syncGroups: options.syncGroups,
+    persistence: dbName,
+    schemaVersion: options.schemaVersion,
+    migrations: options.migrations,
+    onUpgradeRequired: options.onUpgradeRequired,
+  });
+  return {
+    store,
+    mode: "direct",
+    dispose: () => store.dispose(),
+  };
+}
+
+function decodeEnvelope(data: unknown): LeaderEnvelope | null {
+  if (data instanceof Uint8Array && isSyncbaseBinary(data)) {
+    return decodeWire<LeaderEnvelope>(data);
+  }
+  if (data instanceof ArrayBuffer) {
+    const u8 = new Uint8Array(data);
+    if (isSyncbaseBinary(u8)) return decodeWire<LeaderEnvelope>(u8);
+  }
+  return null;
+}
+
+function decodeTabMsg(data: unknown): SharedTabMessage | null {
+  if (data instanceof Uint8Array && isSyncbaseBinary(data)) {
+    return decodeWire<SharedTabMessage>(data);
+  }
+  if (data instanceof ArrayBuffer) {
+    const u8 = new Uint8Array(data);
+    if (isSyncbaseBinary(u8)) return decodeWire<SharedTabMessage>(u8);
+  }
+  return null;
+}
+
+function decodeHostMsg(data: unknown): SharedHostMessage | null {
+  if (data instanceof Uint8Array && isSyncbaseBinary(data)) {
+    return decodeWire<SharedHostMessage>(data);
+  }
+  if (data instanceof ArrayBuffer) {
+    const u8 = new Uint8Array(data);
+    if (isSyncbaseBinary(u8)) return decodeWire<SharedHostMessage>(u8);
+  }
+  if (data && typeof data === "object" && "type" in data) {
+    return data as SharedHostMessage;
+  }
+  return null;
+}

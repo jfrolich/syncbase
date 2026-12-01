@@ -1,8 +1,12 @@
 import {
+  type AggregateResult,
   type CommittedEvent,
+  type ExplainReport,
+  type MigrationRegistry,
   type MutationOp,
   type PartitionCursorMap,
   type PendingMutation,
+  type QueryResult,
   type RejectedEvent,
   type RowKey,
   type RowState,
@@ -11,6 +15,7 @@ import {
   generateId,
   isRowDeleted,
   mergeRowStates,
+  toMigrationRegistry,
 } from "@syncbase/client";
 import {
   type R2BucketLike,
@@ -18,8 +23,41 @@ import {
   type SegmentMeta,
   type WorkspaceManifest,
 } from "./bindings.ts";
+import {
+  type DeclarativeReadOptions,
+  type EdgeSegmentReaderOptions,
+  headSeqWithHotRows,
+  loadDeclarativeSegmentBlobs,
+} from "./compactor.ts";
 import type { CommitBatchEntry, WorkspaceSequencer } from "./sequencer.ts";
-import { isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
+import {
+  aggregateSegmentsDeclarative,
+  explainSegmentsDeclarative,
+  isRangeReadableCodec,
+  querySegmentsDeclarative,
+  resolveDefaultSegmentCodec,
+} from "./wasm-codec.ts";
+
+/** Inputs for `PartitionedEdgeSegmentReader.readDeclarative*`. */
+export interface PartitionedDeclarativeReadOptions extends DeclarativeReadOptions {
+  /** Partitions whose R2 prefixes hold rows the caller may see. */
+  partitionIds: string[];
+}
+
+/** Merge rows sharing a `(model, id)` with the commutative `mergeRowStates`. */
+function mergeRowsByKey(
+  lists: ReadonlyArray<ReadonlyArray<{ key: RowKey; row: RowState }>>,
+): Array<{ key: RowKey; row: RowState }> {
+  const merged = new Map<string, { key: RowKey; row: RowState }>();
+  for (const list of lists) {
+    for (const item of list) {
+      const k = `${item.key.model}\x1f${item.key.id}`;
+      const prev = merged.get(k);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+    }
+  }
+  return Array.from(merged.values());
+}
 
 /**
  * Strategy mapping mutations and users to owning workspace partition IDs.
@@ -131,6 +169,10 @@ export interface PartitionSequencerTarget {
     model?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
   getAuthoritativeRow?(model: string, id: string): RowState | null | Promise<RowState | null>;
+  /** Optional Lamport clock floor bump so cross-shard moves get destSeq > srcDeleteSeq. */
+  ensureSeqFloor?(minSeq: number): void | Promise<void>;
+  /** Optional current manifest snapshot (used to read source headSeq before move). */
+  readonly manifest?: WorkspaceManifest;
   flushL0ToR2?(): Promise<SegmentMeta | null>;
   waitForBackgroundWork?(): Promise<void>;
 }
@@ -341,17 +383,10 @@ export class PartitionedWorkspaceSequencer {
     const lists = await Promise.all(
       partitions.map((pid) => Promise.resolve(this.getPartition(pid).readHotRows(syncGroups, model))),
     );
-    const merged = new Map<string, { key: RowKey; row: RowState }>();
-    for (const list of lists) {
-      for (const item of list) {
-        const k = `${item.key.model}\x1f${item.key.id}`;
-        const prev = merged.get(k);
-        if (!prev || item.row.updatedSeq >= prev.row.updatedSeq) {
-          merged.set(k, item);
-        }
-      }
-    }
-    return Array.from(merged.values());
+    // A moved row lives in two partitions (source tombstone + destination
+    // copy); merge both states instead of keeping only the newer one, so
+    // tombstones, sync-group moves, and per-field LWW all survive.
+    return mergeRowsByKey(lists);
   }
 
   /**
@@ -439,6 +474,14 @@ export class PartitionedWorkspaceSequencer {
       })),
     ];
 
+    // Lamport clock bump: ensure the destination partition's Put receives a strictly
+    // higher seq than the source partition's upcoming Delete tombstone so clients and
+    // multi-partition readers converge to the live row regardless of shard delivery order.
+    const srcHeadSeq = source.manifest?.headSeq ?? row.updatedSeq;
+    if (dest.ensureSeqFloor) {
+      await dest.ensureSeqFloor(srcHeadSeq + 1);
+    }
+
     const putBatch = await dest.commitBatch({
       userId: params.userId,
       syncGroups: params.syncGroups,
@@ -507,10 +550,14 @@ export class PartitionedWorkspaceSequencer {
 export class PartitionedEdgeSegmentReader {
   private readonly _r2: R2BucketLike;
   private _codec?: SegmentCodec;
+  private readonly _schemaVersion: number;
+  private readonly _migrations: MigrationRegistry;
 
-  constructor(r2: R2BucketLike, codec?: SegmentCodec) {
+  constructor(r2: R2BucketLike, codec?: SegmentCodec, options?: EdgeSegmentReaderOptions) {
     this._r2 = r2;
     this._codec = codec;
+    this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
+    this._migrations = toMigrationRegistry(options?.migrations);
   }
 
   private async getCodec(): Promise<SegmentCodec> {
@@ -535,6 +582,112 @@ export class PartitionedEdgeSegmentReader {
     return JSON.parse(await obj.text()) as WorkspaceManifest;
   }
 
+  /**
+   * Segment blobs of every partition plus their `partitionSeqs`, for the
+   * declarative engine.
+   *
+   * All partitions' blobs go into one `SegmentSnapshot`: `RowState::merge_from`
+   * is commutative, associative, and idempotent (max of `updated_seq`,
+   * `recreated_seq`, filtered `deleted_at`; `(seq, groups)` max for sync
+   * groups; `(seq, canonical bytes)` LWW per scalar; union for CRDT updates),
+   * so the cross-partition merge order (`min_seq`, which is not comparable
+   * across partitions) cannot change a row. Pruning and on-read migration run
+   * per partition against that partition's own manifest.
+   */
+  private async loadDeclarative(opts: PartitionedDeclarativeReadOptions): Promise<{
+    blobs: Uint8Array[];
+    hotRows: Array<{ key: RowKey; row: RowState }>;
+    headSeq: number;
+    partitionSeqs: PartitionCursorMap;
+  }> {
+    const target = Math.max(1, opts.targetSchemaVersion ?? this._schemaVersion);
+    const registry =
+      opts.migrations !== undefined ? toMigrationRegistry(opts.migrations) : this._migrations;
+    const partitionIds = Array.from(new Set(opts.partitionIds));
+    const perPartition = await Promise.all(
+      partitionIds.map(async (pid) => {
+        const manifest = await this.readManifest(opts.workspaceId, pid);
+        const prefix = this.partitionPrefix(opts.workspaceId, pid);
+        const blobs = await loadDeclarativeSegmentBlobs({
+          r2: this._r2,
+          manifest,
+          segmentKey: (id) => `${prefix}/segments/${id}.sbseg`,
+          schema: opts.schema,
+          syncGroups: opts.syncGroups,
+          targetSchemaVersion: target,
+          migrations: registry,
+          getCodec: () => this.getCodec(),
+        });
+        return { pid, headSeq: manifest?.headSeq ?? 0, blobs };
+      }),
+    );
+
+    const blobs: Uint8Array[] = [];
+    const partitionSeqs: PartitionCursorMap = {};
+    let maxHeadSeq = 0;
+    for (const p of perPartition) {
+      blobs.push(...p.blobs);
+      partitionSeqs[p.pid] = p.headSeq;
+      if (p.headSeq > maxHeadSeq) maxHeadSeq = p.headSeq;
+    }
+    // Hot rows carry no partition id, so they only raise the combined `headSeq`;
+    // `partitionSeqs` stays at the flushed R2 heads (a safe delta cursor).
+    // Several partitions may report the same moved row: merge them into one.
+    const hotRows = mergeRowsByKey([opts.hotRows ?? []]);
+    return {
+      blobs,
+      hotRows,
+      headSeq: headSeqWithHotRows(maxHeadSeq, hotRows),
+      partitionSeqs,
+    };
+  }
+
+  /** Declarative `QuerySpec` across partitions + hot rows, sync groups enforced in Rust. */
+  async readDeclarativeQuery(
+    opts: PartitionedDeclarativeReadOptions,
+  ): Promise<QueryResult & { headSeq: number; partitionSeqs: PartitionCursorMap }> {
+    const { blobs, hotRows, headSeq, partitionSeqs } = await this.loadDeclarative(opts);
+    const result = await querySegmentsDeclarative(
+      opts.schema,
+      blobs,
+      hotRows,
+      opts.spec,
+      opts.syncGroups,
+    );
+    return { ...result, headSeq, partitionSeqs };
+  }
+
+  /** Grouped aggregate across partitions + hot rows, sync groups enforced in Rust. */
+  async readDeclarativeAggregate(
+    opts: PartitionedDeclarativeReadOptions,
+  ): Promise<AggregateResult & { headSeq: number; partitionSeqs: PartitionCursorMap }> {
+    const { blobs, hotRows, headSeq, partitionSeqs } = await this.loadDeclarative(opts);
+    const result = await aggregateSegmentsDeclarative(
+      opts.schema,
+      blobs,
+      hotRows,
+      opts.spec,
+      opts.syncGroups,
+    );
+    return { ...result, headSeq, partitionSeqs };
+  }
+
+  /** `EXPLAIN` / `EXPLAIN ANALYZE` across partitions + hot rows. */
+  async readDeclarativeExplain(
+    opts: PartitionedDeclarativeReadOptions & { analyze?: boolean },
+  ): Promise<ExplainReport & { headSeq: number; partitionSeqs: PartitionCursorMap }> {
+    const { blobs, hotRows, headSeq, partitionSeqs } = await this.loadDeclarative(opts);
+    const report = await explainSegmentsDeclarative(
+      opts.schema,
+      blobs,
+      hotRows,
+      opts.spec,
+      opts.syncGroups,
+      opts.analyze ?? false,
+    );
+    return { ...report, headSeq, partitionSeqs };
+  }
+
   async readBootstrap(
     workspaceId: string,
     partitionIds: string[],
@@ -551,10 +704,13 @@ export class PartitionedEdgeSegmentReader {
     const partitionSeqs: PartitionCursorMap = {};
     let maxHeadSeq = 0;
 
+    // Merge segments within each partition first (so a newer tombstone or sync-group
+    // removal shadows older segments inside that partition, while a tombstone on one
+    // partition never leaks across to shadow a live row on a different partition).
     const perPartition = await Promise.all(
       partitionIds.map(async (pid) => {
         const manifest = await this.readManifest(workspaceId, pid);
-        const rows: Array<{ key: RowKey; row: RowState }> = [];
+        const partMerged = new Map<string, { key: RowKey; row: RowState }>();
         if (manifest) {
           const ordered = [...manifest.segments].sort(
             (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
@@ -562,6 +718,7 @@ export class PartitionedEdgeSegmentReader {
           const prefix = this.partitionPrefix(workspaceId, pid);
           for (const seg of ordered) {
             if (
+              partMerged.size === 0 &&
               seg.syncGroups.length > 0 &&
               !seg.syncGroups.some((g) => allowed.has(g))
             ) {
@@ -571,44 +728,48 @@ export class PartitionedEdgeSegmentReader {
             if (!obj) continue;
             const bytes = new Uint8Array(await obj.arrayBuffer());
             for (const item of codec.readRows(bytes)) {
-              if (
-                item.row.syncGroups.length > 0 &&
-                !item.row.syncGroups.some((g) => allowed.has(g))
-              ) {
-                continue;
-              }
-              rows.push(item);
+              const k = `${item.key.model}\x1f${item.key.id}`;
+              const prev = partMerged.get(k);
+              const itemAllowed =
+                item.row.syncGroups.length === 0 ||
+                item.row.syncGroups.some((g) => allowed.has(g));
+              if (!prev && !itemAllowed) continue;
+              partMerged.set(
+                k,
+                prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item,
+              );
             }
           }
         }
-        return { pid, manifest, rows };
+        return { pid, manifest, partMerged };
       }),
     );
 
-    for (const { pid, manifest, rows } of perPartition) {
+    for (const { pid, manifest, partMerged } of perPartition) {
       const pHead = manifest?.headSeq ?? 0;
       partitionSeqs[pid] = pHead;
       if (pHead > maxHeadSeq) maxHeadSeq = pHead;
-      for (const item of rows) {
-        const k = `${item.key.model}\x1f${item.key.id}`;
+      for (const [k, item] of partMerged) {
         const prev = merged.get(k);
         merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
       }
     }
 
     for (const item of hotRows) {
-      if (
-        item.row.syncGroups.length > 0 &&
-        !item.row.syncGroups.some((g) => allowed.has(g))
-      ) {
-        continue;
-      }
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
+      const itemAllowed =
+        item.row.syncGroups.length === 0 ||
+        item.row.syncGroups.some((g) => allowed.has(g));
+      if (!prev && !itemAllowed) continue;
       merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
+    const rows = Array.from(merged.values()).filter(
+      (r) =>
+        !isRowDeleted(r.row) &&
+        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
+    );
     return { rows, headSeq: maxHeadSeq, partitionSeqs };
   }
 

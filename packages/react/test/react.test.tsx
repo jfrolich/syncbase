@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { Suspense } from "react";
+import { StrictMode, Suspense, act, memo, startTransition, useLayoutEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToReadableStream } from "react-dom/server";
 import {
   type CrdtFieldController,
@@ -7,23 +8,32 @@ import {
   InMemorySyncHub,
   MemoryLocalEngine,
   Model,
+  type PartialLoadRequest,
   type ReactiveCollection,
   SimpleTextCrdtCodec,
   type SimpleTextDoc,
   SyncedStore,
+  belongsTo,
   buildSchemaDescriptor,
   crdtField,
   field,
   hasMany,
   model,
 } from "@syncbase/client";
+import { SuspenseResource, runInTransition, signal } from "@syncbase/reactive";
 import {
   SyncbaseProvider,
-  observer,
   useCollection,
   useCrdt,
+  useModel,
   useQuery,
+  useReactive,
 } from "../src/index.tsx";
+
+@model({ name: "User", loadStrategy: "partial" })
+class User extends Model {
+  @field() accessor name = "";
+}
 
 @model({ name: "Team", loadStrategy: "instant" })
 class Team extends Model {
@@ -34,8 +44,16 @@ class Team extends Model {
 @model({ name: "Todo", loadStrategy: "partial" })
 class Todo extends Model {
   @field() accessor title = "";
+  @field() accessor done = false;
   @field({ indexed: true }) accessor teamId = "";
+  @field({ indexed: true }) accessor assigneeId = "";
+  @belongsTo(() => User, { foreignKey: "assigneeId", load: "lazy" })
+  accessor assignee!: User | undefined;
   @crdtField(SimpleTextCrdtCodec) accessor body!: CrdtFieldController<SimpleTextDoc>;
+
+  get displayLabel(): string {
+    return `${this.title} (${this.done ? "done" : "open"})`;
+  }
 }
 
 async function renderStreamToString(element: React.ReactElement): Promise<string> {
@@ -44,9 +62,9 @@ async function renderStreamToString(element: React.ReactElement): Promise<string
   return await new Response(stream).text();
 }
 
-describe("@syncbase/react with React 19 Suspense", () => {
-  test("observer() and useCollection() suspend while partial slice hydrates and resolve with data", async () => {
-    const schema = buildSchemaDescriptor([Team, Todo]);
+describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
+  test("plain components with useModel() and useCollection() suspend while partial slice hydrates and resolve with data", async () => {
+    const schema = buildSchemaDescriptor([User, Team, Todo]);
     const serverEngine = new MemoryLocalEngine(schema);
     await serverEngine.applyServerBatch({
       headSeq: 2,
@@ -88,18 +106,21 @@ describe("@syncbase/react with React 19 Suspense", () => {
     };
 
     const hub = new InMemorySyncHub(backend);
-    const store = new SyncedStore({ models: [Team, Todo], transport: hub.createTransport() });
+    const store = new SyncedStore({ models: [User, Team, Todo], transport: hub.createTransport() });
     await store.connect();
     const team = store.get(Team, "eng")!;
 
-    // 1. Linear/MobX-style observer() component reading `team.todos.items` directly.
-    const ObservedTodoList = observer(({ team: t }: { team: Team }) => (
-      <ul>
-        {t.todos.items.map((todo) => (
-          <li key={todo.id}>{todo.title}</li>
-        ))}
-      </ul>
-    ));
+    // 1. Plain component using `useModel` and reading `team.todos.items` directly (no observer()).
+    function TodoList({ teamId }: { teamId: string }) {
+      const t = useModel(Team, teamId)!;
+      return (
+        <ul>
+          {t.todos.items.map((todo) => (
+            <li key={todo.id}>{todo.title}</li>
+          ))}
+        </ul>
+      );
+    }
 
     // 2. Explicit hook-based component using `useCollection()` + `useQuery()`.
     function HookTodoCount({ team: t }: { team: Team }) {
@@ -115,7 +136,7 @@ describe("@syncbase/react with React 19 Suspense", () => {
     const html = await renderStreamToString(
       <SyncbaseProvider store={store}>
         <Suspense fallback={<span>Loading...</span>}>
-          <ObservedTodoList team={team} />
+          <TodoList teamId="eng" />
           <HookTodoCount team={team} />
         </Suspense>
       </SyncbaseProvider>,
@@ -127,7 +148,7 @@ describe("@syncbase/react with React 19 Suspense", () => {
   });
 
   test("useCrdt() renders live CRDT document text", async () => {
-    const store = new SyncedStore({ models: [Team, Todo] });
+    const store = new SyncedStore({ models: [User, Team, Todo] });
     const todo = store.create(Todo, { title: "Doc", teamId: "eng" }, { id: "d1" });
     await todo.save();
     todo.body.doc.append("c1", "Rich text works", 1);
@@ -144,4 +165,742 @@ describe("@syncbase/react with React 19 Suspense", () => {
     );
     expect(html).toContain("Rich text works");
   });
+
+  test("startTransition + Suspense holds previous UI without flashing fallback, even when remote deltas arrive mid-transition", async () => {
+    const dom = installMinimalDom();
+    try {
+      const schema = buildSchemaDescriptor([User, Team, Todo]);
+      const serverEngine = new MemoryLocalEngine(schema);
+      await serverEngine.applyServerBatch({
+        headSeq: 4,
+        rejected: [],
+        events: [
+          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: "eng", fields: { name: "Engineering" }, syncGroups: [] } },
+          { seq: 2, clientEventId: null, op: { op: "put", model: "Team", id: "design", fields: { name: "Design" }, syncGroups: [] } },
+          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: "t1", fields: { title: "Ship Suspense", teamId: "eng" }, syncGroups: [] } },
+          { seq: 4, clientEventId: null, op: { op: "put", model: "Todo", id: "t2", fields: { title: "Design Icons", teamId: "design" }, syncGroups: [] } },
+        ],
+      });
+
+      let releaseDesignFetch!: () => void;
+      const designFetchBlocked = new Promise<void>((r) => {
+        releaseDesignFetch = r;
+      });
+
+      const backend: InMemoryServerBackend = {
+        async submitMutations() {
+          return { events: [], rejected: [], headSeq: 4 };
+        },
+        async fetchBootstrap() {
+          return { rows: serverEngine.scanModel("Team"), headSeq: 4 };
+        },
+        async fetchPartial({ model: m, indexName, keyValue }) {
+          if (keyValue === "design") {
+            await designFetchBlocked;
+          }
+          return { rows: serverEngine.scanIndex(m, indexName, keyValue), firstSeq: 4 };
+        },
+        async fetchDelta() {
+          return { events: [], rejected: [], headSeq: 4 };
+        },
+      };
+
+      const hub = new InMemorySyncHub(backend);
+      const store = new SyncedStore({ models: [User, Team, Todo], transport: hub.createTransport() });
+      await store.connect();
+      // Pre-hydrate "eng" so initial mount renders immediately.
+      await store.get(Team, "eng")!.todos.load();
+
+      let fallbackCommits = 0;
+      function Fallback() {
+        useLayoutEffect(() => {
+          fallbackCommits++;
+        }, []);
+        return <span>FALLBACK</span>;
+      }
+
+      // Plain component — NO observer()!
+      let visibleTodoProxy: Todo | null = null;
+      function TeamTodos({ teamId }: { teamId: string }) {
+        const team = useModel(Team, teamId)!;
+        const items = team.todos.items;
+        if (teamId === "eng" && items[0]) visibleTodoProxy = items[0];
+        return (
+          <section>
+            <h1>{team.name}</h1>
+            <ul>
+              {items.map((t) => (
+                <li key={t.id}>{t.title}</li>
+              ))}
+            </ul>
+          </section>
+        );
+      }
+
+      let setSelectedTeam!: (id: string) => void;
+      function App() {
+        const [teamId, setTeamId] = useState("eng");
+        setSelectedTeam = setTeamId;
+        return (
+          <SyncbaseProvider store={store}>
+            <Suspense fallback={<Fallback />}>
+              <TeamTodos teamId={teamId} />
+            </Suspense>
+          </SyncbaseProvider>
+        );
+      }
+
+      const container = dom.document.createElement("div");
+      const root = createRoot(container as unknown as Element);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      expect(container.textContent).toContain("Engineering");
+      expect(container.textContent).toContain("Ship Suspense");
+      expect(fallbackCommits).toBe(0);
+
+      // Navigate to unhydrated "design" inside startTransition -> must keep "eng" visible!
+      await act(async () => {
+        startTransition(() => {
+          setSelectedTeam("design");
+        });
+      });
+      expect(container.textContent).toContain("Engineering");
+      expect(container.textContent).not.toContain("FALLBACK");
+      expect(fallbackCommits).toBe(0);
+
+      // Mutating a still-visible rendered snapshot proxy in an event handler while the
+      // transition is suspended MUST NOT falsely trigger the render-purity guard!
+      await act(async () => {
+        visibleTodoProxy!.title = "Ship Suspense (edited mid-transition)";
+        await visibleTodoProxy!.save();
+      });
+      expect(container.textContent).not.toContain("FALLBACK");
+      expect(fallbackCommits).toBe(0);
+
+      // Push a live remote WebSocket delta touching the SAME component while transition is in flight!
+      // With transition-priority useState + startTransition, the fallback MUST NOT mount or flash.
+      await act(async () => {
+        await store.applyServerBatch({
+          headSeq: 5,
+          rejected: [],
+          events: [
+            {
+              seq: 5,
+              clientEventId: null,
+              op: { op: "patch", model: "Todo", id: "t1", fields: { title: "Ship Suspense v2" } },
+            },
+          ],
+        });
+      });
+      expect(container.textContent).not.toContain("FALLBACK");
+      expect(fallbackCommits).toBe(0);
+
+      // Now resolve the "design" partial fetch -> transitions directly to Design without any fallback flash!
+      await act(async () => {
+        releaseDesignFetch();
+        await Promise.resolve();
+      });
+      expect(container.textContent).toContain("Design");
+      expect(container.textContent).toContain("Design Icons");
+      expect(fallbackCommits).toBe(0);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test("runInTransition signal updates hold Suspense fallback and StrictMode keeps subscriptions alive", async () => {
+    const dom = installMinimalDom();
+    try {
+      const schema = buildSchemaDescriptor([User, Team, Todo]);
+      const serverEngine = new MemoryLocalEngine(schema);
+      await serverEngine.applyServerBatch({
+        headSeq: 4,
+        rejected: [],
+        events: [
+          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: "eng", fields: { name: "Eng" }, syncGroups: [] } },
+          { seq: 2, clientEventId: null, op: { op: "put", model: "Team", id: "ops", fields: { name: "Ops" }, syncGroups: [] } },
+          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: "t1", fields: { title: "Eng Task", teamId: "eng" }, syncGroups: [] } },
+          { seq: 4, clientEventId: null, op: { op: "put", model: "Todo", id: "t2", fields: { title: "Ops Task", teamId: "ops" }, syncGroups: [] } },
+        ],
+      });
+
+      let releaseOps!: () => void;
+      const opsGate = new Promise<void>((r) => {
+        releaseOps = r;
+      });
+      const backend: InMemoryServerBackend = {
+        async submitMutations() {
+          return { events: [], rejected: [], headSeq: 4 };
+        },
+        async fetchBootstrap() {
+          return { rows: serverEngine.scanModel("Team"), headSeq: 4 };
+        },
+        async fetchPartial({ model: m, indexName, keyValue }) {
+          if (keyValue === "ops") await opsGate;
+          return { rows: serverEngine.scanIndex(m, indexName, keyValue), firstSeq: 4 };
+        },
+        async fetchDelta() {
+          return { events: [], rejected: [], headSeq: 4 };
+        },
+      };
+
+      const hub = new InMemorySyncHub(backend);
+      const store = new SyncedStore({ models: [User, Team, Todo], transport: hub.createTransport() });
+      await store.connect();
+      await store.get(Team, "eng")!.todos.load();
+
+      // Store-driven selection signal updated via runInTransition -> must NOT flash Suspense fallback!
+      const selectedTeam = signal("eng");
+      let fallbackCommits = 0;
+      function LoadingFallback() {
+        useLayoutEffect(() => {
+          fallbackCommits++;
+        }, []);
+        return <span>LOADING</span>;
+      }
+
+      function SignalDrivenView() {
+        const team = useQuery((s) => s.get(Team, selectedTeam.get())!);
+        const items = team.todos.items;
+        return <div>{`${team.name}:${items.map((i) => i.title).join(",")}`}</div>;
+      }
+
+      // Also verify SuspenseResource.preload() transitioning idle -> pending during render
+      // never triggers synchronous observer invalidations mid-render.
+      let resolveRes!: (v: string) => void;
+      const res = new SuspenseResource(() => new Promise<string>((r) => (resolveRes = r)));
+      let statusRenders = 0;
+      function StatusBadge() {
+        statusRenders++;
+        const status = useReactive(() => res.status);
+        return <span>{status}</span>;
+      }
+
+      const container = dom.document.createElement("div");
+      const root = createRoot(container as unknown as Element);
+
+      await act(async () => {
+        root.render(
+          <StrictMode>
+            <SyncbaseProvider store={store}>
+              <StatusBadge />
+              <Suspense fallback={<LoadingFallback />}>
+                <SignalDrivenView />
+              </Suspense>
+            </SyncbaseProvider>
+          </StrictMode>,
+        );
+      });
+      expect(container.textContent).toContain("Eng:Eng Task");
+      expect(fallbackCommits).toBe(0);
+
+      // Calling res.preload() (same path as read() during render) must not synchronously re-render StatusBadge.
+      const rendersBeforePreload = statusRenders;
+      res.preload();
+      expect(res.status).toBe("pending");
+      expect(statusRenders).toBe(rendersBeforePreload);
+
+      // Settling res notifies StatusBadge cleanly.
+      await act(async () => {
+        resolveRes("done");
+        await Promise.resolve();
+      });
+      expect(container.textContent).toContain("ready");
+
+      // Local urgent optimistic edit still updates immediately after StrictMode double-mount!
+      await act(async () => {
+        const t1 = store.get(Todo, "t1")!;
+        t1.title = "Eng Task Edited";
+        await t1.save();
+      });
+      expect(container.textContent).toContain("Eng:Eng Task Edited");
+
+      // Transition-priority signal navigation holds previous screen without flashing fallback.
+      await act(async () => {
+        runInTransition(() => selectedTeam.set("ops"));
+      });
+      expect(container.textContent).toContain("Eng:Eng Task Edited");
+      expect(container.textContent).not.toContain("LOADING");
+      expect(fallbackCommits).toBe(0);
+
+      // Even while a transition is suspended, mutating a visible model in an event handler succeeds!
+      await act(async () => {
+        const t1 = store.get(Todo, "t1")!;
+        t1.title = "Eng Task Edited 2";
+        await t1.save();
+      });
+
+      await act(async () => {
+        releaseOps();
+        await Promise.resolve();
+      });
+      expect(container.textContent).toContain("Ops:Ops Task");
+      expect(fallbackCommits).toBe(0);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test("tracking Proxy preserves React.memo structural sharing, tracks @belongsTo & custom getters, blocks render mutations, and allows direct mutations in handlers", async () => {
+    const dom = installMinimalDom();
+    try {
+      const store = new SyncedStore({ models: [User, Team, Todo] });
+      const alice = store.create(User, { name: "Alice" }, { id: "u1" });
+      const bob = store.create(User, { name: "Bob" }, { id: "u2" });
+      await alice.save();
+      await bob.save();
+
+      const team = store.create(Team, { name: "Core" }, { id: "core" });
+      await team.save();
+      const t1 = store.create(Todo, { title: "Alpha", done: false, teamId: "core", assigneeId: "u1" }, { id: "t1" });
+      const t2 = store.create(Todo, { title: "Beta", done: false, teamId: "core", assigneeId: "u2" }, { id: "t2" });
+      await t1.save();
+      await t2.save();
+
+      const rowRenders: Record<string, number> = { t1: 0, t2: 0 };
+      let capturedSnapshot: Todo | null = null;
+      let renderMutationError: unknown = null;
+      let attemptChildRenderMutation = false;
+
+      // Plain React.memo component — NO observer(), NO useRelation()!
+      const TodoRow = memo(function TodoRow({ todo }: { todo: Todo }) {
+        rowRenders[todo.id] = (rowRenders[todo.id] ?? 0) + 1;
+        if (todo.id === "t1") {
+          capturedSnapshot = todo;
+          if (attemptChildRenderMutation) {
+            try {
+              todo.title = "Illegal during render";
+            } catch (err) {
+              renderMutationError = err;
+            }
+          }
+        }
+        return (
+          <li>
+            {todo.displayLabel} — {todo.assignee?.name ?? "none"}
+          </li>
+        );
+      });
+
+      function TodoList() {
+        const items = useCollection(team.todos, { suspense: false });
+        return (
+          <ul>
+            {items.map((todo) => (
+              <TodoRow key={todo.id} todo={todo} />
+            ))}
+          </ul>
+        );
+      }
+
+      const container = dom.document.createElement("div");
+      const root = createRoot(container as unknown as Element);
+
+      attemptChildRenderMutation = true;
+      await act(async () => {
+        root.render(
+          <SyncbaseProvider store={store}>
+            <TodoList />
+          </SyncbaseProvider>,
+        );
+      });
+      attemptChildRenderMutation = false;
+
+      // Direct mutation DURING render MUST throw to keep render pure!
+      expect(renderMutationError).toBeInstanceOf(TypeError);
+      expect(String(renderMutationError)).toMatch(/Cannot mutate Syncbase model "Todo".*during render/);
+
+      expect(container.textContent).toContain("Alpha (open) — Alice");
+      expect(container.textContent).toContain("Beta (open) — Bob");
+      expect(rowRenders).toEqual({ t1: 1, t2: 1 });
+
+      // Direct mutation on t2 outside render re-renders ONLY t2 (t1 is skipped by React.memo ===)!
+      await act(async () => {
+        t2.title = "Beta v2";
+        t2.done = true;
+        await t2.save();
+      });
+      expect(container.textContent).toContain("Beta v2 (done) — Bob");
+      expect(rowRenders).toEqual({ t1: 1, t2: 2 });
+
+      // Mutating Alice's name (2 hops away via t1.assignee.name) MUST still re-render t1
+      // even though t1 was skipped by React.memo on the previous render!
+      await act(async () => {
+        alice.name = "Alicia";
+        await alice.save();
+      });
+      expect(container.textContent).toContain("Alpha (open) — Alicia");
+      expect(rowRenders).toEqual({ t1: 2, t2: 2 });
+
+      // Direct mutation on the rendered snapshot Proxy in an event handler works cleanly,
+      // reflects immediately on reads inside the same handler, and saves to the store!
+      await act(async () => {
+        capturedSnapshot!.title = "Alpha v2";
+        expect(capturedSnapshot!.title).toBe("Alpha v2");
+        expect(capturedSnapshot!.isDirty).toBe(true);
+        await capturedSnapshot!.save();
+      });
+      expect(container.textContent).toContain("Alpha v2 (open) — Alicia");
+      expect(rowRenders).toEqual({ t1: 3, t2: 2 });
+
+      // Direct mutation during a hook-calling component's own render also throws!
+      let ownRenderErr: unknown = null;
+      function ImpureComponent() {
+        const todo = useModel(Todo, "t1", { suspense: false })!;
+        try {
+          todo.title = "Impure";
+        } catch (err) {
+          ownRenderErr = err;
+        }
+        return <span>{todo.title}</span>;
+      }
+      await act(async () => {
+        root.render(
+          <SyncbaseProvider store={store}>
+            <ImpureComponent />
+          </SyncbaseProvider>,
+        );
+      });
+      expect(ownRenderErr).toBeInstanceOf(TypeError);
+      expect(String(ownRenderErr)).toMatch(/Cannot mutate Syncbase model "Todo".*during render/);
+      expect(container.textContent).toBe("Alpha v2");
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test("useModel(instance) isolates heavy child re-renders and useModel(Class, id) is O(1) per-row", async () => {
+    const dom = installMinimalDom();
+    try {
+      const store = new SyncedStore({ models: [User, Team, Todo] });
+      const team = store.create(Team, { name: "Core" }, { id: "core" });
+      await team.save();
+      const t1 = store.create(Todo, { title: "One", teamId: "core" }, { id: "t1" });
+      const t2 = store.create(Todo, { title: "Two", teamId: "core" }, { id: "t2" });
+      await t1.save();
+      await t2.save();
+
+      let listRenders = 0;
+      let t1ChildRenders = 0;
+      let t2ChildRenders = 0;
+      let singleRowRenders = 0;
+
+      const IsolatedRow = memo(function IsolatedRow({ todo }: { todo: Todo }) {
+        const liveTodo = useModel(todo);
+        if (liveTodo.id === "t1") t1ChildRenders++;
+        if (liveTodo.id === "t2") t2ChildRenders++;
+        return <li>{liveTodo.title}</li>;
+      });
+
+      function IsolatedList() {
+        listRenders++;
+        const items = useCollection(team.todos, { suspense: false });
+        // Parent ONLY reads `item.id` (immutable), never mutable fields!
+        return (
+          <ul>
+            {items.map((item) => (
+              <IsolatedRow key={item.id} todo={item} />
+            ))}
+          </ul>
+        );
+      }
+
+      function SingleTodoWatcher() {
+        singleRowRenders++;
+        const item = useModel(Todo, "t1", { suspense: false });
+        return <span>{item?.title}</span>;
+      }
+
+      const container = dom.document.createElement("div");
+      const root = createRoot(container as unknown as Element);
+
+      await act(async () => {
+        root.render(
+          <SyncbaseProvider store={store}>
+            <IsolatedList />
+            <SingleTodoWatcher />
+          </SyncbaseProvider>,
+        );
+      });
+
+      expect(listRenders).toBe(1);
+      expect(t1ChildRenders).toBe(1);
+      expect(t2ChildRenders).toBe(1);
+      expect(singleRowRenders).toBe(1);
+
+      // Mutating t2.title MUST NOT re-render IsolatedList, IsolatedRow(t1), or SingleTodoWatcher(t1)!
+      await act(async () => {
+        t2.title = "Two Updated";
+        await t2.save();
+      });
+
+      expect(container.textContent).toContain("Two Updated");
+      expect(listRenders).toBe(1);
+      expect(t1ChildRenders).toBe(1);
+      expect(t2ChildRenders).toBe(2);
+      expect(singleRowRenders).toBe(1);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  test("per-tick microtask batching collapses N sibling Suspense partial fetches into 1 fetchPartialBatch call", async () => {
+    const dom = installMinimalDom();
+    try {
+      const schema = buildSchemaDescriptor([User, Team, Todo]);
+      const serverEngine = new MemoryLocalEngine(schema);
+      await serverEngine.applyServerBatch({
+        headSeq: 7,
+        rejected: [],
+        events: [
+          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: "eng", fields: { name: "Engineering" }, syncGroups: [] } },
+          { seq: 2, clientEventId: null, op: { op: "put", model: "User", id: "u1", fields: { name: "Alice" }, syncGroups: [] } },
+          { seq: 3, clientEventId: null, op: { op: "put", model: "User", id: "u2", fields: { name: "Bob" }, syncGroups: [] } },
+          { seq: 4, clientEventId: null, op: { op: "put", model: "User", id: "u3", fields: { name: "Carol" }, syncGroups: [] } },
+          { seq: 5, clientEventId: null, op: { op: "put", model: "Todo", id: "t1", fields: { title: "A", teamId: "eng", assigneeId: "u1" }, syncGroups: [] } },
+          { seq: 6, clientEventId: null, op: { op: "put", model: "Todo", id: "t2", fields: { title: "B", teamId: "eng", assigneeId: "u2" }, syncGroups: [] } },
+          { seq: 7, clientEventId: null, op: { op: "put", model: "Todo", id: "t3", fields: { title: "C", teamId: "eng", assigneeId: "u3" }, syncGroups: [] } },
+        ],
+      });
+
+      let singleCalls = 0;
+      const batchCalls: PartialLoadRequest[][] = [];
+
+      const backend: InMemoryServerBackend = {
+        async submitMutations() {
+          return { events: [], rejected: [], headSeq: 7 };
+        },
+        async fetchBootstrap() {
+          return { rows: serverEngine.scanModel("Team"), headSeq: 7 };
+        },
+        async fetchPartial({ model: m, indexName, keyValue }) {
+          singleCalls++;
+          return { rows: serverEngine.scanIndex(m, indexName, keyValue), firstSeq: 7 };
+        },
+        async fetchPartialBatch(requests) {
+          batchCalls.push(requests);
+          return requests.map((r) => ({
+            rows: serverEngine.scanIndex(r.model, r.indexName, r.keyValue),
+            firstSeq: 7,
+          }));
+        },
+        async fetchDelta() {
+          return { events: [], rejected: [], headSeq: 7 };
+        },
+      };
+
+      const hub = new InMemorySyncHub(backend);
+      const store = new SyncedStore({ models: [User, Team, Todo], transport: hub.createTransport() });
+      await store.connect();
+      // Pre-load the team's todos (1 single call); Users u1, u2, u3 are NOT loaded yet!
+      await store.get(Team, "eng")!.todos.load();
+      expect(singleCalls).toBe(1);
+      expect(batchCalls.length).toBe(0);
+
+      // Each sibling row suspends inside its own Suspense boundary while reading lazy `todo.assignee`!
+      function AssigneeLabel({ todo }: { todo: Todo }) {
+        return <span>{`${todo.title}:${todo.assignee?.name ?? "?"}`}</span>;
+      }
+
+      function Board() {
+        const team = useModel(Team, "eng")!;
+        const todos = useCollection(team.todos);
+        return (
+          <div>
+            {todos.map((t) => (
+              <Suspense key={t.id} fallback={<span>…</span>}>
+                <AssigneeLabel todo={t} />
+              </Suspense>
+            ))}
+          </div>
+        );
+      }
+
+      const container = dom.document.createElement("div");
+      const root = createRoot(container as unknown as Element);
+
+      await act(async () => {
+        root.render(
+          <SyncbaseProvider store={store}>
+            <Board />
+          </SyncbaseProvider>,
+        );
+      });
+
+      expect(container.textContent).toContain("A:Alice");
+      expect(container.textContent).toContain("B:Bob");
+      expect(container.textContent).toContain("C:Carol");
+      // All 3 sibling lazy `@belongsTo` fetches collapsed into ONE batched RPC!
+      expect(singleCalls).toBe(1);
+      expect(batchCalls.length).toBe(1);
+      expect(batchCalls[0]!.map((r) => `${r.model}:${r.keyValue}`).sort()).toEqual([
+        "User:u1",
+        "User:u2",
+        "User:u3",
+      ]);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      dom.cleanup();
+    }
+  });
 });
+
+/** Minimal in-process DOM shim sufficient for real `react-dom/client` `createRoot` + `act` tests. */
+function installMinimalDom() {
+  class NodeMock {
+    nodeType: number;
+    nodeName: string;
+    childNodes: NodeMock[] = [];
+    parentNode: NodeMock | null = null;
+    ownerDocument: DocMock;
+    constructor(type: number, name: string, doc: DocMock) {
+      this.nodeType = type;
+      this.nodeName = name;
+      this.ownerDocument = doc;
+    }
+    get firstChild(): NodeMock | null {
+      return this.childNodes[0] ?? null;
+    }
+    get nextSibling(): NodeMock | null {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return this.parentNode.childNodes[i + 1] ?? null;
+    }
+    appendChild(c: NodeMock) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    insertBefore(c: NodeMock, ref: NodeMock | null) {
+      if (!ref) return this.appendChild(c);
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      const i = this.childNodes.indexOf(ref);
+      this.childNodes.splice(i, 0, c);
+      return c;
+    }
+    removeChild(c: NodeMock) {
+      const i = this.childNodes.indexOf(c);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    }
+    get textContent(): string {
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v: string) {
+      this.childNodes = [];
+      if (v) this.appendChild(this.ownerDocument.createTextNode(String(v)));
+    }
+  }
+  class TextMock extends NodeMock {
+    nodeValue: string;
+    constructor(text: string, doc: DocMock) {
+      super(3, "#text", doc);
+      this.nodeValue = String(text);
+    }
+    override get textContent() {
+      return this.nodeValue;
+    }
+    override set textContent(v: string) {
+      this.nodeValue = String(v);
+    }
+  }
+  class ElemMock extends NodeMock {
+    tagName: string;
+    style: Record<string, string> = {};
+    attributes = new Map<string, string>();
+    constructor(tag: string, doc: DocMock) {
+      super(1, tag.toUpperCase(), doc);
+      this.tagName = tag.toUpperCase();
+    }
+    setAttribute(k: string, v: string) {
+      this.attributes.set(k, String(v));
+    }
+    removeAttribute(k: string) {
+      this.attributes.delete(k);
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    get namespaceURI() {
+      return "http://www.w3.org/1999/xhtml";
+    }
+  }
+  interface DocMock {
+    nodeType: number;
+    documentElement: ElemMock;
+    body: ElemMock;
+    activeElement: null;
+    defaultView: typeof globalThis;
+    createElement(tag: string): ElemMock;
+    createTextNode(t: string): TextMock;
+    createComment(t: string): NodeMock;
+    addEventListener(): void;
+    removeEventListener(): void;
+  }
+
+  const doc: DocMock = {
+    nodeType: 9,
+    documentElement: null as unknown as ElemMock,
+    body: null as unknown as ElemMock,
+    activeElement: null,
+    defaultView: globalThis,
+    createElement(tag: string) {
+      return new ElemMock(tag, doc);
+    },
+    createTextNode(t: string) {
+      return new TextMock(t, doc);
+    },
+    createComment() {
+      return new NodeMock(8, "#comment", doc);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement = new ElemMock("html", doc);
+  doc.body = new ElemMock("body", doc);
+
+  const g = globalThis as Record<string, unknown>;
+  const prev = {
+    window: g.window,
+    document: g.document,
+    HTMLIFrameElement: g.HTMLIFrameElement,
+    IS_REACT_ACT_ENVIRONMENT: g.IS_REACT_ACT_ENVIRONMENT,
+  };
+  g.window = globalThis;
+  g.document = doc;
+  g.HTMLIFrameElement = class {};
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+
+  return {
+    document: doc,
+    cleanup() {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete g[k];
+        else g[k] = v;
+      }
+    },
+  };
+}

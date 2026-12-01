@@ -54,6 +54,11 @@ export class CrdtFieldController<TDoc = unknown> {
     return this._version.get();
   }
 
+  /** Internal version signal used by React tracking proxies & `Model._hydrateFromRow`. */
+  get _versionSignal(): Signal<number> {
+    return this._version;
+  }
+
   peekDoc(): TDoc {
     return this._doc;
   }

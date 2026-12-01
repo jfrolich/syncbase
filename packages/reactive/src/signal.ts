@@ -1,6 +1,7 @@
 import {
   type DependencyObserver,
   type DependencySource,
+  type UpdatePriority,
   batch,
   getCurrentTracker,
   notifyObserver,
@@ -74,6 +75,19 @@ export class Signal<T> implements DependencySource {
     this.notify();
   }
 
+  /**
+   * Update value & version without notifying observers (used for render-phase
+   * internal transitions like `SuspenseResource.preload()` moving `idle -> pending`).
+   */
+  setSilent(nextValue: T): boolean {
+    if (this._equals(this._value, nextValue)) {
+      return false;
+    }
+    this._value = nextValue;
+    this._version++;
+    return true;
+  }
+
   addObserver(observer: DependencyObserver): void {
     const wasEmpty = this._observers.size === 0;
     this._observers.add(observer);
@@ -135,11 +149,17 @@ export class Computed<T> implements DependencySource, DependencyObserver {
   private _deps = new Set<DependencySource>();
   /** Only meaningful when `_status` is `stale` or `fresh`. */
   private _value!: T;
+  private _version = 0;
   private _status: ComputedStatus = "empty";
+  private _stalePriority: UpdatePriority | null = null;
 
   constructor(fn: () => T, equals: (a: T, b: T) => boolean = Object.is) {
     this._fn = fn;
     this._equals = equals;
+  }
+
+  get version(): number {
+    return this._version;
   }
 
   get status(): ComputedStatus {
@@ -147,12 +167,12 @@ export class Computed<T> implements DependencySource, DependencyObserver {
   }
 
   get(): T {
+    if (this._status !== "fresh") {
+      this.recompute();
+    }
     const tracker = getCurrentTracker();
     if (tracker) {
       tracker.recordDependency(this);
-    }
-    if (this._status !== "fresh") {
-      this.recompute();
     }
     return this._value;
   }
@@ -186,14 +206,29 @@ export class Computed<T> implements DependencySource, DependencyObserver {
     source.addObserver(this);
   }
 
-  onDependencyChanged(): void {
-    if (this._status !== "fresh") {
+  onDependencyChanged(priority: UpdatePriority = "urgent"): void {
+    if (this._status === "fresh") {
+      this._status = "stale";
+      this._stalePriority = priority;
+      this._version++;
+      const snapshot = Array.from(this._observers);
+      for (const obs of snapshot) {
+        notifyObserver(obs, priority);
+      }
       return;
     }
-    this._status = "stale";
-    const snapshot = Array.from(this._observers);
-    for (const obs of snapshot) {
-      notifyObserver(obs);
+    // If already stale from a "transition" write within the same batch, upgrade
+    // downstream queued notifications to "urgent" when an urgent write arrives.
+    if (
+      this._status === "stale" &&
+      priority === "urgent" &&
+      this._stalePriority !== "urgent"
+    ) {
+      this._stalePriority = "urgent";
+      const snapshot = Array.from(this._observers);
+      for (const obs of snapshot) {
+        notifyObserver(obs, "urgent");
+      }
     }
   }
 
@@ -241,9 +276,13 @@ export class Computed<T> implements DependencySource, DependencyObserver {
     }
 
     if (prevStatus === "empty" || !this._equals(this._value, nextValue)) {
+      if (prevStatus !== "empty") {
+        this._version++;
+      }
       this._value = nextValue;
     }
     this._status = this._observers.size === 0 ? "stale" : "fresh";
+    this._stalePriority = null;
   }
 
   private clearDeps(): void {
@@ -262,7 +301,7 @@ export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): Comp
 
 /**
  * One-shot tracking reaction designed for both `autorun()` and React's
- * `useSyncExternalStore` / `observer()` integration.
+ * React 19 concurrent hooks integration.
  *
  * Calling `track(fn)` records all reactive reads during `fn`. When any tracked
  * source later mutates, `onInvalidate()` fires once. If `fn` throws a React
@@ -285,13 +324,13 @@ export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): Comp
 export type ReactionStatus = "listening" | "invalidated" | "disposed";
 
 export class Reaction implements DependencyObserver {
-  private readonly _onInvalidate: () => void;
+  private readonly _onInvalidate: (priority: UpdatePriority) => void;
   private _deps = new Set<DependencySource>();
   /** Deps recorded by the `track()` call currently running, if any. */
   private _nextDeps: Set<DependencySource> | null = null;
   private _status: ReactionStatus = "listening";
 
-  constructor(onInvalidate: () => void) {
+  constructor(onInvalidate: (priority: UpdatePriority) => void) {
     this._onInvalidate = onInvalidate;
   }
 
@@ -341,18 +380,77 @@ export class Reaction implements DependencyObserver {
     }
   }
 
+  /**
+   * Pure render-phase dependency capture for React concurrent rendering:
+   * executes `fn` and snapshots every read `DependencySource` + its `version`
+   * WITHOUT mutating active subscriptions or firing `onWatched`/`onUnwatched`.
+   *
+   * Call `commitDeps(deps)` in `useLayoutEffect` once React commits the render.
+   */
+  capture<T>(fn: () => T): { result: T; deps: Map<DependencySource, number> } {
+    const deps = new Map<DependencySource, number>();
+    const collector: DependencyObserver = {
+      recordDependency(source: DependencySource) {
+        deps.set(source, source.version);
+      },
+      onDependencyChanged() {},
+    };
+    pushTracker(collector);
+    try {
+      const result = fn();
+      return { result, deps };
+    } finally {
+      popTracker();
+    }
+  }
+
+  /**
+   * Commit dependencies previously captured during render.
+   *
+   * Subscribes newly added deps, unsubscribes stale deps, resets status to `"listening"`,
+   * and returns `true` if any captured dep changed version between render and commit.
+   */
+  commitDeps(captured: ReadonlyMap<DependencySource, number>): boolean {
+    if (this._status === "disposed") {
+      return false;
+    }
+    const prevDeps = this._deps;
+    const nextDeps = new Set<DependencySource>();
+    this._status = "listening";
+
+    for (const dep of captured.keys()) {
+      nextDeps.add(dep);
+      if (!prevDeps.has(dep)) {
+        dep.addObserver(this);
+      }
+    }
+    for (const dep of prevDeps) {
+      if (!nextDeps.has(dep)) {
+        dep.removeObserver(this);
+      }
+    }
+    this._deps = nextDeps;
+
+    for (const [dep, capturedVersion] of captured) {
+      if (dep.version !== capturedVersion) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   recordDependency(source: DependencySource): void {
     if (this._nextDeps) {
       this._nextDeps.add(source);
     }
   }
 
-  onDependencyChanged(): void {
+  onDependencyChanged(priority: UpdatePriority = "urgent"): void {
     if (this._status !== "listening") {
       return;
     }
     this._status = "invalidated";
-    this._onInvalidate();
+    this._onInvalidate(priority);
   }
 
   dispose(): void {

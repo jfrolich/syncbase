@@ -7,16 +7,24 @@
  * and Rust bindings.
  */
 
+import { type CommandDefinition, type ModelClass, getModelMeta } from "@syncbase/client";
+
 export type ScalarKind = "string" | "int" | "float" | "bool" | "json" | "enum" | "ref";
 
 export type BuiltinCrdtKind = "yjs" | "fractional_order" | "pn_counter" | "lww_set";
 
 export type LoadStrategy = "instant" | "partial";
 
+export interface IndexIR {
+  name: string;
+  fields: string[];
+}
+
 export interface FieldDef {
   readonly kind: ScalarKind;
   readonly indexed: boolean;
   readonly optional: boolean;
+  readonly fullText?: boolean;
   readonly defaultValue?: string | number | boolean | null;
   readonly enumValues?: readonly string[];
   readonly refModel?: string;
@@ -36,6 +44,7 @@ export interface ModelDef {
   readonly loadStrategy: LoadStrategy;
   readonly syncGroups: readonly string[];
   readonly fields: Record<string, FieldBuilder<any> | FieldDef>;
+  readonly indexes?: readonly IndexIR[];
   readonly hasMany?: Record<string, HasManyDef>;
   readonly crdt?: Record<string, CrdtDef>;
 }
@@ -94,6 +103,11 @@ export class FieldBuilder<T extends ScalarKind = ScalarKind> {
     return this;
   }
 
+  fullText(): this {
+    this._def = { ...this._def, fullText: true };
+    return this;
+  }
+
   optional(): this {
     this._def = { ...this._def, optional: true };
     return this;
@@ -137,12 +151,14 @@ export const m = {
     loadStrategy?: LoadStrategy;
     syncGroups?: readonly string[];
     fields: Record<string, FieldBuilder<any> | FieldDef>;
+    indexes?: readonly IndexIR[];
     hasMany?: Record<string, HasManyDef>;
     crdt?: Record<string, CrdtDef>;
   }): ModelDef => ({
     loadStrategy: def.loadStrategy ?? "instant",
     syncGroups: def.syncGroups ?? [],
     fields: def.fields,
+    indexes: def.indexes,
     hasMany: def.hasMany,
     crdt: def.crdt,
   }),
@@ -257,6 +273,7 @@ export interface FieldIR {
   kind: ScalarKind;
   indexed: boolean;
   optional: boolean;
+  fullText?: boolean;
   defaultValue?: string | number | boolean | null;
   enumValues?: string[];
   refModel?: string;
@@ -279,6 +296,7 @@ export interface ModelIR {
   loadStrategy: LoadStrategy;
   syncGroups: string[];
   fields: FieldIR[];
+  indexes?: IndexIR[];
   crdtFields: CrdtFieldIR[];
   hasMany: HasManyIR[];
 }
@@ -307,6 +325,7 @@ function unwrapField(name: string, raw: FieldBuilder<any> | FieldDef): FieldIR {
     kind: d.kind,
     indexed: d.indexed,
     optional: d.optional,
+    ...(d.fullText ? { fullText: true } : {}),
     ...(d.defaultValue !== undefined ? { defaultValue: d.defaultValue } : {}),
     ...(d.enumValues ? { enumValues: [...d.enumValues] } : {}),
     ...(d.refModel ? { refModel: d.refModel } : {}),
@@ -381,11 +400,26 @@ export function compileSchemaToIR(def: SchemaDefinition): SchemaIR {
       load: rel.load ?? "partial",
     }));
 
+    const indexes: IndexIR[] = (mDef.indexes ?? []).map((idx) => {
+      if (idx.fields.length === 0) {
+        throw new Error(`Composite index '${modelName}.${idx.name}' must include at least one field`);
+      }
+      for (const fn of idx.fields) {
+        if (!fieldMap.has(fn)) {
+          throw new Error(
+            `Composite index '${modelName}.${idx.name}' references unknown field '${fn}'`,
+          );
+        }
+      }
+      return { name: idx.name, fields: [...idx.fields] };
+    });
+
     models.push({
       name: modelName,
       loadStrategy: mDef.loadStrategy,
       syncGroups: [...mDef.syncGroups],
       fields,
+      ...(indexes.length > 0 ? { indexes } : {}),
       crdtFields,
       hasMany,
     });
@@ -500,7 +534,15 @@ export interface SchemaDiffResult {
 
 /**
  * Compare two `SchemaIR` snapshots to catch accidental breaking changes in CI
- * or during `syncbase codegen` unless `schemaVersion` was bumped.
+ * or during `syncbase codegen` / `syncbase diff` unless `schemaVersion` was bumped.
+ *
+ * Catches:
+ * - Removed models, fields, CRDT fields, or relations
+ * - Field type changes or CRDT codec changes
+ * - Removed enum values
+ * - Dropped field indexes, dropped/modified composite indexes, or dropped full-text indexes
+ * - Changed `syncGroups` routing templates
+ * - Narrowing an optional field to required
  */
 export function diffSchemaIR(prev: SchemaIR, next: SchemaIR): SchemaDiffResult {
   const breaking: string[] = [];
@@ -514,21 +556,103 @@ export function diffSchemaIR(prev: SchemaIR, next: SchemaIR): SchemaDiffResult {
       breaking.push(`Removed model '${pm.name}'`);
       continue;
     }
+
+    // Check syncGroups routing templates
+    const prevGroups = [...pm.syncGroups].sort();
+    const nextGroups = [...nm.syncGroups].sort();
+    if (
+      prevGroups.length !== nextGroups.length ||
+      prevGroups.some((g, i) => g !== nextGroups[i])
+    ) {
+      breaking.push(
+        `Changed syncGroups templates on '${pm.name}': [${prevGroups.join(", ")}] -> [${nextGroups.join(", ")}]`,
+      );
+    }
+
+    // Check fields, enum values, indexes, fullText, optionality
     const nextFields = new Map(nm.fields.map((x) => [x.name, x]));
     for (const pf of pm.fields) {
       const nf = nextFields.get(pf.name);
       if (!nf) {
         breaking.push(`Removed field '${pm.name}.${pf.name}'`);
-      } else if (nf.kind !== pf.kind) {
+        continue;
+      }
+      if (nf.kind !== pf.kind) {
         breaking.push(`Changed type of '${pm.name}.${pf.name}' from '${pf.kind}' to '${nf.kind}'`);
       }
+      if (pf.optional && !nf.optional) {
+        breaking.push(`Made optional field '${pm.name}.${pf.name}' required`);
+      }
+      if (pf.indexed && !nf.indexed) {
+        breaking.push(`Dropped index on '${pm.name}.${pf.name}'`);
+      } else if (!pf.indexed && nf.indexed) {
+        additive.push(`Added index on '${pm.name}.${pf.name}'`);
+      }
+      if (pf.fullText && !nf.fullText) {
+        breaking.push(`Dropped full-text index on '${pm.name}.${pf.name}'`);
+      } else if (!pf.fullText && nf.fullText) {
+        additive.push(`Added full-text index on '${pm.name}.${pf.name}'`);
+      }
+      if (pf.enumValues && pf.enumValues.length > 0) {
+        const nextEnums = new Set(nf.enumValues ?? []);
+        const removed = pf.enumValues.filter((v) => !nextEnums.has(v));
+        if (removed.length > 0) {
+          breaking.push(
+            `Removed enum value(s) [${removed.join(", ")}] from '${pm.name}.${pf.name}'`,
+          );
+        }
+        const prevEnums = new Set(pf.enumValues);
+        const added = (nf.enumValues ?? []).filter((v) => !prevEnums.has(v));
+        if (added.length > 0) {
+          additive.push(`Added enum value(s) [${added.join(", ")}] to '${pm.name}.${pf.name}'`);
+        }
+      }
     }
+
+    // Check composite indexes
+    const prevIdxMap = new Map((pm.indexes ?? []).map((i) => [i.name, i]));
+    const nextIdxMap = new Map((nm.indexes ?? []).map((i) => [i.name, i]));
+    for (const [idxName, pIdx] of prevIdxMap) {
+      const nIdx = nextIdxMap.get(idxName);
+      if (!nIdx) {
+        breaking.push(`Dropped composite index '${pm.name}.${idxName}'`);
+      } else if (
+        pIdx.fields.length !== nIdx.fields.length ||
+        pIdx.fields.some((f, i) => f !== nIdx.fields[i])
+      ) {
+        breaking.push(
+          `Changed composite index '${pm.name}.${idxName}' fields [${pIdx.fields.join(", ")}] -> [${nIdx.fields.join(", ")}]`,
+        );
+      }
+    }
+    for (const [idxName] of nextIdxMap) {
+      if (!prevIdxMap.has(idxName)) {
+        additive.push(`Added composite index '${pm.name}.${idxName}'`);
+      }
+    }
+
+    // Check CRDT fields
     const nextCrdts = new Map(nm.crdtFields.map((x) => [x.name, x]));
     for (const pc of pm.crdtFields) {
       const nc = nextCrdts.get(pc.name);
       if (!nc) breaking.push(`Removed CRDT field '${pm.name}.${pc.name}'`);
       else if (nc.codec !== pc.codec) {
-        breaking.push(`Changed CRDT codec of '${pm.name}.${pc.name}' from '${pc.codec}' to '${nc.codec}'`);
+        breaking.push(
+          `Changed CRDT codec of '${pm.name}.${pc.name}' from '${pc.codec}' to '${nc.codec}'`,
+        );
+      }
+    }
+
+    // Check hasMany relations
+    const nextRels = new Map(nm.hasMany.map((r) => [r.name, r]));
+    for (const pr of pm.hasMany) {
+      const nr = nextRels.get(pr.name);
+      if (!nr) {
+        breaking.push(`Removed relation '${pm.name}.${pr.name}'`);
+      } else if (nr.target !== pr.target || nr.foreignKey !== pr.foreignKey) {
+        breaking.push(
+          `Changed relation '${pm.name}.${pr.name}' from ${pr.target}.${pr.foreignKey} to ${nr.target}.${nr.foreignKey}`,
+        );
       }
     }
   }
@@ -543,10 +667,142 @@ export function diffSchemaIR(prev: SchemaIR, next: SchemaIR): SchemaDiffResult {
     for (const nf of nm.fields) {
       if (!prevFields.has(nf.name)) additive.push(`Added field '${nm.name}.${nf.name}'`);
     }
+    const prevCrdts = new Set(pm.crdtFields.map((x) => x.name));
+    for (const nc of nm.crdtFields) {
+      if (!prevCrdts.has(nc.name)) additive.push(`Added CRDT field '${nm.name}.${nc.name}'`);
+    }
   }
 
   const compatible = breaking.length === 0 || next.schemaVersion > prev.schemaVersion;
   return { compatible, breaking, additive };
+}
+
+export interface ExtractModelsOptions {
+  version?: number;
+  minClientVersion?: number;
+  commands?: readonly CommandDefinition<any>[];
+  migrations?: readonly MigrationIR[];
+}
+
+function normalizeCodecName(name: string): BuiltinCrdtKind {
+  const clean = name.toLowerCase().replace(/-/g, "_");
+  if (clean === "pn_counter") return "pn_counter";
+  if (clean === "lww_set") return "lww_set";
+  if (clean === "fractional_order") return "fractional_order";
+  return "yjs";
+}
+
+/**
+ * Extract a canonical `SchemaIR` directly from decorated TypeScript `@model`
+ * classes (`@field`, `@belongsTo`, `@hasMany`, `@crdtField`) for TS-only apps
+ * that want `diffSchemaIR`, CI schema checks, or cross-platform codegen without
+ * duplicating a `defineSchema(...)` block.
+ */
+export function extractSchemaIRFromModels(
+  models: readonly ModelClass[],
+  options: ExtractModelsOptions = {},
+): SchemaIR {
+  const version = options.version ?? 1;
+  const minClientVersion = options.minClientVersion ?? 1;
+  const modelIRs: ModelIR[] = [];
+
+  for (const ctor of models) {
+    const meta = getModelMeta(ctor);
+    const fields: FieldIR[] = [];
+    const seen = new Set<string>();
+
+    for (const fMeta of meta.fields.values()) {
+      seen.add(fMeta.name);
+      const kind: ScalarKind = fMeta.enumValues?.length
+        ? "enum"
+        : fMeta.type === "number"
+          ? "float"
+          : fMeta.type === "boolean"
+            ? "bool"
+            : fMeta.type === "json"
+              ? "json"
+              : "string";
+      fields.push({
+        name: fMeta.name,
+        kind,
+        indexed: fMeta.indexed,
+        optional: fMeta.optional,
+        ...(fMeta.fullText ? { fullText: true } : {}),
+        ...(fMeta.enumValues?.length ? { enumValues: [...fMeta.enumValues] } : {}),
+      });
+    }
+
+    for (const rel of meta.belongsTo.values()) {
+      const targetName = getModelMeta(rel.target()).name;
+      if (!seen.has(rel.foreignKey)) {
+        seen.add(rel.foreignKey);
+        fields.push({
+          name: rel.foreignKey,
+          kind: "ref",
+          indexed: rel.indexed,
+          optional: false,
+          refModel: targetName,
+        });
+      }
+    }
+
+    const crdtFields: CrdtFieldIR[] = Array.from(meta.crdtFields.values()).map((c) => ({
+      name: c.property,
+      codec: normalizeCodecName(c.codec.name),
+    }));
+
+    const hasMany: HasManyIR[] = Array.from(meta.hasMany.values()).map((rel) => ({
+      name: rel.property,
+      target: getModelMeta(rel.target()).name,
+      foreignKey: rel.foreignKey,
+      load: rel.load === "instant" ? "instant" : "partial",
+    }));
+
+    const indexes: IndexIR[] = meta.indexes.map((i) => ({ name: i.name, fields: [...i.fields] }));
+
+    modelIRs.push({
+      name: meta.name,
+      loadStrategy: meta.loadStrategy === "instant" ? "instant" : "partial",
+      syncGroups: [...meta.syncGroupTemplates],
+      fields,
+      ...(indexes.length > 0 ? { indexes } : {}),
+      crdtFields,
+      hasMany,
+    });
+  }
+
+  const commands: CommandIR[] = (options.commands ?? []).map((c) => ({
+    name: c.name,
+    model: c.model,
+    payload: [],
+    op: { kind: "serverOnly" },
+  }));
+
+  const migrations: MigrationIR[] = (options.migrations ?? []).map((mig) => ({
+    fromVersion: mig.fromVersion,
+    toVersion: mig.toVersion,
+    steps: mig.steps.map((s) =>
+      s.kind === "recomputeSyncGroups" ? { ...s, templates: [...s.templates] } : { ...s },
+    ),
+  }));
+
+  const canonical = JSON.stringify({
+    version,
+    minClientVersion,
+    models: modelIRs,
+    commands,
+    migrations,
+  });
+
+  return {
+    irVersion: 1,
+    schemaVersion: version,
+    minClientVersion,
+    schemaHash: fnv1aHex(canonical),
+    models: modelIRs,
+    commands,
+    migrations,
+  };
 }
 
 /**
@@ -564,6 +820,8 @@ export function schemaIRToDescriptor(ir: SchemaIR): {
         fieldType: "string" | "number" | "boolean" | "bytes" | "json" | "crdt";
         indexed: boolean;
         lazy: boolean;
+        fullText?: boolean;
+        crdtCodec?: string;
       }>;
       indexes: Array<{ name: string; fields: string[] }>;
       allowedSyncGroupPrefixes: string[];
@@ -577,6 +835,8 @@ export function schemaIRToDescriptor(ir: SchemaIR): {
       fieldType: "string" | "number" | "boolean" | "bytes" | "json" | "crdt";
       indexed: boolean;
       lazy: boolean;
+      fullText?: boolean;
+      crdtCodec?: string;
     }> = model.fields.map((fld) => ({
       name: fld.name,
       fieldType:
@@ -589,6 +849,7 @@ export function schemaIRToDescriptor(ir: SchemaIR): {
               : ("string" as const),
       indexed: fld.indexed,
       lazy: false,
+      ...(fld.fullText ? { fullText: true } : {}),
     }));
     for (const c of model.crdtFields) {
       fields.push({
@@ -596,13 +857,14 @@ export function schemaIRToDescriptor(ir: SchemaIR): {
         fieldType: "crdt" as const,
         indexed: false,
         lazy: true,
+        crdtCodec: c.codec === "yjs" ? "yrs" : c.codec,
       });
     }
     models[model.name] = {
       name: model.name,
       loadStrategy: model.loadStrategy,
       fields,
-      indexes: [],
+      indexes: (model.indexes ?? []).map((i) => ({ name: i.name, fields: [...i.fields] })),
       allowedSyncGroupPrefixes: [],
     };
   }

@@ -1,0 +1,17 @@
+# Deploy: bun run bundle && wrangler deploy
+name = "syncbase-site"
+main = "dist-worker/worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[routes]]
+pattern = "syncbase.submodule.nl"
+custom_domain = true
+
+[[routes]]
+pattern = "syncbase.org"
+custom_domain = true
+
+[[routes]]
+pattern = "www.syncbase.org"
+custom_domain = true

@@ -1,17 +1,31 @@
 import type { CommandDefinition } from "./command.ts";
-import type { LocalEngineAdapter, ScanRangeOptions } from "./storage.ts";
-import type {
-  AffectedRow,
-  CrdtFieldState,
-  FieldEntry,
-  MutationOp,
-  PartitionCursorMap,
-  PendingMutation,
-  RowKey,
-  RowState,
-  ScalarValue,
-  SchemaDescriptor,
-  ServerBatch,
+import {
+  type AggregateResult,
+  type ExplainReport,
+  type QueryResult,
+  type QuerySpec,
+  type WireAggregateResult,
+  type WireQueryResult,
+  fromWireAggregateResult,
+  fromWireExplainReport,
+  fromWireQueryResult,
+  toWireQuerySpec,
+} from "./query-types.ts";
+import type { LocalEngineAdapter, ScanIndexRangeOptions, ScanRangeOptions } from "./storage.ts";
+import {
+  type AffectedRow,
+  type CrdtFieldState,
+  type FieldEntry,
+  type MutationOp,
+  type PartitionCursorMap,
+  type PendingMutation,
+  type RowKey,
+  type RowState,
+  type ScalarValue,
+  type SchemaDescriptor,
+  type ServerBatch,
+  isRowDeleted,
+  subscriptionHash,
 } from "./types.ts";
 
 /**
@@ -37,6 +51,24 @@ export interface RustWasmEngineInstance {
   pendingMutations?(): string;
   scanModel(model: string, filterJson?: string | null): string;
   scanIndex(model: string, indexName: string, keyValue: string, filterJson?: string | null): string;
+  scanIndexRange?(
+    model: string,
+    indexName: string,
+    minKey?: string | null,
+    maxKey?: string | null,
+    inclusiveMin?: boolean,
+    inclusiveMax?: boolean,
+    limit?: number | null,
+    descending?: boolean,
+    filterJson?: string | null,
+  ): string;
+  searchFullText?(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number | null,
+    filterJson?: string | null,
+  ): string;
   scanRange?(
     model: string,
     startId?: string | null,
@@ -69,9 +101,42 @@ export interface RustWasmEngineInstance {
     filterJson?: string | null,
   ): string;
   scanSyncGroupInOverlay?(name: string, syncGroup: string, model?: string | null): string;
+  queryJson?(specJson: string, filterJson?: string | null): string;
+  queryInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): string;
+  countQueryJson?(specJson: string, filterJson?: string | null): number;
+  countQueryInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): number;
+  aggregateJson?(specJson: string, filterJson?: string | null): string;
+  aggregateInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): string;
+  explainJson?(specJson: string, filterJson: string | null | undefined, analyze: boolean): string;
+  explainInOverlayJson?(
+    overlay: string,
+    specJson: string,
+    filterJson: string | null | undefined,
+    analyze: boolean,
+  ): string;
   markPartialLoaded(model: string, indexName: string, keyValue: string): number;
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   free?(): void;
+}
+
+/** `wasm-bindgen` throws Rust errors as plain strings; surface them as `Error`s. */
+function callWasm<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+function requireExport<K extends keyof RustWasmEngineInstance>(
+  wasm: RustWasmEngineInstance,
+  name: K,
+): NonNullable<RustWasmEngineInstance[K]> {
+  const fn = wasm[name];
+  if (typeof fn !== "function") {
+    throw new Error(`WasmEngine bundle does not export ${String(name)}`);
+  }
+  return (fn as (...args: unknown[]) => unknown).bind(wasm) as NonNullable<RustWasmEngineInstance[K]>;
 }
 
 export interface RustWasmModule {
@@ -326,7 +391,14 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   }
 
   isPartialLoaded(model: string, indexName: string, keyValue: string): boolean {
-    return this._wasm.isPartialLoaded(model, indexName, keyValue);
+    const h = subscriptionHash(model, indexName, keyValue);
+    return this._loadedSubs.has(h) && this._wasm.isPartialLoaded(model, indexName, keyValue);
+  }
+
+  unmarkPartialLoaded(model: string, indexName: string, keyValue: string): void {
+    const h = subscriptionHash(model, indexName, keyValue);
+    this._loadedSubs.delete(h);
+    this._loadedPartialSlices.delete(h);
   }
 
   loadedSubscriptionHashes(): number[] {
@@ -358,6 +430,12 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
     const doneIds = new Set<string>(batch.rejected.map((r) => r.clientEventId));
     const rustRejected = [...batch.rejected];
+    if (batch.ackedClientEventIds) {
+      for (const cid of batch.ackedClientEventIds) {
+        doneIds.add(cid);
+        rustRejected.push({ clientEventId: cid, reason: "already_committed" });
+      }
+    }
     const rustEvents: Array<{
       seq: number;
       clientEventId: string | null;
@@ -389,6 +467,14 @@ export class WasmLocalEngine implements LocalEngineAdapter {
         this._appliedPartitionSeqs.add(dedupKey);
         const prev = this._partitionSeqs.get(partitionId) ?? 0;
         if (ev.seq > prev) this._partitionSeqs.set(partitionId, ev.seq);
+        // Never bump an older cross-partition delete (e.g. from moveRowPartition's source
+        // shard) past a newer live Put on the destination shard.
+        if (ev.op.op === "delete") {
+          const cur = this.getRawConfirmed(ev.op.model, ev.op.id);
+          if (cur && !isRowDeleted(cur) && ev.seq < (cur.recreatedSeq ?? 0)) {
+            continue;
+          }
+        }
         applySeq = Math.max(nextRustSeq, ev.seq);
         nextRustSeq = applySeq + 1;
       }
@@ -513,16 +599,40 @@ export class WasmLocalEngine implements LocalEngineAdapter {
     if (!this._wasm.purgeUnauthorizedRows) {
       throw new Error("WasmEngine bundle does not export purgeUnauthorizedRows");
     }
-    return JSON.parse(
+    const affected = JSON.parse(
       this._wasm.purgeUnauthorizedRows(JSON.stringify(Array.from(allowedSyncGroups))),
     ) as AffectedRow[];
+    const evictedSet = new Set(affected.map((a) => `${a.key.model}\x1f${a.key.id}`));
+    const shouldDrop = (op: MutationOp): boolean => {
+      if (evictedSet.has(`${op.model}\x1f${op.id}`)) return true;
+      const groups = "syncGroups" in op && Array.isArray(op.syncGroups) ? op.syncGroups : [];
+      if (groups.length > 0 && !groups.some((g) => allowedSyncGroups.has(g))) return true;
+      if (op.op === "batch") return op.ops.some(shouldDrop);
+      return false;
+    };
+    this._pending = this._pending.filter((p) => !shouldDrop(p.op));
+    for (const [name, list] of this._overlayPending) {
+      this._overlayPending.set(name, list.filter((p) => !shouldDrop(p.op)));
+    }
+    return affected;
   }
 
   evictRows(keys: RowKey[]): AffectedRow[] {
     if (!this._wasm.evictRows) {
       throw new Error("WasmEngine bundle does not export evictRows");
     }
-    return JSON.parse(this._wasm.evictRows(JSON.stringify(keys))) as AffectedRow[];
+    const affected = JSON.parse(this._wasm.evictRows(JSON.stringify(keys))) as AffectedRow[];
+    const evictedSet = new Set(keys.map((k) => `${k.model}\x1f${k.id}`));
+    const shouldDrop = (op: MutationOp): boolean => {
+      if (evictedSet.has(`${op.model}\x1f${op.id}`)) return true;
+      if (op.op === "batch") return op.ops.some(shouldDrop);
+      return false;
+    };
+    this._pending = this._pending.filter((p) => !shouldDrop(p.op));
+    for (const [name, list] of this._overlayPending) {
+      this._overlayPending.set(name, list.filter((p) => !shouldDrop(p.op)));
+    }
+    return affected;
   }
 
   resetConfirmedState(): AffectedRow[] {
@@ -558,6 +668,45 @@ export class WasmLocalEngine implements LocalEngineAdapter {
   ): Array<{ key: RowKey; row: RowState }> {
     const pairs = JSON.parse(
       this._wasm.scanIndex(model, indexName, keyValue),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  scanIndexRange(
+    model: string,
+    indexName: string,
+    opts?: ScanIndexRangeOptions,
+  ): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.scanIndexRange) {
+      throw new Error("WasmEngine bundle does not export scanIndexRange");
+    }
+    const pairs = JSON.parse(
+      this._wasm.scanIndexRange(
+        model,
+        indexName,
+        opts?.minKey ?? null,
+        opts?.maxKey ?? null,
+        opts?.inclusiveMin ?? true,
+        opts?.inclusiveMax ?? true,
+        opts?.limit ?? null,
+        opts?.descending ?? false,
+        null,
+      ),
+    ) as Array<[RowKey, RustRowStateJson]>;
+    return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  searchFullText(
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
+  ): Array<{ key: RowKey; row: RowState }> {
+    if (!this._wasm.searchFullText) {
+      throw new Error("WasmEngine bundle does not export searchFullText");
+    }
+    const pairs = JSON.parse(
+      this._wasm.searchFullText(model, fieldName, query, limit ?? null, null),
     ) as Array<[RowKey, RustRowStateJson]>;
     return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
   }
@@ -708,6 +857,60 @@ export class WasmLocalEngine implements LocalEngineAdapter {
       this._wasm.scanSyncGroupInOverlay(name, syncGroup, model ?? null),
     ) as Array<[RowKey, RustRowStateJson]>;
     return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Declarative queries (Rust `syncbase-core::query`)
+  // ---------------------------------------------------------------------------
+
+  query(spec: QuerySpec): QueryResult {
+    const run = requireExport(this._wasm, "queryJson");
+    const json = callWasm(() => run(JSON.stringify(toWireQuerySpec(spec)), null));
+    return fromWireQueryResult(JSON.parse(json) as WireQueryResult);
+  }
+
+  queryInOverlay(overlay: string, spec: QuerySpec): QueryResult {
+    const run = requireExport(this._wasm, "queryInOverlayJson");
+    const json = callWasm(() => run(overlay, JSON.stringify(toWireQuerySpec(spec)), null));
+    return fromWireQueryResult(JSON.parse(json) as WireQueryResult);
+  }
+
+  countQuery(spec: QuerySpec): number {
+    const run = requireExport(this._wasm, "countQueryJson");
+    return callWasm(() => run(JSON.stringify(toWireQuerySpec(spec)), null));
+  }
+
+  countQueryInOverlay(overlay: string, spec: QuerySpec): number {
+    const run = requireExport(this._wasm, "countQueryInOverlayJson");
+    return callWasm(() => run(overlay, JSON.stringify(toWireQuerySpec(spec)), null));
+  }
+
+  aggregate(spec: QuerySpec): AggregateResult {
+    const run = requireExport(this._wasm, "aggregateJson");
+    const json = callWasm(() => run(JSON.stringify(toWireQuerySpec(spec)), null));
+    return fromWireAggregateResult(JSON.parse(json) as WireAggregateResult);
+  }
+
+  aggregateInOverlay(overlay: string, spec: QuerySpec): AggregateResult {
+    const run = requireExport(this._wasm, "aggregateInOverlayJson");
+    const json = callWasm(() => run(overlay, JSON.stringify(toWireQuerySpec(spec)), null));
+    return fromWireAggregateResult(JSON.parse(json) as WireAggregateResult);
+  }
+
+  explain(spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    const run = requireExport(this._wasm, "explainJson");
+    const json = callWasm(() =>
+      run(JSON.stringify(toWireQuerySpec(spec)), null, opts?.analyze ?? false),
+    );
+    return fromWireExplainReport(JSON.parse(json) as ExplainReport);
+  }
+
+  explainInOverlay(overlay: string, spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
+    const run = requireExport(this._wasm, "explainInOverlayJson");
+    const json = callWasm(() =>
+      run(overlay, JSON.stringify(toWireQuerySpec(spec)), null, opts?.analyze ?? false),
+    );
+    return fromWireExplainReport(JSON.parse(json) as ExplainReport);
   }
 
   private expandIfCommand(

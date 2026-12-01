@@ -40,6 +40,10 @@ impl BinWriter {
         self.buf.push(u8::from(v));
     }
 
+    pub fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub fn write_u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -113,6 +117,11 @@ impl<'a> BinReader<'a> {
                 tag,
             }),
         }
+    }
+
+    pub fn read_u16(&mut self) -> Result<u16> {
+        let b = self.take(2, "u16")?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
     pub fn read_u32(&mut self) -> Result<u32> {

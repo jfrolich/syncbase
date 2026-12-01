@@ -1,13 +1,25 @@
 import {
+  type AggregateResult,
   type DeclarativeMigration,
+  type ExplainReport,
+  type QueryResult,
+  type QuerySpec,
   type RowKey,
   type RowState,
   type RustRowStateJson,
   type RustWasmModule,
+  type ScanIndexRangeOptions,
   type SchemaDescriptor,
+  type WireAggregateResult,
+  type WireQueryResult,
+  fromWireAggregateResult,
+  fromWireExplainReport,
+  fromWireQueryResult,
   isRowDeleted,
   rowStateToRustJson,
   rustJsonToRowState,
+  toWireQuerySpec,
+  tokenizeFullText,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { JsonFallbackSegmentCodec, type R2BucketLike, type SegmentCodec } from "./bindings.ts";
@@ -64,6 +76,28 @@ export interface SyncbaseWasmCodecModule {
     targetSchemaVersion: number,
     migrationsJson: string,
   ): Uint8Array;
+  executeDeclarativeQueryOnSegments?(
+    schemaJson: string,
+    segmentBlobs: Uint8Array[],
+    hotRowsJson: string,
+    specJson: string,
+    filterJson?: string | null,
+  ): string;
+  executeDeclarativeAggregateOnSegments?(
+    schemaJson: string,
+    segmentBlobs: Uint8Array[],
+    hotRowsJson: string,
+    specJson: string,
+    filterJson?: string | null,
+  ): string;
+  explainDeclarativeQueryOnSegments?(
+    schemaJson: string,
+    segmentBlobs: Uint8Array[],
+    hotRowsJson: string,
+    specJson: string,
+    filterJson: string | null | undefined,
+    analyze: boolean,
+  ): string;
 }
 
 interface RustTrailer {
@@ -116,6 +150,31 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     model: string,
     indexName: string,
     keyValue: string,
+  ): Promise<Array<{ key: RowKey; row: RowState }>>;
+
+  /**
+   * Serve an index range or composite-prefix query via HTTP Range reads on
+   * ONLY the overlapping posting & data blocks in an R2 `SBSEG001` segment.
+   */
+  queryIndexBoundsRange?(
+    r2: R2BucketLike,
+    r2Key: string,
+    model: string,
+    indexName: string,
+    options?: ScanIndexRangeOptions,
+  ): Promise<Array<{ key: RowKey; row: RowState; indexValue: string }>>;
+
+  /**
+   * Serve a multi-token full-text search via HTTP Range reads on ONLY the
+   * exact `__ft:<fieldName>` posting blocks for the query tokens.
+   */
+  queryFullTextRange?(
+    r2: R2BucketLike,
+    r2Key: string,
+    model: string,
+    fieldName: string,
+    query: string,
+    limit?: number,
   ): Promise<Array<{ key: RowKey; row: RowState }>>;
 
   compactBlobs(
@@ -297,6 +356,132 @@ export function createWasmSegmentCodec(
       return fetchRowsByKeys(r2, r2Key, footer, match[1]);
     },
 
+    async queryIndexBoundsRange(r2, r2Key, model, indexName, rangeOpts) {
+      const footer = await loadFooter(r2, r2Key);
+      if (!footer) return [];
+
+      const minKey = rangeOpts?.minKey;
+      const maxKey = rangeOpts?.maxKey;
+      const incMin = rangeOpts?.inclusiveMin ?? true;
+      const incMax = rangeOpts?.inclusiveMax ?? true;
+      const lowerBound: RustPostingKey = {
+        model,
+        index_name: indexName,
+        key_value: minKey ?? "",
+      };
+      const upperBound: RustPostingKey | null =
+        maxKey !== undefined ? { model, index_name: indexName, key_value: maxKey } : null;
+
+      // Read ONLY posting blocks whose [min_key, max_key] overlaps (model, indexName, min..max).
+      const candidateBlocks = footer.posting_blocks.filter((b) => {
+        if (b.max_key.model < model) return false;
+        if (b.min_key.model > model) return false;
+        if (b.max_key.model === model && b.max_key.index_name < indexName) return false;
+        if (b.min_key.model === model && b.min_key.index_name > indexName) return false;
+        if (minKey !== undefined && cmpPostingKey(b.max_key, lowerBound) < 0) return false;
+        if (upperBound !== null && cmpPostingKey(b.min_key, upperBound) > 0) return false;
+        return true;
+      });
+      if (candidateBlocks.length === 0) return [];
+
+      const pairs: Array<{ indexValue: string; key: RowKey }> = [];
+      for (const block of candidateBlocks) {
+        const pObj = await r2.get(r2Key, { range: { offset: block.offset, length: block.len } });
+        if (!pObj) continue;
+        const pBytes = new Uint8Array(await pObj.arrayBuffer());
+        const entries = JSON.parse(
+          wasm.decodePostingBlockBytes(pBytes, block.crc32, block.compressed ?? false),
+        ) as Array<[RustPostingKey, RowKey[]]>;
+        for (const [pk, keys] of entries) {
+          if (pk.model !== model || pk.index_name !== indexName) continue;
+          if (minKey !== undefined && (incMin ? pk.key_value < minKey : pk.key_value <= minKey)) {
+            continue;
+          }
+          if (maxKey !== undefined && (incMax ? pk.key_value > maxKey : pk.key_value >= maxKey)) {
+            continue;
+          }
+          for (const k of keys) {
+            pairs.push({ indexValue: pk.key_value, key: k });
+          }
+        }
+      }
+      if (pairs.length === 0) return [];
+
+      const dir = rangeOpts?.descending ? -1 : 1;
+      pairs.sort((a, b) => {
+        if (a.indexValue !== b.indexValue) return (a.indexValue < b.indexValue ? -1 : 1) * dir;
+        return cmpRowKey(a.key, b.key) * dir;
+      });
+
+      const limited =
+        rangeOpts?.limit !== undefined ? pairs.slice(0, rangeOpts.limit) : pairs;
+      const fetched = await fetchRowsByKeys(
+        r2,
+        r2Key,
+        footer,
+        limited.map((p) => p.key),
+      );
+      const rowMap = new Map(fetched.map((r) => [`${r.key.model}\x1f${r.key.id}`, r.row]));
+      const out: Array<{ key: RowKey; row: RowState; indexValue: string }> = [];
+      const seen = new Set<string>();
+      for (const p of limited) {
+        const rk = `${p.key.model}\x1f${p.key.id}`;
+        if (seen.has(rk)) continue;
+        const row = rowMap.get(rk);
+        if (!row) continue;
+        seen.add(rk);
+        out.push({ key: p.key, row, indexValue: p.indexValue });
+      }
+      return out;
+    },
+
+    async queryFullTextRange(r2, r2Key, model, fieldName, query, limit) {
+      const tokens = tokenizeFullText(query);
+      if (tokens.length === 0) return [];
+      const footer = await loadFooter(r2, r2Key);
+      if (!footer) return [];
+
+      const ftIndex = `__ft:${fieldName}`;
+      const blockCache = new Map<RustPostingBlockEntry, Array<[RustPostingKey, RowKey[]]>>();
+      let intersected: Map<string, RowKey> | null = null;
+
+      for (const tok of tokens) {
+        const target: RustPostingKey = { model, index_name: ftIndex, key_value: tok };
+        const block = footer.posting_blocks.find(
+          (b) => cmpPostingKey(target, b.min_key) >= 0 && cmpPostingKey(target, b.max_key) <= 0,
+        );
+        if (!block) return [];
+
+        let entries = blockCache.get(block);
+        if (!entries) {
+          const pObj = await r2.get(r2Key, { range: { offset: block.offset, length: block.len } });
+          if (!pObj) return [];
+          const pBytes = new Uint8Array(await pObj.arrayBuffer());
+          entries = JSON.parse(
+            wasm.decodePostingBlockBytes(pBytes, block.crc32, block.compressed ?? false),
+          ) as Array<[RustPostingKey, RowKey[]]>;
+          blockCache.set(block, entries);
+        }
+
+        const match = entries.find(([pk]) => cmpPostingKey(pk, target) === 0);
+        if (!match || match[1].length === 0) return [];
+
+        const nextSet = new Map<string, RowKey>();
+        for (const k of match[1]) {
+          const rk = `${k.model}\x1f${k.id}`;
+          if (intersected === null || intersected.has(rk)) {
+            nextSet.set(rk, k);
+          }
+        }
+        intersected = nextSet;
+        if (intersected.size === 0) return [];
+      }
+
+      const keys = Array.from(intersected!.values()).sort(cmpRowKey);
+      const sliced = limit !== undefined ? keys.slice(0, limit) : keys;
+      return fetchRowsByKeys(r2, r2Key, footer, sliced);
+    },
+
     compactBlobs(schema, blobs, tombstoneWatermark, outSegmentId, targetLevel) {
       return wasm.compactSegmentBlobs(
         JSON.stringify(schema),
@@ -364,4 +549,180 @@ export function resolveDefaultSegmentCodec(): Promise<SegmentCodec> {
     );
   }
   return defaultCodecPromise;
+}
+
+// =============================================================================
+// Stateless declarative query pushdown over segment blobs + hot rows
+// =============================================================================
+
+/**
+ * Error raised by the Rust declarative query engine for a stateless edge
+ * query (`invalid query`, `query limit exceeded`, `unknown model`, a bad
+ * cursor, or a malformed spec). `clientError` is false for storage faults
+ * (corrupt segment, checksum mismatch, ...), which are server errors.
+ */
+export class DeclarativeQueryError extends Error {
+  readonly clientError: boolean;
+  constructor(message: string, clientError: boolean) {
+    super(message);
+    this.name = "DeclarativeQueryError";
+    this.clientError = clientError;
+  }
+}
+
+const SERVER_FAULT_PREFIXES = [
+  "corrupt segment",
+  "checksum mismatch",
+  "unexpected eof",
+  "invalid wire tag",
+  "object not found",
+  "storage error",
+  "segment_blobs[",
+];
+
+function toDeclarativeQueryError(err: unknown): DeclarativeQueryError {
+  const message = err instanceof Error ? err.message : String(err);
+  const serverFault = SERVER_FAULT_PREFIXES.some((p) => message.startsWith(p));
+  return new DeclarativeQueryError(message, !serverFault);
+}
+
+/** `SchemaDescriptor` JSON for the Rust engine (the TS descriptor is already serde-shaped). */
+export function schemaToRustJson(schema: SchemaDescriptor): string {
+  return JSON.stringify(schema);
+}
+
+/** `[RowKey, RowState][]` JSON (tombstones and partial rows included) for `SegmentSnapshot`. */
+export function hotRowsToRustJson(hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>): string {
+  return JSON.stringify(hotRows.map(({ key, row }) => [key, rowStateToRustJson(row)]));
+}
+
+/**
+ * Rust `SyncFilter` JSON for an authenticated caller. Rows with empty
+ * `syncGroups` stay public; every other row needs one of `syncGroups`, so an
+ * empty list only sees public rows. `undefined` means trusted (no filter).
+ */
+export function syncFilterJson(syncGroups: readonly string[] | undefined): string | null {
+  if (syncGroups === undefined) return null;
+  return JSON.stringify({ syncGroups: [...syncGroups], subscriptions: [] });
+}
+
+type DeclarativeSegmentsModule = Required<
+  Pick<
+    SyncbaseWasmCodecModule,
+    | "executeDeclarativeQueryOnSegments"
+    | "executeDeclarativeAggregateOnSegments"
+    | "explainDeclarativeQueryOnSegments"
+  >
+>;
+
+async function requireDeclarativeWasm(
+  wasm?: SyncbaseWasmCodecModule,
+): Promise<DeclarativeSegmentsModule> {
+  const mod = wasm ?? (await loadDefaultWasmModule());
+  if (
+    !mod ||
+    typeof mod.executeDeclarativeQueryOnSegments !== "function" ||
+    typeof mod.executeDeclarativeAggregateOnSegments !== "function" ||
+    typeof mod.explainDeclarativeQueryOnSegments !== "function"
+  ) {
+    throw new Error("syncbase-wasm bundle does not export the declarative *OnSegments helpers");
+  }
+  return mod as DeclarativeSegmentsModule;
+}
+
+function runDeclarative(fn: () => string): unknown {
+  let json: string;
+  try {
+    json = fn();
+  } catch (err) {
+    throw toDeclarativeQueryError(err);
+  }
+  return JSON.parse(json);
+}
+
+function wireSpecJson(spec: QuerySpec): string {
+  try {
+    return JSON.stringify(toWireQuerySpec(spec));
+  } catch (err) {
+    throw new DeclarativeQueryError(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+/**
+ * Run a declarative `QuerySpec` over immutable segment blobs (any order and
+ * segment version) with `hotRows` merged over their segment state, using the
+ * same Rust planner and executor as `WasmEngine`. Pass the caller's
+ * `syncGroups` to enforce row-level authorization inside the engine.
+ */
+export async function querySegmentsDeclarative(
+  schema: SchemaDescriptor,
+  segmentBlobs: Uint8Array[],
+  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
+  spec: QuerySpec,
+  syncGroups?: readonly string[],
+  wasm?: SyncbaseWasmCodecModule,
+): Promise<QueryResult> {
+  const mod = await requireDeclarativeWasm(wasm);
+  const specJson = wireSpecJson(spec);
+  const wire = runDeclarative(() =>
+    mod.executeDeclarativeQueryOnSegments(
+      schemaToRustJson(schema),
+      segmentBlobs,
+      hotRowsToRustJson(hotRows),
+      specJson,
+      syncFilterJson(syncGroups),
+    ),
+  ) as WireQueryResult;
+  return fromWireQueryResult(wire);
+}
+
+/** Grouped aggregate (`spec.aggregate`) over segment blobs plus hot rows. */
+export async function aggregateSegmentsDeclarative(
+  schema: SchemaDescriptor,
+  segmentBlobs: Uint8Array[],
+  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
+  spec: QuerySpec,
+  syncGroups?: readonly string[],
+  wasm?: SyncbaseWasmCodecModule,
+): Promise<AggregateResult> {
+  if (!spec.aggregate) {
+    throw new DeclarativeQueryError("invalid query: aggregate requires spec.aggregate", true);
+  }
+  const mod = await requireDeclarativeWasm(wasm);
+  const specJson = wireSpecJson(spec);
+  const wire = runDeclarative(() =>
+    mod.executeDeclarativeAggregateOnSegments(
+      schemaToRustJson(schema),
+      segmentBlobs,
+      hotRowsToRustJson(hotRows),
+      specJson,
+      syncFilterJson(syncGroups),
+    ),
+  ) as WireAggregateResult;
+  return fromWireAggregateResult(wire);
+}
+
+/** `EXPLAIN` (or `EXPLAIN ANALYZE` with `analyze`) over segment blobs plus hot rows. */
+export async function explainSegmentsDeclarative(
+  schema: SchemaDescriptor,
+  segmentBlobs: Uint8Array[],
+  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
+  spec: QuerySpec,
+  syncGroups?: readonly string[],
+  analyze = false,
+  wasm?: SyncbaseWasmCodecModule,
+): Promise<ExplainReport> {
+  const mod = await requireDeclarativeWasm(wasm);
+  const specJson = wireSpecJson(spec);
+  const report = runDeclarative(() =>
+    mod.explainDeclarativeQueryOnSegments(
+      schemaToRustJson(schema),
+      segmentBlobs,
+      hotRowsToRustJson(hotRows),
+      specJson,
+      syncFilterJson(syncGroups),
+      analyze,
+    ),
+  ) as ExplainReport;
+  return fromWireExplainReport(report);
 }

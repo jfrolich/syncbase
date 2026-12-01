@@ -8,18 +8,44 @@
 export class WasmEngine {
     free(): void;
     [Symbol.dispose](): void;
+    /**
+     * Grouped aggregate over the named fork overlay.
+     */
+    aggregateInOverlayJson(overlay: string, spec_json: string, filter_json?: string | null): string;
+    /**
+     * Grouped aggregate (`QuerySpec.aggregate`) over the optimistic view:
+     * JSON `AggregateResult`.
+     */
+    aggregateJson(spec_json: string, filter_json?: string | null): string;
     applyLocalToOverlay(name: string, client_event_id: string, op_json: string): string;
     applyLocal(client_event_id: string, op_json: string): string;
     applyServerBatch(batch_json: string): string;
     commitAuthoritative(client_event_id: string | null | undefined, op_json: string): string;
     compactAll(tombstone_watermark: bigint): string | undefined;
     countIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): number;
+    /**
+     * Number of rows matching `spec.filter` in the named fork overlay.
+     */
+    countQueryInOverlayJson(overlay: string, spec_json: string, filter_json?: string | null): number;
+    /**
+     * Number of rows matching `spec.filter` over the optimistic view.
+     */
+    countQueryJson(spec_json: string, filter_json?: string | null): number;
     createOverlay(name: string, from_optimistic: boolean): void;
     discardOverlay(name: string): boolean;
     /**
      * Durably evict exact rows (`keysJson`: JSON `RowKey[]`); returns affected rows JSON.
      */
     evictRows(keys_json: string): string;
+    /**
+     * `EXPLAIN` / `EXPLAIN ANALYZE` over the named fork overlay.
+     */
+    explainInOverlayJson(overlay: string, spec_json: string, filter_json: string | null | undefined, analyze: boolean): string;
+    /**
+     * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
+     * view: JSON `ExplainReport` plus a rendered `text` field.
+     */
+    explainJson(spec_json: string, filter_json: string | null | undefined, analyze: boolean): string;
     /**
      * All confirmed rows as JSON `[[RowKey, RowState], ...]`.
      */
@@ -56,10 +82,24 @@ export class WasmEngine {
      */
     purgeUnauthorizedRows(allowed_groups_json: string): string;
     /**
+     * Declarative query over the named fork overlay `overlay`.
+     */
+    queryInOverlayJson(overlay: string, spec_json: string, filter_json?: string | null): string;
+    /**
+     * Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
+     * `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+     */
+    queryJson(spec_json: string, filter_json?: string | null): string;
+    /**
      * Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
      */
     resetConfirmedState(): string;
     scanIndexInOverlay(name: string, model: string, index_name: string, key_value: string, filter_json?: string | null): string;
+    /**
+     * Ordered range scan over a single-field or composite (`\x1f`-joined)
+     * index across segments, memtable, and optimistic overlay.
+     */
+    scanIndexRange(model: string, index_name: string, min_key: string | null | undefined, max_key: string | null | undefined, inclusive_min: boolean, inclusive_max: boolean, limit: number | null | undefined, descending: boolean, filter_json?: string | null): string;
     scanIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): string;
     scanModelInOverlay(name: string, model: string, filter_json?: string | null): string;
     scanModel(model: string, filter_json?: string | null): string;
@@ -68,6 +108,10 @@ export class WasmEngine {
     scanSyncGroupInOverlay(name: string, sync_group: string, model?: string | null): string;
     scanSyncGroup(sync_group: string, model?: string | null): string;
     schemaVersion(): number;
+    /**
+     * AND full-text search over a `fullText` field across every layer.
+     */
+    searchFullText(model: string, field_name: string, query: string, limit?: number | null, filter_json?: string | null): string;
     setSchemaVersion(version: number): void;
 }
 
@@ -96,7 +140,7 @@ export function compactSegmentBlobsWithMigrations(schema_json: string, blobs: Ui
 /**
  * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
  * entry is `compressed`, and decode one data block range. Pass the footer's
- * `version` to read v1/v2/v3 segments (defaults to the current version).
+ * `version` to read v1..v4 segments (defaults to the current version).
  */
 export function decodeDataBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number, compressed?: boolean | null, version?: number | null): string;
 
@@ -135,6 +179,23 @@ export function evalDeclarativeCommand(cmd_ir_json: string, current_row_json: st
 export function evalSyncGroups(templates_json: string, row_json: string): string;
 
 /**
+ * Stateless edge aggregate over segment blobs plus hot rows.
+ */
+export function executeDeclarativeAggregateOnSegments(schema_json: string, segment_blobs: Array<any>, hot_rows_json: string, spec_json: string, filter_json?: string | null): string;
+
+/**
+ * Stateless edge query: run a declarative `QuerySpec` over immutable segment
+ * blobs (merged oldest-to-newest by `min_seq`/`max_seq`) with `hot_rows`
+ * layered on top, using the same planner and executor as `WasmEngine`.
+ */
+export function executeDeclarativeQueryOnSegments(schema_json: string, segment_blobs: Array<any>, hot_rows_json: string, spec_json: string, filter_json?: string | null): string;
+
+/**
+ * Stateless edge `EXPLAIN` / `EXPLAIN ANALYZE` over segment blobs plus hot rows.
+ */
+export function explainDeclarativeQueryOnSegments(schema_json: string, segment_blobs: Array<any>, hot_rows_json: string, spec_json: string, filter_json: string | null | undefined, analyze: boolean): string;
+
+/**
  * Merge full-state `SBW1` updates of a built-in CRDT codec (`pn_counter`,
  * `lww_set`, `fractional_order`) into one compacted state, byte-identical to
  * the TS codec's `mergeUpdates`.
@@ -152,9 +213,22 @@ export function migratePendingOpJson(op_json: string, from_version: number, to_v
 export function migrateRowsJson(rows_json: string, from_version: number, to_version: number, migrations_json: string): string;
 
 /**
+ * Stateless helper: AND full-text search in a single segment blob. Returns
+ * JSON `RowKey[]`.
+ */
+export function querySegmentFullText(segment_bytes: Uint8Array | number[], model: string, field_name: string, query: string, limit?: number | null): string;
+
+/**
  * Stateless helper: query a posting-list index in a single segment blob.
  */
 export function querySegmentIndex(segment_bytes: Uint8Array | number[], model: string, index_name: string, key_value: string): string;
+
+/**
+ * Stateless helper: ordered range scan over one posting-list index in a
+ * single segment blob, reading only overlapping posting blocks. Returns JSON
+ * `[keyValue, RowKey][]`.
+ */
+export function querySegmentIndexRange(segment_bytes: Uint8Array | number[], model: string, index_name: string, min_key: string | null | undefined, max_key: string | null | undefined, inclusive_min: boolean, inclusive_max: boolean, limit: number | null | undefined, descending: boolean): string;
 
 /**
  * Stateless helper: decode all rows from a complete segment blob.
@@ -165,6 +239,12 @@ export function readAllSegmentRows(segment_bytes: Uint8Array | number[]): string
  * 30-bit FNV-1a subscription hash matching Linear's compact subscription key.
  */
 export function subscription_hash(model: string, index_name: string, key_value: string): number;
+
+/**
+ * Lowercased, deduplicated, sorted full-text tokens (JSON string array),
+ * identical to the tokens indexed for `fullText` fields.
+ */
+export function tokenizeFullText(text: string): string;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -182,21 +262,33 @@ export interface InitOutput {
     readonly decodeSegmentTrailer: (a: number, b: number) => [number, number, number, number];
     readonly evalDeclarativeCommand: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly evalSyncGroups: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly executeDeclarativeAggregateOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly executeDeclarativeQueryOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly explainDeclarativeQueryOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly querySegmentFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly querySegmentIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly querySegmentIndexRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number, number];
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
     readonly subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
+    readonly tokenizeFullText: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_aggregateInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly wasmengine_aggregateJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_commitAuthoritative: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_compactAll: (a: number, b: bigint) => [number, number, number, number];
     readonly wasmengine_countIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+    readonly wasmengine_countQueryInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly wasmengine_countQueryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmengine_createOverlay: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmengine_discardOverlay: (a: number, b: number, c: number) => number;
     readonly wasmengine_evictRows: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_explainInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly wasmengine_explainJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly wasmengine_exportConfirmedRows: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_exportSegment: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_flushL0: (a: number) => [number, number, number, number];
@@ -215,9 +307,12 @@ export interface InitOutput {
     readonly wasmengine_pendingMutations: (a: number) => [number, number, number, number];
     readonly wasmengine_promoteOverlay: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_purgeUnauthorizedRows: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_queryInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly wasmengine_queryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_resetConfirmedState: (a: number) => [number, number, number, number];
     readonly wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
+    readonly wasmengine_scanIndexRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number, number, number];
     readonly wasmengine_scanModel: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_scanModelInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_scanRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
@@ -225,6 +320,7 @@ export interface InitOutput {
     readonly wasmengine_scanSyncGroup: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_schemaVersion: (a: number) => number;
+    readonly wasmengine_searchFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

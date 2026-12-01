@@ -1,0 +1,29 @@
+name = "syncbase-edge"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[r2_buckets]]
+binding = "SYNCBASE_R2"
+bucket_name = "syncbase-segments"
+
+[[durable_objects.bindings]]
+name = "SEQUENCER"
+class_name = "WorkspaceSequencerDO"
+
+[[durable_objects.bindings]]
+name = "FANOUT"
+class_name = "WorkspaceFanoutDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WorkspaceSequencerDO", "WorkspaceFanoutDO"]
+
+# Out-of-band R2 segment compaction every 5 minutes
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+SCHEMA_VERSION = "1"
+MIN_CLIENT_SCHEMA_VERSION = "1"
+# Set JWT_SECRET via `wrangler secret put JWT_SECRET`

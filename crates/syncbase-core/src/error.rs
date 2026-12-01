@@ -35,6 +35,12 @@ pub enum Error {
     #[error("validation error: {0}")]
     Validation(String),
 
+    #[error("invalid query: {0}")]
+    InvalidQuery(String),
+
+    #[error("query limit exceeded: {0}")]
+    QueryLimitExceeded(String),
+
     #[error("storage error: {0}")]
     Storage(String),
 

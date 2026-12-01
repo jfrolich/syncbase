@@ -8,9 +8,11 @@ pub mod manifest;
 pub mod mutation;
 pub mod overlay;
 pub mod protocol;
+pub mod query;
 pub mod schema;
 pub mod schema_ir;
 pub mod segment;
+pub mod snapshot;
 pub mod storage;
 pub mod value;
 pub mod wire;
@@ -19,26 +21,38 @@ pub use compaction::{compact_segments, compact_segments_with_migrations};
 pub use crdt::{fractional_key_between, merge_builtin_crdt, FractionalOrder, LwwSet, PnCounter};
 pub use engine::SyncbaseEngine;
 pub use error::{Error, Result};
-pub use layer::{extract_posting_keys, MemLayer, ReadView};
+pub use layer::{extract_posting_keys, MemLayer, ReadCounterSnapshot, ReadView};
 pub use manifest::{Manifest, SegmentMeta};
 pub use mutation::{
-    AppendOnlyCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
+    normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     PendingMutation,
 };
 pub use overlay::OptimisticOverlay;
 pub use protocol::{
     subscription_hash, AffectedRow, AwarenessFrame, RejectedEvent, ServerBatch, SyncFilter,
 };
+pub use query::{
+    execute_aggregate, execute_count, execute_query, explain_query, plan_query, AggregateResult,
+    AggregateRow, AggregateSpec, DocSet, ExplainReport, FilterExpr, GroupForm, GroupKey,
+    MeasureKind, MeasureSpec, NullsOrder, PhysicalPlan, QueryCursor, QueryHit, QueryLimits,
+    QueryResult, QuerySpec, SortDirection, SortField, TimeBucket,
+};
 pub use schema::{
-    FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor,
+    full_text_index_name, ordered_index_name, tokenize_full_text, FieldSchema, FieldType,
+    IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor, FULL_TEXT_INDEX_PREFIX,
+    ORDERED_INDEX_PREFIX,
 };
 pub use schema_ir::{
     eval_declarative_command, eval_sync_groups, migrate_mutation_op, migrate_row, migrate_rows,
     CommandIR, CommandOpIR, MigrationCastKind, MigrationIR, MigrationStepIR, ModelIR, SchemaIR,
 };
 pub use segment::{
-    PostingKey, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer, SEGMENT_VERSION,
+    PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer,
+    ORDERED_POSTINGS_VERSION, SEGMENT_VERSION,
 };
+pub use snapshot::SegmentSnapshot;
 pub use storage::{MemoryObjectStore, MemoryWalStore, ObjectStore, WalStore};
+#[cfg(not(target_arch = "wasm32"))]
+pub use storage::{FsObjectStore, FsWalStore};
 pub use value::{CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value};
 pub use wire::{decode_wire, encode_wire, is_syncbase_binary, WireValue, SBW1_MAGIC};

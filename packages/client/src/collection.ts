@@ -1,4 +1,4 @@
-import { Signal, signal } from "@syncbase/reactive";
+import { Signal, runInTransition, signal } from "@syncbase/reactive";
 import type { Model } from "./model.ts";
 
 export interface CollectionHydrator {
@@ -35,6 +35,8 @@ export class ReactiveCollection<T extends Model> {
   };
   private _lastAccessedAt = Date.now();
   private _watched = false;
+  private _lastHydrated: boolean | null = null;
+  private _lastMemberIds: string[] | null = null;
 
   constructor(options: {
     modelName: string;
@@ -75,22 +77,37 @@ export class ReactiveCollection<T extends Model> {
     return this._hydrator.isHydrated();
   }
 
+  /** Internal version signal used by React tracking proxies. */
+  get _versionSignal(): Signal<number> {
+    return this._version;
+  }
+
   /** Preload this partial slice without suspending. */
   load(): Promise<T[]> {
+    this._lastAccessedAt = Date.now();
     if (this._hydrator.isHydrated()) {
       return Promise.resolve(this._getItems());
     }
-    return this.startLoad().then(() => this._getItems());
+    return this.startLoad().then(() => {
+      this._lastAccessedAt = Date.now();
+      return this._getItems();
+    });
   }
 
   private startLoad(): Promise<void> {
     if (this._load.status === "loading") return this._load.promise;
     const promise = this._hydrator.ensureHydrated().finally(() => {
       this._load = { status: "idle" };
-      this._version.bump();
+      runInTransition(() => this._version.bump());
     });
     this._load = { status: "loading", promise };
     return promise;
+  }
+
+  private captureMembership(items: T[]): T[] {
+    this._lastHydrated = this._hydrator.isHydrated();
+    this._lastMemberIds = items.map((i) => i.id);
+    return items;
   }
 
   /**
@@ -105,14 +122,27 @@ export class ReactiveCollection<T extends Model> {
     if (!this._hydrator.isHydrated()) {
       throw this.startLoad();
     }
-    return this._getItems();
+    return this.captureMembership(this._getItems());
   }
 
   /** Non-suspending reactive read (returns whatever is currently in memory). */
   get current(): T[] {
     this._lastAccessedAt = Date.now();
     this._version.get();
-    return this._getItems();
+    return this.captureMembership(this._getItems());
+  }
+
+  /**
+   * Subscribe the caller to this slice (and its sync subscription) without
+   * materializing items; with `suspend`, throw the hydration Promise when the
+   * slice is not loaded yet.
+   */
+  track(options?: { suspend?: boolean }): void {
+    this._lastAccessedAt = Date.now();
+    this._version.get();
+    if (options?.suspend && !this._hydrator.isHydrated()) {
+      throw this.startLoad();
+    }
   }
 
   get count(): number {
@@ -127,8 +157,30 @@ export class ReactiveCollection<T extends Model> {
     return [...this.items].sort(compareFn);
   }
 
-  /** Called by `SyncedStore` whenever a matching row is inserted, moved, or deleted. */
+  /**
+   * Called by `SyncedStore` whenever a row in this model changes.
+   * Only bumps `_version` when hydration status or ordered row membership actually
+   * changed, avoiding unnecessary parent list re-renders on scalar field edits.
+   */
   notifyChanged(): void {
+    const hydrated = this._hydrator.isHydrated();
+    if (this._lastMemberIds !== null && this._lastHydrated === hydrated) {
+      const nextItems = this._getItems();
+      if (nextItems.length === this._lastMemberIds.length) {
+        let same = true;
+        for (let i = 0; i < nextItems.length; i++) {
+          if (nextItems[i]!.id !== this._lastMemberIds[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return;
+      }
+      this._lastMemberIds = nextItems.map((i) => i.id);
+    } else {
+      this._lastMemberIds = null;
+    }
+    this._lastHydrated = hydrated;
     this._version.bump();
   }
 

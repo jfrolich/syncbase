@@ -29,10 +29,10 @@ import {
   type WorkflowState,
 } from "@syncbase/ui";
 import { color, font, radius, text } from "@syncbase/ui/tokens.stylex";
-import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { createBrowserSyncbase } from "@syncbase/client";
 import {
+  SyncbaseDevTools,
   SyncbaseProvider,
-  observer,
   useAwareness,
   useCollection,
   useCrdt,
@@ -40,15 +40,23 @@ import {
   useSyncbase,
 } from "@syncbase/react";
 import { ArrowLeft, ChevronUp, Ellipsis, Layers, Lock, Merge, Plus, Trash2, Wifi, WifiOff } from "lucide-react";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, memo, useEffect, useState } from "react";
+import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
 import { ISSUES_COMMANDS, ISSUES_MODELS, Issue, type IssueStatus, Team, upvoteIssue } from "../shared/models.ts";
+import { APP_BASE, useIssuesRoute } from "./routes.ts";
+
+/** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
+const ROOM_SUFFIX = (() => {
+  const room = /\/r\/([^/]+)/.exec(window.location.pathname)?.[1];
+  return room ? `-${room}` : "";
+})();
 
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_SYNCBASE_URL ??
   (window.location.port === "5179"
     ? "http://127.0.0.1:8787"
-    : `${window.location.origin}${window.location.pathname.replace(/\/$/, "")}`);
+    : `${window.location.origin}${APP_BASE}`);
 
 const STATUS: Record<IssueStatus, { label: string; glyph: WorkflowState }> = {
   backlog: { label: "Backlog", glyph: "backlog" },
@@ -93,43 +101,49 @@ export function App() {
   const [{ userId, syncGroups }] = useState(getInitialUser);
   const [ready, setReady] = useState(false);
 
-  const [store] = useState(() => {
-    const transport = new WebSocketSyncTransport({ baseUrl: SERVER_URL, userId });
-    return new SyncedStore({
+  const [{ store, dispose }] = useState(() =>
+    createBrowserSyncbase({
       models: ISSUES_MODELS,
       commands: ISSUES_COMMANDS,
-      transport,
+      baseUrl: SERVER_URL,
       userId,
       syncGroups,
-      persistence: `issues-${userId}`,
-    });
-  });
+      dbName: `issues-${userId}${ROOM_SUFFIX}`,
+    }),
+  );
 
   useEffect(() => {
     let cancelled = false;
+    // A replica saved by an earlier visit renders at once; the server catch-up runs behind it.
+    void store.restoreLocal().then((restored) => {
+      if (restored && !cancelled) setReady(true);
+    });
     void store.connect().then(() => {
       if (!cancelled) setReady(true);
     });
     return () => {
       cancelled = true;
-      store.disconnect();
+      dispose();
     };
-  }, [store]);
+  }, [store, dispose]);
 
   if (!ready) return <BootScreen label="Loading workspace from R2 segments" />;
 
   return (
     <SyncbaseProvider store={store}>
-      <Workspace userId={userId} />
+      <BrowserRouter basename={APP_BASE}>
+        <Workspace userId={userId} />
+      </BrowserRouter>
+      <SyncbaseDevTools />
     </SyncbaseProvider>
   );
 }
 
-const Workspace = observer(({ userId }: { userId: string }) => {
+function Workspace({ userId }: { userId: string }) {
   const store = useSyncbase();
   const teams = useQuery((st) => st.all(Team));
-  const [teamId, setTeamId] = useState(() => (userId === "carol" ? "design" : "eng"));
-  const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
+  // The URL is the navigation state: `/team/eng`, `/team/eng/issue/<id>`.
+  const { teamId, issueId: selectedIssueId, openTeam, openIssue } = useIssuesRoute(userId === "carol" ? "design" : "eng");
   const [online, setOnline] = useState(true);
   const [stats, setStats] = useState<EngineStats | null>(null);
   const [compacting, setCompacting] = useState(false);
@@ -144,11 +158,17 @@ const Workspace = observer(({ userId }: { userId: string }) => {
     }
   };
 
+  // Engine stats change only when synced data changes, so follow the sync cursor instead of polling
+  // the server. Reading both models subscribes this expression to every applied batch.
+  const { headSeq, pendingCount } = useQuery((st) => {
+    st.all(Team);
+    st.all(Issue);
+    return { headSeq: st.headSeq, pendingCount: st.pendingCount };
+  });
   useEffect(() => {
-    void refreshStats();
-    const timer = setInterval(() => void refreshStats(), 2000);
-    return () => clearInterval(timer);
-  }, []);
+    const timer = setTimeout(() => void refreshStats(), 250);
+    return () => clearTimeout(timer);
+  }, [headSeq]);
 
   const toggleOnline = async () => {
     if (online) {
@@ -189,10 +209,7 @@ const Workspace = observer(({ userId }: { userId: string }) => {
                 label={t.name}
                 active={team?.id === t.id}
                 trailing={allowed ? t.key : <Lock size={12} />}
-                onClick={() => {
-                  setTeamId(t.id);
-                  setSelectedIssueId(null);
-                }}
+                onClick={() => void openTeam(t.id)}
               />
             );
           })}
@@ -200,14 +217,14 @@ const Workspace = observer(({ userId }: { userId: string }) => {
 
         <SidebarSection title="Engine">
           <div {...stylex.props(s.metrics)}>
-            <Metric label="Head sequence" value={`#${stats?.manifest.headSeq ?? store.headSeq}`} />
+            <Metric label="Head sequence" value={`#${stats?.manifest.headSeq ?? headSeq}`} />
             <Metric
               label="R2 segments"
               value={stats ? `${stats.manifest.segments.length} · gen ${stats.manifest.generation}` : "–"}
             />
             <Metric label="Range reads" value={stats ? String(stats.r2RangeReads) : "–"} />
             <Metric label="Hot WAL" value={stats ? `${stats.walSize} ops` : "–"} />
-            <Metric label="Pending local" value={String(store.engine.pendingMutations().length)} />
+            <Metric label="Pending local" value={String(pendingCount)} />
           </div>
           <Button
             size="sm"
@@ -248,14 +265,14 @@ const Workspace = observer(({ userId }: { userId: string }) => {
             />
           }
         >
-          <TeamView team={team} selectedIssueId={selectedIssueId} onSelect={setSelectedIssueId} />
+          <TeamView team={team} selectedIssueId={selectedIssueId} onSelect={(id) => void openIssue(id)} />
         </Suspense>
       ) : (
         <EmptyState title="Select a team" />
       )}
     </AppShell>
   );
-});
+}
 
 function Metric({ label, value }: { label: string; value: string }) {
   return (
@@ -363,53 +380,59 @@ function TeamView({
   );
 }
 
-const IssueRow = observer(
-  ({ issue, selected, onSelect }: { issue: Issue; selected: boolean; onSelect: () => void }) => {
-    const store = useSyncbase();
-    return (
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={onSelect}
-        onKeyDown={(e) => e.key === "Enter" && onSelect()}
-        {...stylex.props(s.row, selected && s.rowSelected)}
-      >
-        <Tooltip content={`${STATUS[issue.status].label} · click to advance`}>
-          <button
-            type="button"
-            aria-label="Advance status"
-            {...stylex.props(s.statusBtn)}
-            onClick={(e) => {
-              e.stopPropagation();
-              issue.status = NEXT_STATUS[issue.status] ?? "backlog";
-              void issue.save();
-            }}
-          >
-            <StatusIcon state={STATUS[issue.status].glyph} />
-          </button>
-        </Tooltip>
-        <span {...stylex.props(s.identifier)}>{issue.identifier}</span>
-        <span {...stylex.props(s.rowTitle)}>{issue.title}</span>
+const IssueRow = memo(function IssueRow({
+  issue,
+  selected,
+  onSelect,
+}: {
+  issue: Issue;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const store = useSyncbase();
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onSelect}
+      onKeyDown={(e) => e.key === "Enter" && onSelect()}
+      {...stylex.props(s.row, selected && s.rowSelected)}
+    >
+      <Tooltip content={`${STATUS[issue.status].label} · click to advance`}>
         <button
           type="button"
-          aria-label="Upvote"
-          {...stylex.props(s.vote)}
+          aria-label="Advance status"
+          {...stylex.props(s.statusBtn)}
           onClick={(e) => {
             e.stopPropagation();
-            void store.runCommand(upvoteIssue, issue, { delta: 1 });
+            issue.status = NEXT_STATUS[issue.status] ?? "backlog";
+            void issue.save();
           }}
         >
-          <ChevronUp size={13} strokeWidth={2} />
-          {issue.votes}
+          <StatusIcon state={STATUS[issue.status].glyph} />
         </button>
-      </div>
-    );
-  },
-);
+      </Tooltip>
+      <span {...stylex.props(s.identifier)}>{issue.identifier}</span>
+      <span {...stylex.props(s.rowTitle)}>{issue.title}</span>
+      <button
+        type="button"
+        aria-label="Upvote"
+        {...stylex.props(s.vote)}
+        onClick={(e) => {
+          e.stopPropagation();
+          void store.runCommand(upvoteIssue, issue, { delta: 1 });
+        }}
+      >
+        <ChevronUp size={13} strokeWidth={2} />
+        {issue.votes}
+      </button>
+    </div>
+  );
+});
 
 /* ────────────────────────────── Detail ───────────────────────────── */
 
-const IssueDetail = observer(({ issue, onClose }: { issue: Issue; onClose: () => void }) => {
+function IssueDetail({ issue, onClose }: { issue: Issue; onClose: () => void }) {
   const store = useSyncbase();
   const { doc } = useCrdt<Y.Doc>(issue, "description");
   const { peers, setAwareness } = useAwareness(`doc:${issue.id}`);
@@ -541,7 +564,7 @@ const IssueDetail = observer(({ issue, onClose }: { issue: Issue; onClose: () =>
       </footer>
     </aside>
   );
-});
+}
 
 /* ────────────────────────────── Styles ───────────────────────────── */
 

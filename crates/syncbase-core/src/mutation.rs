@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::schema::SchemaDescriptor;
 use crate::value::{CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value};
 
 /// An atomic mutation operation inside the sync log.
@@ -161,6 +162,80 @@ impl CrdtMerger for AppendOnlyCrdtMerger {
         state.updates.sort();
         state.updates.dedup();
         Ok(())
+    }
+}
+
+/// Canonical built-in CRDT codec name: lowercase with `-` mapped to `_`
+/// (`"pn-counter"` -> `"pn_counter"`).
+pub fn normalize_crdt_codec(codec: &str) -> String {
+    codec.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+/// Schema-aware merger that folds update logs of built-in CRDT fields
+/// (`pn_counter`, `lww_set`, `fractional_order`, and `yrs` with the `yrs`
+/// feature) into a single checkpoint during compaction. Fields without a
+/// known `crdt_codec` keep `AppendOnlyCrdtMerger` behavior.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltInCrdtMerger<'a> {
+    schema: &'a SchemaDescriptor,
+}
+
+impl<'a> BuiltInCrdtMerger<'a> {
+    pub fn new(schema: &'a SchemaDescriptor) -> Self {
+        Self { schema }
+    }
+
+    /// Normalized codec declared for `(model, field)`, if any.
+    pub fn codec_for(&self, model: &str, field: &str) -> Option<String> {
+        self.schema
+            .get_model(model)?
+            .fields
+            .iter()
+            .find(|f| f.name == field)?
+            .crdt_codec
+            .as_deref()
+            .map(normalize_crdt_codec)
+    }
+}
+
+/// Non-empty checkpoint followed by every update in seq order.
+fn fold_inputs(state: &mut CrdtFieldState) -> Vec<Vec<u8>> {
+    state.updates.sort();
+    state.updates.dedup();
+    let mut inputs = Vec::with_capacity(state.updates.len() + 1);
+    if !state.checkpoint.is_empty() {
+        inputs.push(state.checkpoint.clone());
+    }
+    inputs.extend(state.updates.iter().map(|(_, u)| u.clone()));
+    inputs
+}
+
+impl CrdtMerger for BuiltInCrdtMerger<'_> {
+    fn compact(&self, model: &str, field: &str, state: &mut CrdtFieldState) -> Result<()> {
+        let codec = self.codec_for(model, field);
+        match codec.as_deref() {
+            Some(c @ ("pn_counter" | "lww_set" | "fractional_order")) => {
+                if state.updates.is_empty() {
+                    return Ok(());
+                }
+                let inputs = fold_inputs(state);
+                state.checkpoint = crate::crdt::merge_builtin_crdt(c, &inputs)?;
+                state.updates.clear();
+                Ok(())
+            }
+            #[cfg(feature = "yrs")]
+            Some("yrs") => {
+                if state.updates.is_empty() {
+                    return Ok(());
+                }
+                let inputs = fold_inputs(state);
+                state.checkpoint = yrs::merge_updates_v1(&inputs)
+                    .map_err(|e| Error::Validation(format!("yrs merge failed: {e}")))?;
+                state.updates.clear();
+                Ok(())
+            }
+            _ => AppendOnlyCrdtMerger.compact(model, field, state),
+        }
     }
 }
 

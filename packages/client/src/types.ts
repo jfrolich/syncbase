@@ -2,6 +2,8 @@
  * Wire & engine types mirroring `crates/syncbase-core`.
  */
 
+export * from "./query-types.ts";
+
 export type LoadStrategy =
   | "instant"
   | "placeholder"
@@ -17,6 +19,10 @@ export interface FieldSchema {
   fieldType: FieldType;
   indexed: boolean;
   lazy: boolean;
+  /** Tokenize string values into full-text posting lists (`__ft:<name>`) inside SBSEG001 segments. */
+  fullText?: boolean;
+  /** Built-in CRDT codec identifier (`pn_counter`, `lww_set`, `fractional_order`, `yrs`) for Rust compaction. */
+  crdtCodec?: string;
 }
 
 export interface IndexSchema {
@@ -143,6 +149,8 @@ export interface CommittedEvent {
   op: MutationOp;
   /** Effective row sync groups after applying `op` (used for Fan-out & delta auth filtering). */
   syncGroups?: string[];
+  /** Sync groups removed from this row by this event (used to emit evictions on live & delta catchup). */
+  removedSyncGroups?: string[];
   /** Optional owning partition ID when a workspace uses partitioned sequencers. */
   partitionId?: string;
   /** Additional clientEventIds merged into this event (e.g. by Fan-out CRDT coalescing). */
@@ -180,6 +188,10 @@ export interface ServerBatch {
   rebootstrapRequired?: boolean;
   /** True when additional delta pages exist beyond `events[events.length - 1].seq`. */
   hasMore?: boolean;
+  /** Row keys that moved out of the caller's syncGroups during this delta range and must be evicted locally. */
+  evictedKeys?: RowKey[];
+  /** Already-committed clientEventIds acknowledged on idempotent retry so clients can drain pending queues. */
+  ackedClientEventIds?: string[];
 }
 
 export interface AffectedRow {

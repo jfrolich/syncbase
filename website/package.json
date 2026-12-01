@@ -1,0 +1,15 @@
+{
+  "name": "syncbase-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.ts",
+    "dev": "bun build.ts && bun serve.ts",
+    "bundle": "bun build.ts && bun bundle-worker.ts"
+  },
+  "devDependencies": {
+    "geist": "^1.4.2",
+    "marked": "^15.0.0",
+    "shiki": "^4.6.0"
+  }
+}

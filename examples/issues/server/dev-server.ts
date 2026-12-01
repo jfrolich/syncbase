@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import * as Y from "yjs";
 import {
   SYNCBASE_BINARY_MIME,
   buildSchemaDescriptor,
+  decodeWire,
   encodeWire,
 } from "@syncbase/client";
 import {
@@ -20,6 +20,7 @@ import {
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { ISSUES_COMMANDS, ISSUES_MODELS } from "../src/shared/models.ts";
+import { ISSUES_SEED_GROUPS, issuesSeedMutations } from "./seed.ts";
 
 function createSqliteAdapter(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -33,12 +34,6 @@ function createSqliteAdapter(): SqlStorageLike {
       return { toArray: () => [] };
     },
   };
-}
-
-function encodeYjsInitialText(text: string): Uint8Array {
-  const doc = new Y.Doc();
-  doc.getText("content").insert(0, text);
-  return Y.encodeStateAsUpdate(doc);
 }
 
 const PORT = Number(process.env.PORT ?? process.env.SYNCBASE_PORT ?? 8787);
@@ -67,133 +62,11 @@ const sequencer = new WorkspaceSequencer({
 });
 fanout = new WorkspaceFanout(doState, sequencer);
 
-// Seed realistic Linear-like teams & issues and flush an initial immutable SBSEG001 segment to R2!
+// Seed teams & issues and flush an initial immutable SBSEG001 segment to R2.
 await sequencer.commitBatch({
   userId: "system",
-  syncGroups: ["team:eng", "team:design", "team:infra"],
-  mutations: [
-    {
-      localSeq: 1,
-      clientEventId: "seed-team-eng",
-      op: { op: "put", model: "Team", id: "eng", fields: { name: "Engineering", key: "ENG", color: "#6366f1" }, syncGroups: [] },
-    },
-    {
-      localSeq: 2,
-      clientEventId: "seed-team-design",
-      op: { op: "put", model: "Team", id: "design", fields: { name: "Design", key: "DES", color: "#ec4899" }, syncGroups: [] },
-    },
-    {
-      localSeq: 3,
-      clientEventId: "seed-team-infra",
-      op: { op: "put", model: "Team", id: "infra", fields: { name: "Infrastructure", key: "INF", color: "#14b8a6" }, syncGroups: [] },
-    },
-    {
-      localSeq: 4,
-      clientEventId: "seed-iss-1",
-      op: {
-        op: "put",
-        model: "Issue",
-        id: "iss-1",
-        fields: {
-          identifier: "ENG-101",
-          title: "Stream immutable SBSEG001 blocks via R2 range reads",
-          status: "in_progress",
-          votes: 7,
-          teamId: "eng",
-        },
-        syncGroups: ["team:eng"],
-      },
-    },
-    {
-      localSeq: 5,
-      clientEventId: "seed-iss-1-doc",
-      op: {
-        op: "crdtUpdate",
-        model: "Issue",
-        id: "iss-1",
-        field: "description",
-        update: encodeYjsInitialText(
-          "Stateless Workers fetch only the 32-byte trailer, CRC32 footer, matching posting block, and target data block from R2.\n\nTry editing this rich-text Yjs document simultaneously in two tabs — concurrent edits merge commutatively!",
-        ),
-        syncGroups: ["team:eng"],
-      },
-    },
-    {
-      localSeq: 6,
-      clientEventId: "seed-iss-2",
-      op: {
-        op: "put",
-        model: "Issue",
-        id: "iss-2",
-        fields: {
-          identifier: "ENG-102",
-          title: "Wire OPFS SyncAccessHandle worker persistence",
-          status: "backlog",
-          votes: 4,
-          teamId: "eng",
-        },
-        syncGroups: ["team:eng"],
-      },
-    },
-    {
-      localSeq: 7,
-      clientEventId: "seed-iss-2-doc",
-      op: {
-        op: "crdtUpdate",
-        model: "Issue",
-        id: "iss-2",
-        field: "description",
-        update: encodeYjsInitialText("Persist flushed L0 segments and manifest.json inside a dedicated browser Worker on OPFS."),
-        syncGroups: ["team:eng"],
-      },
-    },
-    {
-      localSeq: 8,
-      clientEventId: "seed-iss-3",
-      op: {
-        op: "put",
-        model: "Issue",
-        id: "iss-3",
-        fields: {
-          identifier: "DES-42",
-          title: "Refine dark-mode keyboard shortcut hints & presence badges",
-          status: "in_progress",
-          votes: 5,
-          teamId: "design",
-        },
-        syncGroups: ["team:design"],
-      },
-    },
-    {
-      localSeq: 9,
-      clientEventId: "seed-iss-3-doc",
-      op: {
-        op: "crdtUpdate",
-        model: "Issue",
-        id: "iss-3",
-        field: "description",
-        update: encodeYjsInitialText("Ephemeral awareness cursors flow through FanoutDO without hitting the Sequencer WAL."),
-        syncGroups: ["team:design"],
-      },
-    },
-    {
-      localSeq: 10,
-      clientEventId: "seed-iss-4",
-      op: {
-        op: "put",
-        model: "Issue",
-        id: "iss-4",
-        fields: {
-          identifier: "INF-19",
-          title: "Benchmark adaptive write batching at 5k concurrent sockets",
-          status: "done",
-          votes: 9,
-          teamId: "infra",
-        },
-        syncGroups: ["team:infra"],
-      },
-    },
-  ],
+  syncGroups: ISSUES_SEED_GROUPS,
+  mutations: issuesSeedMutations(),
 });
 await sequencer.flushL0ToR2();
 
@@ -281,6 +154,37 @@ const server = Bun.serve<WsData>({
       return respond(req, res);
     }
 
+    if (url.pathname === "/sync/partial-batch" && req.method === "POST") {
+      const ct = req.headers.get("content-type") ?? "";
+      const body = ct.includes(SYNCBASE_BINARY_MIME)
+        ? decodeWire<{ requests: Array<{ model: string; indexName: string; keyValue: string }> }>(
+            new Uint8Array(await req.arrayBuffer()),
+          )
+        : ((await req.json()) as {
+            requests?: Array<{ model: string; indexName: string; keyValue: string }>;
+          });
+      const reqs = Array.isArray(body?.requests) ? body.requests : [];
+      const hotByModel = new Map<string, ReturnType<typeof sequencer.readHotRows>>();
+      for (const r of reqs) {
+        if (!hotByModel.has(r.model)) {
+          hotByModel.set(r.model, sequencer.readHotRows(syncGroups, r.model));
+        }
+      }
+      const results = await Promise.all(
+        reqs.map((r) =>
+          reader.readPartial({
+            workspaceId: "demo",
+            model: r.model,
+            indexName: r.indexName,
+            keyValue: r.keyValue,
+            syncGroups,
+            hotRows: hotByModel.get(r.model)!,
+          }),
+        ),
+      );
+      return respond(req, { results });
+    }
+
     if (url.pathname === "/sync/delta") {
       const lastSeq = Number(url.searchParams.get("lastSeq") ?? "0");
       return respond(req, await sequencer.readDelta(lastSeq, syncGroups));
@@ -311,7 +215,10 @@ const server = Bun.serve<WsData>({
     }
 
     if (existsSync(DIST_DIR)) {
-      const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+      // Asset URLs in the build are relative, so under a deep link (`/team/eng/issue/x`) they are requested below it.
+      const assets = url.pathname.lastIndexOf("/assets/");
+      const rel =
+        url.pathname === "/" ? "index.html" : url.pathname.slice(Math.max(assets, 0)).replace(/^\/+/, "");
       const filePath = path.resolve(DIST_DIR, rel);
       if (filePath.startsWith(DIST_DIR) && existsSync(filePath)) {
         return new Response(Bun.file(filePath));

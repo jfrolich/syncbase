@@ -1,4 +1,5 @@
 import { Signal } from "./signal.ts";
+import { runInTransition } from "./tracking.ts";
 
 export type ResourceStatus = "idle" | "pending" | "ready" | "error";
 
@@ -28,7 +29,7 @@ export function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 /**
  * Suspense-ready async resource backed by a reactive `Signal`.
  *
- * Calling `read()` inside a React render (or `observer()` component):
+ * Calling `read()` inside a React render (or reactive hook):
  * - starts `loader` if idle, then throws the in-flight `Promise` for `<Suspense>`
  * - rethrows the error if rejected (caught by an ErrorBoundary)
  * - returns the loaded value synchronously once ready and subscribes the reader
@@ -77,17 +78,23 @@ export class SuspenseResource<T> {
     };
     const promise: Promise<T> = rawPromise.then(
       (value) => {
-        if (isCurrent()) this._state.set({ status: "ready", value });
+        if (isCurrent()) {
+          runInTransition(() => this._state.set({ status: "ready", value }));
+        }
         return value;
       },
       (error) => {
-        if (isCurrent()) this._state.set({ status: "error", error });
+        if (isCurrent()) {
+          runInTransition(() => this._state.set({ status: "error", error }));
+        }
         throw error;
       },
     );
     // Avoid unhandled rejection warnings before a consumer awaits/suspends.
     promise.catch(() => {});
-    this._state.set({ status: "pending", promise });
+    // Transition idle -> pending silently so calling `read()` during a React
+    // render never notifies observers synchronously mid-render.
+    this._state.setSilent({ status: "pending", promise });
     return promise;
   }
 

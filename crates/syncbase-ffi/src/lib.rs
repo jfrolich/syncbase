@@ -1,0 +1,536 @@
+//! Native Swift / Kotlin bindings (UniFFI, proc-macro mode) for the Syncbase
+//! storage + sync engine (including the declarative query engine), the
+//! built-in CRDT codecs, the `SBW1` wire codec, and a `yrs` rich-text document.
+//!
+//! Regenerate bindings after building the library:
+//!
+//! ```sh
+//! cargo build -p syncbase-ffi
+//! cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate \
+//!   --library target/debug/libsyncbase_ffi.so --language swift \
+//!   --out-dir packages/swift/Sources/SyncbaseFFI
+//! cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate \
+//!   --library target/debug/libsyncbase_ffi.so --language kotlin \
+//!   --out-dir packages/kotlin/src/main/kotlin
+//! ```
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use syncbase_core::{
+    CommandOpIR, CommittedEvent, Manifest, MemoryObjectStore, MemoryWalStore, MutationOp,
+    ObjectStore, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor, ServerBatch, SyncFilter,
+    SyncbaseEngine, WalStore,
+};
+
+mod wire_json;
+mod yrs_doc;
+
+pub use yrs_doc::YrsDocument;
+
+uniffi::setup_scaffolding!();
+
+/// Error surfaced to Swift (`throws`) and Kotlin (exceptions).
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FfiError {
+    /// Engine, storage, codec, or validation failure.
+    #[error("engine error: {msg}")]
+    Engine { msg: String },
+    /// Malformed JSON argument.
+    #[error("invalid JSON: {msg}")]
+    InvalidJson { msg: String },
+    /// Malformed or unmergeable `yrs` update / state vector.
+    #[error("yrs error: {msg}")]
+    Yrs { msg: String },
+    /// A previous call panicked while holding the engine lock.
+    #[error("engine lock poisoned")]
+    Poisoned,
+}
+
+impl From<syncbase_core::Error> for FfiError {
+    fn from(e: syncbase_core::Error) -> Self {
+        FfiError::Engine { msg: e.to_string() }
+    }
+}
+
+impl From<serde_json::Error> for FfiError {
+    fn from(e: serde_json::Error) -> Self {
+        FfiError::InvalidJson { msg: e.to_string() }
+    }
+}
+
+type FfiResult<T> = Result<T, FfiError>;
+
+fn to_json<T: serde::Serialize + ?Sized>(value: &T) -> FfiResult<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+// ---------------------------------------------------------------------------
+// Declarative queries (same JSON shapes and semantics as `WasmEngine`)
+// ---------------------------------------------------------------------------
+
+/// Optional `SyncFilter` JSON; `None` or `""` means trusted (no filter).
+fn parse_filter(filter_json: Option<String>) -> FfiResult<Option<SyncFilter>> {
+    match filter_json {
+        Some(ref s) if !s.is_empty() => Ok(Some(serde_json::from_str(s)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Declarative query over `view`: JSON `QueryResult`.
+fn query_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> FfiResult<String> {
+    let spec: QuerySpec = serde_json::from_str(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    to_json(&view.query(&spec, filter.as_ref())?)
+}
+
+/// Count of rows matching `spec.filter` over `view`.
+fn count_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> FfiResult<u64> {
+    let spec: QuerySpec = serde_json::from_str(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    Ok(view.count_query(&spec, filter.as_ref())? as u64)
+}
+
+/// Grouped aggregate over `view`: JSON `AggregateResult`.
+fn aggregate_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> FfiResult<String> {
+    let spec: QuerySpec = serde_json::from_str(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    to_json(&view.aggregate(&spec, filter.as_ref())?)
+}
+
+/// Dry (or analyzed) plan over `view`: JSON `ExplainReport` plus its
+/// rendered `text`.
+fn explain_view<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+    analyze: bool,
+) -> FfiResult<String> {
+    let spec: QuerySpec = serde_json::from_str(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    let report = view.explain(&spec, filter.as_ref(), analyze)?;
+    let mut json = serde_json::to_value(&report)?;
+    json["text"] = serde_json::Value::String(report.format_text());
+    to_json(&json)
+}
+
+// ---------------------------------------------------------------------------
+// Storage backends
+// ---------------------------------------------------------------------------
+
+/// Object store chosen at `open` time: durable files or in-memory.
+struct AnyObjectStore(Box<dyn ObjectStore>);
+
+impl ObjectStore for AnyObjectStore {
+    fn put(&self, key: &str, data: Vec<u8>) -> syncbase_core::Result<()> {
+        self.0.put(key, data)
+    }
+    fn get(&self, key: &str) -> syncbase_core::Result<Vec<u8>> {
+        self.0.get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> syncbase_core::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len)
+    }
+    fn len(&self, key: &str) -> syncbase_core::Result<u64> {
+        self.0.len(key)
+    }
+    fn delete(&self, key: &str) -> syncbase_core::Result<()> {
+        self.0.delete(key)
+    }
+    fn list_prefix(&self, prefix: &str) -> syncbase_core::Result<Vec<String>> {
+        self.0.list_prefix(prefix)
+    }
+}
+
+/// WAL + manifest store chosen at `open` time: durable files or in-memory.
+struct AnyWalStore(Box<dyn WalStore>);
+
+impl WalStore for AnyWalStore {
+    fn append(&self, events: &[CommittedEvent]) -> syncbase_core::Result<()> {
+        self.0.append(events)
+    }
+    fn read_from(&self, after_seq: u64) -> syncbase_core::Result<Vec<CommittedEvent>> {
+        self.0.read_from(after_seq)
+    }
+    fn trim_up_to(&self, seq: u64) -> syncbase_core::Result<()> {
+        self.0.trim_up_to(seq)
+    }
+    fn load_manifest(&self) -> syncbase_core::Result<Manifest> {
+        self.0.load_manifest()
+    }
+    fn save_manifest(&self, manifest: &Manifest) -> syncbase_core::Result<()> {
+        self.0.save_manifest(manifest)
+    }
+}
+
+type Engine = SyncbaseEngine<AnyObjectStore, AnyWalStore>;
+
+// ---------------------------------------------------------------------------
+// SyncbaseNativeEngine
+// ---------------------------------------------------------------------------
+
+/// Thread-safe native Syncbase engine. With a `storage_dir`, segments live
+/// under `<dir>/objects/` and the hot WAL + manifest under `<dir>/wal/`, so
+/// state survives process restarts; without one, everything is in memory.
+///
+/// All row/batch arguments and results use the same JSON shapes as the WASM
+/// `WasmEngine` (`[RowKey, RowState]` pairs, `MutationOp`, `ServerBatch`, ...).
+#[derive(uniffi::Object)]
+pub struct SyncbaseNativeEngine {
+    inner: Mutex<Engine>,
+}
+
+impl SyncbaseNativeEngine {
+    fn lock(&self) -> FfiResult<MutexGuard<'_, Engine>> {
+        self.inner.lock().map_err(|_| FfiError::Poisoned)
+    }
+}
+
+#[uniffi::export]
+impl SyncbaseNativeEngine {
+    /// Open (or create) an engine for `schema_json` (`SchemaDescriptor` JSON).
+    #[uniffi::constructor]
+    pub fn open(schema_json: String, storage_dir: Option<String>) -> FfiResult<Arc<Self>> {
+        let schema: SchemaDescriptor = serde_json::from_str(&schema_json)?;
+        let (objects, wal): (Box<dyn ObjectStore>, Box<dyn WalStore>) = match storage_dir {
+            Some(dir) => {
+                let root = std::path::PathBuf::from(dir);
+                (
+                    Box::new(syncbase_core::FsObjectStore::open(root.join("objects"))?),
+                    Box::new(syncbase_core::FsWalStore::open(root.join("wal"))?),
+                )
+            }
+            None => (
+                Box::new(MemoryObjectStore::new()),
+                Box::new(MemoryWalStore::new()),
+            ),
+        };
+        let engine = SyncbaseEngine::open(schema, AnyObjectStore(objects), AnyWalStore(wal))?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(engine),
+        }))
+    }
+
+    /// Highest confirmed server sequence.
+    pub fn head_seq(&self) -> u64 {
+        self.lock().map(|e| e.head_seq()).unwrap_or(0)
+    }
+
+    pub fn schema_version(&self) -> u32 {
+        self.lock().map(|e| e.schema_version()).unwrap_or(1)
+    }
+
+    /// Persist a new schema version in the manifest.
+    pub fn set_schema_version(&self, version: u32) -> FfiResult<()> {
+        Ok(self.lock()?.set_schema_version(version)?)
+    }
+
+    /// Apply an optimistic local `MutationOp`. Returns `{"pending", "affected"}`.
+    pub fn apply_local(&self, client_event_id: String, op_json: String) -> FfiResult<String> {
+        let op: MutationOp = serde_json::from_str(&op_json)?;
+        let (pending, affected) = self.lock()?.apply_local(client_event_id, op)?;
+        to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
+    }
+
+    /// Apply an authoritative `ServerBatch`. Returns `AffectedRow[]`.
+    pub fn apply_server_batch(&self, batch_json: String) -> FfiResult<String> {
+        let batch: ServerBatch = serde_json::from_str(&batch_json)?;
+        to_json(&self.lock()?.apply_server_batch(&batch)?)
+    }
+
+    /// Merge bootstrap / partial-load `[RowKey, RowState][]` rows durably.
+    /// Returns `AffectedRow[]`.
+    pub fn hydrate_rows(&self, rows_json: String, head_seq: Option<u64>) -> FfiResult<String> {
+        let rows: Vec<(RowKey, RowState)> = serde_json::from_str(&rows_json)?;
+        to_json(&self.lock()?.hydrate_rows(&rows, head_seq)?)
+    }
+
+    /// Live `RowState` JSON, or `None` if absent or deleted.
+    pub fn get(&self, model: String, id: String) -> FfiResult<Option<String>> {
+        match self.lock()?.get(&model, &id)? {
+            Some(row) => Ok(Some(to_json(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All live rows of `model` as `[RowKey, RowState][]`.
+    pub fn scan_model(&self, model: String) -> FfiResult<String> {
+        to_json(&self.lock()?.scan_model(&model, None)?)
+    }
+
+    /// Equality index lookup as `[RowKey, RowState][]`.
+    pub fn scan_index(
+        &self,
+        model: String,
+        index_name: String,
+        key_value: String,
+    ) -> FfiResult<String> {
+        to_json(
+            &self
+                .lock()?
+                .scan_index(&model, &index_name, &key_value, None)?,
+        )
+    }
+
+    /// Ordered range scan over a single-field or composite (`\u{1f}`-joined)
+    /// index as `[RowKey, RowState][]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_index_range(
+        &self,
+        model: String,
+        index_name: String,
+        min_key: Option<String>,
+        max_key: Option<String>,
+        inclusive_min: bool,
+        inclusive_max: bool,
+        limit: Option<u32>,
+        descending: bool,
+    ) -> FfiResult<String> {
+        to_json(&self.lock()?.scan_index_range(
+            &model,
+            &index_name,
+            min_key.as_deref(),
+            max_key.as_deref(),
+            inclusive_min,
+            inclusive_max,
+            limit.map(|n| n as usize),
+            descending,
+            None,
+        )?)
+    }
+
+    /// AND full-text search over a `fullText` field as `[RowKey, RowState][]`.
+    pub fn search_full_text(
+        &self,
+        model: String,
+        field_name: String,
+        query: String,
+        limit: Option<u32>,
+    ) -> FfiResult<String> {
+        to_json(&self.lock()?.search_full_text(
+            &model,
+            &field_name,
+            &query,
+            limit.map(|n| n as usize),
+            None,
+        )?)
+    }
+
+    /// Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
+    /// `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+    /// `filter_json` is an optional `SyncFilter` (`None` = trusted).
+    pub fn query_json(&self, spec_json: String, filter_json: Option<String>) -> FfiResult<String> {
+        query_view(&self.lock()?.view(), &spec_json, filter_json)
+    }
+
+    /// Declarative query over the named fork overlay `overlay`.
+    pub fn query_in_overlay_json(
+        &self,
+        overlay: String,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<String> {
+        query_view(
+            &self.lock()?.overlay_view(&overlay)?,
+            &spec_json,
+            filter_json,
+        )
+    }
+
+    /// Number of rows matching `spec.filter` over the optimistic view.
+    pub fn count_query_json(
+        &self,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<u64> {
+        count_view(&self.lock()?.view(), &spec_json, filter_json)
+    }
+
+    /// Number of rows matching `spec.filter` in the named fork overlay.
+    pub fn count_query_in_overlay_json(
+        &self,
+        overlay: String,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<u64> {
+        count_view(
+            &self.lock()?.overlay_view(&overlay)?,
+            &spec_json,
+            filter_json,
+        )
+    }
+
+    /// Grouped aggregate (`QuerySpec.aggregate`) over the optimistic view:
+    /// JSON `AggregateResult`.
+    pub fn aggregate_json(
+        &self,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<String> {
+        aggregate_view(&self.lock()?.view(), &spec_json, filter_json)
+    }
+
+    /// Grouped aggregate over the named fork overlay.
+    pub fn aggregate_in_overlay_json(
+        &self,
+        overlay: String,
+        spec_json: String,
+        filter_json: Option<String>,
+    ) -> FfiResult<String> {
+        aggregate_view(
+            &self.lock()?.overlay_view(&overlay)?,
+            &spec_json,
+            filter_json,
+        )
+    }
+
+    /// `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
+    /// view: JSON `ExplainReport` plus a rendered `text` field.
+    pub fn explain_json(
+        &self,
+        spec_json: String,
+        filter_json: Option<String>,
+        analyze: bool,
+    ) -> FfiResult<String> {
+        explain_view(&self.lock()?.view(), &spec_json, filter_json, analyze)
+    }
+
+    /// `EXPLAIN` / `EXPLAIN ANALYZE` over the named fork overlay.
+    pub fn explain_in_overlay_json(
+        &self,
+        overlay: String,
+        spec_json: String,
+        filter_json: Option<String>,
+        analyze: bool,
+    ) -> FfiResult<String> {
+        explain_view(
+            &self.lock()?.overlay_view(&overlay)?,
+            &spec_json,
+            filter_json,
+            analyze,
+        )
+    }
+
+    /// Unconfirmed local mutations as `PendingMutation[]`.
+    pub fn pending_mutations_json(&self) -> FfiResult<String> {
+        to_json(self.lock()?.pending_mutations())
+    }
+
+    /// Flush the confirmed memtable to an L0 segment. Returns `SegmentMeta`.
+    pub fn flush_l0(&self) -> FfiResult<Option<String>> {
+        match self.lock()?.flush_l0()? {
+            Some(meta) => Ok(Some(to_json(&meta)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Compact all segments (folding built-in CRDT fields). Returns `SegmentMeta`.
+    pub fn compact_all(&self, tombstone_watermark: u64) -> FfiResult<Option<String>> {
+        match self.lock()?.compact_all(tombstone_watermark, None)? {
+            Some(meta) => Ok(Some(to_json(&meta)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Durably evict `RowKey[]` from every layer. Returns `AffectedRow[]`.
+    pub fn evict_rows(&self, keys_json: String) -> FfiResult<String> {
+        let keys: Vec<RowKey> = serde_json::from_str(&keys_json)?;
+        to_json(&self.lock()?.evict_rows(&keys)?)
+    }
+
+    /// Evict rows outside `allowed_groups`. Returns `AffectedRow[]`.
+    pub fn purge_unauthorized_rows(&self, allowed_groups: Vec<String>) -> FfiResult<String> {
+        let allowed: BTreeSet<String> = allowed_groups.into_iter().collect();
+        to_json(&self.lock()?.purge_unauthorized_rows(&allowed)?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateless helpers
+// ---------------------------------------------------------------------------
+
+/// 30-bit FNV-1a partial-index subscription hash.
+#[uniffi::export]
+pub fn subscription_hash(model: String, index_name: String, key_value: String) -> u32 {
+    syncbase_core::subscription_hash(&model, &index_name, &key_value)
+}
+
+/// Merge `SBW1` states of a built-in codec (`pn_counter`, `lww_set`,
+/// `fractional_order`; dashed spellings accepted).
+#[uniffi::export]
+pub fn merge_builtin_crdt(codec_name: String, updates: Vec<Vec<u8>>) -> FfiResult<Vec<u8>> {
+    let codec = syncbase_core::normalize_crdt_codec(&codec_name);
+    Ok(syncbase_core::merge_builtin_crdt(&codec, &updates)?)
+}
+
+/// Merge `yrs` / Yjs v1 updates into one update.
+#[uniffi::export]
+pub fn merge_yrs_updates(updates: Vec<Vec<u8>>) -> FfiResult<Vec<u8>> {
+    yrs::merge_updates_v1(&updates).map_err(|e| FfiError::Yrs { msg: e.to_string() })
+}
+
+/// Encode a JSON value as an `SBW1` binary frame (object key order kept;
+/// `{"$bytes": [..]}` encodes a byte string).
+#[uniffi::export]
+pub fn encode_wire_json(json: String) -> FfiResult<Vec<u8>> {
+    let value = wire_json::from_json(&json)?;
+    Ok(syncbase_core::encode_wire(&value))
+}
+
+/// Decode an `SBW1` binary frame to JSON (byte strings become `{"$bytes": [..]}`).
+#[uniffi::export]
+pub fn decode_wire_json(bytes: Vec<u8>) -> FfiResult<String> {
+    let value = syncbase_core::decode_wire(&bytes)?;
+    wire_json::to_json(&value)
+}
+
+/// Expand `{field}` sync-group templates (`string[]` JSON) against a row
+/// object. Returns `string[]` JSON.
+#[uniffi::export]
+pub fn eval_sync_groups(templates_json: String, row_json: String) -> FfiResult<String> {
+    let templates: Vec<String> = serde_json::from_str(&templates_json)?;
+    let row: serde_json::Value = serde_json::from_str(&row_json)?;
+    to_json(&syncbase_core::eval_sync_groups(&templates, &row))
+}
+
+/// Evaluate a declarative command (`CommandIR` or its `op`) against the
+/// current row and payload. Returns the field patch JSON (or `null`).
+#[uniffi::export]
+pub fn eval_declarative_command(
+    cmd_ir_json: String,
+    current_row_json: Option<String>,
+    payload_json: String,
+) -> FfiResult<String> {
+    let raw: serde_json::Value = serde_json::from_str(&cmd_ir_json)?;
+    let op_json = match raw.get("op") {
+        Some(op) => op.clone(),
+        None => raw,
+    };
+    let op: CommandOpIR = serde_json::from_value(op_json)?;
+    let current: Option<serde_json::Value> = match current_row_json.as_deref() {
+        None => None,
+        Some(s) => serde_json::from_str(s)?,
+    };
+    let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
+    let patch = syncbase_core::eval_declarative_command(
+        &op,
+        current.as_ref().filter(|v| !v.is_null()),
+        &payload,
+    )?;
+    to_json(&patch)
+}
+
+#[cfg(test)]
+mod tests;

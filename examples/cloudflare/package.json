@@ -1,0 +1,17 @@
+{
+  "name": "@syncbase/example-cloudflare",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "dev": "bun run build && bunx wrangler@4 dev",
+    "deploy": "bun run build && bunx wrangler@4 deploy",
+    "e2e": "bun run scripts/e2e.ts"
+  },
+  "dependencies": {
+    "@syncbase/cf": "workspace:*",
+    "@syncbase/client": "workspace:*",
+    "@syncbase/wasm": "workspace:*",
+    "yjs": "^13.6.24"
+  }
+}

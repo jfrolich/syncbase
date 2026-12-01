@@ -4,6 +4,7 @@ import * as Y from "yjs";
 import {
   SYNCBASE_BINARY_MIME,
   buildSchemaDescriptor,
+  decodeWire,
   encodeWire,
   type MutationOp,
 } from "@syncbase/client";
@@ -877,6 +878,36 @@ const server = Bun.serve<WsData>({
         }),
       );
     }
+    if (url.pathname === "/sync/partial-batch" && req.method === "POST") {
+      const ct = req.headers.get("content-type") ?? "";
+      const body = ct.includes(SYNCBASE_BINARY_MIME)
+        ? decodeWire<{ requests: Array<{ model: string; indexName: string; keyValue: string }> }>(
+            new Uint8Array(await req.arrayBuffer()),
+          )
+        : ((await req.json()) as {
+            requests?: Array<{ model: string; indexName: string; keyValue: string }>;
+          });
+      const reqs = Array.isArray(body?.requests) ? body.requests : [];
+      const hotByModel = new Map<string, ReturnType<typeof sequencer.readHotRows>>();
+      for (const r of reqs) {
+        if (!hotByModel.has(r.model)) {
+          hotByModel.set(r.model, sequencer.readHotRows(syncGroups, r.model));
+        }
+      }
+      const results = await Promise.all(
+        reqs.map((r) =>
+          reader.readPartial({
+            workspaceId: "agent-orchestrator",
+            model: r.model,
+            indexName: r.indexName,
+            keyValue: r.keyValue,
+            syncGroups,
+            hotRows: hotByModel.get(r.model)!,
+          }),
+        ),
+      );
+      return respond(req, { results });
+    }
     if (url.pathname === "/sync/delta") {
       return respond(
         req,
@@ -1030,7 +1061,10 @@ const server = Bun.serve<WsData>({
     }
 
     if (existsSync(DIST_DIR)) {
-      const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+      // Asset URLs in the build are relative, so under a deep link (`/team/eng/issue/x`) they are requested below it.
+      const assets = url.pathname.lastIndexOf("/assets/");
+      const rel =
+        url.pathname === "/" ? "index.html" : url.pathname.slice(Math.max(assets, 0)).replace(/^\/+/, "");
       const filePath = path.resolve(DIST_DIR, rel);
       if (filePath.startsWith(DIST_DIR) && existsSync(filePath)) {
         return new Response(Bun.file(filePath));
