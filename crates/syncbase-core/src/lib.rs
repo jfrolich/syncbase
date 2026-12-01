@@ -2,6 +2,7 @@ pub mod codec;
 pub mod compaction;
 pub mod crdt;
 pub mod engine;
+pub mod epoch_wal;
 pub mod error;
 pub mod layer;
 pub mod manifest;
@@ -20,9 +21,15 @@ pub mod wire;
 pub use compaction::{compact_segments, compact_segments_with_migrations};
 pub use crdt::{fractional_key_between, merge_builtin_crdt, FractionalOrder, LwwSet, PnCounter};
 pub use engine::SyncbaseEngine;
+pub use epoch_wal::{
+    acquire_lease, acquire_ownership, manifest_key, node_lease_key, ownership_key, pack_key,
+    pack_start_after, read_lease, read_manifest, read_ownership, release_lease,
+    release_ownership, renew_lease, swap_manifest, takeover_ownership, EpochWalBatch, NodeLease,
+    ObjectEpochWalStore, OwnershipRecord, Takeover, Versioned,
+};
 pub use error::{Error, Result};
 pub use layer::{extract_posting_keys, MemLayer, ReadCounterSnapshot, ReadView};
-pub use manifest::{Manifest, SegmentMeta};
+pub use manifest::{Manifest, ManifestLevels, ManifestV2, SegmentMeta};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     PendingMutation,
@@ -51,7 +58,10 @@ pub use segment::{
     ORDERED_POSTINGS_VERSION, SEGMENT_VERSION,
 };
 pub use snapshot::SegmentSnapshot;
-pub use storage::{MemoryObjectStore, MemoryWalStore, ObjectStore, WalStore};
+pub use storage::{
+    content_etag, ConditionalGetResult, FaultyObjectStore, MemoryObjectStore, MemoryWalStore,
+    ObjectEntry, ObjectRead, ObjectStore, PutCondition, StoreOp, WalStore, WriteFault,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FsObjectStore, FsWalStore};
 pub use value::{CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value};

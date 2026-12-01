@@ -1,9 +1,50 @@
-use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 use crate::mutation::CommittedEvent;
+
+/// Precondition of a conditional write (`ObjectStore::put_if`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutCondition {
+    /// Create only if the key does not exist (`If-None-Match: *`).
+    IfAbsent,
+    /// Replace only if the object's current etag equals this (`If-Match`).
+    IfMatch(String),
+}
+
+/// One listed object (`ObjectStore::list_prefix_after`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectEntry {
+    pub key: String,
+    pub size: u64,
+    pub etag: String,
+}
+
+/// An object body together with the etag it was read at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectRead {
+    pub data: Vec<u8>,
+    pub etag: String,
+}
+
+/// Result of a conditional read (`ObjectStore::get_if_modified`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalGetResult {
+    Hit(ObjectRead),
+    /// The object's etag equals the caller's `if_none_match`.
+    NotModified,
+    NotFound,
+}
+
+/// Etag derived from the object's bytes. Used by stores that keep no version
+/// of their own (the trait defaults and `FsObjectStore`).
+pub fn content_etag(data: &[u8]) -> String {
+    format!("c{:08x}-{:x}", crc32fast::hash(data), data.len())
+}
 
 /// Byte-range object store abstraction implemented by OPFS (browser Worker),
 /// R2 + Cache API (Cloudflare), S3/NVMe (standalone server), or in-memory maps (tests).
@@ -14,6 +55,112 @@ pub trait ObjectStore: Send + Sync {
     fn len(&self, key: &str) -> Result<u64>;
     fn delete(&self, key: &str) -> Result<()>;
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
+
+    /// Conditional write. Returns the new etag, or `Error::Conflict` when the
+    /// condition does not hold. The check and the write must be one atomic
+    /// step. The default rejects every call: a store without atomic
+    /// conditional writes must not pretend to have them. A store that
+    /// overrides this with its own etag scheme must override
+    /// `get_if_modified` and `list_prefix_after` to report the same etags.
+    fn put_if(&self, key: &str, data: Vec<u8>, cond: PutCondition) -> Result<String> {
+        let _ = (data, cond);
+        Err(Error::Storage(format!(
+            "conditional put of '{key}' is not supported by this object store"
+        )))
+    }
+
+    /// Read `key` with its etag, unless the etag still equals `if_none_match`.
+    /// The default derives the etag from the bytes (`content_etag`).
+    fn get_if_modified(
+        &self,
+        key: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalGetResult> {
+        match self.get(key) {
+            Ok(data) => {
+                let etag = content_etag(&data);
+                if if_none_match == Some(etag.as_str()) {
+                    Ok(ConditionalGetResult::NotModified)
+                } else {
+                    Ok(ConditionalGetResult::Hit(ObjectRead { data, etag }))
+                }
+            }
+            Err(Error::NotFound(_)) => Ok(ConditionalGetResult::NotFound),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// List objects under `prefix` in ascending key order, only keys strictly
+    /// greater than `start_after`, at most `limit` entries. The default reads
+    /// every listed object to derive its etag; stores should override it.
+    fn list_prefix_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<ObjectEntry>> {
+        let mut keys = self.list_prefix(prefix)?;
+        keys.sort();
+        let mut out = Vec::new();
+        for key in keys {
+            if start_after.is_some_and(|s| key.as_str() <= s) {
+                continue;
+            }
+            if limit.is_some_and(|l| out.len() >= l) {
+                break;
+            }
+            match self.get(&key) {
+                Ok(data) => out.push(ObjectEntry {
+                    size: data.len() as u64,
+                    etag: content_etag(&data),
+                    key,
+                }),
+                // Deleted between the listing and the read.
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl<T: ObjectStore + ?Sized> ObjectStore for Arc<T> {
+    fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
+        (**self).put(key, data)
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        (**self).get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        (**self).get_range(key, offset, len)
+    }
+    fn len(&self, key: &str) -> Result<u64> {
+        (**self).len(key)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        (**self).delete(key)
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        (**self).list_prefix(prefix)
+    }
+    fn put_if(&self, key: &str, data: Vec<u8>, cond: PutCondition) -> Result<String> {
+        (**self).put_if(key, data, cond)
+    }
+    fn get_if_modified(
+        &self,
+        key: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalGetResult> {
+        (**self).get_if_modified(key, if_none_match)
+    }
+    fn list_prefix_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<ObjectEntry>> {
+        (**self).list_prefix_after(prefix, start_after, limit)
+    }
 }
 
 /// Hot write-ahead log + manifest store abstraction implemented by DO SQLite
@@ -26,43 +173,71 @@ pub trait WalStore: Send + Sync {
     fn save_manifest(&self, manifest: &Manifest) -> Result<()>;
 }
 
+#[derive(Debug, Default)]
+struct MemoryObjects {
+    /// key -> (bytes, version). The etag is `v<version>`.
+    map: BTreeMap<String, (Vec<u8>, u64)>,
+    /// Store-wide write counter, so an etag is never reused, not even after a
+    /// delete and re-create of the same key (no ABA).
+    versions: u64,
+}
+
+impl MemoryObjects {
+    fn insert(&mut self, key: &str, data: Vec<u8>) -> String {
+        self.versions += 1;
+        self.map.insert(key.to_string(), (data, self.versions));
+        memory_etag(self.versions)
+    }
+}
+
+fn memory_etag(version: u64) -> String {
+    format!("v{version}")
+}
+
 /// Thread-safe in-memory `ObjectStore` for tests, WASM single-process usage, and
-/// client/server verification.
+/// client/server verification. Conditional writes are atomic (checked and
+/// applied under the write lock); etags are a monotonic store-wide version.
 #[derive(Debug, Default)]
 pub struct MemoryObjectStore {
-    objects: RwLock<BTreeMap<String, Vec<u8>>>,
+    objects: RwLock<MemoryObjects>,
 }
 
 impl MemoryObjectStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn read(&self) -> Result<std::sync::RwLockReadGuard<'_, MemoryObjects>> {
+        self.objects
+            .read()
+            .map_err(|e| Error::Storage(e.to_string()))
+    }
+
+    fn write(&self) -> Result<std::sync::RwLockWriteGuard<'_, MemoryObjects>> {
+        self.objects
+            .write()
+            .map_err(|e| Error::Storage(e.to_string()))
+    }
 }
 
 impl ObjectStore for MemoryObjectStore {
     fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
-        self.objects
-            .write()
-            .map_err(|e| Error::Storage(e.to_string()))?
-            .insert(key.to_string(), data);
+        self.write()?.insert(key, data);
         Ok(())
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>> {
-        self.objects
-            .read()
-            .map_err(|e| Error::Storage(e.to_string()))?
+        self.read()?
+            .map
             .get(key)
-            .cloned()
+            .map(|(data, _)| data.clone())
             .ok_or_else(|| Error::NotFound(key.to_string()))
     }
 
     fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let guard = self
-            .objects
-            .read()
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        let data = guard
+        let guard = self.read()?;
+        let (data, _) = guard
+            .map
             .get(key)
             .ok_or_else(|| Error::NotFound(key.to_string()))?;
         let start = offset as usize;
@@ -77,34 +252,294 @@ impl ObjectStore for MemoryObjectStore {
     }
 
     fn len(&self, key: &str) -> Result<u64> {
-        let guard = self
-            .objects
-            .read()
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        guard
+        self.read()?
+            .map
             .get(key)
-            .map(|v| v.len() as u64)
+            .map(|(data, _)| data.len() as u64)
             .ok_or_else(|| Error::NotFound(key.to_string()))
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        self.objects
-            .write()
-            .map_err(|e| Error::Storage(e.to_string()))?
-            .remove(key);
+        self.write()?.map.remove(key);
         Ok(())
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        let guard = self
-            .objects
-            .read()
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        Ok(guard
+        Ok(self
+            .read()?
+            .map
             .keys()
             .filter(|k| k.starts_with(prefix))
             .cloned()
             .collect())
+    }
+
+    fn put_if(&self, key: &str, data: Vec<u8>, cond: PutCondition) -> Result<String> {
+        let mut guard = self.write()?;
+        let current = guard.map.get(key).map(|(_, version)| memory_etag(*version));
+        match (&cond, &current) {
+            (PutCondition::IfAbsent, None) => {}
+            (PutCondition::IfMatch(expected), Some(actual)) if expected == actual => {}
+            (PutCondition::IfAbsent, Some(_)) => {
+                return Err(Error::Conflict(format!("'{key}' already exists")));
+            }
+            (PutCondition::IfMatch(expected), actual) => {
+                return Err(Error::Conflict(format!(
+                    "'{key}' etag is {}, expected {expected}",
+                    actual.as_deref().unwrap_or("absent")
+                )));
+            }
+        }
+        Ok(guard.insert(key, data))
+    }
+
+    fn get_if_modified(
+        &self,
+        key: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalGetResult> {
+        let guard = self.read()?;
+        let Some((data, version)) = guard.map.get(key) else {
+            return Ok(ConditionalGetResult::NotFound);
+        };
+        let etag = memory_etag(*version);
+        if if_none_match == Some(etag.as_str()) {
+            return Ok(ConditionalGetResult::NotModified);
+        }
+        Ok(ConditionalGetResult::Hit(ObjectRead {
+            data: data.clone(),
+            etag,
+        }))
+    }
+
+    fn list_prefix_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<ObjectEntry>> {
+        let guard = self.read()?;
+        Ok(guard
+            .map
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with(prefix) && start_after.is_none_or(|s| key.as_str() > s)
+            })
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|(key, (data, version))| ObjectEntry {
+                key: key.clone(),
+                size: data.len() as u64,
+                etag: memory_etag(*version),
+            })
+            .collect())
+    }
+}
+
+/// Kind of store call, as seen by a `FaultyObjectStore` hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOp {
+    Put,
+    PutIf,
+    Delete,
+    Get,
+    List,
+}
+
+impl StoreOp {
+    pub fn is_write(self) -> bool {
+        matches!(self, StoreOp::Put | StoreOp::PutIf | StoreOp::Delete)
+    }
+}
+
+/// Fault applied to one write (`put`, `put_if`, `delete`) of a
+/// `FaultyObjectStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteFault {
+    /// Fail with `Error::Storage` without writing.
+    FailBeforeWrite,
+    /// Perform the write, then fail with `Error::Storage`: the ambiguous
+    /// timeout, indistinguishable from `FailBeforeWrite` for the caller.
+    DropResponseAfterWrite,
+    /// Fail with `Error::Conflict` without writing, whatever the condition.
+    Conflict,
+    /// Sleep before writing (no-op on wasm32, which cannot block).
+    Delay(Duration),
+}
+
+#[derive(Debug)]
+struct FaultRule {
+    /// Matching writes to let through before the fault fires.
+    skip: usize,
+    key_contains: Option<String>,
+    fault: WriteFault,
+}
+
+type StoreHook = Arc<dyn Fn(StoreOp, &str) + Send + Sync>;
+
+/// Fault-injecting `ObjectStore` wrapper for tests and simulations.
+///
+/// Faults are queued and consumed in order by the writes they match. A hook,
+/// when set, runs before every call and may act on the underlying store (for
+/// example let another owner take over), which models a paused process
+/// deterministically.
+pub struct FaultyObjectStore<S: ObjectStore> {
+    inner: S,
+    rules: Mutex<VecDeque<FaultRule>>,
+    hook: Mutex<Option<StoreHook>>,
+    writes: AtomicU64,
+}
+
+impl<S: ObjectStore> FaultyObjectStore<S> {
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            rules: Mutex::new(VecDeque::new()),
+            hook: Mutex::new(None),
+            writes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// Apply `fault` to the next write.
+    pub fn inject(&self, fault: WriteFault) {
+        self.inject_rule(0, None, fault);
+    }
+
+    /// Apply `fault` to the next write whose key contains `key_contains`.
+    pub fn inject_on(&self, key_contains: &str, fault: WriteFault) {
+        self.inject_rule(0, Some(key_contains.to_string()), fault);
+    }
+
+    /// Apply `fault` to the write after `skip` further writes.
+    pub fn inject_after(&self, skip: usize, fault: WriteFault) {
+        self.inject_rule(skip, None, fault);
+    }
+
+    fn inject_rule(&self, skip: usize, key_contains: Option<String>, fault: WriteFault) {
+        self.rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(FaultRule {
+                skip,
+                key_contains,
+                fault,
+            });
+    }
+
+    /// Drop every fault that has not fired yet.
+    pub fn clear_faults(&self) {
+        self.rules.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Run `hook` before every store call. The hook may use the underlying
+    /// store, and may clear itself.
+    pub fn set_hook(&self, hook: impl Fn(StoreOp, &str) + Send + Sync + 'static) {
+        *self.hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+    }
+
+    pub fn clear_hook(&self) {
+        *self.hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Number of writes attempted through this wrapper.
+    pub fn write_count(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    fn run_hook(&self, op: StoreOp, key: &str) {
+        let hook = self.hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(op, key);
+        }
+    }
+
+    fn next_fault(&self, key: &str) -> Option<WriteFault> {
+        let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        let index = rules.iter().position(|rule| {
+            rule.key_contains
+                .as_deref()
+                .is_none_or(|needle| key.contains(needle))
+        })?;
+        if rules[index].skip > 0 {
+            rules[index].skip -= 1;
+            return None;
+        }
+        rules.remove(index).map(|rule| rule.fault)
+    }
+
+    fn write<T>(&self, op: StoreOp, key: &str, apply: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.run_hook(op, key);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        match self.next_fault(key) {
+            None => apply(),
+            Some(WriteFault::FailBeforeWrite) => Err(Error::Storage(format!(
+                "injected failure before write of '{key}'"
+            ))),
+            Some(WriteFault::DropResponseAfterWrite) => {
+                apply()?;
+                Err(Error::Storage(format!(
+                    "injected dropped response after write of '{key}'"
+                )))
+            }
+            Some(WriteFault::Conflict) => {
+                Err(Error::Conflict(format!("injected conflict on '{key}'")))
+            }
+            Some(WriteFault::Delay(duration)) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                std::thread::sleep(duration);
+                #[cfg(target_arch = "wasm32")]
+                let _ = duration;
+                apply()
+            }
+        }
+    }
+}
+
+impl<S: ObjectStore> ObjectStore for FaultyObjectStore<S> {
+    fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
+        self.write(StoreOp::Put, key, || self.inner.put(key, data))
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.run_hook(StoreOp::Get, key);
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.run_hook(StoreOp::Get, key);
+        self.inner.get_range(key, offset, len)
+    }
+    fn len(&self, key: &str) -> Result<u64> {
+        self.run_hook(StoreOp::Get, key);
+        self.inner.len(key)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.write(StoreOp::Delete, key, || self.inner.delete(key))
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        self.run_hook(StoreOp::List, prefix);
+        self.inner.list_prefix(prefix)
+    }
+    fn put_if(&self, key: &str, data: Vec<u8>, cond: PutCondition) -> Result<String> {
+        self.write(StoreOp::PutIf, key, || self.inner.put_if(key, data, cond))
+    }
+    fn get_if_modified(
+        &self,
+        key: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalGetResult> {
+        self.run_hook(StoreOp::Get, key);
+        self.inner.get_if_modified(key, if_none_match)
+    }
+    fn list_prefix_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<ObjectEntry>> {
+        self.run_hook(StoreOp::List, prefix);
+        self.inner.list_prefix_after(prefix, start_after, limit)
     }
 }
 
@@ -180,7 +615,7 @@ mod fs {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use super::{ObjectStore, WalStore};
+    use super::{content_etag, ObjectStore, PutCondition, WalStore};
     use crate::error::{Error, Result};
     use crate::manifest::Manifest;
     use crate::mutation::CommittedEvent;
@@ -248,13 +683,18 @@ mod fs {
     #[derive(Debug)]
     pub struct FsObjectStore {
         root: PathBuf,
+        /// Serializes conditional writes made through this instance.
+        cas_lock: Mutex<()>,
     }
 
     impl FsObjectStore {
         pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
             let root = root.into();
             fs::create_dir_all(&root).map_err(|e| io_err(&root.display().to_string(), e))?;
-            Ok(Self { root })
+            Ok(Self {
+                root,
+                cas_lock: Mutex::new(()),
+            })
         }
 
         fn path(&self, key: &str) -> PathBuf {
@@ -314,6 +754,37 @@ mod fs {
             }
             keys.sort();
             Ok(keys)
+        }
+
+        /// Atomic only among callers of this instance: the check and the
+        /// rename happen under an in-process lock, so one process must own
+        /// the directory. Etags are `content_etag` of the bytes, matching
+        /// the default `get_if_modified` and `list_prefix_after`.
+        fn put_if(&self, key: &str, data: Vec<u8>, cond: PutCondition) -> Result<String> {
+            let _guard = self
+                .cas_lock
+                .lock()
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            let path = self.path(key);
+            let current = match fs::read(&path) {
+                Ok(bytes) => Some(content_etag(&bytes)),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(io_err(key, e)),
+            };
+            let holds = match (&cond, &current) {
+                (PutCondition::IfAbsent, None) => true,
+                (PutCondition::IfMatch(expected), Some(actual)) => expected == actual,
+                _ => false,
+            };
+            if !holds {
+                return Err(Error::Conflict(format!(
+                    "'{key}' is {}, condition {cond:?} does not hold",
+                    current.as_deref().unwrap_or("absent")
+                )));
+            }
+            let etag = content_etag(&data);
+            write_atomic(&path, &data)?;
+            Ok(etag)
         }
     }
 
