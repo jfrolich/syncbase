@@ -7,7 +7,7 @@ import { createHighlighter, type ThemeRegistration } from "shiki";
 
 const ROOT = import.meta.dir;
 const OUT = join(ROOT, "dist");
-const ORIGIN = process.env.SITE_ORIGIN ?? "https://syncbase.submodule.nl";
+const ORIGIN = process.env.SITE_ORIGIN ?? "https://syncbase.org";
 const VERSION = "0.1.0";
 
 const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
@@ -92,6 +92,7 @@ function nav(active: "home" | "docs") {
   <a class="brand" href="/">${LOGO}syncbase</a>
   <nav class="nav-links">
     <a href="/docs"${cur("docs")}>Docs</a>
+    <a href="https://examples.syncbase.org">Examples</a>
     <a href="/#architecture">Architecture</a>
     <a href="/#agents">Agents</a>
     <a href="/#different">Why syncbase</a>

@@ -1,6 +1,6 @@
 # syncbase website
 
-Landing page and API reference, served by one Cloudflare Worker at https://syncbase.submodule.nl (also `syncbase-site.jaap-1cb.workers.dev`).
+Landing page and API reference, served by one Cloudflare Worker at https://syncbase.org (also `syncbase.submodule.nl` and `syncbase-site.jaap-1cb.workers.dev`).
 
 - `content/docs.md` is the single source of the API reference. It renders to `/docs` and ships verbatim as `/docs.md`; `/llms.txt` is generated from its headings.
 - `content/index.html` (+ `content/snippets/*`) is the landing page; `content/index.md` is its Markdown twin at `/index.md`.

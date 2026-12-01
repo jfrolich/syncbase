@@ -7,3 +7,11 @@ workers_dev = true
 [[routes]]
 pattern = "syncbase.submodule.nl"
 custom_domain = true
+
+[[routes]]
+pattern = "syncbase.org"
+custom_domain = true
+
+[[routes]]
+pattern = "www.syncbase.org"
+custom_domain = true

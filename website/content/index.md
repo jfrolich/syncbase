@@ -9,6 +9,8 @@ syncbase is a local-first sync engine: a database that runs inside your app and 
 - <1 MB of memory to answer a lookup from immutable segments with range reads
 - 0 databases: Durable Objects and R2 are the whole backend
 
+Live examples (issue tracker, Linear-style board, agent orchestrator): https://examples.syncbase.org
+
 ## 01 — Why a sync engine
 
 Apps no longer have one user per screen. A person opens a task, three agents start working on it, a teammate comments while the person rewrites the plan. Everyone is a writer, and agents write fast, in parallel, for minutes at a time. Request–response apps were built for one writer who waits, and break in four ways:
