@@ -1,12 +1,14 @@
 import * as Y from "yjs";
 import type { PendingMutation } from "@syncbase/client";
+import { DESCRIPTION_FRAGMENT, writeRichText } from "../src/shared/rich-text.ts";
 
 /** Sync groups the Linear demo seed writes into. */
 export const LINEAR_SEED_GROUPS = ["team:eng", "team:des", "team:plt"];
 
-function yjsText(text: string): Uint8Array {
+/** A description document as the rich-text editor stores it, built here without the editor. */
+function richTextUpdate(markdown: string): Uint8Array {
   const doc = new Y.Doc();
-  doc.getText("content").insert(0, text);
+  writeRichText(doc.getXmlFragment(DESCRIPTION_FRAGMENT), markdown);
   return Y.encodeStateAsUpdate(doc);
 }
 
@@ -45,7 +47,7 @@ export function linearSeedMutations(): PendingMutation[] {
       id: "syn-101-doc",
       op: {
         op: "crdtUpdate", model: "Issue", id: "syn-101", field: "description",
-        update: yjsText("## Goal\nKeep stateless edge Worker memory under 2 MB when serving `/sync/partial` from 100 MB R2 segments.\n\n## Plan\n1. Suffix-read 32-byte trailer (`SBSEG001`)\n2. Range-read CRC32-verified footer and cache per immutable segment\n3. Binary-search posting block + target data blocks"),
+        update: richTextUpdate("## Goal\nKeep stateless edge Worker memory under 2 MB when serving `/sync/partial` from 100 MB R2 segments.\n\n## Plan\n1. Suffix-read 32-byte trailer (`SBSEG001`)\n2. Range-read CRC32-verified footer and cache per immutable segment\n3. Binary-search posting block + target data blocks"),
         syncGroups: ["team:eng"],
       },
     },
@@ -65,7 +67,7 @@ export function linearSeedMutations(): PendingMutation[] {
       id: "syn-102-doc",
       op: {
         op: "crdtUpdate", model: "Issue", id: "syn-102", field: "description",
-        update: yjsText("Merge L0 segments out-of-band and commit compaction via generation-checked manifest swap on SequencerDO."),
+        update: richTextUpdate("Merge L0 segments out-of-band and commit compaction via a generation-checked manifest swap on `SequencerDO`.\n\n- Runs from a single alarm, never from the commit path\n- Old segments are deleted only after the swap is durable"),
         syncGroups: ["team:eng"],
       },
     },
