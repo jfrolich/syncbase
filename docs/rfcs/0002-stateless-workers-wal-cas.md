@@ -12,7 +12,7 @@
 
 Syncbase gets one storage mechanism, used by every host: Durable Objects, plain Workers, Lambda, containers and a single Bun process. It needs only an object store with conditional writes.
 
-1. **A shared head.** One small mutable object per workspace partition, `head.json`, lists what is live: the segments and the WAL files not yet consolidated. It is only ever replaced with `If-Match`.
+1. **A shared head.** One small mutable object per workspace partition, `head.json`, says what is live: the WAL files not yet consolidated, the newest segments, and a pointer to an immutable manifest listing all the other segments. It is only ever replaced with `If-Match`, and its size does not grow with the workspace.
 2. **A WAL file per batch.** A commit uploads its group of events as one immutable file, then swaps the head to add a pointer to it. The swap is the commit point. A writer with a stale view fails the swap, catches up and retries, so there is no leader, lease or lock service.
 3. **Consolidation once enough has accumulated.** When the unconsolidated WAL is large enough, it is folded into one segment (row state) and one pack (the deltas). Packs are kept forever, for client catch-up and as history, and are found by their key, not through the head.
 4. **Reads verified against the head.** A worker keeps the head's ETag and does a conditional GET before serving. Everything else it holds is a cache of immutable objects.
@@ -69,7 +69,8 @@ Per workspace partition, under the existing prefix (`workspaces/<ws>` or `worksp
 | --- | --- | --- | --- |
 | `head.json` | Mutable | `If-Match: <etag>` (first write: `If-None-Match: *`) | See below |
 | `wal/<firstSeq, 20 digits>-<batchId>.sbwal` | Immutable | Plain put, unique key | One group commit: `batchId`, `prevSeq`, `firstSeq`, `lastSeq`, `events[]`, `subHashesBySeq`, `evictionsBySeq` |
-| `segments/<id>.sbseg` | Immutable | Plain put, unique key | Row state. Unchanged format. |
+| `segments/<id>.sbseg` | Immutable | Plain put, unique key | Row state. Unchanged format, capped at a maximum size (5.3). |
+| `manifests/<id>.json` | Immutable | Plain put, unique key | The list of all compacted segments: id, level, key range, seq range, size, row count, schema version |
 | `packs/<lastSeq, 20 digits>-<firstSeq, 20 digits>.sbpack` | Immutable | Create-if-absent | Consolidated deltas in seq order, with a footer index (seq to block offset, sync groups per block). Kept forever. |
 
 `head.json` replaces `manifest.json`:
@@ -78,7 +79,8 @@ Per workspace partition, under the existing prefix (`workspaces/<ws>` or `worksp
 interface Head {
   formatVersion: 2;
   flushedSeq: number;         // segments cover everything <= this
-  segments: SegmentMeta[];    // as in today's manifest
+  manifest: string | null;    // key of the immutable manifest listing every compacted segment
+  l0: SegmentMeta[];          // segments written by consolidation since that manifest; emptied by compaction
   wal: WalFileRef[];          // unconsolidated WAL files, in seq order: { key, firstSeq, lastSeq, bytes, events }
   tombstoneWatermark: number; // as in today's manifest
   schemaVersion: number;      // as in today's manifest
@@ -86,15 +88,16 @@ interface Head {
 }
 ```
 
-Compared with today's manifest, only `wal` is new (plus `writer` for staged hosts). Everything else a worker needs is derived rather than stored, so it cannot disagree with the lists:
+Compared with today's manifest, `wal` is new, and the segment list is split: the few newest segments stay in the head as `l0`, and the rest move to a manifest object the head points at. Everything else a worker needs is derived rather than stored, so it cannot disagree with the lists:
 
 - `headSeq` is the `lastSeq` of the last WAL file, or `flushedSeq` when `wal` is empty.
 - The ETag is the version. The head carries no generation counter.
 
-Why these two lists, and what bounds them:
+Why these lists, and what bounds them:
 
 - **`wal` is the commit point.** A batch is committed exactly when its pointer is in this list, so it has to be explicit. Consolidation empties it; the file cap (5.2) bounds it to a few dozen entries.
-- **`segments` is the live set.** It has to be explicit because compaction replaces segments, and a superseded segment can still hold rows whose tombstones have since been dropped; reading it would resurrect deleted rows. It grows by one entry per consolidation and shrinks when compaction merges segments; the compaction rule in 5.3 keeps it to a few dozen entries at most.
+- **`l0` plus the manifest is the live set of segments.** It has to be explicit because compaction replaces segments, and a superseded segment can still hold rows whose tombstones have since been dropped; reading it would resurrect deleted rows.
+- **Why the split.** Segments have a maximum size, so their number grows with the workspace: a 10 GB partition at 16 MB per segment is about 640 segments. A list that long cannot sit in an object that is rewritten on every commit and re-read by every worker. So the long, slowly changing list lives in an immutable manifest object, written only by compaction, and the head holds only what changes often: `wal` and `l0`, both bounded by thresholds that force consolidation and compaction.
 
 **Packs are not in the head.** They are kept forever, so a list of them would grow without bound. It is also unnecessary: a committed event never changes, and a pack is only ever built from WAL files that were listed in a head, so every pack that exists is correct wherever it came from. Packs are found by listing keys. The key starts with the pack's last seq, so a listing with `startAfter = packs/<cursor>` returns exactly the packs that contain events after a cursor, in order. Overlapping packs (two workers consolidated the same files, or a merged pack and its inputs coexist for a moment) are harmless: the reader skips events it already has.
 
@@ -103,7 +106,7 @@ Properties of this layout:
 - **The head holds pointers, not data.** It stays a few kilobytes however much is retained.
 - **Everything except the head is immutable.** WAL files, segments and packs can be cached forever, by workers and by the CDN.
 - **A worker catches up incrementally.** When the head's ETag changes it downloads only the WAL files it does not have yet.
-- **Invariant:** state at `headSeq` = segments (covering `<= flushedSeq`) folded with the events in `head.wal` (covering `flushedSeq + 1 .. headSeq`). The deltas after any cursor = the packs listed after that cursor (up to `flushedSeq`) followed by `wal`.
+- **Invariant:** state at `headSeq` = the segments in the manifest and `l0` (covering `<= flushedSeq`) folded with the events in `head.wal` (covering `flushedSeq + 1 .. headSeq`). The deltas after any cursor = the packs listed after that cursor (up to `flushedSeq`) followed by `wal`.
 - WAL files and packs contain every sync group's events. They are never served to clients directly; workers filter by sync group as today.
 
 ### 4.1 Storage contract
@@ -154,7 +157,7 @@ Why this is correct with no leader: the swap succeeds only if the head is exactl
 **Row state without hydrating the workspace.** `view.getRow(key)` is:
 
 ```
-base = point lookup in segments at view.head       # key Bloom + one range read, cached
+base = point lookup in the segments of view.head   # one segment per level by key range, plus l0; Bloom + range read, cached
 row  = fold(base, events for key in view.head.wal)
 ```
 
@@ -170,25 +173,31 @@ Consolidation turns a prefix of `head.wal` into a segment and a pack.
 
 - **Trigger: only when there is enough.** Unconsolidated WAL bytes reach a target (to be tuned; start near 256 KB), or the file count or event count reaches a cap (they bound cold-start GETs and fold cost). There is no timer. An idle workspace simply leaves its few WAL files listed in the head, where they are already durable.
 - **Work:** read the WAL files `W1..Wk`, build an L0 segment from the touched rows (read-through, as in 5.1), and write a pack with their events in seq order.
-- **Edit:** `{ remove W1..Wk from wal, add the segment, flushedSeq = lastSeq(Wk) }`, applied with a head swap. The pack is uploaded before the swap, so the deltas exist in a pack before any WAL file stops being listed. The WAL files are deleted after the swap.
+- **Edit:** `{ remove W1..Wk from wal, add the segment to l0, flushedSeq = lastSeq(Wk) }`, applied with a head swap. The pack is uploaded before the swap, so the deltas exist in a pack before any WAL file stops being listed. The WAL files are deleted after the swap.
 - **The edit is rebasable.** It commutes with commits that were appended meanwhile. On a lost swap the worker reloads the head, checks `W1..Wk` are still listed, re-applies the same edit and retries. No work is redone.
 - **Who runs it:** the worker that commits. A long-lived writer folds the edit into its own next commit swap, so it never competes with itself. Above a soft threshold it runs in the background; above a hard threshold (twice the soft one) a committer consolidates before committing, which is the backpressure that makes starvation impossible.
 - **Packs are born large.** Because the trigger is size, most packs are full size. A consolidation forced by the file or event cap produces a smaller one; background pack merging (5.3) folds those together later.
 
 ### 5.3 Segment compaction and garbage collection
 
-- **Compaction:** `compactWorkspaceR2` stops calling `sequencer.commitCompaction`. It merges segments, uploads the result, and applies the rebasable edit `{ remove segment ids, add segment }` through a head swap. The usual writer runs it, or delivers the result of an out-of-band compactor in its next swap; other replicas never recompact, they read the new head.
-- **Compaction rule (what bounds `head.segments`).** Today nothing bounds it: the library never compacts by itself, each host decides when to call `compactWorkspaceR2`, and every call merges *all* segments into one, rewriting the whole workspace in memory. The plan makes compaction automatic and tiered: when a level holds `k` segments (start with 8) they are merged into one segment of the next level. A workspace then has at most `k - 1` segments per level and about `log_k(size / consolidation size)` levels, so a few dozen entries even at tens of gigabytes, and a byte is rewritten once per level instead of on every compaction. Each entry's `syncGroups` list (used to skip segments at bootstrap) is capped; a segment touching more groups than the cap stores none and is simply never skipped. Delete markers can only be dropped by a merge that includes the oldest segments, because an older segment left out of the merge may still hold the live row; the Rust engine already forces the watermark to 0 for partial merges, and the tiered rule keeps that.
+- **Compaction:** `compactWorkspaceR2` stops calling `sequencer.commitCompaction`. It merges segments, uploads the results and a new manifest object (the old list with the inputs removed and the outputs added), and applies the edit `{ manifest: old key -> new key, remove the consumed l0 ids }` through a head swap. Commits and consolidations that happened meanwhile do not conflict with it. If another compaction changed the manifest first, the edit is re-applied on the newer manifest when its inputs are all still listed, otherwise the output is discarded. The usual writer runs it, or delivers the result of an out-of-band compactor in its next swap; other replicas never recompact, they read the new head.
+- **Compaction rule.** Today the library never compacts by itself: each host decides when to call `compactWorkspaceR2`, and every call merges *all* segments into one, rewriting the whole workspace in memory. The plan makes compaction automatic and leveled, with a maximum segment size (start near 16 MB, small enough to merge inside a 128 MB isolate):
+  - `l0` segments come straight from consolidation and may overlap each other in key range. When `l0` holds `k` of them (start with 8), they are merged into level 1.
+  - From level 1 down, the segments of a level have disjoint key ranges and each is at most the maximum size. A merge takes its inputs plus only the next-level segments whose key range overlaps them, and splits its output at the maximum size.
+  - The work of one compaction is therefore bounded by a few segments, whatever the size of the workspace, and a row lookup opens one segment per level plus `l0`, not every segment.
+  - The number of segments is unbounded (it is the data size divided by the maximum segment size), which is why the list is in the manifest object and not in the head. A manifest entry is about 200 bytes, so 10 GB is roughly a 130 KB manifest, rewritten per compaction, not per commit. At much larger sizes the manifest is split per level so a compaction rewrites only the levels it touched.
+  - `SegmentMeta` gains the key range (`minKey`, `maxKey`), which the Rust type already has. Each entry's `syncGroups` list (used to skip segments at bootstrap) is capped; a segment touching more groups than the cap stores none and is simply never skipped.
+  - Delete markers can only be dropped by a merge into the last level that covers the row's key range, because an older segment left out of the merge may still hold the live row; the Rust engine already forces the watermark to 0 for partial merges.
 - **Packs:** kept forever. A background job merges runs of small adjacent packs into larger ones (geometric tiers), writing the merged pack before deleting its inputs. It needs no head swap, because packs are not in the head. This only keeps listings short; it is not needed for correctness. A workspace migrated from today's layout has deltas only from the migration onwards, so a cursor older than its first pack still re-bootstraps.
 - **Deleting objects:** the worker whose swap removed an object from the head deletes it afterwards, as the compactor does today. A reader still holding the old head gets a 404, reloads the head and retries. If retries prove costly, a grace list can be added to the head later.
-- **Orphans:** a sweeper deletes objects under `wal/` and `segments/` that the head does not reference and that are older than a safety margin (they are leftovers of lost swaps and of workers that died before deleting). It never touches `packs/`.
+- **Orphans:** a sweeper deletes objects under `wal/`, `segments/` and `manifests/` that neither the head nor its manifest references and that are older than a safety margin (they are leftovers of lost swaps and of workers that died before deleting). It never touches `packs/`.
 - **Limits to design for:** compaction on a 128 MB isolate needs a streaming k-way merge with range reads and multipart upload; today it materializes rows.
 
 ### 5.4 Reads
 
 Every read starts with `headStore.load(knownEtag)`. `not-modified` means the worker's view is current. Otherwise it takes the new head and fetches only the WAL files it has not seen.
 
-- `/sync/bootstrap`, `/sync/partial`, `/sync/query`: `EdgeSegmentReader` over `head.segments`, with hot rows folded from `head.wal` instead of `seq.readHotRows()`.
+- `/sync/bootstrap`, `/sync/partial`, `/sync/query`: `EdgeSegmentReader` over the manifest's segments and `l0`, with hot rows folded from `head.wal` instead of `seq.readHotRows()`.
 - `/sync/delta`: if the cursor is at or after `flushedSeq`, the events come from `wal` alone, which is the common case. An older cursor lists `packs/` after the cursor, reads those (range reads through the footer index), then `wal`. `rebootstrapRequired` is no longer triggered by age. It is returned when catching up would cost more than starting over: the listing gives the size of the packs after the cursor, and if those bytes plus the unconsolidated WAL exceed a factor of the segment bytes the client would bootstrap from, the worker answers with a re-bootstrap. It is also returned for a workspace whose packs start after the cursor (one migrated from today's layout).
 
 Reads verified this way are consistent with the head as of the check, from any worker. A deployment may trade that for fewer requests with a bounded-staleness setting (skip the check if the view was verified within N ms); a stale read is still a consistent snapshot at some `headSeq`, and the client catches up from there.
@@ -408,7 +417,7 @@ Conclusions:
 ## 12. Open questions
 
 1. **Default mode on Durable Objects:** staged (proposed; keeps today's millisecond acknowledgement) or published (one behaviour everywhere, about half a second of delivery delay on R2, and lets DOs and stateless workers write the same workspace at once).
-2. **Thresholds:** the consolidation byte target and file and event caps, the compaction fan-in `k`, and the catch-up-versus-bootstrap factor all need measuring. The plan starts near 256 KB, 64 files, a few thousand events, `k = 8` and a factor of 1.
+2. **Thresholds:** the consolidation byte target and file and event caps, the maximum segment size, the compaction fan-in `k`, and the catch-up-versus-bootstrap factor all need measuring. The plan starts near 256 KB, 64 files, a few thousand events, 16 MB, `k = 8` and a factor of 1.
 3. **Listing latency:** deep catch-up needs one `list` call on `packs/`. Its latency on R2 is not measured yet. If it is slow, the head can carry the keys of the last few packs as a shortcut for the common "slightly behind" case.
 4. **Dedup shape:** system rows (no wire change, proposed) or a per-client monotonic counter (one row per client, but an additive wire field and stricter client ordering).
 5. **Package split:** a new `@syncbase/runtime`, or keep the host-neutral core inside `@syncbase/cf` and rename later.
