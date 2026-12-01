@@ -17,7 +17,7 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | Package | Purpose |
 | --- | --- |
 | `@syncbase/client` | Models, decorators, `SyncedStore`, queries, commands, CRDT codecs, transports, persistence |
-| `@syncbase/react` | `SyncbaseProvider`, `observer`, `useModel`, `useCollection`, `useQuery`, `useCrdt`, `useAwareness`, DevTools |
+| `@syncbase/react` | `SyncbaseProvider`, `useModel`, `useCollection`, `useQuery`, `useReactive`, `useCrdt`, `useAwareness`, DevTools |
 | `@syncbase/reactive` | The reactive core: `Signal`, `Computed`, `Reaction`, `batch`, `untrack` (no external signal library) |
 | `@syncbase/cf` | Cloudflare server: `createSyncbaseWorker`, `WorkspaceSequencer`, `WorkspaceFanout`, compaction, JWT auth, write policies |
 | `@syncbase/wasm` | Precompiled Rust engine (`syncbase-core`) for browsers and Workers |
@@ -259,7 +259,7 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 
 ### Reactive properties
 
-`connectionState` (`"disconnected" | "connecting" | "connected"`), `pendingCount`, `headSeq`, `syncGroups`, `upgradeRequired`. Reading them inside an observer re-renders on change.
+`connectionState` (`"disconnected" | "connecting" | "connected"`), `pendingCount`, `headSeq`, `syncGroups`, `upgradeRequired`. Reading them inside `useQuery` or `useReactive` re-renders on change.
 
 ## Queries
 
@@ -287,7 +287,7 @@ const urgent = store
 | `offset(n)`, `limit(n)` | Paging. |
 | `all({ suspend? })`, `first({ suspend? })`, `count({ suspend? })` | Execute. With `suspend: true` an unhydrated slice throws its load promise. |
 
-Queries are reactive: evaluated inside `observer` or `useQuery`, they re-run when any row they read changes. There is no SQL engine; queries compose over indexed slices in memory.
+Queries are reactive: evaluated inside `useQuery` or `useReactive`, they re-run when any row they read changes. There is no SQL engine; queries compose over indexed slices in memory.
 
 ### `ReactiveCollection<T>`
 
@@ -458,7 +458,7 @@ import {
 | `useAwareness(channel)` | `{ peers, setAwareness }`. |
 | `<SyncbaseDevTools />` | Inspector for overlay, pending ops, subscriptions and connection. |
 
-Read fields, `@belongsTo`, `@hasMany`, and `@crdtField` properties directly in JSX — dependencies are tracked automatically. Mutate directly (`issue.status = "done"; issue.save()`) inside event handlers or effects; mutating during render throws to keep render pure.
+Read fields, `@belongsTo`, `@hasMany`, and `@crdtField` properties directly in JSX — dependencies are tracked automatically, and unchanged rows keep their `===` proxy identity so `React.memo` children skip re-rendering. Mutate directly (`issue.status = "done"; issue.save()`) inside event handlers or effects; mutating during render throws a `TypeError` to keep render pure. Remote sync updates and `runInTransition` invalidations schedule on React transitions so live deltas never flash `<Suspense>` fallbacks during navigation; concurrent unhydrated partial reads within the same microtask batch automatically into a single `POST /sync/partial-batch` request.
 
 ## Agents
 
@@ -657,9 +657,10 @@ wrangler deploy
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/sync/ws` | GET (upgrade) | Live socket: mutations up; batches, presence, CRDT relay, revocations down. |
-| `/sync/bootstrap` | POST | Initial load of `instant` models for the caller's groups, from R2 segments + hot rows. |
-| `/sync/partial` | POST | Load one indexed slice `(model, index, key)`. |
-| `/sync/delta` | POST | Catch up from `afterSeq`. |
+| `/sync/bootstrap` | GET | Initial load of `instant` models for the caller's groups, from R2 segments + hot rows. |
+| `/sync/partial` | GET | Load one indexed slice `(model, index, key)`. |
+| `/sync/partial-batch` | POST | Load multiple indexed slices coalesced within one microtask tick. |
+| `/sync/delta` | GET | Catch up from `lastSeq`. |
 | `/sync/mutate` | POST | Submit mutations over HTTP (coalesced by fan-out). |
 
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`.

@@ -62,7 +62,7 @@ import {
   TriangleAlert,
   Wrench,
 } from "lucide-react";
-import { Fragment, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { Fragment, type ReactNode, Suspense, memo, startTransition, useEffect, useRef, useState } from "react";
 import type * as Y from "yjs";
 import {
   type AgentDriverId,
@@ -174,6 +174,7 @@ function OrchestratorShell({ operator }: { operator: string }) {
   const [drivers, setDrivers] = useState<DriverOption[]>([]);
   const [defaultDriver, setDefaultDriver] = useState<AgentDriverId>("local");
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const selectRun = (id: string) => startTransition(() => setSelectedRunId(id));
   const [showNew, setShowNew] = useState(false);
 
   useEffect(() => {
@@ -214,13 +215,13 @@ function OrchestratorShell({ operator }: { operator: string }) {
               icon={<Hand size={15} strokeWidth={1.75} {...stylex.props(s.warnFg)} />}
               label="Needs your approval"
               trailing={<Chip tone="warning">{pendingGates.length}</Chip>}
-              onClick={() => setSelectedRunId(pendingGates[0]!.runId)}
+              onClick={() => selectRun(pendingGates[0]!.runId)}
             />
           </SidebarSection>
         )}
         {project && (
           <Suspense fallback={null}>
-            <RunsNav project={project} selectedRunId={selectedRunId} onSelect={setSelectedRunId} />
+            <RunsNav project={project} selectedRunId={selectedRunId} onSelect={selectRun} />
           </Suspense>
         )}
       </SidebarBody>
@@ -246,7 +247,7 @@ function OrchestratorShell({ operator }: { operator: string }) {
             operator={operator}
             gates={gates}
             drivers={drivers}
-            onSelectRun={setSelectedRunId}
+            onSelectRun={selectRun}
             onNewSession={() => setShowNew(true)}
           />
         </Suspense>
@@ -262,7 +263,7 @@ function OrchestratorShell({ operator }: { operator: string }) {
             projectId={project?.id ?? "syncbase"}
             onStarted={(runId) => {
               setShowNew(false);
-              setSelectedRunId(runId);
+              selectRun(runId);
             }}
           />
         )}
@@ -302,7 +303,7 @@ function RunsNav({
   );
 }
 
-function RunNavItem({
+const RunNavItem = memo(function RunNavItem({
   run,
   indent,
   active,
@@ -323,7 +324,7 @@ function RunNavItem({
       onClick={onSelect}
     />
   );
-}
+});
 
 /** Run state glyph: dashed ring, live spinner, amber hand, check, cross, slash. */
 function RunGlyph({ status, size = 14 }: { status: RunStatus; size?: number }) {
@@ -610,7 +611,7 @@ function ChatThread({ run }: { run: AgentRun }) {
   );
 }
 
-function Message({ message }: { message: ChatMessage }) {
+const Message = memo(function Message({ message }: { message: ChatMessage }) {
   const { doc } = useCrdt<Y.Doc>(message, "body");
   const body = doc.getText("content").toString();
   const streaming = message.status === "streaming";
@@ -645,7 +646,7 @@ function Message({ message }: { message: ChatMessage }) {
       </div>
     </article>
   );
-}
+});
 
 function ToolCall({ call }: { call: InlineToolCall }) {
   return (

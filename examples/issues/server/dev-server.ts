@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   SYNCBASE_BINARY_MIME,
   buildSchemaDescriptor,
+  decodeWire,
   encodeWire,
 } from "@syncbase/client";
 import {
@@ -151,6 +152,37 @@ const server = Bun.serve<WsData>({
         hotRows,
       });
       return respond(req, res);
+    }
+
+    if (url.pathname === "/sync/partial-batch" && req.method === "POST") {
+      const ct = req.headers.get("content-type") ?? "";
+      const body = ct.includes(SYNCBASE_BINARY_MIME)
+        ? decodeWire<{ requests: Array<{ model: string; indexName: string; keyValue: string }> }>(
+            new Uint8Array(await req.arrayBuffer()),
+          )
+        : ((await req.json()) as {
+            requests?: Array<{ model: string; indexName: string; keyValue: string }>;
+          });
+      const reqs = Array.isArray(body?.requests) ? body.requests : [];
+      const hotByModel = new Map<string, ReturnType<typeof sequencer.readHotRows>>();
+      for (const r of reqs) {
+        if (!hotByModel.has(r.model)) {
+          hotByModel.set(r.model, sequencer.readHotRows(syncGroups, r.model));
+        }
+      }
+      const results = await Promise.all(
+        reqs.map((r) =>
+          reader.readPartial({
+            workspaceId: "demo",
+            model: r.model,
+            indexName: r.indexName,
+            keyValue: r.keyValue,
+            syncGroups,
+            hotRows: hotByModel.get(r.model)!,
+          }),
+        ),
+      );
+      return respond(req, { results });
     }
 
     if (url.pathname === "/sync/delta") {

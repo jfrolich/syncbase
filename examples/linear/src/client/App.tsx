@@ -70,7 +70,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, memo, startTransition, useEffect, useMemo, useState } from "react";
 import type * as Y from "yjs";
 import {
   Comment,
@@ -221,8 +221,10 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
   const openCreate = (status: LinearStatus = "todo") => setCreateStatus(status);
 
   const goTo = (next: ViewScope) => {
-    setScope(next);
-    setSelectedIssueId(null);
+    startTransition(() => {
+      setScope(next);
+      setSelectedIssueId(null);
+    });
   };
 
   // Linear-style shortcuts: ⌘K palette, C create, B toggle board, Esc close.
@@ -688,7 +690,15 @@ function useIssueActions(issue: Issue) {
   };
 }
 
-function IssueRow({ issue, selected, onSelect }: { issue: Issue; selected: boolean; onSelect: () => void }) {
+const IssueRow = memo(function IssueRow({
+  issue,
+  selected,
+  onSelect,
+}: {
+  issue: Issue;
+  selected: boolean;
+  onSelect: () => void;
+}) {
   const actions = useIssueActions(issue);
   const assignee = issue.assignee;
   return (
@@ -734,9 +744,17 @@ function IssueRow({ issue, selected, onSelect }: { issue: Issue; selected: boole
       </span>
     </div>
   );
-}
+});
 
-function BoardCard({ issue, selected, onSelect }: { issue: Issue; selected: boolean; onSelect: () => void }) {
+const BoardCard = memo(function BoardCard({
+  issue,
+  selected,
+  onSelect,
+}: {
+  issue: Issue;
+  selected: boolean;
+  onSelect: () => void;
+}) {
   const actions = useIssueActions(issue);
   const assignee = issue.assignee;
   return (
@@ -775,7 +793,7 @@ function BoardCard({ issue, selected, onSelect }: { issue: Issue; selected: bool
       </div>
     </div>
   );
-}
+});
 
 /* ─────────────────────────── Issue detail ────────────────────────── */
 

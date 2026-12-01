@@ -40,7 +40,7 @@ import {
   useSyncbase,
 } from "@syncbase/react";
 import { ArrowLeft, ChevronUp, Ellipsis, Layers, Lock, Merge, Plus, Trash2, Wifi, WifiOff } from "lucide-react";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, memo, startTransition, useEffect, useState } from "react";
 import type * as Y from "yjs";
 import { ISSUES_COMMANDS, ISSUES_MODELS, Issue, type IssueStatus, Team, upvoteIssue } from "../shared/models.ts";
 
@@ -152,10 +152,10 @@ function Workspace({ userId }: { userId: string }) {
 
   // Engine stats change only when synced data changes, so follow the sync cursor instead of polling
   // the server. Reading both models subscribes this expression to every applied batch.
-  const headSeq = useQuery((st) => {
+  const { headSeq, pendingCount } = useQuery((st) => {
     st.all(Team);
     st.all(Issue);
-    return st.headSeq;
+    return { headSeq: st.headSeq, pendingCount: st.pendingCount };
   });
   useEffect(() => {
     const timer = setTimeout(() => void refreshStats(), 250);
@@ -202,8 +202,10 @@ function Workspace({ userId }: { userId: string }) {
                 active={team?.id === t.id}
                 trailing={allowed ? t.key : <Lock size={12} />}
                 onClick={() => {
-                  setTeamId(t.id);
-                  setSelectedIssueId(null);
+                  startTransition(() => {
+                    setTeamId(t.id);
+                    setSelectedIssueId(null);
+                  });
                 }}
               />
             );
@@ -212,14 +214,14 @@ function Workspace({ userId }: { userId: string }) {
 
         <SidebarSection title="Engine">
           <div {...stylex.props(s.metrics)}>
-            <Metric label="Head sequence" value={`#${stats?.manifest.headSeq ?? store.headSeq}`} />
+            <Metric label="Head sequence" value={`#${stats?.manifest.headSeq ?? headSeq}`} />
             <Metric
               label="R2 segments"
               value={stats ? `${stats.manifest.segments.length} · gen ${stats.manifest.generation}` : "–"}
             />
             <Metric label="Range reads" value={stats ? String(stats.r2RangeReads) : "–"} />
             <Metric label="Hot WAL" value={stats ? `${stats.walSize} ops` : "–"} />
-            <Metric label="Pending local" value={String(store.engine.pendingMutations().length)} />
+            <Metric label="Pending local" value={String(pendingCount)} />
           </div>
           <Button
             size="sm"
@@ -375,7 +377,7 @@ function TeamView({
   );
 }
 
-function IssueRow({
+const IssueRow = memo(function IssueRow({
   issue,
   selected,
   onSelect,
@@ -423,7 +425,7 @@ function IssueRow({
       </button>
     </div>
   );
-}
+});
 
 /* ────────────────────────────── Detail ───────────────────────────── */
 

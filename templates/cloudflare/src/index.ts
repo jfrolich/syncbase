@@ -3,7 +3,7 @@
  *
  * Architecture:
  * - Edge Worker (`fetch`): authenticates HS256 JWTs, serves `/sync/bootstrap`,
- *   `/sync/partial`, and `/sync/query` straight off R2 + Cloudflare Edge Cache
+ *   `/sync/partial`, `/sync/partial-batch`, and `/sync/query` straight off R2 + Cloudflare Edge Cache
  *   using Rust WASM range-read codecs, and routes WebSockets to `WorkspaceFanoutDO`.
  * - `WorkspaceSequencerDO`: SQLite-backed Durable Object holding the workspace
  *   manifest + hot WAL, flushing immutable `SBSEG001` L0 segments to R2.
