@@ -94,7 +94,7 @@ Compared with today's manifest, only `wal` is new (plus `writer` for staged host
 Why these two lists, and what bounds them:
 
 - **`wal` is the commit point.** A batch is committed exactly when its pointer is in this list, so it has to be explicit. Consolidation empties it; the file cap (5.2) bounds it to a few dozen entries.
-- **`segments` is the live set.** It has to be explicit because compaction replaces segments, and a superseded segment can still hold rows whose tombstones have since been dropped; reading it would resurrect deleted rows. Compaction bounds it: the list grows by one per consolidation and shrinks when segments are merged.
+- **`segments` is the live set.** It has to be explicit because compaction replaces segments, and a superseded segment can still hold rows whose tombstones have since been dropped; reading it would resurrect deleted rows. It grows by one entry per consolidation and shrinks when compaction merges segments; the compaction rule in 5.3 keeps it to a few dozen entries at most.
 
 **Packs are not in the head.** They are kept forever, so a list of them would grow without bound. It is also unnecessary: a committed event never changes, and a pack is only ever built from WAL files that were listed in a head, so every pack that exists is correct wherever it came from. Packs are found by listing keys. The key starts with the pack's last seq, so a listing with `startAfter = packs/<cursor>` returns exactly the packs that contain events after a cursor, in order. Overlapping packs (two workers consolidated the same files, or a merged pack and its inputs coexist for a moment) are harmless: the reader skips events it already has.
 
@@ -113,7 +113,7 @@ Properties of this layout:
 interface ObjectStoreLike {
   get(key: string, opts?: { range?: Range; ifNoneMatch?: string }): Promise<ObjectBody | "not-modified" | null>;
   put(key: string, body: Bytes, opts?: { onlyIf?: { absent: true } | { etag: string } }): Promise<{ etag: string } | "conflict">;
-  list(opts: { prefix: string; startAfter?: string; limit?: number }): Promise<{ keys: string[]; truncated: boolean }>;
+  list(opts: { prefix: string; startAfter?: string; limit?: number }): Promise<{ objects: { key: string; size: number }[]; truncated: boolean }>;
   delete(keys: string | string[]): Promise<void>;
 }
 
@@ -178,6 +178,7 @@ Consolidation turns a prefix of `head.wal` into a segment and a pack.
 ### 5.3 Segment compaction and garbage collection
 
 - **Compaction:** `compactWorkspaceR2` stops calling `sequencer.commitCompaction`. It merges segments, uploads the result, and applies the rebasable edit `{ remove segment ids, add segment }` through a head swap. The usual writer runs it, or delivers the result of an out-of-band compactor in its next swap; other replicas never recompact, they read the new head.
+- **Compaction rule (what bounds `head.segments`).** Today nothing bounds it: the library never compacts by itself, each host decides when to call `compactWorkspaceR2`, and every call merges *all* segments into one, rewriting the whole workspace in memory. The plan makes compaction automatic and tiered: when a level holds `k` segments (start with 8) they are merged into one segment of the next level. A workspace then has at most `k - 1` segments per level and about `log_k(size / consolidation size)` levels, so a few dozen entries even at tens of gigabytes, and a byte is rewritten once per level instead of on every compaction. Each entry's `syncGroups` list (used to skip segments at bootstrap) is capped; a segment touching more groups than the cap stores none and is simply never skipped.
 - **Packs:** kept forever. A background job merges runs of small adjacent packs into larger ones (geometric tiers), writing the merged pack before deleting its inputs. It needs no head swap, because packs are not in the head. This only keeps listings short; it is not needed for correctness. A workspace migrated from today's layout has deltas only from the migration onwards, so a cursor older than its first pack still re-bootstraps.
 - **Deleting objects:** the worker whose swap removed an object from the head deletes it afterwards, as the compactor does today. A reader still holding the old head gets a 404, reloads the head and retries. If retries prove costly, a grace list can be added to the head later.
 - **Orphans:** a sweeper deletes objects under `wal/` and `segments/` that the head does not reference and that are older than a safety margin (they are leftovers of lost swaps and of workers that died before deleting). It never touches `packs/`.
@@ -188,7 +189,7 @@ Consolidation turns a prefix of `head.wal` into a segment and a pack.
 Every read starts with `headStore.load(knownEtag)`. `not-modified` means the worker's view is current. Otherwise it takes the new head and fetches only the WAL files it has not seen.
 
 - `/sync/bootstrap`, `/sync/partial`, `/sync/query`: `EdgeSegmentReader` over `head.segments`, with hot rows folded from `head.wal` instead of `seq.readHotRows()`.
-- `/sync/delta`: if the cursor is at or after `flushedSeq`, the events come from `wal` alone, which is the common case. An older cursor lists `packs/` after the cursor, reads those (range reads through the footer index), then `wal`. `rebootstrapRequired` is no longer triggered by age, only for a workspace whose packs start after the cursor (one migrated from today's layout).
+- `/sync/delta`: if the cursor is at or after `flushedSeq`, the events come from `wal` alone, which is the common case. An older cursor lists `packs/` after the cursor, reads those (range reads through the footer index), then `wal`. `rebootstrapRequired` is no longer triggered by age. It is returned when catching up would cost more than starting over: the listing gives the size of the packs after the cursor, and if those bytes plus the unconsolidated WAL exceed a factor of the segment bytes the client would bootstrap from, the worker answers with a re-bootstrap. It is also returned for a workspace whose packs start after the cursor (one migrated from today's layout).
 
 Reads verified this way are consistent with the head as of the check, from any worker. A deployment may trade that for fewer requests with a bounded-staleness setting (skip the check if the view was verified within N ms); a stale read is still a consistent snapshot at some `headSeq`, and the client catches up from there.
 
@@ -407,7 +408,7 @@ Conclusions:
 ## 12. Open questions
 
 1. **Default mode on Durable Objects:** staged (proposed; keeps today's millisecond acknowledgement) or published (one behaviour everywhere, about half a second of delivery delay on R2, and lets DOs and stateless workers write the same workspace at once).
-2. **Consolidation thresholds:** the byte target and the file and event caps need measuring. The plan starts near 256 KB, 64 files and a few thousand events.
+2. **Thresholds:** the consolidation byte target and file and event caps, the compaction fan-in `k`, and the catch-up-versus-bootstrap factor all need measuring. The plan starts near 256 KB, 64 files, a few thousand events, `k = 8` and a factor of 1.
 3. **Listing latency:** deep catch-up needs one `list` call on `packs/`. Its latency on R2 is not measured yet. If it is slow, the head can carry the keys of the last few packs as a shortcut for the common "slightly behind" case.
 4. **Dedup shape:** system rows (no wire change, proposed) or a per-client monotonic counter (one row per client, but an additive wire field and stricter client ordering).
 5. **Package split:** a new `@syncbase/runtime`, or keep the host-neutral core inside `@syncbase/cf` and rename later.
