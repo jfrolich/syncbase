@@ -325,27 +325,47 @@ export class SyncedStore {
     return this.engine.partitionSeqs ? this.engine.partitionSeqs() : {};
   }
 
+  private _localRestore: Promise<boolean> | null = null;
+
+  /**
+   * Open the local replica without touching the network. Resolves `true` when a
+   * snapshot from an earlier session was restored, so an app can render from it
+   * at once and let `connect()` catch up in the background. `connect()` calls this itself.
+   */
+  restoreLocal(): Promise<boolean> {
+    this._localRestore ??= (async () => {
+      if (this.engine.init) {
+        const initRes = await this.engine.init();
+        if (this.engine.backendName) {
+          this._persistenceBackend.set(this.engine.backendName);
+        }
+        if (initRes.headSeq > 0 || this.engine.pendingMutations().length > 0) {
+          this._restore = { status: "restored" };
+          this._pendingCount.set(this.engine.pendingMutations().length);
+          for (const modelName of this._modelCtors.keys()) {
+            this._modelVersions.get(modelName)?.bump();
+            this.notifyCollectionsForModel(modelName);
+          }
+        }
+      }
+      await this.restoreFromPersistence();
+      return this._restore.status === "restored";
+    })();
+    const attempt = this._localRestore;
+    // A failed attempt (e.g. worker not ready) must not be cached: the next call retries.
+    attempt.catch(() => {
+      if (this._localRestore === attempt) this._localRestore = null;
+    });
+    return attempt;
+  }
+
   /**
    * Restore any durable OPFS/IndexedDB snapshot (confirmed rows + unconfirmed
    * pending mutations) before connecting, connect transport, catch up, and flush
    * offline mutations. Resolves even if offline when local data was restored!
    */
   async connect(): Promise<void> {
-    if (this.engine.init) {
-      const initRes = await this.engine.init();
-      if (this.engine.backendName) {
-        this._persistenceBackend.set(this.engine.backendName);
-      }
-      if (initRes.headSeq > 0 || this.engine.pendingMutations().length > 0) {
-        this._restore = { status: "restored" };
-        this._pendingCount.set(this.engine.pendingMutations().length);
-        for (const modelName of this._modelCtors.keys()) {
-          this._modelVersions.get(modelName)?.bump();
-          this.notifyCollectionsForModel(modelName);
-        }
-      }
-    }
-    await this.restoreFromPersistence();
+    await this.restoreLocal();
 
     if (!this._transport) return;
     this.attachTransportListeners();

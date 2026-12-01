@@ -135,12 +135,18 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
     if (this._init.status === "initializing") return this._init.promise;
 
     const runInit = async () => {
-      const initRes = await this.rpc<{ headSeq: number; opfs?: boolean; hasSnapshot?: boolean }>({
+      const initRes = await this.rpc<{
+        headSeq: number;
+        opfs?: boolean;
+        hasSnapshot?: boolean;
+        resetEpoch?: number;
+      }>({
         id: 0,
         type: "init",
         schemaJson: JSON.stringify(this._mirror.schema),
         dbName: this._dbName,
       });
+      this._resetEpoch = initRes.resetEpoch;
       if (initRes.opfs === false && this._backendLabel.endsWith(":opfs")) {
         this._backendLabel = this._backendLabel.replace(/:opfs$/, ":wasm-mem");
       }
@@ -152,12 +158,24 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
             headSeq: number;
             confirmedJson: string;
             pendingBytes: Uint8Array | null;
+            slicesJson?: string;
           }>({ id: 0, type: "exportSnapshot" });
 
           const rawPairs = JSON.parse(snap.confirmedJson) as Array<[RowKey, RustRowStateJson]>;
           if (rawPairs.length > 0 || snap.headSeq > 0) {
             const rows = rawPairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
             await this._mirror.hydrateRows(rows, snap.headSeq);
+          }
+          // Slices that were fully loaded before can be read locally at once; delta catch-up refreshes them.
+          if (snap.slicesJson) {
+            const slices = JSON.parse(snap.slicesJson) as Array<{
+              model: string;
+              indexName: string;
+              keyValue: string;
+            }>;
+            for (const sl of slices) {
+              this._mirror.markPartialLoaded(sl.model, sl.indexName, sl.keyValue);
+            }
           }
           if (snap.pendingBytes && snap.pendingBytes.length > 0) {
             const pending = decodeWire<PendingMutation[]>(snap.pendingBytes);
@@ -300,7 +318,10 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
 
   async clearOpfs(): Promise<void> {
     if (!this.isReady) return;
-    await this.rpc({ id: 0, type: "clearOpfs" }).catch(() => {});
+    const res = await this.rpc<{ resetEpoch?: number } | null>({ id: 0, type: "clearOpfs" }).catch(
+      () => null,
+    );
+    if (res?.resetEpoch !== undefined) this._resetEpoch = res.resetEpoch;
   }
 
   get(model: string, id: string): RowState | null {
@@ -333,6 +354,7 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   }
 
   unmarkPartialLoaded(model: string, indexName: string, keyValue: string): void {
+    this.scheduleSaveSlices();
     this._mirror.unmarkPartialLoaded(model, indexName, keyValue);
   }
 
@@ -352,6 +374,7 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   }
 
   markPartialLoaded(model: string, indexName: string, keyValue: string): number {
+    this.scheduleSaveSlices();
     return this._mirror.markPartialLoaded(model, indexName, keyValue);
   }
 
@@ -384,7 +407,17 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   }
 
   resetConfirmedState(): AffectedRow[] {
-    return this._mirror.resetConfirmedState();
+    const affected = this._mirror.resetConfirmedState();
+    if (this.isReady) {
+      // The shared engine and its OPFS files hold the same rows. Clear them too, or a row
+      // deleted on the server while this client was away would come back from disk next start.
+      void this.rpc<{ resetEpoch?: number } | null>({ id: 0, type: "clearOpfs", keepPending: true })
+        .then((res) => {
+          if (res?.resetEpoch !== undefined) this._resetEpoch = res.resetEpoch;
+        })
+        .catch(() => {});
+    }
+    return affected;
   }
 
   // ---------------------------------------------------------------------------
@@ -540,6 +573,22 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
 
   terminate(): void {
     this._worker?.terminate?.();
+  }
+
+  private _saveSlicesQueued = false;
+  /** Last confirmed-state reset of the shared host this tab has taken part in or attached after. */
+  private _resetEpoch: number | undefined;
+
+  /** Report this tab's loaded-slice markers to the host once per tick; it persists them with its next flush. */
+  private scheduleSaveSlices(): void {
+    if (this._saveSlicesQueued) return;
+    this._saveSlicesQueued = true;
+    queueMicrotask(() => {
+      this._saveSlicesQueued = false;
+      if (!this.isReady) return;
+      const slicesJson = JSON.stringify(this._mirror.loadedPartialSlices());
+      void this.rpc({ id: 0, type: "saveSlices", slicesJson, resetEpoch: this._resetEpoch }).catch(() => {});
+    });
   }
 
   private async persistPendingQueue(): Promise<void> {

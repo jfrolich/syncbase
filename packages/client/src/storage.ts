@@ -1570,7 +1570,10 @@ export type OpfsWorkerRequest =
       analyze?: boolean;
     }
   | { id: number; type: "savePending"; bytes: Uint8Array }
-  | { id: number; type: "clearOpfs" };
+  /** Loaded partial-slice markers (`[{model,indexName,keyValue}]` JSON), persisted with the next flush. */
+  | { id: number; type: "saveSlices"; slicesJson: string; resetEpoch?: number }
+  /** `keepPending` clears confirmed state only (re-bootstrap) and leaves the offline queue alone. */
+  | { id: number; type: "clearOpfs"; keepPending?: boolean };
 
 export type OpfsWorkerResponse =
   | { id: number; ok: true; result: unknown }

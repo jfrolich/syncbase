@@ -18,7 +18,7 @@ One Cloudflare Worker that serves the three example apps at <https://examples.sy
 - Calls go one way: client → fan-out → sequencer → fan-out broadcast. A broadcast never calls back.
 - No timers and no polling. An idle room with open sockets hibernates.
 - One alarm per room, owned by the sequencer, never self-rescheduling: compaction 10 s after a
-  commit once four segments exist, otherwise the room's expiry.
+  commit once a flush has added a second segment, otherwise the room's expiry.
 
 ## Commands
 

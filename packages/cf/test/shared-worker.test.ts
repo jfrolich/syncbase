@@ -309,6 +309,60 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     host2.dispose();
   });
 
+  test("a returning session starts from OPFS without an explicit flush: bootstrapped rows and cursor", async () => {
+    const wasm = await loadSyncbaseWasm();
+    const schema = buildSchemaDescriptor([Card]);
+    const hub = createTestHub();
+    const opfs = createMemoryOpfsRoot();
+
+    // Someone else fills the workspace first, so this client's rows arrive through bootstrap.
+    const seeder = new SyncedStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
+    await seeder.connect();
+    await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
+    await Bun.sleep(20);
+
+    const open = () => {
+      const host = new SharedSyncbaseHost({
+        loadWasm: () => wasm,
+        opfsOptions: { getOpfsRoot: async () => opfs.root, idleFlushMs: 5 },
+        transport: hub.createTransport(),
+      });
+      const [port, hostPort] = createPortPair();
+      host.attachPort(hostPort);
+      const client = new SharedPortClient({ port, schema, dbName: "reopen-db" });
+      const store = new SyncedStore({
+        models: [Card],
+        localEngine: client.engine,
+        transport: client.transport,
+        userId: "alice",
+      });
+      return { host, store };
+    };
+
+    const first = open();
+    expect(await first.store.restoreLocal()).toBe(false);
+    await first.store.connect();
+    expect(first.store.get(Card, "seed-1")?.title).toBe("Seeded");
+    const head = first.store.headSeq;
+    expect(head).toBeGreaterThan(0);
+    // No flushPersistence() and no 40-batch threshold: the idle flush alone must leave a full replica.
+    await Bun.sleep(40);
+    expect(Array.from(opfs.files.keys()).some((k) => k.endsWith(".sbseg"))).toBe(true);
+    first.store.dispose();
+    first.host.dispose();
+
+    const second = open();
+    expect(await second.store.restoreLocal()).toBe(true);
+    // Readable before any network round trip, and resuming from the saved cursor rather than from zero.
+    expect(second.store.get(Card, "seed-1")?.title).toBe("Seeded");
+    expect(second.store.headSeq).toBe(head);
+    await second.store.connect();
+    expect(second.store.get(Card, "seed-1")?.title).toBe("Seeded");
+    second.store.dispose();
+    second.host.dispose();
+    seeder.dispose();
+  });
+
   test("Web-Locks leader election fallback (Android Chrome / mobile Safari) elects 1 leader and fails over seamlessly", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Card]);

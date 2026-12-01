@@ -233,19 +233,19 @@ async function loopAudit(ctx: Awaited<ReturnType<typeof issuesSuite>>) {
 
   if (!SLOW) return;
   console.log("\ndurable objects: flush, one-shot maintenance alarm, compaction");
-  // Enough events for four L0 flushes (threshold 50) arms a single maintenance alarm.
+  // Enough events for two L0 flushes (threshold 50) arms a single maintenance alarm.
   // Paced below the sequencer's per-user rate limit (120 writes/s), which would reject a tighter loop.
   let armedAt: Awaited<ReturnType<typeof debug>> | null = null;
-  for (let i = 0; i < 230; i++) {
+  for (let i = 0; i < 120; i++) {
     aIss.title = `flush ${i}`;
     await aIss.save();
     await sleep(12);
     if (!armedAt && i % 20 === 19) {
       const d = await debug(room);
-      if (d.sequencer.manifest.segments.length >= 4 && d.sequencer.alarmAt < d.sequencer.expiresAt) armedAt = d;
+      if (d.sequencer.manifest.segments.length >= 2 && d.sequencer.alarmAt < d.sequencer.expiresAt) armedAt = d;
     }
   }
-  check("no write was lost to the rate limiter", await until("bob caught up", () => bIss.title === "flush 229", 10_000), bIss.title);
+  check("no write was lost to the rate limiter", await until("bob caught up", () => bIss.title === "flush 119", 10_000), bIss.title);
   check("segments piled up and one maintenance alarm was armed", armedAt !== null, armedAt?.sequencer.manifest.segments.length);
   const compacted = await until("compaction", async () => (await debug(room)).sequencer.manifest.segments.length === 1, 25_000);
   const end = await debug(room);
@@ -267,7 +267,7 @@ async function loopAudit(ctx: Awaited<ReturnType<typeof issuesSuite>>) {
   const fEng = frank.where(Issue, "teamId", "eng");
   await fEng.load();
   const fIss = frank.get(Issue, "e2e-1");
-  check("a cold client reads correct data after compaction", fIss?.title === "flush 229" && fIss?.votes === 27 && fEng.current.length === 3, fIss && [fIss.title, fIss.votes, fEng.current.length]);
+  check("a cold client reads correct data after compaction", fIss?.title === "flush 119" && fIss?.votes === 27 && fEng.current.length === 3, fIss && [fIss.title, fIss.votes, fEng.current.length]);
   aIss.title = "after compaction";
   await aIss.save();
   check("live sync continues after compaction", await until("post-compaction delta", () => fIss?.title === "after compaction" && bIss.title === "after compaction"));
@@ -342,6 +342,19 @@ async function routingSuite() {
   check("expired room refuses API calls without waking a Durable Object", (await fetch(`${BASE}/issues/r/20260101-abcdefgh/sync/bootstrap`)).status === 410);
   check("future-dated room is rejected", (await fetch(`${BASE}/issues/r/20991231-abcdefgh/`)).status === 404);
   check("unknown app is a 404", (await fetch(`${BASE}/nope/`)).status === 404);
+  // A returning browser goes back to its room; `?new` starts a fresh one.
+  const room = await newRoom("linear");
+  const page = await fetch(`${BASE}${room}/`);
+  const cookie = (page.headers.get("set-cookie") ?? "").split(";")[0]!;
+  await page.arrayBuffer();
+  check("opening a room remembers it in a cookie", cookie === `sb_room_linear=${room.split("/").pop()}`, cookie);
+  const back = await fetch(`${BASE}/linear/`, { redirect: "manual", headers: { cookie } });
+  check("the next visit returns to the same room", back.headers.get("location") === `${room}/`, back.headers.get("location"));
+  const fresh = await fetch(`${BASE}/linear/?new&user=elena`, { redirect: "manual", headers: { cookie } });
+  const freshLoc = fresh.headers.get("location") ?? "";
+  check("?new starts a fresh room and keeps other parameters", freshLoc !== `${room}/?user=elena` && /^\/linear\/r\/[a-z0-9-]+\/\?user=elena$/.test(freshLoc), freshLoc);
+  const stale = await fetch(`${BASE}/linear/`, { redirect: "manual", headers: { cookie: "sb_room_linear=20260101-abcdefgh" } });
+  check("an expired remembered room is replaced", !(stale.headers.get("location") ?? "").includes("20260101-abcdefgh"));
 }
 
 /** Needs `wrangler dev --var TEST_HOOKS:1`: expires a room on demand and checks that nothing is left. */

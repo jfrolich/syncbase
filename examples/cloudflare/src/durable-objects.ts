@@ -41,8 +41,11 @@ export const ROOM_HEADER = "x-sb-room";
 /** A room stops accepting writes after this many events, so an abandoned script cannot grow it forever. */
 export const MAX_ROOM_EVENTS = 20_000;
 const FLUSH_THRESHOLD_EVENTS = 50;
-/** Compact once this many L0 segments have piled up. */
-const COMPACT_AT_SEGMENTS = 4;
+/**
+ * Compact as soon as a flush adds a second segment. Posting lists skip tombstones, so until a
+ * delete is merged into the segment that holds the row, an index read still finds the old row.
+ */
+const COMPACT_AT_SEGMENTS = 2;
 const MAINTENANCE_DELAY_MS = 10_000;
 
 export function getWasm() {
@@ -190,7 +193,7 @@ export class RoomSequencerDO {
     return { app, sequencer, codec };
   }
 
-  /** After a commit: arm one maintenance alarm when enough segments have piled up. */
+  /** After a commit: arm one maintenance alarm once a flush has added a segment. */
   private async armMaintenance(rt: SequencerRuntime): Promise<void> {
     if (this.maintenanceArmed) return;
     if (rt.sequencer.manifest.segments.length < COMPACT_AT_SEGMENTS) return;

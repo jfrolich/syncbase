@@ -146,6 +146,10 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    // A replica saved by an earlier visit renders at once; the server catch-up runs behind it.
+    void store.restoreLocal().then((restored) => {
+      if (restored && !cancelled) setReady(true);
+    });
     void store.connect().then(() => {
       if (!cancelled) setReady(true);
     });

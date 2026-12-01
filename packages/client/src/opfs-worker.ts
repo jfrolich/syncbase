@@ -46,6 +46,14 @@ type OpfsWorkerHostState =
       dirs: OpfsDirs | null;
       pendingBytes: Uint8Array | null;
       dirtySinceFlush: number;
+      /** Latest loaded partial-slice markers reported by a tab (JSON array). */
+      slicesJson: string;
+      /** Markers as of the last flush: every row they cover is in a segment on disk. */
+      persistedSlicesJson: string;
+      /** Segment ids whose bytes are in OPFS. */
+      segmentsOnDisk: Set<string>;
+      /** Head sequence as of the last flush: every event up to it is in a segment on disk. */
+      persistedHeadSeq: number;
     };
 
 type ReadyHost = Extract<OpfsWorkerHostState, { status: "ready" }>;
@@ -53,6 +61,13 @@ type ReadyHost = Extract<OpfsWorkerHostState, { status: "ready" }>;
 export interface OpfsWorkerHostOptions {
   /** Auto-flush dirty L0 `SBSEG001` segments to OPFS after this many server batches (default: 40). */
   autoFlushThreshold?: number;
+  /**
+   * Also flush this long after the last change (default: 300 ms), so that closing the
+   * app soon after a small sync still leaves a replica to reopen from. `0` disables it.
+   */
+  idleFlushMs?: number;
+  /** Compact the local segments into one once this many exist (default: 8). */
+  compactAtSegments?: number;
   /** Optional custom OPFS root directory provider (for deterministic unit tests). */
   getOpfsRoot?: () => Promise<OpfsDirectoryHandleLike | null>;
 }
@@ -73,6 +88,16 @@ export interface OpfsWorkerHostOptions {
 export class OpfsWorkerHost {
   private readonly _wasm: RustWasmModule;
   private readonly _autoFlushThreshold: number;
+  private readonly _idleFlushMs: number;
+  private readonly _compactAtSegments: number;
+  private _idleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Serializes flushes and compactions, so two never write the manifest at once. */
+  private _io: Promise<unknown> = Promise.resolve();
+  /**
+   * Bumped whenever confirmed state is cleared. A tab that has not seen the latest
+   * clear may still hold markers for slices whose rows are gone, so its reports are ignored.
+   */
+  private _resetEpoch = 0;
   private readonly _getOpfsRoot: () => Promise<OpfsDirectoryHandleLike | null>;
   private _state: OpfsWorkerHostState = { status: "uninitialized" };
   private _initInFlight: Promise<{
@@ -85,6 +110,8 @@ export class OpfsWorkerHost {
   constructor(wasm: RustWasmModule, options: OpfsWorkerHostOptions = {}) {
     this._wasm = wasm;
     this._autoFlushThreshold = options.autoFlushThreshold ?? 40;
+    this._idleFlushMs = options.idleFlushMs ?? 300;
+    this._compactAtSegments = options.compactAtSegments ?? 8;
     this._getOpfsRoot =
       options.getOpfsRoot ??
       (async () => {
@@ -108,7 +135,7 @@ export class OpfsWorkerHost {
       switch (req.type) {
         case "init": {
           const res = await this.initOnce(req.schemaJson, req.dbName);
-          return { id: req.id, ok: true, result: res };
+          return { id: req.id, ok: true, result: { ...res, resetEpoch: this._resetEpoch } };
         }
         case "applyLocal": {
           const { engine: eng } = this.requireReady();
@@ -121,6 +148,8 @@ export class OpfsWorkerHost {
           ready.dirtySinceFlush++;
           if (ready.dirtySinceFlush >= this._autoFlushThreshold) {
             await this.flushL0Internal(ready);
+          } else {
+            this.scheduleIdleFlush(ready);
           }
           return { id: req.id, ok: true, result: affected };
         }
@@ -135,14 +164,19 @@ export class OpfsWorkerHost {
           ready.dirtySinceFlush++;
           if (ready.dirtySinceFlush >= this._autoFlushThreshold) {
             await this.flushL0Internal(ready);
+          } else {
+            this.scheduleIdleFlush(ready);
           }
           return { id: req.id, ok: true, result: affected };
         }
         case "importSegment": {
           const ready = this.requireReady();
           const meta = JSON.parse(ready.engine.importSegment(req.segmentId, req.level, req.bytes));
-          await this.writeOpfsSegment(ready, req.segmentId, req.bytes);
-          await this.persistManifest(ready);
+          await this.serialized(async () => {
+            await this.writeOpfsSegment(ready, req.segmentId, req.bytes);
+            if (ready.dirs) ready.segmentsOnDisk.add(req.segmentId);
+            await this.persistManifest(ready);
+          });
           return { id: req.id, ok: true, result: meta };
         }
         case "flushL0": {
@@ -156,8 +190,11 @@ export class OpfsWorkerHost {
           if (!metaJson) return { id: req.id, ok: true, result: null };
           const meta = JSON.parse(metaJson) as { id: string };
           const bytes = ready.engine.exportSegment(meta.id);
-          await this.writeOpfsSegment(ready, meta.id, bytes);
-          await this.persistManifest(ready);
+          await this.serialized(async () => {
+            await this.writeOpfsSegment(ready, meta.id, bytes);
+            if (ready.dirs) ready.segmentsOnDisk.add(meta.id);
+            await this.persistManifest(ready);
+          });
           return { id: req.id, ok: true, result: meta };
         }
         case "get": {
@@ -192,8 +229,19 @@ export class OpfsWorkerHost {
               confirmedJson,
               pendingBytes: ready.pendingBytes,
               opfs: ready.dirs !== null,
+              slicesJson: ready.slicesJson,
+              resetEpoch: this._resetEpoch,
             },
           };
+        }
+        case "saveSlices": {
+          const ready = this.requireReady();
+          const current = req.resetEpoch === undefined || req.resetEpoch === this._resetEpoch;
+          if (current && ready.slicesJson !== req.slicesJson) {
+            ready.slicesJson = req.slicesJson;
+            this.scheduleIdleFlush(ready);
+          }
+          return { id: req.id, ok: true, result: null };
         }
         case "savePending": {
           const ready = this.requireReady();
@@ -205,23 +253,35 @@ export class OpfsWorkerHost {
         }
         case "clearOpfs": {
           const ready = this.requireReady();
-          ready.pendingBytes = null;
+          // Synchronous part first: requests that arrive while the files are being removed see a clean engine.
+          this._resetEpoch++;
+          const resetEpoch = this._resetEpoch;
+          if (!req.keepPending) ready.pendingBytes = null;
+          ready.slicesJson = "[]";
           ready.engine.resetConfirmedState?.();
-          if (ready.dirs) {
+          await this.serialized(async () => {
+            ready.persistedSlicesJson = "[]";
+            ready.persistedHeadSeq = 0;
+            ready.segmentsOnDisk.clear();
+            if (!ready.dirs) return;
             try {
               await ready.dirs.dbDir.removeEntry("manifest.json");
             } catch {}
-            try {
-              await ready.dirs.dbDir.removeEntry("pending.sbw1");
-            } catch {}
+            if (!req.keepPending) {
+              try {
+                await ready.dirs.dbDir.removeEntry("pending.sbw1");
+              } catch {}
+            }
             try {
               await ready.dirs.dbDir.removeEntry("segments", { recursive: true });
+            } catch {}
+            try {
               ready.dirs.segDir = await ready.dirs.dbDir.getDirectoryHandle("segments", {
                 create: true,
               });
             } catch {}
-          }
-          return { id: req.id, ok: true, result: null };
+          });
+          return { id: req.id, ok: true, result: { resetEpoch } };
         }
       }
     } catch (err) {
@@ -254,8 +314,10 @@ export class OpfsWorkerHost {
       const engine = new this._wasm.WasmEngine(schemaJson);
       const dirs = await this.openOpfs(dbName);
       let pendingBytes: Uint8Array | null = null;
+      let slicesJson = "[]";
+      const segmentsOnDisk = new Set<string>();
       if (dirs) {
-        await this.restoreSegmentsFromOpfs(engine, dirs);
+        slicesJson = await this.restoreSegmentsFromOpfs(engine, dirs, segmentsOnDisk);
         pendingBytes = await this.readOpfsFile(dirs.dbDir, "pending.sbw1");
       }
       this._state = {
@@ -265,6 +327,10 @@ export class OpfsWorkerHost {
         dirs,
         pendingBytes,
         dirtySinceFlush: 0,
+        slicesJson,
+        persistedSlicesJson: slicesJson,
+        segmentsOnDisk,
+        persistedHeadSeq: Number(engine.headSeq()),
       };
       const headSeq = Number(engine.headSeq());
       return {
@@ -283,15 +349,79 @@ export class OpfsWorkerHost {
     }
   }
 
-  private async flushL0Internal(ready: ReadyHost): Promise<{ id: string } | null> {
-    ready.dirtySinceFlush = 0;
-    const metaJson = ready.engine.flushL0();
-    if (!metaJson) return null;
-    const meta = JSON.parse(metaJson) as { id: string };
-    const bytes = ready.engine.exportSegment(meta.id);
-    await this.writeOpfsSegment(ready, meta.id, bytes);
+  private flushL0Internal(ready: ReadyHost): Promise<{ id: string } | null> {
+    return this.serialized(async () => {
+      if (this._idleTimer) {
+        clearTimeout(this._idleTimer);
+        this._idleTimer = null;
+      }
+      ready.dirtySinceFlush = 0;
+      // `flushL0` empties the memtable, so from here every row the current markers cover is in a segment.
+      const metaJson = ready.engine.flushL0();
+      // Captured in the same tick as `flushL0`: batches applied while the writes below are
+      // in flight sit in the memtable, and must not be covered by the persisted cursor.
+      const headSeq = Number(ready.engine.headSeq());
+      const changed = ready.persistedSlicesJson !== ready.slicesJson || ready.persistedHeadSeq !== headSeq;
+      ready.persistedSlicesJson = ready.slicesJson;
+      const wrote = await this.writeMissingSegments(ready);
+      ready.persistedHeadSeq = headSeq;
+      if (wrote || changed) await this.persistManifest(ready);
+      await this.compactIfNeeded(ready);
+      return metaJson ? (JSON.parse(metaJson) as { id: string }) : null;
+    });
+  }
+
+  /**
+   * Write every segment the engine holds that is not in OPFS yet. Besides the L0
+   * segment just flushed, that covers the segments `hydrateRows` builds directly
+   * (bootstrap and partial loads), which never pass through the memtable.
+   */
+  private async writeMissingSegments(ready: ReadyHost): Promise<boolean> {
+    if (!ready.dirs) return false;
+    let wrote = false;
+    for (const id of this.segmentIds(ready)) {
+      if (ready.segmentsOnDisk.has(id)) continue;
+      await this.writeOpfsSegment(ready, id, ready.engine.exportSegment(id));
+      ready.segmentsOnDisk.add(id);
+      wrote = true;
+    }
+    return wrote;
+  }
+
+  private serialized<T>(task: () => Promise<T>): Promise<T> {
+    const run = this._io.then(task, task);
+    this._io = run.catch(() => {});
+    return run;
+  }
+
+  private scheduleIdleFlush(ready: ReadyHost): void {
+    if (this._idleFlushMs <= 0 || !ready.dirs) return;
+    if (this._idleTimer) clearTimeout(this._idleTimer);
+    this._idleTimer = setTimeout(() => {
+      this._idleTimer = null;
+      if (this._state === ready) void this.flushL0Internal(ready).catch(() => {});
+    }, this._idleFlushMs);
+  }
+
+  /** Idle flushes and partial loads leave many small segments: merge them and delete the replaced files. */
+  private async compactIfNeeded(ready: ReadyHost): Promise<void> {
+    if (!ready.dirs || this.segmentIds(ready).length < this._compactAtSegments) return;
+    if (!ready.engine.compactAll(0n)) return;
+    await this.writeMissingSegments(ready);
     await this.persistManifest(ready);
-    return meta;
+    const live = new Set(this.segmentIds(ready));
+    for (const id of Array.from(ready.segmentsOnDisk)) {
+      if (live.has(id)) continue;
+      ready.segmentsOnDisk.delete(id);
+      try {
+        await ready.dirs.segDir.removeEntry(`${id}.sbseg`);
+      } catch {}
+    }
+  }
+
+  private segmentIds(ready: ReadyHost): string[] {
+    const manifest = JSON.parse(ready.engine.manifestJson()) as { segments?: Array<{ id: string }> };
+    return (manifest.segments ?? []).map((seg) => seg.id);
   }
 
   private requireReady(): ReadyHost {
@@ -315,18 +445,30 @@ export class OpfsWorkerHost {
   private async restoreSegmentsFromOpfs(
     engine: RustWasmEngineInstance,
     { dbDir, segDir }: OpfsDirs,
-  ): Promise<void> {
+    segmentsOnDisk: Set<string>,
+  ): Promise<string> {
     const manifestBytes = await this.readOpfsFile(dbDir, "manifest.json");
-    if (!manifestBytes) return;
+    if (!manifestBytes) return "[]";
     const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
       segments?: Array<{ id: string; level: number }>;
+      loadedSlices?: unknown[];
+      headSeq?: number;
     };
+    let complete = true;
     for (const seg of manifest.segments ?? []) {
       const bytes = await this.readOpfsFile(segDir, `${seg.id}.sbseg`);
       if (bytes) {
         engine.importSegment(seg.id, seg.level, bytes);
+        segmentsOnDisk.add(seg.id);
+      } else {
+        complete = false;
       }
     }
+    // The cursor and the "this slice is fully loaded" markers only hold when every segment was read back.
+    if (complete && typeof manifest.headSeq === "number" && manifest.headSeq > Number(engine.headSeq())) {
+      engine.hydrateRows("[]", BigInt(manifest.headSeq));
+    }
+    return complete && Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]";
   }
 
   private async writeOpfsSegment(
@@ -338,9 +480,17 @@ export class OpfsWorkerHost {
     await this.writeOpfsFile(dirs.segDir, `${segmentId}.sbseg`, bytes);
   }
 
-  private async persistManifest({ engine, dirs }: ReadyHost): Promise<void> {
+  private async persistManifest({
+    engine,
+    dirs,
+    persistedSlicesJson,
+    persistedHeadSeq,
+  }: ReadyHost): Promise<void> {
     if (!dirs) return;
-    const bytes = new TextEncoder().encode(engine.manifestJson());
+    const manifest = JSON.parse(engine.manifestJson()) as Record<string, unknown>;
+    manifest.loadedSlices = JSON.parse(persistedSlicesJson) as unknown[];
+    manifest.headSeq = persistedHeadSeq;
+    const bytes = new TextEncoder().encode(JSON.stringify(manifest));
     await this.writeOpfsFile(dirs.dbDir, "manifest.json", bytes);
   }
 

@@ -55,7 +55,7 @@ footer { margin-top:auto; display:flex; justify-content:space-between; padding:1
   <section class="intro">
     <span class="label"><b>●</b>&nbsp; Live · Workers · Durable Objects · R2</span>
     <h1>Three apps, <em>one sync engine.</em></h1>
-    <p>Each link opens a private room that is yours for a week. Open the same URL in a second tab, or send it to someone, and every edit shows up on both sides.</p>
+    <p>Each link opens a private room that is yours for a week, and brings you back to it on your next visit. Open the same URL in a second tab, or send it to someone, and every edit shows up on both sides.</p>
   </section>
   <section class="cells">
     <a class="cell" href="/linear/">
@@ -82,7 +82,7 @@ footer { margin-top:auto; display:flex; justify-content:space-between; padding:1
   </section>
   <section class="note">
     <span class="label">How it runs</span>
-    <p>A stateless Worker serves the apps and reads immutable segments from R2. <b>One Sequencer Durable Object per room</b> orders writes; <b>one Fan-out Durable Object</b> holds the WebSockets and hibernates when the room is quiet. Add <code>?user=name</code> to the URL to join as someone else. Rooms and their data are deleted after seven days.</p>
+    <p>A stateless Worker serves the apps and reads immutable segments from R2. <b>One Sequencer Durable Object per room</b> orders writes; <b>one Fan-out Durable Object</b> holds the WebSockets and hibernates when the room is quiet. Add <code>?user=name</code> to the URL to join as someone else, or open <code>/linear/?new</code> for a fresh room. Rooms and their data are deleted after seven days.</p>
   </section>
   <footer><span>MIT License · © 2026 Jaap Frolich</span><span>Source: examples/cloudflare</span></footer>
 </div>

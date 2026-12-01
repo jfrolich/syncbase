@@ -28,6 +28,7 @@ import {
   APP_SLUGS,
   type AppSlug,
   newRoomId,
+  ROOM_TTL_DAYS,
   parseRoomIdentity,
   parseRoute,
   roomIdentity,
@@ -196,6 +197,20 @@ async function serveAsset(env: Env, request: Request, assetPath: string, extra: 
   return new Response(request.method === "HEAD" ? null : res.body, { status: res.status, headers });
 }
 
+const roomCookieName = (app: string) => `sb_room_${app}`;
+
+/** The room this browser last opened for `app`, if it still exists. */
+function lastRoom(request: Request, app: string): string | null {
+  const match = (request.headers.get("cookie") ?? "").match(new RegExp(`(?:^|;\\s*)${roomCookieName(app)}=([a-z0-9-]+)`));
+  return match && roomState(match[1]!) === "ok" ? match[1]! : null;
+}
+
+function roomCookie(url: URL, app: string, room: string): string {
+  const maxAge = (ROOM_TTL_DAYS + 1) * 86_400;
+  const secure = url.protocol === "https:" ? "; Secure" : "";
+  return `${roomCookieName(app)}=${room}; Path=/${app}/; Max-Age=${maxAge}; SameSite=Lax; HttpOnly${secure}`;
+}
+
 function redirect(location: string, status = 302): Response {
   return new Response(null, { status, headers: { location, "cache-control": "no-store" } });
 }
@@ -213,7 +228,13 @@ export default {
       return serveAsset(env, request, "/favicon.svg", { "cache-control": "public, max-age=86400" });
     }
     if (route.kind === "app" && isRead) {
-      return redirect(`/${route.app}/r/${newRoomId()}/${url.search}`);
+      // A returning visitor goes back to their room (and its local replica); `?new` starts a fresh one.
+      const params = new URLSearchParams(url.search);
+      const wantsNew = params.has("new");
+      params.delete("new");
+      const search = params.size > 0 ? `?${params}` : "";
+      const last = wantsNew ? null : lastRoom(request, route.app);
+      return redirect(`/${route.app}/r/${last ?? newRoomId()}/${search}`);
     }
     if (route.kind === "room") {
       const isApi = route.rest.startsWith("/sync/") || route.rest.startsWith("/api/");
@@ -236,6 +257,7 @@ export default {
       return serveAsset(env, request, `/${route.app}/app.html`, {
         "cache-control": "no-cache",
         "x-robots-tag": "noindex",
+        "set-cookie": roomCookie(url, route.app, route.room),
       });
     }
     return new Response(`Not Found. Examples: ${APP_SLUGS.map((s) => `/${s}/`).join(", ")}`, { status: 404 });
