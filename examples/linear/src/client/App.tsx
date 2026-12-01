@@ -677,8 +677,14 @@ function useIssueActions(issue: Issue) {
   const store = useSyncbase();
   return {
     setStatus: (status: LinearStatus) => void store.runCommand(moveIssueStatus, issue, { status }),
-    setPriority: (priority: LinearPriority) => void issue.update({ priority }),
-    setAssignee: (assigneeId: string) => void issue.update({ assigneeId }),
+    setPriority: (priority: LinearPriority) => {
+      issue.priority = priority;
+      void issue.save();
+    },
+    setAssignee: (assigneeId: string) => {
+      issue.assigneeId = assigneeId;
+      void issue.save();
+    },
   };
 }
 
@@ -836,7 +842,10 @@ function IssueDetailBody({
             xstyle={s.detailTitle}
             value={issue.title}
             onChange={(e) => {
-              void issue.update({ title: e.target.value });
+              issue.title = e.target.value;
+            }}
+            onBlur={() => {
+              if (issue.isDirty) void issue.save();
             }}
           />
 

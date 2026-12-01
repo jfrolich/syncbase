@@ -28,30 +28,8 @@ export interface ModelInitOptions {
  */
 export type ModelLifecycle = "new" | "persisted" | "deleted";
 
-/** Typed field/relation patch accepted by `model.update(patch)`. */
-export type ModelPatch<T extends Model> = Partial<{
-  [K in keyof T as K extends
-    | "id"
-    | "modelMeta"
-    | "modelName"
-    | "lifecycle"
-    | "isNew"
-    | "isDirty"
-    | "isDeleted"
-    | "syncGroups"
-    | `_${string}`
-    ? never
-    : T[K] extends (...args: any[]) => any
-      ? never
-      : T[K] extends ReactiveCollection<any>
-        ? never
-        : T[K] extends CrdtFieldController<any>
-          ? never
-          : K]: T[K];
-}>;
-
 /**
- * Unwrap a read-only tracking snapshot Proxy back to its underlying live `Model`
+ * Unwrap a tracking snapshot Proxy back to its underlying live `Model`
  * instance (or return the model as-is if already live).
  */
 export function unwrapModel<T extends Model>(model: T): T {
@@ -202,25 +180,6 @@ export abstract class Model {
     this._dirtyFields.clear();
     await store._patchModel(this, patch);
     return this;
-  }
-
-  /**
-   * Immutable-friendly optimistic update: applies a partial patch of scalar or
-   * `@belongsTo` fields and saves atomically without mutating rendered snapshots.
-   */
-  async update(patch: ModelPatch<this>): Promise<this> {
-    const entries = Object.entries(patch as Record<string, unknown>);
-    if (entries.length === 0) return this;
-    batch(() => {
-      for (const [key, value] of entries) {
-        if (this.modelMeta.belongsTo.has(key)) {
-          this._writeBelongsTo(key, value as Model | undefined);
-        } else {
-          this._writeField(key, value);
-        }
-      }
-    });
-    return this.save();
   }
 
   /** Optimistically delete this model (tombstone) and enqueue sync. */

@@ -9,7 +9,7 @@ export function RunView({ run: initialRun }: { run: Run }) {
     <section>
       <header>{run.status} · {run.tokensUsed} tokens · {peers.length} watching</header>
       {steps.map((s) => <StepRow key={s.id} step={s} />)}
-      <button onClick={() => void run.update({ status: "done" })}>
+      <button onClick={() => { run.status = "done"; void run.save(); }}>
         Mark done {/* renders in 0 ms, syncs in one hop */}
       </button>
     </section>

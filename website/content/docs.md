@@ -128,7 +128,7 @@ function IssueList({ team }: { team: Team }) {
   return (
     <ul>
       {issues.map((issue) => (
-        <li key={issue.id} onClick={() => void issue.update({ status: "done" })}>
+        <li key={issue.id} onClick={() => { issue.status = "done"; void issue.save(); }}>
           {issue.title} — {issue.status}
         </li>
       ))}
@@ -143,7 +143,7 @@ export const App = () => (
 );
 ```
 
-`issue.update({ status: "done" })` re-renders immediately, sends a field-level patch, and every other client viewing that issue updates within one round trip to the edge.
+`issue.save()` re-renders immediately, sends a field-level patch, and every other client viewing that issue updates within one round trip to the edge.
 
 ## Models
 
@@ -437,7 +437,7 @@ for (const peer of store.awareness(`run:${run.id}`).values()) {
 
 ## React
 
-All bindings use React 19 concurrent hooks (`useState` + `startTransition` + `use(promise)`) and return read-only tracking snapshot proxies with per-row `===` structural sharing — no `observer()` HOC required.
+All bindings use React 19 concurrent hooks (`useState` + `startTransition` + `use(promise)`) and return tracking snapshot proxies with per-row `===` structural sharing — no `observer()` HOC required.
 
 ```tsx
 import {
@@ -450,15 +450,15 @@ import {
 | --- | --- |
 | `<SyncbaseProvider store>` | Provides the store. |
 | `useSyncbase()` | Returns the store. |
-| `useModel(Model, id, { suspense = true })` | One row by id (or `useModel(instance)` to isolate a heavy child component's subscriptions). Returns a read-only tracking snapshot proxy. |
-| `useCollection(collection, { suspense = true })` | Rows of a `ReactiveCollection` as read-only tracking snapshot proxies with `React.memo` structural sharing. |
+| `useModel(Model, id, { suspense = true })` | One row by id (or `useModel(instance)` to isolate a heavy child component's subscriptions). Returns a tracking snapshot proxy. |
+| `useCollection(collection, { suspense = true })` | Rows of a `ReactiveCollection` as tracking snapshot proxies with `React.memo` structural sharing. |
 | `useQuery(store => expr)` | Any reactive expression, e.g. a `store.query(…).all()`, wrapping returned models in tracking proxies. |
 | `useReactive(() => expr)` | Subscribe to standalone `@syncbase/reactive` signals/computeds without `<SyncbaseProvider>`. |
 | `useCrdt(model, field)` | `{ doc, controller, version }`; re-renders on local and remote updates. |
 | `useAwareness(channel)` | `{ peers, setAwareness }`. |
 | `<SyncbaseDevTools />` | Inspector for overlay, pending ops, subscriptions and connection. |
 
-Read fields, `@belongsTo`, `@hasMany`, and `@crdtField` properties directly in JSX — dependencies are tracked automatically. Mutate via `model.update(patch)` in event handlers or effects.
+Read fields, `@belongsTo`, `@hasMany`, and `@crdtField` properties directly in JSX — dependencies are tracked automatically. Mutate directly (`issue.status = "done"; issue.save()`) inside event handlers or effects; mutating during render throws to keep render pure.
 
 ## Agents
 

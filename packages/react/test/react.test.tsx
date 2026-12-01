@@ -220,9 +220,11 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       }
 
       // Plain component — NO observer()!
+      let visibleTodoProxy: Todo | null = null;
       function TeamTodos({ teamId }: { teamId: string }) {
         const team = useModel(Team, teamId)!;
         const items = team.todos.items;
+        if (teamId === "eng" && items[0]) visibleTodoProxy = items[0];
         return (
           <section>
             <h1>{team.name}</h1>
@@ -265,6 +267,15 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         });
       });
       expect(container.textContent).toContain("Engineering");
+      expect(container.textContent).not.toContain("FALLBACK");
+      expect(fallbackCommits).toBe(0);
+
+      // Mutating a still-visible rendered snapshot proxy in an event handler while the
+      // transition is suspended MUST NOT falsely trigger the render-purity guard!
+      await act(async () => {
+        visibleTodoProxy!.title = "Ship Suspense (edited mid-transition)";
+        await visibleTodoProxy!.save();
+      });
       expect(container.textContent).not.toContain("FALLBACK");
       expect(fallbackCommits).toBe(0);
 
@@ -405,7 +416,8 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       // Local urgent optimistic edit still updates immediately after StrictMode double-mount!
       await act(async () => {
         const t1 = store.get(Todo, "t1")!;
-        await t1.update({ title: "Eng Task Edited" });
+        t1.title = "Eng Task Edited";
+        await t1.save();
       });
       expect(container.textContent).toContain("Eng:Eng Task Edited");
 
@@ -416,6 +428,13 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       expect(container.textContent).toContain("Eng:Eng Task Edited");
       expect(container.textContent).not.toContain("LOADING");
       expect(fallbackCommits).toBe(0);
+
+      // Even while a transition is suspended, mutating a visible model in an event handler succeeds!
+      await act(async () => {
+        const t1 = store.get(Todo, "t1")!;
+        t1.title = "Eng Task Edited 2";
+        await t1.save();
+      });
 
       await act(async () => {
         releaseOps();
@@ -432,7 +451,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     }
   });
 
-  test("read-only tracking Proxy preserves React.memo structural sharing, tracks @belongsTo & custom getters, and enforces model.update()", async () => {
+  test("tracking Proxy preserves React.memo structural sharing, tracks @belongsTo & custom getters, blocks render mutations, and allows direct mutations in handlers", async () => {
     const dom = installMinimalDom();
     try {
       const store = new SyncedStore({ models: [User, Team, Todo] });
@@ -450,11 +469,22 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       const rowRenders: Record<string, number> = { t1: 0, t2: 0 };
       let capturedSnapshot: Todo | null = null;
+      let renderMutationError: unknown = null;
+      let attemptChildRenderMutation = false;
 
       // Plain React.memo component — NO observer(), NO useRelation()!
       const TodoRow = memo(function TodoRow({ todo }: { todo: Todo }) {
         rowRenders[todo.id] = (rowRenders[todo.id] ?? 0) + 1;
-        if (todo.id === "t1") capturedSnapshot = todo;
+        if (todo.id === "t1") {
+          capturedSnapshot = todo;
+          if (attemptChildRenderMutation) {
+            try {
+              todo.title = "Illegal during render";
+            } catch (err) {
+              renderMutationError = err;
+            }
+          }
+        }
         return (
           <li>
             {todo.displayLabel} — {todo.assignee?.name ?? "none"}
@@ -476,6 +506,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       const container = dom.document.createElement("div");
       const root = createRoot(container as unknown as Element);
 
+      attemptChildRenderMutation = true;
       await act(async () => {
         root.render(
           <SyncbaseProvider store={store}>
@@ -483,19 +514,21 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
           </SyncbaseProvider>,
         );
       });
+      attemptChildRenderMutation = false;
+
+      // Direct mutation DURING render MUST throw to keep render pure!
+      expect(renderMutationError).toBeInstanceOf(TypeError);
+      expect(String(renderMutationError)).toMatch(/Cannot mutate Syncbase model "Todo".*during render/);
 
       expect(container.textContent).toContain("Alpha (open) — Alice");
       expect(container.textContent).toContain("Beta (open) — Bob");
       expect(rowRenders).toEqual({ t1: 1, t2: 1 });
 
-      // Direct in-place mutation on a rendered snapshot MUST throw a helpful TypeError!
-      expect(() => {
-        capturedSnapshot!.title = "Illegal";
-      }).toThrow(/Cannot mutate Syncbase model "Todo".*model\.update/);
-
-      // Mutating t2 via model.update() re-renders ONLY t2 (t1 is skipped by React.memo ===)!
+      // Direct mutation on t2 outside render re-renders ONLY t2 (t1 is skipped by React.memo ===)!
       await act(async () => {
-        await t2.update({ title: "Beta v2", done: true });
+        t2.title = "Beta v2";
+        t2.done = true;
+        await t2.save();
       });
       expect(container.textContent).toContain("Beta v2 (done) — Bob");
       expect(rowRenders).toEqual({ t1: 1, t2: 2 });
@@ -503,17 +536,44 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       // Mutating Alice's name (2 hops away via t1.assignee.name) MUST still re-render t1
       // even though t1 was skipped by React.memo on the previous render!
       await act(async () => {
-        await alice.update({ name: "Alicia" });
+        alice.name = "Alicia";
+        await alice.save();
       });
       expect(container.textContent).toContain("Alpha (open) — Alicia");
       expect(rowRenders).toEqual({ t1: 2, t2: 2 });
 
-      // Calling `capturedSnapshot.update(...)` works seamlessly through the snapshot proxy!
+      // Direct mutation on the rendered snapshot Proxy in an event handler works cleanly,
+      // reflects immediately on reads inside the same handler, and saves to the store!
       await act(async () => {
-        await capturedSnapshot!.update({ title: "Alpha v2" });
+        capturedSnapshot!.title = "Alpha v2";
+        expect(capturedSnapshot!.title).toBe("Alpha v2");
+        expect(capturedSnapshot!.isDirty).toBe(true);
+        await capturedSnapshot!.save();
       });
       expect(container.textContent).toContain("Alpha v2 (open) — Alicia");
       expect(rowRenders).toEqual({ t1: 3, t2: 2 });
+
+      // Direct mutation during a hook-calling component's own render also throws!
+      let ownRenderErr: unknown = null;
+      function ImpureComponent() {
+        const todo = useModel(Todo, "t1", { suspense: false })!;
+        try {
+          todo.title = "Impure";
+        } catch (err) {
+          ownRenderErr = err;
+        }
+        return <span>{todo.title}</span>;
+      }
+      await act(async () => {
+        root.render(
+          <SyncbaseProvider store={store}>
+            <ImpureComponent />
+          </SyncbaseProvider>,
+        );
+      });
+      expect(ownRenderErr).toBeInstanceOf(TypeError);
+      expect(String(ownRenderErr)).toMatch(/Cannot mutate Syncbase model "Todo".*during render/);
+      expect(container.textContent).toBe("Alpha v2");
 
       await act(async () => {
         root.unmount();
@@ -584,7 +644,8 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       // Mutating t2.title MUST NOT re-render IsolatedList, IsolatedRow(t1), or SingleTodoWatcher(t1)!
       await act(async () => {
-        await t2.update({ title: "Two Updated" });
+        t2.title = "Two Updated";
+        await t2.save();
       });
 
       expect(container.textContent).toContain("Two Updated");

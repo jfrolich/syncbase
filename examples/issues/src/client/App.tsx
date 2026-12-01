@@ -400,7 +400,8 @@ function IssueRow({
           {...stylex.props(s.statusBtn)}
           onClick={(e) => {
             e.stopPropagation();
-            void issue.update({ status: NEXT_STATUS[issue.status] ?? "backlog" });
+            issue.status = NEXT_STATUS[issue.status] ?? "backlog";
+            void issue.save();
           }}
         >
           <StatusIcon state={STATUS[issue.status].glyph} />
@@ -507,7 +508,10 @@ function IssueDetail({ issue, onClose }: { issue: Issue; onClose: () => void }) 
             aria-label="Title"
             value={issue.title}
             onChange={(e) => {
-              void issue.update({ title: e.target.value });
+              issue.title = e.target.value;
+            }}
+            onBlur={() => {
+              if (issue.isDirty) void issue.save();
             }}
             xstyle={s.detailTitle}
           />
@@ -517,7 +521,8 @@ function IssueDetail({ issue, onClose }: { issue: Issue; onClose: () => void }) 
               appearance="pill"
               value={issue.status}
               onValueChange={(next) => {
-                void issue.update({ status: next });
+                issue.status = next;
+                void issue.save();
               }}
               options={STATUS_OPTIONS}
               width={180}

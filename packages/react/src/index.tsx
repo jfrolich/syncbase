@@ -66,6 +66,7 @@ function createReactiveTracker(
     scheduleUpdate,
     committedProxyCache: new Map(),
     activeSession: null,
+    inRenderTurn: false,
   };
   tracker.reaction = new Reaction((priority) => {
     if (!tracker.mounted) return;
@@ -111,6 +112,14 @@ function useTrackedRender<T>(
     nextProxyCache: new Map(),
   };
   tracker.activeSession = session;
+  tracker.inRenderTurn = true;
+  // Clear `inRenderTurn` after the current synchronous render turn so suspended
+  // transitions never falsely block event handlers on the still-visible UI.
+  queueMicrotask(() => {
+    if (tracker.activeSession === session) {
+      tracker.inRenderTurn = false;
+    }
+  });
 
   const runCapture = (): { result: T; deps: Map<any, number> } => {
     const captured = tracker.reaction.capture(() => renderFn(tracker, session));
@@ -131,11 +140,13 @@ function useTrackedRender<T>(
   } catch (err) {
     if (tracker.activeSession === session) {
       tracker.activeSession = null;
+      tracker.inRenderTurn = false;
     }
     if (isPromiseLike(err)) {
       // Uses React 19 `use(promise)` when available; if already fulfilled, retries once.
       suspendWithPromise(err);
       tracker.activeSession = session;
+      tracker.inRenderTurn = true;
       captured = runCapture();
     } else {
       throw err;
@@ -148,6 +159,7 @@ function useTrackedRender<T>(
     tracker.mounted = true;
     if (tracker.activeSession === session) {
       tracker.activeSession = null;
+      tracker.inRenderTurn = false;
     }
     tracker.committedProxyCache = session.nextProxyCache;
     if (tracker.reaction.status === "disposed") {
@@ -169,6 +181,7 @@ function useTrackedRender<T>(
     return () => {
       tracker.mounted = false;
       tracker.activeSession = null;
+      tracker.inRenderTurn = false;
       tracker.reaction.dispose();
     };
   }, [tracker]);
@@ -199,9 +212,10 @@ export function useQuery<T>(selector: (store: SyncedStore) => T): T {
  * Subscribe to a single model by primary key (with `suspense: true` by default)
  * OR isolate a child component's subscriptions to an existing model instance.
  *
- * Returns a read-only tracking snapshot Proxy: reading fields, `@belongsTo`,
- * `@hasMany`, or `@crdtField` properties in JSX automatically subscribes this
- * component without needing `observer()`. Use `model.update(patch)` to mutate.
+ * Returns a tracking snapshot Proxy: reading fields, `@belongsTo`, `@hasMany`,
+ * or `@crdtField` properties in JSX automatically subscribes this component
+ * without needing `observer()`. Direct mutations throw during render (keeping
+ * render pure) and forward cleanly to the live model inside event handlers/effects.
  */
 export function useModel<T extends Model>(
   ModelCtor: ModelClass<T>,

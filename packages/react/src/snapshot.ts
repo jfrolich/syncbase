@@ -41,6 +41,12 @@ export interface ReactiveTracker {
   committedProxyCache: Map<Model, ModelProxyEntry>;
   /** Currently rendering session (cleared on commit or error inside hook). */
   activeSession: RenderSession | null;
+  /**
+   * True synchronously during the active render turn (cleared on commit, throw,
+   * unmount, and microtask boundary so suspended transitions never false-positive
+   * on user event handlers). Blocks direct mutations during render.
+   */
+  inRenderTurn: boolean;
 }
 
 interface ModelProxyEntry {
@@ -169,23 +175,23 @@ function createModelProxyEntry(
       }
 
       if (typeof prop === "string") {
-        // 1. Scalar @field — lazily frozen on first render read for tear-free snapshots.
+        // 1. Scalar @field — frozen on first render read for tear-free snapshots;
+        // outside render (event handlers / effects), reads live value so post-write reads reflect writes.
         if (meta.fields.has(prop)) {
-          if (entry.snapshotValues.has(prop)) {
-            if (session) {
+          if (session) {
+            if (entry.snapshotValues.has(prop)) {
               const sig = live._getFieldSignal(prop);
               recordDep(sig, entry.deps.get(sig) ?? sig.version, depTarget, session);
+              return entry.snapshotValues.get(prop);
             }
-            return entry.snapshotValues.get(prop);
-          }
-          const sig = live._getFieldSignal(prop);
-          const ver = sig.version;
-          const val = sig.peek();
-          if (session) {
+            const sig = live._getFieldSignal(prop);
+            const ver = sig.version;
+            const val = sig.peek();
             entry.snapshotValues.set(prop, val);
             recordDep(sig, ver, depTarget, session);
+            return val;
           }
-          return val;
+          return live._getFieldSignal(prop).peek();
         }
 
         // 2. @belongsTo relation — tracks FK + target row, supports React 19 Suspense.
@@ -288,17 +294,25 @@ function createModelProxyEntry(
       return value;
     },
 
-    set(_target, prop) {
-      throw new TypeError(
-        `Cannot mutate Syncbase model "${live.modelName}" property "${String(prop)}" on a rendered snapshot. ` +
-          `Use model.update({ ${String(prop)}: value }) inside an event handler or effect.`,
-      );
+    set(_target, prop, value) {
+      if (tracker.inRenderTurn) {
+        throw new TypeError(
+          `Cannot mutate Syncbase model "${live.modelName}" property "${String(prop)}" during render. ` +
+            `Mutate models inside event handlers or effects instead.`,
+        );
+      }
+      // Forward to the underlying live model without mutating `entry.snapshotValues`
+      // so the rendered snapshot stays immutable and React re-renders with a fresh proxy.
+      return Reflect.set(live, prop, value, live);
     },
 
     deleteProperty(_target, prop) {
-      throw new TypeError(
-        `Cannot delete property "${String(prop)}" on rendered Syncbase model "${live.modelName}".`,
-      );
+      if (tracker.inRenderTurn) {
+        throw new TypeError(
+          `Cannot delete property "${String(prop)}" on Syncbase model "${live.modelName}" during render.`,
+        );
+      }
+      return Reflect.deleteProperty(live, prop);
     },
   });
 
