@@ -198,8 +198,8 @@ Presence, awareness and CRDT coalescing are ephemeral state inside `WorkspaceFan
 
 ## 5. Throughput, latency and cost
 
-- **Commits are serialized per partition by the WAL round trip.** With an R2 WAL that measured at about 3–4 commits per second per partition (section 10); on S3 the documented latencies suggest 10–30, not measured. Each commit is a group of up to hundreds of mutations when a process can batch (`WorkspaceFanout`'s write queue still does this per process).
-- **Contention wastes work, not correctness.** With `k` instances committing to the same partition at once, one wins each round and the others redo their plan. Mitigations, cheapest first:
+- **Throughput is set by batch size, not by WAL latency.** Commits are serialized per partition by the WAL round trip (about 3–4 per second on R2, section 10), but each commit is a group commit. A worker that holds sockets queues every write that arrives while its commit is in flight and sends them all in the next one, as `WorkspaceFanout`'s write queue already does, so mutations per second scale with load while commits per second stay flat. WAL latency then costs only delivery delay: a write waits for the in-flight commit plus its own, so collaborators see it after one to two round trips.
+- **Contention costs latency, not correctness or throughput.** With `k` instances committing to the same partition at once, one wins each round and the others redo their plan with a larger batch, so each instance's writes wait about `k` round trips. Mitigations, cheapest first:
   1. Group commit inside each process.
   2. Partitions (`PartitionedWorkspaceSequencer` already gives independent logs per model or sync group).
   3. Affinity: hash workspace to instance at the load balancer when the platform allows it.
@@ -340,6 +340,19 @@ A second run compared regions from the same Worker (colo AMS): one bucket in WEU
 | `If-Match` swap, one key | 402 / 458 ms | 461 / 586 ms |
 | Create-if-absent, 100 KB objects (20 ops) | 314 / 408 ms | 508 / 843 ms |
 | `get`, 100 KB objects (20 ops) | 57 / 84 ms | 161 / 265 ms |
+
+A third run placed the caller as close to the bucket as Cloudflare allows (it does not expose a bucket's data center): Durable Objects created with a location hint, 50 operations per cell.
+
+| Caller (colo) | Bucket | `head` p50 | `get` p50 | Create-if-absent p50 | `If-Match` swap p50 |
+| --- | --- | --- | --- | --- | --- |
+| Worker (AMS) | WEUR | 44 ms | 52 ms | 231 ms | 257 ms |
+| DO, hint `weur` (AMS) | WEUR | 34 ms | 54 ms | 220 ms | 244 ms |
+| DO, hint `eeur` (MXP) | WEUR | 56 ms | 54 ms | 275 ms | 304 ms |
+| DO, hint `enam` (MIA) | ENAM | 58 ms | 63 ms | 271 ms | 276 ms |
+| DO, hint `wnam` (DEN) | ENAM | 77 ms | 81 ms | 316 ms | 322 ms |
+| Worker (AMS) | ENAM | 122 ms | 129 ms | 440 ms | 493 ms |
+
+No placement brought the median write under about 220 ms; the fastest single write was 124 ms.
 
 The European bucket is the near one (reads are about 75 ms faster than ENAM, one transatlantic round trip), so distance does not explain the write latency. A write costs about 250 ms more than a read in the same region, and a 100 KB object is no slower than a 20-byte one. The cost is R2's write path.
 

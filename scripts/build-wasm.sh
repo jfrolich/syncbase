@@ -58,7 +58,11 @@ fi
 
 echo "Building syncbase-wasm (wasm32-unknown-unknown --release)..."
 cd "$ROOT_DIR"
-cargo build -p syncbase-wasm --target wasm32-unknown-unknown --release
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+REMAP_FLAGS="--remap-path-prefix=${ROOT_DIR}=/syncbase --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup"
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${REMAP_FLAGS}" \
+  cargo build -p syncbase-wasm --target wasm32-unknown-unknown --release
 
 OUT_DIR="$ROOT_DIR/packages/wasm/pkg"
 if [[ "$CHECK_ONLY" -eq 1 ]]; then

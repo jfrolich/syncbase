@@ -87,6 +87,8 @@ import {
   bumpEstimate,
   moveIssueStatus,
 } from "../shared/models.ts";
+import { convertLegacyDescription } from "../shared/rich-text.ts";
+import { RichTextEditor } from "./RichText.tsx";
 import { APP_BASE, type Layout, type ViewScope, useLinearRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
@@ -909,41 +911,19 @@ function IssueDetailBody({
 
 function CollaborativeDescription({ issue }: { issue: Issue }) {
   const store = useSyncbase();
-  const { doc } = useCrdt<Y.Doc>(issue, "description");
+  const { doc, version } = useCrdt<Y.Doc>(issue, "description");
   const { peers, setAwareness } = useAwareness(`linear-doc:${issue.id}`);
-  const yText = doc.getText("content");
-  const value = yText.toString();
-
-  const updateText = (next: string) => {
-    const cur = yText.toString();
-    if (cur === next) return;
-    let start = 0;
-    while (start < cur.length && start < next.length && cur[start] === next[start]) start++;
-    let endOld = cur.length;
-    let endNew = next.length;
-    while (endOld > start && endNew > start && cur[endOld - 1] === next[endNew - 1]) {
-      endOld--;
-      endNew--;
-    }
-    doc.transact(() => {
-      if (endOld > start) yText.delete(start, endOld - start);
-      if (endNew > start) yText.insert(start, next.slice(start, endNew));
-    });
-  };
-
+  // `version` changes when the field's state arrives, which can be after the first render.
+  useEffect(() => convertLegacyDescription(doc), [doc, version]);
   const others = peers.filter((p) => p.clientId !== store.clientId);
 
   return (
     <section {...stylex.props(s.description)}>
-      <TextArea
-        aria-label="Description"
-        value={value}
-        onChange={(e) => {
-          updateText(e.target.value);
-          setAwareness(new TextEncoder().encode(JSON.stringify({ pos: e.target.selectionStart })));
-        }}
+      <RichTextEditor
+        doc={doc}
+        label="Description"
         placeholder="Add description…"
-        xstyle={s.descriptionInput}
+        onLocalEdit={() => setAwareness(new TextEncoder().encode(JSON.stringify({ editing: true })))}
       />
       {others.length > 0 && (
         <div {...stylex.props(s.presence)}>
@@ -1566,7 +1546,6 @@ const s = stylex.create({
   },
   stepperValue: { minWidth: 38, textAlign: "center", fontVariantNumeric: "tabular-nums" },
   description: { display: "flex", flexDirection: "column", gap: 8 },
-  descriptionInput: { fieldSizing: "content", color: color.textSecondary, fontSize: text.lg, lineHeight: 1.65, minHeight: 96 },
   presence: { display: "flex", alignItems: "center", gap: 6, color: color.textMuted, fontSize: text.xs },
 
   activity: {

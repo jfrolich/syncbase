@@ -449,14 +449,90 @@ function applyPrimitiveToRow(row: RowState, seq: number, op: MutationOp): string
   return changed;
 }
 
-function stableEntryTieKey(entry: RowState["fields"][string]): string {
+const tieKeyUtf8 = new TextEncoder();
+
+/**
+ * Exact byte encoding of Rust `syncbase_core::FieldValue::canonical_bytes()`,
+ * so equal-seq LWW tie-breaks in `mergeRowStates` agree identically with Rust.
+ */
+function fieldEntryCanonicalBytes(entry: RowState["fields"][string]): Uint8Array {
   if (entry.kind === "crdt") {
-    return `1:${entry.value.checkpointCoveredSeq ?? 0}:${Array.from(entry.value.checkpoint).join(",")}`;
+    const ckpt = entry.value.checkpoint;
+    const updates = [...entry.value.updates].sort(
+      (a, b) => a.seq - b.seq || compareBytes(a.bytes, b.bytes),
+    );
+    let total = 1 + 8 + 4 + ckpt.length + 4;
+    for (const u of updates) total += 8 + 4 + u.bytes.length;
+    const out = new Uint8Array(total);
+    const view = new DataView(out.buffer);
+    let off = 0;
+    out[off++] = 1;
+    view.setBigUint64(off, BigInt(entry.value.checkpointCoveredSeq ?? 0), true);
+    off += 8;
+    view.setUint32(off, ckpt.length, true);
+    off += 4;
+    out.set(ckpt, off);
+    off += ckpt.length;
+    view.setUint32(off, updates.length, true);
+    off += 4;
+    for (const u of updates) {
+      view.setBigUint64(off, BigInt(u.seq), true);
+      off += 8;
+      view.setUint32(off, u.bytes.length, true);
+      off += 4;
+      out.set(u.bytes, off);
+      off += u.bytes.length;
+    }
+    return out;
   }
-  if (entry.value instanceof Uint8Array) {
-    return `0:u8:${Array.from(entry.value).join(",")}`;
+
+  const v = entry.value;
+  if (v === null || v === undefined) {
+    return new Uint8Array([0, 0]);
   }
-  return `0:${typeof entry.value}:${JSON.stringify(entry.value)}`;
+  if (typeof v === "boolean") {
+    return new Uint8Array([0, 1, v ? 1 : 0]);
+  }
+  if (typeof v === "number") {
+    const out = new Uint8Array(10);
+    const view = new DataView(out.buffer);
+    out[0] = 0;
+    if (Number.isInteger(v) && v >= -9223372036854775808 && v < 9223372036854775808) {
+      out[1] = 2;
+      view.setBigInt64(2, BigInt(v), true);
+    } else {
+      out[1] = 3;
+      view.setFloat64(2, v, true);
+    }
+    return out;
+  }
+  if (typeof v === "string") {
+    const bytes = tieKeyUtf8.encode(v);
+    const out = new Uint8Array(6 + bytes.length);
+    const view = new DataView(out.buffer);
+    out[0] = 0;
+    out[1] = 4;
+    view.setUint32(2, bytes.length, true);
+    out.set(bytes, 6);
+    return out;
+  }
+  if (v instanceof Uint8Array) {
+    const out = new Uint8Array(6 + v.length);
+    const view = new DataView(out.buffer);
+    out[0] = 0;
+    out[1] = 5;
+    view.setUint32(2, v.length, true);
+    out.set(v, 6);
+    return out;
+  }
+  const jsonBytes = tieKeyUtf8.encode(JSON.stringify(v));
+  const out = new Uint8Array(6 + jsonBytes.length);
+  const view = new DataView(out.buffer);
+  out[0] = 0;
+  out[1] = 6;
+  view.setUint32(2, jsonBytes.length, true);
+  out.set(jsonBytes, 6);
+  return out;
 }
 
 function mergeRowsInPlace(target: RowState, incoming: RowState): void {
@@ -515,7 +591,8 @@ function mergeRowsInPlace(target: RowState, incoming: RowState): void {
       existing.seq = Math.max(existing.seq, entry.seq);
     } else if (
       entry.seq > existing.seq ||
-      (entry.seq === existing.seq && stableEntryTieKey(entry) > stableEntryTieKey(existing))
+      (entry.seq === existing.seq &&
+        compareBytes(fieldEntryCanonicalBytes(entry), fieldEntryCanonicalBytes(existing)) > 0)
     ) {
       target.fields[k] =
         entry.kind === "scalar"

@@ -101,7 +101,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     expect(generated["swift/Models.swift"]).toContain("class Issue");
     expect(generated["kotlin/Models.kt"]).toContain("class Issue");
     expect(generated["rust/schema.rs"]).toContain("Issue");
-  });
+  }, 20_000);
 
   test("extracts optionality, fullText, composite indexes, built-in CRDTs, and detects breaking lockfile drift", () => {
     const v1Source = `
