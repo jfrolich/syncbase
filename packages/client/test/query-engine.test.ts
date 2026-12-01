@@ -28,6 +28,7 @@ import {
   jsValueToWireValue,
   model,
   orderFirstIsCheaper,
+  orderFirstStopAt,
   queryBindingHash,
   toWireQuerySpec,
   wireValueToJsValue,
@@ -1075,6 +1076,20 @@ describe("OrderFirst cost model parity", () => {
     expect(orderFirstIsCheaper(false, { modelRows: 60 }, 5)).toBeNull();
     expect(orderFirstIsCheaper(false, { estimatedCandidates: 3 }, 5)).toBeNull();
     expect(orderFirstIsCheaper(false, { estimatedCandidates: 3, modelRows: 0 }, 5)).toBeNull();
+
+    // `orderFirstStopAt` is the exact threshold where `orderFirstIsCheaper` flips to true.
+    for (const [k, m] of [
+      [1, 1],
+      [5, 60],
+      [5, 80],
+      [5, 1000],
+      [31, 60],
+      [2 ** 30, 2 ** 50],
+    ] as const) {
+      const s = orderFirstStopAt(k, m);
+      expect(orderFirstIsCheaper(false, { estimatedCandidates: s, modelRows: m }, k)).toBe(true);
+      expect(orderFirstIsCheaper(false, { estimatedCandidates: s - 1, modelRows: m }, k)).toBe(false);
+    }
   });
 
   const TASK_SCHEMA: SchemaDescriptor = {
@@ -1183,6 +1198,79 @@ describe("OrderFirst cost model parity", () => {
     expect(selection(staged).operator).toBe("CandidateFirstTopK");
   });
 
+  test("IndexUnion and __ord: range / point probes are costed identically on both engines", () => {
+    const topK = {
+      operator: "CandidateFirstTopK",
+      alternatives: { OrderFirst: [true, "selective-candidates-cheaper"], FullSort: [true, "top-k-heap-cheaper"] },
+    };
+    const costedOrderFirst = {
+      operator: "OrderFirst",
+      alternatives: {
+        CandidateFirstTopK: [true, "order-first-cheaper"],
+        FullSort: [true, "order-first-early-termination"],
+      },
+    };
+    // Selective `__ord:` range: 10 rows <= 2k (k = 5) -> CandidateFirstTopK.
+    expect(
+      selection({ model: "Task", filter: { type: "range", field: "rank", gte: 50 }, sort: [{ field: "rank" }], limit: 4 }),
+    ).toEqual(topK);
+    // Broad `__ord:` range: 40 rows, 40*40 >= 5*60 -> OrderFirst (costed).
+    expect(
+      selection({ model: "Task", filter: { type: "range", field: "rank", gte: 20 }, sort: [{ field: "rank" }], limit: 4 }),
+    ).toEqual(costedOrderFirst);
+    // Numeric equality lowers to an `__ord:` point range (c = 1 <= 2k) -> CandidateFirstTopK.
+    expect(
+      selection({ model: "Task", filter: { type: "eq", field: "rank", value: 0 }, sort: [{ field: "rank" }], limit: 4 }),
+    ).toEqual(topK);
+    // Broad IndexUnion: rare (3) + mid (15) = 18; 18*18 = 324 >= 5*60 -> OrderFirst (costed).
+    const union: QuerySpec = {
+      model: "Task",
+      filter: {
+        type: "or",
+        clauses: [
+          { type: "eq", field: "status", value: "rare" },
+          { type: "eq", field: "status", value: "mid" },
+        ],
+      },
+      sort: [{ field: "rank" }],
+      limit: 4,
+    };
+    expect(tw.explain(union).operators[0]!.operator).toBe("IndexUnion");
+    expect(selection(union)).toEqual(costedOrderFirst);
+    // Raising k to 7 flips the same union (18*18 = 324 < 7*60 = 420) to CandidateFirstTopK.
+    expect(selection({ ...union, limit: 6 })).toEqual(topK);
+    // Selective IndexUnion combining equality and an `__ord:` point probe (c = 3 + 1 = 4 <= 2k).
+    const mixedUnion: QuerySpec = {
+      model: "Task",
+      filter: {
+        type: "or",
+        clauses: [
+          { type: "eq", field: "status", value: "rare" },
+          { type: "eq", field: "rank", value: 0 },
+        ],
+      },
+      sort: [{ field: "rank" }],
+      limit: 4,
+    };
+    expect(tw.explain(mixedUnion).operators[0]!.operator).toBe("IndexUnion");
+    expect(selection(mixedUnion)).toEqual(topK);
+    // StagedConjunction where a broad equality (common=42) meets a selective range (rank>=55, c=5).
+    const stagedSelectiveRange: QuerySpec = {
+      model: "Task",
+      filter: {
+        type: "and",
+        clauses: [
+          { type: "eq", field: "status", value: "common" },
+          { type: "range", field: "rank", gte: 55 },
+        ],
+      },
+      sort: [{ field: "rank" }],
+      limit: 4,
+    };
+    expect(tw.explain(stagedSelectiveRange).operators[0]!.operator).toBe("StagedConjunction");
+    expect(selection(stagedSelectiveRange)).toEqual(topK);
+  });
+
   test("unavailable facts keep OrderFirst with the rule-based reason", () => {
     const early = {
       operator: "OrderFirst",
@@ -1191,19 +1279,6 @@ describe("OrderFirst cost model parity", () => {
         FullSort: [true, "order-first-early-termination"],
       },
     };
-    // `__ord:` range probe: no estimate even though only 10 rows match.
-    expect(selection({ model: "Task", filter: { type: "range", field: "rank", gte: 50 }, sort: [{ field: "rank" }], limit: 4 })).toEqual(early);
-    // Numeric equality lowers to an `__ord:` point range: no estimate.
-    expect(selection({ model: "Task", filter: { type: "eq", field: "rank", value: 0 }, sort: [{ field: "rank" }], limit: 4 })).toEqual(early);
-    // IndexUnion: no estimate.
-    const union: QuerySpec = {
-      model: "Task",
-      filter: { type: "or", clauses: [{ type: "eq", field: "status", value: "rare" }, { type: "eq", field: "status", value: "mid" }] },
-      sort: [{ field: "rank" }],
-      limit: 4,
-    };
-    expect(tw.explain(union).operators[0]!.operator).toBe("IndexUnion");
-    expect(selection(union)).toEqual(early);
     // Unfiltered scan: the rule does not apply.
     expect(selection({ model: "Task", sort: [{ field: "rank" }], limit: 4 })).toEqual(early);
     // A filtered scan (residual only) has no index-driven estimate either.
@@ -1217,6 +1292,52 @@ describe("OrderFirst cost model parity", () => {
     expect(sel.operator).toBe("OrderFirst");
     expect(sel.alternatives![0]).toEqual({ operator: "CandidateFirstTopK", eligible: true, reason: "order-first-early-termination" });
     expect(executeQuery(bare, byStatus("rare")).hits.map((h) => h.id)).toEqual(tm.query(byStatus("rare")).hits.map((h) => h.id));
+    // A view modeling pre-v5 segments (`hasOrderedPostings: false`) cannot estimate `__ord:` ranges
+    // or an IndexUnion with an `__ord:` branch, while exact equality probes still get costed.
+    const preV5 = {
+      schema: TASK_SCHEMA,
+      scanModel: (m: string) => tm.scanModel(m),
+      planStats: {
+        modelRows: () => 60,
+        postingIds: (m: string, idx: string, key: string) =>
+          tm.scanIndex(m, idx, key).map((r) => r.key.id),
+        postingRangeIds: () => {
+          throw new Error("must not scan __ord: range when hasOrderedPostings is false");
+        },
+        hasOrderedPostings: false,
+      },
+    };
+    const rangePreV5 = explainQuery(preV5, {
+      model: "Task",
+      filter: { type: "range", field: "rank", gte: 55 },
+      sort: [{ field: "rank" }],
+      limit: 4,
+    }).operators[2]!;
+    expect(rangePreV5.operator).toBe("OrderFirst");
+    expect(rangePreV5.alternatives![0]).toEqual({
+      operator: "CandidateFirstTopK",
+      eligible: true,
+      reason: "order-first-early-termination",
+    });
+    const unionPreV5 = explainQuery(preV5, {
+      model: "Task",
+      filter: {
+        type: "or",
+        clauses: [
+          { type: "eq", field: "status", value: "rare" },
+          { type: "range", field: "rank", gte: 55 },
+        ],
+      },
+      sort: [{ field: "rank" }],
+      limit: 4,
+    }).operators[2]!;
+    expect(unionPreV5.operator).toBe("OrderFirst");
+    expect(unionPreV5.alternatives![0]).toEqual({
+      operator: "CandidateFirstTopK",
+      eligible: true,
+      reason: "order-first-early-termination",
+    });
+    expect(explainQuery(preV5, byStatus("rare")).operators[2]!.operator).toBe("CandidateFirstTopK");
   });
 
   test("facts are layer-aware: optimistic and fork edits, stale postings, and tombstones", async () => {

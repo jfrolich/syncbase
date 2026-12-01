@@ -3,6 +3,7 @@ export * from "./query-types.ts";
 export {
   QueryError,
   type PlanFacts,
+  type PostingKeyRange,
   type QueryPlanStatsSource,
   type QueryReadView,
   executeAggregate,
@@ -11,6 +12,7 @@ export {
   explainQuery,
   compareWireValues,
   orderFirstIsCheaper,
+  orderFirstStopAt,
   validateQuerySpec,
 } from "./query-engine.ts";
 export * from "./wire.ts";

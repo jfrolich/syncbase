@@ -1,12 +1,21 @@
 import type { CommandDefinition } from "./command.ts";
 import {
+  type PostingKeyRange,
   type QueryReadView,
+  compareStrings,
+  encodeOrderedIndexKey,
   executeAggregate,
   executeCount,
   executeQuery,
   explainQuery,
 } from "./query-engine.ts";
-import type { AggregateResult, ExplainReport, QueryResult, QuerySpec } from "./query-types.ts";
+import {
+  type AggregateResult,
+  type ExplainReport,
+  type QueryResult,
+  type QuerySpec,
+  rowScalarToWireValue,
+} from "./query-types.ts";
 import {
   type AffectedRow,
   type CommittedEvent,
@@ -198,6 +207,8 @@ function extractIndexEntries(
     if (entry && entry.kind === "scalar") {
       const key = scalarToIndexKey(entry.value);
       if (key !== null) out.push([f.name, key]);
+      const ordKey = encodeOrderedIndexKey(rowScalarToWireValue(entry.value));
+      if (ordKey !== null) out.push([`__ord:${f.name}`, ordKey]);
     }
   }
 
@@ -641,6 +652,23 @@ class TsMemLayer {
 
   scanPosting(pk: string): Set<string> | undefined {
     return this.postings.get(pk);
+  }
+
+  *scanPostingRange(model: string, indexName: string, range: PostingKeyRange): Iterable<string> {
+    const prefix = `idx\x1f${model}\x1f${indexName}\x1f`;
+    for (const [pk, ids] of this.postings) {
+      if (!pk.startsWith(prefix)) continue;
+      const val = pk.slice(prefix.length);
+      if (range.min !== null) {
+        const c = compareStrings(val, range.min);
+        if (c < 0 || (!range.inclusiveMin && c === 0)) continue;
+      }
+      if (range.max !== null) {
+        const c = compareStrings(val, range.max);
+        if (c > 0 || (!range.inclusiveMax && c === 0)) continue;
+      }
+      yield* ids;
+    }
   }
 
   upsert(schema: SchemaDescriptor, key: RowKey, row: RowState): void {
@@ -1488,6 +1516,9 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
         postingIds: function* (model, indexName, keyValue) {
           const pk = postingKeyIndex(model, indexName, keyValue);
           for (const layer of layers) yield* layer.scanPosting(pk) ?? [];
+        },
+        postingRangeIds: function* (model, indexName, range) {
+          for (const layer of layers) yield* layer.scanPostingRange(model, indexName, range);
         },
       },
     };

@@ -62,6 +62,14 @@ export interface QueryReadView {
   readonly planStats?: QueryPlanStatsSource;
 }
 
+/** Bounds for a posting-range scan (Rust `PostingRange`). */
+export interface PostingKeyRange {
+  min: string | null;
+  max: string | null;
+  inclusiveMin: boolean;
+  inclusiveMax: boolean;
+}
+
 /** Layer-aware statistics source mirroring Rust `ReadView::estimate_*` inputs. */
 export interface QueryPlanStatsSource {
   /**
@@ -76,6 +84,24 @@ export interface QueryPlanStatsSource {
    * of shadowed rows included (Rust `scan_posting_keys`).
    */
   postingIds(model: string, indexName: string, keyValue: string): Iterable<string>;
+  /**
+   * Row identifiers listed under `(model, indexName, key)` for every `key`
+   * within `range` (UTF-8 / Rust `str::cmp` order), stale postings included
+   * (Rust `count_posting_range`). Omit if the view cannot cheaply scan posting
+   * ranges.
+   */
+  postingRangeIds?(
+    model: string,
+    indexName: string,
+    range: PostingKeyRange,
+  ): Iterable<string>;
+  /**
+   * Whether every layer of the view carries `__ord:<field>` postings (Rust
+   * `footer.has_ordered_postings()` on every segment). Defaults to `true` when
+   * `postingRangeIds` is provided; set `false` to model a view with pre-v5
+   * segments where `__ord:` ranges cannot be estimated without data-block reads.
+   */
+  readonly hasOrderedPostings?: boolean;
 }
 
 /** Rust `PlanFacts`: `undefined` fields are unavailable facts. */
@@ -1652,6 +1678,33 @@ export function orderFirstIsCheaper(
   return !candidateFirst;
 }
 
+function bigintIsqrt(n: bigint): bigint {
+  if (n < 2n) return n;
+  let x = 1n << BigInt((n.toString(2).length + 1) >> 1);
+  while (true) {
+    const y = (x + n / x) >> 1n;
+    if (y >= x) return x;
+    x = y;
+  }
+}
+
+/**
+ * Rust `order_first_stop_at`: smallest candidate count `c` at which
+ * `orderFirstIsCheaper` picks `OrderFirst` for `k` and `m > 0`:
+ * `max(2k + 1, ceil(sqrt(k * m)))` in bigint, clamped to `Number.MAX_SAFE_INTEGER`.
+ */
+export function orderFirstStopAt(k: number, modelRows: number): number {
+  const kk = BigInt(k);
+  const mm = BigInt(modelRows);
+  const product = kk * mm;
+  let root = bigintIsqrt(product);
+  if (root * root < product) root += 1n;
+  const twoKPlus1 = kk * 2n + 1n;
+  const bound = twoKPlus1 > root ? twoKPlus1 : root;
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+  return Number(bound > maxSafe ? maxSafe : bound);
+}
+
 const isUnfilteredScan = (c: CandidateStrategy) => c.k === "scan" && c.residual === null;
 
 function selectResultOperator(
@@ -1838,9 +1891,29 @@ function planQuery(
   };
 }
 
+/** Whether `estimateProbe` returns a count (Rust `ReadView::probe_is_estimable`). */
+function probeIsEstimable(stats: QueryPlanStatsSource, probe: IndexProbe): boolean {
+  if (probe.indexName.startsWith("__ord:")) {
+    return (
+      probe.kind.k === "range" &&
+      stats.postingRangeIds !== undefined &&
+      stats.hasOrderedPostings !== false
+    );
+  }
+  if (probe.kind.k === "range") {
+    return stats.postingRangeIds !== undefined;
+  }
+  return true;
+}
+
 /** Size of a probe's posting key set (Rust `ReadView::estimate_probe`). */
-function estimateProbe(stats: QueryPlanStatsSource, model: string, probe: IndexProbe): number | null {
-  if (probe.indexName.startsWith("__ord:")) return null;
+function estimateProbe(
+  stats: QueryPlanStatsSource,
+  model: string,
+  probe: IndexProbe,
+  stopAt?: number,
+): number | null {
+  if (!probeIsEstimable(stats, probe)) return null;
   switch (probe.kind.k) {
     case "anyKey": {
       const union = new Set<string>();
@@ -1861,16 +1934,23 @@ function estimateProbe(stats: QueryPlanStatsSource, model: string, probe: IndexP
       }
       return acc === null ? 0 : acc.size;
     }
-    case "range":
-      return null;
+    case "range": {
+      const union = new Set<string>();
+      for (const id of stats.postingRangeIds!(model, probe.indexName, probe.kind.range)) {
+        if (stopAt !== undefined && union.size >= stopAt) break;
+        union.add(id);
+      }
+      return union.size;
+    }
   }
 }
 
-/** Rust `ReadView::estimate_candidate_count`. */
+/** Rust `ReadView::estimate_candidate_count_bounded`. */
 function estimateCandidateCount(
   stats: QueryPlanStatsSource,
   model: string,
   candidates: CandidateStrategy,
+  stopAt?: number,
 ): number | null {
   switch (candidates.k) {
     case "empty":
@@ -1878,16 +1958,29 @@ function estimateCandidateCount(
     case "pk":
       return candidates.ids.length;
     case "index":
-      return estimateProbe(stats, model, candidates.probe);
+      return estimateProbe(stats, model, candidates.probe, stopAt);
     case "staged": {
       let best: number | null = null;
       for (const stage of candidates.stages) {
-        const n = estimateProbe(stats, model, stage);
+        const n = estimateProbe(stats, model, stage, stopAt);
         if (n !== null) best = best === null ? n : Math.min(best, n);
       }
       return best;
     }
-    case "union":
+    case "union": {
+      for (const branch of candidates.branches) {
+        if (!probeIsEstimable(stats, branch)) return null;
+      }
+      let sum = 0;
+      for (const branch of candidates.branches) {
+        if (stopAt !== undefined && sum >= stopAt) break;
+        const remaining = stopAt !== undefined ? stopAt - sum : undefined;
+        const n = estimateProbe(stats, model, branch, remaining);
+        if (n === null) return null;
+        sum = Math.min(Number.MAX_SAFE_INTEGER, sum + n);
+      }
+      return sum;
+    }
     case "scan":
       return null;
   }
@@ -1895,7 +1988,8 @@ function estimateCandidateCount(
 
 /**
  * Rust `plan_query_for_view`: facts are gathered only when the fact-free plan
- * picks `OrderFirst` over an index-driven candidate set.
+ * picks `OrderFirst` over an index-driven candidate set, and counting stops
+ * once `orderFirstStopAt(k, modelRows)` is reached.
  */
 function planQueryForView(
   view: QueryReadView,
@@ -1907,10 +2001,14 @@ function planQueryForView(
   if (plan.selection.k !== "orderFirst" || isUnfilteredScan(plan.candidates)) return plan;
   const stats = view.planStats;
   if (!stats) return plan;
-  const estimated = estimateCandidateCount(stats, spec.model, plan.candidates);
+  const modelRows = stats.modelRows(spec.model);
+  if (modelRows <= 0) return plan;
+  const k = (spec.offset ?? 0) + (spec.limit ?? 0) + 1;
+  const stopAt = orderFirstStopAt(k, modelRows);
+  const estimated = estimateCandidateCount(stats, spec.model, plan.candidates, stopAt);
   if (estimated === null) return plan;
   return planQuery(spec, view.schema, limits, countOnly, {
-    modelRows: stats.modelRows(spec.model),
+    modelRows,
     estimatedCandidates: estimated,
   });
 }
