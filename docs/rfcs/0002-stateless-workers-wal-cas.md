@@ -14,12 +14,12 @@ Syncbase uses **one architecture and one object-store layout** for both Cloudfla
 
 Every active workspace (or partition) has **one active owner at a time**. Instead of running compare-and-swap (CAS) on every delta commit, CAS is used only where it scales:
 
-1. **Ownership contention (multi-node only):** a tiny `lease.json` swapped via `If-Match` decides which worker API node owns a workspace, and epoch-fenced WAL sealing prevents split-brain with no clock assumptions. On Cloudflare, Durable Object identity (`idFromName`) already provides this.
+1. **Ownership contention (multi-node only):** a static per-workspace ownership record (`own.json` = `{ nodeId, ownerUrl, epoch }`) swapped via `If-Match` **only once per activation or takeover**, paired with **one lease per node** (`nodes/<nodeId>.json`, renewed every ~5 s — O(nodes), never O(workspaces)) and epoch-fenced WAL sealing for clock-free safety. On Cloudflare, Durable Object identity (`idFromName`) already provides this.
 2. **Manifest updates (every host):** `manifest.json` is swapped via `If-Match` only on consolidation, compaction, or ownership takeover — never per commit.
 
 Between those rare swaps, the owner runs the same sequencer, cross-user batcher, and fan-out logic everywhere:
 
-- **Hot WAL** is pluggable per host: DO SQLite on Cloudflare, an epoch-scoped object-store WAL (`wal/e<epoch>/<n>.sbwal`) for zero-dependency multi-node, or optionally Postgres/DynamoDB for sub-10 ms multi-node commits.
+- **Hot WAL** is pluggable per host: DO SQLite on Cloudflare (~1–3 ms), **follower-fsync replication + output gate** with cross-workspace bundled bucket uploads on multi-node (~15–25 ms durable, zero external DB, inspired by `denoland/celld`), an epoch-scoped direct object-store WAL (`wal/e<epoch>/<n>.sbwal`) for diskless multi-node, or optionally Postgres/DynamoDB (~2–10 ms).
 - **Cold state** is identical on every host: immutable **segments** (capped at ~16 MB, leveled compaction, indexed by an immutable `manifests/<id>.json`) and immutable **delta packs** (kept forever, found by key listing). Any stateless API worker can serve cold reads directly from object storage.
 
 ---
@@ -70,8 +70,10 @@ Per workspace partition, under the existing prefix (`workspaces/<ws>` or `worksp
 | `manifests/<id>.json` | Immutable | Plain put, unique key | All | List of compacted L1+ `SegmentMeta` (including `minKey`, `maxKey`). |
 | `segments/<id>.sbseg` | Immutable | Plain put, unique key | All | Row state + indexes. Unchanged format, capped at max segment size (~16 MB). |
 | `packs/<lastSeq, 20d>-<firstSeq, 20d>.sbpack` | Immutable | Create-if-absent | All | Consolidated deltas in seq order + footer index (seq→offset, sync groups per block). Kept forever. |
-| `lease.json` | Mutable | `If-Match: <etag>` (first write: `If-None-Match: *`) | Multi-node | `{ epoch, owner, expiresAt }`. Separate from `manifest.json` so renewals never contend with compaction. |
-| `wal/e<epoch, 10d>/<batch, 10d>.sbwal` | Immutable | `If-None-Match: *` | Multi-node (object WAL) | One committed batch (`firstSeq`, `lastSeq`, `events[]`, `subHashesBySeq`, `evictionsBySeq`), or a 0-byte fence seal. |
+| `own.json` | Mutable | `If-Match: <etag>` (first write: `If-None-Match: *`) | Multi-node | `{ nodeId, ownerUrl, epoch }`. Written only on activation or takeover, never renewed per workspace. |
+| `nodes/<nodeId>.json` | Mutable | `If-Match: <etag>` | Multi-node (bucket root) | `{ nodeId, ownerUrl, expiresAt }`. One lease per cluster node (renewed every ~5 s, O(nodes) PUTs). |
+| `wal/e<epoch, 10d>/<batch, 10d>.sbwal` | Immutable | `If-None-Match: *` | Multi-node (direct object WAL) | One committed batch (`firstSeq`, `lastSeq`, `events[]`, `subHashesBySeq`, `evictionsBySeq`), or a 0-byte fence seal. |
+| `nodes/<nodeId>/bundles/<seq, 10d>.sbwal` | Immutable | `If-None-Match: *` | Multi-node (follower + bundled WAL) | Cross-workspace WAL bundle packing frames from all active workspaces on `nodeId` into one PUT (or a 0-byte node-log seal on failover). |
 
 ### `manifest.json`
 
@@ -133,8 +135,9 @@ The Rust traits in `crates/syncbase-core/src/storage.rs` get matching conditiona
 | Host | `OwnerCoordinator` | `WalStore` |
 | --- | --- | --- |
 | **Cloudflare Durable Objects** | DO `idFromName(workspaceKey)` (built-in routing & single-threaded guarantee) | `DoSqliteWalStore` (`sb_wal`, ~1–3 ms commit) |
-| **Multi-node workers (zero extra infra)** | `ObjectLeaseCoordinator` (`lease.json` CAS + rendezvous hashing + HTTP/WS forward) | `ObjectEpochWalStore` (`wal/e<epoch>/<batch>.sbwal` via `If-None-Match: *`) |
-| **Multi-node workers (low latency)** | `ObjectLeaseCoordinator` | `PostgresWalStore` or `DynamoDbWalStore` (epoch-checked insert/PutItem, ~2–10 ms) |
+| **Multi-node workers (fast, zero external DB)** | `NodeLeaseCoordinator` (`nodes/<nodeId>.json` + `own.json` CAS + rendezvous hashing) | `FollowerWalStore` (1–2 peer fsync ~15–25 ms + output gate + async cross-workspace bundled bucket uploads) |
+| **Multi-node workers (diskless, zero external DB)** | `NodeLeaseCoordinator` | `ObjectEpochWalStore` (`wal/e<epoch>/<batch>.sbwal` via `If-None-Match: *`, 1-RTT fenced) |
+| **Multi-node workers (external DB WAL)** | `NodeLeaseCoordinator` | `PostgresWalStore` or `DynamoDbWalStore` (epoch-checked insert/PutItem, ~2–10 ms) |
 | **Single node (`@syncbase/node`)** | Local in-process owner | `DiskWalStore` (`bun:sqlite` or local WAL file, <1 ms) |
 
 ---
@@ -143,11 +146,11 @@ The Rust traits in `crates/syncbase-core/src/storage.rs` get matching conditiona
 
 ### 6.1 Ownership, Routing & 3-Step Fencing Takeover (Multi-Node)
 
-- **Normal routing (fast path):** each worker node hashes `workspaceKey` over the cluster's healthy node list (rendezvous hashing) so requests normally land on the owner on the first hop. If another node receives a request, it checks its cached `lease.json` (or fetches it) and proxies/forwards to `lease.owner`.
-- **Lease renewal:** the owner renews `lease.json` (`If-Match`) every ~10 s with a ~30 s TTL (~0.1 PUT/s per active workspace). A failed `If-Match` means another node took over — the old owner stops serving immediately.
-- **Graceful handoff:** during deploys or scaling, the owner stops accepting new writes, finishes in-flight WAL appends, clears/releases `lease.json`, and the next owner takes over in <100 ms with no TTL wait.
+- **Normal routing (fast path):** each worker node hashes `workspaceKey` over the cluster's healthy node list (rendezvous hashing) so requests normally land on the owner on the first hop. If another node receives a request, it checks its cached `own.json` (or fetches it) and proxies/forwards to `own.ownerUrl`.
+- **Per-node lease renewal (O(nodes), not O(workspaces)):** each cluster node maintains **one** lease object `nodes/<nodeId>.json` (`{ nodeId, ownerUrl, expiresAt }`), renewed every ~5 s with a ~15 s TTL (~0.2 PUT/s per node regardless of whether the node owns 1 or 10,000 workspaces). If a node fails to renew its lease, it immediately stops serving all its workspaces and exits (fail-stop). `own.json` is never renewed — it is written only on activation or takeover.
+- **Graceful handoff:** during deploys or scaling, the owner stops accepting new writes, finishes in-flight WAL appends (and flushes any pending node bundle), releases `own.json` (or updates it to the target node), and the next owner takes over in <100 ms with no TTL wait.
 - **Crash / partition takeover (3 steps, clock-free safety):**
-  1. **Claim lease:** contender CAS-swaps `lease.json` from `epoch: E` to `{ epoch: E + 1, owner: self, expiresAt }`. Exactly one contender wins; losers reload `lease.json` and forward to the winner.
+  1. **Verify dead node & claim `own.json`:** when `nodes/<oldNodeId>.json` has expired (or `isNodeAlive(oldNodeId)` reports dead), a contender CAS-swaps `own.json` from `{ nodeId: old, epoch: E }` to `{ nodeId: self, ownerUrl, epoch: E + 1 }`. Exactly one contender wins; losers reload `own.json` and forward to the winner.
   2. **Seal prior epoch WAL(s):** for every epoch `e` in `manifest.epoch .. E` (normally just `E`):
      - List `wal/e<e>/`.
      - Find the **first gap** `g` after the contiguous prefix `1 .. g-1` (starting at `1` if empty).
@@ -163,9 +166,10 @@ On **Cloudflare Durable Objects**, none of steps 1–3 run on normal wakes becau
 ### 6.2 Commit & Batching
 
 1. **Batching:** socket-holding workers (`WorkspaceFanout`) coalesce concurrent mutations across users while a commit is in flight, just as `@syncbase/cf` does today. The owner runs the pure `planCommit(view, entries)` pipeline (schema version checks, migrations, ACLs, `beforeWrite`, command/batch expansion, per-field LWW merge, `RowEviction` & `subscriptionHash` computation).
-2. **Hot WAL append:** the owner assigns contiguous `seq` numbers and calls `walStore.append(epoch, nextBatchNum, batch)`.
+2. **Hot WAL append & output gate:** the owner assigns contiguous `seq` numbers, advances its in-memory state, and calls `walStore.append(epoch, nextBatchNum, batch)`. An **output gate** holds all externally visible side effects for that batch (HTTP response, WebSocket delta broadcast, outbound webhooks) until `append` resolves:
    - On DO SQLite: synchronous single-transaction write (~1–3 ms).
-   - On `ObjectEpochWalStore`: one `If-None-Match: *` PUT to `wal/e<epoch>/<batchNum>.sbwal`. Uploads may be **pipelined** (batch `k+1` uploading while `k` is in flight); batch `k` is acknowledged and broadcast to clients only once `1..k` have all succeeded.
+   - On `FollowerWalStore` (multi-node with local disks, inspired by `denoland/celld`): writes locally and streams the batch frame to 1–2 follower nodes; once a quorum/follower fsyncs (~15–25 ms), the output gate releases immediately, while a background **node bundler** packs WAL frames across *all* active workspaces on the node into one `nodes/<nodeId>/bundles/<seq>.sbwal` PUT (~100×–1,000× fewer PUTs). On failover, the new owner seals the dead node's bundle log (`If-None-Match: *`), pulls any un-uploaded tail from followers, uploads it, and recovers with zero lost acknowledged writes.
+   - On `ObjectEpochWalStore` (diskless multi-node): one `If-None-Match: *` PUT to `wal/e<epoch>/<batchNum>.sbwal` (the conditional PUT itself is the 1-RTT fence — faster than plain PUT + re-reading `own.json`). Uploads may be **pipelined**; the output gate releases batch `k` only once `1..k` have all succeeded.
    - If `append` returns `"fenced"`, the owner drops its local ownership, rejects/retries callers toward the new owner, and stops.
 3. **Lazy row read-through (no full workspace hydration):** `view.getRow(key)` checks the owner's hot WAL overlay + LRU cache first, and on a miss performs a point lookup in `manifest.l0` + one segment per level in `manifest.levels` (using segment key ranges, v5 key Bloom filters, and single range reads).
 4. **Dedup:** committed `clientEventId`s are checked in the owner's uncommitted WAL map and, on miss, via read-through of `__sb_dedup` system rows written into segments at consolidation (Bloom filters make the common "unseen" case zero range reads). Compaction drops `__sb_dedup` rows past the dedup window.
@@ -223,8 +227,9 @@ On **Cloudflare Durable Objects**, none of steps 1–3 run on normal wakes becau
 | Profile | Compute | `OwnerCoordinator` | `WalStore` | Push / WebSockets | Jobs |
 | --- | --- | --- | --- | --- | --- |
 | **Cloudflare + DOs** | Edge Worker + Sequencer/Fan-out DOs | DO `idFromName` | DO SQLite (~1–3 ms) | Hibernated WS on Fan-out DOs | DO alarms |
-| **Multi-node, zero extra infra** (Fly, K8s, VMs, Cloud Run) | N × `@syncbase/node` replicas | `lease.json` CAS + rendezvous hash | Object-store epoch WAL (`wal/e<epoch>/`) | In-process WS on owner (+ optional fan-out nodes) | In-process timers |
-| **Multi-node, low latency** | N × `@syncbase/node` replicas | `lease.json` CAS + rendezvous hash | Postgres or DynamoDB WAL (~2–10 ms) | In-process WS on owner (+ optional fan-out nodes) | In-process timers |
+| **Multi-node, fast + zero external DB** (Fly, K8s, VMs with local disk) | N × `@syncbase/node` replicas | `nodes/<id>.json` + `own.json` CAS + rendezvous hash | `FollowerWalStore` (peer fsync ~15–25 ms + output gate + cross-workspace bundled uploads) | In-process WS on owner (+ optional fan-out nodes) | In-process timers |
+| **Multi-node, diskless** (Cloud Run, ephemeral containers) | N × `@syncbase/node` replicas | `nodes/<id>.json` + `own.json` CAS + rendezvous hash | `ObjectEpochWalStore` (`wal/e<epoch>/`, 1-RTT fenced) | In-process WS on owner (+ optional fan-out nodes) | In-process timers |
+| **Multi-node, external DB WAL** | N × `@syncbase/node` replicas | `nodes/<id>.json` + `own.json` CAS + rendezvous hash | Postgres or DynamoDB WAL (~2–10 ms) | In-process WS on owner (+ optional fan-out nodes) | In-process timers |
 | **Single node** | 1 × `@syncbase/node` | Local in-process | Local disk (`bun:sqlite`) | In-process WS | In-process timers |
 
 All four profiles write the exact same `manifest.json` + `manifests/` + `segments/` + `packs/` format.
@@ -240,12 +245,14 @@ All four profiles write the exact same `manifest.json` + `manifests/` + `segment
 - **Commit / delivery latency:**
   - Cloudflare DOs (DO SQLite WAL): ~1–3 ms durable.
   - Multi-node + Postgres/DynamoDB WAL: ~2–10 ms durable.
-  - Multi-node + S3 object WAL: tens of ms durable (AWS documented figures, not measured here).
-  - Multi-node + R2 object WAL: ~220–400 ms durable per WAL PUT (measured, section 11), or **~1–5 ms speculative delivery** via the dedicated owner's fast relay (8.1).
-- **Cost (object-store WAL profile):**
-  - 1 PUT per batched commit (~$4.50–5 per million on R2/S3; half the cost of two-write head-swap designs, and zero wasted retries).
-  - Lease renewals: ~0.1 PUT/s per active workspace (~$1.20/month per continuously active workspace; $0 when idle).
-  - Forever delta packs: storage only (~$0.015/GB-month on R2, ~$0.023/GB-month on S3).
+  - Multi-node + `FollowerWalStore` (peer fsync + output gate): ~15–25 ms durable, zero external DB.
+  - Multi-node + S3 direct object WAL: tens of ms durable (AWS documented figures, not measured here).
+  - Multi-node + R2 direct object WAL: ~220–400 ms durable per WAL PUT (measured, section 11), or **~1–5 ms speculative delivery** via the dedicated owner's fast relay (8.1).
+- **Cost:**
+  - **Node lease renewals:** ~0.2 PUT/s **per node** (~$2.40/month per server regardless of workspace count, vs. O(workspaces) with per-workspace leases).
+  - **Cross-workspace bundled WAL uploads (`FollowerWalStore`):** 1 PUT per node flush window across *all* workspaces on the node — cuts object-store PUT bills by 100×–1,000× when hosting thousands of busy workspaces.
+  - **Direct object WAL (`ObjectEpochWalStore`):** 1 PUT per batched workspace commit (~$4.50–5 per million on R2/S3; zero wasted retries).
+  - **Forever delta packs:** storage only (~$0.015/GB-month on R2, ~$0.023/GB-month on S3).
 
 ### 8.1 Scale Mitigations
 
@@ -312,17 +319,18 @@ Each phase leaves `main` shippable and the hosted Cloudflare examples working.
 
 **Exit:** existing suites and `examples.syncbase.org` run on the v2 layout; offline clients catch up from packs when cheap and re-bootstrap when far behind; compaction stays bounded in RAM on large workspaces.
 
-### Phase 4: Multi-Node Ownership, Epoch-Fenced Object WAL & Scale Mitigations
+### Phase 4: Multi-Node Ownership, Follower/Bundled & Epoch WALs, and Scale Mitigations
 
-- Implement `ObjectLeaseCoordinator` (`lease.json` CAS, renewal, graceful release, rendezvous hashing, HTTP/WS forwarding).
-- Implement `ObjectEpochWalStore` (`wal/e<epoch>/<batch>.sbwal` with `If-None-Match: *`, pipelined uploads with in-order acks, 3-step takeover sealing + multi-epoch crash recovery, orphan sweeper).
-- Wire scale mitigations: optional `speculativeRelay` + `durableSeq` watermark on `WorkspaceSequencer` / `ServerBatch`, optional `keyPrefixMode: "hashed"`, `isNodeAlive` fast failover hook, `SegmentBlockCache` (local disk/memory cache for immutable segment blocks & footers), per-level `levels` manifest map, and `FanoutBus`.
+- Implement `NodeLeaseCoordinator` (one `nodes/<nodeId>.json` lease per cluster node + static per-workspace `own.json` CAS on activation/takeover, fail-stop on lost node lease, graceful release, rendezvous hashing, HTTP/WS forwarding, `isNodeAlive` fast failover hook).
+- Implement `OutputGate` + `FollowerWalStore` (local disk write + peer follower fsync replication + async cross-workspace bundled bucket uploads `nodes/<nodeId>/bundles/<seq>.sbwal` + dead-node bundle sealing and follower-tail recovery).
+- Implement `ObjectEpochWalStore` (`wal/e<epoch>/<batch>.sbwal` with `If-None-Match: *`, pipelined uploads with in-order acks, 3-step takeover sealing + multi-epoch crash recovery, orphan sweeper) for diskless deployments.
+- Wire scale mitigations: optional `speculativeRelay` + `durableSeq` watermark on `WorkspaceSequencer` / `ServerBatch`, optional `keyPrefixMode: "hashed"`, `SegmentBlockCache` (local disk/memory cache for immutable segment blocks & footers), per-level `levels` manifest map, and `FanoutBus`.
 
 **Exit:** fault-injecting tests (paused zombie owners, simultaneous takeovers, crash at every await point, pipelined writes racing a seal, dropped responses) match the oracle with zero lost acks and zero duplicate sequences.
 
 ### Phase 5: Multi-Node `@syncbase/node` Cluster & Fan-Out
 
-- Update `@syncbase/node` to host N workspaces dynamically across N replicas using `ObjectLeaseCoordinator` + `ObjectEpochWalStore` (with local eviction of idle workspaces).
+- Update `@syncbase/node` to host N workspaces dynamically across N replicas using `NodeLeaseCoordinator` + `FollowerWalStore` (bundled uploads + follower fsync) or `ObjectEpochWalStore` (with local eviction of idle workspaces).
 - Support both direct-on-owner WebSockets and separate `WorkspaceFanout` nodes pushing batches to the owner and receiving deltas.
 
 **Exit:** example apps run against 3 Bun replicas over MinIO behind a round-robin proxy, surviving random replica kills mid-write while passing the client e2e suites.
