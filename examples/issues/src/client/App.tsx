@@ -44,6 +44,12 @@ import { Suspense, useEffect, useState } from "react";
 import type * as Y from "yjs";
 import { ISSUES_COMMANDS, ISSUES_MODELS, Issue, type IssueStatus, Team, upvoteIssue } from "../shared/models.ts";
 
+/** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
+const ROOM_SUFFIX = (() => {
+  const room = /\/r\/([^/]+)/.exec(window.location.pathname)?.[1];
+  return room ? `-${room}` : "";
+})();
+
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_SYNCBASE_URL ??
   (window.location.port === "5179"
@@ -100,7 +106,7 @@ export function App() {
       baseUrl: SERVER_URL,
       userId,
       syncGroups,
-      dbName: `issues-${userId}`,
+      dbName: `issues-${userId}${ROOM_SUFFIX}`,
     }),
   );
 
@@ -144,11 +150,17 @@ function Workspace({ userId }: { userId: string }) {
     }
   };
 
+  // Engine stats change only when synced data changes, so follow the sync cursor instead of polling
+  // the server. Reading both models subscribes this expression to every applied batch.
+  const headSeq = useQuery((st) => {
+    st.all(Team);
+    st.all(Issue);
+    return st.headSeq;
+  });
   useEffect(() => {
-    void refreshStats();
-    const timer = setInterval(() => void refreshStats(), 2000);
-    return () => clearInterval(timer);
-  }, []);
+    const timer = setTimeout(() => void refreshStats(), 250);
+    return () => clearTimeout(timer);
+  }, [headSeq]);
 
   const toggleOnline = async () => {
     if (online) {

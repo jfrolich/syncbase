@@ -37,6 +37,15 @@
         "vite": "^6.2.0",
       },
     },
+    "examples/cloudflare": {
+      "name": "@syncbase/example-cloudflare",
+      "dependencies": {
+        "@syncbase/cf": "workspace:*",
+        "@syncbase/client": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
+        "yjs": "^13.6.24",
+      },
+    },
     "examples/issues": {
       "name": "@syncbase/example-issues",
       "dependencies": {
@@ -88,6 +97,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@syncbase/client": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
       },
     },
     "packages/cli": {
@@ -147,6 +157,9 @@
       "version": "0.1.0",
       "dependencies": {
         "@syncbase/client": "workspace:*",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
       },
     },
     "packages/ui": {
@@ -370,6 +383,8 @@
     "@syncbase/client": ["@syncbase/client@workspace:packages/client"],
 
     "@syncbase/example-agent-orchestrator": ["@syncbase/example-agent-orchestrator@workspace:examples/agent-orchestrator"],
+
+    "@syncbase/example-cloudflare": ["@syncbase/example-cloudflare@workspace:examples/cloudflare"],
 
     "@syncbase/example-issues": ["@syncbase/example-issues@workspace:examples/issues"],
 

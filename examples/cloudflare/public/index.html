@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>syncbase examples</title>
+<meta name="description" content="Three example apps running on syncbase at the edge: Cloudflare Workers, Durable Objects and R2.">
+<meta name="theme-color" content="#08080a">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+@font-face { font-family: "Geist"; src: url("/fonts/Geist-Variable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("/fonts/GeistMono-Variable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+:root { --bg:#08080a; --bg-1:#0c0c0e; --line:#1b1b20; --line-3:#34343c; --fg:#ededf0; --fg-2:#b4b4bc; --fg-3:#85858f; --fg-4:#5c5c66; --accent:#ff6b2c;
+  --sans:"Geist",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; --mono:"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace; color-scheme:dark; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 var(--sans); -webkit-font-smoothing:antialiased; }
+a { color:inherit; text-decoration:none; }
+.frame { max-width:1216px; margin:0 auto; border-left:1px solid var(--line); border-right:1px solid var(--line); min-height:100vh; display:flex; flex-direction:column; }
+header { display:flex; align-items:center; gap:10px; height:56px; padding:0 24px; border-bottom:1px solid var(--line); font:500 14px var(--mono); }
+header a.back { margin-left:auto; color:var(--fg-3); font:13.5px var(--sans); }
+header a.back:hover { color:var(--fg); }
+.label { font:11px/16px var(--mono); letter-spacing:.08em; text-transform:uppercase; color:var(--fg-3); }
+.label b { color:var(--accent); font-weight:400; }
+.intro { padding:72px 24px 56px; border-bottom:1px solid var(--line); }
+h1 { margin:24px 0 0; font-size:clamp(40px,6vw,72px); line-height:.98; letter-spacing:-.045em; font-weight:500; max-width:12em; }
+h1 em { font-style:normal; color:var(--fg-3); }
+.intro p { margin:24px 0 0; color:var(--fg-2); font-size:18px; line-height:1.55; max-width:36em; }
+.cells { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
+.cell { position:relative; display:flex; flex-direction:column; min-height:300px; padding:28px 24px 28px; border-right:1px solid var(--line); border-bottom:1px solid var(--line); transition:background .3s; }
+.cell:last-child { border-right:0; }
+.cell:hover { background:var(--bg-1); }
+.cell h2 { margin:44px 0 10px; font-size:22px; letter-spacing:-.02em; font-weight:500; }
+.cell p { margin:0; color:var(--fg-3); font-size:14.5px; line-height:1.55; }
+.cell ul { list-style:none; margin:20px 0 0; padding:0; font:11.5px/20px var(--mono); color:var(--fg-4); }
+.cell ul li::before { content:"– "; }
+.open { margin-top:auto; padding-top:28px; display:flex; justify-content:space-between; font:13px var(--mono); color:var(--fg-2); }
+.open span:last-child { transition:transform .2s cubic-bezier(.2,.7,.1,1); color:var(--accent); }
+.cell:hover .open span:last-child { transform:translateX(3px); }
+.note { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); padding:40px 24px; border-bottom:1px solid var(--line); align-items:baseline; }
+.note .label { grid-column:span 3; }
+.note p { grid-column:4 / span 9; margin:0; color:var(--fg-3); font-size:15px; max-width:44em; }
+.note p b { color:var(--fg); font-weight:500; }
+.note code { font:13px var(--mono); color:var(--fg-2); }
+footer { margin-top:auto; display:flex; justify-content:space-between; padding:16px 24px; font:11px var(--mono); color:var(--fg-4); }
+@media (max-width:860px) { .cells { grid-template-columns:1fr; } .cell { border-right:0; min-height:0; } .cell h2 { margin-top:28px; } .note .label, .note p { grid-column:1 / -1; } .note p { margin-top:12px; } .intro { padding-top:48px; } footer { flex-direction:column; gap:4px; } }
+</style>
+</head>
+<body>
+<div class="frame">
+  <header>
+    <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><rect x=".5" y=".5" width="11" height="11" rx="1.5" stroke="#ededf0"/><rect x="6" y="6" width="11.5" height="11.5" rx="1.5" fill="#ff6b2c"/><path d="M6 11.5h5.5V6" stroke="#08080a"/></svg>
+    syncbase <span style="color:var(--fg-4)">/ examples</span>
+    <a class="back" href="https://syncbase.org/">syncbase.org →</a>
+  </header>
+  <section class="intro">
+    <span class="label"><b>●</b>&nbsp; Live · Workers · Durable Objects · R2</span>
+    <h1>Three apps, <em>one sync engine.</em></h1>
+    <p>Each link opens a private room that is yours for a week. Open the same URL in a second tab, or send it to someone, and every edit shows up on both sides.</p>
+  </section>
+  <section class="cells">
+    <a class="cell" href="/linear/">
+      <span class="label">01 · Linear clone</span>
+      <h2>Linear</h2>
+      <p>Issue tracking with list and board views, a command menu, comments and collaborative specs.</p>
+      <ul><li>Partial loading per team</li><li>Commands for status and estimates</li><li>Yjs documents as CRDT fields</li></ul>
+      <span class="open"><span>/linear/</span><span>Open →</span></span>
+    </a>
+    <a class="cell" href="/orchestrator/">
+      <span class="label">02 · Agents</span>
+      <h2>Agent orchestrator</h2>
+      <p>Runs, streamed chat, tool calls and approval gates. Here a scripted agent writes through the engine like any other client.</p>
+      <ul><li>Token streams into CRDT fields</li><li>Usage as a semantic command</li><li>Human approval gates</li></ul>
+      <span class="open"><span>/orchestrator/</span><span>Open →</span></span>
+    </a>
+    <a class="cell" href="/issues/">
+      <span class="label">03 · Reference</span>
+      <h2>Issues</h2>
+      <p>The smallest complete app, with a panel showing the engine at work: sequence numbers, segments and the hot WAL.</p>
+      <ul><li>Sync groups: try <span style="color:var(--fg-2)">?user=carol</span></li><li>Offline toggle and replay</li><li>Manual compaction</li></ul>
+      <span class="open"><span>/issues/</span><span>Open →</span></span>
+    </a>
+  </section>
+  <section class="note">
+    <span class="label">How it runs</span>
+    <p>A stateless Worker serves the apps and reads immutable segments from R2. <b>One Sequencer Durable Object per room</b> orders writes; <b>one Fan-out Durable Object</b> holds the WebSockets and hibernates when the room is quiet. Add <code>?user=name</code> to the URL to join as someone else. Rooms and their data are deleted after seven days.</p>
+  </section>
+  <footer><span>MIT License · © 2026 Jaap Frolich</span><span>Source: examples/cloudflare</span></footer>
+</div>
+</body>
+</html>

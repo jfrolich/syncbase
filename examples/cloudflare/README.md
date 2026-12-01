@@ -1,0 +1,35 @@
+# Hosted examples
+
+One Cloudflare Worker that serves the three example apps at <https://examples.syncbase.org>:
+`/issues/`, `/linear/` and `/orchestrator/`.
+
+## Layout
+
+- Every visit to `/<app>/` redirects to a fresh room, `/<app>/r/<room>/`. A room is one workspace:
+  one `RoomSequencerDO`, one `RoomFanoutDO` and a prefix in the R2 bucket. Share the URL to
+  collaborate; add `?user=bob` to act as someone else.
+- A room is seeded on first use and deleted after 7 days. The room id carries its creation day,
+  so the Worker rejects expired ids without waking a Durable Object.
+- The orchestrator's agent is scripted (`src/agent.ts`). The real drivers spawn local CLIs, which a
+  Worker cannot do.
+
+## Durable Object rules
+
+- Calls go one way: client → fan-out → sequencer → fan-out broadcast. A broadcast never calls back.
+- No timers and no polling. An idle room with open sockets hibernates.
+- One alarm per room, owned by the sequencer, never self-rescheduling: compaction 10 s after a
+  commit once four segments exist, otherwise the room's expiry.
+
+## Commands
+
+```sh
+bun run build                 # builds the three Vite apps into ./site
+bunx wrangler@4 dev --var TEST_HOOKS:1
+bun run e2e                   # against http://127.0.0.1:8799
+bun run e2e https://examples.syncbase.org --slow
+bun run scripts/hibernation.ts https://examples.syncbase.org 60
+bun run deploy                # needs wrangler credentials
+```
+
+`--slow` adds the idle-silence and compaction checks, `--test-hooks` the room-expiry check (local
+only), and `--verify-room=/issues/r/<room>` re-reads a room written by an earlier run.

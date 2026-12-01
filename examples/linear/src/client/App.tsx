@@ -87,6 +87,12 @@ import {
   moveIssueStatus,
 } from "../shared/models.ts";
 
+/** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
+const ROOM_SUFFIX = (() => {
+  const room = /\/r\/([^/]+)/.exec(window.location.pathname)?.[1];
+  return room ? `-${room}` : "";
+})();
+
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_LINEAR_URL ??
   (window.location.port === "5180"
@@ -172,7 +178,7 @@ export function App() {
         baseUrl: SERVER_URL,
         userId: userHandle,
         syncGroups: ["team:eng", "team:des", "team:plt"],
-        dbName: `linear-${userHandle}`,
+        dbName: `linear-${userHandle}${ROOM_SUFFIX}`,
       }),
     [userHandle],
   );

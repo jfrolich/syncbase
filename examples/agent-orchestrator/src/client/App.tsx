@@ -78,6 +78,12 @@ import {
   type StepKind,
 } from "../shared/models.ts";
 
+/** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
+const ROOM_SUFFIX = (() => {
+  const room = /\/r\/([^/]+)/.exec(window.location.pathname)?.[1];
+  return room ? `-${room}` : "";
+})();
+
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_ORCHESTRATOR_URL ??
   (window.location.port === "5181"
@@ -134,7 +140,7 @@ export function App() {
       baseUrl: SERVER_URL,
       userId: operator,
       syncGroups: ["proj:syncbase"],
-      dbName: `orchestrator-${operator}`,
+      dbName: `orchestrator-${operator}${ROOM_SUFFIX}`,
     }),
   );
 
