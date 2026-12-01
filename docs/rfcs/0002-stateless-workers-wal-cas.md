@@ -72,7 +72,13 @@ Per workspace partition, under `workspaces/<ws>[/p/<partition>]/`:
 | `wal/<firstSeq, 20 digits>.sbwal` | Immutable | `If-None-Match: *` | One group commit: `batchId`, `prevSeq`, `firstSeq`, `lastSeq`, `events[]`, `subHashesBySeq`, `evictionsBySeq` |
 | `segments/<id>.sbseg` | Immutable | none (unique ids) | Unchanged |
 
-Why one object per commit instead of one mutable "head" object that holds the tail: **R2 and GCS both limit writes to the same key to one per second** (R2 returns 429 above that). A single head object would cap a workspace at one commit per second. Fresh keys per commit have no such limit, and the manifest is rewritten well under once per second.
+Why one object per commit instead of one mutable "head" object that holds the tail:
+
+- A head object rewrites the whole unflushed tail on every commit.
+- Flush and compaction would contend with commits on the same key.
+- GCS documents a limit of one write per second to the same object name. R2 documents the same number, but a test (section 10) showed it only throttles *overlapping unconditional* writes: sequential `If-Match` swaps on one key ran at 3–4 per second with no throttling.
+
+A head-object `WalStore` therefore remains a valid alternative on R2 and S3. It is simpler (no slot-reuse hazard, one GET on cold start) and the `WalStore` contract fits it. Per-commit objects stay the default because they run on every store.
 
 The true head is the last WAL slot. `headSeq` stops being a manifest field that commits update.
 
@@ -108,7 +114,7 @@ interface ManifestStore {
 
 | WalStore | `append` mechanism | Typical commit latency | Extra infrastructure |
 | --- | --- | --- | --- |
-| Object store | `If-None-Match: *` on `wal/<expectedPrevSeq + 1>` | 30–100 ms | none |
+| Object store | `If-None-Match: *` on `wal/<expectedPrevSeq + 1>` | 200–350 ms on R2 (measured, section 10); tens of ms on S3 (documented, not measured) | none |
 | DynamoDB | conditional `PutItem` on `(partition, seq)` | 5–15 ms | one table |
 | Postgres | `INSERT` on primary key `(partition, seq)` | 2–10 ms | one table |
 | DO SQLite | plain insert (the DO serializes) | 1–3 ms | Durable Objects |
@@ -153,7 +159,7 @@ The fold must tolerate overlap (a tail event already included in a newer segment
 | --- | --- | --- |
 | **Slot reuse after trim (ABA)** | Writer believes head is `N`. Others commit past `N`, flush, and delete `wal/N+1`. The stale writer's create-if-absent on `wal/N+1` now succeeds, and it acks a write nobody will read. | WAL objects are only deleted after a retention window `R` of hours (also the delta catch-up window). A writer refreshes its head if its view is older than `R / 2` on its local monotonic clock. `strictFencing: true` instead revalidates the manifest after every append (`flushedSeq < firstSeq`, one conditional GET, usually `304`) and uses no clock at all. |
 | **Ambiguous append** | The PUT times out; it may or may not have landed. | Every batch has a `batchId`. Read the slot back and compare. |
-| **Same-key write limit** | Concurrent losers on R2/GCS get `429` instead of `412`. S3 can return `409` when a delete races a conditional write. | Treat both as "refresh and retry with backoff". |
+| **Same-key throttling** | On R2, overlapping *unconditional* writes to one key fail with error 10058 (429); losers of a conditional write got a clean precondition failure in testing (section 10). GCS documents 429s above one write per second per object. S3 can return `409` when a delete races a conditional write. | Only ever write shared keys conditionally. Treat 429 and 409 as "refresh and retry with backoff". |
 | **Reader holds a deleted segment** | Compaction deletes inputs while a stale reader is mid-read. Today blobs are deleted right after the swap. | Superseded segments move to `manifest.pendingDelete` and are removed after a grace period. A reader that gets a 404 reloads the manifest once. |
 | **Orphan objects** | A flush or compaction loses its manifest CAS after uploading a segment. | A sweeper deletes `segments/` objects that are in no manifest and older than the grace period. |
 | **Lost push** | A notification never reaches a socket-holding worker. | Already handled: `prevSeq` gap detection plus `/sync/delta`. The WAL is the only source of truth. |
@@ -166,7 +172,7 @@ Any instance may run these. They are idempotent, and the loser of a CAS simply d
 - **Trim:** in a later `swap`, advance `walRetainedFromSeq`, then delete the WAL objects below it. Manifest first, deletes second.
 - **Compaction:** `compactWorkspaceR2` stops calling `sequencer.commitCompaction`. It merges, uploads, then `swap`s. On conflict it reloads the manifest and retries the swap alone if its inputs are all still listed; otherwise it discards the output.
 - **Triggers:** opportunistically after a commit (`waitUntil`), plus a schedule (Cron Triggers, EventBridge, a CronJob, or a timer in a long-lived process). On DOs, alarms as today.
-- **Limits to design for:** on R2 and GCS the manifest can change at most once per second, so flushes are rate-capped. Compaction on a 128 MB isolate needs a streaming k-way merge with range reads and multipart upload; today it materializes rows.
+- **Limits to design for:** a manifest swap takes 200–350 ms on R2, and GCS documents one write per second per object, so flushes are rate-capped (at most about one per second). Compaction on a 128 MB isolate needs a streaming k-way merge with range reads and multipart upload; today it materializes rows.
 
 ### 4.6 Reads
 
@@ -192,7 +198,7 @@ Presence, awareness and CRDT coalescing are ephemeral state inside `WorkspaceFan
 
 ## 5. Throughput, latency and cost
 
-- **Commits are serialized per partition by the WAL round trip.** With an object-store WAL that is roughly 10–30 commits per second per partition. Each commit is a group of up to hundreds of mutations when a process can batch (`WorkspaceFanout`'s write queue still does this per process).
+- **Commits are serialized per partition by the WAL round trip.** With an R2 WAL that measured at about 3–5 commits per second per partition (section 10); on S3 the documented latencies suggest 10–30, not measured. Each commit is a group of up to hundreds of mutations when a process can batch (`WorkspaceFanout`'s write queue still does this per process).
 - **Contention wastes work, not correctness.** With `k` instances committing to the same partition at once, one wins each round and the others redo their plan. Mitigations, cheapest first:
   1. Group commit inside each process.
   2. Partitions (`PartitionedWorkspaceSequencer` already gives independent logs per model or sync group).
@@ -200,7 +206,7 @@ Presence, awareness and CRDT coalescing are ephemeral state inside `WorkspaceFan
   4. An advisory lease object so other instances forward writes. It is a hint; the slot CAS still decides.
   5. A low-latency `WalStore` (DynamoDB, Postgres), which shrinks the conflict window about tenfold.
   6. For FaaS under sustained contention: an ordered queue per workspace (SQS FIFO group, Cloudflare Queues) with one consumer. Later, optional.
-- **Latency:** the author never waits (optimistic overlay). Collaborators see a change one WAL round trip later: 30–100 ms on an object store, single-digit ms on DynamoDB/Postgres/DO SQLite.
+- **Latency:** the author never waits (optimistic overlay). Collaborators see a change one WAL round trip later: 200–350 ms on R2 (measured), tens of ms on S3 (documented), single-digit ms on DynamoDB/Postgres/DO SQLite. On Cloudflare that gap is the main reason to keep the WAL in DO SQLite when latency matters.
 - **Price:** one PUT per group commit, about $4.50–5 per million on R2/S3. One commit per second, around the clock, is about $12–13 a month per active partition. A failed CAS is billed too. DynamoDB conditional writes cost several times less for small batches (they are billed per KB); Postgres and local disk are close to free per write.
 
 ---
@@ -228,7 +234,7 @@ Each phase leaves `main` shippable and the DO profile working.
 - Add `ObjectStoreLike` (etag, conditional `put`, `list`) in `packages/cf/src/bindings.ts`; keep `R2BucketLike` as a deprecated alias.
 - Implement it for the R2 binding, `S3ObjectStore` (`packages/node/src/s3-r2.ts`: `If-Match`, `If-None-Match`, `ListObjectsV2`, map 412/409/429), `FileSystemObjectStore` (exclusive create + rename), and an in-memory store with fault injection.
 - Mirror the additions in `crates/syncbase-core/src/storage.rs`.
-- `packages/cf/test/store-conformance.ts`: concurrent create-if-absent has exactly one winner; `If-Match` swap; read-after-write; list-after-write; create after delete. Runs against memory, disk and MinIO in CI, plus a manual smoke script for live R2 and S3. The live run is what confirms create-if-absent through the R2 Workers binding (`onlyIf`), which the docs describe only in terms of etag conditions.
+- `packages/cf/test/store-conformance.ts`: concurrent create-if-absent has exactly one winner; `If-Match` swap; read-after-write; list-after-write; create after delete. Runs against memory, disk and MinIO in CI, plus a manual smoke script for live R2 and S3. Create-if-absent through the R2 Workers binding is already confirmed: `onlyIf: new Headers({ "If-None-Match": "*" })` (section 10).
 
 **Exit:** all stores pass; nothing else changed.
 
@@ -303,3 +309,28 @@ Host:                      Durable Object | stateless Worker / Lambda | Bun proc
 2. **Dedup shape:** system rows (no wire change, proposed) or a per-client monotonic counter (one row per client, but an additive wire field and stricter client ordering).
 3. **ABA guard default:** retention plus monotonic-age check (no extra request, proposed) or always revalidate (no clock assumption, one conditional GET per commit).
 4. **Package split:** a new `@syncbase/runtime`, or keep the host-neutral core inside `@syncbase/cf` and rename later.
+5. **WAL layout on R2:** per-commit objects (proposed, portable) or a single head object (simpler; section 10 shows R2 does not throttle sequential swaps). Both measured at about 3–5 commits per second.
+
+---
+
+## 10. Measurements: R2 conditional writes (2026-12-01)
+
+A short test, not a benchmark: a temporary Worker (colo AMS/LHR) with an R2 binding to a scratch bucket in WEUR, about 600 writes of tiny objects over a few minutes. Both were deleted afterwards. It says nothing about sustained load over hours or about other regions.
+
+| Test | Result |
+| --- | --- |
+| Sequential `If-Match` swaps on one key, back to back | 200 of 200 succeeded at 2.6–3.8 per second; none throttled |
+| Sequential unconditional puts on one key | 40 of 40 succeeded at 4.0 per second |
+| 5, 5 and 20 concurrent `If-Match` swaps with the same etag | Exactly one winner each time; the rest got a precondition failure, no 429 |
+| 3 independent requests, each 30 sequential `If-Match` swaps on one key | 30 succeeded, 60 precondition failures, no 429; 4.3 swaps per second combined |
+| 10 concurrent unconditional puts on one key | 6 succeeded, 4 failed with `Reduce your concurrent request rate for the same object. (10058)` |
+| Sequential create-if-absent on fresh keys (this RFC's WAL layout) | 40 of 40 succeeded at 4.6 per second; re-creating an existing key failed the precondition |
+| 8, 8 and 20 concurrent create-if-absent on one fresh key | Exactly one winner each time |
+
+Median latency per write was 180–350 ms (minimum about 75 ms, maximum about 650 ms).
+
+Conclusions:
+
+- R2's documented "1 per second" same-key limit applies to overlapping unconditional writes. Conditional writes, sequential or contended, were not throttled.
+- R2 conditional writes are correct under contention through the Workers binding: one winner, clean failures for the rest.
+- R2 write latency, not a rate limit, is what bounds an R2-hosted WAL: about 3–5 commits per second per partition, and collaborators see changes 200–350 ms later.
