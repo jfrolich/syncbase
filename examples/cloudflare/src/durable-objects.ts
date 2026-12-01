@@ -147,6 +147,9 @@ export class RoomSequencerDO {
       r2: this.env.SEGMENTS,
       wasm,
       segmentCodec: codec,
+      // Wake with the manifest and hot WAL only, and load the rows a commit touches
+      // on demand, so the object's memory does not grow with the room.
+      hydrationMode: "read-through",
       commands: app.commands,
       flushThresholdEvents: FLUSH_THRESHOLD_EVENTS,
       // Flushes and broadcasts run after the commit has answered, kept alive by waitUntil.
@@ -288,7 +291,7 @@ export class RoomSequencerDO {
       );
     }
     if (url.pathname === "/row") {
-      const row = sequencer.getAuthoritativeRow(
+      const row = await sequencer.loadAuthoritativeRow(
         url.searchParams.get("model") ?? "",
         url.searchParams.get("id") ?? "",
       );

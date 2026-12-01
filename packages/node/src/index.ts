@@ -107,13 +107,14 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
     return abs;
   }
 
-  private statObject(filePath: string): { size: number; etag: string } | null {
+  private statObject(filePath: string): { size: number; etag: string; mtimeMs: number } | null {
     try {
       const st = statSync(filePath, { bigint: true });
       if (!st.isFile()) return null;
       return {
         size: Number(st.size),
         etag: `${st.ino.toString(36)}-${st.mtimeNs.toString(36)}-${st.size.toString(36)}`,
+        mtimeMs: Number(st.mtimeNs / 1000000n),
       };
     } catch {
       return null;
@@ -190,7 +191,7 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
 
   async head(key: string): Promise<ObjectStoreHead | null> {
     const stat = this.statObject(this.resolveKey(key));
-    return stat ? { key, ...stat } : null;
+    return stat ? { key, size: stat.size, etag: stat.etag } : null;
   }
 
   async put(
@@ -287,7 +288,7 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
         truncated = true;
         break;
       }
-      objects.push({ key: k, size: stat.size, etag: stat.etag });
+      objects.push({ key: k, size: stat.size, etag: stat.etag, lastModifiedMs: stat.mtimeMs });
     }
     return {
       objects,

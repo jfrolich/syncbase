@@ -1,5 +1,7 @@
 import {
   type AggregateResult,
+  type CommittedEvent,
+  type ServerBatch,
   type DeclarativeMigration,
   type ExplainReport,
   type MigrationRegistry,
@@ -20,6 +22,21 @@ import {
   type SegmentMeta,
   type WorkspaceManifest,
 } from "./bindings.ts";
+import {
+  type LevelsManifestCache,
+  MemoryLevelsManifestCache,
+  type ParsedManifest,
+  type ResolvedSegments,
+  readResolvedManifest,
+} from "./manifest-v2.ts";
+import {
+  type KeyPrefixMode,
+  type ObjectStoreLike,
+  type SegmentBlockCache,
+  workspaceStoragePrefix,
+  wrapR2Bucket,
+} from "./object-store.ts";
+import { DeltaFold, catchUpFromPacks, visibleSegmentBytes } from "./pack.ts";
 import { decodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
 import {
@@ -329,6 +346,31 @@ export interface EdgeSegmentReaderOptions {
   schemaVersion?: number;
   /** Forward schema migrations applied on read for outdated segments prior to compaction. */
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
+  /** `"plain"` (default) or `"hashed"` object key prefixes; must match the sequencer's. */
+  keyPrefixMode?: KeyPrefixMode;
+  /** Cache of immutable `manifests/<id>.json` objects (share one per isolate). */
+  levelsCache?: LevelsManifestCache;
+  /**
+   * Store used to list and range-read delta packs (`readDeltaFromPacks`).
+   * Default: the reader's bucket, when it can `list`.
+   */
+  objectStore?: ObjectStoreLike;
+  /** Cache for immutable pack footers and blocks. */
+  blockCache?: SegmentBlockCache;
+}
+
+/** Options of `EdgeSegmentReader.readDeltaFromPacks`. */
+export interface PackDeltaOptions {
+  /**
+   * The owner's hot delta after `flushedSeq` (its `readDelta(flushedSeq, syncGroups)`),
+   * appended to the pack events. Without it the result ends at `flushedSeq`.
+   */
+  hotTail?: (flushedSeq: number) => Promise<ServerBatch> | ServerBatch;
+  /** Hot WAL bytes, counted against the catch-up cutoff (default 0). */
+  walBytes?: number;
+  /** Catch-up cutoff factor (default 1.0, see `shouldCatchUpFromPacks`). */
+  factor?: number;
+  limit?: number;
 }
 
 /**
@@ -345,6 +387,12 @@ export class EdgeSegmentReader {
   private _codec?: SegmentCodec;
   private readonly _schemaVersion: number;
   private readonly _migrations: MigrationRegistry;
+  private readonly _keyPrefixMode: KeyPrefixMode;
+  private readonly _levelsCache: LevelsManifestCache;
+  private readonly _packStore: ObjectStoreLike | null;
+  private readonly _blockCache?: SegmentBlockCache;
+  /** Reads that reloaded `manifest.json` because a listed segment object was gone. */
+  public manifestReloads = 0;
 
   constructor(
     r2: R2BucketLike,
@@ -355,6 +403,133 @@ export class EdgeSegmentReader {
     this._codec = codec;
     this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
     this._migrations = toMigrationRegistry(options?.migrations);
+    this._keyPrefixMode = options?.keyPrefixMode ?? "plain";
+    this._levelsCache = options?.levelsCache ?? new MemoryLevelsManifestCache();
+    // Pack reads only `get` and `list`, which `wrapR2Bucket` passes through for any bucket.
+    this._packStore =
+      options?.objectStore ??
+      (typeof (r2 as { list?: unknown }).list === "function" ? wrapR2Bucket(r2) : null);
+    this._blockCache = options?.blockCache;
+  }
+
+  /** Object key prefix of a workspace. */
+  prefix(workspaceId: string): string {
+    return workspaceStoragePrefix(workspaceId, undefined, this._keyPrefixMode);
+  }
+
+  private segmentKey(workspaceId: string, segmentId: string): string {
+    return `${this.prefix(workspaceId)}/segments/${segmentId}.sbseg`;
+  }
+
+  /**
+   * The manifest in either format (v1 flat list, or the v2 root with its
+   * `manifests/<id>.json` levels resolved), with `segments` as `l0` + levels.
+   */
+  async readManifestResolved(
+    workspaceId: string,
+  ): Promise<{ manifest: ParsedManifest; segments: ResolvedSegments; view: WorkspaceManifest } | null> {
+    return readResolvedManifest(this._r2, this.prefix(workspaceId), { cache: this._levelsCache });
+  }
+
+  /**
+   * Run a read against the current manifest. A compaction deletes the segments
+   * it replaced right after its manifest swap, so a read holding the older
+   * manifest can hit a missing object: the manifest is then reloaded once and
+   * the read repeated (unless the reloaded manifest still lists the missing
+   * segments, in which case they are simply gone and are skipped as before).
+   */
+  private async withManifest<T>(
+    workspaceId: string,
+    read: (manifest: WorkspaceManifest | null, r2: R2BucketLike) => Promise<T>,
+  ): Promise<T> {
+    const manifest = await this.readManifest(workspaceId);
+    const missing: string[] = [];
+    const tracking: R2BucketLike = {
+      get: async (key, options) => {
+        const obj = await this._r2.get(key, options);
+        if (!obj && key.endsWith(".sbseg")) missing.push(key);
+        return obj;
+      },
+      put: (key, value, options) => this._r2.put(key, value, options),
+      delete: (key) => this._r2.delete(key),
+    };
+    const first = await read(manifest, tracking);
+    if (missing.length === 0) return first;
+    const reloaded = await this.readManifest(workspaceId);
+    const live = new Set((reloaded?.segments ?? []).map((seg) => this.segmentKey(workspaceId, seg.id)));
+    if (missing.every((key) => live.has(key))) return first;
+    this.manifestReloads++;
+    return read(reloaded, this._r2);
+  }
+
+  /**
+   * Delta catch-up for a client behind the hot WAL, served from delta packs
+   * without the owner: lists `packs/` after `afterSeq`, applies the
+   * catch-up-vs-bootstrap byte cutoff, and range-reads only the pack blocks
+   * after the cursor that `syncGroups` can see. `rebootstrapRequired: true`
+   * when a bootstrap is cheaper, or packs do not reach back to the cursor (a
+   * workspace consolidated before packs existed).
+   */
+  async readDeltaFromPacks(
+    workspaceId: string,
+    afterSeq: number,
+    syncGroups: string[],
+    options: PackDeltaOptions = {},
+  ): Promise<ServerBatch> {
+    const resolved = await this.readManifestResolved(workspaceId);
+    const flushedSeq = resolved?.manifest.flushedSeq ?? 0;
+    const rebootstrap = (headSeq: number): ServerBatch => ({
+      events: [],
+      rejected: [],
+      headSeq,
+      rebootstrapRequired: true,
+      hasMore: false,
+    });
+
+    let fold = new DeltaFold(syncGroups, afterSeq);
+    if (afterSeq < flushedSeq) {
+      if (!this._packStore || !resolved) return rebootstrap(flushedSeq);
+      const caughtUp = await catchUpFromPacks(this._packStore, this.prefix(workspaceId), {
+        afterSeq,
+        flushedSeq,
+        syncGroups,
+        walBytes: options.walBytes ?? 0,
+        visibleSegmentBytes: visibleSegmentBytes(resolved.segments.all, syncGroups),
+        factor: options.factor,
+        cache: this._blockCache,
+      });
+      if (caughtUp.status !== "ok") return rebootstrap(flushedSeq);
+      fold = caughtUp.fold;
+    }
+
+    let headSeq = Math.max(flushedSeq, fold.lastSeq);
+    const events: CommittedEvent[] = fold.events;
+    const evicted = new Map(fold.evictedKeys.map((k) => [`${k.model}\x1f${k.id}`, k]));
+    let tailHasMore = false;
+    if (options.hotTail) {
+      const tail = await options.hotTail(Math.max(flushedSeq, afterSeq));
+      if (tail.rebootstrapRequired) return rebootstrap(Math.max(headSeq, tail.headSeq));
+      for (const ev of tail.events) {
+        if (ev.seq <= fold.lastSeq) continue;
+        events.push(ev);
+        // Visible again after a pack event evicted it.
+        evicted.delete(`${ev.op.model}\x1f${ev.op.id}`);
+      }
+      for (const k of tail.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
+      headSeq = Math.max(headSeq, tail.headSeq);
+      tailHasMore = tail.hasMore === true;
+    }
+    const limit = options.limit ?? 0;
+    const sliced = limit > 0 && events.length > limit;
+    const evictedKeys = Array.from(evicted.values());
+    return {
+      events: sliced ? events.slice(0, limit) : events,
+      rejected: [],
+      headSeq,
+      rebootstrapRequired: false,
+      hasMore: sliced || tailHasMore,
+      ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
+    };
   }
 
   private async getCodec(): Promise<SegmentCodec> {
@@ -364,31 +539,31 @@ export class EdgeSegmentReader {
     return this._codec;
   }
 
+  /** Flat (v1-shaped) view of the manifest, whichever format is stored. */
   async readManifest(workspaceId: string): Promise<WorkspaceManifest | null> {
-    const obj = await this._r2.get(`workspaces/${workspaceId}/manifest.json`);
-    if (!obj) return null;
-    return JSON.parse(await obj.text()) as WorkspaceManifest;
+    return (await this.readManifestResolved(workspaceId))?.view ?? null;
   }
 
   /** Segment blobs for a declarative query (see `loadDeclarativeSegmentBlobs`). */
   private async loadDeclarativeSegments(
     opts: DeclarativeReadOptions,
   ): Promise<{ blobs: Uint8Array[]; headSeq: number }> {
-    const manifest = await this.readManifest(opts.workspaceId);
     const target = Math.max(1, opts.targetSchemaVersion ?? this._schemaVersion);
     const registry =
       opts.migrations !== undefined ? toMigrationRegistry(opts.migrations) : this._migrations;
-    const blobs = await loadDeclarativeSegmentBlobs({
-      r2: this._r2,
-      manifest,
-      segmentKey: (id) => `workspaces/${opts.workspaceId}/segments/${id}.sbseg`,
-      schema: opts.schema,
-      syncGroups: opts.syncGroups,
-      targetSchemaVersion: target,
-      migrations: registry,
-      getCodec: () => this.getCodec(),
+    return this.withManifest(opts.workspaceId, async (manifest, r2) => {
+      const blobs = await loadDeclarativeSegmentBlobs({
+        r2,
+        manifest,
+        segmentKey: (id) => this.segmentKey(opts.workspaceId, id),
+        schema: opts.schema,
+        syncGroups: opts.syncGroups,
+        targetSchemaVersion: target,
+        migrations: registry,
+        getCodec: () => this.getCodec(),
+      });
+      return { blobs, headSeq: manifest?.headSeq ?? 0 };
     });
-    return { blobs, headSeq: manifest?.headSeq ?? 0 };
   }
 
   private static headSeqWith(
@@ -453,9 +628,20 @@ export class EdgeSegmentReader {
     syncGroups: string[],
     hotRows: Array<{ key: RowKey; row: RowState }> = [],
   ): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; schemaVersion: number }> {
+    return this.withManifest(workspaceId, (manifest, r2) =>
+      this.readBootstrapWith(manifest, r2, workspaceId, syncGroups, hotRows),
+    );
+  }
+
+  private async readBootstrapWith(
+    manifest: WorkspaceManifest | null,
+    r2: R2BucketLike,
+    workspaceId: string,
+    syncGroups: string[],
+    hotRows: Array<{ key: RowKey; row: RowState }>,
+  ): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; schemaVersion: number }> {
     const codec = await this.getCodec();
     const allowed = new Set(syncGroups);
-    const manifest = await this.readManifest(workspaceId);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
 
     if (manifest) {
@@ -480,9 +666,7 @@ export class EdgeSegmentReader {
         ) {
           continue;
         }
-        const obj = await this._r2.get(
-          `workspaces/${workspaceId}/segments/${seg.id}.sbseg`,
-        );
+        const obj = await r2.get(this.segmentKey(workspaceId, seg.id));
         if (!obj) continue;
         const bytes = new Uint8Array(await obj.arrayBuffer());
         let rows = codec.readRows(bytes);
@@ -529,9 +713,18 @@ export class EdgeSegmentReader {
     syncGroups: string[];
     hotRows?: Array<{ key: RowKey; row: RowState }>;
   }): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; firstSeq: number; schemaVersion: number }> {
+    return this.withManifest(params.workspaceId, (manifest, r2) =>
+      this.readPartialWith(manifest, r2, params),
+    );
+  }
+
+  private async readPartialWith(
+    manifest: WorkspaceManifest | null,
+    r2: R2BucketLike,
+    params: Parameters<EdgeSegmentReader["readPartial"]>[0],
+  ): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; firstSeq: number; schemaVersion: number }> {
     const codec = await this.getCodec();
     const allowed = new Set(params.syncGroups);
-    const manifest = await this.readManifest(params.workspaceId);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
 
     if (manifest) {
@@ -539,7 +732,7 @@ export class EdgeSegmentReader {
         (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
       );
       for (const seg of ordered) {
-        const r2Key = `workspaces/${params.workspaceId}/segments/${seg.id}.sbseg`;
+        const r2Key = this.segmentKey(params.workspaceId, seg.id);
         const segVer = seg.schemaVersion ?? 1;
         const needsMigration =
           segVer < this._schemaVersion && this._migrations.canMigrate(segVer, this._schemaVersion);
@@ -548,7 +741,7 @@ export class EdgeSegmentReader {
         if (needsMigration) {
           // Outdated segment may have pre-migration field/model names or missing new posting lists:
           // migrate rows on the fly and evaluate the index predicate directly until compacted.
-          const obj = await this._r2.get(r2Key);
+          const obj = await r2.get(r2Key);
           if (!obj) continue;
           const bytes = new Uint8Array(await obj.arrayBuffer());
           const migrated = this._migrations.migrateRows(
@@ -561,14 +754,14 @@ export class EdgeSegmentReader {
           );
         } else if (isRangeReadableCodec(codec)) {
           items = await codec.queryIndexRange(
-            this._r2,
+            r2,
             r2Key,
             params.model,
             params.indexName,
             params.keyValue,
           );
         } else {
-          const obj = await this._r2.get(r2Key);
+          const obj = await r2.get(r2Key);
           if (!obj) continue;
           const bytes = new Uint8Array(await obj.arrayBuffer());
           items = codec.queryIndex(
@@ -641,9 +834,18 @@ export class EdgeSegmentReader {
     headSeq: number;
     schemaVersion: number;
   }> {
+    return this.withManifest(params.workspaceId, (manifest, r2) =>
+      this.readQueryWith(manifest, r2, params),
+    );
+  }
+
+  private async readQueryWith(
+    manifest: WorkspaceManifest | null,
+    r2: R2BucketLike,
+    params: Parameters<EdgeSegmentReader["readQuery"]>[0],
+  ): Promise<Awaited<ReturnType<EdgeSegmentReader["readQuery"]>>> {
     const codec = await this.getCodec();
     const allowed = new Set(params.syncGroups);
-    const manifest = await this.readManifest(params.workspaceId);
     const merged = new Map<string, { key: RowKey; row: RowState }>();
 
     const effectiveMin =
@@ -669,7 +871,7 @@ export class EdgeSegmentReader {
         (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
       );
       for (const seg of ordered) {
-        const r2Key = `workspaces/${params.workspaceId}/segments/${seg.id}.sbseg`;
+        const r2Key = this.segmentKey(params.workspaceId, seg.id);
         const segVer = seg.schemaVersion ?? 1;
         const needsMigration =
           segVer < this._schemaVersion && this._migrations.canMigrate(segVer, this._schemaVersion);
@@ -677,7 +879,7 @@ export class EdgeSegmentReader {
         let items: Array<{ key: RowKey; row: RowState }>;
         if (!needsMigration && params.fullTextField && params.searchQuery && isRangeReadableCodec(codec) && codec.queryFullTextRange) {
           items = await codec.queryFullTextRange(
-            this._r2,
+            r2,
             r2Key,
             params.model,
             params.fullTextField,
@@ -685,7 +887,7 @@ export class EdgeSegmentReader {
           );
         } else if (!needsMigration && params.indexName && isRangeReadableCodec(codec) && codec.queryIndexBoundsRange) {
           const hits = await codec.queryIndexBoundsRange(
-            this._r2,
+            r2,
             r2Key,
             params.model,
             params.indexName,
@@ -699,7 +901,7 @@ export class EdgeSegmentReader {
           );
           items = hits.map(({ key, row }) => ({ key, row }));
         } else {
-          const obj = await this._r2.get(r2Key);
+          const obj = await r2.get(r2Key);
           if (!obj) continue;
           const bytes = new Uint8Array(await obj.arrayBuffer());
           items = codec.readRows(bytes);

@@ -27,11 +27,46 @@ import {
   type CommitPipelineContext,
   type RowEviction,
   type SyncbaseMetricEvent,
-  extractOpSyncGroups,
   planCommit,
 } from "./commit-pipeline.ts";
+import { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
 import { DoSqliteWalStore } from "./host-adapters.ts";
-import { type SegmentBlockCache, workspaceStoragePrefix } from "./object-store.ts";
+import {
+  DEFAULT_L0_FAN_IN,
+  type LeveledCompactionOptions,
+  type LeveledCompactionResult,
+  compactLeveled,
+} from "./leveled-compaction.ts";
+import {
+  DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT,
+  type ManifestV2,
+  MemoryLevelsManifestCache,
+  ObjectManifestStore,
+  type ParsedManifest,
+  capSyncGroups,
+  manifestV2FromV1,
+  materializeLevels,
+  resolveAllSegments,
+  sortLevelSegments,
+  toManifestV2,
+  writeLevelsManifest,
+} from "./manifest-v2.ts";
+import {
+  type KeyPrefixMode,
+  type ObjectStoreLike,
+  type SegmentBlockCache,
+  objectStoreAsR2Bucket,
+  workspaceStoragePrefix,
+  wrapR2Bucket,
+} from "./object-store.ts";
+import {
+  DeltaFold,
+  catchUpFromPacks,
+  encodeDeltaPack,
+  estimateEventBytes,
+  packObjectKey,
+  visibleSegmentBytes,
+} from "./pack.ts";
 import { RowSource, decodeDedupRow, encodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
 import {
   type SyncbaseServerWasmModule,
@@ -46,6 +81,11 @@ import {
  *   rows a commit touches on demand through a `RowSource`.
  */
 export type HydrationMode = "eager" | "read-through";
+
+export { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
+
+/** Layout of `manifest.json`: the legacy flat list, or the RFC 0002 v2 root swapped with `If-Match`. */
+export type ManifestFormat = "v1" | "v2";
 
 export type {
   BeforeWriteHook,
@@ -63,7 +103,6 @@ export interface FanoutTarget {
   ): Promise<void>;
 }
 
-export type CrdtMergeFn = (updates: Uint8Array[]) => Uint8Array;
 
 export type FlushMode = "inline" | "background" | "alarm";
 export type FanoutMode = "inline" | "background";
@@ -86,7 +125,51 @@ export interface WorkspaceSequencerOptions {
   partitionId?: string;
   schema: SchemaDescriptor;
   sql?: SqlStorageLike;
-  r2: R2BucketLike;
+  /** Segment storage. Optional when `objectStore` is given. */
+  r2?: R2BucketLike;
+  /**
+   * Conditional-write object store (`MemoryObjectStore`, `S3ObjectStore`,
+   * `wrapR2Bucket(env.BUCKET)`, ...). Needed for `manifestFormat: "v2"` and
+   * delta packs; when omitted there, `r2` is taken to be a Cloudflare R2
+   * binding and wrapped with `wrapR2Bucket`.
+   */
+  objectStore?: ObjectStoreLike;
+  /** `"plain"` (default) or `"hashed"` object key prefixes (`workspaceStoragePrefix`). */
+  keyPrefixMode?: KeyPrefixMode;
+  /**
+   * `"v1"` (default): `manifest.json` is the legacy flat manifest, written
+   * unconditionally. `"v2"`: `manifest.json` is the small `ManifestV2` root,
+   * swapped with `If-Match`, with compacted levels in `manifests/<id>.json`.
+   * A v1 workspace opened with `"v2"` is upgraded at its next consolidation.
+   */
+  manifestFormat?: ManifestFormat;
+  /**
+   * Write an immutable delta pack (`packs/<lastSeq>-<firstSeq>.sbpack`) at
+   * every consolidation, before the WAL is trimmed, and serve `readDelta`
+   * from packs for a client behind the hot WAL (default: on with
+   * `manifestFormat: "v2"`, off otherwise).
+   */
+  deltaPacks?: boolean;
+  /**
+   * Catch-up cutoff: serve a far-behind client from packs while
+   * `packBytes + walBytes <= visibleSegmentBytes * catchUpFactor`
+   * (default 1.0), and tell it to re-bootstrap otherwise.
+   */
+  catchUpFactor?: number;
+  /**
+   * Consolidate once the hot WAL holds about this many bytes, alongside
+   * `flushThresholdEvents` (default: 256 KB with `manifestFormat: "v2"`,
+   * off otherwise; 0 turns it off).
+   */
+  flushThresholdBytes?: number;
+  /**
+   * `manifestFormat: "v2"` only: run leveled compaction after a
+   * consolidation leaves `l0FanIn` (default 8) or more `l0` segments.
+   * `true` uses the default options.
+   */
+  autoCompaction?: LeveledCompactionOptions | boolean;
+  /** Cap of a segment's `syncGroups` list (default 64); above it the list is omitted. */
+  maxSyncGroupsPerSegment?: number;
   segmentCodec?: SegmentCodec;
   /** Optional pre-loaded `syncbase-wasm` module (used synchronously when provided; auto-loaded otherwise). */
   wasm?: SyncbaseServerWasmModule;
@@ -184,6 +267,23 @@ export class WorkspaceSequencer {
 
   private readonly _sql?: SqlStorageLike;
   private readonly _r2: R2BucketLike;
+  private readonly _objectStore?: ObjectStoreLike;
+  private readonly _keyPrefixMode: KeyPrefixMode;
+  private readonly _manifestFormat: ManifestFormat;
+  private readonly _deltaPacks: boolean;
+  private readonly _catchUpFactor: number;
+  private readonly _flushThresholdBytes: number;
+  private readonly _autoCompaction: LeveledCompactionOptions | null;
+  private readonly _maxSyncGroupsPerSegment: number;
+  /** v2 only: the root last read from or written to `manifest.json`, and its etag (`null`: not created yet). */
+  private _root: ParsedManifest | null = null;
+  private _rootEtag: string | null = null;
+  private readonly _levelsCache = new MemoryLevelsManifestCache();
+  /** Serializes root swaps and reloads, so a reload never overwrites a newer root. */
+  private _manifestLock: Promise<unknown> = Promise.resolve();
+  private _compaction: Promise<unknown> | null = null;
+  /** Estimated bytes of `_wal` (tracked only when something uses it). */
+  private _walBytes = 0;
   private readonly _explicitCodec: boolean;
   private readonly _explicitEngine: boolean;
   private readonly _commands: CommandDefinition<any>[];
@@ -252,7 +352,31 @@ export class WorkspaceSequencer {
     );
     this.migrations = toMigrationRegistry(options.migrations);
     this._sql = options.sql;
-    this._r2 = options.r2;
+    this._manifestFormat = options.manifestFormat ?? "v1";
+    this._deltaPacks = options.deltaPacks ?? this._manifestFormat === "v2";
+    const needsObjectStore = this._manifestFormat === "v2" || this._deltaPacks;
+    this._objectStore =
+      options.objectStore ?? (needsObjectStore && options.r2 ? wrapR2Bucket(options.r2) : undefined);
+    if (needsObjectStore && !this._objectStore) {
+      throw new Error("WorkspaceSequencer: manifestFormat \"v2\" and deltaPacks need `objectStore` or `r2`");
+    }
+    const r2 = options.r2 ?? (options.objectStore ? objectStoreAsR2Bucket(options.objectStore) : undefined);
+    if (!r2) throw new Error("WorkspaceSequencer: pass `r2` or `objectStore`");
+    this._r2 = r2;
+    this._keyPrefixMode = options.keyPrefixMode ?? "plain";
+    this._catchUpFactor = options.catchUpFactor ?? 1.0;
+    this._flushThresholdBytes = Math.max(
+      0,
+      options.flushThresholdBytes ?? (this._manifestFormat === "v2" ? 256 * 1024 : 0),
+    );
+    this._autoCompaction =
+      this._manifestFormat === "v2" && options.autoCompaction
+        ? options.autoCompaction === true
+          ? {}
+          : options.autoCompaction
+        : null;
+    this._maxSyncGroupsPerSegment =
+      options.maxSyncGroupsPerSegment ?? DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT;
     this._explicitCodec = options.segmentCodec !== undefined;
     this._explicitEngine = options.engine !== undefined || options.wasm !== undefined;
     this._commands = [...(options.commands ?? [])];
@@ -344,6 +468,7 @@ export class WorkspaceSequencer {
         recordCommitted: (ev, clientEventIds) => {
           this._manifest.headSeq = ev.seq;
           this._wal.push(ev);
+          if (this._flushThresholdBytes > 0) this._walBytes += estimateEventBytes(ev);
           for (const cid of clientEventIds) {
             this._dedup.set(cid, ev.seq);
             this._rowSource?.recordDedup(cid, ev.seq);
@@ -484,6 +609,8 @@ export class WorkspaceSequencer {
         blockCache: this._blockCache,
         maxCachedRows: this._rowCacheSize,
         schemaVersion: this.schemaVersion,
+        // v2: a compaction outside this process may have replaced the segment list.
+        ...(this._manifestFormat === "v2" ? { onSegmentMissing: () => this.refreshManifest() } : {}),
         migrateRows: (rows, fromVersion) =>
           this.migrations.canMigrate(fromVersion, this.schemaVersion)
             ? this.migrations.migrateRows(rows, fromVersion, this.schemaVersion)
@@ -507,6 +634,8 @@ export class WorkspaceSequencer {
         this._manifest = JSON.parse(mRows[0].json) as WorkspaceManifest;
         this._nextSegmentNum = this._manifest.generation + this._manifest.segments.length + 1;
       }
+      // v2: the segment list comes from the object store, before anything reads it.
+      if (this._manifestFormat === "v2") await this.restoreRootFromStore(mRows[0] !== undefined);
 
       // Eager mode: hydrate flushed R2 segments into the in-memory sequencer view before
       // replaying hot WAL, so semantic commands (e.g. recordUsage / upvoteIssue) and
@@ -549,6 +678,7 @@ export class WorkspaceSequencer {
         this._wal.push(ev);
         this.markDirty(ev);
       }
+      if (this._flushThresholdBytes > 0) this._walBytes = this.sumWalBytes();
       if (this._wal.length > 0) {
         // Read-through: the WAL folds over the segment state of just the rows it touches.
         const touched: RowKey[] = [];
@@ -563,7 +693,209 @@ export class WorkspaceSequencer {
           headSeq: this._manifest.headSeq,
         });
       }
+    } else if (this._manifestFormat === "v2") {
+      await this.restoreRootFromStore(false);
     }
+  }
+
+  private sumWalBytes(): number {
+    let n = 0;
+    for (const ev of this._wal) n += estimateEventBytes(ev);
+    return n;
+  }
+
+  private shouldFlush(): boolean {
+    return (
+      this._wal.length >= this._flushThreshold ||
+      (this._flushThresholdBytes > 0 && this._walBytes >= this._flushThresholdBytes)
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Manifest v2 root
+  // ---------------------------------------------------------------------------
+
+  private get _manifestStore(): ObjectManifestStore {
+    return new ObjectManifestStore(this._objectStore!, this.r2Prefix());
+  }
+
+  private withManifestLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this._manifestLock.then(fn, fn);
+    this._manifestLock = run.catch(() => {});
+    return run;
+  }
+
+  /** Point the in-memory segment list at `root` (its `l0` plus resolved levels). */
+  private async adoptRoot(root: ParsedManifest, etag: string | null): Promise<void> {
+    const segments = await resolveAllSegments(this._objectStore!, this.r2Prefix(), root, {
+      cache: this._levelsCache,
+    });
+    this._root = root;
+    this._rootEtag = etag;
+    this._manifest.segments = segments.all;
+    this._manifest.tombstoneWatermark = Math.max(
+      this._manifest.tombstoneWatermark,
+      root.tombstoneWatermark,
+    );
+    this._rowSource?.pruneSegments();
+  }
+
+  /**
+   * v2 wake: `manifest.json` in the object store is the authority for the
+   * segment list and `flushedSeq`; DO SQLite keeps `headSeq` and the hot WAL.
+   * A legacy v1 workspace is taken over from its SQLite manifest (v1's
+   * authority) or its v1 `manifest.json`, and written as v2 at the next swap.
+   */
+  private async restoreRootFromStore(hasSqlManifest: boolean): Promise<void> {
+    const loaded = await this._manifestStore.load();
+    if (!loaded || (loaded.manifest.legacy && hasSqlManifest)) {
+      // No v2 root yet. `etag: null` creates it; an existing v1 object is replaced by etag.
+      const root = manifestV2FromV1(this._manifest);
+      await this.adoptRoot(root, loaded ? loaded.etag : null);
+      return;
+    }
+    const root = loaded.manifest;
+    await this.adoptRoot(root, loaded.etag);
+    this._manifest.headSeq = Math.max(this._manifest.headSeq, root.flushedSeq, root.legacy?.headSeq ?? 0);
+    this._manifest.schemaVersion = Math.max(this._manifest.schemaVersion ?? 1, root.schemaVersion);
+    if (root.flushedSeq > this._manifest.flushedSeq) {
+      // A consolidation swapped the root and crashed before trimming the WAL:
+      // segments and a pack already hold everything up to `root.flushedSeq`.
+      this._manifest.flushedSeq = root.flushedSeq;
+      if (this._sql && this._walStore) {
+        const wal = this._walStore;
+        wal.transaction(() => {
+          wal.deleteUpTo(root.flushedSeq, { trimDedup: this._dedupRows });
+          this.persistManifestToSql();
+        });
+      }
+    }
+    this._nextSegmentNum = Math.max(this._nextSegmentNum, this._manifest.segments.length + 1);
+  }
+
+  /**
+   * v2: reload `manifest.json` (a conditional GET when a root is cached) and
+   * adopt its segment list. Call after a compaction that ran outside this
+   * sequencer; consolidation and `RowSource` 404s do it on their own.
+   */
+  async refreshManifest(): Promise<void> {
+    if (this._manifestFormat !== "v2") return;
+    await this.ensureInitialized();
+    await this.withManifestLock(async () => {
+      const store = this._manifestStore;
+      const loaded = this._rootEtag ? await store.loadIfChanged(this._rootEtag) : await store.load();
+      if (!loaded || loaded === "not-modified") return;
+      await this.adoptRoot(loaded.manifest, loaded.etag);
+      this.persistManifestToSql();
+    });
+  }
+
+  /** v2: the root manifest as last read or written (`null` in v1 mode). */
+  get manifestV2(): ManifestV2 | null {
+    return this._root ? toManifestV2({ ...this._root, l0: [...this._root.l0] }) : null;
+  }
+
+  get manifestFormat(): ManifestFormat {
+    return this._manifestFormat;
+  }
+
+  /**
+   * v2: CAS-swap the root to `update(current)`, reloading and reapplying
+   * `update` when another writer (a compaction) swapped first. `update`
+   * returns `null` when the latest root already has the change.
+   */
+  private async swapRoot(
+    update: (current: ManifestV2) => Promise<ManifestV2 | null> | ManifestV2 | null,
+  ): Promise<void> {
+    const store = this._manifestStore;
+    const prefix = this.r2Prefix();
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const current = await materializeLevels(this._objectStore!, prefix, this._root!);
+      const next = await update(current);
+      if (!next) return;
+      const res = await store.swap(this._rootEtag, next);
+      if (res !== "conflict") {
+        await this.adoptRoot(next, res.etag);
+        return;
+      }
+      const latest = await store.load();
+      if (!latest) {
+        // The manifest object vanished (a wiped workspace): create it again.
+        this._rootEtag = null;
+        continue;
+      }
+      if (latest.manifest.epoch > (this._root?.epoch ?? 0)) {
+        throw new Error(
+          `Manifest fenced: epoch ${latest.manifest.epoch} took over from ${this._root?.epoch ?? 0}`,
+        );
+      }
+      await this.adoptRoot(latest.manifest, latest.etag);
+    }
+    throw new Error("Manifest swap kept conflicting");
+  }
+
+  /**
+   * v2: run leveled compaction for this workspace now and adopt the result.
+   * `force` compacts `l0` even below `l0FanIn`.
+   */
+  async compactLeveled(
+    options?: LeveledCompactionOptions & { force?: boolean },
+  ): Promise<LeveledCompactionResult[]> {
+    if (this._manifestFormat !== "v2") {
+      throw new Error("compactLeveled needs manifestFormat \"v2\"");
+    }
+    await this.ensureInitialized();
+    const { force, ...rest } = options ?? {};
+    const results = await compactLeveled({
+      store: this._objectStore!,
+      prefix: this.r2Prefix(),
+      schema: this.schema,
+      codec: this._codec,
+      options: { maxSyncGroupsPerSegment: this._maxSyncGroupsPerSegment, ...this._autoCompaction, ...rest },
+      force,
+      schemaVersion: this.schemaVersion,
+      migrations: this.migrations,
+      crdtCompactors: this._crdtCompactors,
+      levelsCache: this._levelsCache,
+    });
+    if (results.length > 0) {
+      await this.refreshManifest();
+      this._rowSource?.invalidate();
+      for (const r of results) {
+        if (r.status !== "compacted") continue;
+        this._onMetric?.({
+          type: "compact",
+          workspaceId: this.workspaceId,
+          partitionId: this.partitionId,
+          durationMs: 0,
+          count: r.outputs.length,
+          bytes: r.outputs.reduce((n, s) => n + s.byteSize, 0),
+        });
+      }
+    }
+    return results;
+  }
+
+  private maybeAutoCompact(): Promise<unknown> | null {
+    const auto = this._autoCompaction;
+    if (!auto || !this._root || this._compaction) return this._compaction;
+    if (this._root.l0.length < Math.max(1, auto.l0FanIn ?? DEFAULT_L0_FAN_IN)) return null;
+    const run = this.compactLeveled()
+      .catch((err: unknown) => {
+        this._onMetric?.({
+          type: "reject",
+          workspaceId: this.workspaceId,
+          partitionId: this.partitionId,
+          durationMs: 0,
+          count: 0,
+          reason: `compaction_error: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      })
+      .finally(() => {
+        if (this._compaction === run) this._compaction = null;
+      });
+    this._compaction = run;
+    return run;
   }
 
   get manifest(): WorkspaceManifest {
@@ -649,7 +981,7 @@ export class WorkspaceSequencer {
     }
 
     // Flush hot WAL into an immutable R2 L0 segment when threshold reached.
-    if (this._wal.length >= this._flushThreshold) {
+    if (this.shouldFlush()) {
       if (this._flushMode === "inline") {
         await this.flushL0ToR2();
       } else if (this._flushMode === "background") {
@@ -723,8 +1055,9 @@ export class WorkspaceSequencer {
 
   /** Await any in-flight background L0 flush and queued background fan-out broadcasts. */
   async waitForBackgroundWork(): Promise<void> {
-    while (this._flush.status === "flushing") {
-      await this._flush.promise;
+    while (this._flush.status === "flushing" || this._compaction) {
+      if (this._flush.status === "flushing") await this._flush.promise.catch(() => null);
+      if (this._compaction) await this._compaction;
     }
     await this._fanoutQueue;
   }
@@ -862,8 +1195,11 @@ export class WorkspaceSequencer {
 
     // Double-buffer snapshot BEFORE any async I/O so concurrent commits remain intact.
     const flushUpToSeq = this._manifest.headSeq;
+    const prevFlushedSeq = this._manifest.flushedSeq;
     const snapshotKeys = new Set(this._dirtyKeys);
     this._dirtyKeys.clear();
+    // The deltas this consolidation covers, kept forever in a pack.
+    const packEvents = this._deltaPacks ? this._wal.filter((e) => e.seq <= flushUpToSeq) : null;
     // Client event ids this flush covers, written as `__sb_dedup` rows so they
     // outlive the WAL trim. `createdAt` is the consolidation time.
     const dedupSnapshot: Array<[string, number]> = [];
@@ -906,19 +1242,6 @@ export class WorkspaceSequencer {
     const bytes = this._codec.buildSegment(this.schema, rows, segId, 0, this.schemaVersion);
     const r2Key = this.segmentR2Key(segId);
 
-    try {
-      await this._r2.put(r2Key, bytes, {
-        httpMetadata: {
-          contentType: "application/octet-stream",
-          cacheControl: "public, max-age=31536000, immutable",
-        },
-      });
-    } catch (err) {
-      // Restore dirty keys on transient R2 failure so the next flush retries them.
-      for (const k of snapshotKeys) this._dirtyKeys.add(k);
-      throw err;
-    }
-
     const meta: SegmentMeta = {
       id: segId,
       level: 0,
@@ -926,16 +1249,56 @@ export class WorkspaceSequencer {
       maxSeq: maxSeq || flushUpToSeq,
       byteSize: bytes.byteLength,
       rowCount: rows.length,
-      syncGroups: hasPublicRow ? [] : Array.from(syncGroupSet),
+      syncGroups: capSyncGroups(syncGroupSet, this._maxSyncGroupsPerSegment, hasPublicRow),
       schemaVersion: this.schemaVersion,
       ...(rowKeyBounds(rows) ?? {}),
     };
+    const immutable = {
+      contentType: "application/octet-stream",
+      cacheControl: "public, max-age=31536000, immutable",
+    };
+
+    try {
+      await this._r2.put(r2Key, bytes, { httpMetadata: immutable });
+      if (packEvents) {
+        // Before the manifest swap and the WAL trim, so the deltas never exist
+        // nowhere. The key is the seq range the consolidation covers;
+        // "conflict" means an earlier attempt already wrote this exact range.
+        await this._objectStore!.put(
+          packObjectKey(this.r2Prefix(), prevFlushedSeq + 1, flushUpToSeq),
+          encodeDeltaPack(packEvents),
+          { httpMetadata: immutable, onlyIf: { absent: true } },
+        );
+      }
+      if (this._manifestFormat === "v2") {
+        await this.withManifestLock(() =>
+          this.swapRoot((current) =>
+            // Already there: the swap landed but its response was lost.
+            current.l0.some((s) => s.id === meta.id)
+              ? null
+              : {
+                  ...current,
+                  flushedSeq: Math.max(current.flushedSeq, flushUpToSeq),
+                  l0: [...current.l0, meta],
+                  schemaVersion: Math.max(current.schemaVersion, this.schemaVersion),
+                },
+          ),
+        );
+      }
+    } catch (err) {
+      // Restore dirty keys on a failed upload or swap so the next flush retries
+      // them. An uploaded segment stays behind for the orphan sweeper.
+      for (const k of snapshotKeys) this._dirtyKeys.add(k);
+      throw err;
+    }
 
     this._manifest.generation += 1;
     this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, flushUpToSeq);
     this._manifest.schemaVersion = this.schemaVersion;
-    this._manifest.segments.push(meta);
+    // v2: `swapRoot` already adopted the new segment list.
+    if (this._manifestFormat !== "v2") this._manifest.segments.push(meta);
     this._wal = this._wal.filter((e) => e.seq > flushUpToSeq);
+    if (this._flushThresholdBytes > 0) this._walBytes = this.sumWalBytes();
 
     if (this._sql) {
       const sql = this._sql;
@@ -959,7 +1322,7 @@ export class WorkspaceSequencer {
       }
       this._rowSource?.markFlushed(flushUpToSeq);
     }
-    await this.publishManifestToR2();
+    if (this._manifestFormat !== "v2") await this.publishManifestToR2();
     this.evictColdRows();
 
     this._onMetric?.({
@@ -972,9 +1335,15 @@ export class WorkspaceSequencer {
     });
 
     // If new writes crossed the threshold while we were uploading, chain another flush in background mode.
-    if (this._flushMode === "background" && this._wal.length >= this._flushThreshold) {
+    if (this._flushMode === "background" && this.shouldFlush()) {
       const followUp = Promise.resolve().then(() => this.flushL0ToR2()).catch(() => null);
       this._waitUntil?.(followUp);
+    }
+
+    const compaction = this.maybeAutoCompact();
+    if (compaction) {
+      if (this._flushMode === "inline") await compaction;
+      else this._waitUntil?.(compaction);
     }
 
     return meta;
@@ -997,6 +1366,51 @@ export class WorkspaceSequencer {
       );
     }
     const removeSet = new Set(params.removeIds);
+    if (this._manifestFormat === "v2") {
+      const store = this._objectStore!;
+      const prefix = this.r2Prefix();
+      const before = this._root?.levels ?? null;
+      await this.withManifestLock(() =>
+        this.swapRoot(async (current) => {
+          const resolved = await resolveAllSegments(store, prefix, current, { cache: this._levelsCache });
+          const levelSegments = [
+            ...resolved.levels.filter((s) => !removeSet.has(s.id)),
+            ...params.addSegments.filter((s) => s.level >= 1),
+          ].sort((a, b) => a.level - b.level);
+          const byLevel = new Map<number, SegmentMeta[]>();
+          for (const seg of levelSegments) byLevel.set(seg.level, [...(byLevel.get(seg.level) ?? []), seg]);
+          const flat = Array.from(byLevel.values()).flatMap((segs) => sortLevelSegments(segs));
+          return {
+            ...current,
+            l0: [
+              ...current.l0.filter((s) => !removeSet.has(s.id)),
+              ...params.addSegments.filter((s) => s.level < 1),
+            ],
+            levels: flat.length > 0 ? await writeLevelsManifest(store, prefix, flat) : null,
+            tombstoneWatermark: Math.max(current.tombstoneWatermark, params.tombstoneWatermark ?? 0),
+            schemaVersion: Math.max(current.schemaVersion, params.schemaVersion ?? 1),
+          };
+        }),
+      );
+      const after = new Set(
+        this._root?.levels
+          ? typeof this._root.levels === "string"
+            ? [this._root.levels]
+            : Object.values(this._root.levels)
+          : [],
+      );
+      const stale = (before ? (typeof before === "string" ? [before] : Object.values(before)) : []).filter(
+        (k) => !after.has(k),
+      );
+      if (stale.length > 0) await store.delete(stale);
+      if (params.schemaVersion !== undefined) {
+        this._manifest.schemaVersion = Math.max(this._manifest.schemaVersion ?? 1, params.schemaVersion);
+      }
+      this._manifest.generation += 1;
+      this._rowSource?.invalidate();
+      this.persistManifestToSql();
+      return this.manifest;
+    }
     this._manifest.segments = this._manifest.segments.filter((s) => !removeSet.has(s.id));
     this._manifest.segments.push(...params.addSegments);
     if (params.tombstoneWatermark !== undefined) {
@@ -1036,38 +1450,40 @@ export class WorkspaceSequencer {
         }
       : {};
 
+    let fold = new DeltaFold(syncGroups, afterSeq);
     if (afterSeq < this._manifest.flushedSeq && this._manifest.headSeq > afterSeq) {
-      return {
-        events: [],
-        rejected: [],
-        headSeq: this._manifest.headSeq,
-        ...partitionFields,
-        ...(this.partitionId ? { rebootstrapPartitions: [this.partitionId] } : {}),
-        rebootstrapRequired: true,
-        hasMore: false,
-      };
-    }
-
-    const allowed = new Set(syncGroups);
-    const matching: CommittedEvent[] = [];
-    const evictedMap = new Map<string, RowKey>();
-
-    for (const ev of this._wal) {
-      if (ev.seq <= afterSeq) continue;
-      const groups =
-        ev.syncGroups && ev.syncGroups.length > 0
-          ? ev.syncGroups
-          : extractOpSyncGroups(ev.op);
-      const k = `${ev.op.model}\x1f${ev.op.id}`;
-      const isAllowed = groups.length === 0 || groups.some((g) => allowed.has(g));
-      if (isAllowed) {
-        matching.push(ev);
-        evictedMap.delete(k);
-      } else if (ev.removedSyncGroups?.some((g) => allowed.has(g))) {
-        evictedMap.set(k, { model: ev.op.model, id: ev.op.id });
+      // Behind the hot WAL: catch up from delta packs when that reads fewer
+      // bytes than a bootstrap would, and packs reach back to the cursor.
+      const flushedSeq = this._manifest.flushedSeq;
+      const caughtUp = this._deltaPacks
+        ? await catchUpFromPacks(this._objectStore!, this.r2Prefix(), {
+            afterSeq,
+            flushedSeq,
+            syncGroups,
+            walBytes: this._flushThresholdBytes > 0 ? this._walBytes : this.sumWalBytes(),
+            visibleSegmentBytes: visibleSegmentBytes(this._manifest.segments, syncGroups),
+            factor: this._catchUpFactor,
+            cache: this._blockCache,
+          })
+        : null;
+      if (!caughtUp || caughtUp.status !== "ok") {
+        return {
+          events: [],
+          rejected: [],
+          headSeq: this._manifest.headSeq,
+          ...partitionFields,
+          ...(this.partitionId ? { rebootstrapPartitions: [this.partitionId] } : {}),
+          rebootstrapRequired: true,
+          hasMore: false,
+        };
       }
+      fold = caughtUp.fold;
     }
-    const evictedKeys = Array.from(evictedMap.values());
+
+    // The hot tail. `fold` skips whatever a pack already delivered.
+    for (const ev of this._wal) fold.push(ev);
+    const matching = fold.events;
+    const evictedKeys = fold.evictedKeys;
 
     const limit = options?.limit ?? 0;
     const hasMore = limit > 0 && matching.length > limit;
@@ -1157,7 +1573,7 @@ export class WorkspaceSequencer {
   }
 
   r2Prefix(): string {
-    return workspaceStoragePrefix(this.workspaceId, this.partitionId, "plain");
+    return workspaceStoragePrefix(this.workspaceId, this.partitionId, this._keyPrefixMode);
   }
 
   segmentR2Key(segId: string): string {
@@ -1170,9 +1586,15 @@ export class WorkspaceSequencer {
 
   private persistManifestToSql(): void {
     if (!this._sql) return;
+    // v2: the object store holds the segment list, so SQLite keeps only the
+    // counters (and the list of a legacy workspace until its first v2 swap).
+    const persisted =
+      this._manifestFormat === "v2" && this._root && !this._root.legacy
+        ? { ...this._manifest, segments: [] }
+        : this._manifest;
     this._sql.exec(
       "INSERT OR REPLACE INTO sb_manifest (id, json) VALUES (1, ?)",
-      JSON.stringify(this._manifest),
+      JSON.stringify(persisted),
     );
   }
 
@@ -1184,37 +1606,4 @@ export class WorkspaceSequencer {
       },
     });
   }
-}
-
-/**
- * Collapse accumulated CRDT `updates[]` on a row into a single merged `checkpoint`
- * using the configured per-field (or `*` wildcard) merge function.
- */
-export function compactRowCrdtFields(
-  model: string,
-  row: RowState,
-  compactors: Record<string, CrdtMergeFn>,
-): RowState {
-  let mutated = false;
-  const nextFields: RowState["fields"] = { ...row.fields };
-  for (const [fieldName, entry] of Object.entries(row.fields)) {
-    if (entry.kind !== "crdt" || entry.value.updates.length === 0) continue;
-    const merge = compactors[`${model}.${fieldName}`] ?? compactors["*"];
-    if (!merge) continue;
-    const parts: Uint8Array[] = [];
-    if (entry.value.checkpoint.length > 0) parts.push(entry.value.checkpoint);
-    let maxFoldedSeq = entry.value.checkpointCoveredSeq ?? 0;
-    for (const u of entry.value.updates) {
-      parts.push(u.bytes);
-      if (u.seq > maxFoldedSeq) maxFoldedSeq = u.seq;
-    }
-    const merged = merge(parts);
-    nextFields[fieldName] = {
-      seq: entry.seq,
-      kind: "crdt",
-      value: { checkpoint: merged, checkpointCoveredSeq: maxFoldedSeq, updates: [] },
-    };
-    mutated = true;
-  }
-  return mutated ? { ...row, fields: nextFields } : row;
 }

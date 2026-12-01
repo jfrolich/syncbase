@@ -50,6 +50,8 @@ export interface ObjectStoreListEntry {
   key: string;
   size: number;
   etag?: string;
+  /** When the object was last written (wall-clock ms), where the store reports it. */
+  lastModifiedMs?: number;
 }
 
 export interface ObjectStoreListResult {
@@ -170,7 +172,7 @@ export function normalizeEtag(etag: string | null | undefined): string {
  * conditional writes have exactly one winner.
  */
 export class MemoryObjectStore implements ObjectStoreLike, R2BucketLike {
-  private readonly _objects = new Map<string, { bytes: Uint8Array; etag: string }>();
+  private readonly _objects = new Map<string, { bytes: Uint8Array; etag: string; modifiedMs: number }>();
   private _version = 0;
   public rangeReadCount = 0;
   public fullReadCount = 0;
@@ -218,7 +220,7 @@ export class MemoryObjectStore implements ObjectStoreLike, R2BucketLike {
       }
     }
     const etag = `m${(++this._version).toString(16).padStart(8, "0")}`;
-    this._objects.set(key, { bytes: objectStoreBytes(body), etag });
+    this._objects.set(key, { bytes: objectStoreBytes(body), etag, modifiedMs: Date.now() });
     return { etag };
   }
 
@@ -232,7 +234,7 @@ export class MemoryObjectStore implements ObjectStoreLike, R2BucketLike {
     return {
       objects: page.map((k) => {
         const o = this._objects.get(k)!;
-        return { key: k, size: o.bytes.length, etag: o.etag };
+        return { key: k, size: o.bytes.length, etag: o.etag, lastModifiedMs: o.modifiedMs };
       }),
       truncated,
       ...(truncated ? { nextCursor: page[page.length - 1]! } : {}),
@@ -455,6 +457,7 @@ export interface R2ConditionalBucketLike {
 interface R2ObjectShape {
   key?: string;
   size?: number;
+  uploaded?: Date | number | string;
   etag?: string;
   httpEtag?: string;
   arrayBuffer?: () => Promise<ArrayBuffer>;
@@ -593,6 +596,9 @@ export function wrapR2Bucket(
         key: o.key ?? "",
         size: o.size ?? 0,
         ...(r2Etag(o) ? { etag: r2Etag(o) } : {}),
+        ...(o.uploaded !== undefined && Number.isFinite(new Date(o.uploaded).getTime())
+          ? { lastModifiedMs: new Date(o.uploaded).getTime() }
+          : {}),
       }));
       const truncated = listed?.truncated === true;
       return {

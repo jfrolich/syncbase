@@ -29,6 +29,12 @@ import {
   headSeqWithHotRows,
   loadDeclarativeSegmentBlobs,
 } from "./compactor.ts";
+import {
+  type LevelsManifestCache,
+  MemoryLevelsManifestCache,
+  readResolvedManifest,
+} from "./manifest-v2.ts";
+import { type KeyPrefixMode, workspaceStoragePrefix } from "./object-store.ts";
 import type { CommitBatchEntry, WorkspaceSequencer } from "./sequencer.ts";
 import {
   aggregateSegmentsDeclarative,
@@ -557,11 +563,16 @@ export class PartitionedEdgeSegmentReader {
   private readonly _schemaVersion: number;
   private readonly _migrations: MigrationRegistry;
 
+  private readonly _keyPrefixMode: KeyPrefixMode;
+  private readonly _levelsCache: LevelsManifestCache;
+
   constructor(r2: R2BucketLike, codec?: SegmentCodec, options?: EdgeSegmentReaderOptions) {
     this._r2 = r2;
     this._codec = codec;
     this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
     this._migrations = toMigrationRegistry(options?.migrations);
+    this._keyPrefixMode = options?.keyPrefixMode ?? "plain";
+    this._levelsCache = options?.levelsCache ?? new MemoryLevelsManifestCache();
   }
 
   private async getCodec(): Promise<SegmentCodec> {
@@ -572,18 +583,20 @@ export class PartitionedEdgeSegmentReader {
   }
 
   partitionPrefix(workspaceId: string, partitionId: string): string {
-    return `workspaces/${workspaceId}/partitions/${encodeURIComponent(partitionId)}`;
+    return workspaceStoragePrefix(workspaceId, partitionId, this._keyPrefixMode);
   }
 
   async readManifest(
     workspaceId: string,
     partitionId: string,
   ): Promise<WorkspaceManifest | null> {
-    const obj = await this._r2.get(
-      `${this.partitionPrefix(workspaceId, partitionId)}/manifest.json`,
+    // Either format: a v2 root comes back as a flat view with its levels resolved.
+    const resolved = await readResolvedManifest(
+      this._r2,
+      this.partitionPrefix(workspaceId, partitionId),
+      { cache: this._levelsCache },
     );
-    if (!obj) return null;
-    return JSON.parse(await obj.text()) as WorkspaceManifest;
+    return resolved?.view ?? null;
   }
 
   /**

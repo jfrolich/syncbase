@@ -19,6 +19,8 @@ import type {
   FanoutDeltaLookupResult,
   FanoutHotRowsLookupResult,
 } from "./fanout.ts";
+import { type LevelsManifestCache, MemoryLevelsManifestCache } from "./manifest-v2.ts";
+import { type KeyPrefixMode, type ObjectStoreLike, wrapR2Bucket } from "./object-store.ts";
 import { PartitionedEdgeSegmentReader } from "./partitioned-sequencer.ts";
 import { DeclarativeQueryError } from "./wasm-codec.ts";
 import type { CommitBatchEntry, WorkspaceMigrationStatus } from "./sequencer.ts";
@@ -92,6 +94,23 @@ export interface SyncbaseWorkerConfig<TEnv> {
     shardKey: string,
   ): Promise<Response>;
   segmentCodec?: SegmentCodec;
+  /** `"plain"` (default) or `"hashed"` object key prefixes; must match the sequencers'. */
+  keyPrefixMode?: KeyPrefixMode;
+  /**
+   * Conditional-write view of the bucket, used to list and range-read delta
+   * packs. Default: `wrapR2Bucket(getR2(env))` when that bucket can `list`.
+   */
+  getObjectStore?(env: TEnv): ObjectStoreLike;
+  /**
+   * `/sync/delta` for a client behind the hot WAL: when the sequencer answers
+   * `rebootstrapRequired`, try to catch the client up from delta packs
+   * (`packs/`) in this Worker before passing that on (default: true; it only
+   * has an effect on workspaces that write packs). Partitioned workspaces are
+   * always answered by their sequencers.
+   */
+  packCatchUp?: boolean;
+  /** Catch-up cutoff factor for `packCatchUp` (default 1.0, see `shouldCatchUpFromPacks`). */
+  catchUpFactor?: number;
   /** Authoritative server schema version for on-read migrations & version negotiation (default: 1). */
   schemaVersion?: number;
   /** Minimum client schema version allowed to sync; older clients receive HTTP 426 (default: 1). */
@@ -111,6 +130,8 @@ export interface SyncbaseWorkerConfig<TEnv> {
  *   pushdown into the Rust engine over R2 segments + hot rows (sync groups enforced in Rust)
  */
 export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
+  // `manifests/<id>.json` objects are immutable: one cache for the isolate.
+  const levelsCache: LevelsManifestCache = new MemoryLevelsManifestCache();
   return {
     async fetch(request: Request, env: TEnv): Promise<Response> {
       const auth = await config.authenticate(request, env);
@@ -119,7 +140,11 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       }
 
       const url = new URL(request.url);
-      const r2 = createEdgeCachedR2(config.getR2(env));
+      const rawR2 = config.getR2(env);
+      const r2 = createEdgeCachedR2(rawR2);
+      const packStore =
+        config.getObjectStore?.(env) ??
+        (typeof (rawR2 as { list?: unknown }).list === "function" ? wrapR2Bucket(rawR2) : undefined);
       const serverSchemaVersion = Math.max(1, config.schemaVersion ?? 1);
       const minClientSchemaVersion = Math.max(
         1,
@@ -128,8 +153,14 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       const reader = new EdgeSegmentReader(r2, config.segmentCodec, {
         schemaVersion: serverSchemaVersion,
         migrations: config.migrations,
+        keyPrefixMode: config.keyPrefixMode,
+        levelsCache,
+        ...(packStore ? { objectStore: packStore } : {}),
       });
-      const partReader = new PartitionedEdgeSegmentReader(r2, config.segmentCodec);
+      const partReader = new PartitionedEdgeSegmentReader(r2, config.segmentCodec, {
+        keyPrefixMode: config.keyPrefixMode,
+        levelsCache,
+      });
       const wantsBinary = (request.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME);
       const shardKey = url.searchParams.get("shard") ?? auth.syncGroups[0] ?? "default";
       const hotReadSource: HotReadSource =
@@ -426,6 +457,17 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           limit,
           partitionSeqs,
         });
+        // Behind the hot WAL: catch up from delta packs when that is cheaper
+        // than a bootstrap, with the sequencer supplying only the hot tail.
+        const partitioned = partitionSeqs !== undefined || (config.resolvePartitions?.(auth).length ?? 0) > 0;
+        if (delta.rebootstrapRequired && packStore && config.packCatchUp !== false && !partitioned) {
+          const packed = await reader.readDeltaFromPacks(auth.workspaceId, afterSeq, auth.syncGroups, {
+            factor: config.catchUpFactor,
+            limit,
+            hotTail: (flushedSeq) => seq.readDelta(flushedSeq, auth.syncGroups),
+          });
+          if (!packed.rebootstrapRequired) return wireOrJsonResponse(packed, wantsBinary);
+        }
         return wireOrJsonResponse(delta, wantsBinary);
       }
 

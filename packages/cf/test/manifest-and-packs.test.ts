@@ -1,0 +1,883 @@
+import { describe, expect, test } from "bun:test";
+import type { CommittedEvent, RowKey, ServerBatch } from "@syncbase/client";
+import {
+  DeltaFold,
+  EdgeSegmentReader,
+  FaultInjectingObjectStore,
+  JsonFallbackSegmentCodec,
+  type ManifestV2,
+  MemoryLevelsManifestCache,
+  MemoryObjectStore,
+  ObjectManifestStore,
+  type SegmentMeta,
+  WorkspaceSequencer,
+  type WorkspaceManifest,
+  capSyncGroups,
+  catchUpFromPacks,
+  compactWorkspaceR2,
+  createSyncbaseWorker,
+  decodeDeltaPack,
+  encodeDeltaPack,
+  listPacksAfter,
+  manifestV1View,
+  mergeAdjacentPacks,
+  packObjectKey,
+  parseManifestAny,
+  parsePackKey,
+  readPackEventsRange,
+  readPackFooter,
+  resolveAllSegments,
+  shouldCatchUpFromPacks,
+  workspaceStoragePrefix,
+  writeLevelsManifest,
+} from "../src/index.ts";
+import { ALL_GROUPS, bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
+
+const codec = JsonFallbackSegmentCodec;
+
+function seg(id: string, level: number, minId?: string, maxId?: string, groups: string[] = []): SegmentMeta {
+  return {
+    id,
+    level,
+    minSeq: 1,
+    maxSeq: 1,
+    byteSize: 100,
+    rowCount: 1,
+    syncGroups: groups,
+    ...(minId ? { minKey: { model: "Issue", id: minId } } : {}),
+    ...(maxId ? { maxKey: { model: "Issue", id: maxId } } : {}),
+  };
+}
+
+function ev(seq: number, id: string, groups: string[], extra: Partial<CommittedEvent> = {}): CommittedEvent {
+  return {
+    seq,
+    clientEventId: `c-${seq}`,
+    op: { op: "patch", model: "Issue", id, fields: { title: `title at ${seq} ${"x".repeat(40)}` } },
+    ...(groups.length > 0 ? { syncGroups: groups } : {}),
+    ...extra,
+  };
+}
+
+function v2Sequencer(
+  store: MemoryObjectStore | FaultInjectingObjectStore,
+  sql: ReturnType<typeof bunSqlite> | undefined,
+  options: Partial<ConstructorParameters<typeof WorkspaceSequencer>[0]> = {},
+): WorkspaceSequencer {
+  return new WorkspaceSequencer({
+    workspaceId: "ws",
+    schema,
+    sql,
+    objectStore: store,
+    manifestFormat: "v2",
+    segmentCodec: codec,
+    flushThresholdEvents: 1_000_000,
+    flushThresholdBytes: 0,
+    maxMutationsPerBatch: 10_000,
+    ...options,
+  });
+}
+
+function deltaShape(batch: ServerBatch) {
+  return {
+    seqs: batch.events.map((e) => e.seq),
+    ops: batch.events.map((e) => JSON.stringify(e.op)),
+    evicted: (batch.evictedKeys ?? []).map((k: RowKey) => `${k.model}/${k.id}`).sort(),
+    rebootstrapRequired: batch.rebootstrapRequired,
+  };
+}
+
+// =============================================================================
+// Manifest v2
+// =============================================================================
+
+describe("RFC 0002 Phase 3: manifest v2", () => {
+  test("capSyncGroups caps the list and never lets a public segment be skipped", () => {
+    expect(capSyncGroups(["a", "b", "a"])).toEqual(["a", "b"]);
+    expect(capSyncGroups(["a", "b", "c"], 2)).toEqual([]);
+    expect(capSyncGroups(["a", "b"], 2)).toEqual(["a", "b"]);
+    expect(capSyncGroups(["a"], 64, true)).toEqual([]);
+    const many = Array.from({ length: 65 }, (_, i) => `g${i}`);
+    expect(capSyncGroups(many)).toEqual([]);
+    expect(capSyncGroups(many.slice(0, 64))).toHaveLength(64);
+  });
+
+  test("parseManifestAny reads v1 (segments -> l0 / levels) and v2", () => {
+    const v1: WorkspaceManifest = {
+      generation: 7,
+      headSeq: 42,
+      flushedSeq: 40,
+      tombstoneWatermark: 3,
+      schemaVersion: 2,
+      segments: [seg("l1", 1, "a", "m"), seg("a", 0, "a", "c"), seg("b", 0, "b", "z")],
+    };
+    const parsed = parseManifestAny(JSON.stringify(v1));
+    expect(parsed.formatVersion).toBe(2);
+    expect(parsed.l0.map((s) => s.id)).toEqual(["a", "b"]);
+    expect(parsed.levels).toBeNull();
+    expect(parsed.legacy?.levelSegments.map((s) => s.id)).toEqual(["l1"]);
+    expect(parsed.flushedSeq).toBe(40);
+    expect(parsed.tombstoneWatermark).toBe(3);
+    expect(parsed.schemaVersion).toBe(2);
+    const view = manifestV1View(parsed, [...parsed.l0, ...parsed.legacy!.levelSegments]);
+    expect(view.headSeq).toBe(42);
+    expect(view.generation).toBe(7);
+
+    // A legacy level with overlapping segments cannot be a v2 level: it becomes l0.
+    const overlapping = parseManifestAny({
+      ...v1,
+      segments: [seg("x", 1, "a", "m"), seg("y", 1, "k", "z")],
+    });
+    expect(overlapping.l0.map((s) => s.id).sort()).toEqual(["x", "y"]);
+    expect(overlapping.legacy?.levelSegments).toEqual([]);
+
+    const v2: ManifestV2 = {
+      formatVersion: 2,
+      epoch: 3,
+      flushedSeq: 9,
+      l0: [seg("n", 0)],
+      levels: "ws/manifests/abc.json",
+      tombstoneWatermark: 0,
+      schemaVersion: 1,
+    };
+    const again = parseManifestAny(JSON.stringify(v2));
+    expect(again).toEqual(v2);
+    expect(again.legacy).toBeUndefined();
+    expect(() => parseManifestAny({ formatVersion: 9 })).toThrow();
+  });
+
+  test("resolveAllSegments handles null, one key, and a per-level map, and caches immutable manifests", async () => {
+    const store = new MemoryObjectStore();
+    const prefix = "workspaces/ws";
+    const base: ManifestV2 = {
+      formatVersion: 2,
+      epoch: 0,
+      flushedSeq: 5,
+      l0: [seg("l0-a", 0)],
+      levels: null,
+      tombstoneWatermark: 0,
+      schemaVersion: 1,
+    };
+    expect((await resolveAllSegments(store, prefix, base)).all.map((s) => s.id)).toEqual(["l0-a"]);
+
+    const single = await writeLevelsManifest(store, prefix, [seg("b", 1, "m", "z"), seg("a", 1, "a", "c"), seg("c", 2, "a", "z")]);
+    expect(single.startsWith(`${prefix}/manifests/`)).toBe(true);
+    const cache = new MemoryLevelsManifestCache();
+    store.resetStats();
+    const one = await resolveAllSegments(store, prefix, { ...base, levels: single }, { cache });
+    expect(one.all.map((s) => s.id)).toEqual(["l0-a", "a", "b", "c"]);
+    expect(one.byLevel.get(1)!.map((s) => s.id)).toEqual(["a", "b"]);
+    expect(one.byLevel.get(2)!.map((s) => s.id)).toEqual(["c"]);
+    await resolveAllSegments(store, prefix, { ...base, levels: single }, { cache });
+    await resolveAllSegments(store, prefix, { ...base, levels: single }, { cache });
+    expect(store.fullReadCount).toBe(1);
+    expect(cache.hits).toBe(2);
+
+    const l1 = await writeLevelsManifest(store, prefix, [seg("a", 1, "a", "c")], 1);
+    const l2 = await writeLevelsManifest(store, prefix, [seg("c", 2, "a", "z")], 2);
+    const perLevel = await resolveAllSegments(store, prefix, { ...base, levels: { 1: l1, 2: l2 } });
+    expect(perLevel.levels.map((s) => `${s.level}:${s.id}`)).toEqual(["1:a", "2:c"]);
+
+    await store.delete(l2);
+    await expect(
+      resolveAllSegments(store, prefix, { ...base, levels: { 1: l1, 2: l2 } }, { cache: new MemoryLevelsManifestCache() }),
+    ).rejects.toThrow(/levels manifest object not found/);
+  });
+
+  test("ObjectManifestStore: create-if-absent, If-Match swap, conflict, conditional GET", async () => {
+    const store = new MemoryObjectStore();
+    const manifests = new ObjectManifestStore(store, "workspaces/ws");
+    expect(await manifests.load()).toBeNull();
+    const m0: ManifestV2 = {
+      formatVersion: 2,
+      epoch: 0,
+      flushedSeq: 0,
+      l0: [],
+      levels: null,
+      tombstoneWatermark: 0,
+      schemaVersion: 1,
+    };
+    const created = await manifests.swap(null, m0);
+    expect(created).not.toBe("conflict");
+    expect(await manifests.swap(null, m0)).toBe("conflict");
+    const etag0 = (created as { etag: string }).etag;
+    expect(await manifests.loadIfChanged(etag0)).toBe("not-modified");
+
+    // Two writers from the same etag: exactly one wins, the loser rebases.
+    const [a, b] = await Promise.all([
+      manifests.swap(etag0, { ...m0, flushedSeq: 5, l0: [seg("a", 0)] }),
+      manifests.swap(etag0, { ...m0, tombstoneWatermark: 4 }),
+    ]);
+    expect([a, b].filter((r) => r === "conflict")).toHaveLength(1);
+    const latest = (await manifests.load())!;
+    expect(latest.etag).not.toBe(etag0);
+    const changed = await manifests.loadIfChanged(etag0);
+    expect(changed).not.toBe("not-modified");
+    const rebased = await manifests.swap(latest.etag, { ...latest.manifest, tombstoneWatermark: 4, flushedSeq: 5, l0: [seg("a", 0)] });
+    expect(rebased).not.toBe("conflict");
+    expect((await manifests.load())!.manifest).toMatchObject({ flushedSeq: 5, tombstoneWatermark: 4 });
+    expect(await manifests.swap(etag0, m0)).toBe("conflict");
+  });
+
+  test("a v1 workspace opened with manifestFormat v2 keeps serving and upgrades at its next consolidation", async () => {
+    const store = new MemoryObjectStore();
+    const sql = bunSqlite();
+    const v1 = new WorkspaceSequencer({
+      workspaceId: "ws",
+      schema,
+      sql,
+      r2: store,
+      segmentCodec: codec,
+      flushThresholdEvents: 1_000_000,
+    });
+    for (let round = 0; round < 3; round++) {
+      await v1.commitBatch(
+        entry(uniqueTag("v1"), Array.from({ length: 10 }, (_, i) => put(`i-${round}-${pad(i)}`, { title: `r${round} ${i}`, votes: i }, ["team:a"]))),
+      );
+      await v1.flushL0ToR2();
+    }
+    await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: v1, codec });
+    await v1.commitBatch(entry(uniqueTag("v1"), [put("i-late", { title: "late", votes: 1 }, ["team:a"])]));
+    await v1.flushL0ToR2();
+    await v1.commitBatch(entry(uniqueTag("v1"), [patch("i-0-0000", { title: "hot" })]));
+    const v1Manifest = v1.manifest;
+    expect(v1Manifest.segments.map((s) => s.level).sort()).toEqual([0, 1]);
+    const stored = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text());
+    expect(stored.formatVersion).toBeUndefined();
+
+    const reader = new EdgeSegmentReader(store, codec);
+    const before = await reader.readBootstrap("ws", ["team:a"], v1.readHotRows(["team:a"]));
+    expect(before.rows).toHaveLength(31);
+
+    // Same Durable Object storage, new code: v2.
+    const v2 = v2Sequencer(store, sql);
+    await v2.ensureInitialized();
+    expect(v2.manifest.segments.map((s) => s.id).sort()).toEqual(v1Manifest.segments.map((s) => s.id).sort());
+    expect(v2.manifest.headSeq).toBe(v1Manifest.headSeq);
+    expect(v2.manifestV2!.l0).toHaveLength(1);
+    expect(v2.walSize).toBe(1);
+    const mid = await reader.readBootstrap("ws", ["team:a"], v2.readHotRows(["team:a"]));
+    const titles = (rows: typeof mid.rows) =>
+      sortRows(rows).map((r) => [r.key.id, r.row.fields.title?.kind === "scalar" ? r.row.fields.title.value : null]);
+    expect(titles(mid.rows)).toEqual(titles(before.rows));
+
+    // The first consolidation writes the v2 root and moves L1 into manifests/<id>.json.
+    await v2.commitBatch(entry(uniqueTag("v2"), [put("i-v2", { title: "written by v2", votes: 2 }, ["team:a"])]));
+    await v2.flushL0ToR2();
+    const root = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text()) as ManifestV2;
+    expect(root.formatVersion).toBe(2);
+    expect(root.l0).toHaveLength(2);
+    expect(typeof root.levels).toBe("string");
+    expect(root.flushedSeq).toBe(v2.manifest.headSeq);
+    expect((root as unknown as { segments?: unknown }).segments).toBeUndefined();
+    const levels = JSON.parse(await (await store.get(root.levels as string))!.text());
+    expect(levels.segments.map((s: SegmentMeta) => s.level)).toEqual([1]);
+
+    const after = await reader.readBootstrap("ws", ["team:a"]);
+    expect(after.rows).toHaveLength(32);
+    expect(after.headSeq).toBe(root.flushedSeq);
+    expect(after.rows.find((r) => r.key.id === "i-0-0000")!.row.fields.title).toMatchObject({ value: "hot" });
+
+    // A cold restart reads the v2 root from the object store.
+    const restarted = v2Sequencer(store, sql);
+    await restarted.ensureInitialized();
+    expect(restarted.manifest.segments.map((s) => s.id).sort()).toEqual(v2.manifest.segments.map((s) => s.id).sort());
+    expect(restarted.manifest.flushedSeq).toBe(root.flushedSeq);
+    // Eager hydration read every segment the root lists, levels included.
+    expect(restarted.getAuthoritativeRow("Issue", "i-1-0003")!.fields.title).toMatchObject({ value: "r1 3" });
+    expect(restarted.getAuthoritativeRow("Issue", "i-v2")!.fields.title).toMatchObject({ value: "written by v2" });
+    const dup = await restarted.commitBatch(entry(uniqueTag("v2"), [patch("i-v2", { votes: 3 })]));
+    expect(dup.events).toHaveLength(1);
+  });
+
+  test("consolidation rebases its If-Match swap when another writer swapped the manifest first", async () => {
+    const store = new MemoryObjectStore();
+    const sql = bunSqlite();
+    const seq = v2Sequencer(store, sql);
+    await seq.commitBatch(entry(uniqueTag("a"), [put("i-1", { title: "one", votes: 1 }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    const etagBefore = (await store.head("workspaces/ws/manifest.json"))!.etag;
+
+    // Another writer (an out-of-band compactor, or a takeover) swaps the root.
+    const manifests = new ObjectManifestStore(store, "workspaces/ws");
+    const current = (await manifests.load())!;
+    expect(await manifests.swap(current.etag, { ...current.manifest, tombstoneWatermark: 1 })).not.toBe("conflict");
+
+    // seq still holds the old etag: its swap conflicts, reloads, and lands on top.
+    await seq.commitBatch(entry(uniqueTag("a"), [put("i-2", { title: "two", votes: 2 }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    const final = (await manifests.load())!;
+    expect(final.etag).not.toBe(etagBefore);
+    expect(final.manifest.tombstoneWatermark).toBe(1);
+    expect(final.manifest.l0).toHaveLength(2);
+    expect(final.manifest.flushedSeq).toBe(2);
+    expect(seq.manifest.tombstoneWatermark).toBe(1);
+
+    const rows = await new EdgeSegmentReader(store, codec).readBootstrap("ws", ["team:a"]);
+    expect(rows.rows.map((r) => r.key.id).sort()).toEqual(["i-1", "i-2"]);
+
+    // A newer epoch fences the old owner instead of being overwritten.
+    const fenced = (await manifests.load())!;
+    await manifests.swap(fenced.etag, { ...fenced.manifest, epoch: 1 });
+    await seq.commitBatch(entry(uniqueTag("a"), [put("i-3", { title: "three", votes: 3 }, ["team:a"])]));
+    await expect(seq.flushL0ToR2()).rejects.toThrow(/fenced/);
+    expect((await manifests.load())!.manifest.l0).toHaveLength(2);
+  });
+
+  test("keyPrefixMode hashed puts every object behind a 2-hex prefix and readers follow", async () => {
+    const store = new MemoryObjectStore();
+    const seq = v2Sequencer(store, bunSqlite(), { keyPrefixMode: "hashed" });
+    await seq.commitBatch(entry(uniqueTag("h"), [put("i-1", { title: "one", votes: 1 }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    const prefix = workspaceStoragePrefix("ws", undefined, "hashed");
+    expect(prefix).toMatch(/^[0-9a-f]{2}\/workspaces\/ws$/);
+    expect(store.keys().every((k) => k.startsWith(`${prefix}/`))).toBe(true);
+    expect(store.keys().some((k) => k.includes("/packs/"))).toBe(true);
+    const reader = new EdgeSegmentReader(store, codec, { keyPrefixMode: "hashed" });
+    expect((await reader.readBootstrap("ws", ["team:a"])).rows).toHaveLength(1);
+    expect((await new EdgeSegmentReader(store, codec).readBootstrap("ws", ["team:a"])).rows).toHaveLength(0);
+  });
+});
+
+// =============================================================================
+// Delta packs
+// =============================================================================
+
+describe("RFC 0002 Phase 3: delta packs", () => {
+  test("pack keys sort by lastSeq and round-trip", () => {
+    const key = packObjectKey("workspaces/ws", 11, 20);
+    expect(key).toBe("workspaces/ws/packs/00000000000000000020-00000000000000000011.sbpack");
+    expect(parsePackKey(key)).toEqual({ firstSeq: 11, lastSeq: 20 });
+    expect(parsePackKey("workspaces/ws/segments/x.sbseg")).toBeNull();
+    expect(packObjectKey("p", 1, 9) < packObjectKey("p", 10, 10)).toBe(true);
+  });
+
+  test("encode / decode keeps events, binary payloads and seq order", () => {
+    const events: CommittedEvent[] = [
+      ev(3, "i-3", ["team:a"]),
+      ev(1, "i-1", []),
+      {
+        seq: 2,
+        clientEventId: "c-2",
+        op: { op: "crdtUpdate", model: "Issue", id: "i-2", field: "notes", update: new Uint8Array([1, 2, 250, 0]) },
+        syncGroups: ["team:b"],
+        removedSyncGroups: ["team:a"],
+        coalescedClientEventIds: ["c-2", "c-2b"],
+      },
+    ];
+    const bytes = encodeDeltaPack(events, { blockTargetBytes: 64 });
+    expect(new TextDecoder().decode(bytes.subarray(bytes.length - 16, bytes.length - 8))).toBe("SBPK001\0");
+    const decoded = decodeDeltaPack(bytes);
+    expect(decoded.events.map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect(decoded.footer).toMatchObject({ version: 1, firstSeq: 1, lastSeq: 3, eventCount: 3 });
+    expect(decoded.footer.blocks.length).toBeGreaterThan(1);
+    const crdt = decoded.events[1]!;
+    expect(crdt.op.op === "crdtUpdate" && Array.from(crdt.op.update)).toEqual([1, 2, 250, 0]);
+    expect(crdt.removedSyncGroups).toEqual(["team:a"]);
+    expect(crdt.coalescedClientEventIds).toEqual(["c-2", "c-2b"]);
+    // Block index: a public event makes its block unskippable, removed groups are indexed.
+    const blockOf = (seq: number) => decoded.footer.blocks.find((b) => b.firstSeq <= seq && b.lastSeq >= seq)!;
+    expect(blockOf(1).syncGroups).toEqual([]);
+    expect(blockOf(2).syncGroups.sort()).toEqual(["team:a", "team:b"]);
+    expect(decodeDeltaPack(encodeDeltaPack([])).events).toEqual([]);
+    // Too many groups in one block: the list is dropped rather than bloating the footer.
+    const wide = encodeDeltaPack(
+      Array.from({ length: 10 }, (_, i) => ev(i + 1, `i-${i}`, [`team:${i}`])),
+      { blockTargetBytes: 1_000_000, maxBlockSyncGroups: 4 },
+    );
+    expect(decodeDeltaPack(wide).footer.blocks[0]!.syncGroups).toEqual([]);
+  });
+
+  test("range reads fetch only the footer and the blocks matching the cursor and sync groups", async () => {
+    const store = new MemoryObjectStore();
+    const events: CommittedEvent[] = [];
+    for (let seq = 1; seq <= 600; seq++) {
+      events.push(ev(seq, `i-${pad(seq)}`, [seq <= 300 ? "team:a" : "team:b"]));
+    }
+    const bytes = encodeDeltaPack(events, { blockTargetBytes: 2048 });
+    const key = packObjectKey("workspaces/ws", 1, 600);
+    await store.put(key, bytes);
+    const footer = await readPackFooter(store, key);
+    expect(footer.blocks.length).toBeGreaterThan(20);
+    for (const b of footer.blocks) expect(b.len).toBeLessThan(8 * 1024);
+
+    // Cursor near the end: only the tail blocks.
+    store.resetStats();
+    const tail = await readPackEventsRange(store, key, 580, ["team:a", "team:b"]);
+    expect(tail.events.map((e) => e.seq)).toEqual(Array.from({ length: 20 }, (_, i) => 581 + i));
+    expect(tail.lastSeq).toBe(600);
+    expect(store.fullReadCount).toBe(0);
+    expect(store.rangeReadCount).toBeGreaterThan(0);
+    expect(store.bytesRead).toBeLessThan(bytes.byteLength / 3);
+
+    // Only team:a: every team:b block is skipped by the footer index.
+    store.resetStats();
+    const onlyA = await readPackEventsRange(store, key, 0, ["team:a"]);
+    expect(onlyA.events.map((e) => e.seq)).toEqual(Array.from({ length: 300 }, (_, i) => i + 1));
+    expect(onlyA.evictedKeys).toEqual([]);
+    expect(store.bytesRead).toBeLessThan(bytes.byteLength * 0.7);
+
+    // A group with nothing in the pack reads the footer only.
+    store.resetStats();
+    const none = await readPackEventsRange(store, key, 0, ["team:zzz"]);
+    expect(none.events).toEqual([]);
+    expect(none.lastSeq).toBe(600);
+    expect(store.rangeReadCount).toBeLessThanOrEqual(2);
+    expect(store.bytesRead).toBeLessThan(bytes.byteLength / 5);
+
+    await expect(readPackEventsRange(store, packObjectKey("workspaces/ws", 700, 800), 0, [])).rejects.toThrow(
+      /pack object not found/,
+    );
+  });
+
+  test("evictions survive packs: a row that left the client's groups is reported, unless it came back", async () => {
+    const store = new MemoryObjectStore();
+    const events: CommittedEvent[] = [
+      ev(1, "stays", ["team:a"]),
+      ev(2, "leaves", ["team:a"]),
+      ev(3, "returns", ["team:a"]),
+      ev(4, "leaves", ["team:b"], { removedSyncGroups: ["team:a"] }),
+      ev(5, "returns", ["team:b"], { removedSyncGroups: ["team:a"] }),
+      ev(6, "other", ["team:b"]),
+      ev(7, "returns", ["team:a"], { removedSyncGroups: ["team:b"] }),
+    ];
+    const key = packObjectKey("workspaces/ws", 1, 7);
+    await store.put(key, encodeDeltaPack(events, { blockTargetBytes: 1 }));
+    const a = await readPackEventsRange(store, key, 0, ["team:a"]);
+    expect(a.events.map((e) => e.seq)).toEqual([1, 2, 3, 7]);
+    expect(a.evictedKeys).toEqual([{ model: "Issue", id: "leaves" }]);
+    const b = await readPackEventsRange(store, key, 3, ["team:b"]);
+    expect(b.events.map((e) => e.seq)).toEqual([4, 5, 6]);
+    expect(b.evictedKeys).toEqual([{ model: "Issue", id: "returns" }]);
+
+    // Same answer when the events are spread over several packs.
+    const split = new MemoryObjectStore();
+    await split.put(packObjectKey("workspaces/ws", 1, 3), encodeDeltaPack(events.slice(0, 3)));
+    await split.put(packObjectKey("workspaces/ws", 4, 5), encodeDeltaPack(events.slice(3, 5)));
+    await split.put(packObjectKey("workspaces/ws", 6, 7), encodeDeltaPack(events.slice(5)));
+    const caught = await catchUpFromPacks(split, "workspaces/ws", {
+      afterSeq: 0,
+      flushedSeq: 7,
+      syncGroups: ["team:a"],
+      visibleSegmentBytes: 1,
+      factor: Number.POSITIVE_INFINITY,
+    });
+    expect(caught.status).toBe("ok");
+    if (caught.status !== "ok") throw new Error("unreachable");
+    expect(caught.fold.events.map((e) => e.seq)).toEqual([1, 2, 3, 7]);
+    expect(caught.fold.evictedKeys).toEqual([{ model: "Issue", id: "leaves" }]);
+  });
+
+  test("listPacksAfter starts after the cursor, and overlapping packs deliver each seq once", async () => {
+    const store = new MemoryObjectStore();
+    const prefix = "workspaces/ws";
+    const all = Array.from({ length: 30 }, (_, i) => ev(i + 1, `i-${i}`, ["team:a"]));
+    await store.put(packObjectKey(prefix, 1, 10), encodeDeltaPack(all.slice(0, 10)));
+    await store.put(packObjectKey(prefix, 11, 20), encodeDeltaPack(all.slice(10, 20)));
+    await store.put(packObjectKey(prefix, 21, 30), encodeDeltaPack(all.slice(20)));
+    // A merged pack whose inputs were not deleted yet.
+    await store.put(packObjectKey(prefix, 1, 20), encodeDeltaPack(all.slice(0, 20)));
+    // Not packs: never listed.
+    await store.put(`${prefix}/packs/README.txt`, "x");
+    await store.put(`${prefix}/segments/00000000000000000099-00000000000000000001.sbpack`, "x");
+
+    expect((await listPacksAfter(store, prefix, 0)).map((p) => [p.firstSeq, p.lastSeq])).toEqual([
+      [1, 10],
+      [1, 20],
+      [11, 20],
+      [21, 30],
+    ]);
+    expect((await listPacksAfter(store, prefix, 10)).map((p) => [p.firstSeq, p.lastSeq])).toEqual([
+      [1, 20],
+      [11, 20],
+      [21, 30],
+    ]);
+    expect((await listPacksAfter(store, prefix, 20)).map((p) => [p.firstSeq, p.lastSeq])).toEqual([[21, 30]]);
+    expect(await listPacksAfter(store, prefix, 30)).toEqual([]);
+    const sized = await listPacksAfter(store, prefix, 20);
+    expect(sized[0]!.size).toBe((await store.head(sized[0]!.key))!.size);
+
+    for (const afterSeq of [0, 5, 10, 15, 20, 25]) {
+      const caught = await catchUpFromPacks(store, prefix, {
+        afterSeq,
+        flushedSeq: 30,
+        syncGroups: ["team:a"],
+        visibleSegmentBytes: 1,
+        factor: Number.POSITIVE_INFINITY,
+      });
+      if (caught.status !== "ok") throw new Error(`expected ok at ${afterSeq}`);
+      expect(caught.fold.events.map((e) => e.seq)).toEqual(
+        Array.from({ length: 30 - afterSeq }, (_, i) => afterSeq + 1 + i),
+      );
+    }
+
+    // DeltaFold itself skips seqs it has seen.
+    const fold = new DeltaFold(["team:a"], 0);
+    for (const e of [...all.slice(0, 10), ...all.slice(5, 15)]) fold.push(e);
+    expect(fold.events.map((e) => e.seq)).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+
+    // A gap before the cursor's next seq means the packs cannot serve it.
+    await store.delete([packObjectKey(prefix, 11, 20), packObjectKey(prefix, 1, 20)]);
+    const gap = await catchUpFromPacks(store, prefix, {
+      afterSeq: 5,
+      flushedSeq: 30,
+      syncGroups: ["team:a"],
+      visibleSegmentBytes: 1,
+      factor: Number.POSITIVE_INFINITY,
+    });
+    expect(gap).toMatchObject({ status: "rebootstrap", reason: "gap" });
+  });
+
+  test("mergeAdjacentPacks merges a run of small packs, deletes inputs afterwards, and leaves the manifest alone", async () => {
+    const store = new MemoryObjectStore();
+    const prefix = "workspaces/ws";
+    const manifests = new ObjectManifestStore(store, prefix);
+    await manifests.swap(null, {
+      formatVersion: 2,
+      epoch: 0,
+      flushedSeq: 50,
+      l0: [],
+      levels: null,
+      tombstoneWatermark: 0,
+      schemaVersion: 1,
+    });
+    const manifestEtag = (await store.head(`${prefix}/manifest.json`))!.etag;
+    const all = Array.from({ length: 50 }, (_, i) => ev(i + 1, `i-${i}`, ["team:a"]));
+    // One big pack, then four small adjacent ones.
+    const big = Array.from({ length: 10 }, (_, i) => ({ ...all[i]!, op: { ...all[i]!.op, fields: { title: "y".repeat(2000) } } })) as CommittedEvent[];
+    await store.put(packObjectKey(prefix, 1, 10), encodeDeltaPack(big));
+    for (const [first, last] of [[11, 20], [21, 30], [31, 40], [41, 50]] as const) {
+      await store.put(packObjectKey(prefix, first, last), encodeDeltaPack(all.slice(first - 1, last)));
+    }
+    const read = async () => {
+      const caught = await catchUpFromPacks(store, prefix, {
+        afterSeq: 0,
+        flushedSeq: 50,
+        syncGroups: ["team:a"],
+        visibleSegmentBytes: 1,
+        factor: Number.POSITIVE_INFINITY,
+      });
+      if (caught.status !== "ok") throw new Error("expected ok");
+      return caught.fold.events.map((e) => JSON.stringify(e));
+    };
+    const before = await read();
+
+    // The merged pack must exist before any input is deleted.
+    const order: string[] = [];
+    const spy = new FaultInjectingObjectStore(store);
+    const put = spy.put.bind(spy);
+    const del = spy.delete.bind(spy);
+    spy.put = async (key, body, opts) => {
+      order.push(`put ${key}`);
+      return put(key, body, opts);
+    };
+    spy.delete = async (keys) => {
+      order.push(`delete ${Array.isArray(keys) ? keys.length : 1}`);
+      return del(keys);
+    };
+    const merged = await mergeAdjacentPacks(spy, prefix, { minSmallPackBytes: 4096, targetMergedBytes: 1 << 20 });
+    expect(merged).toBe(packObjectKey(prefix, 11, 50));
+    expect(order).toEqual([`put ${merged}`, "delete 4"]);
+    expect(spy.counters.conditionalPuts).toBe(1);
+    expect((await listPacksAfter(store, prefix, 0)).map((p) => [p.firstSeq, p.lastSeq])).toEqual([
+      [1, 10],
+      [11, 50],
+    ]);
+    expect(await read()).toEqual(before);
+    expect((await store.head(`${prefix}/manifest.json`))!.etag).toBe(manifestEtag);
+    // Nothing left to merge: the big pack is not a candidate and one small pack is no run.
+    expect(await mergeAdjacentPacks(store, prefix, { minSmallPackBytes: 4096 })).toBeNull();
+
+    // A crash after the merged upload leaves overlapping packs: harmless, and cleaned up next time.
+    await store.put(packObjectKey(prefix, 11, 20), encodeDeltaPack(all.slice(10, 20)));
+    expect(await read()).toEqual(before);
+    expect(await mergeAdjacentPacks(store, prefix, { minSmallPackBytes: 1 })).toBeNull();
+    expect((await listPacksAfter(store, prefix, 0)).map((p) => [p.firstSeq, p.lastSeq])).toEqual([
+      [1, 10],
+      [11, 50],
+    ]);
+
+    // Runs respect minRunLength and targetMergedBytes.
+    const store2 = new MemoryObjectStore();
+    for (const [first, last] of [[1, 10], [11, 20], [21, 30]] as const) {
+      await store2.put(packObjectKey(prefix, first, last), encodeDeltaPack(all.slice(first - 1, last)));
+    }
+    expect(await mergeAdjacentPacks(store2, prefix, { minRunLength: 4 })).toBeNull();
+    const sizes = (await listPacksAfter(store2, prefix, 0)).map((p) => p.size);
+    expect(await mergeAdjacentPacks(store2, prefix, { targetMergedBytes: sizes[0]! + sizes[1]! })).toBe(
+      packObjectKey(prefix, 1, 20),
+    );
+  });
+
+  test("shouldCatchUpFromPacks is the byte cutoff", () => {
+    expect(shouldCatchUpFromPacks({ packBytes: 60, walBytes: 40, visibleSegmentBytes: 100 })).toBe(true);
+    expect(shouldCatchUpFromPacks({ packBytes: 60, walBytes: 41, visibleSegmentBytes: 100 })).toBe(false);
+    expect(shouldCatchUpFromPacks({ packBytes: 150, walBytes: 0, visibleSegmentBytes: 100, factor: 2 })).toBe(true);
+    expect(shouldCatchUpFromPacks({ packBytes: 10, walBytes: 0, visibleSegmentBytes: 100, factor: 0.05 })).toBe(false);
+    expect(shouldCatchUpFromPacks({ packBytes: 0, walBytes: 0, visibleSegmentBytes: 0 })).toBe(true);
+    expect(shouldCatchUpFromPacks({ packBytes: 1, walBytes: 0, visibleSegmentBytes: 0 })).toBe(false);
+  });
+});
+
+// =============================================================================
+// Consolidation, catch-up cutoff, end to end
+// =============================================================================
+
+describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served from them", () => {
+  test("size-triggered consolidation writes the pack before the manifest swap and the WAL trim", async () => {
+    const store = new MemoryObjectStore();
+    const fault = new FaultInjectingObjectStore(store);
+    const sql = bunSqlite();
+    const seq = v2Sequencer(fault, sql, { flushThresholdBytes: 2048 });
+    // Below the byte target: nothing is consolidated, the WAL stays durable in SQLite.
+    await seq.commitBatch(entry(uniqueTag("s"), [put("i-0", { title: "small", votes: 0 }, ["team:a"])]));
+    expect(seq.manifest.flushedSeq).toBe(0);
+    expect(store.keys()).toEqual([]);
+
+    // The swap fails once: the pack is already there, and nothing was trimmed.
+    fault.inject({ op: "put", kind: "timeout", key: /manifest\.json$/ });
+    const big = Array.from({ length: 12 }, (_, i) => put(`i-${i + 1}`, { title: "t".repeat(200), votes: i }, ["team:a"]));
+    await expect(seq.commitBatch(entry(uniqueTag("s"), big))).rejects.toThrow(/timeout/);
+    expect(store.keys().filter((k) => k.includes("/packs/"))).toEqual([packObjectKey("workspaces/ws", 1, 13)]);
+    expect(store.keys().some((k) => k.endsWith("manifest.json"))).toBe(false);
+    expect(seq.manifest.flushedSeq).toBe(0);
+    expect(sql.count("sb_wal")).toBe(13);
+    expect((await seq.readDelta(0, ["team:a"])).events).toHaveLength(13);
+
+    // The next commit crosses the threshold again and the consolidation goes through.
+    await seq.commitBatch(entry(uniqueTag("s"), [put("i-99", { title: "after", votes: 1 }, ["team:a"])]));
+    expect(seq.manifest.flushedSeq).toBe(14);
+    expect(sql.count("sb_wal")).toBe(0);
+    expect(seq.walSize).toBe(0);
+    const root = (await new ObjectManifestStore(store, "workspaces/ws").load())!.manifest;
+    expect(root).toMatchObject({ formatVersion: 2, flushedSeq: 14 });
+    expect(root.l0).toHaveLength(1);
+    // The pack of the failed attempt overlaps the final one; readers see each seq once.
+    expect((await listPacksAfter(store, "workspaces/ws", 0)).map((p) => [p.firstSeq, p.lastSeq])).toEqual([
+      [1, 13],
+      [1, 14],
+    ]);
+    const delta = await v2Sequencer(store, sql, { catchUpFactor: 100 }).readDelta(0, ["team:a"]);
+    expect(delta.rebootstrapRequired).toBe(false);
+    expect(delta.events.map((e) => e.seq)).toEqual(Array.from({ length: 14 }, (_, i) => i + 1));
+    // The orphan segment of the failed attempt is unreferenced.
+    const referenced = new Set(root.l0.map((s) => `workspaces/ws/segments/${s.id}.sbseg`));
+    expect(store.keys().filter((k) => k.includes("/segments/") && !referenced.has(k))).toHaveLength(1);
+  });
+
+  test("a crash between the manifest swap and the WAL trim is repaired on wake", async () => {
+    const store = new MemoryObjectStore();
+    const sql = bunSqlite();
+    const seq = v2Sequencer(store, sql);
+    await seq.commitBatch(entry(uniqueTag("c"), [put("i-1", { title: "one", votes: 1 }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    await seq.commitBatch(entry("crash-dedup", [put("i-2", { title: "two", votes: 2 }, ["team:a"])]));
+    // Simulate: the swap landed (flushedSeq 2 in the store) but SQLite still has the WAL row.
+    const walRows = sql.exec<{ seq: number; client_event_id: string; op_json: string }>("SELECT * FROM sb_wal").toArray();
+    const manifestRow = sql.exec<{ json: string }>("SELECT json FROM sb_manifest WHERE id = 1").toArray()[0]!;
+    await seq.flushL0ToR2();
+    expect(sql.count("sb_wal")).toBe(0);
+    for (const w of walRows) {
+      sql.exec("INSERT INTO sb_wal (seq, client_event_id, op_json) VALUES (?, ?, ?)", w.seq, w.client_event_id, w.op_json);
+    }
+    sql.exec("INSERT OR REPLACE INTO sb_manifest (id, json) VALUES (1, ?)", manifestRow.json);
+
+    const woke = v2Sequencer(store, sql);
+    await woke.ensureInitialized();
+    expect(woke.manifest.flushedSeq).toBe(2);
+    expect(woke.manifest.headSeq).toBe(2);
+    expect(woke.walSize).toBe(0);
+    expect(sql.count("sb_wal")).toBe(0);
+    expect(woke.manifest.segments).toHaveLength(2);
+    // Nothing is flushed twice and new writes continue after seq 2.
+    expect(await woke.flushL0ToR2()).toBeNull();
+    const next = await woke.commitBatch(entry(uniqueTag("c"), [patch("i-2", { votes: 9 })]));
+    expect(next.events.map((e) => e.seq)).toEqual([3]);
+  });
+
+  test("readDelta from packs + hot WAL equals readDelta from an untrimmed WAL, for every cursor and group", async () => {
+    // Oracle: never consolidates, so every delta comes from the WAL.
+    const oracle = new WorkspaceSequencer({
+      workspaceId: "ws",
+      schema,
+      r2: new MemoryObjectStore(),
+      segmentCodec: codec,
+      flushThresholdEvents: 1_000_000,
+    });
+    const store = new MemoryObjectStore();
+    const packed = v2Sequencer(store, bunSqlite(), { catchUpFactor: Number.POSITIVE_INFINITY });
+
+    let n = 0;
+    const commit = async (ops: Parameters<typeof entry>[1]) => {
+      const tag = `o-${n++}`;
+      const a = await oracle.commitBatch(entry(tag, ops));
+      const b = await packed.commitBatch(entry(tag, ops));
+      expect(b.events.map((e) => e.seq)).toEqual(a.events.map((e) => e.seq));
+      expect(b.rejected).toEqual(a.rejected);
+    };
+    for (let round = 0; round < 6; round++) {
+      await commit([
+        put(`a-${round}`, { title: `a ${round}`, votes: round }, ["team:a"]),
+        put(`b-${round}`, { title: `b ${round}`, votes: round }, ["team:b"]),
+        put(`pub-${round}`, { title: `public ${round}`, votes: round }, []),
+      ]);
+      // Move a row out of team:a, and one back in.
+      await commit([patch(`a-${round}`, { title: "moved to b" }, ["team:b"])]);
+      if (round % 2 === 0) await commit([patch(`a-${round}`, { title: "back in a" }, ["team:a"])]);
+      if (round > 0) await commit([del(`b-${round - 1}`), patch(`pub-${round - 1}`, { votes: 100 + round })]);
+      if (round < 5) await packed.flushL0ToR2();
+    }
+    expect(packed.walSize).toBeGreaterThan(0);
+    expect(packed.manifest.flushedSeq).toBeGreaterThan(0);
+    expect((await listPacksAfter(store, "workspaces/ws", 0)).length).toBe(5);
+    const head = oracle.manifest.headSeq;
+    expect(packed.manifest.headSeq).toBe(head);
+
+    for (const groups of [["team:a"], ["team:b"], ["team:a", "team:b"], [], ["team:none"]]) {
+      for (let afterSeq = 0; afterSeq <= head; afterSeq++) {
+        const expected = deltaShape(await oracle.readDelta(afterSeq, groups));
+        const actual = deltaShape(await packed.readDelta(afterSeq, groups));
+        expect(actual).toEqual(expected);
+      }
+    }
+    const evicting = await packed.readDelta(0, ["team:a"]);
+    expect((evicting.evictedKeys ?? []).length).toBeGreaterThan(0);
+    // Pagination still applies to pack-served deltas.
+    const page = await packed.readDelta(0, ALL_GROUPS, { limit: 5 });
+    expect(page.events).toHaveLength(5);
+    expect(page.hasMore).toBe(true);
+  });
+
+  test("end to end: an offline client catches up across consolidations when cheap, and re-bootstraps past the cutoff", async () => {
+    const store = new MemoryObjectStore();
+    const sql = bunSqlite();
+    const seq = v2Sequencer(store, sql);
+    const reader = new EdgeSegmentReader(store, codec);
+
+    // A workspace with real weight: ~40 KB of rows.
+    await seq.commitBatch(
+      entry("seed", Array.from({ length: 120 }, (_, i) => put(`i-${pad(i)}`, { title: `Issue ${i} ${"lorem ".repeat(20)}`, votes: i, teamId: "eng" }, ["team:a"]))),
+    );
+    await seq.flushL0ToR2();
+
+    // The client bootstraps, then goes offline.
+    const boot = await reader.readBootstrap("ws", ["team:a"], seq.readHotRows(["team:a"]));
+    expect(boot.rows).toHaveLength(120);
+    const cursor = boot.headSeq;
+    expect(cursor).toBe(120);
+    const local = new Map(boot.rows.map((r) => [r.key.id, r.row.fields.title && r.row.fields.title.kind === "scalar" ? r.row.fields.title.value : null]));
+
+    // Meanwhile: three consolidations of small edits, and a hot tail.
+    for (let round = 0; round < 3; round++) {
+      await seq.commitBatch(
+        entry(uniqueTag("edit"), Array.from({ length: 5 }, (_, i) => patch(`i-${pad(round * 5 + i)}`, { title: `edited in round ${round}` }))),
+      );
+      await seq.flushL0ToR2();
+    }
+    await seq.commitBatch(entry(uniqueTag("edit"), [patch("i-0100", { title: "hot edit" })]));
+    expect(seq.manifest.flushedSeq).toBe(135);
+    expect(seq.walSize).toBe(1);
+
+    // Back online: far behind the hot WAL, but the packs are tiny next to a bootstrap.
+    const bootstrapsBefore = store.keys().length;
+    const delta = await seq.readDelta(cursor, ["team:a"]);
+    expect(delta.rebootstrapRequired).toBe(false);
+    expect(delta.events.map((e) => e.seq)).toEqual(Array.from({ length: 16 }, (_, i) => 121 + i));
+    expect(delta.headSeq).toBe(136);
+    for (const e of delta.events) {
+      if (e.op.op === "patch") local.set(e.op.id, e.op.fields.title as string);
+    }
+    // The caught-up client equals a fresh bootstrap.
+    const fresh = await reader.readBootstrap("ws", ["team:a"], seq.readHotRows(["team:a"]));
+    for (const r of fresh.rows) {
+      expect(local.get(r.key.id)).toBe(r.row.fields.title!.kind === "scalar" ? (r.row.fields.title!.value as string) : "");
+    }
+    expect(store.keys().length).toBe(bootstrapsBefore);
+
+    // The same catch-up served by a stateless Worker for an owner that only has its hot WAL.
+    const hotOnlyOwner = {
+      commitBatch: (e: Parameters<WorkspaceSequencer["commitBatch"]>[0]) => seq.commitBatch(e),
+      readHotRows: (g: string[], m?: string) => seq.readHotRows(g, m),
+      readDelta: async (afterSeq: number, groups: string[]): Promise<ServerBatch> =>
+        afterSeq < seq.manifest.flushedSeq
+          ? { events: [], rejected: [], headSeq: seq.manifest.headSeq, rebootstrapRequired: true, hasMore: false }
+          : seq.readDelta(afterSeq, groups),
+    };
+    const worker = createSyncbaseWorker<object>({
+      schema,
+      authenticate: async () => ({ workspaceId: "ws", userId: "alice", syncGroups: ["team:a"] }),
+      getR2: () => store,
+      getSequencer: () => hotOnlyOwner,
+      upgradeToFanout: async () => new Response(null, { status: 500 }),
+      segmentCodec: codec,
+    });
+    const viaWorker = (await (await worker.fetch(new Request(`https://x/sync/delta?lastSeq=${cursor}`), {})).json()) as ServerBatch;
+    expect(viaWorker.rebootstrapRequired).toBe(false);
+    expect(viaWorker.events.map((e) => e.seq)).toEqual(delta.events.map((e) => e.seq));
+    expect(viaWorker.headSeq).toBe(136);
+    const direct = await reader.readDeltaFromPacks("ws", cursor, ["team:a"]);
+    expect(direct.events.map((e) => e.seq)).toEqual(Array.from({ length: 15 }, (_, i) => 121 + i));
+    expect(direct.headSeq).toBe(135);
+
+    // A second client was offline through heavy churn: more delta bytes than the workspace itself.
+    for (let round = 0; round < 10; round++) {
+      await seq.commitBatch(
+        entry(uniqueTag("churn"), Array.from({ length: 60 }, (_, i) => patch(`i-${pad(i % 5)}`, { title: `churn ${round}-${i} ${"z".repeat(40)}` }))),
+      );
+      await seq.flushL0ToR2();
+    }
+    // Compaction keeps the workspace at its real size, so the comparison is honest.
+    await seq.compactLeveled({ force: true });
+    expect(seq.manifest.segments.length).toBeLessThan(3);
+    const stale = await seq.readDelta(cursor, ["team:a"]);
+    expect(stale.rebootstrapRequired).toBe(true);
+    expect(stale.events).toEqual([]);
+    const staleViaWorker = (await (await worker.fetch(new Request(`https://x/sync/delta?lastSeq=${cursor}`), {})).json()) as ServerBatch;
+    expect(staleViaWorker.rebootstrapRequired).toBe(true);
+    expect((await reader.readDeltaFromPacks("ws", cursor, ["team:a"])).rebootstrapRequired).toBe(true);
+    // ...while a client that is only a little behind still catches up.
+    const recent = await seq.readDelta(seq.manifest.flushedSeq - 30, ["team:a"]);
+    expect(recent.rebootstrapRequired).toBe(false);
+    expect(recent.events).toHaveLength(30);
+    // The re-bootstrap gives the stale client the current state.
+    const reboot = await reader.readBootstrap("ws", ["team:a"], seq.readHotRows(["team:a"]));
+    expect(reboot.rows).toHaveLength(120);
+    expect(reboot.rows.find((r) => r.key.id === "i-0004")!.row.fields.title).toMatchObject({ value: `churn 9-59 ${"z".repeat(40)}` });
+  });
+
+  test("a workspace consolidated before packs existed re-bootstraps clients behind its first pack", async () => {
+    const store = new MemoryObjectStore();
+    const sql = bunSqlite();
+    const v1 = new WorkspaceSequencer({ workspaceId: "ws", schema, sql, r2: store, segmentCodec: codec, flushThresholdEvents: 1_000_000 });
+    await v1.commitBatch(entry(uniqueTag("m"), Array.from({ length: 10 }, (_, i) => put(`i-${i}`, { title: `t${i}`, votes: i }, ["team:a"]))));
+    await v1.flushL0ToR2();
+    expect((await v1.readDelta(3, ["team:a"])).rebootstrapRequired).toBe(true);
+    expect(store.keys().some((k) => k.includes("/packs/"))).toBe(false);
+
+    const v2 = v2Sequencer(store, sql, { catchUpFactor: Number.POSITIVE_INFINITY });
+    await v2.commitBatch(entry(uniqueTag("m"), [patch("i-1", { title: "after upgrade" })]));
+    await v2.flushL0ToR2();
+    await v2.commitBatch(entry(uniqueTag("m"), [patch("i-2", { title: "hot" })]));
+    // Seqs 4..10 were never packed.
+    expect((await v2.readDelta(3, ["team:a"])).rebootstrapRequired).toBe(true);
+    expect((await v2.readDelta(9, ["team:a"])).rebootstrapRequired).toBe(true);
+    // From the first pack on, deltas are served.
+    const ok = await v2.readDelta(10, ["team:a"]);
+    expect(ok.rebootstrapRequired).toBe(false);
+    expect(ok.events.map((e) => e.seq)).toEqual([11, 12]);
+  });
+
+  test("v1 sequencers keep their behaviour: no packs, unconditional v1 manifest", async () => {
+    const store = new MemoryObjectStore();
+    const seq = new WorkspaceSequencer({ workspaceId: "ws", schema, sql: bunSqlite(), r2: store, segmentCodec: codec, flushThresholdEvents: 3 });
+    await seq.commitBatch(entry(uniqueTag("k"), Array.from({ length: 3 }, (_, i) => put(`i-${i}`, { title: "t", votes: i }, ["team:a"]))));
+    expect(store.keys().sort()).toEqual([
+      "workspaces/ws/manifest.json",
+      "workspaces/ws/segments/seg-l0-000001-s3.sbseg",
+    ]);
+    const stored = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text());
+    expect(stored.segments).toHaveLength(1);
+    expect(stored.generation).toBe(1);
+    expect(seq.manifestV2).toBeNull();
+  });
+});
