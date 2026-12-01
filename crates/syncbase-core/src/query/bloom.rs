@@ -50,13 +50,10 @@ fn splitmix64(mut z: u64) -> u64 {
 /// through SplitMix64, zero-padded tail, length mixed in).
 fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
     let mut h = splitmix64(seed ^ (bytes.len() as u64).wrapping_mul(0xff51_afd7_ed55_8ccd));
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(chunk);
-        h = splitmix64(h ^ u64::from_le_bytes(word));
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        h = splitmix64(h ^ u64::from_le_bytes(*chunk));
     }
-    let tail = chunks.remainder();
     if !tail.is_empty() {
         let mut word = [0u8; 8];
         word[..tail.len()].copy_from_slice(tail);
