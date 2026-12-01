@@ -50,13 +50,19 @@ type OpfsWorkerHostState =
       slicesJson: string;
       /** Markers as of the last flush: every row they cover is in a segment on disk. */
       persistedSlicesJson: string;
-      /** Segment ids whose bytes are in OPFS. */
-      segmentsOnDisk: Set<string>;
+      /** Engine segment id -> file stem in OPFS, for every segment whose bytes are on disk. */
+      segmentsOnDisk: Map<string, string>;
       /** Head sequence as of the last flush: every event up to it is in a segment on disk. */
       persistedHeadSeq: number;
     };
 
 type ReadyHost = Extract<OpfsWorkerHostState, { status: "ready" }>;
+
+/**
+ * Layout version of `manifest.json`. A replica written in another layout is discarded and
+ * re-synced. Version 2 names segment files uniquely per session (see `writeSegment`).
+ */
+const OPFS_FORMAT = 2;
 
 export interface OpfsWorkerHostOptions {
   /** Auto-flush dirty L0 `SBSEG001` segments to OPFS after this many server batches (default: 40). */
@@ -98,6 +104,8 @@ export class OpfsWorkerHost {
    * clear may still hold markers for slices whose rows are gone, so its reports are ignored.
    */
   private _resetEpoch = 0;
+  /** Prefix of every segment file this host writes, so files of different sessions never share a name. */
+  private readonly _fileNonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   private readonly _getOpfsRoot: () => Promise<OpfsDirectoryHandleLike | null>;
   private _state: OpfsWorkerHostState = { status: "uninitialized" };
   private _initInFlight: Promise<{
@@ -173,8 +181,7 @@ export class OpfsWorkerHost {
           const ready = this.requireReady();
           const meta = JSON.parse(ready.engine.importSegment(req.segmentId, req.level, req.bytes));
           await this.serialized(async () => {
-            await this.writeOpfsSegment(ready, req.segmentId, req.bytes);
-            if (ready.dirs) ready.segmentsOnDisk.add(req.segmentId);
+            await this.writeSegment(ready, req.segmentId, req.bytes);
             await this.persistManifest(ready);
           });
           return { id: req.id, ok: true, result: meta };
@@ -191,8 +198,7 @@ export class OpfsWorkerHost {
           const meta = JSON.parse(metaJson) as { id: string };
           const bytes = ready.engine.exportSegment(meta.id);
           await this.serialized(async () => {
-            await this.writeOpfsSegment(ready, meta.id, bytes);
-            if (ready.dirs) ready.segmentsOnDisk.add(meta.id);
+            await this.writeSegment(ready, meta.id, bytes);
             await this.persistManifest(ready);
           });
           return { id: req.id, ok: true, result: meta };
@@ -264,22 +270,12 @@ export class OpfsWorkerHost {
             ready.persistedHeadSeq = 0;
             ready.segmentsOnDisk.clear();
             if (!ready.dirs) return;
-            try {
-              await ready.dirs.dbDir.removeEntry("manifest.json");
-            } catch {}
+            await this.wipeConfirmedFiles(ready.dirs);
             if (!req.keepPending) {
               try {
                 await ready.dirs.dbDir.removeEntry("pending.sbw1");
               } catch {}
             }
-            try {
-              await ready.dirs.dbDir.removeEntry("segments", { recursive: true });
-            } catch {}
-            try {
-              ready.dirs.segDir = await ready.dirs.dbDir.getDirectoryHandle("segments", {
-                create: true,
-              });
-            } catch {}
           });
           return { id: req.id, ok: true, result: { resetEpoch } };
         }
@@ -311,13 +307,22 @@ export class OpfsWorkerHost {
     }
 
     const promise = (async () => {
-      const engine = new this._wasm.WasmEngine(schemaJson);
+      let engine = new this._wasm.WasmEngine(schemaJson);
       const dirs = await this.openOpfs(dbName);
       let pendingBytes: Uint8Array | null = null;
       let slicesJson = "[]";
-      const segmentsOnDisk = new Set<string>();
+      const segmentsOnDisk = new Map<string, string>();
       if (dirs) {
-        slicesJson = await this.restoreSegmentsFromOpfs(engine, dirs, segmentsOnDisk);
+        const restored = await this.restoreSegmentsFromOpfs(engine, dirs, segmentsOnDisk);
+        if (restored === null) {
+          // Another layout, or a segment is missing: a partial replica with a cursor would never
+          // be repaired by catch-up, so start empty and let the client bootstrap again.
+          engine = new this._wasm.WasmEngine(schemaJson);
+          segmentsOnDisk.clear();
+          await this.wipeConfirmedFiles(dirs);
+        } else {
+          slicesJson = restored;
+        }
         pendingBytes = await this.readOpfsFile(dirs.dbDir, "pending.sbw1");
       }
       this._state = {
@@ -381,8 +386,7 @@ export class OpfsWorkerHost {
     let wrote = false;
     for (const id of this.segmentIds(ready)) {
       if (ready.segmentsOnDisk.has(id)) continue;
-      await this.writeOpfsSegment(ready, id, ready.engine.exportSegment(id));
-      ready.segmentsOnDisk.add(id);
+      await this.writeSegment(ready, id, ready.engine.exportSegment(id));
       wrote = true;
     }
     return wrote;
@@ -410,11 +414,11 @@ export class OpfsWorkerHost {
     await this.writeMissingSegments(ready);
     await this.persistManifest(ready);
     const live = new Set(this.segmentIds(ready));
-    for (const id of Array.from(ready.segmentsOnDisk)) {
+    for (const [id, stem] of Array.from(ready.segmentsOnDisk)) {
       if (live.has(id)) continue;
       ready.segmentsOnDisk.delete(id);
       try {
-        await ready.dirs.segDir.removeEntry(`${id}.sbseg`);
+        await ready.dirs.segDir.removeEntry(`${stem}.sbseg`);
       } catch {}
     }
   }
@@ -442,42 +446,65 @@ export class OpfsWorkerHost {
     }
   }
 
+  /**
+   * Import the replica saved by an earlier session. Returns its loaded-slice markers,
+   * `"[]"` when there is no replica, or `null` when it cannot be used (other layout, missing file).
+   */
   private async restoreSegmentsFromOpfs(
     engine: RustWasmEngineInstance,
     { dbDir, segDir }: OpfsDirs,
-    segmentsOnDisk: Set<string>,
-  ): Promise<string> {
+    segmentsOnDisk: Map<string, string>,
+  ): Promise<string | null> {
     const manifestBytes = await this.readOpfsFile(dbDir, "manifest.json");
     if (!manifestBytes) return "[]";
-    const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
+    let manifest: {
+      format?: number;
       segments?: Array<{ id: string; level: number }>;
       loadedSlices?: unknown[];
       headSeq?: number;
     };
-    let complete = true;
+    try {
+      manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+    } catch {
+      return null;
+    }
+    if (manifest.format !== OPFS_FORMAT) return null;
     for (const seg of manifest.segments ?? []) {
       const bytes = await this.readOpfsFile(segDir, `${seg.id}.sbseg`);
-      if (bytes) {
-        engine.importSegment(seg.id, seg.level, bytes);
-        segmentsOnDisk.add(seg.id);
-      } else {
-        complete = false;
-      }
+      if (!bytes) return null;
+      // Imported under its file stem, which no segment the engine creates later can be named.
+      engine.importSegment(seg.id, seg.level, bytes);
+      segmentsOnDisk.set(seg.id, seg.id);
     }
-    // The cursor and the "this slice is fully loaded" markers only hold when every segment was read back.
-    if (complete && typeof manifest.headSeq === "number" && manifest.headSeq > Number(engine.headSeq())) {
+    if (typeof manifest.headSeq === "number" && manifest.headSeq > Number(engine.headSeq())) {
       engine.hydrateRows("[]", BigInt(manifest.headSeq));
     }
-    return complete && Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]";
+    return Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]";
   }
 
-  private async writeOpfsSegment(
-    { dirs }: ReadyHost,
-    segmentId: string,
-    bytes: Uint8Array,
-  ): Promise<void> {
-    if (!dirs) return;
-    await this.writeOpfsFile(dirs.segDir, `${segmentId}.sbseg`, bytes);
+  /** Remove the saved confirmed state (manifest and segments); the offline queue file is kept. */
+  private async wipeConfirmedFiles(dirs: OpfsDirs): Promise<void> {
+    try {
+      await dirs.dbDir.removeEntry("manifest.json");
+    } catch {}
+    try {
+      await dirs.dbDir.removeEntry("segments", { recursive: true });
+    } catch {}
+    try {
+      dirs.segDir = await dirs.dbDir.getDirectoryHandle("segments", { create: true });
+    } catch {}
+  }
+
+  /**
+   * Write one segment under a file name unique to this session. The engine restarts its segment
+   * numbering whenever it is rebuilt from OPFS, so its own ids repeat across sessions: reusing
+   * them as file names would overwrite a file that the saved manifest still refers to.
+   */
+  private async writeSegment(ready: ReadyHost, segmentId: string, bytes: Uint8Array): Promise<void> {
+    if (!ready.dirs) return;
+    const stem = `${this._fileNonce}-${segmentId}`;
+    await this.writeOpfsFile(ready.dirs.segDir, `${stem}.sbseg`, bytes);
+    ready.segmentsOnDisk.set(segmentId, stem);
   }
 
   private async persistManifest({
@@ -485,9 +512,18 @@ export class OpfsWorkerHost {
     dirs,
     persistedSlicesJson,
     persistedHeadSeq,
+    segmentsOnDisk,
   }: ReadyHost): Promise<void> {
     if (!dirs) return;
-    const manifest = JSON.parse(engine.manifestJson()) as Record<string, unknown>;
+    const manifest = JSON.parse(engine.manifestJson()) as Record<string, unknown> & {
+      segments?: Array<{ id: string }>;
+    };
+    // List only segments whose bytes are on disk, under their file stems.
+    manifest.segments = (manifest.segments ?? []).flatMap((seg) => {
+      const stem = segmentsOnDisk.get(seg.id);
+      return stem === undefined ? [] : [{ ...seg, id: stem }];
+    });
+    manifest.format = OPFS_FORMAT;
     manifest.loadedSlices = JSON.parse(persistedSlicesJson) as unknown[];
     manifest.headSeq = persistedHeadSeq;
     const bytes = new TextEncoder().encode(JSON.stringify(manifest));

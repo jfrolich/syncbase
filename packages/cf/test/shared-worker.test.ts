@@ -363,6 +363,64 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     seeder.dispose();
   });
 
+  test("rows loaded after a restore do not replace what the earlier session saved", async () => {
+    const wasm = await loadSyncbaseWasm();
+    const schema = buildSchemaDescriptor([Card]);
+    const hub = createTestHub();
+    const opfs = createMemoryOpfsRoot();
+
+    const seeder = new SyncedStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
+    await seeder.connect();
+    await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
+    await Bun.sleep(20);
+
+    const open = () => {
+      const host = new SharedSyncbaseHost({
+        loadWasm: () => wasm,
+        opfsOptions: { getOpfsRoot: async () => opfs.root, idleFlushMs: 5 },
+        transport: hub.createTransport(),
+      });
+      const [port, hostPort] = createPortPair();
+      host.attachPort(hostPort);
+      const client = new SharedPortClient({ port, schema, dbName: "restore-then-load" });
+      const store = new SyncedStore({
+        models: [Card],
+        localEngine: client.engine,
+        transport: client.transport,
+        userId: "alice",
+      });
+      const close = async () => {
+        await Bun.sleep(40);
+        store.dispose();
+        host.dispose();
+      };
+      return { client, store, close };
+    };
+
+    // Session 1 saves the bootstrapped card.
+    const first = open();
+    await first.store.connect();
+    const head = first.store.headSeq;
+    await first.close();
+
+    // Session 2 restores it and then loads more rows at the same head, as opening another list does.
+    // The rebuilt engine numbers its segments from 1 again, so the new segment gets the id the
+    // restored one had; it must not take its place, in memory or on disk.
+    const second = open();
+    expect(await second.store.restoreLocal()).toBe(true);
+    const seeded = second.client.engine.get("Card", "seed-1")!;
+    await second.client.engine.hydrateRows([{ key: { model: "Card", id: "later-1" }, row: seeded }], head);
+    expect(second.store.headSeq).toBe(head);
+    await second.close();
+
+    const third = open();
+    expect(await third.store.restoreLocal()).toBe(true);
+    expect(third.store.get(Card, "seed-1")?.title).toBe("Seeded");
+    expect(third.store.get(Card, "later-1")?.title).toBe("Seeded");
+    await third.close();
+    seeder.dispose();
+  });
+
   test("Web-Locks leader election fallback (Android Chrome / mobile Safari) elects 1 leader and fails over seamlessly", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Card]);
