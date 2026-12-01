@@ -3,7 +3,7 @@
 - **Status:** Draft (plan), rewritten 2026-12-01
 - **Date:** 2026-12-01
 - **Target Packages:** `syncbase-core`, `@syncbase/cf`, `@syncbase/node`, new `@syncbase/runtime` (extracted host-neutral core)
-- **Client / Wire Impact:** None (`@syncbase/client` and `syncbase-core` require zero protocol changes)
+- **Client / Wire Impact:** None required. Optional additive `durableSeq` field on `ServerBatch` enables sub-10 ms speculative collaborator relay over slow object-store WALs (section 8.1).
 - **Related:** [RFC 0001](./0001-pluggable-database-backends.md) decides *where rows live* (native Postgres/DynamoDB tables vs. segments). This RFC decides *how the segment engine is hosted and coordinated*. Both share Phase 1 (`commit-pipeline` extraction).
 
 ---
@@ -231,21 +231,33 @@ All four profiles write the exact same `manifest.json` + `manifests/` + `segment
 
 ---
 
-## 8. Throughput, Latency & Cost
+## 8. Throughput, Latency, Cost & Scale Mitigations
 
 - **Throughput is set by batch size, not WAL latency.** There is only one owner per workspace partition, so there is zero CAS contention on deltas. Socket-holding workers coalesce mutations while a WAL write is in flight, and multi-node object-store WAL writes can be pipelined (not serialized on a single mutable head key).
 - **Horizontal scaling:**
-  - Across workspaces: N worker nodes each own ~`1/N` of active workspaces.
+  - Across workspaces: N worker nodes each own ~`1/N` of active workspaces. Idle workspaces consume zero RAM, zero CPU, and zero lease renewals.
   - Within one hot workspace: `PartitionedWorkspaceSequencer` (already in `@syncbase/cf`) splits by sync group, model, or hash — each partition gets its own owner, `lease.json`, and storage prefix. One owner per workspace remains the default; per-sync-group partitioning is opt-in.
 - **Commit / delivery latency:**
-  - Cloudflare DOs (DO SQLite WAL): ~1–3 ms.
-  - Multi-node + Postgres/DynamoDB WAL: ~2–10 ms.
-  - Multi-node + S3 object WAL: tens of ms (AWS documented figures, not measured here).
-  - Multi-node + R2 object WAL: ~220–400 ms per WAL PUT (measured, section 11). The author's UI is still instant via the local optimistic overlay; collaborators see the batch after one WAL PUT.
+  - Cloudflare DOs (DO SQLite WAL): ~1–3 ms durable.
+  - Multi-node + Postgres/DynamoDB WAL: ~2–10 ms durable.
+  - Multi-node + S3 object WAL: tens of ms durable (AWS documented figures, not measured here).
+  - Multi-node + R2 object WAL: ~220–400 ms durable per WAL PUT (measured, section 11), or **~1–5 ms speculative delivery** via the dedicated owner's fast relay (8.1).
 - **Cost (object-store WAL profile):**
   - 1 PUT per batched commit (~$4.50–5 per million on R2/S3; half the cost of two-write head-swap designs, and zero wasted retries).
   - Lease renewals: ~0.1 PUT/s per active workspace (~$1.20/month per continuously active workspace; $0 when idle).
   - Forever delta packs: storage only (~$0.015/GB-month on R2, ~$0.023/GB-month on S3).
+
+### 8.1 Scale Mitigations
+
+1. **Fast collaborator delivery on a dedicated owner (~1–5 ms even over R2):**
+   - **Durable fast path:** use DO SQLite (Cloudflare) or Postgres/DynamoDB `WalStore` (multi-node) for 1–10 ms durable commits and ~100× fewer object-store PUTs across thousands of continuously active workspaces.
+   - **Speculative relay + `durableSeq` (for object-store WALs):** because a dedicated owner serializes the workspace in memory, it can broadcast a committed batch to connected collaborators *immediately* (~1–5 ms) while the epoch WAL PUT runs asynchronously, and emit a `durableSeq` watermark advance once `1..k` WAL PUTs finish. Authors keep pending mutations in their local queue until `durableSeq` covers them; if the owner crashes in that ~250 ms window, collaborators roll back provisional events above `durableSeq` on reconnect and sync from the new owner. (For CRDT fields, `relayPeersImmediately` already does this.)
+2. **S3 prefix distribution:** support optional hash-prefixed keys (`<2-hex-hash>/workspaces/<ws>/...`) via `keyPrefixMode: "hashed" | "plain"` so sudden multi-tenant write bursts never hit S3's per-prefix warm-up ceiling.
+3. **Cold-row write bursts & multi-100 GB workspaces:**
+   - Multi-node owners can plug a local disk/NVMe cache (`SegmentBlockCache`) under `RowSource` (segments and footers are immutable, so caching is trivial and eliminates ~50 ms cold range-read misses).
+   - Above ~100 GB, `manifest.levels` supports per-level manifest pointers (`Record<number, string>`) in addition to a single key so compaction rewrites only the touched level's list.
+4. **High fan-out shard counts (>50 shards on one workspace):** expose a `FanoutBus` interface (defaulting to direct owner→shard HTTP/in-process push, with an optional NATS/Redis pub/sub implementation so owner egress stays O(1) per batch).
+5. **Fast ungraceful failover on multi-node:** `ObjectLeaseCoordinator` accepts an optional `isNodeAlive(ownerUrl)` cluster health hook so detected dead nodes trigger immediate 3-step takeover instead of waiting for lease TTL expiry (TTL remains the fallback for silent partitions; safety still rests strictly on epoch WAL sealing).
 
 ---
 
@@ -300,10 +312,11 @@ Each phase leaves `main` shippable and the hosted Cloudflare examples working.
 
 **Exit:** existing suites and `examples.syncbase.org` run on the v2 layout; offline clients catch up from packs when cheap and re-bootstrap when far behind; compaction stays bounded in RAM on large workspaces.
 
-### Phase 4: Multi-Node Ownership & Epoch-Fenced Object WAL
+### Phase 4: Multi-Node Ownership, Epoch-Fenced Object WAL & Scale Mitigations
 
 - Implement `ObjectLeaseCoordinator` (`lease.json` CAS, renewal, graceful release, rendezvous hashing, HTTP/WS forwarding).
 - Implement `ObjectEpochWalStore` (`wal/e<epoch>/<batch>.sbwal` with `If-None-Match: *`, pipelined uploads with in-order acks, 3-step takeover sealing + multi-epoch crash recovery, orphan sweeper).
+- Wire scale mitigations: optional `speculativeRelay` + `durableSeq` watermark on `WorkspaceSequencer` / `ServerBatch`, optional `keyPrefixMode: "hashed"`, `isNodeAlive` fast failover hook, `SegmentBlockCache` (local disk/memory cache for immutable segment blocks & footers), per-level `levels` manifest map, and `FanoutBus`.
 
 **Exit:** fault-injecting tests (paused zombie owners, simultaneous takeovers, crash at every await point, pipelined writes racing a seal, dropped responses) match the oracle with zero lost acks and zero duplicate sequences.
 
