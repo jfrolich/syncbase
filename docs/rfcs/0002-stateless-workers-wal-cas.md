@@ -114,7 +114,7 @@ interface ManifestStore {
 
 | WalStore | `append` mechanism | Typical commit latency | Extra infrastructure |
 | --- | --- | --- | --- |
-| Object store | `If-None-Match: *` on `wal/<expectedPrevSeq + 1>` | 200–350 ms on R2 (measured, section 10); tens of ms on S3 (documented, not measured) | none |
+| Object store | `If-None-Match: *` on `wal/<expectedPrevSeq + 1>` | 200–400 ms on R2 (measured, section 10); tens of ms on S3 (documented, not measured) | none |
 | DynamoDB | conditional `PutItem` on `(partition, seq)` | 5–15 ms | one table |
 | Postgres | `INSERT` on primary key `(partition, seq)` | 2–10 ms | one table |
 | DO SQLite | plain insert (the DO serializes) | 1–3 ms | Durable Objects |
@@ -172,7 +172,7 @@ Any instance may run these. They are idempotent, and the loser of a CAS simply d
 - **Trim:** in a later `swap`, advance `walRetainedFromSeq`, then delete the WAL objects below it. Manifest first, deletes second.
 - **Compaction:** `compactWorkspaceR2` stops calling `sequencer.commitCompaction`. It merges, uploads, then `swap`s. On conflict it reloads the manifest and retries the swap alone if its inputs are all still listed; otherwise it discards the output.
 - **Triggers:** opportunistically after a commit (`waitUntil`), plus a schedule (Cron Triggers, EventBridge, a CronJob, or a timer in a long-lived process). On DOs, alarms as today.
-- **Limits to design for:** a manifest swap takes 200–350 ms on R2, and GCS documents one write per second per object, so flushes are rate-capped (at most about one per second). Compaction on a 128 MB isolate needs a streaming k-way merge with range reads and multipart upload; today it materializes rows.
+- **Limits to design for:** a manifest swap takes 200–400 ms on R2, and GCS documents one write per second per object, so flushes are rate-capped (at most about one per second). Compaction on a 128 MB isolate needs a streaming k-way merge with range reads and multipart upload; today it materializes rows.
 
 ### 4.6 Reads
 
@@ -198,7 +198,7 @@ Presence, awareness and CRDT coalescing are ephemeral state inside `WorkspaceFan
 
 ## 5. Throughput, latency and cost
 
-- **Commits are serialized per partition by the WAL round trip.** With an R2 WAL that measured at about 3–5 commits per second per partition (section 10); on S3 the documented latencies suggest 10–30, not measured. Each commit is a group of up to hundreds of mutations when a process can batch (`WorkspaceFanout`'s write queue still does this per process).
+- **Commits are serialized per partition by the WAL round trip.** With an R2 WAL that measured at about 3–4 commits per second per partition (section 10); on S3 the documented latencies suggest 10–30, not measured. Each commit is a group of up to hundreds of mutations when a process can batch (`WorkspaceFanout`'s write queue still does this per process).
 - **Contention wastes work, not correctness.** With `k` instances committing to the same partition at once, one wins each round and the others redo their plan. Mitigations, cheapest first:
   1. Group commit inside each process.
   2. Partitions (`PartitionedWorkspaceSequencer` already gives independent logs per model or sync group).
@@ -206,7 +206,7 @@ Presence, awareness and CRDT coalescing are ephemeral state inside `WorkspaceFan
   4. An advisory lease object so other instances forward writes. It is a hint; the slot CAS still decides.
   5. A low-latency `WalStore` (DynamoDB, Postgres), which shrinks the conflict window about tenfold.
   6. For FaaS under sustained contention: an ordered queue per workspace (SQS FIFO group, Cloudflare Queues) with one consumer. Later, optional.
-- **Latency:** the author never waits (optimistic overlay). Collaborators see a change one WAL round trip later: 200–350 ms on R2 (measured), tens of ms on S3 (documented), single-digit ms on DynamoDB/Postgres/DO SQLite. On Cloudflare that gap is the main reason to keep the WAL in DO SQLite when latency matters.
+- **Latency:** the author never waits (optimistic overlay). Collaborators see a change one WAL round trip later: 200–400 ms on R2 (measured), tens of ms on S3 (documented), single-digit ms on DynamoDB/Postgres/DO SQLite. On Cloudflare that gap is the main reason to keep the WAL in DO SQLite when latency matters.
 - **Price:** one PUT per group commit, about $4.50–5 per million on R2/S3. One commit per second, around the clock, is about $12–13 a month per active partition. A failed CAS is billed too. DynamoDB conditional writes cost several times less for small batches (they are billed per KB); Postgres and local disk are close to free per write.
 
 ---
@@ -309,7 +309,7 @@ Host:                      Durable Object | stateless Worker / Lambda | Bun proc
 2. **Dedup shape:** system rows (no wire change, proposed) or a per-client monotonic counter (one row per client, but an additive wire field and stricter client ordering).
 3. **ABA guard default:** retention plus monotonic-age check (no extra request, proposed) or always revalidate (no clock assumption, one conditional GET per commit).
 4. **Package split:** a new `@syncbase/runtime`, or keep the host-neutral core inside `@syncbase/cf` and rename later.
-5. **WAL layout on R2:** per-commit objects (proposed, portable) or a single head object (simpler; section 10 shows R2 does not throttle sequential swaps). Both measured at about 3–5 commits per second.
+5. **WAL layout on R2:** per-commit objects (proposed, portable) or a single head object (simpler; section 10 shows R2 does not throttle sequential swaps). Both measured at about 3–4 commits per second.
 
 ---
 
@@ -327,10 +327,24 @@ A short test, not a benchmark: a temporary Worker (colo AMS/LHR) with an R2 bind
 | Sequential create-if-absent on fresh keys (this RFC's WAL layout) | 40 of 40 succeeded at 4.6 per second; re-creating an existing key failed the precondition |
 | 8, 8 and 20 concurrent create-if-absent on one fresh key | Exactly one winner each time |
 
-Median latency per write was 180–350 ms (minimum about 75 ms, maximum about 650 ms).
+Median latency per write was 180–350 ms in this run (minimum about 75 ms, maximum about 650 ms).
+
+A second run compared regions from the same Worker (colo AMS): one bucket in WEUR and one in ENAM, 90 operations each per row, 20-byte objects unless noted.
+
+| Operation | WEUR p50 / p90 | ENAM p50 / p90 |
+| --- | --- | --- |
+| `get` | 60 / 85 ms | 134 / 170 ms |
+| `head` | 50 / 75 ms | 129 / 150 ms |
+| Unconditional `put`, fresh keys | 316 / 376 ms | 430 / 484 ms |
+| Create-if-absent, fresh keys | 301 / 365 ms | 441 / 555 ms |
+| `If-Match` swap, one key | 402 / 458 ms | 461 / 586 ms |
+| Create-if-absent, 100 KB objects (20 ops) | 314 / 408 ms | 508 / 843 ms |
+| `get`, 100 KB objects (20 ops) | 57 / 84 ms | 161 / 265 ms |
+
+The European bucket is the near one (reads are about 75 ms faster than ENAM, one transatlantic round trip), so distance does not explain the write latency. A write costs about 250 ms more than a read in the same region, and a 100 KB object is no slower than a 20-byte one. The cost is R2's write path.
 
 Conclusions:
 
 - R2's documented "1 per second" same-key limit applies to overlapping unconditional writes. Conditional writes, sequential or contended, were not throttled.
 - R2 conditional writes are correct under contention through the Workers binding: one winner, clean failures for the rest.
-- R2 write latency, not a rate limit, is what bounds an R2-hosted WAL: about 3–5 commits per second per partition, and collaborators see changes 200–350 ms later.
+- R2 write latency, not a rate limit, is what bounds an R2-hosted WAL: about 3–4 commits per second per partition, and collaborators see changes 200–400 ms later.
