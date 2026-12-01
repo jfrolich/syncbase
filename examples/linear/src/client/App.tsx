@@ -725,12 +725,15 @@ const IssueRow = memo(function IssueRow({
         width={200}
       />
       <span {...stylex.props(s.rowTitle)}>{issue.title}</span>
-      <span {...stylex.props(s.rowMeta)}>
+      <span {...stylex.props(s.rowLabels)}>
+        <span {...stylex.props(s.rowLabelsAnchor)} />
         {(issue.labels ?? []).slice(0, 2).map((label) => (
-          <Chip key={label} dot={labelTint(label)} xstyle={s.hideOnMobile}>
+          <Chip key={label} dot={labelTint(label)}>
             {label}
           </Chip>
         ))}
+      </span>
+      <span {...stylex.props(s.rowMeta)}>
         {issue.estimate > 0 && <span {...stylex.props(s.estimate)}>{issue.estimate}</span>}
         {assignee ? (
           <Avatar name={assignee.name} tint={assignee.color} size={20} />
@@ -1243,6 +1246,8 @@ function CommandPalette({
 /* ────────────────────────────── Styles ───────────────────────────── */
 
 const MOBILE = "@media (max-width: 760px)";
+/** Below this width an open issue covers the list instead of squeezing it into a sliver. */
+const COMPACT = "@media (max-width: 1080px)";
 
 const dyn = stylex.create({
   fg: (c: string) => ({ color: c }),
@@ -1342,7 +1347,7 @@ const s = stylex.create({
     minHeight: 0,
   },
   stageWithDetail: {
-    gridTemplateColumns: { default: "minmax(0, 1fr) minmax(400px, 42%)", [MOBILE]: "minmax(0, 1fr)" },
+    gridTemplateColumns: { default: "minmax(0, 1fr) minmax(400px, 42%)", [COMPACT]: "minmax(0, 1fr)" },
   },
   listScroll: { height: "100%", paddingBottom: 24 },
 
@@ -1393,7 +1398,9 @@ const s = stylex.create({
   },
   rowTitle: {
     flexGrow: 1,
-    minWidth: 0,
+    // The title gives up width first, down to a readable minimum; after that the label chips go.
+    flexShrink: 1000,
+    minWidth: 120,
     marginLeft: 4,
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -1401,7 +1408,22 @@ const s = stylex.create({
     color: color.text,
     fontWeight: 500,
   },
-  rowMeta: { display: "flex", alignItems: "center", gap: 8, flexShrink: 0, marginLeft: 12 },
+  rowMeta: { display: "flex", alignItems: "center", gap: 8, flexShrink: 0, marginLeft: 8 },
+  // One line of chips, clipped: a chip that does not fit wraps to a second line and is hidden whole.
+  // The zero-width first child makes that true for the first chip as well.
+  rowLabels: {
+    display: { default: "flex", [MOBILE]: "none" },
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    columnGap: 8,
+    rowGap: 20,
+    height: 20,
+    overflow: "hidden",
+    flexShrink: 1,
+    minWidth: 0,
+    marginLeft: 12,
+  },
+  rowLabelsAnchor: { width: 0, height: 20 },
   estimate: {
     display: "inline-flex",
     alignItems: "center",
@@ -1490,9 +1512,9 @@ const s = stylex.create({
     borderLeftStyle: "solid",
     borderLeftColor: color.border,
     backgroundColor: color.panel,
-    position: { default: "relative", [MOBILE]: "absolute" },
-    inset: { default: null, [MOBILE]: 0 },
-    zIndex: { default: null, [MOBILE]: 5 },
+    position: { default: "relative", [COMPACT]: "absolute" },
+    inset: { default: null, [COMPACT]: 0 },
+    zIndex: { default: null, [COMPACT]: 5 },
   },
   detailHeader: {
     display: "flex",

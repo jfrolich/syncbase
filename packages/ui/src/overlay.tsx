@@ -522,6 +522,8 @@ const styles = stylex.create({
   selectIconOnly: {
     width: 26,
     height: 26,
+    // A fixed-size control: if a cramped flex row shrank it, its centred icon would drift out of its column.
+    flexShrink: 0,
     paddingInline: 0,
     justifyContent: "center",
   },
