@@ -155,7 +155,6 @@ async function startCluster(walMode: ClusterWalMode, overrides: Partial<ClusterS
         authenticate,
         walMode,
         manifestFormat: "v2",
-        hydrationMode: "read-through",
         flushThresholdEvents: 1_000_000,
         flushThresholdBytes: 0,
         bundleFlushIntervalMs: 25,
@@ -471,7 +470,6 @@ for (const walMode of ["follower", "epoch"] as const) {
       const woke = c.ownerOf(ws)!;
       expect(woke).toBeDefined();
       expect((await c.ownership(ws)).epoch).toBe(before.epoch + 1);
-      expect(woke.sequencer(ws)!.hydrationMode).toBe("read-through");
       expect(woke.sequencer(ws)!.loadedRowCount).toBe(0); // nothing hydrated on wake
       // Just behind the last consolidation: the small pack is cheaper than a bootstrap.
       expect(recent.rebootstrapRequired).toBe(false);

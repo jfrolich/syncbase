@@ -351,10 +351,12 @@ describe("Layer 6: Cross-implementation Rust/WASM vs TypeScript differential par
           if (metaWasm && metaJson) {
             const objWasm = await r2Wasm.get(seqWasm.segmentR2Key(metaWasm.id));
             const objJson = await r2Json.get(seqJson.segmentR2Key(metaJson.id));
-            const rowsWasm = wasmCodec.readRows(new Uint8Array(await objWasm!.arrayBuffer()));
+            const rowsWasm = wasmCodec
+              .readRows(new Uint8Array(await objWasm!.arrayBuffer()))
+              .filter((r) => !r.key.model.startsWith("__sb_"));
             const rowsJson = JsonFallbackSegmentCodec.readRows(
               new Uint8Array(await objJson!.arrayBuffer()),
-            );
+            ).filter((r) => !r.key.model.startsWith("__sb_"));
             expect(normalizeRows(rowsWasm)).toEqual(normalizeRows(rowsJson));
             // Verify live rows also agree
             expect(rowsWasm.filter((r) => !isRowDeleted(r.row)).length).toBe(

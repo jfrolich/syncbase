@@ -142,7 +142,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       flushThresholdEvents: 100,
     });
     await restarted.ensureInitialized();
-    expect(restarted.getAuthoritativeRow("Issue", "i1")).toBeNull();
+    expect(await restarted.getAuthoritativeRow("Issue", "i1")).toBeNull();
 
     // EdgeSegmentReader must NOT return the deleted+patched row
     const edge = new EdgeSegmentReader(r2);

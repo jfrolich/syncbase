@@ -10,6 +10,7 @@ import {
   type R2BucketLike,
   type SegmentMeta,
   WorkspaceSequencer,
+  isSystemModel,
   cmpRowKeys,
   compactLeveled,
   compactWorkspaceR2,
@@ -238,14 +239,14 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
       schema,
       codec,
       force: true,
-      options: { tombstoneWatermark: headSeq, levelSizeMultiplier: 2 },
+      options: { tombstoneWatermark: headSeq, maxSegmentBytes: 64, levelSizeMultiplier: 2 },
     }))!;
     expect(toL1.status).toBe("compacted");
     expect(toL1.targetLevel).toBe(1);
     expect(toL1.prunedTombstones).toBe(1);
     const l1Rows = (await Promise.all(toL1.outputs.map((s) => segmentRows(store, s)))).flat();
     expect(l1Rows.filter((r) => isRowDeleted(r.row)).map((r) => r.key.id).sort()).toEqual(["doomed"]);
-    expect(l1Rows.map((r) => r.key.id)).toEqual(["doomed"]);
+    expect(l1Rows.filter((r) => !isSystemModel(r.key.model)).map((r) => r.key.id)).toEqual(["doomed"]);
     expect(toL1.manifest.tombstoneWatermark).toBe(headSeq);
     expect(new Map(await bootstrapTitles(store)).has("doomed")).toBe(false);
     expect((await resolved(store)).segments.byLevel.get(2)!.map((s) => s.id)).toEqual(["seg-l2-old", "seg-l2-zebra"]);
@@ -266,9 +267,11 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(toL2.inputs.map((s) => s.id).sort()).toEqual([toL1.outputs[0]!.id, "seg-l2-old"].sort());
     expect(toL2.prunedTombstones).toBe(1);
     const final = await resolved(store);
-    expect(final.segments.byLevel.has(1)).toBe(false);
+    expect((final.segments.byLevel.get(1) ?? []).filter((s) => !isSystemModel(s.minKey!.model))).toEqual([]);
     expect(final.segments.byLevel.get(2)!.some((s) => s.id === "seg-l2-zebra")).toBe(true);
-    const allRows = (await Promise.all(final.segments.all.map((s) => segmentRows(store, s)))).flat();
+    const allRows = (await Promise.all(final.segments.all.map((s) => segmentRows(store, s))))
+      .flat()
+      .filter((r) => !isSystemModel(r.key.model));
     expect(allRows.map((r) => r.key.id).sort()).toEqual(["keeper", "zebra"]);
     expect(allRows.some((r) => isRowDeleted(r.row))).toBe(false);
     expectLeveled(final.segments.byLevel, 64);
@@ -410,7 +413,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const wasmCodec = createWasmSegmentCodec(await loadSyncbaseWasm(), { blockSize: 512 });
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
-    const make = () => v2Sequencer(store, sql, { segmentCodec: wasmCodec, hydrationMode: "read-through" });
+    const make = () => v2Sequencer(store, sql, { segmentCodec: wasmCodec });
     const writer = make();
     for (let round = 0; round < 4; round++) {
       await writer.commitBatch(entry(uniqueTag("w"), Array.from({ length: 40 }, (_, i) => put(`i-${round}-${pad(i)}`, { title: `r${round} ${i}`, votes: i }, ["team:a"]))));
@@ -434,7 +437,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const res = await owner.commitBatch(entry(uniqueTag("w"), [patch("i-2-0007", { votes: 77 })]));
     expect(res.rejected).toEqual([]);
     expect(owner.manifest.segments.map((s) => s.id).sort()).toEqual(layout.segments.all.map((s) => s.id).sort());
-    const row = await owner.loadAuthoritativeRow("Issue", "i-2-0007");
+    const row = await owner.getAuthoritativeRow("Issue", "i-2-0007");
     expect(row!.fields.title).toMatchObject({ value: "r2 7" });
     expect(row!.fields.votes).toMatchObject({ value: 77 });
 
@@ -442,10 +445,10 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const source = owner.rowSource!;
     const levels = layout.segments.byLevel.size;
     const beforeLookups = source.stats.segmentLookups;
-    expect(await owner.loadAuthoritativeRow("Issue", "i-0-0031")).not.toBeNull();
+    expect(await owner.getAuthoritativeRow("Issue", "i-0-0031")).not.toBeNull();
     expect(source.stats.segmentLookups - beforeLookups).toBeLessThanOrEqual(layout.root.l0.length + levels);
     expect(source.stats.segmentLookups - beforeLookups).toBeGreaterThan(0);
-    expect(await owner.loadAuthoritativeRow("Issue", "nope")).toBeNull();
+    expect(await owner.getAuthoritativeRow("Issue", "nope")).toBeNull();
     // Idempotency survived the merges (`__sb_dedup` rows moved down with the data).
     const replay = await owner.commitBatch({ userId: "alice", syncGroups: ["team:a"], mutations: [{ localSeq: 1, clientEventId: res.events[0]!.clientEventId!, op: patch("i-2-0007", { votes: 1 }) }] });
     expect(replay.events).toEqual([]);
@@ -539,7 +542,9 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
       if (round === 0) await v1.compactLeveled({ force: true });
     }
     const before = await resolved(store);
-    expect(before.segments.byLevel.get(1)!.length).toBe(1);
+    const l1Before = before.segments.byLevel.get(1)!;
+    // One user-row L1 segment plus one dedup-only L1 segment.
+    expect(l1Before.filter((s) => !isSystemModel(s.minKey!.model))).toHaveLength(1);
     expect(before.root.l0).toHaveLength(2);
 
     // v2 renames the model: key ranges of the old segments say nothing about the new keys.
@@ -551,7 +556,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     // Below the fan-in and not forced: the outdated segments alone make it due.
     const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [renamed] }))!;
     expect(step.status).toBe("compacted");
-    expect(step.inputs).toHaveLength(3);
+    expect(step.inputs).toHaveLength(l1Before.length + 2);
     const after = await resolved(store);
     expect(after.root.schemaVersion).toBe(2);
     expect(after.root.l0).toEqual([]);
@@ -565,7 +570,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
   test("compaction expires dedup rows, and the legacy compactor still works against a v2 sequencer", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
-    const seq = v2Sequencer(store, sql, { dedupRows: true });
+    const seq = v2Sequencer(store, sql);
     await seq.commitBatch(entry("dedup-a", [put("i-1", { title: "one", votes: 1 }, ["team:a"])]));
     await seq.flushL0ToR2();
     await seq.commitBatch(entry("dedup-b", [put("i-2", { title: "two", votes: 2 }, ["team:a"])]));

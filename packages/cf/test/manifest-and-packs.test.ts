@@ -283,9 +283,9 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     await restarted.ensureInitialized();
     expect(restarted.manifest.segments.map((s) => s.id).sort()).toEqual(v2.manifest.segments.map((s) => s.id).sort());
     expect(restarted.manifest.flushedSeq).toBe(root.flushedSeq);
-    // Eager hydration read every segment the root lists, levels included.
-    expect(restarted.getAuthoritativeRow("Issue", "i-1-0003")!.fields.title).toMatchObject({ value: "r1 3" });
-    expect(restarted.getAuthoritativeRow("Issue", "i-v2")!.fields.title).toMatchObject({ value: "written by v2" });
+    // Cold read-through resolves every segment the root lists, levels included.
+    expect((await restarted.getAuthoritativeRow("Issue", "i-1-0003"))!.fields.title).toMatchObject({ value: "r1 3" });
+    expect((await restarted.getAuthoritativeRow("Issue", "i-v2"))!.fields.title).toMatchObject({ value: "written by v2" });
     const dup = await restarted.commitBatch(entry(uniqueTag("v2"), [patch("i-v2", { votes: 3 })]));
     expect(dup.events).toHaveLength(1);
   });

@@ -43,6 +43,7 @@ import {
   workspaceStoragePrefix,
   wrapR2Bucket,
 } from "./object-store.ts";
+import { isDedupOnlySegment, isSystemModel } from "./row-source.ts";
 import type { CommitBatchEntry, WorkspaceSequencer } from "./sequencer.ts";
 import {
   aggregateSegmentsDeclarative,
@@ -194,8 +195,6 @@ export interface PartitionSequencerTarget {
     model?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
   getAuthoritativeRow?(model: string, id: string): RowState | null | Promise<RowState | null>;
-  /** Like `getAuthoritativeRow`, loading a cold row first (read-through sequencers). */
-  loadAuthoritativeRow?(model: string, id: string): Promise<RowState | null>;
   /** Optional Lamport clock floor bump so cross-shard moves get destSeq > srcDeleteSeq. */
   ensureSeqFloor?(minSeq: number): void | Promise<void>;
   /** Optional current manifest snapshot (used to read source headSeq before move). */
@@ -437,9 +436,7 @@ export class PartitionedWorkspaceSequencer {
     const dest = this.getPartition(params.toPartition);
 
     let row: RowState | null = null;
-    if (source.loadAuthoritativeRow) {
-      row = await source.loadAuthoritativeRow(params.model, params.id);
-    } else if (source.getAuthoritativeRow) {
+    if (source.getAuthoritativeRow) {
       row = await source.getAuthoritativeRow(params.model, params.id);
     } else {
       const hot = await source.readHotRows(params.syncGroups, params.model);
@@ -860,6 +857,7 @@ export class PartitionedEdgeSegmentReader {
           );
           const prefix = this.partitionPrefix(workspaceId, pid);
           for (const seg of ordered) {
+            if (isDedupOnlySegment(seg)) continue;
             if (
               partMerged.size === 0 &&
               seg.syncGroups.length > 0 &&
@@ -911,6 +909,7 @@ export class PartitionedEdgeSegmentReader {
     const rows = Array.from(merged.values()).filter(
       (r) =>
         !isRowDeleted(r.row) &&
+        !isSystemModel(r.key.model) &&
         (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
     );
     return { rows, headSeq: maxHeadSeq, partitionSeqs };
@@ -950,6 +949,7 @@ export class PartitionedEdgeSegmentReader {
           );
           const prefix = this.partitionPrefix(params.workspaceId, pid);
           for (const seg of ordered) {
+            if (isDedupOnlySegment(seg)) continue;
             const r2Key = `${prefix}/segments/${seg.id}.sbseg`;
             let found: Array<{ key: RowKey; row: RowState }>;
             if (isRangeReadableCodec(codec)) {
@@ -1016,7 +1016,9 @@ export class PartitionedEdgeSegmentReader {
       merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter((r) => !isRowDeleted(r.row));
+    const rows = Array.from(merged.values()).filter(
+      (r) => !isRowDeleted(r.row) && !isSystemModel(r.key.model),
+    );
     return { rows, firstSeq: maxHeadSeq, partitionSeqs };
   }
 }

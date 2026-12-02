@@ -76,20 +76,12 @@ import {
   packObjectKey,
   visibleSegmentBytes,
 } from "./pack.ts";
-import { RowSource, decodeDedupRow, encodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import { RowSource, encodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
 import {
   type SyncbaseServerWasmModule,
   createWasmSegmentCodec,
   loadDefaultWasmModule,
 } from "./wasm-codec.ts";
-
-/**
- * How a sequencer gets flushed rows back into memory after a wake:
- * - `"eager"`: download and hydrate every segment in `restoreFromStorage()`.
- * - `"read-through"`: restore only manifest + hot WAL + dedup, and load the
- *   rows a commit touches on demand through a `RowSource`.
- */
-export type HydrationMode = "eager" | "read-through";
 
 export { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
 
@@ -228,28 +220,13 @@ export interface WorkspaceSequencerOptions {
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
   /** Optional structured observability sink for commit latency, flushes, and rejections. */
   onMetric?: (event: SyncbaseMetricEvent) => void;
-  /**
-   * `"eager"` (default) hydrates every segment on wake. `"read-through"`
-   * (RFC 0002 Phase 2) loads only the rows commits touch, so wake time and
-   * memory no longer grow with workspace size. In read-through mode
-   * `getAuthoritativeRow` only sees rows already loaded: use
-   * `loadAuthoritativeRow` for a row that may still be cold.
-   */
-  hydrationMode?: HydrationMode;
-  /**
-   * Write committed client event ids as `__sb_dedup` system rows into each L0
-   * segment and trim them from `sb_dedup` (default: on in read-through mode,
-   * off in eager mode). System rows never reach clients.
-   */
-  dedupRows?: boolean;
-  /** Read-through: cache for immutable segment footers and data blocks. */
+  /** Cache for immutable segment footers and data blocks. */
   blockCache?: SegmentBlockCache;
-  /** Read-through: rows kept in the `RowSource` LRU (default 2 000). */
+  /** Rows kept in the `RowSource` LRU (default 2 000). */
   rowCacheSize?: number;
   /**
-   * Read-through: once more than this many rows are loaded, flushed rows are
-   * evicted from memory after an L0 flush (default 20 000; needs an engine
-   * with `evictRows`).
+   * Once more than this many rows are loaded, flushed rows are evicted from
+   * memory after an L0 flush (default 20 000; needs an engine with `evictRows`).
    */
   maxLoadedRows?: number;
   /**
@@ -337,8 +314,6 @@ export class WorkspaceSequencer {
   private _engine: LocalEngineAdapter;
   private _engineBackend: "wasm" | "memory";
 
-  private readonly _hydrationMode: HydrationMode;
-  private readonly _dedupRows: boolean;
   private readonly _blockCache?: SegmentBlockCache;
   private readonly _rowCacheSize: number;
   private readonly _maxLoadedRows: number;
@@ -360,9 +335,9 @@ export class WorkspaceSequencer {
   private _commitLock: Promise<void> = Promise.resolve();
   private _watermarkQueued = false;
   private _busTail: Promise<unknown> = Promise.resolve();
-  /** Read-through only: point lookups into segments plus cold `__sb_dedup` checks. */
+  /** Point lookups into segments plus cold `__sb_dedup` checks. */
   private _rowSource?: RowSource;
-  /** Read-through only: keys whose segment state is merged into the engine. */
+  /** Keys whose segment state is merged into the engine. */
   private readonly _loadedKeys = new Set<string>();
   private _commitsInFlight = 0;
   private readonly _commitCtx: CommitPipelineContext;
@@ -453,10 +428,6 @@ export class WorkspaceSequencer {
     this._maxMutationsPerBatch = options.maxMutationsPerBatch ?? 500;
     this._rateLimitPerSec = options.rateLimitPerSec ?? 0;
     this._onMetric = options.onMetric;
-    this._hydrationMode = options.hydrationMode ?? "eager";
-    // Without DO SQLite, `__sb_dedup` segment rows are the only dedup record that outlives a consolidation.
-    this._dedupRows =
-      options.dedupRows ?? (this._hydrationMode === "read-through" || options.walStore !== undefined);
     this._blockCache = options.blockCache;
     this._rowCacheSize = options.rowCacheSize ?? 2_000;
     this._maxLoadedRows = options.maxLoadedRows ?? 20_000;
@@ -511,7 +482,7 @@ export class WorkspaceSequencer {
         hasClientEventIds: (ids) => {
           if (ids.every((id) => this._dedup.has(id))) return true;
           // Ids trimmed from the hot map live on as `__sb_dedup` segment rows.
-          if (!this._rowSource || !this._dedupRows) return false;
+          if (!this._rowSource) return false;
           return this._rowSource.hasClientEventIds(ids);
         },
         applyEvent: async (ev) => {
@@ -539,17 +510,12 @@ export class WorkspaceSequencer {
     };
   }
 
-  /** Hydration mode in effect (`"eager"` unless `hydrationMode: "read-through"` was set). */
-  get hydrationMode(): HydrationMode {
-    return this._hydrationMode;
-  }
-
-  /** Read-through row source (undefined in eager mode or before initialization). */
+  /** Row source for lazy segment reads (undefined before initialization). */
   get rowSource(): RowSource | undefined {
     return this._rowSource;
   }
 
-  /** Rows currently merged into the in-memory engine from segments (read-through mode). */
+  /** Rows currently merged into the in-memory engine from segments. */
   get loadedRowCount(): number {
     return this._loadedKeys.size;
   }
@@ -659,23 +625,21 @@ export class WorkspaceSequencer {
       }
     }
 
-    if (this._hydrationMode === "read-through") {
-      this._rowSource = new RowSource({
-        store: this._r2,
-        codec: this._codec,
-        segments: () => this._manifest.segments,
-        segmentKey: (id) => this.segmentR2Key(id),
-        blockCache: this._blockCache,
-        maxCachedRows: this._rowCacheSize,
-        schemaVersion: this.schemaVersion,
-        // v2: a compaction outside this process may have replaced the segment list.
-        ...(this._manifestFormat === "v2" ? { onSegmentMissing: () => this.refreshManifest() } : {}),
-        migrateRows: (rows, fromVersion) =>
-          this.migrations.canMigrate(fromVersion, this.schemaVersion)
-            ? this.migrations.migrateRows(rows, fromVersion, this.schemaVersion)
-            : rows,
-      });
-    }
+    this._rowSource = new RowSource({
+      store: this._r2,
+      codec: this._codec,
+      segments: () => this._manifest.segments,
+      segmentKey: (id) => this.segmentR2Key(id),
+      blockCache: this._blockCache,
+      maxCachedRows: this._rowCacheSize,
+      schemaVersion: this.schemaVersion,
+      // v2: a compaction outside this process may have replaced the segment list.
+      ...(this._manifestFormat === "v2" ? { onSegmentMissing: () => this.refreshManifest() } : {}),
+      migrateRows: (rows, fromVersion) =>
+        this.migrations.canMigrate(fromVersion, this.schemaVersion)
+          ? this.migrations.migrateRows(rows, fromVersion, this.schemaVersion)
+          : rows,
+    });
 
     if (this._sql && this._walStore) {
       this._sql.exec(`
@@ -696,11 +660,9 @@ export class WorkspaceSequencer {
       // v2: the segment list comes from the object store, before anything reads it.
       if (this._manifestFormat === "v2") await this.restoreRootFromStore(mRows[0] !== undefined);
 
-      await this.hydrateAllSegments();
-
       for (const d of this._walStore.readDedup()) {
         this._dedup.set(d.clientEventId, d.seq);
-        this._rowSource?.recordDedup(d.clientEventId, d.seq);
+        this._rowSource.recordDedup(d.clientEventId, d.seq);
       }
 
       for (const ev of this._walStore.readEvents()) {
@@ -709,7 +671,7 @@ export class WorkspaceSequencer {
       }
       if (this._flushThresholdBytes > 0) this._walBytes = this.sumWalBytes();
       if (this._wal.length > 0) {
-        // Read-through: the WAL folds over the segment state of just the rows it touches.
+        // The WAL folds over the segment state of just the rows it touches.
         const touched: RowKey[] = [];
         for (const compound of this._dirtyKeys) {
           const [model, id] = compound.split("\x1f") as [string, string];
@@ -725,42 +687,7 @@ export class WorkspaceSequencer {
     } else if (this._manifestFormat === "v2") {
       await this.restoreRootFromStore(false);
       if (this._extWal) {
-        await this.hydrateAllSegments();
         await this.recoverExternalWal(this._extWal);
-      }
-    }
-  }
-
-  /**
-   * Eager mode: hydrate flushed segments into the in-memory view before the
-   * hot WAL is replayed, so semantic commands and `beforeWrite` hooks see full
-   * state after a wake. Read-through mode loads rows on demand instead
-   * (`ensureRowsLoaded`).
-   */
-  private async hydrateAllSegments(): Promise<void> {
-    if (this._rowSource || this._manifest.segments.length === 0) return;
-    const ordered = [...this._manifest.segments].sort(
-      (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
-    );
-    for (const seg of ordered) {
-      const obj = await this._r2.get(this.segmentR2Key(seg.id));
-      if (!obj) continue;
-      const bytes = new Uint8Array(await obj.arrayBuffer());
-      let rows = this._codec.readRows(bytes);
-      // `__sb_dedup` rows restore the dedup map and never enter the engine.
-      if (rows.some((r) => isSystemModel(r.key.model))) {
-        for (const item of rows) {
-          const dedup = decodeDedupRow(item);
-          if (dedup) this._dedup.set(dedup.clientEventId, dedup.seq);
-        }
-        rows = rows.filter((r) => !isSystemModel(r.key.model));
-      }
-      const segVer = seg.schemaVersion ?? 1;
-      if (segVer < this.schemaVersion && this.migrations.canMigrate(segVer, this.schemaVersion)) {
-        rows = this.migrations.migrateRows(rows, segVer, this.schemaVersion);
-      }
-      if (rows.length > 0) {
-        await this._engine.hydrateRows(rows, seg.maxSeq);
       }
     }
   }
@@ -899,7 +826,7 @@ export class WorkspaceSequencer {
       if (this._sql && this._walStore) {
         const wal = this._walStore;
         wal.transaction(() => {
-          wal.deleteUpTo(root.flushedSeq, { trimDedup: this._dedupRows });
+          wal.deleteUpTo(root.flushedSeq, { trimDedup: true });
           this.persistManifestToSql();
         });
       }
@@ -1107,18 +1034,22 @@ export class WorkspaceSequencer {
     await this.ensureInitialized();
     if (this._extWal) return this.commitToExternalWal(this._extWal, entries, startMs);
 
-    this._commitsInFlight++;
+    const unlock = await this.lockCommits();
     let plan: Awaited<ReturnType<typeof planCommit>>;
     try {
-      plan = await planCommit(this._commitCtx, entries);
+      this._commitsInFlight++;
+      try {
+        plan = await planCommit(this._commitCtx, entries);
+      } finally {
+        this._commitsInFlight--;
+      }
+      if (plan.events.length > 0 && this._sql) {
+        this.persistBatchToSql(plan.events);
+      }
     } finally {
-      this._commitsInFlight--;
+      unlock();
     }
     const { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq } = plan;
-
-    if (committed.length > 0 && this._sql) {
-      this.persistBatchToSql(committed);
-    }
 
     // Flush hot WAL into an immutable R2 L0 segment when threshold reached.
     if (this.shouldFlush()) {
@@ -1482,9 +1413,11 @@ export class WorkspaceSequencer {
 
   /** Await any in-flight background L0 flush and queued background fan-out broadcasts. */
   async waitForBackgroundWork(): Promise<void> {
+    await this._commitLock;
     while (this._flush.status === "flushing" || this._compaction) {
       if (this._flush.status === "flushing") await this._flush.promise.catch(() => null);
       if (this._compaction) await this._compaction;
+      await this._commitLock;
     }
     await this._fanoutQueue;
     if (this._extWal) {
@@ -1656,10 +1589,8 @@ export class WorkspaceSequencer {
     // Client event ids this flush covers, written as `__sb_dedup` rows so they
     // outlive the WAL trim. `createdAt` is the consolidation time.
     const dedupSnapshot: Array<[string, number]> = [];
-    if (this._dedupRows) {
-      for (const [cid, seq] of this._dedup) {
-        if (seq <= flushUpToSeq) dedupSnapshot.push([cid, seq]);
-      }
+    for (const [cid, seq] of this._dedup) {
+      if (seq <= flushUpToSeq) dedupSnapshot.push([cid, seq]);
     }
 
     const rows: Array<{ key: RowKey; row: RowState }> = [];
@@ -1767,9 +1698,7 @@ export class WorkspaceSequencer {
       const sql = this._sql;
       const commitSql = () => {
         sql.exec("DELETE FROM sb_wal WHERE seq <= ?", flushUpToSeq);
-        if (this._dedupRows) {
-          sql.exec("DELETE FROM sb_dedup WHERE seq <= ?", flushUpToSeq);
-        }
+        sql.exec("DELETE FROM sb_dedup WHERE seq <= ?", flushUpToSeq);
         this.persistManifestToSql();
       };
       if (sql.transactionSync) {
@@ -1793,8 +1722,8 @@ export class WorkspaceSequencer {
         });
       }
     }
-    if (this._dedupRows && this._rowSource) {
-      // The segment answers for these ids from here on (eager mode keeps them in memory).
+    if (this._rowSource) {
+      // The segment answers for these ids from here on.
       for (const [cid, seq] of dedupSnapshot) {
         if (this._dedup.get(cid) === seq) this._dedup.delete(cid);
       }
@@ -1904,7 +1833,7 @@ export class WorkspaceSequencer {
       );
     }
     this._manifest.generation += 1;
-    this._rowSource?.pruneSegments();
+    this._rowSource?.invalidate();
 
     this.persistManifestToSql();
     await this.publishManifestToR2();
@@ -2042,17 +1971,8 @@ export class WorkspaceSequencer {
     return out;
   }
 
-  /**
-   * Look up one authoritative row directly (used by partition migration handoffs).
-   * In read-through mode this only sees rows already loaded into memory; use
-   * `loadAuthoritativeRow` for a row that may still be cold.
-   */
-  getAuthoritativeRow(model: string, id: string): RowState | null {
-    return this._engine.get(model, id);
-  }
-
-  /** Like `getAuthoritativeRow`, loading the row from segments first when it is cold. */
-  async loadAuthoritativeRow(model: string, id: string): Promise<RowState | null> {
+  /** Look up one authoritative row, loading it from segments first when it is cold. */
+  async getAuthoritativeRow(model: string, id: string): Promise<RowState | null> {
     await this.ensureInitialized();
     await this.ensureRowsLoaded([{ model, id }]);
     return this._engine.get(model, id);

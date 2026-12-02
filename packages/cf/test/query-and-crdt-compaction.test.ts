@@ -299,7 +299,9 @@ describe("Server-side /sync/query (range, composite prefix, full-text) & Rust WA
 
     const segObj = await r2.get(`workspaces/ws-crdt-compact/segments/${compacted!.id}.sbseg`);
     expect(segObj).not.toBeNull();
-    const rows = codec.readRows(new Uint8Array(await segObj!.arrayBuffer()));
+    const rows = codec
+      .readRows(new Uint8Array(await segObj!.arrayBuffer()))
+      .filter((r) => !r.key.model.startsWith("__sb_"));
     expect(rows).toHaveLength(1);
     const row = rows[0]!.row;
 

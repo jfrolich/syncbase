@@ -129,10 +129,13 @@ export interface SegmentMeta {
   syncGroups: string[];
   /** Schema version that produced this segment (defaults to 1 for legacy segments). */
   schemaVersion?: number;
-  /** Smallest row key in the segment (absent on segments written before key bounds were recorded). */
+  /** Smallest row key in the segment (user rows when present; system rows on dedup-only segments). */
   minKey?: RowKey;
   /** Largest row key in the segment. */
   maxKey?: RowKey;
+  /** Key bounds of `__sb_dedup` rows in this segment when mixed with user rows (L0). */
+  dedupMinKey?: RowKey;
+  dedupMaxKey?: RowKey;
 }
 
 export interface WorkspaceManifest {

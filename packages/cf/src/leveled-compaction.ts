@@ -54,7 +54,7 @@ import {
 } from "./manifest-v2.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
 import { approxBytes } from "./pack.ts";
-import { decodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds } from "./row-source.ts";
 import { SegmentObjectMissingError, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
 
 export const DEFAULT_MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
@@ -136,23 +136,43 @@ interface Job {
   full: boolean;
 }
 
-function unionRange(segments: SegmentMeta[]): SegmentMeta | null {
-  let min: RowKey | undefined;
-  let max: RowKey | undefined;
-  for (const seg of segments) {
-    if (!seg.minKey || !seg.maxKey) return null;
-    if (!min || cmpRowKeys(seg.minKey, min) < 0) min = seg.minKey;
-    if (!max || cmpRowKeys(seg.maxKey, max) > 0) max = seg.maxKey;
-  }
-  if (!min || !max) return null;
-  return { ...segments[0]!, minKey: min, maxKey: max };
-}
-
 function overlapping(level: SegmentMeta[], upper: SegmentMeta[]): SegmentMeta[] {
-  // The union of the upper ranges: an output segment may span a gap between
-  // two upper segments, so every lower segment inside that span has to be merged.
-  const range = unionRange(upper);
-  return range ? level.filter((seg) => segmentsOverlap(seg, range)) : [...level];
+  // Compute separate unions for user rows and `__sb_dedup` rows so an L0
+  // segment holding both does not pull in every L1 segment between them.
+  let uMin: RowKey | undefined;
+  let uMax: RowKey | undefined;
+  let dMin: RowKey | undefined;
+  let dMax: RowKey | undefined;
+  let unbounded = false;
+  for (const seg of upper) {
+    if (!seg.minKey || !seg.maxKey) {
+      unbounded = true;
+      break;
+    }
+    if (!isDedupOnlySegment(seg)) {
+      if (!uMin || cmpRowKeys(seg.minKey, uMin) < 0) uMin = seg.minKey;
+      if (!uMax || cmpRowKeys(seg.maxKey, uMax) > 0) uMax = seg.maxKey;
+    }
+    const dsMin = seg.dedupMinKey ?? (isDedupOnlySegment(seg) ? seg.minKey : undefined);
+    const dsMax = seg.dedupMaxKey ?? (isDedupOnlySegment(seg) ? seg.maxKey : undefined);
+    if (dsMin && dsMax) {
+      if (!dMin || cmpRowKeys(dsMin, dMin) < 0) dMin = dsMin;
+      if (!dMax || cmpRowKeys(dsMax, dMax) > 0) dMax = dsMax;
+    }
+  }
+  if (unbounded) return [...level];
+  return level.filter((seg) => {
+    if (!seg.minKey || !seg.maxKey) return true;
+    if (!isDedupOnlySegment(seg) && uMin && uMax) {
+      if (cmpRowKeys(seg.minKey, uMax) <= 0 && cmpRowKeys(uMin, seg.maxKey) <= 0) return true;
+    }
+    const dsMin = seg.dedupMinKey ?? (isDedupOnlySegment(seg) ? seg.minKey : undefined);
+    const dsMax = seg.dedupMaxKey ?? (isDedupOnlySegment(seg) ? seg.maxKey : undefined);
+    if (dsMin && dsMax && dMin && dMax) {
+      if (cmpRowKeys(dsMin, dMax) <= 0 && cmpRowKeys(dMin, dsMax) <= 0) return true;
+    }
+    return false;
+  });
 }
 
 function levelByteTarget(level: number, maxSegmentBytes: number, multiplier: number): number {
@@ -348,6 +368,17 @@ export async function compactLeveledOnce(
       return;
     }
     if (params.crdtCompactors) row = compactRowCrdtFields(item.key.model, row, params.crdtCompactors);
+    // Keep L1+ segments strictly user-only or dedup-only so system rows never
+    // stretch a user segment's key range across untouched segments.
+    if (
+      pending.length > 0 &&
+      isSystemModel(pending[0]!.key.model) !== isSystemModel(item.key.model)
+    ) {
+      const chunk = pending;
+      pending = [];
+      pendingBytes = 0;
+      await upload(chunk);
+    }
     pending.push({ key: item.key, row });
     pendingBytes += approxBytes(row) + item.key.model.length + item.key.id.length;
     if (pendingBytes >= maxSegmentBytes) {

@@ -385,9 +385,9 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     const tail = await seq.readDelta(2, ["team:eng"]);
     expect(tail.events.map((e) => e.op.id)).toEqual(["i3"]);
 
-    // Subsequent flush captures i3 cleanly.
+    // Subsequent flush captures i3 cleanly (plus its `__sb_dedup` row).
     const seg2 = await seq.flushL0ToR2();
-    expect(seg2?.rowCount).toBe(1);
+    expect(seg2?.rowCount).toBe(2);
     expect(seq.manifest.flushedSeq).toBe(3);
 
     // Background fanout preserved exact commit order [1, 2, 3].
@@ -797,8 +797,8 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     });
     expect(moved.putBatch.events.length).toBe(2); // put scalar + crdtUpdate
     expect(moved.deleteBatch.events.length).toBe(1);
-    expect(partitions.get("team:eng")!.getAuthoritativeRow("Issue", "eng-1")?.deletedAt).not.toBeNull();
-    const migrated = partitions.get("team:design")!.getAuthoritativeRow("Issue", "eng-1");
+    expect((await partitions.get("team:eng")!.getAuthoritativeRow("Issue", "eng-1"))?.deletedAt).not.toBeNull();
+    const migrated = await partitions.get("team:design")!.getAuthoritativeRow("Issue", "eng-1");
     expect(migrated?.fields.title).toMatchObject({ value: "Eng task" });
     expect(migrated?.fields.body?.kind).toBe("crdt");
 

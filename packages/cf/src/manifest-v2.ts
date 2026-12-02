@@ -13,6 +13,7 @@ import type { RowKey } from "@syncbase/client";
 import type { SegmentMeta, WorkspaceManifest } from "./bindings.ts";
 import type { ManifestStore } from "./host-adapters.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
+import { isDedupOnlySegment, segmentCanHoldKey } from "./row-source.ts";
 
 export interface ManifestV2 {
   formatVersion: 2;
@@ -86,18 +87,37 @@ export function cmpRowKeys(a: RowKey, b: RowKey): number {
   return a.model < b.model ? -1 : a.model > b.model ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+function dedupRange(seg: SegmentMeta): { min: RowKey; max: RowKey } | null {
+  if (seg.dedupMinKey && seg.dedupMaxKey) return { min: seg.dedupMinKey, max: seg.dedupMaxKey };
+  if (isDedupOnlySegment(seg)) return { min: seg.minKey!, max: seg.maxKey! };
+  return null;
+}
+
+function userRange(seg: SegmentMeta): { min: RowKey; max: RowKey } | null {
+  if (isDedupOnlySegment(seg)) return null;
+  if (!seg.minKey || !seg.maxKey) return null;
+  return { min: seg.minKey, max: seg.maxKey };
+}
+
 /** True when the key ranges of two segments can share a key. A segment without bounds overlaps everything. */
 export function segmentsOverlap(a: SegmentMeta, b: SegmentMeta): boolean {
   if (!a.minKey || !a.maxKey || !b.minKey || !b.maxKey) return true;
-  return cmpRowKeys(a.minKey, b.maxKey) <= 0 && cmpRowKeys(b.minKey, a.maxKey) <= 0;
+  const ua = userRange(a);
+  const ub = userRange(b);
+  if (ua && ub && cmpRowKeys(ua.min, ub.max) <= 0 && cmpRowKeys(ub.min, ua.max) <= 0) {
+    return true;
+  }
+  const da = dedupRange(a);
+  const db = dedupRange(b);
+  if (da && db && cmpRowKeys(da.min, db.max) <= 0 && cmpRowKeys(db.min, da.max) <= 0) {
+    return true;
+  }
+  return false;
 }
 
 /** True when `key` can be in `seg` going by its key bounds. */
 export function segmentMayContainKey(seg: SegmentMeta, key: RowKey): boolean {
-  return (
-    (!seg.minKey || cmpRowKeys(key, seg.minKey) >= 0) &&
-    (!seg.maxKey || cmpRowKeys(key, seg.maxKey) <= 0)
-  );
+  return segmentCanHoldKey(seg, key);
 }
 
 /** Sort a level's segments by key range. */

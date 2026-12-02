@@ -17,7 +17,6 @@ import {
   type CommitBatchEntry,
   DEDUP_MODEL,
   EdgeSegmentReader,
-  type HydrationMode,
   JsonFallbackSegmentCodec,
   MemoryObjectStore,
   MemorySegmentBlockCache,
@@ -157,7 +156,6 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       sql,
       r2: store,
       segmentCodec: codec,
-      hydrationMode: "read-through",
       flushThresholdEvents: 1_000_000,
       maxMutationsPerBatch: 10_000,
     });
@@ -195,7 +193,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     };
   }
 
-  test("a read-through wake downloads no segment and a commit range-reads only the blocks of its rows", async () => {
+  test("a cold wake downloads no segment and a commit range-reads only the blocks of its rows", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
     const codec = await wasmCodec(4096);
@@ -203,22 +201,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     const totalSegmentBytes = manifest.segments.reduce((n, s) => n + s.byteSize, 0);
     expect(manifest.segments.every((s) => s.minKey && s.maxKey)).toBe(true);
 
-    // ---- Eager wake: every segment is downloaded whole. --------------------
-    store.resetStats();
-    const eager = new WorkspaceSequencer({
-      workspaceId: "ws-big",
-      schema,
-      sql,
-      r2: store,
-      segmentCodec: await wasmCodec(4096),
-      hydrationMode: "eager",
-    });
-    await eager.ensureInitialized();
-    expect(store.fullReadCount).toBe(SEGMENTS);
-    expect(store.bytesRead).toBeGreaterThanOrEqual(totalSegmentBytes);
-    const eagerBytes = store.bytesRead;
-
-    // ---- Read-through wake: nothing is read from the object store. ---------
+    // ---- Cold wake: nothing is read from the object store. -----------------
     store.resetStats();
     const lazy = new WorkspaceSequencer({
       workspaceId: "ws-big",
@@ -227,11 +210,9 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       r2: store,
       // A fresh codec: no footer cached from the build.
       segmentCodec: await wasmCodec(4096),
-      hydrationMode: "read-through",
       flushThresholdEvents: 1_000_000,
     });
     await lazy.ensureInitialized();
-    expect(lazy.hydrationMode).toBe("read-through");
     expect(store.fullReadCount).toBe(0);
     expect(store.rangeReadCount).toBe(0);
     expect(lazy.loadedRowCount).toBe(0);
@@ -246,10 +227,10 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(store.rangeReadCount).toBeLessThanOrEqual(2 * SEGMENTS + 2 * three.length);
     expect(store.rangeReadCount).toBeGreaterThanOrEqual(three.length);
     // Mostly footers (key Bloom filters, about 5 bytes per key), read once per segment.
-    expect(store.bytesRead).toBeLessThan(eagerBytes / 4);
+    expect(store.bytesRead).toBeLessThan(totalSegmentBytes / 4);
     expect(lazy.loadedRowCount).toBe(three.length);
     // The patch folded over the row's flushed state instead of creating a partial row.
-    const patched = lazy.getAuthoritativeRow("Issue", "i-04-0200")!;
+    const patched = (await lazy.getAuthoritativeRow("Issue", "i-04-0200"))!;
     expect(patched.fields.title).toMatchObject({ kind: "scalar", value: "patched a" });
     expect(patched.fields.votes).toMatchObject({ kind: "scalar", value: (4 * ROWS_PER_SEGMENT + 200) % 7 });
     expect(patched.syncGroups).toEqual(["team:eng"]);
@@ -267,23 +248,23 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(store.fullReadCount).toBe(0);
     expect(lazy.loadedRowCount).toBe(33);
     // With footers cached, 30 rows cost 30 data blocks: a sliver of the workspace.
-    expect(store.bytesRead - bytesAfterFirst).toBeLessThan(eagerBytes / 20);
+    expect(store.bytesRead - bytesAfterFirst).toBeLessThan(totalSegmentBytes / 20);
 
-    // ---- Fields the patches left alone match the fully hydrated sequencer. --
+    // ---- Fields the patches left alone match their original flushed values. -
     for (const id of [...three, ...thirty]) {
-      const a = eager.getAuthoritativeRow("Issue", id)!;
-      const b = lazy.getAuthoritativeRow("Issue", id)!;
-      expect(b.fields.votes).toEqual(a.fields.votes);
-      expect(b.fields.teamId).toEqual(a.fields.teamId);
-      expect(b.syncGroups).toEqual(a.syncGroups);
-      expect(b.fields.title).not.toEqual(a.fields.title);
+      const [, segStr, idxStr] = id.split("-");
+      const n = Number(segStr) * ROWS_PER_SEGMENT + Number(idxStr);
+      const row = (await lazy.getAuthoritativeRow("Issue", id))!;
+      expect(row.fields.votes).toMatchObject({ kind: "scalar", value: n % 7 });
+      expect(row.fields.teamId).toMatchObject({ kind: "scalar", value: "eng" });
+      expect(row.syncGroups).toEqual(["team:eng"]);
+      expect(row.fields.title).not.toMatchObject({ value: `Issue ${n} with a reasonably long title to fill data blocks` });
     }
 
-    // ---- A cold row is null for the sync accessor and loads on demand. -----
-    expect(lazy.getAuthoritativeRow("Issue", "i-05-0123")).toBeNull();
-    const cold = await lazy.loadAuthoritativeRow("Issue", "i-05-0123");
+    // ---- A cold row loads on demand; missing rows return null. -------------
+    const cold = await lazy.getAuthoritativeRow("Issue", "i-05-0123");
     expect(cold?.fields.teamId).toMatchObject({ value: "eng" });
-    expect(await lazy.loadAuthoritativeRow("Issue", "never-existed")).toBeNull();
+    expect(await lazy.getAuthoritativeRow("Issue", "never-existed")).toBeNull();
   });
 
   test("a shared block cache makes the next cold wake read nothing for the same rows", async () => {
@@ -300,11 +281,10 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
         sql,
         r2: store,
         segmentCodec: await wasmCodec(),
-        hydrationMode: "read-through",
         blockCache,
         flushThresholdEvents: 1_000_000,
       });
-      for (const id of ids) expect(await seq.loadAuthoritativeRow("Issue", id)).not.toBeNull();
+      for (const id of ids) expect(await seq.getAuthoritativeRow("Issue", id)).not.toBeNull();
       return seq;
     };
 
@@ -332,7 +312,6 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       sql,
       r2: store,
       segmentCodec: await wasmCodec(),
-      hydrationMode: "read-through",
       maxLoadedRows: 10,
       rowCacheSize: 4,
       commands: [upvote],
@@ -357,7 +336,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     }
     // Each upvote read the row's true total, also after the row was evicted and reloaded.
     for (const [i, id] of ids.entries()) {
-      const row = await seq.loadAuthoritativeRow("Issue", id);
+      const row = await seq.getAuthoritativeRow("Issue", id);
       const base = (2 * ROWS_PER_SEGMENT + i * 5) % 7;
       expect(row!.fields.votes).toMatchObject({ kind: "scalar", value: base + 30 });
       expect(row!.fields.title?.kind).toBe("scalar");
@@ -761,7 +740,6 @@ function generateScript(seed: number, steps: number): Step[] {
 }
 
 interface Harness {
-  mode: HydrationMode;
   store: MemoryObjectStore;
   sql: SqlStorageLike;
   codec: RangeReadableSegmentCodec;
@@ -770,9 +748,11 @@ interface Harness {
   open(): Promise<void>;
 }
 
-async function makeHarness(mode: HydrationMode, workspaceId: string): Promise<Harness> {
+async function makeHarness(
+  workspaceId: string,
+  caps: { maxLoadedRows: number; rowCacheSize: number },
+): Promise<Harness> {
   const h: Harness = {
-    mode,
     store: new MemoryObjectStore(),
     sql: bunSqlite(),
     codec: await wasmCodec(256),
@@ -787,13 +767,11 @@ async function makeHarness(mode: HydrationMode, workspaceId: string): Promise<Ha
         sql: h.sql,
         r2: h.store,
         segmentCodec: h.codec,
-        hydrationMode: mode,
         commands: [upvote, link],
         beforeWrite,
         flushThresholdEvents: 1_000_000,
-        // Tiny caps so rows are evicted and reloaded constantly.
-        maxLoadedRows: 6,
-        rowCacheSize: 3,
+        maxLoadedRows: caps.maxLoadedRows,
+        rowCacheSize: caps.rowCacheSize,
         fanoutTargets: [
           {
             broadcastDelta: async (batch, hashes, evictions) => {
@@ -815,69 +793,68 @@ async function bootstrapOf(h: Harness, workspaceId: string, groups: string[]) {
   return { rows: sortRows(boot.rows), headSeq: boot.headSeq };
 }
 
-describe("RFC 0002 Phase 2: read-through and eager sequencers are equivalent", () => {
+describe("RFC 0002 Phase 2: cold restarts and aggressive eviction match an in-memory reference", () => {
   for (const seed of [1, 7, 42, 2026, 90210]) {
     test(`random puts, patches, deletes, resurrections, CRDT updates, commands, evictions and retries (seed ${seed})`, async () => {
       const ws = `ws-diff-${seed}`;
-      const eager = await makeHarness("eager", ws);
-      const lazy = await makeHarness("read-through", ws);
-      expect(eager.seq.hydrationMode).toBe("eager");
-      expect(lazy.seq.hydrationMode).toBe("read-through");
+      // Reference keeps everything warm in RAM and never restarts; subject evicts and cold-restarts constantly.
+      const warm = await makeHarness(ws, { maxLoadedRows: 1_000_000, rowCacheSize: 1_000_000 });
+      const cold = await makeHarness(ws, { maxLoadedRows: 6, rowCacheSize: 3 });
       const script = generateScript(seed, 260);
 
       const seen = { committed: 0, rejected: 0, acked: 0, evictions: 0, restarts: 0, compactions: 0, resurrections: 0 };
       for (const [i, step] of script.entries()) {
         const at = `seed ${seed} step ${i} (${step.kind})`;
         if (step.kind === "commit") {
-          const a = await eager.seq.commitMultiUserBatch(step.entries);
-          const b = await lazy.seq.commitMultiUserBatch(step.entries);
+          const a = await warm.seq.commitMultiUserBatch(step.entries);
+          const b = await cold.seq.commitMultiUserBatch(step.entries);
           expect(b, at).toEqual(a);
           seen.committed += a.events.length;
           seen.rejected += a.rejected.length;
           seen.acked += a.ackedClientEventIds?.length ?? 0;
         } else if (step.kind === "flush") {
-          const a = await eager.seq.flushL0ToR2();
-          const b = await lazy.seq.flushL0ToR2();
+          const a = await warm.seq.flushL0ToR2();
+          const b = await cold.seq.flushL0ToR2();
           expect(b === null, at).toBe(a === null);
           if (a && b) {
-            expect({ ...b, byteSize: 0, rowCount: 0, minKey: null, maxKey: null }, at).toEqual({
+            expect({ ...b, id: "", byteSize: 0 }, at).toEqual({
               ...a,
+              id: "",
               byteSize: 0,
-              rowCount: 0,
-              minKey: null,
-              maxKey: null,
             });
           }
         } else if (step.kind === "restart") {
-          await eager.open();
-          await lazy.open();
+          await warm.open();
+          // Preload every key on the reference so it behaves like a fully hydrated sequencer.
+          for (const id of IDS) await warm.seq.getAuthoritativeRow("Issue", id);
+          await cold.open();
           seen.restarts++;
         } else if (step.kind === "compact") {
-          for (const h of [eager, lazy]) {
+          for (const h of [warm, cold]) {
             await h.seq.flushL0ToR2();
             await compactWorkspaceR2({ workspaceId: ws, schema, r2: h.store, sequencer: h.seq, codec: h.codec });
           }
           seen.compactions++;
         } else {
-          const afterSeq = Math.max(0, eager.seq.manifest.headSeq - step.afterSeqBack);
-          expect(await lazy.seq.readDelta(afterSeq, step.groups), at).toEqual(
-            await eager.seq.readDelta(afterSeq, step.groups),
+          const afterSeq = Math.max(0, warm.seq.manifest.headSeq - step.afterSeqBack);
+          expect(await cold.seq.readDelta(afterSeq, step.groups), at).toEqual(
+            await warm.seq.readDelta(afterSeq, step.groups),
           );
-          expect(await bootstrapOf(lazy, ws, step.groups), at).toEqual(await bootstrapOf(eager, ws, step.groups));
+          expect(await bootstrapOf(cold, ws, step.groups), at).toEqual(await bootstrapOf(warm, ws, step.groups));
         }
-        expect(lazy.seq.manifest.headSeq, at).toBe(eager.seq.manifest.headSeq);
-        expect(lazy.seq.walSize, at).toBe(eager.seq.walSize);
+        expect(cold.seq.manifest.headSeq, at).toBe(warm.seq.manifest.headSeq);
+        expect(cold.seq.walSize, at).toBe(warm.seq.walSize);
       }
 
       // Everything pushed to fan-out is identical: events, subscription hashes, evictions.
-      expect(lazy.broadcasts).toEqual(eager.broadcasts);
-      for (const b of eager.broadcasts) {
+      expect(cold.broadcasts).toEqual(warm.broadcasts);
+      for (const b of warm.broadcasts) {
         seen.evictions += Object.keys(b.evictions ?? {}).length;
         for (const ev of b.batch.events) if (ev.op.op === "put") seen.resurrections++;
       }
 
       // Final state: every row, tombstones included, after consolidating both to one segment.
-      for (const h of [eager, lazy]) {
+      for (const h of [warm, cold]) {
         await h.seq.flushL0ToR2();
         await compactWorkspaceR2({ workspaceId: ws, schema, r2: h.store, sequencer: h.seq, codec: h.codec });
       }
@@ -889,17 +866,20 @@ describe("RFC 0002 Phase 2: read-through and eager sequencers are equivalent", (
         }
         return all;
       };
-      const eagerRows = await finalRows(eager);
-      const lazyRows = await finalRows(lazy);
-      expect(eagerRows.some((r) => isSystemModel(r.key.model))).toBe(false);
-      expect(sortRows(lazyRows.filter((r) => !isSystemModel(r.key.model)))).toEqual(sortRows(eagerRows));
-      expect(eagerRows.some((r) => isRowDeleted(r.row))).toBe(true);
+      const warmRows = await finalRows(warm);
+      const coldRows = await finalRows(cold);
+      expect(sortRows(coldRows.filter((r) => !isSystemModel(r.key.model)))).toEqual(
+        sortRows(warmRows.filter((r) => !isSystemModel(r.key.model))),
+      );
+      expect(warmRows.some((r) => isRowDeleted(r.row))).toBe(true);
 
       for (const id of IDS) {
-        expect(await lazy.seq.loadAuthoritativeRow("Issue", id), id).toEqual(eager.seq.getAuthoritativeRow("Issue", id));
+        expect(await cold.seq.getAuthoritativeRow("Issue", id), id).toEqual(
+          await warm.seq.getAuthoritativeRow("Issue", id),
+        );
       }
       for (const user of USERS) {
-        expect(await bootstrapOf(lazy, ws, user.syncGroups)).toEqual(await bootstrapOf(eager, ws, user.syncGroups));
+        expect(await bootstrapOf(cold, ws, user.syncGroups)).toEqual(await bootstrapOf(warm, ws, user.syncGroups));
       }
 
       // The script really exercised what the test name claims.
@@ -910,8 +890,8 @@ describe("RFC 0002 Phase 2: read-through and eager sequencers are equivalent", (
       expect(seen.restarts).toBeGreaterThan(3);
       expect(seen.compactions).toBeGreaterThan(1);
       expect(seen.resurrections).toBeGreaterThan(10);
-      // The read-through side never hydrated the workspace.
-      expect(lazy.store.fullReadCount).toBeLessThan(eager.store.fullReadCount);
+      // Cold wakes range-read individual blocks instead of whole segments.
+      expect(cold.store.rangeReadCount).toBeGreaterThan(0);
     });
   }
 });
@@ -925,7 +905,6 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).toArray()[0]!.n;
 
   async function openSeq(
-    mode: HydrationMode,
     sql: SqlStorageLike,
     store: MemoryObjectStore,
     extra: Partial<ConstructorParameters<typeof WorkspaceSequencer>[0]> = {},
@@ -937,7 +916,6 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       sql,
       r2: store,
       segmentCodec: codec,
-      hydrationMode: mode,
       commands: [upvote],
       flushThresholdEvents: 1_000_000,
       ...extra,
@@ -964,7 +942,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
   test("a retry after flush, WAL trim and cold restart is acknowledged, not committed twice", async () => {
     const sql = bunSqlite();
     const store = new MemoryObjectStore();
-    let { seq } = await openSeq("read-through", sql, store);
+    let { seq } = await openSeq(sql, store);
     const first = await seq.commitMultiUserBatch([firstBatch()]);
     expect(first.events.map((e) => e.seq)).toEqual([1, 2, 3]);
     expect(count(sql, "sb_dedup")).toBe(5);
@@ -973,7 +951,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     // Consolidation trims WAL and dedup table: the ids now live in the segment.
     expect(count(sql, "sb_wal")).toBe(0);
     expect(count(sql, "sb_dedup")).toBe(0);
-    const { codec } = await openSeq("eager", bunSqlite(), new MemoryObjectStore());
+    const codec = await wasmCodec();
     const segObj = await store.get(seq.segmentR2Key(meta!.id));
     const segRows = codec.readRows(new Uint8Array(await segObj!.arrayBuffer()));
     const dedupRows = segRows.filter((r) => r.key.model === DEDUP_MODEL).map((r) => decodeDedupRow(r)!);
@@ -985,12 +963,13 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       ["c-3c", 3],
     ]);
     expect(dedupRows.every((d) => d.createdAt > 1_600_000_000_000)).toBe(true);
-    // The user-visible row count in the manifest still covers the segment.
+    // The manifest records both user key bounds and dedup key bounds separately.
     expect(meta!.rowCount).toBe(6);
-    expect(meta!.maxKey).toEqual({ model: DEDUP_MODEL, id: "c-3c" });
+    expect(meta!.maxKey).toEqual({ model: "Issue", id: "i1" });
+    expect(meta!.dedupMaxKey).toEqual({ model: DEDUP_MODEL, id: "c-3c" });
 
     // ---- Cold restart: nothing in SQLite remembers the ids. ----------------
-    ({ seq } = await openSeq("read-through", sql, store));
+    ({ seq } = await openSeq(sql, store));
     store.resetStats();
     const retry = await seq.commitMultiUserBatch([firstBatch()]);
     expect(retry.events).toEqual([]);
@@ -999,7 +978,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     expect(retry.headSeq).toBe(3);
     expect(store.fullReadCount).toBe(0);
     // The upvote was not applied a second time.
-    expect((await seq.loadAuthoritativeRow("Issue", "i1"))!.fields.votes).toMatchObject({ value: 6 });
+    expect((await seq.getAuthoritativeRow("Issue", "i1"))!.fields.votes).toMatchObject({ value: 6 });
 
     // A retry carrying only a coalesced id is acknowledged too.
     const coalescedRetry = await seq.commitBatch({
@@ -1021,79 +1000,24 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     });
     expect(mixed.events.map((e) => [e.seq, e.clientEventId])).toEqual([[4, "c-4"]]);
     expect(mixed.ackedClientEventIds).toEqual(["c-2"]);
-    expect((await seq.loadAuthoritativeRow("Issue", "i1"))!.fields.votes).toMatchObject({ value: 7 });
+    expect((await seq.getAuthoritativeRow("Issue", "i1"))!.fields.votes).toMatchObject({ value: 7 });
 
     // ---- Survives a second flush, compaction and another restart. ----------
     await seq.flushL0ToR2();
-    const { codec: c2 } = await openSeq("eager", bunSqlite(), new MemoryObjectStore());
+    const c2 = await wasmCodec();
     await compactWorkspaceR2({ workspaceId: "ws-dedup", schema, r2: store, sequencer: seq, codec: c2 });
     expect(seq.manifest.segments).toHaveLength(1);
-    ({ seq } = await openSeq("read-through", sql, store));
+    ({ seq } = await openSeq(sql, store));
     const afterCompaction = await seq.commitMultiUserBatch([firstBatch()]);
     expect(afterCompaction.events).toEqual([]);
     expect(afterCompaction.ackedClientEventIds).toHaveLength(5);
     expect(seq.manifest.headSeq).toBe(4);
   });
 
-  test("an eager sequencer without dedup rows would commit the retry twice only if sb_dedup were trimmed (control)", async () => {
-    // Control: eager mode keeps sb_dedup forever, which is what read-through replaces.
-    const sql = bunSqlite();
-    const store = new MemoryObjectStore();
-    let { seq } = await openSeq("eager", sql, store);
-    await seq.commitMultiUserBatch([firstBatch()]);
-    await seq.flushL0ToR2();
-    expect(count(sql, "sb_dedup")).toBe(5);
-    // Simulate what an unbounded table must never do: lose the ids.
-    sql.exec("DELETE FROM sb_dedup");
-    ({ seq } = await openSeq("eager", sql, store));
-    const retry = await seq.commitMultiUserBatch([firstBatch()]);
-    expect(retry.events.length).toBe(3); // duplicated: this is the failure __sb_dedup prevents
-  });
-
-  test("an eager sequencer waking on read-through segments restores dedup from them", async () => {
-    const sql = bunSqlite();
-    const store = new MemoryObjectStore();
-    const { seq: writer } = await openSeq("read-through", sql, store);
-    await writer.commitMultiUserBatch([firstBatch()]);
-    await writer.flushL0ToR2();
-    expect(count(sql, "sb_dedup")).toBe(0);
-
-    const { seq: eager } = await openSeq("eager", sql, store);
-    const retry = await eager.commitMultiUserBatch([firstBatch()]);
-    expect(retry.events).toEqual([]);
-    expect(retry.ackedClientEventIds).toHaveLength(5);
-    expect(eager.readHotRows(["team:a"]).some((r) => isSystemModel(r.key.model))).toBe(false);
-    expect(eager.getAuthoritativeRow(DEDUP_MODEL, "c-1")).toBeNull();
-  });
-
-  test("switching an existing eager workspace to read-through moves sb_dedup into segments", async () => {
-    const sql = bunSqlite();
-    const store = new MemoryObjectStore();
-    const { seq: eager } = await openSeq("eager", sql, store);
-    await eager.commitMultiUserBatch([firstBatch()]);
-    await eager.flushL0ToR2();
-    expect(count(sql, "sb_dedup")).toBe(5);
-
-    let { seq } = await openSeq("read-through", sql, store);
-    // Still deduped from the table before anything is flushed.
-    expect((await seq.commitMultiUserBatch([firstBatch()])).events).toEqual([]);
-    await seq.commitBatch({
-      userId: "ann",
-      syncGroups: ["team:a"],
-      mutations: [{ localSeq: 5, clientEventId: "c-9", op: { op: "patch", model: "Issue", id: "i1", fields: { votes: 9 } } }],
-    });
-    await seq.flushL0ToR2();
-    expect(count(sql, "sb_dedup")).toBe(0);
-    ({ seq } = await openSeq("read-through", sql, store));
-    const retry = await seq.commitMultiUserBatch([firstBatch()]);
-    expect(retry.events).toEqual([]);
-    expect(retry.ackedClientEventIds).toHaveLength(5);
-  });
-
   test("dedup rows never reach bootstrap, partial, query, delta, hot rows, or client writes", async () => {
     const sql = bunSqlite();
     const store = new MemoryObjectStore();
-    let { seq, codec } = await openSeq("read-through", sql, store);
+    let { seq, codec } = await openSeq(sql, store);
     await seq.commitMultiUserBatch([firstBatch()]);
     await seq.flushL0ToR2();
     // Some hot (unflushed) state as well.
@@ -1102,7 +1026,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       syncGroups: ["team:a"],
       mutations: [{ localSeq: 4, clientEventId: "c-hot", op: put("i2", { title: "two", votes: 2, teamId: "a" }, ["team:a"]) }],
     });
-    ({ seq, codec } = await openSeq("read-through", sql, store));
+    ({ seq, codec } = await openSeq(sql, store));
 
     const reader = new EdgeSegmentReader(store, codec);
     for (const groups of [["team:a"], [], ["team:zzz"]]) {
@@ -1180,7 +1104,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
   test("compaction expires dedup rows past the dedup window and keeps the rest", async () => {
     const sql = bunSqlite();
     const store = new MemoryObjectStore();
-    let { seq, codec } = await openSeq("read-through", sql, store);
+    let { seq, codec } = await openSeq(sql, store);
     await seq.commitMultiUserBatch([firstBatch()]); // seq 1..3
     await seq.flushL0ToR2();
     await seq.commitBatch({
@@ -1204,7 +1128,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     expect(rows.filter((r) => r.key.model === "Issue")).toHaveLength(1);
     expect(compacted!.rowCount).toBe(5);
 
-    ({ seq } = await openSeq("read-through", sql, store));
+    ({ seq } = await openSeq(sql, store));
     // Inside the window: still acknowledged.
     const kept = await seq.commitBatch({ userId: "ann", syncGroups: ["team:a"], mutations: [firstBatch().mutations[2]!] });
     expect(kept.events).toEqual([]);
@@ -1214,10 +1138,10 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     expect(expired.events.map((e) => e.clientEventId)).toEqual(["c-2"]);
   });
 
-  test("the sb_dedup table stays bounded by the unflushed WAL in read-through mode", async () => {
+  test("the sb_dedup table stays bounded by the unflushed WAL", async () => {
     const sql = bunSqlite();
     const store = new MemoryObjectStore();
-    const { seq } = await openSeq("read-through", sql, store, { flushThresholdEvents: 20 });
+    const { seq } = await openSeq(sql, store, { flushThresholdEvents: 20 });
     let peak = 0;
     for (let i = 0; i < 200; i++) {
       await seq.commitBatch({
@@ -1231,14 +1155,6 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     expect(count(sql, "sb_dedup")).toBe(0);
     expect(seq.manifest.segments).toHaveLength(10);
 
-    const { seq: eager } = await openSeq("eager", bunSqlite(), new MemoryObjectStore(), { flushThresholdEvents: 20 });
-    for (let i = 0; i < 200; i++) {
-      await eager.commitBatch({
-        userId: "ann",
-        syncGroups: ["team:a"],
-        mutations: [{ localSeq: i + 1, clientEventId: `bulk-${i}`, op: put(`b${i % 9}`, { title: `t${i}`, votes: i, teamId: "a" }, ["team:a"]) }],
-      });
-    }
     // Every retry of every id ever sent is still answered from segments.
     const retries = await seq.commitBatch({
       userId: "ann",

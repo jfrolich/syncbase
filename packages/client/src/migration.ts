@@ -438,6 +438,10 @@ export class MigrationRegistry {
 
       const nextRows: Array<{ key: RowKey; row: RowState }> = [];
       for (const item of current) {
+        if (item.key.model.startsWith("__sb_")) {
+          nextRows.push(item);
+          continue;
+        }
         let key: RowKey = item.key;
         let row: RowState | null = item.row;
         for (const mig of stepMigrations) {

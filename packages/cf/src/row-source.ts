@@ -81,18 +81,80 @@ function cmpRowKey(a: RowKey, b: RowKey): number {
   return a.model < b.model ? -1 : a.model > b.model ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-/** Smallest and largest key of `rows` in segment key order, for `SegmentMeta.minKey` / `maxKey`. */
+export function isDedupOnlySegment(seg: SegmentMeta): boolean {
+  return (
+    seg.minKey !== undefined &&
+    seg.maxKey !== undefined &&
+    isSystemModel(seg.minKey.model) &&
+    isSystemModel(seg.maxKey.model)
+  );
+}
+
+/**
+ * Key bounds of `rows` in segment key order for `SegmentMeta`.
+ *
+ * When a segment holds both user rows and `__sb_dedup` system rows (L0),
+ * `minKey`/`maxKey` cover the user rows and `dedupMinKey`/`dedupMaxKey` cover
+ * the system rows so leveled compaction and user lookups never treat the gap
+ * between user models and `__sb_dedup` as live data. Pure system-row segments
+ * (compacted L1+ dedup segments) store their bounds in both pairs.
+ */
 export function rowKeyBounds(
   rows: ReadonlyArray<{ key: RowKey }>,
-): { minKey: RowKey; maxKey: RowKey } | null {
+): { minKey: RowKey; maxKey: RowKey; dedupMinKey?: RowKey; dedupMaxKey?: RowKey } | null {
   if (rows.length === 0) return null;
-  let min = rows[0]!.key;
-  let max = rows[0]!.key;
+  let uMin: RowKey | undefined;
+  let uMax: RowKey | undefined;
+  let sMin: RowKey | undefined;
+  let sMax: RowKey | undefined;
   for (const { key } of rows) {
-    if (cmpRowKey(key, min) < 0) min = key;
-    if (cmpRowKey(key, max) > 0) max = key;
+    if (isSystemModel(key.model)) {
+      if (!sMin || cmpRowKey(key, sMin) < 0) sMin = key;
+      if (!sMax || cmpRowKey(key, sMax) > 0) sMax = key;
+    } else {
+      if (!uMin || cmpRowKey(key, uMin) < 0) uMin = key;
+      if (!uMax || cmpRowKey(key, uMax) > 0) uMax = key;
+    }
   }
-  return { minKey: { ...min }, maxKey: { ...max } };
+  if (uMin && uMax) {
+    return {
+      minKey: { ...uMin },
+      maxKey: { ...uMax },
+      ...(sMin && sMax ? { dedupMinKey: { ...sMin }, dedupMaxKey: { ...sMax } } : {}),
+    };
+  }
+  if (sMin && sMax) {
+    return {
+      minKey: { ...sMin },
+      maxKey: { ...sMax },
+      dedupMinKey: { ...sMin },
+      dedupMaxKey: { ...sMax },
+    };
+  }
+  return null;
+}
+
+/** True when `key` falls inside `seg`'s recorded user or dedup key range. */
+export function segmentCanHoldKey(seg: SegmentMeta, key: RowKey): boolean {
+  if (isSystemModel(key.model)) {
+    if (seg.dedupMinKey && seg.dedupMaxKey) {
+      return cmpRowKey(key, seg.dedupMinKey) >= 0 && cmpRowKey(key, seg.dedupMaxKey) <= 0;
+    }
+    if (isDedupOnlySegment(seg)) {
+      return cmpRowKey(key, seg.minKey!) >= 0 && cmpRowKey(key, seg.maxKey!) <= 0;
+    }
+    // User-only segment with bounds (no `dedupMinKey` and maxKey is not a system model).
+    if (seg.minKey && seg.maxKey && !isSystemModel(seg.maxKey.model)) return false;
+    return (
+      (!seg.minKey || cmpRowKey(key, seg.minKey) >= 0) &&
+      (!seg.maxKey || cmpRowKey(key, seg.maxKey) <= 0)
+    );
+  }
+  if (isDedupOnlySegment(seg)) return false;
+  return (
+    (!seg.minKey || cmpRowKey(key, seg.minKey) >= 0) &&
+    (!seg.maxKey || cmpRowKey(key, seg.maxKey) <= 0)
+  );
 }
 
 function compound(model: string, id: string): string {
@@ -291,11 +353,7 @@ export class RowSource {
     const segments = this._segments();
     const perSegment = await Promise.all(
       segments.map(async (seg) => {
-        const candidates = keys.filter(
-          (key) =>
-            (!seg.minKey || cmpRowKey(key, seg.minKey) >= 0) &&
-            (!seg.maxKey || cmpRowKey(key, seg.maxKey) <= 0),
-        );
+        const candidates = keys.filter((key) => segmentCanHoldKey(seg, key));
         if (candidates.length === 0) return [];
         try {
           return await this.lookupInSegment(seg, candidates);

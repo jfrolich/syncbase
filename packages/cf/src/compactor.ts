@@ -37,7 +37,7 @@ import {
   wrapR2Bucket,
 } from "./object-store.ts";
 import { DeltaFold, catchUpFromPacks, visibleSegmentBytes } from "./pack.ts";
-import { decodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds } from "./row-source.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
 import {
   aggregateSegmentsDeclarative,
@@ -301,6 +301,7 @@ export async function loadDeclarativeSegmentBlobs(params: {
 
   const selected: SegmentMeta[] = [];
   for (const seg of ordered) {
+    if (isDedupOnlySegment(seg)) continue;
     const segVer = seg.schemaVersion ?? 1;
     const mayRecomputeGroups =
       segVer < target &&
@@ -690,6 +691,7 @@ export class EdgeSegmentReader {
         const mayRecomputeGroups =
           needsMigration && this._migrations.needsReindex(segVer, this._schemaVersion);
 
+        if (isDedupOnlySegment(seg)) continue;
         // Safe to skip a segment only when no earlier rows are in `merged` yet;
         // once `merged` is non-empty, newer segments may tombstone or remove a row
         // from `allowed` syncGroups, so they must be merged before auth filtering.
@@ -767,6 +769,7 @@ export class EdgeSegmentReader {
         (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
       );
       for (const seg of ordered) {
+        if (isDedupOnlySegment(seg)) continue;
         const r2Key = this.segmentKey(params.workspaceId, seg.id);
         const segVer = seg.schemaVersion ?? 1;
         const needsMigration =
@@ -906,6 +909,7 @@ export class EdgeSegmentReader {
         (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
       );
       for (const seg of ordered) {
+        if (isDedupOnlySegment(seg)) continue;
         const r2Key = this.segmentKey(params.workspaceId, seg.id);
         const segVer = seg.schemaVersion ?? 1;
         const needsMigration =

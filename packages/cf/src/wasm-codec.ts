@@ -334,8 +334,20 @@ export function createWasmSegmentCodec(
   wasm: SyncbaseWasmCodecModule,
   options?: { blockSize?: number; blockCache?: SegmentBlockCache },
 ): RangeReadableSegmentCodec {
-  const footerCache = new Map<string, RustSegmentFooter>();
+  // Scope parsed footers to the bucket instance so two buckets sharing a codec
+  // never collide on identical segment keys (e.g. multi-tenant or tests).
+  const footerCaches = new WeakMap<R2BucketLike, Map<string, RustSegmentFooter>>();
+  const MAX_FOOTERS_PER_BUCKET = 2_048;
   const defaultBlockCache = options?.blockCache;
+
+  function getBucketFooterCache(r2: R2BucketLike): Map<string, RustSegmentFooter> {
+    let cache = footerCaches.get(r2);
+    if (!cache) {
+      cache = new Map();
+      footerCaches.set(r2, cache);
+    }
+    return cache;
+  }
 
   /** Range read through `cache` (segment bytes are immutable, so a hit is always valid). */
   async function readCached(
@@ -361,6 +373,7 @@ export function createWasmSegmentCodec(
     r2Key: string,
     cache: SegmentBlockCache | undefined = defaultBlockCache,
   ): Promise<RustSegmentFooter | null> {
+    const footerCache = getBucketFooterCache(r2);
     const cached = footerCache.get(r2Key);
     if (cached) return cached;
 
@@ -387,6 +400,10 @@ export function createWasmSegmentCodec(
     // The u64 seed does not survive `JSON.parse`; read its exact digits.
     const seed = /"key_bloom":\{"seed":(\d+)/.exec(footerJson);
     if (seed) footer.bloomSeed = BigInt(seed[1]!);
+    if (footerCache.size >= MAX_FOOTERS_PER_BUCKET) {
+      const oldest = footerCache.keys().next();
+      if (!oldest.done) footerCache.delete(oldest.value);
+    }
     footerCache.set(r2Key, footer);
     return footer;
   }

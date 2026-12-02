@@ -28,6 +28,7 @@ import { type CommittedEvent, type RowKey, decodeWire, encodeWire } from "@syncb
 import type { SegmentMeta } from "./bindings.ts";
 import { extractOpSyncGroups } from "./commit-pipeline.ts";
 import { type ObjectStoreLike, type SegmentBlockCache, segmentBlockCacheKey } from "./object-store.ts";
+import { isDedupOnlySegment } from "./row-source.ts";
 
 export const PACK_MAGIC = "SBPK001\0";
 export const PACK_TRAILER_BYTES = 16;
@@ -496,6 +497,7 @@ export function visibleSegmentBytes(
   const allowed = new Set(syncGroups);
   let bytes = 0;
   for (const seg of segments) {
+    if (isDedupOnlySegment(seg)) continue;
     if (seg.syncGroups.length === 0 || seg.syncGroups.some((g) => allowed.has(g))) bytes += seg.byteSize;
   }
   return bytes;

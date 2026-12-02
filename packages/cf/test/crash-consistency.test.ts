@@ -264,7 +264,7 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
 
       // Invariant 3: EVERY acknowledged commit survived recovery accurately (including tombstones!).
       for (const [id, expected] of acked) {
-        const row = recovered.getAuthoritativeRow("Issue", id);
+        const row = await recovered.getAuthoritativeRow("Issue", id);
         if (expected.deleted) {
           expect(row).toBeNull();
         } else {

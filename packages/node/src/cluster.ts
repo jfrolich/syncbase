@@ -55,7 +55,6 @@ import {
   type HibernatableWebSocket,
   HttpFanoutBus,
   HttpFollowerTransport,
-  type HydrationMode,
   type KeyPrefixMode,
   type LeveledCompactionOptions,
   NodeLeaseCoordinator,
@@ -245,7 +244,6 @@ export interface ClusterServerOptions {
   bundleFlushIntervalMs?: number | null;
 
   manifestFormat?: "v2";
-  hydrationMode?: HydrationMode;
   blockCache?: SegmentBlockCache;
   autoCompaction?: LeveledCompactionOptions | boolean;
   keyPrefixMode?: KeyPrefixMode;
@@ -718,7 +716,6 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         r2,
         keyPrefixMode,
         manifestFormat: options.manifestFormat ?? "v2",
-        hydrationMode: options.hydrationMode ?? "read-through",
         blockCache: options.blockCache,
         autoCompaction: options.autoCompaction,
         segmentCodec: codec,

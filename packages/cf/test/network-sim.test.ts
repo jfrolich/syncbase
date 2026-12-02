@@ -569,10 +569,13 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
         for (const l of node.reconnectListeners) l();
       }
     } else if (action === 7) {
-      // Sequencer DO restart from SQLite + R2!
-      await sequencer.waitForBackgroundWork();
-      sequencer = makeSequencer();
-      await sequencer.ensureInitialized();
+      // Sequencer DO restart from SQLite + R2: drain the outgoing instance
+      // before the replacement reads SQLite so no background commit races the swap.
+      const prev = sequencer;
+      const next = makeSequencer();
+      sequencer = next;
+      await prev.waitForBackgroundWork();
+      await next.ensureInitialized();
     } else if (action === 8) {
       // Fan-out DO hibernation (preserves socket attachment incl. lastSentSeq) or crash/restart (clients reconnect).
       const isCrash = rng.chance(0.5);
@@ -670,7 +673,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
 
   const serverLive = new Map<string, RowState>();
   for (const id of [...rowIds, "s1"]) {
-    const row = authoritative.getAuthoritativeRow("SimIssue", id);
+    const row = await authoritative.getAuthoritativeRow("SimIssue", id);
     if (row && !isRowDeleted(row)) {
       serverLive.set(id, row);
     }
@@ -780,7 +783,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
       // Cross-partition row move (team:eng -> team:design)!
       const src = getPartition("team:eng");
       await src.ensureInitialized();
-      const cand = src.getAuthoritativeRow("SimIssue", "eng-1");
+      const cand = await src.getAuthoritativeRow("SimIssue", "eng-1");
       if (cand && !isRowDeleted(cand)) {
         await sharded.moveRowPartition({
           userId: "admin",

@@ -54,16 +54,25 @@ describe("WorkspaceSequencer state machines", () => {
     const first = new WorkspaceSequencer({ workspaceId: "ws", schema, sql, r2, flushThresholdEvents: 1000 });
     await first.commitBatch(entry("u", [put("a")]));
     await first.flushL0ToR2();
-    await first.commitBatch(entry("u", [put("b")]));
+    // Touch the flushed row in the WAL so cold restore range-reads its segment.
+    await first.commitBatch(
+      entry("u", [
+        {
+          localSeq: 2,
+          clientEventId: "a-patch",
+          op: { op: "patch", model: "Issue", id: "a", fields: { title: "a2" } },
+        },
+      ]),
+    );
 
     let releaseGet!: () => void;
     const gate = new Promise<void>((r) => (releaseGet = r));
     const slowR2 = {
       put: r2.put.bind(r2),
       delete: r2.delete.bind(r2),
-      async get(key: string) {
+      async get(key: string, options?: Parameters<typeof r2.get>[1]) {
         await gate;
-        return r2.get(key);
+        return r2.get(key, options);
       },
     };
     const restarted = new WorkspaceSequencer({ workspaceId: "ws", schema, sql, r2: slowR2 as never });
