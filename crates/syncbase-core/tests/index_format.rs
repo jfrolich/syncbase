@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use syncbase_core::index::{
-    decode_field_len, merge_index_files_to_vec, DocSet64, IndexBytes, IndexFileBuilder,
-    IndexSource, ListCursor, ListKind, MergeOptions, Payload, Posting, DELETE_INDEX,
+    decode_field_len, merge_index_files_to_vec, DeleteSets, DocSet64, IndexBytes,
+    IndexFileBuilder, IndexSource, ListCursor, ListKind, MergeOptions, Payload, Posting,
+    DELETE_INDEX,
 };
 use syncbase_core::PostingKey;
 
@@ -150,16 +151,19 @@ proptest! {
             prop_assert_eq!(&file.read_list(k).unwrap(), ps);
             prop_assert_eq!(file.list_count(k).unwrap(), Some(ps.len() as u64));
         }
-        let mut meta_docs = lists.iter()
-            .filter(|(k, _)| k.index_name != DELETE_INDEX)
-            .flat_map(|(_, ps)| ps.iter().map(|p| p.doc_id));
-        let first = meta_docs.next();
-        let (lo, hi) = meta_docs.fold((first, first), |(lo, hi), d| (lo.map(|l| l.min(d)), hi.map(|h| h.max(d))));
+        let mut ranges: BTreeMap<String, [u64; 2]> = BTreeMap::new();
+        for (k, ps) in lists.iter().filter(|(k, _)| k.index_name != DELETE_INDEX) {
+            for p in ps {
+                let r = ranges.entry(k.model.clone()).or_insert([p.doc_id, p.doc_id]);
+                r[0] = r[0].min(p.doc_id);
+                r[1] = r[1].max(p.doc_id);
+            }
+        }
         let mut b = IndexFileBuilder::new("f", 3).with_block_size(block_size);
         for (k, ps) in &lists { b.add_list(k, ps.iter().cloned()).unwrap(); }
         let (bytes2, meta) = b.finish().unwrap();
         prop_assert_eq!(&bytes2, &bytes);
-        prop_assert_eq!((meta.min_doc_id, meta.max_doc_id), (lo, hi));
+        prop_assert_eq!(&meta.doc_ranges, &ranges);
         prop_assert_eq!(&meta.min_key, lists.keys().next().unwrap());
         prop_assert_eq!(&meta.max_key, lists.keys().next_back().unwrap());
         prop_assert_eq!(meta.level, 3);
@@ -306,7 +310,8 @@ fn arb_files() -> impl Strategy<Value = Vec<Lists>> {
     })
 }
 
-fn model_merge(files: &[Lists], deleted: &DocSet64) -> Lists {
+fn model_merge(files: &[Lists], deleted: &DeleteSets) -> Lists {
+    let none = DocSet64::new();
     let mut out: Lists = BTreeMap::new();
     for f in files {
         for (k, ps) in f {
@@ -323,6 +328,7 @@ fn model_merge(files: &[Lists], deleted: &DocSet64) -> Lists {
                     .map(Posting::plain)
                     .collect()
             } else {
+                let deleted = deleted.get(&k.model).unwrap_or(&none);
                 ps.into_iter()
                     .filter(|p| !deleted.contains(p.doc_id))
                     .collect()
@@ -343,8 +349,11 @@ proptest! {
         block_size in arb_block_size(),
         target in prop::sample::select(vec![1usize, 500, 4000, 16 * 1024 * 1024]),
     ) {
-        let mut deleted: DocSet64 = deleted.into_iter().collect();
-        for (s, n) in deleted_runs { for d in s..s + n { deleted.insert(d); } }
+        let mut issue: DocSet64 = deleted.into_iter().collect();
+        for (s, n) in deleted_runs { for d in s..s + n { issue.insert(d); } }
+        // A different set for "Team" and none for the third model: ids are per model.
+        let team: DocSet64 = issue.iter().filter(|d| d % 3 != 0).map(|d| d + 1).collect();
+        let deleted = DeleteSets::from([("Issue".to_string(), issue), ("Team".to_string(), team)]);
         let built: Vec<Vec<u8>> = files.iter().enumerate().map(|(i, f)| build(f, block_size, &format!("in{i}"))).collect();
         let opened: Vec<IndexBytes<'_>> = built.iter().map(|b| IndexBytes::open(b).unwrap()).collect();
         let inputs: Vec<&dyn IndexSource> = opened.iter().map(|f| f as &dyn IndexSource).collect();
@@ -368,7 +377,7 @@ proptest! {
         }
         prop_assert_eq!(got, model.into_iter().collect::<Vec<_>>());
         prop_assert_eq!(stats.files_written, out.len() as u64);
-        if deleted.is_empty() && files.len() == 1 {
+        if deleted.values().all(DocSet64::is_empty) && files.len() == 1 {
             prop_assert_eq!(stats.postings_dropped, 0);
         }
     }
@@ -382,7 +391,7 @@ proptest! {
         let shared = files.iter().enumerate().any(|(i, a)| files[i + 1..].iter().any(|b| {
             a.keys().any(|k| k.index_name != DELETE_INDEX && b.contains_key(k))
         }));
-        let result = merge_index_files_to_vec(&inputs, &DocSet64::new(), &MergeOptions::default(), "m");
+        let result = merge_index_files_to_vec(&inputs, &DeleteSets::new(), &MergeOptions::default(), "m");
         prop_assert_eq!(result.is_err(), shared);
     }
 }

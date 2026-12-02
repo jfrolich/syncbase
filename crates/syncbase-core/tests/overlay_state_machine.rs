@@ -9,7 +9,13 @@
 //!   replayed in order (stale commands skipped), rebuilt from scratch;
 //! - `confirmed_view()` equals a reference engine that only saw server batches;
 //! - every named overlay equals the confirmed state plus its own pending ops;
-//! - failed calls leave the engine completely unchanged.
+//! - failed calls leave the engine completely unchanged;
+//! - the engine's search index satisfies the RFC 0003 invariants
+//!   (`common/index_invariants.rs`) over its flushed rows, including after
+//!   `flush_l0` and `compact_all` steps interleaved with the above.
+
+#[path = "common/index_invariants.rs"]
+mod inv;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,7 +59,7 @@ fn schema() -> SchemaDescriptor {
         name: "Todo".into(),
         load_strategy: LoadStrategy::Partial,
         fields: vec![
-            f("title", FieldType::String, false),
+            FieldSchema { full_text: true, ..f("title", FieldType::String, false) },
             f("status", FieldType::String, true),
             f("votes", FieldType::Number, false),
             f("body", FieldType::Crdt, false),
@@ -183,6 +189,11 @@ fn snapshot(e: &Engine) -> Snapshot {
     }
 }
 
+/// Snapshots equal in everything but the manifest.
+fn same_views(a: &Snapshot, b: &Snapshot) -> bool {
+    a.view == b.view && a.confirmed == b.confirmed && a.named == b.named && a.pending == b.pending && a.head == b.head
+}
+
 /// Confirmed state of `e` plus `pending` replayed in order on a fresh engine;
 /// mutations that fail against that state are skipped.
 fn replayed(e: &Engine, pending: &[PendingMutation]) -> ViewReads {
@@ -208,6 +219,8 @@ enum Action {
     Promote(usize),
     Discard(usize),
     Evict(Vec<RowKey>),
+    Flush,
+    Compact,
     Server {
         /// Pending entries (by index) the server confirms, optionally two at a
         /// time as one coalesced event.
@@ -227,7 +240,7 @@ fn groups() -> impl Strategy<Value = Vec<String>> {
 
 fn fields() -> impl Strategy<Value = BTreeMap<String, Value>> {
     (
-        prop::option::of("[a-c]{1,2}"),
+        prop::option::of("[a-c]{1,2}( [a-c]{1,2}){0,2}"),
         prop::option::of(prop::sample::select(vec!["todo", "done"])),
         prop::option::of(0i64..5),
     )
@@ -287,6 +300,8 @@ fn action() -> impl Strategy<Value = Action> {
         1 => (0..NAMES.len()).prop_map(Action::Promote),
         1 => (0..NAMES.len()).prop_map(Action::Discard),
         1 => prop::collection::vec(key().prop_map(|id| RowKey::new("Todo", id)), 1..3).prop_map(Action::Evict),
+        2 => Just(Action::Flush),
+        1 => Just(Action::Compact),
         4 => (
             prop::collection::vec((any::<prop::sample::Index>(), any::<bool>()), 0..3),
             prop::collection::vec(any::<prop::sample::Index>(), 0..2),
@@ -382,6 +397,16 @@ impl Harness {
                 prop_assert_eq!(&after.confirmed, &before.confirmed);
                 prop_assert_eq!(after.named.len() + usize::from(existed), before.named.len());
             }
+            Action::Flush => {
+                self.engine.flush_l0().unwrap();
+                let after = snapshot(&self.engine);
+                prop_assert!(same_views(&after, &before), "flush changed a view");
+            }
+            Action::Compact => {
+                self.engine.compact_all(0, None).unwrap();
+                let after = snapshot(&self.engine);
+                prop_assert!(same_views(&after, &before), "compaction changed a view");
+            }
             Action::Evict(keys) => {
                 let set: BTreeSet<RowKey> = keys.iter().cloned().collect();
                 let named_before: Vec<(String, Vec<PendingMutation>)> =
@@ -460,6 +485,10 @@ impl Harness {
 
     fn check(&self) -> std::result::Result<(), TestCaseError> {
         let e = &self.engine;
+        inv::check(e.objects(), e.manifest(), &schema(), e.index_deleted())
+            .map_err(|err| TestCaseError::fail(format!("engine index: {err}")))?;
+        inv::check(self.confirmed.objects(), self.confirmed.manifest(), &schema(), self.confirmed.index_deleted())
+            .map_err(|err| TestCaseError::fail(format!("reference engine index: {err}")))?;
         prop_assert_eq!(reads(&e.confirmed_view()), reads(&self.confirmed.view()), "confirmed_view leaked edits");
         prop_assert_eq!(reads(&e.view()), replayed(e, e.pending_mutations()), "view != confirmed + pending");
         for name in e.list_overlays() {

@@ -78,6 +78,27 @@ pub fn tokenize_full_text(text: &str) -> Vec<String> {
     tokens
 }
 
+/// [`tokenize_full_text`] with term frequencies: the distinct tokens in
+/// sorted order, each with its number of occurrences, and the field length
+/// (the number of tokens before deduplication).
+pub fn tokenize_full_text_counts(text: &str) -> (Vec<(String, u32)>, u32) {
+    let mut tokens: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+    tokens.sort();
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for t in tokens {
+        match out.last_mut() {
+            Some((last, n)) if *last == t => *n = n.saturating_add(1),
+            _ => out.push((t, 1)),
+        }
+    }
+    (out, len)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexSchema {

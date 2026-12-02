@@ -23,7 +23,15 @@ pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
 /// - Version 5: the footer carries a 256-bit split-block `KeyBloomFilter`
 ///   over every `RowKey`, and `indexed` fields gain ordered `__ord:<field>`
 ///   postings. Data and posting block layouts are unchanged from v4.
-pub const SEGMENT_VERSION: u32 = 5;
+/// - Version 6: each row in a data block is followed by its optional
+///   document id (RFC 0003 section 5): `u8 0` for none, or `u8 1` and a
+///   LEB128 varint. The id is not part of `RowState`. Older versions decode
+///   every row with no document id. Posting blocks, footer and Bloom filter
+///   are unchanged from v5.
+pub const SEGMENT_VERSION: u32 = 6;
+
+/// First segment version whose data blocks carry a document id per row.
+pub const DOC_ID_VERSION: u32 = 6;
 
 /// First segment version whose footer carries `key_bloom` and whose posting
 /// blocks hold `__ord:<field>` ordered postings.
@@ -35,6 +43,30 @@ const MIN_ROW_KEY_BYTES: usize = 8;
 const MIN_POSTING_KEY_BYTES: usize = 12;
 /// Minimum encoded size of a v1+ `RowState` (seq + bool + two counts).
 const MIN_ROW_STATE_BYTES: usize = 17;
+
+/// A decoded row with the document id stored next to it (segment v6+).
+pub type DocRow = (RowKey, RowState, Option<u64>);
+
+fn write_doc_id(w: &mut BinWriter, doc_id: Option<u64>) {
+    match doc_id {
+        None => w.write_u8(0),
+        Some(id) => {
+            w.write_u8(1);
+            w.write_varint(id);
+        }
+    }
+}
+
+fn read_doc_id(r: &mut BinReader<'_>) -> Result<Option<u64>> {
+    match r.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(r.read_varint()?)),
+        tag => Err(Error::InvalidTag {
+            context: "data block document id",
+            tag,
+        }),
+    }
+}
 
 fn default_schema_version() -> u32 {
     1
@@ -400,7 +432,8 @@ impl SegmentBuilder {
     }
 
     /// Encode a sorted map of `(RowKey, RowState)` into immutable segment bytes
-    /// and return `(bytes, SegmentMeta)`.
+    /// and return `(bytes, SegmentMeta)`. Rows carry no document id; callers
+    /// that maintain a search index use [`Self::build_with_doc_ids`].
     pub fn build(
         &self,
         segment_id: impl Into<String>,
@@ -408,7 +441,26 @@ impl SegmentBuilder {
         rows: &BTreeMap<RowKey, RowState>,
         schema: &SchemaDescriptor,
     ) -> (Vec<u8>, SegmentMeta) {
+        self.build_with_doc_ids(segment_id, level, rows, &BTreeMap::new(), schema)
+    }
+
+    /// [`Self::build`] storing `doc_ids[key]` (when present) next to each row.
+    pub fn build_with_doc_ids(
+        &self,
+        segment_id: impl Into<String>,
+        level: u8,
+        rows: &BTreeMap<RowKey, RowState>,
+        doc_ids: &BTreeMap<RowKey, u64>,
+        schema: &SchemaDescriptor,
+    ) -> (Vec<u8>, SegmentMeta) {
         let segment_id = segment_id.into();
+        let doc_id = |key: &RowKey| -> Option<u64> {
+            if doc_ids.is_empty() {
+                None
+            } else {
+                doc_ids.get(key).copied()
+            }
+        };
         let mut out = BinWriter::new();
         out.write_raw(SEGMENT_MAGIC);
 
@@ -423,20 +475,21 @@ impl SegmentBuilder {
 
         // Chunk sorted rows into fixed-budget data blocks.
         let mut cur_block = BinWriter::with_capacity(self.block_size);
-        let mut cur_rows = Vec::<(&RowKey, &RowState)>::new();
+        let mut cur_rows = Vec::<(&RowKey, &RowState, Option<u64>)>::new();
 
         let flush_data_block =
             |out: &mut BinWriter,
              blocks: &mut Vec<DataBlockEntry>,
-             cur_rows: &mut Vec<(&RowKey, &RowState)>| {
+             cur_rows: &mut Vec<(&RowKey, &RowState, Option<u64>)>| {
                 if cur_rows.is_empty() {
                     return;
                 }
                 let mut bw = BinWriter::new();
                 bw.write_u32(cur_rows.len() as u32);
-                for (k, v) in cur_rows.iter() {
+                for (k, v, id) in cur_rows.iter() {
                     k.encode(&mut bw);
                     v.encode(&mut bw);
+                    write_doc_id(&mut bw, *id);
                 }
                 let (block_bytes, compressed) = compress_block(bw.into_bytes());
                 let crc32 = crc32fast::hash(&block_bytes);
@@ -481,9 +534,11 @@ impl SegmentBuilder {
             }
 
             // Estimate encoded size by writing into scratch buffer.
+            let id = doc_id(key);
             let before = cur_block.len();
             key.encode(&mut cur_block);
             row.encode(&mut cur_block);
+            write_doc_id(&mut cur_block, id);
             let added = cur_block.len() - before;
 
             if !cur_rows.is_empty() && cur_block.len() > self.block_size && added > 0 {
@@ -491,8 +546,9 @@ impl SegmentBuilder {
                 cur_block = BinWriter::with_capacity(self.block_size);
                 key.encode(&mut cur_block);
                 row.encode(&mut cur_block);
+                write_doc_id(&mut cur_block, id);
             }
-            cur_rows.push((key, row));
+            cur_rows.push((key, row, id));
         }
         flush_data_block(&mut out, &mut data_blocks, &mut cur_rows);
 
@@ -676,13 +732,43 @@ impl SegmentReader {
     }
 
     /// Like `decode_data_block_checked`, decoding rows written by segment
-    /// format `version` (the footer's `version`, 1..=5).
+    /// format `version` (the footer's `version`, 1..=6). Document ids (v6)
+    /// are dropped; see [`Self::decode_data_block_with_doc_ids`].
     pub fn decode_data_block_checked_versioned(
         bytes: &[u8],
         expected_crc32: u32,
         compressed: bool,
         version: u32,
     ) -> Result<Vec<(RowKey, RowState)>> {
+        let mut out = Vec::new();
+        Self::decode_data_block_into(bytes, expected_crc32, compressed, version, |k, v, _| {
+            out.push((k, v))
+        })?;
+        Ok(out)
+    }
+
+    /// Decode one data block with the document id of each row (`None` for
+    /// every row of a segment older than v6).
+    pub fn decode_data_block_with_doc_ids(
+        bytes: &[u8],
+        expected_crc32: u32,
+        compressed: bool,
+        version: u32,
+    ) -> Result<Vec<DocRow>> {
+        let mut out = Vec::new();
+        Self::decode_data_block_into(bytes, expected_crc32, compressed, version, |k, v, id| {
+            out.push((k, v, id))
+        })?;
+        Ok(out)
+    }
+
+    fn decode_data_block_into(
+        bytes: &[u8],
+        expected_crc32: u32,
+        compressed: bool,
+        version: u32,
+        mut f: impl FnMut(RowKey, RowState, Option<u64>),
+    ) -> Result<()> {
         if !(1..=SEGMENT_VERSION).contains(&version) {
             return Err(Error::CorruptSegment(format!(
                 "unsupported segment version {version}"
@@ -690,15 +776,19 @@ impl SegmentReader {
         }
         let raw = unpack_block(bytes, expected_crc32, compressed)?;
         let mut r = BinReader::new(&raw);
-        let (count, cap) =
-            r.read_count(MIN_ROW_KEY_BYTES + MIN_ROW_STATE_BYTES, "data block rows")?;
-        let mut out = Vec::with_capacity(cap);
+        let min_row = MIN_ROW_KEY_BYTES + MIN_ROW_STATE_BYTES + usize::from(version >= DOC_ID_VERSION);
+        let (count, _) = r.read_count(min_row, "data block rows")?;
         for _ in 0..count {
             let k = RowKey::decode(&mut r)?;
             let v = RowState::decode_versioned(&mut r, version)?;
-            out.push((k, v));
+            let id = if version >= DOC_ID_VERSION {
+                read_doc_id(&mut r)?
+            } else {
+                None
+            };
+            f(k, v, id);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Verify CRC32, LZ4-decompress when `compressed`, and decode one
@@ -769,6 +859,17 @@ impl SegmentReader {
         Self::decode_data_block_checked_versioned(&bytes, entry.crc32, entry.compressed, version)
     }
 
+    /// [`Self::read_data_block`] with each row's document id.
+    pub fn read_data_block_with_doc_ids<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        entry: &DataBlockEntry,
+        version: u32,
+    ) -> Result<Vec<DocRow>> {
+        let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
+        Self::decode_data_block_with_doc_ids(&bytes, entry.crc32, entry.compressed, version)
+    }
+
     /// Point lookup for one `RowKey` using binary search over the footer directory
     /// and a single range read.
     pub fn get<O: ObjectStore + ?Sized>(
@@ -777,6 +878,16 @@ impl SegmentReader {
         footer: &SegmentFooter,
         key: &RowKey,
     ) -> Result<Option<RowState>> {
+        Ok(Self::get_with_doc_id(store, segment_id, footer, key)?.map(|(row, _)| row))
+    }
+
+    /// [`Self::get`] with the document id stored next to the row.
+    pub fn get_with_doc_id<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        key: &RowKey,
+    ) -> Result<Option<(RowState, Option<u64>)>> {
         if footer
             .key_bloom
             .as_ref()
@@ -792,9 +903,12 @@ impl SegmentReader {
         if key < &block.min_key {
             return Ok(None);
         }
-        let rows = Self::read_data_block(store, segment_id, block, footer.version)?;
-        match rows.binary_search_by(|(k, _)| k.cmp(key)) {
-            Ok(pos) => Ok(Some(rows.into_iter().nth(pos).unwrap().1)),
+        let rows = Self::read_data_block_with_doc_ids(store, segment_id, block, footer.version)?;
+        match rows.binary_search_by(|(k, _, _)| k.cmp(key)) {
+            Ok(pos) => {
+                let (_, row, id) = rows.into_iter().nth(pos).unwrap();
+                Ok(Some((row, id)))
+            }
             Err(_) => Ok(None),
         }
     }
@@ -1037,33 +1151,53 @@ impl SegmentReader {
         footer: SegmentFooter,
     ) -> SegmentRowIter<'a, O> {
         SegmentRowIter {
+            inner: Self::iter_rows_with_doc_ids(store, segment_id, footer),
+        }
+    }
+
+    /// [`Self::iter_rows`] with each row's document id.
+    pub fn iter_rows_with_doc_ids<'a, O: ObjectStore + ?Sized>(
+        store: &'a O,
+        segment_id: String,
+        footer: SegmentFooter,
+    ) -> SegmentDocRowIter<'a, O> {
+        SegmentDocRowIter {
             store,
             segment_id,
             footer,
             next_block_idx: 0,
-            current_rows: Vec::new(),
-            current_pos: 0,
+            current_rows: Vec::new().into_iter(),
         }
     }
 }
 
 pub struct SegmentRowIter<'a, O: ObjectStore + ?Sized> {
-    store: &'a O,
-    segment_id: String,
-    footer: SegmentFooter,
-    next_block_idx: usize,
-    current_rows: Vec<(RowKey, RowState)>,
-    current_pos: usize,
+    inner: SegmentDocRowIter<'a, O>,
 }
 
 impl<'a, O: ObjectStore + ?Sized> Iterator for SegmentRowIter<'a, O> {
     type Item = Result<(RowKey, RowState)>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|r| r.map(|(k, v, _)| (k, v)))
+    }
+}
+
+/// Streaming block-by-block iterator over `(RowKey, RowState, docId)`.
+pub struct SegmentDocRowIter<'a, O: ObjectStore + ?Sized> {
+    store: &'a O,
+    segment_id: String,
+    footer: SegmentFooter,
+    next_block_idx: usize,
+    current_rows: std::vec::IntoIter<DocRow>,
+}
+
+impl<'a, O: ObjectStore + ?Sized> Iterator for SegmentDocRowIter<'a, O> {
+    type Item = Result<DocRow>;
+
+    fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if self.current_pos < self.current_rows.len() {
-                let item = self.current_rows[self.current_pos].clone();
-                self.current_pos += 1;
+            if let Some(item) = self.current_rows.next() {
                 return Some(Ok(item));
             }
             if self.next_block_idx >= self.footer.data_blocks.len() {
@@ -1071,16 +1205,13 @@ impl<'a, O: ObjectStore + ?Sized> Iterator for SegmentRowIter<'a, O> {
             }
             let entry = &self.footer.data_blocks[self.next_block_idx];
             self.next_block_idx += 1;
-            match SegmentReader::read_data_block(
+            match SegmentReader::read_data_block_with_doc_ids(
                 self.store,
                 &self.segment_id,
                 entry,
                 self.footer.version,
             ) {
-                Ok(rows) => {
-                    self.current_rows = rows;
-                    self.current_pos = 0;
-                }
+                Ok(rows) => self.current_rows = rows.into_iter(),
                 Err(e) => return Some(Err(e)),
             }
         }
@@ -1263,15 +1394,51 @@ mod tests {
                 }),
             },
         );
-        let (bytes, _) = SegmentBuilder::default().build("seg", 0, &rows, &schema());
+        let ids: BTreeMap<RowKey, u64> = rows.keys().take(2).cloned().zip([7, u64::MAX]).collect();
+        let (bytes, _) = SegmentBuilder::default().build_with_doc_ids("seg", 0, &rows, &ids, &schema());
         let (footer, all, _) = read_everything(&bytes);
         assert_eq!(footer.version, SEGMENT_VERSION);
         assert_eq!(all, rows.clone().into_iter().collect::<Vec<_>>());
 
         let b = &footer.data_blocks[0];
         let block = &bytes[b.offset as usize..(b.offset + b.len as u64) as usize];
-        assert!(SegmentReader::decode_data_block_checked_versioned(block, b.crc32, b.compressed, 4).is_ok());
+        let with_ids =
+            SegmentReader::decode_data_block_with_doc_ids(block, b.crc32, b.compressed, 6).unwrap();
+        let got_ids: Vec<Option<u64>> = with_ids.iter().map(|(_, _, id)| *id).collect();
+        assert_eq!(got_ids, vec![Some(7), Some(u64::MAX), None]);
         assert!(SegmentReader::decode_data_block_checked_versioned(block, b.crc32, b.compressed, 9).is_err());
+
+        // The same rows in the v4/v5 layout (no document id) decode as v4 and v5.
+        let mut w = BinWriter::new();
+        w.write_u32(rows.len() as u32);
+        for (k, v) in &rows {
+            k.encode(&mut w);
+            v.encode(&mut w);
+        }
+        let legacy = w.into_bytes();
+        let crc = crc32fast::hash(&legacy);
+        for v in [4, 5] {
+            let got = SegmentReader::decode_data_block_with_doc_ids(&legacy, crc, false, v).unwrap();
+            assert_eq!(
+                got,
+                rows.clone().into_iter().map(|(k, r)| (k, r, None)).collect::<Vec<_>>()
+            );
+        }
+        // Read as v6, the old layout is rejected or misparsed, never silently equal.
+        assert_ne!(
+            SegmentReader::decode_data_block_checked_versioned(&legacy, crc, false, 6).ok(),
+            Some(rows.clone().into_iter().collect::<Vec<_>>())
+        );
+        // Point lookups and iteration return the stored ids.
+        let store = MemoryObjectStore::new();
+        store.put("s", bytes.clone()).unwrap();
+        let (first, _) = rows.iter().next().unwrap();
+        let (_, id) = SegmentReader::get_with_doc_id(&store, "s", &footer, first).unwrap().unwrap();
+        assert_eq!(id, Some(7));
+        let iter_ids: Vec<Option<u64>> = SegmentReader::iter_rows_with_doc_ids(&store, "s".into(), footer)
+            .map(|r| r.unwrap().2)
+            .collect();
+        assert_eq!(iter_ids, got_ids);
     }
 
     #[test]

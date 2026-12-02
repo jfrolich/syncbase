@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::index::IndexFileMeta;
 use crate::value::RowKey;
 
 fn default_schema_version() -> u32 {
@@ -25,6 +28,36 @@ pub struct SegmentMeta {
     pub schema_version: u32,
 }
 
+/// Exact statistics of one full-text field over the live documents of a
+/// model (RFC 0003 section 7): documents with at least one token in the
+/// field, and the sum of their field lengths in tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldStats {
+    pub docs: u64,
+    pub tokens: u64,
+}
+
+/// Search index part of the engine manifest (RFC 0003 sections 5 and 7).
+///
+/// `files` lists every live `SBIDX001` file (object key
+/// [`crate::index::index_object_key`]) oldest first: deeper levels before
+/// shallower ones, and within a level in the order they were written. That is
+/// the input order [`crate::index::merge_index_files`] requires. The delete
+/// set is not stored here: it is the union of the files' `__del` lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexManifest {
+    #[serde(default)]
+    pub files: Vec<IndexFileMeta>,
+    /// Next unallocated document id per model. Ids are never reused within
+    /// one storage root, except that a reindex renumbers every document.
+    #[serde(default)]
+    pub next_doc_id: BTreeMap<String, u64>,
+    /// Per model, per full-text field name. Entries are omitted when zero.
+    #[serde(default)]
+    pub stats: BTreeMap<String, BTreeMap<String, FieldStats>>,
+}
+
 /// Authoritative manifest owned by the Sequencer (and cached on clients).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +69,9 @@ pub struct Manifest {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub segments: Vec<SegmentMeta>,
+    /// Search index over the flushed rows (segments), never the memtable.
+    #[serde(default)]
+    pub index: IndexManifest,
 }
 
 impl Default for Manifest {
@@ -47,6 +83,7 @@ impl Default for Manifest {
             tombstone_watermark: 0,
             schema_version: 1,
             segments: Vec::new(),
+            index: IndexManifest::default(),
         }
     }
 }
@@ -184,6 +221,22 @@ mod tests {
             sync_groups: vec![],
             schema_version: 3,
         }
+    }
+
+    #[test]
+    fn engine_manifest_without_index_loads_with_an_empty_index() {
+        let json = br#"{"generation":3,"headSeq":9,"flushedSeq":9,"tombstoneWatermark":0,"segments":[]}"#;
+        let m: Manifest = serde_json::from_slice(json).unwrap();
+        assert_eq!(m.index, IndexManifest::default());
+        let mut with = m.clone();
+        with.index.next_doc_id.insert("Issue".into(), 7);
+        with.index
+            .stats
+            .entry("Issue".into())
+            .or_default()
+            .insert("title".into(), FieldStats { docs: 2, tokens: 5 });
+        let back: Manifest = serde_json::from_slice(&serde_json::to_vec(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
     }
 
     #[test]

@@ -11,7 +11,14 @@
 //! For every crash point `k`, the reopened engine must hold exactly the state
 //! before or after the interrupted step (no acknowledged step lost, no torn
 //! state, `head_seq` never ahead of what is on disk), every manifest segment
-//! must exist and decode, and the engine must accept further writes.
+//! must exist and decode, the search index must satisfy the RFC 0003
+//! invariants (`common/index_invariants.rs`: every write of a flush, a
+//! hydration, an import, an eviction, an L0 index merge and a compaction is
+//! failed in turn, including the segment upload, the index uploads and the
+//! manifest save), and the engine must accept further writes.
+
+#[path = "common/index_invariants.rs"]
+mod inv;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -154,7 +161,7 @@ fn schema() -> SchemaDescriptor {
         name: "Todo".into(),
         load_strategy: LoadStrategy::Partial,
         fields: vec![
-            f("title", FieldType::String, false),
+            FieldSchema { full_text: true, ..f("title", FieldType::String, false) },
             f("teamId", FieldType::String, true),
             f("body", FieldType::Crdt, false),
         ],
@@ -208,6 +215,8 @@ enum Step {
     Evict,
     Purge,
     CommitLast,
+    /// A put that changes indexed fields of `t<n % 3>` (a new document id).
+    CommitText(u8),
 }
 
 const SCRIPT: &[Step] = &[
@@ -228,6 +237,23 @@ const SCRIPT: &[Step] = &[
     Step::CommitHr,
     Step::Purge,
     Step::CommitLast,
+    Step::Flush,
+    // Eight more L0 index files: the eighth triggers the fan-in merge.
+    Step::CommitText(0),
+    Step::Flush,
+    Step::CommitText(1),
+    Step::Flush,
+    Step::CommitText(2),
+    Step::Flush,
+    Step::CommitText(3),
+    Step::Flush,
+    Step::CommitText(4),
+    Step::Flush,
+    Step::CommitText(5),
+    Step::Flush,
+    Step::CommitText(6),
+    Step::Flush,
+    Step::CommitText(7),
     Step::Flush,
     Step::Compact,
 ];
@@ -298,6 +324,9 @@ fn run(e: &mut Engine, step: Step) -> Result<()> {
             e.purge_unauthorized_rows(&allowed).map(drop)
         }
         Step::CommitLast => e.commit_authoritative(None, put("t4", "last", "g:eng")).map(drop),
+        Step::CommitText(n) => e
+            .commit_authoritative(None, put(&format!("t{}", n % 3), &format!("text {n} text"), "g:eng"))
+            .map(drop),
     }
 }
 
@@ -326,6 +355,12 @@ fn state(e: &Engine) -> State {
     }
 }
 
+fn assert_index_invariants(e: &Engine, ctx: &str) {
+    if let Err(err) = inv::check(e.objects(), e.manifest(), &schema(), e.index_deleted()) {
+        panic!("{ctx}: index invariant violated: {err}");
+    }
+}
+
 fn assert_segments_decode(e: &Engine, ctx: &str) {
     for seg in &e.manifest().segments {
         let footer = SegmentReader::read_footer(e.objects(), &seg.id)
@@ -342,11 +377,21 @@ fn every_crash_point_recovers_to_a_step_boundary() {
     let disk = Disk::default();
     let (mut reference, faults) = disk.open(None);
     let mut states = vec![state(&reference)];
+    let mut fan_in_merged = false;
     for &step in SCRIPT {
         run(&mut reference, step).unwrap_or_else(|e| panic!("reference {step:?} failed: {e}"));
         states.push(state(&reference));
+        let files = &reference.manifest().index.files;
+        assert!(files.iter().filter(|f| f.level == 0).count() < 8, "{files:?}");
+        // The migration leaves one L1 file; a second one comes from the L0 merge.
+        fan_in_merged |= files.iter().filter(|f| f.level == 1).count() >= 2;
     }
+    assert!(fan_in_merged, "the script never merged eight L0 index files");
     let total_writes = faults.writes.load(Ordering::SeqCst);
+    assert_index_invariants(&reference, "reference");
+    // The reference run exercised the L0 fan-in merge before the final compaction.
+    let levels: Vec<u8> = reference.manifest().index.files.iter().map(|f| f.level).collect();
+    assert_eq!(levels.len(), 1, "final compaction merges the index whole: {levels:?}");
     assert!(total_writes > 40, "workload should exercise many writes, got {total_writes}");
     // Sanity: the workload really evicted and purged rows.
     let last = states.last().unwrap();
@@ -378,6 +423,7 @@ fn every_crash_point_recovers_to_a_step_boundary() {
             "{ctx}: recovered state is not a step boundary\n got: {got:?}\n allowed: {allowed:?}"
         );
         assert_segments_decode(&reopened, &ctx);
+        assert_index_invariants(&reopened, &ctx);
         let wal_head = reopened.wal().read_from(0).unwrap().iter().map(|e| e.seq).max().unwrap_or(0);
         assert!(reopened.head_seq() >= wal_head, "{ctx}: WAL events beyond head_seq");
 
@@ -387,12 +433,15 @@ fn every_crash_point_recovers_to_a_step_boundary() {
             .unwrap_or_else(|e| panic!("{ctx}: write after recovery failed: {e}"));
         assert_eq!(ev.seq, got.head + 1, "{ctx}");
         reopened.flush_l0().unwrap();
+        assert_index_invariants(&reopened, &ctx);
         reopened.compact_all(0, None).unwrap();
         assert_segments_decode(&reopened, &ctx);
+        assert_index_invariants(&reopened, &ctx);
         let expected = state(&reopened);
         drop(reopened);
         let (again, _) = disk.open(None);
         assert_eq!(state(&again), expected, "{ctx}: second reopen lost data");
+        assert_index_invariants(&again, &ctx);
         assert!(again.get("Todo", "after").unwrap().is_some(), "{ctx}");
     }
 }
@@ -459,6 +508,7 @@ fn reset_confirmed_state_is_crash_atomic() {
             assert!(got.rows.is_empty(), "{ctx}");
         }
         assert_segments_decode(&reopened, &ctx);
+        assert_index_invariants(&reopened, &ctx);
         assert_eq!(reopened.schema_version(), 2, "{ctx}: reset lost the schema version");
         // Writes accepted right after recovery (before any retry) are durable.
         let probe = reopened.commit_authoritative(None, put("p1", "probe", "g:eng")).unwrap();

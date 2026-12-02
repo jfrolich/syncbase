@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 use crate::segment::{PostingKey, PostingRange};
 use crate::storage::{MemoryObjectStore, ObjectStore};
 
@@ -60,7 +61,7 @@ fn builds_and_reads_every_kind() {
         }
         assert_eq!(meta.min_key, lists[0].0);
         assert_eq!(meta.max_key, lists[lists.len() - 1].0);
-        assert_eq!((meta.min_doc_id, meta.max_doc_id), (Some(10), Some(4999)));
+        assert_eq!(meta.doc_ranges, BTreeMap::from([("Issue".to_string(), [10, 4999])]));
         assert_eq!(meta.byte_size, bytes.len() as u64);
         if block_size == 64 {
             assert!(file.footer().blocks.len() > 10);
@@ -161,8 +162,9 @@ fn merge_copies_clean_frames_and_drops_deleted() {
     );
     let (fa, fb) = (IndexBytes::open(&a).unwrap(), IndexBytes::open(&b).unwrap());
     let deleted: DocSet64 = [3u64, 7, 1200].into_iter().collect();
+    let sets = DeleteSets::from([("Issue".to_string(), deleted.clone())]);
     let (out, stats) =
-        merge_index_files_to_vec(&[&fa, &fb], &deleted, &MergeOptions::default(), "m").unwrap();
+        merge_index_files_to_vec(&[&fa, &fb], &sets, &MergeOptions::default(), "m").unwrap();
     assert_eq!(out.len(), 1);
     let merged = IndexBytes::open(&out[0].0).unwrap().read_all().unwrap();
     let want: Vec<Posting> = old
@@ -180,9 +182,26 @@ fn merge_copies_clean_frames_and_drops_deleted() {
     assert!(stats.frames_copied >= 6, "{stats:?}");
     assert_eq!(stats.postings_dropped, 3);
 
+    // Another model's delete set does not apply.
+    let other = DeleteSets::from([("Team".to_string(), deleted.clone())]);
+    let (out, _) =
+        merge_index_files_to_vec(&[&fa, &fb], &other, &MergeOptions::default(), "m").unwrap();
+    let kept = IndexBytes::open(&out[0].0).unwrap().read_all().unwrap();
+    assert_eq!(kept[1].1.len(), 1300);
+
+    // A full merge may drop the delete lists.
+    let opts = MergeOptions {
+        drop_delete_lists: true,
+        ..MergeOptions::default()
+    };
+    let (out, _) = merge_index_files_to_vec(&[&fa, &fb], &sets, &opts, "m").unwrap();
+    let lists = IndexBytes::open(&out[0].0).unwrap().read_all().unwrap();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].1.len(), 1300 - 3);
+
     // Newest first violates the docId invariant.
     assert!(
-        merge_index_files_to_vec(&[&fb, &fa], &DocSet64::new(), &MergeOptions::default(), "m")
+        merge_index_files_to_vec(&[&fb, &fa], &DeleteSets::new(), &MergeOptions::default(), "m")
             .is_err()
     );
 }
@@ -203,7 +222,7 @@ fn merge_cuts_files_with_disjoint_key_ranges() {
         target_file_bytes: 5_000,
         ..MergeOptions::default()
     };
-    let (out, _) = merge_index_files_to_vec(&[&fa], &DocSet64::new(), &opts, "m").unwrap();
+    let (out, _) = merge_index_files_to_vec(&[&fa], &DeleteSets::new(), &opts, "m").unwrap();
     assert!(out.len() > 3);
     for w in out.windows(2) {
         assert!(w[0].1.max_key < w[1].1.min_key);

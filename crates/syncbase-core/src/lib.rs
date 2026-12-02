@@ -19,7 +19,9 @@ pub mod storage;
 pub mod value;
 pub mod wire;
 
-pub use compaction::{compact_segments, compact_segments_with_migrations};
+pub use compaction::{
+    compact_segment_rows, compact_segments, compact_segments_with_migrations, CompactedRows,
+};
 pub use crdt::{fractional_key_between, merge_builtin_crdt, FractionalOrder, LwwSet, PnCounter};
 pub use engine::SyncbaseEngine;
 pub use epoch_wal::{
@@ -30,7 +32,7 @@ pub use epoch_wal::{
 };
 pub use error::{Error, Result};
 pub use layer::{extract_posting_keys, MemLayer, ReadCounterSnapshot, ReadView};
-pub use manifest::{Manifest, ManifestLevels, ManifestV2, SegmentMeta};
+pub use manifest::{FieldStats, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     PendingMutation,
@@ -46,7 +48,8 @@ pub use query::{
     QueryResult, QuerySpec, SortDirection, SortField, TimeBucket,
 };
 pub use schema::{
-    full_text_index_name, ordered_index_name, tokenize_full_text, FieldSchema, FieldType,
+    full_text_index_name, ordered_index_name, tokenize_full_text, tokenize_full_text_counts,
+    FieldSchema, FieldType,
     IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor, FULL_TEXT_INDEX_PREFIX,
     ORDERED_INDEX_PREFIX,
 };
@@ -55,8 +58,8 @@ pub use schema_ir::{
     CommandIR, CommandOpIR, MigrationCastKind, MigrationIR, MigrationStepIR, ModelIR, SchemaIR,
 };
 pub use segment::{
-    PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader, SegmentTrailer,
-    ORDERED_POSTINGS_VERSION, SEGMENT_VERSION,
+    DocRow, PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader,
+    SegmentTrailer, DOC_ID_VERSION, ORDERED_POSTINGS_VERSION, SEGMENT_VERSION,
 };
 pub use snapshot::SegmentSnapshot;
 pub use storage::{

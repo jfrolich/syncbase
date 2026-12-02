@@ -20,7 +20,15 @@ pub struct MergeOptions {
     pub target_file_bytes: usize,
     pub block_size: usize,
     pub analyzers: BTreeMap<String, String>,
+    /// Drop every `__del` list instead of keeping their union. Only correct
+    /// when the inputs are every file of the index and `deleted` covers every
+    /// id their `__del` lists name: then no output posting is deleted and the
+    /// delete set can start empty (RFC 0003 open question 1).
+    pub drop_delete_lists: bool,
 }
+
+/// Delete set per model: document ids are allocated per model.
+pub type DeleteSets = BTreeMap<String, DocSet64>;
 
 impl Default for MergeOptions {
     fn default() -> Self {
@@ -29,6 +37,7 @@ impl Default for MergeOptions {
             target_file_bytes: DEFAULT_INDEX_FILE_BYTES,
             block_size: DEFAULT_INDEX_BLOCK_SIZE,
             analyzers: BTreeMap::new(),
+            drop_delete_lists: false,
         }
     }
 }
@@ -105,14 +114,16 @@ impl<'a> InputCursor<'a> {
 /// entries whose docId is in `deleted` are dropped, except in `__del` lists,
 /// which are merged as a sorted union and kept whole (an id may leave the
 /// delete set only when no file holds a posting for it, which a merge of some
-/// files cannot prove). Frames without deleted ids are copied unchanged.
+/// files cannot prove; see [`MergeOptions::drop_delete_lists`]). `deleted`
+/// is keyed by model, since ids are allocated per model. Frames without
+/// deleted ids are copied unchanged.
 ///
 /// Each finished output file is passed to `sink` as soon as it is cut, with
 /// an id from `next_id`. Output files have disjoint key ranges. Memory is one
 /// block per input plus the encoded frames of the list being written.
 pub fn merge_index_files(
     inputs: &[&dyn IndexSource],
-    deleted: &DocSet64,
+    deleted: &DeleteSets,
     opts: &MergeOptions,
     mut next_id: impl FnMut() -> String,
     mut sink: impl FnMut(Vec<u8>, IndexFileMeta) -> Result<()>,
@@ -120,6 +131,7 @@ pub fn merge_index_files(
     let mut cursors: Vec<InputCursor<'_>> = inputs.iter().map(|s| InputCursor::new(*s)).collect();
     let mut stats = MergeStats::default();
     let mut writer = IndexWriter::new(opts.block_size);
+    let none = DocSet64::new();
     loop {
         let mut min: Option<PostingKey> = None;
         for c in &mut cursors {
@@ -130,8 +142,17 @@ pub fn merge_index_files(
             }
         }
         let Some(key) = min else { break };
-        writer.begin_list(&key)?;
         let kind = ListKind::of(&key.index_name);
+        if key.index_name == DELETE_INDEX && opts.drop_delete_lists {
+            for c in &mut cursors {
+                while c.current_key()? == Some(&key) {
+                    c.take_chunk();
+                }
+            }
+            continue;
+        }
+        let deleted = deleted.get(&key.model).unwrap_or(&none);
+        writer.begin_list(&key)?;
         if key.index_name == DELETE_INDEX {
             let mut union = DocSet64::new();
             for c in &mut cursors {
@@ -203,7 +224,7 @@ pub type MergedFiles = Vec<(Vec<u8>, IndexFileMeta)>;
 /// [`merge_index_files`] collecting the outputs, with ids `<prefix>-<n>`.
 pub fn merge_index_files_to_vec(
     inputs: &[&dyn IndexSource],
-    deleted: &DocSet64,
+    deleted: &DeleteSets,
     opts: &MergeOptions,
     id_prefix: &str,
 ) -> Result<(MergedFiles, MergeStats)> {

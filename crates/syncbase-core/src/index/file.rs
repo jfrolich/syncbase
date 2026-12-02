@@ -40,11 +40,11 @@ pub struct IndexFileMeta {
     pub level: u8,
     pub min_key: PostingKey,
     pub max_key: PostingKey,
-    /// Smallest and largest docId with postings in the file, `__del` lists
-    /// excluded (they name ids of older files). `None` when the file holds
-    /// only delete lists.
-    pub min_doc_id: Option<u64>,
-    pub max_doc_id: Option<u64>,
+    /// Per model (document ids are allocated per model): the smallest and
+    /// largest docId with postings in the file, `__del` lists excluded (they
+    /// name ids of older files). A model with only delete lists is absent.
+    #[serde(default)]
+    pub doc_ranges: BTreeMap<String, [u64; 2]>,
     pub byte_size: u64,
     /// Analyzer id per full-text field this file was built with.
     #[serde(default)]
@@ -546,7 +546,7 @@ pub(crate) struct IndexWriter {
     list: Option<OpenList>,
     min_key: Option<PostingKey>,
     max_key: Option<PostingKey>,
-    doc_range: Option<(u64, u64)>,
+    doc_ranges: BTreeMap<String, [u64; 2]>,
 }
 
 struct OpenList {
@@ -589,7 +589,7 @@ impl IndexWriter {
             list: None,
             min_key: None,
             max_key: None,
-            doc_range: None,
+            doc_ranges: BTreeMap::new(),
         }
     }
 
@@ -687,10 +687,12 @@ impl IndexWriter {
         if list.key.index_name != DELETE_INDEX {
             let first = list.frames[0].header.first_doc;
             let last = list.frames[list.frames.len() - 1].header.last_doc;
-            self.doc_range = Some(match self.doc_range {
-                Some((lo, hi)) => (lo.min(first), hi.max(last)),
-                None => (first, last),
-            });
+            let range = self
+                .doc_ranges
+                .entry(list.key.model.clone())
+                .or_insert([first, last]);
+            range[0] = range[0].min(first);
+            range[1] = range[1].max(last);
         }
         if self.min_key.is_none() {
             self.min_key = Some(list.key.clone());
@@ -792,8 +794,7 @@ impl IndexWriter {
             level,
             min_key,
             max_key,
-            min_doc_id: self.doc_range.map(|r| r.0),
-            max_doc_id: self.doc_range.map(|r| r.1),
+            doc_ranges: self.doc_ranges,
             byte_size: out.len() as u64,
             analyzers,
         };

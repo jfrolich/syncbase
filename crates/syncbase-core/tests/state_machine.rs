@@ -1,12 +1,19 @@
 //! Model-based state-machine test of the confirmed storage engine.
 //!
 //! Random action sequences (primitive ops, multi-row batches, flush, compact,
-//! migration compaction, segment import, hydration, eviction, purge, reopen)
+//! migration compaction, segment import, hydration, re-hydration and
+//! re-import of existing rows, eviction, purge, reset, reopen)
 //! drive a real `SyncbaseEngine`. After every step each read API must agree
 //! with (a) a brute-force `BTreeMap` + linear-scan oracle defined below and
 //! (b) a differential engine that receives the same logical writes but never
 //! flushes, compacts, migrates, or reopens. Compaction must not change any
 //! read, and posting lists must match a fresh rebuild of the confirmed rows.
+//! After every step both engines' search indexes satisfy the RFC 0003
+//! invariants (`common/index_invariants.rs`), and a flush whose rows keep
+//! their index entries keeps their document ids and writes no index file.
+
+#[path = "common/index_invariants.rs"]
+mod inv;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,16 +55,30 @@ fn field(name: &str, field_type: FieldType, indexed: bool) -> FieldSchema {
     }
 }
 
+fn full_text(name: &str) -> FieldSchema {
+    FieldSchema {
+        full_text: true,
+        ..field(name, FieldType::String, false)
+    }
+}
+
 fn schema() -> SchemaDescriptor {
+    schema_variant(false)
+}
+
+/// `variant` changes only index definitions that no read below queries
+/// (Note.title full text, Todo.votes indexed), so a migration to it changes
+/// index entries but not reads.
+fn schema_variant(variant: bool) -> SchemaDescriptor {
     let mut s = SchemaDescriptor::new();
     s.add_model(ModelSchema {
         name: "Todo".into(),
         load_strategy: LoadStrategy::Partial,
         fields: vec![
-            field("title", FieldType::String, false),
+            full_text("title"),
             field("teamId", FieldType::String, true),
             field("status", FieldType::String, true),
-            field("votes", FieldType::Number, false),
+            field("votes", FieldType::Number, variant),
             field("body", FieldType::Crdt, false),
         ],
         indexes: vec![IndexSchema {
@@ -70,7 +91,7 @@ fn schema() -> SchemaDescriptor {
         name: "Note".into(),
         load_strategy: LoadStrategy::Partial,
         fields: vec![
-            field("title", FieldType::String, false),
+            if variant { full_text("title") } else { field("title", FieldType::String, false) },
             field("body", FieldType::Crdt, false),
         ],
         indexes: vec![],
@@ -467,6 +488,13 @@ enum Action {
     Evict(Vec<RowKey>),
     Purge(Vec<String>),
     Reopen,
+    /// Hydrate (`false`) or import (`true`) the current confirmed state of
+    /// existing rows: a logical no-op that merges memtable state into the
+    /// flushed rows under dirty memtable rows.
+    Reload(Vec<RowKey>, bool),
+    /// `reset_confirmed_state` on both engines: every confirmed row and the
+    /// index are dropped, `head_seq` returns to 0.
+    Reset,
 }
 
 fn arb_key() -> impl Strategy<Value = RowKey> {
@@ -488,6 +516,7 @@ fn arb_fields() -> impl Strategy<Value = Vec<(String, Value)>> {
     let status = prop::sample::select(vec![Value::String("todo".into()), Value::String("done".into())]);
     let title = prop_oneof![
         "[a-z]{0,4}".prop_map(Value::String),
+        "[ab]{1,2}( [ab]{1,2}){0,4}".prop_map(Value::String),
         (-5i64..5).prop_map(Value::I64),
         Just(Value::F64(1.5)),
         Just(Value::Bytes(vec![1, 2])),
@@ -540,6 +569,8 @@ fn arb_action() -> impl Strategy<Value = Action> {
         1 => prop::collection::vec(arb_key(), 1..3).prop_map(Action::Evict),
         1 => arb_groups().prop_map(Action::Purge),
         1 => Just(Action::Reopen),
+        1 => (prop::collection::vec(arb_key(), 1..4), any::<bool>()).prop_map(|(k, i)| Action::Reload(k, i)),
+        1 => Just(Action::Reset),
     ]
 }
 
@@ -553,6 +584,8 @@ struct Harness {
     oracle: Oracle,
     migrations: Vec<MigrationIR>,
     imports: u32,
+    /// Schema variant of `engine` (migrations toggle it; `diff` keeps `schema()`).
+    variant: bool,
 }
 
 /// Every read the engine exposes, rendered as comparable values.
@@ -717,6 +750,7 @@ impl Harness {
             oracle: Oracle::default(),
             migrations: Vec::new(),
             imports: 0,
+            variant: false,
         }
     }
 
@@ -742,7 +776,17 @@ impl Harness {
                 self.oracle.apply(seq, op);
             }
             Action::Flush => {
+                let s = schema_variant(self.variant);
+                let before = inv::flushed_rows(self.engine.objects(), self.engine.manifest());
+                let files_before = self.engine.manifest().index.files.clone();
                 self.engine.flush_l0().unwrap();
+                let after = inv::flushed_rows(self.engine.objects(), self.engine.manifest());
+                for (k, id, now) in inv::unchanged_docs(&s, &before, &after) {
+                    prop_assert_eq!(now, Some(id), "{:?} kept its index entries but not its id", k);
+                }
+                if !inv::any_entries_changed(&s, &before, &after) {
+                    prop_assert_eq!(&self.engine.manifest().index.files, &files_before, "flush without index changes wrote postings");
+                }
             }
             Action::Compact => {
                 let before = engine_reads(&self.engine);
@@ -757,8 +801,9 @@ impl Harness {
                     to_version: from + 1,
                     steps: vec![MigrationStepIR::Reindex { model: "Todo".into() }],
                 });
+                self.variant = !self.variant;
                 self.engine
-                    .compact_all_with_migrations(schema(), from + 1, &self.migrations, 0, None)
+                    .compact_all_with_migrations(schema_variant(self.variant), from + 1, &self.migrations, 0, None)
                     .unwrap();
                 prop_assert_eq!(self.engine.schema_version(), from + 1);
                 prop_assert_eq!(engine_reads(&self.engine), before, "migration compaction changed reads");
@@ -807,10 +852,37 @@ impl Harness {
                     .rows
                     .retain(|_, r| r.groups.is_empty() || r.groups.iter().any(|g| allowed.contains(g)));
             }
+            Action::Reload(keys, import) => {
+                let rows: BTreeMap<RowKey, RowState> = keys
+                    .iter()
+                    .filter_map(|k| self.engine.get_raw_confirmed(&k.model, &k.id).unwrap().map(|r| (k.clone(), r)))
+                    .collect();
+                if rows.is_empty() {
+                    return Ok(());
+                }
+                if *import {
+                    self.imports += 1;
+                    let id = format!("imp-{}", self.imports);
+                    let (bytes, _) = SegmentBuilder::default().build(&id, 0, &rows, &schema());
+                    self.engine.import_segment(bytes.clone(), id.clone(), 0).unwrap();
+                    self.diff.import_segment(bytes, id, 0).unwrap();
+                } else {
+                    let rows: Vec<(RowKey, RowState)> = rows.into_iter().collect();
+                    self.engine.hydrate_rows(&rows, None).unwrap();
+                    self.diff.hydrate_rows(&rows, None).unwrap();
+                }
+            }
+            Action::Reset => {
+                self.engine.reset_confirmed_state().unwrap();
+                self.diff.reset_confirmed_state().unwrap();
+                self.oracle.rows.clear();
+                prop_assert_eq!(self.engine.head_seq(), 0);
+                prop_assert!(self.engine.manifest().index.files.is_empty());
+            }
             Action::Reopen => {
                 let engine = std::mem::replace(&mut self.engine, new_engine());
                 let (objects, wal) = engine.into_stores();
-                self.engine = SyncbaseEngine::open(schema(), objects, wal).unwrap();
+                self.engine = SyncbaseEngine::open(schema_variant(self.variant), objects, wal).unwrap();
             }
         }
         self.check()
@@ -849,6 +921,12 @@ impl Harness {
             let want: Vec<RowKey> = self.oracle.scan_group(g, None).into_iter().map(|(k, _)| k).collect();
             prop_assert_eq!(got, want, "fresh sync-group posting list for {}", g);
         }
+
+        // RFC 0003 index invariants over both engines' flushed rows.
+        inv::check(self.engine.objects(), self.engine.manifest(), &schema_variant(self.variant), self.engine.index_deleted())
+            .map_err(|e| TestCaseError::fail(format!("engine index: {e}")))?;
+        inv::check(self.diff.objects(), self.diff.manifest(), &schema(), self.diff.index_deleted())
+            .map_err(|e| TestCaseError::fail(format!("differential engine index: {e}")))?;
 
         // Every manifest segment exists and decodes.
         for seg in &self.engine.manifest().segments {
@@ -908,4 +986,62 @@ fn regression_compact_all_with_mixed_schema_versions() {
     ] {
         h.step(&step).unwrap();
     }
+}
+
+/// Edits to unindexed fields only (votes, CRDT body) keep every document id
+/// and write no index file; an indexed edit writes one.
+#[test]
+fn unindexed_edits_write_no_postings() {
+    let mut h = Harness::new();
+    let todo = RowKey::new("Todo", "a");
+    let put = OpSpec::Put {
+        key: todo.clone(),
+        fields: vec![("title".into(), Value::String("ab ab b".into())), ("teamId".into(), Value::String("eng".into()))],
+        groups: vec!["g:1".into()],
+    };
+    h.step(&Action::Op(put)).unwrap();
+    h.step(&Action::Flush).unwrap();
+    assert_eq!(h.engine.manifest().index.files.len(), 1);
+    let files = h.engine.manifest().index.files.clone();
+    for step in [
+        Action::Op(OpSpec::Patch { key: todo.clone(), fields: vec![("votes".into(), Value::I64(3))], groups: None }),
+        Action::Op(OpSpec::Crdt { key: todo.clone(), update: vec![1], groups: None }),
+        Action::Flush,
+        Action::Compact,
+    ] {
+        h.step(&step).unwrap();
+    }
+    assert_eq!(h.engine.manifest().index.files, files, "unindexed edits wrote postings");
+    // A sync-group change is an index change.
+    h.step(&Action::Op(OpSpec::Patch { key: todo.clone(), fields: vec![], groups: Some(vec!["g:2".into()]) })).unwrap();
+    h.step(&Action::Flush).unwrap();
+    assert_eq!(h.engine.manifest().index.files.len(), 2);
+    assert_eq!(h.engine.index_deleted().get("Todo").map(|s| s.to_vec()), Some(vec![0]));
+    assert_eq!(h.engine.manifest().index.next_doc_id.get("Todo"), Some(&2));
+    let stats = &h.engine.manifest().index.stats["Todo"]["title"];
+    assert_eq!((stats.docs, stats.tokens), (1, 3));
+}
+
+/// Nine flushes of indexed edits trigger the L0 fan-in merge (8 files), which
+/// covers the whole index and so drops the delete lists; invariants hold
+/// throughout (checked by `step`).
+#[test]
+fn l0_fan_in_merges_and_resets_the_delete_set() {
+    let mut h = Harness::new();
+    for i in 0..9 {
+        let put = OpSpec::Put {
+            key: RowKey::new("Todo", IDS[i % 2]),
+            fields: vec![("title".into(), Value::String(format!("a{i}")))],
+            groups: vec![],
+        };
+        h.step(&Action::Op(put)).unwrap();
+        h.step(&Action::Flush).unwrap();
+    }
+    let files = &h.engine.manifest().index.files;
+    assert_eq!(files.iter().map(|f| f.level).collect::<Vec<_>>(), vec![1, 0], "{files:?}");
+    // The merge consumed files 1..=8 (ids 0..=7); the ninth (id 8 for Todo/a)
+    // deletes id 6.
+    assert_eq!(h.engine.index_deleted().get("Todo").map(|s| s.to_vec()), Some(vec![6]));
+    h.step(&Action::Reopen).unwrap();
+    h.step(&Action::Compact).unwrap();
 }

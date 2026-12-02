@@ -1,8 +1,10 @@
 //! `SBIDX001` index files (RFC 0003 sections 5 and 6): posting lists keyed by
 //! `(model, index, key)` over dense `u64` document ids, read block by block.
 //!
-//! This module is a library only: nothing in the engine, segments, planner or
-//! executor uses it yet.
+//! The engine maintains these files on its write path ([`maintain`], used by
+//! [`crate::SyncbaseEngine`]: flush, hydration, import, eviction, compaction
+//! and migration). Nothing reads them for queries yet: every query still uses
+//! the posting blocks inside row segments (RFC 0003 Phase 2).
 //!
 //! # Index kinds
 //!
@@ -119,6 +121,7 @@ mod codec;
 mod docset64;
 mod file;
 mod frame;
+pub mod maintain;
 mod merge;
 
 pub use block::{BlockList, FrameEntry, FrameRef, IndexBlock, ListCursor};
@@ -134,7 +137,7 @@ pub use frame::{
     FRAME_CAPACITY, SYNC_GROUP_INDEX,
 };
 pub use merge::{
-    merge_index_files, merge_index_files_to_vec, MergeOptions, MergeStats, MergedFiles,
+    merge_index_files, merge_index_files_to_vec, DeleteSets, MergeOptions, MergeStats, MergedFiles,
 };
 
 #[cfg(test)]

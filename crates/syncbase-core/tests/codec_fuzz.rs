@@ -1,5 +1,6 @@
 //! Round-trip and hostile-input tests for every binary codec: `SBSEG001`
-//! segments (multi-block, LZ4, posting lists, v4 row fields), `SBW1` wire
+//! segments (multi-block, LZ4, posting lists, v4 row fields, v6 document
+//! ids, and v4/v5 data blocks read next to v6 ones), `SBW1` wire
 //! frames, `RowState`, `CrdtFieldState`, and `Value`.
 //!
 //! Hostile inputs must never panic or allocate from untrusted length prefixes,
@@ -297,6 +298,145 @@ proptest! {
     }
 }
 
+/// Raw (uncompressed) data block bytes in the v4/v5 layout, or in the v6
+/// layout with `ids`.
+fn raw_data_block(rows: &[(RowKey, RowState, Option<u64>)], v6: bool) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.write_u32(rows.len() as u32);
+    for (k, r, id) in rows {
+        k.encode(&mut w);
+        r.encode(&mut w);
+        if v6 {
+            match id {
+                None => w.write_u8(0),
+                Some(id) => {
+                    w.write_u8(1);
+                    w.write_varint(*id);
+                }
+            }
+        }
+    }
+    w.into_bytes()
+}
+
+fn arb_doc_ids(rows: &BTreeMap<RowKey, RowState>) -> impl Strategy<Value = BTreeMap<RowKey, u64>> {
+    let keys: Vec<RowKey> = rows.keys().cloned().collect();
+    let n = keys.len();
+    prop::collection::vec(
+        prop::option::of(prop_oneof![0u64..300, Just(u64::MAX), any::<u64>()]),
+        n..=n,
+    )
+    .prop_map(move |ids| {
+        keys.iter()
+            .zip(ids)
+            .filter_map(|(k, id)| id.map(|id| (k.clone(), id)))
+            .collect()
+    })
+}
+
+proptest! {
+    #![proptest_config(cfg(128))]
+
+    /// v6 stores the optional document id next to each row; every read path
+    /// returns it, and the row itself is unchanged.
+    #[test]
+    fn v6_document_ids_round_trip(
+        (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
+        block in 512usize..4096,
+    ) {
+        let (bytes, _) = SegmentBuilder::new(block).build_with_doc_ids("s", 0, &rows, &ids, &schema());
+        let store = store_with(&bytes);
+        let footer = SegmentReader::read_footer(&store, "s").unwrap();
+        prop_assert_eq!(footer.version, 6);
+        let got: Vec<(RowKey, RowState, Option<u64>)> =
+            SegmentReader::iter_rows_with_doc_ids(&store, "s".into(), footer.clone()).map(|r| r.unwrap()).collect();
+        prop_assert_eq!(got.len(), rows.len());
+        for ((k, r, id), (ek, er)) in got.iter().zip(&rows) {
+            prop_assert_eq!(k, ek);
+            prop_assert_eq!(enc(r, RowState::encode), enc(er, RowState::encode));
+            prop_assert_eq!(*id, ids.get(k).copied());
+        }
+        for (k, _) in rows.iter().take(8) {
+            let (_, id) = SegmentReader::get_with_doc_id(&store, "s", &footer, k).unwrap().unwrap();
+            prop_assert_eq!(id, ids.get(k).copied());
+        }
+        // The id never leaks into the row-only paths.
+        let (_, plain, _) = read_whole_segment(&bytes).unwrap();
+        prop_assert_eq!(plain.len(), rows.len());
+    }
+
+    /// Data blocks of older versions decode with no document id, and the v6
+    /// layout of the same rows decodes with them.
+    #[test]
+    fn older_data_block_versions_decode_without_ids(
+        (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
+    ) {
+        let triples: Vec<(RowKey, RowState, Option<u64>)> =
+            rows.iter().map(|(k, r)| (k.clone(), r.clone(), ids.get(k).copied())).collect();
+        let legacy = raw_data_block(&triples, false);
+        let crc = crc32fast::hash(&legacy);
+        for v in [4, 5] {
+            let got = SegmentReader::decode_data_block_with_doc_ids(&legacy, crc, false, v).unwrap();
+            prop_assert_eq!(got.len(), rows.len());
+            prop_assert!(got.iter().all(|(_, _, id)| id.is_none()));
+            let rows_only = SegmentReader::decode_data_block_checked_versioned(&legacy, crc, false, v).unwrap();
+            prop_assert_eq!(rows_only.len(), rows.len());
+        }
+        let v6 = raw_data_block(&triples, true);
+        let crc6 = crc32fast::hash(&v6);
+        let got = SegmentReader::decode_data_block_with_doc_ids(&v6, crc6, false, 6).unwrap();
+        let got_ids: Vec<Option<u64>> = got.iter().map(|(_, _, id)| *id).collect();
+        let want_ids: Vec<Option<u64>> = triples.iter().map(|(_, _, id)| *id).collect();
+        prop_assert_eq!(got_ids, want_ids);
+    }
+
+    /// Mutated v6 data blocks never panic, read with or without ids.
+    #[test]
+    fn mutated_v6_data_blocks_never_panic(
+        (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
+        edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
+        cut in any::<prop::sample::Index>(),
+    ) {
+        let triples: Vec<(RowKey, RowState, Option<u64>)> =
+            rows.iter().map(|(k, r)| (k.clone(), r.clone(), ids.get(k).copied())).collect();
+        let mut bytes = raw_data_block(&triples, true);
+        for (idx, b) in &edits {
+            let i = idx.index(bytes.len().max(1));
+            if i < bytes.len() {
+                bytes[i] = *b;
+            }
+        }
+        decode_everything(&bytes);
+        let truncated = &bytes[..cut.index(bytes.len() + 1)];
+        let crc = crc32fast::hash(truncated);
+        let _ = SegmentReader::decode_data_block_with_doc_ids(truncated, crc, false, 6);
+    }
+}
+
+#[test]
+fn varint_doc_ids_reject_overlong_and_overflowing_encodings() {
+    for v in [0u64, 1, 127, 128, 300, 1 << 35, u64::MAX] {
+        let mut w = BinWriter::new();
+        w.write_varint(v);
+        let bytes = w.into_bytes();
+        assert_eq!(BinReader::new(&bytes).read_varint().unwrap(), v);
+    }
+    // 11 continuation bytes, and a 10th byte carrying more than one bit.
+    assert!(BinReader::new(&[0x80; 11]).read_varint().is_err());
+    let mut over = vec![0xff; 9];
+    over.push(0x02);
+    assert!(BinReader::new(&over).read_varint().is_err());
+    // An unknown document id tag is rejected.
+    let key = RowKey::new("Issue", "a");
+    let mut w = BinWriter::new();
+    w.write_u32(1);
+    key.encode(&mut w);
+    RowState::default().encode(&mut w);
+    w.write_u8(2);
+    let raw = w.into_bytes();
+    assert!(SegmentReader::decode_data_block_with_doc_ids(&raw, crc32fast::hash(&raw), false, 6).is_err());
+}
+
 // ---------------------------------------------------------------------------
 // Hostile inputs
 // ---------------------------------------------------------------------------
@@ -310,14 +450,16 @@ fn decode_everything(bytes: &[u8]) {
         let _ = RowState::decode_versioned(&mut BinReader::new(bytes), v);
     }
     let _ = RowKey::decode(&mut BinReader::new(bytes));
+    let _ = BinReader::new(bytes).read_varint();
     let _ = SegmentFooter::decode(bytes);
     let crc = crc32fast::hash(bytes);
     let _ = SegmentReader::decode_footer_checked(bytes, crc);
     for compressed in [false, true] {
         let _ = SegmentReader::decode_data_block_checked(bytes, crc, compressed);
         let _ = SegmentReader::decode_posting_block_checked(bytes, crc, compressed);
-        for v in 0..=5 {
+        for v in 0..=7 {
             let _ = SegmentReader::decode_data_block_checked_versioned(bytes, crc, compressed, v);
+            let _ = SegmentReader::decode_data_block_with_doc_ids(bytes, crc, compressed, v);
         }
     }
     if bytes.len() >= TRAILER_LEN {

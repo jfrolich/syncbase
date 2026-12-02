@@ -6,13 +6,14 @@ use crate::manifest::SegmentMeta;
 use crate::mutation::CrdtMerger;
 use crate::schema::SchemaDescriptor;
 use crate::schema_ir::{migrate_row, MigrationIR};
-use crate::segment::{SegmentBuilder, SegmentReader, SegmentRowIter, DEFAULT_BLOCK_SIZE};
+use crate::segment::{SegmentBuilder, SegmentDocRowIter, SegmentReader, DEFAULT_BLOCK_SIZE};
 use crate::storage::ObjectStore;
 use crate::value::{FieldValue, RowKey, RowState};
 
 struct HeapItem {
     key: RowKey,
     row: RowState,
+    doc_id: Option<u64>,
     iter_idx: usize,
 }
 
@@ -113,19 +114,66 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
     target_schema_version: Option<u32>,
     migrations: &[MigrationIR],
 ) -> Result<(Vec<u8>, SegmentMeta)> {
-    let mut iters: Vec<(u32, SegmentRowIter<'_, O>)> = Vec::with_capacity(segment_ids.len());
+    let merged = compact_segment_rows(
+        store,
+        segment_ids,
+        tombstone_watermark,
+        crdt_merger,
+        target_schema_version,
+        migrations,
+    )?;
+    let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE).with_schema_version(merged.schema_version);
+    Ok(builder.build_with_doc_ids(
+        output_segment_id,
+        target_level,
+        &merged.rows,
+        &merged.doc_ids,
+        schema,
+    ))
+}
+
+/// Rows of a compaction, before they are encoded into a segment.
+pub struct CompactedRows {
+    /// Schema version of the output (the target, else the newest input).
+    pub schema_version: u32,
+    pub rows: BTreeMap<RowKey, RowState>,
+    /// For each row, the largest document id stored with any of its input
+    /// versions (RFC 0003 section 5: compaction keeps the larger id). Rows
+    /// whose versions carry no id are absent. A tombstone may keep an id;
+    /// it names no live document.
+    pub doc_ids: BTreeMap<RowKey, u64>,
+}
+
+/// The merge step of [`compact_segments_with_migrations`]: every input row
+/// migrated, merged, CRDT-compacted and tombstone-pruned, with its document id.
+pub fn compact_segment_rows<O: ObjectStore + ?Sized, M: CrdtMerger + ?Sized>(
+    store: &O,
+    segment_ids: &[String],
+    tombstone_watermark: u64,
+    crdt_merger: &M,
+    target_schema_version: Option<u32>,
+    migrations: &[MigrationIR],
+) -> Result<CompactedRows> {
+    let mut iters: Vec<(u32, SegmentDocRowIter<'_, O>)> = Vec::with_capacity(segment_ids.len());
     let mut max_input_schema_ver = 1u32;
     for seg_id in segment_ids {
         let footer = SegmentReader::read_footer(store, seg_id)?;
         let seg_ver = footer.schema_version.max(1);
         max_input_schema_ver = max_input_schema_ver.max(seg_ver);
-        iters.push((seg_ver, SegmentReader::iter_rows(store, seg_id.clone(), footer)));
+        iters.push((seg_ver, SegmentReader::iter_rows_with_doc_ids(store, seg_id.clone(), footer)));
     }
 
     let out_schema_ver = target_schema_version.unwrap_or(max_input_schema_ver).max(1);
     let any_migration = iters.iter().any(|(v, _)| *v < out_schema_ver);
 
     let mut merged_rows: BTreeMap<RowKey, RowState> = BTreeMap::new();
+    let mut doc_ids: BTreeMap<RowKey, u64> = BTreeMap::new();
+    let mut keep_id = |key: &RowKey, id: Option<u64>| {
+        if let Some(id) = id {
+            let e = doc_ids.entry(key.clone()).or_insert(id);
+            *e = (*e).max(id);
+        }
+    };
 
     if any_migration {
         // When migrating older segments, a `RenameModel` step can change `RowKey`
@@ -133,12 +181,13 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
         // migrated `RowKey` cleanly.
         for (seg_ver, it) in &mut iters {
             for res in it {
-                let (key, row) = res?;
+                let (key, row, id) = res?;
                 let Some((mkey, mrow)) =
                     migrate_row(key, row, *seg_ver, out_schema_ver, migrations)?
                 else {
                     continue;
                 };
+                keep_id(&mkey, id);
                 merged_rows
                     .entry(mkey)
                     .and_modify(|existing| existing.merge_from(&mrow))
@@ -152,24 +201,29 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
             if acc.is_deleted() {
                 if let Some(del_seq) = acc.deleted_at {
                     if del_seq <= tombstone_watermark {
+                        doc_ids.remove(&key);
                         continue;
                     }
                 }
             }
             final_rows.insert(key, acc);
         }
-        let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE).with_schema_version(out_schema_ver);
-        return Ok(builder.build(output_segment_id, target_level, &final_rows, schema));
+        return Ok(CompactedRows {
+            schema_version: out_schema_ver,
+            rows: final_rows,
+            doc_ids,
+        });
     }
 
     // Fast path: no schema version upgrade needed, use streaming k-way heap merge.
     let mut heap = BinaryHeap::new();
     for (idx, (_, it)) in iters.iter_mut().enumerate() {
         if let Some(res) = it.next() {
-            let (key, row) = res?;
+            let (key, row, doc_id) = res?;
             heap.push(HeapItem {
                 key,
                 row,
+                doc_id,
                 iter_idx: idx,
             });
         }
@@ -178,12 +232,14 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
     while let Some(first) = heap.pop() {
         let key = first.key;
         let mut acc = first.row;
+        let mut acc_id = first.doc_id;
 
         if let Some(next_res) = iters[first.iter_idx].1.next() {
-            let (nk, nr) = next_res?;
+            let (nk, nr, nid) = next_res?;
             heap.push(HeapItem {
                 key: nk,
                 row: nr,
+                doc_id: nid,
                 iter_idx: first.iter_idx,
             });
         }
@@ -195,11 +251,13 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
             }
             let item = heap.pop().unwrap();
             acc.merge_from(&item.row);
+            acc_id = acc_id.max(item.doc_id);
             if let Some(next_res) = iters[item.iter_idx].1.next() {
-                let (nk, nr) = next_res?;
+                let (nk, nr, nid) = next_res?;
                 heap.push(HeapItem {
                     key: nk,
                     row: nr,
+                    doc_id: nid,
                     iter_idx: item.iter_idx,
                 });
             }
@@ -217,9 +275,13 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
             }
         }
 
+        keep_id(&key, acc_id);
         merged_rows.insert(key, acc);
     }
 
-    let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE).with_schema_version(out_schema_ver);
-    Ok(builder.build(output_segment_id, target_level, &merged_rows, schema))
+    Ok(CompactedRows {
+        schema_version: out_schema_ver,
+        rows: merged_rows,
+        doc_ids,
+    })
 }

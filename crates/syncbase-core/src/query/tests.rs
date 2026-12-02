@@ -1844,9 +1844,20 @@ mod differential {
         out.write_raw(SEGMENT_MAGIC);
         let mut data_blocks = footer.data_blocks.clone();
         for b in &mut data_blocks {
-            let stored = store.get_range("s", b.offset, b.len as usize).unwrap();
+            // Re-encode rows without the v6 document id.
+            let rows = SegmentReader::read_data_block(&store, "s", b, footer.version).unwrap();
+            let mut w = BinWriter::new();
+            w.write_u32(rows.len() as u32);
+            for (k, v) in &rows {
+                k.encode(&mut w);
+                v.encode(&mut w);
+            }
+            let raw = w.into_bytes();
             b.offset = out.len() as u64;
-            out.write_raw(&stored);
+            b.len = raw.len() as u32;
+            b.crc32 = crc32fast::hash(&raw);
+            b.compressed = false;
+            out.write_raw(&raw);
         }
         let mut postings = Vec::new();
         for p in &footer.posting_blocks {

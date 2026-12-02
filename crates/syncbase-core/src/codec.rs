@@ -72,6 +72,15 @@ impl BinWriter {
     pub fn write_str(&mut self, s: &str) {
         self.write_bytes(s.as_bytes());
     }
+
+    /// Unsigned LEB128 varint (1 to 10 bytes).
+    pub fn write_varint(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.buf.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        self.buf.push(v as u8);
+    }
 }
 
 impl Default for BinWriter {
@@ -171,6 +180,24 @@ impl<'a> BinReader<'a> {
             return Err(Error::UnexpectedEof(ctx));
         }
         Ok((count, count.min(self.remaining() / min)))
+    }
+
+    /// Unsigned LEB128 varint written by [`BinWriter::write_varint`]; rejects
+    /// encodings longer than 10 bytes or overflowing 64 bits.
+    pub fn read_varint(&mut self) -> Result<u64> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let b = self.read_u8()?;
+            let bits = u64::from(b & 0x7f);
+            if i == 9 && bits > 1 {
+                return Err(Error::CorruptSegment("varint overflows u64".into()));
+            }
+            v |= bits << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err(Error::CorruptSegment("varint longer than 10 bytes".into()))
     }
 
     pub fn read_str(&mut self) -> Result<String> {

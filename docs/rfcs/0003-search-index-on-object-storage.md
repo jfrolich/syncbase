@@ -1,6 +1,6 @@
 # RFC 0003: Search Index on Object Storage (Block-Level Reads, Built from the WAL at Consolidation)
 
-- **Status:** Draft; Phases 0 and 1 landed (baseline benchmark in `benchmarks/search`, index file format in `crates/syncbase-core/src/index`)
+- **Status:** Draft; Phases 0 to 2 landed (baseline benchmark in `benchmarks/search`, index file format in `crates/syncbase-core/src/index`, write path in the Rust engine)
 - **Date:** 2026-12-02
 - **Target Packages:** `syncbase-core` (new `index` module, segment v6, resumable query executor), `syncbase-wasm`, `@syncbase/cf` (consolidation, leveled compaction, edge reader), `@syncbase/client` (scoring in the TypeScript engine, two additive `text` options)
 - **Client / Wire Impact:** No sync protocol change. `QuerySpec` gains two optional fields on `text` clauses, and `_score` cursors carry the statistics they were scored with.
@@ -100,13 +100,14 @@ turbopuffer indexes asynchronously: a separate indexer follows the WAL behind an
 
 ## 5. Document Ids
 
-A document id (`docId`) is a `u64` allocated per partition and per model from a counter in `manifest.json`. It identifies **one version of one row as of one consolidation**, not the row.
+A document id (`docId`) is a `u64` allocated per partition and per model from a counter in `manifest.json`. It identifies **one version of one row as of one consolidation**, not the row. Because ids are per model, every list that holds ids, `__del` included, is keyed by model, and so is the delete set.
 
 - When consolidation writes a new version of a row whose index entries changed, it allocates a new `docId` for the new version and adds the old one to the **delete set**. This is Lucene's rule: an update is a delete plus an add.
 - When the index entries did not change (an edit to an unindexed field), the row keeps its `docId` and nothing is written to the index.
 - A row updated fifty times inside one consolidation window gets one new id.
-- The current `docId` is stored next to the row in its data block (segment v6). The owner already loads the flushed state of every row it touches, so the old id is known without an extra read. Row compaction keeps the larger id when it merges versions.
-- Ids are local to one storage root. A browser replica allocates its own; ids never travel over the sync protocol.
+- The current `docId` is stored next to the row in its data block (segment v6), outside `RowState`. A row's current id is the **largest** id stored with any of its segment versions, and row compaction keeps that larger id when it merges versions (also on a tombstone, where it names no live document). This is not always the id of the version reads treat as newest: hydration and import add segments whose place in read order (level, then sequence) has nothing to do with when their ids were allocated, so "newest version" and "larger id" differ there, and the larger id is the rule everywhere.
+- The owner already loads the flushed state of every row it touches, so the old id is known without an extra read. The Rust engine keeps that flushed version and its id for every memtable row when the row enters the memtable, and refreshes it when hydration, import or a migration changes the flushed state under a dirty row.
+- Ids are local to one storage root. A browser replica allocates its own; ids never travel over the sync protocol. Importing a segment built elsewhere therefore rebuilds it with local ids.
 
 Two properties follow, and the rest of the design relies on both:
 
@@ -128,8 +129,10 @@ Index files are sorted by `(model, index, key, docId)`. One format serves every 
 | `<compound index>` | joined equality keys | none | Compound lookups |
 | `__ord:<field>` | ordered key | none | Ranges, prefixes, ordered walks |
 | `__sg` | sync group (empty string for public rows) | none | Authorization |
-| `__del` | empty | none | The delete set |
+| `__del` | empty | none | The delete set (ids of the same model) |
 | `__doc` | empty | row id | `docId` to `RowKey` |
+
+`model` is part of every key, `__sg`, `__del` and `__doc` included.
 
 There is no "all rows" list: ids are dense, so the universe of a model is `[0, nextDocId)` minus the delete set.
 
@@ -172,11 +175,13 @@ Index files form their own leveled tree, using the row-segment rules of RFC 0002
 
 This is why the index cannot stay inside the row segments: those are partitioned by row key, and a term occurs in all of them.
 
+The Rust engine (Phase 2) has no background compactor and uses a simpler size-tiered tree: when a level holds 8 files they are merged, oldest first, into one file of the next level. Files of one level may overlap in keys but not in ids, and every file of a deeper level holds smaller ids, so invariant 3 holds and each posting is rewritten about once per level. The leveled policy above is the server's (Phase 4).
+
 ---
 
 ## 7. Manifest
 
-`manifest.json` moves to `formatVersion: 3` and gains one field. It stays small: nothing in it grows with data size.
+`manifest.json` moves to `formatVersion: 3` and gains one field. It stays small: nothing in it grows with data size. (The Rust engine's own manifest, saved through `WalStore::save_manifest`, carries the same data in one list: `index: { files, nextDocId, stats }`, with `files` ordered oldest first, deepest level first.)
 
 ```ts
 interface ManifestV3 extends Omit<ManifestV2, "formatVersion"> {
@@ -198,16 +203,15 @@ interface IndexFileMeta {
   level: number;
   minKey: PostingKey;
   maxKey: PostingKey;
-  /** Over all lists except `__del`; null when the file holds only delete lists. */
-  minDocId: number | null;
-  maxDocId: number | null;
+  /** Smallest and largest docId per model, over all lists except `__del` (ids are per model). A model with only delete lists is absent. */
+  docRanges: Record<string, [number, number]>;
   byteSize: number;
-  /** Analyzer id per full-text field this file was built with. */
+  /** Analyzer id per full-text field (`<model>.<field>`) this file was built with. */
   analyzers: Record<string, string>;
 }
 ```
 
-`stats` is exact because consolidation sees both the old and the new version of every row it replaces: it subtracts one and adds the other.
+`stats` is exact because consolidation sees both the old and the new version of every row it replaces: it subtracts one and adds the other. `docs` counts live documents with at least one token in the field and `tokens` sums their field lengths; zero entries are omitted.
 
 ---
 
@@ -217,11 +221,11 @@ interface IndexFileMeta {
 
 Added to the existing steps of RFC 0002 section 6.3. For each dirty row, with `old` the flushed state and `new` the merged state:
 
-1. Compute the index entries of both: tokens with frequencies, equality and ordered keys, sync groups, field lengths.
-2. If they are equal, carry the `docId` over and stop.
-3. Otherwise, if `old` had a `docId`, add it to this file's `__del` list and subtract `old` from `stats`. If `new` is live, allocate a `docId`, emit its postings and its `__doc` entry, and add it to `stats`.
+1. Compute the index entries of both: tokens with frequencies, equality, compound and ordered keys, sync groups (`""` for a row without groups), field lengths.
+2. If they are equal, carry the `docId` over and stop. An edit to unindexed fields only writes nothing to the index.
+3. Otherwise, if `old` had a `docId`, add it to this file's `__del` list and subtract `old` from `stats`. If `new` is live, allocate a `docId`, emit its postings and its `__doc` entry, and add it to `stats`. A tombstone has no `docId`.
 
-The owner then uploads the L0 row segment, the delta pack and the L0 index file, and swaps `manifest.json` once. That swap adds the segment and the index file and advances `flushedSeq`, `nextDocId` and `stats`. The WAL is trimmed afterwards, as today.
+The owner then uploads the L0 row segment, the delta pack and the L0 index file (none when no row's entries changed), and swaps `manifest.json` once. That swap adds the segment and the index file and advances `flushedSeq`, `nextDocId` and `stats`. The WAL is trimmed afterwards, as today.
 
 **Invariant:** the manifest names a row state and an index state for exactly the same `flushedSeq`. A crash before the swap leaves orphan objects for the sweeper. A fenced owner fails the swap and publishes nothing.
 
@@ -230,14 +234,24 @@ The owner then uploads the L0 row segment, the delta pack and the L0 index file,
 Index compaction is triggered and fenced like row compaction and runs independently of it. It streams: inputs are read block by block, and output is cut at 16 MB.
 
 - Lists for the same key are concatenated, oldest input first (deepest level, then older L0 files). The merge checks that this order is ascending in `docId` and fails otherwise.
-- Postings whose `docId` is in the delete set are dropped, with their `__doc` entries.
+- Postings whose `docId` is in the delete set of their model are dropped, with their `__doc` entries.
 - `__del` lists are the exception: they name ids of older files, so they are not ascending across files. They are merged as a sorted union and kept whole, since a merge of some files cannot prove that no other file still holds a posting for a deleted id.
+- A merge whose inputs are every file of the index can prove it: it drops the `__del` lists and the delete set starts empty. The engine does this in `compact_all` and whenever a tier merge happens to cover every file.
 - A frame with no deleted id is copied without decoding. A partial frame that fits next to postings already pending is re-encoded together with them, so short frames from many small files coalesce.
 - Output files are cut after the list that brings them to 16 MB. A list is never split, so a single list larger than that makes a larger file.
 
 ### 8.3 Reindex
 
-Declaring a new `fullText` or `indexed` field, or changing an analyzer, needs postings for existing rows. This rides the existing whole-workspace migration rewrite (`needsReindex`), which then also rebuilds the index and compacts the id space. Until it finishes, a query that needs a missing index fails with a retryable `index-building` error instead of scanning the workspace.
+Declaring a new `fullText` or `indexed` field, or changing an analyzer, needs postings for existing rows. This rides the existing whole-workspace migration rewrite (`needsReindex`), which then also rebuilds the index and compacts the id space (live rows are renumbered from 0 per model, in key order). In the engine, a migration that rewrites no segment still rebuilds the index from the flushed rows, keeping their ids. Until it finishes, a query that needs a missing index fails with a retryable `index-building` error instead of scanning the workspace.
+
+### 8.4 Other engine write paths
+
+Every path that changes flushed rows keeps the index, delete set, counters and statistics exact, with one manifest save that names rows and index together:
+
+- **Hydration and import** apply the rule of 8.1 to each incoming row, with `old` the row's flushed state and `new` that state merged with the incoming row; each writes one L0 index file. An imported segment is decoded and rebuilt with local ids, because its own ids belong to another storage root. Dirty memtable rows over these rows absorb the new flushed state, so a flush still sees `new` as its memtable row.
+- **Eviction and purge** rewrite segments without the evicted rows: their live ids go to the delete set in a `__del`-only L0 file and their statistics are subtracted; kept rows keep their ids.
+- **Reset** drops the index with the rows.
+- **Open** loads the delete set from the `__del` lists of the files the manifest names; index objects it does not name are orphans from an interrupted write and are ignored.
 
 ---
 
@@ -296,7 +310,7 @@ On a client, the memtable and every overlay are the tail. Optimistic and draft e
 - BM25 with `k1 = 1.2`, `b = 0.75`. Document count and average length come from `manifest.index.stats` and are exact. Document frequency is the summed list length, which counts superseded documents until compaction drops them, as in Lucene.
 - A `_score` cursor stores the statistics of the first page, so later pages score identically even if the collection changed.
 - With `resolvePartitions`, statistics are summed over partitions before scoring, so scores are comparable when per-partition results are merged.
-- Analyzer `word_v1`: split on non-alphanumeric characters, lowercase, one token per ideographic character, drop tokens over 64 bytes. Until Phase 5 it is today's `tokenize_full_text` (the first two rules only), so that the index and the old postings can be compared token for token. Each full-text field names its analyzer in the schema, and each index file records it.
+- Analyzer `word_v1`: split on non-alphanumeric characters, lowercase, one token per ideographic character, drop tokens over 64 bytes. Until Phase 5 the index uses `word_v0`, which is today's `tokenize_full_text` (the first two rules only), so that the index and the old postings can be compared token for token; index files record `word_v0` so that Phase 5 can tell which files need the reindex. Each full-text field names its analyzer in the schema, and each index file records it.
 
 ### 9.6 Query surface
 
@@ -362,7 +376,7 @@ Invariants every suite asserts:
 
 ## 14. Open Questions
 
-1. **Size of the delete set.** An id can leave it only once no file holds a posting for it, which a partial merge cannot prove. Worst case is one bit per superseded version (10 million versions, 1.25 MB), usually far less because old ids form long runs. A reindex resets it. Is that enough, or does it need a purge rule?
+1. **Size of the delete set.** An id can leave it only once no file holds a posting for it, which a partial merge cannot prove. Worst case is one bit per superseded version (10 million versions, 1.25 MB), usually far less because old ids form long runs. A reindex resets it, and so does any merge of every file (section 8.2; the engine's `compact_all`). Is that enough for the server, whose leveled merges rarely cover every file, or does it need a purge rule?
 2. **Statistics and authorization.** Document frequency over a whole partition tells a caller whether rows they cannot see contain a term. Options: accept it, as turbopuffer does within a namespace, or quantize frequencies. Exact per-caller statistics would defeat pruning.
 3. **Prefix expansion.** Which 64 terms when more match: the most frequent, or the first in order? A one-character prefix also scans a long token range.
 4. **Sizes.** Frame (128), block (32 KB), L1 target and fan-in are starting points taken from turbopuffer and RFC 0002. Phase 0 and Phase 5 measurements decide them.
@@ -371,3 +385,6 @@ Invariants every suite asserts:
 7. **Very long lists.** A list is never split across files and its posting count precedes its postings, so a merge buffers one list's encoded frames (1 to 2 MB per million postings) and a list larger than 16 MB makes an oversized file. Acceptable up to tens of millions of postings per key; beyond that the count would have to move to the footer so lists can be cut.
 8. **Frame fill after many merges.** Frames are copied without decoding, so partial frames from small L0 files survive unless they fit next to pending postings. Long-term fill, and so bytes per posting and bound tightness at L1+, is unmeasured.
 9. **Ordered and document tables are the expensive lists.** A unique-valued `__ord:` index costs about 11 bytes per posting and `__doc` about 37 bytes per document with UUID ids (section 6.2). Both are candidates for a denser encoding (front-coded keys with one implicit posting, fixed-width ids) once Phase 2 shows how they are read.
+10. **Write amplification of indexed edits.** An update is a delete plus an add, so changing one indexed field re-emits every posting of the row. Measured with `cargo run --release -p syncbase-core --example index_write_cost` (20k issues of about 77 tokens): 922 index bytes written per loaded row including merges (290 bytes stay live, against 1,286 segment bytes per row), 776 bytes per status-only edit, 0 for an edit to an unindexed field. Lucene pays the same. If hot fields on rows with long text make this matter, the option is a separate id space per field group, so a `status` flip does not re-emit `description`.
+11. **Bundle size.** The engine now reaches the index writer and merge, which grew the WASM bundle from 1,010,137 to 1,166,959 bytes (+15.5%), before the executor of Phase 3. Phase 4 removes segment postings and the old executor paths; measure the net then.
+12. **Cost on the server's hot engine until Phase 4.** `WorkspaceSequencer` runs this engine in WASM and does not read its index yet. A 30k-row load went from a median of 63.0 s to 66.6 s (three runs each, about 7 s of run-to-run spread on a shared host), with index maintenance at about 1.6% of load CPU in a profile. Accepted as temporary.

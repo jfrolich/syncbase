@@ -1265,6 +1265,36 @@ pub(crate) fn get_confirmed_row<O: ObjectStore>(
     get_confirmed_row_counted(memtable, objects, manifest, footer_cache, key, None)
 }
 
+/// Flushed state of `key` (every segment version merged, memtable ignored)
+/// and the largest document id stored with any of its versions. While the
+/// row is live that id is its current document id (RFC 0003 section 5).
+pub fn get_flushed_row_with_doc_id<O: ObjectStore>(
+    objects: &O,
+    manifest: &Manifest,
+    footer_cache: &BTreeMap<String, SegmentFooter>,
+    key: &RowKey,
+) -> Result<Option<(RowState, Option<u64>)>> {
+    let mut acc: Option<(RowState, Option<u64>)> = None;
+    for seg in &manifest.segments {
+        if let (Some(min_k), Some(max_k)) = (&seg.min_key, &seg.max_key) {
+            if key < min_k || key > max_k {
+                continue;
+            }
+        }
+        let footer = load_footer(footer_cache, objects, &seg.id)?;
+        if let Some((row, id)) = SegmentReader::get_with_doc_id(objects, &seg.id, &footer, key)? {
+            match &mut acc {
+                None => acc = Some((row, id)),
+                Some((existing, eid)) => {
+                    existing.merge_from(&row);
+                    *eid = (*eid).max(id);
+                }
+            }
+        }
+    }
+    Ok(acc)
+}
+
 fn get_confirmed_row_counted<O: ObjectStore>(
     memtable: &MemLayer,
     objects: &O,
