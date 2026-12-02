@@ -10,3 +10,7 @@ dist/
 
 # Search benchmark workspaces (benchmarks/search)
 benchmarks/search/.cache/
+
+# Amp orb portals
+.amp/portals/*
+
