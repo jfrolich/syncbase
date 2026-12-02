@@ -7,3 +7,6 @@ dist/
 .DS_Store
 .env
 .env.local
+
+# Search benchmark workspaces (benchmarks/search)
+benchmarks/search/.cache/

@@ -1,0 +1,1999 @@
+{
+  "date": "2026-12-02",
+  "implementation": "today-worker-sync-query",
+  "host": "darwin arm64, Bun 1.4.0, 10 cores",
+  "wasmBundleHash": "02d80e6633d7f98c",
+  "limits": {
+    "maxRssBytes": 8589934592,
+    "maxLoadMs": 1800000,
+    "maxQueryMs": 900000
+  },
+  "sizes": [
+    {
+      "rows": 300000,
+      "load": {
+        "ok": true,
+        "cached": true,
+        "meta": {
+          "rows": 300000,
+          "generatorVersion": 1,
+          "seed": 1592590339,
+          "vocabSize": 50000,
+          "zipfS": 1.07,
+          "wasmBundleHash": "02d80e6633d7f98c",
+          "workspaceId": "ws-search-bench",
+          "commitSize": 100,
+          "maxLoadedRows": null,
+          "textBytes": 172008075,
+          "loadMs": 1194433,
+          "loadPeakRssBytes": 1652359168,
+          "flushes": 1500,
+          "compactions": 412,
+          "compactionErrors": [],
+          "remainingHotEvents": 0,
+          "teams": [
+            {
+              "teamId": "team-00",
+              "rows": 56632
+            },
+            {
+              "teamId": "team-01",
+              "rows": 37722
+            },
+            {
+              "teamId": "team-02",
+              "rows": 28037
+            },
+            {
+              "teamId": "team-03",
+              "rows": 22670
+            },
+            {
+              "teamId": "team-04",
+              "rows": 18962
+            },
+            {
+              "teamId": "team-05",
+              "rows": 16320
+            },
+            {
+              "teamId": "team-06",
+              "rows": 14237
+            },
+            {
+              "teamId": "team-07",
+              "rows": 12707
+            },
+            {
+              "teamId": "team-08",
+              "rows": 11239
+            },
+            {
+              "teamId": "team-09",
+              "rows": 10300
+            },
+            {
+              "teamId": "team-10",
+              "rows": 9467
+            },
+            {
+              "teamId": "team-11",
+              "rows": 8654
+            },
+            {
+              "teamId": "team-12",
+              "rows": 8089
+            },
+            {
+              "teamId": "team-13",
+              "rows": 7623
+            },
+            {
+              "teamId": "team-14",
+              "rows": 7181
+            },
+            {
+              "teamId": "team-15",
+              "rows": 6709
+            },
+            {
+              "teamId": "team-16",
+              "rows": 6339
+            },
+            {
+              "teamId": "team-17",
+              "rows": 6053
+            },
+            {
+              "teamId": "team-18",
+              "rows": 5780
+            },
+            {
+              "teamId": "team-19",
+              "rows": 5279
+            }
+          ]
+        }
+      },
+      "store": {
+        "segments": 274,
+        "segmentsByLevel": {
+          "0": 4,
+          "1": 89,
+          "2": 181
+        },
+        "dedupOnlySegments": 83,
+        "segmentBytes": 563691144,
+        "largestSegmentBytes": 3348336,
+        "totalStoredBytes": 797466449,
+        "storedBytesByClass": {
+          "manifest": 2730,
+          "manifests": 132101,
+          "packs": 233640474,
+          "segments": 563691144
+        },
+        "postingBlockBytes": 267228800,
+        "fullTextPostingBlockBytes": 257867011,
+        "dataBlockBytes": 206878781,
+        "footerBytes": 89572603,
+        "postingShareOfSegmentBytes": 0.47406953762608695,
+        "fullTextPostingShareOfSegmentBytes": 0.45746152612963525
+      },
+      "queries": [
+        {
+          "classId": "rare_term",
+          "description": "Rarest description term in the corpus",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "jahahex"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "jahahex",
+              "df": 19,
+              "dfRank": 49999
+            }
+          ],
+          "expectedMatches": 19,
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 16249,
+          "topIds": [
+            "iss-0159377",
+            "iss-0121452",
+            "iss-0202077",
+            "iss-0213583",
+            "iss-0215574",
+            "iss-0275847",
+            "iss-0005686",
+            "iss-0283520",
+            "iss-0180386",
+            "iss-0250065"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 796.8717919999999,
+            "minMs": 796.8717919999999,
+            "maxMs": 796.8717919999999,
+            "medianCpuMs": 511.207,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 78987264,
+          "peakRssBytes": 1521532928,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "common_term",
+          "description": "Most frequent description term",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "do"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "do",
+              "df": 299727,
+              "dfRank": 0
+            }
+          ],
+          "expectedMatches": 299727,
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 16191,
+          "topIds": [
+            "iss-0046978",
+            "iss-0055806",
+            "iss-0109471",
+            "iss-0207122",
+            "iss-0094323",
+            "iss-0070790",
+            "iss-0211356",
+            "iss-0241666",
+            "iss-0275864",
+            "iss-0138833"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 6447.16175,
+            "minMs": 6447.16175,
+            "maxMs": 6447.16175,
+            "medianCpuMs": 6862.821,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 78888960,
+          "peakRssBytes": 3364175872,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "common_term_total",
+          "description": "Most frequent term with includeTotal",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "do"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10,
+            "includeTotal": true
+          },
+          "terms": [
+            {
+              "word": "do",
+              "df": 299727,
+              "dfRank": 0
+            }
+          ],
+          "expectedMatches": 299727,
+          "ok": true,
+          "hits": 10,
+          "total": 299727,
+          "responseBytes": 16206,
+          "topIds": [
+            "iss-0046978",
+            "iss-0055806",
+            "iss-0109471",
+            "iss-0207122",
+            "iss-0094323",
+            "iss-0070790",
+            "iss-0211356",
+            "iss-0241666",
+            "iss-0275864",
+            "iss-0138833"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 6363.962625,
+            "minMs": 6363.962625,
+            "maxMs": 6363.962625,
+            "medianCpuMs": 6754.6,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 78381056,
+          "peakRssBytes": 3345170432,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "and2",
+          "description": "Two-term AND (df ranks 50, 500) in one text clause",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "ro nejun"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "ro",
+              "df": 56103,
+              "dfRank": 50
+            },
+            {
+              "word": "nejun",
+              "df": 5365,
+              "dfRank": 500
+            }
+          ],
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 11459,
+          "topIds": [
+            "iss-0148371",
+            "iss-0218994",
+            "iss-0275357",
+            "iss-0152962",
+            "iss-0005002",
+            "iss-0123895",
+            "iss-0122275",
+            "iss-0026484",
+            "iss-0255853",
+            "iss-0190702"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 390.75199999999995,
+            "minMs": 390.75199999999995,
+            "maxMs": 390.75199999999995,
+            "medianCpuMs": 766.285,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 79560704,
+          "peakRssBytes": 1736261632,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "and5",
+          "description": "Five-term AND (df ranks 5, 15, 40, 100, 250) in one text clause",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "co sto to jivun hagan"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "co",
+              "df": 246258,
+              "dfRank": 5
+            },
+            {
+              "word": "sto",
+              "df": 147578,
+              "dfRank": 15
+            },
+            {
+              "word": "to",
+              "df": 68963,
+              "dfRank": 40
+            },
+            {
+              "word": "jivun",
+              "df": 28410,
+              "dfRank": 100
+            },
+            {
+              "word": "hagan",
+              "df": 11194,
+              "dfRank": 250
+            }
+          ],
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 18064,
+          "topIds": [
+            "iss-0066364",
+            "iss-0171203",
+            "iss-0193879",
+            "iss-0082129",
+            "iss-0232446",
+            "iss-0143195",
+            "iss-0002342",
+            "iss-0151689",
+            "iss-0267156",
+            "iss-0094095"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 537.2504580000001,
+            "minMs": 537.2504580000001,
+            "maxMs": 537.2504580000001,
+            "medianCpuMs": 913.234,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 77692928,
+          "peakRssBytes": 1735884800,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "or5",
+          "description": "Same five terms as an `or` of text clauses",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "or",
+              "clauses": [
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "co"
+                },
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "sto"
+                },
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "to"
+                },
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "jivun"
+                },
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "hagan"
+                }
+              ]
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "co",
+              "df": 246258,
+              "dfRank": 5
+            },
+            {
+              "word": "sto",
+              "df": 147578,
+              "dfRank": 15
+            },
+            {
+              "word": "to",
+              "df": 68963,
+              "dfRank": 40
+            },
+            {
+              "word": "jivun",
+              "df": 28410,
+              "dfRank": 100
+            },
+            {
+              "word": "hagan",
+              "df": 11194,
+              "dfRank": 250
+            }
+          ],
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 13962,
+          "topIds": [
+            "iss-0055973",
+            "iss-0103504",
+            "iss-0205814",
+            "iss-0174372",
+            "iss-0255776",
+            "iss-0149273",
+            "iss-0232446",
+            "iss-0267156",
+            "iss-0171203",
+            "iss-0000293"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 12112.810709,
+            "minMs": 12112.810709,
+            "maxMs": 12112.810709,
+            "medianCpuMs": 12511.457,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 78594048,
+          "peakRssBytes": 3254009856,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "text_team_filter",
+          "description": "Term (df rank 500) AND teamId = team-03",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "and",
+              "clauses": [
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "nejun"
+                },
+                {
+                  "type": "eq",
+                  "field": "teamId",
+                  "value": "team-03"
+                }
+              ]
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "nejun",
+              "df": 5365,
+              "dfRank": 500
+            }
+          ],
+          "expectedMatches": 404,
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 11117,
+          "topIds": [
+            "iss-0026484",
+            "iss-0272761",
+            "iss-0067433",
+            "iss-0140945",
+            "iss-0089596",
+            "iss-0209254",
+            "iss-0127174",
+            "iss-0253187",
+            "iss-0081711",
+            "iss-0140636"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 358.44466600000004,
+            "minMs": 358.44466600000004,
+            "maxMs": 358.44466600000004,
+            "medianCpuMs": 728.425,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 79085568,
+          "peakRssBytes": 1731969024,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "text_one_group",
+          "description": "Same term, caller sees only sync group team:team-03",
+          "syncGroups": [
+            "team:team-03"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "nejun"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "nejun",
+              "df": 5365,
+              "dfRank": 500
+            }
+          ],
+          "expectedMatches": 404,
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 11117,
+          "topIds": [
+            "iss-0026484",
+            "iss-0272761",
+            "iss-0067433",
+            "iss-0140945",
+            "iss-0089596",
+            "iss-0209254",
+            "iss-0127174",
+            "iss-0253187",
+            "iss-0081711",
+            "iss-0140636"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 371.52162500000003,
+            "minMs": 371.52162500000003,
+            "maxMs": 371.52162500000003,
+            "medianCpuMs": 750.423,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 78446592,
+          "peakRssBytes": 1699184640,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "eq_team",
+          "description": "teamId = team-03, limit 50, no text (comparison)",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "eq",
+              "field": "teamId",
+              "value": "team-03"
+            },
+            "limit": 50
+          },
+          "terms": [],
+          "expectedMatches": 22670,
+          "ok": true,
+          "hits": 50,
+          "responseBytes": 82365,
+          "topIds": [
+            "iss-0000017",
+            "iss-0000028",
+            "iss-0000048",
+            "iss-0000051",
+            "iss-0000052",
+            "iss-0000094",
+            "iss-0000116",
+            "iss-0000128",
+            "iss-0000131",
+            "iss-0000139",
+            "iss-0000154",
+            "iss-0000162",
+            "iss-0000181",
+            "iss-0000193",
+            "iss-0000196",
+            "iss-0000206",
+            "iss-0000209",
+            "iss-0000224",
+            "iss-0000228",
+            "iss-0000264",
+            "iss-0000266",
+            "iss-0000279",
+            "iss-0000281",
+            "iss-0000303",
+            "iss-0000337",
+            "iss-0000364",
+            "iss-0000365",
+            "iss-0000396",
+            "iss-0000399",
+            "iss-0000401",
+            "iss-0000408",
+            "iss-0000409",
+            "iss-0000412",
+            "iss-0000423",
+            "iss-0000425",
+            "iss-0000432",
+            "iss-0000454",
+            "iss-0000481",
+            "iss-0000482",
+            "iss-0000493",
+            "iss-0000494",
+            "iss-0000521",
+            "iss-0000524",
+            "iss-0000530",
+            "iss-0000534",
+            "iss-0000541",
+            "iss-0000564",
+            "iss-0000565",
+            "iss-0000582",
+            "iss-0000596"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 463.744083,
+            "minMs": 463.744083,
+            "maxMs": 463.744083,
+            "medianCpuMs": 820.28,
+            "gets": 193,
+            "rangeGets": 0,
+            "objectReads": 193,
+            "distinctObjects": 193,
+            "bytesRead": 549447008,
+            "bytesByClass": {
+              "manifest": 2730,
+              "manifests": 132101,
+              "segments": 549312177
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 79446016,
+          "peakRssBytes": 1733181440,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        }
+      ]
+    },
+    {
+      "rows": 1000000,
+      "load": {
+        "ok": true,
+        "cached": true,
+        "meta": {
+          "rows": 1000000,
+          "generatorVersion": 1,
+          "seed": 1592590339,
+          "vocabSize": 50000,
+          "zipfS": 1.07,
+          "wasmBundleHash": "02d80e6633d7f98c",
+          "workspaceId": "ws-search-bench",
+          "commitSize": 100,
+          "maxLoadedRows": 150000,
+          "restartEveryRows": 100000,
+          "restarts": 9,
+          "textBytes": 573094129,
+          "loadMs": 569370,
+          "loadPeakRssBytes": 3327344640,
+          "flushes": 5000,
+          "compactions": 1960,
+          "compactionErrors": [],
+          "remainingHotEvents": 0,
+          "teams": [
+            {
+              "teamId": "team-00",
+              "rows": 189516
+            },
+            {
+              "teamId": "team-01",
+              "rows": 125970
+            },
+            {
+              "teamId": "team-02",
+              "rows": 94159
+            },
+            {
+              "teamId": "team-03",
+              "rows": 75230
+            },
+            {
+              "teamId": "team-04",
+              "rows": 63107
+            },
+            {
+              "teamId": "team-05",
+              "rows": 54509
+            },
+            {
+              "teamId": "team-06",
+              "rows": 47320
+            },
+            {
+              "teamId": "team-07",
+              "rows": 41853
+            },
+            {
+              "teamId": "team-08",
+              "rows": 37745
+            },
+            {
+              "teamId": "team-09",
+              "rows": 34116
+            },
+            {
+              "teamId": "team-10",
+              "rows": 31497
+            },
+            {
+              "teamId": "team-11",
+              "rows": 28820
+            },
+            {
+              "teamId": "team-12",
+              "rows": 26980
+            },
+            {
+              "teamId": "team-13",
+              "rows": 25230
+            },
+            {
+              "teamId": "team-14",
+              "rows": 23772
+            },
+            {
+              "teamId": "team-15",
+              "rows": 22326
+            },
+            {
+              "teamId": "team-16",
+              "rows": 20932
+            },
+            {
+              "teamId": "team-17",
+              "rows": 19832
+            },
+            {
+              "teamId": "team-18",
+              "rows": 19052
+            },
+            {
+              "teamId": "team-19",
+              "rows": 18034
+            }
+          ]
+        },
+        "earlierFailures": [
+          {
+            "rows": 1000000,
+            "stoppedAtRow": 450400,
+            "reason": "load time over 30 min",
+            "elapsedMs": 1800134,
+            "rssBytes": 1574961152,
+            "peakRssBytes": 1575043072,
+            "flushes": 2252,
+            "compactions": 694,
+            "generatorVersion": 1,
+            "wasmBundleHash": "02d80e6633d7f98c",
+            "limits": {
+              "maxRssBytes": 6442450944,
+              "maxMs": 1800000
+            },
+            "maxLoadedRows": "default",
+            "note": "Default sequencer settings. The 300k load ran concurrently from about minute 9 to minute 29 (separate process, single-threaded each, 10-core host). Progress was linear at about 4 s per 1,000 rows from 100k rows on, so the full 1M load would take about 70 min; profile at 40k rows: 83% of CPU in WorkspaceSequencer eviction (Rust evict_rows)."
+          },
+          {
+            "rows": 1000000,
+            "generatorVersion": 1,
+            "wasmBundleHash": "02d80e6633d7f98c",
+            "maxLoadedRows": 2000000,
+            "restartEveryRows": null,
+            "stoppedAtRow": "between 400000 and 450000 (last progress line: 400000 rows, 228 s, rss 5.00 GB)",
+            "reason": "WASM out of memory: RuntimeError: Unreachable code should not be executed (evaluating 'wasm.buildSegmentFromRowsWithVersion(...)') in WorkspaceSequencer.flushL0ToR2, because the sequencer engine kept every loaded row and wasm32 linear memory is capped at 4 GB",
+            "note": "Second attempt, with eviction effectively off (SB_BENCH_MAX_LOADED_ROWS=2000000) to avoid the eviction cost of the default load. Recorded by hand: the process crashed with an uncaught error rather than the loader's RSS/time abort."
+          }
+        ]
+      },
+      "store": {
+        "segments": 821,
+        "segmentsByLevel": {
+          "1": 46,
+          "2": 540,
+          "3": 235
+        },
+        "dedupOnlySegments": 196,
+        "segmentBytes": 1877503934,
+        "largestSegmentBytes": 3348198,
+        "totalStoredBytes": 2656696949,
+        "storedBytesByClass": {
+          "manifest": 175,
+          "manifests": 412991,
+          "packs": 778779849,
+          "segments": 1877503934
+        },
+        "postingBlockBytes": 890050203,
+        "fullTextPostingBlockBytes": 858860063,
+        "dataBlockBytes": 689148063,
+        "footerBytes": 298272828,
+        "postingShareOfSegmentBytes": 0.4740603664695171,
+        "fullTextPostingShareOfSegmentBytes": 0.4574478100667458
+      },
+      "queries": [
+        {
+          "classId": "rare_term",
+          "description": "Rarest description term in the corpus",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "lotifox"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "lotifox",
+              "df": 97,
+              "dfRank": 49999
+            }
+          ],
+          "expectedMatches": 97,
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 12333,
+          "topIds": [
+            "iss-0792966",
+            "iss-0803081",
+            "iss-0324535",
+            "iss-0557837",
+            "iss-0588218",
+            "iss-0188473",
+            "iss-0563613",
+            "iss-0109861",
+            "iss-0126607",
+            "iss-0328140"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 1112.3506670000002,
+            "minMs": 1112.3506670000002,
+            "maxMs": 1112.3506670000002,
+            "medianCpuMs": 2301.888,
+            "gets": 627,
+            "rangeGets": 0,
+            "objectReads": 627,
+            "distinctObjects": 627,
+            "bytesRead": 1830173531,
+            "bytesByClass": {
+              "manifest": 175,
+              "manifests": 412991,
+              "segments": 1829760365
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 78348288,
+          "peakRssBytes": 5604769792,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "common_term",
+          "description": "Most frequent description term",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "do"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "do",
+              "df": 999058,
+              "dfRank": 0
+            }
+          ],
+          "expectedMatches": 999058,
+          "ok": false,
+          "failure": {
+            "ok": false,
+            "exitCode": 2,
+            "signal": null,
+            "elapsedMs": 19886,
+            "maxSampledRssBytes": 7121141760,
+            "stderrTail": "[error] query failed after 19786 ms, 627 reads, 1830173531 bytes read, rss 7381925888 bytes: Error: /sync/query 400: {\"error\":\"Unreachable code should not be executed (evaluating 'wasm.executeDeclarativeQueryOnSegments(ptr0, len0, segment_blobs, ptr1, len1, ptr2, len2, ptr3, len3)')\"}\n    at query (/Users/jake/checkouts/syncbase/benchmarks/search/src/impl-today.ts:48:43)\n    at async <anonymous> (/Users/jake/checkouts/syncbase/benchmarks/search/src/query-runner.ts:84:30)\n    at async main (/Users/jake/checkouts/syncbase/benchmarks/search/src/query-runner.ts:101:21)\n"
+          }
+        },
+        {
+          "classId": "common_term_total",
+          "description": "Most frequent term with includeTotal",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "do"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10,
+            "includeTotal": true
+          },
+          "terms": [
+            {
+              "word": "do",
+              "df": 999058,
+              "dfRank": 0
+            }
+          ],
+          "expectedMatches": 999058,
+          "ok": false,
+          "failure": {
+            "ok": false,
+            "exitCode": 2,
+            "signal": null,
+            "elapsedMs": 19858,
+            "maxSampledRssBytes": 6963724288,
+            "stderrTail": "[error] query failed after 19754 ms, 627 reads, 1830173531 bytes read, rss 7193100288 bytes: Error: /sync/query 400: {\"error\":\"Unreachable code should not be executed (evaluating 'wasm.executeDeclarativeQueryOnSegments(ptr0, len0, segment_blobs, ptr1, len1, ptr2, len2, ptr3, len3)')\"}\n    at query (/Users/jake/checkouts/syncbase/benchmarks/search/src/impl-today.ts:48:43)\n    at async <anonymous> (/Users/jake/checkouts/syncbase/benchmarks/search/src/query-runner.ts:84:30)\n    at async main (/Users/jake/checkouts/syncbase/benchmarks/search/src/query-runner.ts:101:21)\n"
+          }
+        },
+        {
+          "classId": "and2",
+          "description": "Two-term AND (df ranks 50, 500) in one text clause",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "ro zubrin"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "ro",
+              "df": 186533,
+              "dfRank": 50
+            },
+            {
+              "word": "zubrin",
+              "df": 17959,
+              "dfRank": 500
+            }
+          ],
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 11272,
+          "topIds": [
+            "iss-0011266",
+            "iss-0256185",
+            "iss-0211969",
+            "iss-0928745",
+            "iss-0033312",
+            "iss-0068388",
+            "iss-0226367",
+            "iss-0677816",
+            "iss-0706755",
+            "iss-0043281"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 1312.692917,
+            "minMs": 1312.692917,
+            "maxMs": 1312.692917,
+            "medianCpuMs": 2528.819,
+            "gets": 627,
+            "rangeGets": 0,
+            "objectReads": 627,
+            "distinctObjects": 627,
+            "bytesRead": 1830173531,
+            "bytesByClass": {
+              "manifest": 175,
+              "manifests": 412991,
+              "segments": 1829760365
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 78970880,
+          "peakRssBytes": 5563924480,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "and5",
+          "description": "Five-term AND (df ranks 5, 15, 40, 100, 250) in one text clause",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "co sto to doban rovon"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "co",
+              "df": 820227,
+              "dfRank": 5
+            },
+            {
+              "word": "sto",
+              "df": 492842,
+              "dfRank": 15
+            },
+            {
+              "word": "to",
+              "df": 227828,
+              "dfRank": 40
+            },
+            {
+              "word": "doban",
+              "df": 95138,
+              "dfRank": 100
+            },
+            {
+              "word": "rovon",
+              "df": 37328,
+              "dfRank": 250
+            }
+          ],
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 14088,
+          "topIds": [
+            "iss-0216085",
+            "iss-0885143",
+            "iss-0838438",
+            "iss-0301205",
+            "iss-0037195",
+            "iss-0189216",
+            "iss-0478055",
+            "iss-0800810",
+            "iss-0482163",
+            "iss-0351721"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 1839.7805409999999,
+            "minMs": 1839.7805409999999,
+            "maxMs": 1839.7805409999999,
+            "medianCpuMs": 3069.43,
+            "gets": 627,
+            "rangeGets": 0,
+            "objectReads": 627,
+            "distinctObjects": 627,
+            "bytesRead": 1830173531,
+            "bytesByClass": {
+              "manifest": 175,
+              "manifests": 412991,
+              "segments": 1829760365
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 79544320,
+          "peakRssBytes": 5556273152,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "or5",
+          "description": "Same five terms as an `or` of text clauses",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "or",
+              "clauses": [
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "co"
+                },
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "sto"
+                },
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "to"
+                },
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "doban"
+                },
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "rovon"
+                }
+              ]
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "co",
+              "df": 820227,
+              "dfRank": 5
+            },
+            {
+              "word": "sto",
+              "df": 492842,
+              "dfRank": 15
+            },
+            {
+              "word": "to",
+              "df": 227828,
+              "dfRank": 40
+            },
+            {
+              "word": "doban",
+              "df": 95138,
+              "dfRank": 100
+            },
+            {
+              "word": "rovon",
+              "df": 37328,
+              "dfRank": 250
+            }
+          ],
+          "ok": false,
+          "failure": {
+            "ok": false,
+            "exitCode": 2,
+            "signal": null,
+            "elapsedMs": 20131,
+            "maxSampledRssBytes": 7019462656,
+            "stderrTail": "[error] query failed after 20030 ms, 627 reads, 1830173531 bytes read, rss 7428177920 bytes: Error: /sync/query 400: {\"error\":\"Unreachable code should not be executed (evaluating 'wasm.executeDeclarativeQueryOnSegments(ptr0, len0, segment_blobs, ptr1, len1, ptr2, len2, ptr3, len3)')\"}\n    at query (/Users/jake/checkouts/syncbase/benchmarks/search/src/impl-today.ts:48:43)\n    at async <anonymous> (/Users/jake/checkouts/syncbase/benchmarks/search/src/query-runner.ts:84:30)\n    at async main (/Users/jake/checkouts/syncbase/benchmarks/search/src/query-runner.ts:101:21)\n"
+          }
+        },
+        {
+          "classId": "text_team_filter",
+          "description": "Term (df rank 500) AND teamId = team-03",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "and",
+              "clauses": [
+                {
+                  "type": "text",
+                  "field": "description",
+                  "query": "zubrin"
+                },
+                {
+                  "type": "eq",
+                  "field": "teamId",
+                  "value": "team-03"
+                }
+              ]
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "zubrin",
+              "df": 17959,
+              "dfRank": 500
+            }
+          ],
+          "expectedMatches": 1302,
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 10638,
+          "topIds": [
+            "iss-0905038",
+            "iss-0192098",
+            "iss-0660461",
+            "iss-0603843",
+            "iss-0106715",
+            "iss-0151594",
+            "iss-0434506",
+            "iss-0987354",
+            "iss-0313102",
+            "iss-0541041"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 1198.031292,
+            "minMs": 1198.031292,
+            "maxMs": 1198.031292,
+            "medianCpuMs": 2412.222,
+            "gets": 627,
+            "rangeGets": 0,
+            "objectReads": 627,
+            "distinctObjects": 627,
+            "bytesRead": 1830173531,
+            "bytesByClass": {
+              "manifest": 175,
+              "manifests": 412991,
+              "segments": 1829760365
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 79921152,
+          "peakRssBytes": 5463687168,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "text_one_group",
+          "description": "Same term, caller sees only sync group team:team-03",
+          "syncGroups": [
+            "team:team-03"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "text",
+              "field": "description",
+              "query": "zubrin"
+            },
+            "sort": [
+              {
+                "field": "_score",
+                "direction": "desc"
+              }
+            ],
+            "limit": 10
+          },
+          "terms": [
+            {
+              "word": "zubrin",
+              "df": 17959,
+              "dfRank": 500
+            }
+          ],
+          "expectedMatches": 1302,
+          "ok": true,
+          "hits": 10,
+          "responseBytes": 10638,
+          "topIds": [
+            "iss-0905038",
+            "iss-0192098",
+            "iss-0660461",
+            "iss-0603843",
+            "iss-0106715",
+            "iss-0151594",
+            "iss-0434506",
+            "iss-0987354",
+            "iss-0313102",
+            "iss-0541041"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 1312.341208,
+            "minMs": 1312.341208,
+            "maxMs": 1312.341208,
+            "medianCpuMs": 2548.845,
+            "gets": 627,
+            "rangeGets": 0,
+            "objectReads": 627,
+            "distinctObjects": 627,
+            "bytesRead": 1830173531,
+            "bytesByClass": {
+              "manifest": 175,
+              "manifests": 412991,
+              "segments": 1829760365
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 79511552,
+          "peakRssBytes": 5591367680,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        },
+        {
+          "classId": "eq_team",
+          "description": "teamId = team-03, limit 50, no text (comparison)",
+          "syncGroups": [
+            "team:team-00",
+            "team:team-01",
+            "team:team-02",
+            "team:team-03",
+            "team:team-04",
+            "team:team-05",
+            "team:team-06",
+            "team:team-07",
+            "team:team-08",
+            "team:team-09",
+            "team:team-10",
+            "team:team-11",
+            "team:team-12",
+            "team:team-13",
+            "team:team-14",
+            "team:team-15",
+            "team:team-16",
+            "team:team-17",
+            "team:team-18",
+            "team:team-19"
+          ],
+          "spec": {
+            "model": "Issue",
+            "filter": {
+              "type": "eq",
+              "field": "teamId",
+              "value": "team-03"
+            },
+            "limit": 50
+          },
+          "terms": [],
+          "expectedMatches": 75230,
+          "ok": true,
+          "hits": 50,
+          "responseBytes": 82366,
+          "topIds": [
+            "iss-0000017",
+            "iss-0000028",
+            "iss-0000048",
+            "iss-0000051",
+            "iss-0000052",
+            "iss-0000094",
+            "iss-0000116",
+            "iss-0000128",
+            "iss-0000131",
+            "iss-0000139",
+            "iss-0000154",
+            "iss-0000162",
+            "iss-0000181",
+            "iss-0000193",
+            "iss-0000196",
+            "iss-0000206",
+            "iss-0000209",
+            "iss-0000224",
+            "iss-0000228",
+            "iss-0000264",
+            "iss-0000266",
+            "iss-0000279",
+            "iss-0000281",
+            "iss-0000303",
+            "iss-0000337",
+            "iss-0000364",
+            "iss-0000365",
+            "iss-0000396",
+            "iss-0000399",
+            "iss-0000401",
+            "iss-0000408",
+            "iss-0000409",
+            "iss-0000412",
+            "iss-0000423",
+            "iss-0000425",
+            "iss-0000432",
+            "iss-0000454",
+            "iss-0000481",
+            "iss-0000482",
+            "iss-0000493",
+            "iss-0000494",
+            "iss-0000521",
+            "iss-0000524",
+            "iss-0000530",
+            "iss-0000534",
+            "iss-0000541",
+            "iss-0000564",
+            "iss-0000565",
+            "iss-0000582",
+            "iss-0000596"
+          ],
+          "cold": {
+            "runs": 1,
+            "medianMs": 1863.519542,
+            "minMs": 1863.519542,
+            "maxMs": 1863.519542,
+            "medianCpuMs": 3078.616,
+            "gets": 627,
+            "rangeGets": 0,
+            "objectReads": 627,
+            "distinctObjects": 627,
+            "bytesRead": 1830173531,
+            "bytesByClass": {
+              "manifest": 175,
+              "manifests": 412991,
+              "segments": 1829760365
+            },
+            "countsStable": true
+          },
+          "warm": null,
+          "baselineRssBytes": 79511552,
+          "peakRssBytes": 5668388864,
+          "runs": {
+            "cold": 1,
+            "warmPerCold": 0
+          }
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "Runs per query class: 1 cold, each followed by 0 warm, all in one process. Limits: RSS 8.0 GiB (sampled every 500 ms with `ps`), load 30 min, query class 15 min.",
+    "1000000 rows did not complete within the limits; added 300000 rows."
+  ]
+}

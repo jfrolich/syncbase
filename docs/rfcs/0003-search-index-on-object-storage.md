@@ -1,6 +1,6 @@
 # RFC 0003: Search Index on Object Storage (Block-Level Reads, Built from the WAL at Consolidation)
 
-- **Status:** Draft; Phase 1 landed (`7a9a978`), Phase 0 in progress
+- **Status:** Draft; Phases 0 and 1 landed (baseline benchmark in `benchmarks/search`, index file format in `crates/syncbase-core/src/index`)
 - **Date:** 2026-12-02
 - **Target Packages:** `syncbase-core` (new `index` module, segment v6, resumable query executor), `syncbase-wasm`, `@syncbase/cf` (consolidation, leveled compaction, edge reader), `@syncbase/client` (scoring in the TypeScript engine, two additive `text` options)
 - **Client / Wire Impact:** No sync protocol change. `QuerySpec` gains two optional fields on `text` clauses, and `_score` cursors carry the statistics they were scored with.
@@ -31,13 +31,33 @@ What the code does on `main` (`89fb6bc`):
 | Problem | Where | Effect |
 | --- | --- | --- |
 | Whole segments are downloaded per query | `loadDeclarativeSegmentBlobs` (`packages/cf/src/compactor.ts`) calls `r2.get` on every selected segment and hands the blobs to `SegmentSnapshot` | `/sync/query`, `/sync/aggregate` and `/sync/explain` read the entire workspace into the isolate for each request |
-| Postings are partitioned by row key | Posting blocks live inside row segments, which are capped at 16 MB and split by row key range | A term's postings are spread over every segment. A 10 GB workspace has about 640 segments, so even the range-reading path used by partial loads (`queryIndexRange`) does one lookup per segment |
+| Postings are partitioned by row key | Posting blocks live inside row segments, which are capped at 16 MB and split by row key range | A term's postings are spread over every segment. Compaction in practice cuts segments at about 3.3 MB, so a 1.9 GB workspace of 1M rows already has 821 segments (section 2.1), and even the range-reading path used by partial loads (`queryIndexRange`) does one lookup per segment |
 | Postings are string keys | A posting is a full `RowKey` (model and id strings), about 50 bytes before LZ4 for a UUID id | Lists are large, are never split, and are intersected as `BTreeSet<RowKey>` |
 | Scoring re-reads the rows | `compute_bm25_scores` tokenizes the text of every matched row | Every candidate row is fetched and tokenized |
 | Statistics come from the matched set | Document frequency and average length are computed over the matches, and matching is AND | Every term gets the same near-zero IDF, so a rare word counts no more than a common one |
 | No pruning | `bm25-requires-full-candidate-set` | A broad term scores every hit before taking the top k |
 
 The browser hides these costs today because queries are answered from a full in-memory mirror. That stops working once a workspace is too large to mirror, so the same index is needed on the client.
+
+### 2.1 Measured baseline (2026-12-02)
+
+`benchmarks/search` (Phase 0) loads generated issues through `WorkspaceSequencer` with default consolidation and compaction, then runs fixed query classes through `POST /sync/query`, each with `limit: 10` sorted by `_score`. The store is on local disk in the page cache, so times are CPU and copying only; R2 latency would come on top. Full tables are in `benchmarks/search/results/2026-12-02-*.md`.
+
+| | 100k rows | 300k rows | 1M rows (one query per process, 8 GiB cap) |
+| --- | --- | --- | --- |
+| Objects and bytes read by **every** query | 68 / 183 MB | 193 / 549 MB | 627 / 1.83 GB |
+| Rare term (3 / 19 / 97 matching rows) | 89 ms | 254 ms | 1,112 ms |
+| Two-term AND | 100 ms | 306 ms | 1,313 ms |
+| Term plus `teamId` filter | 95 ms | 280 ms | 1,198 ms |
+| Most common term (99.9% of rows) | 1,987 ms | 6,173 ms | fails: WASM out of memory |
+| `or` of five terms | 3,861 ms | 11,964 ms | fails: WASM out of memory |
+| `teamId` equality, `limit: 50`, no text | 123 ms | 392 ms | 1,864 ms |
+| Peak RSS of one query process | 1.0 to 1.5 GB | 2.6 to 4.3 GB | 5.5 to 5.7 GB |
+
+- **Reads do not depend on the query.** A rare term, an equality filter and a caller restricted to one sync group read the same bytes: every segment that is not dedup-only. Sync-group pruning never applies, because after compaction each segment holds rows of every group. A second run on the same reader reads the same bytes again.
+- **Time follows the number of matching rows, not `limit`.** Every match is fetched and re-tokenized for scoring. `includeTotal` costs nothing extra because the path is already exhaustive.
+- **1M rows do not fit.** One query needs about 5.6 GB of process memory, and the broad queries exceed the 4 GiB wasm32 address space. A Workers isolate has 128 MB, so the real ceiling on Cloudflare is far below 100k rows of this shape.
+- **Postings are 47% of segment bytes** (full-text 46%), data blocks 37%, footers 16%. Moving postings out roughly halves what bootstrap and row lookups carry.
 
 ---
 
