@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ObjectStoreError, segmentBlockCacheKey } from "@syncbase/cf";
-import { runObjectStoreConformance } from "../../cf/test/store-conformance.ts";
+import { ObjectStoreError, segmentBlockCacheKey } from "@syncbase/runtime";
+import { runObjectStoreConformance } from "../../runtime/test/store-conformance.ts";
 import {
   DiskSegmentBlockCache,
   FileSystemObjectStore,

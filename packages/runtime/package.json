@@ -1,0 +1,12 @@
+{
+  "name": "@syncbase/runtime",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@syncbase/client": "workspace:*",
+    "@syncbase/wasm": "workspace:*"
+  }
+}

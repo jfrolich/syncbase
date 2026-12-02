@@ -247,18 +247,23 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
 
   /**
    * Every row of a segment (tombstones included), one data block at a time in
-   * `(model, id)` order: the footer is range-read first, then each data block
-   * is range-read and decoded only when the consumer asks for it, so one block
-   * is held at a time. Blocks and the rows inside them are sorted by the
-   * engine's key order (UTF-8 bytes, see `cmpRowKeysBytewise`). `cache` holds
-   * the block bytes when given (the trailer and footer also use the codec's
-   * own `blockCache`). Throws `SegmentObjectMissingError` when the segment
-   * object does not exist.
+   * `(model, id)` order: the footer is range-read first, then the data blocks
+   * are range-read in read-ahead windows and decoded only when the consumer
+   * asks for them. A window is a run of adjacent blocks spanning at most
+   * `readAheadBytes` (default `DEFAULT_READ_AHEAD_BYTES`; a block larger than
+   * that is a window of its own) fetched with one range GET, so one window of
+   * bytes and one decoded block are held at a time and the whole object is
+   * never read. Blocks and the rows inside them are sorted by the engine's key
+   * order (UTF-8 bytes, see `cmpRowKeysBytewise`). `cache` holds the block
+   * bytes when given (the trailer and footer also use the codec's own
+   * `blockCache`). Throws `SegmentObjectMissingError` when the segment object
+   * does not exist.
    */
   streamRowsRange?(
     r2: R2BucketLike,
     r2Key: string,
     cache?: SegmentBlockCache,
+    readAheadBytes?: number,
   ): AsyncIterable<Array<{ key: RowKey; row: RowState }>>;
 
   /** Smallest and largest row key of a segment, from its footer (null for an empty or missing segment). */
@@ -327,6 +332,37 @@ function cmpPostingKey(a: RustPostingKey, b: RustPostingKey): number {
   if (a.index_name !== b.index_name) return a.index_name < b.index_name ? -1 : 1;
   if (a.key_value !== b.key_value) return a.key_value < b.key_value ? -1 : 1;
   return 0;
+}
+
+/** Default span of one `streamRowsRange` range GET (256 KB). */
+export const DEFAULT_READ_AHEAD_BYTES = 256 * 1024;
+
+/**
+ * Split a segment's data blocks (in file order) into read-ahead windows: runs
+ * of blocks whose byte span, gaps included, is at most `readAheadBytes`. Every
+ * window holds at least one block, so a block larger than the cap is read alone.
+ */
+export function readAheadWindows<B extends { offset: number; len: number }>(
+  blocks: readonly B[],
+  readAheadBytes: number = DEFAULT_READ_AHEAD_BYTES,
+): B[][] {
+  const windows: B[][] = [];
+  let current: B[] = [];
+  for (const block of blocks) {
+    const first = current[0];
+    const prev = current[current.length - 1];
+    if (
+      first &&
+      prev &&
+      (block.offset < prev.offset + prev.len || block.offset + block.len - first.offset > readAheadBytes)
+    ) {
+      windows.push(current);
+      current = [];
+    }
+    current.push(block);
+  }
+  if (current.length > 0) windows.push(current);
+  return windows;
 }
 
 /**
@@ -540,22 +576,39 @@ export function createWasmSegmentCodec(
       return perBlock.flat();
     },
 
-    async *streamRowsRange(r2, r2Key, cache) {
+    async *streamRowsRange(r2, r2Key, cache, readAheadBytes = DEFAULT_READ_AHEAD_BYTES) {
       const footer = await loadFooter(r2, r2Key, cache ?? defaultBlockCache);
       if (!footer) throw new SegmentObjectMissingError(r2Key);
-      for (const block of footer.data_blocks) {
-        const bytes = await readCached(
-          r2,
-          r2Key,
-          cache,
-          segmentBlockCacheKey(r2Key, "block", block.offset, block.len),
-          { offset: block.offset, length: block.len },
-        );
-        if (!bytes) throw new SegmentObjectMissingError(r2Key);
-        const decoded = JSON.parse(
-          wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false, footer.version),
-        ) as Array<[RowKey, RustRowStateJson]>;
-        yield decoded.map(([key, raw]) => ({ key, row: rustJsonToRowState(raw) }));
+      const decode = (block: RustDataBlockEntry, bytes: Uint8Array) =>
+        (
+          JSON.parse(
+            wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false, footer.version),
+          ) as Array<[RowKey, RustRowStateJson]>
+        ).map(([key, raw]) => ({ key, row: rustJsonToRowState(raw) }));
+
+      for (const window of readAheadWindows(footer.data_blocks, readAheadBytes)) {
+        const cacheKeys = window.map((b) => segmentBlockCacheKey(r2Key, "block", b.offset, b.len));
+        const cached = cache ? await Promise.all(cacheKeys.map((k) => cache.get(k))) : [];
+        if (cache && cached.every((hit) => hit)) {
+          for (let i = 0; i < window.length; i++) yield decode(window[i]!, cached[i]!);
+          continue;
+        }
+        // One range GET for the whole window, never the whole object.
+        const first = window[0]!;
+        const last = window[window.length - 1]!;
+        const obj = await r2.get(r2Key, {
+          range: { offset: first.offset, length: last.offset + last.len - first.offset },
+        });
+        if (!obj) throw new SegmentObjectMissingError(r2Key);
+        const buffer = new Uint8Array(await obj.arrayBuffer());
+        for (let i = 0; i < window.length; i++) {
+          const block = window[i]!;
+          const start = block.offset - first.offset;
+          const bytes = buffer.subarray(start, start + block.len);
+          // A cache gets its own copy, so it does not keep the window buffer alive.
+          if (cache && !cached[i]) await cache.set(cacheKeys[i]!, bytes.slice());
+          yield decode(block, bytes);
+        }
       }
     },
 

@@ -6,7 +6,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@syncbase/cf": "workspace:*",
+    "@syncbase/runtime": "workspace:*",
     "@syncbase/client": "workspace:*",
     "@syncbase/wasm": "workspace:*"
   }

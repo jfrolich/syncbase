@@ -7,6 +7,7 @@
       "@syncbase/client": ["./packages/client/src/index.ts"],
       "@syncbase/react": ["./packages/react/src/index.tsx"],
       "@syncbase/cf": ["./packages/cf/src/index.ts"],
+      "@syncbase/runtime": ["./packages/runtime/src/index.ts"],
       "@syncbase/wasm": ["./packages/wasm/src/index.ts"],
       "@syncbase/vite": ["./packages/vite/src/index.ts"],
       "@syncbase/node": ["./packages/node/src/index.ts"],

@@ -9,7 +9,8 @@
  * variables of `packages/node/test/live-s3.test.ts`) every object goes to that
  * S3 endpoint over HTTP under a `bench-<uuid>/` prefix that is deleted at the
  * end. Flags: `--only cluster|compaction|packs`, `--commits <n>` (default 300),
- * `--rows <n>` (one more compaction case of that many rows).
+ * `--rows <n>` (one more compaction case of that many rows), `--read-ahead <bytes>`
+ * (span of one compaction range read; 1 gives one data block per GET).
  *
  * The numbers are for one machine with all three replicas in one process:
  * they show the cost of the code paths, not of a network.
@@ -37,7 +38,7 @@ import {
   resolveAllSegments,
   ObjectManifestStore,
   workspaceStoragePrefix,
-} from "../packages/cf/src/index.ts";
+} from "../packages/runtime/src/index.ts";
 import type { CommittedEvent, SchemaDescriptor } from "../packages/client/src/index.ts";
 import {
   type ClusterSyncbaseServer,
@@ -58,6 +59,8 @@ const flag = (name: string): string | undefined => {
 };
 const ONLY = flag("only");
 const COMMITS = Number(flag("commits") ?? 300);
+/** `--read-ahead <bytes>`: span of one compaction range read (default: the codec's 256 KB; 1 reads one block per GET). */
+const READ_AHEAD_BYTES = flag("read-ahead") ? Number(flag("read-ahead")) : undefined;
 
 const ENDPOINT = process.env.SYNCBASE_LIVE_S3_ENDPOINT?.replace(/\/+$/, "") || undefined;
 const S3 = {
@@ -96,13 +99,17 @@ interface StoreCounters {
    */
   peakLiveHeap: number;
   calls: number;
+  /** Wall time spent inside `get` / `put` / `delete` calls (overlapping calls count twice). */
+  getMs: number;
+  putMs: number;
+  deleteMs: number;
 }
 
 /** `"rss"`: cheap, for timed runs. `"live"`: a full GC every 4th store call, for the memory pass. */
 type MemorySampling = "off" | "rss" | "live";
 
 const newCounters = (): StoreCounters => ({
-  get: 0, head: 0, list: 0, put: 0, delete: 0, bytesRead: 0, maxGetBytes: 0, bytesWritten: 0, peakRss: 0, peakLiveHeap: 0, calls: 0,
+  get: 0, head: 0, list: 0, put: 0, delete: 0, bytesRead: 0, maxGetBytes: 0, bytesWritten: 0, peakRss: 0, peakLiveHeap: 0, calls: 0, getMs: 0, putMs: 0, deleteMs: 0,
 });
 
 /**
@@ -127,7 +134,9 @@ function counting(inner: ObjectStoreLike, counters: StoreCounters, sampling: Mem
     [OBJECT_STORE_BRAND]: true as const,
     async get(key: string, opts?: ObjectStoreGetOptions) {
       counters.get++;
+      const started = performance.now();
       const res = await inner.get(key, opts);
+      counters.getMs += performance.now() - started;
       if (res && res !== "not-modified") {
         // On a range read `size` is the whole object: the range's length is what was fetched.
         const range = opts?.range;
@@ -146,15 +155,25 @@ function counting(inner: ObjectStoreLike, counters: StoreCounters, sampling: Mem
       counters.put++;
       counters.bytesWritten += size(body);
       sample();
-      return inner.put(key, body, opts);
+      const started = performance.now();
+      try {
+        return await inner.put(key, body, opts);
+      } finally {
+        counters.putMs += performance.now() - started;
+      }
     },
     list(opts: ObjectStoreListOptions) {
       counters.list++;
       return inner.list(opts);
     },
-    delete(keys: string | string[]) {
+    async delete(keys: string | string[]) {
       counters.delete++;
-      return inner.delete(keys);
+      const started = performance.now();
+      try {
+        return await inner.delete(keys);
+      } finally {
+        counters.deleteMs += performance.now() - started;
+      }
     },
   };
 }
@@ -336,6 +355,11 @@ interface CompactionRow {
   largestSegmentBytes: number;
   blocks: number;
   durationMs: number;
+  /** Object store `get` calls of the compaction (manifests, trailers, footers and data windows). */
+  gets: number;
+  getMs: number;
+  putMs: number;
+  deleteMs: number;
   maxGetBytes: number;
   peakLiveHeapDelta: number;
   peakRssDelta: number;
@@ -357,7 +381,11 @@ async function runCompaction(
   const codec = createWasmSegmentCodec(await loadSyncbaseWasm(), { blockSize: BLOCK_SIZE });
   const counters = newCounters();
   const scope = `compaction-${totalRows}-${l0Segments}-${maxSegmentBytes ?? "default"}-${pass}`;
-  const compactionOptions = { force: true, ...(maxSegmentBytes !== undefined ? { maxSegmentBytes } : {}) };
+  const compactionOptions = {
+    force: true,
+    ...(maxSegmentBytes !== undefined ? { maxSegmentBytes } : {}),
+    ...(READ_AHEAD_BYTES !== undefined ? { readAheadBytes: READ_AHEAD_BYTES } : {}),
+  };
   const store = counting(baseStore(scope), counters, sampling);
   const sequencer = new WorkspaceSequencer({
     workspaceId: "bench",
@@ -419,6 +447,10 @@ async function runCompaction(
     largestSegmentBytes: Math.max(...inputs.map((s) => s.byteSize)),
     blocks: Math.ceil(inputBytes / BLOCK_SIZE),
     durationMs,
+    gets: counters.get,
+    getMs: counters.getMs,
+    putMs: counters.putMs,
+    deleteMs: counters.deleteMs,
     maxGetBytes: counters.maxGetBytes,
     peakLiveHeapDelta: counters.peakLiveHeap - base.heapUsed,
     peakRssDelta: counters.peakRss - base.rss,
@@ -548,11 +580,11 @@ try {
     if (flag("rows")) cases.push([Number(flag("rows")), 8]);
     for (const [totalRows, l0, cap] of cases) rows.push(await benchCompaction(totalRows, l0, cap));
     table(
-      "Leveled compaction: L0 segments merged into an overlapping L1 (4 KB blocks, block-streaming k-way merge)",
-      ["rows", "L0 segments", "segment cap", "input segments", "input MB", "largest segment KB", "~blocks", "steps", "ms", "rows/s", "largest GET KB", "peak live heap +MB", "peak RSS +MB", "outputs"],
+      `Leveled compaction: L0 segments merged into an overlapping L1 (4 KB blocks, block-streaming k-way merge, ${READ_AHEAD_BYTES === undefined ? "256 KB read-ahead windows" : `read-ahead ${READ_AHEAD_BYTES} bytes`})`,
+      ["rows", "L0 segments", "segment cap", "input segments", "input MB", "largest segment KB", "~blocks", "steps", "ms", "rows/s", "store GETs", "ms in GET / PUT / DELETE", "largest GET KB", "peak live heap +MB", "peak RSS +MB", "outputs"],
       rows.map((r) => [
         r.rows, r.l0Segments, r.maxSegmentBytes ? `${kb(r.maxSegmentBytes)} KB` : "16 MB", r.inputSegments, mb(r.inputBytes), kb(r.largestSegmentBytes), r.blocks, r.steps, ms(r.durationMs),
-        ((r.rows / r.durationMs) * 1000).toFixed(0), kb(r.maxGetBytes), mb(r.peakLiveHeapDelta), mb(r.peakRssDelta), r.outputs,
+        ((r.rows / r.durationMs) * 1000).toFixed(0), r.gets, `${ms(r.getMs)} / ${ms(r.putMs)} / ${ms(r.deleteMs)}`, kb(r.maxGetBytes), mb(r.peakLiveHeapDelta), mb(r.peakRssDelta), r.outputs,
       ]),
     );
     console.log(

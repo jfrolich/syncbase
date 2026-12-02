@@ -41,8 +41,8 @@ import {
   probeObjectStoreCapabilities,
   readPackEventsRange,
   workspaceStoragePrefix,
-} from "@syncbase/cf";
-import { runObjectStoreConformance } from "../../cf/test/store-conformance.ts";
+} from "@syncbase/runtime";
+import { runObjectStoreConformance } from "../../runtime/test/store-conformance.ts";
 import {
   type ClusterServerOptions,
   type ClusterSyncbaseServer,

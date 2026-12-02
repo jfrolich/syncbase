@@ -104,6 +104,12 @@ export interface LeveledCompactionOptions {
   tombstoneRetentionMs?: number | null;
   /** Clock for `tombstoneRetentionMs` (default `Date.now()`). */
   nowMs?: number;
+  /**
+   * Largest byte span one range GET of an input segment covers (default
+   * 256 KB, `DEFAULT_READ_AHEAD_BYTES`). Adjacent data blocks inside the span
+   * come from one request; a merge of `k` streams holds at most `k` such windows.
+   */
+  readAheadBytes?: number;
 }
 
 export interface CompactLeveledParams {
@@ -312,9 +318,10 @@ async function* segmentBlocks(
   r2: R2BucketLike,
   codec: SegmentCodec,
   objectKey: string,
+  readAheadBytes: number | undefined,
 ): AsyncGenerator<Row[]> {
   if (isRangeReadableCodec(codec) && codec.streamRowsRange) {
-    yield* codec.streamRowsRange(r2, objectKey);
+    yield* codec.streamRowsRange(r2, objectKey, undefined, readAheadBytes);
     return;
   }
   const obj = await store.get(objectKey);
@@ -435,6 +442,7 @@ export async function compactLeveledOnce(
   const l0FanIn = Math.max(1, options.l0FanIn ?? DEFAULT_L0_FAN_IN);
   const levelSizeMultiplier = Math.max(2, options.levelSizeMultiplier ?? DEFAULT_LEVEL_SIZE_MULTIPLIER);
   const maxGroups = options.maxSyncGroupsPerSegment ?? DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT;
+  const readAheadBytes = options.readAheadBytes;
   const manifestStore = new ObjectManifestStore(store, prefix);
   const cacheOpt = params.levelsCache ? { cache: params.levelsCache } : {};
 
@@ -594,7 +602,7 @@ export async function compactLeveledOnce(
   const chainStreams = (segments: SegmentMeta[]): Array<AsyncIterator<Row[]>> =>
     chainSegments(segments).map((chain) =>
       (async function* () {
-        for (const seg of chain) yield* segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id));
+        for (const seg of chain) yield* segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id), readAheadBytes);
       })(),
     );
 
@@ -658,7 +666,7 @@ export async function compactLeveledOnce(
       for (const { seg, level } of located) {
         const segVersion = seg.schemaVersion ?? 1;
         const writer = newWriter(level, targetVersion);
-        for await (const block of segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id))) {
+        for await (const block of segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id), readAheadBytes)) {
           for (const item of block) {
             const migrated = registry.migrateRows([item], segVersion, targetVersion)[0];
             if (!migrated) continue;
@@ -700,7 +708,7 @@ export async function compactLeveledOnce(
         const writer = newWriter(deepestLevel, outVersion);
         const runStreams = runs.map((run) =>
           (async function* () {
-            for (const seg of run) yield* segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id));
+            for (const seg of run) yield* segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id), readAheadBytes);
           })(),
         );
         await mergeSortedStreams([...chainStreams(lower), ...runStreams], async (item) => {

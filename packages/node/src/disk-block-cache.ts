@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import type { SegmentBlockCache } from "@syncbase/cf";
+import type { SegmentBlockCache } from "@syncbase/runtime";
 
 /**
  * `SegmentBlockCache` on local disk (NVMe on multi-node owners): one file per

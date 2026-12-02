@@ -21,7 +21,7 @@ import {
   type R2BucketLike,
   type R2GetOptionsLike,
   normalizeEtag,
-} from "@syncbase/cf";
+} from "@syncbase/runtime";
 
 export interface S3ObjectStoreOptions {
   /** S3 endpoint URL, e.g. `https://<account>.r2.cloudflarestorage.com`, `https://s3.us-east-1.amazonaws.com`, or `http://127.0.0.1:9000` (MinIO). */

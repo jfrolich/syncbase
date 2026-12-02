@@ -7,6 +7,7 @@
   },
   "dependencies": {
     "@syncbase/client": "workspace:*",
+    "@syncbase/runtime": "workspace:*",
     "@syncbase/wasm": "workspace:*"
   }
 }

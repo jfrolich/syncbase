@@ -20,7 +20,7 @@ import {
   compactWorkspaceR2,
   createWasmSegmentCodec,
   signSyncbaseToken,
-} from "@syncbase/cf";
+} from "@syncbase/runtime";
 import { MigrationRegistry } from "@syncbase/client";
 import { FileSystemObjectStore, openDiskSqlite } from "@syncbase/node";
 import {

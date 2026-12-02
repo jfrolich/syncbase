@@ -107,6 +107,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@syncbase/client": "workspace:*",
+        "@syncbase/runtime": "workspace:*",
         "@syncbase/wasm": "workspace:*",
       },
     },
@@ -117,9 +118,9 @@
         "syncbase": "./src/index.ts",
       },
       "dependencies": {
-        "@syncbase/cf": "workspace:*",
         "@syncbase/client": "workspace:*",
         "@syncbase/node": "workspace:*",
+        "@syncbase/runtime": "workspace:*",
         "@syncbase/schema": "workspace:*",
         "@syncbase/wasm": "workspace:*",
       },
@@ -135,8 +136,8 @@
       "name": "@syncbase/node",
       "version": "0.1.0",
       "dependencies": {
-        "@syncbase/cf": "workspace:*",
         "@syncbase/client": "workspace:*",
+        "@syncbase/runtime": "workspace:*",
         "@syncbase/wasm": "workspace:*",
       },
     },
@@ -161,6 +162,14 @@
     "packages/reactive": {
       "name": "@syncbase/reactive",
       "version": "0.1.0",
+    },
+    "packages/runtime": {
+      "name": "@syncbase/runtime",
+      "version": "0.1.0",
+      "dependencies": {
+        "@syncbase/client": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
+      },
     },
     "packages/schema": {
       "name": "@syncbase/schema",
@@ -407,6 +416,8 @@
     "@syncbase/react-native": ["@syncbase/react-native@workspace:packages/react-native"],
 
     "@syncbase/reactive": ["@syncbase/reactive@workspace:packages/reactive"],
+
+    "@syncbase/runtime": ["@syncbase/runtime@workspace:packages/runtime"],
 
     "@syncbase/schema": ["@syncbase/schema@workspace:packages/schema"],
 

@@ -38,6 +38,8 @@ import {
   serializeManifestV2,
   sweepOrphans,
   writeLevelsManifest,
+  DEFAULT_READ_AHEAD_BYTES,
+  readAheadWindows,
 } from "../src/index.ts";
 import { bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
 
@@ -844,12 +846,11 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     expect(steps).toBeGreaterThan(1);
     expect(steps).toBeLessThan(400);
 
-    // Not one whole-object segment read: trailers, footers and single data blocks only.
+    // Not one whole-object segment read: trailers, footers and read-ahead windows of data blocks only.
     expect(fx.segmentGets.length).toBeGreaterThan(100);
     expect(fx.segmentGets.filter((g) => !g.range)).toEqual([]);
-    // Data blocks are about 512 bytes here; the few larger reads are footers (block index and key Bloom filter).
-    const lengths = fx.segmentGets.map((g) => g.length).sort((a, b) => a - b);
-    expect(lengths[Math.floor(lengths.length * 0.8)]!).toBeLessThan(1024);
+    // No read is larger than a read-ahead window, whatever the segment size.
+    for (const g of fx.segmentGets) expect(g.length).toBeLessThanOrEqual(DEFAULT_READ_AHEAD_BYTES);
 
     const after = await workspaceState(fx);
     expect(after.root.l0).toEqual([]);
@@ -858,6 +859,82 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     expect(sortedEntries(after.state)).toEqual(sortedEntries(oracle));
     // Nothing is stored twice within a level, and user and dedup rows never share an L1+ segment.
     for (const seg of after.segments.levels) expect(new Set(after.perSegment.get(seg.id)!.map((r) => isSystemModel(r.key.model))).size).toBe(1);
+  });
+
+  test("adjacent data blocks of an input segment come from a few read-ahead range reads, capped by readAheadBytes", async () => {
+    const run = async (readAheadBytes: number | undefined) => {
+      const fx = await buildLeveledFixture(11, ["Issue"]);
+      // Data block counts per input, read with a codec of its own so the fixture's footer cache stays cold.
+      const counter = createWasmSegmentCodec((await loadSyncbaseWasm()) as unknown as Parameters<typeof createWasmSegmentCodec>[0]);
+      const r2 = fx.store as unknown as R2BucketLike;
+      const inputs = ["fx-l0-a", "fx-l0-b", "fx-l1-0", "fx-l1-1"].map((id) => segmentObjectKey(PREFIX, id));
+      const blocks = new Map<string, number>();
+      for (const key of inputs) {
+        let n = 0;
+        for await (const _ of counter.streamRowsRange!(r2, key)) n++;
+        blocks.set(key, n);
+        expect(n).toBeGreaterThanOrEqual(20);
+      }
+      // Record every segment read with its byte range.
+      const reads: Array<{ key: string; range?: { offset?: number; length?: number; suffix?: number } }> = [];
+      const get = fx.store.get.bind(fx.store) as (key: string, opts?: { range?: { offset?: number; length?: number; suffix?: number } }) => Promise<unknown>;
+      (fx.store as { get: unknown }).get = async (key: string, opts?: { range?: { offset?: number; length?: number; suffix?: number } }) => {
+        if (key.endsWith(".sbseg")) reads.push({ key, ...(opts?.range ? { range: opts.range } : {}) });
+        return get(key, opts);
+      };
+      const oracle = foldCopies(fx.copies);
+      const step = (await compactLeveledOnce({
+        store: fx.store,
+        prefix: PREFIX,
+        schema: streamSchema,
+        codec: fx.wasmCodec,
+        force: true,
+        options: { tombstoneRetentionMs: null, ...(readAheadBytes === undefined ? {} : { readAheadBytes }) },
+      }))!;
+      expect(step.status).toBe("compacted");
+      expect(step.inputs.map((s) => segmentObjectKey(PREFIX, s.id)).sort()).toEqual(inputs);
+      (fx.store as { get: unknown }).get = get;
+      // The merge result does not depend on the window size.
+      expect(sortedEntries((await workspaceState(fx)).state)).toEqual(sortedEntries(oracle));
+
+      // Not one whole-object read, and per input: the trailer, the footer, then data windows in file order.
+      expect(reads.filter((r) => !r.range)).toEqual([]);
+      const dataReads = new Map<string, Array<{ offset: number; length: number }>>();
+      for (const key of inputs) {
+        const own = reads.filter((r) => r.key === key).map((r) => r.range!);
+        expect(own[0]).toEqual({ suffix: 32 });
+        const data = own.slice(2).map((r) => ({ offset: r.offset!, length: r.length! }));
+        for (let i = 1; i < data.length; i++) expect(data[i]!.offset).toBeGreaterThanOrEqual(data[i - 1]!.offset + data[i - 1]!.length);
+        // The windows stop where the footer starts.
+        expect(data[data.length - 1]!.offset + data[data.length - 1]!.length).toBeLessThanOrEqual(own[1]!.offset!);
+        dataReads.set(key, data);
+      }
+      return { blocks, dataReads };
+    };
+
+    // Default window (256 KB): every input (20+ blocks of about 512 bytes) is read in one data range GET.
+    const wide = await run(undefined);
+    for (const [key, data] of wide.dataReads) {
+      expect(data.length).toBeLessThanOrEqual(2);
+      expect(data.length).toBeLessThan(wide.blocks.get(key)! / 10);
+      for (const r of data) expect(r.length).toBeLessThanOrEqual(DEFAULT_READ_AHEAD_BYTES);
+    }
+
+    // A 2 KB cap: more reads, none above the cap, still far fewer than one per block.
+    const capped = await run(2048);
+    for (const [key, data] of capped.dataReads) {
+      for (const r of data) expect(r.length).toBeLessThanOrEqual(2048);
+      expect(data.length).toBeGreaterThan(wide.dataReads.get(key)!.length);
+      expect(data.length).toBeLessThanOrEqual(Math.ceil(capped.blocks.get(key)! / 2));
+      // The same bytes are covered either way.
+      const span = (rs: Array<{ offset: number; length: number }>) => [rs[0]!.offset, rs[rs.length - 1]!.offset + rs[rs.length - 1]!.length];
+      expect(span(data)).toEqual(span(wide.dataReads.get(key)!));
+    }
+
+    // A cap below the block size degrades to one block per read, never to an empty window.
+    expect(readAheadWindows([{ offset: 0, len: 600 }, { offset: 600, len: 600 }, { offset: 1200, len: 10 }], 100).map((w) => w.length)).toEqual([1, 1, 1]);
+    expect(readAheadWindows([{ offset: 0, len: 600 }, { offset: 600, len: 600 }, { offset: 1200, len: 10 }], 1200).map((w) => w.length)).toEqual([2, 1]);
+    expect(readAheadWindows([], 100)).toEqual([]);
   });
 
   test("the merge stays correct for keys whose UTF-16 order differs from the engine's byte order", async () => {

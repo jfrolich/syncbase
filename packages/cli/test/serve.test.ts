@@ -9,7 +9,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { signSyncbaseToken } from "@syncbase/cf";
+import { signSyncbaseToken } from "@syncbase/runtime";
 import { SyncedStore, WebSocketSyncTransport, buildSchemaDescriptor } from "@syncbase/client";
 import { createLockfile, parseSchemaFromTypeScript, writeLockfile } from "@syncbase/schema";
 import { startMockS3 } from "../../node/test/mock-s3.ts";

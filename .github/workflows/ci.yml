@@ -108,7 +108,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: bun install --frozen-lockfile
       - name: TS network simulator soak (100 seeds)
-        run: SIM_SEEDS=100 bun test packages/cf/test/network-sim.test.ts
+        run: SIM_SEEDS=100 bun test packages/runtime/test/network-sim.test.ts
       - name: Rust proptest soak (1500 cases, release)
         run: PROPTEST_CASES=1500 cargo test -p syncbase-core --release --tests
       - name: Quint extended trace soak (20k traces x 40 steps)
@@ -117,6 +117,6 @@ jobs:
           bunx @informalsystems/quint run specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
           bunx @informalsystems/quint run specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
       - name: TS epoch WAL randomized fault simulation (100 seeds)
-        run: SB_SIM_SEEDS=100 bun test packages/cf/test/epoch-wal.test.ts
+        run: SB_SIM_SEEDS=100 bun test packages/runtime/test/epoch-wal.test.ts
       - name: Rust single-owner fencing soak (2000 seeds x 400 steps, release)
         run: FENCING_SIM_SEEDS=2000 FENCING_SIM_STEPS=400 cargo test --release -p syncbase-core --test single_owner_fencing randomized

@@ -2,7 +2,7 @@
 
 - **Status:** Implemented on `main`, 2026-12-02 (plan written 2026-12-01). Section 10.1 lists what was added beyond the plan.
 - **Date:** 2026-12-01
-- **Implemented In:** `syncbase-core` (CAS `ObjectStore`, epoch WAL, fencing), `@syncbase/cf` (host-neutral server core, WAL stores, `NodeLeaseCoordinator`, fan-out buses, GC sweeps), `@syncbase/node` (`createClusterSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore`, `DiskSegmentBlockCache`), `@syncbase/cli` (`syncbase serve`). The planned `@syncbase/runtime` package was not split out: the host-neutral core lives in `@syncbase/cf`.
+- **Implemented In:** `syncbase-core` (CAS `ObjectStore`, epoch WAL, fencing), `@syncbase/runtime` (host-neutral server core, WAL stores, `NodeLeaseCoordinator`, fan-out buses, GC sweeps; re-exported by `@syncbase/cf` for Workers and Durable Objects), `@syncbase/node` (`createClusterSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore`, `DiskSegmentBlockCache`), `@syncbase/cli` (`syncbase serve`).
 - **Client / Wire Impact:** None required. Optional additive `durableSeq` field on `ServerBatch` enables sub-10 ms speculative collaborator relay over slow object-store WALs (section 8.1).
 - **Related:** [RFC 0001](./0001-pluggable-database-backends.md) decides *where rows live* (native Postgres/DynamoDB tables vs. segments). This RFC decides *how the segment engine is hosted and coordinated*. Both share Phase 1 (`commit-pipeline` extraction).
 
@@ -196,7 +196,7 @@ On **Cloudflare Durable Objects**, none of steps 1–3 run on normal wakes becau
   - `SegmentMeta` includes `minKey` and `maxKey` (already present in Rust `syncbase-core`). Each entry's `syncGroups` list is capped so a workspace with thousands of groups never bloats manifests (above the cap, the list is omitted and the segment is simply not skipped at bootstrap).
   - **Tombstones:** delete markers `<= tombstoneWatermark` are pruned only when a merge writes into the **bottom-most level** covering that key range (matching Rust `syncbase-core`'s existing guard against partial-merge resurrection).
   - **Tombstone retention:** each consolidation records `{ seq: flushedSeq, atMs }` in `manifest.seqCheckpoints` (at most one per `tombstoneRetentionMs / 24`, capped at 32 entries) and raises `tombstoneWatermark` to the newest checkpoint older than `tombstoneRetentionMs` (default 30 days; `0` follows `flushedSeq`, `null` never advances). A compaction derives the same watermark from the checkpoints and its own clock. Packs keep every delete event forever, so delta catch-up is unaffected by pruning.
-  - **Memory:** a compaction step is a streaming k-way merge (min-heap over one cursor per overlapping upper segment and one per chain of disjoint lower segments). A cursor holds one data block, fetched by range read, and merged rows go straight into the output segment being built: `O(k blocks + 1 output segment)`.
+  - **Memory:** a compaction step is a streaming k-way merge (min-heap over one cursor per overlapping upper segment and one per chain of disjoint lower segments). A cursor holds one read-ahead window of its segment (adjacent data blocks spanning at most `readAheadBytes`, 256 KB by default, fetched with one range read; a segment is never read whole) and one decoded block, and merged rows go straight into the output segment being built: `O(k * 256 KB + 1 output segment)`.
   - **Schema migrations:** outdated segments are rewritten one at a time, block by block, into the level they are already in, and swapped in with one manifest CAS. Rows whose `(model, id)` the migration changes are set aside in sorted run segments (each at most one segment in memory) and k-way merged into the deepest level afterwards; no tombstone is pruned during a migration.
 - **Pack merging & garbage collection:**
   - Packs are kept forever. If a cap-forced consolidation writes a small pack, a background job may merge runs of small adjacent packs into larger ones (writing the merged pack before deleting its inputs). Because packs are not in `manifest.json`, pack merging needs **no manifest swap** and overlapping packs during merging are harmless (readers skip already-seen `seq`s).
@@ -298,10 +298,10 @@ Each phase leaves `main` shippable and the hosted Cloudflare examples working.
 
 ### Phase 0: `ObjectStoreLike` & Store Conformance
 
-- Add `ObjectStoreLike` (etag, conditional `put` / `get`, `list` returning `{ key, size }`) in `packages/cf/src/bindings.ts`; keep `R2BucketLike` as a deprecated alias.
+- Add `ObjectStoreLike` (etag, conditional `put` / `get`, `list` returning `{ key, size }`) in `packages/runtime/src/bindings.ts`; keep `R2BucketLike` as a deprecated alias.
 - Implement for R2 binding (including `onlyIf: new Headers({ "If-None-Match": "*" })`, verified in section 11), `S3ObjectStore` (`packages/node/src/s3-r2.ts`: `If-Match`, `If-None-Match`, `ListObjectsV2`, 412/409/429 handling), `FileSystemObjectStore`, and a fault-injecting in-memory store.
 - Mirror conditional `put` / `etag` / `list` in `crates/syncbase-core/src/storage.rs`.
-- `packages/cf/test/store-conformance.ts`: concurrent `If-None-Match` (1 winner), `If-Match` swap, conditional GET `304`, read-after-write, list-after-write with sizes. Run against memory, disk, and RustFS (S3) in CI.
+- `packages/runtime/test/store-conformance.ts`: concurrent `If-None-Match` (1 winner), `If-Match` swap, conditional GET `304`, read-after-write, list-after-write with sizes. Run against memory, disk, and RustFS (S3) in CI.
 
 **Exit:** all stores pass conformance; existing tests unchanged.
 
@@ -311,7 +311,7 @@ Each phase leaves `main` shippable and the hosted Cloudflare examples working.
 - Define `OwnerCoordinator`, `WalStore`, and `ManifestStore`; wrap existing DO SQLite as `DoSqliteWalStore`.
 - Move host-neutral server core into `@syncbase/runtime` (imported by `@syncbase/cf` and `@syncbase/node`).
 
-**Exit:** all existing `packages/cf/test` and `packages/node/test` pass unchanged.
+**Exit:** all existing `packages/cf/test` and `packages/node/test` pass unchanged. (The package split itself landed after Phase 5: the tests now live in `packages/runtime/test`, and `packages/cf/test` keeps the Durable Object suite.)
 
 ### Phase 2: Row Read-Through & `__sb_dedup` (immediate win on DOs)
 
@@ -430,23 +430,38 @@ Two things the real server found that the in-process mock had not:
 - Epoch mode pays one conditional PUT per batch: 18 ms against local RustFS, so 50 commits/s from one sequential client. Under 16 clients the owner batches about 8 commits per PUT and reaches 410 commits/s. On a managed store the same PUT takes 220-400 ms, so epoch mode is for deployments without local disks, and follower mode stays the default.
 - Forwarding through a non-owner costs under 0.05 ms per sequential request on one machine.
 
-**Leveled compaction.** Half of the rows sit in L1, the other half arrives as overlapping L0 segments (every second key updates an L1 row); rows of about 300 bytes, 4 KB blocks. "Peak live heap" is the heap in use after a forced collection at every 4th store call of a second, untimed run, over the heap before the compaction. It is a sampled figure: read it to within a few MB.
+**Leveled compaction.** Half of the rows sit in L1, the other half arrives as overlapping L0 segments (every second key updates an L1 row); rows of about 300 bytes, 4 KB blocks, inputs read in 256 KB read-ahead windows. "Peak live heap" is the heap in use after a forced collection at every 4th store call of a second, untimed run, over the heap before the compaction. It is a sampled figure: read it to within a few MB. "GETs" counts every object-store read of the compaction (manifests, trailers, footers, data windows).
 
-| rows | L0 segments | segment cap | input MB (blocks) | memory: ms | memory: rows/s | memory: peak live heap | RustFS: ms | RustFS: peak live heap | largest single GET |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 2,000 | 4 | 16 MB | 0.2 (57) | 27 | 74,500 | +4.0 MB | 645 | +0.9 MB | 11 KB |
-| 5,000 | 2 | 16 MB | 0.5 (138) | 63 | 79,600 | +9.2 MB | 731 | +3.5 MB | 26 KB |
-| 5,000 | 4 | 16 MB | 0.5 (139) | 62 | 81,000 | +9.9 MB | 807 | +2.5 MB | 26 KB |
-| 5,000 | 8 | 16 MB | 0.5 (140) | 62 | 80,500 | +10.4 MB | 1,054 | +2.7 MB | 26 KB |
-| 5,000 | 16 | 16 MB | 0.6 (142) | 62 | 80,100 | +9.5 MB | 1,667 | +2.9 MB | 26 KB |
-| 20,000 | 8 | 16 MB | 2.1 (548) | 252 | 79,500 | +40.2 MB | 2,193 | +11.7 MB | 104 KB |
-| 20,000 | 8 | 256 KB | 2.1 (550) | 169 | 118,600 | +0.6 MB | 4,083 | +1.8 MB | 22 KB |
-| 20,000 | 8 | 64 KB | 2.2 (558) | 175 | 114,400 | +1.1 MB | 7,535 | +1.4 MB | 53 KB |
+| rows | L0 segments | segment cap | input MB (segments) | memory: ms | memory: rows/s | memory: peak live heap | GETs | RustFS: ms | RustFS: ms in GET / PUT / DELETE | RustFS: peak live heap | largest single GET |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2,000 | 4 | 16 MB | 0.2 (6) | 23 | 85,600 | +4.1 MB | 22 | 687 | 8 / 160 / 493 | +1.2 MB | 54 KB |
+| 5,000 | 2 | 16 MB | 0.5 (4) | 55 | 90,200 | +7.3 MB | 16 | 584 | 5 / 99 / 422 | +3.0 MB | 134 KB |
+| 5,000 | 4 | 16 MB | 0.5 (6) | 54 | 92,000 | +9.7 MB | 22 | 698 | 10 / 92 / 535 | +2.8 MB | 134 KB |
+| 5,000 | 8 | 16 MB | 0.5 (10) | 56 | 89,800 | +9.8 MB | 34 | 952 | 13 / 96 / 778 | +2.9 MB | 134 KB |
+| 5,000 | 16 | 16 MB | 0.6 (18) | 58 | 86,900 | +9.7 MB | 58 | 1,475 | 18 / 97 / 1,298 | +3.1 MB | 134 KB |
+| 20,000 | 8 | 16 MB | 2.1 (10) | 224 | 89,500 | +39.2 MB | 36 | 1,452 | 14 / 116 / 1,085 | +11.9 MB | 256 KB |
+| 20,000 | 8 | 256 KB | 2.1 (36) | 151 | 132,700 | +2.1 MB | 61 | 2,333 | 18 / 572 / 1,576 | +2.8 MB | 96 KB |
+| 20,000 | 8 | 64 KB | 2.2 (115) | 151 | 132,300 | +2.0 MB | 161 | 6,954 | 65 / 2,595 / 4,112 | +2.3 MB | 96 KB |
 
-- The merge itself runs at about 80,000 rows/s and does not slow down with the number of input segments (2 to 16 L0 segments: 62 ms each for 5,000 rows).
-- No input segment is read whole. The largest single `GET` is a segment footer (key index and Bloom filter), about 13% of its segment; every other read is one data block.
-- Memory follows the output segment, not the input: the merge buffers the decoded rows of one output segment until it reaches `maxSegmentBytes`. With the 16 MB default, 2.1 MB of input fits one buffer and peaks at +12 to +40 MB; the same data with a 256 KB cap peaks under +2 MB. A host with little memory (a Durable Object has 128 MB) should lower `maxSegmentBytes`. Why the in-process store shows a higher peak than RustFS for the same data was not isolated.
-- Against a real server the time is the round trips: one sequential range read per block (about 4 ms per block here, footers and writes included), so 2.1 MB in 548 blocks takes 2.2 s, and more input segments or a smaller cap add footers, uploads and deletes. With 35-60 ms per read on a managed store the same compaction would take tens of seconds. Compaction runs in the background and never blocks a commit, but reading several blocks per request, or reading inputs in parallel, is the first thing to tune. The cluster server builds segments with 1 KB blocks by default, so it reads four times as many blocks for the same data as this table.
+The same cases with one data block per range read (`--read-ahead 1`, what the merge did before read-ahead windows), on the same machine in the same session:
+
+| rows | L0 segments | segment cap | GETs: per block → windows | RustFS: ms in GET, per block → windows | RustFS: total ms, per block → windows |
+| --- | --- | --- | --- | --- | --- |
+| 2,000 | 4 | 16 MB | 229 → 22 | 51 → 8 | 617 → 687 |
+| 5,000 | 2 | 16 MB | 540 → 16 | 123 → 5 | 704 → 584 |
+| 5,000 | 4 | 16 MB | 544 → 22 | 116 → 10 | 760 → 698 |
+| 5,000 | 8 | 16 MB | 552 → 34 | 115 → 13 | 1,015 → 952 |
+| 5,000 | 16 | 16 MB | 576 → 58 | 123 → 18 | 1,610 → 1,475 |
+| 20,000 | 8 | 16 MB | 2,136 → 36 | 709 → 14 | 2,132 → 1,452 |
+| 20,000 | 8 | 256 KB | 1,560 → 61 | 374 → 18 | 2,736 → 2,333 |
+| 20,000 | 8 | 64 KB | 1,571 → 161 | 438 → 65 | 7,136 → 6,954 |
+
+- The merge itself runs at about 90,000 rows/s and does not slow down with the number of input segments (2 to 16 L0 segments: 55-58 ms each for 5,000 rows).
+- No input segment is read whole: every segment read is a range read of the trailer, the footer or one read-ahead window, and no read is larger than 256 KB. `streamRowsRange` groups adjacent data blocks into windows spanning at most `readAheadBytes` (256 KB by default, `LeveledCompactionOptions.readAheadBytes`; a block larger than the cap is read alone) and issues one range GET per window. For 2.1 MB of input that is 36 GETs instead of 2,136 (59 times fewer), and the time spent reading drops from 709 ms to 14 ms against RustFS.
+- Reading was a third of the time against local RustFS, not all of it, so the total only goes from 2.1 s to 1.5 s there. What remains is deleting the inputs after the swap (about 1.1 s for 10 segments, one `DELETE` per key at 60-100 ms on this server) and uploading the outputs. Deletes run after the manifest swap, so readers already see the result; batching or parallelizing them is the next thing to tune, and was not done here. Single runs differ by about 10% (the 2,000-row case is within that noise).
+- On a managed store, where a read takes 35-60 ms (§11), reads dominate: 2,136 sequential GETs would take 75-130 s, 36 take 1.3-2.2 s. That figure is computed from §11, not measured.
+- Memory follows the output segment, not the input: the merge buffers the decoded rows of one output segment until it reaches `maxSegmentBytes`. With the 16 MB default, 2.1 MB of input fits one buffer and peaks at +12 to +40 MB; the same data with a 256 KB cap peaks under +3 MB. The read-ahead windows add at most 256 KB per open cursor. A host with little memory (a Durable Object has 128 MB) should lower `maxSegmentBytes`. Why the in-process store shows a higher peak than RustFS for the same data was not isolated.
+- `createClusterSyncbaseServer` and `createStandaloneSyncbaseServer` now build segments with 4 KB blocks (1 KB before), like this table.
 
 **Delta pack catch-up.** 50 packs of 200 events (62 KB each, 3.0 MB together).
 
@@ -518,5 +533,5 @@ Conclusions:
 
 1. **Default thresholds:** consolidation size target (~256 KB), `l0` compaction trigger (`k = 8`), max segment size (~16 MB), lease TTL/renewal (30 s / 10 s), and catch-up-vs-bootstrap byte factor (1.0) all need tuning against real workloads.
 2. **Pack `list` latency on R2:** deep catch-up uses one `list` call on `packs/`. Not measured on R2 yet; if slow, the manifest can optionally carry the last 1–2 pack keys as a fast path for recently offline clients.
-3. **Package boundary:** introduce `@syncbase/runtime` now, or extract inside `@syncbase/cf` first and split once Phase 4 lands.
+3. ~~**Package boundary**~~ Resolved: the host-neutral server core is the workspace package `@syncbase/runtime` (`packages/runtime`, depends only on `@syncbase/client` and `@syncbase/wasm`). `@syncbase/node`, `@syncbase/cli` and the benchmark import it directly; `@syncbase/cf` re-exports all of it, so Worker and Durable Object code keeps importing `@syncbase/cf`.
 4. ~~**Tombstone watermark policy**~~ Resolved: retention-based checkpoints in the manifest (`tombstoneRetentionMs`, default 30 days), see §"Automatic leveled compaction".

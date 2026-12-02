@@ -18,7 +18,7 @@ import {
   nodeBundleKeyPrefix,
   nodeLeaseKey,
   workspaceStoragePrefix,
-} from "@syncbase/cf";
+} from "@syncbase/runtime";
 import {
   type ClusterServerOptions,
   type ClusterSyncbaseServer,

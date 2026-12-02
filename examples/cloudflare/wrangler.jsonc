@@ -27,6 +27,7 @@
     "@syncbase/reactive": "../../packages/reactive/src/index.ts",
     "@syncbase/client": "../../packages/client/src/index.ts",
     "@syncbase/cf": "../../packages/cf/src/index.ts",
+    "@syncbase/runtime": "../../packages/runtime/src/index.ts",
     "@syncbase/wasm": "../../packages/wasm/src/index.ts"
   }
 }

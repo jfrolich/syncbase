@@ -41,6 +41,7 @@ const WORKSPACE_ENTRIES: Record<string, string> = {
   "@syncbase/client": "packages/client/src/index.ts",
   "@syncbase/react": "packages/react/src/index.tsx",
   "@syncbase/cf": "packages/cf/src/index.ts",
+  "@syncbase/runtime": "packages/runtime/src/index.ts",
   "@syncbase/wasm": "packages/wasm/src/index.ts",
   "@syncbase/ui": "packages/ui/src/index.ts",
   "@syncbase/ui/tokens.stylex": "packages/ui/src/tokens.stylex.ts",

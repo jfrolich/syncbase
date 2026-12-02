@@ -45,7 +45,7 @@ import {
   WorkspaceSequencer,
   compactWorkspaceR2,
   createWasmSegmentCodec,
-} from "@syncbase/cf";
+} from "@syncbase/runtime";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 
 export * from "./s3-r2.ts";
@@ -341,7 +341,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   }
   const schema = options.schema ?? buildSchemaDescriptor(options.models!);
   const wasm = await loadSyncbaseWasm();
-  const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
+  const codec = createWasmSegmentCodec(wasm, { blockSize: 4096 });
   const r2 = options.objectStore ?? new FileSystemObjectStore(path.join(options.dataDir, "segments"));
   const seqDb = openDiskSqlite(path.join(options.dataDir, "sequencer.sqlite"));
   const fanoutDb = openDiskSqlite(path.join(options.dataDir, "fanout.sqlite"));

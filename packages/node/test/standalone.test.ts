@@ -9,7 +9,7 @@ import {
   field,
   model,
 } from "@syncbase/client";
-import { createJwtAuthenticator, signSyncbaseToken } from "@syncbase/cf";
+import { createJwtAuthenticator, signSyncbaseToken } from "@syncbase/runtime";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
 
 @model({ name: "Memo", loadStrategy: "instant" })

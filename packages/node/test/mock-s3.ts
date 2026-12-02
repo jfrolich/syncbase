@@ -1,6 +1,6 @@
 /** In-process S3 endpoint shared by the object-store and cluster tests. */
 
-import { MemoryObjectStore } from "@syncbase/cf";
+import { MemoryObjectStore } from "@syncbase/runtime";
 
 export interface MockS3Quirks {
   /** A PUT with `If-None-Match: *` overwrites an existing object. */

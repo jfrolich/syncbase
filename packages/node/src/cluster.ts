@@ -87,7 +87,7 @@ import {
   walJsonParse,
   walJsonStringify,
   workspaceStoragePrefix,
-} from "@syncbase/cf";
+} from "@syncbase/runtime";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { DiskSegmentBlockCache } from "./disk-block-cache.ts";
 
@@ -425,7 +425,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const idleEvictMs = options.idleEvictMs ?? 60_000;
   const shardRefreshMs = Math.max(20, options.shardRefreshMs ?? 1_000);
   const codec =
-    options.segmentCodec ?? createWasmSegmentCodec(await loadSyncbaseWasm(), { blockSize: 1024 });
+    options.segmentCodec ?? createWasmSegmentCodec(await loadSyncbaseWasm(), { blockSize: 4096 });
 
   const nodeId = `${options.nodeName ?? "node"}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   const workspaces = new Map<string, LocalWorkspace>();

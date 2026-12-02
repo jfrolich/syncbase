@@ -15,7 +15,7 @@ import {
   type ObjectStoreLike,
   createJwtAuthenticator,
   probeObjectStoreCapabilities,
-} from "@syncbase/cf";
+} from "@syncbase/runtime";
 import { type CommandDefinition, MigrationRegistry, type ModelClass, type SchemaDescriptor } from "@syncbase/client";
 import {
   type ClusterSyncbaseServer,
