@@ -1,0 +1,331 @@
+# RFC 0003: Search Index on Object Storage (Block-Level Reads, Built from the WAL at Consolidation)
+
+- **Status:** Draft
+- **Date:** 2026-12-02
+- **Target Packages:** `syncbase-core` (new `index` module, segment v6, resumable query executor), `syncbase-wasm`, `@syncbase/cf` (consolidation, leveled compaction, edge reader), `@syncbase/client` (scoring in the TypeScript engine, two additive `text` options)
+- **Client / Wire Impact:** No sync protocol change. `QuerySpec` gains two optional fields on `text` clauses, and `_score` cursors carry the statistics they were scored with.
+- **Related:** [RFC 0002](./0002-stateless-workers-wal-cas.md) defines the WAL, the `manifest.json` CAS, leveled compaction and fencing that this RFC reuses unchanged. Background on Linear's engine is in [`postindex-reverse-engineering.md`](../postindex-reverse-engineering.md).
+
+---
+
+## 1. Summary
+
+Today a server-side query downloads every segment of the workspace in full, builds an in-memory snapshot, and then answers. Cost grows with the size of the workspace, not with the query.
+
+This RFC moves all posting lists out of the row segments into a **separate index** on object storage, in the style of turbopuffer, Lucene and Tantivy:
+
+- **Read on demand.** A query fetches only the index blocks it needs with range reads: a few footers, the posting blocks for its terms, and the data blocks of the rows it returns. "On demand" in this document always means *loaded* on demand. The index is not built lazily.
+- **Built from the WAL.** The hot WAL is the unindexed tail and is scanned exhaustively. Consolidation, which already folds the WAL into an L0 row segment, also writes one small index file for the same rows.
+- **Published by CAS.** The row segment and the index file are added to `manifest.json` in the same `If-Match` swap, so the index is never ahead of or behind the rows.
+- **Integer postings.** Rows get a dense integer document id. Postings are bitpacked `(docId, term frequency, field length)` in frames of 128, with a score bound per frame and per block.
+- **Ranked top-k without reading everything.** BM25 uses stored frequencies and real collection statistics, and block-max MAXSCORE skips blocks that cannot reach the top k.
+
+No new service, process, lock or cursor is introduced. Every moving part already exists in RFC 0002.
+
+---
+
+## 2. Motivation
+
+What the code does on `main` (`89fb6bc`):
+
+| Problem | Where | Effect |
+| --- | --- | --- |
+| Whole segments are downloaded per query | `loadDeclarativeSegmentBlobs` (`packages/cf/src/compactor.ts`) calls `r2.get` on every selected segment and hands the blobs to `SegmentSnapshot` | `/sync/query`, `/sync/aggregate` and `/sync/explain` read the entire workspace into the isolate for each request |
+| Postings are partitioned by row key | Posting blocks live inside row segments, which are capped at 16 MB and split by row key range | A term's postings are spread over every segment. A 10 GB workspace has about 640 segments, so even the range-reading path used by partial loads (`queryIndexRange`) does one lookup per segment |
+| Postings are string keys | A posting is a full `RowKey` (model and id strings), about 50 bytes before LZ4 for a UUID id | Lists are large, are never split, and are intersected as `BTreeSet<RowKey>` |
+| Scoring re-reads the rows | `compute_bm25_scores` tokenizes the text of every matched row | Every candidate row is fetched and tokenized |
+| Statistics come from the matched set | Document frequency and average length are computed over the matches, and matching is AND | Every term gets the same near-zero IDF, so a rare word counts no more than a common one |
+| No pruning | `bm25-requires-full-candidate-set` | A broad term scores every hit before taking the top k |
+
+The browser hides these costs today because queries are answered from a full in-memory mirror. That stops working once a workspace is too large to mirror, so the same index is needed on the client.
+
+---
+
+## 3. Goals and Non-Goals
+
+**Goals**
+
+- Bytes read and round trips per query depend on the query (terms, `limit`), not on workspace size.
+- One index format and one executor in `syncbase-core`, used on Cloudflare, on multi-node servers, natively and in the browser.
+- Indexing adds no step to the commit path and no new coordination. A write is acknowledged when the WAL append returns, exactly as today.
+- A write is searchable as soon as it is committed.
+- Correct BM25: stored term frequency and field length, collection statistics over the whole model.
+- Filters, sync-group authorization, ordered range scans and partial loads use the same postings as full-text search.
+
+**Non-Goals**
+
+- Vector search.
+- Phrase and proximity queries. The format reserves a per-field flag for positions; nothing writes them yet.
+- Stemming, stop words and typo tolerance. The analyzer is versioned so they can be added later (section 9).
+- A column store for sort keys. Sorting by a field other than `_score` still fetches the candidate rows, now by range read.
+- Compatibility with segment v5. Per project rule there is one path: v6 replaces v5, and existing development workspaces are rebuilt.
+
+---
+
+## 4. How the RFC 0002 Architecture Is Reused
+
+| RFC 0002 piece | Role in search |
+| --- | --- |
+| Hot WAL (DO SQLite, follower WAL or `wal/e<epoch>/`) | The unindexed tail. Bounded by the consolidation thresholds (256 KB or 200 events by default) and scanned exhaustively per query |
+| Consolidation (`flushSnapshotToR2`) | The indexer. It already holds the full merged state of every touched row, so it tokenizes those rows and writes one L0 index file |
+| `manifest.json` `If-Match` swap | Publishes row segment, delta pack and index file atomically for one `flushedSeq` |
+| Epoch fencing and single owner | Guarantees one index writer and one document id allocator per partition |
+| Leveled compaction | Merges index files, drops postings of superseded documents |
+| `SegmentBlockCache` (memory LRU, NVMe on nodes) | Caches immutable index footers and blocks |
+| Orphan sweeper | Deletes unreferenced `index/` objects |
+
+turbopuffer indexes asynchronously: a separate indexer follows the WAL behind an index cursor, and queries scan the unindexed part of the log. Syncbase gets the same shape with less machinery, because consolidation is already an asynchronous step behind the WAL and already has the rows in memory. The index cursor is `flushedSeq`.
+
+---
+
+## 5. Document Ids
+
+A document id (`docId`) is a `u64` allocated per partition and per model from a counter in `manifest.json`. It identifies **one version of one row as of one consolidation**, not the row.
+
+- When consolidation writes a new version of a row whose index entries changed, it allocates a new `docId` for the new version and adds the old one to the **delete set**. This is Lucene's rule: an update is a delete plus an add.
+- When the index entries did not change (an edit to an unindexed field), the row keeps its `docId` and nothing is written to the index.
+- A row updated fifty times inside one consolidation window gets one new id.
+- The current `docId` is stored next to the row in its data block (segment v6). The owner already loads the flushed state of every row it touches, so the old id is known without an extra read. Row compaction keeps the larger id when it merges versions.
+- Ids are local to one storage root. A browser replica allocates its own; ids never travel over the sync protocol.
+
+Two properties follow, and the rest of the design relies on both:
+
+1. **Postings are never stale in part.** All postings of a `docId` describe the same row version. Liveness is one membership test against the delete set, on integers.
+2. **Newer postings have larger ids.** For any posting key, every id in a newer index file is larger than every id in an older one. Merging a list across files is concatenation, not interleaving, and score bounds per frame survive a merge.
+
+---
+
+## 6. Index Files
+
+### 6.1 Keyspace
+
+Index files are sorted by `(model, index, key, docId)`. One format serves every index kind:
+
+| `index` | `key` | Payload per posting | Used for |
+| --- | --- | --- | --- |
+| `__ft:<field>` | token | term frequency, field length | Full-text match and BM25 |
+| `<field>` | equality key | none | `eq`, `in`, partial loads |
+| `<compound index>` | joined equality keys | none | Compound lookups |
+| `__ord:<field>` | ordered key | none | Ranges, prefixes, ordered walks |
+| `__sg` | sync group (empty string for public rows) | none | Authorization |
+| `__del` | empty | none | The delete set |
+| `__doc` | empty | row id | `docId` to `RowKey` |
+
+There is no "all rows" list: ids are dense, so the universe of a model is `[0, nextDocId)` minus the delete set.
+
+### 6.2 Layout (`SBIDX001`)
+
+- **Frame:** up to 128 postings. Header: count, last `docId`, largest term frequency, smallest field length, byte length. Body: bitpacked `docId` deltas, then (full-text only) bitpacked term frequencies and one length byte per posting, quantized as Lucene does.
+- **Block:** about 32 KB, the unit of a range read. It starts with a table of its frame headers, so a reader can skip frames without decoding them. A long list spans several blocks; many short lists share one block.
+- **Footer:** one entry per block with first and last `(key, docId)`, offset, length, CRC32, posting count and, when the block holds a single key, the score bound of the block. A 16 MB file has about 500 blocks, so the footer is about 30 KB (estimate).
+- **Trailer:** magic, version, footer offset, as in `SBSEG001`.
+
+The first entry of each list stores the list's posting count in the file. Summed over files this is the document frequency.
+
+The Roaring-style `DocSet` already in `crates/syncbase-core/src/query/docset.rs`, unused by the executor today, becomes the in-memory set type for filters, authorization and the delete set. It is widened to 64-bit ids by keying containers on the high bits.
+
+Bitpacking is implemented in the crate as scalar code. The bundle runs as WASM, where the AVX paths turbopuffer relies on are not available.
+
+Expected size is 3 to 5 bytes per full-text posting and 1 to 2 for filter postings (estimates, to be measured in Phase 0), against about 50 bytes before compression today.
+
+### 6.3 Levels
+
+Index files form their own leveled tree, using the row-segment rules of RFC 0002 with the posting key in place of the row key:
+
+- **L0:** one file per consolidation. Each covers the contiguous id range that consolidation allocated.
+- **L1 and below:** files of at most 16 MB with disjoint posting-key ranges. A lookup for one key reads every L0 file (at most the fan-in, 8 by default) and one file per level.
+
+This is why the index cannot stay inside the row segments: those are partitioned by row key, and a term occurs in all of them.
+
+---
+
+## 7. Manifest
+
+`manifest.json` moves to `formatVersion: 3` and gains one field. It stays small: nothing in it grows with data size.
+
+```ts
+interface ManifestV3 extends Omit<ManifestV2, "formatVersion"> {
+  formatVersion: 3;
+  index: {
+    /** Index files written by consolidation since `levels` was last rewritten. */
+    l0: IndexFileMeta[];
+    /** Key of the immutable `manifests/<id>.json` listing every L1+ index file. */
+    levels: string | null;
+    /** Next unallocated document id, per model. */
+    nextDocId: Record<string, number>;
+    /** Exact counts over live documents, per model and full-text field. */
+    stats: Record<string, Record<string, { docs: number; tokens: number }>>;
+  };
+}
+
+interface IndexFileMeta {
+  id: string;                 // object key is index/<id>.sbidx
+  level: number;
+  minKey: PostingKey;
+  maxKey: PostingKey;
+  minDocId: number;
+  maxDocId: number;
+  byteSize: number;
+  /** Analyzer id per full-text field this file was built with. */
+  analyzers: Record<string, string>;
+}
+```
+
+`stats` is exact because consolidation sees both the old and the new version of every row it replaces: it subtracts one and adds the other.
+
+---
+
+## 8. Write Path
+
+### 8.1 Consolidation
+
+Added to the existing steps of RFC 0002 section 6.3. For each dirty row, with `old` the flushed state and `new` the merged state:
+
+1. Compute the index entries of both: tokens with frequencies, equality and ordered keys, sync groups, field lengths.
+2. If they are equal, carry the `docId` over and stop.
+3. Otherwise, if `old` had a `docId`, add it to this file's `__del` list and subtract `old` from `stats`. If `new` is live, allocate a `docId`, emit its postings and its `__doc` entry, and add it to `stats`.
+
+The owner then uploads the L0 row segment, the delta pack and the L0 index file, and swaps `manifest.json` once. That swap adds the segment and the index file and advances `flushedSeq`, `nextDocId` and `stats`. The WAL is trimmed afterwards, as today.
+
+**Invariant:** the manifest names a row state and an index state for exactly the same `flushedSeq`. A crash before the swap leaves orphan objects for the sweeper. A fenced owner fails the swap and publishes nothing.
+
+### 8.2 Compaction
+
+Index compaction is triggered and fenced like row compaction and runs independently of it. It streams: inputs are read block by block, and output is cut at 16 MB.
+
+- Lists for the same key are concatenated, lower level first.
+- Postings whose `docId` is in the delete set are dropped, with their `__doc` entries.
+- A frame with no deleted id is copied without decoding.
+
+### 8.3 Reindex
+
+Declaring a new `fullText` or `indexed` field, or changing an analyzer, needs postings for existing rows. This rides the existing whole-workspace migration rewrite (`needsReindex`), which then also rebuilds the index and compacts the id space. Until it finishes, a query that needs a missing index fails with a retryable `index-building` error instead of scanning the workspace.
+
+---
+
+## 9. Read Path
+
+### 9.1 A resumable executor
+
+The Rust `ObjectStore` trait is synchronous, and WASM cannot block on a network read. The executor is therefore written without I/O:
+
+```rust
+pub enum Step {
+    /// Byte ranges the executor needs before it can continue.
+    Need(Vec<BlockRequest>),
+    Done(QueryResult),
+}
+
+impl QueryExecution {
+    pub fn step(&mut self, supplied: Vec<(BlockRequest, Vec<u8>)>) -> Result<Step>;
+}
+```
+
+The host loops: fetch every requested range in parallel through the block cache, then call `step` again. Each loop is one round trip, so the executor asks for everything it can use at once. On Cloudflare the loop is TypeScript over R2. Natively and on OPFS it is a few lines over `ObjectStore::get_range`.
+
+### 9.2 Round trips for a ranked query
+
+| Step | Reads | Cached after first use |
+| --- | --- | --- |
+| 1 | `manifest.json` (conditional), and the hot tail from the owner, in parallel | Manifest by ETag |
+| 2 | Index levels manifest; footers of the files that cover the query's keys | Yes, both immutable |
+| 3 | Posting blocks for the terms and filters; `__del` lists | Yes |
+| 4 | More posting blocks, only if some can still beat the current threshold | Yes |
+| 5 | `__doc` blocks for the top k | Yes |
+| 6 | Row data blocks for the top k, through the existing `RowSource` lookup | Yes |
+
+A cold query is about six round trips and a warm one two or three. With the 35 to 60 ms in-region R2 reads measured in RFC 0002 section 11, that suggests 200 to 350 ms cold. This is arithmetic, not a measurement.
+
+### 9.3 Evaluation
+
+- **Filters and authorization** become one `DocSet`: the union of the caller's `__sg` lists (plus public), intersected with the filter lists, minus the delete set.
+- **AND across terms** is driven by the rarest term. Footers give the id range of every block, so blocks of a common term that cannot overlap the rare term's ids are never fetched.
+- **Ranked top-k** uses block-max MAXSCORE over the frame and block bounds. The first request, with no threshold yet, asks for the highest-bound blocks until they hold a small multiple of `k` postings; later requests ask only for blocks whose bound exceeds the threshold.
+- **Exact totals** (`includeTotal`) disable pruning, as in Lucene: every posting of the involved lists is read. Rows are still fetched only for the page.
+- **Fetched rows are re-checked against the caller's sync groups.** Authorization must not rest on index integrity alone.
+
+### 9.4 The tail
+
+The owner returns the full state of every row changed since `flushedSeq`, including tombstones and the metadata-only shadows it already produces for rows that left the caller's sync groups. Each carries the `docId` of its flushed version, if any.
+
+- Those ids are added to the delete set for this query, so no indexed version of a changed row can match.
+- The tail rows are filtered and scored exhaustively with the same analyzer and statistics, and merged into the top k.
+
+On a client, the memtable and every overlay are the tail. Optimistic and draft edits are searchable immediately and need no index of their own.
+
+### 9.5 Scoring and analysis
+
+- BM25 with `k1 = 1.2`, `b = 0.75`. Document count and average length come from `manifest.index.stats` and are exact. Document frequency is the summed list length, which counts superseded documents until compaction drops them, as in Lucene.
+- A `_score` cursor stores the statistics of the first page, so later pages score identically even if the collection changed.
+- With `resolvePartitions`, statistics are summed over partitions before scoring, so scores are comparable when per-partition results are merged.
+- Analyzer `word_v1`: split on non-alphanumeric characters, lowercase, one token per ideographic character, drop tokens over 64 bytes. Each full-text field names its analyzer in the schema, and each index file records it.
+
+### 9.6 Query surface
+
+Two optional fields on a `text` clause; defaults keep today's meaning.
+
+- `match: "all" | "any"` (default `"all"`). `"any"` ranks rows that contain some of the terms.
+- `prefix: boolean` (default `false`). The last token matches as a prefix, by a range scan over the sorted tokens, capped at 64 expansions.
+
+---
+
+## 10. Clients
+
+- **Rust engine (OPFS and native):** identical. `flush_l0` writes an index file, `compact_all` merges them, and `ReadView` reads postings from the index plus the in-memory layers.
+- **TypeScript `MemoryLocalEngine`:** it holds every row in memory and keeps exhaustive evaluation, with the same formula and exact statistics. Its scores equal the index's whenever the index holds no superseded documents. The parity suite compares match sets always, and order and scores on a freshly compacted index. `_score` cursors stop being portable between the two engines.
+
+---
+
+## 11. What Is Removed
+
+- Posting blocks in row segments, and `PostingBlockEntry` in the segment footer.
+- `SegmentSnapshot` as a query path, with `querySegmentsDeclarative`, `aggregateSegmentsDeclarative` and `explainSegmentsDeclarative` over whole blobs.
+- The per-segment range helpers `queryIndexRange`, `queryIndexBoundsRange` and `queryFullTextRange`, and `searchFullText` on every engine.
+- BM25 over re-tokenized rows, and the `bm25-requires-full-candidate-set` rule.
+
+Bootstrap keeps reading row segments whole. It wants every visible row, so there is nothing to skip.
+
+---
+
+## 12. Implementation Plan
+
+Rust work runs in a Boat worker. Each phase ends with one path, not two.
+
+| Phase | Work | Verification |
+| --- | --- | --- |
+| 0 | Benchmark: 100k and 1M issues with titles and descriptions; rare term, common term, two-term AND, five-term OR, filtered search. Record round trips, bytes read, CPU and latency for today's path, locally and on R2 | Baseline numbers checked in |
+| 1 | `index` module: frame codec, block and footer, builder, reader, 64-bit `DocSet`, delete set, `__doc` table | Codec fuzzing and round-trip properties |
+| 2 | Segment v6 (`docId` per row, no postings). `flush_l0`, `compact_all` and `ReadView` use index files. Document id allocation and the delete rule | `state_machine`, `crash_consistency` (crash between uploads and manifest save), mutation audit |
+| 3 | Resumable executor with exhaustive scoring from stored frequencies and manifest statistics. TypeScript engine scoring | Differential suite against a brute-force oracle; TS and WASM parity |
+| 4 | Server: consolidation writes the index file in the same swap, index compaction, sweeper, edge reader over range reads, partial loads through the index. Remove the blob path | `query-engine-e2e`, partitioned suites, randomized takeover simulation |
+| 5 | Block-max MAXSCORE, id-range skipping for AND, `match: "any"`, `prefix`. Linear example searches through the engine | Pruned results equal exhaustive results on random corpora; Phase 0 benchmark rerun |
+| 6 | Quint model of the publish invariant under crashes and takeovers; nightly soak | Model checked |
+
+Invariants every suite asserts:
+
+1. Rows and index in a manifest describe the same `flushedSeq`.
+2. Every live row has exactly one live `docId`, and that id's postings equal the row's index entries.
+3. For every posting key, ids at a deeper level are smaller than ids at a shallower one.
+4. A query over index plus tail returns the same matches as a brute-force scan of the merged rows.
+
+---
+
+## 13. Alternatives Considered
+
+- **Keep postings in row segments and add range reads.** This was the earlier plan. Row segments are partitioned by row key, so every query still touches every segment, and per-segment ordinals need a shadowing check against every newer segment.
+- **A separate asynchronous indexer behind its own cursor (turbopuffer).** It adds a second writer and an unindexed tail that grows when the indexer lags. The format allows it later: a cursor below `flushedSeq` would add the unindexed L0 row segments to the tail.
+- **One stable id per row.** An updated row would leave stale postings for terms it no longer contains, each posting would need a version check, and lists would interleave across levels.
+- **A key-to-id dictionary inside the index instead of an id stored with the row.** It costs a point lookup per touched row during consolidation. The owner reads the row anyway.
+- **An external search service.** Rejected by the standing decision that Syncbase is the database, and it could not run in the browser.
+- **Tantivy compiled to WASM over an object-store directory.** Not prototyped. It would bring its own commit and merge model next to the manifest, and the tail, sync-group authorization and row versions would still have to be mapped onto it.
+
+---
+
+## 14. Open Questions
+
+1. **Size of the delete set.** An id can leave it only once no file holds a posting for it, which a partial merge cannot prove. Worst case is one bit per superseded version (10 million versions, 1.25 MB), usually far less because old ids form long runs. A reindex resets it. Is that enough, or does it need a purge rule?
+2. **Statistics and authorization.** Document frequency over a whole partition tells a caller whether rows they cannot see contain a term. Options: accept it, as turbopuffer does within a namespace, or quantize frequencies. Exact per-caller statistics would defeat pruning.
+3. **Prefix expansion.** Which 64 terms when more match: the most frequent, or the first in order? A one-character prefix also scans a long token range.
+4. **Sizes.** Frame (128), block (32 KB), L1 target and fan-in are starting points taken from turbopuffer and RFC 0002. Phase 0 and Phase 5 measurements decide them.
+5. **Large partial loads.** A partial load now resolves ids through `__doc` before reading rows, adding block reads that grow with the result. Data-block reads should still dominate; to be measured.
+6. **Bootstrap of client indexes.** A client rebuilds its index from the rows it receives. Should a client that may see a whole partition import the server's index files instead?
