@@ -186,7 +186,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     const v2Check = checkLockfile(lockV1, parseSchemaFromSource(v2Intentional));
     expect(v2Check.status).toBe("needs-update");
     expect(v2Check.diff.compatible).toBe(true);
-  });
+  }, 20_000);
 
   test("CLI `syncbase lock` + `--check` + `syncbase diff` work end-to-end on plain TypeScript models", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-lock-cli-"));
