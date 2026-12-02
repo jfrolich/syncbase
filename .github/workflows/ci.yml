@@ -62,12 +62,14 @@ jobs:
         with:
           bun-version: 1.4.0
       - run: bunx @informalsystems/quint typecheck specs/syncbase.qnt
-      - run: bunx @informalsystems/quint test --main=SequencerCompactor specs/syncbase.qnt
-      - run: bunx @informalsystems/quint test --main=PartitionedRowMoves specs/syncbase.qnt
-      - run: bunx @informalsystems/quint test --main=SingleOwnerFencing specs/syncbase.qnt
-      - run: bunx @informalsystems/quint run specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
-      - run: bunx @informalsystems/quint run specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
-      - run: bunx @informalsystems/quint run specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      # Use the in-process TypeScript backend so shared GitHub Actions runners never hit GitHub's
+      # unauthenticated release API rate limit downloading the Rust evaluator binary.
+      - run: bunx @informalsystems/quint test --backend=typescript --main=SequencerCompactor specs/syncbase.qnt
+      - run: bunx @informalsystems/quint test --backend=typescript --main=PartitionedRowMoves specs/syncbase.qnt
+      - run: bunx @informalsystems/quint test --backend=typescript --main=SingleOwnerFencing specs/syncbase.qnt
+      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
 
   live-s3-rustfs:
     name: Live S3 integration (RustFS)

@@ -520,18 +520,32 @@ No placement brought the median write under about 220 ms; the fastest single wri
 
 The European bucket is the near one (reads are about 75 ms faster than ENAM, one transatlantic round trip), so distance does not explain the write latency. A write costs about 250 ms more than a read in the same region, and a 100 KB object is no slower than a 20-byte one. The cost is R2's write path.
 
+A fourth run (2026-12-02, temporary Worker in `CDG` with a scratch `WEUR` R2 bucket, both deleted afterwards) checked store capabilities, `packs/` `list` latency, range-read window sizing for streaming compaction, and native bulk delete:
+
+| Operation (Worker `CDG` → `WEUR`) | Result |
+| --- | --- |
+| Capability probe (`If-None-Match: *`, `If-Match`, `Range`, `list` `uploaded`) | All 6 passed |
+| `packs/` `list` with `startAfter` (recent 5–6 packs, 25 ops) | p50 **47 ms**, p90 **55 ms** (min 39, max 61) |
+| `packs/` `list` with `startAfter` (50 packs, 25 ops) | p50 **57 ms**, p90 **71 ms** (min 46, max 78) |
+| 2 MB segment `put` | **264 ms** |
+| Range read, 4 KB block on 2 MB segment (20 ops) | p50 **49 ms**, p90 **78 ms** |
+| Range read, 256 KB read-ahead window on 2 MB segment (16 ops) | p50 **62 ms**, p90 **121 ms** |
+| Native bulk `delete` (10 keys) | **194 ms** |
+
 Conclusions:
 
 - R2's documented "1 per second" same-key limit applies to overlapping unconditional writes. Conditional writes, sequential or contended, were not throttled.
 - R2 conditional writes are correct under contention through the Workers binding: one winner, clean failures for the rest.
 - Each R2 write takes 220–400 ms median regardless of region placement (reads 35–60 ms in-region). Because the single-owner model uses only one `If-None-Match` PUT per batched commit (and allows pipelining without a per-commit head swap), commits avoid both CAS contention and the two-write penalty; collaborators see a batch after one WAL PUT (~220–400 ms on R2), and throughput scales with batch size.
 - Object size is free at this scale, so larger batches cost nothing extra per commit.
+- Reading 256 KB compaction read-ahead windows costs 62 ms median vs 49 ms for a single 4 KB block, so coalescing 64 blocks per HTTP GET yields a ~50× wall-clock compaction speedup on live R2 (~500 ms vs ~25 s per 2 MB segment).
+- `packs/` `list` with `startAfter` is ~47–57 ms median (on par with a single R2 `get`), so no separate manifest pack-key cache is required for catch-up.
 
 ---
 
 ## 12. Open Questions
 
 1. **Default thresholds:** consolidation size target (~256 KB), `l0` compaction trigger (`k = 8`), max segment size (~16 MB), lease TTL/renewal (30 s / 10 s), and catch-up-vs-bootstrap byte factor (1.0) all need tuning against real workloads.
-2. **Pack `list` latency on R2:** deep catch-up uses one `list` call on `packs/`. Not measured on R2 yet; if slow, the manifest can optionally carry the last 1–2 pack keys as a fast path for recently offline clients.
+2. ~~**Pack `list` latency on R2**~~ Resolved: measured on live R2 in §11 (p50 47 ms for 5–6 packs, 57 ms for 50 packs with `startAfter`), on par with a single `get`. No extra manifest pack-key fast path is needed.
 3. ~~**Package boundary**~~ Resolved: the host-neutral server core is the workspace package `@syncbase/runtime` (`packages/runtime`, depends only on `@syncbase/client` and `@syncbase/wasm`). `@syncbase/node`, `@syncbase/cli` and the benchmark import it directly; `@syncbase/cf` re-exports all of it, so Worker and Durable Object code keeps importing `@syncbase/cf`.
 4. ~~**Tombstone watermark policy**~~ Resolved: retention-based checkpoints in the manifest (`tombstoneRetentionMs`, default 30 days), see §"Automatic leveled compaction".
