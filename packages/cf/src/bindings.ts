@@ -225,7 +225,8 @@ function reviver(_key: string, value: unknown): unknown {
  * In-memory R2 bucket for unit & integration tests (supports byte-range reads).
  */
 export class MemoryR2Bucket implements R2BucketLike {
-  private readonly _objects = new Map<string, Uint8Array>();
+  private readonly _objects = new Map<string, { bytes: Uint8Array; etag: string; uploaded: Date }>();
+  private _version = 0;
   public rangeReadCount = 0;
   public fullReadCount = 0;
   public bytesRead = 0;
@@ -236,9 +237,25 @@ export class MemoryR2Bucket implements R2BucketLike {
     this.bytesRead = 0;
   }
 
-  async get(key: string, options?: R2GetOptionsLike): Promise<R2ObjectBodyLike | null> {
-    const buf = this._objects.get(key);
-    if (!buf) return null;
+  async get(
+    key: string,
+    options?: R2GetOptionsLike & { onlyIf?: { etagDoesNotMatch?: string; etagMatches?: string } },
+  ): Promise<(R2ObjectBodyLike & { etag: string; httpEtag: string; uploaded: Date }) | null> {
+    const entry = this._objects.get(key);
+    if (!entry) return null;
+    if (options?.onlyIf?.etagDoesNotMatch && options.onlyIf.etagDoesNotMatch === entry.etag) {
+      return {
+        key,
+        size: entry.bytes.length,
+        etag: entry.etag,
+        httpEtag: `"${entry.etag}"`,
+        uploaded: entry.uploaded,
+      } as unknown as R2ObjectBodyLike & { etag: string; httpEtag: string; uploaded: Date };
+    }
+    if (options?.onlyIf?.etagMatches && options.onlyIf.etagMatches !== entry.etag) {
+      return null;
+    }
+    const buf = entry.bytes;
     let slice = buf;
     if (options?.range) {
       this.rangeReadCount++;
@@ -258,6 +275,9 @@ export class MemoryR2Bucket implements R2BucketLike {
     return {
       key,
       size: buf.length,
+      etag: entry.etag,
+      httpEtag: `"${entry.etag}"`,
+      uploaded: entry.uploaded,
       async arrayBuffer() {
         return copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength);
       },
@@ -267,20 +287,89 @@ export class MemoryR2Bucket implements R2BucketLike {
     };
   }
 
+  async head(
+    key: string,
+  ): Promise<{ key: string; size: number; etag: string; httpEtag: string; uploaded: Date } | null> {
+    const entry = this._objects.get(key);
+    if (!entry) return null;
+    return {
+      key,
+      size: entry.bytes.length,
+      etag: entry.etag,
+      httpEtag: `"${entry.etag}"`,
+      uploaded: entry.uploaded,
+    };
+  }
+
   async put(
     key: string,
     value: ArrayBuffer | ArrayBufferView | string,
-  ): Promise<void> {
+    options?: {
+      httpMetadata?: { contentType?: string; cacheControl?: string };
+      onlyIf?: Headers | { etagMatches?: string; etagDoesNotMatch?: string };
+    },
+  ): Promise<{ key: string; size: number; etag: string; httpEtag: string; uploaded: Date } | null> {
+    const existing = this._objects.get(key);
+    const cond = options?.onlyIf;
+    if (cond) {
+      if (cond instanceof Headers) {
+        const inm = cond.get("If-None-Match");
+        if (inm === "*" && existing) return null;
+        if (inm && inm !== "*" && existing && existing.etag === inm.replace(/^"|"$/g, "")) return null;
+        const im = cond.get("If-Match");
+        if (im && (!existing || existing.etag !== im.replace(/^"|"$/g, ""))) return null;
+      } else {
+        if (cond.etagDoesNotMatch === "*" && existing) return null;
+        if (cond.etagDoesNotMatch && existing && existing.etag === cond.etagDoesNotMatch) return null;
+        if (cond.etagMatches !== undefined && (!existing || existing.etag !== cond.etagMatches)) {
+          return null;
+        }
+      }
+    }
+    let bytes: Uint8Array;
     if (typeof value === "string") {
-      this._objects.set(key, new TextEncoder().encode(value));
+      bytes = new TextEncoder().encode(value);
     } else if (value instanceof ArrayBuffer) {
-      this._objects.set(key, new Uint8Array(value.slice(0)));
+      bytes = new Uint8Array(value.slice(0));
     } else {
-      this._objects.set(
-        key,
-        new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)),
+      bytes = new Uint8Array(
+        value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
       );
     }
+    const etag = `r2m${(++this._version).toString(16).padStart(8, "0")}`;
+    const uploaded = new Date();
+    this._objects.set(key, { bytes, etag, uploaded });
+    return { key, size: bytes.length, etag, httpEtag: `"${etag}"`, uploaded };
+  }
+
+  async list(options?: {
+    prefix?: string;
+    startAfter?: string;
+    limit?: number;
+  }): Promise<{
+    objects: Array<{ key: string; size: number; etag: string; httpEtag: string; uploaded: Date }>;
+    truncated: boolean;
+  }> {
+    const prefix = options?.prefix ?? "";
+    const startAfter = options?.startAfter;
+    const keys = Array.from(this._objects.keys())
+      .filter((k) => k.startsWith(prefix) && (startAfter === undefined || k > startAfter))
+      .sort();
+    const limit = options?.limit !== undefined && options.limit > 0 ? options.limit : keys.length;
+    const page = keys.slice(0, limit);
+    return {
+      objects: page.map((k) => {
+        const entry = this._objects.get(k)!;
+        return {
+          key: k,
+          size: entry.bytes.length,
+          etag: entry.etag,
+          httpEtag: `"${entry.etag}"`,
+          uploaded: entry.uploaded,
+        };
+      }),
+      truncated: keys.length > page.length,
+    };
   }
 
   async delete(key: string | string[]): Promise<void> {

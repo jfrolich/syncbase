@@ -299,9 +299,10 @@ describe("stores stay usable as R2BucketLike", () => {
         const listed = await backing.list({ prefix: `workspaces/ws-${name}/` });
         expect(listed.objects.map((o) => o.key)).toEqual([
           `workspaces/ws-${name}/manifest.json`,
+          `workspaces/ws-${name}/packs/00000000000000000001-00000000000000000001.sbpack`,
           `workspaces/ws-${name}/segments/${meta!.id}.sbseg`,
         ]);
-        expect(listed.objects[1]!.size).toBe(meta!.byteSize);
+        expect(listed.objects[2]!.size).toBe(meta!.byteSize);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

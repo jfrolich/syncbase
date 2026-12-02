@@ -42,6 +42,7 @@ import {
   walJsonParse,
   walJsonStringify,
 } from "./epoch-wal.ts";
+import { ObjectManifestStore } from "./manifest-v2.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
 
 // -----------------------------------------------------------------------------
@@ -1054,4 +1055,214 @@ export class FollowerWalStore implements WalStore {
     );
     return decided;
   }
+}
+
+// -----------------------------------------------------------------------------
+// Dead-node bundle pruning
+// -----------------------------------------------------------------------------
+
+export interface DeadNodeBundleSweepOptions extends WalRetryOptions {
+  /** Minimum age (ms) after lease expiry and bundle creation before pruning (default 1 hour). */
+  graceMs?: number;
+  /** Override clock (tests). */
+  now?: () => number;
+  /** Override dead-node check; defaults to `nodes/<nodeId>.json` lease expiry + `graceMs`. */
+  isNodeDead?: (nodeId: string) => Promise<boolean> | boolean;
+  /** Keep 0-byte seal objects instead of removing the dead node completely (default `false`). */
+  keepSeals?: boolean;
+}
+
+export interface DeadNodeBundleSweepResult {
+  /** Dead node ids whose logs were pruned. */
+  prunedNodes: string[];
+  /** Object keys deleted (bundles, recovered tails, expired leases, and seals unless `keepSeals`). */
+  deleted: string[];
+  /** Live nodes left untouched. */
+  skippedLive: number;
+  /** Dead nodes whose bundle log was not sealed yet (recovery has not finished). */
+  skippedUnsealed: number;
+  /** Dead nodes with objects or lease expiry younger than `graceMs`. */
+  skippedYoung: number;
+  /** Dead nodes with at least one workspace whose manifest `flushedSeq` is still behind a bundle frame. */
+  skippedUnconsolidated: number;
+}
+
+/**
+ * Prune bundle logs, recovered tails, and expired leases of dead nodes once
+ * every workspace they touched has consolidated past their highest frame and
+ * `graceMs` has elapsed.
+ */
+export async function sweepDeadNodeBundles(
+  store: ObjectStoreLike,
+  options: DeadNodeBundleSweepOptions = {},
+): Promise<DeadNodeBundleSweepResult> {
+  const graceMs = Math.max(0, options.graceMs ?? 60 * 60 * 1000);
+  const now = (options.now ?? Date.now)();
+  const keepSeals = options.keepSeals === true;
+
+  type NodeObjects = {
+    leaseKey?: string;
+    bundles: Array<{ seq: number; key: string; size: number }>;
+    recovered: string[];
+  };
+  const byNode = new Map<string, NodeObjects>();
+  const ensure = (nodeId: string): NodeObjects => {
+    let entry = byNode.get(nodeId);
+    if (!entry) {
+      entry = { bundles: [], recovered: [] };
+      byNode.set(nodeId, entry);
+    }
+    return entry;
+  };
+
+  for (const o of await listAllObjects(store, "nodes/", options)) {
+    const leaseMatch = /^nodes\/([^/]+)\.json$/.exec(o.key);
+    if (leaseMatch) {
+      ensure(decodeURIComponent(leaseMatch[1]!)).leaseKey = o.key;
+      continue;
+    }
+    const bundleMatch = /^nodes\/([^/]+)\/bundles\/(\d{10})\.sbwal$/.exec(o.key);
+    if (bundleMatch) {
+      ensure(decodeURIComponent(bundleMatch[1]!)).bundles.push({
+        seq: Number(bundleMatch[2]),
+        key: o.key,
+        size: o.size,
+      });
+      continue;
+    }
+    const recMatch = /^nodes\/([^/]+)\/recovered\/(\d{10})\.sbwal$/.exec(o.key);
+    if (recMatch) {
+      ensure(decodeURIComponent(recMatch[1]!)).recovered.push(o.key);
+    }
+  }
+
+  const result: DeadNodeBundleSweepResult = {
+    prunedNodes: [],
+    deleted: [],
+    skippedLive: 0,
+    skippedUnsealed: 0,
+    skippedYoung: 0,
+    skippedUnconsolidated: 0,
+  };
+  const manifestFlushedCache = new Map<string, number>();
+  const loadFlushedSeq = async (workspaceKey: string): Promise<number> => {
+    const cached = manifestFlushedCache.get(workspaceKey);
+    if (cached !== undefined) return cached;
+    const loaded = await new ObjectManifestStore(store, workspaceKey).load();
+    const flushed = loaded ? loaded.manifest.flushedSeq : 0;
+    manifestFlushedCache.set(workspaceKey, flushed);
+    return flushed;
+  };
+
+  const toDelete: string[] = [];
+  for (const [nodeId, objs] of byNode) {
+    // 1. Verify the node is dead (and past graceMs since lease expiry).
+    let dead = false;
+    let leaseYoung = false;
+    if (options.isNodeDead) {
+      dead = await options.isNodeDead(nodeId);
+    } else if (objs.leaseKey) {
+      const leaseObj = await retryIdempotent(() => store.get(objs.leaseKey!), options);
+      if (!leaseObj || leaseObj === "not-modified") {
+        dead = true;
+      } else {
+        try {
+          const lease = JSON.parse(await leaseObj.text()) as NodeLeaseRecord;
+          if (lease.expiresAt > now) {
+            dead = false;
+          } else {
+            dead = true;
+            if (graceMs > 0 && now - lease.expiresAt < graceMs) leaseYoung = true;
+          }
+        } catch {
+          dead = true;
+        }
+      }
+    } else {
+      dead = true;
+    }
+    if (!dead) {
+      result.skippedLive++;
+      continue;
+    }
+    if (leaseYoung) {
+      result.skippedYoung++;
+      continue;
+    }
+
+    // 2. If the node ever uploaded data bundles, require a valid seal at `lastData + 1`
+    //    so we never prune a log whose failover recovery has not sealed it yet.
+    let lastData = 0;
+    for (const b of objs.bundles) if (b.size > 0) lastData = Math.max(lastData, b.seq);
+    const hasValidSeal =
+      objs.bundles.length === 0 || objs.bundles.some((b) => b.size === 0 && b.seq === lastData + 1);
+    if (!hasValidSeal) {
+      result.skippedUnsealed++;
+      continue;
+    }
+
+    // 3. Inspect data bundles and recovered tails: check grace age and workspace consolidation.
+    const dataKeys = [
+      ...objs.bundles.filter((b) => b.size > 0).map((b) => b.key),
+      ...objs.recovered,
+    ];
+    let young = false;
+    const maxSeqByWorkspace = new Map<string, number>();
+    const parsedBundles = await mapWithConcurrency(dataKeys, 8, async (key) => {
+      const obj = await retryIdempotent(() => store.get(key), options);
+      if (!obj || obj === "not-modified" || obj.size === 0) return null;
+      try {
+        return decodeBundle(await obj.text());
+      } catch {
+        return null;
+      }
+    });
+    for (const bundle of parsedBundles) {
+      if (!bundle) continue;
+      if (graceMs > 0 && now - (bundle.createdAtMs ?? 0) < graceMs) {
+        young = true;
+        break;
+      }
+      for (const frame of bundle.frames) {
+        const prev = maxSeqByWorkspace.get(frame.workspaceKey) ?? 0;
+        if (frame.batch.lastSeq > prev) maxSeqByWorkspace.set(frame.workspaceKey, frame.batch.lastSeq);
+      }
+    }
+    if (young) {
+      result.skippedYoung++;
+      continue;
+    }
+
+    let unconsolidated = false;
+    for (const [wsKey, maxSeq] of maxSeqByWorkspace) {
+      if ((await loadFlushedSeq(wsKey)) < maxSeq) {
+        unconsolidated = true;
+        break;
+      }
+    }
+    if (unconsolidated) {
+      result.skippedUnconsolidated++;
+      continue;
+    }
+
+    // 4. Everything from this dead node is consolidated and past grace: safe to prune.
+    const nodeDeletes: string[] = [];
+    if (objs.leaseKey) nodeDeletes.push(objs.leaseKey);
+    for (const b of objs.bundles) {
+      if (keepSeals && b.size === 0) continue;
+      nodeDeletes.push(b.key);
+    }
+    for (const k of objs.recovered) nodeDeletes.push(k);
+    if (nodeDeletes.length > 0) {
+      result.prunedNodes.push(nodeId);
+      toDelete.push(...nodeDeletes);
+    }
+  }
+
+  for (let i = 0; i < toDelete.length; i += 500) {
+    const chunk = toDelete.slice(i, i + 500);
+    await retryIdempotent(() => store.delete(chunk), options);
+  }
+  result.deleted = toDelete;
+  return result;
 }

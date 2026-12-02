@@ -47,6 +47,7 @@ export interface SyncbaseWasmCodecModule {
   ): Uint8Array;
   decodeSegmentTrailer(trailer32: Uint8Array): string;
   decodeSegmentFooterBytes(footerBytes: Uint8Array, expectedCrc32: number): string;
+  bloomMayContainKey?(lanes: Uint32Array, seed: bigint, model: string, id: string): boolean;
   decodeDataBlockBytes(
     blockBytes: Uint8Array,
     expectedCrc32: number,
@@ -146,6 +147,8 @@ interface RustSegmentFooter {
   key_bloom?: { seed: number; lanes: number[] } | null;
   /** Exact `key_bloom.seed`, parsed from the footer JSON text. */
   bloomSeed?: bigint;
+  /** Pre-packed `key_bloom.lanes` for zero-copy probing in `syncbase-wasm`. */
+  bloomLanes?: Uint32Array;
 }
 
 /** Thrown by `getRawRowsRange` when the segment object is gone (e.g. deleted by compaction). */
@@ -158,65 +161,24 @@ export class SegmentObjectMissingError extends Error {
   }
 }
 
-const U64 = (1n << 64n) - 1n;
-const BLOOM_SALT = [
-  0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31,
-];
-const bloomUtf8 = new TextEncoder();
-
-function splitmix64(input: bigint): bigint {
-  let z = (input + 0x9e3779b97f4a7c15n) & U64;
-  z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & U64;
-  z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & U64;
-  return z ^ (z >> 31n);
-}
-
-/** Port of `syncbase_core::query::bloom::row_key_hash` (seeded SplitMix64 over `u32 len(model) || model || id`). */
-function rowKeyBloomHash(seed: bigint, key: RowKey): bigint {
-  const model = bloomUtf8.encode(key.model);
-  const id = bloomUtf8.encode(key.id);
-  const bytes = new Uint8Array(4 + model.length + id.length);
-  new DataView(bytes.buffer).setUint32(0, model.length, true);
-  bytes.set(model, 4);
-  bytes.set(id, 4 + model.length);
-
-  let h = splitmix64(seed ^ ((BigInt(bytes.length) * 0xff51afd7ed558ccdn) & U64));
-  const full = bytes.length - (bytes.length % 8);
-  const view = new DataView(bytes.buffer);
-  for (let i = 0; i < full; i += 8) {
-    h = splitmix64(h ^ view.getBigUint64(i, true));
-  }
-  if (full < bytes.length) {
-    let word = 0n;
-    for (let i = bytes.length - 1; i >= full; i--) word = (word << 8n) | BigInt(bytes[i]!);
-    h = splitmix64(h ^ word ^ 0x8000000000000000n);
-  }
-  return splitmix64(h);
-}
-
 /**
  * `false` when the segment definitely holds no row (live or tombstone) for
  * `key`: outside the data-block key span or rejected by the v5 key Bloom
  * filter. Mirrors `SegmentFooter::may_contain_key`.
  */
-function footerMayContainKey(footer: RustSegmentFooter, key: RowKey): boolean {
+function footerMayContainKey(
+  wasm: SyncbaseWasmCodecModule,
+  footer: RustSegmentFooter,
+  key: RowKey,
+): boolean {
   const blocks = footer.data_blocks;
   if (blocks.length === 0) return false;
   if (cmpRowKey(key, blocks[0]!.min_key) < 0) return false;
   if (cmpRowKey(key, blocks[blocks.length - 1]!.max_key) > 0) return false;
-  const bloom = footer.key_bloom;
-  if (!bloom || footer.bloomSeed === undefined) return true;
-  const lanes = bloom.lanes;
-  if (lanes.length === 0) return false;
-  const hash = rowKeyBloomHash(footer.bloomSeed, key);
-  const numBlocks = BigInt(lanes.length / 8);
-  const base = Number(((hash >> 32n) * numBlocks) >> 32n) * 8;
-  const x = Number(hash & 0xffffffffn);
-  for (let lane = 0; lane < 8; lane++) {
-    const bit = (Math.imul(x, BLOOM_SALT[lane]!) >>> 0) >>> 27;
-    if (((lanes[base + lane]! >>> bit) & 1) === 0) return false;
-  }
-  return true;
+  if (!footer.bloomLanes || footer.bloomSeed === undefined) return true;
+  if (footer.bloomLanes.length === 0) return false;
+  if (typeof wasm.bloomMayContainKey !== "function") return true;
+  return wasm.bloomMayContainKey(footer.bloomLanes, footer.bloomSeed, key.model, key.id);
 }
 
 /** Index of the data block whose `[min_key, max_key]` holds `key`, or -1 (binary search). */
@@ -399,7 +361,10 @@ export function createWasmSegmentCodec(
     const footer = JSON.parse(footerJson) as RustSegmentFooter;
     // The u64 seed does not survive `JSON.parse`; read its exact digits.
     const seed = /"key_bloom":\{"seed":(\d+)/.exec(footerJson);
-    if (seed) footer.bloomSeed = BigInt(seed[1]!);
+    if (seed && footer.key_bloom) {
+      footer.bloomSeed = BigInt(seed[1]!);
+      footer.bloomLanes = new Uint32Array(footer.key_bloom.lanes);
+    }
     if (footerCache.size >= MAX_FOOTERS_PER_BUCKET) {
       const oldest = footerCache.keys().next();
       if (!oldest.done) footerCache.delete(oldest.value);
@@ -497,7 +462,7 @@ export function createWasmSegmentCodec(
 
       const byBlock = new Map<number, Set<string>>();
       for (const key of keys) {
-        if (!footerMayContainKey(footer, key)) continue;
+        if (!footerMayContainKey(wasm, footer, key)) continue;
         const idx = findDataBlock(footer.data_blocks, key);
         if (idx < 0) continue;
         let wanted = byBlock.get(idx);

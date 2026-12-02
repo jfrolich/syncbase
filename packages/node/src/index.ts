@@ -27,6 +27,7 @@ import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
   type HibernatableWebSocket,
+  OBJECT_STORE_BRAND,
   type ObjectStoreBody,
   type ObjectStoreBytes,
   type ObjectStoreGetOptions,
@@ -86,6 +87,7 @@ const TMP_DIR = ".sb-tmp";
  *   processes sharing the directory (local disk; not safe on NFS).
  */
 export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
+  readonly [OBJECT_STORE_BRAND] = true;
   readonly rootDir: string;
   public rangeReadCount = 0;
   private readonly _tmpDir: string;

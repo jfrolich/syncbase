@@ -266,9 +266,8 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     expect(partialBeforeCompact.rows.length).toBe(1);
     expect(partialBeforeCompact.rows[0]!.key.id).toBe("t1");
 
-    // 3. Deploy v2 Sequencer (waking from existing R2 manifest via in-memory SQL copy) & accept a v1 client patch!
-    const manifestObj = await r2.get("workspaces/ws-mig/manifest.json");
-    const persistedManifestJson = await manifestObj!.text();
+    // 3. Deploy v2 Sequencer (waking from existing R2 manifest + SQLite counters) & accept a v1 client patch!
+    const persistedManifestJson = JSON.stringify(seqV1.manifest);
     const mockSql = {
       manifestJson: persistedManifestJson,
       exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
@@ -352,7 +351,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     });
     expect(partialAfterCompact.rows.length).toBe(1);
     expect(partialAfterCompact.rows[0]!.row.fields.title?.value).toBe("Patched by v1 client");
-    expect(r2.fullReadCount).toBe(1); // manifest.json only; segment itself used ONLY range reads!
+    expect(r2.fullReadCount).toBe(2); // manifest.json + levels manifest; segment itself used ONLY range reads!
     expect(r2.rangeReadCount).toBeGreaterThanOrEqual(3);
   });
 

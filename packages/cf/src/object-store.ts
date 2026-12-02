@@ -73,7 +73,11 @@ export interface ObjectStoreHead {
  * Needs strong read-after-write consistency. A failed precondition is the
  * value `"conflict"`, never an exception.
  */
+/** Symbol marking objects that natively implement `ObjectStoreLike`. */
+export const OBJECT_STORE_BRAND: unique symbol = Symbol.for("syncbase.ObjectStoreLike") as unknown as typeof OBJECT_STORE_BRAND;
+
 export interface ObjectStoreLike {
+  readonly [OBJECT_STORE_BRAND]?: true;
   get(key: string, opts?: ObjectStoreGetOptions): Promise<ObjectStoreBody | "not-modified" | null>;
   head?(key: string): Promise<ObjectStoreHead | null>;
   put(
@@ -96,8 +100,11 @@ export class ObjectStoreError extends Error {
   readonly retryable: boolean;
   /** True when the request may have been applied even though it failed (timeout, dropped response). */
   readonly ambiguous: boolean;
-  constructor(message: string, opts: { status?: number; retryable?: boolean; ambiguous?: boolean } = {}) {
-    super(message);
+  constructor(
+    message: string,
+    opts: { status?: number; retryable?: boolean; ambiguous?: boolean; cause?: unknown } = {},
+  ) {
+    super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined);
     this.name = "ObjectStoreError";
     this.status = opts.status;
     this.retryable = opts.retryable ?? false;
@@ -171,7 +178,16 @@ export function normalizeEtag(etag: string | null | undefined): string {
  * operation is atomic (no await between check and write), so concurrent
  * conditional writes have exactly one winner.
  */
+export function isObjectStoreLike(value: unknown): value is ObjectStoreLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<symbol, unknown>)[OBJECT_STORE_BRAND] === true
+  );
+}
+
 export class MemoryObjectStore implements ObjectStoreLike, R2BucketLike {
+  readonly [OBJECT_STORE_BRAND] = true;
   private readonly _objects = new Map<string, { bytes: Uint8Array; etag: string; modifiedMs: number }>();
   private _version = 0;
   public rangeReadCount = 0;
@@ -315,6 +331,7 @@ function zeroCounters(): ObjectStoreCounters {
  * wrapped store, so it passes the same conformance suite.
  */
 export class FaultInjectingObjectStore implements ObjectStoreLike, R2BucketLike {
+  readonly [OBJECT_STORE_BRAND] = true;
   readonly inner: ObjectStoreLike;
   counters: ObjectStoreCounters = zeroCounters();
   private readonly _faults: Array<{ fault: ObjectStoreFault; remaining: number; skip: number }> = [];
@@ -479,7 +496,11 @@ function classifyR2Error(err: unknown): "conflict" | ObjectStoreError {
   if (status === 409 || /\b409\b/.test(message)) {
     return new ObjectStoreError(message, { status: 409, retryable: true });
   }
-  return new ObjectStoreError(message, { status, retryable: status !== undefined && status >= 500 });
+  return new ObjectStoreError(message, {
+    status,
+    retryable: status !== undefined && status >= 500,
+    cause: err,
+  });
 }
 
 /**
@@ -496,6 +517,7 @@ export function wrapR2Bucket(
   r2: R2ConditionalBucketLike | R2BucketLike,
   options: { retryAttempts?: number; retryBaseDelayMs?: number } = {},
 ): ObjectStoreLike {
+  if (isObjectStoreLike(r2)) return r2;
   const bucket = r2 as R2ConditionalBucketLike;
   const retry = { attempts: options.retryAttempts ?? 4, baseDelayMs: options.retryBaseDelayMs ?? 25 };
 
@@ -518,6 +540,7 @@ export function wrapR2Bucket(
   }
 
   return {
+    [OBJECT_STORE_BRAND]: true,
     async get(key, opts) {
       const res = await call(() =>
         bucket.get(key, {

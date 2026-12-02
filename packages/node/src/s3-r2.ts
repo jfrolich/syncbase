@@ -8,6 +8,7 @@
  */
 
 import {
+  OBJECT_STORE_BRAND,
   type ObjectStoreBody,
   type ObjectStoreBytes,
   ObjectStoreError,
@@ -220,6 +221,7 @@ export function parseListObjectsV2(xml: string): {
  *   retryable `ObjectStoreError`.
  */
 export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
+  readonly [OBJECT_STORE_BRAND] = true;
   readonly bucket: string;
   readonly region: string;
   public rangeReadCount = 0;

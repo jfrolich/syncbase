@@ -15,8 +15,10 @@ import {
   NodeWalBundler,
   recoveredTailKey,
   sealNodeBundleLog,
+  sweepDeadNodeBundles,
 } from "../src/follower-wal.ts";
 import { OutputGate, type WalBatch, nodeBundleKeyPrefix, nodeLeaseKey, walBundleKey } from "../src/host-adapters.ts";
+import { ObjectManifestStore } from "../src/manifest-v2.ts";
 import { FaultInjectingObjectStore, MemoryObjectStore, type ObjectStoreLike } from "../src/object-store.ts";
 import { PausableStore, ev, listing, mkBatch, seqsOf, tick } from "./wal-test-helpers.ts";
 
@@ -607,5 +609,107 @@ describe("sealNodeBundleLog", () => {
       "0000000004.sbwal": 0,
     });
     expect(sealed.bundleKeys).toEqual(["nodes/a/bundles/0000000003.sbwal"]);
+  });
+});
+
+describe("sweepDeadNodeBundles", () => {
+  test("prunes sealed dead-node bundles, recovered tails, and expired leases once consolidated and past grace", async () => {
+    const store = new MemoryObjectStore();
+    let clock = 10_000;
+    const now = () => clock;
+    const c = cluster(store);
+    const a = c.node("a");
+    const b = c.node("b");
+
+    // Live node `b` lease stays valid; `a` expires at t=10_500.
+    await store.put(nodeLeaseKey("a"), JSON.stringify({ nodeId: "a", ownerUrl: urlOf("a"), expiresAt: 10_500 }));
+    await store.put(nodeLeaseKey("b"), JSON.stringify({ nodeId: "b", ownerUrl: urlOf("b"), expiresAt: 9e15 }));
+    await store.put(nodeLeaseKey("c"), JSON.stringify({ nodeId: "c", ownerUrl: urlOf("c"), expiresAt: 9e15 }));
+
+    const walA = a.wal(WS1, { now });
+    await walA.append(1, 1, mkBatch("a-1", 1, 2));
+    await a.bundler.flush(); // bundle 1 uploaded
+    await walA.append(1, 2, mkBatch("a-2", 3)); // unuploaded tail on followers
+
+    // Node `a` is still live at t=10_000 -> untouched.
+    let res = await sweepDeadNodeBundles(store, { now, graceMs: 1_000 });
+    expect(res.prunedNodes).toEqual([]);
+    expect(res.skippedLive).toBe(3);
+
+    // Node `a` dies, but has not been sealed yet -> skippedUnsealed.
+    clock = 20_000;
+    res = await sweepDeadNodeBundles(store, { now, graceMs: 1_000 });
+    expect(res.prunedNodes).toEqual([]);
+    expect(res.skippedUnsealed).toBe(1);
+
+    // Node `b` recovers `a`, sealing its bundle log and storing its recovered tail.
+    const walB = b.wal(WS1, { now, isNodeDead: (id) => id === "a" });
+    const recovered = await walB.recover(2, 0, 0);
+    expect(seqsOf(recovered)).toEqual([1, 2, 3]);
+
+    // Still within graceMs of the recovered tail creation (created at t=20_000).
+    res = await sweepDeadNodeBundles(store, { now, graceMs: 5_000 });
+    expect(res.prunedNodes).toEqual([]);
+    expect(res.skippedYoung).toBe(1);
+
+    // Past graceMs, but WS1 manifest has not consolidated up to seq 3 yet -> skippedUnconsolidated.
+    clock = Date.now() + 60_000;
+    const manifests = new ObjectManifestStore(store, WS1);
+    await manifests.swap(null, {
+      formatVersion: 2,
+      epoch: 2,
+      flushedSeq: 2,
+      l0: [],
+      levels: null,
+      tombstoneWatermark: 0,
+      schemaVersion: 1,
+    });
+    res = await sweepDeadNodeBundles(store, { now, graceMs: 5_000 });
+    expect(res.prunedNodes).toEqual([]);
+    expect(res.skippedUnconsolidated).toBe(1);
+
+    // Consolidate WS1 through seq 3 -> dead node `a` is now completely pruned.
+    const cur = (await manifests.load())!;
+    await manifests.swap(cur.etag, { ...cur.manifest, flushedSeq: 3 });
+    res = await sweepDeadNodeBundles(store, { now, graceMs: 5_000 });
+    expect(res.prunedNodes).toEqual(["a"]);
+    expect(res.deleted.some((k) => k === nodeLeaseKey("a"))).toBe(true);
+    expect(res.deleted.some((k) => k.startsWith("nodes/a/bundles/"))).toBe(true);
+    expect(res.deleted.some((k) => k.startsWith("nodes/a/recovered/"))).toBe(true);
+    // Live nodes `b` and `c` remain intact; nothing remains for `a`.
+    expect(store.keys().filter((k) => k.startsWith("nodes/a"))).toEqual([]);
+    expect(await store.head(nodeLeaseKey("b"))).not.toBeNull();
+  });
+
+  test("keepSeals preserves 0-byte seal objects while removing data bundles and recovered tails", async () => {
+    const store = new MemoryObjectStore();
+    const c = cluster(store);
+    const a = c.node("a");
+    const b = c.node("b");
+    await store.put(nodeLeaseKey("a"), JSON.stringify({ nodeId: "a", ownerUrl: urlOf("a"), expiresAt: 1 }));
+    await store.put(nodeLeaseKey("b"), JSON.stringify({ nodeId: "b", ownerUrl: urlOf("b"), expiresAt: 9e15 }));
+    await store.put(nodeLeaseKey("c"), JSON.stringify({ nodeId: "c", ownerUrl: urlOf("c"), expiresAt: 9e15 }));
+    await a.wal(WS1).append(1, 1, mkBatch("k-1", 1));
+    await a.bundler.flush();
+    await b.wal(WS1, { isNodeDead: (id) => id === "a" }).recover(2, 0, 0);
+    await new ObjectManifestStore(store, WS1).swap(null, {
+      formatVersion: 2,
+      epoch: 2,
+      flushedSeq: 1,
+      l0: [],
+      levels: null,
+      tombstoneWatermark: 0,
+      schemaVersion: 1,
+    });
+
+    const res = await sweepDeadNodeBundles(store, {
+      graceMs: 0,
+      now: () => Date.now() + 60_000,
+      keepSeals: true,
+    });
+    expect(res.prunedNodes).toEqual(["a"]);
+    expect(store.keys().filter((k) => k.startsWith("nodes/a"))).toEqual([
+      "nodes/a/bundles/0000000002.sbwal",
+    ]);
   });
 });

@@ -18,9 +18,9 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use syncbase_core::{
-    CommandOpIR, CommittedEvent, Manifest, MemoryObjectStore, MemoryWalStore, MutationOp,
-    ObjectStore, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor, ServerBatch, SyncFilter,
-    SyncbaseEngine, WalStore,
+    CommandOpIR, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
+    MutationOp, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
+    SchemaDescriptor, ServerBatch, SyncFilter, SyncbaseEngine, WalStore,
 };
 
 mod wire_json;
@@ -151,6 +151,29 @@ impl ObjectStore for AnyObjectStore {
     }
     fn list_prefix(&self, prefix: &str) -> syncbase_core::Result<Vec<String>> {
         self.0.list_prefix(prefix)
+    }
+    fn put_if(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        cond: PutCondition,
+    ) -> syncbase_core::Result<String> {
+        self.0.put_if(key, data, cond)
+    }
+    fn get_if_modified(
+        &self,
+        key: &str,
+        if_none_match: Option<&str>,
+    ) -> syncbase_core::Result<ConditionalGetResult> {
+        self.0.get_if_modified(key, if_none_match)
+    }
+    fn list_prefix_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> syncbase_core::Result<Vec<ObjectEntry>> {
+        self.0.list_prefix_after(prefix, start_after, limit)
     }
 }
 

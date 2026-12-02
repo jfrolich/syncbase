@@ -116,6 +116,13 @@ export class WasmEngine {
 }
 
 /**
+ * Stateless range-read helper: probe a segment footer's key Bloom filter
+ * (`lanes`, `seed`) for `(model, id)`. Returns `false` when the segment
+ * definitely does not contain the key.
+ */
+export function bloomMayContainKey(lanes: Uint32Array | number[], seed: bigint, model: string, id: string): boolean;
+
+/**
  * Stateless helper for Cloudflare Workers / Compactors: build an immutable
  * segment blob from a JSON array of `[RowKey, RowState]` pairs.
  */
@@ -251,6 +258,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_wasmengine_free: (a: number, b: number) => void;
+    readonly bloomMayContainKey: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => number;
     readonly buildSegmentFromRows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly buildSegmentFromRowsWithVersion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly compactSegmentBlobs: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number) => [number, number, number];
@@ -324,8 +332,8 @@ export interface InitOutput {
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __externref_drop_slice: (a: number, b: number) => void;

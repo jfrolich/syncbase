@@ -69,7 +69,6 @@ function v2Sequencer(
     schema,
     sql,
     objectStore: store,
-    manifestFormat: "v2",
     segmentCodec: codec,
     flushThresholdEvents: 1_000_000,
     flushThresholdBytes: 0,
@@ -219,37 +218,33 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     expect(await manifests.swap(etag0, m0)).toBe("conflict");
   });
 
-  test("a v1 workspace opened with manifestFormat v2 keeps serving and upgrades at its next consolidation", async () => {
+  test("a legacy v1 manifest.json on disk keeps serving and upgrades at its next consolidation", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
-    const v1 = new WorkspaceSequencer({
-      workspaceId: "ws",
-      schema,
-      sql,
-      r2: store,
-      segmentCodec: codec,
-      flushThresholdEvents: 1_000_000,
-    });
+    const writer = v2Sequencer(store, sql);
     for (let round = 0; round < 3; round++) {
-      await v1.commitBatch(
+      await writer.commitBatch(
         entry(uniqueTag("v1"), Array.from({ length: 10 }, (_, i) => put(`i-${round}-${pad(i)}`, { title: `r${round} ${i}`, votes: i }, ["team:a"]))),
       );
-      await v1.flushL0ToR2();
+      await writer.flushL0ToR2();
     }
-    await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: v1, codec });
-    await v1.commitBatch(entry(uniqueTag("v1"), [put("i-late", { title: "late", votes: 1 }, ["team:a"])]));
-    await v1.flushL0ToR2();
-    await v1.commitBatch(entry(uniqueTag("v1"), [patch("i-0-0000", { title: "hot" })]));
-    const v1Manifest = v1.manifest;
+    await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: writer, codec });
+    await writer.commitBatch(entry(uniqueTag("v1"), [put("i-late", { title: "late", votes: 1 }, ["team:a"])]));
+    await writer.flushL0ToR2();
+    await writer.commitBatch(entry(uniqueTag("v1"), [patch("i-0-0000", { title: "hot" })]));
+    const v1Manifest = writer.manifest;
     expect(v1Manifest.segments.map((s) => s.level).sort()).toEqual([0, 1]);
+    // Rewrite manifest.json + SQLite manifest as a legacy v1 flat manifest.
+    await store.put("workspaces/ws/manifest.json", JSON.stringify(v1Manifest));
+    sql.exec("INSERT OR REPLACE INTO sb_manifest (id, json) VALUES (1, ?)", JSON.stringify(v1Manifest));
     const stored = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text());
     expect(stored.formatVersion).toBeUndefined();
 
     const reader = new EdgeSegmentReader(store, codec);
-    const before = await reader.readBootstrap("ws", ["team:a"], v1.readHotRows(["team:a"]));
+    const before = await reader.readBootstrap("ws", ["team:a"], writer.readHotRows(["team:a"]));
     expect(before.rows).toHaveLength(31);
 
-    // Same Durable Object storage, new code: v2.
+    // Same Durable Object storage, reopened: reads v1 seamlessly and upgrades on next flush.
     const v2 = v2Sequencer(store, sql);
     await v2.ensureInitialized();
     expect(v2.manifest.segments.map((s) => s.id).sort()).toEqual(v1Manifest.segments.map((s) => s.id).sort());
@@ -848,10 +843,18 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
   test("a workspace consolidated before packs existed re-bootstraps clients behind its first pack", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
-    const v1 = new WorkspaceSequencer({ workspaceId: "ws", schema, sql, r2: store, segmentCodec: codec, flushThresholdEvents: 1_000_000 });
-    await v1.commitBatch(entry(uniqueTag("m"), Array.from({ length: 10 }, (_, i) => put(`i-${i}`, { title: `t${i}`, votes: i }, ["team:a"]))));
-    await v1.flushL0ToR2();
-    expect((await v1.readDelta(3, ["team:a"])).rebootstrapRequired).toBe(true);
+    const noPacks = new WorkspaceSequencer({
+      workspaceId: "ws",
+      schema,
+      sql,
+      r2: store,
+      segmentCodec: codec,
+      deltaPacks: false,
+      flushThresholdEvents: 1_000_000,
+    });
+    await noPacks.commitBatch(entry(uniqueTag("m"), Array.from({ length: 10 }, (_, i) => put(`i-${i}`, { title: `t${i}`, votes: i }, ["team:a"]))));
+    await noPacks.flushL0ToR2();
+    expect((await noPacks.readDelta(3, ["team:a"])).rebootstrapRequired).toBe(true);
     expect(store.keys().some((k) => k.includes("/packs/"))).toBe(false);
 
     const v2 = v2Sequencer(store, sql, { catchUpFactor: Number.POSITIVE_INFINITY });
@@ -865,19 +868,5 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     const ok = await v2.readDelta(10, ["team:a"]);
     expect(ok.rebootstrapRequired).toBe(false);
     expect(ok.events.map((e) => e.seq)).toEqual([11, 12]);
-  });
-
-  test("v1 sequencers keep their behaviour: no packs, unconditional v1 manifest", async () => {
-    const store = new MemoryObjectStore();
-    const seq = new WorkspaceSequencer({ workspaceId: "ws", schema, sql: bunSqlite(), r2: store, segmentCodec: codec, flushThresholdEvents: 3 });
-    await seq.commitBatch(entry(uniqueTag("k"), Array.from({ length: 3 }, (_, i) => put(`i-${i}`, { title: "t", votes: i }, ["team:a"]))));
-    expect(store.keys().sort()).toEqual([
-      "workspaces/ws/manifest.json",
-      "workspaces/ws/segments/seg-l0-000001-s3.sbseg",
-    ]);
-    const stored = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text());
-    expect(stored.segments).toHaveLength(1);
-    expect(stored.generation).toBe(1);
-    expect(seq.manifestV2).toBeNull();
   });
 });

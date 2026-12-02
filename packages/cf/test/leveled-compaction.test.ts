@@ -38,7 +38,6 @@ function v2Sequencer(
     schema,
     sql,
     objectStore: store,
-    manifestFormat: "v2",
     segmentCodec: codec,
     flushThresholdEvents: 1_000_000,
     flushThresholdBytes: 0,

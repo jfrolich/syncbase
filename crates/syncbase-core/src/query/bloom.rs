@@ -143,12 +143,21 @@ impl KeyBloomFilter {
 
     /// `false` means `key` was definitely never inserted.
     pub fn may_contain(&self, key: &RowKey) -> bool {
-        if self.lanes.is_empty() {
+        Self::probe_lanes(&self.lanes, self.seed, key)
+    }
+
+    /// Probe a decoded filter's raw `lanes` and `seed` without rebuilding a
+    /// `KeyBloomFilter` (used by WASM / FFI callers that cache footer JSON).
+    pub fn probe_lanes(lanes: &[u32], seed: u64, key: &RowKey) -> bool {
+        if lanes.len() < BLOCK_LANES || !lanes.len().is_multiple_of(BLOCK_LANES) {
             return false;
         }
-        let (base, x) = self.locate(row_key_hash(self.seed, key));
+        let blocks = (lanes.len() / BLOCK_LANES) as u64;
+        let hash = row_key_hash(seed, key);
+        let base = ((((hash >> 32) * blocks) >> 32) as usize) * BLOCK_LANES;
+        let x = hash as u32;
         SALT.iter().enumerate().all(|(lane, salt)| {
-            self.lanes[base + lane] & (1u32 << (x.wrapping_mul(*salt) >> 27)) != 0
+            lanes[base + lane] & (1u32 << (x.wrapping_mul(*salt) >> 27)) != 0
         })
     }
 

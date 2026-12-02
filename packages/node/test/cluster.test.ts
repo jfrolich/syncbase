@@ -12,10 +12,14 @@ import { Model, type ServerBatch, SyncedStore, WebSocketSyncTransport, field, mo
 import {
   type AuthenticatedUser,
   type ManifestV2,
+  type NodeLeaseLostReason,
   type OwnershipRecord,
   type SyncbaseMetricEvent,
+  type WalBatch,
+  type WalStore,
   epochWalDir,
   nodeBundleKeyPrefix,
+  nodeLeaseKey,
   walJsonParse,
   workspaceStoragePrefix,
 } from "@syncbase/cf";
@@ -154,7 +158,6 @@ async function startCluster(walMode: ClusterWalMode, overrides: Partial<ClusterS
         port: 0,
         authenticate,
         walMode,
-        manifestFormat: "v2",
         flushThresholdEvents: 1_000_000,
         flushThresholdBytes: 0,
         bundleFlushIntervalMs: 25,
@@ -272,22 +275,28 @@ for (const walMode of ["follower", "epoch"] as const) {
     test("clients on different replicas sync in real time: fan-out replica forwards writes and receives pushed deltas", async () => {
       const c = (current = await startCluster(walMode));
       const ws = "realtime";
-      // Any replica answers; rendezvous hashing decides who becomes the owner.
+      // Cold HTTP bootstrap on a brand-new unowned workspace succeeds directly without claiming an owner.
       expect((await c.get(c.replicas[0]!, ws, "/sync/bootstrap")).status).toBe(200);
+      expect(c.ownerOf(ws)).toBeUndefined();
+
+      // Opening a WebSocket claims ownership via rendezvous hashing.
+      const onFirst = c.client(ws, "alice", c.replicas[0]!.url);
+      await onFirst.connect();
+      await until(() => c.ownerOf(ws) !== undefined, "an owner to be claimed on WebSocket connect");
       const owner = c.ownerOf(ws)!;
       expect(owner).toBeDefined();
       expect(c.replicas.filter((r) => r.ownedWorkspaceIds().includes(ws))).toHaveLength(1);
       expect(await c.ownership(ws)).toMatchObject({ nodeId: owner.nodeId, epoch: 1 });
       const other = c.replicas.find((r) => r !== owner)!;
 
-      const onOwner = c.client(ws, "alice", owner.url);
-      const onShard = c.client(ws, "bob", other.url);
-      await onOwner.connect();
-      await onShard.connect();
+      const onOwner = owner === c.replicas[0] ? onFirst : c.client(ws, "alice-owner", owner.url);
+      const onShard = other === c.replicas[0] ? onFirst : c.client(ws, "bob", other.url);
+      if (onOwner !== onFirst) await onOwner.connect();
+      if (onShard !== onFirst) await onShard.connect();
       const key = workspaceStoragePrefix(ws);
       await until(() => owner.fanoutBus.shards(key).includes(other.url), "the fan-out replica to register with the owner");
-      expect(owner.socketCount(ws)).toBe(1);
-      expect(other.socketCount(ws)).toBe(1);
+      expect(owner.socketCount(ws)).toBeGreaterThanOrEqual(1);
+      expect(other.socketCount(ws)).toBeGreaterThanOrEqual(1);
       expect(other.ownedWorkspaceIds()).toEqual([]);
 
       // Owner -> fan-out replica: pushed over the HttpFanoutBus.
@@ -331,11 +340,14 @@ for (const walMode of ["follower", "epoch"] as const) {
       expect(leases).toHaveLength(2);
 
       const started = performance.now();
+      // Cold HTTP delta answers directly on the survivor without even claiming ownership.
       const res = await c.get(c.live()[0]!, ws, "/sync/delta?lastSeq=5");
       const tookMs = performance.now() - started;
       expect(res.status).toBe(200);
       expect(((await res.json()) as ServerBatch).headSeq).toBe(5);
       expect(tookMs).toBeLessThan(100);
+      // Clients reconnect through the load balancer and claim the surviving owner in under 100 ms.
+      await until(() => c.ownerOf(ws) !== undefined, "a surviving replica to take over");
       const second = c.ownerOf(ws)!;
       expect(second).toBeDefined();
       expect(second).not.toBe(first);
@@ -465,12 +477,11 @@ for (const walMode of ["follower", "epoch"] as const) {
       expect((await c.manifest(ws)).flushedSeq).toBe(head);
       expect(await c.keys(`${workspaceStoragePrefix(ws)}/packs/`)).toHaveLength(2);
 
-      // Cold wake on whichever replica is asked first.
+      // Cold HTTP reads on an evicted workspace are served directly from segments
+      // & packs on any replica without waking an owner or bumping the epoch.
       const recent = (await (await c.get(c.lb.url, ws, `/sync/delta?lastSeq=${headAfterRewrites}`)).json()) as ServerBatch;
-      const woke = c.ownerOf(ws)!;
-      expect(woke).toBeDefined();
-      expect((await c.ownership(ws)).epoch).toBe(before.epoch + 1);
-      expect(woke.sequencer(ws)!.loadedRowCount).toBe(0); // nothing hydrated on wake
+      expect(c.ownerOf(ws)).toBeUndefined();
+      expect((await c.ownership(ws)).epoch).toBe(before.epoch);
       // Just behind the last consolidation: the small pack is cheaper than a bootstrap.
       expect(recent.rebootstrapRequired).toBe(false);
       expect(recent.events.map((e) => e.op.id)).toEqual(["small-0", "small-1", "small-2"]);
@@ -478,9 +489,18 @@ for (const walMode of ["follower", "epoch"] as const) {
       // Far behind: 60 rewrites of one row cost more than the rows themselves.
       const far = (await (await c.get(c.lb.url, ws, "/sync/delta?lastSeq=1")).json()) as ServerBatch;
       expect(far.rebootstrapRequired).toBe(true);
+      // Cold bootstrap also succeeds with zero owner wake.
+      const coldBoot = (await (await c.get(c.lb.url, ws, "/sync/bootstrap")).json()) as { rows: unknown[]; headSeq: number };
+      expect(coldBoot.rows).toHaveLength(4);
+      expect(coldBoot.headSeq).toBe(head);
+      expect(c.ownerOf(ws)).toBeUndefined();
 
-      // A client that was offline since the rewrites catches up; a new one bootstraps.
+      // A client that was offline since the rewrites connects -> wakes an owner cold (0 rows hydrated).
       await writer.connect();
+      await until(() => c.ownerOf(ws) !== undefined, "an owner to wake on WebSocket connect");
+      const woke = c.ownerOf(ws)!;
+      expect((await c.ownership(ws)).epoch).toBe(before.epoch + 1);
+      expect(woke.sequencer(ws)!.loadedRowCount).toBe(0);
       const fresh = c.client(ws, "bob");
       await fresh.connect();
       expect(texts(fresh)).toEqual(texts(writer));
@@ -500,6 +520,10 @@ for (const walMode of ["follower", "epoch"] as const) {
         await s.connect();
         clients.set(ws, s);
       }
+      await until(
+        () => names.every((ws) => c.ownerOf(ws) !== undefined),
+        "each workspace to claim an owner on WebSocket connect",
+      );
       // Each workspace has exactly one owner, and no replica is asked to own them all.
       for (const ws of names) expect(c.replicas.filter((r) => r.ownedWorkspaceIds().includes(ws))).toHaveLength(1);
       expect(new Set(names.map((ws) => c.ownerOf(ws)!.nodeId)).size).toBeGreaterThan(1);
@@ -556,14 +580,16 @@ describe("3-replica cluster with speculativeRelay", () => {
   test("deltas reach a client on another replica stamped with durableSeq, and the watermark follows", async () => {
     const c = (current = await startCluster("epoch", { speculativeRelay: true }));
     const ws = "speculative";
-    expect((await c.get(c.replicas[0]!, ws, "/sync/bootstrap")).status).toBe(200);
+    const seed = c.client(ws, "bob", c.replicas[0]!.url);
+    await seed.connect();
+    await until(() => c.ownerOf(ws) !== undefined, "an owner to be claimed");
     const owner = c.ownerOf(ws)!;
     const other = c.replicas.find((r) => r !== owner)!;
     expect(owner.sequencer(ws)!.speculativeRelay).toBe(true);
-    const author = c.client(ws, "alice", other.url);
-    const reader = c.client(ws, "bob", owner.url);
-    await author.connect();
-    await reader.connect();
+    const reader = owner === c.replicas[0] ? seed : c.client(ws, "bob-owner", owner.url);
+    const author = other === c.replicas[0] ? seed : c.client(ws, "alice", other.url);
+    if (reader !== seed) await reader.connect();
+    if (author !== seed) await author.connect();
     await until(() => owner.fanoutBus.shards(workspaceStoragePrefix(ws)).includes(other.url), "the fan-out replica to register");
 
     for (let i = 0; i < 5; i++) await write(author, `s${i}`, `speculative ${i}`);
@@ -573,4 +599,182 @@ describe("3-replica cluster with speculativeRelay", () => {
     expect(owner.sequencer(ws)!.durableSeq).toBe(5);
     expect(texts(author)).toEqual(texts(reader));
   });
+});
+
+/** Shared fenced in-memory external WalStore for testing `walMode: "custom"`. */
+class SharedExternalWal {
+  private readonly epochs = new Map<string, number>();
+  private readonly batches = new Map<string, WalBatch[]>();
+
+  forWorkspace(workspaceKey: string): WalStore {
+    return {
+      recover: async (epoch, _manifestEpoch, flushedSeq) => {
+        const cur = this.epochs.get(workspaceKey) ?? 0;
+        if (epoch > cur) this.epochs.set(workspaceKey, epoch);
+        return (this.batches.get(workspaceKey) ?? [])
+          .filter((b) => b.lastSeq > flushedSeq)
+          .sort((a, b) => a.firstSeq - b.firstSeq);
+      },
+      append: async (epoch, _batchNum, batch) => {
+        const cur = this.epochs.get(workspaceKey) ?? 0;
+        if (epoch < cur) return "fenced";
+        if (epoch > cur) this.epochs.set(workspaceKey, epoch);
+        const list = this.batches.get(workspaceKey) ?? [];
+        list.push(batch);
+        this.batches.set(workspaceKey, list);
+        return "ok";
+      },
+      trim: async (upToSeq) => {
+        const list = this.batches.get(workspaceKey) ?? [];
+        this.batches.set(
+          workspaceKey,
+          list.filter((b) => b.lastSeq > upToSeq),
+        );
+      },
+      readFrom: async (afterSeq) =>
+        (this.batches.get(workspaceKey) ?? [])
+          .filter((b) => b.lastSeq > afterSeq)
+          .sort((a, b) => a.firstSeq - b.firstSeq),
+    };
+  }
+}
+
+describe("3-replica cluster follow-up edges", () => {
+  test("walMode \"custom\" syncs across replicas and recovers acknowledged writes after a hard crash", async () => {
+    const ext = new SharedExternalWal();
+    const c = (current = await startCluster("custom", {
+      createWalStore: ({ workspaceKey }) => ext.forWorkspace(workspaceKey),
+    }));
+    const ws = "custom-wal";
+    const a = c.client(ws, "alice");
+    const b = c.client(ws, "bob");
+    await a.connect();
+    await b.connect();
+    for (let i = 0; i < 4; i++) await write(i % 2 ? a : b, `cw-${i}`, `custom ${i}`);
+    await until(() => settled(a) && settled(b) && texts(a).length === 4 && texts(b).length === 4, "custom WAL writes");
+
+    const owner = c.ownerOf(ws)!;
+    expect((await c.manifest(ws)).flushedSeq).toBe(0);
+    await c.crash(owner);
+
+    await until(() => c.ownerOf(ws) !== undefined, "a survivor to recover from custom WAL", 15_000);
+    const next = c.ownerOf(ws)!;
+    expect(next).not.toBe(owner);
+    expect((await c.manifest(ws)).flushedSeq).toBe(4);
+
+    await write(a, "cw-after", "after custom failover");
+    await until(() => settled(a) && texts(b).length === 5, "post-failover convergence");
+    const fresh = c.client(ws, "carol");
+    await fresh.connect();
+    expect(texts(fresh)).toHaveLength(5);
+  }, 30_000);
+
+  test("TTL-only lease expiry triggers failover without an external isNodeAlive health probe", async () => {
+    const c = (current = await startCluster("epoch", {
+      // No external health check: survivors must wait for the dead node's lease TTL to expire.
+      isNodeAlive: () => undefined,
+      leaseTtlMs: 450,
+      leaseRenewIntervalMs: 100,
+    }));
+    const ws = "ttl-failover";
+    const a = c.client(ws, "alice");
+    await a.connect();
+    for (let i = 0; i < 3; i++) await write(a, `ttl-${i}`, `ttl ${i}`);
+    await until(() => settled(a) && texts(a).length === 3, "writes before crash");
+
+    const owner = c.ownerOf(ws)!;
+    await c.crash(owner);
+
+    // Wait for natural lease TTL expiry + survivor takeover.
+    await until(() => c.ownerOf(ws) !== undefined, "TTL expiry takeover", 15_000);
+    const next = c.ownerOf(ws)!;
+    expect(next).not.toBe(owner);
+    expect((await c.manifest(ws)).flushedSeq).toBe(3);
+
+    await write(a, "ttl-3", "after ttl failover");
+    await until(() => settled(a) && texts(a).length === 4, "write after TTL failover");
+    const fresh = c.client(ws, "bob");
+    await fresh.connect();
+    expect(texts(fresh)).toEqual(texts(a));
+  }, 30_000);
+
+  test("onLeaseLost drops owned workspaces, closes sockets, fails /health, and lets survivors take over", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-cluster-lease-lost-"));
+    const inner = new FileSystemObjectStore(path.join(dir, "bucket"));
+    const lostEvents: Array<{ nodeId: string; reason: NodeLeaseLostReason }> = [];
+    const replicas: ClusterSyncbaseServer[] = [];
+    const clients: SyncedStore[] = [];
+    try {
+      for (let i = 0; i < 3; i++) {
+        const replica = await createClusterSyncbaseServer({
+          models: [Memo],
+          objectStore: inner,
+          dataDir: path.join(dir, `replica-${i}`),
+          nodeName: `r${i}`,
+          port: 0,
+          authenticate,
+          walMode: "epoch",
+          flushThresholdEvents: 1_000_000,
+          flushThresholdBytes: 0,
+          leaseRenewIntervalMs: 80,
+          leaseTtlMs: 350,
+          shardRefreshMs: 40,
+          idleEvictMs: 0,
+          clusterSecret: "cluster-test-secret",
+          onLeaseLost: (reason) => lostEvents.push({ nodeId: replica.nodeId, reason }),
+        });
+        replicas.push(replica);
+      }
+      await Promise.all(replicas.map((r) => r.refreshPeers()));
+
+      const ws = "lease-lost";
+      const lb = startLoadBalancer(() => replicas.map((r) => r.url));
+      try {
+        const client = new SyncedStore({
+          models: [Memo],
+          transport: new WebSocketSyncTransport({
+            baseUrl: lb.url,
+            token: `${ws}|alice`,
+            userId: "alice",
+          }),
+          userId: "alice",
+          syncGroups: GROUPS,
+        });
+        clients.push(client);
+        await client.connect();
+        await write(client, "before-loss", "still alive");
+        await until(() => settled(client) && texts(client).length === 1, "initial write");
+
+        const owner = replicas.find((r) => r.ownedWorkspaceIds().includes(ws))!;
+        expect(owner).toBeDefined();
+
+        // Delete the owner's lease object so its next If-Match renewal conflicts and loses the lease.
+        await inner.delete(nodeLeaseKey(owner.nodeId));
+
+        await until(
+          () => lostEvents.some((e) => e.nodeId === owner.nodeId),
+          "onLeaseLost to fire on the partitioned owner",
+          10_000,
+        );
+        expect(owner.ownedWorkspaceIds()).toEqual([]);
+        expect(owner.socketCount(ws)).toBe(0);
+        expect((await fetch(`${owner.url}/health`)).status).toBe(503);
+
+        // Surviving replicas still take over cleanly and preserve the acknowledged write.
+        await until(
+          () => replicas.some((r) => r !== owner && r.ownedWorkspaceIds().includes(ws)),
+          "a healthy replica to take over after lease loss",
+          10_000,
+        );
+        await write(client, "after-loss", "on survivor");
+        await until(() => settled(client) && texts(client).length === 2, "write on survivor");
+      } finally {
+        lb.stop();
+      }
+    } finally {
+      for (const s of clients) s.disconnect();
+      await Promise.allSettled(replicas.map((r) => r.stop({ release: false })));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

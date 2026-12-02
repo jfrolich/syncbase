@@ -213,7 +213,8 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       flushThresholdEvents: 1_000_000,
     });
     await lazy.ensureInitialized();
-    expect(store.fullReadCount).toBe(0);
+    // Only the small root `manifest.json` was read — zero segments downloaded.
+    expect(store.fullReadCount).toBe(1);
     expect(store.rangeReadCount).toBe(0);
     expect(lazy.loadedRowCount).toBe(0);
 
@@ -222,7 +223,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     const res = await lazy.commitMultiUserBatch([patchBatch(three, "a")]);
     expect(res.events).toHaveLength(3);
     expect(res.rejected).toEqual([]);
-    expect(store.fullReadCount).toBe(0);
+    expect(store.fullReadCount).toBe(1);
     // Trailer + footer once per segment (for the Bloom filters), then one data block per row.
     expect(store.rangeReadCount).toBeLessThanOrEqual(2 * SEGMENTS + 2 * three.length);
     expect(store.rangeReadCount).toBeGreaterThanOrEqual(three.length);
@@ -245,7 +246,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     const thirty = Array.from({ length: 30 }, (_, i) => `i-${String(i % SEGMENTS).padStart(2, "0")}-${String(10 + i * 11).padStart(4, "0")}`);
     await lazy.commitMultiUserBatch([patchBatch(thirty, "c")]);
     expect(store.rangeReadCount - afterFirst).toBeLessThanOrEqual(thirty.length + 2);
-    expect(store.fullReadCount).toBe(0);
+    expect(store.fullReadCount).toBe(1);
     expect(lazy.loadedRowCount).toBe(33);
     // With footers cached, 30 rows cost 30 data blocks: a sliver of the workspace.
     expect(store.bytesRead - bytesAfterFirst).toBeLessThan(totalSegmentBytes / 20);
@@ -298,7 +299,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     store.resetStats();
     await wake();
     expect(store.rangeReadCount).toBe(0);
-    expect(store.fullReadCount).toBe(0);
+    expect(store.fullReadCount).toBe(1); // manifest.json only; zero segment reads
     expect(blockCache.hits).toBeGreaterThan(0);
   });
 

@@ -270,6 +270,22 @@ export class NodeLeaseCoordinator implements OwnerCoordinator {
     this._remote.delete(workspaceKey);
   }
 
+  /**
+   * Peek at whether `workspaceKey` currently has an owner without claiming it.
+   * Returns `"unowned"` only when `own.json` is absent or cleanly released
+   * (`nodeId === ""`), `"local"` when this node currently owns it, and
+   * `"remote"` otherwise (live remote owner, or a crashed node whose WAL still
+   * needs recovery before reads see its tail).
+   */
+  async peekOwnership(workspaceKey: string): Promise<"unowned" | "local" | "remote"> {
+    if (this._owned.has(workspaceKey)) return "local";
+    const cached = this._remote.get(workspaceKey);
+    if (cached && cached.until > this._now()) return "remote";
+    const current = await this.load<OwnershipRecord>(ownershipKey(this.prefixOf(workspaceKey)));
+    if (!current || current.record.nodeId === "") return "unowned";
+    return current.record.nodeId === this.nodeId ? "local" : "remote";
+  }
+
   async resolve(workspaceKey: string): Promise<OwnerResolution> {
     if (this._leaseEtag !== null && this._now() >= this._leaseExpiresAt) this.loseLease("expired");
     if (!this.hasValidLease) throw new NodeLeaseLostError();

@@ -27,7 +27,6 @@ import {
   type RowEviction,
   WorkspaceFanout,
   WorkspaceSequencer,
-  compactWorkspaceR2,
   createWasmSegmentCodec,
 } from "@syncbase/cf";
 import { initSyncbaseWasmSync } from "@syncbase/wasm";
@@ -203,17 +202,11 @@ export class RoomSequencerDO {
     await this.ctx.storage.setAlarm(Date.now() + MAINTENANCE_DELAY_MS);
   }
 
-  private async compact(id: RoomIdentity, rt: SequencerRuntime) {
+  private async compact(_id: RoomIdentity, rt: SequencerRuntime) {
     await rt.sequencer.flushL0ToR2();
     if (rt.sequencer.manifest.segments.length < 2) return null;
     this.counters.compactions++;
-    return compactWorkspaceR2({
-      workspaceId: workspaceId(id.app, id.room),
-      schema: rt.app.schema,
-      r2: this.env.SEGMENTS,
-      sequencer: rt.sequencer,
-      codec: rt.codec,
-    });
+    return rt.sequencer.compactLeveled({ force: true });
   }
 
   /**

@@ -8,7 +8,9 @@ import {
   type SqlStorageLike,
   WorkspaceSequencer,
   compactWorkspaceR2,
+  readResolvedManifest,
   resolveDefaultSegmentCodec,
+  wrapR2Bucket,
 } from "../src/index.ts";
 
 class SimulatedCrashError extends Error {
@@ -81,18 +83,20 @@ function createFaultySqlite(ctrl: CrashController): { sql: SqlStorageLike; rawDb
 
 function createFaultyR2(ctrl: CrashController): { r2: R2BucketLike; inner: MemoryR2Bucket } {
   const inner = new MemoryR2Bucket();
-  const r2: R2BucketLike = {
-    get: (key, opts) => inner.get(key, opts),
-    async put(key, value) {
+  const r2 = {
+    get: (key: string, opts?: Parameters<MemoryR2Bucket["get"]>[1]) => inner.get(key, opts),
+    head: (key: string) => inner.head(key),
+    list: (opts?: Parameters<MemoryR2Bucket["list"]>[0]) => inner.list(opts),
+    async put(key: string, value: Parameters<MemoryR2Bucket["put"]>[1], opts?: Parameters<MemoryR2Bucket["put"]>[2]) {
       ctrl.onWrite(`r2.put:${key}`);
-      return inner.put(key, value);
+      return inner.put(key, value, opts);
     },
-    async delete(key) {
-      ctrl.onWrite(`r2.delete:${key}`);
+    async delete(key: string | string[]) {
+      ctrl.onWrite(`r2.delete:${Array.isArray(key) ? key.join(",") : key}`);
       return inner.delete(key);
     },
   };
-  return { r2, inner };
+  return { r2: r2 as unknown as R2BucketLike, inner };
 }
 
 const schema: SchemaDescriptor = {
@@ -224,7 +228,10 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
         });
         acked.set("i4", { title: "Hot", deleted: false });
       } catch (err) {
-        if (!(err instanceof SimulatedCrashError)) {
+        if (
+          !(err instanceof SimulatedCrashError) &&
+          !(err instanceof Error && err.cause instanceof SimulatedCrashError)
+        ) {
           throw err;
         }
       }
@@ -249,12 +256,9 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
       }
 
       // Invariant 2: if R2 manifest.json exists, every segment it names exists in R2 and decodes cleanly!
-      const r2ManifestObj = await inner.get(recovered.manifestR2Key());
-      if (r2ManifestObj) {
-        const r2Manifest = JSON.parse(await r2ManifestObj.text()) as {
-          segments: Array<{ id: string }>;
-        };
-        for (const seg of r2Manifest.segments) {
+      const resolved = await readResolvedManifest(wrapR2Bucket(inner), recovered.r2Prefix());
+      if (resolved) {
+        for (const seg of resolved.segments.all) {
           const obj = await inner.get(recovered.segmentR2Key(seg.id));
           expect(obj).not.toBeNull();
           const decoded = codec.readRows(new Uint8Array(await obj!.arrayBuffer()));

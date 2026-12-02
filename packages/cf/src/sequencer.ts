@@ -85,9 +85,6 @@ import {
 
 export { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
 
-/** Layout of `manifest.json`: the legacy flat list, or the RFC 0002 v2 root swapped with `If-Match`. */
-export type ManifestFormat = "v1" | "v2";
-
 export type {
   BeforeWriteHook,
   CommitBatchEntry,
@@ -130,25 +127,16 @@ export interface WorkspaceSequencerOptions {
   r2?: R2BucketLike;
   /**
    * Conditional-write object store (`MemoryObjectStore`, `S3ObjectStore`,
-   * `wrapR2Bucket(env.BUCKET)`, ...). Needed for `manifestFormat: "v2"` and
-   * delta packs; when omitted there, `r2` is taken to be a Cloudflare R2
-   * binding and wrapped with `wrapR2Bucket`.
+   * `wrapR2Bucket(env.BUCKET)`, ...). When omitted, `r2` is wrapped with
+   * `wrapR2Bucket`.
    */
   objectStore?: ObjectStoreLike;
   /** `"plain"` (default) or `"hashed"` object key prefixes (`workspaceStoragePrefix`). */
   keyPrefixMode?: KeyPrefixMode;
   /**
-   * `"v1"` (default): `manifest.json` is the legacy flat manifest, written
-   * unconditionally. `"v2"`: `manifest.json` is the small `ManifestV2` root,
-   * swapped with `If-Match`, with compacted levels in `manifests/<id>.json`.
-   * A v1 workspace opened with `"v2"` is upgraded at its next consolidation.
-   */
-  manifestFormat?: ManifestFormat;
-  /**
    * Write an immutable delta pack (`packs/<lastSeq>-<firstSeq>.sbpack`) at
    * every consolidation, before the WAL is trimmed, and serve `readDelta`
-   * from packs for a client behind the hot WAL (default: on with
-   * `manifestFormat: "v2"`, off otherwise).
+   * from packs for a client behind the hot WAL (default: `true`).
    */
   deltaPacks?: boolean;
   /**
@@ -159,14 +147,12 @@ export interface WorkspaceSequencerOptions {
   catchUpFactor?: number;
   /**
    * Consolidate once the hot WAL holds about this many bytes, alongside
-   * `flushThresholdEvents` (default: 256 KB with `manifestFormat: "v2"`,
-   * off otherwise; 0 turns it off).
+   * `flushThresholdEvents` (default: 256 KB; 0 turns it off).
    */
   flushThresholdBytes?: number;
   /**
-   * `manifestFormat: "v2"` only: run leveled compaction after a
-   * consolidation leaves `l0FanIn` (default 8) or more `l0` segments.
-   * `true` uses the default options.
+   * Run leveled compaction after a consolidation leaves `l0FanIn` (default 8)
+   * or more `l0` segments. `true` uses the default options.
    */
   autoCompaction?: LeveledCompactionOptions | boolean;
   /** Cap of a segment's `syncGroups` list (default 64); above it the list is omitted. */
@@ -275,15 +261,14 @@ export class WorkspaceSequencer {
 
   private readonly _sql?: SqlStorageLike;
   private readonly _r2: R2BucketLike;
-  private readonly _objectStore?: ObjectStoreLike;
+  private readonly _objectStore: ObjectStoreLike;
   private readonly _keyPrefixMode: KeyPrefixMode;
-  private readonly _manifestFormat: ManifestFormat;
   private readonly _deltaPacks: boolean;
   private readonly _catchUpFactor: number;
   private readonly _flushThresholdBytes: number;
   private readonly _autoCompaction: LeveledCompactionOptions | null;
   private readonly _maxSyncGroupsPerSegment: number;
-  /** v2 only: the root last read from or written to `manifest.json`, and its etag (`null`: not created yet). */
+  /** Root last read from or written to `manifest.json`, and its etag (`null`: not created yet). */
   private _root: ParsedManifest | null = null;
   private _rootEtag: string | null = null;
   private readonly _levelsCache = new MemoryLevelsManifestCache();
@@ -381,32 +366,23 @@ export class WorkspaceSequencer {
     this._onFenced = options.onFenced;
     this._gate = new OutputGate({ speculativeRelay: this._speculativeRelay });
     this._sql = options.walStore ? undefined : options.sql;
-    this._manifestFormat = options.manifestFormat ?? "v1";
-    if (options.walStore && this._manifestFormat !== "v2") {
-      throw new Error("WorkspaceSequencer: `walStore` needs manifestFormat \"v2\"");
+    this._deltaPacks = options.deltaPacks ?? true;
+    const objectStore =
+      options.objectStore ?? (options.r2 ? wrapR2Bucket(options.r2) : undefined);
+    if (!objectStore) {
+      throw new Error("WorkspaceSequencer: pass `objectStore` or `r2`");
     }
-    this._deltaPacks = options.deltaPacks ?? this._manifestFormat === "v2";
-    const needsObjectStore = this._manifestFormat === "v2" || this._deltaPacks;
-    this._objectStore =
-      options.objectStore ?? (needsObjectStore && options.r2 ? wrapR2Bucket(options.r2) : undefined);
-    if (needsObjectStore && !this._objectStore) {
-      throw new Error("WorkspaceSequencer: manifestFormat \"v2\" and deltaPacks need `objectStore` or `r2`");
-    }
-    const r2 = options.r2 ?? (options.objectStore ? objectStoreAsR2Bucket(options.objectStore) : undefined);
-    if (!r2) throw new Error("WorkspaceSequencer: pass `r2` or `objectStore`");
+    this._objectStore = objectStore;
+    const r2 = options.r2 ?? objectStoreAsR2Bucket(objectStore);
     this._r2 = r2;
     this._keyPrefixMode = options.keyPrefixMode ?? "plain";
     this._catchUpFactor = options.catchUpFactor ?? 1.0;
-    this._flushThresholdBytes = Math.max(
-      0,
-      options.flushThresholdBytes ?? (this._manifestFormat === "v2" ? 256 * 1024 : 0),
-    );
-    this._autoCompaction =
-      this._manifestFormat === "v2" && options.autoCompaction
-        ? options.autoCompaction === true
-          ? {}
-          : options.autoCompaction
-        : null;
+    this._flushThresholdBytes = Math.max(0, options.flushThresholdBytes ?? 256 * 1024);
+    this._autoCompaction = options.autoCompaction
+      ? options.autoCompaction === true
+        ? {}
+        : options.autoCompaction
+      : null;
     this._maxSyncGroupsPerSegment =
       options.maxSyncGroupsPerSegment ?? DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT;
     this._explicitCodec = options.segmentCodec !== undefined;
@@ -633,8 +609,8 @@ export class WorkspaceSequencer {
       blockCache: this._blockCache,
       maxCachedRows: this._rowCacheSize,
       schemaVersion: this.schemaVersion,
-      // v2: a compaction outside this process may have replaced the segment list.
-      ...(this._manifestFormat === "v2" ? { onSegmentMissing: () => this.refreshManifest() } : {}),
+      // A compaction outside this process may have replaced the segment list.
+      onSegmentMissing: () => this.refreshManifest(),
       migrateRows: (rows, fromVersion) =>
         this.migrations.canMigrate(fromVersion, this.schemaVersion)
           ? this.migrations.migrateRows(rows, fromVersion, this.schemaVersion)
@@ -657,8 +633,8 @@ export class WorkspaceSequencer {
         this._manifest = JSON.parse(mRows[0].json) as WorkspaceManifest;
         this._nextSegmentNum = this._manifest.generation + this._manifest.segments.length + 1;
       }
-      // v2: the segment list comes from the object store, before anything reads it.
-      if (this._manifestFormat === "v2") await this.restoreRootFromStore(mRows[0] !== undefined);
+      // The segment list comes from the object store, before anything reads it.
+      await this.restoreRootFromStore(mRows[0] !== undefined);
 
       for (const d of this._walStore.readDedup()) {
         this._dedup.set(d.clientEventId, d.seq);
@@ -684,7 +660,7 @@ export class WorkspaceSequencer {
           headSeq: this._manifest.headSeq,
         });
       }
-    } else if (this._manifestFormat === "v2") {
+    } else {
       await this.restoreRootFromStore(false);
       if (this._extWal) {
         await this.recoverExternalWal(this._extWal);
@@ -835,12 +811,11 @@ export class WorkspaceSequencer {
   }
 
   /**
-   * v2: reload `manifest.json` (a conditional GET when a root is cached) and
+   * Reload `manifest.json` (a conditional GET when a root is cached) and
    * adopt its segment list. Call after a compaction that ran outside this
    * sequencer; consolidation and `RowSource` 404s do it on their own.
    */
   async refreshManifest(): Promise<void> {
-    if (this._manifestFormat !== "v2") return;
     await this.ensureInitialized();
     await this.withManifestLock(async () => {
       const store = this._manifestStore;
@@ -851,13 +826,9 @@ export class WorkspaceSequencer {
     });
   }
 
-  /** v2: the root manifest as last read or written (`null` in v1 mode). */
+  /** The root manifest as last read or written (`null` before initialization). */
   get manifestV2(): ManifestV2 | null {
     return this._root ? toManifestV2({ ...this._root, l0: [...this._root.l0] }) : null;
-  }
-
-  get manifestFormat(): ManifestFormat {
-    return this._manifestFormat;
   }
 
   /**
@@ -900,15 +871,12 @@ export class WorkspaceSequencer {
   }
 
   /**
-   * v2: run leveled compaction for this workspace now and adopt the result.
+   * Run leveled compaction for this workspace now and adopt the result.
    * `force` compacts `l0` even below `l0FanIn`.
    */
   async compactLeveled(
     options?: LeveledCompactionOptions & { force?: boolean },
   ): Promise<LeveledCompactionResult[]> {
-    if (this._manifestFormat !== "v2") {
-      throw new Error("compactLeveled needs manifestFormat \"v2\"");
-    }
     await this.ensureInitialized();
     const { force, ...rest } = options ?? {};
     const results = await compactLeveled({
@@ -1656,23 +1624,21 @@ export class WorkspaceSequencer {
           { httpMetadata: immutable, onlyIf: { absent: true } },
         );
       }
-      if (this._manifestFormat === "v2") {
-        await this.withManifestLock(() =>
-          this.swapRoot((current) =>
-            // Already there: the swap landed but its response was lost.
-            current.l0.some((s) => s.id === meta.id)
-              ? null
-              : {
-                  ...current,
-                  // A takeover raises the epoch in the swap that makes its recovered batches durable.
-                  epoch: Math.max(current.epoch, this._ownerEpoch),
-                  flushedSeq: Math.max(current.flushedSeq, flushUpToSeq),
-                  l0: [...current.l0, meta],
-                  schemaVersion: Math.max(current.schemaVersion, this.schemaVersion),
-                },
-          ),
-        );
-      }
+      await this.withManifestLock(() =>
+        this.swapRoot((current) =>
+          // Already there: the swap landed but its response was lost.
+          current.l0.some((s) => s.id === meta.id)
+            ? null
+            : {
+                ...current,
+                // A takeover raises the epoch in the swap that makes its recovered batches durable.
+                epoch: Math.max(current.epoch, this._ownerEpoch),
+                flushedSeq: Math.max(current.flushedSeq, flushUpToSeq),
+                l0: [...current.l0, meta],
+                schemaVersion: Math.max(current.schemaVersion, this.schemaVersion),
+              },
+        ),
+      );
     } catch (err) {
       // Restore dirty keys on a failed upload or swap so the next flush retries
       // them. An uploaded segment stays behind for the orphan sweeper.
@@ -1689,8 +1655,6 @@ export class WorkspaceSequencer {
       this._durableSeq = Math.max(this._durableSeq, this._manifest.flushedSeq);
     }
     this._manifest.schemaVersion = this.schemaVersion;
-    // v2: `swapRoot` already adopted the new segment list.
-    if (this._manifestFormat !== "v2") this._manifest.segments.push(meta);
     this._wal = this._wal.filter((e) => e.seq > flushUpToSeq);
     if (this._flushThresholdBytes > 0) this._walBytes = this.sumWalBytes();
 
@@ -1729,7 +1693,6 @@ export class WorkspaceSequencer {
       }
       this._rowSource.markFlushed(flushUpToSeq);
     }
-    if (this._manifestFormat !== "v2") await this.publishManifestToR2();
     this.evictColdRows();
 
     this._onMetric?.({
@@ -1773,70 +1736,48 @@ export class WorkspaceSequencer {
       );
     }
     const removeSet = new Set(params.removeIds);
-    if (this._manifestFormat === "v2") {
-      const store = this._objectStore!;
-      const prefix = this.r2Prefix();
-      const before = this._root?.levels ?? null;
-      await this.withManifestLock(() =>
-        this.swapRoot(async (current) => {
-          const resolved = await resolveAllSegments(store, prefix, current, { cache: this._levelsCache });
-          const levelSegments = [
-            ...resolved.levels.filter((s) => !removeSet.has(s.id)),
-            ...params.addSegments.filter((s) => s.level >= 1),
-          ].sort((a, b) => a.level - b.level);
-          const byLevel = new Map<number, SegmentMeta[]>();
-          for (const seg of levelSegments) byLevel.set(seg.level, [...(byLevel.get(seg.level) ?? []), seg]);
-          const flat = Array.from(byLevel.values()).flatMap((segs) => sortLevelSegments(segs));
-          return {
-            ...current,
-            l0: [
-              ...current.l0.filter((s) => !removeSet.has(s.id)),
-              ...params.addSegments.filter((s) => s.level < 1),
-            ],
-            levels: flat.length > 0 ? await writeLevelsManifest(store, prefix, flat) : null,
-            tombstoneWatermark: Math.max(current.tombstoneWatermark, params.tombstoneWatermark ?? 0),
-            schemaVersion: Math.max(current.schemaVersion, params.schemaVersion ?? 1),
-          };
-        }),
-      );
-      const after = new Set(
-        this._root?.levels
-          ? typeof this._root.levels === "string"
-            ? [this._root.levels]
-            : Object.values(this._root.levels)
-          : [],
-      );
-      const stale = (before ? (typeof before === "string" ? [before] : Object.values(before)) : []).filter(
-        (k) => !after.has(k),
-      );
-      if (stale.length > 0) await store.delete(stale);
-      if (params.schemaVersion !== undefined) {
-        this._manifest.schemaVersion = Math.max(this._manifest.schemaVersion ?? 1, params.schemaVersion);
-      }
-      this._manifest.generation += 1;
-      this._rowSource?.invalidate();
-      this.persistManifestToSql();
-      return this.manifest;
-    }
-    this._manifest.segments = this._manifest.segments.filter((s) => !removeSet.has(s.id));
-    this._manifest.segments.push(...params.addSegments);
-    if (params.tombstoneWatermark !== undefined) {
-      this._manifest.tombstoneWatermark = Math.max(
-        this._manifest.tombstoneWatermark,
-        params.tombstoneWatermark,
-      );
-    }
+    const store = this._objectStore;
+    const prefix = this.r2Prefix();
+    const before = this._root?.levels ?? null;
+    await this.withManifestLock(() =>
+      this.swapRoot(async (current) => {
+        const resolved = await resolveAllSegments(store, prefix, current, { cache: this._levelsCache });
+        const levelSegments = [
+          ...resolved.levels.filter((s) => !removeSet.has(s.id)),
+          ...params.addSegments.filter((s) => s.level >= 1),
+        ].sort((a, b) => a.level - b.level);
+        const byLevel = new Map<number, SegmentMeta[]>();
+        for (const seg of levelSegments) byLevel.set(seg.level, [...(byLevel.get(seg.level) ?? []), seg]);
+        const flat = Array.from(byLevel.values()).flatMap((segs) => sortLevelSegments(segs));
+        return {
+          ...current,
+          l0: [
+            ...current.l0.filter((s) => !removeSet.has(s.id)),
+            ...params.addSegments.filter((s) => s.level < 1),
+          ],
+          levels: flat.length > 0 ? await writeLevelsManifest(store, prefix, flat) : null,
+          tombstoneWatermark: Math.max(current.tombstoneWatermark, params.tombstoneWatermark ?? 0),
+          schemaVersion: Math.max(current.schemaVersion, params.schemaVersion ?? 1),
+        };
+      }),
+    );
+    const after = new Set(
+      this._root?.levels
+        ? typeof this._root.levels === "string"
+          ? [this._root.levels]
+          : Object.values(this._root.levels)
+        : [],
+    );
+    const stale = (before ? (typeof before === "string" ? [before] : Object.values(before)) : []).filter(
+      (k) => !after.has(k),
+    );
+    if (stale.length > 0) await store.delete(stale);
     if (params.schemaVersion !== undefined) {
-      this._manifest.schemaVersion = Math.max(
-        this._manifest.schemaVersion ?? 1,
-        params.schemaVersion,
-      );
+      this._manifest.schemaVersion = Math.max(this._manifest.schemaVersion ?? 1, params.schemaVersion);
     }
     this._manifest.generation += 1;
     this._rowSource?.invalidate();
-
     this.persistManifestToSql();
-    await this.publishManifestToR2();
     return this.manifest;
   }
 
@@ -1992,24 +1933,15 @@ export class WorkspaceSequencer {
 
   private persistManifestToSql(): void {
     if (!this._sql) return;
-    // v2: the object store holds the segment list, so SQLite keeps only the
+    // The object store holds the segment list, so SQLite keeps only the
     // counters (and the list of a legacy workspace until its first v2 swap).
     const persisted =
-      this._manifestFormat === "v2" && this._root && !this._root.legacy
+      this._root && !this._root.legacy
         ? { ...this._manifest, segments: [] }
         : this._manifest;
     this._sql.exec(
       "INSERT OR REPLACE INTO sb_manifest (id, json) VALUES (1, ?)",
       JSON.stringify(persisted),
     );
-  }
-
-  private async publishManifestToR2(): Promise<void> {
-    await this._r2.put(this.manifestR2Key(), JSON.stringify(this._manifest), {
-      httpMetadata: {
-        contentType: "application/json",
-        cacheControl: "no-cache",
-      },
-    });
   }
 }

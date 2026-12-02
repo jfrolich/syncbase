@@ -61,6 +61,7 @@ import {
   type NodeLeaseLostReason,
   type NodeLeaseRecord,
   NodeWalBundler,
+  ObjectManifestStore,
   ObjectEpochWalStore,
   type ObjectStoreLike,
   type OwnershipRecord,
@@ -243,7 +244,6 @@ export interface ClusterServerOptions {
   /** `walMode: "follower"`: flush window of the cross-workspace bundle upload (default 100 ms; `null`: only on demand). */
   bundleFlushIntervalMs?: number | null;
 
-  manifestFormat?: "v2";
   blockCache?: SegmentBlockCache;
   autoCompaction?: LeveledCompactionOptions | boolean;
   keyPrefixMode?: KeyPrefixMode;
@@ -328,6 +328,26 @@ const RETRYABLE_FORWARD_STATUS = new Set([409, 502, 503, 508]);
 // Server
 // -----------------------------------------------------------------------------
 
+const COLD_READ_GET_PATHS = new Set([
+  "/sync/bootstrap",
+  "/sync/partial",
+  "/sync/query",
+  "/sync/delta",
+]);
+const COLD_READ_POST_PATHS = new Set([
+  "/sync/partial-batch",
+  "/sync/query",
+  "/sync/aggregate",
+  "/sync/explain",
+]);
+
+function isColdReadRequest(method: string, pathname: string): boolean {
+  return (
+    (method === "GET" && COLD_READ_GET_PATHS.has(pathname)) ||
+    (method === "POST" && COLD_READ_POST_PATHS.has(pathname))
+  );
+}
+
 /**
  * One replica of a multi-node Syncbase cluster. Start N of them against the
  * same object store, behind any load balancer.
@@ -351,6 +371,52 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const nodeId = `${options.nodeName ?? "node"}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   const workspaces = new Map<string, LocalWorkspace>();
   const authByRequest = new WeakMap<Request, AuthenticatedUser>();
+
+  // Stateless reader used when a read-only HTTP request hits a replica for an
+  // unowned/evicted workspace (no active owner, no hot WAL): serves straight
+  // from object-store segments and delta packs without claiming `own.json`.
+  const coldReadWorker = createSyncbaseWorker<undefined>({
+    schema,
+    authenticate: async (request) => authByRequest.get(request) ?? null,
+    getR2: () => r2,
+    getObjectStore: () => store,
+    getSequencer: (_env, wsId) => {
+      const wsKey = workspaceStoragePrefix(wsId, undefined, keyPrefixMode);
+      return {
+        commitBatch: () => {
+          throw new Error("cold read worker does not accept writes");
+        },
+        readHotRows: () => [],
+        readDelta: async (afterSeq) => {
+          const loaded = await new ObjectManifestStore(store, wsKey).load();
+          const flushedSeq = loaded?.manifest.flushedSeq ?? 0;
+          if (afterSeq >= flushedSeq) {
+            return {
+              events: [],
+              rejected: [],
+              headSeq: flushedSeq,
+              rebootstrapRequired: false,
+              hasMore: false,
+            };
+          }
+          return {
+            events: [],
+            rejected: [],
+            headSeq: flushedSeq,
+            rebootstrapRequired: true,
+            hasMore: false,
+          };
+        },
+      };
+    },
+    upgradeToFanout: async () => new Response("Upgrade handled by the cluster server", { status: 400 }),
+    segmentCodec: codec,
+    keyPrefixMode,
+    catchUpFactor: options.catchUpFactor,
+    schemaVersion: options.schemaVersion,
+    minClientSchemaVersion: options.minClientSchemaVersion,
+    migrations: options.migrations,
+  });
   /** Node ids proven dead. Ids are never reused, so this only grows by one per crashed process. */
   const deadNodes = new Set<string>();
   const knownNodeUrls = new Map<string, string>();
@@ -715,7 +781,6 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         objectStore: store,
         r2,
         keyPrefixMode,
-        manifestFormat: options.manifestFormat ?? "v2",
         blockCache: options.blockCache,
         autoCompaction: options.autoCompaction,
         segmentCodec: codec,
@@ -1134,6 +1199,21 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     // Kept for a retry: a forward consumes the body.
     const body = req.method === "GET" || req.method === "HEAD" ? null : await req.arrayBuffer();
     const rebuild = () => new Request(req.url, { method: req.method, headers: req.headers, ...(body ? { body } : {}) });
+
+    // Serve read-only HTTP endpoints directly from immutable segments & packs
+    // when no replica currently owns the workspace (cleanly released or new),
+    // avoiding an ownership CAS, sequencer wake, and cross-node forward.
+    if (!forwarded && isColdReadRequest(req.method, pathname)) {
+      const localExisting = workspaces.get(workspaceKey);
+      if (!localExisting?.owned && !localExisting?.activating && !localExisting?.releasing) {
+        const ownership = await coordinator.peekOwnership(workspaceKey);
+        if (ownership === "unowned") {
+          const request = rebuild();
+          authByRequest.set(request, auth);
+          return withCors(await coldReadWorker.fetch(request, undefined));
+        }
+      }
+    }
 
     let last: Response | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {

@@ -244,7 +244,7 @@ describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments
   test("query: index fusion, range, prefix, BM25, OrderFirst vs TopK, keyset pages, SBW1, hot shadowing", async () => {
     const { worker, r2 } = await seedWorkspace();
     const manifest = JSON.parse(await (await r2.get(`workspaces/${WS}/manifest.json`))!.text());
-    expect(manifest.segments.length).toBe(2);
+    expect(manifest.l0.length).toBe(2);
 
     // Hot patch shadows the flushed R2 row, hot delete removes it, hot puts are visible.
     const byId = await query(worker, {
@@ -573,7 +573,7 @@ describe("row-level authorization (SyncFilter) is enforced inside the Rust engin
     await commit([{ op: "patch", model: "Issue", id: id(2), fields: { teamId: "design" }, syncGroups: ["team:design"] }]);
     await seq.flushL0ToR2(); // design-only segment that moves iss-002 out of team:eng
     const manifest = JSON.parse(await (await r2.get(`workspaces/${WS}/manifest.json`))!.text());
-    expect(manifest.segments.map((s: { syncGroups: string[] }) => s.syncGroups)).toEqual([
+    expect(manifest.l0.map((s: { syncGroups: string[] }) => s.syncGroups)).toEqual([
       ["team:design"],
       ["team:eng"],
       ["team:design"],
@@ -601,7 +601,7 @@ describe("row-level authorization (SyncFilter) is enforced inside the Rust engin
     await seq.flushL0ToR2();
     const manifest = JSON.parse(await (await r2.get(`workspaces/${WS}/manifest.json`))!.text());
     const blobs = await Promise.all(
-      manifest.segments.map(async (s: { id: string }) =>
+      manifest.l0.map(async (s: { id: string }) =>
         new Uint8Array(await (await r2.get(`workspaces/${WS}/segments/${s.id}.sbseg`))!.arrayBuffer()),
       ),
     );
@@ -768,7 +768,7 @@ describe("on-read migration, HTTP 426, and HTTP 400", () => {
     });
     await seqV1.flushL0ToR2();
     const manifest = JSON.parse(await (await r2.get(`workspaces/${WS}/manifest.json`))!.text());
-    expect(manifest.segments.every((s: { schemaVersion?: number }) => (s.schemaVersion ?? 1) === 1)).toBe(true);
+    expect(manifest.l0.every((s: { schemaVersion?: number }) => (s.schemaVersion ?? 1) === 1)).toBe(true);
 
     const worker = createSyncbaseWorker({
       schema: schemaV2,

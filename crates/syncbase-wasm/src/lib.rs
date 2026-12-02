@@ -12,6 +12,7 @@ use syncbase_core::{
     SegmentBuilder, SegmentReader, SegmentSnapshot, ServerBatch, SyncFilter, SyncbaseEngine,
     SEGMENT_VERSION,
 };
+use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -790,6 +791,15 @@ pub fn decode_segment_footer_bytes(
     let footer =
         SegmentReader::decode_footer_checked(footer_bytes, expected_crc32).map_err(to_js_err)?;
     serde_json::to_string(&footer).map_err(to_js_err)
+}
+
+/// Stateless range-read helper: probe a segment footer's key Bloom filter
+/// (`lanes`, `seed`) for `(model, id)`. Returns `false` when the segment
+/// definitely does not contain the key.
+#[wasm_bindgen(js_name = bloomMayContainKey)]
+pub fn bloom_may_contain_key(lanes: &[u32], seed: u64, model: &str, id: &str) -> bool {
+    let key = RowKey::new(model, id);
+    KeyBloomFilter::probe_lanes(lanes, seed, &key)
 }
 
 /// Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
