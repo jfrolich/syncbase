@@ -5,9 +5,13 @@ One Cloudflare Worker that serves the three example apps at <https://examples.sy
 
 ## Layout
 
-- Every visit to `/<app>/` redirects to a fresh room, `/<app>/r/<room>/`. A room is one workspace:
-  one `RoomSequencerDO`, one `RoomFanoutDO` and a prefix in the R2 bucket. Share the URL to
-  collaborate; add `?user=bob` to act as someone else.
+- `/<app>/` redirects to a room, `/<app>/r/<room>/`. A room is one workspace: one
+  `RoomSequencerDO`, one `RoomFanoutDO` and a prefix in the R2 bucket. Add `?user=bob` to act as
+  someone else.
+- Linear has one shared workspace (`sharedRoom` in `src/apps.ts`): everyone lands in the room
+  `<Monday of this week>-shared`, so it starts over every Monday. The other apps give each
+  visitor a room of their own and return them to it by cookie. `?new` always opens a fresh
+  private room.
 - A room is seeded on first use and deleted after 7 days. The room id carries its creation day,
   so the Worker rejects expired ids without waking a Durable Object.
 - The orchestrator's agent is scripted (`src/agent.ts`). The real drivers spawn local CLIs, which a

@@ -34,6 +34,7 @@ import {
   roomIdentity,
   roomState,
   sanitizeUser,
+  sharedRoomId,
   workspaceId,
 } from "./rooms.ts";
 
@@ -233,13 +234,14 @@ export default {
       return serveAsset(env, request, "/favicon.svg", { "cache-control": "public, max-age=86400" });
     }
     if (route.kind === "app" && isRead) {
-      // A returning visitor goes back to their room (and its local replica); `?new` starts a fresh one.
+      // `?new` starts a fresh private room. Otherwise an app with one shared workspace opens that,
+      // and the others return a visitor to their own room (and its local replica).
       const params = new URLSearchParams(url.search);
       const wantsNew = params.has("new");
       params.delete("new");
       const search = params.size > 0 ? `?${params}` : "";
-      const last = wantsNew ? null : lastRoom(request, route.app);
-      return redirect(`/${route.app}/r/${last ?? newRoomId()}/${search}`);
+      const usual = APPS[route.app].sharedRoom ? sharedRoomId() : lastRoom(request, route.app);
+      return redirect(`/${route.app}/r/${(wantsNew ? null : usual) ?? newRoomId()}/${search}`);
     }
     if (route.kind === "room") {
       const isApi = route.rest.startsWith("/sync/") || route.rest.startsWith("/api/");
@@ -262,7 +264,8 @@ export default {
       return serveAsset(env, request, `/${route.app}/app.html`, {
         "cache-control": "no-cache",
         "x-robots-tag": "noindex",
-        "set-cookie": roomCookie(url, route.app, route.room),
+        // Nothing to remember when everyone shares one workspace.
+        ...(APPS[route.app].sharedRoom ? {} : { "set-cookie": roomCookie(url, route.app, route.room) }),
       });
     }
     return new Response(`Not Found. Examples: ${APP_SLUGS.map((s) => `/${s}/`).join(", ")}`, { status: 404 });

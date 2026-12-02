@@ -20,6 +20,11 @@ export interface ExampleApp {
   commands: CommandDefinition<any>[];
   /** Models sent with the bootstrap; all others load per indexed slice. */
   instantModels: ReadonlySet<string>;
+  /**
+   * One workspace for everyone: `/<app>/` opens the week's shared room instead of a room per
+   * visitor. `?new` still opens a private one.
+   */
+  sharedRoom?: boolean;
   defaultUser: string;
   /** Demo authorization: the sync groups a `?user=` name may read and write. */
   groupsFor(userId: string): string[];
@@ -52,6 +57,7 @@ export const APPS: Record<AppSlug, ExampleApp> = {
   }),
   linear: defineApp("linear", LINEAR_MODELS, {
     commands: LINEAR_COMMANDS,
+    sharedRoom: true,
     defaultUser: "jaap",
     groupsFor: () => LINEAR_SEED_GROUPS,
     seedGroups: LINEAR_SEED_GROUPS,

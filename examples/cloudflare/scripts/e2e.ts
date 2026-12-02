@@ -47,8 +47,9 @@ async function until(what: string, fn: () => boolean | Promise<boolean>, timeout
   return false;
 }
 
+/** A private room for this run (`?new`), also for apps whose plain address opens the shared workspace. */
 async function newRoom(app: string): Promise<string> {
-  const res = await fetch(`${BASE}/${app}/`, { redirect: "manual" });
+  const res = await fetch(`${BASE}/${app}/?new`, { redirect: "manual" });
   const loc = res.headers.get("location") ?? "";
   if (res.status !== 302 || !loc) throw new Error(`no room redirect for ${app}: ${res.status}`);
   return new URL(loc, BASE).pathname.replace(/\/$/, ""); // "/issues/r/<room>"
@@ -365,18 +366,28 @@ async function routingSuite() {
   check("future-dated room is rejected", (await fetch(`${BASE}/issues/r/20991231-abcdefgh/`)).status === 404);
   check("unknown app is a 404", (await fetch(`${BASE}/nope/`)).status === 404);
   // A returning browser goes back to its room; `?new` starts a fresh one.
-  const room = await newRoom("linear");
+  const room = await newRoom("issues");
   const page = await fetch(`${BASE}${room}/`);
   const cookie = (page.headers.get("set-cookie") ?? "").split(";")[0]!;
   await page.arrayBuffer();
-  check("opening a room remembers it in a cookie", cookie === `sb_room_linear=${room.split("/").pop()}`, cookie);
-  const back = await fetch(`${BASE}/linear/`, { redirect: "manual", headers: { cookie } });
+  check("opening a room remembers it in a cookie", cookie === `sb_room_issues=${room.split("/").pop()}`, cookie);
+  const back = await fetch(`${BASE}/issues/`, { redirect: "manual", headers: { cookie } });
   check("the next visit returns to the same room", back.headers.get("location") === `${room}/`, back.headers.get("location"));
-  const fresh = await fetch(`${BASE}/linear/?new&user=elena`, { redirect: "manual", headers: { cookie } });
+  const fresh = await fetch(`${BASE}/issues/?new&user=elena`, { redirect: "manual", headers: { cookie } });
   const freshLoc = fresh.headers.get("location") ?? "";
-  check("?new starts a fresh room and keeps other parameters", freshLoc !== `${room}/?user=elena` && /^\/linear\/r\/[a-z0-9-]+\/\?user=elena$/.test(freshLoc), freshLoc);
-  const stale = await fetch(`${BASE}/linear/`, { redirect: "manual", headers: { cookie: "sb_room_linear=20260101-abcdefgh" } });
+  check("?new starts a fresh room and keeps other parameters", freshLoc !== `${room}/?user=elena` && /^\/issues\/r\/[a-z0-9-]+\/\?user=elena$/.test(freshLoc), freshLoc);
+  const stale = await fetch(`${BASE}/issues/`, { redirect: "manual", headers: { cookie: "sb_room_issues=20260101-abcdefgh" } });
   check("an expired remembered room is replaced", !(stale.headers.get("location") ?? "").includes("20260101-abcdefgh"));
+
+  // Linear has one workspace for everyone: two browsers that never met land in the same room.
+  const first = (await fetch(`${BASE}/linear/`, { redirect: "manual" })).headers.get("location") ?? "";
+  const second = (await fetch(`${BASE}/linear/?user=elena`, { redirect: "manual", headers: { cookie: `sb_room_linear=${room.split("/").pop()}` } })).headers.get("location") ?? "";
+  check("every visitor opens the same shared workspace", /^\/linear\/r\/\d{8}-shared\/$/.test(first) && second === `${first}?user=elena`, [first, second]);
+  const shared = await fetch(`${BASE}${first}`);
+  await shared.arrayBuffer();
+  check("the shared workspace serves the app and sets no room cookie", shared.status === 200 && shared.headers.get("set-cookie") === null, shared.status);
+  const mine = (await fetch(`${BASE}/linear/?new`, { redirect: "manual" })).headers.get("location") ?? "";
+  check("?new still opens a private room there", /^\/linear\/r\/\d{8}-[a-z0-9]{10}\/$/.test(mine), mine);
 }
 
 /** Needs `wrangler dev --var TEST_HOOKS:1`: expires a room on demand and checks that nothing is left. */

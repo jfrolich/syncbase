@@ -1,5 +1,6 @@
 /**
- * Demo rooms: every visitor gets an isolated workspace that expires on its own.
+ * Demo rooms: a workspace that expires on its own. An app either gives every visitor a room
+ * of their own, or puts everyone in one shared room per week (`ExampleApp.sharedRoom`).
  *
  * A room id carries its creation day (`20261201-k3f9x2ab`), so the stateless
  * Worker can reject expired or malformed rooms without waking a Durable Object.
@@ -22,6 +23,25 @@ export function newRoomId(now = Date.now(), random = crypto.getRandomValues(new 
   let suffix = "";
   for (const byte of random) suffix += (byte % 36).toString(36);
   return `${day}-${suffix}`;
+}
+
+const SHARED_SUFFIX = "shared";
+
+/**
+ * The room everyone lands in for an app with one shared workspace. Its day is the Monday of the
+ * current UTC week, so the workspace starts over every Monday and the previous one expires like
+ * any other room.
+ */
+export function sharedRoomId(now = Date.now()): string {
+  const d = new Date(now);
+  const sinceMonday = (d.getUTCDay() + 6) % 7;
+  const monday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - sinceMonday));
+  const day = `${monday.getUTCFullYear()}${String(monday.getUTCMonth() + 1).padStart(2, "0")}${String(monday.getUTCDate()).padStart(2, "0")}`;
+  return `${day}-${SHARED_SUFFIX}`;
+}
+
+export function isSharedRoom(room: string): boolean {
+  return room.endsWith(`-${SHARED_SUFFIX}`);
 }
 
 /** UTC midnight of the day the room was created, or `null` for a malformed id. */
@@ -61,7 +81,7 @@ export type Route =
 
 /**
  * `/`                         -> landing
- * `/issues`, `/issues/`       -> app (redirects to a fresh room)
+ * `/issues`, `/issues/`       -> app (redirects to a room)
  * `/issues/r/<room>/<rest>`   -> room (`rest` is "" or starts with "/")
  */
 export function parseRoute(pathname: string): Route {

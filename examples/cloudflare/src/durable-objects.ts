@@ -35,11 +35,13 @@ import { initSyncbaseWasmSync } from "@syncbase/wasm";
 import wasmModule from "../../../packages/wasm/pkg/syncbase_wasm_bg.wasm";
 import { APPS, type ExampleApp } from "./apps.ts";
 import type { DurableObjectStateFull, DurableObjectStubLike, Env } from "./cf-types.ts";
-import { type AppSlug, parseRoomIdentity, roomExpiresAt, roomIdentity, workspaceId } from "./rooms.ts";
+import { type AppSlug, isSharedRoom, parseRoomIdentity, roomExpiresAt, roomIdentity, workspaceId } from "./rooms.ts";
 
 export const ROOM_HEADER = "x-sb-room";
 /** A room stops accepting writes after this many events, so an abandoned script cannot grow it forever. */
 export const MAX_ROOM_EVENTS = 20_000;
+/** A shared workspace takes a week of everyone's edits (typing is many small events). */
+export const MAX_SHARED_ROOM_EVENTS = 500_000;
 const FLUSH_THRESHOLD_EVENTS = 50;
 /**
  * Compact as soon as a flush adds a second segment. Posting lists skip tombstones, so until a
@@ -159,8 +161,8 @@ export class RoomSequencerDO {
       rateLimitPerSec: 120,
       maxMutationsPerBatch: 200,
       beforeWrite: () =>
-        sequencer.manifest.headSeq >= MAX_ROOM_EVENTS
-          ? { ok: false, reason: "This demo room is full. Open the example again for a fresh one." }
+        sequencer.manifest.headSeq >= (isSharedRoom(id.room) ? MAX_SHARED_ROOM_EVENTS : MAX_ROOM_EVENTS)
+          ? { ok: false, reason: "This demo room is full. Add ?new to the example's address for a fresh one." }
           : { ok: true },
       fanoutTargets: [
         {
