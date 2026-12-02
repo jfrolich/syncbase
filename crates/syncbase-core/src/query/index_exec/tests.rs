@@ -246,6 +246,7 @@ enum WStep {
     Evict(Vec<String>),
     Purge(Vec<String>),
     Reopen,
+    Checkpoint,
 }
 
 fn arb_seed() -> impl Strategy<Value = Vec<(String, Fields, Vec<String>)>> {
@@ -265,6 +266,7 @@ fn arb_wstep() -> impl Strategy<Value = WStep> {
         1 => prop::collection::vec(arb_id(), 1..3).prop_map(WStep::Evict),
         1 => arb_groups().prop_map(WStep::Purge),
         1 => Just(WStep::Reopen),
+        1 => Just(WStep::Checkpoint),
     ]
 }
 
@@ -400,6 +402,7 @@ impl World {
                 let allowed: BTreeSet<String> = groups.iter().cloned().collect();
                 self.e().purge_unauthorized_rows(&allowed).unwrap();
             }
+            WStep::Checkpoint => self.e().checkpoint_memtable().unwrap(),
             WStep::Reopen => {
                 let (objects, wal) = self.engine.take().unwrap().into_stores();
                 let mut engine =

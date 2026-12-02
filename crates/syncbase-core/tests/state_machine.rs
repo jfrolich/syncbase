@@ -495,6 +495,9 @@ enum Action {
     /// `reset_confirmed_state` on both engines: every confirmed row and the
     /// index are dropped, `head_seq` returns to 0.
     Reset,
+    /// `checkpoint_memtable` on the engine: the replay log (hydrations,
+    /// evictions, WAL) becomes one memtable checkpoint; reads do not change.
+    Checkpoint,
 }
 
 fn arb_key() -> impl Strategy<Value = RowKey> {
@@ -571,6 +574,7 @@ fn arb_action() -> impl Strategy<Value = Action> {
         1 => Just(Action::Reopen),
         1 => (prop::collection::vec(arb_key(), 1..4), any::<bool>()).prop_map(|(k, i)| Action::Reload(k, i)),
         1 => Just(Action::Reset),
+        1 => Just(Action::Checkpoint),
     ]
 }
 
@@ -872,6 +876,12 @@ impl Harness {
                     self.diff.hydrate_rows(&rows, None).unwrap();
                 }
             }
+            Action::Checkpoint => {
+                let before = engine_reads(&self.engine);
+                self.engine.checkpoint_memtable().unwrap();
+                prop_assert_eq!(engine_reads(&self.engine), before, "checkpoint changed reads");
+                prop_assert!(syncbase_core::WalStore::read_from(self.engine.wal(), 0).unwrap().iter().all(|e| e.seq > self.engine.head_seq()));
+            }
             Action::Reset => {
                 self.engine.reset_confirmed_state().unwrap();
                 self.diff.reset_confirmed_state().unwrap();
@@ -1087,6 +1097,32 @@ fn regression_reopen_after_hydration_keeps_hydrated_rows() {
         Action::Hydrate(vec![(RowKey::new("Note", "a"), vec![], vec![])], 0),
         Action::Reopen,
         Action::Hydrate(vec![(RowKey::new("Todo", "a"), vec![], vec![])], 0),
+    ] {
+        h.step(&step).unwrap();
+    }
+}
+
+/// Hydrated rows live in the memtable until a flush: a reopen between the
+/// hydration and the flush, with WAL events and an eviction in between and a
+/// checkpoint, must rebuild the same memtable and index the same rows.
+#[test]
+fn reopen_between_hydration_and_flush_keeps_rows_and_index() {
+    let mut h = Harness::new();
+    let (a, b, c) = (RowKey::new("Todo", "a"), RowKey::new("Todo", "b"), RowKey::new("Note", "c"));
+    let title = |s: &str| vec![("title".to_string(), Value::String(s.into()))];
+    for step in [
+        Action::Op(OpSpec::Put { key: c.clone(), fields: title("x"), groups: vec![] }),
+        Action::Flush,
+        Action::Hydrate(vec![(a.clone(), title("hydrated a"), vec![]), (b.clone(), title("hydrated b"), vec![])], 1),
+        Action::Op(OpSpec::Put { key: a.clone(), fields: title("wal a"), groups: vec![] }),
+        Action::Evict(vec![b.clone()]),
+        Action::Reopen,
+        Action::Reload(vec![a.clone(), c.clone()], false),
+        Action::Checkpoint,
+        Action::Hydrate(vec![(b, title("again"), vec![])], 0),
+        Action::Reopen,
+        Action::Flush,
+        Action::Reopen,
     ] {
         h.step(&step).unwrap();
     }

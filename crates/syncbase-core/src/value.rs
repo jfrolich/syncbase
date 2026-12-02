@@ -452,6 +452,40 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Rows frame: a `u32` count, then each row's key and state in the row
+/// codec of segment data blocks ([`RowKey::encode`], [`RowState::encode`]),
+/// without compression. The binary form of rows at the WASM boundary and in
+/// the engine's replay objects; `packages/client/src/row-codec.ts` is the
+/// TypeScript twin.
+pub fn encode_rows<'r>(rows: impl ExactSizeIterator<Item = (&'r RowKey, &'r RowState)>) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.write_u32(rows.len() as u32);
+    for (k, r) in rows {
+        k.encode(&mut w);
+        r.encode(&mut w);
+    }
+    w.into_bytes()
+}
+
+/// Decode a rows frame written by [`encode_rows`].
+pub fn decode_rows(bytes: &[u8]) -> Result<Vec<(RowKey, RowState)>> {
+    let mut r = BinReader::new(bytes);
+    // Each row is at least two empty key strings plus a row header.
+    let (n, cap) = r.read_count(8 + 30, "rows frame")?;
+    let mut out = Vec::with_capacity(cap);
+    for _ in 0..n {
+        out.push((RowKey::decode(&mut r)?, RowState::decode(&mut r)?));
+    }
+    Ok(out)
+}
+
+/// One row state in the row codec ([`RowState::encode`]).
+pub fn encode_row(row: &RowState) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    row.encode(&mut w);
+    w.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

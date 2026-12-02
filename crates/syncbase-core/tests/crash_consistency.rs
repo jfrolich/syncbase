@@ -6,8 +6,9 @@
 //! their persistent state with the reopened engine).
 //!
 //! A scripted workload covers `commit_authoritative`, `apply_server_batch`,
-//! `hydrate_rows`, `flush_l0`, `import_segment`, `compact_all`,
-//! `compact_all_with_migrations`, `evict_rows`, and `purge_unauthorized_rows`.
+//! `hydrate_rows`, `checkpoint_memtable`, `flush_l0`, `import_segment`,
+//! `compact_all`, `compact_all_with_migrations`, `evict_rows`, and
+//! `purge_unauthorized_rows`.
 //! For every crash point `k`, the reopened engine must hold exactly the state
 //! before or after the interrupted step (no acknowledged step lost, no torn
 //! state, `head_seq` never ahead of what is on disk), every manifest segment
@@ -217,6 +218,7 @@ enum Step {
     CommitLast,
     /// A put that changes indexed fields of `t<n % 3>` (a new document id).
     CommitText(u8),
+    Checkpoint,
 }
 
 const SCRIPT: &[Step] = &[
@@ -226,6 +228,7 @@ const SCRIPT: &[Step] = &[
     Step::Flush,
     Step::Hydrate,
     Step::CommitDelete,
+    Step::Checkpoint,
     Step::Import,
     Step::Flush,
     Step::Compact,
@@ -233,6 +236,8 @@ const SCRIPT: &[Step] = &[
     Step::Migrate,
     Step::CommitPatch,
     Step::Flush,
+    // Hydrated again: the eviction removes h1 from the memtable and a segment.
+    Step::Hydrate,
     Step::Evict,
     Step::CommitHr,
     Step::Purge,
@@ -323,6 +328,7 @@ fn run(e: &mut Engine, step: Step) -> Result<()> {
             let allowed: BTreeSet<String> = ["g:eng".to_string()].into();
             e.purge_unauthorized_rows(&allowed).map(drop)
         }
+        Step::Checkpoint => e.checkpoint_memtable(),
         Step::CommitLast => e.commit_authoritative(None, put("t4", "last", "g:eng")).map(drop),
         Step::CommitText(n) => e
             .commit_authoritative(None, put(&format!("t{}", n % 3), &format!("text {n} text"), "g:eng"))

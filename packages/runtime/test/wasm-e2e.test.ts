@@ -5,6 +5,7 @@ import {
   SyncedStore,
   WasmLocalEngine,
   buildSchemaDescriptor,
+  decodeRow,
   field,
   model,
   subscriptionHash,
@@ -227,9 +228,8 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
 
     const getRes = await host.handle({ id: 3, type: "get", model: "Issue", rowId: "w-1" });
     expect(getRes.ok).toBe(true);
-    expect((getRes as { ok: true; result: any }).result.fields.title.value.data.v).toBe(
-      "Stored in Worker",
-    );
+    const row = decodeRow((getRes as { ok: true; result: Uint8Array }).result);
+    expect(row.fields.title).toEqual({ seq: 1, kind: "scalar", value: "Stored in Worker" });
   });
 
   test("Rust WASM overlay sits as top LSM layer: posting indexes, sync groups, range scans & named forks", async () => {

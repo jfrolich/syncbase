@@ -1,0 +1,351 @@
+/**
+ * The engine's row codec in TypeScript: the binary form of rows at the WASM
+ * boundary (`crates/syncbase-core/src/value.rs`, `RowKey::encode`,
+ * `RowState::encode`, `encode_rows`). Little-endian; strings and byte
+ * strings are a `u32` length then the bytes.
+ *
+ * Frames:
+ * - row: one `RowState`.
+ * - rows: a `u32` count, then per row its `RowKey` and `RowState`.
+ * - query: a `u32` length and the JSON of a `QueryResult` whose hits carry no
+ *   `row`, then a `u32` hit count and per hit a `u8` (1 when a row follows)
+ *   and the row.
+ *
+ * Scalar values map like the JSON form did (`scalarToRustValue`): integers
+ * to I64, other numbers to F64, objects and arrays to Json text.
+ */
+
+import type { CrdtFieldState, FieldEntry, RowKey, RowState, ScalarValue } from "./types.ts";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+// Value tags (`Value::encode`).
+const NULL = 0;
+const BOOL = 1;
+const I64 = 2;
+const F64 = 3;
+const STRING = 4;
+const BYTES = 5;
+const JSON_TEXT = 6;
+
+class Writer {
+  buf: Uint8Array;
+  view: DataView;
+  len = 0;
+
+  constructor(capacity: number) {
+    this.buf = new Uint8Array(capacity);
+    this.view = new DataView(this.buf.buffer);
+  }
+
+  private ensure(extra: number): void {
+    if (this.len + extra <= this.buf.length) return;
+    let next = this.buf.length * 2;
+    while (next < this.len + extra) next *= 2;
+    const grown = new Uint8Array(next);
+    grown.set(this.buf.subarray(0, this.len));
+    this.buf = grown;
+    this.view = new DataView(grown.buffer);
+  }
+
+  u8(v: number): void {
+    this.ensure(1);
+    this.buf[this.len++] = v;
+  }
+
+  u32(v: number): void {
+    this.ensure(4);
+    this.view.setUint32(this.len, v, true);
+    this.len += 4;
+  }
+
+  /** Non-negative safe integer (sequence numbers), as two `u32` halves without BigInt. */
+  u64(v: number): void {
+    this.ensure(8);
+    this.view.setUint32(this.len, v >>> 0, true);
+    this.view.setUint32(this.len + 4, Math.floor(v / 0x1_0000_0000) >>> 0, true);
+    this.len += 8;
+  }
+
+  /** Safe integer, two's complement as two `u32` halves without BigInt. */
+  i64(v: number): void {
+    this.ensure(8);
+    const hi = Math.floor(v / 0x1_0000_0000);
+    this.view.setUint32(this.len, (v - hi * 0x1_0000_0000) >>> 0, true);
+    this.view.setInt32(this.len + 4, hi, true);
+    this.len += 8;
+  }
+
+  f64(v: number): void {
+    this.ensure(8);
+    this.view.setFloat64(this.len, v, true);
+    this.len += 8;
+  }
+
+  bytes(b: Uint8Array): void {
+    this.u32(b.length);
+    this.ensure(b.length);
+    this.buf.set(b, this.len);
+    this.len += b.length;
+  }
+
+  str(s: string): void {
+    // At most 3 bytes per UTF-16 code unit.
+    this.ensure(4 + s.length * 3);
+    const at = this.len;
+    this.len += 4;
+    let n = 0;
+    if (s.length > 16) {
+      // Native encoding wins for long text, and needs no JIT warm-up.
+      n = encoder.encodeInto(s, this.buf.subarray(this.len)).written;
+    } else {
+      for (; n < s.length; n++) {
+        const c = s.charCodeAt(n);
+        if (c >= 0x80) break;
+        this.buf[this.len + n] = c;
+      }
+      if (n < s.length) n += encoder.encodeInto(s.slice(n), this.buf.subarray(this.len + n)).written;
+    }
+    this.view.setUint32(at, n, true);
+    this.len += n;
+  }
+
+  finish(): Uint8Array {
+    return this.buf.subarray(0, this.len);
+  }
+}
+
+class Reader {
+  pos = 0;
+  readonly view: DataView;
+
+  constructor(readonly buf: Uint8Array) {
+    this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+
+  u8(): number {
+    if (this.pos >= this.buf.length) throw new Error("row codec: unexpected end of input");
+    return this.buf[this.pos++]!;
+  }
+
+  u32(): number {
+    const v = this.view.getUint32(this.pos, true);
+    this.pos += 4;
+    return v;
+  }
+
+  u64(): number {
+    const lo = this.view.getUint32(this.pos, true);
+    const hi = this.view.getUint32(this.pos + 4, true);
+    this.pos += 8;
+    return hi * 0x1_0000_0000 + lo;
+  }
+
+  i64(): number {
+    const lo = this.view.getUint32(this.pos, true);
+    const hi = this.view.getInt32(this.pos + 4, true);
+    this.pos += 8;
+    return hi * 0x1_0000_0000 + lo;
+  }
+
+  f64(): number {
+    const v = this.view.getFloat64(this.pos, true);
+    this.pos += 8;
+    return v;
+  }
+
+  bytes(): Uint8Array {
+    const n = this.u32();
+    if (this.pos + n > this.buf.length) throw new Error("row codec: unexpected end of input");
+    const out = this.buf.slice(this.pos, this.pos + n);
+    this.pos += n;
+    return out;
+  }
+
+  str(): string {
+    const n = this.u32();
+    const end = this.pos + n;
+    if (end > this.buf.length) throw new Error("row codec: unexpected end of input");
+    // Short ASCII strings (ids, field names, index values) decode faster by hand.
+    if (n <= 32) {
+      let s = "";
+      let i = this.pos;
+      for (; i < end; i++) {
+        const c = this.buf[i]!;
+        if (c >= 0x80) break;
+        s += String.fromCharCode(c);
+      }
+      if (i === end) {
+        this.pos = end;
+        return s;
+      }
+    }
+    const s = decoder.decode(this.buf.subarray(this.pos, end));
+    this.pos = end;
+    return s;
+  }
+}
+
+function writeValue(w: Writer, v: ScalarValue): void {
+  if (v === null || v === undefined) w.u8(NULL);
+  else if (typeof v === "boolean") {
+    w.u8(BOOL);
+    w.u8(v ? 1 : 0);
+  } else if (typeof v === "number") {
+    // Like the JSON form: integers beyond 2^53 lose precision as F64 does.
+    if (Number.isSafeInteger(v)) {
+      w.u8(I64);
+      w.i64(v);
+    } else {
+      w.u8(F64);
+      w.f64(v);
+    }
+  } else if (typeof v === "string") {
+    w.u8(STRING);
+    w.str(v);
+  } else if (v instanceof Uint8Array) {
+    w.u8(BYTES);
+    w.bytes(v);
+  } else {
+    w.u8(JSON_TEXT);
+    w.str(JSON.stringify(v));
+  }
+}
+
+function readValue(r: Reader): ScalarValue {
+  const tag = r.u8();
+  switch (tag) {
+    case NULL:
+      return null;
+    case BOOL:
+      return r.u8() !== 0;
+    case I64:
+      return r.i64();
+    case F64:
+      return r.f64();
+    case STRING:
+      return r.str();
+    case BYTES:
+      return r.bytes();
+    case JSON_TEXT:
+      return JSON.parse(r.str()) as Record<string, unknown>;
+    default:
+      throw new Error(`row codec: invalid Value tag ${tag}`);
+  }
+}
+
+function writeRowKey(w: Writer, key: RowKey): void {
+  w.str(key.model);
+  w.str(key.id);
+}
+
+function writeRow(w: Writer, row: RowState): void {
+  w.u64(row.updatedSeq);
+  if (row.deletedAt === null || row.deletedAt === undefined) w.u8(0);
+  else {
+    w.u8(1);
+    w.u64(row.deletedAt);
+  }
+  w.u64(row.recreatedSeq ?? 0);
+  w.u64(row.syncGroupsSeq ?? 0);
+  // Rust keeps sync groups and fields in sorted maps; any order decodes.
+  w.u32(row.syncGroups.length);
+  for (const g of row.syncGroups) w.str(g);
+  const names = Object.keys(row.fields);
+  w.u32(names.length);
+  for (const name of names) {
+    const entry = row.fields[name]!;
+    w.str(name);
+    w.u64(entry.seq);
+    if (entry.kind === "scalar") {
+      w.u8(0);
+      writeValue(w, entry.value);
+    } else {
+      w.u8(1);
+      const c = entry.value;
+      w.u64(c.checkpointCoveredSeq ?? 0);
+      w.bytes(c.checkpoint);
+      w.u32(c.updates.length);
+      for (const u of c.updates) {
+        w.u64(u.seq);
+        w.bytes(u.bytes);
+      }
+    }
+  }
+}
+
+function readRow(r: Reader): RowState {
+  const updatedSeq = r.u64();
+  const deletedAt = r.u8() !== 0 ? r.u64() : null;
+  const recreatedSeq = r.u64();
+  const syncGroupsSeq = r.u64();
+  const nGroups = r.u32();
+  const syncGroups: string[] = new Array(nGroups);
+  for (let i = 0; i < nGroups; i++) syncGroups[i] = r.str();
+  const nFields = r.u32();
+  const fields: Record<string, FieldEntry> = {};
+  for (let i = 0; i < nFields; i++) {
+    const name = r.str();
+    const seq = r.u64();
+    const kind = r.u8();
+    if (kind === 0) {
+      fields[name] = { seq, kind: "scalar", value: readValue(r) };
+    } else if (kind === 1) {
+      const checkpointCoveredSeq = r.u64();
+      const checkpoint = r.bytes();
+      const n = r.u32();
+      const updates: CrdtFieldState["updates"] = [];
+      for (let j = 0; j < n; j++) updates.push({ seq: r.u64(), bytes: r.bytes() });
+      fields[name] = { seq, kind: "crdt", value: { checkpoint, checkpointCoveredSeq, updates } };
+    } else {
+      throw new Error(`row codec: invalid FieldValue tag ${kind}`);
+    }
+  }
+  return { fields, deletedAt, recreatedSeq, syncGroupsSeq, syncGroups, updatedSeq };
+}
+
+/** Rows frame of `rows` (input of `hydrateRows`). */
+export function encodeRows(rows: ReadonlyArray<{ key: RowKey; row: RowState }>): Uint8Array {
+  const w = new Writer(64 + rows.length * 512);
+  w.u32(rows.length);
+  for (const { key, row } of rows) {
+    writeRowKey(w, key);
+    writeRow(w, row);
+  }
+  return w.finish();
+}
+
+export function decodeRows(bytes: Uint8Array): Array<{ key: RowKey; row: RowState }> {
+  const r = new Reader(bytes);
+  const n = r.u32();
+  const out: Array<{ key: RowKey; row: RowState }> = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const model = r.str();
+    const id = r.str();
+    out[i] = { key: { model, id }, row: readRow(r) };
+  }
+  return out;
+}
+
+export function encodeRow(row: RowState): Uint8Array {
+  const w = new Writer(512);
+  writeRow(w, row);
+  return w.finish();
+}
+
+export function decodeRow(bytes: Uint8Array): RowState {
+  return readRow(new Reader(bytes));
+}
+
+/** Split a query frame into its JSON result (hits without rows) and each hit's row. */
+export function decodeQueryFrame<T>(bytes: Uint8Array): { result: T; rows: Array<RowState | undefined> } {
+  const r = new Reader(bytes);
+  const n = r.u32();
+  const result = JSON.parse(decoder.decode(bytes.subarray(r.pos, r.pos + n))) as T;
+  r.pos += n;
+  const hits = r.u32();
+  const rows: Array<RowState | undefined> = new Array(hits);
+  for (let i = 0; i < hits; i++) rows[i] = r.u8() === 1 ? readRow(r) : undefined;
+  return { result, rows };
+}

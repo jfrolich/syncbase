@@ -3,6 +3,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use crate::error::Result;
 use crate::manifest::{Manifest, SegmentMeta};
@@ -44,8 +45,24 @@ pub fn extract_posting_keys(
 #[derive(Debug, Default, Clone)]
 pub struct MemLayer {
     rows: BTreeMap<RowKey, RowState>,
-    postings: BTreeMap<PostingKey, BTreeSet<RowKey>>,
+    /// Posting lists by model, index name and key value, each a set of row
+    /// ids: nested so that every tree step compares one string (hydration
+    /// does about 18 posting updates per row), and one shared `Arc<str>` id
+    /// per row instead of a `RowKey` per posting.
+    postings: BTreeMap<String, BTreeMap<String, ValuePostings>>,
+    /// Sync-group postings, which span models (`PostingKey::sync_group`).
+    sync_groups: BTreeMap<String, BTreeSet<RowKey>>,
+    posting_count: usize,
 }
+
+/// `PostingKey::model` of sync-group postings.
+const SYNC_GROUP_MODEL: &str = "__sync_group";
+
+/// Ids of the rows of one model holding one posting key.
+pub type PostingIds = BTreeSet<Arc<str>>;
+
+/// Key value -> rows of one index of one model.
+type ValuePostings = BTreeMap<String, PostingIds>;
 
 impl MemLayer {
     pub fn new() -> Self {
@@ -60,13 +77,20 @@ impl MemLayer {
         self.rows.len()
     }
 
+    /// Distinct posting keys (model, index, key value) in this layer.
     pub fn posting_count(&self) -> usize {
-        self.postings.len()
+        self.posting_count
     }
 
     pub fn clear(&mut self) {
         self.rows.clear();
         self.postings.clear();
+        self.sync_groups.clear();
+        self.posting_count = 0;
+    }
+
+    fn index_postings(&self, model: &str, index_name: &str) -> Option<&ValuePostings> {
+        self.postings.get(model)?.get(index_name)
     }
 
     pub fn contains_key(&self, key: &RowKey) -> bool {
@@ -80,11 +104,6 @@ impl MemLayer {
     /// Read-only view of primary rows (e.g. for flushing to `SegmentBuilder::build`).
     pub fn rows(&self) -> &BTreeMap<RowKey, RowState> {
         &self.rows
-    }
-
-    /// Read-only view of maintained posting-list entries.
-    pub fn postings(&self) -> &BTreeMap<PostingKey, BTreeSet<RowKey>> {
-        &self.postings
     }
 
     /// O(log N + K) range scan for all rows belonging to `model` in this layer.
@@ -110,61 +129,66 @@ impl MemLayer {
             .collect()
     }
 
-    /// O(log P) posting-list lookup for an index or sync-group key in this layer.
-    pub fn scan_posting(&self, pk: &PostingKey) -> Option<&BTreeSet<RowKey>> {
-        self.postings.get(pk)
+    /// O(log P) posting-list lookup for an index or sync-group key in this
+    /// layer: the keys of the rows holding it, in key order.
+    pub fn scan_posting<'s>(
+        &'s self,
+        pk: &'s PostingKey,
+    ) -> Option<Box<dyn Iterator<Item = RowKey> + 's>> {
+        if pk.model == SYNC_GROUP_MODEL {
+            let keys = self.sync_groups.get(pk.key_value.as_str())?;
+            return Some(Box::new(keys.iter().cloned()));
+        }
+        let ids = self.index_postings(&pk.model, &pk.index_name)?.get(pk.key_value.as_str())?;
+        Some(Box::new(ids.iter().map(|id| RowKey::new(pk.model.as_str(), &**id))))
     }
 
     /// O(log P + K) ordered scan of posting lists whose key lies in `range`.
-    pub fn scan_posting_range(
-        &self,
-        range: &PostingRange<'_>,
-    ) -> Vec<(&PostingKey, &BTreeSet<RowKey>)> {
-        let start = PostingKey::index(range.model, range.index_name, range.min_key.unwrap_or(""));
-        self.postings
-            .range((Bound::Included(start), Bound::Unbounded))
-            .take_while(|(pk, _)| pk.model == range.model && pk.index_name == range.index_name)
-            .filter(|(pk, _)| range.contains_value(&pk.key_value))
+    pub fn scan_posting_range(&self, range: &PostingRange<'_>) -> Vec<(&str, &PostingIds)> {
+        let Some(values) = self.index_postings(range.model, range.index_name) else {
+            return Vec::new();
+        };
+        let start = range.min_key.unwrap_or("");
+        values
+            .range::<str, _>((Bound::Included(start), Bound::Unbounded))
+            .filter(|(v, _)| range.contains_value(v))
+            .map(|(v, keys)| (v.as_str(), keys))
             .collect()
     }
 
-    /// Lazy ordered iteration over `(key_value, RowKey)` postings of one index
-    /// within `range`, ascending (or descending) by `(key_value, RowKey)`.
+    /// Lazy ordered iteration over `(key_value, row id)` postings of one
+    /// index within `range`, ascending (or descending) by `(key_value, id)`;
+    /// ids are of rows of `range.model`.
     pub fn iter_posting_range<'s>(
         &'s self,
         range: &PostingRange<'_>,
         descending: bool,
-    ) -> Box<dyn Iterator<Item = (&'s str, &'s RowKey)> + 's> {
+    ) -> Box<dyn Iterator<Item = (&'s str, &'s str)> + 's> {
         if range_is_empty(range) {
             return Box::new(std::iter::empty());
         }
-        let key = |v: &str| PostingKey::index(range.model, range.index_name, v);
+        let Some(values) = self.index_postings(range.model, range.index_name) else {
+            return Box::new(std::iter::empty());
+        };
         let lower = match range.min_key {
-            None => Bound::Included(key("")),
-            Some(m) if range.inclusive_min => Bound::Included(key(m)),
-            Some(m) => Bound::Excluded(key(m)),
+            None => Bound::Unbounded,
+            Some(m) if range.inclusive_min => Bound::Included(m),
+            Some(m) => Bound::Excluded(m),
         };
         let upper = match range.max_key {
-            // `index_name + "\0"` is the immediate successor of `index_name`.
-            None => Bound::Excluded(PostingKey::index(
-                range.model,
-                format!("{}\0", range.index_name),
-                "",
-            )),
-            Some(m) if range.inclusive_max => Bound::Included(key(m)),
-            Some(m) => Bound::Excluded(key(m)),
+            None => Bound::Unbounded,
+            Some(m) if range.inclusive_max => Bound::Included(m),
+            Some(m) => Bound::Excluded(m),
         };
-        let entries = self.postings.range((lower, upper));
+        let entries = values.range::<str, _>((lower, upper));
         if descending {
             Box::new(
-                entries.rev().flat_map(|(pk, keys)| {
-                    keys.iter().rev().map(move |k| (pk.key_value.as_str(), k))
-                }),
+                entries
+                    .rev()
+                    .flat_map(|(v, ids)| ids.iter().rev().map(move |id| (v.as_str(), &**id))),
             )
         } else {
-            Box::new(
-                entries.flat_map(|(pk, keys)| keys.iter().map(move |k| (pk.key_value.as_str(), k))),
-            )
+            Box::new(entries.flat_map(|(v, ids)| ids.iter().map(move |id| (v.as_str(), &**id))))
         }
     }
 
@@ -176,8 +200,8 @@ impl MemLayer {
             .map(|prev| extract_posting_keys(&key, prev, schema))
             .unwrap_or_default();
         let new_pks = extract_posting_keys(&key, &row, schema);
-        self.rows.insert(key.clone(), row);
-        self.apply_posting_diff(&key, &old_pks, &new_pks);
+        self.apply_posting_diff(&key, old_pks, new_pks);
+        self.rows.insert(key, row);
     }
 
     /// Mutate an existing row or initialize it via `init()`, updating the posting
@@ -207,7 +231,7 @@ impl MemLayer {
         // Always synchronize postings with the post-mutation state so even partial
         // mutations before an error cannot leave stale index entries.
         let new_pks = extract_posting_keys(&key, self.rows.get(&key).unwrap(), schema);
-        self.apply_posting_diff(&key, &old_pks, &new_pks);
+        self.apply_posting_diff(&key, old_pks, new_pks);
         res
     }
 
@@ -215,30 +239,76 @@ impl MemLayer {
     pub fn remove(&mut self, key: &RowKey, schema: &SchemaDescriptor) -> Option<RowState> {
         let prev = self.rows.remove(key)?;
         let old_pks = extract_posting_keys(key, &prev, schema);
-        self.apply_posting_diff(key, &old_pks, &[]);
+        self.apply_posting_diff(key, old_pks, Vec::new());
         Some(prev)
     }
 
-    fn apply_posting_diff(&mut self, key: &RowKey, old_pks: &[PostingKey], new_pks: &[PostingKey]) {
-        for pk in old_pks {
-            if !new_pks.contains(pk) {
-                let remove_entry = if let Some(set) = self.postings.get_mut(pk) {
-                    set.remove(key);
-                    set.is_empty()
-                } else {
-                    false
-                };
-                if remove_entry {
-                    self.postings.remove(pk);
+    fn apply_posting_diff(&mut self, key: &RowKey, old_pks: Vec<PostingKey>, new_pks: Vec<PostingKey>) {
+        for pk in &old_pks {
+            if new_pks.contains(pk) {
+                continue;
+            }
+            if pk.model == SYNC_GROUP_MODEL {
+                if let Some(keys) = self.sync_groups.get_mut(pk.key_value.as_str()) {
+                    keys.remove(key);
+                    if keys.is_empty() {
+                        self.sync_groups.remove(pk.key_value.as_str());
+                        self.posting_count -= 1;
+                    }
+                }
+                continue;
+            }
+            let Some(indexes) = self.postings.get_mut(pk.model.as_str()) else {
+                continue;
+            };
+            let Some(values) = indexes.get_mut(pk.index_name.as_str()) else {
+                continue;
+            };
+            let Some(ids) = values.get_mut(pk.key_value.as_str()) else {
+                continue;
+            };
+            ids.remove(key.id.as_str());
+            if ids.is_empty() {
+                values.remove(pk.key_value.as_str());
+                self.posting_count -= 1;
+                if values.is_empty() {
+                    indexes.remove(pk.index_name.as_str());
+                    if indexes.is_empty() {
+                        self.postings.remove(pk.model.as_str());
+                    }
                 }
             }
         }
+        let mut id: Option<Arc<str>> = None;
         for pk in new_pks {
-            if !old_pks.contains(pk) {
-                self.postings
-                    .entry(pk.clone())
-                    .or_default()
-                    .insert(key.clone());
+            if old_pks.contains(&pk) {
+                continue;
+            }
+            if pk.model == SYNC_GROUP_MODEL {
+                let keys = self.sync_groups.entry(pk.key_value).or_default();
+                if keys.is_empty() {
+                    self.posting_count += 1;
+                }
+                keys.insert(key.clone());
+                continue;
+            }
+            let id = id.get_or_insert_with(|| Arc::from(key.id.as_str())).clone();
+            let indexes = match self.postings.get_mut(pk.model.as_str()) {
+                Some(i) => i,
+                None => self.postings.entry(pk.model).or_default(),
+            };
+            let values = match indexes.get_mut(pk.index_name.as_str()) {
+                Some(v) => v,
+                None => indexes.entry(pk.index_name).or_default(),
+            };
+            match values.get_mut(pk.key_value.as_str()) {
+                Some(ids) => {
+                    ids.insert(id);
+                }
+                None => {
+                    values.insert(pk.key_value, BTreeSet::from([id]));
+                    self.posting_count += 1;
+                }
             }
         }
     }
@@ -462,12 +532,9 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
                 candidates.insert(rk);
             }
         }
-        if let Some(keys) = self.memtable.scan_posting(pk) {
-            candidates.extend(keys.iter().cloned());
-        }
-        for layer in &self.overlays {
+        for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
             if let Some(keys) = layer.scan_posting(pk) {
-                candidates.extend(keys.iter().cloned());
+                candidates.extend(keys);
             }
         }
 
@@ -496,9 +563,9 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             // overlay may have changed the indexed field away from `key_value`).
             let matches = self
                 .schema
-                .extract_index_keys(&key.model, &row)
+                .extract_index_keys_for(&key.model, &row, index_name)
                 .iter()
-                .any(|(n, v)| n == index_name && v == key_value);
+                .any(|v| v == key_value);
             if !matches {
                 continue;
             }
@@ -560,8 +627,8 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             }
         }
         for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
-            for (_, keys) in layer.scan_posting_range(&range) {
-                candidates.extend(keys.iter().cloned());
+            for (_, ids) in layer.scan_posting_range(&range) {
+                candidates.extend(ids.iter().map(|id| RowKey::new(model, &**id)));
             }
         }
 
@@ -575,10 +642,9 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             }
             let matching = self
                 .schema
-                .extract_index_keys(&key.model, &row)
+                .extract_index_keys_for(&key.model, &row, index_name)
                 .into_iter()
-                .filter(|(n, v)| n == index_name && range.contains_value(v))
-                .map(|(_, v)| v);
+                .filter(|v| range.contains_value(v));
             let sort_key = if descending {
                 matching.max()
             } else {
@@ -646,10 +712,8 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             }
             let current: BTreeSet<String> = self
                 .schema
-                .extract_index_keys(&key.model, &row)
+                .extract_index_keys_for(&key.model, &row, &index_name)
                 .into_iter()
-                .filter(|(name, _)| *name == index_name)
-                .map(|(_, v)| v)
                 .collect();
             if tokens.iter().all(|t| current.contains(t)) {
                 results.push((key, row));
@@ -745,10 +809,11 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             }
         }
         for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
+            let model = range.model.to_string();
             sources.push(Box::new(
                 layer
                     .iter_posting_range(range, descending)
-                    .map(|(k, rk)| Ok((k.to_string(), rk.clone()))),
+                    .map(move |(k, id)| Ok((k.to_string(), RowKey::new(model.as_str(), id)))),
             ));
         }
         OrderedPostingWalk::new(sources, descending)
@@ -962,11 +1027,11 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
         let reached = |union: &BTreeSet<RowKey>| stop_at.is_some_and(|s| union.len() >= s);
         // In-memory layers first: they cost no IO.
         'layers: for layer in std::iter::once(self.memtable).chain(self.overlays.iter().copied()) {
-            for (_, key) in layer.iter_posting_range(range, false) {
+            for (_, id) in layer.iter_posting_range(range, false) {
                 if reached(&union) {
                     break 'layers;
                 }
-                union.insert(key.clone());
+                union.insert(RowKey::new(range.model, id));
             }
         }
         for seg in &self.manifest.segments {

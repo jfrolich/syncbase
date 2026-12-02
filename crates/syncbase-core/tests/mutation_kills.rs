@@ -601,7 +601,8 @@ mod engine {
     }
 
     /// Every durable manifest change bumps the generation (external compactors
-    /// CAS on it), and two hydrations at the same head never share a segment id.
+    /// CAS on it), and two hydrations at the same head never share a replay
+    /// object id.
     #[test]
     fn generation_increases_and_hydration_segments_never_collide() {
         let mut e = engine();
@@ -617,12 +618,16 @@ mod engine {
         e.hydrate_rows(&[(RowKey::new("Todo", "h2"), seed(1, &[("title", "two")]))], Some(1)).unwrap();
         bumped(&e, "second hydrate at same head");
         assert_eq!(field(&e, "h1", "title"), s("one"), "second hydration overwrote the first");
-        let ids: BTreeSet<&str> = e.manifest().segments.iter().map(|s| s.id.as_str()).collect();
+        let ids: BTreeSet<&str> = e.manifest().replay.iter().map(|r| r.object.as_str()).collect();
         assert_eq!(ids.len(), 2);
 
         e.commit_authoritative(None, put("t1", &[("title", "a")], &[])).unwrap();
         e.flush_l0().unwrap();
         bumped(&e, "flush");
+        e.hydrate_rows(&[(RowKey::new("Todo", "h2"), seed(1, &[("title", "two")]))], Some(1)).unwrap();
+        bumped(&e, "hydrate after flush");
+        e.flush_l0().unwrap();
+        bumped(&e, "second flush");
         let rows = BTreeMap::from([(RowKey::new("Todo", "i1"), seed(1, &[("title", "imp")]))]);
         let (bytes, _) = SegmentBuilder::default().build("imp", 0, &rows, &todo_schema("title"));
         e.import_segment(bytes, "imp", 0).unwrap();

@@ -47,24 +47,28 @@ export class WasmEngine {
      */
     explainJson(spec_json: string, filter_json: string | null | undefined, analyze: boolean): string;
     /**
-     * All confirmed rows as JSON `[[RowKey, RowState], ...]`.
+     * All confirmed rows as a rows frame (`syncbase_core::encode_rows`).
      */
-    exportConfirmedRows(include_tombstones?: boolean | null): string;
+    exportConfirmedRows(include_tombstones?: boolean | null): Uint8Array;
     exportSegment(segment_id: string): Uint8Array;
     /**
      * Flush the confirmed memtable into an immutable segment and return its
      * JSON metadata (call `exportSegment(id)` to persist bytes to OPFS or R2).
      */
     flushL0(): string | undefined;
-    getConfirmed(model: string, id: string): string | undefined;
-    getInOverlay(name: string, model: string, id: string): string | undefined;
+    getConfirmed(model: string, id: string): Uint8Array | undefined;
+    getInOverlay(name: string, model: string, id: string): Uint8Array | undefined;
     /**
-     * Confirmed row (no overlays) including tombstones, as JSON.
+     * Confirmed row (no overlays) including tombstones, in the row codec.
      */
-    getRawConfirmed(model: string, id: string): string | undefined;
-    get(model: string, id: string): string | undefined;
+    getRawConfirmed(model: string, id: string): Uint8Array | undefined;
+    get(model: string, id: string): Uint8Array | undefined;
     headSeq(): bigint;
-    hydrateRows(rows_json: string, head_seq?: bigint | null): string;
+    /**
+     * Merge snapshot rows (`rows`: a rows frame, `syncbase_core::encode_rows`)
+     * into confirmed state; returns affected rows JSON.
+     */
+    hydrateRows(rows: Uint8Array | number[], head_seq?: bigint | null): string;
     importSegment(segment_id: string, level: number, bytes: Uint8Array | number[]): string;
     isPartialLoaded(model: string, index_name: string, key_value: string): boolean;
     listOverlays(): string;
@@ -82,36 +86,41 @@ export class WasmEngine {
      */
     purgeUnauthorizedRows(allowed_groups_json: string): string;
     /**
-     * Declarative query over the named fork overlay `overlay`.
+     * Declarative query over the named fork overlay `overlay` (query frame).
      */
-    queryInOverlayJson(overlay: string, spec_json: string, filter_json?: string | null): string;
+    queryInOverlay(overlay: string, spec_json: string, filter_json?: string | null): Uint8Array;
     /**
-     * Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
-     * `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
+     * Declarative query (`QuerySpec` JSON) over the optimistic view, as a
+     * query frame (see [`query_frame`]).
      */
-    queryJson(spec_json: string, filter_json?: string | null): string;
+    query(spec_json: string, filter_json?: string | null): Uint8Array;
     /**
      * Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
      */
     resetConfirmedState(): string;
-    scanIndexInOverlay(name: string, model: string, index_name: string, key_value: string, filter_json?: string | null): string;
+    scanIndexInOverlay(name: string, model: string, index_name: string, key_value: string, filter_json?: string | null): Uint8Array;
     /**
      * Ordered range scan over a single-field or composite (`\x1f`-joined)
      * index across segments, memtable, and optimistic overlay.
      */
-    scanIndexRange(model: string, index_name: string, min_key: string | null | undefined, max_key: string | null | undefined, inclusive_min: boolean, inclusive_max: boolean, limit: number | null | undefined, descending: boolean, filter_json?: string | null): string;
-    scanIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): string;
-    scanModelInOverlay(name: string, model: string, filter_json?: string | null): string;
-    scanModel(model: string, filter_json?: string | null): string;
-    scanRangeInOverlay(name: string, model: string, start_id?: string | null, end_id?: string | null, limit?: number | null, filter_json?: string | null): string;
-    scanRange(model: string, start_id?: string | null, end_id?: string | null, limit?: number | null, filter_json?: string | null): string;
-    scanSyncGroupInOverlay(name: string, sync_group: string, model?: string | null): string;
-    scanSyncGroup(sync_group: string, model?: string | null): string;
+    scanIndexRange(model: string, index_name: string, min_key: string | null | undefined, max_key: string | null | undefined, inclusive_min: boolean, inclusive_max: boolean, limit: number | null | undefined, descending: boolean, filter_json?: string | null): Uint8Array;
+    scanIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): Uint8Array;
+    scanModelInOverlay(name: string, model: string, filter_json?: string | null): Uint8Array;
+    scanModel(model: string, filter_json?: string | null): Uint8Array;
+    scanRangeInOverlay(name: string, model: string, start_id?: string | null, end_id?: string | null, limit?: number | null, filter_json?: string | null): Uint8Array;
+    scanRange(model: string, start_id?: string | null, end_id?: string | null, limit?: number | null, filter_json?: string | null): Uint8Array;
+    scanSyncGroupInOverlay(name: string, sync_group: string, model?: string | null): Uint8Array;
+    scanSyncGroup(sync_group: string, model?: string | null): Uint8Array;
     schemaVersion(): number;
     /**
      * AND full-text search over a `fullText` field across every layer.
      */
-    searchFullText(model: string, field_name: string, query: string, limit?: number | null, filter_json?: string | null): string;
+    searchFullText(model: string, field_name: string, query: string, limit?: number | null, filter_json?: string | null): Uint8Array;
+    /**
+     * Budget of the decoded-block cache in decompressed bytes (0 turns it
+     * off; default `syncbase_core::DEFAULT_BLOCK_CACHE_BYTES`).
+     */
+    setBlockCacheBytes(bytes: number): void;
     setSchemaVersion(version: number): void;
 }
 
@@ -500,8 +509,8 @@ export interface InitOutput {
     readonly wasmengine_pendingMutations: (a: number) => [number, number, number, number];
     readonly wasmengine_promoteOverlay: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_purgeUnauthorizedRows: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly wasmengine_queryInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
-    readonly wasmengine_queryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmengine_query: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmengine_queryInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_resetConfirmedState: (a: number) => [number, number, number, number];
     readonly wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
@@ -514,6 +523,7 @@ export interface InitOutput {
     readonly wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_schemaVersion: (a: number) => number;
     readonly wasmengine_searchFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly wasmengine_setBlockCacheBytes: (a: number, b: number) => void;
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
     readonly wasmfootercache_clear: (a: number) => void;
     readonly wasmfootercache_new: () => number;

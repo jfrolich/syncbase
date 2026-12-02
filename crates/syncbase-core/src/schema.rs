@@ -140,6 +140,54 @@ impl SchemaDescriptor {
         self.models.get(name)
     }
 
+    /// The keys of one index of `row`: exactly the values that
+    /// [`Self::extract_index_keys`] pairs with `index_name`, without
+    /// computing the other indexes (full-text tokens above all).
+    pub fn extract_index_keys_for(&self, model_name: &str, row: &RowState, index_name: &str) -> Vec<String> {
+        if row.is_deleted() {
+            return Vec::new();
+        }
+        let Some(model) = self.models.get(model_name) else {
+            return Vec::new();
+        };
+        let ordered = index_name.strip_prefix(ORDERED_INDEX_PREFIX);
+        let full_text = index_name.strip_prefix(FULL_TEXT_INDEX_PREFIX);
+        let mut keys = Vec::new();
+        for f in &model.fields {
+            if f.indexed && f.name == index_name {
+                if let Some(k) = row.scalar_field(&f.name).and_then(|v| v.to_index_key()) {
+                    keys.push(k);
+                }
+            }
+            if f.indexed && ordered == Some(f.name.as_str()) {
+                if let Some(k) = row.scalar_field(&f.name).and_then(encode_ordered_index_key) {
+                    keys.push(k);
+                }
+            }
+        }
+        for idx in &model.indexes {
+            if idx.fields.is_empty() || idx.name != index_name {
+                continue;
+            }
+            let parts: Option<Vec<String>> = idx
+                .fields
+                .iter()
+                .map(|f| row.scalar_field(f).and_then(|v| v.to_index_key()))
+                .collect();
+            if let Some(parts) = parts {
+                keys.push(parts.join("\x1f"));
+            }
+        }
+        for f in &model.fields {
+            if f.full_text && full_text == Some(f.name.as_str()) {
+                if let Some(Value::String(s)) = row.scalar_field(&f.name) {
+                    keys.extend(tokenize_full_text(s));
+                }
+            }
+        }
+        keys
+    }
+
     /// Extract `(index_name, encoded_key)` entries for a live row based on the
     /// model's declared indexed fields and compound indexes:
     ///
@@ -204,5 +252,44 @@ impl SchemaDescriptor {
         }
 
         keys
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::{FieldEntry, FieldValue};
+
+    #[test]
+    fn keys_of_one_index_match_the_full_extraction() {
+        let schema: SchemaDescriptor = serde_json::from_str(
+            r#"{"models":{"M":{"name":"M","fields":[
+            {"name":"title","fieldType":"string","fullText":true,"indexed":true},
+            {"name":"team","fieldType":"string","indexed":true},
+            {"name":"n","fieldType":"number","indexed":true},
+            {"name":"body","fieldType":"string"}],
+            "indexes":[{"name":"team_n","fields":["team","n"]},{"name":"team","fields":["team"]}]}}}"#,
+        )
+        .unwrap();
+        let mut row = RowState::default();
+        for (name, value) in [
+            ("title", Value::String("Hello hello World".into())),
+            ("team", Value::String("eng".into())),
+            ("n", Value::F64(2.5)),
+            ("body", Value::String("x".into())),
+        ] {
+            row.fields.insert(name.into(), FieldEntry { seq: 1, value: FieldValue::Scalar(value) });
+        }
+        let all = schema.extract_index_keys("M", &row);
+        let names: std::collections::BTreeSet<&String> = all.iter().map(|(n, _)| n).collect();
+        assert!(names.len() >= 5, "{names:?}");
+        for name in names.iter().copied().chain([&"body".to_string(), &"missing".to_string()]) {
+            let mut want: Vec<String> =
+                all.iter().filter(|(n, _)| n == name).map(|(_, v)| v.clone()).collect();
+            let mut got = schema.extract_index_keys_for("M", &row, name);
+            want.sort();
+            got.sort();
+            assert_eq!(got, want, "{name}");
+        }
     }
 }

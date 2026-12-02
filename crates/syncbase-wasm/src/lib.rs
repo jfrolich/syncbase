@@ -10,7 +10,7 @@ use syncbase_core::{
     BuiltInCrdtMerger, CommandOpIR, MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp,
     ObjectStore, PostingKey, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor,
     SegmentBuilder, SegmentReader, SegmentSnapshot, ServerBatch, SyncFilter, SyncbaseEngine,
-    SEGMENT_VERSION,
+    SEGMENT_VERSION, encode_row, encode_rows,
 };
 use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
@@ -45,6 +45,40 @@ fn rows_with_doc_ids(rows_json: &str) -> Result<RowsWithDocIds, JsValue> {
         rows.insert(k, r);
     }
     Ok((rows, ids))
+}
+
+/// Rows as a rows frame (`syncbase_core::encode_rows`, decoded by
+/// `packages/client/src/row-codec.ts`).
+fn rows_frame(rows: &[(RowKey, RowState)]) -> Vec<u8> {
+    encode_rows(rows.iter().map(|(k, r)| (k, r)))
+}
+
+/// A query result for JS: `u32` length and JSON of the `QueryResult` with
+/// every hit's `row` taken out, then a `u32` hit count and per hit a `u8`
+/// (1 when it has a row) followed by the row in the row codec.
+fn query_frame<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec_json: &str,
+    filter_json: Option<String>,
+) -> Result<Vec<u8>, JsValue> {
+    let spec = parse_spec(spec_json)?;
+    let filter = parse_filter(filter_json)?;
+    let mut result = view.query(&spec, filter.as_ref()).map_err(to_js_err)?;
+    let rows: Vec<Option<RowState>> = result.hits.iter_mut().map(|h| h.row.take()).collect();
+    let json = serde_json::to_vec(&result).map_err(to_js_err)?;
+    let mut w = syncbase_core::codec::BinWriter::new();
+    w.write_bytes(&json);
+    w.write_u32(rows.len() as u32);
+    for row in &rows {
+        match row {
+            Some(r) => {
+                w.write_u8(1);
+                r.encode(&mut w);
+            }
+            None => w.write_u8(0),
+        }
+    }
+    Ok(w.into_bytes())
 }
 
 fn to_js_err(e: impl std::fmt::Display) -> JsValue {
@@ -254,16 +288,24 @@ impl WasmEngine {
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
+    /// Budget of the decoded-block cache in decompressed bytes (0 turns it
+    /// off; default `syncbase_core::DEFAULT_BLOCK_CACHE_BYTES`).
+    #[wasm_bindgen(js_name = setBlockCacheBytes)]
+    pub fn set_block_cache_bytes(&self, bytes: u32) {
+        self.inner.set_block_cache_bytes(bytes as usize);
+    }
+
+    /// Merge snapshot rows (`rows`: a rows frame, `syncbase_core::encode_rows`)
+    /// into confirmed state; returns affected rows JSON.
     #[wasm_bindgen(js_name = hydrateRows)]
     pub fn hydrate_rows(
         &mut self,
-        rows_json: &str,
+        rows: &[u8],
         head_seq: Option<u64>,
     ) -> Result<String, JsValue> {
-        let rows: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
         let affected = self
             .inner
-            .hydrate_rows(&rows, head_seq)
+            .hydrate_rows_frame(rows.to_vec(), head_seq)
             .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }
@@ -325,15 +367,15 @@ impl WasmEngine {
     }
 
     #[wasm_bindgen]
-    pub fn get(&self, model: &str, id: &str) -> Result<Option<String>, JsValue> {
+    pub fn get(&self, model: &str, id: &str) -> Result<Option<Vec<u8>>, JsValue> {
         match self.inner.get(model, id).map_err(to_js_err)? {
-            Some(row) => Ok(Some(serde_json::to_string(&row).map_err(to_js_err)?)),
+            Some(row) => Ok(Some(encode_row(&row))),
             None => Ok(None),
         }
     }
 
     #[wasm_bindgen(js_name = scanModel)]
-    pub fn scan_model(&self, model: &str, filter_json: Option<String>) -> Result<String, JsValue> {
+    pub fn scan_model(&self, model: &str, filter_json: Option<String>) -> Result<Vec<u8>, JsValue> {
         let filter: Option<SyncFilter> = match filter_json {
             Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
             _ => None,
@@ -342,7 +384,7 @@ impl WasmEngine {
             .inner
             .scan_model(model, filter.as_ref())
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     #[wasm_bindgen(js_name = scanIndex)]
@@ -352,7 +394,7 @@ impl WasmEngine {
         index_name: &str,
         key_value: &str,
         filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let filter: Option<SyncFilter> = match filter_json {
             Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
             _ => None,
@@ -361,7 +403,7 @@ impl WasmEngine {
             .inner
             .scan_index(model, index_name, key_value, filter.as_ref())
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     #[wasm_bindgen(js_name = scanRange)]
@@ -372,7 +414,7 @@ impl WasmEngine {
         end_id: Option<String>,
         limit: Option<u32>,
         filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let filter: Option<SyncFilter> = match filter_json {
             Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
             _ => None,
@@ -387,7 +429,7 @@ impl WasmEngine {
                 filter.as_ref(),
             )
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     /// Ordered range scan over a single-field or composite (`\x1f`-joined)
@@ -405,7 +447,7 @@ impl WasmEngine {
         limit: Option<u32>,
         descending: bool,
         filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let filter = parse_filter(filter_json)?;
         let rows = self
             .inner
@@ -421,7 +463,7 @@ impl WasmEngine {
                 filter.as_ref(),
             )
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     /// AND full-text search over a `fullText` field across every layer.
@@ -433,13 +475,13 @@ impl WasmEngine {
         query: &str,
         limit: Option<u32>,
         filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let filter = parse_filter(filter_json)?;
         let rows = self
             .inner
             .search_full_text(model, field_name, query, limit.map(|n| n as usize), filter.as_ref())
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     #[wasm_bindgen(js_name = scanSyncGroup)]
@@ -447,12 +489,12 @@ impl WasmEngine {
         &self,
         sync_group: &str,
         model: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let rows = self
             .inner
             .scan_sync_group(sync_group, model.as_deref())
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     #[wasm_bindgen(js_name = countIndex)]
@@ -475,35 +517,35 @@ impl WasmEngine {
     }
 
     #[wasm_bindgen(js_name = getConfirmed)]
-    pub fn get_confirmed(&self, model: &str, id: &str) -> Result<Option<String>, JsValue> {
+    pub fn get_confirmed(&self, model: &str, id: &str) -> Result<Option<Vec<u8>>, JsValue> {
         match self
             .inner
             .confirmed_view()
             .get(model, id)
             .map_err(to_js_err)?
         {
-            Some(row) => Ok(Some(serde_json::to_string(&row).map_err(to_js_err)?)),
+            Some(row) => Ok(Some(encode_row(&row))),
             None => Ok(None),
         }
     }
 
-    /// Confirmed row (no overlays) including tombstones, as JSON.
+    /// Confirmed row (no overlays) including tombstones, in the row codec.
     #[wasm_bindgen(js_name = getRawConfirmed)]
-    pub fn get_raw_confirmed(&self, model: &str, id: &str) -> Result<Option<String>, JsValue> {
+    pub fn get_raw_confirmed(&self, model: &str, id: &str) -> Result<Option<Vec<u8>>, JsValue> {
         match self.inner.get_raw_confirmed(model, id).map_err(to_js_err)? {
-            Some(row) => Ok(Some(serde_json::to_string(&row).map_err(to_js_err)?)),
+            Some(row) => Ok(Some(encode_row(&row))),
             None => Ok(None),
         }
     }
 
-    /// All confirmed rows as JSON `[[RowKey, RowState], ...]`.
+    /// All confirmed rows as a rows frame (`syncbase_core::encode_rows`).
     #[wasm_bindgen(js_name = exportConfirmedRows)]
-    pub fn export_confirmed_rows(&self, include_tombstones: Option<bool>) -> Result<String, JsValue> {
+    pub fn export_confirmed_rows(&self, include_tombstones: Option<bool>) -> Result<Vec<u8>, JsValue> {
         let rows = self
             .inner
             .export_confirmed_rows(include_tombstones.unwrap_or(false))
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     /// Durably evict confirmed rows outside `allowedGroupsJson` (a JSON string
@@ -596,10 +638,10 @@ impl WasmEngine {
         name: &str,
         model: &str,
         id: &str,
-    ) -> Result<Option<String>, JsValue> {
+    ) -> Result<Option<Vec<u8>>, JsValue> {
         let view = self.inner.overlay_view(name).map_err(to_js_err)?;
         match view.get(model, id).map_err(to_js_err)? {
-            Some(row) => Ok(Some(serde_json::to_string(&row).map_err(to_js_err)?)),
+            Some(row) => Ok(Some(encode_row(&row))),
             None => Ok(None),
         }
     }
@@ -610,14 +652,14 @@ impl WasmEngine {
         name: &str,
         model: &str,
         filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let filter: Option<SyncFilter> = match filter_json {
             Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
             _ => None,
         };
         let view = self.inner.overlay_view(name).map_err(to_js_err)?;
         let rows = view.scan_model(model, filter.as_ref()).map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     #[wasm_bindgen(js_name = scanIndexInOverlay)]
@@ -628,7 +670,7 @@ impl WasmEngine {
         index_name: &str,
         key_value: &str,
         filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let filter: Option<SyncFilter> = match filter_json {
             Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
             _ => None,
@@ -637,7 +679,7 @@ impl WasmEngine {
         let rows = view
             .scan_index(model, index_name, key_value, filter.as_ref())
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     #[wasm_bindgen(js_name = scanRangeInOverlay)]
@@ -649,7 +691,7 @@ impl WasmEngine {
         end_id: Option<String>,
         limit: Option<u32>,
         filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let filter: Option<SyncFilter> = match filter_json {
             Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
             _ => None,
@@ -664,7 +706,7 @@ impl WasmEngine {
                 filter.as_ref(),
             )
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
     #[wasm_bindgen(js_name = scanSyncGroupInOverlay)]
@@ -673,35 +715,31 @@ impl WasmEngine {
         name: &str,
         sync_group: &str,
         model: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let view = self.inner.overlay_view(name).map_err(to_js_err)?;
         let rows = view
             .scan_sync_group(sync_group, model.as_deref())
             .map_err(to_js_err)?;
-        serde_json::to_string(&rows).map_err(to_js_err)
+        Ok(rows_frame(&rows))
     }
 
-    /// Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
-    /// `QueryResult` with hits, `hasNext`, optional `total` and `nextCursor`.
-    #[wasm_bindgen(js_name = queryJson)]
-    pub fn query_json(
-        &self,
-        spec_json: &str,
-        filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
-        query_view(&self.inner.view(), spec_json, filter_json)
+    /// Declarative query (`QuerySpec` JSON) over the optimistic view, as a
+    /// query frame (see [`query_frame`]).
+    #[wasm_bindgen]
+    pub fn query(&self, spec_json: &str, filter_json: Option<String>) -> Result<Vec<u8>, JsValue> {
+        query_frame(&self.inner.view(), spec_json, filter_json)
     }
 
-    /// Declarative query over the named fork overlay `overlay`.
-    #[wasm_bindgen(js_name = queryInOverlayJson)]
-    pub fn query_in_overlay_json(
+    /// Declarative query over the named fork overlay `overlay` (query frame).
+    #[wasm_bindgen(js_name = queryInOverlay)]
+    pub fn query_in_overlay(
         &self,
         overlay: &str,
         spec_json: &str,
         filter_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Vec<u8>, JsValue> {
         let view = self.inner.overlay_view(overlay).map_err(to_js_err)?;
-        query_view(&view, spec_json, filter_json)
+        query_frame(&view, spec_json, filter_json)
     }
 
     /// Number of rows matching `spec.filter` over the optimistic view.

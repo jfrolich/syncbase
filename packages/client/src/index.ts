@@ -27,6 +27,7 @@ export * from "./collection.ts";
 export * from "./model.ts";
 export * from "./query.ts";
 export * from "./storage.ts";
+export * from "./row-codec.ts";
 export * from "./wasm-engine.ts";
 export * from "./opfs-worker.ts";
 export * from "./worker-engine.ts";

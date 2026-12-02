@@ -1,8 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::block_cache::{BlockCacheRef, CachedBlock};
 use crate::codec::{BinReader, BinWriter};
 use crate::error::{Error, Result};
 use crate::manifest::SegmentMeta;
@@ -270,6 +272,10 @@ pub struct SegmentFooter {
     /// Bloom filter over every `RowKey` in the segment (v5+, `None` before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_bloom: Option<KeyBloomFilter>,
+    /// Decoded-block cache of the engine that holds this footer (none for
+    /// footers read outside an engine); not part of the format.
+    #[serde(skip)]
+    pub cache: BlockCacheRef,
 }
 
 impl SegmentFooter {
@@ -408,6 +414,7 @@ impl SegmentFooter {
             sync_groups,
             schema_version,
             key_bloom,
+            cache: BlockCacheRef::default(),
         })
     }
 }
@@ -618,6 +625,7 @@ impl SegmentBuilder {
             sync_groups: sync_groups.clone(),
             schema_version: self.schema_version,
             key_bloom: Some(KeyBloomFilter::from_keys(rows.keys())),
+            cache: BlockCacheRef::default(),
         };
         let footer_bytes = footer.encode();
         let footer_offset = out.len() as u64;
@@ -767,6 +775,18 @@ impl SegmentReader {
         expected_crc32: u32,
         compressed: bool,
         version: u32,
+        f: impl FnMut(RowKey, RowState, Option<u64>),
+    ) -> Result<()> {
+        Self::decode_data_block_sized(bytes, expected_crc32, compressed, version, &mut 0, f)
+    }
+
+    /// [`Self::decode_data_block_into`] reporting the decompressed size.
+    fn decode_data_block_sized(
+        bytes: &[u8],
+        expected_crc32: u32,
+        compressed: bool,
+        version: u32,
+        raw_len: &mut usize,
         mut f: impl FnMut(RowKey, RowState, Option<u64>),
     ) -> Result<()> {
         if !(1..=SEGMENT_VERSION).contains(&version) {
@@ -775,6 +795,7 @@ impl SegmentReader {
             )));
         }
         let raw = unpack_block(bytes, expected_crc32, compressed)?;
+        *raw_len = raw.len();
         let mut r = BinReader::new(&raw);
         let min_row = MIN_ROW_KEY_BYTES + MIN_ROW_STATE_BYTES + usize::from(version >= DOC_ID_VERSION);
         let (count, _) = r.read_count(min_row, "data block rows")?;
@@ -903,14 +924,49 @@ impl SegmentReader {
         if key < &block.min_key {
             return Ok(None);
         }
-        let rows = Self::read_data_block_with_doc_ids(store, segment_id, block, footer.version)?;
-        match rows.binary_search_by(|(k, _, _)| k.cmp(key)) {
+        let rows = Self::block_rows(store, segment_id, footer, block)?;
+        Ok(match rows.binary_search_by(|(k, _, _)| k.cmp(key)) {
             Ok(pos) => {
-                let (_, row, id) = rows.into_iter().nth(pos).unwrap();
-                Ok(Some((row, id)))
+                let (_, row, id) = &rows[pos];
+                Some((row.clone(), *id))
             }
-            Err(_) => Ok(None),
+            Err(_) => None,
+        })
+    }
+
+    /// Decoded rows of one data block of `footer`, from the footer's block
+    /// cache when it has one (read, decoded and cached on a miss).
+    pub fn block_rows<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        entry: &DataBlockEntry,
+    ) -> Result<CachedBlock> {
+        let Some((cache, seg)) = &footer.cache.0 else {
+            return Ok(Arc::new(Self::read_data_block_with_doc_ids(
+                store,
+                segment_id,
+                entry,
+                footer.version,
+            )?));
+        };
+        if let Some(rows) = cache.get(seg, entry.offset) {
+            return Ok(rows);
         }
+        let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
+        let mut raw_len = 0;
+        let mut out = Vec::with_capacity(entry.row_count as usize);
+        Self::decode_data_block_sized(
+            &bytes,
+            entry.crc32,
+            entry.compressed,
+            footer.version,
+            &mut raw_len,
+            |k, v, id| out.push((k, v, id)),
+        )?;
+        let rows = Arc::new(out);
+        cache.insert(seg, entry.offset, rows.clone(), raw_len);
+        Ok(rows)
     }
 
     /// Look up matching `RowKey`s for a posting key (FK equality index or sync group)
@@ -1111,8 +1167,8 @@ impl SegmentReader {
                     break;
                 }
             }
-            let rows = Self::read_data_block(store, segment_id, block, footer.version)?;
-            for (k, v) in rows {
+            let rows = Self::block_rows(store, segment_id, footer, block)?;
+            for (k, v, _) in rows.iter() {
                 if k.model != model {
                     continue;
                 }
@@ -1126,7 +1182,7 @@ impl SegmentReader {
                         continue;
                     }
                 }
-                out.push((k, v));
+                out.push((k.clone(), v.clone()));
             }
         }
         Ok(out)

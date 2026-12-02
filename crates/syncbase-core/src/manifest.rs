@@ -79,6 +79,48 @@ pub struct Manifest {
     /// Search index over the flushed rows (segments), never the memtable.
     #[serde(default)]
     pub index: IndexManifest,
+    /// Memtable changes that are not WAL events (RFC 0003 section 8.4):
+    /// hydrated rows, evictions and memtable checkpoints, oldest first.
+    /// Reopen applies a record after every WAL event with `seq <= record.seq`
+    /// and before the next one. Emptied by every flush.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replay: Vec<ReplayRecord>,
+}
+
+/// What a [`ReplayRecord`] does to the memtable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReplayKind {
+    /// Merge the rows of `object` into the memtable (`hydrate_rows`).
+    Rows,
+    /// Remove the keys of `object` from the memtable (`evict_rows`).
+    Evict,
+    /// The whole memtable as of `seq`; only ever the first record. WAL
+    /// events up to `seq` are trimmed and never replayed.
+    Checkpoint,
+}
+
+/// One entry of [`Manifest::replay`]. `object` names an immutable object of
+/// encoded rows (or keys) written before the manifest that names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayRecord {
+    pub seq: u64,
+    pub kind: ReplayKind,
+    pub object: String,
+    /// Rows (or keys) in `object`.
+    pub count: u64,
+}
+
+impl Manifest {
+    /// The WAL sequence reopen replays from: `flushed_seq`, or the sequence
+    /// of a memtable checkpoint.
+    pub fn replay_from(&self) -> u64 {
+        match self.replay.first() {
+            Some(r) if r.kind == ReplayKind::Checkpoint => r.seq.max(self.flushed_seq),
+            _ => self.flushed_seq,
+        }
+    }
 }
 
 impl Default for Manifest {
@@ -91,6 +133,7 @@ impl Default for Manifest {
             schema_version: 1,
             segments: Vec::new(),
             index: IndexManifest::default(),
+            replay: Vec::new(),
         }
     }
 }
@@ -106,6 +149,7 @@ impl Manifest {
         self.flushed_seq = self.flushed_seq.max(flushed_seq);
         self.head_seq = self.head_seq.max(flushed_seq);
         self.segments.push(meta);
+        self.replay.clear();
     }
 
     /// Atomically replace compacted input segments with one or more output segments.

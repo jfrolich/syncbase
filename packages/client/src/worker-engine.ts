@@ -20,10 +20,8 @@ import {
   type QueryResult,
   type QuerySpec,
   type WireAggregateResult,
-  type WireQueryResult,
   fromWireAggregateResult,
   fromWireExplainReport,
-  fromWireQueryResult,
   toWireQuerySpec,
 } from "./query-types.ts";
 import type {
@@ -36,12 +34,8 @@ import type {
   SchemaDescriptor,
   ServerBatch,
 } from "./types.ts";
-import {
-  type RustRowStateJson,
-  opToRustJson,
-  rowStateToRustJson,
-  rustJsonToRowState,
-} from "./wasm-engine.ts";
+import { decodeRows, encodeRows } from "./row-codec.ts";
+import { opToRustJson, queryResultFromFrame } from "./wasm-engine.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 
 export interface WorkerPortLike {
@@ -156,14 +150,13 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
         try {
           const snap = await this.rpc<{
             headSeq: number;
-            confirmedJson: string;
+            confirmedRows: Uint8Array;
             pendingBytes: Uint8Array | null;
             slicesJson?: string;
           }>({ id: 0, type: "exportSnapshot" });
 
-          const rawPairs = JSON.parse(snap.confirmedJson) as Array<[RowKey, RustRowStateJson]>;
-          if (rawPairs.length > 0 || snap.headSeq > 0) {
-            const rows = rawPairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+          const rows = decodeRows(snap.confirmedRows);
+          if (rows.length > 0 || snap.headSeq > 0) {
             await this._mirror.hydrateRows(rows, snap.headSeq);
           }
           // Slices that were fully loaded before can be read locally at once; delta catch-up refreshes them.
@@ -291,11 +284,10 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
   ): Promise<AffectedRow[]> {
     const affected = await this._mirror.hydrateRows(rows, headSeq, partitionSeqs);
     if (this.isReady && (rows.length > 0 || headSeq !== undefined)) {
-      const pairs = rows.map(({ key, row }) => [key, rowStateToRustJson(row)]);
       await this.rpc({
         id: 0,
         type: "hydrateRows",
-        rowsJson: JSON.stringify(pairs),
+        rows: encodeRows(rows),
         headSeq,
       }).catch(() => {});
     }
@@ -464,8 +456,7 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
    * inside the worker's engine, not a tab-local mirror overlay.
    */
   async queryInWorker(spec: QuerySpec, opts?: { overlay?: string }): Promise<QueryResult> {
-    const raw = await this.workerQuery<WireQueryResult>("query", spec, opts?.overlay);
-    return fromWireQueryResult(raw);
+    return queryResultFromFrame(await this.workerQuery<Uint8Array>("query", spec, opts?.overlay));
   }
 
   async countQueryInWorker(spec: QuerySpec, opts?: { overlay?: string }): Promise<number> {
@@ -637,11 +628,10 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
         dbName: this._dbName,
       });
       this._resetEpoch = initRes.resetEpoch;
-      const pairs = this._mirror.exportConfirmedRows().map(({ key, row }) => [key, rowStateToRustJson(row)]);
       await this.rpcNow({
         id: 0,
         type: "hydrateRows",
-        rowsJson: JSON.stringify(pairs),
+        rows: encodeRows(this._mirror.exportConfirmedRows()),
         headSeq: this._mirror.headSeq(),
       });
       await this.rpcNow({

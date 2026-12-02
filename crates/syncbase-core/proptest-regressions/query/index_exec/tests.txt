@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 219404f560b4577ef295bf833bea0b679ea347c3038b2634a4eefee2d3e1e80f # shrinks to steps = [Hydrate([("t00", {}, [])]), Reopen], spec = QuerySpec { model: "Task", filter: None, sort: [], limit: None, offset: None, after: None, include_total: false, select: None, aggregate: None }, round = 0, which = Index(0), flips = [(Index(0), 1)], mode = 0
+cc 36f4eb1f0ef7e6fc9fd88271bf8ea19eea5d106717ac87f6a57e4060a15d218b # shrinks to steps = [Hydrate([("t00", {}, [])]), Reopen], specs = [QuerySpec { model: "Task", filter: None, sort: [], limit: None, offset: None, after: None, include_total: false, select: None, aggregate: None }], aggs = []

@@ -1658,7 +1658,8 @@ export type OpfsWorkerRequest =
   | { id: number; type: "init"; schemaJson: string; dbName: string }
   | { id: number; type: "applyLocal"; clientEventId: string; opJson: string }
   | { id: number; type: "applyServerBatch"; batchJson: string }
-  | { id: number; type: "hydrateRows"; rowsJson: string; headSeq?: number }
+  /** `rows`: rows frame (`encodeRows`). */
+  | { id: number; type: "hydrateRows"; rows: Uint8Array; headSeq?: number }
   | { id: number; type: "importSegment"; segmentId: string; level: number; bytes: Uint8Array }
   | { id: number; type: "flushL0" }
   | { id: number; type: "compactAll"; tombstoneWatermark: number }
@@ -1669,7 +1670,7 @@ export type OpfsWorkerRequest =
   | {
       id: number;
       type: "query";
-      /** Which `WasmEngine` query export to run (`queryJson`, `countQueryJson`, ...). */
+      /** Which `WasmEngine` query export to run (`query`, `countQueryJson`, ...); `query` answers with a query frame (`queryResultFromFrame`). */
       kind: OpfsWorkerQueryKind;
       /** Wire `QuerySpec` JSON (`toWireQuerySpec`). */
       specJson: string;

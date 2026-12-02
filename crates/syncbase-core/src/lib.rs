@@ -1,3 +1,4 @@
+pub mod block_cache;
 pub mod codec;
 pub mod compaction;
 pub mod crdt;
@@ -19,6 +20,7 @@ pub mod storage;
 pub mod value;
 pub mod wire;
 
+pub use block_cache::{BlockCache, DEFAULT_BLOCK_CACHE_BYTES};
 pub use compaction::{
     compact_segment_rows, compact_segments, compact_segments_with_migrations, CompactedRows,
 };
@@ -32,7 +34,7 @@ pub use epoch_wal::{
 };
 pub use error::{Error, Result};
 pub use layer::{extract_posting_keys, MemLayer, ReadCounterSnapshot, ReadView};
-pub use manifest::{FieldStats, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta};
+pub use manifest::{FieldStats, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     PendingMutation,
@@ -72,5 +74,7 @@ pub use storage::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FsObjectStore, FsWalStore};
-pub use value::{CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value};
+pub use value::{
+    decode_rows, encode_row, encode_rows, CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value,
+};
 pub use wire::{decode_wire, encode_wire, is_syncbase_binary, WireValue, SBW1_MAGIC};

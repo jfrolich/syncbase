@@ -398,6 +398,7 @@ pub fn executor_manifest(
             next_doc_id: index.next_doc_id.clone(),
             stats: index.stats.clone(),
         },
+        replay: Vec::new(),
     })
 }
 

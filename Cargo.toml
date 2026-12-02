@@ -21,7 +21,11 @@ thiserror = "2.0"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 
 [profile.release]
-opt-level = "z"
+# Speed over size (benchmarks/engine/results): "z" made point reads 3.7x and
+# counts 3.5x slower than 2, natively and in WASM. 3 is no faster than 2 and
+# 140 KB larger; 3 for syncbase-core with "s" elsewhere is both larger and
+# slower than 2 everywhere.
+opt-level = 2
 lto = true
 codegen-units = 1
 panic = "abort"

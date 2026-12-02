@@ -1896,6 +1896,7 @@ mod differential {
             data_blocks,
             posting_blocks,
             key_bloom: None,
+            cache: Default::default(),
             ..footer
         };
         let fb = legacy.encode();

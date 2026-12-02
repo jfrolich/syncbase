@@ -54,7 +54,10 @@ impl OptimisticOverlay {
         self.layer.get(key)
     }
 
-    pub fn scan_posting(&self, pk: &PostingKey) -> Option<&BTreeSet<RowKey>> {
+    pub fn scan_posting<'s>(
+        &'s self,
+        pk: &'s PostingKey,
+    ) -> Option<Box<dyn Iterator<Item = RowKey> + 's>> {
         self.layer.scan_posting(pk)
     }
 

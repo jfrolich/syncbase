@@ -1,3 +1,4 @@
+import { encodeRows } from "./row-codec.ts";
 import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
 import type { RustWasmEngineInstance, RustWasmModule } from "./wasm-engine.ts";
 
@@ -165,7 +166,7 @@ export class OpfsWorkerHost {
           const ready = this.requireReady();
           const affected = JSON.parse(
             ready.engine.hydrateRows(
-              req.rowsJson,
+              req.rows,
               req.headSeq !== undefined ? BigInt(req.headSeq) : undefined,
             ),
           );
@@ -205,18 +206,16 @@ export class OpfsWorkerHost {
         }
         case "get": {
           const { engine: eng } = this.requireReady();
-          const json = eng.get(req.model, req.rowId);
-          return { id: req.id, ok: true, result: json ? JSON.parse(json) : null };
+          // Rows answer in the row codec (`decodeRow` / `decodeRows`).
+          return { id: req.id, ok: true, result: eng.get(req.model, req.rowId) ?? null };
         }
         case "scanModel": {
           const { engine: eng } = this.requireReady();
-          const json = eng.scanModel(req.model);
-          return { id: req.id, ok: true, result: JSON.parse(json) };
+          return { id: req.id, ok: true, result: eng.scanModel(req.model) };
         }
         case "scanIndex": {
           const { engine: eng } = this.requireReady();
-          const json = eng.scanIndex(req.model, req.indexName, req.keyValue);
-          return { id: req.id, ok: true, result: JSON.parse(json) };
+          return { id: req.id, ok: true, result: eng.scanIndex(req.model, req.indexName, req.keyValue) };
         }
         case "query": {
           const { engine: eng } = this.requireReady();
@@ -224,15 +223,15 @@ export class OpfsWorkerHost {
         }
         case "exportSnapshot": {
           const ready = this.requireReady();
-          const confirmedJson = ready.engine.exportConfirmedRows
+          const confirmedRows = ready.engine.exportConfirmedRows
             ? ready.engine.exportConfirmedRows(false)
-            : "[]";
+            : encodeRows([]);
           return {
             id: req.id,
             ok: true,
             result: {
               headSeq: Number(ready.engine.headSeq()),
-              confirmedJson,
+              confirmedRows,
               pendingBytes: ready.pendingBytes,
               opfs: ready.dirs !== null,
               slicesJson: ready.slicesJson,
@@ -477,7 +476,7 @@ export class OpfsWorkerHost {
       segmentsOnDisk.set(seg.id, seg.id);
     }
     if (typeof manifest.headSeq === "number" && manifest.headSeq > Number(engine.headSeq())) {
-      engine.hydrateRows("[]", BigInt(manifest.headSeq));
+      engine.hydrateRows(encodeRows([]), BigInt(manifest.headSeq));
     }
     return Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]";
   }
@@ -585,7 +584,7 @@ export class OpfsWorkerHost {
   }
 }
 
-/** Run one declarative query RPC against the worker's Rust engine; returns parsed wire JSON. */
+/** Run one declarative query RPC against the worker's Rust engine: a query frame for `query`, wire JSON otherwise. */
 function runWorkerQuery(
   eng: RustWasmEngineInstance,
   req: Extract<OpfsWorkerRequest, { type: "query" }>,
@@ -598,11 +597,10 @@ function runWorkerQuery(
   try {
     switch (req.kind) {
       case "query":
-        return JSON.parse(
-          overlay !== undefined
-            ? (eng.queryInOverlayJson ?? missing("queryInOverlayJson")).call(eng, overlay, specJson, null)
-            : (eng.queryJson ?? missing("queryJson")).call(eng, specJson, null),
-        );
+        // A query frame (bytes): the caller decodes it with `queryResultFromFrame`.
+        return overlay !== undefined
+          ? (eng.queryInOverlay ?? missing("queryInOverlay")).call(eng, overlay, specJson, null)
+          : (eng.query ?? missing("query")).call(eng, specJson, null);
       case "count":
         return overlay !== undefined
           ? (eng.countQueryInOverlayJson ?? missing("countQueryInOverlayJson")).call(eng, overlay, specJson, null)
