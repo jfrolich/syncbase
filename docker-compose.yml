@@ -1,0 +1,122 @@
+# A 3-replica Syncbase cluster on one machine, with RustFS as the shared S3 store.
+#
+#   docker compose up --build
+#
+# Replicas listen on http://localhost:8081, :8082 and :8083 (any of them serves
+# any workspace); the RustFS console is on http://localhost:9001
+# (rustfsadmin / rustfsadmin). Mint a client token with:
+#
+#   docker compose exec syncbase-1 bun packages/cli/src/index.ts token \
+#     --user alice --workspace demo --groups team:1
+#
+# The secrets below are development defaults. Set SYNCBASE_JWT_SECRET and
+# SYNCBASE_CLUSTER_SECRET in the environment (or an .env file) for anything else.
+# For production, point S3_ENDPOINT / S3_BUCKET / AWS_* at AWS S3, Cloudflare R2
+# or Tigris and drop the rustfs services.
+
+x-syncbase: &syncbase
+  build: .
+  image: syncbase:local
+  restart: unless-stopped
+  # Passed to `syncbase serve`. The schema is the example in templates/docker/models.ts;
+  # mount your own models file (or a syncbase.lock.json) at the same place.
+  command: ["--schema", "/app/schema/models.ts"]
+  depends_on:
+    rustfs-init:
+      condition: service_completed_successfully
+  # A drain flushes and hands workspaces back before the replica exits.
+  stop_grace_period: 30s
+
+x-syncbase-env: &syncbase-env
+  S3_ENDPOINT: http://rustfs:9000
+  S3_BUCKET: syncbase-dev
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: rustfsadmin
+  AWS_SECRET_ACCESS_KEY: rustfsadmin
+  SYNCBASE_WAL_MODE: follower
+  SYNCBASE_JWT_SECRET: ${SYNCBASE_JWT_SECRET:-dev-jwt-secret-change-me}
+  SYNCBASE_CLUSTER_SECRET: ${SYNCBASE_CLUSTER_SECRET:-dev-cluster-secret-change-me}
+
+services:
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - rustfs-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 10
+
+  # One-shot: creates the bucket with a signed PUT, then exits. The script waits
+  # up to 60 s for RustFS to answer, and an existing bucket is fine.
+  rustfs-init:
+    build: .
+    image: syncbase:local
+    entrypoint: ["bun", "/app/scripts/create-s3-bucket.ts"]
+    restart: "no"
+    depends_on:
+      rustfs:
+        condition: service_started
+    environment:
+      SYNCBASE_LIVE_S3_ENDPOINT: http://rustfs:9000
+      SYNCBASE_LIVE_S3_BUCKET: syncbase-dev
+      SYNCBASE_LIVE_S3_ACCESS_KEY: rustfsadmin
+      SYNCBASE_LIVE_S3_SECRET_KEY: rustfsadmin
+      SYNCBASE_LIVE_S3_REGION: us-east-1
+    volumes:
+      - ./scripts/create-s3-bucket.ts:/app/scripts/create-s3-bucket.ts:ro
+
+  syncbase-1:
+    <<: *syncbase
+    environment:
+      <<: *syncbase-env
+      SYNCBASE_NODE_NAME: syncbase-1
+      SYNCBASE_ADVERTISE_URL: http://syncbase-1:8080
+      SYNCBASE_CLUSTER_PEERS: http://syncbase-2:8080,http://syncbase-3:8080
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./templates/docker/models.ts:/app/schema/models.ts:ro
+      - syncbase-1-data:/var/lib/syncbase
+
+  syncbase-2:
+    <<: *syncbase
+    environment:
+      <<: *syncbase-env
+      SYNCBASE_NODE_NAME: syncbase-2
+      SYNCBASE_ADVERTISE_URL: http://syncbase-2:8080
+      SYNCBASE_CLUSTER_PEERS: http://syncbase-1:8080,http://syncbase-3:8080
+    ports:
+      - "8082:8080"
+    volumes:
+      - ./templates/docker/models.ts:/app/schema/models.ts:ro
+      - syncbase-2-data:/var/lib/syncbase
+
+  syncbase-3:
+    <<: *syncbase
+    environment:
+      <<: *syncbase-env
+      SYNCBASE_NODE_NAME: syncbase-3
+      SYNCBASE_ADVERTISE_URL: http://syncbase-3:8080
+      SYNCBASE_CLUSTER_PEERS: http://syncbase-1:8080,http://syncbase-2:8080
+    ports:
+      - "8083:8080"
+    volumes:
+      - ./templates/docker/models.ts:/app/schema/models.ts:ro
+      - syncbase-3-data:/var/lib/syncbase
+
+volumes:
+  rustfs-data:
+  syncbase-1-data:
+  syncbase-2-data:
+  syncbase-3-data:

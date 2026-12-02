@@ -1,6 +1,20 @@
 {
   "name": "@syncbase/react-native",
   "version": "0.1.0",
+  "description": "React Native and Expo adapters for the Syncbase client: key-value persistence and app lifecycle handling",
+  "license": "MIT",
+  "homepage": "https://syncbase.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jfrolich/syncbase.git",
+    "directory": "packages/react-native"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/index.ts"

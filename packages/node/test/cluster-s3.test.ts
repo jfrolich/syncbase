@@ -396,7 +396,10 @@ for (const walMode of ["follower", "epoch"] as const) {
       // 1. Graceful stop of the owner: consolidated, handed back, lease deleted, bundle log sealed by the node itself.
       const beforeStop = c.mock.requests.length;
       await c.gracefulStop(first);
-      expect(await c.ownership(ws)).toMatchObject({ nodeId: "", epoch: 1 });
+      // Handed back at epoch 1; a remaining replica with a connected client may already have claimed epoch 2.
+      const handedBack = await c.ownership(ws);
+      expect(handedBack.nodeId).not.toBe(first.nodeId);
+      expect(handedBack.nodeId === "" ? handedBack.epoch === 1 : handedBack.epoch === 2).toBe(true);
       expect((await c.manifest(ws)).flushedSeq).toBe(4);
       expect(c.requestsSince(beforeStop)).toContainEqual({ method: "DELETE", key: nodeLeaseKey(first.nodeId) });
       const firstLog = await c.keys(nodeBundleKeyPrefix(first.nodeId));
@@ -424,8 +427,9 @@ for (const walMode of ["follower", "epoch"] as const) {
       }
       await until(() => settled(a) && texts(a).length === 7, "three writes on the second owner");
       if (walMode === "follower") await second.bundler!.flush();
-      const secondLease = JSON.parse(await (await c.store.get(nodeLeaseKey(second.nodeId)))!.text()) as { expiresAt: number };
       await c.crash(second);
+      // Read after the crash: a renewal just before it would have moved the expiry.
+      const secondLease = JSON.parse(await (await c.store.get(nodeLeaseKey(second.nodeId)))!.text()) as { expiresAt: number };
       await until(() => c.ownerOf(ws) === last, "the last replica to take over", 15_000);
       await until(() => settled(a), "the client to reconnect", 15_000);
       expect((await c.manifest(ws)).flushedSeq).toBe(7);

@@ -1,6 +1,21 @@
 {
   "name": "@syncbase/wasm",
   "version": "0.1.0",
+  "description": "Syncbase Rust core compiled to WebAssembly, with its loader",
+  "license": "MIT",
+  "homepage": "https://syncbase.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jfrolich/syncbase.git",
+    "directory": "packages/wasm"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src",
+    "pkg"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

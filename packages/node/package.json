@@ -1,6 +1,20 @@
 {
   "name": "@syncbase/node",
   "version": "0.1.0",
+  "description": "Syncbase server for Bun and Node: cluster and standalone servers, S3 and filesystem object stores",
+  "license": "MIT",
+  "homepage": "https://syncbase.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jfrolich/syncbase.git",
+    "directory": "packages/node"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/index.ts"

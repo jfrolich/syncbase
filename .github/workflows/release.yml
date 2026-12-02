@@ -1,0 +1,120 @@
+name: Release
+
+# A `v*` tag publishes the Docker image to ghcr.io and the workspace packages to npm.
+# A manual run builds the image and packs the packages without publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-packages:
+    name: Typecheck & package check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run scripts/check-packages.ts
+
+  docker:
+    name: Docker image (linux/amd64, linux/arm64)
+    needs: verify-packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to ghcr.io
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}
+            type=sha,enable=${{ github.event_name != 'push' }}
+      # A tag pushes the image; a manual run only proves that both architectures build.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  npm-publish:
+    name: npm packages
+    needs: verify-packages
+    runs-on: ubuntu-latest
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - name: Package versions match the tag
+        if: github.event_name == 'push'
+        run: |
+          expected="${GITHUB_REF_NAME#v}"
+          status=0
+          for manifest in packages/*/package.json; do
+            private="$(bun -e 'console.log(require(process.argv[1]).private === true)' "$PWD/$manifest")"
+            [ "$private" = "true" ] && continue
+            version="$(bun -e 'console.log(require(process.argv[1]).version)' "$PWD/$manifest")"
+            if [ "$version" != "$expected" ]; then
+              echo "::error file=$manifest::version $version does not match tag $GITHUB_REF_NAME"
+              status=1
+            fi
+          done
+          exit "$status"
+      # Publishes on a tag push when the NPM_TOKEN secret is set, and is a dry run otherwise.
+      # `bun publish` replaces the `workspace:*` ranges with the published versions.
+      - name: Publish (or dry-run) every public package
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$NPM_TOKEN" ]; then
+            export NPM_CONFIG_TOKEN="$NPM_TOKEN"
+            dry_run=""
+            echo "Publishing to npm"
+          else
+            # A dry run uploads nothing, but bun still wants a token to be configured.
+            export NPM_CONFIG_TOKEN="dry-run"
+            dry_run="--dry-run"
+            echo "::notice::Dry run: not a tag push, or the NPM_TOKEN secret is not set"
+          fi
+          for manifest in packages/*/package.json; do
+            dir="$(dirname "$manifest")"
+            private="$(bun -e 'console.log(require(process.argv[1]).private === true)' "$PWD/$manifest")"
+            if [ "$private" = "true" ]; then
+              echo "skip $dir (private)"
+              continue
+            fi
+            echo "::group::$dir"
+            (cd "$dir" && bun publish --access public $dry_run)
+            echo "::endgroup::"
+          done

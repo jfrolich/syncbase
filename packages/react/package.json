@@ -1,6 +1,20 @@
 {
   "name": "@syncbase/react",
   "version": "0.1.0",
+  "description": "React bindings for the Syncbase client",
+  "license": "MIT",
+  "homepage": "https://syncbase.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jfrolich/syncbase.git",
+    "directory": "packages/react"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/index.tsx"

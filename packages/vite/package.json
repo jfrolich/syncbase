@@ -1,6 +1,20 @@
 {
   "name": "@syncbase/vite",
   "version": "0.1.0",
+  "description": "Vite plugin that compiles the Stage 3 decorators Syncbase models use",
+  "license": "MIT",
+  "homepage": "https://syncbase.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jfrolich/syncbase.git",
+    "directory": "packages/vite"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/index.ts"

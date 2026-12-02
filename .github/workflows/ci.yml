@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_cloud_s3:
+        description: Run the live S3 suite against the bucket in the SYNCBASE_LIVE_S3_* secrets (AWS S3, R2)
+        type: boolean
+        default: false
   schedule:
     - cron: "0 4 * * *"
 
@@ -23,6 +28,7 @@ jobs:
           bun-version: 1.4.0
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
+      - run: bun run scripts/check-packages.ts
       - run: bun run test
       - run: bun run --cwd examples/issues build:web
       - run: bun run --cwd examples/linear build:web
@@ -41,7 +47,10 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo check -p syncbase-wasm --target wasm32-unknown-unknown
-      - name: Verify reproducible WASM build
+      # Bindings must be byte-identical; the .wasm must have the same imports, exports and size (within 5%).
+      # Its bytes differ between the macOS arm64 hosts that commit it and this Linux x86_64 runner.
+      # The comparison runs on the runner's preinstalled Node.
+      - name: Verify packages/wasm/pkg matches a fresh build
         run: chmod +x scripts/build-wasm.sh && ./scripts/build-wasm.sh --check
 
   quint:
@@ -93,6 +102,44 @@ jobs:
           --s3-region "$SYNCBASE_LIVE_S3_REGION"
           --s3-access-key "$SYNCBASE_LIVE_S3_ACCESS_KEY" --s3-secret-key "$SYNCBASE_LIVE_S3_SECRET_KEY"
       - name: Probe, store conformance, 3-replica clusters and packs/ listing against RustFS
+        run: bun test packages/node/test/live-s3.test.ts
+
+  live-s3-cloud:
+    name: Live S3 integration (cloud bucket, on demand)
+    # Manual runs only: with the run_cloud_s3 input, or always when the repository variable is set.
+    # Needs the secrets SYNCBASE_LIVE_S3_ENDPOINT, _BUCKET, _ACCESS_KEY, _SECRET_KEY and (optionally) _REGION (default us-east-1)
+    # of an existing bucket on AWS S3, Cloudflare R2 or another S3 service.
+    if: github.event_name == 'workflow_dispatch' && (inputs.run_cloud_s3 || vars.ENABLE_CLOUD_S3_TEST == 'true')
+    runs-on: ubuntu-latest
+    env:
+      SYNCBASE_LIVE_S3_ENDPOINT: ${{ secrets.SYNCBASE_LIVE_S3_ENDPOINT }}
+      SYNCBASE_LIVE_S3_BUCKET: ${{ secrets.SYNCBASE_LIVE_S3_BUCKET }}
+      SYNCBASE_LIVE_S3_ACCESS_KEY: ${{ secrets.SYNCBASE_LIVE_S3_ACCESS_KEY }}
+      SYNCBASE_LIVE_S3_SECRET_KEY: ${{ secrets.SYNCBASE_LIVE_S3_SECRET_KEY }}
+      SYNCBASE_LIVE_S3_REGION: ${{ secrets.SYNCBASE_LIVE_S3_REGION || 'us-east-1' }}
+    steps:
+      - name: Require the bucket secrets
+        run: |
+          missing=0
+          for name in SYNCBASE_LIVE_S3_ENDPOINT SYNCBASE_LIVE_S3_BUCKET SYNCBASE_LIVE_S3_ACCESS_KEY SYNCBASE_LIVE_S3_SECRET_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::secret $name is not set"
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - name: Capability probe through the CLI
+        run: >-
+          bun packages/cli/src/index.ts diagnose
+          --s3-bucket "$SYNCBASE_LIVE_S3_BUCKET" --s3-endpoint "$SYNCBASE_LIVE_S3_ENDPOINT"
+          --s3-region "$SYNCBASE_LIVE_S3_REGION"
+          --s3-access-key "$SYNCBASE_LIVE_S3_ACCESS_KEY" --s3-secret-key "$SYNCBASE_LIVE_S3_SECRET_KEY"
+      - name: Probe, store conformance, 3-replica clusters and packs/ listing against the cloud bucket
         run: bun test packages/node/test/live-s3.test.ts
 
   nightly-soak:

@@ -1,6 +1,20 @@
 {
   "name": "@syncbase/client",
   "version": "0.1.0",
+  "description": "Syncbase client: local-first models, queries, optimistic writes and sync over WebSocket",
+  "license": "MIT",
+  "homepage": "https://syncbase.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jfrolich/syncbase.git",
+    "directory": "packages/client"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

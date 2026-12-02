@@ -1,0 +1,16 @@
+.git
+.github
+target
+website
+examples
+benchmarks
+node_modules
+**/node_modules
+**/*.test.ts
+**/*.test.tsx
+.ports.conf
+.DS_Store
+**/.DS_Store
+.syncbase-data
+.env
+.env.local
