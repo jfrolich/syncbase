@@ -137,9 +137,29 @@ export class RoomSequencerDO {
     const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
     const fanout = this.env.FANOUT.get(this.env.FANOUT.idFromName(id.name));
     const storage = this.ctx.storage;
+    const wsId = workspaceId(id.app, id.room);
+
+    // If the demo R2 bucket was wiped out-of-band, reset stale DO SQLite so the room re-seeds cleanly.
+    const hasManifestTable =
+      storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sb_manifest'")
+        .toArray().length > 0;
+    if (hasManifestTable) {
+      const row = storage.sql.exec<{ json: string }>("SELECT json FROM sb_manifest WHERE id = 1").toArray()[0];
+      const saved = row ? (JSON.parse(row.json) as { flushedSeq?: number }) : null;
+      if ((saved?.flushedSeq ?? 0) > 0) {
+        const manifestKey = `workspaces/${wsId}/manifest.json`;
+        const listed = await this.env.SEGMENTS.list({ prefix: manifestKey, limit: 1 });
+        if (!listed.objects.some((o) => o.key === manifestKey)) {
+          await storage.deleteAll();
+          storage.sql.exec("CREATE TABLE IF NOT EXISTS room_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+          storage.sql.exec("INSERT OR IGNORE INTO room_meta (k, v) VALUES ('identity', ?)", id.name);
+        }
+      }
+    }
 
     const sequencer: WorkspaceSequencer = new WorkspaceSequencer({
-      workspaceId: workspaceId(id.app, id.room),
+      workspaceId: wsId,
       schema: app.schema,
       sql: {
         exec: (query, ...bindings) => storage.sql.exec(query, ...bindings),

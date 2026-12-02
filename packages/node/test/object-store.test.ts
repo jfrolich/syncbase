@@ -185,6 +185,41 @@ describe("FileSystemObjectStore on disk", () => {
   });
 });
 
+describe("S3ObjectStore bounded-concurrency delete", () => {
+  test("deletes many keys concurrently up to deleteConcurrency without exceeding the cap", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const deleted: string[] = [];
+    const customFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (init?.method === "DELETE") {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise((r) => setTimeout(r, 10));
+        deleted.push(url);
+        inFlight--;
+        return new Response(null, { status: 204 });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    const store = new S3ObjectStore({
+      endpoint: "http://127.0.0.1:9000",
+      bucket: "b",
+      region: "us-east-1",
+      accessKeyId: "k",
+      secretAccessKey: "s",
+      fetch: customFetch,
+      deleteConcurrency: 4,
+    });
+    const keys = Array.from({ length: 16 }, (_, i) => `seg-${i}.sbseg`);
+    await store.delete(keys);
+    expect(deleted).toHaveLength(16);
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+  });
+});
+
 describe("DiskSegmentBlockCache", () => {
   test("persists blocks across instances and evicts least recently used files beyond maxBytes", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-block-cache-"));

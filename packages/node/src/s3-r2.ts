@@ -42,6 +42,8 @@ export interface S3ObjectStoreOptions {
   retryAttempts?: number;
   /** First backoff delay in ms, doubled per attempt (default 50). */
   retryBaseDelayMs?: number;
+  /** Maximum concurrent HTTP DELETE requests for multi-key `delete(keys)` (default 8). */
+  deleteConcurrency?: number;
 }
 
 const textEncoder = new TextEncoder();
@@ -240,6 +242,7 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
   private readonly _fetch: typeof globalThis.fetch;
   private readonly _retryAttempts: number;
   private readonly _retryBaseDelayMs: number;
+  private readonly _deleteConcurrency: number;
 
   constructor(options: S3ObjectStoreOptions) {
     this._endpoint = options.endpoint.replace(/\/+$/, "");
@@ -253,6 +256,7 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
     this._fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this._retryAttempts = Math.max(1, options.retryAttempts ?? 5);
     this._retryBaseDelayMs = options.retryBaseDelayMs ?? 50;
+    this._deleteConcurrency = Math.max(1, Math.floor(options.deleteConcurrency ?? 8));
   }
 
   private fullKey(key: string): string {
@@ -435,14 +439,31 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
 
   async delete(key: string | string[]): Promise<void> {
     const keys = Array.isArray(key) ? key : [key];
-    for (const k of keys) {
-      const res = await this.send("DELETE", this.objectUrl(k), {}, undefined, `DELETE ${k}`);
-      if (!res.ok && res.status !== 404) {
-        throw new ObjectStoreError(`S3 DELETE ${k} failed (${res.status}): ${await res.text()}`, {
-          status: res.status,
-        });
-      }
-    }
+    if (keys.length === 0) return;
+    const workers = Math.min(this._deleteConcurrency, keys.length);
+    let next = 0;
+    let firstErr: unknown = null;
+    await Promise.all(
+      Array.from({ length: workers }, async () => {
+        while (firstErr === null) {
+          const idx = next++;
+          if (idx >= keys.length) return;
+          const k = keys[idx]!;
+          try {
+            const res = await this.send("DELETE", this.objectUrl(k), {}, undefined, `DELETE ${k}`);
+            if (!res.ok && res.status !== 404) {
+              throw new ObjectStoreError(`S3 DELETE ${k} failed (${res.status}): ${await res.text()}`, {
+                status: res.status,
+              });
+            }
+          } catch (err) {
+            if (firstErr === null) firstErr = err;
+            return;
+          }
+        }
+      }),
+    );
+    if (firstErr !== null) throw firstErr;
   }
 
   /** List object keys matching `prefix` via S3 ListObjectsV2 (first page). */
