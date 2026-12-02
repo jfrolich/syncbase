@@ -300,12 +300,17 @@ describe("stores stay usable as R2BucketLike", () => {
         const meta = await seq.flushL0ToR2();
         expect(meta).not.toBeNull();
         const listed = await backing.list({ prefix: `workspaces/ws-${name}/` });
+        const root = JSON.parse(await (await backing.get(`workspaces/ws-${name}/manifest.json`))!.text());
+        // RFC 0003: the consolidation's L0 index file is named by the same swap.
+        expect(root.index.l0).toHaveLength(1);
         expect(listed.objects.map((o) => o.key)).toEqual([
+          `workspaces/ws-${name}/index/${root.index.l0[0].id}.sbidx`,
           `workspaces/ws-${name}/manifest.json`,
           `workspaces/ws-${name}/packs/00000000000000000001-00000000000000000001.sbpack`,
           `workspaces/ws-${name}/segments/${meta!.id}.sbseg`,
         ]);
-        expect(listed.objects[2]!.size).toBe(meta!.byteSize);
+        expect(listed.objects[0]!.size).toBe(root.index.l0[0].byteSize);
+        expect(listed.objects[3]!.size).toBe(meta!.byteSize);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

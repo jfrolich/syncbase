@@ -58,6 +58,7 @@ import {
   resolveAllSegments,
   sortLevelSegments,
   toManifestV2,
+  uniqueObjectId,
   writeLevelsManifest,
 } from "./manifest-v2.ts";
 import {
@@ -77,6 +78,19 @@ import {
   visibleSegmentBytes,
 } from "./pack.ts";
 import { RowSource, encodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import {
+  type IndexCompactionResult,
+  type IndexCompactionStepOptions,
+  compactIndexLeveled,
+  indexNeedsReindex,
+} from "./index-compaction.ts";
+import {
+  type IndexUpdate,
+  type SyncbaseIndexWasm,
+  applyIndexUpdate,
+  consolidateIndex,
+  putIndexFile,
+} from "./search-index.ts";
 import {
   type SyncbaseServerWasmModule,
   createWasmSegmentCodec,
@@ -155,6 +169,12 @@ export interface WorkspaceSequencerOptions {
    * or more `l0` segments. `true` uses the default options.
    */
   autoCompaction?: LeveledCompactionOptions | boolean;
+  /**
+   * Options of the search index's own leveled compaction (RFC 0003), run by
+   * the same trigger as row compaction (`autoCompaction`) and by
+   * `compactLeveled()`. Defaults: `l0FanIn` 8, 16 MB files.
+   */
+  indexCompaction?: IndexCompactionStepOptions;
   /**
    * How long delete markers stay in segments (default 30 days). Every
    * consolidation records a `{ seq, atMs }` checkpoint in the manifest and
@@ -277,6 +297,10 @@ export class WorkspaceSequencer {
   private readonly _catchUpFactor: number;
   private readonly _flushThresholdBytes: number;
   private readonly _autoCompaction: LeveledCompactionOptions | null;
+  private readonly _indexCompaction: IndexCompactionStepOptions;
+  /** Fingerprint of `schema` + `schemaVersion` (RFC 0003 reindex), once the WASM codec is known. */
+  private _indexFingerprint: string | null = null;
+  private _lastIndexCompaction: IndexCompactionResult[] = [];
   private readonly _tombstoneRetentionMs: number | null;
   private readonly _maxSyncGroupsPerSegment: number;
   /** Root last read from or written to `manifest.json`, and its etag (`null`: not created yet). */
@@ -394,6 +418,7 @@ export class WorkspaceSequencer {
         ? {}
         : options.autoCompaction
       : null;
+    this._indexCompaction = options.indexCompaction ?? {};
     this._maxSyncGroupsPerSegment =
       options.maxSyncGroupsPerSegment ?? DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT;
     this._tombstoneRetentionMs =
@@ -497,6 +522,25 @@ export class WorkspaceSequencer {
         },
       },
     };
+  }
+
+  /**
+   * The search index exports of the WASM codec, or `undefined` when the
+   * codec cannot build index files (`JsonFallbackSegmentCodec`): such a
+   * sequencer writes segments with document ids but no index.
+   */
+  private get searchIndex(): SyncbaseIndexWasm | undefined {
+    return (this._codec as { searchIndex?: SyncbaseIndexWasm }).searchIndex;
+  }
+
+  private indexFingerprint(wasm: SyncbaseIndexWasm): string {
+    this._indexFingerprint ??= wasm.indexSchemaFingerprint(JSON.stringify(this.schema), this.schemaVersion);
+    return this._indexFingerprint;
+  }
+
+  /** Index steps the last `compactLeveled()` / `compactIndex()` ran. */
+  get lastIndexCompaction(): IndexCompactionResult[] {
+    return this._lastIndexCompaction;
   }
 
   /** Row source for lazy segment reads (undefined before initialization). */
@@ -922,13 +966,66 @@ export class WorkspaceSequencer {
         });
       }
     }
+    await this.runIndexCompaction(force === true);
+    return results;
+  }
+
+  /**
+   * Run the search index's leveled compaction now (and a reindex when the
+   * schema's index definitions or version changed). `force` merges every
+   * index file into one level, dropping the delete lists.
+   */
+  async compactIndex(options?: IndexCompactionStepOptions): Promise<IndexCompactionResult[]> {
+    await this.ensureInitialized();
+    return this.runIndexCompaction(options?.force === true, options);
+  }
+
+  private async runIndexCompaction(
+    force: boolean,
+    options?: IndexCompactionStepOptions,
+  ): Promise<IndexCompactionResult[]> {
+    if (!this.searchIndex) return (this._lastIndexCompaction = []);
+    const results = await compactIndexLeveled({
+      store: this._objectStore!,
+      prefix: this.r2Prefix(),
+      schema: this.schema,
+      codec: this._codec,
+      options: { ...this._indexCompaction, ...options, force },
+      schemaVersion: this.schemaVersion,
+      migrations: this.migrations,
+      levelsCache: this._levelsCache,
+    });
+    this._lastIndexCompaction = results;
+    if (results.length > 0) {
+      await this.refreshManifest();
+      for (const r of results) {
+        if (r.status !== "compacted") continue;
+        this._onMetric?.({
+          type: "compact",
+          workspaceId: this.workspaceId,
+          partitionId: this.partitionId,
+          durationMs: 0,
+          count: r.outputs.length,
+          bytes: r.bytesWritten,
+        });
+      }
+    }
     return results;
   }
 
   private maybeAutoCompact(): Promise<unknown> | null {
     const auto = this._autoCompaction;
     if (!auto || !this._root || this._compaction) return this._compaction;
-    if (this._root.l0.length < Math.max(1, auto.l0FanIn ?? DEFAULT_L0_FAN_IN)) return null;
+    // Not while waking: `compactLeveled` waits for initialization, and a
+    // takeover's consolidation runs inside it (awaited in inline mode, a
+    // deadlock). The next consolidation starts it.
+    if (this._init.status !== "ready") return null;
+    const wasm = this.searchIndex;
+    const indexDue =
+      wasm !== undefined &&
+      (this._root.index.l0.length >= Math.max(1, this._indexCompaction.l0FanIn ?? DEFAULT_L0_FAN_IN) ||
+        indexNeedsReindex(this._root.index, this.indexFingerprint(wasm), this._manifest.segments.length > 0));
+    if (this._root.l0.length < Math.max(1, auto.l0FanIn ?? DEFAULT_L0_FAN_IN) && !indexDue) return null;
     const run = this.compactLeveled()
       .catch((err: unknown) => {
         this._onMetric?.({
@@ -1606,9 +1703,43 @@ export class WorkspaceSequencer {
       a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
     );
 
-    const segId = `seg-l0-${String(this._nextSegmentNum++).padStart(6, "0")}-s${flushUpToSeq}`;
-    const bytes = this._codec.buildSegment(this.schema, rows, segId, 0, this.schemaVersion);
+    // Unique per attempt and per owner: a fenced owner's upload must never
+    // overwrite a segment the new owner named.
+    const segId = `seg-l0-${String(this._nextSegmentNum++).padStart(6, "0")}-s${flushUpToSeq}-${uniqueObjectId()}`;
     const r2Key = this.segmentR2Key(segId);
+    // RFC 0003 section 8.1: with the WASM codec, the segment carries a
+    // document id per row and an L0 index file covers the rows whose index
+    // entries changed, against each row's flushed version.
+    const wasm = this.searchIndex;
+    let bytes: Uint8Array;
+    let indexFile: { id: string; bytes: Uint8Array } | null = null;
+    let indexUpdate: IndexUpdate | null = null;
+    let flushedDocIds: Array<number | null> | null = null;
+    if (wasm && this._rowSource) {
+      const bases = await this._rowSource.flushedBases(rows.filter((r) => !isSystemModel(r.key.model)).map((r) => r.key));
+      const indexFileId = `idx-c-${uniqueObjectId()}`;
+      const out = consolidateIndex(wasm, {
+        schemaJson: JSON.stringify(this.schema),
+        index: this._root!.index,
+        fingerprint: this.indexFingerprint(wasm),
+        rows: rows.map(({ key, row }) => {
+          const base = bases.get(`${key.model}\x1f${key.id}`) ?? null;
+          return { key, row, old: base?.row ?? null, oldDocId: base?.docId ?? null };
+        }),
+        segmentId: segId,
+        indexFileId,
+        schemaVersion: this.schemaVersion,
+        ...((this._codec as { blockSize?: number }).blockSize !== undefined
+          ? { blockSize: (this._codec as { blockSize?: number }).blockSize }
+          : {}),
+      });
+      bytes = out.segment;
+      indexUpdate = out.update;
+      flushedDocIds = out.docIds;
+      if (out.indexFile) indexFile = { id: indexFileId, bytes: out.indexFile };
+    } else {
+      bytes = this._codec.buildSegment(this.schema, rows, segId, 0, this.schemaVersion);
+    }
 
     const meta: SegmentMeta = {
       id: segId,
@@ -1640,6 +1771,9 @@ export class WorkspaceSequencer {
           { httpMetadata: immutable, onlyIf: { absent: true } },
         );
       }
+      // Uploaded before the swap, named only by it: a failed or fenced swap
+      // leaves an orphan for the sweeper.
+      if (indexFile) await putIndexFile(this._objectStore!, this.r2Prefix(), indexFile.id, indexFile.bytes);
       await this.withManifestLock(() =>
         this.swapRoot((current) =>
           // Already there: the swap landed but its response was lost.
@@ -1647,6 +1781,8 @@ export class WorkspaceSequencer {
             ? null
             : {
                 ...current,
+                // Ids and statistics change in the same swap as the rows.
+                index: wasm && indexUpdate ? applyIndexUpdate(wasm, current.index, indexUpdate) : current.index,
                 // A takeover raises the epoch in the swap that makes its recovered batches durable.
                 epoch: Math.max(current.epoch, this._ownerEpoch),
                 flushedSeq: Math.max(current.flushedSeq, flushUpToSeq),
@@ -1715,6 +1851,13 @@ export class WorkspaceSequencer {
         if (this._dedup.get(cid) === seq) this._dedup.delete(cid);
       }
       this._rowSource.markFlushed(flushUpToSeq);
+      if (flushedDocIds) {
+        const written: Array<{ key: RowKey; row: RowState; docId: number | null }> = [];
+        rows.forEach(({ key, row }, i) => {
+          if (!isSystemModel(key.model)) written.push({ key, row, docId: flushedDocIds![i] ?? null });
+        });
+        this._rowSource.recordFlushed(written, (k) => this._dirtyKeys.has(k));
+      }
     }
     this.evictColdRows();
 

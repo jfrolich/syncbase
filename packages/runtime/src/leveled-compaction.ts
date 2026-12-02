@@ -64,6 +64,7 @@ import {
 import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
 import { approxBytes } from "./pack.ts";
 import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import { IndexLevelsMissingError, indexObjectKey, resolveIndexLevels } from "./search-index.ts";
 import {
   SegmentObjectMissingError,
   cmpRowKeysBytewise,
@@ -159,7 +160,14 @@ export interface LeveledCompactionResult {
   deletedKeys: string[];
 }
 
-type Row = { key: RowKey; row: RowState };
+/** A row with the largest document id stored with its versions (RFC 0003: merges keep it). */
+type Row = { key: RowKey; row: RowState; docId?: number | null };
+
+function maxDocId(a: number | null | undefined, b: number | null | undefined): number | null {
+  if (a === null || a === undefined) return b ?? null;
+  if (b === null || b === undefined) return a;
+  return Math.max(a, b);
+}
 
 interface Job {
   sourceLevel: number;
@@ -263,7 +271,7 @@ class CursorHeap {
  * stream. Throws when a stream is not sorted, since writing its rows out of
  * order would silently drop one of two copies of a key.
  */
-async function mergeSortedStreams(
+export async function mergeSortedStreams(
   streams: Array<AsyncIterator<Row[]>>,
   emit: (item: Row) => Promise<void>,
 ): Promise<void> {
@@ -282,14 +290,16 @@ async function mergeSortedStreams(
       );
     }
     let row = cursor.current!.row;
+    let docId = cursor.current!.docId ?? null;
     if (await cursor.advance()) heap.push(cursor);
     while (heap.size > 0 && cmpRowKeysBytewise(heap.peek()!.current!.key, key) === 0) {
       cursor = heap.pop()!;
       row = mergeRowStates(row, cursor.current!.row);
+      docId = maxDocId(docId, cursor.current!.docId);
       if (await cursor.advance()) heap.push(cursor);
     }
     last = key;
-    await emit({ key, row });
+    await emit({ key, row, docId });
   }
 }
 
@@ -301,8 +311,9 @@ function sortAndMergeRows(rows: Row[]): Row[] {
     const prev = out[out.length - 1];
     if (prev && cmpRowKeysBytewise(prev.key, item.key) === 0) {
       prev.row = mergeRowStates(prev.row, item.row);
+      prev.docId = maxDocId(prev.docId, item.docId);
     } else {
-      out.push({ key: item.key, row: item.row });
+      out.push({ key: item.key, row: item.row, docId: item.docId ?? null });
     }
   }
   return out;
@@ -313,7 +324,7 @@ function sortAndMergeRows(rows: Row[]): Row[] {
  * codec reads the footer and then one data block per step; any other codec
  * (`JsonFallbackSegmentCodec`) has to load the whole object.
  */
-async function* segmentBlocks(
+export async function* segmentBlocks(
   store: ObjectStoreLike,
   r2: R2BucketLike,
   codec: SegmentCodec,
@@ -336,7 +347,7 @@ async function* segmentBlocks(
  * whose bounds do not span all its rows (user rows mixed with `__sb_dedup`,
  * or no bounds at all) gets a chain of its own.
  */
-function chainSegments(segments: SegmentMeta[]): SegmentMeta[][] {
+export function chainSegments(segments: SegmentMeta[]): SegmentMeta[][] {
   const chains: SegmentMeta[][] = [];
   const open: Array<{ chain: SegmentMeta[]; maxKey: RowKey }> = [];
   const chainable = (seg: SegmentMeta) =>
@@ -518,7 +529,11 @@ export async function compactLeveledOnce(
       return null;
     }
     return params.crdtCompactors
-      ? { key: item.key, row: compactRowCrdtFields(item.key.model, row, params.crdtCompactors) }
+      ? {
+          key: item.key,
+          row: compactRowCrdtFields(item.key.model, row, params.crdtCompactors),
+          docId: item.docId ?? null,
+        }
       : item;
   };
 
@@ -668,8 +683,10 @@ export async function compactLeveledOnce(
         const writer = newWriter(level, targetVersion);
         for await (const block of segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id), readAheadBytes)) {
           for (const item of block) {
-            const migrated = registry.migrateRows([item], segVersion, targetVersion)[0];
-            if (!migrated) continue;
+            const out = registry.migrateRows([{ key: item.key, row: item.row }], segVersion, targetVersion)[0];
+            if (!out) continue;
+            // The document id follows the row, also to a new key.
+            const migrated: Row = { ...out, docId: item.docId ?? null };
             if (cmpRowKeysBytewise(migrated.key, item.key) === 0) {
               const out = prepare(migrated, false);
               if (out) await writer.add(out);
@@ -926,9 +943,10 @@ async function listAll(
 }
 
 /**
- * Delete objects under `segments/` and `manifests/` that the current manifest
- * does not reference: outputs of a compaction or consolidation that crashed
- * before its swap, and inputs a compaction did not get to delete.
+ * Delete objects under `segments/`, `index/` and `manifests/` that the
+ * current manifest does not reference: outputs of a compaction or
+ * consolidation that crashed before its swap (or of a fenced owner, whose
+ * swap failed), and inputs a compaction did not get to delete.
  *
  * An object uploaded just before its manifest swap is unreferenced for a
  * moment, so only objects older than `graceMs` (default 10 minutes) are
@@ -949,6 +967,7 @@ export async function sweepOrphans(
   // List first: everything listed existed before the manifest read below.
   const listed = [
     ...(await listAll(store, `${prefix}/segments/`)),
+    ...(await listAll(store, `${prefix}/index/`)),
     ...(await listAll(store, `${prefix}/manifests/`)),
   ];
   if (listed.length === 0) return { deleted: [], kept: 0 };
@@ -969,12 +988,15 @@ export async function sweepOrphans(
         manifest,
         options.levelsCache ? { cache: options.levelsCache } : {},
       );
+      const indexLevels = await resolveIndexLevels(store, manifest.index);
       referenced = new Set([
         ...segments.all.map((s) => segmentObjectKey(prefix, s.id)),
         ...levelsManifestKeys(manifest.levels),
+        ...[...manifest.index.l0, ...indexLevels].map((f) => indexObjectKey(prefix, f.id)),
+        ...(manifest.index.levels ? [manifest.index.levels] : []),
       ]);
     } catch (err) {
-      if (!(err instanceof LevelsManifestMissingError)) throw err;
+      if (!(err instanceof LevelsManifestMissingError) && !(err instanceof IndexLevelsMissingError)) throw err;
     }
   }
   if (!referenced) return { deleted: [], kept: listed.length };

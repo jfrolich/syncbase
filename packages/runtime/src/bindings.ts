@@ -158,14 +158,15 @@ export interface WorkspaceManifest {
  * Defaults to a deterministic JSON-envelope fallback for pure-TS tests.
  */
 export interface SegmentCodec {
+  /** `docId`: the document id stored with the row (segment v6, RFC 0003). */
   buildSegment(
     schema: SchemaDescriptor,
-    rows: Array<{ key: RowKey; row: RowState }>,
+    rows: Array<{ key: RowKey; row: RowState; docId?: number | null }>,
     segmentId: string,
     level: number,
     schemaVersion?: number,
   ): Uint8Array;
-  readRows(segmentBytes: Uint8Array): Array<{ key: RowKey; row: RowState }>;
+  readRows(segmentBytes: Uint8Array): Array<{ key: RowKey; row: RowState; docId?: number | null }>;
   queryIndex(
     segmentBytes: Uint8Array,
     model: string,

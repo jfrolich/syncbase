@@ -1,0 +1,174 @@
+/**
+ * Write cost of the server write path: `bun benchmarks/search/src/write-cost.ts [rows]`
+ * (default 30000).
+ *
+ * Loads `rows` generated issues exactly like `load.ts` (WorkspaceSequencer,
+ * default consolidation thresholds, delta packs, automatic leveled
+ * compaction) into a temporary `FileSystemObjectStore`, and counts every PUT
+ * by object class. Consolidation writes `segments/seg-l0-*`, `packs/`,
+ * `index/idx-c*` (RFC 0003) and one `manifest.json` swap; compaction writes
+ * every other `segments/`, `index/` and `manifests/` object. Prints a JSON
+ * summary: bytes and objects per consolidation and per compaction step,
+ * consolidation wall time (from the `flush_l0` metric) and the load time.
+ * Nothing in `.cache` is touched.
+ */
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Database } from "bun:sqlite";
+import { loadSyncbaseWasm } from "../../../packages/wasm/src/index.ts";
+import { type MutationOp, type ScalarValue, WasmLocalEngine } from "../../../packages/client/src/index.ts";
+import {
+  type ObjectStoreBytes,
+  type ObjectStorePutOptions,
+  type SqlStorageLike,
+  WorkspaceSequencer,
+  createWasmSegmentCodec,
+} from "../../../packages/cf/src/index.ts";
+import { FileSystemObjectStore } from "../../../packages/node/src/index.ts";
+import { ALL_TEAM_GROUPS, DEFAULT_SEED, IssueGenerator, MODEL, SCHEMA } from "./generator.ts";
+import { WORKSPACE_ID } from "./paths.ts";
+
+const COMMIT_SIZE = 100;
+
+function memorySql(): SqlStorageLike {
+  const db = new Database(":memory:");
+  return {
+    exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
+      const stmt = db.query(query);
+      if (/^\s*SELECT/i.test(query)) return { toArray: () => stmt.all(...(bindings as any[])) as T[] };
+      stmt.run(...(bindings as any[]));
+      return { toArray: () => [] };
+    },
+    transactionSync<T>(fn: () => T): T {
+      return db.transaction(fn)();
+    },
+  };
+}
+
+type Phase = "consolidation" | "compaction";
+
+function phaseOf(key: string): { phase: Phase; cls: string } | null {
+  if (key.endsWith("/manifest.json")) return null;
+  const m = /\/(segments|manifests|packs|index)\/(.*)$/.exec(key);
+  if (!m) return null;
+  const [, cls, name] = m as unknown as [string, string, string];
+  if (cls === "packs") return { phase: "consolidation", cls };
+  if (cls === "segments") return { phase: name.startsWith("seg-l0-") ? "consolidation" : "compaction", cls };
+  if (cls === "index") return { phase: name.startsWith("idx-c") ? "consolidation" : "compaction", cls };
+  return { phase: "compaction", cls };
+}
+
+async function main() {
+  const rows = Number(process.argv[2] ?? 30000);
+  const dir = mkdtempSync(path.join(tmpdir(), "sb-write-cost-"));
+  const inner = new FileSystemObjectStore(path.join(dir, "store"));
+  const written: Record<string, { bytes: number; objects: number }> = {};
+  let manifestSwaps = 0;
+  let manifestBytes = 0;
+  const store = Object.create(inner) as FileSystemObjectStore;
+  store.put = (key: string, value: ObjectStoreBytes, opts?: ObjectStorePutOptions) => {
+    const size =
+      typeof value === "string"
+        ? new TextEncoder().encode(value).byteLength
+        : value instanceof ArrayBuffer
+          ? value.byteLength
+          : (value as Uint8Array).byteLength;
+    const p = phaseOf(key);
+    if (p) {
+      const slot = (written[`${p.phase}:${p.cls}`] ??= { bytes: 0, objects: 0 });
+      slot.bytes += size;
+      slot.objects += 1;
+    } else if (key.endsWith("/manifest.json")) {
+      manifestSwaps++;
+      manifestBytes += size;
+    }
+    return inner.put(key, value, opts);
+  };
+
+  const wasm = await loadSyncbaseWasm();
+  const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
+  const flushMs: number[] = [];
+  let compactions = 0;
+  const engine = new WasmLocalEngine(wasm, SCHEMA);
+  const seq = new WorkspaceSequencer({
+    workspaceId: WORKSPACE_ID,
+    schema: SCHEMA,
+    sql: memorySql(),
+    objectStore: store,
+    r2: store,
+    wasm,
+    engine,
+    segmentCodec: codec,
+    autoCompaction: true,
+    onMetric: (e) => {
+      if (e.type === "flush_l0") flushMs.push(e.durationMs);
+      else if (e.type === "compact") compactions++;
+    },
+  });
+
+  const gen = new IssueGenerator(DEFAULT_SEED);
+  let localSeq = 0;
+  const started = performance.now();
+  for (let i = 0; i < rows; i += COMMIT_SIZE) {
+    const ops: MutationOp[] = [];
+    for (let j = i; j < Math.min(rows, i + COMMIT_SIZE); j++) {
+      const r = gen.row(j);
+      const fields: Record<string, ScalarValue> = {
+        title: r.title,
+        description: r.description,
+        teamId: r.teamId,
+        status: r.status,
+      };
+      ops.push({ op: "put", model: MODEL, id: r.id, fields, syncGroups: r.syncGroups });
+    }
+    await seq.commitBatch({
+      userId: "loader",
+      syncGroups: ALL_TEAM_GROUPS,
+      mutations: ops.map((op) => ({ localSeq: ++localSeq, clientEventId: `load-${localSeq}`, op })),
+    });
+  }
+  await seq.flushL0ToR2();
+  await seq.waitForBackgroundWork();
+  const loadMs = performance.now() - started;
+
+  const sorted = [...flushMs].sort((a, b) => a - b);
+  const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))] ?? 0;
+  const sum = (phase: Phase) =>
+    Object.entries(written)
+      .filter(([k]) => k.startsWith(`${phase}:`))
+      .reduce((n, [, v]) => ({ bytes: n.bytes + v.bytes, objects: n.objects + v.objects }), { bytes: 0, objects: 0 });
+  const consolidation = sum("consolidation");
+  const compaction = sum("compaction");
+  const flushes = flushMs.length;
+  console.log(
+    JSON.stringify(
+      {
+        rows,
+        loadMs: Math.round(loadMs),
+        flushes,
+        compactionSteps: compactions,
+        manifestSwaps,
+        manifestBytesPerSwap: Math.round(manifestBytes / Math.max(1, manifestSwaps)),
+        perConsolidation: {
+          bytes: Math.round(consolidation.bytes / Math.max(1, flushes)),
+          objects: +(consolidation.objects / Math.max(1, flushes)).toFixed(2),
+          wallMsMean: +(flushMs.reduce((a, b) => a + b, 0) / Math.max(1, flushes)).toFixed(1),
+          wallMsP50: pct(0.5),
+          wallMsP95: pct(0.95),
+        },
+        perCompactionStep: {
+          bytes: Math.round(compaction.bytes / Math.max(1, compactions)),
+          objects: +(compaction.objects / Math.max(1, compactions)).toFixed(2),
+        },
+        byClass: written,
+      },
+      null,
+      2,
+    ),
+  );
+  rmSync(dir, { recursive: true, force: true });
+}
+
+await main();

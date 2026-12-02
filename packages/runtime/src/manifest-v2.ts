@@ -1,7 +1,12 @@
 /**
- * RFC 0002 Phase 3: manifest v2. `manifest.json` is a tiny mutable root,
- * swapped with `If-Match`, that lists only the recent `l0` segments inline and
- * points at immutable `manifests/<id>.json` objects for the compacted levels.
+ * `manifest.json`: a tiny mutable root, swapped with `If-Match`, that lists
+ * only the recent `l0` segments inline and points at immutable
+ * `manifests/<id>.json` objects for the compacted levels (RFC 0002 Phase 3).
+ *
+ * Format version 3 (RFC 0003 section 7) adds the `index` part: the search
+ * index over the same flushed rows, published in the same swap. Version 2
+ * roots are not readable (nothing was released). The identifiers keep their
+ * RFC 0002 names (`ManifestV2`, `parseManifestV2`, ...).
  */
 
 import type { RowKey } from "@syncbase/client";
@@ -9,9 +14,13 @@ import type { SegmentMeta, WorkspaceManifest } from "./bindings.ts";
 import type { ManifestStore } from "./host-adapters.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
 import { isDedupOnlySegment, segmentCanHoldKey } from "./row-source.ts";
+import { type ManifestIndex, emptyManifestIndex, parseManifestIndex } from "./search-index.ts";
+
+/** `manifest.json` format version this build reads and writes. */
+export const MANIFEST_FORMAT_VERSION = 3;
 
 export interface ManifestV2 {
-  formatVersion: 2;
+  formatVersion: 3;
   /** Monotonic owner epoch (0 on Durable Objects unless migrating between hosts). */
   epoch: number;
   /** Segments and packs cover everything `<=` this. */
@@ -33,6 +42,12 @@ export interface ManifestV2 {
    * checkpoint is older than the tombstone retention. See `recordSeqCheckpoint`.
    */
   seqCheckpoints?: SeqCheckpoint[];
+  /**
+   * The search index over the rows `l0` and `levels` hold (RFC 0003): every
+   * swap that changes rows carries it, and consolidation and index
+   * compaction change it in the same swap as the rows they write.
+   */
+  index: ManifestIndex;
 }
 
 /** "Everything `<= seq` was consolidated by `atMs`" (wall clock of the consolidating owner). */
@@ -203,7 +218,7 @@ export function sortLevelSegments(segments: SegmentMeta[]): SegmentMeta[] {
 /** Empty v2 root manifest for a brand-new workspace before its first swap. */
 export function emptyManifestV2(options: { schemaVersion?: number; partitionId?: string } = {}): ManifestV2 {
   return {
-    formatVersion: 2,
+    formatVersion: 3,
     epoch: 0,
     flushedSeq: 0,
     l0: [],
@@ -211,18 +226,19 @@ export function emptyManifestV2(options: { schemaVersion?: number; partitionId?:
     tombstoneWatermark: 0,
     schemaVersion: options.schemaVersion ?? 1,
     ...(options.partitionId ? { partitionId: options.partitionId } : {}),
+    index: emptyManifestIndex(),
   };
 }
 
-/** Parse a `manifest.json` v2 root (JSON text or an already parsed object). */
+/** Parse a `manifest.json` v3 root (JSON text or an already parsed object). */
 export function parseManifestV2(json: string | unknown): ManifestV2 {
   const raw = (typeof json === "string" ? JSON.parse(json) : json) as Partial<ManifestV2> | null;
   if (!raw || typeof raw !== "object") throw new Error("manifest.json is not an object");
-  if (raw.formatVersion !== 2) {
+  if (raw.formatVersion !== MANIFEST_FORMAT_VERSION) {
     throw new Error(`unsupported manifest formatVersion ${String(raw.formatVersion)}`);
   }
   return {
-    formatVersion: 2,
+    formatVersion: 3,
     epoch: raw.epoch ?? 0,
     flushedSeq: raw.flushedSeq ?? 0,
     l0: Array.isArray(raw.l0) ? raw.l0 : [],
@@ -231,13 +247,14 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
     schemaVersion: raw.schemaVersion ?? 1,
     ...(raw.partitionId ? { partitionId: raw.partitionId } : {}),
     ...(normalizeSeqCheckpoints(raw.seqCheckpoints) ? { seqCheckpoints: normalizeSeqCheckpoints(raw.seqCheckpoints) } : {}),
+    index: parseManifestIndex(raw.index),
   };
 }
 
 /** Normalize the fields written to `manifest.json`. */
 export function toManifestV2(manifest: ManifestV2): ManifestV2 {
   return {
-    formatVersion: 2,
+    formatVersion: 3,
     epoch: manifest.epoch,
     flushedSeq: manifest.flushedSeq,
     l0: manifest.l0,
@@ -246,6 +263,7 @@ export function toManifestV2(manifest: ManifestV2): ManifestV2 {
     schemaVersion: manifest.schemaVersion,
     ...(manifest.partitionId ? { partitionId: manifest.partitionId } : {}),
     ...(manifest.seqCheckpoints?.length ? { seqCheckpoints: manifest.seqCheckpoints } : {}),
+    index: manifest.index,
   };
 }
 

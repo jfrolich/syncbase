@@ -3,9 +3,11 @@
 //!
 //! The engine maintains these files on its write path ([`maintain`], used by
 //! [`crate::SyncbaseEngine`]: flush, hydration, import, eviction, compaction
-//! and migration). [`crate::query::index_exec`] reads them (RFC 0003 Phase
-//! 3), but no caller uses it yet: every query still uses the posting blocks
-//! inside row segments.
+//! and migration); the server maintains them in object storage through
+//! [`server`] and the resumable [`IndexMergeJob`] (RFC 0003 Phase 4a), and
+//! [`check`] verifies a store. [`crate::query::index_exec`] reads them (RFC
+//! 0003 Phase 3), but no query path uses it yet: every query still uses the
+//! posting blocks inside row segments.
 //!
 //! # Index kinds
 //!
@@ -118,12 +120,15 @@
 //! frames of one list before laying it out.
 
 mod block;
+pub mod check;
 mod codec;
 mod docset64;
 mod file;
 mod frame;
 pub mod maintain;
 mod merge;
+mod merge_job;
+pub mod server;
 
 pub use block::{BlockList, FrameEntry, FrameRef, IndexBlock, ListCursor};
 pub use codec::{decode_field_len, encode_field_len};
@@ -139,6 +144,10 @@ pub use frame::{
 };
 pub use merge::{
     merge_index_files, merge_index_files_to_vec, DeleteSets, MergeOptions, MergeStats, MergedFiles,
+};
+pub use merge_job::{
+    run_merge_job, IndexMergeJob, IndexMergeSpec, MergeFile, MergeIo, MergeStep,
+    DEFAULT_MERGE_READ_AHEAD_BYTES,
 };
 
 #[cfg(test)]

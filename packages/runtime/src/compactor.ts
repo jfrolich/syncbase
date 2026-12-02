@@ -182,7 +182,8 @@ export async function compactWorkspaceR2(params: {
     const ordered = [...manifest.segments].sort(
       (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
     );
-    const merged = new Map<string, { key: RowKey; row: RowState }>();
+    // Document ids (RFC 0003) follow their row through merges and migrations (largest wins).
+    const merged = new Map<string, { key: RowKey; row: RowState; docId: number | null }>();
 
     for (const seg of ordered) {
       const obj = await params.r2.get(params.sequencer.segmentR2Key(seg.id));
@@ -191,20 +192,29 @@ export async function compactWorkspaceR2(params: {
       let rows = codec.readRows(bytes);
       const segVer = seg.schemaVersion ?? 1;
       if (segVer < targetSchemaVersion) {
-        rows = registry.migrateRows(rows, segVer, targetSchemaVersion);
+        rows = rows.flatMap((r) =>
+          registry
+            .migrateRows([{ key: r.key, row: r.row }], segVer, targetSchemaVersion)
+            .map((m) => ({ ...m, docId: r.docId ?? null })),
+        );
       }
-      for (const { key, row } of rows) {
+      for (const { key, row, docId } of rows) {
         const k = `${key.model}\x1f${key.id}`;
         const existing = merged.get(k);
         if (!existing) {
-          merged.set(k, { key, row });
+          merged.set(k, { key, row, docId: docId ?? null });
         } else {
-          merged.set(k, { key, row: mergeRowStates(existing.row, row) });
+          const ids = [existing.docId, docId].filter((d): d is number => typeof d === "number");
+          merged.set(k, {
+            key,
+            row: mergeRowStates(existing.row, row),
+            docId: ids.length > 0 ? Math.max(...ids) : null,
+          });
         }
       }
     }
 
-    const liveRows: Array<{ key: RowKey; row: RowState }> = [];
+    const liveRows: Array<{ key: RowKey; row: RowState; docId: number | null }> = [];
     for (const item of merged.values()) {
       if (isRowDeleted(item.row) && item.row.deletedAt !== null && item.row.deletedAt <= watermark) {
         continue;
@@ -714,7 +724,7 @@ export class EdgeSegmentReader {
             item.row.syncGroups.length === 0 ||
             item.row.syncGroups.some((g) => allowed.has(g));
           if (!prev && !itemAllowed) continue;
-          merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+          merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
         }
       }
     }
@@ -726,7 +736,7 @@ export class EdgeSegmentReader {
         item.row.syncGroups.length === 0 ||
         item.row.syncGroups.some((g) => allowed.has(g));
       if (!prev && !itemAllowed) continue;
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
     }
 
     const rows = Array.from(merged.values()).filter(
@@ -813,7 +823,7 @@ export class EdgeSegmentReader {
             item.row.syncGroups.length === 0 ||
             item.row.syncGroups.some((g) => allowed.has(g));
           if (!prev && !itemAllowed) continue;
-          merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+          merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
         }
       }
     }
@@ -826,7 +836,7 @@ export class EdgeSegmentReader {
         item.row.syncGroups.length === 0 ||
         item.row.syncGroups.some((g) => allowed.has(g));
       if (!prev && !itemAllowed) continue;
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
     }
 
     const rows = Array.from(merged.values()).filter(
@@ -898,7 +908,7 @@ export class EdgeSegmentReader {
         item.row.syncGroups.length === 0 ||
         item.row.syncGroups.some((g) => allowed.has(g));
       if (!prev && !itemAllowed) return;
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
     };
 
     if (manifest) {

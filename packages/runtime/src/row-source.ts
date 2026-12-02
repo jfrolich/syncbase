@@ -18,7 +18,7 @@ import {
 } from "@syncbase/client";
 import type { R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
 import type { ObjectStoreLike, SegmentBlockCache } from "./object-store.ts";
-import { type RangeReadableSegmentCodec, SegmentObjectMissingError } from "./wasm-codec.ts";
+import { type RangeReadableSegmentCodec, type SegmentRow, SegmentObjectMissingError } from "./wasm-codec.ts";
 
 /** Models starting with this prefix are engine-internal and never reach a client. */
 export const SYSTEM_MODEL_PREFIX = "__sb_";
@@ -157,6 +157,18 @@ export function segmentCanHoldKey(seg: SegmentMeta, key: RowKey): boolean {
   );
 }
 
+/** Merged segment state of a row and the largest document id stored with its versions. */
+export interface FlushedRow {
+  row: RowState;
+  docId: number | null;
+}
+
+function maxDocId(a: number | null | undefined, b: number | null | undefined): number | null {
+  if (a === null || a === undefined) return b ?? null;
+  if (b === null || b === undefined) return a;
+  return Math.max(a, b);
+}
+
 function compound(model: string, id: string): string {
   return `${model}\x1f${id}`;
 }
@@ -236,9 +248,16 @@ export class RowSource {
   /** Client event ids of committed batches that are not in a segment yet. */
   private readonly _hotDedup = new Map<string, number>();
   /** Merged segment state per key (`null`: in no segment). Insertion order is recency. */
-  private readonly _rowCache = new Map<string, RowState | null>();
+  private readonly _rowCache = new Map<string, FlushedRow | null>();
+  /**
+   * Segment state of rows changed since the last consolidation, captured from
+   * the row LRU when a commit first touches them: the flushed version (and
+   * document id) consolidation replaces (RFC 0003 section 8.1). `null`: the
+   * row is in no segment.
+   */
+  private readonly _bases = new Map<string, FlushedRow | null>();
   /** Segments that can only be read whole, decoded once. */
-  private readonly _fullSegments = new Map<string, Promise<Map<string, RowState> | null>>();
+  private readonly _fullSegments = new Map<string, Promise<Map<string, FlushedRow> | null>>();
 
   constructor(options: RowSourceOptions) {
     // An `ObjectStoreLike` only returns "not-modified" for a conditional get,
@@ -311,6 +330,13 @@ export class RowSource {
    */
   async getSegmentRows(keys: readonly RowKey[]): Promise<Map<string, RowState>> {
     const out = new Map<string, RowState>();
+    for (const [k, flushed] of await this.getSegmentRowsWithDocIds(keys)) out.set(k, flushed.row);
+    return out;
+  }
+
+  /** `getSegmentRows` with the largest document id stored with each row's versions. */
+  async getSegmentRowsWithDocIds(keys: readonly RowKey[]): Promise<Map<string, FlushedRow>> {
+    const out = new Map<string, FlushedRow>();
     const missing = new Map<string, RowKey>();
     for (const key of keys) {
       const k = compound(key.model, key.id);
@@ -329,7 +355,7 @@ export class RowSource {
 
     this.stats.segmentKeyLookups += missing.size;
     const wanted = Array.from(missing.values());
-    let found: Map<string, RowState>;
+    let found: Map<string, FlushedRow>;
     try {
       found = await this.lookupInSegments(wanted, false);
     } catch (err) {
@@ -349,7 +375,7 @@ export class RowSource {
   private async lookupInSegments(
     keys: RowKey[],
     skipMissingSegments: boolean,
-  ): Promise<Map<string, RowState>> {
+  ): Promise<Map<string, FlushedRow>> {
     const segments = this._segments();
     const perSegment = await Promise.all(
       segments.map(async (seg) => {
@@ -363,12 +389,17 @@ export class RowSource {
         }
       }),
     );
-    const merged = new Map<string, RowState>();
+    const merged = new Map<string, FlushedRow>();
     for (const rows of perSegment) {
-      for (const { key, row } of rows) {
+      for (const { key, row, docId } of rows) {
         const k = compound(key.model, key.id);
         const prev = merged.get(k);
-        merged.set(k, prev ? mergeRowStates(prev, row) : row);
+        merged.set(
+          k,
+          prev
+            ? { row: mergeRowStates(prev.row, row), docId: maxDocId(prev.docId, docId) }
+            : { row, docId: docId ?? null },
+        );
       }
     }
     return merged;
@@ -377,7 +408,7 @@ export class RowSource {
   private async lookupInSegment(
     seg: SegmentMeta,
     keys: RowKey[],
-  ): Promise<Array<{ key: RowKey; row: RowState }>> {
+  ): Promise<SegmentRow[]> {
     const objectKey = this._segmentKey(seg.id);
     const segVersion = seg.schemaVersion ?? 1;
     const outdated =
@@ -401,10 +432,10 @@ export class RowSource {
       this._fullSegments.delete(seg.id);
       throw new SegmentObjectMissingError(objectKey);
     }
-    const out: Array<{ key: RowKey; row: RowState }> = [];
+    const out: SegmentRow[] = [];
     for (const key of keys) {
-      const row = rows.get(compound(key.model, key.id));
-      if (row) out.push({ key, row });
+      const found = rows.get(compound(key.model, key.id));
+      if (found) out.push({ key, row: found.row, docId: found.docId });
     }
     return out;
   }
@@ -413,24 +444,31 @@ export class RowSource {
     seg: SegmentMeta,
     objectKey: string,
     migrateFrom: number | null,
-  ): Promise<Map<string, RowState> | null> {
+  ): Promise<Map<string, FlushedRow> | null> {
     this.stats.fullSegmentReads++;
     const obj = await this._store.get(objectKey);
     if (!obj) return null;
-    let rows = this._codec.readRows(new Uint8Array(await obj.arrayBuffer()));
-    if (migrateFrom !== null && this._migrateRows) {
-      rows = this._migrateRows(rows, migrateFrom);
+    let rows: SegmentRow[] = this._codec.readRows(new Uint8Array(await obj.arrayBuffer()));
+    const migrate = this._migrateRows;
+    if (migrateFrom !== null && migrate) {
+      // One row at a time, so each keeps its document id (also when its key changes).
+      rows = rows.flatMap((r) =>
+        migrate([{ key: r.key, row: r.row }], migrateFrom).map((m) => ({ ...m, docId: r.docId ?? null })),
+      );
     }
-    const map = new Map<string, RowState>();
-    for (const { key, row } of rows) {
+    const map = new Map<string, FlushedRow>();
+    for (const { key, row, docId } of rows) {
       const k = compound(key.model, key.id);
       const prev = map.get(k);
-      map.set(k, prev ? mergeRowStates(prev, row) : row);
+      map.set(
+        k,
+        prev ? { row: mergeRowStates(prev.row, row), docId: maxDocId(prev.docId, docId) } : { row, docId: docId ?? null },
+      );
     }
     return map;
   }
 
-  private cacheRow(k: string, row: RowState | null): void {
+  private cacheRow(k: string, row: FlushedRow | null): void {
     if (this._maxCachedRows === 0) return;
     // An unseen client event id is the common case and costs no read (Bloom
     // filter), so it is not worth a cache slot.
@@ -463,9 +501,9 @@ export class RowSource {
     for (const ev of events) {
       if (ev.clientEventId) this.recordDedup(ev.clientEventId, ev.seq);
       for (const cid of ev.coalescedClientEventIds ?? []) this.recordDedup(cid, ev.seq);
-      this._rowCache.delete(compound(ev.op.model, ev.op.id));
+      this.takeCachedAsBase(compound(ev.op.model, ev.op.id));
       if (ev.op.op === "batch") {
-        for (const inner of ev.op.ops) this._rowCache.delete(compound(inner.model, inner.id));
+        for (const inner of ev.op.ops) this.takeCachedAsBase(compound(inner.model, inner.id));
       }
     }
     for (const { key, row } of rows ?? []) {
@@ -473,6 +511,65 @@ export class RowSource {
       this._rowCache.delete(k);
       this._overlay.set(k, row);
     }
+  }
+
+  /** Move a row's cached segment state to `_bases` (first change since its last consolidation). */
+  private takeCachedAsBase(k: string): void {
+    if (this._rowCache.has(k)) {
+      if (!this._bases.has(k)) this._bases.set(k, this._rowCache.get(k)!);
+      this._rowCache.delete(k);
+    }
+  }
+
+  /**
+   * The flushed version (merged segment state and largest stored document
+   * id) of each of `keys`, `null` for a row in no segment: what a
+   * consolidation replaces. Captured at the first commit since the row's
+   * last consolidation when its segment state was cached, else looked up
+   * with range reads.
+   */
+  async flushedBases(keys: readonly RowKey[]): Promise<Map<string, FlushedRow | null>> {
+    const out = new Map<string, FlushedRow | null>();
+    const missing: RowKey[] = [];
+    for (const key of keys) {
+      const k = compound(key.model, key.id);
+      if (this._bases.has(k)) out.set(k, this._bases.get(k)!);
+      else missing.push(key);
+    }
+    if (missing.length > 0) {
+      const found = await this.getSegmentRowsWithDocIds(missing);
+      for (const key of missing) {
+        const k = compound(key.model, key.id);
+        out.set(k, found.get(k) ?? null);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * After a consolidation swapped: the written rows' segment state is their
+   * full state with the document id the write gave them. Rows changed again
+   * since the snapshot (`stillDirty`) keep it as their base, the others go to
+   * the row LRU.
+   */
+  recordFlushed(
+    rows: ReadonlyArray<{ key: RowKey; row: RowState; docId: number | null }>,
+    stillDirty: (k: string) => boolean,
+  ): void {
+    for (const { key, row, docId } of rows) {
+      const k = compound(key.model, key.id);
+      this._bases.delete(k);
+      if (stillDirty(k)) {
+        this._bases.set(k, { row, docId });
+        this._rowCache.delete(k);
+      }
+      else this.cacheRow(k, { row, docId });
+    }
+  }
+
+  /** Bases held for rows changed since their last consolidation. */
+  get baseCount(): number {
+    return this._bases.size;
   }
 
   /** Record client event ids restored from a durable dedup table. */
@@ -494,8 +591,9 @@ export class RowSource {
     for (const [k, row] of this._overlay) {
       if (row.updatedSeq <= upToSeq) {
         this._overlay.delete(k);
-        // The overlay row is the row's full state, so it stays valid as cache.
-        this.cacheRow(k, row);
+        // The overlay row is the row's full state, so it stays valid as cache
+        // (without a document id: a host with this overlay keeps no index).
+        this.cacheRow(k, { row, docId: null });
       }
     }
   }

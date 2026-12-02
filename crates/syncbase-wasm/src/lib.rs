@@ -16,6 +16,37 @@ use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
+mod index;
+
+/// A row as JS passes it to segment builders: `[RowKey, RowState]` or
+/// `[RowKey, RowState, docId | null]` (segment v6 stores the document id).
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RowWire {
+    WithDocId(RowKey, RowState, Option<u64>),
+    Plain(RowKey, RowState),
+}
+
+/// Rows by key, and the document id of each row that has one.
+type RowsWithDocIds = (BTreeMap<RowKey, RowState>, BTreeMap<RowKey, u64>);
+
+fn rows_with_doc_ids(rows_json: &str) -> Result<RowsWithDocIds, JsValue> {
+    let wire: Vec<RowWire> = serde_json::from_str(rows_json).map_err(to_js_err)?;
+    let mut rows = BTreeMap::new();
+    let mut ids = BTreeMap::new();
+    for w in wire {
+        let (k, r, id) = match w {
+            RowWire::WithDocId(k, r, id) => (k, r, id),
+            RowWire::Plain(k, r) => (k, r, None),
+        };
+        if let Some(id) = id {
+            ids.insert(k.clone(), id);
+        }
+        rows.insert(k, r);
+    }
+    Ok((rows, ids))
+}
+
 fn to_js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
@@ -765,13 +796,12 @@ pub fn build_segment_from_rows(
     block_size: Option<usize>,
 ) -> Result<Uint8Array, JsValue> {
     let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
-    let pairs: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
-    let rows: BTreeMap<RowKey, RowState> = pairs.into_iter().collect();
+    let (rows, ids) = rows_with_doc_ids(rows_json)?;
     let builder = match block_size {
         Some(bs) => SegmentBuilder::new(bs),
         None => SegmentBuilder::default(),
     };
-    let (bytes, _meta) = builder.build(segment_id, level, &rows, &schema);
+    let (bytes, _meta) = builder.build_with_doc_ids(segment_id, level, &rows, &ids, &schema);
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
@@ -803,8 +833,10 @@ pub fn bloom_may_contain_key(lanes: &[u32], seed: u64, model: &str, id: &str) ->
 }
 
 /// Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
-/// entry is `compressed`, and decode one data block range. Pass the footer's
-/// `version` to read v1..v4 segments (defaults to the current version).
+/// entry is `compressed`, and decode one data block range into
+/// `[RowKey, RowState, docId | null][]` (segment v6 stores a document id per
+/// row). Pass the footer's `version` to read older segments (defaults to the
+/// current version).
 #[wasm_bindgen(js_name = decodeDataBlockBytes)]
 pub fn decode_data_block_bytes(
     block_bytes: &[u8],
@@ -812,7 +844,7 @@ pub fn decode_data_block_bytes(
     compressed: Option<bool>,
     version: Option<u32>,
 ) -> Result<String, JsValue> {
-    let rows = SegmentReader::decode_data_block_checked_versioned(
+    let rows = SegmentReader::decode_data_block_with_doc_ids(
         block_bytes,
         expected_crc32,
         compressed.unwrap_or(false),
@@ -839,7 +871,8 @@ pub fn decode_posting_block_bytes(
     serde_json::to_string(&entries).map_err(to_js_err)
 }
 
-/// Stateless helper: decode all rows from a complete segment blob.
+/// Stateless helper: decode all rows from a complete segment blob as
+/// `[RowKey, RowState, docId | null][]`.
 #[wasm_bindgen(js_name = readAllSegmentRows)]
 pub fn read_all_segment_rows(segment_bytes: &[u8]) -> Result<String, JsValue> {
     let store = MemoryObjectStore::new();
@@ -848,7 +881,7 @@ pub fn read_all_segment_rows(segment_bytes: &[u8]) -> Result<String, JsValue> {
         .map_err(to_js_err)?;
     let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
     let mut rows = Vec::new();
-    for res in SegmentReader::iter_rows(&store, "seg".to_string(), footer) {
+    for res in SegmentReader::iter_rows_with_doc_ids(&store, "seg".to_string(), footer) {
         rows.push(res.map_err(to_js_err)?);
     }
     serde_json::to_string(&rows).map_err(to_js_err)
@@ -1047,14 +1080,13 @@ pub fn build_segment_from_rows_with_version(
     schema_version: u32,
 ) -> Result<Uint8Array, JsValue> {
     let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
-    let pairs: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
-    let rows: BTreeMap<RowKey, RowState> = pairs.into_iter().collect();
+    let (rows, ids) = rows_with_doc_ids(rows_json)?;
     let builder = match block_size {
         Some(bs) => SegmentBuilder::new(bs),
         None => SegmentBuilder::default(),
     }
     .with_schema_version(schema_version);
-    let (bytes, _meta) = builder.build(segment_id, level, &rows, &schema);
+    let (bytes, _meta) = builder.build_with_doc_ids(segment_id, level, &rows, &ids, &schema);
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 

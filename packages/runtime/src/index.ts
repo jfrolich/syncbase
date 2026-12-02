@@ -11,6 +11,8 @@ export * from "./crdt-row-compaction.ts";
 export * from "./manifest-v2.ts";
 export * from "./pack.ts";
 export * from "./leveled-compaction.ts";
+export * from "./search-index.ts";
+export * from "./index-compaction.ts";
 export * from "./auth.ts";
 export * from "./sharding.ts";
 export * from "./sequencer.ts";

@@ -1,0 +1,569 @@
+//! RFC 0003 Phase 4a: the server's search index for TypeScript hosts. Every
+//! decision about index content and layout is made in `syncbase-core`
+//! (`index::server`, `index::IndexMergeJob`, `query::index_exec`); these
+//! exports only convert JSON and bytes. Byte ranges cross the boundary as a
+//! JSON array of `{ key, offset, len }` plus a parallel array of
+//! `Uint8Array`s.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use js_sys::{Array, Uint8Array};
+use serde::Deserialize;
+use syncbase_core::index::check::check_index;
+use syncbase_core::index::server::{
+    apply_update, consolidate, executor_manifest, levels_after_job, pick_index_job, rebase_index,
+    runs_merge_spec, schema_fingerprint, ConsolidationRow, IndexCompactionOptions, IndexJob,
+    IndexRunBuilder, IndexUpdate, ServerIndex, Stats,
+};
+use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, MergeStep};
+use syncbase_core::{
+    BlockRequest, FooterCache, IndexExecution, Manifest, MemoryObjectStore, ObjectStore,
+    QueryLimits, QuerySpec, RowKey, RowState, SchemaDescriptor, SegmentMeta, Step, SyncFilter,
+    TailRow,
+};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+
+fn err(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(json: &str, what: &str) -> Result<T, JsValue> {
+    serde_json::from_str(json).map_err(|e| JsValue::from_str(&format!("{what}: {e}")))
+}
+
+fn to_json(v: &impl serde::Serialize) -> Result<String, JsValue> {
+    serde_json::to_string(v).map_err(err)
+}
+
+fn bytes_of(v: JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
+    v.dyn_into::<Uint8Array>()
+        .map(|a| a.to_vec())
+        .map_err(|_| JsValue::from_str(&format!("{what} is not a Uint8Array")))
+}
+
+/// `[{ key, offset, len }]` JSON plus the bytes of each, in order.
+fn supplied(requests_json: &str, blobs: &Array) -> Result<Vec<(BlockRequest, Vec<u8>)>, JsValue> {
+    if requests_json.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let reqs: Vec<BlockRequest> = parse(requests_json, "requests")?;
+    if reqs.len() != blobs.length() as usize {
+        return Err(JsValue::from_str("requests and blobs differ in length"));
+    }
+    reqs.into_iter()
+        .enumerate()
+        .map(|(i, r)| Ok((r, bytes_of(blobs.get(i as u32), "blob")?)))
+        .collect()
+}
+
+fn arr(items: &[JsValue]) -> Array {
+    items.iter().collect()
+}
+
+/// [`schema_fingerprint`]: changes when indexed or full-text fields,
+/// declared indexes, analyzers or the schema version change.
+#[wasm_bindgen(js_name = indexSchemaFingerprint)]
+pub fn index_schema_fingerprint(schema_json: &str, schema_version: u32) -> Result<String, JsValue> {
+    let schema: SchemaDescriptor = parse(schema_json, "schema")?;
+    Ok(schema_fingerprint(&schema, schema_version))
+}
+
+/// One consolidation (RFC 0003 section 8.1). `rows_json` is
+/// `[RowKey, RowState, oldRowState | null, oldDocId | null][]`: every row
+/// written (system rows included) with its flushed version and the largest
+/// id stored with it. Returns `[segmentBytes, indexFileBytes | undefined,
+/// json]`, `json` = `{ update: IndexUpdate, docIds: (number | null)[] }`
+/// (`docIds` per input row: the id its versions carry after this write).
+#[wasm_bindgen(js_name = indexConsolidate)]
+#[allow(clippy::too_many_arguments)]
+pub fn index_consolidate(
+    schema_json: &str,
+    index_json: &str,
+    fingerprint: &str,
+    rows_json: &str,
+    segment_id: &str,
+    index_file_id: &str,
+    schema_version: u32,
+    block_size: Option<usize>,
+) -> Result<Array, JsValue> {
+    let schema: SchemaDescriptor = parse(schema_json, "schema")?;
+    let index: ServerIndex = parse(index_json, "index")?;
+    type Wire = (RowKey, RowState, Option<RowState>, Option<u64>);
+    let rows: Vec<Wire> = parse(rows_json, "rows")?;
+    let rows = rows
+        .into_iter()
+        .map(|(key, row, old, old_id)| ConsolidationRow {
+            key,
+            row,
+            old: old.map(|o| (o, old_id)),
+        })
+        .collect();
+    let c = consolidate(
+        &schema,
+        &index,
+        fingerprint,
+        rows,
+        segment_id,
+        index_file_id,
+        schema_version,
+        block_size,
+    )
+    .map_err(err)?;
+    let json = serde_json::json!({ "update": c.update, "docIds": c.doc_ids });
+    Ok(arr(&[
+        Uint8Array::from(c.segment.as_slice()).into(),
+        c.index_file
+            .map(|b| Uint8Array::from(b.as_slice()).into())
+            .unwrap_or(JsValue::UNDEFINED),
+        JsValue::from_str(&json.to_string()),
+    ]))
+}
+
+/// [`apply_update`]: the index a consolidation's swap writes over `current`.
+#[wasm_bindgen(js_name = indexApplyUpdate)]
+pub fn index_apply_update(current_json: &str, update_json: &str) -> Result<String, JsValue> {
+    let current: ServerIndex = parse(current_json, "index")?;
+    let update: IndexUpdate = parse(update_json, "update")?;
+    to_json(&apply_update(&current, &update).map_err(err)?)
+}
+
+/// [`pick_index_job`]: JSON `IndexJob` or `null`.
+#[wasm_bindgen(js_name = indexPickJob)]
+pub fn index_pick_job(
+    l0_json: &str,
+    levels_json: &str,
+    options_json: &str,
+) -> Result<String, JsValue> {
+    let l0: Vec<IndexFileMeta> = parse(l0_json, "l0")?;
+    let levels: Vec<IndexFileMeta> = parse(levels_json, "levels")?;
+    let opts: IndexCompactionOptions = parse(options_json, "options")?;
+    to_json(&pick_index_job(&l0, &levels, &opts))
+}
+
+/// The merge spec of a job; `all_files_json` lists every index file.
+#[wasm_bindgen(js_name = indexJobMergeSpec)]
+pub fn index_job_merge_spec(
+    job_json: &str,
+    all_files_json: &str,
+    schema_json: &str,
+    id_prefix: &str,
+    max_file_bytes: f64,
+    read_ahead_bytes: Option<f64>,
+) -> Result<String, JsValue> {
+    let job: IndexJob = parse(job_json, "job")?;
+    let all: Vec<IndexFileMeta> = parse(all_files_json, "files")?;
+    let schema: SchemaDescriptor = parse(schema_json, "schema")?;
+    to_json(&job.merge_spec(
+        &all,
+        &schema,
+        id_prefix,
+        max_file_bytes as u64,
+        read_ahead_bytes.map(|r| r as u64),
+    ))
+}
+
+/// The merge spec joining reindex runs (`chains_json`: `IndexFileMeta[][]`).
+#[wasm_bindgen(js_name = indexRunsMergeSpec)]
+pub fn index_runs_merge_spec(
+    chains_json: &str,
+    schema_json: &str,
+    level: u8,
+    id_prefix: &str,
+    max_file_bytes: f64,
+    read_ahead_bytes: Option<f64>,
+) -> Result<String, JsValue> {
+    let chains: Vec<Vec<IndexFileMeta>> = parse(chains_json, "chains")?;
+    let schema: SchemaDescriptor = parse(schema_json, "schema")?;
+    to_json(&runs_merge_spec(
+        &chains,
+        &schema,
+        level,
+        id_prefix,
+        max_file_bytes as u64,
+        read_ahead_bytes.map(|r| r as u64),
+    ))
+}
+
+/// [`levels_after_job`]: the L1+ files after a job.
+#[wasm_bindgen(js_name = indexLevelsAfterJob)]
+pub fn index_levels_after_job(
+    levels_json: &str,
+    job_json: &str,
+    outputs_json: &str,
+) -> Result<String, JsValue> {
+    let levels: Vec<IndexFileMeta> = parse(levels_json, "levels")?;
+    let job: IndexJob = parse(job_json, "job")?;
+    let outputs: Vec<IndexFileMeta> = parse(outputs_json, "outputs")?;
+    to_json(&levels_after_job(&levels, &job, &outputs))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReindexResult {
+    stats: Stats,
+    next_doc_id: BTreeMap<String, u64>,
+    schema: String,
+}
+
+/// [`rebase_index`]: JSON `ServerIndex`, or `null` when `current` changed
+/// other than by gaining `l0` files (the job must be aborted).
+/// `reindex_json` (`{ stats, nextDocId, schema }`) marks a reindex.
+#[wasm_bindgen(js_name = indexRebase)]
+pub fn index_rebase(
+    base_json: &str,
+    current_json: &str,
+    removed_l0_json: &str,
+    new_levels: Option<String>,
+    reindex_json: Option<String>,
+) -> Result<String, JsValue> {
+    let base: ServerIndex = parse(base_json, "base")?;
+    let current: ServerIndex = parse(current_json, "current")?;
+    let removed: BTreeSet<String> = parse(removed_l0_json, "removed")?;
+    let reindex: Option<ReindexResult> = match reindex_json {
+        Some(j) if !j.is_empty() => Some(parse(&j, "reindex")?),
+        _ => None,
+    };
+    let next = rebase_index(
+        &base,
+        &current,
+        &removed,
+        new_levels,
+        reindex
+            .as_ref()
+            .map(|r| (&r.stats, &r.next_doc_id, r.schema.as_str())),
+    )
+    .map_err(err)?;
+    to_json(&next)
+}
+
+/// [`executor_manifest`]: the engine manifest `WasmIndexExecution` and
+/// `checkIndexInvariants` read. `segments_json` is every row segment
+/// (`SegmentMeta[]`), `level_files_json` every L1+ index file.
+#[wasm_bindgen(js_name = indexExecutorManifest)]
+pub fn index_executor_manifest(
+    segments_json: &str,
+    index_json: &str,
+    level_files_json: &str,
+    flushed_seq: f64,
+    schema_version: u32,
+) -> Result<String, JsValue> {
+    let segments: Vec<SegmentMeta> = parse(segments_json, "segments")?;
+    let index: ServerIndex = parse(index_json, "index")?;
+    let levels: Vec<IndexFileMeta> = parse(level_files_json, "levels")?;
+    to_json(&executor_manifest(
+        segments,
+        &index,
+        &levels,
+        flushed_seq as u64,
+        schema_version,
+    ))
+}
+
+/// Diagnostics: check every index invariant over whole objects (`keys[i]`
+/// holds `blobs[i]`; keys are segment ids and `index/<id>.sbidx`). Returns
+/// the JSON report, throws the first violation.
+#[wasm_bindgen(js_name = checkIndexInvariants)]
+pub fn check_index_invariants(
+    schema_json: &str,
+    manifest_json: &str,
+    exact: bool,
+    keys_json: &str,
+    blobs: Array,
+) -> Result<String, JsValue> {
+    let schema: SchemaDescriptor = parse(schema_json, "schema")?;
+    let manifest: Manifest = parse(manifest_json, "manifest")?;
+    let keys: Vec<String> = parse(keys_json, "keys")?;
+    if keys.len() != blobs.length() as usize {
+        return Err(JsValue::from_str("keys and blobs differ in length"));
+    }
+    let store = MemoryObjectStore::new();
+    for (i, k) in keys.iter().enumerate() {
+        store
+            .put(k, bytes_of(blobs.get(i as u32), "blob")?)
+            .map_err(err)?;
+    }
+    let report = check_index(&store, &manifest, &schema, exact).map_err(err)?;
+    to_json(&report)
+}
+
+/// Trailers and footers of immutable index files and segments, shared by
+/// the executions and merges of one storage root. Never stale.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct WasmFooterCache {
+    inner: FooterCache,
+}
+
+#[wasm_bindgen]
+impl WasmFooterCache {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> WasmFooterCache {
+        WasmFooterCache::default()
+    }
+
+    /// Objects with a cached footer.
+    pub fn size(&self) -> usize {
+        self.inner.index.len() + self.inner.segments.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.inner = FooterCache::default();
+    }
+
+    /// Drop entries of objects not in `live_keys_json` (objects no manifest
+    /// names any more).
+    pub fn retain(&mut self, live_keys_json: &str) -> Result<(), JsValue> {
+        let live: BTreeSet<String> = parse(live_keys_json, "keys")?;
+        self.inner.index.retain(|k, _| live.contains(k));
+        self.inner.index_trailers.retain(|k, _| live.contains(k));
+        self.inner.segments.retain(|k, _| live.contains(k));
+        self.inner.segment_trailers.retain(|k, _| live.contains(k));
+        Ok(())
+    }
+}
+
+impl WasmFooterCache {
+    fn absorb(&mut self, other: &FooterCache) {
+        for (k, v) in &other.index {
+            self.inner
+                .index
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        for (k, v) in &other.index_trailers {
+            self.inner.index_trailers.entry(k.clone()).or_insert(*v);
+        }
+        for (k, v) in &other.segments {
+            self.inner
+                .segments
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        for (k, v) in &other.segment_trailers {
+            self.inner.segment_trailers.entry(k.clone()).or_insert(*v);
+        }
+    }
+}
+
+/// A resumable index merge (`IndexMergeSpec` JSON). `step` returns
+/// `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
+/// `step` with nothing) or `["done", statsJson]`.
+#[wasm_bindgen]
+pub struct WasmIndexMerge {
+    job: IndexMergeJob,
+}
+
+#[wasm_bindgen]
+impl WasmIndexMerge {
+    #[wasm_bindgen(constructor)]
+    pub fn new(spec_json: &str, cache: &WasmFooterCache) -> Result<WasmIndexMerge, JsValue> {
+        let spec: IndexMergeSpec = parse(spec_json, "spec")?;
+        Ok(WasmIndexMerge {
+            job: IndexMergeJob::new(spec, &cache.inner).map_err(err)?,
+        })
+    }
+
+    pub fn step(&mut self, requests_json: &str, blobs: Array) -> Result<Array, JsValue> {
+        let supplied = supplied(requests_json, &blobs)?;
+        Ok(match self.job.step(supplied).map_err(err)? {
+            MergeStep::Need(reqs) => arr(&["need".into(), to_json(&reqs)?.into()]),
+            MergeStep::Output(bytes, meta) => arr(&[
+                "output".into(),
+                to_json(&meta)?.into(),
+                Uint8Array::from(bytes.as_slice()).into(),
+            ]),
+            MergeStep::Done(stats) => {
+                let s = serde_json::json!({
+                    "framesCopied": stats.frames_copied,
+                    "framesDecoded": stats.frames_decoded,
+                    "postingsDropped": stats.postings_dropped,
+                    "filesWritten": stats.files_written,
+                });
+                arr(&["done".into(), s.to_string().into()])
+            }
+        })
+    }
+
+    /// `{ rounds, requests, bytes, peakBlockBytes, deletedIds }`.
+    #[wasm_bindgen(js_name = ioJson)]
+    pub fn io_json(&self) -> Result<String, JsValue> {
+        let io = self.job.io();
+        Ok(serde_json::json!({
+            "rounds": io.rounds,
+            "requests": io.requests,
+            "bytes": io.bytes,
+            "peakBlockBytes": io.peak_block_bytes,
+            "deletedIds": self.job.deleted_count(),
+        })
+        .to_string())
+    }
+
+    /// Keep the footers this merge read in `cache`.
+    #[wasm_bindgen(js_name = absorbInto)]
+    pub fn absorb_into(&self, cache: &mut WasmFooterCache) {
+        cache.absorb(self.job.footer_cache());
+    }
+}
+
+/// Sorted runs of a reindex (RFC 0003 section 8.3).
+#[wasm_bindgen]
+pub struct WasmIndexRunBuilder {
+    inner: IndexRunBuilder,
+}
+
+#[wasm_bindgen]
+impl WasmIndexRunBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        schema_json: &str,
+        budget_bytes: Option<f64>,
+    ) -> Result<WasmIndexRunBuilder, JsValue> {
+        let schema: SchemaDescriptor = parse(schema_json, "schema")?;
+        Ok(WasmIndexRunBuilder {
+            inner: IndexRunBuilder::new(schema, budget_bytes.map(|b| b as usize)),
+        })
+    }
+
+    /// Add flushed rows: `[RowKey, RowState, docId | null][]`.
+    pub fn add(&mut self, rows_json: &str) -> Result<(), JsValue> {
+        let rows: Vec<(RowKey, RowState, Option<u64>)> = parse(rows_json, "rows")?;
+        for (k, r, id) in &rows {
+            self.inner.add(k, r, *id).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = isFull)]
+    pub fn is_full(&self) -> bool {
+        self.inner.is_full()
+    }
+
+    /// `[metaJson, bytes]`, or `undefined` when nothing is buffered.
+    #[wasm_bindgen(js_name = takeRun)]
+    pub fn take_run(&mut self, id: &str) -> Result<JsValue, JsValue> {
+        Ok(match self.inner.take_run(id).map_err(err)? {
+            Some((bytes, meta)) => arr(&[
+                to_json(&meta)?.into(),
+                Uint8Array::from(bytes.as_slice()).into(),
+            ])
+            .into(),
+            None => JsValue::UNDEFINED,
+        })
+    }
+
+    /// `{ stats, nextDocId, docs, runs }`.
+    #[wasm_bindgen(js_name = resultJson)]
+    pub fn result_json(&self) -> Result<String, JsValue> {
+        Ok(serde_json::json!({
+            "stats": self.inner.stats(),
+            "nextDocId": self.inner.next_doc_id(),
+            "docs": self.inner.docs,
+            "runs": self.inner.runs,
+        })
+        .to_string())
+    }
+}
+
+/// A resumable index query or aggregate (RFC 0003 section 9.1). `step`
+/// returns `["need", requestsJson]` or `["done", resultJson]` (a
+/// `QueryResult` or `AggregateResult`, the wire shapes of the other query
+/// exports).
+#[wasm_bindgen]
+pub struct WasmIndexExecution {
+    exec: IndexExecution,
+}
+
+#[wasm_bindgen]
+impl WasmIndexExecution {
+    /// `kind`: `"query"` or `"aggregate"`. `manifest_json` comes from
+    /// `indexExecutorManifest`; `tail_json` is `TailRow[]`
+    /// (`{ key, row, flushedDocId }`); `limits_json` defaults to
+    /// `QueryLimits::default()`.
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        kind: &str,
+        schema_json: &str,
+        manifest_json: &str,
+        spec_json: &str,
+        sync_filter_json: Option<String>,
+        tail_json: &str,
+        limits_json: Option<String>,
+        cache: &WasmFooterCache,
+    ) -> Result<WasmIndexExecution, JsValue> {
+        let schema: SchemaDescriptor = parse(schema_json, "schema")?;
+        let manifest: Manifest = parse(manifest_json, "manifest")?;
+        let spec: QuerySpec = parse(spec_json, "spec")?;
+        let filter: Option<SyncFilter> = match sync_filter_json {
+            Some(s) if !s.is_empty() => Some(parse(&s, "syncFilter")?),
+            _ => None,
+        };
+        let tail: Vec<TailRow> = if tail_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse(tail_json, "tail")?
+        };
+        let limits: QueryLimits = match limits_json {
+            Some(s) if !s.is_empty() => parse(&s, "limits")?,
+            _ => QueryLimits::default(),
+        };
+        let exec = match kind {
+            "query" => IndexExecution::query(
+                &schema,
+                &manifest,
+                spec,
+                filter,
+                tail,
+                &limits,
+                &cache.inner,
+            ),
+            "aggregate" => IndexExecution::aggregate(
+                &schema,
+                &manifest,
+                spec,
+                filter,
+                tail,
+                &limits,
+                &cache.inner,
+            ),
+            other => {
+                return Err(JsValue::from_str(&format!(
+                    "unknown execution kind '{other}'"
+                )))
+            }
+        }
+        .map_err(err)?;
+        Ok(WasmIndexExecution { exec })
+    }
+
+    pub fn step(&mut self, requests_json: &str, blobs: Array) -> Result<Array, JsValue> {
+        let supplied = supplied(requests_json, &blobs)?;
+        Ok(match self.exec.step(supplied).map_err(err)? {
+            Step::Need(reqs) => arr(&["need".into(), to_json(&reqs)?.into()]),
+            Step::Done(out) => {
+                let json = match out {
+                    syncbase_core::IndexOutput::Query(q) => to_json(&q)?,
+                    syncbase_core::IndexOutput::Aggregate(a) => to_json(&a)?,
+                };
+                arr(&["done".into(), json.into()])
+            }
+        })
+    }
+
+    /// `IndexExplain` JSON plus its rendered `text`: dry before the first
+    /// step, with the I/O counters once done.
+    #[wasm_bindgen(js_name = explainJson)]
+    pub fn explain_json(&self) -> Result<String, JsValue> {
+        let e = self.exec.explain();
+        let mut json = serde_json::to_value(&e).map_err(err)?;
+        json["text"] = serde_json::Value::String(e.format_text());
+        Ok(json.to_string())
+    }
+
+    /// Keep the footers this execution read in `cache`.
+    #[wasm_bindgen(js_name = absorbInto)]
+    pub fn absorb_into(&self, cache: &mut WasmFooterCache) {
+        cache.absorb(self.exec.footer_cache());
+    }
+}

@@ -79,7 +79,7 @@ function mergeRowsByKey(
     for (const item of list) {
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
     }
   }
   return Array.from(merged.values());
@@ -877,7 +877,7 @@ export class PartitionedEdgeSegmentReader {
               if (!prev && !itemAllowed) continue;
               partMerged.set(
                 k,
-                prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item,
+                prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row },
               );
             }
           }
@@ -892,7 +892,7 @@ export class PartitionedEdgeSegmentReader {
       if (pHead > maxHeadSeq) maxHeadSeq = pHead;
       for (const [k, item] of partMerged) {
         const prev = merged.get(k);
-        merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+        merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
       }
     }
 
@@ -903,7 +903,7 @@ export class PartitionedEdgeSegmentReader {
         item.row.syncGroups.length === 0 ||
         item.row.syncGroups.some((g) => allowed.has(g));
       if (!prev && !itemAllowed) continue;
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
     }
 
     const rows = Array.from(merged.values()).filter(
@@ -993,7 +993,7 @@ export class PartitionedEdgeSegmentReader {
       for (const item of items) {
         const k = `${item.key.model}\x1f${item.key.id}`;
         const prev = merged.get(k);
-        merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+        merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
       }
     }
 
@@ -1013,7 +1013,7 @@ export class PartitionedEdgeSegmentReader {
       }
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
+      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
     }
 
     const rows = Array.from(merged.values()).filter(

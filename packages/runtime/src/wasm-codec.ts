@@ -24,6 +24,18 @@ import {
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { JsonFallbackSegmentCodec, type R2BucketLike, type SegmentCodec } from "./bindings.ts";
 import { type SegmentBlockCache, segmentBlockCacheKey } from "./object-store.ts";
+import { type SyncbaseIndexWasm, hasSearchIndex } from "./search-index.ts";
+
+/**
+ * A row as segment codecs read and write it. `docId` is the document id
+ * segment v6 stores with the row (RFC 0003): readers report it (`null` when
+ * the row has none), writers store it when given.
+ */
+export interface SegmentRow {
+  key: RowKey;
+  row: RowState;
+  docId?: number | null;
+}
 
 /**
  * Structural interface matching the compiled Rust `syncbase-wasm` stateless
@@ -243,7 +255,7 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     r2Key: string,
     keys: readonly RowKey[],
     cache?: SegmentBlockCache,
-  ): Promise<Array<{ key: RowKey; row: RowState }>>;
+  ): Promise<SegmentRow[]>;
 
   /**
    * Every row of a segment (tombstones included), one data block at a time in
@@ -264,7 +276,7 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     r2Key: string,
     cache?: SegmentBlockCache,
     readAheadBytes?: number,
-  ): AsyncIterable<Array<{ key: RowKey; row: RowState }>>;
+  ): AsyncIterable<SegmentRow[]>;
 
   /** Smallest and largest row key of a segment, from its footer (null for an empty or missing segment). */
   readSegmentKeyBounds?(
@@ -280,6 +292,11 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     outSegmentId: string,
     targetLevel: number,
   ): Uint8Array;
+
+  /** The bundle's search index exports (RFC 0003), when it has them. */
+  searchIndex?: SyncbaseIndexWasm;
+  /** Data block size the codec builds segments with (`undefined`: the Rust default). */
+  blockSize?: number;
 
   compactBlobsWithMigrations?(
     schema: SchemaDescriptor,
@@ -492,8 +509,10 @@ export function createWasmSegmentCodec(
   }
 
   return {
+    ...(hasSearchIndex(wasm) ? { searchIndex: wasm } : {}),
+    ...(options?.blockSize !== undefined ? { blockSize: options.blockSize } : {}),
     buildSegment(schema, rows, segmentId, level, schemaVersion) {
-      const pairs = rows.map(({ key, row }) => [key, rowStateToRustJson(row)]);
+      const pairs = (rows as SegmentRow[]).map(({ key, row, docId }) => [key, rowStateToRustJson(row), docId ?? null]);
       if (wasm.buildSegmentFromRowsWithVersion && schemaVersion !== undefined) {
         return wasm.buildSegmentFromRowsWithVersion(
           JSON.stringify(schema),
@@ -514,10 +533,10 @@ export function createWasmSegmentCodec(
     },
 
     readRows(segmentBytes) {
-      const pairs = JSON.parse(wasm.readAllSegmentRows(segmentBytes)) as Array<
-        [RowKey, RustRowStateJson]
+      const triples = JSON.parse(wasm.readAllSegmentRows(segmentBytes)) as Array<
+        [RowKey, RustRowStateJson, number | null]
       >;
-      return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+      return triples.map(([key, r, docId]) => ({ key, row: rustJsonToRowState(r), docId: docId ?? null }));
     },
 
     queryIndex(segmentBytes, model, indexName, keyValue) {
@@ -563,11 +582,11 @@ export function createWasmSegmentCodec(
           if (!bytes) throw new SegmentObjectMissingError(r2Key);
           const decoded = JSON.parse(
             wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false, footer.version),
-          ) as Array<[RowKey, RustRowStateJson]>;
-          const found: Array<{ key: RowKey; row: RowState }> = [];
-          for (const [k, rawRow] of decoded) {
+          ) as Array<[RowKey, RustRowStateJson, number | null]>;
+          const found: SegmentRow[] = [];
+          for (const [k, rawRow, docId] of decoded) {
             if (wanted.has(`${k.model}\x1f${k.id}`)) {
-              found.push({ key: k, row: rustJsonToRowState(rawRow) });
+              found.push({ key: k, row: rustJsonToRowState(rawRow), docId: docId ?? null });
             }
           }
           return found;
@@ -579,12 +598,12 @@ export function createWasmSegmentCodec(
     async *streamRowsRange(r2, r2Key, cache, readAheadBytes = DEFAULT_READ_AHEAD_BYTES) {
       const footer = await loadFooter(r2, r2Key, cache ?? defaultBlockCache);
       if (!footer) throw new SegmentObjectMissingError(r2Key);
-      const decode = (block: RustDataBlockEntry, bytes: Uint8Array) =>
+      const decode = (block: RustDataBlockEntry, bytes: Uint8Array): SegmentRow[] =>
         (
           JSON.parse(
             wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false, footer.version),
-          ) as Array<[RowKey, RustRowStateJson]>
-        ).map(([key, raw]) => ({ key, row: rustJsonToRowState(raw) }));
+          ) as Array<[RowKey, RustRowStateJson, number | null]>
+        ).map(([key, raw, docId]) => ({ key, row: rustJsonToRowState(raw), docId: docId ?? null }));
 
       for (const window of readAheadWindows(footer.data_blocks, readAheadBytes)) {
         const cacheKeys = window.map((b) => segmentBlockCacheKey(r2Key, "block", b.offset, b.len));

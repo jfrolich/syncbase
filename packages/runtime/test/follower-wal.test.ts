@@ -19,6 +19,7 @@ import {
 } from "../src/follower-wal.ts";
 import { OutputGate, type WalBatch, nodeBundleKeyPrefix, nodeLeaseKey, walBundleKey } from "../src/host-adapters.ts";
 import { ObjectManifestStore } from "../src/manifest-v2.ts";
+import { emptyManifestIndex } from "../src/search-index.ts";
 import { FaultInjectingObjectStore, MemoryObjectStore, type ObjectStoreLike } from "../src/object-store.ts";
 import { PausableStore, ev, listing, mkBatch, seqsOf, tick } from "./wal-test-helpers.ts";
 
@@ -656,7 +657,8 @@ describe("sweepDeadNodeBundles", () => {
     clock = Date.now() + 60_000;
     const manifests = new ObjectManifestStore(store, WS1);
     await manifests.swap(null, {
-      formatVersion: 2,
+      formatVersion: 3,
+      index: emptyManifestIndex(),
       epoch: 2,
       flushedSeq: 2,
       l0: [],
@@ -693,7 +695,8 @@ describe("sweepDeadNodeBundles", () => {
     await a.bundler.flush();
     await b.wal(WS1, { isNodeDead: (id) => id === "a" }).recover(2, 0, 0);
     await new ObjectManifestStore(store, WS1).swap(null, {
-      formatVersion: 2,
+      formatVersion: 3,
+      index: emptyManifestIndex(),
       epoch: 2,
       flushedSeq: 1,
       l0: [],
@@ -748,7 +751,8 @@ describe("sweepDeadNodeBundles", () => {
     const recovered = await b.wal(WS1, { isNodeDead: (id) => id === "a" }).recover(2, 0, 0);
     expect(seqsOf(recovered)).toEqual([1, 2, 3]);
     await new ObjectManifestStore(store, WS1).swap(null, {
-      formatVersion: 2,
+      formatVersion: 3,
+      index: emptyManifestIndex(),
       epoch: 2,
       flushedSeq: 3,
       l0: [],

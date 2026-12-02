@@ -30,6 +30,7 @@ import {
   shouldCatchUpFromPacks,
   workspaceStoragePrefix,
   writeLevelsManifest,
+  emptyManifestIndex,
 } from "../src/index.ts";
 import { ALL_GROUPS, bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
 
@@ -101,9 +102,10 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     expect(capSyncGroups(many.slice(0, 64))).toHaveLength(64);
   });
 
-  test("parseManifestV2 reads v2 roots and rejects unknown format versions", () => {
+  test("parseManifestV2 reads v3 roots and rejects unknown format versions", () => {
     const v2: ManifestV2 = {
-      formatVersion: 2,
+      formatVersion: 3,
+      index: emptyManifestIndex(),
       epoch: 3,
       flushedSeq: 9,
       l0: [seg("n", 0)],
@@ -125,7 +127,8 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     const store = new MemoryObjectStore();
     const prefix = "workspaces/ws";
     const base: ManifestV2 = {
-      formatVersion: 2,
+      formatVersion: 3,
+      index: emptyManifestIndex(),
       epoch: 0,
       flushedSeq: 5,
       l0: [seg("l0-a", 0)],
@@ -164,7 +167,8 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     const manifests = new ObjectManifestStore(store, "workspaces/ws");
     expect(await manifests.load()).toBeNull();
     const m0: ManifestV2 = {
-      formatVersion: 2,
+      formatVersion: 3,
+      index: emptyManifestIndex(),
       epoch: 0,
       flushedSeq: 0,
       l0: [],
@@ -211,7 +215,7 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     await v2.flushL0ToR2();
 
     const root = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text()) as ManifestV2;
-    expect(root.formatVersion).toBe(2);
+    expect(root.formatVersion).toBe(3);
     expect(root.l0).toHaveLength(2);
     expect(typeof root.levels).toBe("string");
     expect(root.flushedSeq).toBe(v2.manifest.headSeq);
@@ -479,7 +483,8 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     const prefix = "workspaces/ws";
     const manifests = new ObjectManifestStore(store, prefix);
     await manifests.swap(null, {
-      formatVersion: 2,
+      formatVersion: 3,
+      index: emptyManifestIndex(),
       epoch: 0,
       flushedSeq: 50,
       l0: [],
@@ -596,7 +601,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     expect(sql.count("sb_wal")).toBe(0);
     expect(seq.walSize).toBe(0);
     const root = (await new ObjectManifestStore(store, "workspaces/ws").load())!.manifest;
-    expect(root).toMatchObject({ formatVersion: 2, flushedSeq: 14 });
+    expect(root).toMatchObject({ formatVersion: 3, flushedSeq: 14 });
     expect(root.l0).toHaveLength(1);
     // The pack of the failed attempt overlaps the final one; readers see each seq once.
     expect((await listPacksAfter(store, "workspaces/ws", 0)).map((p) => [p.firstSeq, p.lastSeq])).toEqual([
