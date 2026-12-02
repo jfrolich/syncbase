@@ -670,10 +670,36 @@ export class NodeWalBundler implements WalBundleTarget {
     void retryIdempotent(() => this._store.delete(doomed), this._opts).catch(() => {});
   }
 
-  /** Flush what is pending and stop the timer. */
+  /**
+   * Graceful shutdown: flush what is pending, stop the timer, and seal the
+   * bundle log with a 0-byte object at its end (`If-None-Match: *`). A node id
+   * is never reused, so the seal is what lets `sweepDeadNodeBundles` delete
+   * the node's bundles once every workspace in them has consolidated.
+   *
+   * The bundler takes no frame afterwards. A log that never held a bundle
+   * gets no seal (there is nothing to prune). Finding the log sealed by
+   * another node is not an error here; a failing store is.
+   */
   async close(): Promise<void> {
     this.disarmTimer();
-    if (this._started && !this._fenced) await this.flush();
+    if (!this._started || this._fenced) return;
+    try {
+      await this.flush();
+    } catch (err) {
+      if (!(err instanceof WalFencedError)) throw err;
+      return;
+    }
+    const sealSeq = this._nextSeq;
+    // Closed for good, without `onFenced`: nobody took this node's workspaces away.
+    this._fenced = true;
+    if (sealSeq === 1) return;
+    await createIfAbsent(
+      this._store,
+      walBundleKey(this.bundleKeyPrefix, sealSeq),
+      new Uint8Array(0),
+      (existing) => existing.size === 0,
+      this._opts,
+    );
   }
 
   private closeOpen(): void {

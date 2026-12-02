@@ -188,21 +188,26 @@ function xmlTag(xml: string, tag: string): string | undefined {
   return m ? decodeXmlText(m[1]!) : undefined;
 }
 
-/** Parse the `<Contents>` entries and truncation flag of a `ListObjectsV2` response. */
+/**
+ * Parse the `<Contents>` entries and truncation flag of a `ListObjectsV2`
+ * response. `lastModifiedMs` is what gives garbage collection its grace period.
+ */
 export function parseListObjectsV2(xml: string): {
-  objects: Array<{ key: string; size: number; etag?: string }>;
+  objects: Array<{ key: string; size: number; etag?: string; lastModifiedMs?: number }>;
   truncated: boolean;
 } {
-  const objects: Array<{ key: string; size: number; etag?: string }> = [];
+  const objects: Array<{ key: string; size: number; etag?: string; lastModifiedMs?: number }> = [];
   for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
     const body = m[1]!;
     const key = xmlTag(body, "Key");
     if (key === undefined) continue;
     const etag = xmlTag(body, "ETag");
+    const modified = Date.parse(xmlTag(body, "LastModified") ?? "");
     objects.push({
       key,
       size: Number(xmlTag(body, "Size") ?? "0") || 0,
       ...(etag ? { etag: normalizeEtag(etag) } : {}),
+      ...(Number.isFinite(modified) ? { lastModifiedMs: modified } : {}),
     });
   }
   return { objects, truncated: xmlTag(xml, "IsTruncated") === "true" };

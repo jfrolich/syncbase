@@ -1,0 +1,489 @@
+/**
+ * `syncbase serve`: flag and environment parsing, schema loading, and real
+ * servers started through `startSyncbaseServe` (standalone, and two cluster
+ * replicas over one object directory), plus the CLI process itself for the
+ * signal and lease-loss exit codes.
+ */
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { signSyncbaseToken } from "@syncbase/cf";
+import { SyncedStore, WebSocketSyncTransport, buildSchemaDescriptor } from "@syncbase/client";
+import { createLockfile, parseSchemaFromTypeScript, writeLockfile } from "@syncbase/schema";
+import {
+  ServeUsageError,
+  type SyncbaseServeHandle,
+  loadServeSchema,
+  parseServeConfig,
+  startSyncbaseServe,
+} from "../src/serve.ts";
+import { Memo, shout } from "./fixtures/memo-models.ts";
+
+const SCHEMA = path.join(import.meta.dir, "fixtures/memo-models.ts");
+const CLI = path.join(import.meta.dir, "../src/index.ts");
+const GROUPS = ["team:all"];
+const SECRET = "serve-test-jwt-secret";
+
+async function until(cond: () => boolean | Promise<boolean>, what: string, timeoutMs = 8_000): Promise<void> {
+  const start = Date.now();
+  while (!(await cond())) {
+    if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(10);
+  }
+}
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
+
+function tmpDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-serve-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const quiet = { env: {}, log: () => {}, logError: () => {} };
+
+async function serve(argv: string[], opts: Parameters<typeof startSyncbaseServe>[1] = {}): Promise<SyncbaseServeHandle> {
+  const handle = await startSyncbaseServe(argv, { ...quiet, ...opts });
+  cleanups.push(() => handle.stop({ release: false }).catch(() => {}));
+  return handle;
+}
+
+function client(baseUrl: string, token: string, userId: string): SyncedStore {
+  const store = new SyncedStore({
+    models: [Memo],
+    commands: [shout],
+    transport: new WebSocketSyncTransport({ baseUrl, token, userId }),
+    userId,
+    syncGroups: GROUPS,
+  });
+  cleanups.push(() => store.dispose());
+  return store;
+}
+
+const token = (sub: string, workspaceId: string, secret = SECRET) =>
+  signSyncbaseToken({ sub, workspaceId, syncGroups: GROUPS }, secret);
+
+const texts = (s: SyncedStore) =>
+  s
+    .all(Memo)
+    .map((m) => m.text)
+    .sort();
+
+function usageError(argv: string[], env: Record<string, string> = {}): string {
+  try {
+    parseServeConfig(argv, env);
+  } catch (err) {
+    expect(err).toBeInstanceOf(ServeUsageError);
+    return (err as Error).message;
+  }
+  throw new Error(`expected a usage error for: ${argv.join(" ")}`);
+}
+
+describe("syncbase serve: flags and environment", () => {
+  test("defaults: a cluster replica on 0.0.0.0:8080 with the follower WAL and objects on disk", () => {
+    const config = parseServeConfig(["--schema", "models.ts", "--jwt-secret", "s"], {});
+    expect(config).toEqual({
+      mode: "cluster",
+      schemaPath: path.resolve("models.ts"),
+      port: 8080,
+      hostname: "0.0.0.0",
+      dataDir: path.resolve(".syncbase-data"),
+      walMode: "follower",
+      objectDir: path.resolve(".syncbase-data/objects"),
+      jwtSecret: "s",
+      devAuth: false,
+      clusterPeers: [],
+      workspaceId: "default",
+    });
+  });
+
+  test("environment variables fill in what no flag gives, and flags win", () => {
+    const env = {
+      PORT: "9001",
+      HOST: "10.0.0.5",
+      SYNCBASE_ADVERTISE_URL: "http://replica-a.internal:9001/",
+      SYNCBASE_DATA_DIR: "/var/lib/syncbase",
+      SYNCBASE_WAL_MODE: "epoch",
+      SYNCBASE_JWT_SECRET: "env-secret",
+      SYNCBASE_CLUSTER_PEERS: "http://b:9001/, http://c:9001",
+      SYNCBASE_CLUSTER_SECRET: "cluster-secret",
+      SYNCBASE_NODE_NAME: "replica-a",
+      S3_BUCKET: "bucket",
+      S3_ENDPOINT: "https://account.r2.cloudflarestorage.com",
+      AWS_ACCESS_KEY_ID: "key",
+      AWS_SECRET_ACCESS_KEY: "secret",
+      S3_PREFIX: "prod",
+    };
+    const fromEnv = parseServeConfig(["--schema", "/app/models.ts"], env);
+    expect(fromEnv).toMatchObject({
+      mode: "cluster",
+      port: 9001,
+      hostname: "10.0.0.5",
+      advertiseUrl: "http://replica-a.internal:9001",
+      dataDir: "/var/lib/syncbase",
+      walMode: "epoch",
+      jwtSecret: "env-secret",
+      devAuth: false,
+      clusterPeers: ["http://b:9001", "http://c:9001"],
+      clusterSecret: "cluster-secret",
+      nodeName: "replica-a",
+      s3: {
+        bucket: "bucket",
+        endpoint: "https://account.r2.cloudflarestorage.com",
+        region: "auto",
+        accessKeyId: "key",
+        secretAccessKey: "secret",
+        keyPrefix: "prod",
+      },
+    });
+
+    const flagged = parseServeConfig(
+      [
+        "--schema", "/app/models.ts",
+        "--mode", "standalone",
+        "--port", "0",
+        "--hostname", "127.0.0.1",
+        "--wal-mode", "follower",
+        "--jwt-secret", "flag-secret",
+        "--s3-region", "eu-west-1",
+        "--s3-bucket", "other",
+        "--cluster-peers", "http://d:1",
+        "--idle-evict-ms", "0",
+        "--gc-interval-ms", "30000",
+        "--key-prefix-mode", "hashed",
+        "--workspace", "acme",
+      ],
+      env,
+    );
+    expect(flagged).toMatchObject({
+      mode: "standalone",
+      port: 0,
+      hostname: "127.0.0.1",
+      walMode: "follower",
+      jwtSecret: "flag-secret",
+      clusterPeers: ["http://d:1"],
+      idleEvictMs: 0,
+      gcIntervalMs: 30_000,
+      keyPrefixMode: "hashed",
+      workspaceId: "acme",
+    });
+    expect(flagged.s3).toMatchObject({ bucket: "other", region: "eu-west-1", keyPrefix: "prod" });
+
+    // Without a bucket the objects go to --object-dir, which local replicas share.
+    const local = parseServeConfig(["--schema", "m.ts", "--dev-auth", "--data-dir", "/tmp/a", "--object-dir", "/tmp/shared"], {});
+    expect(local).toMatchObject({ devAuth: true, dataDir: "/tmp/a", objectDir: "/tmp/shared" });
+    expect(local.s3).toBeUndefined();
+    expect(local.jwtSecret).toBeUndefined();
+  });
+
+  test("refuses to start without authentication, without a schema, or with a bad mode", () => {
+    const ok = ["--schema", "m.ts", "--jwt-secret", "s"];
+    expect(usageError(["--schema", "m.ts"])).toContain("no authentication");
+    // `--dev-auth` is never implied: not by an environment variable either.
+    expect(usageError(["--schema", "m.ts"], { SYNCBASE_DEV_AUTH: "1", DEV_AUTH: "true" })).toContain("no authentication");
+    expect(usageError(["--schema", "m.ts", "--dev-auth", "--jwt-secret", "s"])).toContain("exclude each other");
+    expect(usageError(["--schema", "m.ts", "--dev-auth"], { SYNCBASE_JWT_SECRET: "s" })).toContain("exclude each other");
+    expect(usageError(["--jwt-secret", "s"])).toContain("--schema <path> is required");
+    expect(usageError([...ok, "--mode", "primary"])).toContain("--mode must be cluster or standalone");
+    expect(usageError([...ok, "--wal-mode", "custom"])).toContain("--wal-mode must be follower or epoch");
+    expect(usageError(ok, { SYNCBASE_WAL_MODE: "sqlite" })).toContain("--wal-mode must be follower or epoch");
+    expect(usageError([...ok, "--key-prefix-mode", "md5"])).toContain("--key-prefix-mode must be plain or hashed");
+    expect(usageError([...ok, "--port", "eighty"])).toContain("--port must be a whole number");
+    expect(usageError([...ok, "--port", "70000"])).toContain("--port must be a whole number");
+    expect(usageError([...ok, "--gc-interval-ms", "-5"])).toContain("--gc-interval-ms");
+    expect(usageError([...ok, "--advertise", "replica-a:8080"])).toContain("--advertise must be an http(s) URL");
+    expect(usageError([...ok, "--s3-bucket", "b"])).toContain("--s3-endpoint");
+    expect(usageError([...ok, "--s3-bucket", "b", "--s3-endpoint", "http://s3"])).toContain("--s3-access-key");
+    expect(usageError([...ok, "--s3-bucket", "b", "--object-dir", "/tmp/x"])).toContain("exclude each other");
+    expect(usageError([...ok, "--prot", "1"])).toContain("unknown flag --prot");
+    expect(usageError([...ok, "--port"])).toContain("--port needs a value");
+  });
+
+  test("startSyncbaseServe rejects bad flags and an unreadable schema before it binds a port", async () => {
+    await expect(startSyncbaseServe(["--schema", SCHEMA], quiet)).rejects.toThrow(ServeUsageError);
+    await expect(startSyncbaseServe(["--jwt-secret", "s"], quiet)).rejects.toThrow("--schema <path> is required");
+    await expect(
+      startSyncbaseServe(["--schema", path.join(tmpDir(), "nope.ts"), "--jwt-secret", "s"], quiet),
+    ).rejects.toThrow("cannot load the schema");
+  });
+});
+
+describe("syncbase serve: schema loading", () => {
+  test("a TypeScript module gives the descriptor of its @model classes and its command handlers; a lockfile the same descriptor", async () => {
+    const fromTs = await loadServeSchema(SCHEMA);
+    expect(fromTs.schema).toEqual(buildSchemaDescriptor([Memo]));
+    expect(fromTs.models).toBeUndefined();
+    expect(fromTs.commands).toEqual([shout]); // exported once on its own and once in an array
+    expect(fromTs.ir?.schemaVersion).toBe(1);
+
+    const lock = path.join(tmpDir(), "syncbase.lock.json");
+    writeLockfile(lock, createLockfile(parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
+    const fromLock = await loadServeSchema(lock);
+    expect(fromLock.schema).toEqual(fromTs.schema);
+    expect(fromLock.commands).toBeUndefined();
+  });
+});
+
+describe("syncbase serve --mode standalone", () => {
+  test("serves /health and JWT-authenticated HTTP and WebSocket sync from a lockfile schema", async () => {
+    const dir = tmpDir();
+    const lock = path.join(dir, "syncbase.lock.json");
+    writeLockfile(lock, createLockfile(parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
+    const lines: string[] = [];
+    const handle = await serve(
+      ["--mode", "standalone", "--schema", lock, "--port", "0", "--hostname", "127.0.0.1", "--workspace", "acme"],
+      // The data directory and the secret come from the environment.
+      { env: { SYNCBASE_DATA_DIR: path.join(dir, "data"), SYNCBASE_JWT_SECRET: SECRET }, log: (l) => lines.push(l) },
+    );
+    expect(handle.mode).toBe("standalone");
+    expect(handle.port).toBeGreaterThan(0);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`standalone workspace "acme" on ${handle.url}`);
+
+    const health = await fetch(`${handle.url}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ ok: true, workspaceId: "acme", headSeq: 0 });
+
+    // No token, a token signed with another secret, and a token for another workspace are all refused.
+    expect((await fetch(`${handle.url}/sync/bootstrap`)).status).toBe(401);
+    const bearer = (t: string) => ({ headers: { authorization: `Bearer ${t}` } });
+    expect((await fetch(`${handle.url}/sync/bootstrap`, bearer(await token("mallory", "acme", "wrong")))).status).toBe(401);
+    expect((await fetch(`${handle.url}/sync/bootstrap`, bearer(await token("mallory", "other")))).status).toBe(401);
+    // `--dev-auth` was not passed: naming a user is not enough.
+    expect((await fetch(`${handle.url}/sync/bootstrap?user=alice&workspace=acme`, { headers: { "x-user": "alice" } })).status).toBe(401);
+
+    const alice = client(handle.url, await token("alice", "acme"), "alice");
+    const bob = client(handle.url, await token("bob", "acme"), "bob");
+    await alice.connect();
+    await bob.connect();
+    await alice.create(Memo, { text: "over the socket" }, { id: "m1", syncGroups: GROUPS }).save();
+    await until(() => bob.get(Memo, "m1") !== undefined, "the socket write on the other client");
+
+    // A mutation over plain HTTP reaches both sockets too.
+    const res = await fetch(`${handle.url}/sync/mutate`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${await token("carol", "acme")}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        mutations: [
+          {
+            localSeq: 1,
+            clientEventId: "serve-http-1",
+            op: { op: "put", model: "Memo", id: "m2", fields: { text: "over HTTP" }, syncGroups: GROUPS },
+          },
+        ],
+      }),
+    });
+    expect(res.status).toBe(200);
+    await until(() => texts(alice).length === 2 && texts(bob).length === 2, "the HTTP write on both sockets");
+    expect(texts(bob)).toEqual(["over HTTP", "over the socket"]);
+    expect(await (await fetch(`${handle.url}/health`)).json()).toMatchObject({ headSeq: 2 });
+    // Objects went to <data-dir>/objects by default.
+    expect(handle.config.objectDir).toBe(path.join(dir, "data", "objects"));
+    expect(existsSync(path.join(dir, "data", "objects"))).toBe(true);
+
+    await handle.stop();
+    await handle.stop(); // idempotent
+    await expect(fetch(`${handle.url}/health`)).rejects.toThrow();
+  }, 20_000);
+});
+
+describe("syncbase serve --mode cluster", () => {
+  test("two replicas over one --object-dir sync a write between clients on different replicas, run commands, and drain", async () => {
+    const dir = tmpDir();
+    const objects = path.join(dir, "shared-objects");
+    const lost: string[] = [];
+    const start = (name: string) =>
+      serve(
+        [
+          "--schema", SCHEMA,
+          "--port", "0",
+          "--hostname", "127.0.0.1",
+          "--data-dir", path.join(dir, name),
+          "--object-dir", objects,
+          "--jwt-secret", SECRET,
+          "--cluster-secret", "serve-cluster-secret",
+          "--node-name", name,
+          "--gc-interval-ms", "0",
+        ],
+        { onLeaseLost: (reason) => lost.push(`${name}:${reason}`) },
+      );
+    const one = await start("one");
+    const two = await start("two");
+    if (one.mode !== "cluster" || two.mode !== "cluster") throw new Error("expected cluster replicas");
+    expect(one.cluster.walMode).toBe("follower");
+    expect(one.cluster.nodeId.startsWith("one-")).toBe(true);
+    expect(one.url).toBe(`http://127.0.0.1:${one.port}`);
+    // Neither was told about the other: they find each other through the node leases in the shared directory.
+    await Promise.all([one.cluster.refreshPeers(), two.cluster.refreshPeers()]);
+
+    for (const replica of [one, two]) {
+      const health = await fetch(`${replica.url}/health`);
+      expect(health.status).toBe(200);
+      expect(await health.json()).toMatchObject({ ok: true, walMode: "follower" });
+      expect((await fetch(`${replica.url}/sync/bootstrap`)).status).toBe(401);
+      // Replica-to-replica routes need the cluster secret.
+      expect((await fetch(`${replica.url}/__syncbase/cluster/commit`, { method: "POST", body: "{}" })).status).toBe(401);
+    }
+
+    const alice = client(one.url, await token("alice", "acme"), "alice");
+    const bob = client(two.url, await token("bob", "acme"), "bob");
+    await alice.connect();
+    await bob.connect();
+    await until(
+      () => [one, two].filter((r) => r.cluster.ownedWorkspaceIds().includes("acme")).length === 1,
+      "one replica to own the workspace",
+    );
+    await alice.create(Memo, { text: "from replica one" }, { id: "m1", syncGroups: GROUPS }).save();
+    await until(() => bob.get(Memo, "m1")?.text === "from replica one", "the write on the other replica");
+    await bob.create(Memo, { text: "from replica two" }, { id: "m2", syncGroups: GROUPS }).save();
+    await until(() => alice.get(Memo, "m2") !== undefined, "the write back on the first replica");
+
+    // The command handler exported by the schema module runs on the server.
+    await bob.runCommand(shout, "m1", { suffix: "!" });
+    await until(() => alice.get(Memo, "m1")?.text === "FROM REPLICA ONE!", "the command result on the other replica");
+    await until(() => alice.pendingCount === 0 && bob.pendingCount === 0, "every write to be acknowledged");
+
+    // Drain the owner: it consolidates, hands the workspace back and deletes its lease.
+    const owner = one.cluster.ownedWorkspaceIds().includes("acme") ? one : two;
+    const other = owner === one ? two : one;
+    await owner.stop({ release: true });
+    const leases = readdirSync(path.join(objects, "nodes")).filter((f) => f.endsWith(".json"));
+    expect(leases).toEqual([`${other.cluster.nodeId}.json`]);
+    await expect(fetch(`${owner.url}/health`)).rejects.toThrow();
+
+    // The other replica carries on with everything that was written.
+    const survivor = other === one ? alice : bob;
+    await survivor.create(Memo, { text: "after the drain" }, { id: "m3", syncGroups: GROUPS }).save();
+    await until(() => other.cluster.ownedWorkspaceIds().includes("acme") && survivor.pendingCount === 0, "the survivor to own the workspace");
+    const fresh = client(other.url, await token("carol", "acme"), "carol");
+    await fresh.connect();
+    await until(() => texts(fresh).length === 3, "every write on a fresh client");
+    expect(texts(fresh)).toEqual(["FROM REPLICA ONE!", "after the drain", "from replica two"]);
+
+    await other.stop(); // `release: true` is the default
+    expect(readdirSync(path.join(objects, "nodes")).filter((f) => f.endsWith(".json"))).toEqual([]);
+    expect(lost).toEqual([]);
+  }, 30_000);
+
+  test("--dev-auth trusts x-user or ?user=&workspace=&groups=, and a lost node lease is logged and reported", async () => {
+    const dir = tmpDir();
+    const lost: string[] = [];
+    const errors: string[] = [];
+    const handle = await serve(
+      ["--schema", SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", dir, "--dev-auth", "--wal-mode", "epoch", "--gc-interval-ms", "0"],
+      { onLeaseLost: (reason) => lost.push(reason), logError: (l) => errors.push(l) },
+    );
+    if (handle.mode !== "cluster") throw new Error("expected a cluster replica");
+    expect(handle.cluster.walMode).toBe("epoch");
+    expect((await fetch(`${handle.url}/sync/bootstrap`)).status).toBe(401);
+
+    const mutate = (init: { query?: string; headers?: Record<string, string> }, id: string) =>
+      fetch(`${handle.url}/sync/mutate${init.query ?? ""}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...init.headers },
+        body: JSON.stringify({
+          mutations: [
+            {
+              localSeq: 1,
+              clientEventId: `dev-${id}`,
+              op: { op: "put", model: "Memo", id, fields: { text: id }, syncGroups: GROUPS },
+            },
+          ],
+        }),
+      });
+    expect((await mutate({ query: "?user=alice&workspace=dev-ws&groups=team:all" }, "by-query")).status).toBe(200);
+    expect((await mutate({ headers: { "x-user": "bob", "x-workspace": "dev-ws", "x-groups": "team:all" } }, "by-header")).status).toBe(200);
+    const delta = await fetch(`${handle.url}/sync/delta?lastSeq=0&user=carol&workspace=dev-ws&groups=team:all`);
+    expect(((await delta.json()) as { events: unknown[] }).events).toHaveLength(2);
+    // Without groups a user only gets `user:<id>`, and another workspace is another workspace.
+    const own = await fetch(`${handle.url}/sync/delta?lastSeq=0&workspace=dev-ws`, { headers: { "x-user": "carol" } });
+    expect(((await own.json()) as { events: unknown[] }).events).toHaveLength(0);
+    const elsewhere = await fetch(`${handle.url}/sync/delta?lastSeq=0&user=carol&groups=team:all`);
+    expect(((await elsewhere.json()) as { events: unknown[] }).events).toHaveLength(0);
+
+    // Someone else takes the node lease away: the replica fail-stops and says so.
+    unlinkSync(path.join(handle.config.objectDir, "nodes", `${handle.cluster.nodeId}.json`));
+    expect(await handle.cluster.coordinator.renew()).toBe(false);
+    expect(lost).toEqual(["conflict"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("node lease lost (conflict)");
+    expect((await fetch(`${handle.url}/health`)).status).toBe(503);
+  }, 20_000);
+});
+
+describe("syncbase serve: the CLI process", () => {
+  function spawnServe(dir: string, extra: string[] = []) {
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        CLI,
+        "serve",
+        "--schema", SCHEMA,
+        "--port", "0",
+        "--hostname", "127.0.0.1",
+        "--data-dir", dir,
+        "--jwt-secret", SECRET,
+        ...extra,
+      ],
+      { stdout: "pipe", stderr: "pipe", env: { ...process.env, SYNCBASE_WAL_MODE: "", S3_BUCKET: "" } },
+    );
+    cleanups.push(() => {
+      proc.kill("SIGKILL");
+    });
+    return proc;
+  }
+
+  async function startupUrl(proc: ReturnType<typeof spawnServe>): Promise<string> {
+    const reader = proc.stdout.getReader();
+    let out = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error(`syncbase serve exited before it listened: ${out}`);
+      out += new TextDecoder().decode(value);
+      const m = /cluster replica \S+ on (http:\/\/\S+)/.exec(out);
+      if (m) {
+        reader.releaseLock();
+        return m[1]!;
+      }
+    }
+  }
+
+  test("SIGTERM drains (lease released) and exits 0; a lost node lease exits 3; bad flags exit 1 with the usage", async () => {
+    const bad = Bun.spawn([process.execPath, CLI, "serve", "--schema", SCHEMA], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, SYNCBASE_JWT_SECRET: "" },
+    });
+    expect(await bad.exited).toBe(1);
+    const usage = await new Response(bad.stderr).text();
+    expect(usage).toContain("no authentication");
+    expect(usage).toContain("Usage: syncbase serve");
+
+    const dir = tmpDir();
+    const leaseFiles = () => {
+      const nodes = path.join(dir, "objects", "nodes");
+      return existsSync(nodes) ? readdirSync(nodes).filter((f) => f.endsWith(".json")) : [];
+    };
+    const graceful = spawnServe(dir);
+    const url = await startupUrl(graceful);
+    expect((await fetch(`${url}/health`)).status).toBe(200);
+    expect(leaseFiles()).toHaveLength(1);
+    graceful.kill("SIGTERM");
+    expect(await graceful.exited).toBe(0);
+    expect(await new Response(graceful.stderr).text()).toContain("SIGTERM received, draining");
+    expect(leaseFiles()).toEqual([]);
+
+    // The default lease renewal runs every 5 s: the next one finds the lease gone.
+    const doomed = spawnServe(dir);
+    await startupUrl(doomed);
+    const [lease] = leaseFiles();
+    unlinkSync(path.join(dir, "objects", "nodes", lease!));
+    expect(await doomed.exited).toBe(3);
+    expect(await new Response(doomed.stderr).text()).toContain("node lease lost");
+  }, 30_000);
+});

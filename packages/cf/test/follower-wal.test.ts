@@ -712,4 +712,70 @@ describe("sweepDeadNodeBundles", () => {
       "nodes/a/bundles/0000000002.sbwal",
     ]);
   });
+  test("a gracefully closed bundler seals its own log, so its bundles are pruned once workspaces consolidate", async () => {
+    const store = new MemoryObjectStore();
+    const c = cluster(store);
+    const a = c.node("a");
+    const b = c.node("b");
+    await store.put(nodeLeaseKey("b"), JSON.stringify({ nodeId: "b", ownerUrl: urlOf("b"), expiresAt: 9e15 }));
+    await store.put(nodeLeaseKey("c"), JSON.stringify({ nodeId: "c", ownerUrl: urlOf("c"), expiresAt: 9e15 }));
+
+    const walA = a.wal(WS1);
+    await walA.append(1, 1, mkBatch("g-1", 1, 2));
+    await a.bundler.flush();
+    await walA.append(1, 2, mkBatch("g-2", 3)); // still buffered when the node stops
+
+    // Graceful stop: the pending frame is uploaded, then the log is sealed at its end.
+    await a.bundler.close();
+    expect(a.fenced).toEqual([]); // its own seal is not a fencing by someone else
+    expect(a.bundler.fenced).toBe(true);
+    expect(await walA.append(1, 3, mkBatch("g-3", 4))).toBe("fenced");
+    expect(Object.entries(await bundlesOf(store, "a")).map(([key, size]) => [key, size > 0])).toEqual([
+      ["0000000001.sbwal", true],
+      ["0000000002.sbwal", true],
+      ["0000000003.sbwal", false],
+    ]);
+    await a.bundler.close(); // idempotent
+    // The node deletes its lease on a graceful stop.
+    await store.delete(nodeLeaseKey("a"));
+
+    const opts = { graceMs: 0, now: () => Date.now() + 60_000, keepSeals: true };
+    // Nothing consolidated yet: the bundles are still the only copy of seqs 1..3.
+    let res = await sweepDeadNodeBundles(store, opts);
+    expect(res).toMatchObject({ prunedNodes: [], skippedUnsealed: 0, skippedUnconsolidated: 1 });
+
+    // The next owner reads the sealed log (same seal, no second one) and consolidates.
+    const recovered = await b.wal(WS1, { isNodeDead: (id) => id === "a" }).recover(2, 0, 0);
+    expect(seqsOf(recovered)).toEqual([1, 2, 3]);
+    await new ObjectManifestStore(store, WS1).swap(null, {
+      formatVersion: 2,
+      epoch: 2,
+      flushedSeq: 3,
+      l0: [],
+      levels: null,
+      tombstoneWatermark: 0,
+      schemaVersion: 1,
+    });
+    res = await sweepDeadNodeBundles(store, opts);
+    expect(res.prunedNodes).toEqual(["a"]);
+    expect(store.keys().filter((k) => k.startsWith("nodes/a"))).toEqual(["nodes/a/bundles/0000000003.sbwal"]);
+  });
+
+  test("closing a bundler that never uploaded writes no seal, and one sealed by another node closes quietly", async () => {
+    const store = new MemoryObjectStore();
+    const c = cluster(store);
+    const a = c.node("a");
+    await a.bundler.ready();
+    await a.bundler.close();
+    expect(await bundlesOf(store, "a")).toEqual({});
+
+    const b = c.node("b");
+    await b.wal(WS1).append(1, 1, mkBatch("s-1", 1));
+    await b.bundler.flush();
+    await b.wal(WS1).append(1, 2, mkBatch("s-2", 2));
+    await sealNodeBundleLog(store, "b"); // another node judged `b` dead
+    await b.bundler.close();
+    expect(b.fenced).toEqual(["b"]);
+    expect(Object.values(await bundlesOf(store, "b")).map((size) => size > 0)).toEqual([true, false]);
+  });
 });

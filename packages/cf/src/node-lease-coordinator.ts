@@ -481,6 +481,78 @@ function fnv1a32(input: string): number {
   return h >>> 0;
 }
 
+export interface ExpiredNodeLeaseSweepOptions {
+  /** How long a lease must have been expired before its record is deleted (default 1 hour). */
+  graceMs?: number;
+  now?: () => number;
+  /**
+   * Proof that a node with an expired lease is dead (e.g. a failed health
+   * check): its record is deleted without waiting for `graceMs`. Never asked
+   * about a node whose lease is still valid.
+   */
+  isNodeDead?: (nodeId: string, ownerUrl: string) => boolean | Promise<boolean>;
+}
+
+export interface ExpiredNodeLeaseSweepResult {
+  /** Lease keys deleted. */
+  deleted: string[];
+  /** Nodes whose lease has not expired. */
+  skippedLive: number;
+  /** Nodes whose lease expired less than `graceMs` ago. */
+  skippedYoung: number;
+}
+
+/**
+ * Delete the `nodes/<nodeId>.json` records of nodes whose lease expired more
+ * than `graceMs` ago. A node that stops gracefully deletes its own record; a
+ * crashed one leaves it behind for this sweep.
+ *
+ * For hosts whose WAL keeps nothing under `nodes/` (`ObjectEpochWalStore`,
+ * external WAL stores). With `FollowerWalStore` use `sweepDeadNodeBundles`,
+ * which removes a lease only together with the node's consolidated bundle log.
+ *
+ * Deleting the record of a node that is merely paused is safe: its next
+ * renewal fails the `If-Match` and the node stops serving.
+ */
+export async function sweepExpiredNodeLeases(
+  store: ObjectStoreLike,
+  options: ExpiredNodeLeaseSweepOptions = {},
+): Promise<ExpiredNodeLeaseSweepResult> {
+  const graceMs = Math.max(0, options.graceMs ?? 60 * 60 * 1000);
+  const now = (options.now ?? Date.now)();
+  const result: ExpiredNodeLeaseSweepResult = { deleted: [], skippedLive: 0, skippedYoung: 0 };
+  let startAfter: string | undefined;
+  for (;;) {
+    const page = await store.list({ prefix: "nodes/", ...(startAfter !== undefined ? { startAfter } : {}) });
+    for (const { key } of page.objects) {
+      if (!/^nodes\/[^/]+\.json$/.test(key)) continue;
+      const obj = await store.get(key);
+      if (!obj || obj === "not-modified") continue; // deleted since the listing
+      let lease: NodeLeaseRecord | null = null;
+      try {
+        lease = JSON.parse(await obj.text()) as NodeLeaseRecord;
+      } catch {
+        // Unreadable: no node can renew it, so it goes.
+      }
+      if (lease && typeof lease.expiresAt === "number") {
+        if (lease.expiresAt > now) {
+          result.skippedLive++;
+          continue;
+        }
+        if (now - lease.expiresAt < graceMs && !(await options.isNodeDead?.(lease.nodeId, lease.ownerUrl))) {
+          result.skippedYoung++;
+          continue;
+        }
+      }
+      result.deleted.push(key);
+    }
+    if (!page.truncated || page.objects.length === 0) break;
+    startAfter = page.nextCursor ?? page.objects[page.objects.length - 1]!.key;
+  }
+  for (let i = 0; i < result.deleted.length; i += 500) await store.delete(result.deleted.slice(i, i + 500));
+  return result;
+}
+
 /**
  * Highest-random-weight pick of the node that should own `workspaceKey`.
  * Deterministic for a node set in any order; removing a node only moves the

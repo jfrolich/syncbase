@@ -16,6 +16,7 @@ import {
   type CommandDefinition,
   type ModelClass,
   SYNCBASE_BINARY_MIME,
+  type SchemaDescriptor,
   buildSchemaDescriptor,
   decodeWire,
   encodeWire,
@@ -303,7 +304,10 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
 
 export interface StandaloneServerOptions {
   workspaceId: string;
-  models: ModelClass[];
+  /** The `@model` classes of the app. Give this or `schema`. */
+  models?: ModelClass[];
+  /** A ready schema descriptor (e.g. `schemaIRToDescriptor` of a lockfile), for hosts without the model classes. */
+  schema?: SchemaDescriptor;
   commands?: CommandDefinition<any>[];
   dataDir: string;
   port?: number;
@@ -332,7 +336,10 @@ export interface StandaloneWsData {
  * `SBSEG001` segments + Rust WASM + `SBW1` binary WebSockets & HTTP).
  */
 export async function createStandaloneSyncbaseServer(options: StandaloneServerOptions) {
-  const schema = buildSchemaDescriptor(options.models);
+  if (!options.schema && !options.models) {
+    throw new Error("createStandaloneSyncbaseServer: give `models` or `schema`");
+  }
+  const schema = options.schema ?? buildSchemaDescriptor(options.models!);
   const wasm = await loadSyncbaseWasm();
   const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
   const r2 = options.objectStore ?? new FileSystemObjectStore(path.join(options.dataDir, "segments"));

@@ -750,6 +750,7 @@ for (const walMode of ["follower", "epoch"] as const) {
         const early = await next.runGc({ graceMs: 0 });
         expect(early.prunedDeadNodes).toEqual([]);
         expect(early.deadNodeBundlesDeleted).toEqual([]);
+        expect(early.expiredLeasesDeleted).toEqual([]);
         // Epoch 1 is below the manifest epoch: its trim marker goes, its seal stays.
         if (walMode === "epoch") expect(early.walOrphansDeleted.every((k) => k.endsWith(".floor"))).toBe(true);
         expect(early.errors).toEqual([]);
@@ -792,16 +793,26 @@ for (const walMode of ["follower", "epoch"] as const) {
       expect(guarded.deadNodeBundlesDeleted).toEqual([]);
       expect(guarded.walOrphansDeleted.filter((k) => k.endsWith(".sbwal"))).toEqual([]);
       expect(guarded.errors).toEqual([]);
+      // The lease of a node the health check reports dead is all an epoch-mode node leaves under `nodes/`: it
+      // goes as soon as it has run out. In follower mode it stays until the node's bundle log is pruned.
+      expect(guarded.expiredLeasesDeleted).toEqual(walMode === "epoch" ? [nodeLeaseKey(dead.nodeId)] : []);
       const liveWalBefore = walMode === "epoch" ? await c.keys(epochWalDir(key, 2)) : await c.keys(nodeBundleKeyPrefix(next.nodeId));
       const leasesBefore = (await c.keys("nodes/")).map((o) => o.key).filter((k) => /^nodes\/[^/]+\.json$/.test(k));
-      expect(leasesBefore).toHaveLength(3);
+      expect(leasesBefore).toHaveLength(walMode === "epoch" ? 2 : 3);
 
       // Two calls at once run one after the other: the second finds nothing left.
       const [swept, again] = await Promise.all([next.runGc({ graceMs: 0 }), next.runGc({ graceMs: 0 })]);
       expect(swept.errors).toEqual([]);
       expect(swept.segmentsDeleted).toContain(orphanSegment);
       expect(swept.segmentsDeleted).toContain(orphanManifest);
-      expect(again).toEqual({ segmentsDeleted: [], walOrphansDeleted: [], deadNodeBundlesDeleted: [], prunedDeadNodes: [], errors: [] });
+      expect(again).toEqual({
+        segmentsDeleted: [],
+        walOrphansDeleted: [],
+        deadNodeBundlesDeleted: [],
+        prunedDeadNodes: [],
+        expiredLeasesDeleted: [],
+        errors: [],
+      });
       expect(await c.store.get(orphanSegment)).toBeNull();
 
       if (walMode === "follower") {
@@ -815,6 +826,7 @@ for (const walMode of ["follower", "epoch"] as const) {
         expect(left[0]!.size).toBe(0);
         expect(left[0]!.key.startsWith(nodeBundleKeyPrefix(dead.nodeId))).toBe(true);
         expect(swept.walOrphansDeleted).toEqual([]);
+        expect(swept.expiredLeasesDeleted).toEqual([]);
       } else {
         expect(swept.walOrphansDeleted).toContain(pipelinedOrphan!);
         expect(swept.prunedDeadNodes).toEqual([]);
@@ -825,7 +837,8 @@ for (const walMode of ["follower", "epoch"] as const) {
       }
       // The live replicas' leases and the new owner's WAL are untouched.
       const leasesAfter = (await c.keys("nodes/")).map((o) => o.key).filter((k) => /^nodes\/[^/]+\.json$/.test(k));
-      expect(leasesAfter).toEqual(walMode === "follower" ? leasesBefore.filter((k) => k !== nodeLeaseKey(dead.nodeId)) : leasesBefore);
+      expect(leasesAfter).toEqual(leasesBefore.filter((k) => k !== nodeLeaseKey(dead.nodeId)));
+      expect(leasesAfter).toHaveLength(2);
       expect(walMode === "epoch" ? await c.keys(epochWalDir(key, 2)) : await c.keys(nodeBundleKeyPrefix(next.nodeId))).toEqual(liveWalBefore);
       // A replica that owns nothing sweeps without harm.
       const bystander = c.live().find((r) => r !== next)!;
@@ -843,6 +856,59 @@ for (const walMode of ["follower", "epoch"] as const) {
       expect(texts(fresh)).toEqual([...expected].sort());
       expect(bystander.sequencer(ws)!.manifest.headSeq).toBe(expected.length);
     }, 60_000);
+
+    test("runGc after a graceful stop: the stopped node's sealed bundle log is pruned, and nothing of it is left to expire", async () => {
+      const c = (current = await startCluster(walMode, { gcIntervalMs: 0 }));
+      const ws = "gc-graceful";
+      const a = c.client(ws, "alice");
+      await a.connect();
+      for (let i = 0; i < 4; i++) await write(a, `m-${i}`, `memo ${i}`);
+      await until(() => settled(a) && texts(a).length === 4, "four acknowledged writes");
+      const first = c.ownerOf(ws)!;
+      if (walMode === "follower") await first.bundler!.flush();
+
+      await c.gracefulStop(first);
+      expect((await c.manifest(ws)).flushedSeq).toBe(4);
+      // The node deleted its own lease.
+      expect(await c.store.get(nodeLeaseKey(first.nodeId))).toBeNull();
+      const logBefore = await c.keys(nodeBundleKeyPrefix(first.nodeId));
+      if (walMode === "follower") {
+        // Its bundle log ends in a seal it wrote itself.
+        expect(logBefore.length).toBeGreaterThanOrEqual(2);
+        expect(logBefore.at(-1)!.size).toBe(0);
+        expect(logBefore.slice(0, -1).every((o) => o.size > 0)).toBe(true);
+        expect(first.bundler!.fenced).toBe(true);
+      } else {
+        expect(logBefore).toEqual([]);
+      }
+
+      const survivor = c.live()[0]!;
+      // Young bundles are kept by the default grace.
+      const guarded = await survivor.runGc();
+      expect(guarded.deadNodeBundlesDeleted).toEqual([]);
+      expect(guarded.expiredLeasesDeleted).toEqual([]);
+      const swept = await survivor.runGc({ graceMs: 0 });
+      expect(swept.errors).toEqual([]);
+      expect(swept.expiredLeasesDeleted).toEqual([]);
+      if (walMode === "follower") {
+        expect(swept.prunedDeadNodes).toEqual([first.nodeId]);
+        expect(swept.deadNodeBundlesDeleted.sort()).toEqual(logBefore.slice(0, -1).map((o) => o.key));
+        expect(await c.keys(`nodes/${first.nodeId}/`)).toEqual([logBefore.at(-1)!]);
+      } else {
+        expect(swept.prunedDeadNodes).toEqual([]);
+      }
+      // The live replicas are untouched.
+      const leases = (await c.keys("nodes/")).map((o) => o.key).filter((k) => /^nodes\/[^/]+\.json$/.test(k));
+      expect(leases.sort()).toEqual(c.live().map((r) => nodeLeaseKey(r.nodeId)).sort());
+
+      // Every write is still readable, and the workspace keeps taking writes.
+      await write(a, "after", "after the sweep");
+      await until(() => settled(a) && texts(a).length === 5, "a write on the next owner");
+      const fresh = c.client(ws, "bob", survivor.url);
+      await fresh.connect();
+      await until(() => texts(fresh).length === 5, "every write on a fresh client");
+      expect(texts(fresh)).toEqual(texts(a));
+    }, 30_000);
   });
 }
 

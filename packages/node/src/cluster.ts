@@ -33,6 +33,7 @@ import {
   type MigrationRegistry,
   type ModelClass,
   SYNCBASE_BINARY_MIME,
+  type SchemaDescriptor,
   type SchemaMigration,
   type ServerBatch,
   buildSchemaDescriptor,
@@ -82,6 +83,7 @@ import {
   rendezvousPickOwner,
   sweepDeadNodeBundles,
   sweepEpochWalOrphans,
+  sweepExpiredNodeLeases,
   sweepOrphans,
   walJsonParse,
   walJsonStringify,
@@ -220,7 +222,10 @@ export interface ClusterWalStoreContext {
 }
 
 export interface ClusterServerOptions {
-  models: ModelClass[];
+  /** The `@model` classes of the app. Give this or `schema`. */
+  models?: ModelClass[];
+  /** A ready schema descriptor (e.g. `schemaIRToDescriptor` of a lockfile), for hosts without the model classes. */
+  schema?: SchemaDescriptor;
   commands?: CommandDefinition<any>[];
   /** Shared by every replica: needs conditional writes and read-after-write consistency. */
   objectStore: ObjectStoreLike;
@@ -299,7 +304,11 @@ export interface ClusterServerOptions {
   peerRefreshMs?: number;
   /** How often `runGc` runs on its own (default 60,000 ms; 0: never). */
   gcIntervalMs?: number;
-  /** Minimum age of an object before `runGc` deletes it (default 60,000 ms). */
+  /**
+   * Minimum age of an object before `runGc` deletes it (default 10 minutes, like
+   * `sweepOrphans`): longer than any flush, compaction or takeover consolidation
+   * may take between uploading an object and naming it in the manifest.
+   */
   gcGraceMs?: number;
   fetch?: typeof fetch;
 }
@@ -314,6 +323,8 @@ export interface ClusterGcResult {
   deadNodeBundlesDeleted: string[];
   /** Dead node ids whose logs were pruned. */
   prunedDeadNodes: string[];
+  /** `walMode: "epoch"` and `"custom"`: lease records of nodes whose lease expired and was never renewed. */
+  expiredLeasesDeleted: string[];
   /** Sweeps that failed; the others still ran. */
   errors: Array<{ scope: string; message: string }>;
 }
@@ -405,7 +416,10 @@ function isColdReadRequest(method: string, pathname: string): boolean {
  * same object store, behind any load balancer.
  */
 export async function createClusterSyncbaseServer(options: ClusterServerOptions) {
-  const schema = buildSchemaDescriptor(options.models);
+  if (!options.schema && !options.models) {
+    throw new Error("createClusterSyncbaseServer: give `models` or `schema`");
+  }
+  const schema = options.schema ?? buildSchemaDescriptor(options.models!);
   const store = options.objectStore;
   const r2 = objectStoreAsR2Bucket(store);
   const fetchImpl = options.fetch ?? fetch;
@@ -418,7 +432,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const autoCompaction = options.autoCompaction ?? true;
   const peerRefreshMs = Math.max(20, options.peerRefreshMs ?? 1_000);
   const gcIntervalMs = Math.max(0, options.gcIntervalMs ?? 60_000);
-  const gcGraceMs = Math.max(0, options.gcGraceMs ?? 60_000);
+  const gcGraceMs = Math.max(0, options.gcGraceMs ?? 10 * 60_000);
   const speculativeRelay = options.speculativeRelay === true;
   const idleEvictMs = options.idleEvictMs ?? 60_000;
   const shardRefreshMs = Math.max(20, options.shardRefreshMs ?? 1_000);
@@ -1225,8 +1239,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   /**
    * Delete what nothing will read again: unreferenced segments and levels
    * manifests of the workspaces this replica owns, their old epoch WAL files
-   * (`walMode: "epoch"`), and the bundle logs of dead nodes (`walMode:
-   * "follower"`). Calls are serialized. The timer runs it every `gcIntervalMs`.
+   * (`walMode: "epoch"`), the bundle logs of dead and gracefully stopped nodes
+   * (`walMode: "follower"`), and the expired leases of dead nodes. Calls are serialized. The timer runs it every `gcIntervalMs`.
    */
   function runGc(opts: { graceMs?: number } = {}): Promise<ClusterGcResult> {
     const run = gcRunning.then(() => gcOnce(opts.graceMs ?? gcGraceMs));
@@ -1240,6 +1254,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       walOrphansDeleted: [],
       deadNodeBundlesDeleted: [],
       prunedDeadNodes: [],
+      expiredLeasesDeleted: [],
       errors: [],
     };
     const failed = (scope: string, err: unknown) => {
@@ -1292,6 +1307,20 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         });
         result.deadNodeBundlesDeleted.push(...swept.deleted);
         result.prunedDeadNodes.push(...swept.prunedNodes);
+      } catch (err) {
+        failed("nodes/", err);
+      }
+    }
+
+    // The other WAL modes keep nothing under `nodes/` but the leases, so an expired one can go on its own.
+    if (walMode !== "follower" && state === "running" && !leaseLost) {
+      try {
+        const swept = await sweepExpiredNodeLeases(store, {
+          graceMs,
+          isNodeDead: async (id, ownerUrl) =>
+            id !== nodeId && (deadNodes.has(id) || (await isNodeAlive(id, ownerUrl)) === false),
+        });
+        result.expiredLeasesDeleted.push(...swept.deleted);
       } catch (err) {
         failed("nodes/", err);
       }

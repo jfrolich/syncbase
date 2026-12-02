@@ -1,8 +1,8 @@
 # RFC 0002: Single-Owner Workspace Engine over Shared Object Storage (Multi-Node Workers & Durable Objects)
 
-- **Status:** Draft (plan), rewritten 2026-12-01
+- **Status:** Implemented on `main`, 2026-12-02 (plan written 2026-12-01). Section 10.1 lists what was added beyond the plan.
 - **Date:** 2026-12-01
-- **Target Packages:** `syncbase-core`, `@syncbase/cf`, `@syncbase/node`, new `@syncbase/runtime` (extracted host-neutral core)
+- **Implemented In:** `syncbase-core` (CAS `ObjectStore`, epoch WAL, fencing), `@syncbase/cf` (host-neutral server core, WAL stores, `NodeLeaseCoordinator`, fan-out buses, GC sweeps), `@syncbase/node` (`createClusterSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore`, `DiskSegmentBlockCache`), `@syncbase/cli` (`syncbase serve`). The planned `@syncbase/runtime` package was not split out: the host-neutral core lives in `@syncbase/cf`.
 - **Client / Wire Impact:** None required. Optional additive `durableSeq` field on `ServerBatch` enables sub-10 ms speculative collaborator relay over slow object-store WALs (section 8.1).
 - **Related:** [RFC 0001](./0001-pluggable-database-backends.md) decides *where rows live* (native Postgres/DynamoDB tables vs. segments). This RFC decides *how the segment engine is hosted and coordinated*. Both share Phase 1 (`commit-pipeline` extraction).
 
@@ -355,6 +355,46 @@ Each phase leaves `main` shippable and the hosted Cloudflare examples working.
 - **Quint:** add `SingleOwnerFencing` module to `specs/syncbase.qnt` modeling lease CAS, pipelined epoch WAL writes, gap sealing, manifest epoch fencing, consolidation, leveled compaction, and arbitrary node pauses/crashes. Invariants: strictly contiguous log, zero lost acknowledged writes, zero split-brain commits, segments + WAL equal oracle, packs + WAL reproduce oracle from any cursor.
 - **Simulation:** extend `crash-consistency.test.ts`, `network-sim.test.ts`, and Rust `tests/crash_consistency.rs` with zombie-owner and mid-takeover faults.
 - **Real stores:** MinIO multi-replica kill soak test in CI, plus live R2/S3 smoke run measuring `list` latency on `packs/`.
+
+### 10.1 Implementation Status (2026-12-02)
+
+Phases 0 to 7 are on `main`. What follows was added while building the cluster server and is not described in the sections above.
+
+**Routing without object-store reads.** In the steady state a replica routes a request without reading `own.json` or any node lease:
+
+1. A workspace it owns is served locally.
+2. A workspace with a cached remote owner is forwarded there. The cache entry lives `remoteCacheTtlMs` (default 10 s) and is renewed by every answer from the owner.
+3. Otherwise the request goes to the replica that rendezvous hashing picks from an in-memory snapshot of the live nodes (reloaded every `peerRefreshMs`). All replicas pick the same one without talking.
+4. A replica that is asked for a workspace another replica owns answers `409 { error: "not-owner", ownerUrl }`. The sender follows that hint once; only after that does it read `own.json`.
+
+An owner marks its answers to forwarded requests with the `x-syncbase-owner: <nodeId>#<epoch>` header, and only that header (or a successful forwarded commit or shard registration) renews the sender's cache. The header is needed because a forwarded cold read of an unowned workspace is answered from segments by a replica that owns nothing, and that answer must not be taken for an owner.
+
+**Background garbage collection.** Every replica runs `runGc` every `gcIntervalMs` (default 60 s; `0` turns it off) and deletes only objects older than `gcGraceMs` (default 10 minutes, so a slow takeover consolidation never loses a segment it has just uploaded):
+
+- `sweepOrphans` removes unreferenced `segments/` and `manifests/` objects of the workspaces the replica owns. It is guarded by `ownerEpoch`: a replica that has been fenced deletes nothing. It runs after `waitForBackgroundWork()`, so a flush or compaction in flight is never swept.
+- `sweepEpochWalOrphans` (`walMode: "epoch"`) removes WAL files of epochs below the manifest epoch and files past a seal. Seals stay.
+- `sweepDeadNodeBundles` (`walMode: "follower"`) removes the bundle log, recovered tail and lease of a node once its lease is gone or expired, its log is sealed, and every workspace in it has consolidated past its frames. Seals stay, so a node that wakes up after any pause is still fenced. A node that stops gracefully seals its own log in `NodeWalBundler.close()`, after uploading what was pending: node ids are never reused, and without that seal its bundles would never be pruned.
+- `sweepExpiredNodeLeases` (`walMode: "epoch"` and `"custom"`) removes `nodes/<nodeId>.json` records of crashed nodes once they are expired for `gcGraceMs`, or at once when the cluster health check reports the node dead. A paused node whose record was swept fails its next `If-Match` renewal and stops.
+
+On S3 the grace period relies on `LastModified` from `ListObjectsV2`, which `S3ObjectStore.list` reports as `lastModifiedMs`.
+
+**Production defaults of `createClusterSyncbaseServer`.** `walMode: "follower"` (follower fsync with bundled uploads; with no reachable follower a commit waits for the bucket), `autoCompaction: true` (leveled compaction after flushes), and a `DiskSegmentBlockCache` in `<dataDir>/block-cache`. `models` or a ready `schema` descriptor may be given.
+
+**`syncbase serve`.** The CLI runs a replica without host code:
+
+```sh
+syncbase serve --schema src/models.ts --jwt-secret "$SECRET" \
+  --s3-bucket my-bucket --s3-endpoint https://<account>.r2.cloudflarestorage.com \
+  --advertise http://10.0.0.5:8080 --cluster-secret "$CLUSTER_SECRET"
+```
+
+- `--mode cluster` (default) or `standalone`. The schema is a file of `@model` classes, a `defineSchema` module, or a lockfile; command handlers exported by a TypeScript schema module are registered.
+- Object store: S3 / R2 / MinIO from `--s3-*` flags or `S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_PREFIX`; without a bucket, a directory (`--object-dir`, shared by replicas on one machine).
+- Authentication is required: `--jwt-secret` / `SYNCBASE_JWT_SECRET` (tokens from `syncbase token`), or `--dev-auth` for local development only.
+- `SIGTERM` and `SIGINT` drain the replica (`stop({ release: true })`: consolidate, hand every workspace back, seal the bundle log, delete the node lease) and exit `0`. A lost node lease exits `3`, so a supervisor (systemd, Docker, Kubernetes) restarts the process under a new node id.
+- `syncbase serve --help` lists every flag and its environment variable.
+
+**Verification.** `packages/node/test/cluster-s3.test.ts` runs three replicas on `S3ObjectStore` over HTTP with SigV4 against an in-process S3 endpoint, in both WAL modes: live sync across replicas, zero S3 `GET`s in the steady state, crash failover without a lost acknowledged write, and GC after a graceful stop and a crash. Still open: the same runs against live MinIO, R2 or S3, and against a real Postgres for `PostgresWalStore`.
 
 ---
 

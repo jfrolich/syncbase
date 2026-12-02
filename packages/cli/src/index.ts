@@ -7,6 +7,8 @@
  * - `syncbase migrate <dataDir> --schema <models.ts|schema.ts> [--workspace <id>] [--apply]`
  * - `syncbase inspect <dataDir>` — inspect persisted SQLite WAL & R2 SBSEG001 segments
  * - `syncbase token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]` — mint HS256 JWT
+ * - `syncbase serve --schema <models.ts|schema.ts|lock.json> (--jwt-secret <s> | --dev-auth) [--mode cluster|standalone] ...`
+ *   — run a cluster replica (or a standalone server); `syncbase serve --help` lists every flag
  */
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -22,63 +24,19 @@ import { MigrationRegistry } from "@syncbase/client";
 import { FileSystemObjectStore, openDiskSqlite } from "@syncbase/node";
 import {
   type CodegenTarget,
-  type SchemaDefinition,
-  type SchemaIR,
   checkLockfile,
-  compileSchemaToIR,
   createLockfile,
   diffSchemaIR,
   generateTargets,
-  parseSchemaFromTypeScript,
   readLockfile,
   schemaIRToDescriptor,
   writeLockfile,
 } from "@syncbase/schema";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { SERVE_USAGE, ServeUsageError, startSyncbaseServe } from "./serve.ts";
+import { loadSchemaIRFromInput, parseFlags } from "./shared.ts";
 
-async function loadSchemaIRFromInput(
-  inputPath: string,
-  options: { version?: number; minClientVersion?: number } = {},
-): Promise<SchemaIR> {
-  const abs = path.resolve(inputPath);
-  if (abs.endsWith(".json")) {
-    return readLockfile(abs).ir;
-  }
-
-  // Prefer static TypeScript AST + TypeChecker parsing of @model classes (zero separate DSL needed!).
-  try {
-    return parseSchemaFromTypeScript(abs, {
-      version: options.version,
-      minClientVersion: options.minClientVersion,
-    });
-  } catch (tsErr) {
-    // Fallback for declarative `defineSchema(...)` modules without `@model` classes.
-    const mod = (await import(abs)) as { default?: SchemaDefinition; schema?: SchemaDefinition };
-    const def = mod.default ?? mod.schema;
-    if (def && typeof def === "object" && "models" in def) {
-      return compileSchemaToIR(def);
-    }
-    throw tsErr;
-  }
-}
-
-function parseFlags(args: string[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a.startsWith("--")) {
-      const k = a.slice(2);
-      const v = args[i + 1];
-      if (v && !v.startsWith("--")) {
-        out[k] = v;
-        i++;
-      } else {
-        out[k] = "true";
-      }
-    }
-  }
-  return out;
-}
+export * from "./serve.ts";
 
 export async function runCli(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
@@ -94,6 +52,8 @@ export async function runCli(argv: string[]): Promise<number> {
         "  migrate <dataDir> --schema <models.ts|schema.ts> [--workspace <id>] [--apply]",
         "  inspect <dataDir>                                     Inspect SQLite WAL & R2 segments",
         "  token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]",
+        "  serve --schema <path> (--jwt-secret <s> | --dev-auth) [--mode cluster|standalone]",
+        "                                                        Run a server; `serve --help` lists every flag",
       ].join("\n"),
     );
     return 0;
@@ -403,6 +363,49 @@ export async function runCli(argv: string[]): Promise<number> {
     });
     console.log(jwt);
     return 0;
+  }
+
+  if (cmd === "serve") {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      console.log(SERVE_USAGE);
+      return 0;
+    }
+    let exit!: (code: number) => void;
+    const exited = new Promise<number>((resolve) => {
+      exit = resolve;
+    });
+    let handle: Awaited<ReturnType<typeof startSyncbaseServe>>;
+    try {
+      // Fail-stop: a supervisor (systemd, Docker, Kubernetes) restarts the process under a new node id.
+      handle = await startSyncbaseServe(rest, { onLeaseLost: () => exit(3) });
+    } catch (err) {
+      if (!(err instanceof ServeUsageError)) throw err;
+      console.error(`syncbase serve: ${err.message}\n\n${SERVE_USAGE}`);
+      return 1;
+    }
+    let draining = false;
+    const drain = (signal: string) => {
+      if (draining) return;
+      draining = true;
+      console.error(`syncbase serve: ${signal} received, draining`);
+      handle.stop().then(
+        () => exit(0),
+        (err) => {
+          console.error(`syncbase serve: drain failed: ${err instanceof Error ? err.message : String(err)}`);
+          exit(1);
+        },
+      );
+    };
+    const onTerm = () => drain("SIGTERM");
+    const onInt = () => drain("SIGINT");
+    process.once("SIGTERM", onTerm);
+    process.once("SIGINT", onInt);
+    try {
+      return await exited;
+    } finally {
+      process.off("SIGTERM", onTerm);
+      process.off("SIGINT", onInt);
+    }
   }
 
   console.error(`Unknown command: ${cmd}`);

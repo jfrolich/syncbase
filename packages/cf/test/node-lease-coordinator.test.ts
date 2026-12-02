@@ -8,6 +8,7 @@ import {
   type NodeLeaseCoordinatorOptions,
   forwardHttpRequest,
   rendezvousPickOwner,
+  sweepExpiredNodeLeases,
 } from "../src/node-lease-coordinator.ts";
 import { FaultInjectingObjectStore, MemoryObjectStore, type ObjectStoreLike } from "../src/object-store.ts";
 
@@ -532,5 +533,71 @@ describe("forwardHttpRequest", () => {
     const res = await forwardHttpRequest("http://b:8787", new Request("http://a:8787/x"), fetchImpl);
     expect(res.status).toBe(502);
     expect(await res.json()).toMatchObject({ error: "owner-unreachable", ownerUrl: "http://b:8787" });
+  });
+});
+
+describe("sweepExpiredNodeLeases", () => {
+  test("deletes lease records expired past the grace, and leaves live and freshly expired ones", async () => {
+    const c = cluster();
+    const a = c.node("a");
+    const b = c.node("b");
+    const crashed = c.node("crashed");
+    await a.start();
+    await b.start();
+    await crashed.start(); // expires at +15,000 and is never renewed
+    await c.store.put("nodes/crashed/bundles/0000000001.sbwal", "not a lease");
+    await c.store.put("nodes/garbled.json", "{");
+
+    const sweep = (graceMs: number, isNodeDead?: (nodeId: string) => boolean) =>
+      sweepExpiredNodeLeases(c.store, { graceMs, now: () => c.clock.now, ...(isNodeDead ? { isNodeDead } : {}) });
+
+    // Nothing has expired: only the unreadable record goes.
+    expect(await sweep(0)).toEqual({ deleted: ["nodes/garbled.json"], skippedLive: 3, skippedYoung: 0 });
+
+    c.clock.now += 14_000;
+    expect(await a.renew()).toBe(true);
+    expect(await b.renew()).toBe(true);
+    c.clock.now += 2_000; // `crashed` expired 1,000 ms ago
+    const probed: string[] = [];
+    expect(
+      await sweep(5_000, (id) => {
+        probed.push(id);
+        return false;
+      }),
+    ).toEqual({ deleted: [], skippedLive: 2, skippedYoung: 1 });
+    // The health check is only asked about the node whose lease ran out.
+    expect(probed).toEqual(["crashed"]);
+
+    c.clock.now += 4_000; // exactly the grace
+    expect(await sweep(5_000)).toEqual({ deleted: [nodeLeaseKey("crashed")], skippedLive: 2, skippedYoung: 0 });
+    expect(await c.read(nodeLeaseKey("crashed"))).toBeNull();
+    expect(await c.read(nodeLeaseKey("a"))).not.toBeNull();
+    // Only lease records are touched.
+    expect(await c.store.get("nodes/crashed/bundles/0000000001.sbwal")).not.toBeNull();
+    expect((await a.liveNodes()).map((n) => n.nodeId)).toEqual(["a", "b"]);
+  });
+
+  test("a node proven dead loses its expired lease at once; a paused node whose record was swept fail-stops", async () => {
+    const c = cluster();
+    const a = c.node("a");
+    const paused = c.node("paused");
+    await a.start();
+    await paused.start();
+    expect((await paused.resolve(WS)).local).toBe(true);
+
+    c.clock.now += 14_000;
+    expect(await a.renew()).toBe(true);
+    c.clock.now += 1_500;
+    const res = await sweepExpiredNodeLeases(c.store, {
+      graceMs: 60_000,
+      now: () => c.clock.now,
+      isNodeDead: (id) => id === "paused",
+    });
+    expect(res).toEqual({ deleted: [nodeLeaseKey("paused")], skippedLive: 1, skippedYoung: 0 });
+
+    // The paused node wakes up: it cannot renew, and owns nothing any more.
+    expect(await paused.renew()).toBe(false);
+    expect(c.lost).toEqual([{ nodeId: "paused", reason: "expired" }]);
+    expect(paused.ownedWorkspaces()).toEqual([]);
   });
 });
