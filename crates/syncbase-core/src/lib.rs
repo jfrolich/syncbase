@@ -23,7 +23,7 @@ pub use compaction::{
     compact_segment_rows, compact_segments, compact_segments_with_migrations, CompactedRows,
 };
 pub use crdt::{fractional_key_between, merge_builtin_crdt, FractionalOrder, LwwSet, PnCounter};
-pub use engine::SyncbaseEngine;
+pub use engine::{SyncbaseEngine, TailView};
 pub use epoch_wal::{
     acquire_lease, acquire_ownership, manifest_key, node_lease_key, ownership_key, pack_key,
     pack_start_after, read_lease, read_manifest, read_ownership, release_lease,
@@ -46,6 +46,10 @@ pub use query::{
     AggregateRow, AggregateSpec, DocSet, ExplainReport, FilterExpr, GroupForm, GroupKey,
     MeasureKind, MeasureSpec, NullsOrder, PhysicalPlan, QueryCursor, QueryHit, QueryLimits,
     QueryResult, QuerySpec, SortDirection, SortField, TimeBucket,
+};
+pub use query::index_exec::{
+    execute_index_aggregate, execute_index_query, BlockRequest, ExecCounts, FooterCache,
+    IndexExecution, IndexExplain, IndexOutput, IoStats, ScoreStats, Step, TailRow,
 };
 pub use schema::{
     full_text_index_name, ordered_index_name, tokenize_full_text, tokenize_full_text_counts,

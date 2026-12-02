@@ -17,6 +17,8 @@ use crate::mutation::{
 };
 use crate::overlay::OptimisticOverlay;
 use crate::protocol::{subscription_hash, AffectedRow, ServerBatch, SyncFilter};
+use crate::query::index_exec::{execute_index_aggregate, execute_index_query, TailRow};
+use crate::query::{AggregateResult, QueryLimits, QueryResult, QuerySpec};
 use crate::schema::SchemaDescriptor;
 use crate::schema_ir::MigrationIR;
 use crate::segment::{SegmentBuilder, SegmentFooter, SegmentReader, DEFAULT_BLOCK_SIZE};
@@ -26,6 +28,17 @@ use crate::value::{RowKey, RowState};
 /// Flushed version of a memtable row as the document id rule sees it: the
 /// row and its document id when that version is live and indexed.
 type FlushedBase = Option<(RowState, u64)>;
+
+/// The read view an index query answers for ([`SyncbaseEngine::index_tail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailView<'a> {
+    /// Segments and the confirmed memtable.
+    Confirmed,
+    /// The default optimistic view (`SyncbaseEngine::view`).
+    Optimistic,
+    /// A named overlay (`SyncbaseEngine::overlay_view`).
+    Overlay(&'a str),
+}
 
 fn indexed_base(found: Option<(RowState, Option<u64>)>) -> FlushedBase {
     match found {
@@ -144,7 +157,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     /// Search index delete set per model (union of the index files' `__del`
-    /// lists). Nothing reads the index for queries yet (RFC 0003 Phase 2).
+    /// lists). Only [`Self::index_query`] reads the index (RFC 0003 Phase 3).
     pub fn index_deleted(&self) -> &DeleteSets {
         &self.deleted
     }
@@ -1017,6 +1030,82 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.refresh_memtable(refresh);
         Ok(())
     }
+    // -------------------------------------------------------------------------
+    // Search index reads (RFC 0003 Phase 3; no caller yet)
+    // -------------------------------------------------------------------------
+
+    /// The rows of `view` that the search index does not hold (RFC 0003
+    /// section 9.4): every memtable row and, for an optimistic or named
+    /// overlay view, every row of that overlay, each with its full state in
+    /// the view (tombstones included) and the document id of its flushed
+    /// version. Memtable rows take that id from `flushed_bases`; overlay-only
+    /// rows look it up in the segments.
+    pub fn index_tail(&self, view: TailView<'_>) -> Result<Vec<TailRow>> {
+        let (read, overlay) = match view {
+            TailView::Confirmed => (self.confirmed_view(), None),
+            TailView::Optimistic => (self.view(), Some(&self.overlay)),
+            TailView::Overlay(name) => (
+                self.overlay_view(name)?,
+                Some(
+                    self.named_overlays
+                        .get(name)
+                        .ok_or_else(|| Error::OverlayNotFound(name.to_string()))?,
+                ),
+            ),
+        };
+        let mut keys: BTreeSet<&RowKey> = self.memtable.rows().keys().collect();
+        if let Some(ov) = overlay {
+            keys.extend(ov.overlay_rows().keys());
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(row) = read.get_raw(key)? else {
+                continue;
+            };
+            let base = match self.flushed_bases.get(key) {
+                Some(base) if self.memtable.contains_key(key) => base.clone(),
+                _ => indexed_base(get_flushed_row_with_doc_id(
+                    &self.objects,
+                    &self.manifest,
+                    &self.footer_cache,
+                    key,
+                )?),
+            };
+            out.push(TailRow {
+                key: key.clone(),
+                row,
+                flushed_doc_id: base.map(|(_, id)| id),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Answer `spec` from the search index plus [`Self::index_tail`] of
+    /// `view`, reading the index and segments by range from this engine's
+    /// object store.
+    pub fn index_query(
+        &self,
+        view: TailView<'_>,
+        spec: &QuerySpec,
+        sync_filter: Option<&SyncFilter>,
+        limits: &QueryLimits,
+    ) -> Result<QueryResult> {
+        let tail = self.index_tail(view)?;
+        execute_index_query(&self.objects, &self.schema, &self.manifest, spec, sync_filter, tail, limits)
+    }
+
+    /// [`Self::index_query`] for a grouped aggregate.
+    pub fn index_aggregate(
+        &self,
+        view: TailView<'_>,
+        spec: &QuerySpec,
+        sync_filter: Option<&SyncFilter>,
+        limits: &QueryLimits,
+    ) -> Result<AggregateResult> {
+        let tail = self.index_tail(view)?;
+        execute_index_aggregate(&self.objects, &self.schema, &self.manifest, spec, sync_filter, tail, limits)
+    }
+
     // -------------------------------------------------------------------------
     // Confirmed-state export, eviction, and reset (Sequencer / Compactor APIs)
     // -------------------------------------------------------------------------

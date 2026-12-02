@@ -1,6 +1,6 @@
 # RFC 0003: Search Index on Object Storage (Block-Level Reads, Built from the WAL at Consolidation)
 
-- **Status:** Draft; Phases 0 to 2 landed (baseline benchmark in `benchmarks/search`, index file format in `crates/syncbase-core/src/index`, write path in the Rust engine)
+- **Status:** Draft; Phases 0 to 3 landed (baseline benchmark in `benchmarks/search`, index file format in `crates/syncbase-core/src/index`, write path in the Rust engine, resumable read path in `crates/syncbase-core/src/query/index_exec`, used by no caller yet)
 - **Date:** 2026-12-02
 - **Target Packages:** `syncbase-core` (new `index` module, segment v6, resumable query executor), `syncbase-wasm`, `@syncbase/cf` (consolidation, leveled compaction, edge reader), `@syncbase/client` (scoring in the TypeScript engine, two additive `text` options)
 - **Client / Wire Impact:** No sync protocol change. `QuerySpec` gains two optional fields on `text` clauses, and `_score` cursors carry the statistics they were scored with.
@@ -134,7 +134,7 @@ Index files are sorted by `(model, index, key, docId)`. One format serves every 
 
 `model` is part of every key, `__sg`, `__del` and `__doc` included.
 
-There is no "all rows" list: ids are dense, so the universe of a model is `[0, nextDocId)` minus the delete set.
+There is no "all rows" list. The universe of a model is the union of its `__sg` lists (every live document has at least one); `[0, nextDocId)` minus the delete set is not, because a merge of every file drops the `__del` lists (section 9.3).
 
 ### 6.2 Layout (`SBIDX001`)
 
@@ -257,58 +257,108 @@ Every path that changes flushed rows keeps the index, delete set, counters and s
 
 ## 9. Read Path
 
+The read path is built (Phase 3) in `crates/syncbase-core/src/query/index_exec/` and used by no caller yet; today's executor stays the oracle until Phase 4.
+
 ### 9.1 A resumable executor
 
 The Rust `ObjectStore` trait is synchronous, and WASM cannot block on a network read. The executor is therefore written without I/O:
 
 ```rust
-pub enum Step {
+pub struct BlockRequest { pub key: String, pub offset: u64, pub len: u64 }
+
+pub enum Step<T> {
     /// Byte ranges the executor needs before it can continue.
     Need(Vec<BlockRequest>),
-    Done(QueryResult),
+    Done(T),
 }
 
-impl QueryExecution {
-    pub fn step(&mut self, supplied: Vec<(BlockRequest, Vec<u8>)>) -> Result<Step>;
+impl IndexExecution {
+    pub fn query(schema, manifest, spec, sync_filter, tail: Vec<TailRow>, limits, cache: &FooterCache) -> Result<Self>;
+    pub fn aggregate(/* same */) -> Result<Self>;
+    pub fn step(&mut self, supplied: Vec<(BlockRequest, Vec<u8>)>) -> Result<Step<IndexOutput>>;
+    pub fn explain(&self) -> IndexExplain;          // dry before the first step, actual after Done
+    pub fn footer_cache(&self) -> &FooterCache;     // to keep for the next query
+    pub fn run(&mut self, store: &impl ObjectStore) -> Result<IndexOutput>; // the loop below
 }
 ```
 
-The host loops: fetch every requested range in parallel through the block cache, then call `step` again. Each loop is one round trip, so the executor asks for everything it can use at once. On Cloudflare the loop is TypeScript over R2. Natively and on OPFS it is a few lines over `ObjectStore::get_range`.
+A `BlockRequest` is an object key and a byte range, nothing else. The host loops: fetch every requested range in parallel through its block cache, then call `step` again with exactly those ranges. Each loop is one round trip, so the executor asks for everything it can use at once. A supplied range that was not requested, or of the wrong length, is an error, and so is any corrupt byte: the execution fails, it never panics (fuzzed). Every request lies inside its object and never covers a whole object: trailer ranges are computed from `IndexFileMeta.byte_size` and `SegmentMeta.byte_size`, footers from trailers, blocks from footers. On Cloudflare the loop is TypeScript over R2; natively and on OPFS it is `run` over `ObjectStore::get_range`. `FooterCache` holds decoded trailers and footers of immutable objects, so it is never stale; a host keeps one per storage root.
 
-### 9.2 Round trips for a ranked query
+### 9.2 Round trips
 
-| Step | Reads | Cached after first use |
+| Round | Reads | Skipped warm |
 | --- | --- | --- |
-| 1 | `manifest.json` (conditional), and the hot tail from the owner, in parallel | Manifest by ETag |
-| 2 | Index levels manifest; footers of the files that cover the query's keys | Yes, both immutable |
-| 3 | Posting blocks for the terms and filters; `__del` lists | Yes |
-| 4 | More posting blocks, only if some can still beat the current threshold | Yes |
-| 5 | `__doc` blocks for the top k | Yes |
-| 6 | Row data blocks for the top k, through the existing `RowSource` lookup | Yes |
+| 1 | Trailers of the index files whose key range holds the model, and of the row segments whose key range holds it (32 bytes each) | Yes (`FooterCache`) |
+| 2 | Index footers | Yes |
+| 3 | Posting blocks of every list the filter reads, the `__del` lists, the caller's `__sg` lists; data blocks of `_id` lookups | |
+| 4 | `__doc` blocks of the documents whose row ids decide the page | |
+| 5 | Footers of the row segments that can hold those rows | Yes |
+| 6 | Data blocks of the rows that are fetched | |
 
-A cold query is about six round trips and a warm one two or three. With the 35 to 60 ms in-region R2 reads measured in RFC 0002 section 11, that suggests 200 to 350 ms cold. This is arithmetic, not a measurement.
+A cold query takes at most 6 rounds and a warm one at most 3 (fewer when a later round finds its blocks already decoded). `manifest.json` and the tail come before round 1 and are not counted. Index posting blocks are not narrowed by docId range, because no list is read before another (Phase 5 adds id-range skipping and MAXSCORE, which add a round per refinement).
+
+Measured with `cargo run --release -p syncbase-core --example index_query_cost`: **the Rust engine over an in-memory store, not the server path of section 2.1.** 100k issues shaped like `benchmarks/search` (title 5-12 words, description 30-200 words, Zipf 1.07 over 50k words, 20 teams with sync groups, status), loaded through `commit_authoritative` with a flush every 200 rows (500 L0 segments, 17 index files after size-tiered merges, 178 MB). Every query is the Phase 0 class with `limit: 10` by `_score` (`eq_team`: `limit: 50`, no sort), the caller holds every team group (`text_one_group`: one). Cold has an empty `FooterCache`; warm reuses the cold run's footer cache and serves every range from a block cache (nothing reaches the store); CPU is time inside `step`, median of 5 warm runs, on the shared 10-core Mac.
+
+| Class | Matches | Cold rounds | Cold objects / requests | Cold bytes (footers) | Warm rounds / requests | Warm bytes from cache | Warm CPU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rare term | 1 | 6 | 517 / 583 | 859 KB (269 KB) | 3 / 48 | 574 KB | 7.3 ms |
+| most common term | 87,456 | 6 | 517 / 623 | 1.33 MB (330 KB) | 3 / 79 | 1.02 MB | 37 ms |
+| most common, `includeTotal` | 87,456 | 6 | 517 / 623 | 1.33 MB (330 KB) | 3 / 79 | 1.02 MB | 37 ms |
+| two-term AND | | 6 | 517 / 633 | 1.41 MB (330 KB) | 3 / 89 | 1.07 MB | 12 ms |
+| five-term AND | | 6 | 517 / 690 | 2.26 MB (330 KB) | 3 / 146 | 1.92 MB | 19 ms |
+| `or` of five | | 6 | 517 / 690 | 2.26 MB (330 KB) | 3 / 146 | 1.92 MB | 42 ms |
+| term + `teamId` | 466 | 6 | 517 / 619 | 1.20 MB (329 KB) | 3 / 75 | 881 KB | 10 ms |
+| term, one sync group | 466 | 6 | 517 / 605 | 1.02 MB (329 KB) | 3 / 61 | 677 KB | 5.4 ms |
+| `teamId` equality, `limit: 50` | 7,494 | 6 | 517 / 646 | 1.41 MB (283 KB) | 3 / 109 | 1.12 MB | 21 ms |
+
+Phase 0 read 68 objects and 183 MB for every one of these queries at 100k rows (section 2.1). After `compact_all` (one 134 MB segment, one 33 MB index file) cold queries read 1.9 to 2.6 MB, of which 1.73 MB is the single segment's footer (it still carries the posting-block directory and the key Bloom filter for 100k rows), and warm queries 169 KB (rare term) to 867 KB (`teamId` equality). The objects column counts the 500 segment trailers of round 1. What the bytes are, and what to change, is in section 14 (items 13 to 16).
 
 ### 9.3 Evaluation
 
-- **Filters and authorization** become one `DocSet`: the union of the caller's `__sg` lists (plus public), intersected with the filter lists, minus the delete set.
-- **AND across terms** is driven by the rarest term. Footers give the id range of every block, so blocks of a common term that cannot overlap the rare term's ids are never fetched.
-- **Ranked top-k** uses block-max MAXSCORE over the frame and block bounds. The first request, with no threshold yet, asks for the highest-bound blocks until they hold a small multiple of `k` postings; later requests ask only for blocks whose bound exceeds the threshold.
-- **Exact totals** (`includeTotal`) disable pruning, as in Lucene: every posting of the involved lists is read. Rows are still fetched only for the page.
-- **Fetched rows are re-checked against the caller's sync groups.** Authorization must not rest on index integrity alone.
+**Lowering.** The filter becomes a tree of set operations whose leaves are index lists. Every node evaluates to `(sure, maybe)`: documents that match, documents that might, and nothing outside both matches. `and` intersects both (`maybe = ∩ possible \ sure`), `or` unions them, `not` maps `(s, m)` to `(U \ (s ∪ m), m)`. A predicate the index answers exactly has an empty `maybe`; one it cannot answer is `(∅, U)`. Rows are fetched only for the final `maybe` and checked against the **whole** filter with `eval_filter_in`, the function today's executor uses, so match sets are identical by construction (and checked by the differential suite). Postings are exact for the document they name, so `sure` is never re-verified.
+
+| Predicate on field `f` | `indexed` `f` | Other `f` |
+| --- | --- | --- |
+| `eq`, `in` (non-null values) | `__ord:f` point keys, exact unless the key is lossy | single-field index: its equality key, a superset (keys do not encode the type: `"1"`, `1` and `true` share one); else residual |
+| `eq null`, `exists` | every `__ord:f` key (the complement for `eq null`), exact | residual |
+| `ne`, `notIn` | `not` of `eq` / `in` | as `eq` / `in` |
+| `range` | `__ord:f` key range; exclusive bounds exact; only lossy keys equal to a bound are `maybe` | residual |
+| `prefix` | `__ord:f` key range, exact unless the prefix is longer than the key (then every posting is `maybe`) | residual |
+| `text` on a `fullText` field | `and` of the `__ft:f` token lists, exact; an empty token list is `all` | |
+| `text` substring (other field, or no field) | residual | residual |
+| `_id` `eq` / `in` | row lookup by key in the segments (key Bloom filters, one data block per segment), exact | |
+| `_id` `range` / `prefix` | residual | |
+
+An `__ord:` key is lossy when its string or JSON payload has exactly 1023 characters (bytes: 2047), the truncation length: it may stand for several values. A compound index whose fields are all bound by `eq` clauses of one `and` adds its list as a superset leaf when some field is not `indexed` (today's compound fusion), which only narrows `maybe`.
+
+**Universe, delete set, authorization.** `U` is the union of the model's `__sg` lists (every live document has at least one, `""` for public rows), read only when the tree needs it (`all`, `not`, residuals). It is not `[0, nextDocId)` minus the delete set: a merge of every file drops the `__del` lists, after which ids of deleted documents are in neither. With a `SyncFilter`, `U` is the caller's lists plus `""` instead, which is also the authorization set. The delete set is the union of every file's `__del` list plus the flushed document ids of the tail. Then `sure := (sure \ deleted) ∩ authorized` and `maybe := (maybe \ deleted) ∩ authorized \ sure`.
+
+**Predicates that make every candidate's row a fetch:** substring `text` (no field, or a field that is not `fullText`), every predicate on a field that is neither `indexed` nor in a single-field index (and `eq null`, `exists`, `range`, `prefix` on any non-`indexed` field), `eq`/`in` through a single-field (non-`indexed`) index, `range`/`prefix` on `_id`, lossy `__ord:` keys at a bound, and prefixes longer than 1023 characters. "Every candidate" is `maybe` after the rest of the tree: `text "foo" and notes = "x"` fetches the rows of the `foo` documents only. `maybe` rows outside the page window are fetched only when `includeTotal` needs their count.
+
+**Selection.** Let `p` be the number of leading `_score` sort fields (known from postings) and `k = offset + limit + 1`. The window is every candidate whose score prefix is not before the cursor and not after the k-th best prefix among documents that surely match and surely follow the cursor (all candidates when `p = 0` or there is no limit). Row ids (`__doc`) are resolved for the window. If a later sort field needs row values, rows are fetched for the whole window; otherwise (`_score`, `_id` only) for the ranks that can still land on the page: `[offset - m, offset + limit)` of the window ranked by `(prefix, _id)`, where `m` is the number of window documents that need a row check. A query that needs no row check fetches exactly the rows of its page. Exact totals (`includeTotal`) are counts of document sets and cost no rows. Aggregates fetch the rows of every match and fold them with today's aggregation code, in row key order (so float sums agree).
+
+**Fetched rows are re-checked against the caller's sync groups** and must be live with the document id that named them (the largest id over their segment versions, section 5); a mismatch is reported as corruption rather than answered.
+
+Not in this phase (Phase 5): AND driven by the rarest term with id-range block skipping, block-max MAXSCORE. Every posting block of the involved lists is read.
 
 ### 9.4 The tail
 
-The owner returns the full state of every row changed since `flushedSeq`, including tombstones and the metadata-only shadows it already produces for rows that left the caller's sync groups. Each carries the `docId` of its flushed version, if any.
+The tail is every row the index does not hold: its full current state (tombstones included) and the document id of its flushed version, if any (`TailRow { key, row, flushed_doc_id }`). The owner returns the rows changed since `flushedSeq`, including the metadata-only shadows of rows that left the caller's sync groups. On a client, it is the memtable and the overlay of the view: `SyncbaseEngine::index_tail(TailView::{Confirmed, Optimistic, Overlay(name)})` takes each row's state from that view and its flushed id from `flushed_bases` (memtable rows) or a segment lookup (overlay-only rows). `index_query` and `index_aggregate` run the executor over the engine's own store with that tail.
 
-- Those ids are added to the delete set for this query, so no indexed version of a changed row can match.
-- The tail rows are filtered and scored exhaustively with the same analyzer and statistics, and merged into the top k.
+- The flushed ids join the delete set for this query, so no indexed version of a changed row can match.
+- Tail rows are filtered exhaustively with `eval_filter_in` and the `SyncFilter`, scored with the same formula and statistics (9.5), and merged into the result.
 
-On a client, the memtable and every overlay are the tail. Optimistic and draft edits are searchable immediately and need no index of their own.
+Optimistic and draft edits are searchable immediately and need no index of their own.
 
 ### 9.5 Scoring and analysis
 
-- BM25 with `k1 = 1.2`, `b = 0.75`. Document count and average length come from `manifest.index.stats` and are exact. Document frequency is the summed list length, which counts superseded documents until compaction drops them, as in Lucene.
-- A `_score` cursor stores the statistics of the first page, so later pages score identically even if the collection changed.
+- **Formula.** BM25 with `k1 = 1.2`, `b = 0.75`, per term of a document: `idf * ((tf * (k1 + 1)) / (tf + k1 * ((1 - b) + b * (dl / avgdl))))`, `idf = ln(1 + (N - df + 0.5) / (df + 0.5))`.
+- **Statistics.** `N` and `avgdl = tokens / N` are `manifest.index.stats` of the term's field (`avgdl = 1` when `N = 0`). `df` is the summed list count of the term over the index files, which counts superseded documents until a merge drops them, as in Lucene; it is clamped to `N`, so `idf` stays positive. Tail rows do not change the statistics.
+- **Term frequency and length.** Index documents use the stored `tf` and the quantized length (`decode_field_len`). Tail rows use `tf` and length from the row through the same tokenizer, the length quantized the same way, so a row scores the same before and after its flush.
+- **Which terms score.** The scoring terms are the distinct `(field, token)` pairs of `text` clauses on `fullText` fields that are not under any `not`. A document's score is the sum over the scoring terms it contains, wherever those clauses sit: several `text` clauses add up (a pair repeated across clauses counts once), a document matched through another `or` branch still scores the terms it contains, and a clause under `not` filters only. A substring `text` clause (no field, or a field that is not `fullText`) filters and scores nothing.
+- **Presence.** As today, hits carry a score exactly when the filter has a `text` clause of any kind; it is `0` for a document with no scoring term. Sorting by `_score` without a `text` clause sorts on `null` (the rest of the sort and `_id` decide).
+- **Determinism.** Terms are summed in ascending `(field, token)` byte order, from `0`, with only IEEE-754 basic operations, and `ln` is `det_ln`, a port of fdlibm's `__ieee754_log`: platform logarithms differ in the last bit (system libm natively, Rust's `libm` port in WASM, the engine's own in JavaScript). The TypeScript twin (`indexBm25Score` in `packages/client/src/query-engine.ts`) is checked bit for bit against vectors Rust generates (`packages/client/test/fixtures/bm25-vectors.json`).
+- **Cursors.** A `_score` cursor stores the statistics of its first page (`QueryCursor.scoreStats`: `N` and tokens per field, `df` per term), so later pages score identically even if the collection changed. Other cursors carry none.
 - With `resolvePartitions`, statistics are summed over partitions before scoring, so scores are comparable when per-partition results are merged.
 - Analyzer `word_v1`: split on non-alphanumeric characters, lowercase, one token per ideographic character, drop tokens over 64 bytes. Until Phase 5 the index uses `word_v0`, which is today's `tokenize_full_text` (the first two rules only), so that the index and the old postings can be compared token for token; index files record `word_v0` so that Phase 5 can tell which files need the reindex. Each full-text field names its analyzer in the schema, and each index file records it.
 
@@ -348,7 +398,7 @@ Work lands on `main` phase by phase, so `main` must keep working in between. The
 | 0 | Benchmark: 100k and 1M issues with titles and descriptions; rare term, common term, two-term AND, five-term OR, filtered search. Record round trips, bytes read, CPU and latency for today's path, locally and on R2 | Baseline numbers checked in |
 | 1 | `index` module: frame codec, block and footer, builder, reader, 64-bit `DocSet`, delete set, `__doc` table | Codec fuzzing and round-trip properties |
 | 2 | Write path in the Rust engine. Segment v6 stores a `docId` next to each row (posting blocks stay until Phase 4). `flush_l0`, `compact_all`, segment import, eviction and migrations maintain index files, the delete set, `nextDocId` and `stats` in the engine manifest. Queries are unchanged | `state_machine` and `overlay_state_machine` assert invariants 2, 3 and 5 after every step; `crash_consistency` crashes between the uploads and the manifest save |
-| 3 | Resumable executor over index files plus the tail, with exhaustive scoring from stored frequencies and manifest statistics. Not yet used by any caller. The TypeScript scoring function is added next to today's and checked against vectors generated by Rust; `MemoryLocalEngine` switches to it in Phase 4, together with the Rust engines, so the two never disagree on `main` | Differential suite: same matches as today's executor and as a brute-force oracle on random workloads; no whole-object reads; shared Rust and TypeScript scoring vectors |
+| 3 | Resumable executor over index files plus the tail, with exhaustive scoring from stored frequencies and manifest statistics. Not yet used by any caller. The TypeScript scoring function is added next to today's and checked against vectors generated by Rust; `MemoryLocalEngine` switches to it in Phase 4, together with the Rust engines, so the two never disagree on `main`. Landed as `query::index_exec` (`IndexExecution` for hits, aggregates and explain; `SyncbaseEngine::index_tail`, `index_query`, `index_aggregate`); `indexBm25Score` in `query-engine.ts`. No WASM or FFI export yet | Differential suite (`query/index_exec/tests.rs`): random engine workloads (flushes, hydration, import, eviction, purge, `compact_all`, migrations, reopen, deletes and recreations, sync-group changes, memtable, default and named overlays) and random queries over all three views with and without a `SyncFilter`, driven only through `step`, give the same match sets, totals, page-by-page order (sorts without `_score`) and aggregates as today's executor, and the same order and score bits as a brute-force oracle (also against exact statistics after a full merge); a multi-block store; at most 6 rounds; no request reaches a whole object or the header; a plan without row checks fetches only the page's rows and data blocks; a selective query on 50k rows reads under 3% of the store; corrupt, truncated and unrequested ranges are errors; `bm25-vectors.json` is current (Rust) and matched bit for bit (Bun) |
 | 4 | Switch and delete. Server: consolidation writes the index file in the same swap, index compaction, sweeper, edge reader over range reads, partial loads through the index. Every engine reads through the new executor. Remove posting blocks from segments, the blob path and the old executor paths of section 11 | `query-engine-e2e`, partitioned suites, randomized takeover simulation; Phase 0 benchmark rerun |
 | 5 | Block-max MAXSCORE, id-range skipping for AND, `match: "any"`, `prefix`, the ideographic and token-length rules of `word_v1`. Linear example searches through the engine | Pruned results equal exhaustive results on random corpora; Phase 0 benchmark rerun |
 | 6 | Quint model of the publish invariant under crashes and takeovers; nightly soak | Model checked |
@@ -388,3 +438,10 @@ Invariants every suite asserts:
 10. **Write amplification of indexed edits.** An update is a delete plus an add, so changing one indexed field re-emits every posting of the row. Measured with `cargo run --release -p syncbase-core --example index_write_cost` (20k issues of about 77 tokens): 922 index bytes written per loaded row including merges (290 bytes stay live, against 1,286 segment bytes per row), 776 bytes per status-only edit, 0 for an edit to an unindexed field. Lucene pays the same. If hot fields on rows with long text make this matter, the option is a separate id space per field group, so a `status` flip does not re-emit `description`.
 11. **Bundle size.** The engine now reaches the index writer and merge, which grew the WASM bundle from 1,010,137 to 1,166,959 bytes (+15.5%), before the executor of Phase 3. Phase 4 removes segment postings and the old executor paths; measure the net then.
 12. **Cost on the server's hot engine until Phase 4.** `WorkspaceSequencer` runs this engine in WASM and does not read its index yet. A 30k-row load went from a median of 63.0 s to 66.6 s (three runs each, about 7 s of run-to-run spread on a shared host), with index maintenance at about 1.6% of load CPU in a profile. Accepted as temporary.
+13. **Short lists cost whole blocks.** Every short list a query reads (`__del`, one `__sg` list per caller group, a rare term) costs one block of up to 32 KB in each index file that holds it. At 100k rows with 17 size-tiered files, the warm rare-term query reads 574 KB of blocks for one match; after a full merge into one file it reads 169 KB. Smaller blocks where short lists cluster, or fewer files per key (the server's leveled tree, section 6.3), are the levers; Phase 5 measures.
+14. **Authorization reads a posting per authorized row.** A caller in every sync group reads the `__sg` list of each group, one posting per row of the model and query (about 1.7 bytes each plus block overhead, so about 2 MB at 1M rows), because the lists are fetched in the same round as the filter's postings. Reading only the `__sg` blocks overlapping the candidate ids would cost a round; a per-file list of the groups it holds would let a caller that holds all of them skip authorization lists.
+15. **`_id` order resolves every match.** The default order (`_id`) needs the row id of every match before the page can be cut, so `teamId = x, limit: 50` at 100k resolves 7,494 ids through `__doc`, most of its blocks. A denser `__doc` (item 9) or a list in row-id order would bound this by the page.
+16. **Segment footers dominate cold row fetches.** A row fetch needs the footer of every segment that may hold the key. Today that footer still carries the posting-block directory and the key Bloom filter: 1.73 MB for the single 134 MB segment the engine's `compact_all` writes at 100k rows, more than all other bytes of a cold query together. Phase 4 removes the directory; the engine's compaction should also cut segments by size, as the server's does.
+17. **Sorting by a row field fetches every candidate** (a non-goal of section 3). For an `indexed` sort field, an ordered walk over `__ord:` (today's `OrderFirst`) could supply sort keys without rows; not built.
+
+18. **Today's executor is not a perfect oracle.** The Phase 3 suite compares against a brute-force scan as well, because today's executor misses rows that match by its own predicate in three cases the index executor gets right: a compound-index key whose fields come from different segment versions (no segment's postings hold it), memtable postings of the old schema after a migration that makes a field full text, and limited sorts whose sort value comes from an older segment version (`sort: done desc, limit: 1`). About 30 of 45,000 random queries hit one. Phase 4 deletes that path. Two Phase 2 write-path bugs were found on the way and are not fixed: WAL replay after a hydration at the same seq as a WAL event loses the hydrated value of the memtable row, so the next flush indexes the replayed one (ignored test `reopen_after_equal_seq_hydration_keeps_index_and_rows_in_sync`), and `tests/state_machine.rs` intermittently fails its index invariant at 1500 cases (Import, CompactMigrate, Reload, Reopen, Hydrate leaves a reloaded row's `__doc` posting live; reproduces on `main`).

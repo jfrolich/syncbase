@@ -24,6 +24,7 @@ pub mod bloom;
 pub mod canonical;
 pub mod docset;
 pub mod exec;
+pub mod index_exec;
 pub mod planner;
 
 #[cfg(test)]

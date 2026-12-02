@@ -323,6 +323,11 @@ pub struct QueryCursor {
     pub binding_hash: String,
     pub sort_values: Vec<Value>,
     pub last_id: String,
+    /// Statistics a `_score` page of the index executor was scored with
+    /// (RFC 0003 section 9.5), so later pages score identically. Absent in
+    /// every other cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_stats: Option<crate::query::index_exec::ScoreStats>,
 }
 
 /// Time bucketing granularities for `dateTrunc` aggregate groups (matches Postindex).

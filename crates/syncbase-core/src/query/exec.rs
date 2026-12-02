@@ -321,6 +321,7 @@ pub(crate) fn execute_query_planned<O: ObjectStore>(
             binding_hash: binding,
             sort_values: last.sort_values.clone(),
             last_id: last.id.clone(),
+            score_stats: None,
         })
     } else {
         None
@@ -409,7 +410,7 @@ fn candidate_first_select<O: ObjectStore>(
     Ok((selected, total))
 }
 
-fn is_after_cursor(row: &ScoredRow, cursor: &QueryCursor, sort: &[SortField]) -> bool {
+pub(crate) fn is_after_cursor(row: &ScoredRow, cursor: &QueryCursor, sort: &[SortField]) -> bool {
     compare_sort_tuples(
         &row.sort_values,
         &row.id,
@@ -600,11 +601,11 @@ fn staged_intersection<O: ObjectStore>(
     Ok(acc.unwrap_or_default())
 }
 
-struct ScoredRow {
-    id: String,
-    row: RowState,
-    score: Option<f64>,
-    sort_values: Vec<Value>,
+pub(crate) struct ScoredRow {
+    pub(crate) id: String,
+    pub(crate) row: RowState,
+    pub(crate) score: Option<f64>,
+    pub(crate) sort_values: Vec<Value>,
 }
 
 /// Wrapper for max-heap Top-K selection: keeps the `k` smallest rows according to `sort`,
@@ -660,7 +661,7 @@ fn select_top_k(rows: Vec<ScoredRow>, k: usize, sort: &[SortField]) -> Vec<Score
     out
 }
 
-fn materialize_hit(item: ScoredRow, select: Option<&[String]>) -> QueryHit {
+pub(crate) fn materialize_hit(item: ScoredRow, select: Option<&[String]>) -> QueryHit {
     let mut fields = BTreeMap::new();
     match select {
         Some(cols) => {
@@ -903,7 +904,7 @@ fn verify_and_filter_keys<O: ObjectStore>(
     Ok(out)
 }
 
-fn allows_sync_filter(row: &RowState, sync_filter: Option<&SyncFilter>) -> bool {
+pub(crate) fn allows_sync_filter(row: &RowState, sync_filter: Option<&SyncFilter>) -> bool {
     sync_filter
         .map(|f| f.allows_sync_groups(&row.sync_groups))
         .unwrap_or(true)
@@ -1112,7 +1113,7 @@ fn get_row_field(field: &str, id: &str, row: &RowState) -> Option<Value> {
     row.scalar_field(field).cloned()
 }
 
-fn extract_sort_values(
+pub(crate) fn extract_sort_values(
     sort: &[SortField],
     id: &str,
     row: &RowState,
@@ -1129,7 +1130,7 @@ fn extract_sort_values(
         .collect()
 }
 
-fn compare_sort_tuples(
+pub(crate) fn compare_sort_tuples(
     a_vals: &[Value],
     a_id: &str,
     b_vals: &[Value],

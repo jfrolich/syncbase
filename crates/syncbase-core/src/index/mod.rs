@@ -3,8 +3,9 @@
 //!
 //! The engine maintains these files on its write path ([`maintain`], used by
 //! [`crate::SyncbaseEngine`]: flush, hydration, import, eviction, compaction
-//! and migration). Nothing reads them for queries yet: every query still uses
-//! the posting blocks inside row segments (RFC 0003 Phase 2).
+//! and migration). [`crate::query::index_exec`] reads them (RFC 0003 Phase
+//! 3), but no caller uses it yet: every query still uses the posting blocks
+//! inside row segments.
 //!
 //! # Index kinds
 //!
