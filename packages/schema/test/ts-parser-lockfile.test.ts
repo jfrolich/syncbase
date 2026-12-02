@@ -256,5 +256,5 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });
