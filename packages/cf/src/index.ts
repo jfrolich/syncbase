@@ -5,7 +5,6 @@ export * from "./node-lease-coordinator.ts";
 export * from "./epoch-wal.ts";
 export * from "./follower-wal.ts";
 export * from "./fanout-bus.ts";
-export * from "./external-wal.ts";
 export * from "./commit-pipeline.ts";
 export * from "./row-source.ts";
 export * from "./crdt-row-compaction.ts";

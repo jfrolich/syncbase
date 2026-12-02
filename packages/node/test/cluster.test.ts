@@ -15,8 +15,6 @@ import {
   type NodeLeaseLostReason,
   type OwnershipRecord,
   type SyncbaseMetricEvent,
-  type WalBatch,
-  type WalStore,
   epochWalDir,
   epochWalKey,
   nodeBundleKeyPrefix,
@@ -937,74 +935,7 @@ describe("3-replica cluster with speculativeRelay", () => {
   });
 });
 
-/** Shared fenced in-memory external WalStore for testing `walMode: "custom"`. */
-class SharedExternalWal {
-  private readonly epochs = new Map<string, number>();
-  private readonly batches = new Map<string, WalBatch[]>();
-
-  forWorkspace(workspaceKey: string): WalStore {
-    return {
-      recover: async (epoch, _manifestEpoch, flushedSeq) => {
-        const cur = this.epochs.get(workspaceKey) ?? 0;
-        if (epoch > cur) this.epochs.set(workspaceKey, epoch);
-        return (this.batches.get(workspaceKey) ?? [])
-          .filter((b) => b.lastSeq > flushedSeq)
-          .sort((a, b) => a.firstSeq - b.firstSeq);
-      },
-      append: async (epoch, _batchNum, batch) => {
-        const cur = this.epochs.get(workspaceKey) ?? 0;
-        if (epoch < cur) return "fenced";
-        if (epoch > cur) this.epochs.set(workspaceKey, epoch);
-        const list = this.batches.get(workspaceKey) ?? [];
-        list.push(batch);
-        this.batches.set(workspaceKey, list);
-        return "ok";
-      },
-      trim: async (upToSeq) => {
-        const list = this.batches.get(workspaceKey) ?? [];
-        this.batches.set(
-          workspaceKey,
-          list.filter((b) => b.lastSeq > upToSeq),
-        );
-      },
-      readFrom: async (afterSeq) =>
-        (this.batches.get(workspaceKey) ?? [])
-          .filter((b) => b.lastSeq > afterSeq)
-          .sort((a, b) => a.firstSeq - b.firstSeq),
-    };
-  }
-}
-
 describe("3-replica cluster follow-up edges", () => {
-  test("walMode \"custom\" syncs across replicas and recovers acknowledged writes after a hard crash", async () => {
-    const ext = new SharedExternalWal();
-    const c = (current = await startCluster("custom", {
-      createWalStore: ({ workspaceKey }) => ext.forWorkspace(workspaceKey),
-    }));
-    const ws = "custom-wal";
-    const a = c.client(ws, "alice");
-    const b = c.client(ws, "bob");
-    await a.connect();
-    await b.connect();
-    for (let i = 0; i < 4; i++) await write(i % 2 ? a : b, `cw-${i}`, `custom ${i}`);
-    await until(() => settled(a) && settled(b) && texts(a).length === 4 && texts(b).length === 4, "custom WAL writes");
-
-    const owner = c.ownerOf(ws)!;
-    expect((await c.manifest(ws)).flushedSeq).toBe(0);
-    await c.crash(owner);
-
-    await until(() => c.ownerOf(ws) !== undefined, "a survivor to recover from custom WAL", 15_000);
-    const next = c.ownerOf(ws)!;
-    expect(next).not.toBe(owner);
-    expect((await c.manifest(ws)).flushedSeq).toBe(4);
-
-    await write(a, "cw-after", "after custom failover");
-    await until(() => settled(a) && texts(b).length === 5, "post-failover convergence");
-    const fresh = c.client(ws, "carol");
-    await fresh.connect();
-    expect(texts(fresh)).toHaveLength(5);
-  }, 30_000);
-
   test("TTL-only lease expiry triggers failover without an external isNodeAlive health probe", async () => {
     const c = (current = await startCluster("epoch", {
       // No external health check: survivors must wait for the dead node's lease TTL to expire.

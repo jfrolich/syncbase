@@ -214,13 +214,12 @@ export interface WorkspaceSequencerOptions {
    */
   maxLoadedRows?: number;
   /**
-   * Hot WAL of a multi-node owner (`ObjectEpochWalStore`, `FollowerWalStore`,
-   * `PostgresWalStore`, ...), replacing the default `DoSqliteWalStore`. Needs
-   * `manifestFormat: "v2"`; `sql` is not used. A commit is acknowledged and
-   * fanned out only once `append` resolved for it and every earlier batch
-   * (see `speculativeRelay`). On wake the sequencer calls `recover`, makes
-   * what it returns durable in a segment and a pack, and only then raises
-   * `manifest.epoch` to `ownerEpoch`, in that one manifest swap.
+   * Hot WAL of a multi-node owner (`ObjectEpochWalStore`, `FollowerWalStore`),
+   * replacing the default `DoSqliteWalStore`. `sql` is not used. A commit is
+   * acknowledged and fanned out only once `append` resolved for it and every
+   * earlier batch (see `speculativeRelay`). On wake the sequencer calls
+   * `recover`, makes what it returns durable in a segment and a pack, and only
+   * then raises `manifest.epoch` to `ownerEpoch`, in that one manifest swap.
    */
   walStore?: WalStore;
   /** Owner epoch from `own.json` (default 0). Must be > 0 for a fenced `walStore`. */

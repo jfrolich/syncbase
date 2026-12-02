@@ -69,7 +69,6 @@ import {
   type SegmentBlockCache,
   type SegmentCodec,
   type SyncbaseMetricEvent,
-  type TakeoverInfo,
   WalFencedError,
   type WalStore,
   WorkspaceFanout,
@@ -208,18 +207,7 @@ export const CLUSTER_SECRET_HEADER = "x-syncbase-cluster-secret";
 /** `<nodeId>#<epoch>` on the answer to a forwarded request that the owner itself served. */
 export const CLUSTER_OWNER_HEADER = "x-syncbase-owner";
 
-export type ClusterWalMode = "follower" | "epoch" | "custom";
-
-/** What a `createWalStore` factory gets for one workspace activation. */
-export interface ClusterWalStoreContext {
-  workspaceId: string;
-  /** Storage prefix of the workspace: the key WAL stores and `own.json` use. */
-  workspaceKey: string;
-  epoch: number;
-  nodeId: string;
-  store: ObjectStoreLike;
-  takeover: TakeoverInfo | undefined;
-}
+export type ClusterWalMode = "follower" | "epoch";
 
 export interface ClusterServerOptions {
   /** The `@model` classes of the app. Give this or `schema`. */
@@ -250,11 +238,9 @@ export interface ClusterServerOptions {
    * `"follower"` (default): `FollowerWalStore` + bundled uploads; a commit is
    * durable on the other replicas' disks, or in the bucket when there is no
    * other replica. `"epoch"`: `ObjectEpochWalStore`, one conditional PUT per
-   * commit. `"custom"`: `createWalStore`.
+   * commit.
    */
   walMode?: ClusterWalMode;
-  /** `walMode: "custom"`: e.g. a `PostgresWalStore` or `DynamoDbWalStore` per workspace. */
-  createWalStore?(ctx: ClusterWalStoreContext): WalStore | Promise<WalStore>;
   /** `walMode: "follower"`: follower fsyncs needed per commit (default 1). */
   followerQuorum?: number;
   /** `walMode: "follower"`: flush window of the cross-workspace bundle upload (default 100 ms; `null`: only on demand). */
@@ -323,7 +309,7 @@ export interface ClusterGcResult {
   deadNodeBundlesDeleted: string[];
   /** Dead node ids whose logs were pruned. */
   prunedDeadNodes: string[];
-  /** `walMode: "epoch"` and `"custom"`: lease records of nodes whose lease expired and was never renewed. */
+  /** `walMode: "epoch"`: lease records of nodes whose lease expired and was never renewed. */
   expiredLeasesDeleted: string[];
   /** Sweeps that failed; the others still ran. */
   errors: Array<{ scope: string; message: string }>;
@@ -438,9 +424,6 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const shardRefreshMs = Math.max(20, options.shardRefreshMs ?? 1_000);
   const codec =
     options.segmentCodec ?? createWasmSegmentCodec(await loadSyncbaseWasm(), { blockSize: 1024 });
-  if (walMode === "custom" && !options.createWalStore) {
-    throw new Error("createClusterSyncbaseServer: walMode \"custom\" needs `createWalStore`");
-  }
 
   const nodeId = `${options.nodeName ?? "node"}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   const workspaces = new Map<string, LocalWorkspace>();
@@ -812,11 +795,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     return undefined;
   }
 
-  async function createWal(workspaceId: string, workspaceKey: string, epoch: number): Promise<WalStore> {
+  async function createWal(_workspaceId: string, workspaceKey: string, _epoch: number): Promise<WalStore> {
     const takeover = coordinator.takeoverInfo(workspaceKey);
-    if (walMode === "custom") {
-      return options.createWalStore!({ workspaceId, workspaceKey, epoch, nodeId, store, takeover });
-    }
     if (walMode === "epoch") return new ObjectEpochWalStore(store, workspaceKey);
 
     if (takeover?.previousNodeId && takeover.previousOwnerUrl) {
@@ -1313,7 +1293,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     }
 
     // The other WAL modes keep nothing under `nodes/` but the leases, so an expired one can go on its own.
-    if (walMode !== "follower" && state === "running" && !leaseLost) {
+    if (walMode === "epoch" && state === "running" && !leaseLost) {
       try {
         const swept = await sweepExpiredNodeLeases(store, {
           graceMs,

@@ -19,7 +19,7 @@ Every active workspace (or partition) has **one active owner at a time**. Instea
 
 Between those rare swaps, the owner runs the same sequencer, cross-user batcher, and fan-out logic everywhere:
 
-- **Hot WAL** is pluggable per host: DO SQLite on Cloudflare (~1–3 ms), **follower-fsync replication + output gate** with cross-workspace bundled bucket uploads on multi-node (~15–25 ms durable, zero external DB, inspired by `denoland/celld`), an epoch-scoped direct object-store WAL (`wal/e<epoch>/<n>.sbwal`) for diskless multi-node, or optionally Postgres/DynamoDB (~2–10 ms).
+- **Hot WAL** per host: DO SQLite on Cloudflare (~1–3 ms), **follower-fsync replication + output gate** with cross-workspace bundled bucket uploads on multi-node (~15–25 ms durable, zero external DB, inspired by `denoland/celld`), or an epoch-scoped direct object-store WAL (`wal/e<epoch>/<n>.sbwal`) for diskless multi-node.
 - **Cold state** is identical on every host: immutable **segments** (capped at ~16 MB, leveled compaction, indexed by an immutable `manifests/<id>.json`) and immutable **delta packs** (kept forever, found by key listing). Any stateless API worker can serve cold reads directly from object storage.
 
 ---
@@ -137,7 +137,6 @@ The Rust traits in `crates/syncbase-core/src/storage.rs` get matching conditiona
 | **Cloudflare Durable Objects** | DO `idFromName(workspaceKey)` (built-in routing & single-threaded guarantee) | `DoSqliteWalStore` (`sb_wal`, ~1–3 ms commit) |
 | **Multi-node workers (fast, zero external DB)** | `NodeLeaseCoordinator` (`nodes/<nodeId>.json` + `own.json` CAS + rendezvous hashing) | `FollowerWalStore` (1–2 peer fsync ~15–25 ms + output gate + async cross-workspace bundled bucket uploads) |
 | **Multi-node workers (diskless, zero external DB)** | `NodeLeaseCoordinator` | `ObjectEpochWalStore` (`wal/e<epoch>/<batch>.sbwal` via `If-None-Match: *`, 1-RTT fenced) |
-| **Multi-node workers (external DB WAL)** | `NodeLeaseCoordinator` | `PostgresWalStore` or `DynamoDbWalStore` (epoch-checked insert/PutItem, ~2–10 ms) |
 | **Single node (`@syncbase/node`)** | Local in-process owner | `DiskWalStore` (`bun:sqlite` or local WAL file, <1 ms) |
 
 ---
@@ -240,7 +239,6 @@ On **Cloudflare Durable Objects**, none of steps 1–3 run on normal wakes becau
 | **Cloudflare + DOs** | Edge Worker + Sequencer/Fan-out DOs | DO `idFromName` | DO SQLite (~1–3 ms) | Hibernated WS on Fan-out DOs | DO alarms |
 | **Multi-node, fast + zero external DB** (Fly, K8s, VMs with local disk) | N × `@syncbase/node` replicas | `nodes/<id>.json` + `own.json` CAS + rendezvous hash | `FollowerWalStore` (peer fsync ~15–25 ms + output gate + cross-workspace bundled uploads) | In-process WS on owner (+ optional fan-out nodes) | In-process timers |
 | **Multi-node, diskless** (Cloud Run, ephemeral containers) | N × `@syncbase/node` replicas | `nodes/<id>.json` + `own.json` CAS + rendezvous hash | `ObjectEpochWalStore` (`wal/e<epoch>/`, 1-RTT fenced) | In-process WS on owner (+ optional fan-out nodes) | In-process timers |
-| **Multi-node, external DB WAL** | N × `@syncbase/node` replicas | `nodes/<id>.json` + `own.json` CAS + rendezvous hash | Postgres or DynamoDB WAL (~2–10 ms) | In-process WS on owner (+ optional fan-out nodes) | In-process timers |
 | **Single node** | 1 × `@syncbase/node` | Local in-process | Local disk (`bun:sqlite`) | In-process WS | In-process timers |
 
 All four profiles write the exact same `manifest.json` + `manifests/` + `segments/` + `packs/` format.
@@ -255,7 +253,6 @@ All four profiles write the exact same `manifest.json` + `manifests/` + `segment
   - Within one hot workspace: `PartitionedWorkspaceSequencer` (already in `@syncbase/cf`) splits by sync group, model, or hash — each partition gets its own owner, `lease.json`, and storage prefix. One owner per workspace remains the default; per-sync-group partitioning is opt-in.
 - **Commit / delivery latency:**
   - Cloudflare DOs (DO SQLite WAL): ~1–3 ms durable.
-  - Multi-node + Postgres/DynamoDB WAL: ~2–10 ms durable.
   - Multi-node + `FollowerWalStore` (peer fsync + output gate): ~15–25 ms durable, zero external DB.
   - Multi-node + S3 direct object WAL: tens of ms durable (AWS documented figures, not measured here).
   - Multi-node + R2 direct object WAL: ~220–400 ms durable per WAL PUT (measured, section 11), or **~1–5 ms speculative delivery** via the dedicated owner's fast relay (8.1).
@@ -268,7 +265,7 @@ All four profiles write the exact same `manifest.json` + `manifests/` + `segment
 ### 8.1 Scale Mitigations
 
 1. **Fast collaborator delivery on a dedicated owner (~1–5 ms even over R2):**
-   - **Durable fast path:** use DO SQLite (Cloudflare) or Postgres/DynamoDB `WalStore` (multi-node) for 1–10 ms durable commits and ~100× fewer object-store PUTs across thousands of continuously active workspaces.
+   - **Durable fast path:** use DO SQLite (Cloudflare) or `FollowerWalStore` (multi-node) for fast durable commits and ~100× fewer object-store PUTs across thousands of continuously active workspaces.
    - **Speculative relay + `durableSeq` (for object-store WALs):** because a dedicated owner serializes the workspace in memory, it can broadcast a committed batch to connected collaborators *immediately* (~1–5 ms) while the epoch WAL PUT runs asynchronously, and emit a `durableSeq` watermark advance once `1..k` WAL PUTs finish. Authors keep pending mutations in their local queue until `durableSeq` covers them; if the owner crashes in that ~250 ms window, collaborators roll back provisional events above `durableSeq` on reconnect and sync from the new owner. (For CRDT fields, `relayPeersImmediately` already does this.)
 2. **S3 prefix distribution:** support optional hash-prefixed keys (`<2-hex-hash>/workspaces/<ws>/...`) via `keyPrefixMode: "hashed" | "plain"` so sudden multi-tenant write bursts never hit S3's per-prefix warm-up ceiling.
 3. **Cold-row write bursts & multi-100 GB workspaces:**
@@ -288,7 +285,6 @@ Host:                      Cloudflare Durable Object | Multi-node @syncbase/node
 ```
 
 - **Shared Phase 1:** both RFCs start by extracting `commit-pipeline.ts` from `WorkspaceSequencer`.
-- **Shared Postgres / DynamoDB adapters:** RFC 0001's `sb_wal` table and DynamoDB WAL items double as low-latency `WalStore` implementations for multi-node deployments — giving sub-10 ms commits without mapping app schemas into native SQL/DynamoDB tables.
 
 ---
 
@@ -346,11 +342,7 @@ Each phase leaves `main` shippable and the hosted Cloudflare examples working.
 
 **Exit:** example apps run against 3 Bun replicas over MinIO behind a round-robin proxy, surviving random replica kills mid-write while passing the client e2e suites.
 
-### Phase 6: Optional Low-Latency `WalStore`s
-
-- Implement `PostgresWalStore` and `DynamoDbWalStore` (epoch-fenced, sharing schema with RFC 0001) behind the `WalStore` conformance suite.
-
-### Phase 7: Verification (alongside Phases 3–6)
+### Phase 6: Verification (alongside Phases 3–5)
 
 - **Quint:** add `SingleOwnerFencing` module to `specs/syncbase.qnt` modeling lease CAS, pipelined epoch WAL writes, gap sealing, manifest epoch fencing, consolidation, leveled compaction, and arbitrary node pauses/crashes. Invariants: strictly contiguous log, zero lost acknowledged writes, zero split-brain commits, segments + WAL equal oracle, packs + WAL reproduce oracle from any cursor.
 - **Simulation:** extend `crash-consistency.test.ts`, `network-sim.test.ts`, and Rust `tests/crash_consistency.rs` with zombie-owner and mid-takeover faults.
@@ -358,7 +350,7 @@ Each phase leaves `main` shippable and the hosted Cloudflare examples working.
 
 ### 10.1 Implementation Status (2026-12-02)
 
-Phases 0 to 7 are on `main`. What follows was added while building the cluster server and is not described in the sections above.
+Phases 0 to 6 are on `main` (external Postgres/DynamoDB WAL adapters and `walMode: "custom"` were removed; multi-node runs solely on `FollowerWalStore` or `ObjectEpochWalStore` with no external DB). What follows was added while building the cluster server and is not described in the sections above.
 
 **Routing without object-store reads.** In the steady state a replica routes a request without reading `own.json` or any node lease:
 
@@ -374,7 +366,7 @@ An owner marks its answers to forwarded requests with the `x-syncbase-owner: <no
 - `sweepOrphans` removes unreferenced `segments/` and `manifests/` objects of the workspaces the replica owns. It is guarded by `ownerEpoch`: a replica that has been fenced deletes nothing. It runs after `waitForBackgroundWork()`, so a flush or compaction in flight is never swept.
 - `sweepEpochWalOrphans` (`walMode: "epoch"`) removes WAL files of epochs below the manifest epoch and files past a seal. Seals stay.
 - `sweepDeadNodeBundles` (`walMode: "follower"`) removes the bundle log, recovered tail and lease of a node once its lease is gone or expired, its log is sealed, and every workspace in it has consolidated past its frames. Seals stay, so a node that wakes up after any pause is still fenced. A node that stops gracefully seals its own log in `NodeWalBundler.close()`, after uploading what was pending: node ids are never reused, and without that seal its bundles would never be pruned.
-- `sweepExpiredNodeLeases` (`walMode: "epoch"` and `"custom"`) removes `nodes/<nodeId>.json` records of crashed nodes once they are expired for `gcGraceMs`, or at once when the cluster health check reports the node dead. A paused node whose record was swept fails its next `If-Match` renewal and stops.
+- `sweepExpiredNodeLeases` (`walMode: "epoch"`) removes `nodes/<nodeId>.json` records of crashed nodes once they are expired for `gcGraceMs`, or at once when the cluster health check reports the node dead. A paused node whose record was swept fails its next `If-Match` renewal and stops.
 
 On S3 the grace period relies on `LastModified` from `ListObjectsV2`, which `S3ObjectStore.list` reports as `lastModifiedMs`.
 
@@ -394,7 +386,7 @@ syncbase serve --schema src/models.ts --jwt-secret "$SECRET" \
 - `SIGTERM` and `SIGINT` drain the replica (`stop({ release: true })`: consolidate, hand every workspace back, seal the bundle log, delete the node lease) and exit `0`. A lost node lease exits `3`, so a supervisor (systemd, Docker, Kubernetes) restarts the process under a new node id.
 - `syncbase serve --help` lists every flag and its environment variable.
 
-**Verification.** `packages/node/test/cluster-s3.test.ts` runs three replicas on `S3ObjectStore` over HTTP with SigV4 against an in-process S3 endpoint, in both WAL modes: live sync across replicas, zero S3 `GET`s in the steady state, crash failover without a lost acknowledged write, and GC after a graceful stop and a crash. Still open: the same runs against live MinIO, R2 or S3, and against a real Postgres for `PostgresWalStore`.
+**Verification.** `packages/node/test/cluster-s3.test.ts` runs three replicas on `S3ObjectStore` over HTTP with SigV4 against an in-process S3 endpoint, in both WAL modes: live sync across replicas, zero S3 `GET`s in the steady state, crash failover without a lost acknowledged write, and GC after a graceful stop and a crash. Still open: the same runs against live MinIO, R2 or S3.
 
 ---
 
