@@ -250,6 +250,8 @@ export interface ClusterServerOptions {
   blockCache?: SegmentBlockCache | null;
   /** Leveled compaction after flushes (default `true`; `false` turns it off). */
   autoCompaction?: LeveledCompactionOptions | boolean;
+  /** How long delete markers stay in segments before bottom-level compaction may drop them (default 30 days; `null`: forever). */
+  tombstoneRetentionMs?: number | null;
   keyPrefixMode?: KeyPrefixMode;
   speculativeRelay?: boolean;
   flushThresholdEvents?: number;
@@ -895,6 +897,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         keyPrefixMode,
         blockCache,
         autoCompaction,
+        ...(options.tombstoneRetentionMs !== undefined ? { tombstoneRetentionMs: options.tombstoneRetentionMs } : {}),
         segmentCodec: codec,
         commands: options.commands,
         beforeWrite: options.beforeWrite,

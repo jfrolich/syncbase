@@ -245,6 +245,22 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     cache?: SegmentBlockCache,
   ): Promise<Array<{ key: RowKey; row: RowState }>>;
 
+  /**
+   * Every row of a segment (tombstones included), one data block at a time in
+   * `(model, id)` order: the footer is range-read first, then each data block
+   * is range-read and decoded only when the consumer asks for it, so one block
+   * is held at a time. Blocks and the rows inside them are sorted by the
+   * engine's key order (UTF-8 bytes, see `cmpRowKeysBytewise`). `cache` holds
+   * the block bytes when given (the trailer and footer also use the codec's
+   * own `blockCache`). Throws `SegmentObjectMissingError` when the segment
+   * object does not exist.
+   */
+  streamRowsRange?(
+    r2: R2BucketLike,
+    r2Key: string,
+    cache?: SegmentBlockCache,
+  ): AsyncIterable<Array<{ key: RowKey; row: RowState }>>;
+
   /** Smallest and largest row key of a segment, from its footer (null for an empty or missing segment). */
   readSegmentKeyBounds?(
     r2: R2BucketLike,
@@ -275,6 +291,31 @@ export function isRangeReadableCodec(
   codec: SegmentCodec,
 ): codec is RangeReadableSegmentCodec {
   return typeof (codec as Partial<RangeReadableSegmentCodec>).queryIndexRange === "function";
+}
+
+/** Compare strings by Unicode code point, which is the order of their UTF-8 bytes. */
+function cmpCodePoints(a: string, b: string): number {
+  if (a === b) return 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    let x = a.charCodeAt(i);
+    let y = b.charCodeAt(i);
+    if (x === y) continue;
+    // UTF-16 puts surrogates (astral characters) below U+E000..U+FFFF; UTF-8 does not.
+    if (x >= 0xd800) x += x < 0xe000 ? 0x2000 : -0x800;
+    if (y >= 0xd800) y += y < 0xe000 ? 0x2000 : -0x800;
+    return x < y ? -1 : 1;
+  }
+  return a.length < b.length ? -1 : 1;
+}
+
+/**
+ * Row key order of the Rust engine (`RowKey: Ord`, strings by UTF-8 bytes),
+ * which is the order rows have inside a segment. Differs from comparing with
+ * `<` only for keys mixing astral characters with U+E000..U+FFFF.
+ */
+export function cmpRowKeysBytewise(a: RowKey, b: RowKey): number {
+  return cmpCodePoints(a.model, b.model) || cmpCodePoints(a.id, b.id);
 }
 
 function cmpRowKey(a: RowKey, b: RowKey): number {
@@ -497,6 +538,25 @@ export function createWasmSegmentCodec(
         }),
       );
       return perBlock.flat();
+    },
+
+    async *streamRowsRange(r2, r2Key, cache) {
+      const footer = await loadFooter(r2, r2Key, cache ?? defaultBlockCache);
+      if (!footer) throw new SegmentObjectMissingError(r2Key);
+      for (const block of footer.data_blocks) {
+        const bytes = await readCached(
+          r2,
+          r2Key,
+          cache,
+          segmentBlockCacheKey(r2Key, "block", block.offset, block.len),
+          { offset: block.offset, length: block.len },
+        );
+        if (!bytes) throw new SegmentObjectMissingError(r2Key);
+        const decoded = JSON.parse(
+          wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false, footer.version),
+        ) as Array<[RowKey, RustRowStateJson]>;
+        yield decoded.map(([key, raw]) => ({ key, row: rustJsonToRowState(raw) }));
+      }
     },
 
     async readSegmentKeyBounds(r2, r2Key, cache = defaultBlockCache) {

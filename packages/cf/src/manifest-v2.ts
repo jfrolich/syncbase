@@ -27,6 +27,97 @@ export interface ManifestV2 {
   tombstoneWatermark: number;
   schemaVersion: number;
   partitionId?: string;
+  /**
+   * `flushedSeq` at a few past consolidations (oldest first, at most
+   * `MAX_SEQ_CHECKPOINTS`), from which `tombstoneWatermark` advances once a
+   * checkpoint is older than the tombstone retention. See `recordSeqCheckpoint`.
+   */
+  seqCheckpoints?: SeqCheckpoint[];
+}
+
+/** "Everything `<= seq` was consolidated by `atMs`" (wall clock of the consolidating owner). */
+export interface SeqCheckpoint {
+  seq: number;
+  atMs: number;
+}
+
+export const MAX_SEQ_CHECKPOINTS = 32;
+/** Delete markers are kept in segments for 30 days by default. */
+export const DEFAULT_TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** `null`, `Infinity` or a negative/NaN value: the watermark never advances on its own. */
+function retentionEnabled(retentionMs: number | null | undefined): retentionMs is number {
+  return typeof retentionMs === "number" && Number.isFinite(retentionMs) && retentionMs >= 0;
+}
+
+/**
+ * The tombstone watermark a manifest is entitled to at `nowMs`: the highest
+ * checkpoint recorded at least `retentionMs` ago, never below the manifest's
+ * own `tombstoneWatermark`.
+ */
+export function retainedTombstoneWatermark(
+  manifest: Pick<ManifestV2, "tombstoneWatermark" | "seqCheckpoints">,
+  retentionMs: number | null | undefined,
+  nowMs: number,
+): number {
+  let watermark = manifest.tombstoneWatermark;
+  if (!retentionEnabled(retentionMs)) return watermark;
+  for (const cp of manifest.seqCheckpoints ?? []) {
+    if (nowMs - cp.atMs >= retentionMs && cp.seq > watermark) watermark = cp.seq;
+  }
+  return watermark;
+}
+
+/** Drop the checkpoints `watermark` already covers; `undefined` when none is left. */
+export function pruneSeqCheckpoints(
+  checkpoints: readonly SeqCheckpoint[] | undefined,
+  watermark: number,
+): SeqCheckpoint[] | undefined {
+  const kept = (checkpoints ?? []).filter((cp) => cp.seq > watermark);
+  return kept.length > 0 ? kept : undefined;
+}
+
+/**
+ * Called by a consolidation that raised `flushedSeq` to `seq` at `nowMs`:
+ * records a checkpoint (at most one per `retentionMs / 24`, so the list stays
+ * well under `MAX_SEQ_CHECKPOINTS`), advances `tombstoneWatermark` to the
+ * newest checkpoint older than `retentionMs`, and drops the checkpoints the
+ * watermark now covers. With retention `0` the watermark follows `flushedSeq`.
+ * Returns both fields to write (an empty list is not serialized); never lowers the watermark.
+ */
+export function recordSeqCheckpoint(
+  manifest: Pick<ManifestV2, "tombstoneWatermark" | "seqCheckpoints">,
+  seq: number,
+  nowMs: number,
+  retentionMs: number | null | undefined,
+): { tombstoneWatermark: number; seqCheckpoints: SeqCheckpoint[] } {
+  if (!retentionEnabled(retentionMs)) {
+    return { tombstoneWatermark: manifest.tombstoneWatermark, seqCheckpoints: manifest.seqCheckpoints ?? [] };
+  }
+  let checkpoints = [...(manifest.seqCheckpoints ?? [])];
+  const last = checkpoints[checkpoints.length - 1];
+  const bucketMs = Math.max(1, Math.floor(retentionMs / 24));
+  if (seq > Math.max(manifest.tombstoneWatermark, last?.seq ?? 0) && (!last || nowMs - last.atMs >= bucketMs)) {
+    checkpoints.push({ seq, atMs: nowMs });
+  }
+  const tombstoneWatermark = retainedTombstoneWatermark(
+    { tombstoneWatermark: manifest.tombstoneWatermark, seqCheckpoints: checkpoints },
+    retentionMs,
+    nowMs,
+  );
+  checkpoints = pruneSeqCheckpoints(checkpoints, tombstoneWatermark) ?? [];
+  // Dropping the oldest checkpoint only delays the watermark: the next one covers its seq later.
+  if (checkpoints.length > MAX_SEQ_CHECKPOINTS) checkpoints = checkpoints.slice(-MAX_SEQ_CHECKPOINTS);
+  return { tombstoneWatermark, seqCheckpoints: checkpoints };
+}
+
+function normalizeSeqCheckpoints(raw: unknown): SeqCheckpoint[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: SeqCheckpoint[] = [];
+  for (const cp of raw as Array<Partial<SeqCheckpoint> | null>) {
+    if (cp && typeof cp.seq === "number" && typeof cp.atMs === "number") out.push({ seq: cp.seq, atMs: cp.atMs });
+  }
+  return out.length > 0 ? out.slice(-MAX_SEQ_CHECKPOINTS) : undefined;
 }
 
 /** Contents of an immutable `manifests/<id>.json` object. */
@@ -139,6 +230,7 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
     tombstoneWatermark: raw.tombstoneWatermark ?? 0,
     schemaVersion: raw.schemaVersion ?? 1,
     ...(raw.partitionId ? { partitionId: raw.partitionId } : {}),
+    ...(normalizeSeqCheckpoints(raw.seqCheckpoints) ? { seqCheckpoints: normalizeSeqCheckpoints(raw.seqCheckpoints) } : {}),
   };
 }
 
@@ -153,6 +245,7 @@ export function toManifestV2(manifest: ManifestV2): ManifestV2 {
     tombstoneWatermark: manifest.tombstoneWatermark,
     schemaVersion: manifest.schemaVersion,
     ...(manifest.partitionId ? { partitionId: manifest.partitionId } : {}),
+    ...(manifest.seqCheckpoints?.length ? { seqCheckpoints: manifest.seqCheckpoints } : {}),
   };
 }
 

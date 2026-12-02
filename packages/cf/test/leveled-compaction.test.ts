@@ -1,25 +1,41 @@
 import { describe, expect, test } from "bun:test";
-import { type RowKey, type RowState, defineMigration, isRowDeleted } from "@syncbase/client";
+import {
+  MigrationRegistry,
+  type RowKey,
+  type RowState,
+  type SchemaDescriptor,
+  defineMigration,
+  isRowDeleted,
+  mergeRowStates,
+} from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   EdgeSegmentReader,
   JsonFallbackSegmentCodec,
+  MAX_SEQ_CHECKPOINTS,
   type ManifestV2,
   MemoryObjectStore,
   ObjectManifestStore,
   type R2BucketLike,
+  type RangeReadableSegmentCodec,
   type SegmentMeta,
   WorkspaceSequencer,
   isSystemModel,
   cmpRowKeys,
+  cmpRowKeysBytewise,
   compactLeveled,
   compactWorkspaceR2,
   compactLeveledOnce,
   createWasmSegmentCodec,
+  encodeDedupRow,
   listPacksAfter,
+  parseManifestV2,
+  recordSeqCheckpoint,
   resolveAllSegments,
+  retainedTombstoneWatermark,
   rowKeyBounds,
   segmentObjectKey,
+  serializeManifestV2,
   sweepOrphans,
   writeLevelsManifest,
 } from "../src/index.ts";
@@ -534,7 +550,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect((await sweepOrphans(store, "workspaces/other", { graceMs: 0 })).deleted).toEqual([]);
   });
 
-  test("a compaction with outdated segments migrates the whole workspace into one level", async () => {
+  test("a migration that rekeys every row rewrites the outdated segments in one step", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
     const v1 = v2Sequencer(store, sql);
@@ -549,7 +565,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(l1Before.filter((s) => !isSystemModel(s.minKey!.model))).toHaveLength(1);
     expect(before.root.l0).toHaveLength(2);
 
-    // v2 renames the model: key ranges of the old segments say nothing about the new keys.
+    // v2 rekeys every row: key ranges of the old segments say nothing about the new keys.
     const renamed = defineMigration({
       fromVersion: 1,
       toVersion: 2,
@@ -558,14 +574,25 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     // Below the fan-in and not forced: the outdated segments alone make it due.
     const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [renamed] }))!;
     expect(step.status).toBe("compacted");
+    expect(step.migration).toBe(true);
     expect(step.inputs).toHaveLength(l1Before.length + 2);
     const after = await resolved(store);
     expect(after.root.schemaVersion).toBe(2);
-    expect(after.root.l0).toEqual([]);
-    expect(after.segments.all.every((s) => s.schemaVersion === 2 && s.level === 1)).toBe(true);
+    expect(after.segments.all.every((s) => s.schemaVersion === 2)).toBe(true);
+    // `__sb_dedup` rows keep their key, so they stay in the level they were in;
+    // every rekeyed row was merged into the deepest level.
+    expect(after.root.l0).toHaveLength(2);
+    expect(after.root.l0.every((s) => isSystemModel(s.minKey!.model) && s.level === 0)).toBe(true);
+    const userSegments = after.segments.all.filter((s) => !isSystemModel(s.minKey!.model));
+    expect(userSegments.every((s) => s.level === 1)).toBe(true);
+    expect(userSegments.reduce((n, s) => n + s.rowCount, 0)).toBe(30);
+    expectLeveled(after.segments.byLevel, 16 * 1024 * 1024);
     const ids = (await bootstrapTitles(store)).map(([id]) => id);
     expect(ids).toHaveLength(30);
     expect(ids.every((id) => id.startsWith("v2-"))).toBe(true);
+    // Nothing but the referenced segments is left: the sorted runs are gone.
+    const live = after.segments.all.map((s) => segmentObjectKey(PREFIX, s.id)).sort();
+    expect(store.keys().filter((k) => k.includes("/segments/")).sort()).toEqual(live);
     expect(await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [renamed] })).toBeNull();
   });
 
@@ -593,5 +620,543 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(store.keys().filter((k) => k.includes("/manifests/"))).toEqual([root.levels as string]);
     expect((await bootstrapTitles(store)).map(([id]) => id)).toEqual(["i-1", "i-2", "i-3"]);
     expect((await sweepOrphans(store, PREFIX, { graceMs: 0 })).deleted).toEqual([]);
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Block-streaming merge, per-segment migration, tombstone retention
+// -----------------------------------------------------------------------------
+
+type TestRow = { key: RowKey; row: RowState };
+
+const streamSchema: SchemaDescriptor = {
+  models: Object.fromEntries(
+    ["Draft", "Issue", "Ticket"].map((name) => [
+      name,
+      {
+        name,
+        loadStrategy: "instant" as const,
+        fields: [
+          { name: "title", fieldType: "string" as const, indexed: false, lazy: false },
+          { name: "votes", fieldType: "number" as const, indexed: false, lazy: false },
+          { name: "teamId", fieldType: "string" as const, indexed: true, lazy: false },
+          { name: "estimate", fieldType: "number" as const, indexed: false, lazy: false },
+          { name: "notes", fieldType: "crdt" as const, indexed: false, lazy: false },
+        ],
+        indexes: [],
+        allowedSyncGroupPrefixes: ["team:"],
+      },
+    ]),
+  ),
+};
+
+function rng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 0x100000000;
+  };
+}
+
+/** One layer of random partial row states: some fields, CRDT updates, tombstones, plus dedup rows. */
+function randomLayer(rand: () => number, opts: { ids: number; pick: number; seqBase: number; models: string[]; dedupTag: string }): TestRow[] {
+  const rows: TestRow[] = [];
+  for (let n = 0; n < opts.ids; n++) {
+    if (rand() > opts.pick) continue;
+    const model = opts.models[n % opts.models.length]!;
+    const seqOf = () => opts.seqBase + 1 + Math.floor(rand() * 900);
+    const fields: RowState["fields"] = {};
+    let updatedSeq = 0;
+    for (const name of ["title", "votes", "teamId"]) {
+      if (rand() < 0.6) {
+        const seq = seqOf();
+        updatedSeq = Math.max(updatedSeq, seq);
+        fields[name] = {
+          seq,
+          kind: "scalar",
+          value: name === "votes" ? seq : `${name} of ${n} at ${seq} ${"lorem ipsum ".repeat(1 + Math.floor(rand() * 4))}`,
+        };
+      }
+    }
+    if (rand() < 0.3) {
+      const seq = seqOf();
+      updatedSeq = Math.max(updatedSeq, seq);
+      fields.notes = {
+        seq,
+        kind: "crdt",
+        value: { checkpoint: new Uint8Array(0), checkpointCoveredSeq: 0, updates: [{ seq, bytes: new Uint8Array([n & 255, seq & 255, 7]) }] },
+      };
+    }
+    const deleted = rand() < 0.15;
+    const deletedAt = deleted ? seqOf() : null;
+    if (updatedSeq === 0 && !deleted) continue;
+    updatedSeq = Math.max(updatedSeq, deletedAt ?? 0);
+    rows.push({
+      key: { model, id: `i-${pad(n)}` },
+      row: { fields, deletedAt, recreatedSeq: 0, syncGroupsSeq: opts.seqBase + 1, syncGroups: ["team:a"], updatedSeq },
+    });
+  }
+  for (let d = 0; d < 12; d++) rows.push(encodeDedupRow(`${opts.dedupTag}-${pad(d)}`, opts.seqBase + 1 + d, 1_000));
+  return sortRows(rows);
+}
+
+interface Fixture {
+  store: MemoryObjectStore;
+  wasmCodec: RangeReadableSegmentCodec;
+  /** Every stored copy of every row, deepest level first, as the codec reads it back. */
+  copies: TestRow[][];
+  /** `get` calls on segment objects since the fixture was built. */
+  segmentGets: Array<{ key: string; range: boolean; length: number }>;
+  segmentPuts: string[];
+  /** Interleaved `get:<key>` / `put:<key>` of segment objects. */
+  timeline: string[];
+}
+
+/**
+ * A workspace with multi-block SBSEG segments in three levels, written at
+ * schema version 1: L2 (three disjoint user segments + dedup), L1 (two + dedup)
+ * and two overlapping `l0` segments holding user and dedup rows together.
+ */
+async function buildLeveledFixture(seed: number, models: string[]): Promise<Fixture> {
+  const wasm = (await loadSyncbaseWasm()) as unknown as Parameters<typeof createWasmSegmentCodec>[0];
+  const wasmCodec = createWasmSegmentCodec(wasm, { blockSize: 512 });
+  const store = new MemoryObjectStore();
+  const rand = rng(seed);
+  const copies: TestRow[][] = [];
+  const putSeg = async (id: string, level: number, rows: TestRow[]): Promise<SegmentMeta> => {
+    const bytes = wasmCodec.buildSegment(streamSchema, rows, id, level, 1);
+    await store.put(segmentObjectKey(PREFIX, id), bytes);
+    copies.push(wasmCodec.readRows(bytes));
+    const seqs = rows.map((r) => r.row.updatedSeq);
+    return { id, level, minSeq: Math.min(...seqs), maxSeq: Math.max(...seqs), byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, ...rowKeyBounds(rows)! };
+  };
+  const leveled = async (level: number, parts: number, layer: TestRow[]): Promise<SegmentMeta[]> => {
+    const user = layer.filter((r) => !isSystemModel(r.key.model));
+    const out: SegmentMeta[] = [];
+    const size = Math.ceil(user.length / parts);
+    for (let p = 0; p < parts; p++) out.push(await putSeg(`fx-l${level}-${p}`, level, user.slice(p * size, (p + 1) * size)));
+    out.push(await putSeg(`fx-l${level}-dedup`, level, layer.filter((r) => isSystemModel(r.key.model))));
+    return out;
+  };
+  const l2 = await leveled(2, 3, randomLayer(rand, { ids: 400, pick: 0.8, seqBase: 0, models, dedupTag: "d2" }));
+  const l1 = await leveled(1, 2, randomLayer(rand, { ids: 400, pick: 0.45, seqBase: 1_000, models, dedupTag: "d1" }));
+  const l0a = await putSeg("fx-l0-a", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 2_000, models, dedupTag: "d0a" }));
+  const l0b = await putSeg("fx-l0-b", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 3_000, models, dedupTag: "d0b" }));
+  // Every segment with user rows spans many data blocks.
+  for (const seg of [...l2, ...l1, l0a, l0b]) {
+    if (!isSystemModel(seg.minKey!.model)) expect(seg.byteSize).toBeGreaterThan(8 * 512);
+  }
+
+  const levels = await writeLevelsManifest(store, PREFIX, [...l1, ...l2]);
+  const root: ManifestV2 = { formatVersion: 2, epoch: 0, flushedSeq: 4_000, l0: [l0a, l0b], levels, tombstoneWatermark: 0, schemaVersion: 1 };
+  await new ObjectManifestStore(store, PREFIX).swap(null, root);
+
+  const fixture: Fixture = { store, wasmCodec, copies, segmentGets: [], segmentPuts: [], timeline: [] };
+  const get = store.get.bind(store) as (key: string, opts?: { range?: { length?: number; suffix?: number } }) => Promise<unknown>;
+  (store as { get: unknown }).get = async (key: string, opts?: { range?: { length?: number; suffix?: number } }) => {
+    if (key.endsWith(".sbseg")) {
+      fixture.segmentGets.push({ key, range: opts?.range !== undefined, length: opts?.range?.length ?? opts?.range?.suffix ?? -1 });
+      fixture.timeline.push(`get:${key}`);
+    }
+    return get(key, opts);
+  };
+  const putObject = store.put.bind(store);
+  (store as { put: unknown }).put = async (...args: Parameters<typeof putObject>) => {
+    if (args[0].endsWith(".sbseg")) {
+      fixture.segmentPuts.push(args[0]);
+      fixture.timeline.push(`put:${args[0]}`);
+    }
+    return putObject(...args);
+  };
+  return fixture;
+}
+
+const rowKeyString = (key: RowKey) => `${key.model}\x1f${key.id}`;
+
+/** In-memory oracle: every copy of a row folded with `mergeRowStates`, deepest level first. */
+function foldCopies(copies: TestRow[][]): Map<string, TestRow> {
+  const out = new Map<string, TestRow>();
+  for (const rows of copies) {
+    for (const { key, row } of rows) {
+      const prev = out.get(rowKeyString(key));
+      out.set(rowKeyString(key), { key, row: prev ? mergeRowStates(prev.row, row) : row });
+    }
+  }
+  return out;
+}
+
+/** What the workspace holds now: all segments read whole (outside the recorded reads), folded deepest level first. */
+async function workspaceState(fx: Fixture): Promise<{ state: Map<string, TestRow>; perSegment: Map<string, TestRow[]>; segments: Awaited<ReturnType<typeof resolved>>["segments"]; root: ManifestV2 }> {
+  const mark = { gets: fx.segmentGets.length, timeline: fx.timeline.length };
+  const { root, segments } = await resolved(fx.store);
+  const perSegment = new Map<string, TestRow[]>();
+  const ordered = [...Array.from(segments.byLevel.keys()).sort((a, b) => b - a).flatMap((l) => segments.byLevel.get(l)!), ...root.l0];
+  for (const seg of ordered) {
+    const obj = await fx.store.get(segmentObjectKey(PREFIX, seg.id));
+    const rows = fx.wasmCodec.readRows(new Uint8Array(await obj!.arrayBuffer()));
+    // Every segment is sorted, without duplicate keys, and its metadata matches.
+    for (let i = 1; i < rows.length; i++) expect(cmpRowKeysBytewise(rows[i - 1]!.key, rows[i]!.key)).toBeLessThan(0);
+    expect(rows.length).toBe(seg.rowCount);
+    expect(rowKeyBounds(rows)).toEqual({ minKey: seg.minKey!, maxKey: seg.maxKey!, ...(seg.dedupMinKey ? { dedupMinKey: seg.dedupMinKey, dedupMaxKey: seg.dedupMaxKey! } : {}) });
+    perSegment.set(seg.id, rows);
+  }
+  fx.segmentGets.length = mark.gets;
+  fx.timeline.length = mark.timeline;
+  // Only referenced segment objects exist.
+  expect(fx.store.keys().filter((k) => k.includes("/segments/")).sort()).toEqual(ordered.map((s) => segmentObjectKey(PREFIX, s.id)).sort());
+  return { state: foldCopies(ordered.map((s) => perSegment.get(s.id)!)), perSegment, segments, root };
+}
+
+const sortedEntries = (state: Map<string, TestRow>) => Array.from(state.values()).sort((a, b) => cmpRowKeysBytewise(a.key, b.key));
+
+describe("RFC 0002 hardening: block-streaming compaction", () => {
+  test("a k-way merge over L0 + L1 + L2 reads segments only by range and matches an in-memory oracle", async () => {
+    const fx = await buildLeveledFixture(7, ["Issue"]);
+    const oracle = foldCopies(fx.copies);
+    // The fixture has what the merge must get right: keys in several levels, tombstones, CRDT fields, dedup rows.
+    const seenIn = new Map<string, number>();
+    for (const rows of fx.copies) for (const r of rows) seenIn.set(rowKeyString(r.key), (seenIn.get(rowKeyString(r.key)) ?? 0) + 1);
+    expect(Array.from(seenIn.values()).filter((n) => n >= 3).length).toBeGreaterThan(20);
+    expect(sortedEntries(oracle).filter((r) => isRowDeleted(r.row)).length).toBeGreaterThan(20);
+    expect(sortedEntries(oracle).filter((r) => r.row.fields.notes?.kind === "crdt" && r.row.fields.notes.value.updates.length > 1).length).toBeGreaterThan(5);
+    expect(sortedEntries(oracle).filter((r) => r.key.model === "__sb_dedup")).toHaveLength(48);
+
+    const options = { maxSegmentBytes: 6 * 1024, levelSizeMultiplier: 2, tombstoneRetentionMs: null };
+    const params = { store: fx.store, prefix: PREFIX, schema: streamSchema, codec: fx.wasmCodec, options };
+    const first = (await compactLeveledOnce({ ...params, force: true }))!;
+    expect(first.status).toBe("compacted");
+    expect(first.migration).toBe(false);
+    expect([first.sourceLevel, first.targetLevel]).toEqual([0, 1]);
+    expect(first.inputs.map((s) => s.id).sort()).toEqual(["fx-l0-a", "fx-l0-b", "fx-l1-0", "fx-l1-1"]);
+    expect(first.outputs.length).toBeGreaterThan(3);
+    // Outputs were uploaded while inputs were still being read: nothing was collected first.
+    const firstPut = fx.timeline.findIndex((e) => e.startsWith("put:"));
+    expect(firstPut).toBeGreaterThan(0);
+    expect(fx.timeline.slice(firstPut).some((e) => e.startsWith("get:"))).toBe(true);
+
+    // Let L1 spill into L2 (and further) until the levels settle.
+    let steps = 1;
+    for (; steps < 400; steps++) {
+      const step = await compactLeveledOnce(params);
+      if (!step) break;
+      expect(step.status).toBe("compacted");
+    }
+    expect(steps).toBeGreaterThan(1);
+    expect(steps).toBeLessThan(400);
+
+    // Not one whole-object segment read: trailers, footers and single data blocks only.
+    expect(fx.segmentGets.length).toBeGreaterThan(100);
+    expect(fx.segmentGets.filter((g) => !g.range)).toEqual([]);
+    // Data blocks are about 512 bytes here; the few larger reads are footers (block index and key Bloom filter).
+    const lengths = fx.segmentGets.map((g) => g.length).sort((a, b) => a - b);
+    expect(lengths[Math.floor(lengths.length * 0.8)]!).toBeLessThan(1024);
+
+    const after = await workspaceState(fx);
+    expect(after.root.l0).toEqual([]);
+    expect(after.segments.byLevel.size).toBeGreaterThanOrEqual(2);
+    expectLeveled(after.segments.byLevel, options.maxSegmentBytes);
+    expect(sortedEntries(after.state)).toEqual(sortedEntries(oracle));
+    // Nothing is stored twice within a level, and user and dedup rows never share an L1+ segment.
+    for (const seg of after.segments.levels) expect(new Set(after.perSegment.get(seg.id)!.map((r) => isSystemModel(r.key.model))).size).toBe(1);
+  });
+
+  test("the merge stays correct for keys whose UTF-16 order differs from the engine's byte order", async () => {
+    const wasm = (await loadSyncbaseWasm()) as unknown as Parameters<typeof createWasmSegmentCodec>[0];
+    const wasmCodec = createWasmSegmentCodec(wasm, { blockSize: 512 });
+    const store = new MemoryObjectStore();
+    // U+FF5E sorts after U+1F600 in UTF-16 code units and before it in UTF-8 bytes.
+    const ids = ["a", "z", "\uff5e-wide", "\u{1f600}-astral"];
+    expect([...ids].sort()).not.toEqual(ids);
+    const mk = (id: string, seq: number, title: string): TestRow => ({
+      key: { model: "Issue", id },
+      row: { fields: { title: { seq, kind: "scalar", value: title } }, deletedAt: null, recreatedSeq: 0, syncGroupsSeq: 1, syncGroups: ["team:a"], updatedSeq: seq },
+    });
+    const metas: SegmentMeta[] = [];
+    for (const [n, tag] of ["old", "new"].entries()) {
+      const rows = ids.map((id, i) => mk(id, 10 * (n + 1) + i, `${tag} ${i}`));
+      const bytes = wasmCodec.buildSegment(streamSchema, rows, `u-${tag}`, 0, 1);
+      await store.put(segmentObjectKey(PREFIX, `u-${tag}`), bytes);
+      metas.push({ id: `u-${tag}`, level: 0, minSeq: 1, maxSeq: 30, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, ...rowKeyBounds(rows)! });
+    }
+    await new ObjectManifestStore(store, PREFIX).swap(null, { formatVersion: 2, epoch: 0, flushedSeq: 30, l0: metas, levels: null, tombstoneWatermark: 0, schemaVersion: 1 });
+    const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema: streamSchema, codec: wasmCodec, force: true }))!;
+    expect(step.outputs).toHaveLength(1);
+    const obj = await store.get(segmentObjectKey(PREFIX, step.outputs[0]!.id));
+    const rows = wasmCodec.readRows(new Uint8Array(await obj!.arrayBuffer()));
+    expect(rows.map((r) => r.key.id)).toEqual(ids);
+    expect(rows.map((r) => (r.row.fields.title as { value: unknown }).value)).toEqual(["new 0", "new 1", "new 2", "new 3"]);
+  });
+});
+
+describe("RFC 0002 hardening: per-segment streaming migration", () => {
+  test("a key-preserving migration rewrites each outdated segment in place, one at a time, by range reads", async () => {
+    const fx = await buildLeveledFixture(11, ["Issue"]);
+    const migrations = [{ fromVersion: 1, toVersion: 2, steps: [{ kind: "addField" as const, model: "Issue", field: "estimate", defaultValue: 5 }] }];
+    const registry = new MigrationRegistry(migrations);
+    const oracle = foldCopies(fx.copies.map((rows) => registry.migrateRows(rows, 1, 2)));
+    const before = await workspaceState(fx);
+    const shape = (s: Awaited<ReturnType<typeof workspaceState>>) => ({
+      l0: s.root.l0.map((seg) => seg.rowCount).sort(),
+      levels: Array.from(s.segments.byLevel, ([level, segs]) => [level, segs.map((seg) => [seg.minKey, seg.maxKey, seg.rowCount])]),
+    });
+
+    const step = (await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: fx.wasmCodec, schemaVersion: 2, migrations, options: { maxSegmentBytes: 64 * 1024 } }))!;
+    expect(step.status).toBe("compacted");
+    expect(step.migration).toBe(true);
+    expect(step.inputs).toHaveLength(before.segments.all.length);
+    expect(step.prunedTombstones).toBe(0);
+
+    // Range reads only, and one input segment at a time: each segment's reads form one unbroken run.
+    expect(fx.segmentGets.filter((g) => !g.range)).toEqual([]);
+    const readOrder = fx.segmentGets.map((g) => g.key).filter((key, i, all) => key !== all[i - 1]);
+    expect(readOrder).toHaveLength(before.segments.all.length);
+    expect(new Set(readOrder).size).toBe(readOrder.length);
+    // Each segment's output is uploaded before the next segment is opened.
+    const firstGetOf = (key: string) => fx.timeline.indexOf(`get:${key}`);
+    const putsBefore = (index: number) => fx.timeline.slice(0, index).filter((e) => e.startsWith("put:")).length;
+    readOrder.forEach((key, i) => expect(putsBefore(firstGetOf(key))).toBeGreaterThanOrEqual(i));
+
+    const after = await workspaceState(fx);
+    expect(after.root.schemaVersion).toBe(2);
+    expect(after.segments.all.every((s) => s.schemaVersion === 2)).toBe(true);
+    // Same levels, same key ranges, same row counts: every segment stayed where it was.
+    // (An `l0` segment is written back as a user segment plus a dedup segment.)
+    expect(shape(after).levels).toEqual(shape(before).levels);
+    expect(after.root.l0).toHaveLength(4);
+    expect(after.root.l0.reduce((n, s) => n + s.rowCount, 0)).toBe(before.root.l0.reduce((n, s) => n + s.rowCount, 0));
+    expect(after.root.l0.every((s) => s.level === 0)).toBe(true);
+    expect(sortedEntries(after.state)).toEqual(sortedEntries(oracle));
+    const users = sortedEntries(after.state).filter((r) => !isSystemModel(r.key.model));
+    expect(users.every((r) => r.row.fields.estimate?.kind === "scalar" && r.row.fields.estimate.value === 5)).toBe(true);
+    // Done in that one step.
+    expect(await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: fx.wasmCodec, schemaVersion: 2, migrations, options: { maxSegmentBytes: 64 * 1024 } })).toBeNull();
+  });
+
+  test("a model rename goes through sorted runs and a k-way merge into the deepest level", async () => {
+    const fx = await buildLeveledFixture(23, ["Draft", "Issue"]);
+    const migrations = [{ fromVersion: 1, toVersion: 2, steps: [{ kind: "renameModel" as const, from: "Draft", to: "Ticket" }] }];
+    const registry = new MigrationRegistry(migrations);
+    const oracle = foldCopies(fx.copies.map((rows) => registry.migrateRows(rows, 1, 2)));
+    const before = await workspaceState(fx);
+    const issueRowsPerLevel = (s: Awaited<ReturnType<typeof workspaceState>>) => {
+      const count = (segs: SegmentMeta[]) => segs.reduce((n, seg) => n + s.perSegment.get(seg.id)!.filter((r) => r.key.model === "Issue").length, 0);
+      return [count(s.root.l0), count(s.segments.byLevel.get(1) ?? []), count(s.segments.byLevel.get(2) ?? [])];
+    };
+
+    const maxSegmentBytes = 4 * 1024;
+    const step = (await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: fx.wasmCodec, schemaVersion: 2, migrations, options: { maxSegmentBytes } }))!;
+    expect(step.status).toBe("compacted");
+    expect(step.migration).toBe(true);
+    expect(step.targetLevel).toBe(2);
+    // Several sorted runs were written, read back by range, and deleted again.
+    const runPuts = fx.segmentPuts.filter((k) => k.includes("/seg-run-"));
+    expect(runPuts.length).toBeGreaterThan(3);
+    expect(fx.store.keys().filter((k) => k.includes("/seg-run-"))).toEqual([]);
+    expect(fx.segmentGets.filter((g) => g.key.includes("/seg-run-")).length).toBeGreaterThan(runPuts.length * 2);
+    expect(fx.segmentGets.filter((g) => !g.range)).toEqual([]);
+
+    // `workspaceState` checks that every segment is sorted and that no unreferenced segment is left.
+    const after = await workspaceState(fx);
+    expect(after.root.schemaVersion).toBe(2);
+    expect(after.segments.all.every((s) => s.schemaVersion === 2)).toBe(true);
+    expectLeveled(after.segments.byLevel, maxSegmentBytes);
+    expect(sortedEntries(after.state)).toEqual(sortedEntries(oracle));
+    const all = Array.from(after.perSegment.values()).flat();
+    expect(all.some((r) => r.key.model === "Draft")).toBe(false);
+    // Rows that kept their key stayed in their level; every renamed row is in the deepest one, once.
+    expect(issueRowsPerLevel(after)).toEqual(issueRowsPerLevel(before));
+    const tickets = (segs: SegmentMeta[]) => segs.flatMap((seg) => after.perSegment.get(seg.id)!.filter((r) => r.key.model === "Ticket"));
+    expect(tickets([...after.root.l0, ...(after.segments.byLevel.get(1) ?? [])])).toEqual([]);
+    const deepest = tickets(after.segments.byLevel.get(2)!);
+    expect(deepest.length).toBe(sortedEntries(oracle).filter((r) => r.key.model === "Ticket").length);
+    expect(deepest.length).toBeGreaterThan(100);
+    const next = await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: fx.wasmCodec, schemaVersion: 2, migrations, options: { maxSegmentBytes: 1024 * 1024 } });
+    expect(next?.migration ?? false).toBe(false);
+  });
+
+  test("a failed migration deletes everything it uploaded", async () => {
+    const fx = await buildLeveledFixture(5, ["Draft", "Issue"]);
+    const before = fx.store.keys().sort();
+    let calls = 0;
+    const failing = defineMigration({
+      fromVersion: 1,
+      toVersion: 2,
+      up: (row, key) => {
+        if (++calls > 500) throw new Error("migration blew up");
+        return key.model === "Draft" ? { key: { model: "Ticket", id: key.id }, row } : row;
+      },
+    });
+    await expect(
+      compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: fx.wasmCodec, schemaVersion: 2, migrations: [failing], options: { maxSegmentBytes: 2 * 1024 } }),
+    ).rejects.toThrow("migration blew up");
+    expect(fx.segmentPuts.length).toBeGreaterThan(2);
+    expect(fx.store.keys().sort()).toEqual(before);
+  });
+});
+
+describe("RFC 0002 hardening: automatic tombstone watermark", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+
+  test("checkpoints stay bounded and the watermark trails flushedSeq by the retention", () => {
+    const retention = 30 * DAY;
+    const bucket = retention / 24;
+    let manifest: Pick<ManifestV2, "tombstoneWatermark" | "seqCheckpoints"> = { tombstoneWatermark: 0 };
+    const history: Array<{ seq: number; atMs: number }> = [];
+    let previous = 0;
+    // A consolidation every 20 minutes for 100 days.
+    for (let i = 1; i <= 100 * 72; i++) {
+      const atMs = 1_700_000_000_000 + i * 20 * 60 * 1000;
+      history.push({ seq: i * 10, atMs });
+      manifest = recordSeqCheckpoint(manifest, i * 10, atMs, retention);
+      expect(manifest.seqCheckpoints!.length).toBeLessThanOrEqual(MAX_SEQ_CHECKPOINTS);
+      expect(manifest.tombstoneWatermark).toBeGreaterThanOrEqual(previous);
+      previous = manifest.tombstoneWatermark;
+      // Never past what was consolidated a full retention ago, and at most two buckets behind it.
+      const oldEnough = history.filter((h) => atMs - h.atMs >= retention);
+      const lagging = history.filter((h) => atMs - h.atMs >= retention + 2 * bucket);
+      expect(manifest.tombstoneWatermark).toBeLessThanOrEqual(oldEnough[oldEnough.length - 1]?.seq ?? 0);
+      expect(manifest.tombstoneWatermark).toBeGreaterThanOrEqual(lagging[lagging.length - 1]?.seq ?? 0);
+      expect(manifest.seqCheckpoints!.every((cp) => cp.seq > manifest.tombstoneWatermark)).toBe(true);
+    }
+    expect(manifest.tombstoneWatermark).toBeGreaterThan(40_000);
+    expect(retainedTombstoneWatermark(manifest, retention, 1_700_000_000_000)).toBe(manifest.tombstoneWatermark);
+
+    // Retention 0: the watermark is flushedSeq. Disabled: nothing moves, nothing is recorded.
+    expect(recordSeqCheckpoint({ tombstoneWatermark: 3 }, 9, 1_000, 0)).toEqual({ tombstoneWatermark: 9, seqCheckpoints: [] });
+    for (const off of [null, Infinity, undefined]) {
+      expect(recordSeqCheckpoint({ tombstoneWatermark: 3 }, 9, 1_000, off)).toEqual({ tombstoneWatermark: 3, seqCheckpoints: [] });
+    }
+    // A checkpoint list survives a manifest round trip, and an explicit floor still wins in a compaction.
+    const root: ManifestV2 = { formatVersion: 2, epoch: 0, flushedSeq: 9, l0: [], levels: null, tombstoneWatermark: 3, schemaVersion: 1, seqCheckpoints: [{ seq: 9, atMs: 1_000 }] };
+    expect(parseManifestV2(serializeManifestV2(root))).toEqual(root);
+    expect(serializeManifestV2({ ...root, seqCheckpoints: [] })).not.toContain("seqCheckpoints");
+  });
+
+  test("the watermark advances after the retention; bottom-level compaction drops old tombstones only where nothing lies below", async () => {
+    const realNow = Date.now;
+    let now = 1_800_000_000_000;
+    Date.now = () => now;
+    try {
+      const store = new MemoryObjectStore();
+      // Default retention: 30 days.
+      const seq = v2Sequencer(store, bunSqlite(), { catchUpFactor: 1_000_000 });
+      const live = (id: string) => put(id, { title: `${id} v1`, votes: 1 }, ["team:a"]);
+      await seq.commitBatch(entry(uniqueTag("w"), ["doomed", "keeper", "late", "shadowed", "zebra"].map(live)));
+      await seq.flushL0ToR2();
+      const offlineSince = seq.manifest.headSeq;
+      now += 2 * DAY;
+      await seq.commitBatch(entry(uniqueTag("w"), [del("doomed"), del("shadowed")]));
+      await seq.flushL0ToR2();
+      const earlyDeletes = seq.manifest.headSeq;
+      now += 2 * DAY;
+      await seq.commitBatch(entry(uniqueTag("w"), [del("late")]));
+      await seq.flushL0ToR2();
+      const lateDelete = seq.manifest.headSeq;
+      // Nothing is old enough yet.
+      expect(seq.manifestV2!.tombstoneWatermark).toBe(0);
+      expect(seq.manifestV2!.seqCheckpoints!.map((cp) => cp.seq)).toEqual([offlineSince, earlyDeletes, lateDelete]);
+
+      // Arrange the levels by hand: the first copies of doomed/keeper/late sit in
+      // L1, those of shadowed/zebra one level further down, the tombstones in l0.
+      const [first, ...tombstones] = seq.manifestV2!.l0;
+      const firstRows = await segmentRows(store, first!);
+      const putSeg = async (id: string, level: number, ids: string[]): Promise<SegmentMeta> => {
+        const rows = firstRows.filter((r) => ids.includes(r.key.id));
+        const bytes = codec.buildSegment(schema, rows, id, level, 1);
+        await store.put(segmentObjectKey(PREFIX, id), bytes);
+        return { id, level, minSeq: 1, maxSeq: offlineSince, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: ["team:a"], schemaVersion: 1, ...rowKeyBounds(rows)! };
+      };
+      const l1 = await putSeg("seg-l1-first", 1, ["doomed", "keeper", "late"]);
+      const l2 = await putSeg("seg-l2-first", 2, ["shadowed", "zebra"]);
+      const manifests = new ObjectManifestStore(store, PREFIX);
+      const cur = (await manifests.load())!;
+      await manifests.swap(cur.etag, { ...cur.manifest, l0: tombstones, levels: await writeLevelsManifest(store, PREFIX, [l1, l2]) });
+      await store.delete(segmentObjectKey(PREFIX, first!.id));
+      await seq.refreshManifest();
+
+      // 30 days after the early deletes were consolidated, the next consolidation moves the watermark over them.
+      now += 28 * DAY + 60_000;
+      await seq.commitBatch(entry(uniqueTag("w"), [live("fresh")]));
+      await seq.flushL0ToR2();
+      expect(seq.manifestV2!.tombstoneWatermark).toBe(earlyDeletes);
+      expect(seq.manifestV2!.seqCheckpoints!.map((cp) => cp.seq)).toEqual([lateDelete, seq.manifest.headSeq]);
+
+      const userRows = async () => {
+        const { root, segments } = await resolved(store);
+        const rows = new Map<string, Array<{ level: number; deleted: boolean }>>();
+        for (const seg of segments.all) {
+          for (const r of await segmentRows(store, seg)) {
+            if (isSystemModel(r.key.model)) continue;
+            rows.set(r.key.id, [...(rows.get(r.key.id) ?? []), { level: seg.level, deleted: isRowDeleted(r.row) }]);
+          }
+        }
+        return { root, rows };
+      };
+
+      const [toL1] = await seq.compactLeveled({ force: true, l0FanIn: 100 });
+      expect(toL1!.status).toBe("compacted");
+      expect([toL1!.sourceLevel, toL1!.targetLevel]).toEqual([0, 1]);
+      // "doomed": deleted long ago and no deeper segment covers its key: gone, tombstone and old copy.
+      expect(toL1!.prunedTombstones).toBe(1);
+      let state = await userRows();
+      expect(state.rows.has("doomed")).toBe(false);
+      // "shadowed": just as old, but L2 still holds a copy under it: the tombstone stays.
+      expect(state.rows.get("shadowed")).toEqual([{ level: 1, deleted: true }, { level: 2, deleted: false }]);
+      // "late": at the bottom for its key, but deleted after the watermark: stays.
+      expect(state.rows.get("late")).toEqual([{ level: 1, deleted: true }]);
+      expect(state.root.tombstoneWatermark).toBe(earlyDeletes);
+      expect(await bootstrapTitles(store)).toEqual([["fresh", "fresh v1"], ["keeper", "keeper v1"], ["zebra", "zebra v1"]]);
+
+      // A client offline since before the deletes still gets every one of them from the delta packs.
+      const delta = await seq.readDelta(offlineSince, ["team:a"]);
+      expect(delta.rebootstrapRequired).toBe(false);
+      expect(delta.events.filter((e) => e.op.op === "delete").map((e) => e.op.id).sort()).toEqual(["doomed", "late", "shadowed"]);
+      expect(delta.events.some((e) => e.op.op === "put" && e.op.id === "fresh")).toBe(true);
+      const cold = await v2Sequencer(store, undefined, { catchUpFactor: 1_000_000 }).readDelta(offlineSince, ["team:a"]);
+      expect(cold.events.filter((e) => e.op.op === "delete").map((e) => e.op.id).sort()).toEqual(["doomed", "late", "shadowed"]);
+
+      // Two more days: the late delete ages out as well, and the next compaction drops it.
+      now += 2 * DAY;
+      await seq.commitBatch(entry(uniqueTag("w"), [live("fresher")]));
+      await seq.flushL0ToR2();
+      expect(seq.manifestV2!.tombstoneWatermark).toBe(lateDelete);
+      const [again] = await seq.compactLeveled({ force: true, l0FanIn: 100 });
+      expect(again!.prunedTombstones).toBe(1);
+      state = await userRows();
+      expect(state.rows.has("late")).toBe(false);
+      expect(state.rows.get("shadowed")).toEqual([{ level: 1, deleted: true }, { level: 2, deleted: false }]);
+      expect(state.root.seqCheckpoints!.length).toBeLessThanOrEqual(MAX_SEQ_CHECKPOINTS);
+
+      // A compaction run outside the sequencer derives the same watermark from the checkpoints
+      // and its own clock; a disabled retention leaves it alone.
+      const outside = new MemoryObjectStore();
+      const other = v2Sequencer(outside, bunSqlite(), { tombstoneRetentionMs: null });
+      await other.commitBatch(entry(uniqueTag("w"), [live("a"), live("x"), live("zz")]));
+      await other.commitBatch(entry(uniqueTag("w"), [del("x")]));
+      await other.flushL0ToR2();
+      expect(other.manifestV2!.seqCheckpoints).toBeUndefined();
+      const m = new ObjectManifestStore(outside, PREFIX);
+      const loaded = (await m.load())!;
+      await m.swap(loaded.etag, { ...loaded.manifest, seqCheckpoints: [{ seq: loaded.manifest.flushedSeq, atMs: now }] });
+      const common = { store: outside, prefix: PREFIX, schema, codec, force: true };
+      const kept = (await compactLeveledOnce({ ...common, options: { nowMs: now + 29 * DAY } }))!;
+      expect(kept.prunedTombstones).toBe(0);
+      expect(kept.manifest.seqCheckpoints).toHaveLength(1);
+      await other.refreshManifest();
+      await other.commitBatch(entry(uniqueTag("w"), [live("y")]));
+      await other.flushL0ToR2();
+      const off = (await compactLeveledOnce({ ...common, options: { nowMs: now + 31 * DAY, tombstoneRetentionMs: null } }))!;
+      expect(off.prunedTombstones).toBe(0);
+      await other.refreshManifest();
+      // Like "y": inside the key range of the L1 segment holding the tombstone, so the merge reads it.
+      await other.commitBatch(entry(uniqueTag("w"), [live("xx")]));
+      await other.flushL0ToR2();
+      const dropped = (await compactLeveledOnce({ ...common, options: { nowMs: now + 31 * DAY } }))!;
+      expect(dropped.prunedTombstones).toBe(1);
+      expect(dropped.manifest.tombstoneWatermark).toBe(loaded.manifest.flushedSeq);
+      expect(dropped.manifest.seqCheckpoints).toBeUndefined();
+    } finally {
+      Date.now = realNow;
+    }
   });
 });

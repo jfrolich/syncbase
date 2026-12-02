@@ -48,11 +48,13 @@ import {
 } from "./leveled-compaction.ts";
 import {
   DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT,
+  DEFAULT_TOMBSTONE_RETENTION_MS,
   type ManifestV2,
   MemoryLevelsManifestCache,
   ObjectManifestStore,
   capSyncGroups,
   emptyManifestV2,
+  recordSeqCheckpoint,
   resolveAllSegments,
   sortLevelSegments,
   toManifestV2,
@@ -153,6 +155,17 @@ export interface WorkspaceSequencerOptions {
    * or more `l0` segments. `true` uses the default options.
    */
   autoCompaction?: LeveledCompactionOptions | boolean;
+  /**
+   * How long delete markers stay in segments (default 30 days). Every
+   * consolidation records a `{ seq, atMs }` checkpoint in the manifest and
+   * raises `tombstoneWatermark` to the newest checkpoint older than this;
+   * bottom-level compaction then drops the tombstones at or below it. `0`
+   * drops them as soon as they reach the bottom level; `null` or `Infinity`
+   * never advances the watermark. Delta packs keep every delete event, so
+   * catch-up is unaffected; a client that merges a bootstrap into rows it
+   * kept for longer than this can keep a row deleted in the meantime.
+   */
+  tombstoneRetentionMs?: number | null;
   /** Cap of a segment's `syncGroups` list (default 64); above it the list is omitted. */
   maxSyncGroupsPerSegment?: number;
   segmentCodec?: SegmentCodec;
@@ -264,6 +277,7 @@ export class WorkspaceSequencer {
   private readonly _catchUpFactor: number;
   private readonly _flushThresholdBytes: number;
   private readonly _autoCompaction: LeveledCompactionOptions | null;
+  private readonly _tombstoneRetentionMs: number | null;
   private readonly _maxSyncGroupsPerSegment: number;
   /** Root last read from or written to `manifest.json`, and its etag (`null`: not created yet). */
   private _root: ManifestV2 | null = null;
@@ -382,6 +396,8 @@ export class WorkspaceSequencer {
       : null;
     this._maxSyncGroupsPerSegment =
       options.maxSyncGroupsPerSegment ?? DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT;
+    this._tombstoneRetentionMs =
+      options.tombstoneRetentionMs === undefined ? DEFAULT_TOMBSTONE_RETENTION_MS : options.tombstoneRetentionMs;
     this._explicitCodec = options.segmentCodec !== undefined;
     this._explicitEngine = options.engine !== undefined || options.wasm !== undefined;
     this._commands = [...(options.commands ?? [])];
@@ -879,7 +895,12 @@ export class WorkspaceSequencer {
       prefix: this.r2Prefix(),
       schema: this.schema,
       codec: this._codec,
-      options: { maxSyncGroupsPerSegment: this._maxSyncGroupsPerSegment, ...this._autoCompaction, ...rest },
+      options: {
+        maxSyncGroupsPerSegment: this._maxSyncGroupsPerSegment,
+        tombstoneRetentionMs: this._tombstoneRetentionMs,
+        ...this._autoCompaction,
+        ...rest,
+      },
       force,
       schemaVersion: this.schemaVersion,
       migrations: this.migrations,
@@ -1631,6 +1652,13 @@ export class WorkspaceSequencer {
                 flushedSeq: Math.max(current.flushedSeq, flushUpToSeq),
                 l0: [...current.l0, meta],
                 schemaVersion: Math.max(current.schemaVersion, this.schemaVersion),
+                // `startMs` is before the snapshot: nothing in it was deleted later.
+                ...recordSeqCheckpoint(
+                  current,
+                  Math.max(current.flushedSeq, flushUpToSeq),
+                  startMs,
+                  this._tombstoneRetentionMs,
+                ),
               },
         ),
       );

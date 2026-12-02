@@ -86,6 +86,7 @@ interface Manifest {
   levels: string | null;      // key of immutable manifests/<id>.json listing all L1+ segments
   tombstoneWatermark: number; // delete markers <= this may be dropped at bottom level
   schemaVersion: number;
+  seqCheckpoints?: Array<{ seq: number; atMs: number }>; // <= 32 past `flushedSeq` values, for tombstone retention
 }
 ```
 
@@ -194,6 +195,9 @@ On **Cloudflare Durable Objects**, none of steps 1–3 run on normal wakes becau
   - Compaction uploads the new segments and a new immutable `manifests/<id>.json` (replacing only the consumed segment entries), then CAS-swaps `manifest.json` (`levels` pointer + removing consumed `l0` ids).
   - `SegmentMeta` includes `minKey` and `maxKey` (already present in Rust `syncbase-core`). Each entry's `syncGroups` list is capped so a workspace with thousands of groups never bloats manifests (above the cap, the list is omitted and the segment is simply not skipped at bootstrap).
   - **Tombstones:** delete markers `<= tombstoneWatermark` are pruned only when a merge writes into the **bottom-most level** covering that key range (matching Rust `syncbase-core`'s existing guard against partial-merge resurrection).
+  - **Tombstone retention:** each consolidation records `{ seq: flushedSeq, atMs }` in `manifest.seqCheckpoints` (at most one per `tombstoneRetentionMs / 24`, capped at 32 entries) and raises `tombstoneWatermark` to the newest checkpoint older than `tombstoneRetentionMs` (default 30 days; `0` follows `flushedSeq`, `null` never advances). A compaction derives the same watermark from the checkpoints and its own clock. Packs keep every delete event forever, so delta catch-up is unaffected by pruning.
+  - **Memory:** a compaction step is a streaming k-way merge (min-heap over one cursor per overlapping upper segment and one per chain of disjoint lower segments). A cursor holds one data block, fetched by range read, and merged rows go straight into the output segment being built: `O(k blocks + 1 output segment)`.
+  - **Schema migrations:** outdated segments are rewritten one at a time, block by block, into the level they are already in, and swapped in with one manifest CAS. Rows whose `(model, id)` the migration changes are set aside in sorted run segments (each at most one segment in memory) and k-way merged into the deepest level afterwards; no tombstone is pruned during a migration.
 - **Pack merging & garbage collection:**
   - Packs are kept forever. If a cap-forced consolidation writes a small pack, a background job may merge runs of small adjacent packs into larger ones (writing the merged pack before deleting its inputs). Because packs are not in `manifest.json`, pack merging needs **no manifest swap** and overlapping packs during merging are harmless (readers skip already-seen `seq`s).
   - Superseded segments and old `manifests/` files are deleted after the manifest swap succeeds; readers that hit a `404` reload `manifest.json` once and retry.
@@ -447,4 +451,4 @@ Conclusions:
 1. **Default thresholds:** consolidation size target (~256 KB), `l0` compaction trigger (`k = 8`), max segment size (~16 MB), lease TTL/renewal (30 s / 10 s), and catch-up-vs-bootstrap byte factor (1.0) all need tuning against real workloads.
 2. **Pack `list` latency on R2:** deep catch-up uses one `list` call on `packs/`. Not measured on R2 yet; if slow, the manifest can optionally carry the last 1–2 pack keys as a fast path for recently offline clients.
 3. **Package boundary:** introduce `@syncbase/runtime` now, or extract inside `@syncbase/cf` first and split once Phase 4 lands.
-4. **Tombstone watermark policy:** today nothing advances `tombstoneWatermark` (stays at 0). Define when it advances (e.g. `flushedSeq` older than 30 days) once bottom-level pruning is wired up.
+4. ~~**Tombstone watermark policy**~~ Resolved: retention-based checkpoints in the manifest (`tombstoneRetentionMs`, default 30 days), see §"Automatic leveled compaction".
