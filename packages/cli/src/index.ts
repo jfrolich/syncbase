@@ -9,6 +9,7 @@
  * - `syncbase token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]` — mint HS256 JWT
  * - `syncbase serve --schema <models.ts|schema.ts|lock.json> (--jwt-secret <s> | --dev-auth) [--mode cluster|standalone] ...`
  *   — run a cluster replica (or a standalone server); `syncbase serve --help` lists every flag
+ * - `syncbase diagnose --s3-bucket <name> --s3-endpoint <url> ...` — check that an object store honors conditional writes and range reads
  */
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -33,7 +34,7 @@ import {
   writeLockfile,
 } from "@syncbase/schema";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { SERVE_USAGE, ServeUsageError, startSyncbaseServe } from "./serve.ts";
+import { DIAGNOSE_USAGE, SERVE_USAGE, ServeStartupError, ServeUsageError, runDiagnose, startSyncbaseServe } from "./serve.ts";
 import { loadSchemaIRFromInput, parseFlags } from "./shared.ts";
 
 export * from "./serve.ts";
@@ -54,6 +55,8 @@ export async function runCli(argv: string[]): Promise<number> {
         "  token --secret <s> --user <u> --workspace <w> --groups <g1,g2> [--ttl 3600]",
         "  serve --schema <path> (--jwt-secret <s> | --dev-auth) [--mode cluster|standalone]",
         "                                                        Run a server; `serve --help` lists every flag",
+        "  diagnose (--s3-bucket <name> --s3-endpoint <url> ... | --object-dir <dir>)",
+        "                                                        Check the object store's conditional writes and range reads",
       ].join("\n"),
     );
     return 0;
@@ -379,6 +382,10 @@ export async function runCli(argv: string[]): Promise<number> {
       // Fail-stop: a supervisor (systemd, Docker, Kubernetes) restarts the process under a new node id.
       handle = await startSyncbaseServe(rest, { onLeaseLost: () => exit(3) });
     } catch (err) {
+      if (err instanceof ServeStartupError) {
+        console.error(`syncbase serve: ${err.message}`);
+        return 1;
+      }
       if (!(err instanceof ServeUsageError)) throw err;
       console.error(`syncbase serve: ${err.message}\n\n${SERVE_USAGE}`);
       return 1;
@@ -406,6 +413,14 @@ export async function runCli(argv: string[]): Promise<number> {
       process.off("SIGTERM", onTerm);
       process.off("SIGINT", onInt);
     }
+  }
+
+  if (cmd === "diagnose") {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      console.log(DIAGNOSE_USAGE);
+      return 0;
+    }
+    return runDiagnose(rest);
   }
 
   console.error(`Unknown command: ${cmd}`);

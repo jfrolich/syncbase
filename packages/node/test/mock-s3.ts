@@ -2,6 +2,15 @@
 
 import { MemoryObjectStore } from "@syncbase/cf";
 
+export interface MockS3Quirks {
+  /** A PUT with `If-None-Match: *` overwrites an existing object. */
+  ignoreIfNoneMatch?: boolean;
+  /** A PUT with `If-Match` succeeds whatever the stored etag. */
+  ignoreIfMatch?: boolean;
+  /** A GET with `Range` answers 200 with the whole object. */
+  ignoreRange?: boolean;
+}
+
 const xmlEscape = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -11,8 +20,13 @@ const xmlEscape = (s: string) =>
  * (304), `Content-Range` on range reads, and ListObjectsV2 with `prefix`,
  * `start-after` and `max-keys`. Every request is recorded in `requests`, and
  * one without an AWS SigV4 `Authorization` header is refused.
+ *
+ * `quirks` (mutable on the returned handle) turn it into a store that accepts
+ * a conditional or range header and ignores it, as some S3-compatible
+ * services do.
  */
-export function startMockS3(bucket: string) {
+export function startMockS3(bucket: string, initialQuirks: MockS3Quirks = {}) {
+  const quirks: MockS3Quirks = { ...initialQuirks };
   const mem = new MemoryObjectStore();
   const requests: Array<{ method: string; path: string; headers: Record<string, string> }> = [];
   const failNext: number[] = [];
@@ -55,8 +69,8 @@ export function startMockS3(bucket: string) {
 
       if (req.method === "PUT") {
         const body = new Uint8Array(await req.arrayBuffer());
-        const ifNoneMatch = headers["if-none-match"];
-        const ifMatch = headers["if-match"];
+        const ifNoneMatch = quirks.ignoreIfNoneMatch ? undefined : headers["if-none-match"];
+        const ifMatch = quirks.ignoreIfMatch ? undefined : headers["if-match"];
         const res = await mem.put(
           key,
           body,
@@ -96,7 +110,7 @@ export function startMockS3(bucket: string) {
         if (headers["if-none-match"]?.replace(/"/g, "") === head.etag) {
           return new Response(null, { status: 304, headers: { etag: quoted(head.etag) } });
         }
-        const range = headers["range"];
+        const range = quirks.ignoreRange ? undefined : headers["range"];
         let opts: { offset?: number; length?: number; suffix?: number } | undefined;
         const suffix = /^bytes=-(\d+)$/.exec(range ?? "");
         const span = /^bytes=(\d+)-(\d*)$/.exec(range ?? "");
@@ -117,7 +131,7 @@ export function startMockS3(bucket: string) {
       return new Response("MethodNotAllowed", { status: 405 });
     },
   });
-  return { server, mem, requests, failNext };
+  return { server, mem, requests, failNext, quirks };
 }
 
 export type MockS3 = ReturnType<typeof startMockS3>;

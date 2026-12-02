@@ -11,7 +11,10 @@ import {
   type AuthenticatedUser,
   type KeyPrefixMode,
   type NodeLeaseLostReason,
+  ObjectStoreCapabilityError,
+  type ObjectStoreLike,
   createJwtAuthenticator,
+  probeObjectStoreCapabilities,
 } from "@syncbase/cf";
 import { type CommandDefinition, MigrationRegistry, type ModelClass, type SchemaDescriptor } from "@syncbase/client";
 import {
@@ -45,6 +48,8 @@ export const SERVE_USAGE = [
   "  --s3-prefix <prefix>        key prefix inside the bucket     [S3_PREFIX]",
   "  --object-dir <dir>          without a bucket: a directory, default <data-dir>/objects",
   "                              (replicas on one machine share it)",
+  "  --skip-store-probe          do not check at startup that the bucket honors",
+  "                              If-None-Match: *, If-Match and Range (`syncbase diagnose` runs the check alone)",
   "",
   "Authentication (one is required):",
   "  --jwt-secret <secret>       HS256 tokens from `syncbase token` [SYNCBASE_JWT_SECRET]",
@@ -73,6 +78,14 @@ export class ServeUsageError extends Error {
   }
 }
 
+/** The server cannot start for a reason other than its flags: the CLI prints the message and exits 1. */
+export class ServeStartupError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "ServeStartupError";
+  }
+}
+
 export type ServeMode = "cluster" | "standalone";
 
 export interface ServeS3Config {
@@ -96,6 +109,8 @@ export interface ServeConfig {
   /** `undefined`: objects live in `objectDir`. */
   s3?: ServeS3Config;
   objectDir: string;
+  /** `--skip-store-probe`: start without checking the bucket's conditional writes and range reads. */
+  skipStoreProbe: boolean;
   jwtSecret?: string;
   devAuth: boolean;
   clusterPeers: string[];
@@ -133,14 +148,70 @@ const VALUE_FLAGS = new Set([
   "workspace",
 ]);
 
+const BOOLEAN_FLAGS = new Set(["dev-auth", "skip-store-probe"]);
+
 type Env = Record<string, string | undefined>;
+
+function parseS3Config(flags: Record<string, string>, env: Env): ServeS3Config | undefined {
+  const get = (flag: string, envName: string): string | undefined => flags[flag] || env[envName] || undefined;
+  const bucket = get("s3-bucket", "S3_BUCKET");
+  if (!bucket) return undefined;
+  if (flags["object-dir"]) throw new ServeUsageError("--object-dir and an S3 bucket exclude each other");
+  const endpoint = get("s3-endpoint", "S3_ENDPOINT");
+  const accessKeyId = get("s3-access-key", "AWS_ACCESS_KEY_ID");
+  const secretAccessKey = get("s3-secret-key", "AWS_SECRET_ACCESS_KEY");
+  if (!endpoint) throw new ServeUsageError("an S3 bucket needs --s3-endpoint (or S3_ENDPOINT)");
+  if (!accessKeyId || !secretAccessKey) {
+    throw new ServeUsageError(
+      "an S3 bucket needs --s3-access-key and --s3-secret-key (or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)",
+    );
+  }
+  const keyPrefix = get("s3-prefix", "S3_PREFIX");
+  return {
+    bucket,
+    endpoint,
+    region: get("s3-region", "AWS_REGION") ?? "auto",
+    accessKeyId,
+    secretAccessKey,
+    ...(keyPrefix ? { keyPrefix } : {}),
+  };
+}
+
+function s3Store(s3: ServeS3Config): S3ObjectStore {
+  return new S3ObjectStore({
+    endpoint: s3.endpoint,
+    bucket: s3.bucket,
+    region: s3.region,
+    accessKeyId: s3.accessKeyId,
+    secretAccessKey: s3.secretAccessKey,
+    ...(s3.keyPrefix ? { keyPrefix: s3.keyPrefix } : {}),
+  });
+}
+
+const s3Label = (s3: ServeS3Config) => `s3://${s3.bucket}${s3.keyPrefix ? `/${s3.keyPrefix}` : ""}`;
+
+/** What an operator has to know when the store fails the startup check. */
+function describeProbeFailure(label: string, err: unknown): string {
+  if (err instanceof ObjectStoreCapabilityError) {
+    return (
+      `${label} cannot be used: ${err.message}. ` +
+      "Syncbase keeps one owner per workspace with conditional writes (If-None-Match: *, If-Match) and reads segments " +
+      "with Range requests; a store that ignores them loses acknowledged writes without an error. " +
+      "Use a store that implements them (AWS S3, Cloudflare R2, Tigris, RustFS, MinIO)."
+    );
+  }
+  return (
+    `the capability check of ${label} could not run: ${err instanceof Error ? err.message : String(err)}. ` +
+    "Check the endpoint, the bucket name, the credentials and that they may put, get and delete objects."
+  );
+}
 
 /** Flags win over environment variables; an empty value counts as unset. */
 export function parseServeConfig(argv: readonly string[], env: Env = process.env): ServeConfig {
   const flags = parseFlags([...argv]);
   for (const [name, value] of Object.entries(flags)) {
-    if (name === "dev-auth") {
-      if (value !== "true") throw new ServeUsageError("--dev-auth takes no value");
+    if (BOOLEAN_FLAGS.has(name)) {
+      if (value !== "true") throw new ServeUsageError(`--${name} takes no value`);
       continue;
     }
     if (!VALUE_FLAGS.has(name)) throw new ServeUsageError(`unknown flag --${name}`);
@@ -180,29 +251,7 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
   if (jwtSecret && devAuth) throw new ServeUsageError("--dev-auth and a JWT secret exclude each other");
 
   const dataDir = path.resolve(get("data-dir", "SYNCBASE_DATA_DIR") ?? ".syncbase-data");
-  const bucket = get("s3-bucket", "S3_BUCKET");
-  let s3: ServeS3Config | undefined;
-  if (bucket) {
-    if (flags["object-dir"]) throw new ServeUsageError("--object-dir and an S3 bucket exclude each other");
-    const endpoint = get("s3-endpoint", "S3_ENDPOINT");
-    const accessKeyId = get("s3-access-key", "AWS_ACCESS_KEY_ID");
-    const secretAccessKey = get("s3-secret-key", "AWS_SECRET_ACCESS_KEY");
-    if (!endpoint) throw new ServeUsageError("an S3 bucket needs --s3-endpoint (or S3_ENDPOINT)");
-    if (!accessKeyId || !secretAccessKey) {
-      throw new ServeUsageError(
-        "an S3 bucket needs --s3-access-key and --s3-secret-key (or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)",
-      );
-    }
-    const keyPrefix = get("s3-prefix", "S3_PREFIX");
-    s3 = {
-      bucket,
-      endpoint,
-      region: get("s3-region", "AWS_REGION") ?? "auto",
-      accessKeyId,
-      secretAccessKey,
-      ...(keyPrefix ? { keyPrefix } : {}),
-    };
-  }
+  const s3 = parseS3Config(flags, env);
 
   const advertise = get("advertise", "SYNCBASE_ADVERTISE_URL");
   if (advertise !== undefined && !/^https?:\/\//.test(advertise)) {
@@ -223,6 +272,7 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
     walMode,
     ...(s3 ? { s3 } : {}),
     objectDir: path.resolve(get("object-dir") ?? path.join(dataDir, "objects")),
+    skipStoreProbe: flags["skip-store-probe"] === "true",
     ...(jwtSecret ? { jwtSecret } : {}),
     devAuth,
     clusterPeers: (get("cluster-peers", "SYNCBASE_CLUSTER_PEERS") ?? "")
@@ -310,7 +360,11 @@ export function createDevAuthenticator(): (req: Request) => AuthenticatedUser | 
   };
 }
 
+const UNSPECIFIED_HOSTS = new Set(["0.0.0.0", "::", "[::]"]);
+
 export interface StartServeOptions {
+  /** The startup check of an S3 store (default `probeObjectStoreCapabilities`). */
+  probeStore?: (store: ObjectStoreLike) => Promise<unknown>;
   /** Environment for the flag fallbacks (default `process.env`). */
   env?: Env;
   /**
@@ -368,20 +422,34 @@ export async function startSyncbaseServe(
     ...(loaded.commands ? { commands: loaded.commands } : {}),
   };
 
-  const store: S3ObjectStore | FileSystemObjectStore =
-    config.s3
-      ? new S3ObjectStore({
-          endpoint: config.s3.endpoint,
-          bucket: config.s3.bucket,
-          region: config.s3.region,
-          accessKeyId: config.s3.accessKeyId,
-          secretAccessKey: config.s3.secretAccessKey,
-          ...(config.s3.keyPrefix ? { keyPrefix: config.s3.keyPrefix } : {}),
-        })
-      : new FileSystemObjectStore(config.objectDir);
-  const storeLabel = config.s3
-    ? `s3://${config.s3.bucket}${config.s3.keyPrefix ? `/${config.s3.keyPrefix}` : ""}`
-    : config.objectDir;
+  const store: S3ObjectStore | FileSystemObjectStore = config.s3
+    ? s3Store(config.s3)
+    : new FileSystemObjectStore(config.objectDir);
+  const storeLabel = config.s3 ? s3Label(config.s3) : config.objectDir;
+
+  // Before a port is bound or a lease written: a bucket that ignores request conditions must never be served from.
+  if (config.s3 && !config.skipStoreProbe) {
+    try {
+      await (opts.probeStore ?? probeObjectStoreCapabilities)(store);
+    } catch (err) {
+      throw new ServeStartupError(
+        `${describeProbeFailure(storeLabel, err)} (--skip-store-probe starts without this check)`,
+        { cause: err },
+      );
+    }
+  }
+
+  if (
+    config.mode === "cluster" &&
+    config.advertiseUrl === undefined &&
+    UNSPECIFIED_HOSTS.has(config.hostname)
+  ) {
+    logError(
+      `syncbase serve: warning: listening on ${config.hostname} without --advertise, so this replica tells the others ` +
+        `to reach it at http://${config.hostname}:<port>, which only works when every replica runs on this machine. ` +
+        "A multi-host deployment must pass --advertise <reachable-url> (or SYNCBASE_ADVERTISE_URL).",
+    );
+  }
 
   const jwt = config.jwtSecret
     ? createJwtAuthenticator<undefined>({ getSecret: () => config.jwtSecret! })
@@ -458,4 +526,54 @@ export async function startSyncbaseServe(
     cluster,
     stop: (stopOpts = {}) => cluster.stop({ release: stopOpts.release ?? true }),
   };
+}
+
+export const DIAGNOSE_USAGE = [
+  "Usage: syncbase diagnose (--s3-bucket <name> --s3-endpoint <url> ... | --object-dir <dir>)",
+  "",
+  "Checks that the object store honors If-None-Match: *, If-Match and Range, the",
+  "requests `syncbase serve` depends on. Writes and deletes one small object under probe/.",
+  "Takes the --s3-* flags and environment variables of `syncbase serve`. Exits 0 when the store passes.",
+].join("\n");
+
+const DIAGNOSE_FLAGS = new Set(["s3-bucket", "s3-endpoint", "s3-region", "s3-access-key", "s3-secret-key", "s3-prefix", "object-dir"]);
+
+/** `syncbase diagnose`: run the startup check of `syncbase serve` on its own. Returns the exit code. */
+export async function runDiagnose(
+  argv: readonly string[],
+  opts: { env?: Env; log?: (line: string) => void; logError?: (line: string) => void } = {},
+): Promise<number> {
+  const log = opts.log ?? ((line: string) => console.log(line));
+  const logError = opts.logError ?? ((line: string) => console.error(line));
+  let store: ObjectStoreLike;
+  let label: string;
+  try {
+    const flags = parseFlags([...argv]);
+    for (const [name, value] of Object.entries(flags)) {
+      if (!DIAGNOSE_FLAGS.has(name)) throw new ServeUsageError(`unknown flag --${name}`);
+      if (value === "true") throw new ServeUsageError(`--${name} needs a value`);
+    }
+    const s3 = parseS3Config(flags, opts.env ?? process.env);
+    if (s3) {
+      store = s3Store(s3);
+      label = s3Label(s3);
+    } else if (flags["object-dir"]) {
+      label = path.resolve(flags["object-dir"]);
+      store = new FileSystemObjectStore(label);
+    } else {
+      throw new ServeUsageError("no object store: pass --s3-bucket (or S3_BUCKET), or --object-dir");
+    }
+  } catch (err) {
+    if (!(err instanceof ServeUsageError)) throw err;
+    logError(`syncbase diagnose: ${err.message}\n\n${DIAGNOSE_USAGE}`);
+    return 1;
+  }
+  try {
+    const result = await probeObjectStoreCapabilities(store);
+    log(`syncbase diagnose: ok: ${label} honors If-None-Match: *, If-Match and Range (${result.durationMs} ms)`);
+    return 0;
+  } catch (err) {
+    logError(`syncbase diagnose: error: ${describeProbeFailure(label, err)}`);
+    return 1;
+  }
 }

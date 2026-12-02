@@ -135,6 +135,106 @@ export async function withObjectStoreRetry<T>(
   }
 }
 
+export type ObjectStoreCapability = "conditional-create" | "conditional-update" | "range-read";
+
+/**
+ * A store failed `probeObjectStoreCapabilities`: it does not honor a request
+ * condition the single-owner protocol is built on. Running on such a store
+ * loses data without any error (two owners, overwritten manifests).
+ */
+export class ObjectStoreCapabilityError extends Error {
+  readonly capability: ObjectStoreCapability;
+  constructor(capability: ObjectStoreCapability, detail: string) {
+    super(`object store failed the ${capability} check: ${detail}`);
+    this.name = "ObjectStoreCapabilityError";
+    this.capability = capability;
+  }
+}
+
+export interface ObjectStoreProbeResult {
+  /** The key the probe wrote and deleted. */
+  key: string;
+  /** The capabilities verified, in the order they were checked. */
+  checked: ObjectStoreCapability[];
+  durationMs: number;
+}
+
+/**
+ * Check that a store honors `If-None-Match: *`, `If-Match` and `Range` by
+ * writing one small object under `<prefix>capability-check-<uuid>` and
+ * deleting it again. Some S3-compatible stores accept these headers and
+ * ignore them; this is the only way to find out before data is at stake.
+ * Throws `ObjectStoreCapabilityError` naming the first capability that fails.
+ */
+export async function probeObjectStoreCapabilities(
+  store: ObjectStoreLike,
+  options: { prefix?: string } = {},
+): Promise<ObjectStoreProbeResult> {
+  const started = Date.now();
+  const key = `${options.prefix ?? "probe/"}capability-check-${crypto.randomUUID()}`;
+  const first = new Uint8Array(32).map((_, i) => 255 - i);
+  const second = new Uint8Array(64).map((_, i) => (i * 7 + 3) & 0xff);
+  let failed = false;
+  try {
+    const created = await store.put(key, first, { onlyIf: { absent: true } });
+    if (created === "conflict") {
+      throw new ObjectStoreCapabilityError(
+        "conditional-create",
+        `a create with If-None-Match: * on the new key ${key} was refused`,
+      );
+    }
+    const duplicate = await store.put(key, first, { onlyIf: { absent: true } });
+    if (duplicate !== "conflict") {
+      throw new ObjectStoreCapabilityError(
+        "conditional-create",
+        "a second create with If-None-Match: * overwrote an existing object (the store ignores If-None-Match: *)",
+      );
+    }
+
+    const updated = await store.put(key, second, { onlyIf: { etag: created.etag } });
+    if (updated === "conflict") {
+      throw new ObjectStoreCapabilityError(
+        "conditional-update",
+        "an update with If-Match set to the current etag was refused",
+      );
+    }
+    const staleEtag = created.etag !== updated.etag ? created.etag : `${created.etag}-stale`;
+    const stale = await store.put(key, first, { onlyIf: { etag: staleEtag } });
+    if (stale !== "conflict") {
+      throw new ObjectStoreCapabilityError(
+        "conditional-update",
+        "an update with If-Match set to a stale etag overwrote the object (the store ignores If-Match)",
+      );
+    }
+
+    const part = await store.get(key, { range: { offset: 8, length: 16 } });
+    if (!part || part === "not-modified") {
+      throw new ObjectStoreCapabilityError("range-read", "a range read of the object just written returned nothing");
+    }
+    const got = new Uint8Array(await part.arrayBuffer());
+    const want = second.subarray(8, 24);
+    if (got.length !== want.length || got.some((b, i) => b !== want[i])) {
+      throw new ObjectStoreCapabilityError(
+        "range-read",
+        got.length === second.length
+          ? "a read of bytes 8-23 returned the whole object (the store ignores Range)"
+          : `a read of bytes 8-23 returned ${got.length} bytes that are not that range`,
+      );
+    }
+    return { key, checked: ["conditional-create", "conditional-update", "range-read"], durationMs: Date.now() - started };
+  } catch (err) {
+    failed = true;
+    throw err;
+  } finally {
+    try {
+      await store.delete(key);
+    } catch (err) {
+      // A failed check is the error to report; a failed delete only matters when nothing else went wrong.
+      if (!failed) throw err;
+    }
+  }
+}
+
 export function objectStoreBytes(value: ObjectStoreBytes): Uint8Array {
   if (typeof value === "string") return new TextEncoder().encode(value);
   if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));

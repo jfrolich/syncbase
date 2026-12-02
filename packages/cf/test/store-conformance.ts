@@ -115,14 +115,16 @@ export function runObjectStoreConformance(
     for (const contenders of [5, 20]) {
       const results = await Promise.all(
         Array.from({ length: contenders }, (_, i) =>
-          store.put("m/lease.json", `owner-${i}`, { onlyIf: { etag } }),
+          // Bodies differ between rounds: on S3 the etag is the content's MD5, so writing the
+          // previous winner's bytes again would leave the etag unchanged and let a second swap through.
+          store.put("m/lease.json", `owner-${contenders}-${i}`, { onlyIf: { etag } }),
         ),
       );
       const winners = results.flatMap((r, i) => (r === "conflict" ? [] : [i]));
       expect(winners).toHaveLength(1);
       const got = await store.get("m/lease.json");
       if (!got || got === "not-modified") throw new Error("unreachable");
-      expect(await got.text()).toBe(`owner-${winners[0]}`);
+      expect(await got.text()).toBe(`owner-${contenders}-${winners[0]}`);
       expect(got.etag).toBe(etagOf(results[winners[0]!]!));
       etag = got.etag;
     }

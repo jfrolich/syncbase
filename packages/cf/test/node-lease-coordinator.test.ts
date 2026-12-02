@@ -261,6 +261,55 @@ describe("workspace ownership (own.json)", () => {
     expect(await b.resolve("workspaces/ws2")).toEqual({ local: true, epoch: 2 });
   });
 
+  test("stop({ release: true }) during a renewal in flight still removes the node lease and leaves no timer", async () => {
+    const mem = new MemoryObjectStore();
+    // The renewal's PUT reaches the store at once; its answer is held back until `answer()`.
+    let answer: (() => void) | null = null;
+    const store: ObjectStoreLike = {
+      get: (k, o) => mem.get(k, o),
+      list: (o) => mem.list(o),
+      delete: (k) => mem.delete(k),
+      put: async (k, b, o) => {
+        const res = await mem.put(k, b, o);
+        if (hold && k === nodeLeaseKey("a")) await new Promise<void>((r) => (answer = r));
+        return res;
+      },
+    };
+    let hold = false;
+    const c = cluster(store);
+    const timers = new Set<() => void>();
+    const a = c.node("a", {
+      autoRenew: true,
+      setTimer: (fn) => {
+        timers.add(fn);
+        return fn;
+      },
+      clearTimer: (h) => void timers.delete(h as () => void),
+    });
+    await a.start();
+    expect(await a.resolve(WS)).toEqual({ local: true, epoch: 1 });
+    expect(timers.size).toBe(1);
+
+    hold = true;
+    const [tick] = [...timers];
+    timers.clear();
+    tick!(); // the renewal timer fires
+    await Bun.sleep(1);
+    const stopping = a.stop({ release: true });
+    await Bun.sleep(1);
+    hold = false;
+    answer!();
+    await stopping;
+
+    expect(await c.read<NodeLeaseRecord>(nodeLeaseKey("a"))).toBeNull();
+    expect(await c.read<OwnershipRecord>(ownershipKey(WS))).toEqual({ nodeId: "", ownerUrl: "", epoch: 1 });
+    expect(a.hasValidLease).toBe(false);
+    // The renewal that finished during the stop did not re-arm the timer.
+    await Bun.sleep(1);
+    expect(timers.size).toBe(0);
+    expect(c.lost).toEqual([]);
+  });
+
   test("a restarted process with the same node id claims its old workspaces under a new epoch", async () => {
     const c = cluster();
     const a1 = c.node("a");

@@ -12,11 +12,14 @@ import path from "node:path";
 import { signSyncbaseToken } from "@syncbase/cf";
 import { SyncedStore, WebSocketSyncTransport, buildSchemaDescriptor } from "@syncbase/client";
 import { createLockfile, parseSchemaFromTypeScript, writeLockfile } from "@syncbase/schema";
+import { startMockS3 } from "../../node/test/mock-s3.ts";
 import {
+  ServeStartupError,
   ServeUsageError,
   type SyncbaseServeHandle,
   loadServeSchema,
   parseServeConfig,
+  runDiagnose,
   startSyncbaseServe,
 } from "../src/serve.ts";
 import { Memo, shout } from "./fixtures/memo-models.ts";
@@ -95,6 +98,7 @@ describe("syncbase serve: flags and environment", () => {
       dataDir: path.resolve(".syncbase-data"),
       walMode: "follower",
       objectDir: path.resolve(".syncbase-data/objects"),
+      skipStoreProbe: false,
       jwtSecret: "s",
       devAuth: false,
       clusterPeers: [],
@@ -416,6 +420,167 @@ describe("syncbase serve --mode cluster", () => {
   }, 20_000);
 });
 
+describe("syncbase serve: object store capability check", () => {
+  const BUCKET = "serve-probe";
+
+  function mockS3(quirks: Parameters<typeof startMockS3>[1] = {}) {
+    const mock = startMockS3(BUCKET, quirks);
+    cleanups.push(() => mock.server.stop(true));
+    return mock;
+  }
+
+  const s3Flags = (mock: ReturnType<typeof mockS3>) => [
+    "--s3-bucket", BUCKET,
+    "--s3-endpoint", `http://127.0.0.1:${mock.server.port}`,
+    "--s3-access-key", "test-access-key",
+    "--s3-secret-key", "test-secret-key",
+    "--s3-prefix", "prod",
+  ];
+
+  const serveFlags = (mock: ReturnType<typeof mockS3>, dir: string) => [
+    "--schema", SCHEMA,
+    "--port", "0",
+    "--hostname", "127.0.0.1",
+    "--data-dir", dir,
+    "--jwt-secret", SECRET,
+    "--gc-interval-ms", "0",
+    ...s3Flags(mock),
+  ];
+
+  const objectKeys = (mock: ReturnType<typeof mockS3>) => mock.mem.keys();
+  const wrote = (mock: ReturnType<typeof mockS3>, pattern: RegExp) =>
+    mock.requests.some((r) => r.method === "PUT" && pattern.test(r.path));
+
+  test("--skip-store-probe is a flag without a value", () => {
+    const base = ["--schema", "m.ts", "--jwt-secret", "s"];
+    expect(parseServeConfig([...base, "--skip-store-probe"], {}).skipStoreProbe).toBe(true);
+    expect(usageError([...base, "--skip-store-probe", "yes"])).toContain("--skip-store-probe takes no value");
+  });
+
+  test("a healthy S3 store passes the check before the replica starts, and the probe object is deleted", async () => {
+    const mock = mockS3();
+    const handle = await serve(serveFlags(mock, tmpDir()));
+    expect((await fetch(`${handle.url}/health`)).status).toBe(200);
+    // The check came first: one conditional create, a refused duplicate, a swap, a refused stale swap, a range read, a delete.
+    const probe = mock.requests.filter((r) => r.path.includes("/prod/probe/capability-check-"));
+    expect(probe.map((r) => r.method)).toEqual(["PUT", "PUT", "PUT", "PUT", "GET", "DELETE"]);
+    expect(probe[0]!.headers["if-none-match"]).toBe("*");
+    expect(probe[2]!.headers["if-match"]).toBeDefined();
+    expect(probe[4]!.headers["range"]).toBe("bytes=8-23");
+    expect(mock.requests.indexOf(probe.at(-1)!)).toBeLessThan(mock.requests.findIndex((r) => r.path.includes("/nodes/")));
+    expect(objectKeys(mock).some((k) => k.includes("probe/"))).toBe(false);
+  }, 20_000);
+
+  for (const [quirk, capability] of [
+    ["ignoreIfNoneMatch", "conditional-create"],
+    ["ignoreIfMatch", "conditional-update"],
+    ["ignoreRange", "range-read"],
+  ] as const) {
+    test(`a store with ${quirk} is refused (${capability}) before a lease is written or a port bound`, async () => {
+      const mock = mockS3({ [quirk]: true });
+      let err: unknown;
+      try {
+        await startSyncbaseServe(serveFlags(mock, tmpDir()), quiet);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(ServeStartupError);
+      const message = (err as Error).message;
+      expect(message).toContain(`s3://${BUCKET}/prod cannot be used`);
+      expect(message).toContain(`failed the ${capability} check`);
+      expect(message).toContain("--skip-store-probe");
+      // Nothing of a replica reached the bucket, and the probe object is gone.
+      expect(wrote(mock, /\/nodes\//)).toBe(false);
+      expect(objectKeys(mock)).toEqual([]);
+    });
+  }
+
+  test("--skip-store-probe starts on the same broken store without sending the check", async () => {
+    const mock = mockS3({ ignoreIfNoneMatch: true });
+    const handle = await serve([...serveFlags(mock, tmpDir()), "--skip-store-probe"]);
+    expect((await fetch(`${handle.url}/health`)).status).toBe(200);
+    expect(mock.requests.some((r) => r.path.includes("capability-check-"))).toBe(false);
+    expect(wrote(mock, /\/nodes\//)).toBe(true);
+  }, 20_000);
+
+  test("an unreachable or refusing store fails startup with what to check", async () => {
+    const mock = mockS3();
+    const flags = serveFlags(mock, tmpDir()).map((f) => (f === BUCKET ? "no-such-bucket" : f));
+    await expect(startSyncbaseServe(flags, quiet)).rejects.toThrow(/capability check of s3:\/\/no-such-bucket\/prod could not run.*credentials/s);
+  });
+
+  test("a directory store is not probed", async () => {
+    let probed = 0;
+    const handle = await serve(
+      ["--schema", SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", tmpDir(), "--jwt-secret", SECRET, "--gc-interval-ms", "0"],
+      { probeStore: async () => void probed++ },
+    );
+    expect((await fetch(`${handle.url}/health`)).status).toBe(200);
+    expect(probed).toBe(0);
+  }, 20_000);
+
+  test("syncbase diagnose prints ok for a healthy store and the failed capability for a broken one", async () => {
+    const run = async (argv: string[], env: Record<string, string> = {}) => {
+      const out: string[] = [];
+      const errors: string[] = [];
+      const code = await runDiagnose(argv, { env, log: (l) => out.push(l), logError: (l) => errors.push(l) });
+      return { code, out: out.join("\n"), errors: errors.join("\n") };
+    };
+    const good = mockS3();
+    const ok = await run(s3Flags(good));
+    expect(ok.code).toBe(0);
+    expect(ok.out).toContain(`ok: s3://${BUCKET}/prod honors If-None-Match: *, If-Match and Range`);
+    expect(objectKeys(good)).toEqual([]);
+    // The same store from the environment variables `syncbase serve` reads.
+    const fromEnv = await run([], {
+      S3_BUCKET: BUCKET,
+      S3_ENDPOINT: `http://127.0.0.1:${good.server.port}`,
+      AWS_ACCESS_KEY_ID: "k",
+      AWS_SECRET_ACCESS_KEY: "s",
+    });
+    expect(fromEnv.code).toBe(0);
+
+    const broken = await run(s3Flags(mockS3({ ignoreIfMatch: true })));
+    expect(broken.code).toBe(1);
+    expect(broken.errors).toContain("failed the conditional-update check");
+    expect(broken.out).toBe("");
+
+    expect((await run(["--object-dir", tmpDir()])).code).toBe(0);
+    const usage = await run([]);
+    expect(usage.code).toBe(1);
+    expect(usage.errors).toContain("no object store");
+    expect((await run(["--schema", "m.ts"])).errors).toContain("unknown flag --schema");
+  });
+});
+
+describe("syncbase serve: advertise warning", () => {
+  const flags = (dir: string, extra: string[]) => [
+    "--schema", SCHEMA, "--port", "0", "--data-dir", dir, "--jwt-secret", SECRET, "--gc-interval-ms", "0", ...extra,
+  ];
+  const warnings = async (extra: string[], env: Record<string, string> = {}) => {
+    const errors: string[] = [];
+    await serve(flags(tmpDir(), extra), { env, logError: (l) => errors.push(l) });
+    return errors.filter((l) => l.includes("--advertise"));
+  };
+
+  test("a cluster replica on 0.0.0.0 or :: without --advertise warns on stderr", async () => {
+    for (const host of [[], ["--hostname", "0.0.0.0"], ["--hostname", "::"]]) {
+      const lines = await warnings(host);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("warning");
+      expect(lines[0]).toContain("--advertise <reachable-url>");
+      expect(lines[0]).toContain("SYNCBASE_ADVERTISE_URL");
+    }
+  }, 30_000);
+
+  test("no warning with --advertise, SYNCBASE_ADVERTISE_URL, a concrete hostname, or standalone mode", async () => {
+    expect(await warnings(["--hostname", "0.0.0.0", "--advertise", "http://127.0.0.1:1"])).toEqual([]);
+    expect(await warnings([], { SYNCBASE_ADVERTISE_URL: "http://127.0.0.1:1" })).toEqual([]);
+    expect(await warnings(["--hostname", "127.0.0.1"])).toEqual([]);
+    expect(await warnings(["--mode", "standalone"])).toEqual([]);
+  }, 30_000);
+});
+
 describe("syncbase serve: the CLI process", () => {
   function spawnServe(dir: string, extra: string[] = []) {
     const proc = Bun.spawn(
@@ -452,6 +617,41 @@ describe("syncbase serve: the CLI process", () => {
       }
     }
   }
+
+  test("a bucket that ignores If-None-Match: * exits 1 with the reason and without the usage; `diagnose` reports the same", async () => {
+    const mock = startMockS3("cli-probe", { ignoreIfNoneMatch: true });
+    cleanups.push(() => mock.server.stop(true));
+    const env = {
+      ...process.env,
+      SYNCBASE_WAL_MODE: "",
+      S3_BUCKET: "cli-probe",
+      S3_ENDPOINT: `http://127.0.0.1:${mock.server.port}`,
+      AWS_ACCESS_KEY_ID: "k",
+      AWS_SECRET_ACCESS_KEY: "s",
+      S3_PREFIX: "",
+    };
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn([process.execPath, CLI, ...args], { stdout: "pipe", stderr: "pipe", env });
+      const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return { code, out, err };
+    };
+    const refused = await run(["serve", "--schema", SCHEMA, "--port", "0", "--data-dir", tmpDir(), "--jwt-secret", SECRET]);
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain("syncbase serve: s3://cli-probe cannot be used");
+    expect(refused.err).toContain("failed the conditional-create check");
+    expect(refused.err).not.toContain("Usage:");
+    expect(refused.out).toBe("");
+
+    const diagnosed = await run(["diagnose"]);
+    expect(diagnosed.code).toBe(1);
+    expect(diagnosed.err).toContain("syncbase diagnose: error: s3://cli-probe cannot be used");
+
+    mock.quirks.ignoreIfNoneMatch = false;
+    const healthy = await run(["diagnose"]);
+    expect(healthy.code).toBe(0);
+    expect(healthy.out).toContain("syncbase diagnose: ok: s3://cli-probe honors");
+    expect(mock.mem.keys()).toEqual([]);
+  }, 30_000);
 
   test("SIGTERM drains (lease released) and exits 0; a lost node lease exits 3; bad flags exit 1 with the usage", async () => {
     const bad = Bun.spawn([process.execPath, CLI, "serve", "--schema", SCHEMA], {

@@ -172,6 +172,12 @@ export class NodeLeaseCoordinator implements OwnerCoordinator {
    */
   async stop(options: { release?: boolean } = {}): Promise<void> {
     this.clearSchedule();
+    // A renewal in flight replaces the stored etag (so the delete below would be skipped
+    // and peers would wait out the TTL) and re-arms the timer when it returns.
+    if (this._renewing) {
+      await this._renewing.catch(() => {});
+      this.clearSchedule();
+    }
     if (options.release && this.hasValidLease) {
       await this.releaseAll();
       const key = nodeLeaseKey(this.nodeId);

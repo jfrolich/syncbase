@@ -27,6 +27,7 @@
     "examples/*/src/**/*.tsx",
     "examples/*/server/**/*.ts",
     "examples/*/worker/**/*.ts",
-    "examples/*/test/**/*.ts"
+    "examples/*/test/**/*.ts",
+    "scripts/*.ts"
   ]
 }

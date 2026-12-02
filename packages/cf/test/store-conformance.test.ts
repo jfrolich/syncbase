@@ -7,10 +7,13 @@ import {
   FaultInjectingObjectStore,
   MemoryObjectStore,
   MemorySegmentBlockCache,
+  ObjectStoreCapabilityError,
   ObjectStoreError,
+  type ObjectStoreLike,
   type R2BucketLike,
   WorkspaceSequencer,
   objectStoreAsR2Bucket,
+  probeObjectStoreCapabilities,
   segmentBlockCacheKey,
   withObjectStoreRetry,
   workspaceStoragePrefix,
@@ -374,5 +377,108 @@ describe("workspaceStoragePrefix", () => {
       buckets.add(workspaceStoragePrefix(`workspace-${i}`, undefined, "hashed").slice(0, 2));
     }
     expect(buckets.size).toBeGreaterThan(240);
+  });
+});
+
+describe("probeObjectStoreCapabilities", () => {
+  /** A store that accepts every request but drops one kind of condition, as some S3-compatible stores do. */
+  function brokenStore(ignores: "if-none-match" | "if-match" | "range" | "nothing", opts: { failDelete?: boolean } = {}) {
+    const mem = new MemoryObjectStore();
+    const store: ObjectStoreLike = {
+      get: (key, o) => mem.get(key, ignores === "range" && o ? { ...o, range: undefined } : o),
+      put: (key, body, o) => {
+        const cond = o?.onlyIf;
+        const dropped =
+          (ignores === "if-none-match" && cond && "absent" in cond) || (ignores === "if-match" && cond && "etag" in cond);
+        return mem.put(key, body, dropped ? { ...o, onlyIf: undefined } : o);
+      },
+      list: (o) => mem.list(o),
+      delete: async (keys) => {
+        if (opts.failDelete) throw new Error("delete refused");
+        await mem.delete(keys);
+      },
+    };
+    return { mem, store };
+  }
+
+  async function capabilityError(store: ObjectStoreLike): Promise<ObjectStoreCapabilityError> {
+    try {
+      await probeObjectStoreCapabilities(store);
+    } catch (err) {
+      expect(err).toBeInstanceOf(ObjectStoreCapabilityError);
+      return err as ObjectStoreCapabilityError;
+    }
+    throw new Error("expected the probe to fail");
+  }
+
+  test("passes on MemoryObjectStore and on a disk store, and leaves no object behind", async () => {
+    const mem = new MemoryObjectStore();
+    const result = await probeObjectStoreCapabilities(mem);
+    expect(result.checked).toEqual(["conditional-create", "conditional-update", "range-read"]);
+    expect(result.key).toMatch(/^probe\/capability-check-[0-9a-f-]{36}$/);
+    expect(mem.keys()).toEqual([]);
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-store-probe-"));
+    try {
+      const disk = new FileSystemObjectStore(dir);
+      await probeObjectStoreCapabilities(disk, { prefix: "tenant-a/checks/" });
+      expect((await disk.list({ prefix: "" })).objects).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("uses the given prefix and a fresh key per run, and does not touch other objects", async () => {
+    const mem = new MemoryObjectStore();
+    await mem.put("tenant-a/manifest.json", "keep");
+    const a = await probeObjectStoreCapabilities(mem, { prefix: "tenant-a/" });
+    const b = await probeObjectStoreCapabilities(mem, { prefix: "tenant-a/" });
+    expect(a.key.startsWith("tenant-a/capability-check-")).toBe(true);
+    expect(a.key).not.toBe(b.key);
+    expect(mem.keys()).toEqual(["tenant-a/manifest.json"]);
+  });
+
+  test("a store that ignores If-None-Match: * fails conditional-create", async () => {
+    const { mem, store } = brokenStore("if-none-match");
+    const err = await capabilityError(store);
+    expect(err.capability).toBe("conditional-create");
+    expect(err.message).toContain("If-None-Match: *");
+    expect(mem.keys()).toEqual([]);
+  });
+
+  test("a store that ignores If-Match fails conditional-update", async () => {
+    const { mem, store } = brokenStore("if-match");
+    const err = await capabilityError(store);
+    expect(err.capability).toBe("conditional-update");
+    expect(err.message).toContain("If-Match");
+    expect(mem.keys()).toEqual([]);
+  });
+
+  test("a store that ignores Range fails range-read", async () => {
+    const { mem, store } = brokenStore("range");
+    const err = await capabilityError(store);
+    expect(err.capability).toBe("range-read");
+    expect(err.message).toContain("whole object");
+    expect(mem.keys()).toEqual([]);
+  });
+
+  test("a store that refuses every conditional create fails conditional-create", async () => {
+    const mem = new MemoryObjectStore();
+    const err = await capabilityError({
+      get: (k, o) => mem.get(k, o),
+      put: async (k, b, o) => (o?.onlyIf && "absent" in o.onlyIf ? "conflict" : mem.put(k, b, o)),
+      list: (o) => mem.list(o),
+      delete: (k) => mem.delete(k),
+    });
+    expect(err.capability).toBe("conditional-create");
+    expect(mem.keys()).toEqual([]);
+  });
+
+  test("a failed cleanup is reported on a passing store, and hidden behind the capability error on a failing one", async () => {
+    await expect(probeObjectStoreCapabilities(brokenStore("nothing", { failDelete: true }).store)).rejects.toThrow(
+      "delete refused",
+    );
+    const err = await capabilityError(brokenStore("if-match", { failDelete: true }).store);
+    expect(err.capability).toBe("conditional-update");
   });
 });

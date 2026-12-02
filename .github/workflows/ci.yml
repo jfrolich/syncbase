@@ -55,8 +55,45 @@ jobs:
       - run: bunx @informalsystems/quint typecheck specs/syncbase.qnt
       - run: bunx @informalsystems/quint test --main=SequencerCompactor specs/syncbase.qnt
       - run: bunx @informalsystems/quint test --main=PartitionedRowMoves specs/syncbase.qnt
+      - run: bunx @informalsystems/quint test --main=SingleOwnerFencing specs/syncbase.qnt
       - run: bunx @informalsystems/quint run specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
       - run: bunx @informalsystems/quint run specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      - run: bunx @informalsystems/quint run specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+
+  live-s3-rustfs:
+    name: Live S3 integration (RustFS)
+    runs-on: ubuntu-latest
+    services:
+      rustfs:
+        # The image serves /data on :9000 by default; pinned to the version the suite was verified against.
+        image: rustfs/rustfs:1.0.7
+        env:
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+        ports:
+          - 9000:9000
+    env:
+      SYNCBASE_LIVE_S3_ENDPOINT: http://127.0.0.1:9000
+      SYNCBASE_LIVE_S3_BUCKET: syncbase-ci
+      SYNCBASE_LIVE_S3_ACCESS_KEY: rustfsadmin
+      SYNCBASE_LIVE_S3_SECRET_KEY: rustfsadmin
+      SYNCBASE_LIVE_S3_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - name: Create the bucket (waits for RustFS to answer)
+        run: bun run scripts/create-s3-bucket.ts
+      - name: Capability probe through the CLI
+        run: >-
+          bun packages/cli/src/index.ts diagnose
+          --s3-bucket "$SYNCBASE_LIVE_S3_BUCKET" --s3-endpoint "$SYNCBASE_LIVE_S3_ENDPOINT"
+          --s3-region "$SYNCBASE_LIVE_S3_REGION"
+          --s3-access-key "$SYNCBASE_LIVE_S3_ACCESS_KEY" --s3-secret-key "$SYNCBASE_LIVE_S3_SECRET_KEY"
+      - name: Probe, store conformance, 3-replica clusters and packs/ listing against RustFS
+        run: bun test packages/node/test/live-s3.test.ts
 
   nightly-soak:
     name: Heavy property & simulator soak
@@ -78,3 +115,8 @@ jobs:
         run: |
           bunx @informalsystems/quint run specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
           bunx @informalsystems/quint run specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+      - name: TS epoch WAL randomized fault simulation (100 seeds)
+        run: SB_SIM_SEEDS=100 bun test packages/cf/test/epoch-wal.test.ts
+      - name: Rust single-owner fencing soak (2000 seeds x 400 steps, release)
+        run: FENCING_SIM_SEEDS=2000 FENCING_SIM_STEPS=400 cargo test --release -p syncbase-core --test single_owner_fencing randomized

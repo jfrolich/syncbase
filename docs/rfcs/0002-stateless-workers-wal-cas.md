@@ -301,7 +301,7 @@ Each phase leaves `main` shippable and the hosted Cloudflare examples working.
 - Add `ObjectStoreLike` (etag, conditional `put` / `get`, `list` returning `{ key, size }`) in `packages/cf/src/bindings.ts`; keep `R2BucketLike` as a deprecated alias.
 - Implement for R2 binding (including `onlyIf: new Headers({ "If-None-Match": "*" })`, verified in section 11), `S3ObjectStore` (`packages/node/src/s3-r2.ts`: `If-Match`, `If-None-Match`, `ListObjectsV2`, 412/409/429 handling), `FileSystemObjectStore`, and a fault-injecting in-memory store.
 - Mirror conditional `put` / `etag` / `list` in `crates/syncbase-core/src/storage.rs`.
-- `packages/cf/test/store-conformance.ts`: concurrent `If-None-Match` (1 winner), `If-Match` swap, conditional GET `304`, read-after-write, list-after-write with sizes. Run against memory, disk, and MinIO in CI.
+- `packages/cf/test/store-conformance.ts`: concurrent `If-None-Match` (1 winner), `If-Match` swap, conditional GET `304`, read-after-write, list-after-write with sizes. Run against memory, disk, and RustFS (S3) in CI.
 
 **Exit:** all stores pass conformance; existing tests unchanged.
 
@@ -389,8 +389,76 @@ syncbase serve --schema src/models.ts --jwt-secret "$SECRET" \
 - Authentication is required: `--jwt-secret` / `SYNCBASE_JWT_SECRET` (tokens from `syncbase token`), or `--dev-auth` for local development only.
 - `SIGTERM` and `SIGINT` drain the replica (`stop({ release: true })`: consolidate, hand every workspace back, seal the bundle log, delete the node lease) and exit `0`. A lost node lease exits `3`, so a supervisor (systemd, Docker, Kubernetes) restarts the process under a new node id.
 - `syncbase serve --help` lists every flag and its environment variable.
+- With `--hostname 0.0.0.0` or `::` and no `--advertise` / `SYNCBASE_ADVERTISE_URL`, a cluster replica warns on stderr: it would tell the other replicas to reach it at `http://0.0.0.0:<port>`, which only works when all of them run on one machine.
 
-**Verification.** `packages/node/test/cluster-s3.test.ts` runs three replicas on `S3ObjectStore` over HTTP with SigV4 against an in-process S3 endpoint, in both WAL modes: live sync across replicas, zero S3 `GET`s in the steady state, crash failover without a lost acknowledged write, and GC after a graceful stop and a crash. Still open: the same runs against live MinIO, R2 or S3.
+**Startup capability probe.** Some S3-compatible stores accept `If-None-Match: *`, `If-Match` or `Range` and ignore them. On such a store two replicas both win an ownership claim and a manifest swap overwrites another one, without any error. `probeObjectStoreCapabilities(store)` (`@syncbase/cf`) therefore writes one small object under `probe/capability-check-<uuid>` and checks, in order: a conditional create succeeds on the absent key, a second one is refused, an `If-Match` update with the current etag succeeds, one with a stale etag is refused, and a read of bytes 8-23 returns exactly those 16 bytes. The object is deleted afterwards. The first failed check throws `ObjectStoreCapabilityError` with `capability` set to `conditional-create`, `conditional-update` or `range-read`.
+
+`syncbase serve` runs the probe whenever it is given an S3 bucket, before it writes a node lease or binds a port, and exits `1` with the failed capability if it does not pass (`--skip-store-probe` starts without it). `syncbase diagnose --s3-bucket ... --s3-endpoint ...` runs the same check alone and takes the same `--s3-*` flags and environment variables.
+
+The probe checks that the conditions are honored, with sequential requests. That concurrent conditional writes have exactly one winner is checked by the store conformance suite, which is run against a real server (next paragraph).
+
+**Verification.** `packages/node/test/cluster-s3.test.ts` runs three replicas on `S3ObjectStore` over HTTP with SigV4 against an in-process S3 endpoint, in both WAL modes: live sync across replicas, zero S3 `GET`s in the steady state, crash failover without a lost acknowledged write, and GC after a graceful stop and a crash.
+
+`packages/node/test/live-s3.test.ts` runs the same four cluster scenarios in both WAL modes against a real S3 server, together with the capability probe, the whole `ObjectStoreLike` conformance suite (concurrent `If-None-Match: *` and `If-Match` with one winner, `304`, listing with `startAfter` and `LastModified`, range reads, delete and recreate) and a `packs/` listing measurement. It is skipped unless `SYNCBASE_LIVE_S3_ENDPOINT` is set. CI runs it in the `live-s3-rustfs` job against a `rustfs/rustfs:1.0.7` service container; `scripts/create-s3-bucket.ts` creates the bucket with one signed request, so the job needs no `aws` CLI. It was verified against RustFS 1.0.7 on macOS (20 tests, 10 runs in a row).
+
+Two things the real server found that the in-process mock had not:
+
+- `NodeLeaseCoordinator.stop({ release: true })` could leave the node lease behind when a renewal was in flight: the renewal replaced the stored etag, so the conditional delete was skipped and peers waited for the TTL. `stop` now waits for the renewal first.
+- An S3 etag is the MD5 of the content. An `If-Match` write of bytes identical to the stored object leaves the etag unchanged, so a second writer holding the same etag also succeeds. This is harmless for Syncbase, because identical bytes are the same state (leases, ownership records and manifests of different writers differ in node id, epoch or expiry), but a store-level test must not assume that every successful swap changes the etag. The conformance suite was corrected.
+
+**Recommended stores.** For local development and CI: RustFS (one binary or the `rustfs/rustfs` image, path-style addressing, passes the probe and the conformance suite). For production: a managed store that documents conditional writes, namely AWS S3, Cloudflare R2 or Tigris. Still open: running the live suite against R2 and AWS S3 themselves.
+
+### 10.2 Local Cluster & Compaction Benchmarks (2026-12-02)
+
+`bun run scripts/bench-cluster.ts` prints the tables below. Everything ran on one machine (Apple M4, 10 cores, Bun 1.4.0) with the three replicas in one process, once on the in-process `MemoryObjectStore` and once with `SYNCBASE_LIVE_S3_ENDPOINT` pointing at RustFS 1.0.7 on the same machine over HTTP. The numbers show the cost of the code paths and of a real S3 round trip on a local disk. They say nothing about a network between replicas or about a managed store, where one write takes 220-400 ms (§11).
+
+**Commit path, 3 replicas, one mutation per HTTP request.** No consolidation, GC or lease reload runs while requests are counted (`flushThresholdEvents` high, `gcIntervalMs: 0`, `peerRefreshMs` 10 min).
+
+| WAL mode | request sent to | clients | memory: commits/s | memory: p50 / p95 ms | RustFS: commits/s | RustFS: p50 / p95 ms | RustFS: store reads | RustFS: store PUTs per commit |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| follower | owner | 1 | 2,063 | 0.45 / 0.63 | 552 | 0.56 / 7.31 | 0 | 5 / 300 |
+| follower | owner | 16 | 8,235 | 1.73 / 3.07 | 2,943 | 2.51 / 17.1 | 0 | 4 / 1,200 |
+| follower | non-owner (forwarded) | 1 | 2,082 | 0.46 / 0.54 | 508 | 0.60 / 7.54 | 0 | 6 / 300 |
+| follower | non-owner (forwarded) | 16 | 6,584 | 2.26 / 3.67 | 1,868 | 3.20 / 27.9 | 0 | 6 / 1,200 |
+| epoch | owner | 1 | 8,624 | 0.09 / 0.13 | 51 | 17.9 / 38.5 | 0 | 303 / 300 |
+| epoch | owner | 16 | 19,256 | 0.74 / 1.39 | 410 | 37.0 / 58.1 | 0 | 150 / 1,200 |
+| epoch | non-owner (forwarded) | 1 | 7,636 | 0.12 / 0.16 | 50 | 18.1 / 28.3 | 0 | 306 / 300 |
+| epoch | non-owner (forwarded) | 16 | 14,859 | 0.98 / 1.76 | 414 | 37.0 / 41.0 | 0 | 150 / 1,200 |
+
+- Neither mode read the object store once in the steady state (0 `GET`, `HEAD` and `LIST` in every row, on both stores), on the owner and through a non-owner.
+- Follower mode commits at the speed of a follower's fsync and does not wait for the bucket: the median stays under 1 ms on a real S3 server, and the bucket sees a handful of bundle uploads and lease renewals. The p95 of 7-28 ms appeared only against the real server; its cause was not isolated (the bundle uploads share the process with the commits here).
+- Epoch mode pays one conditional PUT per batch: 18 ms against local RustFS, so 50 commits/s from one sequential client. Under 16 clients the owner batches about 8 commits per PUT and reaches 410 commits/s. On a managed store the same PUT takes 220-400 ms, so epoch mode is for deployments without local disks, and follower mode stays the default.
+- Forwarding through a non-owner costs under 0.05 ms per sequential request on one machine.
+
+**Leveled compaction.** Half of the rows sit in L1, the other half arrives as overlapping L0 segments (every second key updates an L1 row); rows of about 300 bytes, 4 KB blocks. "Peak live heap" is the heap in use after a forced collection at every 4th store call of a second, untimed run, over the heap before the compaction. It is a sampled figure: read it to within a few MB.
+
+| rows | L0 segments | segment cap | input MB (blocks) | memory: ms | memory: rows/s | memory: peak live heap | RustFS: ms | RustFS: peak live heap | largest single GET |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2,000 | 4 | 16 MB | 0.2 (57) | 27 | 74,500 | +4.0 MB | 645 | +0.9 MB | 11 KB |
+| 5,000 | 2 | 16 MB | 0.5 (138) | 63 | 79,600 | +9.2 MB | 731 | +3.5 MB | 26 KB |
+| 5,000 | 4 | 16 MB | 0.5 (139) | 62 | 81,000 | +9.9 MB | 807 | +2.5 MB | 26 KB |
+| 5,000 | 8 | 16 MB | 0.5 (140) | 62 | 80,500 | +10.4 MB | 1,054 | +2.7 MB | 26 KB |
+| 5,000 | 16 | 16 MB | 0.6 (142) | 62 | 80,100 | +9.5 MB | 1,667 | +2.9 MB | 26 KB |
+| 20,000 | 8 | 16 MB | 2.1 (548) | 252 | 79,500 | +40.2 MB | 2,193 | +11.7 MB | 104 KB |
+| 20,000 | 8 | 256 KB | 2.1 (550) | 169 | 118,600 | +0.6 MB | 4,083 | +1.8 MB | 22 KB |
+| 20,000 | 8 | 64 KB | 2.2 (558) | 175 | 114,400 | +1.1 MB | 7,535 | +1.4 MB | 53 KB |
+
+- The merge itself runs at about 80,000 rows/s and does not slow down with the number of input segments (2 to 16 L0 segments: 62 ms each for 5,000 rows).
+- No input segment is read whole. The largest single `GET` is a segment footer (key index and Bloom filter), about 13% of its segment; every other read is one data block.
+- Memory follows the output segment, not the input: the merge buffers the decoded rows of one output segment until it reaches `maxSegmentBytes`. With the 16 MB default, 2.1 MB of input fits one buffer and peaks at +12 to +40 MB; the same data with a 256 KB cap peaks under +2 MB. A host with little memory (a Durable Object has 128 MB) should lower `maxSegmentBytes`. Why the in-process store shows a higher peak than RustFS for the same data was not isolated.
+- Against a real server the time is the round trips: one sequential range read per block (about 4 ms per block here, footers and writes included), so 2.1 MB in 548 blocks takes 2.2 s, and more input segments or a smaller cap add footers, uploads and deletes. With 35-60 ms per read on a managed store the same compaction would take tens of seconds. Compaction runs in the background and never blocks a commit, but reading several blocks per request, or reading inputs in parallel, is the first thing to tune. The cluster server builds segments with 1 KB blocks by default, so it reads four times as many blocks for the same data as this table.
+
+**Delta pack catch-up.** 50 packs of 200 events (62 KB each, 3.0 MB together).
+
+| operation | memory: p50 / p95 ms | RustFS: p50 / p95 ms | LIST calls | GET calls | KB read |
+| --- | --- | --- | --- | --- | --- |
+| list `packs/` after a cursor | 0.01 / 0.02 | 1.34 / 2.22 | 1 | 0 | 0 |
+| range-read the tail of one pack (20 events) | 0.11 / 0.15 | 0.79 / 0.97 | 0 | 3 | 36 |
+| catch-up, 1 pack behind (200 events) | 0.30 / 0.33 | 1.23 / 1.40 | 1 | 2 | 70 |
+| catch-up, 5 packs behind (1,000 events) | 1.46 / 1.54 | 4.33 / 4.54 | 1 | 10 | 348 |
+| catch-up, 50 packs behind (10,000 events) | 15.4 / 15.6 | 44.2 / 49.9 | 1 | 100 | 3,475 |
+
+A catch-up is one `LIST` with `startAfter`, whatever the number of packs, plus two `GET`s per pack read (footer, then blocks). The listing took 1.3 ms against RustFS; the live suite measured 0.8-1.2 ms p50 over 20 packs. It is still not measured on R2 (open question 2).
 
 ---
 
