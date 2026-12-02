@@ -1,6 +1,6 @@
 # RFC 0003: Search Index on Object Storage (Block-Level Reads, Built from the WAL at Consolidation)
 
-- **Status:** Draft
+- **Status:** Draft; Phase 1 landed (`7a9a978`), Phase 0 in progress
 - **Date:** 2026-12-02
 - **Target Packages:** `syncbase-core` (new `index` module, segment v6, resumable query executor), `syncbase-wasm`, `@syncbase/cf` (consolidation, leveled compaction, edge reader), `@syncbase/client` (scoring in the TypeScript engine, two additive `text` options)
 - **Client / Wire Impact:** No sync protocol change. `QuerySpec` gains two optional fields on `text` clauses, and `_score` cursors carry the statistics they were scored with.
@@ -276,7 +276,7 @@ On a client, the memtable and every overlay are the tail. Optimistic and draft e
 - BM25 with `k1 = 1.2`, `b = 0.75`. Document count and average length come from `manifest.index.stats` and are exact. Document frequency is the summed list length, which counts superseded documents until compaction drops them, as in Lucene.
 - A `_score` cursor stores the statistics of the first page, so later pages score identically even if the collection changed.
 - With `resolvePartitions`, statistics are summed over partitions before scoring, so scores are comparable when per-partition results are merged.
-- Analyzer `word_v1`: split on non-alphanumeric characters, lowercase, one token per ideographic character, drop tokens over 64 bytes. Each full-text field names its analyzer in the schema, and each index file records it.
+- Analyzer `word_v1`: split on non-alphanumeric characters, lowercase, one token per ideographic character, drop tokens over 64 bytes. Until Phase 5 it is today's `tokenize_full_text` (the first two rules only), so that the index and the old postings can be compared token for token. Each full-text field names its analyzer in the schema, and each index file records it.
 
 ### 9.6 Query surface
 
@@ -307,16 +307,16 @@ Bootstrap keeps reading row segments whole. It wants every visible row, so there
 
 ## 12. Implementation Plan
 
-Rust work runs in a Boat worker. Each phase ends with one path, not two.
+Work lands on `main` phase by phase, so `main` must keep working in between. The new index is therefore built next to today's postings, checked against them, and only then switched to: Phases 2 and 3 add the write path and the new read path while every existing query still runs on segment postings, which serve as the oracle. Phase 4 switches all readers and deletes the old path in one step, so the two paths never both serve queries.
 
 | Phase | Work | Verification |
 | --- | --- | --- |
 | 0 | Benchmark: 100k and 1M issues with titles and descriptions; rare term, common term, two-term AND, five-term OR, filtered search. Record round trips, bytes read, CPU and latency for today's path, locally and on R2 | Baseline numbers checked in |
 | 1 | `index` module: frame codec, block and footer, builder, reader, 64-bit `DocSet`, delete set, `__doc` table | Codec fuzzing and round-trip properties |
-| 2 | Segment v6 (`docId` per row, no postings). `flush_l0`, `compact_all` and `ReadView` use index files. Document id allocation and the delete rule | `state_machine`, `crash_consistency` (crash between uploads and manifest save), mutation audit |
-| 3 | Resumable executor with exhaustive scoring from stored frequencies and manifest statistics. TypeScript engine scoring | Differential suite against a brute-force oracle; TS and WASM parity |
-| 4 | Server: consolidation writes the index file in the same swap, index compaction, sweeper, edge reader over range reads, partial loads through the index. Remove the blob path | `query-engine-e2e`, partitioned suites, randomized takeover simulation |
-| 5 | Block-max MAXSCORE, id-range skipping for AND, `match: "any"`, `prefix`. Linear example searches through the engine | Pruned results equal exhaustive results on random corpora; Phase 0 benchmark rerun |
+| 2 | Write path in the Rust engine. Segment v6 stores a `docId` next to each row (posting blocks stay until Phase 4). `flush_l0`, `compact_all`, segment import, eviction and migrations maintain index files, the delete set, `nextDocId` and `stats` in the engine manifest. Queries are unchanged | `state_machine` and `overlay_state_machine` assert invariants 2, 3 and 5 after every step; `crash_consistency` crashes between the uploads and the manifest save |
+| 3 | Resumable executor over index files plus the tail, with exhaustive scoring from stored frequencies and manifest statistics. Not yet used by any caller. TypeScript engine scoring | Differential suite: same matches as today's executor and as a brute-force oracle on random workloads; TS and WASM parity |
+| 4 | Switch and delete. Server: consolidation writes the index file in the same swap, index compaction, sweeper, edge reader over range reads, partial loads through the index. Every engine reads through the new executor. Remove posting blocks from segments, the blob path and the old executor paths of section 11 | `query-engine-e2e`, partitioned suites, randomized takeover simulation; Phase 0 benchmark rerun |
+| 5 | Block-max MAXSCORE, id-range skipping for AND, `match: "any"`, `prefix`, the ideographic and token-length rules of `word_v1`. Linear example searches through the engine | Pruned results equal exhaustive results on random corpora; Phase 0 benchmark rerun |
 | 6 | Quint model of the publish invariant under crashes and takeovers; nightly soak | Model checked |
 
 Invariants every suite asserts:
@@ -325,6 +325,7 @@ Invariants every suite asserts:
 2. Every live row has exactly one live `docId`, and that id's postings equal the row's index entries.
 3. For every posting key, ids at a deeper level are smaller than ids at a shallower one.
 4. A query over index plus tail returns the same matches as a brute-force scan of the merged rows.
+5. `stats` equals a recount over the live flushed rows, and the index and segment postings name the same rows for every key (until Phase 4 removes the latter).
 
 ---
 
