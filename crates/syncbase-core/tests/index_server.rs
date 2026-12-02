@@ -14,14 +14,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use syncbase_core::index::check::check_index;
 use syncbase_core::index::server::{
-    apply_update, consolidate, executor_manifest, levels_after_job, pick_index_job, rebase_index,
-    runs_merge_spec, schema_fingerprint, ConsolidationRow, IndexCompactionOptions, IndexRunBuilder,
+    apply_update, consolidate, executor_manifest, index_after_job, index_after_reindex,
+    job_merge_spec, pick_index_job, rebase_index, resolve_runs, runs_merge_spec,
+    schema_fingerprint, ConsolidationRow, IndexCompactionOptions, IndexLevels, IndexRunBuilder,
     ServerIndex,
 };
 use syncbase_core::index::{
-    index_object_key, merge_index_files_to_vec, run_merge_job, DeleteSets, IndexBytes,
+    index_object_key, merge_index_files_to_vec, run_merge_job, DeleteKeep, DeleteSets, IndexBytes,
     IndexFileBuilder, IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexSource, ListKind,
-    MergeFile, MergeOptions, MergeStep, Payload, Posting, DELETE_INDEX,
+    MergeFile, MergeOptions, MergeStep, Payload, Posting, RunJob, RunJobKind, DELETE_INDEX,
 };
 use syncbase_core::mutation::apply_primitive_op;
 use syncbase_core::query::index_exec::FooterCache;
@@ -116,7 +117,7 @@ fn arb_files() -> impl Strategy<Value = Vec<Lists>> {
 }
 
 fn build(lists: &Lists, block_size: usize, id: &str) -> (Vec<u8>, IndexFileMeta) {
-    let mut b = IndexFileBuilder::new(id, 0).with_block_size(block_size);
+    let mut b = IndexFileBuilder::new(id).with_block_size(block_size);
     for (k, ps) in lists {
         b.add_list(k, ps.iter().cloned()).unwrap();
     }
@@ -174,8 +175,16 @@ proptest! {
         read_ahead in prop::sample::select(vec![1u64, 300, 8192, 256 * 1024]),
         target in prop::sample::select(vec![1u64, 2000, 16 * 1024 * 1024]),
         chain_first in any::<bool>(),
-        whole in any::<bool>(),
+        keep_mode in 0u8..3,
+        keep_range in (0u64..6_000, 0u64..6_000),
     ) {
+        // `None` keeps every `__del` entry, `Some(empty)` drops them all,
+        // otherwise only entries inside one range of `Issue` survive.
+        let keep: Option<DeleteKeep> = match keep_mode {
+            0 => None,
+            1 => Some(DeleteKeep::new()),
+            _ => Some([("Issue".to_string(), vec![[keep_range.0.min(keep_range.1), keep_range.0.max(keep_range.1)]])].into()),
+        };
         let store = RangeOnly { inner: MemoryObjectStore::new(), reads: Default::default() };
         let mut inputs: Vec<Vec<IndexFileMeta>> = Vec::new();
         let mut all: Vec<IndexFileMeta> = Vec::new();
@@ -212,17 +221,16 @@ proptest! {
         let opened: Vec<Vec<u8>> = files.iter().enumerate().map(|(i, f)| build(f, block_size, &format!("x{i}")).0).collect();
         let srcs: Vec<IndexBytes<'_>> = opened.iter().map(|b| IndexBytes::open(b).unwrap()).collect();
         let refs: Vec<&dyn IndexSource> = srcs.iter().map(|s| s as &dyn IndexSource).collect();
-        let opts = MergeOptions { level: 3, target_file_bytes: target as usize, drop_delete_lists: whole, ..MergeOptions::default() };
+        let opts = MergeOptions { target_file_bytes: target as usize, keep_deletes: keep.clone(), ..MergeOptions::default() };
         let (expected, _) = merge_index_files_to_vec(&refs, &deleted, &opts, "e").unwrap();
 
         let spec = IndexMergeSpec {
             inputs: inputs.iter().map(|c| c.iter().map(|m| MergeFile { key: index_object_key(&m.id), byte_size: m.byte_size }).collect()).collect(),
             delete_sources: all.iter().map(|m| MergeFile { key: index_object_key(&m.id), byte_size: m.byte_size }).collect(),
             models: vec!["Issue".into(), "Team".into()],
-            level: 3,
             target_file_bytes: target,
             analyzers: BTreeMap::new(),
-            drop_delete_lists: whole,
+            keep_deletes: keep.clone(),
             interleave: false,
             read_ahead_bytes: read_ahead,
             id_prefix: "j".into(),
@@ -233,7 +241,21 @@ proptest! {
         for w in outputs.windows(2) {
             prop_assert!(w[0].1.max_key < w[1].1.min_key);
         }
-        for (_, m) in &outputs { prop_assert_eq!(m.level, 3); }
+        // The kept `__del` entries are exactly the inputs' entries inside the ranges.
+        let mut want: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        for (m, ids) in &deleted {
+            for id in ids.iter() {
+                let kept = keep.as_ref().is_none_or(|k| k.get(m).is_some_and(|rs| rs.iter().any(|r| r[0] <= id && id <= r[1])));
+                if kept { want.entry(m.clone()).or_default().insert(id); }
+            }
+        }
+        let mut got: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        for (k, ps) in read_all(&outputs) {
+            if k.index_name == DELETE_INDEX {
+                got.entry(k.model.clone()).or_default().extend(ps.iter().map(|p| p.doc_id));
+            }
+        }
+        prop_assert_eq!(got, want);
     }
 
     #[test]
@@ -265,7 +287,7 @@ proptest! {
         prop_assume!(!chains.is_empty());
         for ps in model.values_mut() { ps.sort_by_key(|p| p.doc_id); }
         let schema = SchemaDescriptor::new();
-        let spec = runs_merge_spec(&chains, &schema, 1, "m", 4096, Some(read_ahead));
+        let spec = runs_merge_spec(&chains, &schema, "m", 4096, Some(read_ahead));
         let mut job = IndexMergeJob::new(spec, &FooterCache::default()).unwrap();
         let (outputs, _) = run_merge_job(&mut job, &store).unwrap();
         prop_assert_eq!(read_all(&outputs), model.into_iter().collect::<Vec<_>>());
@@ -342,10 +364,9 @@ fn merge_job_rejects_unrequested_and_short_ranges() {
         inputs: vec![vec![file.clone()]],
         delete_sources: vec![file],
         models: vec!["Issue".into()],
-        level: 1,
         target_file_bytes: 1 << 20,
         analyzers: BTreeMap::new(),
-        drop_delete_lists: false,
+        keep_deletes: None,
         interleave: false,
         read_ahead_bytes: 1 << 20,
         id_prefix: "o".into(),
@@ -440,6 +461,8 @@ enum Op {
     Consolidate,
     CompactIndex {
         force: bool,
+        /// A consolidation lands between the merge and its swap.
+        concurrent: bool,
     },
     CompactRows {
         prune: bool,
@@ -454,7 +477,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => (0..IDS.len(), 0..3usize).prop_map(|(id, status)| Op::Patch { id, status }),
         2 => (any::<bool>(), 0..IDS.len()).prop_map(|(model, id)| Op::Delete { model, id }),
         4 => Just(Op::Consolidate),
-        2 => any::<bool>().prop_map(|force| Op::CompactIndex { force }),
+        3 => (any::<bool>(), any::<bool>()).prop_map(|(force, concurrent)| Op::CompactIndex { force, concurrent }),
         1 => any::<bool>().prop_map(|prune| Op::CompactRows { prune }),
         1 => Just(Op::ChangeSchema),
     ]
@@ -470,8 +493,11 @@ struct Server {
     dirty: BTreeSet<RowKey>,
     segments: Vec<SegmentMeta>,
     index: ServerIndex,
-    levels: Vec<IndexFileMeta>,
+    /// The object `index.levels` names.
+    levels: Option<IndexLevels>,
     n: u64,
+    /// Compaction steps by kind, to check the generator reaches each.
+    pub jobs: BTreeMap<RunJobKind, u64>,
 }
 
 impl Server {
@@ -486,8 +512,9 @@ impl Server {
             dirty: BTreeSet::new(),
             segments: Vec::new(),
             index: ServerIndex::default(),
-            levels: Vec::new(),
+            levels: None,
             n: 0,
+            jobs: BTreeMap::new(),
         }
     }
 
@@ -571,24 +598,23 @@ impl Server {
         self.hot.clear();
     }
 
-    fn all_files(&self) -> Vec<IndexFileMeta> {
-        self.levels.iter().chain(&self.index.l0).cloned().collect()
-    }
-
-    fn compact_index(&mut self, force: bool) {
+    fn compact_index(&mut self, force: bool, concurrent: bool) {
         let opts = IndexCompactionOptions {
-            l0_fan_in: 3,
+            fan_in: 3,
             max_file_bytes: 600,
-            level_size_multiplier: 2,
             force,
         };
-        for _ in 0..4 {
-            let Some(job) = pick_index_job(&self.index.l0, &self.levels, &opts) else {
+        for _ in 0..6 {
+            let Some(job) = pick_index_job(&self.index, self.levels.as_ref(), &opts).unwrap()
+            else {
                 return;
             };
+            *self.jobs.entry(job.kind).or_default() += 1;
+            let all = resolve_runs(&self.index, self.levels.as_ref()).unwrap();
             let prefix = self.id("idx-m");
-            let spec = job.merge_spec(
-                &self.all_files(),
+            let spec = job_merge_spec(
+                &job,
+                &all,
                 &self.schema,
                 &prefix,
                 opts.max_file_bytes,
@@ -596,26 +622,27 @@ impl Server {
             );
             let mut mj = IndexMergeJob::new(spec, &FooterCache::default()).unwrap();
             let (outputs, _) = run_merge_job(&mut mj, &self.store).unwrap();
+            check_job_deletes(&self.store, &all, &job, &outputs);
             let metas: Vec<IndexFileMeta> = outputs.iter().map(|(_, m)| m.clone()).collect();
             for (b, m) in outputs {
                 self.store.put(&index_object_key(&m.id), b).unwrap();
             }
-            let next_levels = levels_after_job(&self.levels, &job, &metas);
-            let removed = job.input_ids();
-            let next = rebase_index(
-                &self.index,
-                &self.index,
-                &removed,
-                Some(format!("lv-{}", self.n)),
-                None,
-            )
-            .unwrap()
-            .expect("no concurrent writer");
-            for id in &removed {
-                self.store.delete(&index_object_key(id)).unwrap();
+            let base = self.index.clone();
+            let layout = index_after_job(&base, self.levels.as_ref(), &job, metas).unwrap();
+            if concurrent {
+                // Supersedes documents of the inputs; the rebase must carry
+                // their count over to the output run.
+                self.consolidate();
+            }
+            let key = layout.levels.as_ref().map(|_| self.id("lv"));
+            let next = rebase_index(&base, &self.index, &layout.runs, &job.input_ids(), key, None)
+                .unwrap()
+                .expect("only consolidations landed");
+            for id in job.input_file_ids() {
+                self.store.delete(&index_object_key(&id)).unwrap();
             }
             self.index = next;
-            self.levels = next_levels;
+            self.levels = layout.levels;
             if force {
                 return;
             }
@@ -668,7 +695,7 @@ impl Server {
         let mut outputs = Vec::new();
         if !chains.is_empty() {
             let prefix = self.id("idx-r");
-            let spec = runs_merge_spec(&chains, &self.schema, 1, &prefix, 900, Some(512));
+            let spec = runs_merge_spec(&chains, &self.schema, &prefix, 900, Some(512));
             let mut mj = IndexMergeJob::new(spec, &FooterCache::default()).unwrap();
             let (outs, _) = run_merge_job(&mut mj, &self.store).unwrap();
             for (b, m) in outs {
@@ -681,14 +708,21 @@ impl Server {
                 self.store.delete(&index_object_key(&m.id)).unwrap();
             }
         }
-        let old: Vec<String> = self.all_files().iter().map(|f| f.id.clone()).collect();
-        let removed: BTreeSet<String> = base.l0.iter().map(|f| f.id.clone()).collect();
+        let old: Vec<String> = resolve_runs(&base, self.levels.as_ref())
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.files.iter().map(|f| f.id.clone()))
+            .collect();
+        let replaced: BTreeSet<String> = base.runs.iter().map(|r| r.id.clone()).collect();
+        let layout = index_after_reindex(&base, outputs);
         let fp = schema_fingerprint(&self.schema, self.version);
+        let key = layout.levels.as_ref().map(|_| format!("lv-{}", self.n));
         let next = rebase_index(
             &base,
             &self.index,
-            &removed,
-            (!outputs.is_empty()).then(|| format!("lv-{}", self.n)),
+            &layout.runs,
+            &replaced,
+            key,
             Some((runs.stats(), runs.next_doc_id(), &fp)),
         )
         .unwrap()
@@ -697,17 +731,18 @@ impl Server {
             self.store.delete(&index_object_key(&id)).unwrap();
         }
         self.index = next;
-        self.levels = outputs;
+        self.levels = layout.levels;
     }
 
     fn check(&self) -> Result<(), String> {
         let m = executor_manifest(
             self.segments.clone(),
             &self.index,
-            &self.levels,
+            self.levels.as_ref(),
             self.seq,
             self.version,
-        );
+        )
+        .map_err(|e| e.to_string())?;
         let exact = self.index.schema == schema_fingerprint(&self.schema, self.version);
         check_index(&self.store, &m, &self.schema, exact).map(|_| ())
     }
@@ -757,7 +792,7 @@ proptest! {
                     s.apply(m, IDS[id], MutationOp::Delete { model: m.into(), id: IDS[id].into(), sync_groups: None });
                 }
                 Op::Consolidate => s.consolidate(),
-                Op::CompactIndex { force } => s.compact_index(force),
+                Op::CompactIndex { force, concurrent } => s.compact_index(force, concurrent),
                 Op::CompactRows { prune } => s.compact_rows(prune),
                 Op::ChangeSchema => {
                     s.consolidate();
@@ -774,8 +809,209 @@ proptest! {
             }
         }
         s.consolidate();
-        s.compact_index(true);
+        s.compact_index(true, false);
         if let Err(e) = s.check() { prop_assert!(false, "final: {e}"); }
-        prop_assert!(s.index.l0.is_empty());
+        // Force leaves one run and an empty delete set.
+        prop_assert!(s.index.runs.len() <= 1);
+        prop_assert!(s.index.runs.iter().all(|r| r.deletes == 0 && r.dead == 0));
     }
+}
+
+/// The delete rule of one job, checked against its inputs: the outputs'
+/// `__del` entries are exactly the inputs' entries that lie in the range of
+/// a run outside the job, and no output posting names a deleted id.
+fn check_job_deletes(
+    store: &MemoryObjectStore,
+    all: &[syncbase_core::index::IndexRun],
+    job: &RunJob,
+    outputs: &[(Vec<u8>, IndexFileMeta)],
+) {
+    let read = |id: &str| {
+        let bytes = store.get(&index_object_key(id)).unwrap();
+        IndexBytes::open(&bytes).unwrap().read_all().unwrap()
+    };
+    let mut deleted: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for f in all.iter().flat_map(|r| &r.files) {
+        for (k, ps) in read(&f.id) {
+            if k.index_name == DELETE_INDEX {
+                deleted.entry(k.model.clone()).or_default().extend(ps.iter().map(|p| p.doc_id));
+            }
+        }
+    }
+    let inputs: BTreeSet<&str> = job.inputs.iter().map(|r| r.id.as_str()).collect();
+    let mut want: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for f in job.inputs.iter().flat_map(|r| &r.files) {
+        for (k, ps) in read(&f.id) {
+            if k.index_name != DELETE_INDEX {
+                continue;
+            }
+            for p in ps {
+                let needed = all
+                    .iter()
+                    .filter(|r| !inputs.contains(r.id.as_str()))
+                    .any(|r| r.holds(&k.model, p.doc_id));
+                if needed {
+                    want.entry(k.model.clone()).or_default().insert(p.doc_id);
+                }
+            }
+        }
+    }
+    let mut got: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for (k, ps) in read_all(outputs) {
+        if k.index_name == DELETE_INDEX {
+            got.entry(k.model.clone()).or_default().extend(ps.iter().map(|p| p.doc_id));
+            continue;
+        }
+        for p in ps {
+            assert!(
+                !deleted.get(&k.model).is_some_and(|d| d.contains(&p.doc_id)),
+                "job {:?} kept deleted document {} under {k:?}",
+                job.kind,
+                p.doc_id
+            );
+        }
+    }
+    assert_eq!(got, want, "job {:?}: kept __del entries", job.kind);
+}
+
+fn put_issue(s: &mut Server, id: &str, title: &[usize], status: usize) {
+    let fields: BTreeMap<String, Value> = [
+        ("title".to_string(), Value::String(text(title))),
+        ("team".to_string(), Value::String("t0".into())),
+        ("status".to_string(), Value::String(format!("s{status}"))),
+        ("notes".to_string(), Value::String(String::new())),
+    ]
+    .into();
+    s.apply(
+        "Issue",
+        id,
+        MutationOp::Put {
+            model: "Issue".into(),
+            id: id.into(),
+            fields,
+            sync_groups: vec![],
+        },
+    );
+}
+
+/// Tier merges, then a reclaim: a tier-1 run whose superseded share passes
+/// 30% is rewritten on its own, dropping its dead postings; the counters
+/// follow every step and the delete entries of the newer run stay (stale,
+/// harmless) until its lineage meets the reclaimed run's.
+#[test]
+fn reclaim_rewrites_a_run_whose_superseded_share_passes_the_threshold() {
+    let mut s = Server::new();
+    for (i, id) in IDS.iter().enumerate() {
+        put_issue(&mut s, id, &[i % WORDS.len()], 0);
+        if i % 3 == 2 {
+            s.consolidate();
+        }
+    }
+    s.consolidate();
+    s.compact_index(false, false);
+    s.check().unwrap();
+    assert_eq!(s.index.runs.iter().map(|r| r.tier).collect::<Vec<_>>(), vec![1], "{:?}", s.index.runs);
+    assert_eq!(s.jobs.get(&RunJobKind::Merge), Some(&1));
+    // Supersede 3 of the 8 documents (37.5%) through the compound index.
+    for id in &IDS[..3] {
+        s.apply("Issue", id, MutationOp::Patch {
+            model: "Issue".into(),
+            id: (*id).into(),
+            fields: [("status".to_string(), Value::String("s2".into()))].into(),
+            sync_groups: None,
+        });
+    }
+    s.consolidate();
+    assert_eq!(s.index.runs[0].dead, 3);
+    s.check().unwrap();
+    s.compact_index(false, false);
+    s.check().unwrap();
+    assert_eq!(s.jobs.get(&RunJobKind::Reclaim), Some(&1));
+    let r = &s.index.runs[0];
+    assert_eq!((r.tier, r.docs, r.dead), (1, 5, 0), "{r:?}");
+    // The consolidation's run keeps its entries (they name the reclaimed
+    // run's ids) until a merge that has both lineages as inputs.
+    assert_eq!(s.index.runs[1].deletes, 3);
+    s.compact_index(true, false);
+    s.check().unwrap();
+    assert_eq!(s.index.runs.len(), 1);
+    assert_eq!((s.index.runs[0].deletes, s.index.runs[0].dead), (0, 0));
+}
+
+/// A consolidation that lands between a merge and its swap supersedes a
+/// document the merge copied: the swap carries the count to the output run,
+/// and the consolidation's own delete entry stays live.
+#[test]
+fn rebase_carries_superseded_counts_landed_during_a_merge() {
+    let mut s = Server::new();
+    // Four documents in three runs, so one superseded (25%) stays below the
+    // reclaim threshold.
+    for (i, id) in IDS[..4].iter().enumerate() {
+        put_issue(&mut s, id, &[i], 0);
+        if i > 0 {
+            s.consolidate();
+        }
+    }
+    put_issue(&mut s, IDS[0], &[5], 1);
+    s.compact_index(false, true);
+    s.check().unwrap();
+    assert_eq!(
+        s.index.runs.iter().map(|r| (r.tier, r.docs, r.dead)).collect::<Vec<_>>(),
+        vec![(1, 4, 1), (0, 1, 0)]
+    );
+    assert_eq!(s.index.runs[1].deletes, 1);
+}
+
+/// A term lookup reads its posting blocks from at most one file per run:
+/// files of a run are key-disjoint and the executor prunes files by key
+/// range. Runs here have several files (600-byte files).
+#[test]
+fn a_term_lookup_reads_one_file_per_run() {
+    use syncbase_core::index::IndexReader;
+    use syncbase_core::{FilterExpr, IndexExecution, QueryLimits, QuerySpec};
+    let mut s = Server::new();
+    for i in 0..90usize {
+        put_issue(&mut s, &format!("r{i:03}"), &[i % 6, (i / 6) % 6, (i * 7) % 5], i % 3);
+        if i % 4 == 3 {
+            s.consolidate();
+        }
+    }
+    s.consolidate();
+    s.compact_index(false, false);
+    s.check().unwrap();
+    let m = executor_manifest(s.segments.clone(), &s.index, s.levels.as_ref(), s.seq, s.version).unwrap();
+    assert!(m.index.runs.len() >= 2, "{:?}", m.index.runs);
+    assert!(m.index.runs.iter().any(|r| r.files.len() >= 2), "{:?}", m.index.runs);
+    let store = RangeOnly { inner: MemoryObjectStore::new(), reads: Default::default() };
+    for k in s.store.list_prefix("").unwrap() {
+        store.put(&k, s.store.get(&k).unwrap()).unwrap();
+    }
+    let mut spec = QuerySpec::new("Issue");
+    spec.filter = Some(FilterExpr::Text { field: Some("title".into()), query: "gamma".into() });
+    spec.limit = Some(5);
+    let mut exec = IndexExecution::query(&s.schema, &m, spec, None, Vec::new(), &QueryLimits::default(), &FooterCache::default()).unwrap();
+    exec.run(&store).unwrap();
+    // Files whose requested blocks hold the term's key, per run.
+    let term = PostingKey::index("Issue", "__ft:title", "gamma");
+    let reads = store.reads.lock().unwrap().clone();
+    let mut runs_read = 0;
+    for r in &m.index.runs {
+        let mut files = BTreeSet::new();
+        for f in &r.files {
+            let key = index_object_key(&f.id);
+            let bytes = s.store.get(&key).unwrap();
+            let t = IndexReader::decode_trailer(&bytes[bytes.len() - 32..]).unwrap();
+            let (off, len) = IndexReader::footer_range(&t, f.byte_size).unwrap();
+            let footer = IndexReader::decode_footer_checked(&bytes[off as usize..off as usize + len], &t).unwrap();
+            for b in &footer.blocks {
+                let read = reads.iter().any(|(k, o, l)| *k == key && *o <= b.offset && b.offset < *o + *l as u64);
+                if read && b.first_key <= term && term <= b.last_key {
+                    files.insert(f.id.clone());
+                }
+            }
+        }
+        assert!(files.len() <= 1, "run {} read the term from {files:?}", r.id);
+        runs_read += files.len();
+    }
+    assert!(runs_read >= 2, "the term was read from {runs_read} runs");
 }

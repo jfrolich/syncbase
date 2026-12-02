@@ -25,9 +25,11 @@ import {
   type SegmentCodec,
   type SyncbaseIndexWasm,
   WorkspaceSequencer,
+  compactIndexOnce,
   createWasmSegmentCodec,
   executorManifestJson,
   hasSearchIndex,
+  indexFilesOf,
   indexObjectKey,
   resolveAllSegments,
   resolveIndexLevels,
@@ -134,7 +136,7 @@ async function checkRoot(
   if (!loaded) throw new Error(`no manifest under ${prefix}`);
   const manifest = loaded.manifest;
   const segments = await resolveAllSegments(store, prefix, manifest);
-  const levelFiles = await resolveIndexLevels(store, manifest.index);
+  const levels = await resolveIndexLevels(store, manifest.index);
   const keys: string[] = [];
   const blobs: Uint8Array[] = [];
   for (const seg of segments.all) {
@@ -143,18 +145,18 @@ async function checkRoot(
     keys.push(seg.id);
     blobs.push(new Uint8Array(await obj.arrayBuffer()));
   }
-  for (const f of [...manifest.index.l0, ...levelFiles]) {
+  for (const f of indexFilesOf(manifest.index, levels)) {
     const obj = await store.get(indexObjectKey(prefix, f.id));
     if (!obj || obj === "not-modified") throw new Error(`index file ${f.id} listed but missing`);
     keys.push(`index/${f.id}.sbidx`);
     blobs.push(new Uint8Array(await obj.arrayBuffer()));
   }
   const fingerprint = wasm.indexSchemaFingerprint(JSON.stringify(schema), schemaVersion);
-  const exact = manifest.index.schema === fingerprint || (manifest.index.l0.length === 0 && manifest.index.levels === null);
+  const exact = manifest.index.schema === fingerprint || (manifest.index.runs.length === 0 && manifest.index.levels === null);
   const manifestJson = executorManifestJson(wasm, {
     segments: segments.all,
     index: manifest.index,
-    levelFiles,
+    levels,
     flushedSeq: manifest.flushedSeq,
     schemaVersion: manifest.schemaVersion,
   });
@@ -167,13 +169,13 @@ async function checkRoot(
 /** Every object under `index/` that the manifest does not name (orphans). */
 async function unreferencedIndexObjects(store: MemoryObjectStore, prefix: string): Promise<string[]> {
   const loaded = (await new ObjectManifestStore(store, prefix).load())!;
-  const levelFiles = await resolveIndexLevels(store, loaded.manifest.index);
-  const named = new Set([...loaded.manifest.index.l0, ...levelFiles].map((f) => indexObjectKey(prefix, f.id)));
+  const levels = await resolveIndexLevels(store, loaded.manifest.index);
+  const named = new Set(indexFilesOf(loaded.manifest.index, levels).map((f) => indexObjectKey(prefix, f.id)));
   return store.keys().filter((k) => k.startsWith(`${prefix}/index/`) && !named.has(k));
 }
 
 describe("RFC 0003 Phase 4a: server index write path", () => {
-  test("consolidation writes one L0 index file in the manifest swap, and ids survive row compaction", async () => {
+  test("consolidation writes one run of tier 0 in the manifest swap, and ids survive row compaction", async () => {
     const { wasm, codec } = await loadIndexWasm();
     const store = new MemoryObjectStore();
     const schema = issueSchema();
@@ -196,7 +198,7 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
     await seq.flushL0ToR2();
     let { manifest } = await checkRoot(wasm, store, prefix, schema, 1);
     expect(manifest.formatVersion).toBe(3);
-    expect(manifest.index.l0).toHaveLength(1);
+    expect(manifest.index.runs.map((r) => [r.tier, r.files?.length])).toEqual([[0, 1]]);
     expect(manifest.index.nextDocId.Issue).toBe(2);
     expect(manifest.index.stats.Issue?.title).toEqual({ docs: 2, tokens: 4 });
     const firstIds = manifest.index.nextDocId.Issue!;
@@ -205,19 +207,71 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
     await seq.commitBatch(entry(uniqueTag("b"), [{ op: "patch", model: "Issue", id: "a", fields: { title: "rust fence" } }, { op: "delete", model: "Issue", id: "b" }]));
     await seq.flushL0ToR2();
     ({ manifest } = await checkRoot(wasm, store, prefix, schema, 1));
-    expect(manifest.index.l0).toHaveLength(2);
+    expect(manifest.index.runs).toHaveLength(2);
+    // Two ids superseded, both in the first run.
+    expect(manifest.index.runs.map((r) => r.dead)).toEqual([2, 0]);
     // The patched row got a new id (its postings changed); the deleted one none.
     expect(manifest.index.nextDocId.Issue).toBe(firstIds + 1);
     expect(manifest.index.stats.Issue?.title).toEqual({ docs: 1, tokens: 2 });
 
     // Row compaction (forced: one level) keeps the stored ids, index compaction
-    // merges everything and drops the delete list.
+    // merges every run into one and drops the delete list.
     await seq.compactLeveled({ force: true });
     const r = await checkRoot(wasm, store, prefix, schema, 1);
-    expect(r.manifest.index.l0).toHaveLength(0);
+    expect(r.manifest.index.runs).toHaveLength(1);
+    expect(r.manifest.index.runs[0]!.files).toBeUndefined();
+    expect(r.manifest.index.runs[0]!.dead).toBe(0);
     expect(r.manifest.index.levels).not.toBeNull();
     expect(r.report.deletedIds).toBe(0);
     expect(r.manifest.index.nextDocId.Issue).toBe(firstIds + 1);
+  });
+
+  test("an index step rebases over a consolidation that lands before its swap", async () => {
+    const { wasm, codec } = await loadIndexWasm();
+    const store = new MemoryObjectStore();
+    const schema = issueSchema();
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-rebase",
+      schema,
+      sql: bunSqlite(),
+      objectStore: store,
+      segmentCodec: codec,
+      flushThresholdEvents: 1_000_000,
+      flushThresholdBytes: 0,
+    });
+    const prefix = workspaceStoragePrefix("ws-rebase");
+    const put = (id: string, title: string) =>
+      ({ op: "put", model: "Issue", id, fields: { title, votes: 1, teamId: "a" }, syncGroups: ["team:a"] }) as MutationOp;
+    // Four documents in three runs of tier 0.
+    await seq.commitBatch(entry(uniqueTag("r"), [put("a", "rust"), put("b", "range")]));
+    await seq.flushL0ToR2();
+    await seq.commitBatch(entry(uniqueTag("r"), [put("c", "index")]));
+    await seq.flushL0ToR2();
+    await seq.commitBatch(entry(uniqueTag("r"), [put("d", "merge")]));
+    await seq.flushL0ToR2();
+    const result = await compactIndexOnce({
+      store,
+      prefix,
+      schema,
+      codec,
+      options: { fanIn: 3 },
+      beforeSwap: async (attempt) => {
+        if (attempt !== 1) return;
+        // Supersedes a document the merge is copying.
+        await seq.commitBatch(entry(uniqueTag("r"), [put("a", "query")]));
+        await seq.flushL0ToR2();
+      },
+    });
+    expect(result?.status).toBe("compacted");
+    expect(result?.kind).toBe("merge");
+    expect(result?.swapAttempts).toBe(2);
+    const { manifest } = await checkRoot(wasm, store, prefix, schema, 1);
+    // The output run counts the document superseded during the merge; the
+    // consolidation's run keeps its delete entry.
+    expect(manifest.index.runs.map((r) => [r.tier, r.docs, r.dead, r.deletes])).toEqual([
+      [1, 4, 1, 0],
+      [0, 1, 0, 1],
+    ]);
   });
 
   /** Actions the randomized runs took, and how many checks were exact. */
@@ -250,7 +304,7 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
           flushThresholdEvents: 1_000_000,
           flushThresholdBytes: 0,
           autoCompaction: { l0FanIn: 3, maxSegmentBytes: 4 * 1024, levelSizeMultiplier: 2 },
-          indexCompaction: { l0FanIn: 3, maxFileBytes: 2 * 1024, levelSizeMultiplier: 2 },
+          indexCompaction: { fanIn: 3, maxFileBytes: 2 * 1024 },
         });
       let seq = open();
       const log: string[] = [];
@@ -350,6 +404,9 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
         }
         log.push(action);
         coverage.set(action, (coverage.get(action) ?? 0) + 1);
+        for (const job of seq.lastIndexCompaction) {
+          if (job.status === "compacted") coverage.set(`index-${job.kind}`, (coverage.get(`index-${job.kind}`) ?? 0) + 1);
+        }
         const at = `seed ${seed} step ${step} (${log.slice(-4).join(", ")})`;
         let checked: Awaited<ReturnType<typeof checkRoot>> | null = null;
         if (await new ObjectManifestStore(inner, prefix).load()) {
@@ -388,6 +445,10 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
       "schema-change",
       "migrate",
       "exact-check",
+      "index-merge",
+      "index-reclaim",
+      "index-force",
+      "index-reindex",
     ]) {
       expect(coverage.get(action) ?? 0, action).toBeGreaterThan(0);
     }
@@ -411,7 +472,7 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
         flushThresholdEvents: 1_000_000,
         flushThresholdBytes: 0,
         autoCompaction: { l0FanIn: 3, maxSegmentBytes: 4 * 1024 },
-        indexCompaction: { l0FanIn: 3, maxFileBytes: 2 * 1024, levelSizeMultiplier: 2 },
+        indexCompaction: { fanIn: 3, maxFileBytes: 2 * 1024 },
       });
     const sharded = new PartitionedWorkspaceSequencer({
       workspaceId: ws,

@@ -37,7 +37,6 @@ pub fn index_object_key(id: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct IndexFileMeta {
     pub id: String,
-    pub level: u8,
     pub min_key: PostingKey,
     pub max_key: PostingKey,
     /// Per model (document ids are allocated per model): the smallest and
@@ -45,6 +44,12 @@ pub struct IndexFileMeta {
     /// name ids of older files). A model with only delete lists is absent.
     #[serde(default)]
     pub doc_ranges: BTreeMap<String, [u64; 2]>,
+    /// Documents in the file: entries of its `__doc` lists.
+    #[serde(default)]
+    pub docs: u64,
+    /// Entries of its `__del` lists (ids of documents in older runs).
+    #[serde(default)]
+    pub deletes: u64,
     pub byte_size: u64,
     /// Analyzer id per full-text field this file was built with.
     #[serde(default)]
@@ -547,6 +552,8 @@ pub(crate) struct IndexWriter {
     min_key: Option<PostingKey>,
     max_key: Option<PostingKey>,
     doc_ranges: BTreeMap<String, [u64; 2]>,
+    docs: u64,
+    deletes: u64,
 }
 
 struct OpenList {
@@ -590,6 +597,8 @@ impl IndexWriter {
             min_key: None,
             max_key: None,
             doc_ranges: BTreeMap::new(),
+            docs: 0,
+            deletes: 0,
         }
     }
 
@@ -684,7 +693,12 @@ impl IndexWriter {
         if list.frames.is_empty() {
             return;
         }
-        if list.key.index_name != DELETE_INDEX {
+        if list.key.index_name == DELETE_INDEX {
+            self.deletes += list.count;
+        } else {
+            if list.key.index_name == super::frame::DOC_INDEX {
+                self.docs += list.count;
+            }
             let first = list.frames[0].header.first_doc;
             let last = list.frames[list.frames.len() - 1].header.last_doc;
             let range = self
@@ -764,7 +778,6 @@ impl IndexWriter {
     pub(crate) fn finish(
         mut self,
         id: String,
-        level: u8,
         analyzers: BTreeMap<String, String>,
     ) -> Result<(Vec<u8>, IndexFileMeta)> {
         self.end_list();
@@ -791,10 +804,11 @@ impl IndexWriter {
         out.extend_from_slice(&w.into_bytes());
         let meta = IndexFileMeta {
             id,
-            level,
             min_key,
             max_key,
             doc_ranges: self.doc_ranges,
+            docs: self.docs,
+            deletes: self.deletes,
             byte_size: out.len() as u64,
             analyzers,
         };
@@ -812,16 +826,14 @@ impl IndexWriter {
 pub struct IndexFileBuilder {
     writer: IndexWriter,
     id: String,
-    level: u8,
     analyzers: BTreeMap<String, String>,
 }
 
 impl IndexFileBuilder {
-    pub fn new(id: impl Into<String>, level: u8) -> Self {
+    pub fn new(id: impl Into<String>) -> Self {
         Self {
             writer: IndexWriter::new(DEFAULT_INDEX_BLOCK_SIZE),
             id: id.into(),
-            level,
             analyzers: BTreeMap::new(),
         }
     }
@@ -863,6 +875,6 @@ impl IndexFileBuilder {
     }
 
     pub fn finish(self) -> Result<(Vec<u8>, IndexFileMeta)> {
-        self.writer.finish(self.id, self.level, self.analyzers)
+        self.writer.finish(self.id, self.analyzers)
     }
 }

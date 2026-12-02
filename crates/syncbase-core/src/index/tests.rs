@@ -41,7 +41,7 @@ fn sample() -> Vec<(PostingKey, Vec<Posting>)> {
 }
 
 fn build(lists: &[(PostingKey, Vec<Posting>)], block_size: usize) -> (Vec<u8>, IndexFileMeta) {
-    let mut b = IndexFileBuilder::new("f1", 0).with_block_size(block_size);
+    let mut b = IndexFileBuilder::new("f1").with_block_size(block_size);
     for (k, ps) in lists {
         b.add_list(k, ps.iter().cloned()).unwrap();
     }
@@ -125,20 +125,20 @@ fn store_index_reads_by_range() {
 
 #[test]
 fn builder_rejects_unsorted_and_mismatched_input() {
-    let mut b = IndexFileBuilder::new("x", 0);
+    let mut b = IndexFileBuilder::new("x");
     b.add(&key("a", "1"), Posting::plain(5)).unwrap();
     assert!(b.add(&key("a", "1"), Posting::plain(5)).is_err());
-    let mut b = IndexFileBuilder::new("x", 0);
+    let mut b = IndexFileBuilder::new("x");
     b.add(&key("b", ""), Posting::plain(1)).unwrap();
     assert!(b.add(&key("a", ""), Posting::plain(2)).is_err());
-    let mut b = IndexFileBuilder::new("x", 0);
+    let mut b = IndexFileBuilder::new("x");
     assert!(b.add(&key("__ft:t", "w"), Posting::plain(1)).is_err());
     assert!(b
         .add(&key("__ft:t", "w"), Posting::full_text(1, 0, 1))
         .is_err());
     assert!(b.add(&key("__doc", ""), Posting::plain(1)).is_err());
     assert!(b.add(&key("x", ""), Posting::row(1, "r")).is_err());
-    assert!(IndexFileBuilder::new("x", 0).finish().is_err());
+    assert!(IndexFileBuilder::new("x").finish().is_err());
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn merge_copies_clean_frames_and_drops_deleted() {
 
     // A full merge may drop the delete lists.
     let opts = MergeOptions {
-        drop_delete_lists: true,
+        keep_deletes: Some(Default::default()),
         ..MergeOptions::default()
     };
     let (out, _) = merge_index_files_to_vec(&[&fa, &fb], &sets, &opts, "m").unwrap();

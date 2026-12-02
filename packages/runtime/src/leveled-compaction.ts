@@ -64,7 +64,7 @@ import {
 import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
 import { approxBytes } from "./pack.ts";
 import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds } from "./row-source.ts";
-import { IndexLevelsMissingError, indexObjectKey, resolveIndexLevels } from "./search-index.ts";
+import { IndexLevelsMissingError, indexFilesOf, indexObjectKey, resolveIndexLevels } from "./search-index.ts";
 import {
   SegmentObjectMissingError,
   cmpRowKeysBytewise,
@@ -992,7 +992,7 @@ export async function sweepOrphans(
       referenced = new Set([
         ...segments.all.map((s) => segmentObjectKey(prefix, s.id)),
         ...levelsManifestKeys(manifest.levels),
-        ...[...manifest.index.l0, ...indexLevels].map((f) => indexObjectKey(prefix, f.id)),
+        ...indexFilesOf(manifest.index, indexLevels).map((f) => indexObjectKey(prefix, f.id)),
         ...(manifest.index.levels ? [manifest.index.levels] : []),
       ]);
     } catch (err) {

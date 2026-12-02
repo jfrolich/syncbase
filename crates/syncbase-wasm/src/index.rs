@@ -11,11 +11,12 @@ use js_sys::{Array, Uint8Array};
 use serde::Deserialize;
 use syncbase_core::index::check::check_index;
 use syncbase_core::index::server::{
-    apply_update, consolidate, executor_manifest, levels_after_job, pick_index_job, rebase_index,
-    runs_merge_spec, schema_fingerprint, ConsolidationRow, IndexCompactionOptions, IndexJob,
-    IndexRunBuilder, IndexUpdate, ServerIndex, Stats,
+    apply_update, consolidate, executor_manifest, index_after_job, index_after_reindex,
+    index_job_due, job_merge_spec, pick_index_job, rebase_index, resolve_runs, runs_merge_spec,
+    schema_fingerprint, ConsolidationRow, IndexCompactionOptions, IndexLevels, IndexRunBuilder,
+    IndexUpdate, ServerIndex, Stats,
 };
-use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, MergeStep};
+use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexRun, MergeStep, RunJob};
 use syncbase_core::{
     BlockRequest, FooterCache, IndexExecution, Manifest, MemoryObjectStore, ObjectStore,
     QueryLimits, QuerySpec, RowKey, RowState, SchemaDescriptor, SegmentMeta, Step, SyncFilter,
@@ -128,34 +129,56 @@ pub fn index_apply_update(current_json: &str, update_json: &str) -> Result<Strin
     to_json(&apply_update(&current, &update).map_err(err)?)
 }
 
-/// [`pick_index_job`]: JSON `IndexJob` or `null`.
+/// The levels object JSON (`null` or empty when `index.levels` is null).
+fn levels_of(levels_json: &str) -> Result<Option<IndexLevels>, JsValue> {
+    if levels_json.trim().is_empty() {
+        return Ok(None);
+    }
+    parse(levels_json, "levels")
+}
+
+/// [`pick_index_job`]: JSON `RunJob` or `null`. `levels_json` is the object
+/// `index.levels` names, or `null`.
 #[wasm_bindgen(js_name = indexPickJob)]
 pub fn index_pick_job(
-    l0_json: &str,
+    index_json: &str,
     levels_json: &str,
     options_json: &str,
 ) -> Result<String, JsValue> {
-    let l0: Vec<IndexFileMeta> = parse(l0_json, "l0")?;
-    let levels: Vec<IndexFileMeta> = parse(levels_json, "levels")?;
+    let index: ServerIndex = parse(index_json, "index")?;
+    let levels = levels_of(levels_json)?;
     let opts: IndexCompactionOptions = parse(options_json, "options")?;
-    to_json(&pick_index_job(&l0, &levels, &opts))
+    to_json(&pick_index_job(&index, levels.as_ref(), &opts).map_err(err)?)
 }
 
-/// The merge spec of a job; `all_files_json` lists every index file.
+/// [`index_job_due`]: whether a step is due, from `manifest.json` alone.
+#[wasm_bindgen(js_name = indexJobDue)]
+pub fn index_job_due_js(index_json: &str, options_json: &str) -> Result<bool, JsValue> {
+    let index: ServerIndex = parse(index_json, "index")?;
+    let opts: IndexCompactionOptions = parse(options_json, "options")?;
+    Ok(index_job_due(&index, &opts))
+}
+
+/// [`job_merge_spec`]: the merge spec of a job over the index's runs.
 #[wasm_bindgen(js_name = indexJobMergeSpec)]
+#[allow(clippy::too_many_arguments)]
 pub fn index_job_merge_spec(
     job_json: &str,
-    all_files_json: &str,
+    index_json: &str,
+    levels_json: &str,
     schema_json: &str,
     id_prefix: &str,
     max_file_bytes: f64,
     read_ahead_bytes: Option<f64>,
 ) -> Result<String, JsValue> {
-    let job: IndexJob = parse(job_json, "job")?;
-    let all: Vec<IndexFileMeta> = parse(all_files_json, "files")?;
+    let job: RunJob = parse(job_json, "job")?;
+    let index: ServerIndex = parse(index_json, "index")?;
+    let levels = levels_of(levels_json)?;
+    let runs = resolve_runs(&index, levels.as_ref()).map_err(err)?;
     let schema: SchemaDescriptor = parse(schema_json, "schema")?;
-    to_json(&job.merge_spec(
-        &all,
+    to_json(&job_merge_spec(
+        &job,
+        &runs,
         &schema,
         id_prefix,
         max_file_bytes as u64,
@@ -168,7 +191,6 @@ pub fn index_job_merge_spec(
 pub fn index_runs_merge_spec(
     chains_json: &str,
     schema_json: &str,
-    level: u8,
     id_prefix: &str,
     max_file_bytes: f64,
     read_ahead_bytes: Option<f64>,
@@ -178,24 +200,33 @@ pub fn index_runs_merge_spec(
     to_json(&runs_merge_spec(
         &chains,
         &schema,
-        level,
         id_prefix,
         max_file_bytes as u64,
         read_ahead_bytes.map(|r| r as u64),
     ))
 }
 
-/// [`levels_after_job`]: the L1+ files after a job.
-#[wasm_bindgen(js_name = indexLevelsAfterJob)]
-pub fn index_levels_after_job(
+/// [`index_after_job`]: `{ runs, levels }` after a job wrote `outputs`.
+#[wasm_bindgen(js_name = indexAfterJob)]
+pub fn index_after_job_js(
+    index_json: &str,
     levels_json: &str,
     job_json: &str,
     outputs_json: &str,
 ) -> Result<String, JsValue> {
-    let levels: Vec<IndexFileMeta> = parse(levels_json, "levels")?;
-    let job: IndexJob = parse(job_json, "job")?;
+    let index: ServerIndex = parse(index_json, "index")?;
+    let levels = levels_of(levels_json)?;
+    let job: RunJob = parse(job_json, "job")?;
     let outputs: Vec<IndexFileMeta> = parse(outputs_json, "outputs")?;
-    to_json(&levels_after_job(&levels, &job, &outputs))
+    to_json(&index_after_job(&index, levels.as_ref(), &job, outputs).map_err(err)?)
+}
+
+/// [`index_after_reindex`]: `{ runs, levels }` of a reindex's outputs.
+#[wasm_bindgen(js_name = indexAfterReindex)]
+pub fn index_after_reindex_js(index_json: &str, outputs_json: &str) -> Result<String, JsValue> {
+    let index: ServerIndex = parse(index_json, "index")?;
+    let outputs: Vec<IndexFileMeta> = parse(outputs_json, "outputs")?;
+    to_json(&index_after_reindex(&index, outputs))
 }
 
 #[derive(Deserialize)]
@@ -207,19 +238,23 @@ struct ReindexResult {
 }
 
 /// [`rebase_index`]: JSON `ServerIndex`, or `null` when `current` changed
-/// other than by gaining `l0` files (the job must be aborted).
+/// other than by gaining runs from consolidation (the job must be aborted).
+/// `runs_json` is the `runs` of `indexAfterJob` / `indexAfterReindex`,
+/// `replaced_json` the ids of the runs the step read as inputs.
 /// `reindex_json` (`{ stats, nextDocId, schema }`) marks a reindex.
 #[wasm_bindgen(js_name = indexRebase)]
 pub fn index_rebase(
     base_json: &str,
     current_json: &str,
-    removed_l0_json: &str,
+    runs_json: &str,
+    replaced_json: &str,
     new_levels: Option<String>,
     reindex_json: Option<String>,
 ) -> Result<String, JsValue> {
     let base: ServerIndex = parse(base_json, "base")?;
     let current: ServerIndex = parse(current_json, "current")?;
-    let removed: BTreeSet<String> = parse(removed_l0_json, "removed")?;
+    let runs: Vec<IndexRun> = parse(runs_json, "runs")?;
+    let replaced: BTreeSet<String> = parse(replaced_json, "replaced")?;
     let reindex: Option<ReindexResult> = match reindex_json {
         Some(j) if !j.is_empty() => Some(parse(&j, "reindex")?),
         _ => None,
@@ -227,7 +262,8 @@ pub fn index_rebase(
     let next = rebase_index(
         &base,
         &current,
-        &removed,
+        &runs,
+        &replaced,
         new_levels,
         reindex
             .as_ref()
@@ -239,25 +275,29 @@ pub fn index_rebase(
 
 /// [`executor_manifest`]: the engine manifest `WasmIndexExecution` and
 /// `checkIndexInvariants` read. `segments_json` is every row segment
-/// (`SegmentMeta[]`), `level_files_json` every L1+ index file.
+/// (`SegmentMeta[]`), `levels_json` the object `index.levels` names (or
+/// `null`).
 #[wasm_bindgen(js_name = indexExecutorManifest)]
 pub fn index_executor_manifest(
     segments_json: &str,
     index_json: &str,
-    level_files_json: &str,
+    levels_json: &str,
     flushed_seq: f64,
     schema_version: u32,
 ) -> Result<String, JsValue> {
     let segments: Vec<SegmentMeta> = parse(segments_json, "segments")?;
     let index: ServerIndex = parse(index_json, "index")?;
-    let levels: Vec<IndexFileMeta> = parse(level_files_json, "levels")?;
-    to_json(&executor_manifest(
-        segments,
-        &index,
-        &levels,
-        flushed_seq as u64,
-        schema_version,
-    ))
+    let levels = levels_of(levels_json)?;
+    to_json(
+        &executor_manifest(
+            segments,
+            &index,
+            levels.as_ref(),
+            flushed_seq as u64,
+            schema_version,
+        )
+        .map_err(err)?,
+    )
 }
 
 /// Diagnostics: check every index invariant over whole objects (`keys[i]`

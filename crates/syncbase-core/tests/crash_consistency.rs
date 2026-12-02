@@ -381,17 +381,17 @@ fn every_crash_point_recovers_to_a_step_boundary() {
     for &step in SCRIPT {
         run(&mut reference, step).unwrap_or_else(|e| panic!("reference {step:?} failed: {e}"));
         states.push(state(&reference));
-        let files = &reference.manifest().index.files;
-        assert!(files.iter().filter(|f| f.level == 0).count() < 8, "{files:?}");
-        // The migration leaves one L1 file; a second one comes from the L0 merge.
-        fan_in_merged |= files.iter().filter(|f| f.level == 1).count() >= 2;
+        let runs = &reference.manifest().index.runs;
+        assert!(runs.iter().filter(|r| r.tier == 0).count() < 8, "{runs:?}");
+        // The migration leaves one tier-1 run; a second one comes from the tier-0 merge.
+        fan_in_merged |= runs.iter().filter(|r| r.tier == 1).count() >= 2;
     }
-    assert!(fan_in_merged, "the script never merged eight L0 index files");
+    assert!(fan_in_merged, "the script never merged eight tier-0 index runs");
     let total_writes = faults.writes.load(Ordering::SeqCst);
     assert_index_invariants(&reference, "reference");
     // The reference run exercised the L0 fan-in merge before the final compaction.
-    let levels: Vec<u8> = reference.manifest().index.files.iter().map(|f| f.level).collect();
-    assert_eq!(levels.len(), 1, "final compaction merges the index whole: {levels:?}");
+    let tiers: Vec<u8> = reference.manifest().index.runs.iter().map(|r| r.tier).collect();
+    assert_eq!(tiers.len(), 1, "final compaction merges the index whole: {tiers:?}");
     assert!(total_writes > 40, "workload should exercise many writes, got {total_writes}");
     // Sanity: the workload really evicted and purged rows.
     let last = states.last().unwrap();

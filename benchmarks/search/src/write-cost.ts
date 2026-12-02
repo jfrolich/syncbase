@@ -9,11 +9,16 @@
  * `index/idx-c*` (RFC 0003) and one `manifest.json` swap; compaction writes
  * every other `segments/`, `index/` and `manifests/` object. Prints a JSON
  * summary: bytes and objects per consolidation and per compaction step,
- * consolidation wall time (from the `flush_l0` metric) and the load time.
- * Nothing in `.cache` is touched.
+ * consolidation wall time (from the `flush_l0` metric), the load time and
+ * the index's runs after the load (RFC 0003 section 6.3).
+ * Nothing in `.cache` is touched. With `SB_WRITE_COST_KEEP=<dir>` the store
+ * is written to `<dir>/store` and kept, with a `<dir>/meta.json` that
+ * `index-read-cost.ts` reads. `SB_WASM_FILE=<path>` loads another build of
+ * the bundle (for example one optimized with `wasm-opt -g`, to profile with
+ * function names).
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -27,7 +32,21 @@ import {
   createWasmSegmentCodec,
 } from "../../../packages/cf/src/index.ts";
 import { FileSystemObjectStore } from "../../../packages/node/src/index.ts";
-import { ALL_TEAM_GROUPS, DEFAULT_SEED, IssueGenerator, MODEL, SCHEMA } from "./generator.ts";
+import {
+  ALL_TEAM_GROUPS,
+  DEFAULT_SEED,
+  IssueGenerator,
+  MODEL,
+  SCHEMA,
+  TEAM_COUNT,
+  teamId,
+} from "./generator.ts";
+import {
+  ObjectManifestStore,
+  indexFilesOf,
+  resolveIndexLevels,
+  workspaceStoragePrefix,
+} from "../../../packages/runtime/src/index.ts";
 import { WORKSPACE_ID } from "./paths.ts";
 
 const COMMIT_SIZE = 100;
@@ -62,7 +81,12 @@ function phaseOf(key: string): { phase: Phase; cls: string } | null {
 
 async function main() {
   const rows = Number(process.argv[2] ?? 30000);
-  const dir = mkdtempSync(path.join(tmpdir(), "sb-write-cost-"));
+  const keep = process.env.SB_WRITE_COST_KEEP;
+  const dir = keep ? path.resolve(keep) : mkdtempSync(path.join(tmpdir(), "sb-write-cost-"));
+  if (keep) {
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+  }
   const inner = new FileSystemObjectStore(path.join(dir, "store"));
   const written: Record<string, { bytes: number; objects: number }> = {};
   let manifestSwaps = 0;
@@ -87,7 +111,7 @@ async function main() {
     return inner.put(key, value, opts);
   };
 
-  const wasm = await loadSyncbaseWasm();
+  const wasm = await loadSyncbaseWasm(process.env.SB_WASM_FILE ? readFileSync(process.env.SB_WASM_FILE) : undefined);
   const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
   const flushMs: number[] = [];
   let compactions = 0;
@@ -142,6 +166,11 @@ async function main() {
   const consolidation = sum("consolidation");
   const compaction = sum("compaction");
   const flushes = flushMs.length;
+  const root = (await new ObjectManifestStore(store, workspaceStoragePrefix(WORKSPACE_ID)).load())?.manifest;
+  const runs = root?.index.runs ?? [];
+  const indexFiles = root ? indexFilesOf(root.index, await resolveIndexLevels(store, root.index)) : [];
+  const l0Index = written["consolidation:index"]?.bytes ?? 0;
+  const indexCompaction = written["compaction:index"]?.bytes ?? 0;
   console.log(
     JSON.stringify(
       {
@@ -162,13 +191,37 @@ async function main() {
           bytes: Math.round(compaction.bytes / Math.max(1, compactions)),
           objects: +(compaction.objects / Math.max(1, compactions)).toFixed(2),
         },
+        totalBytesWritten: consolidation.bytes + compaction.bytes + manifestBytes,
+        indexCompactionPerL0IndexByte: +(indexCompaction / Math.max(1, l0Index)).toFixed(2),
+        index: {
+          runs: runs.length,
+          files: indexFiles.length,
+          bytes: runs.reduce((n, r) => n + r.byteSize, 0),
+          deletes: runs.reduce((n, r) => n + r.deletes, 0),
+          /** [tier, docs, dead, deletes, MB] per run, oldest first. */
+          byRun: runs.map((r) => [r.tier, r.docs, r.dead, r.deletes, +(r.byteSize / 1e6).toFixed(2)]),
+        },
         byClass: written,
       },
       null,
       2,
     ),
   );
-  rmSync(dir, { recursive: true, force: true });
+  if (keep) {
+    writeFileSync(
+      path.join(dir, "meta.json"),
+      JSON.stringify({
+        rows,
+        workspaceId: WORKSPACE_ID,
+        teams: Array.from({ length: TEAM_COUNT }, (_, t) => ({ teamId: teamId(t), rows: gen.teamRows[t]! })),
+        words: gen.words,
+        descriptionDf: Array.from(gen.descriptionDf),
+        descriptionDfByTeam: gen.descriptionDfByTeam.map((a) => Array.from(a)),
+      }),
+    );
+  } else {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 await main();

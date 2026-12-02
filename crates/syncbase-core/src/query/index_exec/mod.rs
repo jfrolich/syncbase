@@ -420,8 +420,7 @@ impl IndexExecution {
         let name = spec.model.as_str();
         let files = manifest
             .index
-            .files
-            .iter()
+            .files()
             .filter(|f| f.min_key.model.as_str() <= name && name <= f.max_key.model.as_str())
             .cloned()
             .collect();

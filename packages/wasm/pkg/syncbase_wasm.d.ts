@@ -302,6 +302,16 @@ export function executeDeclarativeQueryOnSegments(schema_json: string, segment_b
 export function explainDeclarativeQueryOnSegments(schema_json: string, segment_blobs: Array<any>, hot_rows_json: string, spec_json: string, filter_json: string | null | undefined, analyze: boolean): string;
 
 /**
+ * [`index_after_job`]: `{ runs, levels }` after a job wrote `outputs`.
+ */
+export function indexAfterJob(index_json: string, levels_json: string, job_json: string, outputs_json: string): string;
+
+/**
+ * [`index_after_reindex`]: `{ runs, levels }` of a reindex's outputs.
+ */
+export function indexAfterReindex(index_json: string, outputs_json: string): string;
+
+/**
  * [`apply_update`]: the index a consolidation's swap writes over `current`.
  */
 export function indexApplyUpdate(current_json: string, update_json: string): string;
@@ -319,36 +329,40 @@ export function indexConsolidate(schema_json: string, index_json: string, finger
 /**
  * [`executor_manifest`]: the engine manifest `WasmIndexExecution` and
  * `checkIndexInvariants` read. `segments_json` is every row segment
- * (`SegmentMeta[]`), `level_files_json` every L1+ index file.
+ * (`SegmentMeta[]`), `levels_json` the object `index.levels` names (or
+ * `null`).
  */
-export function indexExecutorManifest(segments_json: string, index_json: string, level_files_json: string, flushed_seq: number, schema_version: number): string;
+export function indexExecutorManifest(segments_json: string, index_json: string, levels_json: string, flushed_seq: number, schema_version: number): string;
 
 /**
- * The merge spec of a job; `all_files_json` lists every index file.
+ * [`index_job_due`]: whether a step is due, from `manifest.json` alone.
  */
-export function indexJobMergeSpec(job_json: string, all_files_json: string, schema_json: string, id_prefix: string, max_file_bytes: number, read_ahead_bytes?: number | null): string;
+export function indexJobDue(index_json: string, options_json: string): boolean;
 
 /**
- * [`levels_after_job`]: the L1+ files after a job.
+ * [`job_merge_spec`]: the merge spec of a job over the index's runs.
  */
-export function indexLevelsAfterJob(levels_json: string, job_json: string, outputs_json: string): string;
+export function indexJobMergeSpec(job_json: string, index_json: string, levels_json: string, schema_json: string, id_prefix: string, max_file_bytes: number, read_ahead_bytes?: number | null): string;
 
 /**
- * [`pick_index_job`]: JSON `IndexJob` or `null`.
+ * [`pick_index_job`]: JSON `RunJob` or `null`. `levels_json` is the object
+ * `index.levels` names, or `null`.
  */
-export function indexPickJob(l0_json: string, levels_json: string, options_json: string): string;
+export function indexPickJob(index_json: string, levels_json: string, options_json: string): string;
 
 /**
  * [`rebase_index`]: JSON `ServerIndex`, or `null` when `current` changed
- * other than by gaining `l0` files (the job must be aborted).
+ * other than by gaining runs from consolidation (the job must be aborted).
+ * `runs_json` is the `runs` of `indexAfterJob` / `indexAfterReindex`,
+ * `replaced_json` the ids of the runs the step read as inputs.
  * `reindex_json` (`{ stats, nextDocId, schema }`) marks a reindex.
  */
-export function indexRebase(base_json: string, current_json: string, removed_l0_json: string, new_levels?: string | null, reindex_json?: string | null): string;
+export function indexRebase(base_json: string, current_json: string, runs_json: string, replaced_json: string, new_levels?: string | null, reindex_json?: string | null): string;
 
 /**
  * The merge spec joining reindex runs (`chains_json`: `IndexFileMeta[][]`).
  */
-export function indexRunsMergeSpec(chains_json: string, schema_json: string, level: number, id_prefix: string, max_file_bytes: number, read_ahead_bytes?: number | null): string;
+export function indexRunsMergeSpec(chains_json: string, schema_json: string, id_prefix: string, max_file_bytes: number, read_ahead_bytes?: number | null): string;
 
 /**
  * [`schema_fingerprint`]: changes when indexed or full-text fields,
@@ -433,14 +447,16 @@ export interface InitOutput {
     readonly executeDeclarativeAggregateOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly executeDeclarativeQueryOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly explainDeclarativeQueryOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly indexAfterJob: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly indexAfterReindex: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly indexApplyUpdate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly indexConsolidate: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number];
     readonly indexExecutorManifest: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
-    readonly indexJobMergeSpec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
-    readonly indexLevelsAfterJob: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly indexJobDue: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly indexJobMergeSpec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number, number];
     readonly indexPickJob: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
-    readonly indexRebase: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
-    readonly indexRunsMergeSpec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly indexRebase: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
+    readonly indexRunsMergeSpec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly indexSchemaFingerprint: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];

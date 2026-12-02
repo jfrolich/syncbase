@@ -5,9 +5,19 @@
 //! - inv 2: every live flushed row has exactly one live document id (the
 //!   largest id stored with its segment versions, not deleted), `__doc` maps
 //!   it back to the row, and no other live id maps to the row.
-//! - inv 3: for every posting key, ids in a deeper level are smaller than ids
-//!   in a shallower one; files of one level are ordered by id; L0 files are
-//!   ordered by their per-model id ranges; file metadata matches the file.
+//! - inv 3: for every posting key, ids ascend along the runs (oldest first)
+//!   and a key is in at most one file per run; file metadata matches the
+//!   file.
+//! - runs (RFC 0003 section 6.3): every run has files, key-disjoint and in
+//!   key order; its summary (document ranges, documents, delete entries,
+//!   bytes) equals its files'; document ranges ascend per model without
+//!   overlap along the runs; tiers never increase from older to newer runs;
+//!   `dead` counts exactly the deleted documents whose postings the run
+//!   holds.
+//! - delete rule: a run's `__del` lists name only ids below its own range
+//!   (entries inside it were dropped by the merge that wrote it), and every
+//!   document with postings that is not a live row's id is in the delete set
+//!   (no needed entry was dropped).
 //! - inv 5a: the index minus the delete set equals a recomputation from the
 //!   flushed rows for every key and payload, and names the same rows as the
 //!   segment posting blocks (re-verified against the current row).
@@ -137,9 +147,9 @@ pub fn recount(
     out
 }
 
-/// One index file's lists, read whole.
+/// One index file's lists, read whole, and the position of its run.
 pub struct FileLists {
-    pub level: u8,
+    pub run: usize,
     pub lists: Vec<(PostingKey, Vec<Posting>)>,
 }
 
@@ -148,7 +158,13 @@ pub fn read_index<O: ObjectStore>(
     manifest: &Manifest,
 ) -> Result<Vec<FileLists>, String> {
     let mut out = Vec::new();
-    for f in &manifest.index.files {
+    for (run, f) in manifest
+        .index
+        .runs
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| r.files.iter().map(move |f| (i, f)))
+    {
         let bytes = objects
             .get(&index_object_key(&f.id))
             .map_err(|e| format!("index file {} missing: {e}", f.id))?;
@@ -169,6 +185,22 @@ pub fn read_index<O: ObjectStore>(
             return Err(format!("index file {} key range differs from meta", f.id));
         }
         let mut ranges: BTreeMap<String, [u64; 2]> = BTreeMap::new();
+        let docs: u64 = lists
+            .iter()
+            .filter(|(k, _)| k.index_name == DOC_INDEX)
+            .map(|(_, ps)| ps.len() as u64)
+            .sum();
+        let deletes: u64 = lists
+            .iter()
+            .filter(|(k, _)| k.index_name == DELETE_INDEX)
+            .map(|(_, ps)| ps.len() as u64)
+            .sum();
+        if (docs, deletes) != (f.docs, f.deletes) {
+            return Err(format!(
+                "index file {} holds {docs} docs and {deletes} delete entries, meta {} and {}",
+                f.id, f.docs, f.deletes
+            ));
+        }
         for (k, ps) in lists.iter().filter(|(k, _)| k.index_name != DELETE_INDEX) {
             for p in ps {
                 let r = ranges
@@ -184,10 +216,7 @@ pub fn read_index<O: ObjectStore>(
                 f.id, ranges, f.doc_ranges
             ));
         }
-        out.push(FileLists {
-            level: f.level,
-            lists,
-        });
+        out.push(FileLists { run, lists });
     }
     Ok(out)
 }
@@ -226,36 +255,58 @@ pub fn check<O: ObjectStore>(
     }
     let is_deleted = |m: &str, id: u64| deleted.get(m).is_some_and(|s| s.contains(&id));
 
-    // inv 3: level order of the manifest and per-key id order across files.
-    for w in manifest.index.files.windows(2) {
-        if w[0].level < w[1].level {
-            return Err(format!(
-                "index files not ordered deepest first: {} before {}",
-                w[0].id, w[1].id
-            ));
+    // Run structure.
+    let runs = &manifest.index.runs;
+    let mut seen_ids = BTreeSet::new();
+    let mut last_hi: BTreeMap<&str, u64> = BTreeMap::new();
+    for (i, r) in runs.iter().enumerate() {
+        if !seen_ids.insert(&r.id) || r.files.is_empty() {
+            return Err(format!("run {} duplicated or without files", r.id));
+        }
+        for w in r.files.windows(2) {
+            if w[0].max_key >= w[1].min_key {
+                return Err(format!("files of run {} not key-disjoint in key order", r.id));
+            }
+        }
+        let mut ranges: BTreeMap<String, [u64; 2]> = BTreeMap::new();
+        for f in &r.files {
+            for (m, x) in &f.doc_ranges {
+                let e = ranges.entry(m.clone()).or_insert(*x);
+                e[0] = e[0].min(x[0]);
+                e[1] = e[1].max(x[1]);
+            }
+        }
+        let docs: u64 = r.files.iter().map(|f| f.docs).sum();
+        let deletes: u64 = r.files.iter().map(|f| f.deletes).sum();
+        let bytes: u64 = r.files.iter().map(|f| f.byte_size).sum();
+        if (&ranges, docs, deletes, bytes) != (&r.doc_ranges, r.docs, r.deletes, r.byte_size) {
+            return Err(format!("summary of run {} differs from its files: {r:?}", r.id));
+        }
+        if i > 0 && runs[i - 1].tier < r.tier {
+            return Err(format!("tiers increase from run {} to run {}", runs[i - 1].id, r.id));
+        }
+        for (m, x) in &r.doc_ranges {
+            if last_hi.get(m.as_str()).is_some_and(|hi| x[0] <= *hi) {
+                return Err(format!("ids of {m} in run {} not above older runs", r.id));
+            }
+            last_hi.insert(m, x[1]);
         }
     }
-    let l0: Vec<_> = manifest
-        .index
-        .files
-        .iter()
-        .filter(|f| f.level == 0)
-        .collect();
-    for (i, a) in l0.iter().enumerate() {
-        for b in &l0[i + 1..] {
-            for (m, ra) in &a.doc_ranges {
-                if let Some(rb) = b.doc_ranges.get(m) {
-                    if ra[1] >= rb[0] {
-                        return Err(format!(
-                            "L0 files {} and {} not ordered by {m} id range",
-                            a.id, b.id
-                        ));
-                    }
+    // Delete rule, part 1: a run never keeps entries for its own ids.
+    for f in &files {
+        for (k, ps) in f.lists.iter().filter(|(k, _)| k.index_name == DELETE_INDEX) {
+            if let Some(x) = runs[f.run].doc_ranges.get(&k.model) {
+                if let Some(p) = ps.iter().find(|p| p.doc_id >= x[0]) {
+                    return Err(format!(
+                        "run {} keeps __del entry {} inside its own range {x:?}",
+                        runs[f.run].id, p.doc_id
+                    ));
                 }
             }
         }
     }
-    let mut per_key: BTreeMap<&PostingKey, Vec<(u8, u64, u64)>> = BTreeMap::new();
+    // inv 3: per key, ids ascend along the runs, one file per run.
+    let mut per_key: BTreeMap<&PostingKey, Vec<(usize, u64, u64)>> = BTreeMap::new();
     for f in &files {
         for (k, ps) in &f.lists {
             if k.index_name == DELETE_INDEX || ps.is_empty() {
@@ -264,17 +315,38 @@ pub fn check<O: ObjectStore>(
             per_key
                 .entry(k)
                 .or_default()
-                .push((f.level, ps[0].doc_id, ps[ps.len() - 1].doc_id));
+                .push((f.run, ps[0].doc_id, ps[ps.len() - 1].doc_id));
         }
     }
     for (k, spans) in &per_key {
-        // Files are listed oldest first: every list's ids exceed all earlier ones.
         for w in spans.windows(2) {
-            if w[0].2 >= w[1].1 || w[0].0 < w[1].0 {
+            if w[0].2 >= w[1].1 || w[0].0 >= w[1].0 {
                 return Err(format!(
-                    "ids of {k:?} not ascending from deeper to shallower files: {spans:?}"
+                    "ids of {k:?} not ascending along the runs (run, first, last): {spans:?}"
                 ));
             }
+        }
+    }
+    // `dead` counts the deleted documents with postings in the run.
+    let mut posted: BTreeMap<(String, u64), usize> = BTreeMap::new();
+    for f in &files {
+        for (k, ps) in f.lists.iter().filter(|(k, _)| k.index_name != DELETE_INDEX) {
+            for p in ps {
+                if let Some(other) = posted.insert((k.model.clone(), p.doc_id), f.run) {
+                    if other != f.run {
+                        return Err(format!("document {} of {} in two runs", p.doc_id, k.model));
+                    }
+                }
+            }
+        }
+    }
+    for (i, r) in runs.iter().enumerate() {
+        let dead = posted
+            .iter()
+            .filter(|((m, id), run)| **run == i && is_deleted(m, *id))
+            .count() as u64;
+        if dead != r.dead {
+            return Err(format!("run {} counts {} dead, its files hold {dead}", r.id, r.dead));
         }
     }
 
@@ -335,6 +407,14 @@ pub fn check<O: ObjectStore>(
                 .entry(PostingKey::index(key.model.as_str(), index, k))
                 .or_default()
                 .insert(id, p);
+        }
+    }
+    // Delete rule, part 2: no needed entry was dropped.
+    for (m, id) in posted.keys() {
+        if !is_deleted(m, *id) && !doc_of.contains_key(&(m.clone(), *id)) {
+            return Err(format!(
+                "document {id} of {m} has postings, is no live row's id and is not deleted"
+            ));
         }
     }
     if live != expected {

@@ -791,7 +791,7 @@ fn has_text(f: Option<&FilterExpr>) -> bool {
 /// Document frequencies by reading every index file whole.
 fn index_df(engine: &Engine) -> BTreeMap<(String, String), u64> {
     let mut df = BTreeMap::new();
-    for f in &engine.manifest().index.files {
+    for f in engine.manifest().index.files() {
         let bytes = engine
             .objects()
             .get(&crate::index::index_object_key(&f.id))
@@ -1951,8 +1951,7 @@ fn multi_block_store_matches_todays_executor_and_the_oracle() {
     let blocks: usize = engine
         .manifest()
         .index
-        .files
-        .iter()
+        .files()
         .map(|f| {
             let bytes = engine
                 .objects()

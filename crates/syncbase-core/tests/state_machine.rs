@@ -778,14 +778,14 @@ impl Harness {
             Action::Flush => {
                 let s = schema_variant(self.variant);
                 let before = inv::flushed_rows(self.engine.objects(), self.engine.manifest());
-                let files_before = self.engine.manifest().index.files.clone();
+                let files_before = self.engine.manifest().index.runs.clone();
                 self.engine.flush_l0().unwrap();
                 let after = inv::flushed_rows(self.engine.objects(), self.engine.manifest());
                 for (k, id, now) in inv::unchanged_docs(&s, &before, &after) {
                     prop_assert_eq!(now, Some(id), "{:?} kept its index entries but not its id", k);
                 }
                 if !inv::any_entries_changed(&s, &before, &after) {
-                    prop_assert_eq!(&self.engine.manifest().index.files, &files_before, "flush without index changes wrote postings");
+                    prop_assert_eq!(&self.engine.manifest().index.runs, &files_before, "flush without index changes wrote postings");
                 }
             }
             Action::Compact => {
@@ -877,7 +877,7 @@ impl Harness {
                 self.diff.reset_confirmed_state().unwrap();
                 self.oracle.rows.clear();
                 prop_assert_eq!(self.engine.head_seq(), 0);
-                prop_assert!(self.engine.manifest().index.files.is_empty());
+                prop_assert!(self.engine.manifest().index.runs.is_empty());
             }
             Action::Reopen => {
                 let engine = std::mem::replace(&mut self.engine, new_engine());
@@ -1001,8 +1001,8 @@ fn unindexed_edits_write_no_postings() {
     };
     h.step(&Action::Op(put)).unwrap();
     h.step(&Action::Flush).unwrap();
-    assert_eq!(h.engine.manifest().index.files.len(), 1);
-    let files = h.engine.manifest().index.files.clone();
+    assert_eq!(h.engine.manifest().index.runs.len(), 1);
+    let files = h.engine.manifest().index.runs.clone();
     for step in [
         Action::Op(OpSpec::Patch { key: todo.clone(), fields: vec![("votes".into(), Value::I64(3))], groups: None }),
         Action::Op(OpSpec::Crdt { key: todo.clone(), update: vec![1], groups: None }),
@@ -1011,20 +1011,21 @@ fn unindexed_edits_write_no_postings() {
     ] {
         h.step(&step).unwrap();
     }
-    assert_eq!(h.engine.manifest().index.files, files, "unindexed edits wrote postings");
+    assert_eq!(h.engine.manifest().index.runs, files, "unindexed edits wrote postings");
     // A sync-group change is an index change.
     h.step(&Action::Op(OpSpec::Patch { key: todo.clone(), fields: vec![], groups: Some(vec!["g:2".into()]) })).unwrap();
     h.step(&Action::Flush).unwrap();
-    assert_eq!(h.engine.manifest().index.files.len(), 2);
+    assert_eq!(h.engine.manifest().index.runs.len(), 2);
     assert_eq!(h.engine.index_deleted().get("Todo").map(|s| s.to_vec()), Some(vec![0]));
     assert_eq!(h.engine.manifest().index.next_doc_id.get("Todo"), Some(&2));
     let stats = &h.engine.manifest().index.stats["Todo"]["title"];
     assert_eq!((stats.docs, stats.tokens), (1, 3));
 }
 
-/// Nine flushes of indexed edits trigger the L0 fan-in merge (8 files), which
-/// covers the whole index and so drops the delete lists; invariants hold
-/// throughout (checked by `step`).
+/// Nine flushes of indexed edits trigger the tier-0 merge (8 runs) into one
+/// run of tier 1. Its inputs are every run, so every delete entry lies in an
+/// input's range and is dropped; invariants hold throughout (checked by
+/// `step`).
 #[test]
 fn l0_fan_in_merges_and_resets_the_delete_set() {
     let mut h = Harness::new();
@@ -1037,8 +1038,8 @@ fn l0_fan_in_merges_and_resets_the_delete_set() {
         h.step(&Action::Op(put)).unwrap();
         h.step(&Action::Flush).unwrap();
     }
-    let files = &h.engine.manifest().index.files;
-    assert_eq!(files.iter().map(|f| f.level).collect::<Vec<_>>(), vec![1, 0], "{files:?}");
+    let runs = &h.engine.manifest().index.runs;
+    assert_eq!(runs.iter().map(|r| r.tier).collect::<Vec<_>>(), vec![1, 0], "{runs:?}");
     // The merge consumed files 1..=8 (ids 0..=7); the ninth (id 8 for Todo/a)
     // deletes id 6.
     assert_eq!(h.engine.index_deleted().get("Todo").map(|s| s.to_vec()), Some(vec![6]));

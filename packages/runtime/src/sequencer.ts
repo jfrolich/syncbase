@@ -81,10 +81,12 @@ import { RowSource, encodeDedupRow, isSystemModel, rowKeyBounds } from "./row-so
 import {
   type IndexCompactionResult,
   type IndexCompactionStepOptions,
-  compactIndexLeveled,
+  compactIndexUntilDone,
+  indexCompactionOptionsJson,
   indexNeedsReindex,
 } from "./index-compaction.ts";
 import {
+  IndexLevelsCache,
   type IndexUpdate,
   type SyncbaseIndexWasm,
   applyIndexUpdate,
@@ -170,9 +172,10 @@ export interface WorkspaceSequencerOptions {
    */
   autoCompaction?: LeveledCompactionOptions | boolean;
   /**
-   * Options of the search index's own leveled compaction (RFC 0003), run by
-   * the same trigger as row compaction (`autoCompaction`) and by
-   * `compactLeveled()`. Defaults: `l0FanIn` 8, 16 MB files.
+   * Options of the search index's compaction over tiered runs (RFC 0003
+   * section 6.3), run by the same trigger as row compaction
+   * (`autoCompaction`) and by `compactLeveled()`. Defaults: `fanIn` 8,
+   * 16 MB files.
    */
   indexCompaction?: IndexCompactionStepOptions;
   /**
@@ -307,6 +310,8 @@ export class WorkspaceSequencer {
   private _root: ManifestV2 | null = null;
   private _rootEtag: string | null = null;
   private readonly _levelsCache = new MemoryLevelsManifestCache();
+  /** Parsed index levels objects (immutable); compaction writes through it. */
+  private readonly _indexLevelsCache = new IndexLevelsCache();
   /** Serializes root swaps and reloads, so a reload never overwrites a newer root. */
   private _manifestLock: Promise<unknown> = Promise.resolve();
   private _compaction: Promise<unknown> | null = null;
@@ -985,7 +990,7 @@ export class WorkspaceSequencer {
     options?: IndexCompactionStepOptions,
   ): Promise<IndexCompactionResult[]> {
     if (!this.searchIndex) return (this._lastIndexCompaction = []);
-    const results = await compactIndexLeveled({
+    const results = await compactIndexUntilDone({
       store: this._objectStore!,
       prefix: this.r2Prefix(),
       schema: this.schema,
@@ -994,6 +999,7 @@ export class WorkspaceSequencer {
       schemaVersion: this.schemaVersion,
       migrations: this.migrations,
       levelsCache: this._levelsCache,
+      indexLevelsCache: this._indexLevelsCache,
     });
     this._lastIndexCompaction = results;
     if (results.length > 0) {
@@ -1023,7 +1029,7 @@ export class WorkspaceSequencer {
     const wasm = this.searchIndex;
     const indexDue =
       wasm !== undefined &&
-      (this._root.index.l0.length >= Math.max(1, this._indexCompaction.l0FanIn ?? DEFAULT_L0_FAN_IN) ||
+      (wasm.indexJobDue(JSON.stringify(this._root.index), indexCompactionOptionsJson(this._indexCompaction)) ||
         indexNeedsReindex(this._root.index, this.indexFingerprint(wasm), this._manifest.segments.length > 0));
     if (this._root.l0.length < Math.max(1, auto.l0FanIn ?? DEFAULT_L0_FAN_IN) && !indexDue) return null;
     const run = this.compactLeveled()

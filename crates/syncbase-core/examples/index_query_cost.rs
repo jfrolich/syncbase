@@ -382,13 +382,14 @@ fn main() {
         }
         let keys = e.objects().list_prefix("").unwrap();
         let store: u64 = keys.iter().map(|k| e.objects().len(k).unwrap()).sum();
-        let index: u64 = e.manifest().index.files.iter().map(|f| f.byte_size).sum();
+        let index: u64 = e.manifest().index.files().map(|f| f.byte_size).sum();
         println!(
-            "\n## {rows} rows, {phase}: {} objects, {} ({} segments, {} index files of {})",
+            "\n## {rows} rows, {phase}: {} objects, {} ({} segments, {} index runs, {} index files of {})",
             keys.len(),
             mb(store),
             e.manifest().segments.len(),
-            e.manifest().index.files.len(),
+            e.manifest().index.runs.len(),
+            e.manifest().index.files().count(),
             mb(index)
         );
         println!(

@@ -1,19 +1,24 @@
 /**
  * RFC 0003 Phase 4a: compaction of the server's search index, and reindex.
  *
- * Index files form their own leveled tree (RFC 0003 section 6.3): `l0`
- * files from consolidation (`manifest.index.l0`), then levels of files with
- * disjoint posting-key ranges listed by an immutable
- * `manifests/idx-<id>.json` (`manifest.index.levels`). Rust picks each step
- * (`indexPickJob`), merges with a resumable `IndexMergeJob` over range reads
- * (`runIndexMerge`), and computes the swap (`indexRebase`); this module
- * moves the bytes and CAS-swaps `manifest.json`.
+ * Index files form tiered sorted runs (RFC 0003 section 6.3, Rust
+ * `index::runs`, the same policy the engine uses): consolidation adds a
+ * one-file run of tier 0; when a tier holds `fanIn` (8) runs they are
+ * merged into one run of the next tier; a run whose superseded share passes
+ * 30% is rewritten on its own (reclaim); `force` merges every run into one.
+ * `manifest.json` lists every run's summary and the files of the runs
+ * consolidation wrote; an immutable `manifests/idx-<id>.json`
+ * (`manifest.index.levels`) lists the files of the others. Rust picks each
+ * step (`indexPickJob`), merges with a resumable `IndexMergeJob` over range
+ * reads (`runIndexMerge`), lays out the result (`indexAfterJob`) and
+ * computes the swap (`indexRebase`); this module moves the bytes and
+ * CAS-swaps `manifest.json`.
  *
- * - A step is rebased onto a manifest that only gained `l0` files and row
- *   segments meanwhile (consolidations); anything else aborts it and its
- *   outputs are deleted.
- * - `__del` lists are dropped only by a merge of every file (`force`, or a
- *   step whose inputs happen to be all files).
+ * - A step is rebased onto a manifest that only gained runs from
+ *   consolidation (and superseded counts on existing runs) meanwhile;
+ *   anything else aborts it and its outputs are deleted.
+ * - A merge keeps a `__del` entry only when its id lies in the range of a
+ *   run outside the merge; a merge of every run drops them all.
  * - A reindex (section 8.3) runs when `manifest.index.schema` is not the
  *   fingerprint of the server's schema and schema version and no row
  *   migration is pending: every flushed row is streamed with its stored
@@ -52,11 +57,14 @@ import {
   type IndexCompactionOptions,
   type IndexFileMeta,
   type IndexJob,
+  type IndexLayout,
   type IndexLevelsCache,
+  type IndexLevelsObject,
   type ManifestIndex,
   type MergeIo,
   type SyncbaseIndexWasm,
   footerCacheFor,
+  indexFilesOf,
   indexObjectKey,
   parseManifestIndex,
   putIndexFile,
@@ -99,11 +107,14 @@ export interface CompactIndexParams {
 export interface IndexCompactionResult {
   /** `"aborted"`: the manifest changed other than by consolidation; outputs were deleted. */
   status: "compacted" | "aborted";
-  kind: "merge" | "reindex";
-  sourceLevel: number;
-  targetLevel: number;
-  /** The step merged every file of the index (delete lists dropped). */
+  kind: "merge" | "reclaim" | "force" | "reindex";
+  /** Tier of the output run. */
+  tier: number;
+  /** Input runs of the step. */
+  inputRuns: number;
+  /** The step merged every run of the index (delete lists dropped). */
   whole: boolean;
+  /** Input files. */
   inputs: IndexFileMeta[];
   outputs: IndexFileMeta[];
   /** Index bytes read (ranges) and written (files, runs and the levels object). */
@@ -127,7 +138,16 @@ function wasmOf(codec: SegmentCodec): SyncbaseIndexWasm | null {
 /** True when the index was built for another schema (or version) than `fingerprint`. */
 export function indexNeedsReindex(index: ManifestIndex, fingerprint: string, hasRows: boolean): boolean {
   if (index.schema === fingerprint) return false;
-  return hasRows || index.l0.length > 0 || index.levels !== null;
+  return hasRows || index.runs.length > 0 || index.levels !== null;
+}
+
+/** Rust `IndexCompactionOptions` JSON with the host defaults. */
+export function indexCompactionOptionsJson(opts: IndexCompactionOptions = {}): string {
+  return JSON.stringify({
+    fanIn: Math.max(2, opts.fanIn ?? 8),
+    maxFileBytes: Math.max(1, opts.maxFileBytes ?? 16 * 1024 * 1024),
+    force: opts.force === true,
+  });
 }
 
 /** Run one index compaction step (or a reindex) if one is due; `null` otherwise. */
@@ -144,79 +164,71 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
   const targetVersion = Math.max(1, params.schemaVersion ?? base.schemaVersion ?? 1);
   const fingerprint = wasm.indexSchemaFingerprint(schemaJson, targetVersion);
   const segments = await resolveAllSegments(store, prefix, base, params.levelsCache ? { cache: params.levelsCache } : {});
-  const levelFiles = await resolveIndexLevels(store, base.index, params.indexLevelsCache);
+  const levels = await resolveIndexLevels(store, base.index, params.indexLevelsCache);
   const registry = toMigrationRegistry(params.migrations);
   const migrationPending = segments.all.some(
     (s) => (s.schemaVersion ?? 1) < targetVersion && registry.canMigrate(s.schemaVersion ?? 1, targetVersion),
   );
   const hasRows = segments.all.length > 0;
   if (!migrationPending && indexNeedsReindex(base.index, fingerprint, hasRows)) {
-    return reindex({ ...params, codec, wasm, base, etag: loaded.etag, segments: segments.all, levelFiles, fingerprint, schemaJson });
+    return reindex({ ...params, codec, wasm, base, etag: loaded.etag, segments: segments.all, levels, fingerprint, schemaJson });
   }
 
   const opts = params.options ?? {};
   const maxFileBytes = Math.max(1, opts.maxFileBytes ?? 16 * 1024 * 1024);
-  const jobJson = wasm.indexPickJob(
-    JSON.stringify(base.index.l0),
-    JSON.stringify(levelFiles),
-    JSON.stringify({
-      l0FanIn: Math.max(1, opts.l0FanIn ?? 8),
-      maxFileBytes,
-      levelSizeMultiplier: Math.max(2, opts.levelSizeMultiplier ?? 8),
-      force: opts.force === true,
-    }),
-  );
+  const indexJson = JSON.stringify(base.index);
+  const levelsJson = JSON.stringify(levels);
+  const jobJson = wasm.indexPickJob(indexJson, levelsJson, indexCompactionOptionsJson(opts));
   const job = JSON.parse(jobJson) as IndexJob | null;
   if (!job) return null;
 
-  const allFiles = [...levelFiles, ...base.index.l0];
   const footerCache = footerCacheFor(wasm, store, prefix);
   const runId = uniqueObjectId();
   const specJson = wasm.indexJobMergeSpec(
     jobJson,
-    JSON.stringify(allFiles),
+    indexJson,
+    levelsJson,
     schemaJson,
-    `idx-l${job.targetLevel}-${runId}`,
+    `idx-t${job.tier}-${runId}`,
     maxFileBytes,
     opts.readAheadBytes ?? null,
   );
   const uploaded: string[] = [];
   let merged: Awaited<ReturnType<typeof runIndexMerge>>;
+  let layout: IndexLayout;
   let levelsKey: string | null = null;
   let levelsBytes = 0;
   try {
     merged = await runIndexMerge({ wasm, store, prefix, specJson, footerCache, uploaded });
-    const nextLevels = JSON.parse(
-      wasm.indexLevelsAfterJob(JSON.stringify(levelFiles), jobJson, JSON.stringify(merged.outputs)),
-    ) as IndexFileMeta[];
-    if (nextLevels.length > 0) {
-      levelsKey = await writeIndexLevels(store, prefix, runId, nextLevels);
+    layout = JSON.parse(wasm.indexAfterJob(indexJson, levelsJson, jobJson, JSON.stringify(merged.outputs))) as IndexLayout;
+    if (layout.levels) {
+      const written = await writeIndexLevels(store, prefix, runId, layout.levels, params.indexLevelsCache);
+      levelsKey = written.key;
+      levelsBytes = written.bytes;
       uploaded.push(levelsKey);
-      levelsBytes = JSON.stringify(nextLevels).length;
     }
   } catch (err) {
     if (uploaded.length > 0) await store.delete(uploaded).catch(() => {});
     throw err;
   }
 
-  const inputs = job.inputs.flat();
-  const baseL0 = new Set(base.index.l0.map((f) => f.id));
-  const removedL0 = inputs.filter((f) => baseL0.has(f.id)).map((f) => f.id);
+  const inputs = job.inputs.flatMap((r) => r.files ?? []);
   const swap = await swapIndex({
     wasm,
     manifestStore,
     base,
     etag: loaded.etag,
-    removedL0,
+    layout,
+    replaced: job.inputs.map((r) => r.id),
     levelsKey,
     reindexJson: null,
     maxAttempts: params.maxSwapAttempts,
     beforeSwap: params.beforeSwap,
   });
   const common = {
-    kind: "merge" as const,
-    sourceLevel: job.sourceLevel,
-    targetLevel: job.targetLevel,
+    kind: job.kind,
+    tier: job.tier,
+    inputRuns: job.inputs.length,
     whole: job.whole,
     inputs,
     bytesRead: merged.io.bytes,
@@ -254,16 +266,17 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
 }
 
 /**
- * CAS-swap `manifest.json` to `base`'s index with `removedL0` out of `l0`
- * and `levels` set to `levelsKey`, rebased onto manifests that only gained
- * `l0` files (Rust `rebase_index`).
+ * CAS-swap `manifest.json` to `base`'s index with its runs replaced by
+ * `layout.runs` and `levels` set to `levelsKey`, rebased onto manifests that
+ * only gained runs from consolidation (Rust `rebase_index`).
  */
 async function swapIndex(p: {
   wasm: SyncbaseIndexWasm;
   manifestStore: ObjectManifestStore;
   base: ManifestV2;
   etag: string;
-  removedL0: string[];
+  layout: IndexLayout;
+  replaced: string[];
   levelsKey: string | null;
   reindexJson: string | null;
   maxAttempts?: number;
@@ -281,7 +294,8 @@ async function swapIndex(p: {
       p.wasm.indexRebase(
         JSON.stringify(p.base.index),
         JSON.stringify(current.index),
-        JSON.stringify(p.removedL0),
+        JSON.stringify(p.layout.runs),
+        JSON.stringify(p.replaced),
         p.levelsKey,
         p.reindexJson,
       ),
@@ -305,7 +319,7 @@ async function reindex(
     base: ManifestV2;
     etag: string;
     segments: SegmentMeta[];
-    levelFiles: IndexFileMeta[];
+    levels: IndexLevelsObject | null;
     fingerprint: string;
     schemaJson: string;
   },
@@ -325,6 +339,7 @@ async function reindex(
   let runNum = 0;
   let outputs: IndexFileMeta[] = [];
   let levelsKey: string | null = null;
+  let layout: IndexLayout = { runs: [], levels: null };
   let result: { stats: unknown; nextDocId: Record<string, number>; docs: number; runs: number };
   try {
     const takeRun = async () => {
@@ -359,7 +374,6 @@ async function reindex(
     result = JSON.parse(builder.resultJson());
 
     // Join the runs: groups of at most RUN_FAN_IN, then the final merge.
-    const targetLevel = Math.max(1, ...p.levelFiles.map((f) => f.level));
     const footerCache = footerCacheFor(wasm, store, prefix);
     let round = 0;
     while (chains.length > 0) {
@@ -368,11 +382,10 @@ async function reindex(
       for (let i = 0; i < chains.length; i += RUN_FAN_IN) groups.push(chains.slice(i, i + RUN_FAN_IN));
       const next: IndexFileMeta[][] = [];
       for (const [g, group] of groups.entries()) {
-        const idPrefix = final ? `idx-l${targetLevel}-${runId}` : `idx-rm${round}-${g}-${runId}`;
+        const idPrefix = final ? `idx-r-${runId}` : `idx-rm${round}-${g}-${runId}`;
         const specJson = wasm.indexRunsMergeSpec(
           JSON.stringify(group),
           p.schemaJson,
-          final ? targetLevel : 0,
           idPrefix,
           maxFileBytes,
           readAhead ?? null,
@@ -395,8 +408,11 @@ async function reindex(
       chains = next;
       round++;
     }
-    if (outputs.length > 0) {
-      levelsKey = await writeIndexLevels(store, prefix, runId, outputs);
+    layout = JSON.parse(wasm.indexAfterReindex(JSON.stringify(base.index), JSON.stringify(outputs))) as IndexLayout;
+    if (layout.levels) {
+      const written = await writeIndexLevels(store, prefix, runId, layout.levels, p.indexLevelsCache);
+      levelsKey = written.key;
+      bytesWritten += written.bytes;
       uploaded.push(levelsKey);
     }
   } catch (err) {
@@ -411,17 +427,18 @@ async function reindex(
     manifestStore: new ObjectManifestStore(store, prefix),
     base,
     etag: p.etag,
-    removedL0: base.index.l0.map((f) => f.id),
+    layout,
+    replaced: base.index.runs.map((r) => r.id),
     levelsKey,
     reindexJson: JSON.stringify({ stats: result.stats, nextDocId: result.nextDocId, schema: p.fingerprint }),
     maxAttempts: p.maxSwapAttempts,
     beforeSwap: p.beforeSwap,
   });
-  const inputs = [...p.levelFiles, ...base.index.l0];
+  const inputs = indexFilesOf(base.index, p.levels);
   const common = {
     kind: "reindex" as const,
-    sourceLevel: 0,
-    targetLevel: outputs[0]?.level ?? 1,
+    tier: layout.runs[0]?.tier ?? 1,
+    inputRuns: base.index.runs.length,
     whole: true,
     inputs,
     bytesRead,
@@ -461,7 +478,7 @@ async function reindex(
 }
 
 /** Run index steps until none is due (at most `maxRounds`, default 8). */
-export async function compactIndexLeveled(
+export async function compactIndexUntilDone(
   params: CompactIndexParams & { maxRounds?: number },
 ): Promise<IndexCompactionResult[]> {
   const results: IndexCompactionResult[] = [];
@@ -473,7 +490,7 @@ export async function compactIndexLeveled(
     results.push(result);
     if (result.status === "aborted") break;
     // `force` (a whole merge) applies to the first merge only.
-    if (result.kind === "merge" && options?.force) options = { ...options, force: false };
+    if (result.kind !== "reindex" && options?.force) options = { ...options, force: false };
   }
   return results;
 }

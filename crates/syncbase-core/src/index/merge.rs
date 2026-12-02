@@ -9,23 +9,25 @@ use super::file::{
     IndexFileMeta, IndexSource, IndexWriter, DEFAULT_INDEX_BLOCK_SIZE, DEFAULT_INDEX_FILE_BYTES,
 };
 use super::frame::{decode_frame, FrameHeader, ListKind, Posting, DELETE_INDEX};
+use super::runs::DeleteKeep;
 use crate::error::{Error, Result};
 use crate::segment::PostingKey;
 
 #[derive(Debug, Clone)]
 pub struct MergeOptions {
-    /// Level recorded in every output file.
-    pub level: u8,
     /// An output file is cut after the list that brings it to this size.
     /// Lists are never split, so one list larger than this makes a larger file.
     pub target_file_bytes: usize,
     pub block_size: usize,
     pub analyzers: BTreeMap<String, String>,
-    /// Drop every `__del` list instead of keeping their union. Only correct
-    /// when the inputs are every file of the index and `deleted` covers every
-    /// id their `__del` lists name: then no output posting is deleted and the
-    /// delete set can start empty (RFC 0003 open question 1).
-    pub drop_delete_lists: bool,
+    /// Which `__del` entries the merge writes. `None` keeps the union of the
+    /// inputs' lists whole. `Some(ranges)` keeps an entry only when its id
+    /// lies in one of its model's ranges: the document ranges of the runs
+    /// that are not inputs ([`super::RunJob::keep_deletes`]); `Some` of an
+    /// empty map drops every list (a merge of every run). Only sound when
+    /// `deleted` holds every entry of the inputs' lists, so the postings of
+    /// a dropped entry are dropped too (RFC 0003 section 6.3).
+    pub keep_deletes: Option<DeleteKeep>,
     /// Merge each key's postings by docId instead of concatenating the
     /// inputs' lists. For inputs whose ids interleave, such as the sorted
     /// runs of a reindex that keeps document ids; frames are always decoded.
@@ -38,11 +40,10 @@ pub type DeleteSets = BTreeMap<String, DocSet64>;
 impl Default for MergeOptions {
     fn default() -> Self {
         Self {
-            level: 1,
             target_file_bytes: DEFAULT_INDEX_FILE_BYTES,
             block_size: DEFAULT_INDEX_BLOCK_SIZE,
             analyzers: BTreeMap::new(),
-            drop_delete_lists: false,
+            keep_deletes: None,
             interleave: false,
         }
     }
@@ -57,6 +58,8 @@ pub struct MergeStats {
     pub frames_decoded: u64,
     /// Postings (including `__doc` entries) dropped as deleted.
     pub postings_dropped: u64,
+    /// `__del` entries dropped by [`MergeOptions::keep_deletes`].
+    pub deletes_dropped: u64,
     pub files_written: u64,
 }
 
@@ -119,8 +122,8 @@ pub(crate) type ListFrames = Vec<(FrameHeader, Vec<u8>)>;
 /// without the key passes an empty list) into `writer`. Shared by
 /// [`merge_index_files`] and the resumable [`super::IndexMergeJob`].
 ///
-/// - `__del` lists are merged as a sorted union and kept whole, or skipped
-///   entirely with [`MergeOptions::drop_delete_lists`].
+/// - `__del` lists are merged as a sorted union, filtered by
+///   [`MergeOptions::keep_deletes`].
 /// - Otherwise postings whose docId is in `deleted` are dropped. Without
 ///   [`MergeOptions::interleave`] the inputs' lists are concatenated (their
 ///   ids must ascend across inputs, an error otherwise) and frames without a
@@ -135,7 +138,9 @@ pub(crate) fn merge_list(
     stats: &mut MergeStats,
 ) -> Result<()> {
     let kind = ListKind::of(&key.index_name);
-    if key.index_name == DELETE_INDEX && opts.drop_delete_lists {
+    if key.index_name == DELETE_INDEX
+        && opts.keep_deletes.as_ref().is_some_and(|k| !k.contains_key(&key.model))
+    {
         return Ok(());
     }
     let none = DocSet64::new();
@@ -151,8 +156,16 @@ pub(crate) fn merge_list(
                 }
             }
         }
+        let keep = opts
+            .keep_deletes
+            .as_ref()
+            .map(|k| k.get(&key.model).map(Vec::as_slice).unwrap_or(&[]));
         for id in union.iter() {
-            writer.push(Posting::plain(id))?;
+            if keep.is_none_or(|ranges| ranges.iter().any(|r| r[0] <= id && id <= r[1])) {
+                writer.push(Posting::plain(id))?;
+            } else {
+                stats.deletes_dropped += 1;
+            }
         }
     } else if opts.interleave {
         // k-way merge by docId, decoding one frame per input at a time.
@@ -229,16 +242,15 @@ fn next_posting(
     Ok(buf.pop_front())
 }
 
-/// Merge index files into new files of `opts.level`.
+/// Merge index files into new files (one run).
 ///
-/// `inputs` are ordered oldest first (deepest level first, then older L0
-/// files), so that for every key the concatenation of the inputs' lists is
+/// `inputs` are ordered oldest first (the runs' order), so that for every key the concatenation of the inputs' lists is
 /// in ascending docId order; a violation is an error (unless
 /// [`MergeOptions::interleave`]). Postings and `__doc` entries whose docId is
 /// in `deleted` are dropped, except in `__del` lists, which are merged as a
-/// sorted union and kept whole (an id may leave the delete set only when no
-/// file holds a posting for it, which a merge of some files cannot prove; see
-/// [`MergeOptions::drop_delete_lists`]). `deleted` is keyed by model, since
+/// sorted union filtered by [`MergeOptions::keep_deletes`] (an id may leave
+/// the delete set only once no file holds a posting for it). `deleted` is
+/// keyed by model, since
 /// ids are allocated per model. Frames without deleted ids are copied
 /// unchanged.
 ///
@@ -278,13 +290,13 @@ pub fn merge_index_files(
         // A list whose postings were all deleted writes nothing: never cut an empty file.
         if !writer.is_empty() && writer.size() >= opts.target_file_bytes {
             let done = std::mem::replace(&mut writer, IndexWriter::new(opts.block_size));
-            let (bytes, meta) = done.finish(next_id(), opts.level, opts.analyzers.clone())?;
+            let (bytes, meta) = done.finish(next_id(), opts.analyzers.clone())?;
             stats.files_written += 1;
             sink(bytes, meta)?;
         }
     }
     if !writer.is_empty() {
-        let (bytes, meta) = writer.finish(next_id(), opts.level, opts.analyzers.clone())?;
+        let (bytes, meta) = writer.finish(next_id(), opts.analyzers.clone())?;
         stats.files_written += 1;
         sink(bytes, meta)?;
     }

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::index::IndexFileMeta;
+use crate::index::{IndexFileMeta, IndexRun};
 use crate::value::RowKey;
 
 fn default_schema_version() -> u32 {
@@ -39,16 +39,16 @@ pub struct FieldStats {
 
 /// Search index part of the engine manifest (RFC 0003 sections 5 and 7).
 ///
-/// `files` lists every live `SBIDX001` file (object key
-/// [`crate::index::index_object_key`]) oldest first: deeper levels before
-/// shallower ones, and within a level in the order they were written. That is
-/// the input order [`crate::index::merge_index_files`] requires. The delete
-/// set is not stored here: it is the union of the files' `__del` lists.
+/// `runs` lists every sorted run of `SBIDX001` files (object key
+/// [`crate::index::index_object_key`]) oldest first, each with its files in
+/// key order (RFC 0003 section 6.3, [`crate::index::runs`]). That is the
+/// input order [`crate::index::merge_index_files`] requires. The delete set
+/// is not stored here: it is the union of the files' `__del` lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexManifest {
     #[serde(default)]
-    pub files: Vec<IndexFileMeta>,
+    pub runs: Vec<IndexRun>,
     /// Next unallocated document id per model. Ids are never reused within
     /// one storage root, except that a reindex renumbers every document.
     #[serde(default)]
@@ -56,6 +56,13 @@ pub struct IndexManifest {
     /// Per model, per full-text field name. Entries are omitted when zero.
     #[serde(default)]
     pub stats: BTreeMap<String, BTreeMap<String, FieldStats>>,
+}
+
+impl IndexManifest {
+    /// Every index file, oldest run first, in key order within a run.
+    pub fn files(&self) -> impl Iterator<Item = &IndexFileMeta> {
+        self.runs.iter().flat_map(|r| r.files.iter())
+    }
 }
 
 /// Authoritative manifest owned by the Sequencer (and cached on clients).

@@ -199,10 +199,10 @@ fn main() {
         ib as f64 / tokens as f64,
         sb as f64 / rows as f64
     );
-    let live: u64 = e.manifest().index.files.iter().map(|f| f.byte_size).sum();
+    let live: u64 = e.manifest().index.files().map(|f| f.byte_size).sum();
     println!(
         "  live index bytes: {live} in {} files",
-        e.manifest().index.files.len()
+        e.manifest().index.files().count()
     );
 
     for (what, indexed) in [
@@ -251,13 +251,13 @@ fn main() {
     }
     let deleted: u64 = e.index_deleted().values().map(|s| s.len()).sum();
     println!(
-        "final: {} index files, levels {:?}, {deleted} deleted ids",
-        e.manifest().index.files.len(),
+        "final: {} index runs (tier, docs, dead) {:?}, {deleted} deleted ids",
+        e.manifest().index.runs.len(),
         e.manifest()
             .index
-            .files
+            .runs
             .iter()
-            .map(|f| f.level)
+            .map(|r| (r.tier, r.docs, r.dead))
             .collect::<Vec<_>>()
     );
 }

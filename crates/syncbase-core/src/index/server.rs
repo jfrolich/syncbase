@@ -1,5 +1,6 @@
 //! The server's search index (RFC 0003 Phase 4a): the `index` part of
-//! `manifest.json` v3, consolidation, the leveled index tree, reindex runs,
+//! `manifest.json` v3, consolidation, compaction over tiered sorted runs
+//! (the policy of [`super::runs`], shared with the engine), reindex runs,
 //! and the engine [`Manifest`] the resumable executor reads.
 //!
 //! Everything that decides index content or layout lives here; the host
@@ -13,10 +14,14 @@
 //!   file and an [`IndexUpdate`] that [`apply_update`] folds into whatever
 //!   index the swap finds (only compaction can have changed it, and
 //!   compaction keeps ids and statistics).
-//! - Index files form a leveled tree ([`pick_index_job`]): `l0` files from
-//!   consolidation, then levels of files with disjoint posting-key ranges
-//!   listed by an immutable `manifests/` object. A job's merge runs as an
-//!   [`super::IndexMergeJob`]; [`rebase_index`] makes its swap.
+//! - Index files form sorted runs ([`super::runs`]). `manifest.json` lists
+//!   every run's summary (tier, document ranges, document and superseded
+//!   counts), and the files of the runs consolidation wrote; the files of
+//!   runs written by compaction are in an immutable `manifests/` object
+//!   ([`IndexLevels`]), so `manifest.json` does not grow with the data.
+//!   [`pick_index_job`] picks a step, its merge runs as an
+//!   [`super::IndexMergeJob`], [`index_after_job`] lays out the result and
+//!   [`rebase_index`] makes its swap.
 //! - A reindex ([`IndexRunBuilder`], section 8.3) streams every flushed row
 //!   with its stored id into sorted runs, which an interleaving merge joins.
 //!   It keeps ids, so consolidations that land meanwhile stay valid.
@@ -27,6 +32,10 @@ use serde::{Deserialize, Serialize};
 
 use super::docset64::DocSet64;
 use super::file::{index_object_key, IndexFileBuilder, IndexFileMeta, DEFAULT_INDEX_FILE_BYTES};
+use super::runs::{
+    add_dead, pick_run_job, rebuild_tier, run_files, runs_after_job, IndexRun, RunJob,
+    INDEX_FAN_IN,
+};
 use super::frame::Posting;
 use super::maintain::{schema_analyzers, DocChanges, DocEntries, ANALYZER_ID};
 use super::merge_job::{IndexMergeSpec, MergeFile, DEFAULT_MERGE_READ_AHEAD_BYTES};
@@ -44,12 +53,12 @@ pub type StatsDelta = BTreeMap<String, BTreeMap<String, [i64; 2]>>;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerIndex {
-    /// Files written by consolidation since `levels` was last rewritten,
-    /// oldest first. Their id ranges ascend per model.
+    /// Every run, oldest first. Runs written by consolidation carry their
+    /// (single) file; the files of the others are in `levels`.
     #[serde(default)]
-    pub l0: Vec<IndexFileMeta>,
-    /// Object key of the immutable `manifests/` object listing every L1+
-    /// index file ([`IndexLevels`]), or `null`.
+    pub runs: Vec<IndexRun>,
+    /// Object key of the immutable `manifests/` object listing the files of
+    /// every run written by compaction ([`IndexLevels`]), or `null`.
     #[serde(default)]
     pub levels: Option<String>,
     #[serde(default)]
@@ -64,18 +73,49 @@ pub struct ServerIndex {
 
 impl ServerIndex {
     fn is_fresh(&self) -> bool {
-        self.l0.is_empty() && self.levels.is_none() && self.next_doc_id.values().all(|&n| n == 0)
+        self.runs.is_empty() && self.levels.is_none() && self.next_doc_id.values().all(|&n| n == 0)
     }
 }
 
-/// Contents of the immutable `manifests/` object named by
+/// Contents of the immutable `manifests/idx-<id>.json` object named by
 /// [`ServerIndex::levels`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexLevels {
+    /// [`INDEX_LEVELS_FORMAT`].
     pub format_version: u32,
-    /// Every L1+ index file, shallowest level first, by `min_key` within a level.
-    pub files: Vec<IndexFileMeta>,
+    /// `"index"`.
+    #[serde(default)]
+    pub kind: String,
+    /// Files (in key order) of every run whose files `manifest.json` omits,
+    /// by run id.
+    pub runs: BTreeMap<String, Vec<IndexFileMeta>>,
+}
+
+pub const INDEX_LEVELS_FORMAT: u32 = 2;
+
+/// Every run of `index` with its files: inline ones as listed, the others
+/// from `levels` (the object `index.levels` names; `None` when it is null).
+pub fn resolve_runs(index: &ServerIndex, levels: Option<&IndexLevels>) -> Result<Vec<IndexRun>> {
+    index
+        .runs
+        .iter()
+        .map(|r| {
+            if !r.files.is_empty() {
+                return Ok(r.clone());
+            }
+            let files = levels.and_then(|l| l.runs.get(&r.id)).ok_or_else(|| {
+                Error::Validation(format!(
+                    "index run {} has no files in the manifest or the levels object {:?}",
+                    r.id, index.levels
+                ))
+            })?;
+            Ok(IndexRun {
+                files: files.clone(),
+                ..r.clone()
+            })
+        })
+        .collect()
 }
 
 /// Models starting with this prefix are server-internal (`__sb_dedup`) and
@@ -189,7 +229,12 @@ pub struct IndexUpdate {
     pub base_next_doc_id: BTreeMap<String, u64>,
     pub next_doc_id: BTreeMap<String, u64>,
     pub stats_delta: StatsDelta,
-    /// The L0 file, absent when no row's entries changed.
+    /// Ids this consolidation supersedes, per model: each adds one to the
+    /// `dead` count of the run holding it ([`super::add_dead`]).
+    #[serde(default)]
+    pub deleted: BTreeMap<String, BTreeSet<u64>>,
+    /// The consolidation's file (a new run of tier 0), absent when no row's
+    /// entries changed.
     pub file: Option<IndexFileMeta>,
     /// Fingerprint of the writer's schema, recorded by the first write.
     pub schema: String,
@@ -222,7 +267,7 @@ pub fn consolidate(
     block_size: Option<usize>,
 ) -> Result<Consolidated> {
     let base = IndexManifest {
-        files: Vec::new(),
+        runs: Vec::new(),
         next_doc_id: index.next_doc_id.clone(),
         stats: index.stats.clone(),
     };
@@ -268,7 +313,7 @@ pub fn consolidate(
     .with_schema_version(schema_version);
     let (segment, segment_meta) =
         builder.build_with_doc_ids(segment_id, 0, &by_key, &doc_ids, schema);
-    let built = changes.build_file(index_file_id, 0)?;
+    let built = changes.build_file(index_file_id)?;
     let (index_file, file) = match built {
         Some((bytes, meta)) => (Some(bytes), Some(meta)),
         None => (None, None),
@@ -277,6 +322,7 @@ pub fn consolidate(
         base_next_doc_id: index.next_doc_id.clone(),
         next_doc_id: changes.next_doc_id.clone(),
         stats_delta: stats_delta(&index.stats, &changes.stats),
+        deleted: changes.deleted().clone(),
         file,
         schema: fingerprint.to_string(),
     };
@@ -315,37 +361,32 @@ pub fn apply_update(current: &ServerIndex, update: &IndexUpdate) -> Result<Serve
         next.next_doc_id.insert(m.clone(), *n);
     }
     next.stats = add_stats_delta(&current.stats, &update.stats_delta)?;
+    add_dead(&mut next.runs, &update.deleted);
     if let Some(f) = &update.file {
-        if next.l0.iter().any(|x| x.id == f.id) {
+        if next.runs.iter().any(|x| x.id == f.id) {
             return Err(Error::Validation(format!(
-                "index file {} listed twice",
+                "index run {} listed twice",
                 f.id
             )));
         }
-        next.l0.push(f.clone());
+        next.runs.extend(IndexRun::new(0, vec![f.clone()]));
     }
     Ok(next)
 }
 
 /// The engine [`Manifest`] the resumable executor
 /// ([`crate::query::index_exec::IndexExecution`]) reads: every row segment,
-/// and every index file oldest first (deepest level first, then `l0`).
-/// Object keys in its requests are segment ids and [`index_object_key`]s.
+/// and every run (oldest first) with its files. Object keys in its requests
+/// are segment ids and [`index_object_key`]s.
 pub fn executor_manifest(
     segments: Vec<SegmentMeta>,
     index: &ServerIndex,
-    level_files: &[IndexFileMeta],
+    levels: Option<&IndexLevels>,
     flushed_seq: u64,
     schema_version: u32,
-) -> Manifest {
-    let mut files: Vec<IndexFileMeta> = level_files.to_vec();
-    files.sort_by(|a, b| {
-        b.level
-            .cmp(&a.level)
-            .then_with(|| a.min_key.cmp(&b.min_key))
-    });
-    files.extend(index.l0.iter().cloned());
-    Manifest {
+) -> Result<Manifest> {
+    let runs = resolve_runs(index, levels)?;
+    Ok(Manifest {
         generation: 0,
         head_seq: flushed_seq,
         flushed_seq,
@@ -353,40 +394,35 @@ pub fn executor_manifest(
         schema_version,
         segments,
         index: IndexManifest {
-            files,
+            runs,
             next_doc_id: index.next_doc_id.clone(),
             stats: index.stats.clone(),
         },
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
-// Leveled index tree
+// Compaction over runs
 // ---------------------------------------------------------------------------
 
 fn default_fan_in() -> usize {
-    8
+    INDEX_FAN_IN
 }
 fn default_max_file_bytes() -> u64 {
     DEFAULT_INDEX_FILE_BYTES as u64
-}
-fn default_multiplier() -> u64 {
-    8
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexCompactionOptions {
-    /// Merge `l0` into L1 once it holds this many files (default 8).
+    /// Runs of one tier merged into one run of the next (default 8).
     #[serde(default = "default_fan_in")]
-    pub l0_fan_in: usize,
-    /// Output files are cut after the list that reaches this (default 16 MB).
+    pub fan_in: usize,
+    /// Output files of a run are cut after the list that reaches this
+    /// (default 16 MB).
     #[serde(default = "default_max_file_bytes")]
     pub max_file_bytes: u64,
-    /// Level `L >= 1` may hold `max_file_bytes * multiplier^L` bytes.
-    #[serde(default = "default_multiplier")]
-    pub level_size_multiplier: u64,
-    /// Merge every file into the deepest level, dropping the delete lists.
+    /// Merge every run into one, dropping every delete list.
     #[serde(default)]
     pub force: bool,
 }
@@ -394,215 +430,172 @@ pub struct IndexCompactionOptions {
 impl Default for IndexCompactionOptions {
     fn default() -> Self {
         Self {
-            l0_fan_in: default_fan_in(),
+            fan_in: default_fan_in(),
             max_file_bytes: default_max_file_bytes(),
-            level_size_multiplier: default_multiplier(),
             force: false,
         }
     }
 }
 
-/// One index compaction step.
+/// The next compaction step of `index` ([`pick_run_job`]), or `None` when
+/// none is due. `levels` is the object `index.levels` names.
+pub fn pick_index_job(
+    index: &ServerIndex,
+    levels: Option<&IndexLevels>,
+    opts: &IndexCompactionOptions,
+) -> Result<Option<RunJob>> {
+    let runs = resolve_runs(index, levels)?;
+    Ok(pick_run_job(&runs, opts.fan_in, opts.force))
+}
+
+/// Whether a compaction step is due. Reads only the run summaries of
+/// `manifest.json`, so the host can decide without fetching the levels
+/// object.
+pub fn index_job_due(index: &ServerIndex, opts: &IndexCompactionOptions) -> bool {
+    pick_run_job(&index.runs, opts.fan_in, opts.force).is_some()
+}
+
+/// The [`IndexMergeSpec`] of `job`. `all` is every run of the index with its
+/// files (the delete set's sources); object keys are [`index_object_key`]s.
+pub fn job_merge_spec(
+    job: &RunJob,
+    all: &[IndexRun],
+    schema: &SchemaDescriptor,
+    id_prefix: &str,
+    max_file_bytes: u64,
+    read_ahead_bytes: Option<u64>,
+) -> IndexMergeSpec {
+    let file = |f: &IndexFileMeta| MergeFile {
+        key: index_object_key(&f.id),
+        byte_size: f.byte_size,
+    };
+    IndexMergeSpec {
+        inputs: job
+            .inputs
+            .iter()
+            .map(|r| r.files.iter().map(file).collect())
+            .collect(),
+        delete_sources: run_files(all).filter(|f| f.deletes > 0).map(file).collect(),
+        models: schema.models.keys().cloned().collect(),
+        target_file_bytes: max_file_bytes,
+        analyzers: job.analyzers(),
+        keep_deletes: Some(job.keep_deletes.clone()),
+        interleave: false,
+        read_ahead_bytes: read_ahead_bytes.unwrap_or(DEFAULT_MERGE_READ_AHEAD_BYTES),
+        id_prefix: id_prefix.to_string(),
+    }
+}
+
+/// The base's runs after a compaction step or a reindex, as the swap writes
+/// them ([`rebase_index`] adds what landed meanwhile), and the levels
+/// object that lists the files of every run not kept inline (`None` when
+/// there is none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct IndexJob {
-    pub source_level: u8,
-    pub target_level: u8,
-    /// Inputs oldest first; each a chain of disjoint files of one level.
-    pub inputs: Vec<Vec<IndexFileMeta>>,
-    /// The inputs are every file of the index: delete lists are dropped.
-    pub whole: bool,
+pub struct IndexLayout {
+    pub runs: Vec<IndexRun>,
+    pub levels: Option<IndexLevels>,
 }
 
-impl IndexJob {
-    pub fn input_ids(&self) -> BTreeSet<String> {
-        self.inputs.iter().flatten().map(|f| f.id.clone()).collect()
-    }
-
-    /// The [`IndexMergeSpec`] of this job. `all_files` is every file of the
-    /// index (the delete set's sources); object keys are
-    /// [`index_object_key`]s.
-    pub fn merge_spec(
-        &self,
-        all_files: &[IndexFileMeta],
-        schema: &SchemaDescriptor,
-        id_prefix: &str,
-        max_file_bytes: u64,
-        read_ahead_bytes: Option<u64>,
-    ) -> IndexMergeSpec {
-        let file = |f: &IndexFileMeta| MergeFile {
-            key: index_object_key(&f.id),
-            byte_size: f.byte_size,
-        };
-        let mut analyzers = BTreeMap::new();
-        for f in self.inputs.iter().flatten() {
-            analyzers.extend(f.analyzers.clone());
-        }
-        IndexMergeSpec {
-            inputs: self
-                .inputs
-                .iter()
-                .map(|c| c.iter().map(file).collect())
-                .collect(),
-            delete_sources: all_files.iter().map(file).collect(),
-            models: schema.models.keys().cloned().collect(),
-            level: self.target_level,
-            target_file_bytes: max_file_bytes,
-            analyzers,
-            drop_delete_lists: self.whole,
-            interleave: false,
-            read_ahead_bytes: read_ahead_bytes.unwrap_or(DEFAULT_MERGE_READ_AHEAD_BYTES),
-            id_prefix: id_prefix.to_string(),
-        }
-    }
-}
-
-fn overlaps(f: &IndexFileMeta, lo: &PostingKey, hi: &PostingKey) -> bool {
-    f.min_key <= *hi && *lo <= f.max_key
-}
-
-fn sorted_chain(mut files: Vec<IndexFileMeta>) -> Vec<IndexFileMeta> {
-    files.sort_by(|a, b| a.min_key.cmp(&b.min_key));
-    files
-}
-
-fn newest_id(f: &IndexFileMeta) -> u64 {
-    f.doc_ranges.values().map(|r| r[1]).max().unwrap_or(0)
-}
-
-/// The next index compaction step for `l0` and the L1+ files `levels`, or
-/// `None` when none is due.
-pub fn pick_index_job(
-    l0: &[IndexFileMeta],
-    levels: &[IndexFileMeta],
-    opts: &IndexCompactionOptions,
-) -> Option<IndexJob> {
-    let mut by_level: BTreeMap<u8, Vec<IndexFileMeta>> = BTreeMap::new();
-    for f in levels {
-        by_level.entry(f.level.max(1)).or_default().push(f.clone());
-    }
-    let deepest = by_level.keys().next_back().copied().unwrap_or(0);
-    let total = l0.len() + levels.len();
-    if opts.force && total > 0 && !(l0.is_empty() && levels.len() == 1) {
-        let mut inputs: Vec<Vec<IndexFileMeta>> = by_level
-            .values()
-            .rev()
-            .map(|fs| sorted_chain(fs.clone()))
-            .collect();
-        inputs.extend(l0.iter().map(|f| vec![f.clone()]));
-        return Some(IndexJob {
-            source_level: 0,
-            target_level: deepest.max(1),
-            inputs,
-            whole: true,
-        });
-    }
-    if !l0.is_empty() && l0.len() >= opts.l0_fan_in.max(1) {
-        let lo = l0.iter().map(|f| &f.min_key).min().expect("non-empty");
-        let hi = l0.iter().map(|f| &f.max_key).max().expect("non-empty");
-        let lower: Vec<IndexFileMeta> = by_level
-            .get(&1)
-            .map(|fs| fs.iter().filter(|f| overlaps(f, lo, hi)).cloned().collect())
-            .unwrap_or_default();
-        let whole = lower.len() == levels.len();
-        let mut inputs = Vec::new();
-        if !lower.is_empty() {
-            inputs.push(sorted_chain(lower));
-        }
-        inputs.extend(l0.iter().map(|f| vec![f.clone()]));
-        return Some(IndexJob {
-            source_level: 0,
-            target_level: 1,
-            inputs,
-            whole,
-        });
-    }
-    let mult = opts.level_size_multiplier.max(2);
-    for (&level, files) in &by_level {
-        let bytes: u64 = files.iter().map(|f| f.byte_size).sum();
-        let target = opts
-            .max_file_bytes
-            .saturating_mul(mult.saturating_pow(u32::from(level)));
-        if bytes <= target {
-            continue;
-        }
-        let picked = files
-            .iter()
-            .min_by(|a, b| {
-                newest_id(a)
-                    .cmp(&newest_id(b))
-                    .then_with(|| a.min_key.cmp(&b.min_key))
-            })
-            .expect("non-empty level")
-            .clone();
-        let lower: Vec<IndexFileMeta> = by_level
-            .get(&(level + 1))
-            .map(|fs| {
-                fs.iter()
-                    .filter(|f| overlaps(f, &picked.min_key, &picked.max_key))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let whole = l0.is_empty() && lower.len() + 1 == levels.len();
-        let mut inputs = Vec::new();
-        if !lower.is_empty() {
-            inputs.push(sorted_chain(lower));
-        }
-        inputs.push(vec![picked]);
-        return Some(IndexJob {
-            source_level: level,
-            target_level: level + 1,
-            inputs,
-            whole,
-        });
-    }
-    None
-}
-
-/// L1+ files after a job: inputs out, `outputs` in, sorted by level and key.
-pub fn levels_after_job(
-    levels: &[IndexFileMeta],
-    job: &IndexJob,
-    outputs: &[IndexFileMeta],
-) -> Vec<IndexFileMeta> {
-    let gone = job.input_ids();
-    let mut next: Vec<IndexFileMeta> = levels
-        .iter()
-        .filter(|f| !gone.contains(&f.id))
-        .cloned()
+fn layout(runs: Vec<IndexRun>, inline: &BTreeSet<String>) -> IndexLayout {
+    let mut objects = BTreeMap::new();
+    let runs = runs
+        .into_iter()
+        .map(|r| {
+            if inline.contains(&r.id) {
+                r
+            } else {
+                objects.insert(r.id.clone(), r.files.clone());
+                r.summary()
+            }
+        })
         .collect();
-    next.extend(outputs.iter().cloned());
-    next.sort_by(|a, b| {
-        a.level
-            .cmp(&b.level)
-            .then_with(|| a.min_key.cmp(&b.min_key))
-    });
-    next
+    IndexLayout {
+        runs,
+        levels: (!objects.is_empty()).then(|| IndexLevels {
+            format_version: INDEX_LEVELS_FORMAT,
+            kind: "index".into(),
+            runs: objects,
+        }),
+    }
 }
 
-/// The index a job's (or a reindex's) swap writes over `current`, when
-/// `current` only gained `l0` files since `base` (the index the job read):
-/// `l0` loses `removed_l0` and `levels` becomes `new_levels`. `None` when
-/// `current` changed otherwise (another compaction swapped): the job is
-/// aborted. `stats` replaces the statistics as
-/// `stats + (current.stats - base.stats)` when given (reindex).
+/// [`IndexLayout`] after `job` wrote `outputs` (one run, in place of its
+/// inputs). Runs that stay keep their place: inline ones stay inline, the
+/// output's files go to the levels object.
+pub fn index_after_job(
+    index: &ServerIndex,
+    levels: Option<&IndexLevels>,
+    job: &RunJob,
+    outputs: Vec<IndexFileMeta>,
+) -> Result<IndexLayout> {
+    let runs = resolve_runs(index, levels)?;
+    let inline: BTreeSet<String> = index
+        .runs
+        .iter()
+        .filter(|r| !r.files.is_empty())
+        .map(|r| r.id.clone())
+        .collect();
+    Ok(layout(runs_after_job(&runs, job, outputs), &inline))
+}
+
+/// [`IndexLayout`] of a reindex: one run of `outputs` replaces every run.
+pub fn index_after_reindex(index: &ServerIndex, outputs: Vec<IndexFileMeta>) -> IndexLayout {
+    let runs: Vec<IndexRun> = IndexRun::new(rebuild_tier(&index.runs), outputs)
+        .into_iter()
+        .collect();
+    layout(runs, &BTreeSet::new())
+}
+
+/// The index a step's (or a reindex's) swap writes over `current`, when
+/// `current` only gained runs from consolidation since `base` (the index the
+/// step read), whose writes may also have superseded documents of `base`'s
+/// runs: `base`'s runs become `layout` (with `levels` its object key), and
+/// every run of `layout` not in `base` (the output) counts as superseded
+/// what `current` counts beyond `base` in the runs `replaced`. `None` when
+/// `current` changed otherwise (another compaction or reindex swapped, or
+/// the schema changed): the step is aborted. `reindex` replaces the
+/// statistics by `stats + (current.stats - base.stats)`.
 pub fn rebase_index(
     base: &ServerIndex,
     current: &ServerIndex,
-    removed_l0: &BTreeSet<String>,
+    layout: &[IndexRun],
+    replaced: &BTreeSet<String>,
     new_levels: Option<String>,
     reindex: Option<(&Stats, &BTreeMap<String, u64>, &str)>,
 ) -> Result<Option<ServerIndex>> {
+    let n = base.runs.len();
+    let same = |a: &IndexRun, b: &IndexRun| a.dead >= b.dead && a.clone().with_dead(0) == b.clone().with_dead(0);
     if current.levels != base.levels
-        || current.l0.len() < base.l0.len()
-        || current.l0[..base.l0.len()] != base.l0[..]
+        || current.runs.len() < n
+        || !current.runs[..n].iter().zip(&base.runs).all(|(c, b)| same(c, b))
+        || current.runs[n..].iter().any(|r| r.tier != 0 || r.files.is_empty())
         || (reindex.is_none() && current.schema != base.schema)
     {
         return Ok(None);
     }
+    let mut landed = 0u64;
+    for (c, b) in current.runs[..n].iter().zip(&base.runs) {
+        if replaced.contains(&b.id) {
+            landed += c.dead - b.dead;
+        }
+    }
+    let cur: BTreeMap<&str, &IndexRun> = current.runs[..n].iter().map(|r| (r.id.as_str(), r)).collect();
     let mut next = current.clone();
-    next.l0.retain(|f| !removed_l0.contains(&f.id));
+    next.runs = layout
+        .iter()
+        .map(|r| match cur.get(r.id.as_str()) {
+            Some(c) if !replaced.contains(&r.id) => IndexRun {
+                dead: c.dead,
+                ..r.clone()
+            },
+            _ => IndexRun {
+                dead: landed,
+                ..r.clone()
+            },
+        })
+        .collect();
+    next.runs.extend(current.runs[n..].iter().cloned());
     next.levels = new_levels;
     if let Some((recount, max_next, fingerprint)) = reindex {
         let since = stats_delta(&base.stats, &current.stats);
@@ -620,13 +613,13 @@ pub fn rebase_index(
 // Reindex
 // ---------------------------------------------------------------------------
 
-/// The [`IndexMergeSpec`] joining reindex runs into files of `level`: an
-/// interleaving merge without delete lists. Each input is a chain (a run, or
+/// The [`IndexMergeSpec`] joining reindex runs (sorted batches, not the
+/// runs of [`super::runs`]) into one chain of files: an interleaving merge
+/// without delete lists. Each input is a chain (a run, or
 /// the disjoint outputs of an earlier merge of runs).
 pub fn runs_merge_spec(
     runs: &[Vec<IndexFileMeta>],
     schema: &SchemaDescriptor,
-    level: u8,
     id_prefix: &str,
     max_file_bytes: u64,
     read_ahead_bytes: Option<u64>,
@@ -646,10 +639,9 @@ pub fn runs_merge_spec(
             .collect(),
         delete_sources: Vec::new(),
         models: schema.models.keys().cloned().collect(),
-        level,
         target_file_bytes: max_file_bytes,
         analyzers: schema_analyzers(schema),
-        drop_delete_lists: true,
+        keep_deletes: Some(Default::default()),
         interleave: true,
         read_ahead_bytes: read_ahead_bytes.unwrap_or(DEFAULT_MERGE_READ_AHEAD_BYTES),
         id_prefix: id_prefix.to_string(),
@@ -753,7 +745,7 @@ impl IndexRunBuilder {
         }
         let lists = std::mem::take(&mut self.lists);
         self.buffered = 0;
-        let mut b = IndexFileBuilder::new(id, 0).with_analyzers(schema_analyzers(&self.schema));
+        let mut b = IndexFileBuilder::new(id).with_analyzers(schema_analyzers(&self.schema));
         for (k, mut ps) in lists {
             ps.sort_by_key(|p| p.doc_id);
             b.add_list(&k, ps)?;

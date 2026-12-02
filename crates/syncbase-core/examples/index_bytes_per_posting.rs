@@ -80,7 +80,7 @@ impl Measured {
 }
 
 fn measure(name: &str, lists: &BTreeMap<PostingKey, Vec<Posting>>) -> Measured {
-    let mut b = IndexFileBuilder::new("m", 0);
+    let mut b = IndexFileBuilder::new("m");
     let mut postings = 0u64;
     for (k, ps) in lists {
         postings += ps.len() as u64;

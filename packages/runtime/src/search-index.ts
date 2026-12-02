@@ -6,7 +6,9 @@
  * reached through `syncbase-wasm`). This module only types those exports and
  * moves bytes: range reads of the requested `{ key, offset, len }` ranges,
  * uploads of the files Rust returns, and the immutable `manifests/` object
- * listing the L1+ index files. Consolidation (`sequencer.ts`), index
+ * listing the files of the runs compaction wrote (RFC 0003 section 6.3:
+ * index files form tiered sorted runs; `manifest.json` lists every run's
+ * summary and the files of the runs consolidation wrote). Consolidation (`sequencer.ts`), index
  * compaction and reindex (`index-compaction.ts`) and the test host loop of
  * the executor build on it.
  *
@@ -34,14 +36,38 @@ export interface PostingKey {
 /** Manifest entry of one `SBIDX001` file (RFC 0003 section 7). */
 export interface IndexFileMeta {
   id: string;
-  level: number;
   minKey: PostingKey;
   maxKey: PostingKey;
   /** Smallest and largest docId per model, `__del` lists excluded. */
   docRanges: Record<string, [number, number]>;
+  /** Entries of the file's `__doc` lists. */
+  docs: number;
+  /** Entries of the file's `__del` lists. */
+  deletes: number;
   byteSize: number;
   /** Analyzer id per `<model>.<field>`. */
   analyzers: Record<string, string>;
+}
+
+/**
+ * One sorted run of index files (Rust `IndexRun`): key-disjoint files in key
+ * order, written by one consolidation or one merge. Runs are listed oldest
+ * first; their id ranges ascend per model.
+ */
+export interface IndexRun {
+  id: string;
+  tier: number;
+  /** Union of the files' `docRanges`. */
+  docRanges: Record<string, [number, number]>;
+  /** Documents the run was written with. */
+  docs: number;
+  /** Of them, superseded since (drives the reclaim rewrite). */
+  dead: number;
+  /** Entries of the run's `__del` lists. */
+  deletes: number;
+  byteSize: number;
+  /** Present for runs written by consolidation; the levels object lists the others' files. */
+  files?: IndexFileMeta[];
 }
 
 export interface FieldStats {
@@ -51,9 +77,9 @@ export interface FieldStats {
 
 /** The `index` part of `manifest.json` v3 (Rust `ServerIndex`). */
 export interface ManifestIndex {
-  /** Files written by consolidation since `levels` was rewritten, oldest first. */
-  l0: IndexFileMeta[];
-  /** Key of the immutable `manifests/idx-*.json` listing every L1+ index file. */
+  /** Every run, oldest first: summaries, plus the files of runs consolidation wrote. */
+  runs: IndexRun[];
+  /** Key of the immutable `manifests/idx-*.json` listing the files of every other run. */
   levels: string | null;
   /** Next unallocated document id per model. */
   nextDocId: Record<string, number>;
@@ -64,14 +90,14 @@ export interface ManifestIndex {
 }
 
 export function emptyManifestIndex(): ManifestIndex {
-  return { l0: [], levels: null, nextDocId: {}, stats: {}, schema: "" };
+  return { runs: [], levels: null, nextDocId: {}, stats: {}, schema: "" };
 }
 
 /** Normalize a parsed `index` part (missing fields default). */
 export function parseManifestIndex(raw: unknown): ManifestIndex {
   const r = (raw ?? {}) as Partial<ManifestIndex>;
   return {
-    l0: Array.isArray(r.l0) ? r.l0 : [],
+    runs: Array.isArray(r.runs) ? r.runs : [],
     levels: typeof r.levels === "string" ? r.levels : null,
     nextDocId: r.nextDocId && typeof r.nextDocId === "object" ? r.nextDocId : {},
     stats: r.stats && typeof r.stats === "object" ? r.stats : {},
@@ -84,27 +110,38 @@ export interface IndexUpdate {
   baseNextDocId: Record<string, number>;
   nextDocId: Record<string, number>;
   statsDelta: Record<string, Record<string, [number, number]>>;
+  /** Ids superseded, per model (counted against the runs holding them). */
+  deleted: Record<string, number[]>;
   file: IndexFileMeta | null;
   schema: string;
 }
 
-/** One index compaction step (Rust `IndexJob`). */
+/** One compaction step over runs (Rust `RunJob`). */
 export interface IndexJob {
-  sourceLevel: number;
-  targetLevel: number;
-  inputs: IndexFileMeta[][];
+  /** `merge`: `fanIn` runs of one tier into one run of the next; `reclaim`: one run rewritten to drop superseded documents; `force`: every run into one. */
+  kind: "merge" | "reclaim" | "force";
+  /** Input runs (with their files), oldest first. */
+  inputs: IndexRun[];
+  /** Tier of the output run. */
+  tier: number;
+  /** The inputs are every run (every delete list is dropped). */
   whole: boolean;
+  keepDeletes: Record<string, Array<[number, number]>>;
 }
 
 export interface IndexCompactionOptions {
-  /** Merge `l0` into L1 once it holds this many files (default 8). */
-  l0FanIn?: number;
-  /** Output files are cut after the list reaching this size (default 16 MB). */
+  /** Runs of one tier merged into one run of the next (default 8). */
+  fanIn?: number;
+  /** Output files of a run are cut after the list reaching this size (default 16 MB). */
   maxFileBytes?: number;
-  /** Level `L` may hold `maxFileBytes * multiplier^L` bytes (default 8). */
-  levelSizeMultiplier?: number;
-  /** Merge every file into the deepest level, dropping the delete lists. */
+  /** Merge every run into one, dropping every delete list. */
   force?: boolean;
+}
+
+/** The base's runs after a step, and the levels object listing the files of the runs not kept inline (Rust `IndexLayout`). */
+export interface IndexLayout {
+  runs: IndexRun[];
+  levels: IndexLevelsObject | null;
 }
 
 /** One byte range of one object, as the Rust jobs request it. */
@@ -161,10 +198,12 @@ export interface SyncbaseIndexWasm {
     blockSize?: number | null,
   ): [Uint8Array, Uint8Array | undefined, string];
   indexApplyUpdate(currentJson: string, updateJson: string): string;
-  indexPickJob(l0Json: string, levelsJson: string, optionsJson: string): string;
+  indexPickJob(indexJson: string, levelsJson: string, optionsJson: string): string;
+  indexJobDue(indexJson: string, optionsJson: string): boolean;
   indexJobMergeSpec(
     jobJson: string,
-    allFilesJson: string,
+    indexJson: string,
+    levelsJson: string,
     schemaJson: string,
     idPrefix: string,
     maxFileBytes: number,
@@ -173,23 +212,24 @@ export interface SyncbaseIndexWasm {
   indexRunsMergeSpec(
     chainsJson: string,
     schemaJson: string,
-    level: number,
     idPrefix: string,
     maxFileBytes: number,
     readAheadBytes?: number | null,
   ): string;
-  indexLevelsAfterJob(levelsJson: string, jobJson: string, outputsJson: string): string;
+  indexAfterJob(indexJson: string, levelsJson: string, jobJson: string, outputsJson: string): string;
+  indexAfterReindex(indexJson: string, outputsJson: string): string;
   indexRebase(
     baseJson: string,
     currentJson: string,
-    removedL0Json: string,
+    runsJson: string,
+    replacedJson: string,
     newLevels?: string | null,
     reindexJson?: string | null,
   ): string;
   indexExecutorManifest(
     segmentsJson: string,
     indexJson: string,
-    levelFilesJson: string,
+    levelsJson: string,
     flushedSeq: number,
     schemaVersion: number,
   ): string;
@@ -251,11 +291,12 @@ export function storeKeyOf(prefix: string, rustKey: string): string {
   return rustKey.startsWith("index/") ? `${prefix}/${rustKey}` : `${prefix}/segments/${rustKey}.sbseg`;
 }
 
-/** Contents of the immutable `manifests/idx-<id>.json` named by `ManifestIndex.levels`. */
+/** Contents of the immutable `manifests/idx-<id>.json` named by `ManifestIndex.levels` (Rust `IndexLevels`). */
 export interface IndexLevelsObject {
-  formatVersion: 1;
+  formatVersion: 2;
   kind: "index";
-  files: IndexFileMeta[];
+  /** Files (in key order) of every run `manifest.json` lists without files, by run id. */
+  runs: Record<string, IndexFileMeta[]>;
 }
 
 /** Thrown when the `manifests/` object named by `index.levels` is gone (a compaction replaced it). */
@@ -270,14 +311,14 @@ export class IndexLevelsMissingError extends Error {
 
 /** Parsed index levels objects by key (immutable, so never stale). */
 export class IndexLevelsCache {
-  private readonly _entries = new Map<string, IndexFileMeta[]>();
+  private readonly _entries = new Map<string, IndexLevelsObject>();
   constructor(readonly maxEntries = 16) {}
-  get(key: string): IndexFileMeta[] | undefined {
+  get(key: string): IndexLevelsObject | undefined {
     return this._entries.get(key);
   }
-  set(key: string, files: IndexFileMeta[]): void {
+  set(key: string, levels: IndexLevelsObject): void {
     this._entries.delete(key);
-    this._entries.set(key, files);
+    this._entries.set(key, levels);
     while (this._entries.size > this.maxEntries) {
       const oldest = this._entries.keys().next();
       if (oldest.done) break;
@@ -288,48 +329,66 @@ export class IndexLevelsCache {
 
 const defaultLevelsCaches = new WeakMap<object, IndexLevelsCache>();
 
-/** Every L1+ index file a manifest names (shallowest level first). */
+function levelsCacheFor(store: object, cache?: IndexLevelsCache): IndexLevelsCache {
+  if (cache) return cache;
+  let c = defaultLevelsCaches.get(store);
+  if (!c) {
+    c = new IndexLevelsCache();
+    defaultLevelsCaches.set(store, c);
+  }
+  return c;
+}
+
+/** The levels object a manifest names, or `null` when it names none. */
 export async function resolveIndexLevels(
   store: Pick<ObjectStoreLike, "get">,
   index: ManifestIndex,
   cache?: IndexLevelsCache,
-): Promise<IndexFileMeta[]> {
-  if (!index.levels) return [];
-  let c = cache;
-  if (!c) {
-    c = defaultLevelsCaches.get(store);
-    if (!c) {
-      c = new IndexLevelsCache();
-      defaultLevelsCaches.set(store, c);
-    }
-  }
+): Promise<IndexLevelsObject | null> {
+  if (!index.levels) return null;
+  const c = levelsCacheFor(store, cache);
   const hit = c.get(index.levels);
   if (hit) return hit;
   const obj = await store.get(index.levels);
   if (!obj || obj === "not-modified") throw new IndexLevelsMissingError(index.levels);
   const parsed = JSON.parse(await obj.text()) as Partial<IndexLevelsObject>;
-  const files = Array.isArray(parsed.files) ? parsed.files : [];
-  c.set(index.levels, files);
-  return files;
+  const levels: IndexLevelsObject = {
+    formatVersion: 2,
+    kind: "index",
+    runs: parsed.runs && typeof parsed.runs === "object" ? parsed.runs : {},
+  };
+  c.set(index.levels, levels);
+  return levels;
+}
+
+/** Every index file a manifest names: the inline runs' and the levels object's. */
+export function indexFilesOf(index: ManifestIndex, levels: IndexLevelsObject | null): IndexFileMeta[] {
+  return index.runs.flatMap((r) => (r.files && r.files.length > 0 ? r.files : (levels?.runs[r.id] ?? [])));
 }
 
 const IMMUTABLE = { contentType: "application/octet-stream", cacheControl: "public, max-age=31536000, immutable" };
 
-/** Upload one immutable `manifests/idx-<id>.json` and return its key. */
+/**
+ * Upload one immutable `manifests/idx-<id>.json` and return its key and size.
+ * With `cache`, the parsed object goes straight into it, so the next step
+ * does not read it back.
+ */
 export async function writeIndexLevels(
   store: ObjectStoreLike,
   prefix: string,
   id: string,
-  files: IndexFileMeta[],
-): Promise<string> {
+  levels: IndexLevelsObject,
+  cache?: IndexLevelsCache,
+): Promise<{ key: string; bytes: number }> {
   const key = `${prefix}/manifests/idx-${id}.json`;
-  const body: IndexLevelsObject = { formatVersion: 1, kind: "index", files };
-  const res = await store.put(key, JSON.stringify(body), {
+  const body = JSON.stringify(levels);
+  const res = await store.put(key, body, {
     httpMetadata: { contentType: "application/json", cacheControl: "public, max-age=31536000, immutable" },
     onlyIf: { absent: true },
   });
   if (res === "conflict") throw new Error(`index levels id collision: ${key}`);
-  return key;
+  levelsCacheFor(store, cache).set(key, levels);
+  return { key, bytes: body.length };
 }
 
 export async function putIndexFile(
@@ -537,15 +596,15 @@ export interface IndexTailRow {
 }
 
 /**
- * The engine manifest the executor reads: every row segment and every
- * index file (deepest level first, then `l0`).
+ * The engine manifest the executor reads: every row segment and every run
+ * (oldest first) with its files.
  */
 export function executorManifestJson(
   wasm: SyncbaseIndexWasm,
   params: {
     segments: readonly SegmentMeta[];
     index: ManifestIndex;
-    levelFiles: readonly IndexFileMeta[];
+    levels: IndexLevelsObject | null;
     flushedSeq: number;
     schemaVersion: number;
   },
@@ -553,7 +612,7 @@ export function executorManifestJson(
   return wasm.indexExecutorManifest(
     JSON.stringify(params.segments),
     JSON.stringify(params.index),
-    JSON.stringify(params.levelFiles),
+    JSON.stringify(params.levels),
     params.flushedSeq,
     params.schemaVersion,
   );

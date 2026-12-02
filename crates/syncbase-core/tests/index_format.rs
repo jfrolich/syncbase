@@ -113,7 +113,7 @@ fn arb_block_size() -> impl Strategy<Value = usize> {
 }
 
 fn build(lists: &Lists, block_size: usize, id: &str) -> Vec<u8> {
-    let mut b = IndexFileBuilder::new(id, 0).with_block_size(block_size);
+    let mut b = IndexFileBuilder::new(id).with_block_size(block_size);
     for (k, ps) in lists {
         b.add_list(k, ps.iter().cloned()).unwrap();
     }
@@ -159,14 +159,13 @@ proptest! {
                 r[1] = r[1].max(p.doc_id);
             }
         }
-        let mut b = IndexFileBuilder::new("f", 3).with_block_size(block_size);
+        let mut b = IndexFileBuilder::new("f").with_block_size(block_size);
         for (k, ps) in &lists { b.add_list(k, ps.iter().cloned()).unwrap(); }
         let (bytes2, meta) = b.finish().unwrap();
         prop_assert_eq!(&bytes2, &bytes);
         prop_assert_eq!(&meta.doc_ranges, &ranges);
         prop_assert_eq!(&meta.min_key, lists.keys().next().unwrap());
         prop_assert_eq!(&meta.max_key, lists.keys().next_back().unwrap());
-        prop_assert_eq!(meta.level, 3);
         prop_assert_eq!(meta.byte_size, bytes.len() as u64);
     }
 
@@ -357,13 +356,12 @@ proptest! {
         let built: Vec<Vec<u8>> = files.iter().enumerate().map(|(i, f)| build(f, block_size, &format!("in{i}"))).collect();
         let opened: Vec<IndexBytes<'_>> = built.iter().map(|b| IndexBytes::open(b).unwrap()).collect();
         let inputs: Vec<&dyn IndexSource> = opened.iter().map(|f| f as &dyn IndexSource).collect();
-        let opts = MergeOptions { level: 2, target_file_bytes: target, block_size, ..MergeOptions::default() };
+        let opts = MergeOptions { target_file_bytes: target, block_size, ..MergeOptions::default() };
         let (out, stats) = merge_index_files_to_vec(&inputs, &deleted, &opts, "m").unwrap();
         let model = model_merge(&files, &deleted);
 
         let mut got: Vec<(PostingKey, Vec<Posting>)> = Vec::new();
         for (i, (bytes, meta)) in out.iter().enumerate() {
-            prop_assert_eq!(meta.level, 2);
             prop_assert_eq!(&meta.id, &format!("m-{}", i + 1));
             prop_assert_eq!(meta.byte_size, bytes.len() as u64);
             let lists = IndexBytes::open(bytes).unwrap().read_all().unwrap();

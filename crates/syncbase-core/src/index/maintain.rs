@@ -2,17 +2,19 @@
 //!
 //! [`DocEntries`] are the index entries of one live row version. A
 //! [`DocChanges`] applies the document id rule to every row a write path
-//! touches and collects one L0 file, the delete-set additions, the id
+//! touches and collects one tier-0 file, the delete-set additions, the id
 //! counters and the statistics. [`publish_index_file`] uploads that file and
-//! runs the engine's merge policy, returning the next index manifest without
+//! runs the compaction policy of [`super::runs`] (shared with the server), returning the next index manifest without
 //! saving it: the caller saves the manifest once, together with its rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::docset64::DocSet64;
 use super::file::{index_object_key, IndexFileBuilder, IndexFileMeta, IndexSource, StoreIndex};
 use super::frame::{Posting, DELETE_INDEX, DOC_INDEX, SYNC_GROUP_INDEX};
 use super::merge::{merge_index_files, DeleteSets, MergeOptions};
+use super::runs::{
+    add_dead, pick_run_job, run_files, runs_after_job, IndexRun, RunJob, INDEX_FAN_IN,
+};
 use crate::error::Result;
 use crate::manifest::{FieldStats, IndexManifest};
 use crate::schema::{
@@ -27,9 +29,6 @@ use crate::value::{RowKey, RowState, Value};
 /// characters, lowercase). RFC 0003 section 9.5 names its Phase 5 successor
 /// `word_v1`.
 pub const ANALYZER_ID: &str = "word_v0";
-
-/// Number of files at one level that triggers a merge into the next level.
-pub const INDEX_FAN_IN: usize = 8;
 
 /// Index entries of one live row version (RFC 0003 section 8.1, step 1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -244,8 +243,9 @@ impl<'s> DocChanges<'s> {
         self.postings.is_empty() && self.deleted.is_empty()
     }
 
-    /// Encode this write's L0 file, or `None` when it writes no posting.
-    pub fn build_file(&self, id: &str, level: u8) -> Result<Option<(Vec<u8>, IndexFileMeta)>> {
+    /// Encode this write's file (a new run of tier 0), or `None` when it
+    /// writes no posting.
+    pub fn build_file(&self, id: &str) -> Result<Option<(Vec<u8>, IndexFileMeta)>> {
         if self.is_empty() {
             return Ok(None);
         }
@@ -256,7 +256,7 @@ impl<'s> DocChanges<'s> {
                 ids.iter().map(|&d| Posting::plain(d)).collect(),
             );
         }
-        let mut b = IndexFileBuilder::new(id, level).with_analyzers(schema_analyzers(self.schema));
+        let mut b = IndexFileBuilder::new(id).with_analyzers(schema_analyzers(self.schema));
         // `postings` and `lists` are disjoint (no row list is named `__del`)
         // and both sorted: interleave them in key order.
         let mut a = self.postings.iter().peekable();
@@ -275,15 +275,16 @@ impl<'s> DocChanges<'s> {
     }
 }
 
-/// Union of the `__del` lists of every file in `index`.
+/// Union of the `__del` lists of every file in `runs`.
 pub fn load_delete_sets<O: ObjectStore + ?Sized>(
     objects: &O,
-    index: &IndexManifest,
+    runs: &[IndexRun],
+    models: impl IntoIterator<Item = String> + Clone,
 ) -> Result<DeleteSets> {
     let mut out = DeleteSets::new();
-    for f in &index.files {
+    for f in run_files(runs).filter(|f| f.deletes > 0) {
         let src = StoreIndex::open(objects, index_object_key(&f.id))?;
-        for model in index.next_doc_id.keys() {
+        for model in models.clone() {
             let key = PostingKey::index(model.as_str(), DELETE_INDEX, "");
             if key < f.min_key || key > f.max_key {
                 continue;
@@ -310,121 +311,101 @@ pub fn extend_delete_sets(sets: &mut DeleteSets, ids: &BTreeMap<String, BTreeSet
 /// Result of [`publish_index_file`] or [`merge_all_index_files`]: what the
 /// caller's manifest save makes live.
 pub struct IndexPublish {
-    /// Index files of the next manifest, oldest first.
-    pub files: Vec<IndexFileMeta>,
+    /// Runs of the next manifest, oldest first.
+    pub runs: Vec<IndexRun>,
     /// Delete set after the save.
     pub deleted: DeleteSets,
     /// Object keys of files that stop being referenced; delete after the save.
     pub obsolete: Vec<String>,
 }
 
-/// Upload `new_file` (an L0 file, may be `None`) and apply the merge policy:
-/// whenever a level holds [`INDEX_FAN_IN`] files they are merged, oldest
-/// first, into one file of the next level (size-tiered, so files of one level
-/// may overlap in keys but never in ids: every file of a deeper level holds
-/// older ids). A merge that covers every file of the index also drops the
-/// deleted postings' delete lists and empties the delete set.
+/// Upload `new_file` (a consolidation's file, may be `None`) as a new run of
+/// tier 0, count the documents `new_deleted` supersedes against their runs,
+/// and run the compaction policy of [`super::runs`] until no job is due
+/// (tier merges into one file per run, and reclaims). The delete set after
+/// a merge is re-read from the remaining files, since merges drop the
+/// entries the delete rule allows.
 ///
-/// Nothing is saved: the caller writes the manifest with `files` and
+/// Nothing is saved: the caller writes the manifest with `runs` and
 /// installs `deleted` only after the save succeeds.
 pub fn publish_index_file<O: ObjectStore + ?Sized>(
     objects: &O,
-    files: &[IndexFileMeta],
+    runs: &[IndexRun],
     deleted: &DeleteSets,
     new_file: Option<(Vec<u8>, IndexFileMeta)>,
     new_deleted: &BTreeMap<String, BTreeSet<u64>>,
-    mut next_id: impl FnMut() -> String,
+    next_id: impl FnMut() -> String,
 ) -> Result<IndexPublish> {
-    let mut files = files.to_vec();
+    let mut runs = runs.to_vec();
+    add_dead(&mut runs, new_deleted);
     let mut deleted = deleted.clone();
     extend_delete_sets(&mut deleted, new_deleted);
-    let mut obsolete = Vec::new();
     if let Some((bytes, meta)) = new_file {
         objects.put(&index_object_key(&meta.id), bytes)?;
-        files.push(meta);
+        runs.extend(IndexRun::new(0, vec![meta]));
     }
-    let mut level = 0u8;
-    loop {
-        let at: Vec<usize> = (0..files.len())
-            .filter(|&i| files[i].level == level)
-            .collect();
-        if at.len() < INDEX_FAN_IN {
-            if files.iter().any(|f| f.level > level) {
-                level += 1;
-                continue;
-            }
-            break;
-        }
-        let whole = at.len() == files.len();
-        let inputs: Vec<IndexFileMeta> = at.iter().map(|&i| files[i].clone()).collect();
-        let outputs = merge_files(objects, &inputs, &deleted, level + 1, whole, &mut next_id)?;
-        if whole {
-            deleted.clear();
-        }
-        let pos = at[0];
-        files.retain(|f| f.level != level);
-        for (j, meta) in outputs.into_iter().enumerate() {
-            files.insert(pos + j, meta);
-        }
-        obsolete.extend(inputs.iter().map(|f| index_object_key(&f.id)));
-        level += 1;
+    compact_runs(objects, runs, deleted, false, next_id)
+}
+
+/// Merge every run into one (`compact_all`), dropping deleted postings and
+/// every delete list. A no-op when the index is one run with nothing to drop.
+pub fn merge_all_index_files<O: ObjectStore + ?Sized>(
+    objects: &O,
+    runs: &[IndexRun],
+    deleted: &DeleteSets,
+    next_id: impl FnMut() -> String,
+) -> Result<IndexPublish> {
+    compact_runs(objects, runs.to_vec(), deleted.clone(), true, next_id)
+}
+
+fn compact_runs<O: ObjectStore + ?Sized>(
+    objects: &O,
+    mut runs: Vec<IndexRun>,
+    mut deleted: DeleteSets,
+    force: bool,
+    mut next_id: impl FnMut() -> String,
+) -> Result<IndexPublish> {
+    let mut obsolete = Vec::new();
+    let mut force = force;
+    let models: BTreeSet<String> = runs
+        .iter()
+        .flat_map(|r| r.doc_ranges.keys().cloned())
+        .chain(deleted.keys().cloned())
+        .collect();
+    while let Some(job) = pick_run_job(&runs, INDEX_FAN_IN, force) {
+        force = false;
+        let outputs = merge_job_files(objects, &job, &deleted, &mut next_id)?;
+        obsolete.extend(job.input_file_ids().iter().map(|id| index_object_key(id)));
+        runs = runs_after_job(&runs, &job, outputs);
+        deleted = load_delete_sets(objects, &runs, models.iter().cloned())?;
     }
     Ok(IndexPublish {
-        files,
+        runs,
         deleted,
         obsolete,
     })
 }
 
-/// Merge every file of the index into at most one file (`compact_all`),
-/// dropping deleted postings and the delete lists. A no-op when the index is
-/// one file with nothing deleted.
-pub fn merge_all_index_files<O: ObjectStore + ?Sized>(
+/// Run `job` synchronously into one output file (the engine keeps one file
+/// per run).
+fn merge_job_files<O: ObjectStore + ?Sized>(
     objects: &O,
-    files: &[IndexFileMeta],
+    job: &RunJob,
     deleted: &DeleteSets,
-    mut next_id: impl FnMut() -> String,
-) -> Result<IndexPublish> {
-    let nothing_deleted = deleted.values().all(DocSet64::is_empty);
-    if files.is_empty() || (files.len() == 1 && nothing_deleted) {
-        return Ok(IndexPublish {
-            files: files.to_vec(),
-            deleted: deleted.clone(),
-            obsolete: Vec::new(),
-        });
-    }
-    let level = files.iter().map(|f| f.level).max().unwrap_or(0).max(1);
-    let outputs = merge_files(objects, files, deleted, level, true, &mut next_id)?;
-    Ok(IndexPublish {
-        files: outputs,
-        deleted: DeleteSets::new(),
-        obsolete: files.iter().map(|f| index_object_key(&f.id)).collect(),
-    })
-}
-
-fn merge_files<O: ObjectStore + ?Sized>(
-    objects: &O,
-    inputs: &[IndexFileMeta],
-    deleted: &DeleteSets,
-    level: u8,
-    whole: bool,
     next_id: &mut dyn FnMut() -> String,
 ) -> Result<Vec<IndexFileMeta>> {
-    let sources: Vec<StoreIndex<'_, O>> = inputs
+    let sources: Vec<StoreIndex<'_, O>> = job
+        .inputs
         .iter()
+        .flat_map(|r| &r.files)
         .map(|f| StoreIndex::open(objects, index_object_key(&f.id)))
         .collect::<Result<_>>()?;
     let refs: Vec<&dyn IndexSource> = sources.iter().map(|s| s as &dyn IndexSource).collect();
-    let mut analyzers = BTreeMap::new();
-    for f in inputs {
-        analyzers.extend(f.analyzers.clone());
-    }
     let opts = MergeOptions {
-        level,
-        // One output file: the engine keeps files whole and counts them per level.
+        // One output file: the engine keeps one file per run.
         target_file_bytes: usize::MAX,
-        analyzers,
-        drop_delete_lists: whole,
+        analyzers: job.analyzers(),
+        keep_deletes: Some(job.keep_deletes.clone()),
         ..MergeOptions::default()
     };
     let mut outputs = Vec::new();
@@ -442,7 +423,6 @@ pub fn build_full_index(
     schema: &SchemaDescriptor,
     docs: impl IntoIterator<Item = (RowKey, u64, DocEntries)>,
     id: &str,
-    level: u8,
 ) -> Result<Option<(Vec<u8>, IndexFileMeta)>> {
     let mut lists: BTreeMap<PostingKey, Vec<Posting>> = BTreeMap::new();
     for (key, doc, e) in docs {
@@ -453,7 +433,7 @@ pub fn build_full_index(
     if lists.is_empty() {
         return Ok(None);
     }
-    let mut b = IndexFileBuilder::new(id, level).with_analyzers(schema_analyzers(schema));
+    let mut b = IndexFileBuilder::new(id).with_analyzers(schema_analyzers(schema));
     for (k, mut ps) in lists {
         ps.sort_by_key(|p| p.doc_id);
         b.add_list(&k, ps)?;

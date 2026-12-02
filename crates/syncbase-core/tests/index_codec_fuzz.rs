@@ -28,7 +28,7 @@ fn key(index: &str, value: &str) -> PostingKey {
 
 /// A small file with every list kind, several blocks and a long list.
 fn sample_file(block_size: usize) -> Vec<u8> {
-    let mut b = IndexFileBuilder::new("s", 0).with_block_size(block_size);
+    let mut b = IndexFileBuilder::new("s").with_block_size(block_size);
     b.add_list(&key("__del", ""), [Posting::plain(2), Posting::plain(9)])
         .unwrap();
     b.add_list(

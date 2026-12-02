@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use crate::compaction::{compact_segment_rows, compact_segments};
 use crate::error::{Error, Result};
+use crate::index::runs::{rebuild_tier, IndexRun};
 use crate::index::maintain::{
     build_full_index, load_delete_sets, merge_all_index_files, publish_index_file, recount_stats,
     DocChanges, DocEntries, IndexPublish,
@@ -84,7 +85,7 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     /// Counter for deterministic segment and index file ids.
     next_segment_num: u64,
     /// Search index delete set per model: the union of the `__del` lists of
-    /// `manifest.index.files` (RFC 0003 section 5).
+    /// the files of `manifest.index.runs` (RFC 0003 section 5).
     deleted: DeleteSets,
     /// For every memtable row, its flushed version as it was when the row
     /// entered the memtable (kept up to date by hydration, import and
@@ -108,7 +109,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         // (one save can consume many numbers: several index files, several
         // eviction rewrites).
         let next_segment_num = manifest.generation.max(manifest.segments.len() as u64) + 1;
-        let deleted = load_delete_sets(&objects, &manifest.index)?;
+        let deleted = load_delete_sets(
+            &objects,
+            &manifest.index.runs,
+            manifest.index.next_doc_id.keys().cloned(),
+        )?;
         let mut engine = Self {
             schema,
             objects,
@@ -823,11 +828,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let generation = next_manifest.generation;
         let publish = merge_all_index_files(
             &self.objects,
-            &next_manifest.index.files,
+            &next_manifest.index.runs,
             &self.deleted,
             index_file_ids(&mut num, generation),
         )?;
-        next_manifest.index.files = publish.files;
+        next_manifest.index.runs = publish.runs;
         self.wal.save_manifest(&next_manifest)?;
         self.manifest = next_manifest;
         self.next_segment_num = num;
@@ -937,17 +942,18 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         next_manifest.schema_version = target_ver;
         let generation = next_manifest.generation;
         let file_id = index_file_ids(&mut num, generation)();
-        let file = build_full_index(&self.schema, docs, &file_id, 1)?;
+        let file = build_full_index(&self.schema, docs, &file_id)?;
         let obsolete: Vec<String> =
-            self.manifest.index.files.iter().map(|f| index_object_key(&f.id)).collect();
+            self.manifest.index.files().map(|f| index_object_key(&f.id)).collect();
+        let tier = rebuild_tier(&self.manifest.index.runs);
         next_manifest.index = IndexManifest {
-            files: Vec::new(),
+            runs: Vec::new(),
             stats: recount_stats(&self.schema, merged.rows.iter()),
             next_doc_id,
         };
         if let Some((bytes, file_meta)) = file {
             self.objects.put(&index_object_key(&file_meta.id), bytes)?;
-            next_manifest.index.files.push(file_meta);
+            next_manifest.index.runs.extend(IndexRun::new(tier, vec![file_meta]));
         }
         self.wal.save_manifest(&next_manifest)?;
         self.manifest = next_manifest;
@@ -1008,21 +1014,21 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         let generation = next_manifest.generation;
         let file_id = index_file_ids(num, generation)();
-        let file = build_full_index(&self.schema, docs, &file_id, 1)?;
+        let file = build_full_index(&self.schema, docs, &file_id)?;
+        let tier = rebuild_tier(&self.manifest.index.runs);
         next_manifest.index = IndexManifest {
-            files: Vec::new(),
+            runs: Vec::new(),
             stats: recount_stats(&self.schema, live),
             next_doc_id,
         };
         if let Some((bytes, meta)) = file {
             self.objects.put(&index_object_key(&meta.id), bytes)?;
-            next_manifest.index.files.push(meta);
+            next_manifest.index.runs.extend(IndexRun::new(tier, vec![meta]));
         }
         Ok(self
             .manifest
             .index
-            .files
-            .iter()
+            .files()
             .map(|f| index_object_key(&f.id))
             .collect())
     }
@@ -1362,7 +1368,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         let old_ids: Vec<String> = self.manifest.segments.iter().map(|s| s.id.clone()).collect();
         let old_index: Vec<String> =
-            self.manifest.index.files.iter().map(|f| index_object_key(&f.id)).collect();
+            self.manifest.index.files().map(|f| index_object_key(&f.id)).collect();
         self.manifest = next_manifest;
         self.memtable.clear();
         self.flushed_bases.clear();
@@ -1618,17 +1624,17 @@ fn publish_changes<O: ObjectStore>(
     let file = if changes.is_empty() {
         None
     } else {
-        changes.build_file(&new_id(), 0)?
+        changes.build_file(&new_id())?
     };
     let mut publish = publish_index_file(
         objects,
-        &next.index.files,
+        &next.index.runs,
         deleted,
         file,
         changes.deleted(),
         &mut new_id,
     )?;
-    next.index.files = std::mem::take(&mut publish.files);
+    next.index.runs = std::mem::take(&mut publish.runs);
     next.index.next_doc_id = changes.next_doc_id.clone();
     next.index.stats = changes.stats.clone();
     Ok(publish)

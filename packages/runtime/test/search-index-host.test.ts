@@ -98,14 +98,14 @@ async function runHostQuery(
 ): Promise<HostRun> {
   const loaded = (await new ObjectManifestStore(store, prefix).load())!;
   const segments = await resolveAllSegments(store, prefix, loaded.manifest);
-  const levelFiles = await resolveIndexLevels(store, loaded.manifest.index);
+  const levels = await resolveIndexLevels(store, loaded.manifest.index);
   const exec = new IndexQueryExecution(wasm, {
     kind: "query",
     schemaJson: JSON.stringify(schema),
     manifestJson: executorManifestJson(wasm, {
       segments: segments.all,
       index: loaded.manifest.index,
-      levelFiles,
+      levels,
       flushedSeq: loaded.manifest.flushedSeq,
       schemaVersion: loaded.manifest.schemaVersion,
     }),
@@ -215,7 +215,7 @@ async function fixture(n: number, seed = 5) {
     flushThresholdBytes: 0,
     maxMutationsPerBatch: 10_000,
     autoCompaction: { l0FanIn: 4, maxSegmentBytes: 64 * 1024 },
-    indexCompaction: { l0FanIn: 4, maxFileBytes: 32 * 1024 },
+    indexCompaction: { fanIn: 4, maxFileBytes: 32 * 1024 },
   });
   let s = seed;
   const rand = (k: number) => {

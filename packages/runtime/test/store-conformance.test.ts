@@ -301,15 +301,16 @@ describe("stores stay usable as R2BucketLike", () => {
         expect(meta).not.toBeNull();
         const listed = await backing.list({ prefix: `workspaces/ws-${name}/` });
         const root = JSON.parse(await (await backing.get(`workspaces/ws-${name}/manifest.json`))!.text());
-        // RFC 0003: the consolidation's L0 index file is named by the same swap.
-        expect(root.index.l0).toHaveLength(1);
+        // RFC 0003: the consolidation's index file (a run of tier 0) is named by the same swap.
+        expect(root.index.runs).toHaveLength(1);
+        const file = root.index.runs[0].files[0];
         expect(listed.objects.map((o) => o.key)).toEqual([
-          `workspaces/ws-${name}/index/${root.index.l0[0].id}.sbidx`,
+          `workspaces/ws-${name}/index/${file.id}.sbidx`,
           `workspaces/ws-${name}/manifest.json`,
           `workspaces/ws-${name}/packs/00000000000000000001-00000000000000000001.sbpack`,
           `workspaces/ws-${name}/segments/${meta!.id}.sbseg`,
         ]);
-        expect(listed.objects[0]!.size).toBe(root.index.l0[0].byteSize);
+        expect(listed.objects[0]!.size).toBe(file.byteSize);
         expect(listed.objects[3]!.size).toBe(meta!.byteSize);
       }
     } finally {

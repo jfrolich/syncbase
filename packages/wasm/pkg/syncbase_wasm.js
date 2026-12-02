@@ -2313,6 +2313,86 @@ export function explainDeclarativeQueryOnSegments(schema_json, segment_blobs, ho
 }
 
 /**
+ * [`index_after_job`]: `{ runs, levels }` after a job wrote `outputs`.
+ * @param {string} index_json
+ * @param {string} levels_json
+ * @param {string} job_json
+ * @param {string} outputs_json
+ * @returns {string}
+ */
+export function indexAfterJob(index_json, levels_json, job_json, outputs_json) {
+    let deferred6_0;
+    let deferred6_1;
+    try {
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            ptr0 = passStringToWasm0(index_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(levels_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(job_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(outputs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.indexAfterJob(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+        var ptr5 = ret[0];
+        var len5 = ret[1];
+        if (ret[3]) {
+            ptr5 = 0; len5 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred6_0 = ptr5;
+        deferred6_1 = len5;
+        return getStringFromWasm0(ptr5, len5);
+    } finally {
+        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+    }
+}
+
+/**
+ * [`index_after_reindex`]: `{ runs, levels }` of a reindex's outputs.
+ * @param {string} index_json
+ * @param {string} outputs_json
+ * @returns {string}
+ */
+export function indexAfterReindex(index_json, outputs_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(index_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(outputs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.indexAfterReindex(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * [`apply_update`]: the index a consolidation's swap writes over `current`.
  * @param {string} current_json
  * @param {string} update_json
@@ -2401,15 +2481,16 @@ export function indexConsolidate(schema_json, index_json, fingerprint, rows_json
 /**
  * [`executor_manifest`]: the engine manifest `WasmIndexExecution` and
  * `checkIndexInvariants` read. `segments_json` is every row segment
- * (`SegmentMeta[]`), `level_files_json` every L1+ index file.
+ * (`SegmentMeta[]`), `levels_json` the object `index.levels` names (or
+ * `null`).
  * @param {string} segments_json
  * @param {string} index_json
- * @param {string} level_files_json
+ * @param {string} levels_json
  * @param {number} flushed_seq
  * @param {number} schema_version
  * @returns {string}
  */
-export function indexExecutorManifest(segments_json, index_json, level_files_json, flushed_seq, schema_version) {
+export function indexExecutorManifest(segments_json, index_json, levels_json, flushed_seq, schema_version) {
     let deferred7_0;
     let deferred7_1;
     try {
@@ -2421,7 +2502,7 @@ export function indexExecutorManifest(segments_json, index_json, level_files_jso
             len0 = WASM_VECTOR_LEN;
             ptr1 = passStringToWasm0(index_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(level_files_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr2 = passStringToWasm0(levels_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
         } catch (e) {
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
@@ -2445,107 +2526,97 @@ export function indexExecutorManifest(segments_json, index_json, level_files_jso
 }
 
 /**
- * The merge spec of a job; `all_files_json` lists every index file.
+ * [`index_job_due`]: whether a step is due, from `manifest.json` alone.
+ * @param {string} index_json
+ * @param {string} options_json
+ * @returns {boolean}
+ */
+export function indexJobDue(index_json, options_json) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(index_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.indexJobDue(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * [`job_merge_spec`]: the merge spec of a job over the index's runs.
  * @param {string} job_json
- * @param {string} all_files_json
+ * @param {string} index_json
+ * @param {string} levels_json
  * @param {string} schema_json
  * @param {string} id_prefix
  * @param {number} max_file_bytes
  * @param {number | null} [read_ahead_bytes]
  * @returns {string}
  */
-export function indexJobMergeSpec(job_json, all_files_json, schema_json, id_prefix, max_file_bytes, read_ahead_bytes) {
-    let deferred8_0;
-    let deferred8_1;
+export function indexJobMergeSpec(job_json, index_json, levels_json, schema_json, id_prefix, max_file_bytes, read_ahead_bytes) {
+    let deferred9_0;
+    let deferred9_1;
     try {
-        const val5 = +max_file_bytes;
-        const val6 = +(isLikeNone(read_ahead_bytes) ? 0 : read_ahead_bytes);
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        const val6 = +max_file_bytes;
+        const val7 = +(isLikeNone(read_ahead_bytes) ? 0 : read_ahead_bytes);
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
         try {
             ptr0 = passStringToWasm0(job_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(all_files_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr1 = passStringToWasm0(index_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr2 = passStringToWasm0(levels_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
-            ptr3 = passStringToWasm0(id_prefix, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr3 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len3 = WASM_VECTOR_LEN;
+            ptr4 = passStringToWasm0(id_prefix, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len4 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
             if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
             if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.indexJobMergeSpec(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, val5, !isLikeNone(read_ahead_bytes), val6);
-        var ptr7 = ret[0];
-        var len7 = ret[1];
+        const ret = wasm.indexJobMergeSpec(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, val6, !isLikeNone(read_ahead_bytes), val7);
+        var ptr8 = ret[0];
+        var len8 = ret[1];
         if (ret[3]) {
-            ptr7 = 0; len7 = 0;
+            ptr8 = 0; len8 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred8_0 = ptr7;
-        deferred8_1 = len7;
-        return getStringFromWasm0(ptr7, len7);
+        deferred9_0 = ptr8;
+        deferred9_1 = len8;
+        return getStringFromWasm0(ptr8, len8);
     } finally {
-        wasm.__wbindgen_free(deferred8_0, deferred8_1, 1);
+        wasm.__wbindgen_free(deferred9_0, deferred9_1, 1);
     }
 }
 
 /**
- * [`levels_after_job`]: the L1+ files after a job.
- * @param {string} levels_json
- * @param {string} job_json
- * @param {string} outputs_json
- * @returns {string}
- */
-export function indexLevelsAfterJob(levels_json, job_json, outputs_json) {
-    let deferred5_0;
-    let deferred5_1;
-    try {
-        let ptr0, len0, ptr1, len1, ptr2, len2;
-        try {
-            ptr0 = passStringToWasm0(levels_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(job_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(outputs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.indexLevelsAfterJob(ptr0, len0, ptr1, len1, ptr2, len2);
-        var ptr4 = ret[0];
-        var len4 = ret[1];
-        if (ret[3]) {
-            ptr4 = 0; len4 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred5_0 = ptr4;
-        deferred5_1 = len4;
-        return getStringFromWasm0(ptr4, len4);
-    } finally {
-        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
-    }
-}
-
-/**
- * [`pick_index_job`]: JSON `IndexJob` or `null`.
- * @param {string} l0_json
+ * [`pick_index_job`]: JSON `RunJob` or `null`. `levels_json` is the object
+ * `index.levels` names, or `null`.
+ * @param {string} index_json
  * @param {string} levels_json
  * @param {string} options_json
  * @returns {string}
  */
-export function indexPickJob(l0_json, levels_json, options_json) {
+export function indexPickJob(index_json, levels_json, options_json) {
     let deferred5_0;
     let deferred5_1;
     try {
         let ptr0, len0, ptr1, len1, ptr2, len2;
         try {
-            ptr0 = passStringToWasm0(l0_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr0 = passStringToWasm0(index_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
             ptr1 = passStringToWasm0(levels_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
@@ -2574,32 +2645,38 @@ export function indexPickJob(l0_json, levels_json, options_json) {
 
 /**
  * [`rebase_index`]: JSON `ServerIndex`, or `null` when `current` changed
- * other than by gaining `l0` files (the job must be aborted).
+ * other than by gaining runs from consolidation (the job must be aborted).
+ * `runs_json` is the `runs` of `indexAfterJob` / `indexAfterReindex`,
+ * `replaced_json` the ids of the runs the step read as inputs.
  * `reindex_json` (`{ stats, nextDocId, schema }`) marks a reindex.
  * @param {string} base_json
  * @param {string} current_json
- * @param {string} removed_l0_json
+ * @param {string} runs_json
+ * @param {string} replaced_json
  * @param {string | null} [new_levels]
  * @param {string | null} [reindex_json]
  * @returns {string}
  */
-export function indexRebase(base_json, current_json, removed_l0_json, new_levels, reindex_json) {
-    let deferred7_0;
-    let deferred7_1;
+export function indexRebase(base_json, current_json, runs_json, replaced_json, new_levels, reindex_json) {
+    let deferred8_0;
+    let deferred8_1;
     try {
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5;
         try {
             ptr0 = passStringToWasm0(base_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
             ptr1 = passStringToWasm0(current_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(removed_l0_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr2 = passStringToWasm0(runs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
-            ptr3 = isLikeNone(new_levels) ? 0 : passStringToWasm0(new_levels, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr3 = passStringToWasm0(replaced_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len3 = WASM_VECTOR_LEN;
-            ptr4 = isLikeNone(reindex_json) ? 0 : passStringToWasm0(reindex_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr4 = isLikeNone(new_levels) ? 0 : passStringToWasm0(new_levels, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len4 = WASM_VECTOR_LEN;
+            ptr5 = isLikeNone(reindex_json) ? 0 : passStringToWasm0(reindex_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len5 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr5) { wasm.__wbindgen_free(ptr5, len5 * 1, 1); }
             if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
             if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
@@ -2607,18 +2684,18 @@ export function indexRebase(base_json, current_json, removed_l0_json, new_levels
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.indexRebase(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
-        var ptr6 = ret[0];
-        var len6 = ret[1];
+        const ret = wasm.indexRebase(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
+        var ptr7 = ret[0];
+        var len7 = ret[1];
         if (ret[3]) {
-            ptr6 = 0; len6 = 0;
+            ptr7 = 0; len7 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred7_0 = ptr6;
-        deferred7_1 = len6;
-        return getStringFromWasm0(ptr6, len6);
+        deferred8_0 = ptr7;
+        deferred8_1 = len7;
+        return getStringFromWasm0(ptr7, len7);
     } finally {
-        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+        wasm.__wbindgen_free(deferred8_0, deferred8_1, 1);
     }
 }
 
@@ -2626,19 +2703,17 @@ export function indexRebase(base_json, current_json, removed_l0_json, new_levels
  * The merge spec joining reindex runs (`chains_json`: `IndexFileMeta[][]`).
  * @param {string} chains_json
  * @param {string} schema_json
- * @param {number} level
  * @param {string} id_prefix
  * @param {number} max_file_bytes
  * @param {number | null} [read_ahead_bytes]
  * @returns {string}
  */
-export function indexRunsMergeSpec(chains_json, schema_json, level, id_prefix, max_file_bytes, read_ahead_bytes) {
-    let deferred8_0;
-    let deferred8_1;
+export function indexRunsMergeSpec(chains_json, schema_json, id_prefix, max_file_bytes, read_ahead_bytes) {
+    let deferred7_0;
+    let deferred7_1;
     try {
-        const val4 = +level;
-        const val5 = +max_file_bytes;
-        const val6 = +(isLikeNone(read_ahead_bytes) ? 0 : read_ahead_bytes);
+        const val4 = +max_file_bytes;
+        const val5 = +(isLikeNone(read_ahead_bytes) ? 0 : read_ahead_bytes);
         let ptr0, len0, ptr1, len1, ptr2, len2;
         try {
             ptr0 = passStringToWasm0(chains_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -2653,18 +2728,18 @@ export function indexRunsMergeSpec(chains_json, schema_json, level, id_prefix, m
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.indexRunsMergeSpec(ptr0, len0, ptr1, len1, val4, ptr2, len2, val5, !isLikeNone(read_ahead_bytes), val6);
-        var ptr7 = ret[0];
-        var len7 = ret[1];
+        const ret = wasm.indexRunsMergeSpec(ptr0, len0, ptr1, len1, ptr2, len2, val4, !isLikeNone(read_ahead_bytes), val5);
+        var ptr6 = ret[0];
+        var len6 = ret[1];
         if (ret[3]) {
-            ptr7 = 0; len7 = 0;
+            ptr6 = 0; len6 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred8_0 = ptr7;
-        deferred8_1 = len7;
-        return getStringFromWasm0(ptr7, len7);
+        deferred7_0 = ptr6;
+        deferred7_1 = len6;
+        return getStringFromWasm0(ptr6, len6);
     } finally {
-        wasm.__wbindgen_free(deferred8_0, deferred8_1, 1);
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
     }
 }
 

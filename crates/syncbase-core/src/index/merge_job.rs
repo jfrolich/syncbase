@@ -1,6 +1,6 @@
 //! Resumable, I/O-free index compaction (RFC 0003 section 8.2), the form of
 //! [`super::merge_index_files`] a host with asynchronous storage drives: the
-//! server's leveled index compaction and reindex (`@syncbase/runtime`).
+//! server's index compaction (tiered runs) and reindex (`@syncbase/runtime`).
 //!
 //! [`IndexMergeJob::step`] returns [`MergeStep::Need`] with byte ranges, the
 //! host fetches every one of them (one round trip) and calls `step` again
@@ -33,6 +33,7 @@ use super::file::{
     DEFAULT_INDEX_FILE_BYTES, INDEX_MAGIC, INDEX_TRAILER_LEN,
 };
 use super::frame::DELETE_INDEX;
+use super::runs::DeleteKeep;
 use super::merge::{merge_list, DeleteSets, ListFrames, MergeOptions, MergeStats, MergedFiles};
 use crate::error::{Error, Result};
 use crate::query::index_exec::{BlockRequest, FooterCache};
@@ -62,7 +63,7 @@ fn default_read_ahead() -> u64 {
 #[serde(rename_all = "camelCase")]
 pub struct IndexMergeSpec {
     /// Inputs oldest first. Each input is a chain of files with disjoint,
-    /// ascending key ranges (the files of one level), read back to back.
+    /// ascending key ranges (the files of one run), read back to back.
     pub inputs: Vec<Vec<MergeFile>>,
     /// Every file whose `__del` lists make up the delete set: all files of
     /// the index, inputs included.
@@ -71,16 +72,14 @@ pub struct IndexMergeSpec {
     /// Models whose `__del` lists are read.
     #[serde(default)]
     pub models: Vec<String>,
-    /// Level recorded in every output file.
-    pub level: u8,
     #[serde(default = "default_target")]
     pub target_file_bytes: u64,
     #[serde(default)]
     pub analyzers: BTreeMap<String, String>,
-    /// See [`MergeOptions::drop_delete_lists`]: only when the inputs are
+    /// See [`MergeOptions::keep_deletes`]; requires `delete_sources` to be
     /// every file of the index.
     #[serde(default)]
-    pub drop_delete_lists: bool,
+    pub keep_deletes: Option<DeleteKeep>,
     /// See [`MergeOptions::interleave`].
     #[serde(default)]
     pub interleave: bool,
@@ -228,7 +227,7 @@ impl IndexMergeJob {
     /// A job over `spec`. Trailers and footers already in `cache` are not
     /// read again.
     pub fn new(spec: IndexMergeSpec, cache: &FooterCache) -> Result<Self> {
-        if spec.interleave && !spec.delete_sources.is_empty() && !spec.drop_delete_lists {
+        if spec.interleave && !spec.delete_sources.is_empty() {
             // Runs of a reindex hold no `__del` lists; refuse ambiguous jobs.
             return Err(Error::Validation(
                 "index merge: interleave is for reindex runs (no delete sources)".into(),
@@ -243,11 +242,10 @@ impl IndexMergeJob {
             }
         }
         let opts = MergeOptions {
-            level: spec.level,
             target_file_bytes: usize::try_from(spec.target_file_bytes).unwrap_or(usize::MAX),
             block_size: DEFAULT_INDEX_BLOCK_SIZE,
             analyzers: spec.analyzers.clone(),
-            drop_delete_lists: spec.drop_delete_lists,
+            keep_deletes: spec.keep_deletes.clone(),
             interleave: spec.interleave,
         };
         let mut keep = FooterCache::default();
@@ -429,7 +427,7 @@ impl IndexMergeJob {
         let done = std::mem::replace(&mut self.writer, IndexWriter::new(DEFAULT_INDEX_BLOCK_SIZE));
         self.out_n += 1;
         let id = format!("{}-{}", self.spec.id_prefix, self.out_n);
-        let (bytes, meta) = done.finish(id, self.opts.level, self.opts.analyzers.clone())?;
+        let (bytes, meta) = done.finish(id, self.opts.analyzers.clone())?;
         self.stats.files_written += 1;
         self.ready.push_back((bytes, meta));
         Ok(())

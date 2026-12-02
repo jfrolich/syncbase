@@ -4,7 +4,8 @@
 //! The engine maintains these files on its write path ([`maintain`], used by
 //! [`crate::SyncbaseEngine`]: flush, hydration, import, eviction, compaction
 //! and migration); the server maintains them in object storage through
-//! [`server`] and the resumable [`IndexMergeJob`] (RFC 0003 Phase 4a), and
+//! [`server`] and the resumable [`IndexMergeJob`] (RFC 0003 Phase 4a). Both
+//! compact them with one policy, tiered sorted runs ([`runs`]), and
 //! [`check`] verifies a store. [`crate::query::index_exec`] reads them (RFC
 //! 0003 Phase 3), but no query path uses it yet: every query still uses the
 //! posting blocks inside row segments.
@@ -128,6 +129,7 @@ mod frame;
 pub mod maintain;
 mod merge;
 mod merge_job;
+pub mod runs;
 pub mod server;
 
 pub use block::{BlockList, FrameEntry, FrameRef, IndexBlock, ListCursor};
@@ -144,6 +146,10 @@ pub use frame::{
 };
 pub use merge::{
     merge_index_files, merge_index_files_to_vec, DeleteSets, MergeOptions, MergeStats, MergedFiles,
+};
+pub use runs::{
+    add_dead, pick_run_job, run_files, runs_after_job, DeleteKeep, IndexRun, RunJob, RunJobKind,
+    INDEX_FAN_IN, RECLAIM_DEAD_PERCENT,
 };
 pub use merge_job::{
     run_merge_job, IndexMergeJob, IndexMergeSpec, MergeFile, MergeIo, MergeStep,
