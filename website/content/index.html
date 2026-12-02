@@ -53,7 +53,7 @@
         <div class="metric reveal"><div class="v">0<small>ms</small></div><p>Reads and optimistic writes resolve against the local replica. No spinner, no loading state.</p></div>
         <div class="metric reveal"><div class="v">1<small>hop</small></div><p>From one client's write to every subscriber: edge fan-out, sequencer, push. No polling.</p></div>
         <div class="metric reveal"><div class="v">&lt;1<small>MB</small></div><p>Memory to answer a lookup from immutable segments with HTTP range reads.</p></div>
-        <div class="metric reveal"><div class="v">0<small>DBs</small></div><p>Durable Objects and R2 are the whole backend. Nothing to provision, replicate or vacuum.</p></div>
+        <div class="metric reveal"><div class="v">0<small>DBs</small></div><p>Durable Objects and R2 are the whole backend, or your own replicas over one S3 bucket. Nothing to provision, replicate or vacuum.</p></div>
       </div>
     </div>
   </section>
@@ -235,7 +235,7 @@ step  ─── refetch ×6 ──▶ render</div>
       </div>
       <div class="grid cells cells-3 diffs">
         <div class="cell reveal"><span class="label">05.1</span><h3 class="h-card">One format, edge to disk</h3><p>The same immutable segments live in R2 and in the browser's OPFS. A cold start is a cacheable range read, not a query.</p></div>
-        <div class="cell reveal"><span class="label">05.2</span><h3 class="h-card">No database to run</h3><p>Durable Objects hold the order of events; R2 holds the data. No Postgres, no logical replication, no connection pool.</p></div>
+        <div class="cell reveal"><span class="label">05.2</span><h3 class="h-card">No database to run</h3><p>Durable Objects hold the order of events; R2 holds the data. Self-hosted replicas coordinate through conditional writes on one S3 bucket. No Postgres, no etcd, no connection pool.</p></div>
         <div class="cell reveal"><span class="label">05.3</span><h3 class="h-card">Three merge rules, one model</h3><p>Per-field last-writer-wins for records, semantic commands for intent, CRDT fields for text. Chosen per field, not per product.</p></div>
         <div class="cell reveal"><span class="label">05.4</span><h3 class="h-card">Partial by design</h3><p>Sync groups decide what a client may see; index subscriptions decide what it has loaded. Large workspaces stay light.</p></div>
         <div class="cell reveal"><span class="label">05.5</span><h3 class="h-card">Drafts are a primitive</h3><p>Named overlays share the confirmed base without copying it. Agent proposals and previews cost nothing until promoted.</p></div>
@@ -258,7 +258,7 @@ step  ─── refetch ×6 ──▶ render</div>
             <tr><th>Conflicts</th><td class="us">Per-field LWW · commands · CRDT fields</td><td>Server decides</td><td>A CRDT for every value</td><td>Event reducers</td></tr>
             <tr><th>Partial sync</th><td class="us">Sync groups + index subscriptions</td><td>Queries or shapes</td><td>Per document</td><td>Per store</td></tr>
             <tr><th>Cold start</th><td class="us">Range reads of immutable segments from edge cache</td><td>Replicate query results</td><td>Load documents</td><td>Replay or snapshot</td></tr>
-            <tr><th>To operate</th><td class="us">A Worker and a bucket</td><td>Postgres + sync service</td><td>Sync server or hosted</td><td>Sync backend</td></tr>
+            <tr><th>To operate</th><td class="us">A Worker and a bucket, or Bun/Node replicas and a bucket</td><td>Postgres + sync service</td><td>Sync server or hosted</td><td>Sync backend</td></tr>
           </tbody>
         </table>
       </div>
@@ -277,7 +277,7 @@ step  ─── refetch ×6 ──▶ render</div>
         <dl>
           <div><dt>Core</dt><dd>Rust · <code>syncbase-core</code></dd></div>
           <div><dt>Client runtime</dt><dd>WASM in a dedicated Worker · OPFS · SharedWorker leader across tabs</dd></div>
-          <div><dt>Server runtime</dt><dd>Cloudflare Workers · SQLite Durable Objects · R2 — or Bun/Node + S3</dd></div>
+          <div><dt>Server runtime</dt><dd>Cloudflare Workers · SQLite Durable Objects · R2 — or a multi-node Bun/Node cluster over S3 (<code>syncbase serve</code>)</dd></div>
           <div><dt>Segment format</dt><dd><code>SBSEG001</code> · block-based · posting lists · CRC32 trailer</dd></div>
           <div><dt>Wire format</dt><dd><code>SBW1</code> binary frames · JSON fallback</dd></div>
           <div><dt>Merge</dt><dd>Per-field LWW by <code>seq</code> · commands · Yjs/yrs, fractional order, PN-counter, LWW-set</dd></div>

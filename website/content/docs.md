@@ -1,6 +1,6 @@
 ---
 title: syncbase API reference
-description: Complete reference for the syncbase sync engine — models, store, queries, mutations, commands, CRDT fields, overlays, presence, React bindings, authorization and the Cloudflare server.
+description: Complete reference for the syncbase sync engine — models, store, queries, mutations, commands, CRDT fields, overlays, presence, React bindings, authorization, the Cloudflare server and the self-hosted multi-node cluster.
 version: 0.1.0
 ---
 
@@ -8,7 +8,7 @@ version: 0.1.0
 
 > This document is written to be read by people and by coding agents. The same content is served as plain Markdown at [`/docs.md`](/docs.md); an index for LLM tooling lives at [`/llms.txt`](/llms.txt). Every code block is complete enough to copy.
 
-syncbase is a local-first sync engine. Your app reads and writes a local replica of the data it is allowed to see; a sequencer at the edge orders every write; fan-out servers push the result to every connected client — browser tabs, phones and agents — in milliseconds.
+syncbase is a local-first sync engine. Your app reads and writes a local replica of the data it is allowed to see; one sequencer per workspace orders every write; fan-out servers push the result to every connected client — browser tabs, phones and agents — in milliseconds.
 
 **Status:** `0.1.0`, pre-release. APIs below match the source in `packages/*` at this version. Breaking changes are possible before `1.0`.
 
@@ -19,14 +19,17 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | `@syncbase/client` | Models, decorators, `SyncedStore`, queries, commands, CRDT codecs, transports, persistence |
 | `@syncbase/react` | `SyncbaseProvider`, `useModel`, `useCollection`, `useQuery`, `useReactive`, `useCrdt`, `useAwareness`, DevTools |
 | `@syncbase/reactive` | The reactive core: `Signal`, `Computed`, `Reaction`, `batch`, `untrack` (no external signal library) |
-| `@syncbase/cf` | Cloudflare server: `createSyncbaseWorker`, `WorkspaceSequencer`, `WorkspaceFanout`, compaction, JWT auth, write policies |
+| `@syncbase/runtime` | Host-neutral server core: `WorkspaceSequencer`, `WorkspaceFanout`, `createSyncbaseWorker`, manifest v2, leveled compaction, delta packs, WAL stores (`FollowerWalStore`, `ObjectEpochWalStore`), `NodeLeaseCoordinator`, JWT auth, write policies |
+| `@syncbase/cf` | Cloudflare host: re-exports `@syncbase/runtime` for Workers and Durable Objects |
 | `@syncbase/wasm` | Precompiled Rust engine (`syncbase-core`) for browsers and Workers |
 | `@syncbase/schema` | Language-neutral schema DSL, `schema.ir.json`, breaking-change diffing, codegen |
-| `@syncbase/node` | Standalone server on Bun/Node with disk SQLite and S3/R2 object storage |
+| `@syncbase/node` | Bun/Node host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
 | `@syncbase/react-native` | React Native bridge (MMKV/AsyncStorage persistence, AppState/NetInfo) |
 | `@syncbase/vite` | Vite plugin: Stage 3 decorators in Rollup/esbuild builds, ES-module workers |
-| `@syncbase/cli` | `syncbase codegen`, `diff`, `migrate`, `inspect`, `token` |
+| `@syncbase/cli` | `syncbase serve`, `diagnose`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token` |
 | Swift / Kotlin | UniFFI bindings to the same Rust core (`packages/swift`, `packages/kotlin`) |
+
+`@syncbase/cf` is `export * from "@syncbase/runtime"`: every server symbol below can be imported from either. `@syncbase/node` and `@syncbase/cli` depend on `@syncbase/runtime` directly and never load Cloudflare code.
 
 ## Mental model
 
@@ -34,8 +37,8 @@ Five facts explain the whole system.
 
 1. **Every client holds a replica.** The Rust engine runs in a dedicated Worker (WASM) and persists immutable segments plus a WAL to OPFS. Reads are synchronous memory reads.
 2. **Every write is optimistic.** A mutation is applied to a local *overlay* on top of confirmed state, rendered immediately and queued for the server.
-3. **One sequencer orders everything.** Each workspace has one Sequencer Durable Object. It validates writes, runs commands authoritatively, assigns a monotonically increasing `seq` and appends to its WAL.
-4. **Fan-out pushes, filtered.** Fan-out Durable Objects hold hibernated WebSockets and forward each committed batch only to clients whose *sync groups* and *subscriptions* match.
+3. **One sequencer orders everything.** Each workspace has one owner: a Sequencer Durable Object on Cloudflare, or the replica that holds the workspace's ownership record in a self-hosted cluster. It validates writes, runs commands authoritatively, assigns a monotonically increasing `seq` and appends to its WAL.
+4. **Fan-out pushes, filtered.** Fan-out Durable Objects (or cluster replicas) hold the WebSockets and forward each committed batch only to clients whose *sync groups* and *subscriptions* match.
 5. **Clients rebase.** When a server batch arrives the client drops its overlay, applies the batch in `seq` order, removes confirmed mutations and replays the rest. Intent is preserved because commands are replayed, not their results.
 
 ```
@@ -688,9 +691,189 @@ wrangler deploy
 | `resolvePartitions?(auth)` | Partition ids for sharded workspaces (`PartitionedWorkspaceSequencer`). |
 | `schemaVersion?`, `minClientSchemaVersion?`, `migrations?` | Version negotiation and on-read migrations. |
 
-### Self-hosting
+## Server (Multi-node & Self-hosted)
 
-`@syncbase/node` runs the same sequencer and fan-out on Bun or Node with disk SQLite and any S3-compatible object store: `createStandaloneSyncbaseServer({ … })`.
+`@syncbase/node` runs the same sequencer, fan-out and storage format on Bun or Node as a cluster of identical replicas over one shared object-store bucket. The bucket is the only shared state: there is no external database and no ZooKeeper or etcd. All coordination is conditional writes (`If-None-Match: *`, `If-Match`) on a handful of small objects. The design is RFC 0002 (`docs/rfcs/0002-stateless-workers-wal-cas.md`).
+
+### Single-owner architecture
+
+Each workspace has exactly one owner replica at a time. The owner runs the workspace's `WorkspaceSequencer`; every other replica forwards commits to it and can still terminate WebSockets and serve cold reads from segments.
+
+| Object | Written | Contents |
+| --- | --- | --- |
+| `nodes/<nodeId>.json` | Renewed with `If-Match` every 5 s (`leaseRenewIntervalMs`), 15 s TTL (`leaseTtlMs`) | One lease per replica: `{ nodeId, ownerUrl, expiresAt }`. The cost is O(nodes), whether a replica owns 1 workspace or 10,000. |
+| `own.json` (per workspace) | CAS only on activation or takeover, never renewed | `{ nodeId, ownerUrl, epoch }`. A takeover raises `epoch`, which fences the previous owner's WAL. |
+
+- **Fail-stop.** A replica that cannot renew its node lease drops every workspace, answers `503` and calls `onLeaseLost`. Restart the process: every start gets a new node id, a sealed id is never reused.
+- **Failover.** A workspace whose owner's lease expired is claimed by the next replica that needs it. `isNodeAlive` (default: a short probe of the node's health endpoint after a request to it failed) and `markNodeDead(nodeId)` take over without waiting for the TTL. The new owner seals the old owner's log, recovers every acknowledged batch and makes it durable under the new epoch before serving.
+- **Idle workspaces cost nothing.** A workspace nobody used for `idleEvictMs` (default 60 s) is released by its owner.
+
+**Routing reads no object in the steady state.** Any replica accepts any request, so a plain round-robin load balancer is enough:
+
+1. A workspace the replica owns is served locally.
+2. A workspace with a cached remote owner is forwarded there. The entry lives `remoteCacheTtlMs` (default 10 s) and every answer from the owner renews it.
+3. Otherwise the request goes to the replica that rendezvous hashing picks from an in-memory snapshot of the live nodes (reloaded every `peerRefreshMs`, default 1 s). All replicas pick the same one without talking to each other.
+4. A replica asked for a workspace another replica owns answers `409 { error: "not-owner", ownerUrl }`. The sender follows that hint once, and only after that reads `own.json`.
+
+### WAL modes
+
+A commit is acknowledged only once its batch is durable. `walMode` selects where:
+
+| `walMode` | Durable when | Bucket writes | Use for |
+| --- | --- | --- | --- |
+| `"follower"` (default) | The batch is on the owner's disk and fsynced by `followerQuorum` (default 1) other replicas: ~15–25 ms across hosts | One bundle PUT per replica per flush window (`bundleFlushIntervalMs`, default 100 ms), packing the frames of all its workspaces into `nodes/<nodeId>/bundles/<seq>.sbwal` | Replicas with a local disk (VMs, Kubernetes, Fly). |
+| `"epoch"` | One conditional PUT (`If-None-Match: *`) of `wal/e<epoch>/<batch>.sbwal` succeeded | One PUT per batch; concurrent commits share a batch | Diskless replicas (ephemeral containers). The commit pays an object-store write, 220–400 ms on a managed store. |
+
+- **Follower mode on a single replica** has no peer to fsync on, so a commit waits for the bundle upload: it falls back to bucket durability.
+- **Epoch mode** (`ObjectEpochWalStore`) keeps no state outside the bucket. A takeover writes a 0-byte seal into the old epoch's first free slot, so a paused owner's next write fails its `If-None-Match: *` and it stops.
+- **`speculativeRelay: true`** fans a batch out to subscribers before its WAL append is durable. Each `ServerBatch` then carries `durableSeq`; clients treat events above it as provisional and roll them back if the owner fails before they become durable. The committing client is still acknowledged only after durability.
+
+### `syncbase serve`
+
+The CLI runs one replica without host code. Start the same command on every machine:
+
+```bash
+syncbase serve --schema src/models.ts --jwt-secret "$SYNCBASE_JWT_SECRET" \
+  --s3-bucket my-bucket --s3-endpoint https://<account>.r2.cloudflarestorage.com \
+  --advertise http://10.0.0.5:8080 --cluster-secret "$SYNCBASE_CLUSTER_SECRET"
+```
+
+| Flag | Environment | Meaning |
+| --- | --- | --- |
+| `--mode cluster\|standalone` | — | Cluster replica (default), or a single-workspace server (`--workspace <id>`, default `default`). |
+| `--schema <path>` | — | Required. A file of `@model` classes, a `defineSchema` module, or `syncbase.lock.json`. `defineCommand` handlers exported by a TypeScript module are registered; a lockfile serves no commands. |
+| `--port`, `--hostname` | `PORT`, `HOST` | Default `8080` on `0.0.0.0`. |
+| `--advertise <url>` | `SYNCBASE_ADVERTISE_URL` | Address the other replicas reach this one at. Default `http://<hostname>:<port>`; required for a multi-host deployment (the CLI warns when it would advertise `0.0.0.0`). |
+| `--data-dir <dir>` | `SYNCBASE_DATA_DIR` | Local scratch space: follower frames and the segment block cache. Default `.syncbase-data`. |
+| `--wal-mode follower\|epoch` | `SYNCBASE_WAL_MODE` | Default `follower`. |
+| `--s3-bucket`, `--s3-endpoint`, `--s3-region`, `--s3-access-key`, `--s3-secret-key`, `--s3-prefix` | `S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_PREFIX` | The shared bucket. A bucket needs an endpoint and both keys; the region defaults to `auto`. |
+| `--object-dir <dir>` | — | Without a bucket: objects in a directory (default `<data-dir>/objects`), shared by replicas on one machine. |
+| `--skip-store-probe` | — | Start without the capability probe (see [Object stores](#object-stores)). |
+| `--jwt-secret <secret>` | `SYNCBASE_JWT_SECRET` | HS256 tokens, as minted by `syncbase token`. |
+| `--dev-auth` | — | Trust `x-user` / `x-workspace` / `x-groups` headers or `?user=&workspace=&groups=`. Local development only. |
+| `--cluster-secret <secret>` | `SYNCBASE_CLUSTER_SECRET` | Sent on, and required for, every replica-to-replica request. |
+| `--cluster-peers <urls>` | `SYNCBASE_CLUSTER_PEERS` | Comma-separated addresses of other replicas, when known up front. Replicas also find each other through the node leases. |
+| `--node-name <name>` | `SYNCBASE_NODE_NAME` | Prefix of the node id. |
+| `--idle-evict-ms`, `--gc-interval-ms` | — | `0` turns either off. |
+| `--key-prefix-mode plain\|hashed` | — | `hashed` spreads workspaces over hash-prefixed keys. |
+
+Flags win over environment variables. One of `--jwt-secret` and `--dev-auth` is required, and they exclude each other. `syncbase serve --help` prints the full list.
+
+| Exit code | When |
+| --- | --- |
+| `0` | `SIGTERM` or `SIGINT`: the replica drains (consolidates, hands every workspace back, seals its bundle log, deletes its node lease) and exits. |
+| `1` | Bad flags, an unreadable schema, a failed capability probe, or a failed drain. |
+| `3` | The node lease was lost. The replica has already stopped serving; let the supervisor (systemd, Docker, Kubernetes) restart it. |
+
+### `createClusterSyncbaseServer(options)`
+
+The same replica from code:
+
+```ts
+import { createClusterSyncbaseServer, S3ObjectStore } from "@syncbase/node";
+import { createJwtAuthenticator, probeObjectStoreCapabilities } from "@syncbase/runtime";
+import { MODELS, recordUsage } from "./models";
+
+const objectStore = new S3ObjectStore({
+  endpoint: process.env.S3_ENDPOINT!,
+  bucket: process.env.S3_BUCKET!,
+  region: "auto",
+  accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+  secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+});
+await probeObjectStoreCapabilities(objectStore); // throws ObjectStoreCapabilityError
+
+const jwt = createJwtAuthenticator<undefined>({ getSecret: () => process.env.SYNCBASE_JWT_SECRET! });
+
+const server = await createClusterSyncbaseServer({
+  models: MODELS,                       // or `schema`: a ready SchemaDescriptor
+  commands: [recordUsage],
+  objectStore,
+  dataDir: "/var/lib/syncbase",
+  authenticate: (req) => jwt(req, undefined),
+  port: 8080,
+  advertiseUrl: "http://10.0.0.5:8080",
+  clusterSecret: process.env.SYNCBASE_CLUSTER_SECRET,
+  walMode: "follower",
+  onLeaseLost: () => process.exit(3),
+});
+
+process.once("SIGTERM", async () => {
+  await server.stop({ release: true }); // drain and hand workspaces back
+  process.exit(0);
+});
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `models` / `schema`, `commands` | — | The app's `@model` classes or a schema descriptor, and its command definitions. |
+| `objectStore` | — | Shared by every replica. Required. |
+| `dataDir` | — | Local scratch space of this replica. Required. |
+| `authenticate(req)` | — | Returns `{ workspaceId, userId, syncGroups }` or `null`. Required. |
+| `port`, `hostname`, `advertiseUrl`, `nodeName`, `clusterPeers`, `clusterSecret` | — | As the `syncbase serve` flags. |
+| `walMode`, `followerQuorum`, `bundleFlushIntervalMs` | `"follower"`, `1`, `100` | See [WAL modes](#wal-modes). |
+| `speculativeRelay` | `false` | Relay before durability, with `durableSeq`. |
+| `autoCompaction` | `true` | Leveled compaction after flushes; pass `LeveledCompactionOptions` to tune it. |
+| `tombstoneRetentionMs` | 30 days | How long delete markers stay in segments. `null`: forever. |
+| `blockCache` | `DiskSegmentBlockCache` in `<dataDir>/block-cache` | Cache of immutable segment blocks and footers. `null`: none. |
+| `gcIntervalMs`, `gcGraceMs` | 60 s, 10 min | Background garbage collection. |
+| `leaseRenewIntervalMs`, `leaseTtlMs`, `idleEvictMs`, `remoteCacheTtlMs`, `peerRefreshMs` | 5 s, 15 s, 60 s, 10 s, 1 s | Ownership and routing timers. |
+| `isNodeAlive(nodeId, ownerUrl)`, `onLeaseLost(reason)` | — | Health hook for fast failover; fail-stop callback. |
+| `beforeWrite`, `schemaVersion`, `minClientSchemaVersion`, `migrations`, `rateLimitPerSec`, `onMetric` | — | Same meaning as on Cloudflare. |
+
+The returned server exposes `url`, `port`, `nodeId`, `walMode`, `ownedWorkspaceIds()`, `sequencer(workspaceId)`, `socketCount(workspaceId)`, `runGc()`, `evictIdle()`, `markNodeDead(nodeId)`, `stop({ release })` and `close()` (a crash-like stop that releases nothing).
+
+For one workspace on one machine, `createStandaloneSyncbaseServer({ workspaceId, models, dataDir, authenticate, objectStore? })` (or `syncbase serve --mode standalone`) keeps the WAL in disk SQLite and needs no lease.
+
+### Object stores
+
+The bucket must implement, and actually enforce:
+
+- atomic create-if-absent: `PUT` with `If-None-Match: *`,
+- atomic compare-and-swap: `PUT` with `If-Match: <etag>`,
+- read-after-write consistency,
+- `ListObjectsV2` with `start-after` and `LastModified` (garbage collection ages objects by it),
+- HTTP `Range` reads.
+
+Some S3-compatible stores accept the conditional headers and silently ignore them. On such a store two replicas both win an ownership claim and one manifest swap overwrites another, with no error anywhere, so acknowledged writes are lost.
+
+| Use | Stores |
+| --- | --- |
+| Production | **AWS S3**, **Cloudflare R2**, **Tigris**: managed stores that document conditional writes. |
+| Local development and CI | **RustFS** (`rustfs/rustfs`, one binary or one container). The live suite (capability probe, store conformance, 3-replica clusters in both WAL modes) runs against `rustfs/rustfs:1.0.7` in CI. |
+| Anything else (Garage, Backblaze B2, DigitalOcean Spaces, …) | Not qualified. Run `syncbase diagnose` first; a store that ignores a condition is rejected. |
+
+**Capability probe.** `probeObjectStoreCapabilities(store)` writes one small object under `probe/` and checks in order: a conditional create on the absent key succeeds, a second one is refused, an `If-Match` update with the current etag succeeds, one with a stale etag is refused, and a read of bytes 8–23 returns exactly those 16 bytes. The object is deleted afterwards. The first failed check throws `ObjectStoreCapabilityError` with `capability` set to `"conditional-create"`, `"conditional-update"` or `"range-read"`.
+
+`syncbase serve` runs the probe whenever it is given an S3 bucket, before it binds a port or writes a node lease, and exits `1` if it fails. `--skip-store-probe` starts without it. `syncbase diagnose` runs the probe alone, with the same `--s3-*` flags and environment variables (or `--object-dir`), and exits `0` when the store passes:
+
+```bash
+# Local RustFS: one container, path-style addressing
+docker run -p 9000:9000 -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin rustfs/rustfs:1.0.7
+
+export S3_ENDPOINT=http://127.0.0.1:9000 S3_BUCKET=syncbase-dev AWS_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=rustfsadmin AWS_SECRET_ACCESS_KEY=rustfsadmin
+
+syncbase diagnose        # after creating the bucket
+# syncbase diagnose: ok: s3://syncbase-dev honors If-None-Match: *, If-Match and Range (… ms)
+
+syncbase serve --schema src/models.ts --dev-auth --port 8080 --advertise http://127.0.0.1:8080
+syncbase serve --schema src/models.ts --dev-auth --port 8081 --advertise http://127.0.0.1:8081 --data-dir .syncbase-data-2
+```
+
+The probe sends sequential requests. That concurrent conditional writes have exactly one winner is checked by the store conformance suite in CI.
+
+### Garbage collection and tombstones
+
+Every replica runs `runGc` every `gcIntervalMs` (default 60 s; `0` turns it off, `server.runGc()` runs it now). It deletes only objects older than `gcGraceMs` (default 10 minutes), longer than any flush, compaction or takeover may take between uploading an object and naming it in the manifest:
+
+- unreferenced `segments/` and `manifests/` objects of the workspaces the replica owns. A fenced replica deletes nothing;
+- `walMode: "epoch"`: WAL files of epochs below the manifest epoch, and the lease records of crashed nodes;
+- `walMode: "follower"`: the bundle log and lease of a dead node, once its log is sealed and every workspace in it has consolidated past its frames.
+
+Seals are never deleted, so a replica that wakes up after any pause is still fenced. `packs/` is never touched.
+
+Deleted rows leave a tombstone in segments. Compaction drops a tombstone once it is older than `tombstoneRetentionMs` (default 30 days) and the merge writes into the bottom level for its key range, so a delete can never be undone by an older segment. Delta packs keep every delete event, so catch-up is unaffected.
 
 ## Wire protocol
 
@@ -747,9 +930,14 @@ Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `St
 
 - **Segments (`SBSEG001`)** — immutable, block-based files: data blocks sorted by `(model, id)` with per-field `(seq, value)` entries, tombstones, sync groups and CRDT state; posting-list index blocks; a directory, footer and 32-byte trailer with CRC32. A lookup needs a few HTTP range reads (on R2) or file reads (on OPFS) and under 1 MB of memory.
 - **One format everywhere** — the same segments live in R2 and in the browser's OPFS. A cold client bootstraps by range-reading cacheable, immutable files from the edge.
-- **Manifest** — `generation`, `head_seq`, active segments per level, swapped atomically by the compactor.
-- **Compaction** — streaming k-way merge resolving per-field LWW, folding CRDT updates into checkpoints, pruning tombstones below a watermark, rebuilding postings.
-- **Traits** — `ObjectStore` and `WalStore` keep the Rust core independent of Cloudflare.
+- **Manifest v2** — `manifest.json` is a small live root (`epoch`, `flushedSeq`, the recent `l0` segments, a `levels` pointer, `tombstoneWatermark`, `schemaVersion`) swapped with `If-Match` CAS. All compacted L1+ segments are listed in an immutable `manifests/<id>.json`, rewritten only by compaction. Normal commits never touch the manifest.
+- **Consolidation** — when the hot WAL reaches ~256 KB (or an event cap) the owner writes one L0 segment and one delta pack, CAS-swaps the manifest, then trims the WAL.
+- **Leveled compaction** — automatic. Segments are capped at ~16 MB (`maxSegmentBytes`). Once `l0` holds 8 segments they are merged with only the L1 segments whose key range overlaps; deeper levels compact the same way. A step is a block-streaming k-way merge: each input is range-read in 256 KB read-ahead windows (`readAheadBytes`) and never loaded whole, so memory is bounded by `k` windows plus one output segment. The merge resolves per-field LWW, folds CRDT updates into checkpoints, rebuilds postings and prunes tombstones past the retention window at the bottom level only.
+- **Per-segment migrations** — after a schema change, outdated segments are rewritten one at a time, block by block, in the level they are already in, with one manifest swap. Until then rows are migrated on read.
+- **Lazy row read-through** — a sequencer does not load its workspace on wake. It reads the rows a write touches on demand (key Bloom filter, range read, LRU) and folds them with the hot WAL, so memory does not grow with workspace size. Idempotency keys are stored as `__sb_dedup` system rows in the same segments, expired by compaction and never sent to clients.
+- **Delta packs** — every consolidation also writes `packs/<lastSeq>-<firstSeq>.sbpack`: the consolidated events in `seq` order with a footer index. Packs are kept forever and found by listing with `startAfter`, not through the manifest. A client behind the hot WAL catches up from packs while `packBytes + walBytes <= visibleSegmentBytes × catchUpFactor` (default `1.0`); past that cutoff the server answers `rebootstrapRequired` and the client bootstraps from segments instead.
+- **One layout on every host** — Durable Objects and self-hosted clusters write the same `manifest.json`, `manifests/`, `segments/` and `packs/`. Only the hot WAL differs: DO SQLite, follower fsync, or `wal/e<epoch>/` objects.
+- **Traits** — `ObjectStore` and `WalStore` keep the Rust core independent of the host.
 
 Verified with proptest state machines against brute-force oracles, crash-consistency tests that fail the k-th write and require recovery to a step boundary, deterministic network simulation, and Quint specifications of flush/compaction CAS and partitioned moves.
 
@@ -757,10 +945,12 @@ Verified with proptest state machines against brute-force oracles, crash-consist
 
 | Limit | Value |
 | --- | --- |
-| Storage per workspace sequencer | 10 GB (SQLite Durable Object), most data lives in R2 |
+| Storage per workspace sequencer (Cloudflare) | 10 GB (SQLite Durable Object). It holds only `headSeq` and the hot WAL; rows live in segments in the bucket. |
 | Max row value | 8 MB |
 | Sequencer throughput | ~1,000 requests/s per DO; fan-out batches many writes into one request. Shard large workspaces with `PartitionedWorkspaceSequencer`. |
-| Memory per Worker isolate | 128 MB |
+| Segment size | Capped at ~16 MB (`maxSegmentBytes`); a single row larger than the cap gets its own segment. |
+| Tombstone retention | 30 days (`tombstoneRetentionMs`), then dropped at the bottom level. Delta packs keep every event. |
+| Memory per Worker isolate | 128 MB (lower `maxSegmentBytes` if compaction runs inside one) |
 
 ## Not yet
 
@@ -769,4 +959,4 @@ syncbase is honest about what it does not do at `0.1`:
 - No SQL or incremental view maintenance; queries compose over indexed slices.
 - No Postgres or CDC ingest; syncbase is the database of record.
 - No declarative permission language; policies are code.
-- Server runtime is Cloudflare or the Node/Bun standalone server.
+- Server hosts are Cloudflare Workers and Bun/Node (standalone or multi-node cluster). The cluster is verified against RustFS in CI; the live suite has not yet been run against AWS S3 or Cloudflare R2 themselves.

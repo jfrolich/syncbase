@@ -218,7 +218,7 @@ function docsPage(md: string, meta: Record<string, string>) {
 function llmsTxt(toc: TocEntry[]) {
   return `# syncbase
 
-> Local-first sync engine: a Rust database that runs in the client (WASM + OPFS) and at the edge (Cloudflare Durable Objects + R2). Optimistic writes, one sequencer per workspace, sync-group authorization, semantic commands, CRDT fields, named overlays for agent drafts, presence. TypeScript SDK with React bindings; Swift and Kotlin via UniFFI. Version ${VERSION}, pre-release.
+> Local-first sync engine: a Rust database that runs in the client (WASM + OPFS) and on the server (Cloudflare Durable Objects + R2, or a self-hosted multi-node Bun/Node cluster over S3-compatible storage). Optimistic writes, one sequencer per workspace, sync-group authorization, semantic commands, CRDT fields, named overlays for agent drafts, presence. TypeScript SDK with React bindings; Swift and Kotlin via UniFFI. Version ${VERSION}, pre-release.
 
 ## Docs
 
@@ -227,7 +227,7 @@ function llmsTxt(toc: TocEntry[]) {
 
 ## Reference sections
 
-${toc.map((e) => `- [${e.text.replace(/<[^>]+>/g, "")}](${ORIGIN}/docs#${e.id})`).join("\n")}
+${toc.map((e) => `- [${e.text.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&")}](${ORIGIN}/docs#${e.id})`).join("\n")}
 
 ## Notes for agents
 
