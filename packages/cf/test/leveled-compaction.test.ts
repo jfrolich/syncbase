@@ -519,6 +519,9 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
 
     // Inside the grace period nothing is deleted: the objects may belong to a swap in flight.
     expect((await sweepOrphans(store, PREFIX)).deleted).toEqual([]);
+    // An owner of an epoch the manifest has moved past deletes nothing either.
+    const rootEpoch = (JSON.parse(await (await store.get(`${PREFIX}/manifest.json`))!.text()) as { epoch?: number }).epoch ?? 0;
+    expect((await sweepOrphans(store, PREFIX, { graceMs: 0, ownerEpoch: rootEpoch - 1 })).deleted).toEqual([]);
     expect((await sweepOrphans(store, PREFIX, { graceMs: 60_000 })).deleted).toEqual([]);
     // Old enough (or no grace): only the two orphans go.
     const swept = await sweepOrphans(store, PREFIX, { graceMs: 60_000, nowMs: Date.now() + 120_000 });

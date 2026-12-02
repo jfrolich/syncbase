@@ -18,6 +18,7 @@ import {
   type WalBatch,
   type WalStore,
   epochWalDir,
+  epochWalKey,
   nodeBundleKeyPrefix,
   nodeLeaseKey,
   walJsonParse,
@@ -27,6 +28,7 @@ import {
   type ClusterServerOptions,
   type ClusterSyncbaseServer,
   type ClusterWalMode,
+  DiskSegmentBlockCache,
   FileSystemObjectStore,
   NodeFollowerFileSystem,
   createClusterSyncbaseServer,
@@ -239,6 +241,44 @@ async function write(s: SyncedStore, id: string, text: string): Promise<void> {
 
 /** Every write the store made is acknowledged by a durable commit. */
 const settled = (s: SyncedStore) => s.pendingCount === 0 && s.provisionalMutationCount === 0;
+
+/** Record every `store.get` (all replicas share the one store object). */
+function countGets(store: FileSystemObjectStore) {
+  const keys: string[] = [];
+  const original = store.get.bind(store);
+  store.get = ((key: string, opts?: Parameters<FileSystemObjectStore["get"]>[1]) => {
+    keys.push(key);
+    return original(key, opts);
+  }) as FileSystemObjectStore["get"];
+  return {
+    keys,
+    /** Reads of `own.json` and of anything under `nodes/` (leases, bundles). */
+    ownership: () => keys.filter((k) => k.endsWith("/own.json") || k.startsWith("nodes/")),
+    reset: () => {
+      keys.length = 0;
+    },
+  };
+}
+
+let httpMutationSeq = 0;
+
+/** One `put` through `POST /sync/mutate` on `base`. */
+function httpMutate(base: string, workspaceId: string, id: string, text: string): Promise<Response> {
+  const n = ++httpMutationSeq;
+  return fetch(`${base}/sync/mutate`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${workspaceId}|probe`, "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          localSeq: n,
+          clientEventId: `http-${n}-${id}`,
+          op: { op: "put", model: "Memo", id, fields: { text }, syncGroups: GROUPS },
+        },
+      ],
+    }),
+  });
+}
 
 let current: Cluster | null = null;
 afterEach(async () => {
@@ -573,6 +613,236 @@ for (const walMode of ["follower", "epoch"] as const) {
       }
       expect(existsSync(c.dir)).toBe(true);
     }, 30_000);
+
+    test("steady state: non-owner replicas route reads, writes and socket batches without one object-store read", async () => {
+      // No background reload of the node leases and no GC while the reads are counted.
+      const c = (current = await startCluster(walMode, { peerRefreshMs: 60_000, gcIntervalMs: 0 }));
+      const ws = "steady";
+      const key = workspaceStoragePrefix(ws);
+      const seed = c.client(ws, "alice", c.replicas[0]!.url);
+      await seed.connect();
+      await until(() => c.ownerOf(ws) !== undefined, "an owner to be claimed");
+      const owner = c.ownerOf(ws)!;
+      const others = c.replicas.filter((r) => r !== owner);
+      const onShard = c.client(ws, "bob", others[0]!.url);
+      await onShard.connect();
+      await until(() => owner.fanoutBus.shards(key).includes(others[0]!.url), "the fan-out replica to register");
+
+      // Warm up: every non-owner routes each kind of request once.
+      await write(onShard, "warm-ws", "warm over the socket");
+      await until(() => settled(onShard), "the warm-up write");
+      for (const [i, other] of others.entries()) {
+        expect((await c.get(other, ws, "/sync/delta?lastSeq=0")).status).toBe(200);
+        expect((await httpMutate(other.url, ws, `warm-http-${i}`, "warm over HTTP")).status).toBe(200);
+      }
+      for (const other of others) expect(other.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(owner.url);
+
+      const gets = countGets(c.store);
+      const rounds = 5;
+      for (let i = 0; i < rounds; i++) {
+        for (const [j, other] of others.entries()) {
+          const res = await c.get(other, ws, "/sync/delta?lastSeq=0");
+          expect(res.status).toBe(200);
+          expect(((await res.json()) as ServerBatch).events.length).toBeGreaterThanOrEqual(3);
+          expect((await httpMutate(other.url, ws, `http-${i}-${j}`, `http ${i} ${j}`)).status).toBe(200);
+        }
+        await write(onShard, `ws-${i}`, `socket ${i}`);
+      }
+      const total = 3 + rounds * 3;
+      await until(() => settled(onShard) && texts(onShard).length === total && texts(seed).length === total, "every write on both sockets");
+      // A few shard re-registrations (every 40 ms) are part of the steady state too.
+      await Bun.sleep(150);
+
+      expect(gets.ownership()).toEqual([]);
+      expect(gets.keys).toEqual([]);
+      expect(owner.sequencer(ws)!.manifest.headSeq).toBe(total);
+      expect(c.replicas.filter((r) => r.ownedWorkspaceIds().includes(ws))).toEqual([owner]);
+      expect((await c.ownership(ws)).epoch).toBe(1);
+    });
+
+    test("a stale cached owner answers 409 with the real owner, and the hint is followed without an object-store read", async () => {
+      // Shards re-register only when a socket opens, so nothing repairs the cache behind the test's back.
+      const c = (current = await startCluster(walMode, { peerRefreshMs: 60_000, gcIntervalMs: 0, shardRefreshMs: 60_000 }));
+      const ws = "stale-hint";
+      const key = workspaceStoragePrefix(ws);
+      const seed = c.client(ws, "alice", c.replicas[0]!.url);
+      await seed.connect();
+      await until(() => c.ownerOf(ws) !== undefined, "an owner to be claimed");
+      const owner = c.ownerOf(ws)!;
+      const [a, b] = c.replicas.filter((r) => r !== owner) as [ClusterSyncbaseServer, ClusterSyncbaseServer];
+      await write(seed, "m1", "before");
+      await until(() => settled(seed), "the first write");
+      // `b` knows the real owner; `a` is made to believe `b` owns the workspace.
+      expect((await c.get(b, ws, "/sync/delta?lastSeq=0")).status).toBe(200);
+      expect(b.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(owner.url);
+      const makeStale = () => {
+        a.coordinator.invalidate(key);
+        a.coordinator.hintRemote(key, b.url, b.nodeId);
+        expect(a.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(b.url);
+      };
+      const gets = countGets(c.store);
+
+      // HTTP read.
+      makeStale();
+      const delta = await c.get(a, ws, "/sync/delta?lastSeq=0");
+      expect(delta.status).toBe(200);
+      expect(((await delta.json()) as ServerBatch).events.map((e) => e.op.id)).toEqual(["m1"]);
+      expect(a.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(owner.url);
+      expect(gets.keys).toEqual([]);
+
+      // HTTP write.
+      makeStale();
+      expect((await httpMutate(a.url, ws, "m2", "over HTTP through a stale cache")).status).toBe(200);
+      expect(a.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(owner.url);
+      expect(gets.keys).toEqual([]);
+
+      // A socket opening on `a`: the shard registration follows the hint. (Its bootstrap reads segments, not ownership.)
+      makeStale();
+      const onA = c.client(ws, "bob", a.url);
+      await onA.connect();
+      await until(() => owner.fanoutBus.shards(key).includes(a.url), "the shard on a to register with the real owner");
+      expect(a.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(owner.url);
+      expect(gets.ownership()).toEqual([]);
+
+      // A batch from that socket: the commit follows the hint.
+      makeStale();
+      gets.reset();
+      await write(onA, "m3", "over a socket through a stale cache");
+      await until(() => settled(onA) && texts(seed).length === 3, "the socket write to be sequenced by the real owner");
+      expect(a.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(owner.url);
+      expect(gets.keys).toEqual([]);
+
+      // Nobody claimed anything on the way.
+      expect(c.replicas.filter((r) => r.ownedWorkspaceIds().includes(ws))).toEqual([owner]);
+      expect(await c.ownership(ws)).toMatchObject({ nodeId: owner.nodeId, epoch: 1 });
+      expect(owner.sequencer(ws)!.manifest.headSeq).toBe(3);
+    });
+
+    test("runGc removes a dead node's logs, old WAL files and orphan segments, and every write stays readable", async () => {
+      const c = (current = await startCluster(walMode, { leaseTtlMs: 3_000, leaseRenewIntervalMs: 150, gcIntervalMs: 0 }));
+      const ws = "gc";
+      const key = workspaceStoragePrefix(ws);
+      const a = c.client(ws, "alice");
+      const b = c.client(ws, "bob");
+      await a.connect();
+      await b.connect();
+      const expected: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        await write(i % 2 ? a : b, `first-${i}`, `first owner ${i}`);
+        expected.push(`first owner ${i}`);
+      }
+      await until(() => settled(a) && settled(b) && texts(a).length === 6 && texts(b).length === 6, "six acknowledged writes");
+      const dead = c.ownerOf(ws)!;
+      if (walMode === "follower") {
+        await dead.bundler!.flush();
+        expect((await c.keys(nodeBundleKeyPrefix(dead.nodeId))).some((o) => o.size > 0)).toBe(true);
+      }
+      const deadLease = JSON.parse(await (await c.store.get(nodeLeaseKey(dead.nodeId)))!.text()) as { expiresAt: number };
+
+      await c.crash(dead);
+      await until(() => c.ownerOf(ws) !== undefined, "a survivor to take over", 15_000);
+      const next = c.ownerOf(ws)!;
+      await until(() => settled(a) && settled(b), "the clients to reconnect");
+      expect((await c.manifest(ws)).epoch).toBe(2);
+
+      // The dead node's lease has not run out: its logs are not touched, whatever the grace.
+      if (Date.now() < deadLease.expiresAt - 500) {
+        const early = await next.runGc({ graceMs: 0 });
+        expect(early.prunedDeadNodes).toEqual([]);
+        expect(early.deadNodeBundlesDeleted).toEqual([]);
+        // Epoch 1 is below the manifest epoch: its trim marker goes, its seal stays.
+        if (walMode === "epoch") expect(early.walOrphansDeleted.every((k) => k.endsWith(".floor"))).toBe(true);
+        expect(early.errors).toEqual([]);
+      }
+
+      // Consolidations, a compaction, and a write that only lives in the new owner's WAL.
+      for (let i = 0; i < 3; i++) {
+        await write(a, `second-${i}`, `second owner ${i}`);
+        expected.push(`second owner ${i}`);
+        await until(() => settled(a), "a write on the new owner");
+        await next.sequencer(ws)!.flushL0ToR2();
+      }
+      await next.sequencer(ws)!.compactLeveled({ force: true });
+      await write(a, "hot", "only in the WAL");
+      expected.push("only in the WAL");
+      await until(() => settled(a) && texts(b).length === expected.length, "the hot write");
+      expect((await c.manifest(ws)).flushedSeq).toBe(9);
+
+      // Debris: what a compaction leaves when it crashes before its manifest swap.
+      const orphanSegment = `${key}/segments/seg-crashed-compaction.sbseg`;
+      const orphanManifest = `${key}/manifests/crashed.json`;
+      await c.store.put(orphanSegment, "garbage");
+      await c.store.put(orphanManifest, "{}");
+      let pipelinedOrphan: string | null = null;
+      if (walMode === "epoch") {
+        // And a batch the dead owner had in flight past the slot its epoch was sealed at.
+        const e1 = await c.keys(epochWalDir(key, 1));
+        const seal = e1.find((o) => o.size === 0 && o.key.endsWith(".sbwal"))!;
+        const sealNum = Number(/(\d{10})\.sbwal$/.exec(seal.key)![1]);
+        const live = (await c.keys(epochWalDir(key, 2))).find((o) => o.size > 0 && o.key.endsWith(".sbwal"))!;
+        pipelinedOrphan = epochWalKey(key, 1, sealNum + 2);
+        await c.store.put(pipelinedOrphan, await (await c.store.get(live.key))!.text());
+      }
+
+      await until(() => Date.now() > deadLease.expiresAt, "the dead node's lease to run out", 10_000);
+
+      // The default grace protects everything that young.
+      const guarded = await next.runGc();
+      expect(guarded.segmentsDeleted).toEqual([]);
+      expect(guarded.deadNodeBundlesDeleted).toEqual([]);
+      expect(guarded.walOrphansDeleted.filter((k) => k.endsWith(".sbwal"))).toEqual([]);
+      expect(guarded.errors).toEqual([]);
+      const liveWalBefore = walMode === "epoch" ? await c.keys(epochWalDir(key, 2)) : await c.keys(nodeBundleKeyPrefix(next.nodeId));
+      const leasesBefore = (await c.keys("nodes/")).map((o) => o.key).filter((k) => /^nodes\/[^/]+\.json$/.test(k));
+      expect(leasesBefore).toHaveLength(3);
+
+      // Two calls at once run one after the other: the second finds nothing left.
+      const [swept, again] = await Promise.all([next.runGc({ graceMs: 0 }), next.runGc({ graceMs: 0 })]);
+      expect(swept.errors).toEqual([]);
+      expect(swept.segmentsDeleted).toContain(orphanSegment);
+      expect(swept.segmentsDeleted).toContain(orphanManifest);
+      expect(again).toEqual({ segmentsDeleted: [], walOrphansDeleted: [], deadNodeBundlesDeleted: [], prunedDeadNodes: [], errors: [] });
+      expect(await c.store.get(orphanSegment)).toBeNull();
+
+      if (walMode === "follower") {
+        expect(swept.prunedDeadNodes).toEqual([dead.nodeId]);
+        expect(swept.deadNodeBundlesDeleted).toContain(nodeLeaseKey(dead.nodeId));
+        expect(swept.deadNodeBundlesDeleted.some((k) => k.startsWith(`nodes/${dead.nodeId}/recovered/`))).toBe(true);
+        expect(swept.deadNodeBundlesDeleted.some((k) => k.startsWith(nodeBundleKeyPrefix(dead.nodeId)))).toBe(true);
+        // Only the seal is left, so the dead node stays fenced should it ever wake up.
+        const left = await c.keys(`nodes/${dead.nodeId}/`);
+        expect(left).toHaveLength(1);
+        expect(left[0]!.size).toBe(0);
+        expect(left[0]!.key.startsWith(nodeBundleKeyPrefix(dead.nodeId))).toBe(true);
+        expect(swept.walOrphansDeleted).toEqual([]);
+      } else {
+        expect(swept.walOrphansDeleted).toContain(pipelinedOrphan!);
+        expect(swept.prunedDeadNodes).toEqual([]);
+        // Epoch 1 keeps its seals and nothing else.
+        const e1 = await c.keys(epochWalDir(key, 1));
+        expect(e1.length).toBeGreaterThan(0);
+        expect(e1.every((o) => o.size === 0 && o.key.endsWith(".sbwal"))).toBe(true);
+      }
+      // The live replicas' leases and the new owner's WAL are untouched.
+      const leasesAfter = (await c.keys("nodes/")).map((o) => o.key).filter((k) => /^nodes\/[^/]+\.json$/.test(k));
+      expect(leasesAfter).toEqual(walMode === "follower" ? leasesBefore.filter((k) => k !== nodeLeaseKey(dead.nodeId)) : leasesBefore);
+      expect(walMode === "epoch" ? await c.keys(epochWalDir(key, 2)) : await c.keys(nodeBundleKeyPrefix(next.nodeId))).toEqual(liveWalBefore);
+      // A replica that owns nothing sweeps without harm.
+      const bystander = c.live().find((r) => r !== next)!;
+      expect((await bystander.runGc({ graceMs: 0 })).errors).toEqual([]);
+
+      // Everything is still there for an owner that starts from the bucket: the
+      // new owner crashes too, and the last replica recovers its WAL and reads
+      // the segments with a cold cache.
+      await c.crash(next);
+      await until(() => c.ownerOf(ws) !== undefined, "the last replica to take over", 15_000);
+      expect(c.ownerOf(ws)).toBe(bystander);
+      const fresh = c.client(ws, "carol", bystander.url);
+      await fresh.connect();
+      await until(() => texts(fresh).length === expected.length, "every write on the last replica", 15_000);
+      expect(texts(fresh)).toEqual([...expected].sort());
+      expect(bystander.sequencer(ws)!.manifest.headSeq).toBe(expected.length);
+    }, 60_000);
   });
 }
 
@@ -777,4 +1047,98 @@ describe("3-replica cluster follow-up edges", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+describe("single replica with default options", () => {
+  test("defaults to the follower WAL with bucket durability, a disk block cache and automatic compaction, and survives a crash", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-cluster-single-"));
+    const store = new FileSystemObjectStore(path.join(dir, "bucket"));
+    const dataDir = path.join(dir, "data");
+    const metrics: SyncbaseMetricEvent[] = [];
+    const servers: ClusterSyncbaseServer[] = [];
+    const clients: SyncedStore[] = [];
+    // No walMode, autoCompaction or blockCache: only what a deployment has to give, and a low flush threshold.
+    const start = async () => {
+      const server = await createClusterSyncbaseServer({
+        models: [Memo],
+        objectStore: store,
+        dataDir,
+        authenticate,
+        port: 0,
+        flushThresholdEvents: 2,
+        onMetric: (ev) => metrics.push(ev),
+      });
+      servers.push(server);
+      return server;
+    };
+    const connect = async (server: ClusterSyncbaseServer, userId: string) => {
+      const s = new SyncedStore({
+        models: [Memo],
+        transport: new WebSocketSyncTransport({ baseUrl: server.url, token: `solo|${userId}`, userId }),
+        userId,
+        syncGroups: GROUPS,
+      });
+      clients.push(s);
+      await s.connect();
+      return s;
+    };
+    try {
+      const first = await start();
+      expect(first.walMode).toBe("follower");
+      expect(first.bundler).not.toBeNull();
+      expect(first.blockCache).toBeInstanceOf(DiskSegmentBlockCache);
+      expect((first.blockCache as DiskSegmentBlockCache).cacheDir).toBe(path.resolve(dataDir, "block-cache"));
+      expect(existsSync(path.join(dataDir, "block-cache"))).toBe(true);
+
+      const writer = await connect(first, "alice");
+      const expected: string[] = [];
+      for (let i = 0; i < 24; i++) {
+        await write(writer, `w-${i}`, `write ${i}`);
+        expected.push(`write ${i}`);
+        await until(() => settled(writer), `write ${i} to be acknowledged`);
+        await first.sequencer("solo")!.waitForBackgroundWork();
+      }
+      // Automatic compaction ran once enough L0 segments piled up.
+      expect(metrics.filter((m) => m.type === "flush_l0").length).toBeGreaterThanOrEqual(8);
+      expect(metrics.some((m) => m.type === "compact")).toBe(true);
+      // No other replica to fsync on: every commit waited for its bundle in the bucket.
+      expect(first.followerFileSystem.fsyncCount).toBe(0);
+      expect(first.bundler!.stats.bundlesUploaded).toBeGreaterThan(0);
+
+      // One more write that is acknowledged but not consolidated, then a crash.
+      await first.sequencer("solo")!.waitForBackgroundWork();
+      await write(writer, "tail", "acknowledged just before the crash");
+      expected.push("acknowledged just before the crash");
+      await until(() => settled(writer), "the last write to be acknowledged");
+      const prefix = workspaceStoragePrefix("solo");
+      const rootBefore = JSON.parse(await (await store.get(`${prefix}/manifest.json`))!.text()) as ManifestV2;
+      expect(rootBefore.flushedSeq).toBeLessThan(25);
+      await first.stop({ release: false });
+
+      // A new process on the same data directory: the old node's lease is still
+      // valid, so it is probed, found dead, and its bundle log is recovered.
+      const second = await start();
+      expect(second.nodeId).not.toBe(first.nodeId);
+      const reader = await connect(second, "bob");
+      await until(() => texts(reader).length === expected.length, "every acknowledged write after the restart", 15_000);
+      expect(texts(reader)).toEqual([...expected].sort());
+      expect(second.ownedWorkspaceIds()).toEqual(["solo"]);
+      const own = JSON.parse(await (await store.get(`${prefix}/own.json`))!.text()) as OwnershipRecord;
+      expect(own).toMatchObject({ nodeId: second.nodeId, epoch: 2 });
+      expect(second.sequencer("solo")!.manifest.headSeq).toBe(25);
+
+      // Rewriting a consolidated row reads it through the disk block cache.
+      const row = reader.get(Memo, "w-0")!;
+      row.text = "rewritten after the restart";
+      await row.save();
+      await until(() => settled(reader), "the rewrite to be acknowledged");
+      const cache = second.blockCache as DiskSegmentBlockCache;
+      expect(cache.size).toBeGreaterThan(0);
+      expect(readdirSync(path.join(dataDir, "block-cache")).some((f) => f.endsWith(".blk"))).toBe(true);
+    } finally {
+      for (const s of clients) s.dispose();
+      await Promise.allSettled(servers.map((s) => s.stop({ release: false })));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

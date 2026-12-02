@@ -591,11 +591,15 @@ async function listAll(
  * moment, so only objects older than `graceMs` (default 10 minutes) are
  * deleted; an object whose age the store does not report is kept unless
  * `graceMs` is 0. Never touches `packs/`, `manifest.json`, or 0-byte seal files.
+ *
+ * With `ownerEpoch` (the epoch of the owner running the sweep) nothing is
+ * deleted once the manifest names a later epoch: a fenced owner must not
+ * judge what the owner that replaced it is still about to reference.
  */
 export async function sweepOrphans(
   store: ObjectStoreLike,
   prefix: string,
-  options: { graceMs?: number; nowMs?: number; levelsCache?: LevelsManifestCache } = {},
+  options: { graceMs?: number; nowMs?: number; levelsCache?: LevelsManifestCache; ownerEpoch?: number } = {},
 ): Promise<{ deleted: string[]; kept: number }> {
   const graceMs = options.graceMs ?? 10 * 60 * 1000;
   const now = options.nowMs ?? Date.now();
@@ -612,6 +616,9 @@ export async function sweepOrphans(
     // Without a manifest nothing is known to be unreferenced.
     if (!obj || obj === "not-modified") return { deleted: [], kept: listed.length };
     const manifest = parseManifestV2(await obj.text());
+    if (options.ownerEpoch !== undefined && manifest.epoch > options.ownerEpoch) {
+      return { deleted: [], kept: listed.length };
+    }
     try {
       const segments = await resolveAllSegments(
         store,

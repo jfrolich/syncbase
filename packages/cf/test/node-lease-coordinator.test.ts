@@ -294,6 +294,107 @@ describe("workspace ownership (own.json)", () => {
     expect(fi.counters.get).toBe(2);
   });
 
+  test("hintRemote caches an owner without a store read; peekCachedRemote, resolve and peekOwnership answer from it", async () => {
+    const fi = new FaultInjectingObjectStore(new MemoryObjectStore());
+    const c = cluster(fi);
+    const a = c.node("a");
+    const b = c.node("b", { remoteCacheTtlMs: 2_000 });
+    await Promise.all([a.start(), b.start()]);
+    await a.resolve(WS);
+    fi.resetCounters();
+
+    expect(b.peekCachedRemote(WS)).toBeNull();
+    b.hintRemote(WS, "http://a:8787/", "a");
+    expect(b.peekCachedRemote(WS)).toEqual({ ownerUrl: "http://a:8787", nodeId: "a" });
+    expect(await b.peekOwnership(WS)).toBe("remote");
+    expect(await b.resolve(WS)).toEqual({ local: false, ownerUrl: "http://a:8787" });
+    expect(fi.counters.get).toBe(0);
+
+    // The entry expires after remoteCacheTtlMs, and the next question reads own.json again.
+    c.clock.now += 1_999;
+    expect(b.peekCachedRemote(WS)).not.toBeNull();
+    c.clock.now += 1;
+    expect(b.peekCachedRemote(WS)).toBeNull();
+    expect(await b.peekOwnership(WS)).toBe("remote");
+    expect(fi.counters.get).toBe(1);
+
+    // A node id is optional, and an explicit TTL wins but never outlives the lease TTL.
+    b.hintRemote(WS, "http://a:8787", undefined, 500);
+    expect(b.peekCachedRemote(WS)).toEqual({ ownerUrl: "http://a:8787", nodeId: "" });
+    c.clock.now += 500;
+    expect(b.peekCachedRemote(WS)).toBeNull();
+    await b.renew();
+    b.hintRemote(WS, "http://a:8787", "a", 10 * b.leaseTtlMs);
+    c.clock.now += b.leaseTtlMs - 1;
+    expect(b.peekCachedRemote(WS)).not.toBeNull();
+    c.clock.now += 1;
+    expect(b.peekCachedRemote(WS)).toBeNull();
+  });
+
+  test("hintRemote ignores this node's own address, an empty address, a workspace it owns, and a node without a lease", async () => {
+    const c = cluster();
+    const a = c.node("a", { remoteCacheTtlMs: 2_000 });
+    const b = c.node("b", { remoteCacheTtlMs: 2_000 });
+    const off = c.node("off", { remoteCacheTtlMs: 0 });
+    const unset = c.node("unset");
+
+    // No lease yet.
+    b.hintRemote(WS, "http://a:8787", "a");
+    expect(b.peekCachedRemote(WS)).toBeNull();
+
+    await Promise.all([a.start(), b.start(), off.start(), unset.start()]);
+    b.hintRemote(WS, "", "a");
+    b.hintRemote(WS, "http://b:8787", "b");
+    b.hintRemote(WS, "http://b:8787///", "b");
+    expect(b.peekCachedRemote(WS)).toBeNull();
+
+    await a.resolve(WS);
+    a.hintRemote(WS, "http://b:8787", "b");
+    expect(a.peekCachedRemote(WS)).toBeNull();
+    expect(await a.peekOwnership(WS)).toBe("local");
+    expect(await a.resolve(WS)).toEqual({ local: true, epoch: 1 });
+
+    // remoteCacheTtlMs 0 turns the cache off; unset, a hint lives for the lease TTL.
+    off.hintRemote(WS, "http://a:8787", "a");
+    expect(off.peekCachedRemote(WS)).toBeNull();
+    unset.hintRemote(WS, "http://a:8787", "a");
+    c.clock.now += unset.leaseTtlMs - 1;
+    expect(unset.peekCachedRemote(WS)).not.toBeNull();
+    c.clock.now += 1;
+    expect(unset.peekCachedRemote(WS)).toBeNull();
+  });
+
+  test("invalidate, a lost lease and claiming the workspace all drop a hinted owner", async () => {
+    const c = cluster();
+    const a = c.node("a");
+    const b = c.node("b", { remoteCacheTtlMs: 60_000, leaseTtlMs: 60_000 });
+    await Promise.all([a.start(), b.start()]);
+    await a.resolve(WS);
+
+    b.hintRemote(WS, "http://a:8787", "a");
+    b.invalidate(WS);
+    expect(b.peekCachedRemote(WS)).toBeNull();
+
+    // A wrong hint for a workspace this node then claims does not survive the claim.
+    b.hintRemote("workspaces/free", "http://a:8787", "a");
+    b.invalidate("workspaces/free");
+    b.hintRemote("workspaces/free", "http://a:8787", "a");
+    expect(await b.resolve("workspaces/free")).toEqual({ local: false, ownerUrl: "http://a:8787" });
+    b.invalidate("workspaces/free");
+    expect(await b.resolve("workspaces/free")).toEqual({ local: true, epoch: 1 });
+    expect(b.peekCachedRemote("workspaces/free")).toBeNull();
+
+    b.hintRemote(WS, "http://a:8787", "a");
+    expect(b.peekCachedRemote(WS)).not.toBeNull();
+    // Another process took the lease object: the next renewal fails and everything cached goes.
+    await c.store.put(nodeLeaseKey("b"), JSON.stringify({ nodeId: "b", ownerUrl: "http://elsewhere", expiresAt: 0 }));
+    expect(await b.renew()).toBe(false);
+    expect(c.lost).toEqual([{ nodeId: "b", reason: "conflict" }]);
+    expect(b.peekCachedRemote(WS)).toBeNull();
+    b.hintRemote(WS, "http://a:8787", "a");
+    expect(b.peekCachedRemote(WS)).toBeNull();
+  });
+
   test("a workspacePrefix mapping decides where own.json lives", async () => {
     const c = cluster();
     const a = c.node("a", { workspacePrefix: (key) => `ab/workspaces/${key}` });

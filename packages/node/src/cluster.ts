@@ -80,11 +80,15 @@ import {
   objectStoreAsR2Bucket,
   ownershipKey,
   rendezvousPickOwner,
+  sweepDeadNodeBundles,
+  sweepEpochWalOrphans,
+  sweepOrphans,
   walJsonParse,
   walJsonStringify,
   workspaceStoragePrefix,
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { DiskSegmentBlockCache } from "./disk-block-cache.ts";
 
 // -----------------------------------------------------------------------------
 // Follower file system
@@ -199,6 +203,8 @@ export const CLUSTER_COMMIT_PATH = `${CLUSTER_PATH_PREFIX}/commit`;
 export const CLUSTER_REGISTER_SHARD_PATH = `${CLUSTER_PATH_PREFIX}/register-shard`;
 export const CLUSTER_HEALTH_PATH = `${CLUSTER_PATH_PREFIX}/health`;
 export const CLUSTER_SECRET_HEADER = "x-syncbase-cluster-secret";
+/** `<nodeId>#<epoch>` on the answer to a forwarded request that the owner itself served. */
+export const CLUSTER_OWNER_HEADER = "x-syncbase-owner";
 
 export type ClusterWalMode = "follower" | "epoch" | "custom";
 
@@ -235,7 +241,12 @@ export interface ClusterServerOptions {
   /** Sent on (and required for) every replica-to-replica request when set. */
   clusterSecret?: string;
 
-  /** `"epoch"` (default): `ObjectEpochWalStore`. `"follower"`: `FollowerWalStore` + bundled uploads. `"custom"`: `createWalStore`. */
+  /**
+   * `"follower"` (default): `FollowerWalStore` + bundled uploads; a commit is
+   * durable on the other replicas' disks, or in the bucket when there is no
+   * other replica. `"epoch"`: `ObjectEpochWalStore`, one conditional PUT per
+   * commit. `"custom"`: `createWalStore`.
+   */
   walMode?: ClusterWalMode;
   /** `walMode: "custom"`: e.g. a `PostgresWalStore` or `DynamoDbWalStore` per workspace. */
   createWalStore?(ctx: ClusterWalStoreContext): WalStore | Promise<WalStore>;
@@ -244,7 +255,9 @@ export interface ClusterServerOptions {
   /** `walMode: "follower"`: flush window of the cross-workspace bundle upload (default 100 ms; `null`: only on demand). */
   bundleFlushIntervalMs?: number | null;
 
-  blockCache?: SegmentBlockCache;
+  /** Default: a `DiskSegmentBlockCache` in `<dataDir>/block-cache`. `null`: no block cache. */
+  blockCache?: SegmentBlockCache | null;
+  /** Leveled compaction after flushes (default `true`; `false` turns it off). */
   autoCompaction?: LeveledCompactionOptions | boolean;
   keyPrefixMode?: KeyPrefixMode;
   speculativeRelay?: boolean;
@@ -276,7 +289,33 @@ export interface ClusterServerOptions {
   idleEvictMs?: number;
   /** How often a replica holding sockets for a remote workspace re-registers with the owner (default 1,000 ms). */
   shardRefreshMs?: number;
+  /**
+   * How long a replica keeps routing to a remote owner it learned of without
+   * reading `own.json` again (default 10,000 ms; 0: read it on every request).
+   * Every answer from the owner renews it.
+   */
+  remoteCacheTtlMs?: number;
+  /** How often the list of live replicas is reloaded from the node leases (default 1,000 ms). */
+  peerRefreshMs?: number;
+  /** How often `runGc` runs on its own (default 60,000 ms; 0: never). */
+  gcIntervalMs?: number;
+  /** Minimum age of an object before `runGc` deletes it (default 60,000 ms). */
+  gcGraceMs?: number;
   fetch?: typeof fetch;
+}
+
+/** What one `runGc` pass deleted. */
+export interface ClusterGcResult {
+  /** Unreferenced `segments/` and `manifests/` objects of workspaces this replica owns. */
+  segmentsDeleted: string[];
+  /** `walMode: "epoch"`: WAL objects of epochs below the manifest epoch, and files past a seal. */
+  walOrphansDeleted: string[];
+  /** `walMode: "follower"`: bundles, recovered tails and expired leases of dead nodes (their seals stay). */
+  deadNodeBundlesDeleted: string[];
+  /** Dead node ids whose logs were pruned. */
+  prunedDeadNodes: string[];
+  /** Sweeps that failed; the others still ran. */
+  errors: Array<{ scope: string; message: string }>;
 }
 
 export interface ClusterWsData {
@@ -324,6 +363,19 @@ class NotOwnerError extends Error {
 
 const RETRYABLE_FORWARD_STATUS = new Set([409, 502, 503, 508]);
 
+const trimUrl = (u: string): string => u.replace(/\/+$/, "");
+
+/** The `ownerUrl` of a `409 { error: "not-owner", ownerUrl }` body, or `null`. */
+function notOwnerHint(body: string): string | null {
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown; ownerUrl?: unknown };
+    if (parsed.error !== "not-owner" || typeof parsed.ownerUrl !== "string") return null;
+    return trimUrl(parsed.ownerUrl) || null;
+  } catch {
+    return null;
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Server
 // -----------------------------------------------------------------------------
@@ -358,7 +410,15 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const r2 = objectStoreAsR2Bucket(store);
   const fetchImpl = options.fetch ?? fetch;
   const keyPrefixMode = options.keyPrefixMode ?? "plain";
-  const walMode: ClusterWalMode = options.walMode ?? "epoch";
+  const walMode: ClusterWalMode = options.walMode ?? "follower";
+  const blockCache =
+    options.blockCache === undefined
+      ? new DiskSegmentBlockCache(path.join(options.dataDir, "block-cache"))
+      : (options.blockCache ?? undefined);
+  const autoCompaction = options.autoCompaction ?? true;
+  const peerRefreshMs = Math.max(20, options.peerRefreshMs ?? 1_000);
+  const gcIntervalMs = Math.max(0, options.gcIntervalMs ?? 60_000);
+  const gcGraceMs = Math.max(0, options.gcGraceMs ?? 60_000);
   const speculativeRelay = options.speculativeRelay === true;
   const idleEvictMs = options.idleEvictMs ?? 60_000;
   const shardRefreshMs = Math.max(20, options.shardRefreshMs ?? 1_000);
@@ -549,6 +609,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     renewIntervalMs: options.leaseRenewIntervalMs,
     leaseTtlMs: options.leaseTtlMs,
     isNodeAlive,
+    remoteCacheTtlMs: options.remoteCacheTtlMs ?? 10_000,
     onLeaseLost: (reason) => {
       // Fail-stop: every ownership record is already dropped by the coordinator.
       leaseLost = true;
@@ -559,10 +620,13 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   await coordinator.start();
 
   let liveNodesCache: { at: number; nodes: Promise<ClusterNode[]> } | null = null;
+  /** The last list that loaded. Routing reads it, so a request never waits for the node leases. */
+  let liveNodesSnapshot: ClusterNode[] | null = null;
 
   function liveNodes(): Promise<ClusterNode[]> {
-    if (!liveNodesCache || Date.now() - liveNodesCache.at > 1_000) {
+    if (!liveNodesCache || Date.now() - liveNodesCache.at > peerRefreshMs) {
       const nodes = coordinator.liveNodes().then((list) => {
+        liveNodesSnapshot = list;
         for (const n of list) {
           knownNodeUrls.set(n.nodeId, n.ownerUrl);
           const clean = n.ownerUrl.replace(/\/+$/, "");
@@ -598,12 +662,55 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     return JSON.parse(await obj.text()) as OwnershipRecord;
   }
 
+  /** Whether a request to `ownerUrl` failed, or the node at that address is known dead. */
+  function distrusted(ownerUrl: string, id = ""): boolean {
+    const clean = trimUrl(ownerUrl);
+    if (suspects.has(clean) || suspects.has(ownerUrl)) return true;
+    if (id !== "") return deadNodes.has(id);
+    for (const dead of deadNodes) {
+      const deadUrl = knownNodeUrls.get(dead);
+      if (deadUrl !== undefined && trimUrl(deadUrl) === clean) return true;
+    }
+    return false;
+  }
+
   /**
-   * Where requests for a workspace go. An owned workspace is local. A
-   * workspace with a live owner goes there. An unowned one goes to the
-   * replica rendezvous hashing picks, so replicas agree without talking;
-   * `claim` (a request that was already forwarded, or a failed forward) makes
-   * this replica take it instead.
+   * Remember that `ownerUrl` owns `workspaceKey` (it answered as the owner, or
+   * a replica named it in a `409`), so later requests go there without a read
+   * of `own.json`.
+   */
+  function hintOwner(workspaceKey: string, ownerUrl: string): void {
+    const clean = trimUrl(ownerUrl);
+    let id = "";
+    for (const [known, knownUrl] of knownNodeUrls) {
+      if (trimUrl(knownUrl) === clean && !deadNodes.has(known)) id = known;
+    }
+    coordinator.hintRemote(workspaceKey, clean, id);
+  }
+
+  /**
+   * A forward was answered `409 not-owner`. Returns the owner it names when
+   * that is worth one direct attempt: a replica other than this one and the
+   * one that just answered, and not one a request already failed against.
+   */
+  function usableHint(body: string, answeredBy: string): string | null {
+    const hinted = notOwnerHint(body);
+    if (!hinted || hinted === trimUrl(answeredBy) || hinted === trimUrl(url) || distrusted(hinted)) return null;
+    return hinted;
+  }
+
+  /**
+   * Where requests for a workspace go, without an object-store read in the
+   * steady state:
+   *
+   * 1. A workspace this replica owns is local.
+   * 2. One with a cached remote owner goes there.
+   * 3. Otherwise it goes to the replica rendezvous hashing picks, so replicas
+   *    agree without talking. If another replica owns it, the picked one says
+   *    so in a `409` and the caller follows that hint.
+   * 4. `claim` (a request that was already forwarded, or a failed forward), or
+   *    rendezvous picking this replica, settles it through `own.json`: forward
+   *    to the live owner there, or take the workspace.
    */
   async function route(workspaceKey: string, claim: boolean): Promise<Route> {
     if (leaseLost || state === "stopped") throw new NotOwnerError();
@@ -611,15 +718,26 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     if (owned) return { local: true, epoch: owned.epoch };
     if (state === "draining") claim = false;
     if (!claim) {
-      const record = await loadOwnership(workspaceKey);
-      if (!record || record.nodeId === "") {
-        const nodes = await liveNodes();
-        const preferred = rendezvousPickOwner(workspaceKey, nodes);
-        if (preferred && preferred.nodeId !== nodeId) return { local: false, ownerUrl: preferred.ownerUrl };
+      const cached = coordinator.peekCachedRemote(workspaceKey);
+      if (cached) {
+        if (!distrusted(cached.ownerUrl, cached.nodeId)) return { local: false, ownerUrl: cached.ownerUrl };
+        coordinator.invalidate(workspaceKey);
+        // The cached owner looks dead: `own.json` and its lease decide below.
+      } else if (state !== "draining") {
+        const preferred = rendezvousPickOwner(workspaceKey, liveNodesSnapshot ?? (await liveNodes()));
+        if (preferred && preferred.nodeId !== nodeId && !distrusted(preferred.ownerUrl, preferred.nodeId)) {
+          return { local: false, ownerUrl: trimUrl(preferred.ownerUrl) };
+        }
       }
       if (state === "draining") {
+        // A draining replica never claims: an existing owner, else the replica that should take it.
+        const record = await loadOwnership(workspaceKey);
         if (record && record.nodeId !== "" && record.nodeId !== nodeId) {
-          return { local: false, ownerUrl: knownNodeUrls.get(record.nodeId) ?? record.ownerUrl };
+          return { local: false, ownerUrl: trimUrl(knownNodeUrls.get(record.nodeId) ?? record.ownerUrl) };
+        }
+        if (!record || record.nodeId === "") {
+          const preferred = rendezvousPickOwner(workspaceKey, liveNodesSnapshot ?? (await liveNodes()));
+          if (preferred && preferred.nodeId !== nodeId) return { local: false, ownerUrl: trimUrl(preferred.ownerUrl) };
         }
         throw new NotOwnerError();
       }
@@ -781,8 +899,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         objectStore: store,
         r2,
         keyPrefixMode,
-        blockCache: options.blockCache,
-        autoCompaction: options.autoCompaction,
+        blockCache,
+        autoCompaction,
         segmentCodec: codec,
         commands: options.commands,
         beforeWrite: options.beforeWrite,
@@ -909,11 +1027,16 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     local.inFlight++;
     try {
       let lastErr: unknown;
+      // One `409` hint per commit is followed straight to the owner it names; after that `own.json` decides.
+      let followHint = false;
+      let hintUsed = false;
       for (let attempt = 0; attempt < 4; attempt++) {
         if (local.releasing) await local.releasing.catch(() => {});
+        const claim = attempt > 0 && !followHint;
+        followHint = false;
         let target: Route;
         try {
-          target = await route(local.workspaceKey, attempt > 0);
+          target = await route(local.workspaceKey, claim);
         } catch (err) {
           lastErr = err;
           continue;
@@ -947,10 +1070,20 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           if (res.ok) {
             const body = walJsonParse<{ batch: ServerBatch; owner: string }>(await res.text());
             noteOwner(local, body.owner);
+            hintOwner(local.workspaceKey, target.ownerUrl);
             return body.batch;
           }
-          lastErr = new Error(`owner ${target.ownerUrl} answered ${res.status}: ${await res.text().catch(() => "")}`);
+          const text = await res.text().catch(() => "");
+          lastErr = new Error(`owner ${target.ownerUrl} answered ${res.status}: ${text}`);
           if (!RETRYABLE_FORWARD_STATUS.has(res.status)) throw lastErr;
+          const hinted = res.status === 409 && !hintUsed ? usableHint(text, target.ownerUrl) : null;
+          if (hinted) {
+            hintUsed = true;
+            followHint = true;
+            coordinator.invalidate(local.workspaceKey);
+            hintOwner(local.workspaceKey, hinted);
+            continue;
+          }
         }
         coordinator.invalidate(local.workspaceKey);
       }
@@ -963,11 +1096,15 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
 
   /** Make sure this replica either owns `local` or is on its owner's fan-out bus. */
   async function attach(local: LocalWorkspace): Promise<void> {
+    let followHint = false;
+    let hintUsed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (state === "stopped" || local.fanout.socketCount === 0) return;
+      const claim = attempt > 0 && !followHint;
+      followHint = false;
       let target: Route;
       try {
-        target = await route(local.workspaceKey, attempt > 0);
+        target = await route(local.workspaceKey, claim);
       } catch {
         continue;
       }
@@ -990,9 +1127,19 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         if (res.ok) {
           const body = (await res.json()) as { owner: string; headSeq: number };
           noteOwner(local, body.owner);
+          hintOwner(local.workspaceKey, target.ownerUrl);
           // Whatever the owner committed before this replica was on its bus was never pushed here.
           local.fanout.announceHead(body.headSeq);
           return;
+        }
+        const hinted =
+          res.status === 409 && !hintUsed ? usableHint(await res.text().catch(() => ""), target.ownerUrl) : null;
+        if (hinted) {
+          hintUsed = true;
+          followHint = true;
+          coordinator.invalidate(local.workspaceKey);
+          hintOwner(local.workspaceKey, hinted);
+          continue;
         }
       } catch {
         suspects.add(target.ownerUrl);
@@ -1066,8 +1213,100 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
 
   const peerTimer = setInterval(() => {
     if (state === "running") void liveNodes().catch(() => {});
-  }, 1_000);
+  }, peerRefreshMs);
   peerTimer.unref?.();
+
+  // ---------------------------------------------------------------------------
+  // Garbage collection
+  // ---------------------------------------------------------------------------
+
+  let gcRunning: Promise<unknown> = Promise.resolve();
+
+  /**
+   * Delete what nothing will read again: unreferenced segments and levels
+   * manifests of the workspaces this replica owns, their old epoch WAL files
+   * (`walMode: "epoch"`), and the bundle logs of dead nodes (`walMode:
+   * "follower"`). Calls are serialized. The timer runs it every `gcIntervalMs`.
+   */
+  function runGc(opts: { graceMs?: number } = {}): Promise<ClusterGcResult> {
+    const run = gcRunning.then(() => gcOnce(opts.graceMs ?? gcGraceMs));
+    gcRunning = run.catch(() => {});
+    return run;
+  }
+
+  async function gcOnce(graceMs: number): Promise<ClusterGcResult> {
+    const result: ClusterGcResult = {
+      segmentsDeleted: [],
+      walOrphansDeleted: [],
+      deadNodeBundlesDeleted: [],
+      prunedDeadNodes: [],
+      errors: [],
+    };
+    const failed = (scope: string, err: unknown) => {
+      result.errors.push({ scope, message: err instanceof Error ? err.message : String(err) });
+    };
+
+    for (const local of Array.from(workspaces.values())) {
+      const owned = local.owned;
+      if (state !== "running" || leaseLost) break;
+      if (!owned || local.releasing || owned.sequencer.walBroken) continue;
+      try {
+        // A flush or compaction in flight has uploaded objects its manifest swap does not name yet.
+        await owned.sequencer.waitForBackgroundWork();
+        if (local.owned !== owned || local.releasing) continue;
+        const swept = await sweepOrphans(store, local.workspaceKey, { graceMs, ownerEpoch: owned.epoch });
+        result.segmentsDeleted.push(...swept.deleted);
+        // Recovery reads epochs from the manifest epoch on. Before the first manifest there is nothing below it.
+        const manifestEpoch = owned.sequencer.manifestV2?.epoch ?? 0;
+        if (walMode === "epoch" && manifestEpoch > 0 && local.owned === owned) {
+          const wal = await sweepEpochWalOrphans(store, local.workspaceKey, manifestEpoch, graceMs);
+          result.walOrphansDeleted.push(...wal.deleted);
+        }
+      } catch (err) {
+        failed(local.workspaceKey, err);
+      }
+    }
+
+    if (walMode === "follower" && state === "running" && !leaseLost) {
+      try {
+        const now = Date.now();
+        const swept = await sweepDeadNodeBundles(store, {
+          graceMs,
+          // A node paused for longer than any grace must stay fenced when it wakes.
+          keepSeals: true,
+          isNodeDead: async (id) => {
+            if (id === nodeId) return false;
+            const obj = await store.get(nodeLeaseKey(id));
+            if (!obj || obj === "not-modified") return true;
+            let lease: NodeLeaseRecord;
+            try {
+              lease = JSON.parse(await obj.text()) as NodeLeaseRecord;
+            } catch {
+              return true;
+            }
+            // A node that still renews its lease is never touched, whatever a health check said.
+            if (lease.expiresAt > now) return false;
+            // Expired: dead once the grace has passed too, or at once when the node is proven dead.
+            return deadNodes.has(id) || (await isNodeAlive(id, lease.ownerUrl)) === false || now - lease.expiresAt >= graceMs;
+          },
+        });
+        result.deadNodeBundlesDeleted.push(...swept.deleted);
+        result.prunedDeadNodes.push(...swept.prunedNodes);
+      } catch (err) {
+        failed("nodes/", err);
+      }
+    }
+    return result;
+  }
+
+  const gcTimer =
+    gcIntervalMs > 0
+      ? setInterval(() => {
+          // `runGc` reports failures in its result; anything else a store hiccup throws ends here too.
+          if (state === "running" && !leaseLost) void runGc().catch(() => {});
+        }, gcIntervalMs)
+      : null;
+  gcTimer?.unref?.();
 
   // ---------------------------------------------------------------------------
   // Requests
@@ -1080,10 +1319,17 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     });
   }
 
-  function withCors(res: Response): Response {
-    if (res.headers.has("access-control-allow-origin")) return res;
+  /** `res` with the CORS header, and with `extra` headers set (or removed when `null`). */
+  function withCors(res: Response, extra: Record<string, string | null> = {}): Response {
+    const names = Object.keys(extra);
+    if (names.length === 0 && res.headers.has("access-control-allow-origin")) return res;
     const headers = new Headers(res.headers);
-    headers.set("access-control-allow-origin", "*");
+    if (!headers.has("access-control-allow-origin")) headers.set("access-control-allow-origin", "*");
+    for (const name of names) {
+      const value = extra[name];
+      if (value === null || value === undefined) headers.delete(name);
+      else headers.set(name, value);
+    }
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   }
 
@@ -1202,8 +1448,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
 
     // Serve read-only HTTP endpoints directly from immutable segments & packs
     // when no replica currently owns the workspace (cleanly released or new),
-    // avoiding an ownership CAS, sequencer wake, and cross-node forward.
-    if (!forwarded && isColdReadRequest(req.method, pathname)) {
+    // avoiding an ownership CAS, sequencer wake, and cross-node forward. A
+    // forwarded read gets the same treatment: the replica that sent it may
+    // still remember this one as the owner of a workspace it has released.
+    if (isColdReadRequest(req.method, pathname)) {
       const localExisting = workspaces.get(workspaceKey);
       if (!localExisting?.owned && !localExisting?.activating && !localExisting?.releasing) {
         const ownership = await coordinator.peekOwnership(workspaceKey);
@@ -1216,10 +1464,15 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     }
 
     let last: Response | null = null;
+    // One `409` hint per request is followed straight to the owner it names; after that `own.json` decides.
+    let followHint = false;
+    let hintUsed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       const existing = workspaces.get(workspaceKey);
       if (existing?.releasing) await existing.releasing.catch(() => {});
-      const target = await route(workspaceKey, forwarded || attempt > 0);
+      const claim = forwarded || (attempt > 0 && !followHint);
+      followHint = false;
+      const target = await route(workspaceKey, claim);
       if (target.local) {
         const local = localWorkspace(auth.workspaceId, workspaceKey);
         local.lastActiveMs = Date.now();
@@ -1241,7 +1494,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
             last = json({ error: "fenced" }, 503);
             continue;
           }
-          return withCors(await owned.worker.fetch(request, undefined));
+          const served = await owned.worker.fetch(request, undefined);
+          // The header tells the replica that forwarded this that it reached the owner.
+          return withCors(served, forwarded ? { [CLUSTER_OWNER_HEADER]: `${nodeId}#${owned.epoch}` } : {});
         } catch (err) {
           if (owned.sequencer.walBroken) dropOwned(local);
           else if (!(err instanceof WalFencedError) && !(err instanceof NotOwnerError)) throw err;
@@ -1254,11 +1509,27 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       }
       if (forwarded) return json({ error: "not-owner", ownerUrl: target.ownerUrl }, 409);
       const res = await forwardHttpRequest(target.ownerUrl, rebuild(), fetchImpl, { forwardedBy: nodeId });
-      if (!RETRYABLE_FORWARD_STATUS.has(res.status)) return withCors(res);
+      if (!RETRYABLE_FORWARD_STATUS.has(res.status)) {
+        // Answered by the owner itself, or cold by a replica that owns nothing (then `own.json` is read next time).
+        if (res.headers.has(CLUSTER_OWNER_HEADER)) hintOwner(workspaceKey, target.ownerUrl);
+        else coordinator.invalidate(workspaceKey);
+        return withCors(res, { [CLUSTER_OWNER_HEADER]: null });
+      }
       // The owner is gone, fenced, or no longer the owner: resolve once more.
-      last = res;
       if (res.status === 502) suspects.add(target.ownerUrl);
       coordinator.invalidate(workspaceKey);
+      if (res.status === 409 && !hintUsed) {
+        const text = await res.text().catch(() => "");
+        last = new Response(text, { status: 409, headers: { "content-type": "application/json" } });
+        const hinted = usableHint(text, target.ownerUrl);
+        if (hinted) {
+          hintUsed = true;
+          followHint = true;
+          hintOwner(workspaceKey, hinted);
+        }
+        continue;
+      }
+      last = res;
     }
     return last ? withCors(last) : json({ error: "unavailable" }, 503);
   }
@@ -1279,6 +1550,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     clearInterval(shardTimer);
     clearInterval(peerTimer);
     if (evictTimer) clearInterval(evictTimer);
+    if (gcTimer) clearInterval(gcTimer);
     if (!opts.release) {
       state = "stopped";
       for (const handle of bundleTimers) clearTimeout(handle);
@@ -1339,6 +1611,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     refreshPeers,
     /** Release idle workspaces now (the timer does this every `idleEvictMs / 2`). `idleMs` overrides the threshold. */
     evictIdle,
+    /** Garbage-collect now (the timer does this every `gcIntervalMs`). `graceMs` overrides `gcGraceMs`. */
+    runGc,
+    /** The segment block cache of this replica (`undefined` when turned off). */
+    blockCache,
     /** Tell this replica a node is dead, e.g. from an orchestrator's health check. */
     markNodeDead(deadNodeId: string): void {
       deadNodes.add(deadNodeId);

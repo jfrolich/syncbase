@@ -59,7 +59,9 @@ export interface NodeLeaseCoordinatorOptions {
   /**
    * How long a "someone else owns it" answer may be reused (default 0: every
    * `resolve` of a remote workspace reads `own.json`). A positive value saves
-   * reads but delays noticing a graceful handoff by up to that long.
+   * reads but delays noticing a graceful handoff by up to that long. Also the
+   * lifetime of a `hintRemote` entry, which falls back to the lease TTL when
+   * this is unset and caches nothing when it is 0.
    */
   remoteCacheTtlMs?: number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -86,6 +88,10 @@ export interface TakeoverInfo {
 interface Loaded<T> {
   record: T;
   etag: string;
+}
+
+function normalizeUrl(url: string): string {
+  return url.replace(/\/+$/, "");
 }
 
 function isRetryable(err: unknown): boolean {
@@ -271,6 +277,37 @@ export class NodeLeaseCoordinator implements OwnerCoordinator {
   }
 
   /**
+   * The cached remote owner of `workspaceKey`, if there is one that has not
+   * expired. Never reads the object store.
+   */
+  peekCachedRemote(workspaceKey: string): { ownerUrl: string; nodeId: string } | null {
+    const cached = this._remote.get(workspaceKey);
+    if (!cached) return null;
+    if (this._now() >= cached.until || this._owned.has(workspaceKey)) {
+      this._remote.delete(workspaceKey);
+      return null;
+    }
+    return { ownerUrl: cached.ownerUrl, nodeId: cached.nodeId };
+  }
+
+  /**
+   * Cache a remote owner learned without reading `own.json`: a forward that
+   * `ownerUrl` answered as the owner, or the `ownerUrl` of a `409 not-owner`
+   * answer. `nodeId` is `""` when unknown. The entry lives for `ttlMs`
+   * (default `remoteCacheTtlMs`, else the lease TTL), never longer than the
+   * lease TTL. A wrong hint is harmless: the node it names answers `409`, and
+   * the caller invalidates and resolves.
+   */
+  hintRemote(workspaceKey: string, ownerUrl: string, nodeId = "", ttlMs?: number): void {
+    if (!this.hasValidLease || !ownerUrl) return;
+    const clean = normalizeUrl(ownerUrl);
+    if (clean === "" || clean === normalizeUrl(this.ownerUrl) || this._owned.has(workspaceKey)) return;
+    const ttl = Math.min(ttlMs ?? this._opts.remoteCacheTtlMs ?? this.leaseTtlMs, this.leaseTtlMs);
+    if (!(ttl > 0)) return;
+    this._remote.set(workspaceKey, { ownerUrl: clean, nodeId, until: this._now() + ttl });
+  }
+
+  /**
    * Peek at whether `workspaceKey` currently has an owner without claiming it.
    * Returns `"unowned"` only when `own.json` is absent or cleanly released
    * (`nodeId === ""`), `"local"` when this node currently owns it, and
@@ -279,8 +316,7 @@ export class NodeLeaseCoordinator implements OwnerCoordinator {
    */
   async peekOwnership(workspaceKey: string): Promise<"unowned" | "local" | "remote"> {
     if (this._owned.has(workspaceKey)) return "local";
-    const cached = this._remote.get(workspaceKey);
-    if (cached && cached.until > this._now()) return "remote";
+    if (this.peekCachedRemote(workspaceKey)) return "remote";
     const current = await this.load<OwnershipRecord>(ownershipKey(this.prefixOf(workspaceKey)));
     if (!current || current.record.nodeId === "") return "unowned";
     return current.record.nodeId === this.nodeId ? "local" : "remote";
@@ -410,6 +446,7 @@ export class NodeLeaseCoordinator implements OwnerCoordinator {
       if (res === "conflict") continue; // lost the race: reload and forward to the winner
       if (term !== this._term || !this.hasValidLease) throw new NodeLeaseLostError();
       const cleanRelease = owner !== undefined && owner.nodeId === "";
+      this._remote.delete(workspaceKey);
       this._owned.set(workspaceKey, {
         epoch,
         previousNodeId: owner && !cleanRelease ? owner.nodeId : null,
