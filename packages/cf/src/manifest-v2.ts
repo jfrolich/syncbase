@@ -2,11 +2,6 @@
  * RFC 0002 Phase 3: manifest v2. `manifest.json` is a tiny mutable root,
  * swapped with `If-Match`, that lists only the recent `l0` segments inline and
  * points at immutable `manifests/<id>.json` objects for the compacted levels.
- *
- * Legacy v1 manifests (`WorkspaceManifest`, a flat `segments` list) are read
- * transparently: `parseManifestAny` maps one onto the v2 shape, and the first
- * writer that swaps the root (`materializeLevels`) moves its L1+ segments into
- * a `manifests/<id>.json` object.
  */
 
 import type { RowKey } from "@syncbase/client";
@@ -41,19 +36,6 @@ export interface LevelsManifest {
   level?: number;
   segments: SegmentMeta[];
 }
-
-/**
- * A manifest read from storage, in v2 shape. For a legacy v1 manifest
- * `legacy` is set and holds what v2 keeps elsewhere.
- */
-export type ParsedManifest = ManifestV2 & {
-  legacy?: {
-    generation: number;
-    headSeq: number;
-    /** L1+ segments a v1 manifest listed inline (`levels` is `null` until they are materialized). */
-    levelSegments: SegmentMeta[];
-  };
-};
 
 /** Thrown when a `manifests/<id>.json` object named by a manifest is gone (a compaction replaced it). */
 export class LevelsManifestMissingError extends Error {
@@ -127,80 +109,40 @@ export function sortLevelSegments(segments: SegmentMeta[]): SegmentMeta[] {
   );
 }
 
-function levelIsDisjoint(segments: SegmentMeta[]): boolean {
-  if (segments.length <= 1) return true;
-  const sorted = sortLevelSegments(segments);
-  for (let i = 0; i < sorted.length; i++) {
-    if (!sorted[i]!.minKey || !sorted[i]!.maxKey) return false;
-    if (i > 0 && cmpRowKeys(sorted[i - 1]!.maxKey!, sorted[i]!.minKey!) >= 0) return false;
-  }
-  return true;
-}
-
-/**
- * Map a legacy v1 manifest onto the v2 shape: level-0 segments become `l0`,
- * L1+ segments become `legacy.levelSegments`. A legacy level whose segments
- * overlap in key range (v2 levels must be disjoint) is moved into `l0`, which
- * is always correct since `l0` segments may overlap anything.
- */
-export function manifestV2FromV1(v1: WorkspaceManifest): ParsedManifest {
-  const l0: SegmentMeta[] = [];
-  const byLevel = new Map<number, SegmentMeta[]>();
-  for (const seg of v1.segments ?? []) {
-    if (seg.level <= 0) l0.push(seg);
-    else byLevel.set(seg.level, [...(byLevel.get(seg.level) ?? []), seg]);
-  }
-  const levelSegments: SegmentMeta[] = [];
-  for (const segs of byLevel.values()) {
-    if (levelIsDisjoint(segs)) levelSegments.push(...segs);
-    else l0.push(...segs);
-  }
+/** Empty v2 root manifest for a brand-new workspace before its first swap. */
+export function emptyManifestV2(options: { schemaVersion?: number; partitionId?: string } = {}): ManifestV2 {
   return {
     formatVersion: 2,
     epoch: 0,
-    flushedSeq: v1.flushedSeq ?? 0,
-    l0,
+    flushedSeq: 0,
+    l0: [],
     levels: null,
-    tombstoneWatermark: v1.tombstoneWatermark ?? 0,
-    schemaVersion: v1.schemaVersion ?? 1,
-    ...(v1.partitionId ? { partitionId: v1.partitionId } : {}),
-    legacy: {
-      generation: v1.generation ?? 0,
-      headSeq: v1.headSeq ?? v1.flushedSeq ?? 0,
-      levelSegments,
-    },
+    tombstoneWatermark: 0,
+    schemaVersion: options.schemaVersion ?? 1,
+    ...(options.partitionId ? { partitionId: options.partitionId } : {}),
   };
 }
 
-/** Parse `manifest.json` in either format (JSON text or an already parsed value). */
-export function parseManifestAny(json: string | unknown): ParsedManifest {
-  const raw = (typeof json === "string" ? JSON.parse(json) : json) as
-    | (Partial<ManifestV2> & { formatVersion?: number })
-    | WorkspaceManifest
-    | null;
+/** Parse a `manifest.json` v2 root (JSON text or an already parsed object). */
+export function parseManifestV2(json: string | unknown): ManifestV2 {
+  const raw = (typeof json === "string" ? JSON.parse(json) : json) as Partial<ManifestV2> | null;
   if (!raw || typeof raw !== "object") throw new Error("manifest.json is not an object");
-  if ((raw as { formatVersion?: number }).formatVersion === 2) {
-    const m = raw as Partial<ManifestV2>;
-    return {
-      formatVersion: 2,
-      epoch: m.epoch ?? 0,
-      flushedSeq: m.flushedSeq ?? 0,
-      l0: Array.isArray(m.l0) ? m.l0 : [],
-      levels: m.levels ?? null,
-      tombstoneWatermark: m.tombstoneWatermark ?? 0,
-      schemaVersion: m.schemaVersion ?? 1,
-      ...(m.partitionId ? { partitionId: m.partitionId } : {}),
-    };
+  if (raw.formatVersion !== 2) {
+    throw new Error(`unsupported manifest formatVersion ${String(raw.formatVersion)}`);
   }
-  if ((raw as { formatVersion?: number }).formatVersion !== undefined) {
-    throw new Error(
-      `unsupported manifest formatVersion ${(raw as { formatVersion?: number }).formatVersion}`,
-    );
-  }
-  return manifestV2FromV1(raw as WorkspaceManifest);
+  return {
+    formatVersion: 2,
+    epoch: raw.epoch ?? 0,
+    flushedSeq: raw.flushedSeq ?? 0,
+    l0: Array.isArray(raw.l0) ? raw.l0 : [],
+    levels: raw.levels ?? null,
+    tombstoneWatermark: raw.tombstoneWatermark ?? 0,
+    schemaVersion: raw.schemaVersion ?? 1,
+    ...(raw.partitionId ? { partitionId: raw.partitionId } : {}),
+  };
 }
 
-/** The fields written to `manifest.json` (drops `legacy`). */
+/** Normalize the fields written to `manifest.json`. */
 export function toManifestV2(manifest: ManifestV2): ManifestV2 {
   return {
     formatVersion: 2,
@@ -349,7 +291,7 @@ async function loadLevelsManifest(
 export async function resolveAllSegments(
   store: ManifestReadStore,
   _prefix: string,
-  manifest: ParsedManifest | ManifestV2,
+  manifest: ManifestV2,
   options: { cache?: LevelsManifestCache } = {},
 ): Promise<ResolvedSegments> {
   const cache = options.cache ?? defaultLevelsCache(store);
@@ -371,9 +313,6 @@ export async function resolveAllSegments(
       for (const seg of loaded[i]!.segments) add(seg, Number(level));
     });
   }
-  for (const seg of (manifest as ParsedManifest).legacy?.levelSegments ?? []) {
-    if (!levels) add(seg);
-  }
 
   const sortedLevels = Array.from(byLevel.keys()).sort((a, b) => a - b);
   const flat: SegmentMeta[] = [];
@@ -386,18 +325,16 @@ export async function resolveAllSegments(
 }
 
 /**
- * Flat v1 view of a v2 manifest and its resolved segments, for code that reads
- * `segments` and `headSeq`. `headSeq` is `flushedSeq` (they are equal at rest)
- * unless the source was a legacy manifest.
+ * Flat view of a `ManifestV2` and its resolved segments, for callers that read
+ * `segments` and `headSeq`.
  */
-export function manifestV1View(
-  manifest: ParsedManifest | ManifestV2,
+export function manifestFlatView(
+  manifest: ManifestV2,
   segments: readonly SegmentMeta[],
 ): WorkspaceManifest {
-  const legacy = (manifest as ParsedManifest).legacy;
   return {
-    generation: legacy?.generation ?? 0,
-    headSeq: Math.max(legacy?.headSeq ?? 0, manifest.flushedSeq),
+    generation: 0,
+    headSeq: manifest.flushedSeq,
     flushedSeq: manifest.flushedSeq,
     tombstoneWatermark: manifest.tombstoneWatermark,
     schemaVersion: manifest.schemaVersion,
@@ -407,7 +344,7 @@ export function manifestV1View(
 }
 
 /**
- * Read `<prefix>/manifest.json` in either format and resolve its segments.
+ * Read `<prefix>/manifest.json` and resolve its segments.
  * Returns `null` when there is no manifest. Retries once when a levels object
  * was replaced between the two reads.
  */
@@ -415,14 +352,14 @@ export async function readResolvedManifest(
   store: ManifestReadStore,
   prefix: string,
   options: { cache?: LevelsManifestCache } = {},
-): Promise<{ manifest: ParsedManifest; segments: ResolvedSegments; view: WorkspaceManifest } | null> {
+): Promise<{ manifest: ManifestV2; segments: ResolvedSegments; view: WorkspaceManifest } | null> {
   for (let attempt = 0; ; attempt++) {
     const obj = await store.get(manifestObjectKey(prefix));
     if (!obj || obj === "not-modified") return null;
-    const manifest = parseManifestAny(await obj.text());
+    const manifest = parseManifestV2(await obj.text());
     try {
       const segments = await resolveAllSegments(store, prefix, manifest, options);
-      return { manifest, segments, view: manifestV1View(manifest, segments.all) };
+      return { manifest, segments, view: manifestFlatView(manifest, segments.all) };
     } catch (err) {
       if (!(err instanceof LevelsManifestMissingError) || attempt >= 1) throw err;
     }
@@ -460,31 +397,13 @@ export async function writeLevelsManifest(
   return key;
 }
 
-/**
- * A manifest that can be written as a v2 root: the inline L1+ segments of a
- * legacy manifest are uploaded as a `manifests/<id>.json` object first.
- * Returns the manifest unchanged when there is nothing to move.
- */
-export async function materializeLevels(
-  store: ObjectStoreLike,
-  prefix: string,
-  manifest: ParsedManifest | ManifestV2,
-): Promise<ManifestV2> {
-  const legacy = (manifest as ParsedManifest).legacy;
-  if (!legacy || manifest.levels || legacy.levelSegments.length === 0) return toManifestV2(manifest);
-  const key = await writeLevelsManifest(store, prefix, sortLevelSegments(legacy.levelSegments));
-  return { ...toManifestV2(manifest), levels: key };
-}
-
 // -----------------------------------------------------------------------------
 // Manifest store
 // -----------------------------------------------------------------------------
 
 /**
  * `ManifestStore` over an `ObjectStoreLike`: `<prefix>/manifest.json`, created
- * with `If-None-Match: *` and replaced with `If-Match`. Reads accept a legacy
- * v1 manifest and return it in v2 shape (see `ParsedManifest.legacy`); pass a
- * manifest through `materializeLevels` before swapping it back.
+ * with `If-None-Match: *` and replaced with `If-Match`.
  */
 export class ObjectManifestStore implements ManifestStore<ManifestV2> {
   readonly store: ObjectStoreLike;
@@ -499,20 +418,20 @@ export class ObjectManifestStore implements ManifestStore<ManifestV2> {
     return manifestObjectKey(this.prefix);
   }
 
-  async load(): Promise<{ manifest: ParsedManifest; etag: string } | null> {
+  async load(): Promise<{ manifest: ManifestV2; etag: string } | null> {
     const obj = await this.store.get(this.key);
     if (!obj || obj === "not-modified") return null;
-    return { manifest: parseManifestAny(await obj.text()), etag: obj.etag };
+    return { manifest: parseManifestV2(await obj.text()), etag: obj.etag };
   }
 
   /** Conditional GET: `"not-modified"` when the stored etag still equals `etag`. */
   async loadIfChanged(
     etag: string,
-  ): Promise<{ manifest: ParsedManifest; etag: string } | "not-modified" | null> {
+  ): Promise<{ manifest: ManifestV2; etag: string } | "not-modified" | null> {
     const obj = await this.store.get(this.key, { ifNoneMatch: etag });
     if (obj === "not-modified") return "not-modified";
     if (!obj) return null;
-    return { manifest: parseManifestAny(await obj.text()), etag: obj.etag };
+    return { manifest: parseManifestV2(await obj.text()), etag: obj.etag };
   }
 
   /** `expectedEtag: null` creates the manifest (`If-None-Match: *`). */
@@ -524,7 +443,7 @@ export class ObjectManifestStore implements ManifestStore<ManifestV2> {
   }
 
   /** Resolve the segments of a manifest loaded from this store. */
-  resolve(manifest: ParsedManifest | ManifestV2, cache?: LevelsManifestCache): Promise<ResolvedSegments> {
+  resolve(manifest: ManifestV2, cache?: LevelsManifestCache): Promise<ResolvedSegments> {
     return resolveAllSegments(this.store, this.prefix, manifest, cache ? { cache } : {});
   }
 }

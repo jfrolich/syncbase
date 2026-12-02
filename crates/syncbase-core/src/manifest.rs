@@ -110,21 +110,24 @@ pub enum ManifestLevels {
 
 /// Live root `manifest.json`, format version 2 (RFC 0002, section 4). Swapped
 /// with `If-Match` on consolidation, compaction and ownership takeover only.
-///
-/// Deserializing accepts a version 1 `Manifest` document too: its `segments`
-/// become `l0`, `epoch` is 0 and `levels` is absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", from = "ManifestV2Wire")]
+#[serde(rename_all = "camelCase")]
 pub struct ManifestV2 {
     pub format_version: u32,
     /// Monotonic owner epoch (0 on Durable Objects unless migrating).
+    #[serde(default)]
     pub epoch: u64,
     /// Segments and packs cover everything `<=` this.
+    #[serde(default)]
     pub flushed_seq: u64,
     /// Newest segments since `levels` was written.
+    #[serde(default)]
     pub l0: Vec<SegmentMeta>,
+    #[serde(default)]
     pub levels: Option<ManifestLevels>,
+    #[serde(default)]
     pub tombstone_watermark: u64,
+    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
 }
 
@@ -148,62 +151,19 @@ impl ManifestV2 {
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes).map_err(|e| Error::Serialization(e.to_string()))
+        let m: Self =
+            serde_json::from_slice(bytes).map_err(|e| Error::Serialization(e.to_string()))?;
+        if m.format_version != 2 {
+            return Err(Error::Serialization(format!(
+                "unsupported manifest formatVersion {}",
+                m.format_version
+            )));
+        }
+        Ok(m)
     }
 
     pub fn to_json(&self) -> Result<Vec<u8>> {
         serde_json::to_vec(self).map_err(|e| Error::Serialization(e.to_string()))
-    }
-}
-
-impl From<Manifest> for ManifestV2 {
-    fn from(v1: Manifest) -> Self {
-        Self {
-            format_version: 2,
-            epoch: 0,
-            flushed_seq: v1.flushed_seq,
-            l0: v1.segments,
-            levels: None,
-            tombstone_watermark: v1.tombstone_watermark,
-            schema_version: v1.schema_version,
-        }
-    }
-}
-
-/// Union of the version 1 and version 2 documents.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ManifestV2Wire {
-    #[serde(default)]
-    epoch: u64,
-    #[serde(default)]
-    flushed_seq: u64,
-    #[serde(default)]
-    l0: Vec<SegmentMeta>,
-    /// Version 1 only.
-    #[serde(default)]
-    segments: Vec<SegmentMeta>,
-    #[serde(default)]
-    levels: Option<ManifestLevels>,
-    #[serde(default)]
-    tombstone_watermark: u64,
-    #[serde(default = "default_schema_version")]
-    schema_version: u32,
-}
-
-impl From<ManifestV2Wire> for ManifestV2 {
-    fn from(wire: ManifestV2Wire) -> Self {
-        let mut l0 = wire.l0;
-        l0.extend(wire.segments);
-        Self {
-            format_version: 2,
-            epoch: wire.epoch,
-            flushed_seq: wire.flushed_seq,
-            l0,
-            levels: wire.levels,
-            tombstone_watermark: wire.tombstone_watermark,
-            schema_version: wire.schema_version,
-        }
     }
 }
 
@@ -227,20 +187,6 @@ mod tests {
     }
 
     #[test]
-    fn v2_reads_a_v1_document() {
-        let mut v1 = Manifest::new();
-        v1.add_flushed_segment(seg("a"), 4);
-        v1.tombstone_watermark = 2;
-        v1.schema_version = 3;
-        let json = serde_json::to_vec(&v1).unwrap();
-        let v2 = ManifestV2::from_json(&json).unwrap();
-        assert_eq!(v2, ManifestV2::from(v1.clone()));
-        assert_eq!((v2.epoch, v2.flushed_seq, v2.l0.len()), (0, 4, 1));
-        // The v1 struct still reads its own document.
-        assert_eq!(serde_json::from_slice::<Manifest>(&json).unwrap(), v1);
-    }
-
-    #[test]
     fn v2_round_trips_with_both_level_shapes() {
         let mut m = ManifestV2::new();
         m.epoch = 7;
@@ -259,5 +205,7 @@ mod tests {
         }
         let text = String::from_utf8(m.to_json().unwrap()).unwrap();
         assert!(text.contains("\"formatVersion\":2") && text.contains("\"flushedSeq\":40"));
+        assert!(ManifestV2::from_json(br#"{"segments":[]}"#).is_err());
+        assert!(ManifestV2::from_json(br#"{"formatVersion":1}"#).is_err());
     }
 }

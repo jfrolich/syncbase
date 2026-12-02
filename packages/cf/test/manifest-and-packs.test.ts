@@ -19,10 +19,10 @@ import {
   decodeDeltaPack,
   encodeDeltaPack,
   listPacksAfter,
-  manifestV1View,
+  manifestFlatView,
   mergeAdjacentPacks,
   packObjectKey,
-  parseManifestAny,
+  parseManifestV2,
   parsePackKey,
   readPackEventsRange,
   readPackFooter,
@@ -101,35 +101,7 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     expect(capSyncGroups(many.slice(0, 64))).toHaveLength(64);
   });
 
-  test("parseManifestAny reads v1 (segments -> l0 / levels) and v2", () => {
-    const v1: WorkspaceManifest = {
-      generation: 7,
-      headSeq: 42,
-      flushedSeq: 40,
-      tombstoneWatermark: 3,
-      schemaVersion: 2,
-      segments: [seg("l1", 1, "a", "m"), seg("a", 0, "a", "c"), seg("b", 0, "b", "z")],
-    };
-    const parsed = parseManifestAny(JSON.stringify(v1));
-    expect(parsed.formatVersion).toBe(2);
-    expect(parsed.l0.map((s) => s.id)).toEqual(["a", "b"]);
-    expect(parsed.levels).toBeNull();
-    expect(parsed.legacy?.levelSegments.map((s) => s.id)).toEqual(["l1"]);
-    expect(parsed.flushedSeq).toBe(40);
-    expect(parsed.tombstoneWatermark).toBe(3);
-    expect(parsed.schemaVersion).toBe(2);
-    const view = manifestV1View(parsed, [...parsed.l0, ...parsed.legacy!.levelSegments]);
-    expect(view.headSeq).toBe(42);
-    expect(view.generation).toBe(7);
-
-    // A legacy level with overlapping segments cannot be a v2 level: it becomes l0.
-    const overlapping = parseManifestAny({
-      ...v1,
-      segments: [seg("x", 1, "a", "m"), seg("y", 1, "k", "z")],
-    });
-    expect(overlapping.l0.map((s) => s.id).sort()).toEqual(["x", "y"]);
-    expect(overlapping.legacy?.levelSegments).toEqual([]);
-
+  test("parseManifestV2 reads v2 roots and rejects unknown format versions", () => {
     const v2: ManifestV2 = {
       formatVersion: 2,
       epoch: 3,
@@ -139,10 +111,14 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
       tombstoneWatermark: 0,
       schemaVersion: 1,
     };
-    const again = parseManifestAny(JSON.stringify(v2));
-    expect(again).toEqual(v2);
-    expect(again.legacy).toBeUndefined();
-    expect(() => parseManifestAny({ formatVersion: 9 })).toThrow();
+    const parsed = parseManifestV2(JSON.stringify(v2));
+    expect(parsed).toEqual(v2);
+    const view = manifestFlatView(parsed, parsed.l0);
+    expect(view.headSeq).toBe(9);
+    expect(view.flushedSeq).toBe(9);
+    expect(view.segments).toEqual(parsed.l0);
+    expect(() => parseManifestV2({ formatVersion: 9 })).toThrow();
+    expect(() => parseManifestV2({ segments: [] })).toThrow();
   });
 
   test("resolveAllSegments handles null, one key, and a per-level map, and caches immutable manifests", async () => {
@@ -218,47 +194,22 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     expect(await manifests.swap(etag0, m0)).toBe("conflict");
   });
 
-  test("a legacy v1 manifest.json on disk keeps serving and upgrades at its next consolidation", async () => {
+  test("v2 root stores compacted levels in manifests/<id>.json and survives cold restart", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
-    const writer = v2Sequencer(store, sql);
-    for (let round = 0; round < 3; round++) {
-      await writer.commitBatch(
-        entry(uniqueTag("v1"), Array.from({ length: 10 }, (_, i) => put(`i-${round}-${pad(i)}`, { title: `r${round} ${i}`, votes: i }, ["team:a"]))),
-      );
-      await writer.flushL0ToR2();
-    }
-    await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: writer, codec });
-    await writer.commitBatch(entry(uniqueTag("v1"), [put("i-late", { title: "late", votes: 1 }, ["team:a"])]));
-    await writer.flushL0ToR2();
-    await writer.commitBatch(entry(uniqueTag("v1"), [patch("i-0-0000", { title: "hot" })]));
-    const v1Manifest = writer.manifest;
-    expect(v1Manifest.segments.map((s) => s.level).sort()).toEqual([0, 1]);
-    // Rewrite manifest.json + SQLite manifest as a legacy v1 flat manifest.
-    await store.put("workspaces/ws/manifest.json", JSON.stringify(v1Manifest));
-    sql.exec("INSERT OR REPLACE INTO sb_manifest (id, json) VALUES (1, ?)", JSON.stringify(v1Manifest));
-    const stored = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text());
-    expect(stored.formatVersion).toBeUndefined();
-
-    const reader = new EdgeSegmentReader(store, codec);
-    const before = await reader.readBootstrap("ws", ["team:a"], writer.readHotRows(["team:a"]));
-    expect(before.rows).toHaveLength(31);
-
-    // Same Durable Object storage, reopened: reads v1 seamlessly and upgrades on next flush.
     const v2 = v2Sequencer(store, sql);
-    await v2.ensureInitialized();
-    expect(v2.manifest.segments.map((s) => s.id).sort()).toEqual(v1Manifest.segments.map((s) => s.id).sort());
-    expect(v2.manifest.headSeq).toBe(v1Manifest.headSeq);
-    expect(v2.manifestV2!.l0).toHaveLength(1);
-    expect(v2.walSize).toBe(1);
-    const mid = await reader.readBootstrap("ws", ["team:a"], v2.readHotRows(["team:a"]));
-    const titles = (rows: typeof mid.rows) =>
-      sortRows(rows).map((r) => [r.key.id, r.row.fields.title?.kind === "scalar" ? r.row.fields.title.value : null]);
-    expect(titles(mid.rows)).toEqual(titles(before.rows));
-
-    // The first consolidation writes the v2 root and moves L1 into manifests/<id>.json.
-    await v2.commitBatch(entry(uniqueTag("v2"), [put("i-v2", { title: "written by v2", votes: 2 }, ["team:a"])]));
+    for (let round = 0; round < 3; round++) {
+      await v2.commitBatch(
+        entry(uniqueTag("v2"), Array.from({ length: 10 }, (_, i) => put(`i-${round}-${pad(i)}`, { title: `r${round} ${i}`, votes: i }, ["team:a"]))),
+      );
+      await v2.flushL0ToR2();
+    }
+    await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: v2, codec });
+    await v2.commitBatch(entry(uniqueTag("v2"), [put("i-late", { title: "late", votes: 1 }, ["team:a"])]));
     await v2.flushL0ToR2();
+    await v2.commitBatch(entry(uniqueTag("v2"), [patch("i-0-0000", { title: "hot" }), put("i-v2", { title: "written by v2", votes: 2 }, ["team:a"])]));
+    await v2.flushL0ToR2();
+
     const root = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text()) as ManifestV2;
     expect(root.formatVersion).toBe(2);
     expect(root.l0).toHaveLength(2);
@@ -268,6 +219,7 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     const levels = JSON.parse(await (await store.get(root.levels as string))!.text());
     expect(levels.segments.map((s: SegmentMeta) => s.level)).toEqual([1]);
 
+    const reader = new EdgeSegmentReader(store, codec);
     const after = await reader.readBootstrap("ws", ["team:a"]);
     expect(after.rows).toHaveLength(32);
     expect(after.headSeq).toBe(root.flushedSeq);
@@ -278,7 +230,6 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     await restarted.ensureInitialized();
     expect(restarted.manifest.segments.map((s) => s.id).sort()).toEqual(v2.manifest.segments.map((s) => s.id).sort());
     expect(restarted.manifest.flushedSeq).toBe(root.flushedSeq);
-    // Cold read-through resolves every segment the root lists, levels included.
     expect((await restarted.getAuthoritativeRow("Issue", "i-1-0003"))!.fields.title).toMatchObject({ value: "r1 3" });
     expect((await restarted.getAuthoritativeRow("Issue", "i-v2"))!.fields.title).toMatchObject({ value: "written by v2" });
     const dup = await restarted.commitBatch(entry(uniqueTag("v2"), [patch("i-v2", { votes: 3 })]));

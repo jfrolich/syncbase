@@ -37,12 +37,11 @@ import {
   LevelsManifestMissingError,
   type ManifestV2,
   ObjectManifestStore,
-  type ParsedManifest,
   capSyncGroups,
   cmpRowKeys,
   levelsManifestKeys,
   manifestObjectKey,
-  parseManifestAny,
+  parseManifestV2,
   resolveAllSegments,
   segmentMayContainKey,
   segmentObjectKey,
@@ -470,8 +469,7 @@ export async function compactLeveledOnce(
     throw err;
   }
 
-  const levelsFingerprint = (m: ParsedManifest): string =>
-    JSON.stringify([m.levels, (m.legacy?.levelSegments ?? []).map((s) => s.id).sort()]);
+  const levelsFingerprint = (m: ManifestV2): string => JSON.stringify(m.levels);
   const baseFingerprint = levelsFingerprint(base);
 
   // Swap, rebasing onto a manifest that only gained `l0` segments in the meantime.
@@ -613,7 +611,7 @@ export async function sweepOrphans(
     const obj = await store.get(manifestObjectKey(prefix));
     // Without a manifest nothing is known to be unreferenced.
     if (!obj || obj === "not-modified") return { deleted: [], kept: listed.length };
-    const manifest = parseManifestAny(await obj.text());
+    const manifest = parseManifestV2(await obj.text());
     try {
       const segments = await resolveAllSegments(
         store,

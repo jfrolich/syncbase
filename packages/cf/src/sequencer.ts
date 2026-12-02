@@ -51,10 +51,8 @@ import {
   type ManifestV2,
   MemoryLevelsManifestCache,
   ObjectManifestStore,
-  type ParsedManifest,
   capSyncGroups,
-  manifestV2FromV1,
-  materializeLevels,
+  emptyManifestV2,
   resolveAllSegments,
   sortLevelSegments,
   toManifestV2,
@@ -269,7 +267,7 @@ export class WorkspaceSequencer {
   private readonly _autoCompaction: LeveledCompactionOptions | null;
   private readonly _maxSyncGroupsPerSegment: number;
   /** Root last read from or written to `manifest.json`, and its etag (`null`: not created yet). */
-  private _root: ParsedManifest | null = null;
+  private _root: ManifestV2 | null = null;
   private _rootEtag: string | null = null;
   private readonly _levelsCache = new MemoryLevelsManifestCache();
   /** Serializes root swaps and reloads, so a reload never overwrites a newer root. */
@@ -634,7 +632,7 @@ export class WorkspaceSequencer {
         this._nextSegmentNum = this._manifest.generation + this._manifest.segments.length + 1;
       }
       // The segment list comes from the object store, before anything reads it.
-      await this.restoreRootFromStore(mRows[0] !== undefined);
+      await this.restoreRootFromStore();
 
       for (const d of this._walStore.readDedup()) {
         this._dedup.set(d.clientEventId, d.seq);
@@ -661,7 +659,7 @@ export class WorkspaceSequencer {
         });
       }
     } else {
-      await this.restoreRootFromStore(false);
+      await this.restoreRootFromStore();
       if (this._extWal) {
         await this.recoverExternalWal(this._extWal);
       }
@@ -763,8 +761,8 @@ export class WorkspaceSequencer {
   }
 
   /** Point the in-memory segment list at `root` (its `l0` plus resolved levels). */
-  private async adoptRoot(root: ParsedManifest, etag: string | null): Promise<void> {
-    const segments = await resolveAllSegments(this._objectStore!, this.r2Prefix(), root, {
+  private async adoptRoot(root: ManifestV2, etag: string | null): Promise<void> {
+    const segments = await resolveAllSegments(this._objectStore, this.r2Prefix(), root, {
       cache: this._levelsCache,
     });
     this._root = root;
@@ -778,22 +776,21 @@ export class WorkspaceSequencer {
   }
 
   /**
-   * v2 wake: `manifest.json` in the object store is the authority for the
-   * segment list and `flushedSeq`; DO SQLite keeps `headSeq` and the hot WAL.
-   * A legacy v1 workspace is taken over from its SQLite manifest (v1's
-   * authority) or its v1 `manifest.json`, and written as v2 at the next swap.
+   * Wake: `manifest.json` in the object store is the authority for the segment
+   * list and `flushedSeq`; DO SQLite keeps `headSeq` and the hot WAL.
    */
-  private async restoreRootFromStore(hasSqlManifest: boolean): Promise<void> {
+  private async restoreRootFromStore(): Promise<void> {
     const loaded = await this._manifestStore.load();
-    if (!loaded || (loaded.manifest.legacy && hasSqlManifest)) {
-      // No v2 root yet. `etag: null` creates it; an existing v1 object is replaced by etag.
-      const root = manifestV2FromV1(this._manifest);
-      await this.adoptRoot(root, loaded ? loaded.etag : null);
+    if (!loaded) {
+      await this.adoptRoot(
+        emptyManifestV2({ schemaVersion: this.schemaVersion, partitionId: this.partitionId }),
+        null,
+      );
       return;
     }
     const root = loaded.manifest;
     await this.adoptRoot(root, loaded.etag);
-    this._manifest.headSeq = Math.max(this._manifest.headSeq, root.flushedSeq, root.legacy?.headSeq ?? 0);
+    this._manifest.headSeq = Math.max(this._manifest.headSeq, root.flushedSeq);
     this._manifest.schemaVersion = Math.max(this._manifest.schemaVersion ?? 1, root.schemaVersion);
     if (root.flushedSeq > this._manifest.flushedSeq) {
       // A consolidation swapped the root and crashed before trimming the WAL:
@@ -840,9 +837,8 @@ export class WorkspaceSequencer {
     update: (current: ManifestV2) => Promise<ManifestV2 | null> | ManifestV2 | null,
   ): Promise<void> {
     const store = this._manifestStore;
-    const prefix = this.r2Prefix();
     for (let attempt = 0; attempt < 16; attempt++) {
-      const current = await materializeLevels(this._objectStore!, prefix, this._root!);
+      const current = toManifestV2(this._root!);
       const next = await update(current);
       if (!next) return;
       const res = await store.swap(this._rootEtag, next);
@@ -1933,15 +1929,10 @@ export class WorkspaceSequencer {
 
   private persistManifestToSql(): void {
     if (!this._sql) return;
-    // The object store holds the segment list, so SQLite keeps only the
-    // counters (and the list of a legacy workspace until its first v2 swap).
-    const persisted =
-      this._root && !this._root.legacy
-        ? { ...this._manifest, segments: [] }
-        : this._manifest;
+    // The object store holds the segment list, so SQLite keeps only the counters.
     this._sql.exec(
       "INSERT OR REPLACE INTO sb_manifest (id, json) VALUES (1, ?)",
-      JSON.stringify(persisted),
+      JSON.stringify({ ...this._manifest, segments: [] }),
     );
   }
 }

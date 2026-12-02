@@ -24,8 +24,8 @@ import {
 } from "./bindings.ts";
 import {
   type LevelsManifestCache,
+  type ManifestV2,
   MemoryLevelsManifestCache,
-  type ParsedManifest,
   type ResolvedSegments,
   readResolvedManifest,
 } from "./manifest-v2.ts";
@@ -499,13 +499,10 @@ export class EdgeSegmentReader {
     return `${this.prefix(workspaceId)}/segments/${segmentId}.sbseg`;
   }
 
-  /**
-   * The manifest in either format (v1 flat list, or the v2 root with its
-   * `manifests/<id>.json` levels resolved), with `segments` as `l0` + levels.
-   */
+  /** The v2 manifest root, its resolved segments, and a flat view. */
   async readManifestResolved(
     workspaceId: string,
-  ): Promise<{ manifest: ParsedManifest; segments: ResolvedSegments; view: WorkspaceManifest } | null> {
+  ): Promise<{ manifest: ManifestV2; segments: ResolvedSegments; view: WorkspaceManifest } | null> {
     return readResolvedManifest(this._r2, this.prefix(workspaceId), { cache: this._levelsCache });
   }
 
