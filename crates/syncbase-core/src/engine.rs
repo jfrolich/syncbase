@@ -100,8 +100,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// unflushed hot WAL entries into the confirmed memtable.
     pub fn open(schema: SchemaDescriptor, objects: O, wal: W) -> Result<Self> {
         let manifest = wal.load_manifest()?;
-        // Generation strictly increases with every segment add/swap, so it keeps
-        // new segment ids from colliding with survivors after compaction + reopen.
+        // Every object id the engine makes (`seg-l0`, `seg-hyd`, `seg-l1`,
+        // `seg-ev`, `idx`) carries the generation of the manifest that first
+        // names it, which strictly increases with every save that adds one, so
+        // ids never collide with survivors across reopen. The counter only
+        // tells apart the objects of one save and need not survive reopen
+        // (one save can consume many numbers: several index files, several
+        // eviction rewrites).
         let next_segment_num = manifest.generation.max(manifest.segments.len() as u64) + 1;
         let deleted = load_delete_sets(&objects, &manifest.index)?;
         let mut engine = Self {
@@ -491,10 +496,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             }
 
             let target_head = self.manifest.head_seq.max(head_seq.unwrap_or(0));
-            let seg_id = format!("seg-hyd-{:06}-s{}", self.next_segment_num, target_head);
-            let mut num = self.next_segment_num + 1;
             let mut next_manifest = self.manifest.clone();
             next_manifest.generation += 1;
+            let seg_id = format!(
+                "seg-hyd-{:06}-g{}-s{}",
+                self.next_segment_num, next_manifest.generation, target_head
+            );
+            let mut num = self.next_segment_num + 1;
             let staged = self.stage_incoming_segment(
                 &seg_id,
                 0,
@@ -561,8 +569,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             return Ok(None);
         }
         let seg_id = format!(
-            "seg-l0-{:06}-s{}",
-            self.next_segment_num, self.manifest.head_seq
+            "seg-l0-{:06}-g{}-s{}",
+            self.next_segment_num,
+            self.manifest.generation + 1,
+            self.manifest.head_seq
         );
         let mut num = self.next_segment_num + 1;
 
@@ -584,6 +594,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     &looked_up
                 }
             };
+            debug_assert!(
+                base.as_ref().is_none_or(|(flushed, _)| contains_state(row, flushed)),
+                "memtable row {key:?} does not contain its flushed state"
+            );
             if let Some(id) = changes.apply(key, base.as_ref().map(|(r, id)| (r, *id)), row) {
                 doc_ids.insert(key.clone(), id);
             }
@@ -1684,6 +1698,10 @@ fn stage_event<O: ObjectStore>(
 
     let mut local: StagedRows = BTreeMap::new();
     let mut local_bases = StagedBases::new();
+    // Bases holding state at or after `ev.seq`, which only out-of-WAL rows
+    // (hydration, import) can carry: WAL replay applies an event to a flushed
+    // state that already holds them. See the join below.
+    let mut tied: BTreeMap<RowKey, RowState> = BTreeMap::new();
     for prim in &expanded {
         let key = prim.row_key();
         if !local.contains_key(&key) {
@@ -1706,6 +1724,9 @@ fn stage_event<O: ObjectStore>(
                 }
             }
             .unwrap_or_default();
+            if reaches_seq(&base, ev.seq) {
+                tied.insert(key.clone(), base.clone());
+            }
             local.insert(key.clone(), (base, BTreeSet::new()));
         }
         let (row, changed) = local.get_mut(&key).expect("staged row");
@@ -1716,6 +1737,20 @@ fn stage_event<O: ObjectStore>(
             assign_sync_groups(row, ev.seq, groups);
         }
     }
+    // An event's ops apply in order, so a later write at `ev.seq` replaces an
+    // earlier one; against state from outside the event that already holds
+    // `ev.seq`, the event's result must instead join it by the deterministic
+    // tie rule of `RowState::merge_from`, as reads and hydration do.
+    // Otherwise WAL replay over an equal-seq hydrated row rebuilds a memtable
+    // row that differs from flushed state merged with the memtable, and the
+    // flush indexes the wrong `new` state (RFC 0003 section 8.4). A base with
+    // nothing at or after `ev.seq` is dominated by the event's result, so the
+    // join is skipped.
+    for (key, base) in tied {
+        if let Some((row, _)) = local.get_mut(&key) {
+            row.merge_from(&base);
+        }
+    }
     for (key, (row, changed)) in local {
         let entry = staged.entry(key).or_default();
         entry.0 = row;
@@ -1723,6 +1758,28 @@ fn stage_event<O: ObjectStore>(
     }
     bases.extend(local_bases);
     Ok(())
+}
+
+/// Whether merging `other` into `row` leaves it unchanged (compared encoded,
+/// so `NaN` values compare equal). Checked by a debug assertion in `flush_l0`.
+fn contains_state(row: &RowState, other: &RowState) -> bool {
+    let encode = |r: &RowState| {
+        let mut w = crate::codec::BinWriter::new();
+        r.encode(&mut w);
+        w.into_bytes()
+    };
+    let mut joined = row.clone();
+    joined.merge_from(other);
+    encode(&joined) == encode(row)
+}
+
+/// Whether `row` holds any state written at or after `seq`.
+fn reaches_seq(row: &RowState, seq: u64) -> bool {
+    row.updated_seq >= seq
+        || row.recreated_seq >= seq
+        || row.sync_groups_seq >= seq
+        || row.deleted_at.is_some_and(|d| d >= seq)
+        || row.fields.values().any(|f| f.seq >= seq)
 }
 
 /// Write staged rows into `layer` (infallible) and return the touched fields.

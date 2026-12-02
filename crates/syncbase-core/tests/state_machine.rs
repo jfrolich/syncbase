@@ -1045,3 +1045,48 @@ fn l0_fan_in_merges_and_resets_the_delete_set() {
     h.step(&Action::Reopen).unwrap();
     h.step(&Action::Compact).unwrap();
 }
+
+/// Found by this suite (PROPTEST_CASES=1500, about one run in three): segment
+/// ids `seg-hyd-<num>` and `seg-l0-<num>` were unique only while the counter
+/// stayed at most `generation + 1`, which reopen assumes. Index file ids
+/// consume the same counter, so after a migration compaction and a hydration
+/// the reopened engine named its next hydration segment like an existing
+/// one and overwrote it: `Note/d`'s hydrated version vanished while its
+/// index file still held a live `__doc` entry for it.
+#[test]
+fn regression_reopen_never_reuses_a_hydration_segment_id() {
+    let mut h = Harness::new();
+    let (a, b, d) = (RowKey::new("Note", "a"), RowKey::new("Note", "b"), RowKey::new("Note", "d"));
+    for step in [
+        Action::Op(OpSpec::Batch {
+            primary: a.clone(),
+            ops: vec![OpSpec::Crdt { key: d.clone(), update: vec![], groups: None }],
+            groups: None,
+        }),
+        Action::Import(vec![(a, vec![], vec![])]),
+        Action::CompactMigrate,
+        Action::Reload(vec![d], false),
+        Action::Reopen,
+        Action::Hydrate(vec![(b, vec![], vec![])], 0),
+    ] {
+        h.step(&step).unwrap();
+    }
+}
+
+/// Same cause, losing a hydrated row outright: the hydration of `Todo/a`
+/// after reopen overwrote the segment holding `Note/a`.
+#[test]
+fn regression_reopen_after_hydration_keeps_hydrated_rows() {
+    let mut h = Harness::new();
+    let c = RowKey::new("Note", "c");
+    for step in [
+        Action::Op(OpSpec::Put { key: c.clone(), fields: vec![], groups: vec![] }),
+        Action::Reload(vec![c], true),
+        Action::CompactMigrate,
+        Action::Hydrate(vec![(RowKey::new("Note", "a"), vec![], vec![])], 0),
+        Action::Reopen,
+        Action::Hydrate(vec![(RowKey::new("Todo", "a"), vec![], vec![])], 0),
+    ] {
+        h.step(&step).unwrap();
+    }
+}

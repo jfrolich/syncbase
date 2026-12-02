@@ -365,11 +365,11 @@ impl World {
                     .apply_local_to_overlay("fork", format!("fork-{n}"), op.clone());
             }
             WStep::Hydrate(rows) => {
-                // A seq no WAL event shares: two different values of one
-                // field at one seq hit the engine bug pinned by
-                // `reopen_after_equal_seq_hydration_keeps_index_and_rows_in_sync`.
-                self.seq = self.seq.max(self.engine().head_seq()) + 1;
-                let seq = self.seq;
+                // At the head seq, which a WAL event may share: equal-seq
+                // ties between hydrated rows and replayed events must resolve
+                // like `RowState::merge_from`.
+                self.seq = self.seq.max(self.engine().head_seq());
+                let seq = self.seq.max(1);
                 let built: Vec<(RowKey, RowState)> = rows
                     .iter()
                     .map(|(id, f, g)| (RowKey::new(MODEL, id.as_str()), seed_row(seq, f, g)))
@@ -377,8 +377,8 @@ impl World {
                 self.e().hydrate_rows(&built, None).unwrap();
             }
             WStep::Import(rows) => {
-                self.seq = self.seq.max(self.engine().head_seq()) + 1;
-                let seq = self.seq;
+                self.seq = self.seq.max(self.engine().head_seq());
+                let seq = self.seq.max(1);
                 let built: BTreeMap<RowKey, RowState> = rows
                     .iter()
                     .map(|(id, f, g)| (RowKey::new(MODEL, id.as_str()), seed_row(seq, f, g)))
@@ -2162,15 +2162,13 @@ fn explain_reports_plan_and_io() {
     );
 }
 
-/// Phase 2 engine bug found by this suite (not fixed here): a memtable row
-/// hydrated with a different value of the same field at the same seq stays
-/// consistent until reopen; WAL replay then rebuilds the memtable row without
-/// the hydrated value (the replayed `put` wins the equal-seq tie that
-/// `RowState::merge_from` breaks the other way), so the next flush indexes
-/// `body: ""` while every row read returns `"alpha"`. Today's executor still
-/// finds the row through the hydration segment's postings; the index does not.
+/// Found by this suite: a memtable row hydrated with a different value of
+/// the same field at the same seq stayed consistent until reopen; WAL replay
+/// then rebuilt the memtable row without the hydrated value (the replayed
+/// `put` won the equal-seq tie that `RowState::merge_from` breaks the other
+/// way), so the next flush indexed `body: ""` while every row read returned
+/// `"alpha"`.
 #[test]
-#[ignore = "Phase 2 engine bug: WAL replay after an equal-seq hydration"]
 fn reopen_after_equal_seq_hydration_keeps_index_and_rows_in_sync() {
     let mut w = World::new();
     w.apply(
@@ -2194,6 +2192,21 @@ fn reopen_after_equal_seq_hydration_keeps_index_and_rows_in_sync() {
         .index_query(TailView::Confirmed, &spec, None, &QueryLimits::default())
         .unwrap();
     assert_eq!(ids_of(&new), ids_of(&old));
+}
+
+/// The same replay bug through an import and sync groups: the imported
+/// `g:b` and the committed `g:a` share seq 1, `RowState::merge_from` keeps
+/// `g:b`, and replay rebuilt the memtable row with `g:a`, so the flush
+/// indexed the row under the group no read returns.
+#[test]
+fn reopen_after_equal_seq_import_keeps_sync_groups_in_sync() {
+    let steps = [
+        WStep::Commit(vec![put("t09", &[], &["g:a"])]),
+        WStep::Import(vec![("t09".into(), Fields::new(), vec!["g:b".into()])]),
+        WStep::Reopen,
+        WStep::Flush,
+    ];
+    run_case(&steps, &[QuerySpec::new(MODEL)], &[]).unwrap();
 }
 
 /// Two places where today's executor misses rows that match by its own
