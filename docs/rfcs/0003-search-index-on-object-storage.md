@@ -115,18 +115,33 @@ There is no "all rows" list: ids are dense, so the universe of a model is `[0, n
 
 ### 6.2 Layout (`SBIDX001`)
 
-- **Frame:** up to 128 postings. Header: count, last `docId`, largest term frequency, smallest field length, byte length. Body: bitpacked `docId` deltas, then (full-text only) bitpacked term frequencies and one length byte per posting, quantized as Lucene does.
-- **Block:** about 32 KB, the unit of a range read. It starts with a table of its frame headers, so a reader can skip frames without decoding them. A long list spans several blocks; many short lists share one block.
-- **Footer:** one entry per block with first and last `(key, docId)`, offset, length, CRC32, posting count and, when the block holds a single key, the score bound of the block. A 16 MB file has about 500 blocks, so the footer is about 30 KB (estimate).
-- **Trailer:** magic, version, footer offset, as in `SBSEG001`.
+- **Frame:** up to 128 postings. Header: count, first and last `docId`, largest term frequency, smallest field length, byte length. Body: bitpacked `docId` deltas, then (full-text only) bitpacked term frequencies and one length byte per posting, quantized as Lucene does (`SmallFloat.intToByte4`: exact below 24, then 4 significant bits). A one-posting frame has an empty body: its header already holds the `docId`, the frequency and the length. The body is self-contained given its header, so a merge can copy it unchanged.
+- **Block:** about 32 KB before compression, the unit of a range read. It starts with a key table (keys prefix-compressed against the previous key, and the list's posting count where a list starts), then the table of its frame headers, so a reader can skip frames without decoding them, then the frame bodies. A long list spans several blocks; many short lists share one block. A block is LZ4-compressed, with a size prefix as in `SBSEG001`, only when that saves at least an eighth of it.
+- **Footer:** one entry per block with first and last `(key, docId)`, offset, length, CRC32, LZ4 flag, posting count and, when the block holds a single full-text key, the score bound of the block.
+- **Trailer:** 32 bytes: footer offset, footer length, footer CRC32, version, a reserved zero word and the magic `SBIDX001`, as in `SBSEG001`. The file also starts with the magic.
 
-The first entry of each list stores the list's posting count in the file. Summed over files this is the document frequency.
+The byte layout is fixed in the module docs of `crates/syncbase-core/src/index/mod.rs`.
+
+The first entry of each list stores the list's posting count in the file. Summed over files this is the document frequency. Because the count precedes the postings, a writer buffers the encoded frames of one list (about 1 to 4 bytes per posting) before laying it out into blocks.
 
 The Roaring-style `DocSet` already in `crates/syncbase-core/src/query/docset.rs`, unused by the executor today, becomes the in-memory set type for filters, authorization and the delete set. It is widened to 64-bit ids by keying containers on the high bits.
 
 Bitpacking is implemented in the crate as scalar code. The bundle runs as WASM, where the AVX paths turbopuffer relies on are not available.
 
-Expected size is 3 to 5 bytes per full-text posting and 1 to 2 for filter postings (estimates, to be measured in Phase 0), against about 50 bytes before compression today.
+Measured sizes (`cargo run --release -p syncbase-core --example index_bytes_per_posting`, whole files including keys, frame tables and footer), against about 50 bytes before compression today:
+
+| Corpus | Postings | Bytes per posting |
+| --- | --- | --- |
+| Full text, 20k documents of 20 to 200 tokens, Zipf `s = 1.07` over 100k words | 1.54M | 3.43 (2.05 in the 1.2k lists of 128+ postings, 5.65 in the 87k shorter lists, where the key dominates) |
+| Equality, 50 values, 1M documents | 1M | 1.12 |
+| Equality, 10k log-skewed values | 1M | 1.75 |
+| `__sg`, 1,000 groups | 1M | 1.69 |
+| `__sg` public list holding every document | 1M | 0.001 |
+| `__del`, 5% of 1M ids, half in runs | 16k | 0.55 |
+| `__ord:<field>` with a unique value per document | 1M | 10.9 (one key per posting) |
+| `__doc` with 36-byte UUID row ids | 200k | 37.2 |
+
+The footer costs 80 to 125 bytes per block in these corpora (it stores two full keys), so about 60 KB for a 16 MB file of 500 blocks rather than the 30 KB first estimated.
 
 ### 6.3 Levels
 
@@ -151,7 +166,7 @@ interface ManifestV3 extends Omit<ManifestV2, "formatVersion"> {
     l0: IndexFileMeta[];
     /** Key of the immutable `manifests/<id>.json` listing every L1+ index file. */
     levels: string | null;
-    /** Next unallocated document id, per model. */
+    /** Next unallocated document id, per model. A JSON number, exact below 2^53; the index format itself holds 64-bit ids. */
     nextDocId: Record<string, number>;
     /** Exact counts over live documents, per model and full-text field. */
     stats: Record<string, Record<string, { docs: number; tokens: number }>>;
@@ -163,8 +178,9 @@ interface IndexFileMeta {
   level: number;
   minKey: PostingKey;
   maxKey: PostingKey;
-  minDocId: number;
-  maxDocId: number;
+  /** Over all lists except `__del`; null when the file holds only delete lists. */
+  minDocId: number | null;
+  maxDocId: number | null;
   byteSize: number;
   /** Analyzer id per full-text field this file was built with. */
   analyzers: Record<string, string>;
@@ -193,9 +209,11 @@ The owner then uploads the L0 row segment, the delta pack and the L0 index file,
 
 Index compaction is triggered and fenced like row compaction and runs independently of it. It streams: inputs are read block by block, and output is cut at 16 MB.
 
-- Lists for the same key are concatenated, lower level first.
+- Lists for the same key are concatenated, oldest input first (deepest level, then older L0 files). The merge checks that this order is ascending in `docId` and fails otherwise.
 - Postings whose `docId` is in the delete set are dropped, with their `__doc` entries.
-- A frame with no deleted id is copied without decoding.
+- `__del` lists are the exception: they name ids of older files, so they are not ascending across files. They are merged as a sorted union and kept whole, since a merge of some files cannot prove that no other file still holds a posting for a deleted id.
+- A frame with no deleted id is copied without decoding. A partial frame that fits next to postings already pending is re-encoded together with them, so short frames from many small files coalesce.
+- Output files are cut after the list that brings them to 16 MB. A list is never split, so a single list larger than that makes a larger file.
 
 ### 8.3 Reindex
 
@@ -329,3 +347,6 @@ Invariants every suite asserts:
 4. **Sizes.** Frame (128), block (32 KB), L1 target and fan-in are starting points taken from turbopuffer and RFC 0002. Phase 0 and Phase 5 measurements decide them.
 5. **Large partial loads.** A partial load now resolves ids through `__doc` before reading rows, adding block reads that grow with the result. Data-block reads should still dominate; to be measured.
 6. **Bootstrap of client indexes.** A client rebuilds its index from the rows it receives. Should a client that may see a whole partition import the server's index files instead?
+7. **Very long lists.** A list is never split across files and its posting count precedes its postings, so a merge buffers one list's encoded frames (1 to 2 MB per million postings) and a list larger than 16 MB makes an oversized file. Acceptable up to tens of millions of postings per key; beyond that the count would have to move to the footer so lists can be cut.
+8. **Frame fill after many merges.** Frames are copied without decoding, so partial frames from small L0 files survive unless they fit next to pending postings. Long-term fill, and so bytes per posting and bound tightness at L1+, is unmeasured.
+9. **Ordered and document tables are the expensive lists.** A unique-valued `__ord:` index costs about 11 bytes per posting and `__doc` about 37 bytes per document with UUID ids (section 6.2). Both are candidates for a denser encoding (front-coded keys with one implicit posting, fixed-width ids) once Phase 2 shows how they are read.
