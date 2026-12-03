@@ -755,6 +755,7 @@ syncbase serve --schema src/models.ts --jwt-secret "$SYNCBASE_JWT_SECRET" \
 | `--cluster-peers <urls>` | `SYNCBASE_CLUSTER_PEERS` | Comma-separated addresses of other replicas, when known up front. Replicas also find each other through the node leases. |
 | `--node-name <name>` | `SYNCBASE_NODE_NAME` | Prefix of the node id. |
 | `--idle-evict-ms`, `--gc-interval-ms` | — | `0` turns either off. |
+| `--checkpoint-lifetime-ms <n>` | — | How long the objects a compaction replaced stay for running reads (default 15 minutes; `0`: deleted at once). See [Garbage collection](#garbage-collection-and-tombstones). |
 | `--key-prefix-mode plain\|hashed` | — | `hashed` spreads workspaces over hash-prefixed keys. |
 
 Flags win over environment variables. One of `--jwt-secret` and `--dev-auth` is required, and they exclude each other. `syncbase serve --help` prints the full list.
@@ -815,6 +816,7 @@ process.once("SIGTERM", async () => {
 | `speculativeRelay` | `false` | Relay before durability, with `durableSeq`. |
 | `autoCompaction` | `true` | Leveled compaction after flushes, in the owner's process; pass `LeveledCompactionOptions` to tune it. `false`: [compact elsewhere](#compaction-outside-the-owner). |
 | `tombstoneRetentionMs` | 30 days | How long delete markers stay in segments. `null`: forever. |
+| `checkpointLifetimeMs` | 15 min | How long the objects a compaction replaced stay readable. `0`: deleted at once. |
 | `blockCache` | `DiskSegmentBlockCache` in `<dataDir>/block-cache` | Cache of immutable segment blocks and footers for foreground reads; compaction and garbage collection add nothing to it. `null`: none. |
 | `gcIntervalMs`, `gcGraceMs` | 60 s, 10 min | Background garbage collection. |
 | `leaseRenewIntervalMs`, `leaseTtlMs`, `idleEvictMs`, `remoteCacheTtlMs`, `peerRefreshMs` | 5 s, 15 s, 60 s, 10 s, 1 s | Ownership and routing timers. |
@@ -867,11 +869,14 @@ The probe sends sequential requests. That concurrent conditional writes have exa
 
 Every replica runs `runGc` every `gcIntervalMs` (default 60 s; `0` turns it off, `server.runGc()` runs it now). It deletes only objects older than `gcGraceMs` (default 10 minutes), longer than any flush, compaction or takeover may take between uploading an object and naming it in the manifest:
 
-- unreferenced `segments/`, `index/` and `manifests/` objects of the workspaces the replica owns. A fenced replica deletes nothing, and the outputs of a compactor running elsewhere are left to that compactor;
+- expired compaction checkpoints of the workspaces the replica owns, with the segments, index files and levels objects they kept (these go as soon as the checkpoint expired, whatever their age);
+- unreferenced `segments/`, `index/` and `manifests/` objects of those workspaces. A fenced replica deletes nothing, and the outputs of a compactor running elsewhere are left to that compactor;
 - `walMode: "epoch"`: WAL files of epochs below the manifest epoch, and the lease records of crashed nodes;
 - `walMode: "follower"`: the bundle log and lease of a dead node, once its log is sealed and every workspace in it has consolidated past its frames.
 
 Seals are never deleted, so a replica that wakes up after any pause is still fenced. `packs/` is never touched.
+
+A compaction does not delete the objects it replaces. Its manifest swap adds a checkpoint that keeps them for `checkpointLifetimeMs` (default 15 minutes), so a query or bootstrap that loaded `manifest.json` before the compaction still finds every object it names. The next compaction or `runGc` removes an expired checkpoint and deletes what it kept. Set the lifetime above your longest read plus the clock skew between hosts; `0` deletes at once, and a read that misses an object starts over on the new manifest. Outside the cluster server (Durable Objects), a `WorkspaceSequencer` does the same at every compaction, and `sequencer.reclaimCheckpoints()` does it on demand. `createCheckpoint(store, prefix, { name })`, `readCheckpoint` and `releaseCheckpoint` (`@syncbase/runtime`) pin a whole manifest until you release it.
 
 Deleted rows leave a tombstone in segments. Compaction drops a tombstone once it is older than `tombstoneRetentionMs` (default 30 days) and the merge writes into the bottom level for its key range, so a delete can never be undone by an older segment. Delta packs keep every delete event, so catch-up is unaffected.
 

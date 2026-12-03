@@ -41,12 +41,19 @@ import {
   eventClientIds,
 } from "./host-adapters.ts";
 import {
+  CompactionCheckpoint,
+  hasExpiredCheckpoints,
+  reclaimExpiredCheckpoints,
+  withCheckpoints,
+} from "./checkpoints.ts";
+import {
   DEFAULT_L0_FAN_IN,
   type LeveledCompactionOptions,
   type LeveledCompactionResult,
   sweepOrphans,
 } from "./leveled-compaction.ts";
 import {
+  DEFAULT_CHECKPOINT_LIFETIME_MS,
   DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT,
   DEFAULT_TOMBSTONE_RETENTION_MS,
   type ManifestV2,
@@ -54,8 +61,10 @@ import {
   ObjectManifestStore,
   capSyncGroups,
   emptyManifestV2,
+  levelsManifestKeys,
   recordSeqCheckpoint,
   resolveAllSegments,
+  segmentObjectKey,
   sortLevelSegments,
   toManifestV2,
   uniqueObjectId,
@@ -198,6 +207,16 @@ export interface WorkspaceSequencerOptions {
    * kept for longer than this can keep a row deleted in the meantime.
    */
   tombstoneRetentionMs?: number | null;
+  /**
+   * How long the objects a compaction replaced (segments, index files, levels
+   * objects) stay in the store (default 15 minutes), so a reader that loaded
+   * `manifest.json` before the compaction still finds them. The compaction
+   * pins them with a checkpoint in the manifest; once it expired, the next
+   * compaction or `sweepOrphans` removes it and deletes them. `0` deletes
+   * them right after the swap: a concurrent read then starts over on the new
+   * manifest. Must exceed the longest read plus the clock skew between hosts.
+   */
+  checkpointLifetimeMs?: number;
   /** Cap of a segment's `syncGroups` list (default 64); above it the list is omitted. */
   maxSyncGroupsPerSegment?: number;
   /** Segment codec (default: the WASM codec of `wasm`). Must be a WASM codec: the server writes the search index. */
@@ -319,6 +338,7 @@ export class WorkspaceSequencer {
   private _indexFingerprint: string | null = null;
   private _lastIndexCompaction: IndexCompactionResult[] = [];
   private readonly _tombstoneRetentionMs: number | null;
+  private readonly _checkpointLifetimeMs: number;
   private readonly _maxSyncGroupsPerSegment: number;
   /** Root last read from or written to `manifest.json`, and its etag (`null`: not created yet). */
   private _root: ManifestV2 | null = null;
@@ -447,6 +467,7 @@ export class WorkspaceSequencer {
       options.maxSyncGroupsPerSegment ?? DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT;
     this._tombstoneRetentionMs =
       options.tombstoneRetentionMs === undefined ? DEFAULT_TOMBSTONE_RETENTION_MS : options.tombstoneRetentionMs;
+    this._checkpointLifetimeMs = Math.max(0, options.checkpointLifetimeMs ?? DEFAULT_CHECKPOINT_LIFETIME_MS);
     this._commands = [...(options.commands ?? [])];
     const codecWasm = (options.segmentCodec as { searchIndex?: unknown } | undefined)?.searchIndex as
       | SyncbaseServerWasmModule
@@ -958,6 +979,7 @@ export class WorkspaceSequencer {
         schemaVersion: this.schemaVersion,
         migrations: this.migrations,
         crdtCompactors: this._crdtCompactors,
+        checkpointLifetimeMs: this._checkpointLifetimeMs,
         compaction: {
           maxSyncGroupsPerSegment: this._maxSyncGroupsPerSegment,
           tombstoneRetentionMs: this._tombstoneRetentionMs,
@@ -988,6 +1010,8 @@ export class WorkspaceSequencer {
     compactor: WorkspaceCompactor,
     options?: LeveledCompactionOptions & { force?: boolean },
   ): Promise<LeveledCompactionResult[]> {
+    // The compactor's steps do this too, but on a manifest this sequencer then has not read.
+    await this.reclaimCheckpoints();
     const claimed = compactor.compactorEpoch;
     const results = await compactor.compactLeveled(options);
     // The claim swapped the manifest too: without a reload the next consolidation's swap conflicts once.
@@ -1019,6 +1043,7 @@ export class WorkspaceSequencer {
    */
   async compactIndex(options?: IndexCompactionStepOptions): Promise<IndexCompactionResult[]> {
     await this.ensureInitialized();
+    await this.reclaimCheckpoints();
     return this.runIndexCompaction(this.embeddedCompactor(true), options?.force === true, options);
   }
 
@@ -1050,37 +1075,67 @@ export class WorkspaceSequencer {
 
   /**
    * `sweepOrphans` for this workspace, once no flush or compaction of this
-   * sequencer is in flight: deletes the unreferenced `segments/`, `index/`
-   * and `manifests/` objects older than `graceMs` (default 10 minutes),
-   * including what crashed steps of this sequencer's own compactor left
-   * behind. A fenced multi-node owner deletes nothing.
+   * sequencer is in flight: removes the expired checkpoints with the objects
+   * they kept, and deletes the unreferenced `segments/`, `index/` and
+   * `manifests/` objects older than `graceMs` (default 10 minutes), including
+   * what crashed steps of this sequencer's own compactor left behind. A
+   * fenced multi-node owner deletes nothing.
    */
-  async sweepOrphans(options?: { graceMs?: number; nowMs?: number }): Promise<{ deleted: string[]; kept: number }> {
+  async sweepOrphans(
+    options?: { graceMs?: number; nowMs?: number },
+  ): Promise<{ deleted: string[]; kept: number; expiredCheckpoints: string[] }> {
     await this.ensureInitialized();
     await this.waitForBackgroundWork();
     const sweep = { ...options, ...(this._extWal ? { ownerEpoch: this._ownerEpoch } : {}) };
     // The compactor queues the sweep behind its steps.
-    return this._compactor && !this._compactor.fenced
+    const swept = await (this._compactor && !this._compactor.fenced
       ? this._compactor.sweepOrphans(sweep)
-      : sweepOrphans(this._objectStore, this.r2Prefix(), { ...sweep, levelsCache: this._levelsCache });
+      : sweepOrphans(this._objectStore, this.r2Prefix(), { ...sweep, levelsCache: this._levelsCache }));
+    // Removing a checkpoint swapped the manifest: read it before the next swap of this sequencer.
+    if (swept.expiredCheckpoints.length > 0) await this.refreshManifest();
+    return swept;
   }
 
+  /**
+   * Remove the expired checkpoints from the root and delete the objects they
+   * kept (what compactions replaced a checkpoint lifetime ago). Every
+   * compaction and every consolidation does this, whoever compacts the
+   * workspace; a host without a garbage collector (`sweepOrphans`) can call
+   * it from a timer so a workspace that went idle right after a compaction
+   * sheds them too. A fenced multi-node owner removes nothing.
+   */
+  async reclaimCheckpoints(): Promise<void> {
+    await this.ensureInitialized();
+    if (!hasExpiredCheckpoints(this._root)) return;
+    await this.withManifestLock(() =>
+      reclaimExpiredCheckpoints(this._objectStore, this.r2Prefix(), {
+        cache: this._levelsCache,
+        indexLevelsCache: this._indexLevelsCache,
+        ...(this._extWal ? { ownerEpoch: this._ownerEpoch } : {}),
+      }),
+    );
+    await this.refreshManifest();
+  }
+
+  /** After a consolidation: compaction when `autoCompaction` has a step due, else only what expired. */
   private maybeAutoCompact(): Promise<unknown> | null {
     const auto = this._autoCompaction;
-    if (!auto || !this._root || this._compaction) return this._compaction;
-    // Another compactor claimed the workspace: compaction is its job now.
-    if (this._compactor?.fenced) return null;
+    if (!this._root || this._compaction) return this._compaction;
     // Not while waking: `compactLeveled` waits for initialization, and a
     // takeover's consolidation runs inside it (awaited in inline mode, a
     // deadlock). The next consolidation starts it.
     if (this._init.status !== "ready") return null;
     const wasm = this.searchIndex;
-    const indexDue =
-      wasm !== undefined &&
-      (wasm.indexJobDue(JSON.stringify(this._root.index), indexCompactionOptionsJson(this._indexCompaction)) ||
-        indexNeedsReindex(this._root.index, this.indexFingerprint(wasm), this._manifest.segments.length > 0));
-    if (this._root.l0.length < Math.max(1, auto.l0FanIn ?? DEFAULT_L0_FAN_IN) && !indexDue) return null;
-    const run = this.runCompaction(this.embeddedCompactor(false))
+    const due =
+      auto !== null &&
+      // Another compactor claimed the workspace: compaction is its job now.
+      !this._compactor?.fenced &&
+      (this._root.l0.length >= Math.max(1, auto.l0FanIn ?? DEFAULT_L0_FAN_IN) ||
+        (wasm !== undefined &&
+          (wasm.indexJobDue(JSON.stringify(this._root.index), indexCompactionOptionsJson(this._indexCompaction)) ||
+            indexNeedsReindex(this._root.index, this.indexFingerprint(wasm), this._manifest.segments.length > 0))));
+    if (!due && !hasExpiredCheckpoints(this._root)) return null;
+    const run = (due ? this.runCompaction(this.embeddedCompactor(false)) : this.reclaimCheckpoints())
       .catch((err: unknown) => {
         this._onMetric?.({
           type: "reject",
@@ -1971,6 +2026,8 @@ export class WorkspaceSequencer {
 
   /**
    * Atomically swap compacted segments in the manifest (called by the out-of-band Compactor).
+   * The removed segments and the levels objects the swap replaces are deleted
+   * here: after `checkpointLifetimeMs`, or at once when it is 0.
    */
   async commitCompaction(params: {
     expectedGeneration: number;
@@ -1985,12 +2042,18 @@ export class WorkspaceSequencer {
         `Manifest conflict: expected gen ${params.expectedGeneration}, got ${this._manifest.generation}`,
       );
     }
+    await this.reclaimCheckpoints();
     const removeSet = new Set(params.removeIds);
+    const addedIds = new Set(params.addSegments.map((s) => s.id));
     const store = this._objectStore;
     const prefix = this.r2Prefix();
-    const before = this._root?.levels ?? null;
+    // What the swap replaces stays behind a checkpoint (see `checkpoints.ts`);
+    // one per attempt, as a rebase changes what is replaced.
+    let pin = null as CompactionCheckpoint | null;
     await this.withManifestLock(() =>
       this.swapRoot(async (current) => {
+        // The checkpoint object of an attempt that lost the swap goes.
+        await pin?.aborted(current.checkpoints);
         const resolved = await resolveAllSegments(store, prefix, current, { cache: this._levelsCache });
         const levelSegments = [
           ...resolved.levels.filter((s) => !removeSet.has(s.id)),
@@ -1999,29 +2062,33 @@ export class WorkspaceSequencer {
         const byLevel = new Map<number, SegmentMeta[]>();
         for (const seg of levelSegments) byLevel.set(seg.level, [...(byLevel.get(seg.level) ?? []), seg]);
         const flat = Array.from(byLevel.values()).flatMap((segs) => sortLevelSegments(segs));
-        return {
-          ...current,
-          l0: [
-            ...current.l0.filter((s) => !removeSet.has(s.id)),
-            ...params.addSegments.filter((s) => s.level < 1),
+        pin = new CompactionCheckpoint(
+          store,
+          prefix,
+          [
+            ...resolved.all
+              .filter((s) => removeSet.has(s.id) && !addedIds.has(s.id))
+              .map((s) => segmentObjectKey(prefix, s.id)),
+            ...levelsManifestKeys(current.levels),
           ],
-          levels: flat.length > 0 ? await writeLevelsManifest(store, prefix, flat) : null,
-          tombstoneWatermark: Math.max(current.tombstoneWatermark, params.tombstoneWatermark ?? 0),
-          schemaVersion: Math.max(current.schemaVersion, params.schemaVersion ?? 1),
-        };
+          { lifetimeMs: this._checkpointLifetimeMs },
+        );
+        return withCheckpoints(
+          {
+            ...current,
+            l0: [
+              ...current.l0.filter((s) => !removeSet.has(s.id)),
+              ...params.addSegments.filter((s) => s.level < 1),
+            ],
+            levels: flat.length > 0 ? await writeLevelsManifest(store, prefix, flat) : null,
+            tombstoneWatermark: Math.max(current.tombstoneWatermark, params.tombstoneWatermark ?? 0),
+            schemaVersion: Math.max(current.schemaVersion, params.schemaVersion ?? 1),
+          },
+          await pin.apply(current.checkpoints),
+        );
       }),
     );
-    const after = new Set(
-      this._root?.levels
-        ? typeof this._root.levels === "string"
-          ? [this._root.levels]
-          : Object.values(this._root.levels)
-        : [],
-    );
-    const stale = (before ? (typeof before === "string" ? [before] : Object.values(before)) : []).filter(
-      (k) => !after.has(k),
-    );
-    if (stale.length > 0) await store.delete(stale);
+    await pin?.committed();
     if (params.schemaVersion !== undefined) {
       this._manifest.schemaVersion = Math.max(this._manifest.schemaVersion ?? 1, params.schemaVersion);
     }

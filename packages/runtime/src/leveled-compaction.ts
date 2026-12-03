@@ -10,10 +10,13 @@
  *   level `L + 1`.
  *
  * A compaction uploads its output segments and a new immutable
- * `manifests/<id>.json`, CAS-swaps `manifest.json`, and only then deletes what
- * it replaced. It never blocks consolidation: when a consolidation (also one
- * of a new owner, which raises `manifest.epoch`) added `l0` segments in the
- * meantime, the swap is rebased onto the newer manifest.
+ * `manifests/<id>.json` and CAS-swaps `manifest.json`. The same swap adds a
+ * checkpoint that pins what it replaced for `checkpointLifetimeMs`
+ * (`checkpoints.ts`), so a reader of the previous manifest still finds every
+ * object; the next step or `sweepOrphans` deletes them once it expired. It
+ * never blocks consolidation: when a consolidation (also one of a new owner,
+ * which raises `manifest.epoch`) added `l0` segments in the meantime, the
+ * swap is rebased onto the newer manifest.
  *
  * Fencing: a step runs under one `manifest.compactorEpoch` (the one its
  * compactor claimed, see `WorkspaceCompactor`) and its swap only lands over a
@@ -43,6 +46,14 @@ import {
   toMigrationRegistry,
 } from "@syncbase/client";
 import type { R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
+import {
+  CheckpointMissingError,
+  CompactionCheckpoint,
+  checkpointPinnedKeys,
+  hasExpiredCheckpoints,
+  reclaimExpiredCheckpoints,
+  withCheckpoints,
+} from "./checkpoints.ts";
 import { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
 import {
   CompactorFencedError,
@@ -53,11 +64,13 @@ import {
   ObjectManifestStore,
   DEFAULT_TOMBSTONE_RETENTION_MS,
   capSyncGroups,
+  checkpointObjectKey,
   cmpRowKeys,
   compactorEpochOfKey,
   compactorObjectId,
   levelsManifestKeys,
   manifestObjectKey,
+  manifestObjectKeys,
   parseManifestV2,
   pruneSeqCheckpoints,
   resolveAllSegments,
@@ -71,13 +84,7 @@ import {
 import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
 import { approxBytes } from "./pack.ts";
 import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds, segmentFooterLoc } from "./row-source.ts";
-import {
-  type IndexLevelsCache,
-  IndexLevelsMissingError,
-  indexFilesOf,
-  indexObjectKey,
-  resolveIndexLevels,
-} from "./search-index.ts";
+import { type IndexLevelsCache, IndexLevelsMissingError } from "./search-index.ts";
 import {
   SegmentObjectMissingError,
   cmpRowKeysBytewise,
@@ -116,7 +123,13 @@ export interface LeveledCompactionOptions {
    * leaves the watermark to `tombstoneWatermark` alone.
    */
   tombstoneRetentionMs?: number | null;
-  /** Clock for `tombstoneRetentionMs` (default `Date.now()`). */
+  /**
+   * How long the segments and levels objects a step replaced stay in the
+   * store, pinned by a checkpoint in the manifest (default 15 minutes). `0`
+   * deletes them right after the swap.
+   */
+  checkpointLifetimeMs?: number;
+  /** Clock for `tombstoneRetentionMs` and `checkpointLifetimeMs` (default `Date.now()`). */
   nowMs?: number;
   /**
    * Largest byte span one range GET of an input segment covers (default
@@ -181,8 +194,10 @@ export interface LeveledCompactionResult {
   swapAttempts: number;
   /** Tombstones dropped because the merge wrote into the bottom level for their key. */
   prunedTombstones: number;
-  /** Object keys deleted after the swap. */
+  /** Object keys the step deleted after its swap (the ones it replaced when `checkpointLifetimeMs` is 0). */
   deletedKeys: string[];
+  /** Object keys the step replaced that a checkpoint keeps until it expires. */
+  pinnedKeys: string[];
 }
 
 /** A row with the largest document id stored with its versions (RFC 0003: merges keep it). */
@@ -500,12 +515,13 @@ export async function compactLeveledOnce(
   const manifestStore = new ObjectManifestStore(store, prefix);
   const cacheOpt = params.levelsCache ? { cache: params.levelsCache } : {};
 
-  const loaded = await manifestStore.load();
+  const loaded = await loadStepBase(manifestStore, {
+    ...(params.compactorEpoch !== undefined ? { compactorEpoch: params.compactorEpoch } : {}),
+    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    ...cacheOpt,
+  });
   if (!loaded) return null;
   const base = loaded.manifest;
-  if (params.compactorEpoch !== undefined && base.compactorEpoch !== params.compactorEpoch) {
-    throw new CompactorFencedError(params.compactorEpoch, base.compactorEpoch);
-  }
   const compactorEpoch = base.compactorEpoch;
   const resolved = await resolveAllSegments(store, prefix, base, cacheOpt);
 
@@ -866,6 +882,18 @@ export async function compactLeveledOnce(
     segments.every((s) => (s.schemaVersion ?? 1) >= targetVersion),
   );
 
+  // What the swap leaves without a reference: pinned by a checkpoint it adds.
+  const keptManifestKeys = new Set(levelsManifestKeys(nextLevels));
+  const replacedKeys = [
+    ...inputs.map((s) => segmentObjectKey(prefix, s.id)),
+    ...levelsManifestKeys(base.levels).filter((k) => !keptManifestKeys.has(k)),
+  ];
+  const pin = new CompactionCheckpoint(store, prefix, replacedKeys, {
+    ...(options.checkpointLifetimeMs !== undefined ? { lifetimeMs: options.checkpointLifetimeMs } : {}),
+    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    ...(params.compactorEpoch !== undefined ? { compactorEpoch: params.compactorEpoch } : {}),
+  });
+
   // Swap, rebasing onto a manifest that only gained `l0` segments in the
   // meantime (from the owner, or from a new owner that took over).
   const maxAttempts = Math.max(1, params.maxSwapAttempts ?? 8);
@@ -881,19 +909,30 @@ export async function compactLeveledOnce(
     const tombstoneWatermark = Math.max(current.tombstoneWatermark, watermark);
     const { seqCheckpoints: _dropped, ...rest } = toManifestV2(current);
     const seqCheckpoints = pruneSeqCheckpoints(current.seqCheckpoints, tombstoneWatermark);
-    const next: ManifestV2 = {
-      ...rest,
-      l0,
-      levels: nextLevels,
-      tombstoneWatermark,
-      // A migration only raises the version once no segment is left behind it.
-      schemaVersion: job
-        ? Math.max(current.schemaVersion, outVersion)
-        : levelsAtTarget && l0.every((s) => (s.schemaVersion ?? 1) >= targetVersion)
-          ? Math.max(current.schemaVersion, targetVersion)
-          : current.schemaVersion,
-      ...(seqCheckpoints ? { seqCheckpoints } : {}),
-    };
+    let checkpoints: Awaited<ReturnType<CompactionCheckpoint["apply"]>>;
+    try {
+      checkpoints = await pin.apply(current.checkpoints);
+    } catch (err) {
+      await pin.aborted(current.checkpoints);
+      await discardStepOutputs(store, prefix, current, [...uploadedKeys, ...newManifestKeys], cacheOpt);
+      throw err;
+    }
+    const next: ManifestV2 = withCheckpoints(
+      {
+        ...rest,
+        l0,
+        levels: nextLevels,
+        tombstoneWatermark,
+        // A migration only raises the version once no segment is left behind it.
+        schemaVersion: job
+          ? Math.max(current.schemaVersion, outVersion)
+          : levelsAtTarget && l0.every((s) => (s.schemaVersion ?? 1) >= targetVersion)
+            ? Math.max(current.schemaVersion, targetVersion)
+            : current.schemaVersion,
+        ...(seqCheckpoints ? { seqCheckpoints } : {}),
+      },
+      checkpoints,
+    );
     const res = await manifestStore.swap(etag, next);
     if (res !== "conflict") {
       swapped = { manifest: next, etag: res.etag };
@@ -904,9 +943,13 @@ export async function compactLeveledOnce(
     current = latest.manifest;
     etag = latest.etag;
     // "conflict" also answers a swap that was applied and then retried by the
-    // store: the manifest naming this step's levels objects is that swap.
+    // store: the manifest naming this step's levels objects, or listing its
+    // checkpoint, is that swap.
     const namedLevels = new Set(levelsManifestKeys(current.levels));
-    if (newManifestKeys.length > 0 && newManifestKeys.every((key) => namedLevels.has(key))) {
+    if (
+      (newManifestKeys.length > 0 && newManifestKeys.every((key) => namedLevels.has(key))) ||
+      pin.appliedIn(current.checkpoints)
+    ) {
       swapped = { manifest: toManifestV2(current), etag };
       break;
     }
@@ -924,6 +967,8 @@ export async function compactLeveledOnce(
 
   const sourceLevel = job ? job.sourceLevel : 0;
   if (!swapped) {
+    // Neither the outputs nor the checkpoint object go when `current` names them after all.
+    await pin.aborted(current.checkpoints);
     await discardStepOutputs(store, prefix, current, [...uploadedKeys, ...newManifestKeys], cacheOpt);
     if (fenced && params.compactorEpoch !== undefined) {
       throw new CompactorFencedError(params.compactorEpoch, current.compactorEpoch);
@@ -940,16 +985,13 @@ export async function compactLeveledOnce(
       swapAttempts: attempts,
       prunedTombstones: 0,
       deletedKeys: [],
+      pinnedKeys: [],
     };
   }
 
-  // Only now is it safe to delete what the new manifest no longer references.
-  const keptManifestKeys = new Set(levelsManifestKeys(nextLevels));
-  const deletedKeys = [
-    ...inputs.map((s) => segmentObjectKey(prefix, s.id)),
-    ...levelsManifestKeys(base.levels).filter((k) => !keptManifestKeys.has(k)),
-  ];
-  if (deletedKeys.length > 0) await store.delete(deletedKeys);
+  // The new manifest no longer names the inputs; its checkpoint keeps them
+  // for the readers of the previous one (deleted here only with lifetime 0).
+  const { deleted: deletedKeys, pinned: pinnedKeys } = await pin.committed();
 
   return {
     status: "compacted",
@@ -963,6 +1005,7 @@ export async function compactLeveledOnce(
     swapAttempts: attempts,
     prunedTombstones,
     deletedKeys,
+    pinnedKeys,
   };
 }
 
@@ -992,29 +1035,42 @@ export async function compactLeveled(
 // Orphan sweeper
 // -----------------------------------------------------------------------------
 
-/** Every `segments/`, `index/` and `manifests/` object key `manifest` names. */
-export async function manifestObjectKeys(
-  store: ObjectStoreLike,
-  prefix: string,
-  manifest: ManifestV2,
-  options: { cache?: LevelsManifestCache; indexLevelsCache?: IndexLevelsCache } = {},
-): Promise<Set<string>> {
-  const segments = await resolveAllSegments(store, prefix, manifest, options.cache ? { cache: options.cache } : {});
-  const indexLevels = await resolveIndexLevels(store, manifest.index, options.indexLevelsCache);
-  return new Set([
-    ...segments.all.map((s) => segmentObjectKey(prefix, s.id)),
-    ...levelsManifestKeys(manifest.levels),
-    ...indexFilesOf(manifest.index, indexLevels).map((f) => indexObjectKey(prefix, f.id)),
-    ...(manifest.index.levels ? [manifest.index.levels] : []),
-  ]);
+/**
+ * The manifest a compaction step starts from. Throws `CompactorFencedError`
+ * when `compactorEpoch` is given and the manifest names another one. Before
+ * that, the checkpoints that expired leave the manifest and what they kept
+ * is deleted (`reclaimExpiredCheckpoints`), so a workspace that is compacted
+ * needs no sweeper for it; a fenced compactor removes none. `null`: there is
+ * no manifest.
+ */
+export async function loadStepBase(
+  manifestStore: ObjectManifestStore,
+  options: { compactorEpoch?: number; nowMs?: number; cache?: LevelsManifestCache; indexLevelsCache?: IndexLevelsCache } = {},
+): Promise<{ manifest: ManifestV2; etag: string } | null> {
+  const fence = (manifest: ManifestV2) => {
+    if (options.compactorEpoch !== undefined && manifest.compactorEpoch !== options.compactorEpoch) {
+      throw new CompactorFencedError(options.compactorEpoch, manifest.compactorEpoch);
+    }
+  };
+  let loaded = await manifestStore.load();
+  if (!loaded) return null;
+  fence(loaded.manifest);
+  if (hasExpiredCheckpoints(loaded.manifest, options.nowMs ?? Date.now())) {
+    await reclaimExpiredCheckpoints(manifestStore.store, manifestStore.prefix, options);
+    loaded = await manifestStore.load();
+    if (!loaded) return null;
+    fence(loaded.manifest);
+  }
+  return loaded;
 }
 
 /**
  * Delete what a compaction step uploaded (`keys`) once its swap did not land
  * on `latest`, the manifest it lost to. Keys `latest` names are kept: a swap
  * the store reported as lost may have been applied (and built upon) after
- * all. When `latest` cannot be resolved nothing is deleted and the orphan
- * sweeper takes over.
+ * all. So are keys one of its checkpoints pins: outputs that were named and
+ * replaced again since. When `latest` cannot be resolved nothing is deleted
+ * and the orphan sweeper takes over.
  */
 export async function discardStepOutputs(
   store: ObjectStoreLike,
@@ -1026,6 +1082,7 @@ export async function discardStepOutputs(
   if (keys.length === 0) return;
   try {
     const named = await manifestObjectKeys(store, prefix, latest, options);
+    for (const key of await checkpointPinnedKeys(store, prefix, latest.checkpoints)) named.add(key);
     const unnamed = keys.filter((key) => !named.has(key));
     if (unnamed.length > 0) await store.delete(unnamed);
   } catch {
@@ -1050,27 +1107,34 @@ async function listAll(
 }
 
 /**
- * Delete objects under `segments/`, `index/` and `manifests/` that the
- * current manifest does not reference: outputs of a compaction or
- * consolidation that crashed before its swap (or of a fenced owner, whose
- * swap failed), and inputs a compaction did not get to delete.
+ * Garbage collection of one workspace prefix. First the checkpoints that
+ * expired leave `manifest.json` (one CAS swap, `reclaimExpiredCheckpoints`)
+ * and the objects only they kept are deleted. Then every object under
+ * `segments/`, `index/` and `manifests/` that neither the manifest nor one of
+ * its checkpoints references goes: outputs of a compaction or consolidation
+ * that crashed before its swap (or of a fenced owner, whose swap failed), and
+ * anything an interrupted delete left behind.
  *
  * An object uploaded just before its manifest swap is unreferenced for a
  * moment, so only objects older than `graceMs` (default 10 minutes) are
- * deleted; an object whose age the store does not report is kept unless
- * `graceMs` is 0. Never touches `packs/`, `manifest.json`, or 0-byte seal files.
+ * deleted in that second pass; an object whose age the store does not report
+ * is kept unless `graceMs` is 0. Never touches `packs/`, `manifest.json`, or
+ * 0-byte seal files.
  *
  * With `ownerEpoch` (the epoch of the owner running the sweep) nothing is
- * deleted once the manifest names a later epoch: a fenced owner must not
- * judge what the owner that replaced it is still about to reference.
+ * deleted and no checkpoint removed once the manifest names a later epoch: a
+ * fenced owner must not judge what the owner that replaced it is still about
+ * to reference.
  *
  * A compactor that claimed an epoch writes it into the ids of its outputs
- * (`compactorObjectId`), and a step of the manifest's compactor epoch may
- * take longer than any grace period. So its unreferenced outputs are only
- * deleted for a caller that passes that epoch as `compactorEpoch`: the
- * compactor itself, which knows no step of its own is in flight
- * (`WorkspaceCompactor.sweepOrphans`). Outputs of an earlier compactor epoch
- * can never be referenced again and go after the grace period, whoever sweeps.
+ * (`compactorObjectId`, also of its checkpoint objects), and a step of the
+ * manifest's compactor epoch may take longer than any grace period. So its
+ * unreferenced outputs are only deleted for a caller that passes that epoch
+ * as `compactorEpoch`: the compactor itself, which knows no step of its own
+ * is in flight (`WorkspaceCompactor.sweepOrphans`). Outputs of an earlier
+ * compactor epoch can never be referenced again and go after the grace
+ * period, whoever sweeps. A caller whose `compactorEpoch` the manifest no
+ * longer names (a fenced compactor) removes no checkpoint either.
  */
 export async function sweepOrphans(
   store: ObjectStoreLike,
@@ -1082,40 +1146,64 @@ export async function sweepOrphans(
     ownerEpoch?: number;
     compactorEpoch?: number;
   } = {},
-): Promise<{ deleted: string[]; kept: number }> {
+): Promise<{ deleted: string[]; kept: number; expiredCheckpoints: string[] }> {
   const graceMs = options.graceMs ?? 10 * 60 * 1000;
   const now = options.nowMs ?? Date.now();
+  const cacheOpt = options.levelsCache ? { cache: options.levelsCache } : {};
+  const fenced = (manifest: ManifestV2) => options.ownerEpoch !== undefined && manifest.epoch > options.ownerEpoch;
+  // Who may remove checkpoints: not a fenced owner, and not a compactor the manifest no longer names.
+  const guards = {
+    ...(options.ownerEpoch !== undefined ? { ownerEpoch: options.ownerEpoch } : {}),
+    ...(options.compactorEpoch !== undefined ? { compactorEpoch: options.compactorEpoch } : {}),
+  };
+
+  const deleted: string[] = [];
+  const expiredCheckpoints: string[] = [];
+  const first = await store.get(manifestObjectKey(prefix));
+  if (first && first !== "not-modified") {
+    const manifest = parseManifestV2(await first.text());
+    if (hasExpiredCheckpoints(manifest, now)) {
+      const reclaimed = await reclaimExpiredCheckpoints(store, prefix, { nowMs: now, ...guards, ...cacheOpt });
+      expiredCheckpoints.push(...reclaimed.removed.map((cp) => cp.id));
+      deleted.push(...reclaimed.deleted);
+    }
+  }
+
   // List first: everything listed existed before the manifest read below.
   const listed = [
     ...(await listAll(store, `${prefix}/segments/`)),
     ...(await listAll(store, `${prefix}/index/`)),
     ...(await listAll(store, `${prefix}/manifests/`)),
   ];
-  if (listed.length === 0) return { deleted: [], kept: 0 };
+  if (listed.length === 0) return { deleted, kept: 0, expiredCheckpoints };
 
   let referenced: Set<string> | null = null;
   let manifestCompactorEpoch = 0;
   for (let attempt = 0; attempt < 2 && !referenced; attempt++) {
     const obj = await store.get(manifestObjectKey(prefix));
     // Without a manifest nothing is known to be unreferenced.
-    if (!obj || obj === "not-modified") return { deleted: [], kept: listed.length };
+    if (!obj || obj === "not-modified") return { deleted, kept: listed.length, expiredCheckpoints };
     const manifest = parseManifestV2(await obj.text());
-    if (options.ownerEpoch !== undefined && manifest.epoch > options.ownerEpoch) {
-      return { deleted: [], kept: listed.length };
-    }
+    if (fenced(manifest)) return { deleted, kept: listed.length, expiredCheckpoints };
     manifestCompactorEpoch = manifest.compactorEpoch;
     try {
-      referenced = await manifestObjectKeys(
-        store,
-        prefix,
-        manifest,
-        options.levelsCache ? { cache: options.levelsCache } : {},
-      );
+      referenced = new Set([
+        ...(await manifestObjectKeys(store, prefix, manifest, cacheOpt)),
+        // What a checkpoint pins, and the objects that say so.
+        ...(manifest.checkpoints ?? []).map((cp) => checkpointObjectKey(prefix, cp.id)),
+        ...(await checkpointPinnedKeys(store, prefix, manifest.checkpoints)),
+      ]);
     } catch (err) {
-      if (!(err instanceof LevelsManifestMissingError) && !(err instanceof IndexLevelsMissingError)) throw err;
+      if (
+        !(err instanceof LevelsManifestMissingError) &&
+        !(err instanceof IndexLevelsMissingError) &&
+        !(err instanceof CheckpointMissingError)
+      ) {
+        throw err;
+      }
     }
   }
-  if (!referenced) return { deleted: [], kept: listed.length };
+  if (!referenced) return { deleted, kept: listed.length, expiredCheckpoints };
 
   const orphans: string[] = [];
   for (const obj of listed) {
@@ -1133,5 +1221,5 @@ export async function sweepOrphans(
     orphans.push(obj.key);
   }
   if (orphans.length > 0) await store.delete(orphans);
-  return { deleted: orphans, kept: listed.length - orphans.length };
+  return { deleted: [...deleted, ...orphans], kept: listed.length - orphans.length, expiredCheckpoints };
 }

@@ -9,6 +9,7 @@ export * from "./commit-pipeline.ts";
 export * from "./row-source.ts";
 export * from "./crdt-row-compaction.ts";
 export * from "./manifest-v2.ts";
+export * from "./checkpoints.ts";
 export * from "./pack.ts";
 export * from "./leveled-compaction.ts";
 export * from "./search-index.ts";

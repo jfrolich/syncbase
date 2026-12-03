@@ -15,11 +15,13 @@ import { describe, expect, test } from "bun:test";
 import type { MutationOp, SchemaMigration } from "@syncbase/client";
 import {
   FaultInjectingObjectStore,
+  DEFAULT_CHECKPOINT_LIFETIME_MS,
   MemoryObjectStore,
   ObjectEpochWalStore,
   ObjectManifestStore,
   PartitionedWorkspaceSequencer,
   WorkspaceSequencer,
+  checkpointPinnedKeys,
   compactIndexOnce,
   indexFilesOf,
   indexObjectKey,
@@ -262,7 +264,10 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
             await seq.compactLeveled({ force: true });
           } else {
             action = "sweep";
-            await sweepOrphans(inner, prefix, { graceMs: 0 });
+            // Half the sweeps run after every checkpoint expired: what compactions replaced goes.
+            const late = r.next() < 0.5;
+            const swept = await sweepOrphans(inner, prefix, { graceMs: 0, ...(late ? { nowMs: Date.now() + DEFAULT_CHECKPOINT_LIFETIME_MS + 1 } : {}) });
+            if (swept.expiredCheckpoints.length > 0) coverage.set("checkpoint-expired", (coverage.get("checkpoint-expired") ?? 0) + 1);
           }
         } catch (err) {
           throw new Error(`seed ${seed} step ${step} during ${action} after ${log.slice(-4).join(", ")}: ${(err as Error)?.stack ?? String(err)}`);
@@ -280,6 +285,11 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
           } catch (err) {
             throw new Error(`${at}: ${(err as Error)?.message ?? String(err)}`);
           }
+          // Whatever a checkpoint pins is still in the store.
+          for (const key of await checkpointPinnedKeys(inner, prefix, checked.manifest.checkpoints)) {
+            expect(await inner.head(key), `${at}: pinned ${key}`).not.toBeNull();
+          }
+          if (checked.manifest.checkpoints?.length) coverage.set("checkpoint-pinned", (coverage.get("checkpoint-pinned") ?? 0) + 1);
           // Ids are never reused: nextDocId only grows.
           const next = checked.manifest.index.nextDocId.Issue ?? 0;
           expect(next, at).toBeGreaterThanOrEqual(lastNext);
@@ -288,13 +298,17 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
         }
       }
       // Finally: everything consolidated, one whole merge, an exact check, and
-      // the sweeper leaves exactly the named index files.
+      // once the checkpoints expired the sweeper leaves exactly the named index files.
       await seq.flushL0ToR2();
       await seq.compactLeveled({ force: true });
       const final = await checkRoot(wasm, inner, prefix, schema, schemaVersion);
       expect(final.report.exact).toBe(true);
       await sweepOrphans(inner, prefix, { graceMs: 0 });
+      expect((await unreferencedIndexObjects(inner, prefix)).length).toBeGreaterThan(0);
+      await sweepOrphans(inner, prefix, { graceMs: 0, nowMs: Date.now() + DEFAULT_CHECKPOINT_LIFETIME_MS + 1 });
       expect(await unreferencedIndexObjects(inner, prefix)).toEqual([]);
+      expect((await new ObjectManifestStore(inner, prefix).load())!.manifest.checkpoints).toBeUndefined();
+      expect(inner.keys().filter((k) => k.includes("/manifests/ckpt-"))).toEqual([]);
     });
   }
 
@@ -314,6 +328,8 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
       "index-reclaim",
       "index-force",
       "index-reindex",
+      "checkpoint-pinned",
+      "checkpoint-expired",
     ]) {
       expect(coverage.get(action) ?? 0, action).toBeGreaterThan(0);
     }

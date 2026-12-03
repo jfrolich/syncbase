@@ -255,6 +255,12 @@ export interface ClusterServerOptions {
   autoCompaction?: LeveledCompactionOptions | boolean;
   /** How long delete markers stay in segments before bottom-level compaction may drop them (default 30 days; `null`: forever). */
   tombstoneRetentionMs?: number | null;
+  /**
+   * How long the objects a compaction replaced stay readable (default 15
+   * minutes; `WorkspaceSequencerOptions.checkpointLifetimeMs`). `runGc`
+   * deletes them once their checkpoint expired.
+   */
+  checkpointLifetimeMs?: number;
   keyPrefixMode?: KeyPrefixMode;
   speculativeRelay?: boolean;
   flushThresholdEvents?: number;
@@ -306,7 +312,10 @@ export interface ClusterServerOptions {
 
 /** What one `runGc` pass deleted. */
 export interface ClusterGcResult {
-  /** Unreferenced `segments/` and `manifests/` objects of workspaces this replica owns. */
+  /**
+   * `segments/`, `index/` and `manifests/` objects of workspaces this replica owns that
+   * neither the manifest nor a checkpoint references any more.
+   */
   segmentsDeleted: string[];
   /** `walMode: "epoch"`: WAL objects of epochs below the manifest epoch, and files past a seal. */
   walOrphansDeleted: string[];
@@ -902,6 +911,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         blockCache,
         autoCompaction,
         ...(options.tombstoneRetentionMs !== undefined ? { tombstoneRetentionMs: options.tombstoneRetentionMs } : {}),
+        ...(options.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: options.checkpointLifetimeMs } : {}),
         segmentCodec: codec,
         commands: options.commands,
         beforeWrite: options.beforeWrite,
@@ -1225,8 +1235,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   let gcRunning: Promise<unknown> = Promise.resolve();
 
   /**
-   * Delete what nothing will read again: unreferenced segments and levels
-   * manifests of the workspaces this replica owns, their old epoch WAL files
+   * Delete what nothing will read again: expired checkpoints and the
+   * unreferenced segments, index files and levels manifests of the workspaces
+   * this replica owns, their old epoch WAL files
    * (`walMode: "epoch"`), the bundle logs of dead and gracefully stopped nodes
    * (`walMode: "follower"`), and the expired leases of dead nodes. Calls are serialized. The timer runs it every `gcIntervalMs`.
    */

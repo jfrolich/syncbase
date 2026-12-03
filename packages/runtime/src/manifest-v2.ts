@@ -14,7 +14,15 @@ import type { SegmentMeta, WorkspaceManifest } from "./bindings.ts";
 import type { ManifestStore } from "./host-adapters.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
 import { isDedupOnlySegment, segmentCanHoldKey } from "./row-source.ts";
-import { type ManifestIndex, emptyManifestIndex, parseManifestIndex } from "./search-index.ts";
+import {
+  type IndexLevelsCache,
+  type ManifestIndex,
+  emptyManifestIndex,
+  indexFilesOf,
+  indexObjectKey,
+  parseManifestIndex,
+  resolveIndexLevels,
+} from "./search-index.ts";
 
 /** `manifest.json` format version this build reads and writes. */
 export const MANIFEST_FORMAT_VERSION = 3;
@@ -56,6 +64,52 @@ export interface ManifestV2 {
    * compaction change it in the same swap as the rows they write.
    */
   index: ManifestIndex;
+  /**
+   * Objects this manifest no longer names (or, for a snapshot, the ones it
+   * named when the snapshot was taken) that must stay in the store while the
+   * checkpoint is listed here. A compaction adds one in the swap that drops
+   * its inputs; the garbage collector removes it once expired and only then
+   * deletes what it pinned. See `checkpoints.ts`.
+   */
+  checkpoints?: ManifestCheckpoint[];
+}
+
+/**
+ * One entry of `ManifestV2.checkpoints`. The pinned object keys are not in
+ * `manifest.json`: the immutable `manifests/ckpt-<id>.json` lists them.
+ */
+export interface ManifestCheckpoint {
+  id: string;
+  /** Wall clock of the writer that created it. */
+  createdAtMs: number;
+  /** Wall clock from which the checkpoint may be removed. Absent: it stays until released. */
+  expiresAtMs?: number;
+  /**
+   * `"snapshot"`: every object a manifest named, pinned by `createCheckpoint`.
+   * Absent: the objects compactions replaced.
+   */
+  kind?: "snapshot";
+  /** Snapshots only: a caller's name for it (not necessarily unique). */
+  name?: string;
+}
+
+/** How long a compaction keeps the objects it replaced readable (15 minutes). */
+export const DEFAULT_CHECKPOINT_LIFETIME_MS = 15 * 60 * 1000;
+
+function normalizeCheckpoints(raw: unknown): ManifestCheckpoint[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ManifestCheckpoint[] = [];
+  for (const cp of raw as Array<Partial<ManifestCheckpoint> | null>) {
+    if (!cp || typeof cp.id !== "string" || typeof cp.createdAtMs !== "number") continue;
+    out.push({
+      id: cp.id,
+      createdAtMs: cp.createdAtMs,
+      ...(typeof cp.expiresAtMs === "number" ? { expiresAtMs: cp.expiresAtMs } : {}),
+      ...(cp.kind === "snapshot" ? { kind: "snapshot" as const } : {}),
+      ...(typeof cp.name === "string" ? { name: cp.name } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /** "Everything `<= seq` was consolidated by `atMs`" (wall clock of the consolidating owner). */
@@ -278,6 +332,7 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
     ...(raw.partitionId ? { partitionId: raw.partitionId } : {}),
     ...(normalizeSeqCheckpoints(raw.seqCheckpoints) ? { seqCheckpoints: normalizeSeqCheckpoints(raw.seqCheckpoints) } : {}),
     index: parseManifestIndex(raw.index),
+    ...(normalizeCheckpoints(raw.checkpoints) ? { checkpoints: normalizeCheckpoints(raw.checkpoints) } : {}),
   };
 }
 
@@ -295,6 +350,7 @@ export function toManifestV2(manifest: ManifestV2): ManifestV2 {
     ...(manifest.partitionId ? { partitionId: manifest.partitionId } : {}),
     ...(manifest.seqCheckpoints?.length ? { seqCheckpoints: manifest.seqCheckpoints } : {}),
     index: manifest.index,
+    ...(manifest.checkpoints?.length ? { checkpoints: manifest.checkpoints } : {}),
   };
 }
 
@@ -316,6 +372,11 @@ export function levelsManifestObjectKey(prefix: string, id: string): string {
 
 export function segmentObjectKey(prefix: string, segmentId: string): string {
   return `${prefix}/segments/${segmentId}.sbseg`;
+}
+
+/** The immutable object listing what checkpoint `id` pins. */
+export function checkpointObjectKey(prefix: string, id: string): string {
+  return `${prefix}/manifests/ckpt-${id}.json`;
 }
 
 let uniqueCounter = 0;
@@ -482,6 +543,28 @@ export async function resolveAllSegments(
     flat.push(...sorted);
   }
   return { l0: [...manifest.l0], byLevel, levels: flat, all: [...manifest.l0, ...flat] };
+}
+
+/**
+ * Every `segments/`, `index/` and `manifests/` object key `manifest` names
+ * itself (not what its checkpoints keep, see `checkpoints.ts`). Throws
+ * `LevelsManifestMissingError` or `IndexLevelsMissingError` when a levels
+ * object is gone: the manifest is stale.
+ */
+export async function manifestObjectKeys(
+  store: ManifestReadStore,
+  prefix: string,
+  manifest: ManifestV2,
+  options: { cache?: LevelsManifestCache; indexLevelsCache?: IndexLevelsCache } = {},
+): Promise<Set<string>> {
+  const segments = await resolveAllSegments(store, prefix, manifest, options.cache ? { cache: options.cache } : {});
+  const indexLevels = await resolveIndexLevels(store, manifest.index, options.indexLevelsCache);
+  return new Set([
+    ...segments.all.map((s) => segmentObjectKey(prefix, s.id)),
+    ...levelsManifestKeys(manifest.levels),
+    ...indexFilesOf(manifest.index, indexLevels).map((f) => indexObjectKey(prefix, f.id)),
+    ...(manifest.index.levels ? [manifest.index.levels] : []),
+  ]);
 }
 
 /**

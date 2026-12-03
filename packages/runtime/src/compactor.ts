@@ -335,10 +335,8 @@ export async function compactWorkspaceR2(params: {
     schemaVersion: targetSchemaVersion,
   });
 
-  // Delete superseded segment blobs from R2 after manifest swap commits.
-  await Promise.all(
-    removeIds.map((id) => params.r2.delete(params.sequencer.segmentR2Key(id))),
-  );
+  // `commitCompaction` deletes the superseded segments (after the sequencer's
+  // `checkpointLifetimeMs`, so readers of the previous manifest still find them).
 
   return newMeta;
 }

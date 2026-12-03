@@ -609,7 +609,8 @@ describe("RFC 0002 Phase 3 gaps: partitioned reader and worker", () => {
     }
     const prefixA = partPrefix("team:a");
     const stale = await (await store.get(`${prefixA}/manifest.json`))!.text();
-    await compactLeveledOnce({ store, prefix: prefixA, schema: issueSchema, codec, force: true });
+    // Without a checkpoint (lifetime 0) the compaction deletes its inputs at once.
+    await compactLeveledOnce({ store, prefix: prefixA, schema: issueSchema, codec, force: true, options: { checkpointLifetimeMs: 0 } });
     for (const s of (JSON.parse(stale) as ManifestV2).l0) {
       expect(await store.head(segmentObjectKey(prefixA, s.id))).toBeNull();
     }

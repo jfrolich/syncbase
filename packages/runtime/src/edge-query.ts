@@ -11,9 +11,13 @@
  * Consistency. Document ids change only at consolidation, which also
  * advances `flushedSeq`, so a tail (whose `flushedDocId`s belong to one
  * `flushedSeq`) and a manifest agree exactly when their `flushedSeq`s are
- * equal; otherwise the older of the two is read again. A compaction deletes
- * the objects it replaced right after its swap, so a read can miss an
- * object: the execution is then restarted once on a reloaded manifest.
+ * equal; otherwise the older of the two is read again. A compaction keeps
+ * the objects it replaced behind a checkpoint in the manifest for
+ * `checkpointLifetimeMs` (`checkpoints.ts`), so every round of an execution
+ * finds the objects of the manifest it started on. Only a read that outlives
+ * that window (or a store compacted with lifetime 0) can miss an object: the
+ * execution is then restarted on a reloaded manifest, at most
+ * `MAX_MISSING_RESTARTS` times.
  */
 
 import {
@@ -55,8 +59,9 @@ export class IndexBuildingError extends Error {
  * The index changed under a query faster than it could settle: the manifest
  * and the owner's tail never agreed on one `flushedSeq` within
  * {@link MAX_SETTLE_ATTEMPTS} reloads, or objects of
- * {@link MAX_MISSING_RESTARTS} manifests in a row were deleted by
- * compactions before they were read. Retry later (HTTP 503).
+ * {@link MAX_MISSING_RESTARTS} manifests in a row were deleted (their
+ * compaction checkpoints expired, or none were kept) before they were read.
+ * Retry later (HTTP 503).
  */
 export class IndexReadRetryError extends Error {
   constructor(detail: string) {
@@ -172,7 +177,7 @@ export async function runEdgeQuery(p: EdgeQueryParams): Promise<EdgeQueryOutcome
       return { ...(await execute(p, store, schemaJson, specJson, loaded, tails)), restarts };
     } catch (err) {
       if (!(err instanceof IndexObjectMissingError)) throw err;
-      // A compaction replaced the object after this manifest was read.
+      // The object's checkpoint expired (or the compaction kept none) after this manifest was read.
       if (restarts >= MAX_MISSING_RESTARTS) {
         throw new IndexReadRetryError(`${err.objectKey} was gone after ${restarts + 1} manifests; retry`);
       }

@@ -159,6 +159,7 @@ describe("syncbase serve: flags and environment", () => {
         "--cluster-peers", "http://d:1",
         "--idle-evict-ms", "0",
         "--gc-interval-ms", "30000",
+        "--checkpoint-lifetime-ms", "60000",
         "--key-prefix-mode", "hashed",
         "--workspace", "acme",
       ],
@@ -173,6 +174,7 @@ describe("syncbase serve: flags and environment", () => {
       clusterPeers: ["http://d:1"],
       idleEvictMs: 0,
       gcIntervalMs: 30_000,
+      checkpointLifetimeMs: 60_000,
       keyPrefixMode: "hashed",
       workspaceId: "acme",
     });

@@ -16,9 +16,12 @@
  *   added (`flushedSeq`, `l0`, index runs, statistics, document ids), also
  *   when `manifest.epoch` changed under it.
  * - Crashes: a compactor that dies before its swap leaves objects no
- *   manifest names, one that dies after it leaves the inputs it replaced.
- *   The next compactor claims a higher epoch and starts from the manifest;
- *   `sweepOrphans` removes the debris.
+ *   manifest names. The next compactor claims a higher epoch and starts from
+ *   the manifest; `sweepOrphans` removes the debris.
+ * - What a step replaced is not deleted by it: its swap adds a checkpoint
+ *   that keeps those objects for `checkpointLifetimeMs` (`checkpoints.ts`),
+ *   so readers of the manifest before it finish. Every step first removes
+ *   the checkpoints that expired, and so does `sweepOrphans`.
  *
  * Steps run one at a time, so the memory bound of a single step
  * (`leveled-compaction.ts`, `index-compaction.ts`) is the bound of the compactor.
@@ -68,6 +71,14 @@ export interface WorkspaceCompactorOptions {
   compaction?: LeveledCompactionOptions;
   /** Search index compaction options (`fanIn`, file size). */
   indexCompaction?: IndexCompactionStepOptions;
+  /**
+   * How long the segments, index files and levels objects a step replaced
+   * stay in the store for readers of the manifest before it, pinned by a
+   * checkpoint in `manifest.json` (default 15 minutes, see `checkpoints.ts`).
+   * `0` deletes them right after the swap. `compaction.checkpointLifetimeMs`
+   * and `indexCompaction.checkpointLifetimeMs` override it for their steps.
+   */
+  checkpointLifetimeMs?: number;
   levelsCache?: LevelsManifestCache;
   indexLevelsCache?: IndexLevelsCache;
   /**
@@ -164,14 +175,16 @@ export class WorkspaceCompactor {
   }
 
   /**
-   * `sweepOrphans` as this compactor: also removes what its own crashed or
-   * failed steps left behind, since none of its steps is in flight while the
-   * sweep runs. Without a claim it sweeps like anyone else. `ownerEpoch`: see
+   * `sweepOrphans` as this compactor: removes the expired checkpoints with
+   * what they kept, and also what its own crashed or failed steps left
+   * behind, since none of its steps is in flight while the sweep runs.
+   * Without a claim it sweeps like anyone else; once another compactor
+   * claimed the workspace it removes no checkpoint. `ownerEpoch`: see
    * `sweepOrphans` (for a compactor that runs inside an owner).
    */
   sweepOrphans(
     options?: { graceMs?: number; nowMs?: number; ownerEpoch?: number },
-  ): Promise<{ deleted: string[]; kept: number }> {
+  ): Promise<{ deleted: string[]; kept: number; expiredCheckpoints: string[] }> {
     return this.serialized(() =>
       sweepOrphans(this._options.store, this._options.prefix, {
         ...options,
@@ -192,7 +205,7 @@ export class WorkspaceCompactor {
       prefix: o.prefix,
       schema: o.schema,
       codec: o.codec,
-      options: { ...o.compaction, ...rest },
+      options: { ...this.checkpointLifetime(), ...o.compaction, ...rest },
       force,
       schemaVersion: o.schemaVersion,
       migrations: o.migrations,
@@ -214,7 +227,7 @@ export class WorkspaceCompactor {
       prefix: o.prefix,
       schema: o.schema,
       codec: o.codec,
-      options: { ...o.indexCompaction, ...rest },
+      options: { ...this.checkpointLifetime(), ...o.indexCompaction, ...rest },
       schemaVersion: o.schemaVersion,
       migrations: o.migrations,
       levelsCache: o.levelsCache,
@@ -222,6 +235,11 @@ export class WorkspaceCompactor {
       compactorEpoch,
       ...(maxRounds !== undefined ? { maxRounds } : {}),
     });
+  }
+
+  private checkpointLifetime(): { checkpointLifetimeMs?: number } {
+    const lifetime = this._options.checkpointLifetimeMs;
+    return lifetime !== undefined ? { checkpointLifetimeMs: lifetime } : {};
   }
 
   /** The claimed epoch, claiming first when there is none yet. `null`: no manifest. */

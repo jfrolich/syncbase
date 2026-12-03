@@ -11,6 +11,8 @@ import {
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
+  CHECKPOINT_BUCKETS,
+  DEFAULT_CHECKPOINT_LIFETIME_MS,
   EdgeSegmentReader,
   MAX_SEQ_CHECKPOINTS,
   type ManifestV2,
@@ -24,9 +26,17 @@ import {
   isSystemModel,
   cmpRowKeys,
   cmpRowKeysBytewise,
-  compactLeveled,
+  checkpointObjectKey,
+  compactIndexOnce,
+  createCheckpoint,
+  loadCheckpoint,
+  manifestObjectKeys,
+  readCheckpoint,
+  releaseCheckpoint,
+  type CompactLeveledParams,
+  compactLeveled as compactLeveledPinned,
   compactWorkspaceR2,
-  compactLeveledOnce,
+  compactLeveledOnce as compactLeveledOncePinned,
   createWasmSegmentCodec,
   encodeDedupRow,
   listPacksAfter,
@@ -48,6 +58,13 @@ import { bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } f
 const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
 const PREFIX = "workspaces/ws";
 
+// The tests of the compaction mechanics assert the exact objects a step
+// leaves, so replaced objects go at once. The checkpoints that keep them by
+// default are covered by "compaction checkpoints" at the end of this file.
+const eager = <P extends CompactLeveledParams>(p: P): P => ({ ...p, options: { checkpointLifetimeMs: 0, ...p.options } });
+const compactLeveledOnce = (p: CompactLeveledParams) => compactLeveledOncePinned(eager(p));
+const compactLeveled = (p: CompactLeveledParams & { maxRounds?: number }) => compactLeveledPinned(eager(p));
+
 function v2Sequencer(
   store: MemoryObjectStore,
   sql: ReturnType<typeof bunSqlite> | undefined,
@@ -62,6 +79,7 @@ function v2Sequencer(
     flushThresholdEvents: 1_000_000,
     flushThresholdBytes: 0,
     maxMutationsPerBatch: 10_000,
+    checkpointLifetimeMs: 0,
     ...options,
   });
 }
@@ -1356,5 +1374,335 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
     } finally {
       Date.now = realNow;
     }
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Compaction checkpoints
+// -----------------------------------------------------------------------------
+
+describe("compaction checkpoints", () => {
+  const LIFETIME = DEFAULT_CHECKPOINT_LIFETIME_MS;
+  const BUCKET = LIFETIME / CHECKPOINT_BUCKETS;
+  const DAY = 24 * 60 * 60 * 1000;
+
+  /** Every object under `segments/`, `index/` and `manifests/`. */
+  const dataKeys = (store: MemoryObjectStore) => store.keys().filter((k) => /\/(segments|index|manifests)\//.test(k)).sort();
+  const checkpointObjects = (store: MemoryObjectStore) => store.keys().filter((k) => k.includes("/manifests/ckpt-")).sort();
+  /** What `manifest.json` names itself. */
+  const namedKeys = async (store: MemoryObjectStore) => [...(await manifestObjectKeys(store, PREFIX, (await resolved(store)).root))].sort();
+  const present = async (store: MemoryObjectStore, keys: string[]) => {
+    const found: string[] = [];
+    for (const key of keys) if (await store.head(key)) found.push(key);
+    return found.sort();
+  };
+  /** Live rows of a manifest's segments, oldest version first (deepest level, then `l0` in order). */
+  async function titlesOf(store: MemoryObjectStore, segments: Awaited<ReturnType<typeof resolved>>["segments"]) {
+    const merged = new Map<string, RowState>();
+    const ordered = [...Array.from(segments.byLevel.keys()).sort((a, b) => b - a).flatMap((l) => segments.byLevel.get(l)!), ...segments.l0];
+    for (const seg of ordered) {
+      for (const { key, row } of await segmentRows(store, seg)) {
+        if (isSystemModel(key.model)) continue;
+        const prev = merged.get(key.id);
+        merged.set(key.id, prev ? mergeRowStates(prev, row) : row);
+      }
+    }
+    return Array.from(merged)
+      .filter(([, row]) => !isRowDeleted(row))
+      .map(([id, row]) => [id, row.fields.title?.kind === "scalar" ? row.fields.title.value : null] as [string, unknown])
+      .sort((a, b) => a[0].localeCompare(b[0]));
+  }
+  /** Three consolidations of six rows each. */
+  async function threeSegments(options: Parameters<typeof v2Sequencer>[2] = {}) {
+    const store = new MemoryObjectStore();
+    const seq = v2Sequencer(store, bunSqlite(), options);
+    for (let round = 0; round < 3; round++) {
+      await seq.commitBatch(entry(uniqueTag("c"), Array.from({ length: 6 }, (_, i) => put(`i-${round}-${i}`, { title: `r${round} ${i}`, votes: i, teamId: "eng" }, ["team:a"]))));
+      await seq.flushL0ToR2();
+    }
+    return { store, seq };
+  }
+
+  test("a step keeps what it replaced until its checkpoint expires; the sweeper then removes the checkpoint and deletes it", async () => {
+    const { store } = await threeSegments();
+    const before = await resolved(store);
+    const beforeKeys = await namedKeys(store);
+    const titles = await bootstrapTitles(store);
+    const t0 = Date.now();
+
+    const step = (await compactLeveledOncePinned({ store, prefix: PREFIX, schema, codec, force: true, options: { nowMs: t0 } }))!;
+    expect(step.status).toBe("compacted");
+    expect(step.deletedKeys).toEqual([]);
+    expect([...step.pinnedKeys].sort()).toEqual(before.segments.all.map((s) => segmentObjectKey(PREFIX, s.id)).sort());
+
+    // One small entry in `manifest.json`; the keys are in the checkpoint object.
+    const { root } = await resolved(store);
+    expect(root.checkpoints).toEqual([{ id: expect.any(String), createdAtMs: t0, expiresAtMs: t0 + LIFETIME }]);
+    const cp = root.checkpoints![0]!;
+    expect([...(await loadCheckpoint(store, PREFIX, cp.id)).keys].sort()).toEqual([...step.pinnedKeys].sort());
+    for (const seg of before.segments.all) expect(serializeManifestV2(root)).not.toContain(seg.id);
+    expect(parseManifestV2(serializeManifestV2(root))).toEqual(root);
+
+    // Everything the previous manifest named is still there, next to what the new one names.
+    expect(await present(store, beforeKeys)).toEqual(beforeKeys);
+    expect(dataKeys(store)).toEqual([...new Set([...beforeKeys, ...(await namedKeys(store)), checkpointObjectKey(PREFIX, cp.id)])].sort());
+
+    // The sweeper keeps it all while the checkpoint lives, whatever the grace.
+    const early = await sweepOrphans(store, PREFIX, { graceMs: 0, nowMs: t0 + LIFETIME - 1 });
+    expect(early.deleted).toEqual([]);
+    expect(early.expiredCheckpoints).toEqual([]);
+    // A fenced owner removes nothing, expired or not.
+    const fenced = await sweepOrphans(store, PREFIX, { graceMs: 0, nowMs: t0 + LIFETIME, ownerEpoch: root.epoch - 1 });
+    expect(fenced.deleted).toEqual([]);
+    expect(fenced.expiredCheckpoints).toEqual([]);
+    expect((await resolved(store)).root).toEqual(root);
+
+    // Expired: the checkpoint leaves the manifest and what it kept goes. The
+    // grace (for objects no manifest names yet) does not apply to them.
+    const swept = await sweepOrphans(store, PREFIX, { graceMs: DAY, nowMs: t0 + LIFETIME });
+    expect(swept.expiredCheckpoints).toEqual([cp.id]);
+    expect([...swept.deleted].sort()).toEqual([...step.pinnedKeys, checkpointObjectKey(PREFIX, cp.id)].sort());
+    const { checkpoints: _gone, ...rest } = root;
+    expect((await resolved(store)).root).toEqual(rest);
+    expect(serializeManifestV2((await resolved(store)).root)).not.toContain("checkpoints");
+    expect(dataKeys(store)).toEqual(await namedKeys(store));
+    expect(await bootstrapTitles(store)).toEqual(titles);
+    expect((await sweepOrphans(store, PREFIX, { graceMs: 0, nowMs: t0 + 2 * LIFETIME })).deleted).toEqual([]);
+  });
+
+  test("steps delete what expired themselves, and the list stays short however often compaction runs", async () => {
+    const store = new MemoryObjectStore();
+    const seq = v2Sequencer(store, bunSqlite());
+    const replacedAt = new Map<string, number>();
+    let now = Date.now();
+    let mostEntries = 0;
+    let mostKeysInOneEntry = 0;
+    let firstStepKeys = 0;
+    for (let i = 0; i < 60; i++) {
+      await seq.commitBatch(entry(uniqueTag("b"), [put(`i-${pad(i % 7)}`, { title: `round ${i}`, votes: i }, ["team:a"]), put(`j-${pad(i)}`, { title: "kept", votes: 1 }, ["team:a"])]));
+      await seq.flushL0ToR2();
+      const step = (await compactLeveledOncePinned({ store, prefix: PREFIX, schema, codec, force: true, options: { nowMs: now } }))!;
+      expect(step.status).toBe("compacted");
+      expect(step.pinnedKeys.length).toBeGreaterThan(0);
+      if (i === 0) firstStepKeys = step.pinnedKeys.length;
+      for (const key of step.pinnedKeys) replacedAt.set(key, now);
+
+      const { root } = await resolved(store);
+      const entries = root.checkpoints ?? [];
+      mostEntries = Math.max(mostEntries, entries.length);
+      // Every checkpoint object in the store is listed, and none is missing.
+      expect(checkpointObjects(store)).toEqual(entries.map((cp) => checkpointObjectKey(PREFIX, cp.id)).sort());
+      for (const cp of entries) mostKeysInOneEntry = Math.max(mostKeysInOneEntry, (await loadCheckpoint(store, PREFIX, cp.id)).keys.length);
+      for (const [key, at] of replacedAt) {
+        const there = (await store.head(key)) !== null;
+        // Kept for the lifetime, and at most one bucket longer.
+        if (now - at < LIFETIME) expect(there, `${key} replaced ${now - at} ms ago`).toBe(true);
+        if (now - at >= LIFETIME + BUCKET) expect(there, `${key} replaced ${now - at} ms ago`).toBe(false);
+      }
+      now += LIFETIME / 20;
+    }
+    // 60 steps over three lifetimes: entries are shared per bucket, never one per step.
+    expect(mostEntries).toBeGreaterThan(2);
+    expect(mostEntries).toBeLessThanOrEqual(CHECKPOINT_BUCKETS + 2);
+    expect(mostKeysInOneEntry).toBeGreaterThan(firstStepKeys);
+    expect(Array.from(replacedAt.values()).filter((at) => now - at >= LIFETIME + BUCKET).length).toBeGreaterThan(20);
+    await seq.refreshManifest();
+    expect(new Map(await bootstrapTitles(store)).size).toBe(7 + 60);
+  });
+
+  test("a rebased swap carries its checkpoint, shares the entry of a compaction that landed meanwhile, and an aborted step leaves none", async () => {
+    const { store, seq } = await threeSegments();
+    // A consolidation lands before the swap: same checkpoint object, second attempt.
+    const rebased = (await compactLeveledOncePinned({
+      store,
+      prefix: PREFIX,
+      schema,
+      codec,
+      options: { l0FanIn: 3 },
+      beforeSwap: async (attempt) => {
+        if (attempt !== 1) return;
+        await seq.commitBatch(entry(uniqueTag("c"), [put("i-late", { title: "late", votes: 1, teamId: "eng" }, ["team:a"])]));
+        await seq.flushL0ToR2();
+      },
+    }))!;
+    expect(rebased.status).toBe("compacted");
+    expect(rebased.swapAttempts).toBe(2);
+    let { root } = await resolved(store);
+    expect(root.l0).toHaveLength(1);
+    expect(root.checkpoints).toHaveLength(1);
+    expect(checkpointObjects(store)).toEqual([checkpointObjectKey(PREFIX, root.checkpoints![0]!.id)]);
+    expect([...(await loadCheckpoint(store, PREFIX, root.checkpoints![0]!.id)).keys].sort()).toEqual([...rebased.pinnedKeys].sort());
+
+    // An index compaction lands before a row compaction's swap: the row step
+    // rebases and both sets of replaced objects end up in one entry.
+    await seq.commitBatch(entry(uniqueTag("c"), [put("i-more", { title: "more", votes: 2, teamId: "ops" }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    let index: Awaited<ReturnType<typeof compactIndexOnce>> = null;
+    const rows = (await compactLeveledOncePinned({
+      store,
+      prefix: PREFIX,
+      schema,
+      codec,
+      force: true,
+      beforeSwap: async (attempt) => {
+        if (attempt === 1) index = await compactIndexOnce({ store, prefix: PREFIX, schema, codec, options: { force: true } });
+      },
+    }))!;
+    expect(index!.status).toBe("compacted");
+    expect(index!.pinnedKeys.length).toBeGreaterThan(0);
+    expect(index!.deletedKeys).toEqual([]);
+    expect(rows.status).toBe("compacted");
+    expect(rows.swapAttempts).toBe(2);
+    ({ root } = await resolved(store));
+    expect(root.checkpoints).toHaveLength(1);
+    expect(checkpointObjects(store)).toEqual([checkpointObjectKey(PREFIX, root.checkpoints![0]!.id)]);
+    const all = [...rebased.pinnedKeys, ...index!.pinnedKeys, ...rows.pinnedKeys].sort();
+    expect([...(await loadCheckpoint(store, PREFIX, root.checkpoints![0]!.id)).keys].sort()).toEqual(all);
+    expect(await present(store, all)).toEqual(all);
+
+    // Two compactions race for the same l0: the loser leaves no checkpoint object behind.
+    await seq.commitBatch(entry(uniqueTag("c"), [put("i-race", { title: "race", votes: 3, teamId: "eng" }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    let winner: Awaited<ReturnType<typeof compactLeveledOncePinned>> = null;
+    const loser = (await compactLeveledOncePinned({
+      store,
+      prefix: PREFIX,
+      schema,
+      codec,
+      force: true,
+      beforeSwap: async (attempt) => {
+        if (attempt === 1) winner = await compactLeveledOncePinned({ store, prefix: PREFIX, schema, codec, force: true });
+      },
+    }))!;
+    expect(winner!.status).toBe("compacted");
+    expect(loser.status).toBe("aborted");
+    expect(loser.pinnedKeys).toEqual([]);
+    ({ root } = await resolved(store));
+    expect(checkpointObjects(store)).toEqual(root.checkpoints!.map((cp) => checkpointObjectKey(PREFIX, cp.id)).sort());
+    expect(dataKeys(store)).toEqual([...new Set([...(await namedKeys(store)), ...all, ...winner!.pinnedKeys, ...checkpointObjects(store)])].sort());
+    // Nothing is an orphan: every object is named by the manifest or pinned.
+    expect((await sweepOrphans(store, PREFIX, { graceMs: 0 })).deleted).toEqual([]);
+    expect(new Map(await bootstrapTitles(store)).size).toBe(21);
+  });
+
+  test("the sequencer reclaims on its own: at the next compaction, consolidation, or reclaimCheckpoints()", async () => {
+    // No `autoCompaction`: reclaiming does not depend on it.
+    const { store, seq } = await threeSegments({ checkpointLifetimeMs: 20 });
+    const replaced = await namedKeys(store);
+    // The legacy compactor swaps through `commitCompaction`, which pins what it removes.
+    await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: seq, codec });
+    expect(seq.manifestV2!.checkpoints).toHaveLength(1);
+    expect(await present(store, replaced)).toEqual(replaced);
+    await new Promise((r) => setTimeout(r, 40));
+    await seq.reclaimCheckpoints();
+    expect(seq.manifestV2!.checkpoints).toBeUndefined();
+    expect(dataKeys(store)).toEqual(await namedKeys(store));
+
+    // A forced compaction pins; a consolidation after the lifetime reclaims
+    // although no compaction is due.
+    await seq.commitBatch(entry(uniqueTag("c"), [put("i-x", { title: "x", votes: 1, teamId: "eng" }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    await seq.compactLeveled({ force: true });
+    // Rows and index were merged; at this lifetime each step has its own entry.
+    expect(seq.manifestV2!.checkpoints!.length).toBeGreaterThan(0);
+    expect(dataKeys(store).length).toBeGreaterThan((await namedKeys(store)).length);
+    await new Promise((r) => setTimeout(r, 40));
+    await seq.commitBatch(entry(uniqueTag("c"), [put("i-y", { title: "y", votes: 1, teamId: "eng" }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    expect(seq.manifestV2!.l0).toHaveLength(1);
+    expect(seq.manifestV2!.checkpoints).toBeUndefined();
+    expect(dataKeys(store)).toEqual(await namedKeys(store));
+    expect(new Map(await bootstrapTitles(store)).size).toBe(20);
+  });
+
+  test("createCheckpoint pins a manifest as it is: compactions keep its objects until it is released", async () => {
+    expect(await createCheckpoint(new MemoryObjectStore(), PREFIX)).toBeNull();
+    // Compactions here delete at once (lifetime 0): only the snapshot keeps anything.
+    const { store, seq } = await threeSegments();
+    await seq.compactLeveled({ force: true });
+    await seq.commitBatch(entry(uniqueTag("c"), [patch("i-0-0", { title: "second version" })]));
+    await seq.flushL0ToR2();
+
+    const titles = await bootstrapTitles(store);
+    const pinnedKeys = await namedKeys(store);
+    const snap = (await createCheckpoint(store, PREFIX, { name: "backup" }))!;
+    expect(snap.checkpoint).toEqual({ id: expect.any(String), createdAtMs: expect.any(Number), kind: "snapshot", name: "backup" });
+    expect(snap.manifest.checkpoints).toBeUndefined();
+    expect((await resolved(store)).root).toEqual({ ...snap.manifest, checkpoints: [snap.checkpoint] });
+
+    // Writes and compactions of rows and index go on.
+    await seq.commitBatch(entry(uniqueTag("c"), [patch("i-0-0", { title: "third version" }), del("i-1-1"), put("i-new", { title: "new", votes: 1, teamId: "eng" }, ["team:a"])]));
+    await seq.flushL0ToR2();
+    const lateSegment = segmentObjectKey(PREFIX, seq.manifestV2!.l0.at(-1)!.id);
+    const [step] = await seq.compactLeveled({ force: true });
+    // What the snapshot names stays; the segment written after it goes at once.
+    expect(step!.deletedKeys).toEqual([lateSegment]);
+    expect(step!.pinnedKeys.length).toBeGreaterThan(0);
+    expect(await present(store, pinnedKeys)).toEqual(pinnedKeys);
+    // Rows and index were rewritten: only the snapshot still names most of its objects.
+    const named = await namedKeys(store);
+    const onlySnapshot = pinnedKeys.filter((k) => !named.includes(k));
+    expect(onlySnapshot.length).toBeGreaterThan(pinnedKeys.length / 2);
+    expect(new Map(await bootstrapTitles(store)).get("i-0-0")).toBe("third version");
+
+    // The snapshot reads as the workspace was, and never expires on its own.
+    const view = (await readCheckpoint(store, PREFIX, "backup"))!;
+    expect(view.checkpoint).toEqual(snap.checkpoint);
+    expect(view.manifest).toEqual(snap.manifest);
+    expect(view.view.headSeq).toBe(snap.manifest.flushedSeq);
+    expect(await titlesOf(store, view.segments)).toEqual(titles);
+    expect((await readCheckpoint(store, PREFIX, snap.checkpoint.id))!.manifest).toEqual(snap.manifest);
+    expect(await readCheckpoint(store, PREFIX, "other")).toBeNull();
+    expect((await sweepOrphans(store, PREFIX, { graceMs: 0, nowMs: Date.now() + 365 * DAY })).deleted).toEqual([]);
+
+    // Released: what only the snapshot kept is deleted, the live data stays.
+    const live = await bootstrapTitles(store);
+    const released = await releaseCheckpoint(store, PREFIX, "backup");
+    expect(released.removed).toEqual([snap.checkpoint]);
+    expect([...released.deleted].sort()).toEqual([...onlySnapshot, checkpointObjectKey(PREFIX, snap.checkpoint.id)].sort());
+    expect((await resolved(store)).root.checkpoints).toBeUndefined();
+    expect(dataKeys(store)).toEqual(await namedKeys(store));
+    expect(await bootstrapTitles(store)).toEqual(live);
+    expect(await readCheckpoint(store, PREFIX, "backup")).toBeNull();
+    expect(await releaseCheckpoint(store, PREFIX, "backup")).toEqual({ removed: [], deleted: [] });
+  });
+
+  test("a snapshot with a lifetime expires, and an object two checkpoints pin goes with the last of them", async () => {
+    const { store, seq } = await threeSegments();
+    const t0 = Date.now();
+    const pinnedKeys = await namedKeys(store);
+    const snap = (await createCheckpoint(store, PREFIX, { lifetimeMs: 2 * LIFETIME, nowMs: t0 }))!;
+    expect(snap.checkpoint.expiresAtMs).toBe(t0 + 2 * LIFETIME);
+    // The compaction's own checkpoint pins the same segments.
+    const step = (await compactLeveledOncePinned({ store, prefix: PREFIX, schema, codec, force: true, options: { nowMs: t0 } }))!;
+    expect(step.pinnedKeys.every((k) => pinnedKeys.includes(k))).toBe(true);
+    await seq.refreshManifest();
+    expect(seq.manifestV2!.checkpoints).toHaveLength(2);
+
+    // The compaction's checkpoint expires first: the snapshot still holds every object.
+    const first = await sweepOrphans(store, PREFIX, { graceMs: 0, nowMs: t0 + LIFETIME });
+    expect(first.expiredCheckpoints).toHaveLength(1);
+    expect(first.deleted.filter((k) => !k.includes("/manifests/ckpt-"))).toEqual([]);
+    expect(await present(store, pinnedKeys)).toEqual(pinnedKeys);
+    expect((await readCheckpoint(store, PREFIX, snap.checkpoint.id, { nowMs: t0 + 2 * LIFETIME - 1 }))!.manifest).toEqual(snap.manifest);
+    expect(await readCheckpoint(store, PREFIX, snap.checkpoint.id, { nowMs: t0 + 2 * LIFETIME })).toBeNull();
+
+    const second = await sweepOrphans(store, PREFIX, { graceMs: 0, nowMs: t0 + 2 * LIFETIME });
+    expect(second.expiredCheckpoints).toEqual([snap.checkpoint.id]);
+    // The segments are gone; the index files the manifest still names are not.
+    const named = await namedKeys(store);
+    expect(await present(store, pinnedKeys)).toEqual(pinnedKeys.filter((k) => named.includes(k)));
+    expect(await present(store, step.pinnedKeys)).toEqual([]);
+    expect(dataKeys(store)).toEqual(named);
+    expect(new Map(await bootstrapTitles(store)).size).toBe(18);
+  });
+
+  test("manifest.json drops malformed checkpoint entries and does not write an empty list", () => {
+    const base: ManifestV2 = { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, compactorEpoch: 0, flushedSeq: 0, l0: [], levels: null, tombstoneWatermark: 0, schemaVersion: 1 };
+    const cp = { id: "a", createdAtMs: 1, expiresAtMs: 2 };
+    const snap = { id: "b", createdAtMs: 3, kind: "snapshot" as const, name: "backup" };
+    expect(parseManifestV2(serializeManifestV2({ ...base, checkpoints: [cp, snap] })).checkpoints).toEqual([cp, snap]);
+    expect(serializeManifestV2({ ...base, checkpoints: [] })).not.toContain("checkpoints");
+    expect(parseManifestV2({ ...base, checkpoints: [null, { id: 7 }, { id: "c" }, { ...cp, kind: "other", keys: ["x"] }] }).checkpoints).toEqual([cp]);
   });
 });

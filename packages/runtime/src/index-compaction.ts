@@ -19,6 +19,9 @@
  *   across an owner takeover; anything else aborts it and its outputs are
  *   deleted. It runs under one `manifest.compactorEpoch`, like a row
  *   compaction step (`leveled-compaction.ts`).
+ * - The swap adds a checkpoint that pins the index files and the levels
+ *   object it replaced for `checkpointLifetimeMs` (`checkpoints.ts`), so a
+ *   query that loaded the previous manifest still finds them.
  * - A merge keeps a `__del` entry only when its id lies in the range of a
  *   run outside the merge; a merge of every run drops them all.
  * - A reindex (section 8.3) runs when `manifest.index.schema` is not the
@@ -44,10 +47,12 @@ import {
   toMigrationRegistry,
 } from "@syncbase/client";
 import type { SegmentCodec, SegmentMeta } from "./bindings.ts";
+import { CompactionCheckpoint, withCheckpoints } from "./checkpoints.ts";
 import {
   assertCompactorSchemaVersion,
   chainSegments,
   discardStepOutputs,
+  loadStepBase,
   mergeSortedStreams,
   segmentBlocks,
 } from "./leveled-compaction.ts";
@@ -92,6 +97,14 @@ export interface IndexCompactionStepOptions extends IndexCompactionOptions {
   readAheadBytes?: number;
   /** Postings buffered per reindex run before it is written (default 8 MB). */
   runBudgetBytes?: number;
+  /**
+   * How long the index files and the levels object a step replaced stay in
+   * the store, pinned by a checkpoint in the manifest (default 15 minutes).
+   * `0` deletes them right after the swap.
+   */
+  checkpointLifetimeMs?: number;
+  /** Clock for `checkpointLifetimeMs` (default `Date.now()`). */
+  nowMs?: number;
 }
 
 export interface CompactIndexParams {
@@ -139,7 +152,10 @@ export interface IndexCompactionResult {
   manifest: ManifestV2;
   etag: string;
   swapAttempts: number;
+  /** Object keys the step deleted after its swap (the ones it replaced when `checkpointLifetimeMs` is 0). */
   deletedKeys: string[];
+  /** Object keys the step replaced that a checkpoint keeps until it expires. */
+  pinnedKeys: string[];
 }
 
 function wasmOf(codec: SegmentCodec): SyncbaseIndexWasm | null {
@@ -175,12 +191,13 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
   if (!wasm) return null;
   const { store, prefix } = params;
   const manifestStore = new ObjectManifestStore(store, prefix);
-  const loaded = await manifestStore.load();
+  const loaded = await loadStepBase(manifestStore, {
+    ...(params.compactorEpoch !== undefined ? { compactorEpoch: params.compactorEpoch } : {}),
+    ...(params.options?.nowMs !== undefined ? { nowMs: params.options.nowMs } : {}),
+    ...caches(params),
+  });
   if (!loaded) return null;
   const base = loaded.manifest;
-  if (params.compactorEpoch !== undefined && base.compactorEpoch !== params.compactorEpoch) {
-    throw new CompactorFencedError(params.compactorEpoch, base.compactorEpoch);
-  }
   const schemaJson = JSON.stringify(params.schema);
   const targetVersion = Math.max(1, params.schemaVersion ?? base.schemaVersion ?? 1);
   assertCompactorSchemaVersion(base, targetVersion);
@@ -235,6 +252,10 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
   }
 
   const inputs = job.inputs.flatMap((r) => r.files ?? []);
+  const pin = replacedPin(params, [
+    ...inputs.map((f) => indexObjectKey(prefix, f.id)),
+    ...(base.index.levels && base.index.levels !== levelsKey ? [base.index.levels] : []),
+  ]);
   const swap = await swapIndex({
     wasm,
     manifestStore,
@@ -244,6 +265,9 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
     replaced: job.inputs.map((r) => r.id),
     levelsKey,
     reindexJson: null,
+    pin,
+    uploaded,
+    caches: caches(params),
     maxAttempts: params.maxSwapAttempts,
     beforeSwap: params.beforeSwap,
   });
@@ -271,13 +295,9 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
       manifest: swap.manifest,
       etag: swap.etag,
       deletedKeys: [],
+      pinnedKeys: [],
     };
   }
-  const deletedKeys = [
-    ...inputs.map((f) => indexObjectKey(prefix, f.id)),
-    ...(base.index.levels && base.index.levels !== levelsKey ? [base.index.levels] : []),
-  ];
-  if (deletedKeys.length > 0) await store.delete(deletedKeys);
   return {
     ...common,
     status: "compacted",
@@ -286,15 +306,28 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
     objectsWritten: merged.outputs.length + (levelsKey ? 1 : 0),
     manifest: swap.manifest,
     etag: swap.etag,
-    deletedKeys,
+    deletedKeys: swap.deletedKeys,
+    pinnedKeys: swap.pinnedKeys,
   };
+}
+
+/** The checkpoint that keeps `keys` (what a step's swap replaces) for the configured lifetime. */
+function replacedPin(params: CompactIndexParams, keys: string[]): CompactionCheckpoint {
+  const opts = params.options ?? {};
+  return new CompactionCheckpoint(params.store, params.prefix, keys, {
+    ...(opts.checkpointLifetimeMs !== undefined ? { lifetimeMs: opts.checkpointLifetimeMs } : {}),
+    ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+    ...(params.compactorEpoch !== undefined ? { compactorEpoch: params.compactorEpoch } : {}),
+  });
 }
 
 /**
  * CAS-swap `manifest.json` to `base`'s index with its runs replaced by
  * `layout.runs` and `levels` set to `levelsKey`, rebased onto manifests that
- * only gained runs from consolidation (Rust `rebase_index`). `fenced`: the
- * manifest names another compactor epoch than `base`.
+ * only gained runs from consolidation (Rust `rebase_index`). The swap adds
+ * `pin`'s checkpoint. `fenced`: the manifest names another compactor epoch
+ * than `base`. A swap given up leaves the step's outputs to the caller
+ * (`discardStepOutputs` on the returned manifest).
  */
 async function swapIndex(p: {
   wasm: SyncbaseIndexWasm;
@@ -305,19 +338,40 @@ async function swapIndex(p: {
   replaced: string[];
   levelsKey: string | null;
   reindexJson: string | null;
+  pin: CompactionCheckpoint;
+  /** The step's outputs and the caches to resolve a manifest with, for the cleanup when `pin` cannot be written. */
+  uploaded: string[];
+  caches: ReturnType<typeof caches>;
   maxAttempts?: number;
   beforeSwap?: (attempt: number) => Promise<void> | void;
-}): Promise<{ swapped: boolean; fenced: boolean; manifest: ManifestV2; etag: string; attempts: number }> {
+}): Promise<{
+  swapped: boolean;
+  fenced: boolean;
+  manifest: ManifestV2;
+  etag: string;
+  attempts: number;
+  deletedKeys: string[];
+  pinnedKeys: string[];
+}> {
   const maxAttempts = Math.max(1, p.maxAttempts ?? 8);
   let current = p.base;
   let etag = p.etag;
   let attempts = 0;
+  // The new manifest no longer names the inputs; its checkpoint keeps them
+  // for the readers of the previous one (deleted here only with lifetime 0).
+  const landed = async (manifest: ManifestV2, landedEtag: string) => {
+    const { deleted, pinned } = await p.pin.committed();
+    return { swapped: true, fenced: false, manifest, etag: landedEtag, attempts, deletedKeys: deleted, pinnedKeys: pinned };
+  };
+  const gaveUp = async (fenced: boolean) => {
+    // The checkpoint object stays when `current` lists it after all.
+    await p.pin.aborted(current.checkpoints);
+    return { swapped: false, fenced, manifest: toManifestV2(current), etag, attempts, deletedKeys: [], pinnedKeys: [] };
+  };
   while (attempts < maxAttempts) {
     attempts++;
     await p.beforeSwap?.(attempts);
-    if (current.compactorEpoch !== p.base.compactorEpoch) {
-      return { swapped: false, fenced: true, manifest: toManifestV2(current), etag, attempts };
-    }
+    if (current.compactorEpoch !== p.base.compactorEpoch) return gaveUp(true);
     const rebased = JSON.parse(
       p.wasm.indexRebase(
         JSON.stringify(p.base.index),
@@ -329,20 +383,31 @@ async function swapIndex(p: {
       ),
     ) as ManifestIndex | null;
     if (!rebased) break;
-    const next: ManifestV2 = { ...toManifestV2(current), index: parseManifestIndex(rebased) };
+    let next: ManifestV2;
+    try {
+      next = withCheckpoints(
+        { ...toManifestV2(current), index: parseManifestIndex(rebased) },
+        await p.pin.apply(current.checkpoints),
+      );
+    } catch (err) {
+      await p.pin.aborted(current.checkpoints);
+      await discardStepOutputs(p.manifestStore.store, p.manifestStore.prefix, current, p.uploaded, p.caches);
+      throw err;
+    }
     const res = await p.manifestStore.swap(etag, next);
-    if (res !== "conflict") return { swapped: true, fenced: false, manifest: next, etag: res.etag, attempts };
+    if (res !== "conflict") return landed(next, res.etag);
     const latest = await p.manifestStore.load();
     if (!latest) break;
     current = latest.manifest;
     etag = latest.etag;
     // "conflict" also answers a swap that was applied and then retried by the
-    // store: the manifest naming this step's levels object is that swap.
-    if (p.levelsKey !== null && current.index.levels === p.levelsKey) {
-      return { swapped: true, fenced: false, manifest: toManifestV2(current), etag, attempts };
+    // store: the manifest naming this step's levels object, or listing its
+    // checkpoint, is that swap.
+    if ((p.levelsKey !== null && current.index.levels === p.levelsKey) || p.pin.appliedIn(current.checkpoints)) {
+      return landed(toManifestV2(current), etag);
     }
   }
-  return { swapped: false, fenced: false, manifest: toManifestV2(current), etag, attempts };
+  return gaveUp(false);
 }
 
 async function reindex(
@@ -455,6 +520,7 @@ async function reindex(
     builder.free?.();
   }
 
+  const inputs = indexFilesOf(base.index, p.levels);
   const swap = await swapIndex({
     wasm,
     manifestStore: new ObjectManifestStore(store, prefix),
@@ -464,10 +530,15 @@ async function reindex(
     replaced: base.index.runs.map((r) => r.id),
     levelsKey,
     reindexJson: JSON.stringify({ stats: result.stats, nextDocId: result.nextDocId, schema: p.fingerprint }),
+    pin: replacedPin(p, [
+      ...inputs.map((f) => indexObjectKey(prefix, f.id)),
+      ...(base.index.levels ? [base.index.levels] : []),
+    ]),
+    uploaded,
+    caches: caches(p),
     maxAttempts: p.maxSwapAttempts,
     beforeSwap: p.beforeSwap,
   });
-  const inputs = indexFilesOf(base.index, p.levels);
   const common = {
     kind: "reindex" as const,
     tier: layout.runs[0]?.tier ?? 1,
@@ -494,13 +565,9 @@ async function reindex(
       manifest: swap.manifest,
       etag: swap.etag,
       deletedKeys: [],
+      pinnedKeys: [],
     };
   }
-  const deletedKeys = [
-    ...inputs.map((f) => indexObjectKey(prefix, f.id)),
-    ...(base.index.levels ? [base.index.levels] : []),
-  ];
-  if (deletedKeys.length > 0) await store.delete(deletedKeys);
   return {
     ...common,
     status: "compacted",
@@ -509,7 +576,8 @@ async function reindex(
     objectsWritten: outputs.length + (levelsKey ? 1 : 0),
     manifest: swap.manifest,
     etag: swap.etag,
-    deletedKeys,
+    deletedKeys: swap.deletedKeys,
+    pinnedKeys: swap.pinnedKeys,
   };
 }
 

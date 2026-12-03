@@ -16,6 +16,9 @@
  *   manifest read, and between the manifest read and the first range read;
  *   the bound on reloads; a compaction that deletes an object mid-query (and
  *   again during the restart); a reindex starting mid-query.
+ * - Compaction checkpoints: row and index compactions, a reindex and the
+ *   orphan sweeper land between the rounds of a query; no object is ever
+ *   missing and no execution restarts, until the checkpoints expire.
  * - Hot rows shadowing flushed rows, also for a row live in two partitions
  *   while it moves.
  * - I/O through a counting store: range reads only, rounds within the
@@ -44,6 +47,8 @@ import {
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
+  CHECKPOINT_BUCKETS,
+  DEFAULT_CHECKPOINT_LIFETIME_MS,
   FaultInjectingObjectStore,
   MAX_MISSING_RESTARTS,
   MAX_SETTLE_ATTEMPTS,
@@ -58,7 +63,10 @@ import {
   createSyncbaseWorker,
   createWasmSegmentCodec,
   hasSearchIndex,
+  manifestObjectKeys,
   objectStoreAsR2Bucket,
+  parseManifestV2,
+  sweepOrphans,
   syncGroupPartitionResolver,
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
@@ -312,8 +320,10 @@ interface ReadLog {
   whole: string[];
   ranged: number;
   objects: Set<string>;
+  /** GETs of a segment, index file or `manifests/` object that found nothing. */
+  missing: string[];
 }
-const newLog = (): ReadLog => ({ whole: [], ranged: 0, objects: new Set() });
+const newLog = (): ReadLog => ({ whole: [], ranged: 0, objects: new Set(), missing: [] });
 
 type GetHook = (key: string, ranged: boolean) => Promise<void> | void;
 
@@ -330,7 +340,9 @@ function instrumentedR2(store: ObjectStoreLike, hooks: { get?: GetHook; log?: Re
         hooks.log.objects.add(key);
       }
       await hooks.get?.(key, ranged);
-      return base.get(key, options);
+      const found = await base.get(key, options);
+      if (!found && hooks.log && /\/(segments|index|manifests)\//.test(key)) hooks.log.missing.push(key);
+      return found;
     },
   } as R2BucketLike;
 }
@@ -539,7 +551,26 @@ describe("edge reader: randomized differential through the endpoints", () => {
         });
       let seq = open();
       const log = newLog();
-      const r2 = instrumentedR2(inner, { log });
+      // Between the range reads of a query: a forced row and index compaction
+      // and a sweep without grace. None changes a row, so the oracle holds;
+      // the checkpoints must keep every object the query's manifest names.
+      const chaos = rng(seed ^ 0x5bd1e995);
+      let maintenance: "idle" | "running" = "idle";
+      const r2 = instrumentedR2(inner, {
+        log,
+        get: async (_key, ranged) => {
+          if (!ranged || maintenance === "running" || chaos.next() >= 0.2) return;
+          maintenance = "running";
+          try {
+            await seq.compactLeveled({ force: true });
+            await seq.compactIndex({ force: chaos.next() < 0.5 });
+            await sweepOrphans(inner, prefix, { graceMs: 0 });
+            count("maintenance-mid-query");
+          } finally {
+            maintenance = "idle";
+          }
+        },
+      });
       let worker = makeWorker({ schema, schemaVersion, migrations, codec, r2, sequencer: () => seq });
       const rows = new EventRows(schema);
       const commit = async (ops: MutationOp[], s: WorkspaceSequencer = seq) => {
@@ -647,6 +678,21 @@ describe("edge reader: randomized differential through the endpoints", () => {
         count("checked");
       }
       if (process.env.SB_TALLY) console.log(`seed ${seed}: ${history.join(",")}`);
+      // No read of the whole run found an object gone: no execution restarted.
+      expect(log.missing).toEqual([]);
+      // Once the checkpoints expired, the sweeper leaves what the manifest names.
+      await seq.flushL0ToR2().catch(() => {});
+      await seq.waitForBackgroundWork();
+      const swept = await sweepOrphans(inner, prefix, { graceMs: 0, nowMs: Date.now() + 2 * DEFAULT_CHECKPOINT_LIFETIME_MS });
+      if (swept.expiredCheckpoints.length > 0) count("checkpoints-expired");
+      const root = parseManifestV2(await (await inner.get(`${prefix}/manifest.json`))!.text());
+      expect(root.checkpoints).toBeUndefined();
+      expect(inner.keys().filter((k) => /\/(segments|index|manifests)\//.test(k)).sort()).toEqual([...(await manifestObjectKeys(inner, prefix, root))].sort());
+      await checkEndpoints(`seed ${seed} after the sweep`, worker, oracle, { model: "Issue", limit: 5, includeTotal: true }, "admin", log, {
+        compareScores: true,
+        headSeq: () => rows.headSeq,
+      });
+      expect(log.missing).toEqual([]);
     }, 120_000);
   }
 
@@ -765,7 +811,7 @@ describe("edge reader: randomized differential through the endpoints", () => {
 
   test("randomized runs covered every action", () => {
     if (process.env.SB_TALLY) console.log(JSON.stringify([...coverage]));
-    for (const a of ["commit", "flush", "compact-force", "compact-index", "restart", "takeover", "schema-change", "migrate", "checked", "write-between-pages"]) {
+    for (const a of ["commit", "flush", "compact-force", "compact-index", "restart", "takeover", "schema-change", "migrate", "checked", "write-between-pages", "maintenance-mid-query", "checkpoints-expired"]) {
       expect(coverage.get(a) ?? 0, a).toBeGreaterThan(0);
     }
   });
@@ -784,8 +830,11 @@ interface Hooks {
   get?: GetHook;
 }
 
-/** One workspace with an owner, the rows of its events, and a worker whose reads run `hooks`. */
-async function workspace(seed: number) {
+/**
+ * One workspace with an owner, the rows of its events, and a worker whose reads run `hooks`.
+ * `checkpointLifetimeMs: 0`: compactions delete what they replace at once (default: kept 15 minutes).
+ */
+async function workspace(seed: number, opts: { checkpointLifetimeMs?: number } = {}) {
   const { codec } = await loadIndexWasm();
   const inner = new MemoryObjectStore();
   const schemaOf = { schema: issueSchema(), schemaVersion: 1 };
@@ -804,6 +853,7 @@ async function workspace(seed: number) {
       flushThresholdBytes: 0,
       autoCompaction: { l0FanIn: 100, maxSegmentBytes: 64 * 1024 },
       indexCompaction: { fanIn: 100, maxFileBytes: 64 * 1024 },
+      ...(opts.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: opts.checkpointLifetimeMs } : {}),
     });
   const ws = {
     seq: open(),
@@ -973,8 +1023,8 @@ describe("edge reader: forced interleavings", () => {
   };
 
   for (const deletions of [1, 2]) {
-    test(`${deletions === 2 ? "regression (was a 500): " : ""}a compaction deletes an object mid-query (${deletions === 1 ? "once" : "again during the restart"}): the query restarts on the new manifest`, async () => {
-      const w = await workspace(4 + deletions);
+    test(`${deletions === 2 ? "regression (was a 500): " : ""}a compaction without checkpoints deletes an object mid-query (${deletions === 1 ? "once" : "again during the restart"}): the query restarts on the new manifest`, async () => {
+      const w = await workspace(4 + deletions, { checkpointLifetimeMs: 0 });
       await w.commit(Array.from({ length: 16 }, (_, n) => w.put(n, n % 2 ? "rust index" : "merge")));
       await w.ws.seq.flushL0ToR2();
       await w.ws.seq.compactLeveled({ force: true });
@@ -1007,7 +1057,7 @@ describe("edge reader: forced interleavings", () => {
   }
 
   test("regression: objects deleted under every restart answer a retryable 503 (was a 500) after bounded restarts", async () => {
-    const w = await workspace(7);
+    const w = await workspace(7, { checkpointLifetimeMs: 0 });
     await w.commit(Array.from({ length: 16 }, (_, n) => w.put(n, "rust index")));
     await w.ws.seq.flushL0ToR2();
     let executions = 0;
@@ -1029,8 +1079,8 @@ describe("edge reader: forced interleavings", () => {
     await expectQuery(w, w.worker(), TEXT_SPEC);
   });
 
-  test("a reindex lands mid-query: the restart finds the index built for another schema (503 index-building)", async () => {
-    const w = await workspace(8);
+  test("a reindex without checkpoints lands mid-query: the restart finds the index built for another schema (503 index-building)", async () => {
+    const w = await workspace(8, { checkpointLifetimeMs: 0 });
     await w.commit(Array.from({ length: 16 }, (_, n) => w.put(n, "rust index")));
     await w.ws.seq.flushL0ToR2();
     await w.ws.seq.compactLeveled({ force: true });
@@ -1058,6 +1108,151 @@ describe("edge reader: forced interleavings", () => {
     const ok = await call<QueryResult & { headSeq: number }>(worker, "POST", "/sync/query", { spec: TEXT_SPEC }, "admin");
     expect(ok.status).toBe(200);
     expect(ok.body.hits.map((h) => h.id)).toEqual(expectedPage(o, "admin", TEXT_SPEC).hits.map((h) => h.id));
+  });
+
+  // -------------------------------------------------------------------------
+  // Compaction checkpoints (default lifetime): what a compaction replaced
+  // stays until its checkpoint expires
+  // -------------------------------------------------------------------------
+
+  const PREFIX = "workspaces/ws";
+  const storedObjects = (w: Awaited<ReturnType<typeof workspace>>) =>
+    w.ws.inner.keys().filter((k) => /\/(segments|index|manifests)\//.test(k)).sort();
+  const namedObjects = async (w: Awaited<ReturnType<typeof workspace>>) => {
+    const root = parseManifestV2(await (await w.ws.inner.get(`${PREFIX}/manifest.json`))!.text());
+    return { root, keys: [...(await manifestObjectKeys(w.ws.inner, PREFIX, root))].sort() };
+  };
+
+  test("compactions and sweeps land between the rounds of a query: every object stays, nothing restarts, the snapshot answers", async () => {
+    const w = await workspace(21);
+    await w.commit(Array.from({ length: 16 }, (_, n) => w.put(n, n % 2 ? "rust index" : "merge")));
+    await w.ws.seq.flushL0ToR2();
+    await w.ws.seq.compactLeveled({ force: true });
+    await w.commit(Array.from({ length: 4 }, (_, n) => w.put(n + 16, "rust fence")));
+    let n = 0;
+    for (const spec of [TEXT_SPEC, SORTED_SPEC]) {
+      const before = await w.oracle();
+      const head = w.ws.rows.headSeq;
+      const namedBefore = (await namedObjects(w)).keys;
+      w.ws.manifestReads = 0;
+      w.ws.log.missing.length = 0;
+      w.ws.log.objects.clear();
+      let waves = 0;
+      let busy = false;
+      w.ws.hooks.get = async (_key, ranged) => {
+        // Once per wave of range reads; the other reads of the wave go on meanwhile.
+        if (!ranged || busy) return;
+        busy = true;
+        waves++;
+        // Writes, their consolidation, a rewrite of every row segment and
+        // index file, and a sweep without grace.
+        await compactAll(w, 400 + ++n);
+        const swept = await sweepOrphans(w.ws.inner, PREFIX, { graceMs: 0 });
+        expect(swept.deleted).toEqual([]);
+        busy = false;
+      };
+      const res = await call<QueryResult & { headSeq: number }>(w.worker(), "POST", "/sync/query", { spec }, "admin");
+      w.ws.hooks.get = undefined;
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      // The query ran over several rounds with a compaction in each of them.
+      expect(waves).toBeGreaterThanOrEqual(2);
+      // One manifest, read once: no object was gone, nothing restarted.
+      expect(w.ws.log.missing).toEqual([]);
+      expect(w.ws.manifestReads).toBe(1);
+      // The answer is the snapshot's: the rows and headSeq of that manifest and tail.
+      expect(res.body.headSeq).toBe(head);
+      const want = expectedPage(before, "admin", spec);
+      expect(logical(res.body.hits, true)).toEqual(logical(want.hits, true));
+      expect(res.body.hasNext).toBe(want.hasNext);
+      if (spec.includeTotal) expect(res.body.total).toBe(want.total);
+      // Every object the query read was replaced under it (the manifest names
+      // none of them any more), and all its manifest named is still there.
+      const { root, keys: namedNow } = await namedObjects(w);
+      expect(w.ws.log.objects.size).toBeGreaterThan(1);
+      expect([...w.ws.log.objects].filter((k) => namedNow.includes(k))).toEqual([]);
+      const stored = storedObjects(w);
+      expect(namedBefore.filter((k) => !stored.includes(k))).toEqual([]);
+      // The manifest stays small: one entry, whatever the number of compactions.
+      expect(root.checkpoints).toHaveLength(1);
+      // The next query sees the writes.
+      await expectQuery(w, w.worker(), spec);
+    }
+
+    // Past the lifetime the sweeper removes the checkpoint and what it kept;
+    // queries run on what the manifest names.
+    const late = Date.now() + DEFAULT_CHECKPOINT_LIFETIME_MS + DEFAULT_CHECKPOINT_LIFETIME_MS / CHECKPOINT_BUCKETS;
+    const swept = await sweepOrphans(w.ws.inner, PREFIX, { graceMs: 0, nowMs: late });
+    expect(swept.expiredCheckpoints).toHaveLength(1);
+    expect(swept.deleted.length).toBeGreaterThan(10);
+    const { root, keys } = await namedObjects(w);
+    expect(root.checkpoints).toBeUndefined();
+    expect(storedObjects(w)).toEqual(keys);
+    w.ws.log.missing.length = 0;
+    for (const spec of [TEXT_SPEC, SORTED_SPEC]) await expectQuery(w, w.worker(), spec);
+    // The owner's next swap rebases onto the manifest the sweeper wrote.
+    await w.commit([w.put(90, "rust after the sweep")]);
+    await w.ws.seq.flushL0ToR2();
+    await expectQuery(w, w.worker(), TEXT_SPEC);
+    expect(w.ws.log.missing).toEqual([]);
+  });
+
+  test("a reindex lands mid-query: the query finishes on the index files it started on", async () => {
+    const w = await workspace(22);
+    await w.commit(Array.from({ length: 16 }, (_, n) => w.put(n, "rust index")));
+    await w.ws.seq.flushL0ToR2();
+    await w.ws.seq.compactLeveled({ force: true });
+    const before = await w.oracle();
+    const head = w.ws.rows.headSeq;
+    const oldWorker = w.worker();
+    let fired = false;
+    w.ws.hooks.get = async (key, ranged) => {
+      if (fired || !ranged || !key.endsWith(".sbidx")) return;
+      fired = true;
+      // The new owner runs a schema with another full-text field: its index
+      // compaction reindexes. The old index files stay behind its checkpoint.
+      w.ws.seq = w.ws.open(issueSchema(true));
+      const [reindex] = await w.ws.seq.compactIndex();
+      expect(reindex!.kind).toBe("reindex");
+      expect(reindex!.pinnedKeys).toContain(key);
+      expect(await w.ws.inner.get(key)).not.toBeNull();
+    };
+    w.ws.manifestReads = 0;
+    const res = await call<QueryResult & { headSeq: number }>(oldWorker, "POST", "/sync/query", { spec: TEXT_SPEC }, "admin");
+    expect(fired).toBe(true);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(w.ws.manifestReads).toBe(1);
+    expect(w.ws.log.missing).toEqual([]);
+    expect(res.body.headSeq).toBe(head);
+    const want = expectedPage(before, "admin", TEXT_SPEC);
+    expect(logical(res.body.hits, true)).toEqual(logical(want.hits, true));
+    expect(res.body.total).toBe(want.total);
+    // Its next query loads the new manifest: the index is built for another schema.
+    w.ws.hooks = {};
+    const next = await call<{ error: string }>(oldWorker, "POST", "/sync/query", { spec: TEXT_SPEC }, "admin");
+    expect(next.status).toBe(503);
+    expect(next.body.error).toMatch(/index-building/);
+  });
+
+  test("a query that outlives the checkpoint lifetime restarts on the new manifest, as without checkpoints", async () => {
+    const w = await workspace(23);
+    await w.commit(Array.from({ length: 16 }, (_, n) => w.put(n, n % 2 ? "rust index" : "merge")));
+    await w.ws.seq.flushL0ToR2();
+    await w.commit(Array.from({ length: 4 }, (_, n) => w.put(n + 16, "rust fence")));
+    let fired = false;
+    w.ws.hooks.get = async (key, ranged) => {
+      if (fired || !ranged) return;
+      fired = true;
+      await compactAll(w, 500);
+      expect(await w.ws.inner.get(key)).not.toBeNull();
+      // The sweeper's clock is past the checkpoint: the object goes.
+      await sweepOrphans(w.ws.inner, PREFIX, { graceMs: 0, nowMs: Date.now() + 2 * DEFAULT_CHECKPOINT_LIFETIME_MS });
+      expect(await w.ws.inner.get(key)).toBeNull();
+    };
+    w.ws.manifestReads = 0;
+    await expectQuery(w, w.worker(), TEXT_SPEC);
+    expect(fired).toBe(true);
+    expect(w.ws.manifestReads).toBe(2);
+    expect(w.ws.log.missing.length).toBeGreaterThan(0);
   });
 
   test("hot rows shadow flushed rows: patches, deletes and recreations in the tail", async () => {

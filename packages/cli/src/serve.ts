@@ -62,6 +62,8 @@ export const SERVE_USAGE = [
   "  --node-name <name>          prefix of the node id            [SYNCBASE_NODE_NAME]",
   "  --idle-evict-ms <n>         release a workspace idle this long (0: never)",
   "  --gc-interval-ms <n>        garbage collection interval (0: never)",
+  "  --checkpoint-lifetime-ms <n>  keep what a compaction replaced this long for running reads",
+  "                              (default 900000; 0: delete at once)",
   "  --key-prefix-mode plain|hashed",
   "",
   "Standalone mode:",
@@ -118,6 +120,7 @@ export interface ServeConfig {
   nodeName?: string;
   idleEvictMs?: number;
   gcIntervalMs?: number;
+  checkpointLifetimeMs?: number;
   keyPrefixMode?: KeyPrefixMode;
   /** Standalone mode: the workspace served. */
   workspaceId: string;
@@ -144,6 +147,7 @@ const VALUE_FLAGS = new Set([
   "node-name",
   "idle-evict-ms",
   "gc-interval-ms",
+  "checkpoint-lifetime-ms",
   "key-prefix-mode",
   "workspace",
 ]);
@@ -261,6 +265,7 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
   const nodeName = get("node-name", "SYNCBASE_NODE_NAME");
   const idleEvictMs = int("idle-evict-ms", undefined);
   const gcIntervalMs = int("gc-interval-ms", undefined);
+  const checkpointLifetimeMs = int("checkpoint-lifetime-ms", undefined);
 
   return {
     mode,
@@ -283,6 +288,7 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
     ...(nodeName ? { nodeName } : {}),
     ...(idleEvictMs !== undefined ? { idleEvictMs } : {}),
     ...(gcIntervalMs !== undefined ? { gcIntervalMs } : {}),
+    ...(checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs } : {}),
     ...(keyPrefixMode ? { keyPrefixMode } : {}),
     workspaceId: get("workspace", "SYNCBASE_WORKSPACE") ?? "default",
   };
@@ -502,6 +508,7 @@ export async function startSyncbaseServe(
     ...(config.nodeName ? { nodeName: config.nodeName } : {}),
     ...(config.idleEvictMs !== undefined ? { idleEvictMs: config.idleEvictMs } : {}),
     ...(config.gcIntervalMs !== undefined ? { gcIntervalMs: config.gcIntervalMs } : {}),
+    ...(config.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: config.checkpointLifetimeMs } : {}),
     ...(config.keyPrefixMode ? { keyPrefixMode: config.keyPrefixMode } : {}),
     ...(loaded.ir
       ? {

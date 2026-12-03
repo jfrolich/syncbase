@@ -27,8 +27,10 @@ import {
   WorkspaceCompactor,
   epochWalDir,
   epochWalKey,
+  manifestObjectKeys,
   nodeBundleKeyPrefix,
   nodeLeaseKey,
+  parseManifestV2,
   walJsonParse,
   workspaceStoragePrefix,
 } from "@syncbase/runtime";
@@ -998,6 +1000,63 @@ for (const walMode of ["follower", "epoch"] as const) {
       // The compactor is still the one in charge.
       expect((await compactor.compact({ force: true })).rows.map((r) => r.status)).toEqual(["compacted"]);
       expect(await c.manifest(ws)).toMatchObject({ epoch: 2, compactorEpoch: 1, flushedSeq: 7, l0: [] });
+    }, 30_000);
+
+    test("runGc keeps what a compaction replaced while its checkpoint lives, deletes it once expired, and the owner writes on", async () => {
+      const lifetime = 1_500;
+      const c = (current = await startCluster(walMode, { gcIntervalMs: 0, checkpointLifetimeMs: lifetime }));
+      const ws = "gc-checkpoints";
+      const key = workspaceStoragePrefix(ws);
+      const a = c.client(ws, "alice");
+      await a.connect();
+      await until(() => c.ownerOf(ws) !== undefined, "an owner to be claimed");
+      const owner = c.ownerOf(ws)!;
+      const seq = owner.sequencer(ws)!;
+      for (let i = 0; i < 3; i++) {
+        await write(a, `m-${i}`, `memo ${i}`);
+        await until(() => settled(a), "an acknowledged write");
+        await seq.flushL0ToR2();
+      }
+      const objects = async () =>
+        (await c.keys(`${key}/`)).map((o) => o.key).filter((k) => /\/(segments|index|manifests)\//.test(k)).sort();
+      const before = await objects();
+      expect(before.filter((k) => k.includes("/segments/"))).toHaveLength(3);
+
+      // Rows and index are merged: everything the previous manifest named is replaced, and kept.
+      const compactedAt = Date.now();
+      await seq.compactLeveled({ force: true });
+      const pinned = (await c.manifest(ws)).checkpoints!;
+      expect(pinned.length).toBeGreaterThan(0);
+      expect(pinned.every((cp) => cp.expiresAtMs! >= compactedAt + lifetime)).toBe(true);
+      const named = await manifestObjectKeys(c.store, key, parseManifestV2(await c.manifest(ws)));
+      expect(before.filter((k) => named.has(k))).toEqual([]);
+
+      // Without grace, but before the checkpoints expire: nothing goes.
+      const early = await owner.runGc({ graceMs: 0 });
+      expect(early.errors).toEqual([]);
+      if (Date.now() < compactedAt + lifetime) {
+        expect(early.segmentsDeleted).toEqual([]);
+        expect((await objects()).filter((k) => before.includes(k))).toEqual(before);
+      }
+
+      // Expired: the collector removes the checkpoints from the manifest and deletes what they kept.
+      await until(() => Date.now() > Math.max(...pinned.map((cp) => cp.expiresAtMs!)), "the checkpoints to expire", 10_000);
+      const swept = await owner.runGc({ graceMs: 0 });
+      expect(swept.errors).toEqual([]);
+      for (const k of before) expect(swept.segmentsDeleted).toContain(k);
+      expect((await c.manifest(ws)).checkpoints).toBeUndefined();
+      expect(await objects()).toEqual([...named].sort());
+      expect(seq.manifestV2!.checkpoints).toBeUndefined();
+
+      // The owner consolidates onto the manifest the collector wrote, and a cold client reads everything.
+      await write(a, "after", "after the sweep");
+      await until(() => settled(a), "a write after the sweep");
+      await seq.flushL0ToR2();
+      expect((await c.manifest(ws)).flushedSeq).toBe(4);
+      const fresh = c.client(ws, "bob", c.live().find((r) => r !== owner)!.url);
+      await fresh.connect();
+      await until(() => texts(fresh).length === 4, "every write on a fresh client");
+      expect(texts(fresh)).toEqual(texts(a));
     }, 30_000);
   });
 }

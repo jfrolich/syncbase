@@ -14,7 +14,9 @@
 import { describe, expect, test } from "bun:test";
 import { type RowKey, type RowState, isRowDeleted } from "@syncbase/client";
 import {
+  CompactionCheckpoint,
   CompactorFencedError,
+  DEFAULT_CHECKPOINT_LIFETIME_MS,
   EdgeSegmentReader,
   FaultInjectingObjectStore,
   MemoryObjectStore,
@@ -26,6 +28,8 @@ import {
   WorkspaceCompactor,
   type WorkspaceCompactorOptions,
   WorkspaceSequencer,
+  checkpointObjectKey,
+  checkpointPinnedKeys,
   compactWorkspaceR2,
   compactorEpochOfKey,
   manifestObjectKey,
@@ -40,6 +44,12 @@ import { checkRoot, issueSchema, loadIndexWasm, randomOp, rng, upperTitles } fro
 const GROUPS = ["team:a", "team:b"];
 const schema = issueSchema();
 const { wasm, codec } = await loadIndexWasm();
+
+// The tests of fencing and crash recovery assert the exact objects a step
+// leaves, so their compactors delete what a step replaced at once
+// (`checkpointLifetimeMs: 0`). "checkpoints under compactor epochs" at the end
+// of this file runs with the default lifetime.
+const EAGER = { checkpointLifetimeMs: 0 };
 
 let workspaceNum = 0;
 
@@ -72,6 +82,7 @@ function sqlWriter(w: Workspace, options: Partial<ConstructorParameters<typeof W
     segmentCodec: codec,
     flushThresholdEvents: 1_000_000,
     flushThresholdBytes: 0,
+    ...EAGER,
     ...options,
   });
 }
@@ -88,12 +99,13 @@ function owner(w: Workspace, epoch: number, options: Partial<ConstructorParamete
     flushThresholdEvents: 1_000_000,
     flushThresholdBytes: 0,
     autoCompaction: false,
+    ...EAGER,
     ...options,
   });
 }
 
 function compactorOn(w: Workspace, store: ObjectStoreLike = w.store, options: Partial<WorkspaceCompactorOptions> = {}) {
-  return new WorkspaceCompactor({ store, prefix: w.prefix, schema, codec, ...options });
+  return new WorkspaceCompactor({ store, prefix: w.prefix, schema, codec, ...EAGER, ...options });
 }
 
 /** `count` consolidations of one new row each, plus an update of the first row from the second on. */
@@ -720,5 +732,201 @@ describe("orphan sweeper and compactor epochs", () => {
     await w.store.put(older, "debris");
     expect((await sweepOrphans(w.store, w.prefix)).deleted).toEqual([]);
     expect((await sweepOrphans(w.store, w.prefix, { graceMs: 60_000, nowMs: Date.now() + 120_000 })).deleted.sort()).toEqual([older, stamped].sort());
+  });
+});
+
+describe("checkpoints under compactor epochs", () => {
+  const KEPT = { checkpointLifetimeMs: DEFAULT_CHECKPOINT_LIFETIME_MS };
+  const afterExpiry = () => Date.now() + DEFAULT_CHECKPOINT_LIFETIME_MS + 60_000;
+
+  /** The manifest's checkpoint entries with the key of their object and the keys they pin. */
+  async function checkpointsOf(w: Workspace) {
+    const manifest = await manifestOf(w);
+    const entries = manifest.checkpoints ?? [];
+    return {
+      manifest,
+      entries,
+      objects: entries.map((cp) => checkpointObjectKey(w.prefix, cp.id)),
+      pinned: [...(await checkpointPinnedKeys(w.store, w.prefix, entries))].sort(),
+    };
+  }
+
+  test("a claimed compactor pins what its steps replace under its epoch, and its sweep reclaims without touching compactorEpoch", async () => {
+    const w = workspace();
+    await flushRounds(sqlWriter(w), "r", 4);
+    const before = await manifestOf(w);
+    const namedBefore = await manifestObjectKeys(w.store, w.prefix, before);
+
+    const compactor = compactorOn(w, w.store, KEPT);
+    const ran = await compactor.compact({ force: true });
+    expect([...ran.rows, ...ran.index].map((res) => res.status)).toEqual(["compacted", "compacted"]);
+
+    // The row and the index step landed within one bucket: they share one entry, written under the epoch.
+    const kept = await checkpointsOf(w);
+    expect(kept.manifest.compactorEpoch).toBe(1);
+    expect(kept.entries).toHaveLength(1);
+    expect(kept.objects.map(compactorEpochOfKey)).toEqual([1]);
+    const namedAfter = await manifestObjectKeys(w.store, w.prefix, kept.manifest);
+    const replaced = [...namedBefore].filter((k) => !namedAfter.has(k)).sort();
+    expect(replaced.length).toBeGreaterThan(0);
+    expect(kept.pinned).toEqual(replaced);
+    expect([...ran.rows, ...ran.index].flatMap((res) => res.pinnedKeys).sort()).toEqual(replaced);
+    expect(await unreferenced(w)).toEqual([...kept.objects, ...replaced].sort());
+
+    // Before the expiry neither the compactor nor anyone else removes a thing.
+    for (const sweep of [() => compactor.sweepOrphans({ graceMs: 0 }), () => sweepOrphans(w.store, w.prefix, { graceMs: 0 })]) {
+      expect(await sweep()).toMatchObject({ deleted: [], expiredCheckpoints: [] });
+    }
+    const swept = await compactor.sweepOrphans({ graceMs: 0, nowMs: afterExpiry() });
+    expect(swept.expiredCheckpoints).toEqual(kept.entries.map((cp) => cp.id));
+    expect(swept.deleted.sort()).toEqual([...kept.objects, ...replaced].sort());
+    // The swap that dropped the entry changed nothing else.
+    const { checkpoints: _dropped, ...rest } = kept.manifest;
+    expect(await manifestOf(w)).toEqual(rest);
+    expect(await unreferenced(w)).toEqual([]);
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+    expect((await liveTitles(w.store, w.ws)).length).toBe(4);
+    // The compactor still holds its epoch.
+    expect((await compactor.compact()).rows).toEqual([]);
+  });
+
+  for (const kind of ["rows", "index"] as const) {
+    test(`a ${kind} step fenced at its swap removes its own checkpoint object and leaves the new compactor's checkpoint alone`, async () => {
+      const w = workspace();
+      await flushRounds(sqlWriter(w), "r", 4);
+
+      const hooked = hookedStore(w);
+      const stale = compactorOn(w, hooked.store, KEPT);
+      expect(await stale.claim()).toBe(1);
+      const paused = pauseAtSwap(hooked);
+      const run = kind === "rows" ? stale.compactLeveled({ force: true }) : stale.compactIndex({ force: true });
+      const outcome = run.then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await paused.reached;
+      // The step wrote its checkpoint object ahead of the swap; to anyone else it is in flight.
+      const uploaded = w.store.keys().filter((k) => compactorEpochOfKey(k) === 1);
+      expect(uploaded.filter((k) => k.includes("/manifests/ckpt-"))).toHaveLength(1);
+      expect((await sweepOrphans(w.store, w.prefix, { graceMs: 0, nowMs: afterExpiry() })).deleted).toEqual([]);
+
+      // Another compactor claims and compacts: its checkpoint is live.
+      const current = compactorOn(w, w.store, KEPT);
+      const done = await current.compact({ force: true });
+      expect([...done.rows, ...done.index].map((res) => res.status)).toEqual(["compacted", "compacted"]);
+      const live = await checkpointsOf(w);
+      expect(live.entries).toHaveLength(1);
+      expect(live.objects.map(compactorEpochOfKey)).toEqual([2]);
+      expect(live.pinned.length).toBeGreaterThan(0);
+
+      paused.release();
+      expect(await outcome).toMatchObject({ compactorEpoch: 1, manifestCompactorEpoch: 2 });
+      expect(await outcome).toBeInstanceOf(CompactorFencedError);
+      // Nothing of the fenced step is left, and nothing of the live checkpoint is gone.
+      expect(w.store.keys().filter((k) => compactorEpochOfKey(k) === 1)).toEqual([]);
+      expect(await checkpointsOf(w)).toEqual(live);
+      expect(w.store.keys()).toEqual(expect.arrayContaining([...live.objects, ...live.pinned]));
+
+      // Past the expiry the fenced compactor still removes no checkpoint, under its class or its epoch.
+      await expect(stale.sweepOrphans({ graceMs: 0, nowMs: afterExpiry() })).rejects.toBeInstanceOf(CompactorFencedError);
+      expect(
+        await sweepOrphans(w.store, w.prefix, { graceMs: 0, nowMs: afterExpiry(), compactorEpoch: 1 }),
+      ).toMatchObject({ deleted: [], expiredCheckpoints: [] });
+      expect(await checkpointsOf(w)).toEqual(live);
+      expect(w.store.keys()).toEqual(expect.arrayContaining([...live.objects, ...live.pinned]));
+
+      // The compactor the manifest names does.
+      const swept = await current.sweepOrphans({ graceMs: 0, nowMs: afterExpiry() });
+      expect(swept.expiredCheckpoints).toEqual(live.entries.map((cp) => cp.id));
+      expect(swept.deleted.sort()).toEqual([...live.objects, ...live.pinned].sort());
+      expect(await unreferenced(w)).toEqual([]);
+      expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+      expect((await liveTitles(w.store, w.ws)).length).toBe(4);
+    });
+  }
+
+  // "migration" and "emptied index" are the steps that write no levels object to recognise their swap by.
+  for (const kind of ["rows", "index", "migration", "emptied index"] as const) {
+    test(`a ${kind} swap the store applied and then answered with a conflict keeps its checkpoint and what it pins`, async () => {
+      const w = workspace();
+      const seq = sqlWriter(w);
+      await flushRounds(seq, "r", 4);
+      const migrating = kind === "migration";
+      const indexStep = kind === "index" || kind === "emptied index";
+      if (kind === "emptied index") {
+        // Every document is deleted: the merge of the runs writes no file.
+        await seq.commitBatch(
+          entry(uniqueTag("d"), [0, 1, 2, 3].map((i) => ({ op: "delete" as const, model: "Issue", id: `r-${i}` })), GROUPS),
+        );
+        await seq.flushL0ToR2();
+      }
+      if (migrating) {
+        // The owners moved to version 2; the segments flushed so far are rewritten in place, without a levels object.
+        const v2 = sqlWriter(w, { schemaVersion: 2, migrations: [upperTitles] });
+        await v2.commitBatch(entry(uniqueTag("n"), [put("n-0", "written at v2")], GROUPS));
+        await v2.flushL0ToR2();
+      }
+      const namedBefore = await manifestObjectKeys(w.store, w.prefix, await manifestOf(w));
+
+      // A store client that retries a PUT whose first answer was lost: the retry fails its `If-Match`.
+      let lose = false;
+      const retrying = new FaultInjectingObjectStore(w.store);
+      const innerPut = retrying.put.bind(retrying);
+      retrying.put = async (key, value, options) => {
+        const res = await innerPut(key, value, options);
+        if (lose && key === w.manifestKey && res !== "conflict") {
+          lose = false;
+          return "conflict";
+        }
+        return res;
+      };
+      const compactor = compactorOn(w, retrying, { ...KEPT, ...(migrating ? { schemaVersion: 2, migrations: [upperTitles] } : {}) });
+      await compactor.claim();
+      lose = true;
+      // One step: the l0 compaction that would follow a migration replaces the migration's outputs in turn.
+      const results = indexStep
+        ? await compactor.compactIndex({ force: true, maxRounds: 1 })
+        : await compactor.compactLeveled({ force: !migrating, maxRounds: 1 });
+      expect(lose).toBe(false);
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({ status: "compacted", ...(indexStep ? {} : { migration: migrating }) });
+      if (kind === "emptied index") expect(results[0]!.outputs).toEqual([]);
+
+      const kept = await checkpointsOf(w);
+      expect(kept.entries).toHaveLength(1);
+      const namedAfter = await manifestObjectKeys(w.store, w.prefix, kept.manifest);
+      const replaced = [...namedBefore].filter((k) => !namedAfter.has(k)).sort();
+      expect(replaced.length).toBeGreaterThan(0);
+      expect(kept.pinned).toEqual(replaced);
+      expect(results[0]!.pinnedKeys.sort()).toEqual(replaced);
+      // The checkpoint object, everything it pins and everything the manifest names are there.
+      expect(await unreferenced(w)).toEqual([...kept.objects, ...replaced].sort());
+      expect(w.store.keys()).toEqual(expect.arrayContaining([...kept.objects, ...replaced, ...namedAfter]));
+      expect((await liveTitles(w.store, w.ws)).length).toBe(migrating ? 5 : kind === "emptied index" ? 0 : 4);
+      // (After a migration the index is exact again once the reindex that follows it ran.)
+      if (!migrating) expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+    });
+  }
+
+  test("a step that gives its swap up deletes its checkpoint object unless the latest manifest lists the entry", async () => {
+    const w = workspace();
+    const replaced = [`${w.prefix}/segments/seg-l0-replaced.sbseg`];
+    const objectsOf = () => w.store.keys().filter((k) => k.includes("/manifests/ckpt-"));
+
+    const lost = new CompactionCheckpoint(w.store, w.prefix, replaced, { compactorEpoch: 3 });
+    const [entry1] = await lost.apply([]);
+    expect(objectsOf()).toEqual([checkpointObjectKey(w.prefix, entry1!.id)]);
+    expect(compactorEpochOfKey(objectsOf()[0]!)).toBe(3);
+    expect(lost.appliedIn([])).toBe(false);
+    await lost.aborted([]);
+    expect(objectsOf()).toEqual([]);
+
+    // The manifest the step lost to lists the entry: the swap was applied, and the object is what readers resolve.
+    const applied = new CompactionCheckpoint(w.store, w.prefix, replaced, { compactorEpoch: 3 });
+    const [entry2] = await applied.apply([]);
+    expect(applied.appliedIn([entry2!])).toBe(true);
+    await applied.aborted([entry2!]);
+    expect(objectsOf()).toEqual([checkpointObjectKey(w.prefix, entry2!.id)]);
+    expect([...(await checkpointPinnedKeys(w.store, w.prefix, [entry2!]))]).toEqual(replaced);
   });
 });
