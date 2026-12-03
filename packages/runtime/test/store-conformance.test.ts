@@ -7,6 +7,9 @@ import {
   FaultInjectingObjectStore,
   MemoryObjectStore,
   MemorySegmentBlockCache,
+  type SegmentBlockCache,
+  cacheForRole,
+  cachePolicy,
   ObjectStoreCapabilityError,
   ObjectStoreError,
   type ObjectStoreLike,
@@ -341,6 +344,42 @@ describe("MemorySegmentBlockCache", () => {
     expect(cache.hits).toBe(3);
     cache.delete(key(0));
     expect(cache.byteSize).toBe(10);
+  });
+
+  test("a background role is served cached blocks and neither marks them used, inserts nor evicts", async () => {
+    const key = (n: number) => segmentBlockCacheKey("ws/segments/hot.sbseg", "block", n * 40, 40);
+    const scanned = (n: number) => segmentBlockCacheKey("ws/segments/input.sbseg", "block", n * 40, 40);
+    for (const role of ["compactor", "gc"] as const) {
+      expect(cachePolicy(role)).toEqual({ promote: false, admit: false });
+      // Full: blocks 0, 1, 2 with 0 the least recently used.
+      const cache = new MemorySegmentBlockCache(120);
+      for (const n of [0, 1, 2]) cache.set(key(n), new Uint8Array(40).fill(n + 1));
+      const view = cacheForRole(cache, role)!;
+      expect((await view.get(key(0)))![0]).toBe(1);
+      // A scan far larger than the cache.
+      for (let n = 0; n < 500; n++) {
+        expect(await view.get(scanned(n))).toBeUndefined();
+        await view.set(scanned(n), new Uint8Array(40));
+      }
+      expect([cache.inserts, cache.evictions, cache.size, cache.byteSize]).toEqual([3, 0, 3, 120]);
+      expect([cache.hits, cache.misses, cache.peekHits, cache.peekMisses]).toEqual([0, 0, 1, 500]);
+      // Block 0 was read by the scan and is still the least recently used.
+      cache.set(key(3), new Uint8Array(40));
+      expect(cache.evictions).toBe(1);
+      expect([0, 1, 2, 3].map((n) => cache.peek(key(n)) !== undefined)).toEqual([false, true, true, true]);
+    }
+
+    // Foreground roles use the cache itself.
+    const cache = new MemorySegmentBlockCache(120);
+    for (const role of ["main", "reader"] as const) {
+      expect(cachePolicy(role)).toEqual({ promote: true, admit: true });
+      expect(cacheForRole(cache, role)).toBe(cache);
+      expect(cacheForRole(undefined, role)).toBeUndefined();
+    }
+    // A cache that cannot peek would mark what a scan reads as used: the scan reads the store instead.
+    const noPeek: SegmentBlockCache = { get: () => undefined, set() {} };
+    expect(cacheForRole(noPeek, "compactor")).toBeUndefined();
+    expect(cacheForRole(noPeek, "main")).toBe(noPeek);
   });
 
   test("footer, trailer and block keys of one segment never collide", () => {

@@ -19,7 +19,7 @@
 
 import { type RowKey, type RowState, rowStateToRustJson } from "@syncbase/client";
 import type { FooterLoc, SegmentMeta } from "./bindings.ts";
-import type { SegmentBlockCache } from "./object-store.ts";
+import { type CacheRole, type SegmentBlockCache, cacheForRole } from "./object-store.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
 
 // -----------------------------------------------------------------------------
@@ -261,7 +261,11 @@ export function hasSearchIndex(wasm: unknown): wasm is SyncbaseIndexWasm {
   return !!w && typeof w.indexConsolidate === "function" && typeof w.WasmIndexMerge === "function";
 }
 
-/** Footer caches per (WASM module, storage root): footers of immutable objects never go stale. */
+/**
+ * Footer caches per (WASM module, storage root): footers of immutable objects
+ * never go stale. Only index compaction uses these: a merge adds the footers
+ * it read here, not to the footer caches of queries (`EdgeIndexCaches`).
+ */
 const footerCaches = new WeakMap<object, Map<string, WasmFooterCacheLike>>();
 
 export function footerCacheFor(wasm: SyncbaseIndexWasm, store: object, prefix: string): WasmFooterCacheLike {
@@ -418,16 +422,23 @@ export interface RangeReadStore {
 
 /**
  * Fetch every requested range in parallel (one round trip), through `cache`
- * when given. Never reads a whole object. `storeKey` maps a requested key
- * to its object key (default: `storeKeyOf(prefix, key)`).
+ * when given, as `role` may use it (default `"main"`, see `cachePolicy`).
+ * Never reads a whole object. `storeKey` maps a requested key to its object
+ * key (default: `storeKeyOf(prefix, key)`).
  */
 export async function fetchRanges(
   store: RangeReadStore,
   prefix: string,
   requests: readonly BlockRequest[],
-  options: { cache?: SegmentBlockCache; stats?: RangeReadStats; storeKey?: (key: string) => string } = {},
+  options: {
+    cache?: SegmentBlockCache;
+    role?: CacheRole;
+    stats?: RangeReadStats;
+    storeKey?: (key: string) => string;
+  } = {},
 ): Promise<Uint8Array[]> {
-  const { cache, stats } = options;
+  const { stats } = options;
+  const cache = cacheForRole(options.cache, options.role ?? "main");
   const toStoreKey = options.storeKey ?? ((k: string) => storeKeyOf(prefix, k));
   return Promise.all(
     requests.map(async (r) => {
@@ -510,6 +521,7 @@ export async function runIndexMerge(params: {
       const kind = step[0] as string;
       if (kind === "need") {
         const reqs = JSON.parse(step[1] as string) as BlockRequest[];
+        // No block cache: a merge reads its inputs once, in windows no query asks for.
         blobs = await fetchRanges(store, prefix, reqs);
         reqsJson = step[1] as string;
       } else if (kind === "output") {

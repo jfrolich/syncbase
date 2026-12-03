@@ -320,7 +320,12 @@ async function execute(
       }
       rounds++;
       if (rounds > MAX_ROUNDS) throw new Error(`edge query did not finish in ${MAX_ROUNDS} rounds`);
-      blobs = await fetchRanges(store, "", step.need, { cache: p.caches.blocks, stats: p.stats, storeKey });
+      blobs = await fetchRanges(store, "", step.need, {
+        cache: p.caches.blocks,
+        role: "reader",
+        stats: p.stats,
+        storeKey,
+      });
     }
   } finally {
     exec.free();

@@ -7,6 +7,12 @@
 //! out first. One cache is shared by every read path of an engine: footers
 //! the engine keeps carry a [`BlockCacheRef`] to it, and
 //! [`crate::segment::SegmentReader`] reads blocks through that reference.
+//!
+//! Every read names its [`CacheRole`]. Foreground roles use the cache in
+//! full. Background roles (compaction, garbage collection) read each block
+//! once, in key order: they are served the blocks that are cached, but never
+//! mark one used, insert one or evict one, so a scan of a whole segment
+//! leaves the working set of the foreground as it found it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -23,6 +29,72 @@ pub type CachedBlock = Arc<Vec<DocRow>>;
 
 type Key = (Arc<str>, u64);
 
+/// Who reads through a cache (the kinds of SlateDB's `TableStoreKind`).
+/// The role decides the [`CachePolicy`] of the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheRole {
+    /// Foreground reads of the engine that owns the cache: point reads,
+    /// range scans and queries.
+    Main,
+    /// Foreground reads of a read-only handle on storage another process
+    /// writes. Same policy as [`CacheRole::Main`].
+    Reader,
+    /// Compaction, eviction rewrites and every other scan of whole segments.
+    Compactor,
+    /// Garbage collection. Same policy as [`CacheRole::Compactor`].
+    Gc,
+}
+
+/// What a read may do to a cache besides being served from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachePolicy {
+    /// A hit marks the entry most recently used.
+    pub promote: bool,
+    /// A miss is inserted, which can evict other entries.
+    pub admit: bool,
+}
+
+impl CacheRole {
+    pub const ALL: [CacheRole; 4] = [Self::Main, Self::Reader, Self::Compactor, Self::Gc];
+
+    pub const fn policy(self) -> CachePolicy {
+        match self {
+            Self::Main | Self::Reader => CachePolicy {
+                promote: true,
+                admit: true,
+            },
+            Self::Compactor | Self::Gc => CachePolicy {
+                promote: false,
+                admit: false,
+            },
+        }
+    }
+}
+
+/// Counters of the reads of one [`CacheRole`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheRoleStats {
+    pub hits: u64,
+    pub misses: u64,
+    /// Blocks the role put in the cache.
+    pub inserts: u64,
+}
+
+/// Counters of a [`BlockCache`] since it was created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockCacheStats {
+    by_role: [CacheRoleStats; CacheRole::ALL.len()],
+    /// Blocks dropped to stay within the budget (not those of a forgotten
+    /// segment or a cleared cache).
+    pub evictions: u64,
+}
+
+impl BlockCacheStats {
+    pub fn role(&self, role: CacheRole) -> CacheRoleStats {
+        self.by_role[role as usize]
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     entries: HashMap<Key, (CachedBlock, usize, u64)>,
@@ -31,6 +103,7 @@ struct Inner {
     tick: u64,
     bytes: usize,
     budget: usize,
+    stats: BlockCacheStats,
 }
 
 impl Inner {
@@ -41,6 +114,7 @@ impl Inner {
             };
             if let Some((_, size, _)) = self.entries.remove(&key) {
                 self.bytes -= size;
+                self.stats.evictions += 1;
             }
         }
     }
@@ -73,30 +147,51 @@ impl BlockCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn get(&self, segment: &Arc<str>, offset: u64) -> Option<CachedBlock> {
+    /// The cached block, marked most recently used only when the policy of
+    /// `role` promotes.
+    pub fn get(&self, role: CacheRole, segment: &Arc<str>, offset: u64) -> Option<CachedBlock> {
+        let promote = role.policy().promote;
         let mut inner = self.lock();
-        inner.tick += 1;
+        if promote {
+            inner.tick += 1;
+        }
         let tick = inner.tick;
         let key = (segment.clone(), offset);
-        let (block, old_tick) = match inner.entries.get_mut(&key) {
-            Some((block, _, used)) => {
-                let old = std::mem::replace(used, tick);
-                (block.clone(), old)
+        let found = inner.entries.get_mut(&key).map(|(block, _, used)| {
+            let old = *used;
+            if promote {
+                *used = tick;
             }
-            None => return None,
+            (block.clone(), old)
+        });
+        let stats = &mut inner.stats.by_role[role as usize];
+        let Some((block, old_tick)) = found else {
+            stats.misses += 1;
+            return None;
         };
-        inner.order.remove(&old_tick);
-        inner.order.insert(tick, key);
+        stats.hits += 1;
+        if promote {
+            inner.order.remove(&old_tick);
+            inner.order.insert(tick, key);
+        }
         Some(block)
     }
 
-    /// Cache `block` (`size` decompressed bytes) unless it alone exceeds
-    /// the budget.
-    pub fn insert(&self, segment: &Arc<str>, offset: u64, block: CachedBlock, size: usize) {
+    /// Cache `block` (`size` decompressed bytes) when the policy of `role`
+    /// admits it, unless it alone exceeds the budget.
+    pub fn insert(
+        &self,
+        role: CacheRole,
+        segment: &Arc<str>,
+        offset: u64,
+        block: CachedBlock,
+        size: usize,
+    ) {
         let mut inner = self.lock();
-        if size > inner.budget {
+        if !role.policy().admit || size > inner.budget {
             return;
         }
+        inner.stats.by_role[role as usize].inserts += 1;
         inner.tick += 1;
         let tick = inner.tick;
         let key = (segment.clone(), offset);
@@ -151,9 +246,10 @@ impl BlockCache {
 
     pub fn clear(&self) {
         let mut inner = self.lock();
-        let budget = inner.budget;
+        let (budget, stats) = (inner.budget, inner.stats);
         *inner = Inner {
             budget,
+            stats,
             ..Inner::default()
         };
     }
@@ -169,17 +265,86 @@ impl BlockCache {
     pub fn bytes(&self) -> usize {
         self.lock().bytes
     }
+
+    /// Blocks currently cached.
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn stats(&self) -> BlockCacheStats {
+        self.lock().stats
+    }
 }
 
-/// A footer's link to its engine's [`BlockCache`] and its own segment id.
-/// Footers read outside an engine have none and read blocks uncached.
-/// Ignored by equality and serialization.
-#[derive(Debug, Clone, Default)]
-pub struct BlockCacheRef(pub(crate) Option<(Arc<BlockCache>, Arc<str>)>);
+/// A footer's link to its engine's [`BlockCache`] and its own segment id,
+/// and the [`CacheRole`] its blocks are read as ([`CacheRole::Main`] unless
+/// changed). Footers read outside an engine have no link and read blocks
+/// uncached. Ignored by equality and serialization.
+#[derive(Debug, Clone)]
+pub struct BlockCacheRef {
+    link: Option<(Arc<BlockCache>, Arc<str>)>,
+    role: CacheRole,
+}
+
+impl Default for BlockCacheRef {
+    fn default() -> Self {
+        Self {
+            link: None,
+            role: CacheRole::Main,
+        }
+    }
+}
 
 impl BlockCacheRef {
     pub fn new(cache: Arc<BlockCache>, segment_id: &str) -> Self {
-        Self(Some((cache, Arc::from(segment_id))))
+        Self {
+            link: Some((cache, Arc::from(segment_id))),
+            role: CacheRole::Main,
+        }
+    }
+
+    pub fn role(&self) -> CacheRole {
+        self.role
+    }
+
+    /// The same link, read as `role`.
+    pub fn with_role(mut self, role: CacheRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// The same link for a scan of the whole segment: a role that admits
+    /// blocks becomes [`CacheRole::Compactor`].
+    pub fn for_scan(self) -> Self {
+        let role = if self.role.policy().admit {
+            CacheRole::Compactor
+        } else {
+            self.role
+        };
+        self.with_role(role)
+    }
+
+    /// Whether a block read through this link is cached
+    /// ([`CachePolicy::admit`]); `false` without a link.
+    pub fn admits(&self) -> bool {
+        self.link.is_some() && self.role.policy().admit
+    }
+
+    /// The cached block at `offset` of this footer's segment, as its role.
+    pub fn get(&self, offset: u64) -> Option<CachedBlock> {
+        let (cache, segment) = self.link.as_ref()?;
+        cache.get(self.role, segment, offset)
+    }
+
+    /// Offer a block read at `offset` to the cache, as this footer's role.
+    pub fn insert(&self, offset: u64, block: CachedBlock, size: usize) {
+        if let Some((cache, segment)) = &self.link {
+            cache.insert(self.role, segment, offset, block, size);
+        }
     }
 }
 
@@ -197,22 +362,91 @@ mod tests {
 
     #[test]
     fn evicts_least_recently_used_within_budget() {
+        const MAIN: CacheRole = CacheRole::Main;
         let c = BlockCache::new(100);
         let s: Arc<str> = Arc::from("seg");
         let block = || Arc::new(Vec::new());
-        c.insert(&s, 0, block(), 40);
-        c.insert(&s, 1, block(), 40);
-        assert!(c.get(&s, 0).is_some()); // 0 is now newer than 1
-        c.insert(&s, 2, block(), 40);
-        assert!(c.get(&s, 1).is_none());
-        assert!(c.get(&s, 0).is_some() && c.get(&s, 2).is_some());
+        c.insert(MAIN, &s, 0, block(), 40);
+        c.insert(MAIN, &s, 1, block(), 40);
+        assert!(c.get(MAIN, &s, 0).is_some()); // 0 is now newer than 1
+        c.insert(MAIN, &s, 2, block(), 40);
+        assert!(c.get(MAIN, &s, 1).is_none());
+        assert!(c.get(MAIN, &s, 0).is_some() && c.get(MAIN, &s, 2).is_some());
         assert_eq!(c.bytes(), 80);
-        c.insert(&s, 3, block(), 500);
-        assert!(c.get(&s, 3).is_none(), "larger than the budget");
+        c.insert(MAIN, &s, 3, block(), 500);
+        assert!(c.get(MAIN, &s, 3).is_none(), "larger than the budget");
         c.forget_segment("seg");
         assert_eq!(c.bytes(), 0);
-        c.insert(&s, 0, block(), 40);
+        c.insert(MAIN, &s, 0, block(), 40);
         c.set_budget(0);
         assert_eq!(c.bytes(), 0);
+    }
+
+    /// A full cache of three blocks of segment `hot` at offsets 0, 1, 2
+    /// (0 the least recently used), inserted as `role`.
+    fn three_blocks(role: CacheRole) -> (BlockCache, Arc<str>) {
+        let c = BlockCache::new(120);
+        let s: Arc<str> = Arc::from("hot");
+        for offset in 0..3 {
+            c.insert(role, &s, offset, Arc::new(Vec::new()), 40);
+        }
+        (c, s)
+    }
+
+    #[test]
+    fn foreground_roles_promote_and_admit() {
+        for role in [CacheRole::Main, CacheRole::Reader] {
+            let (c, s) = three_blocks(role);
+            assert!(c.get(role, &s, 0).is_some()); // 1 is now the oldest
+            c.insert(role, &s, 3, Arc::new(Vec::new()), 40);
+            assert!(c.get(role, &s, 1).is_none(), "{role:?}");
+            assert!(c.get(role, &s, 0).is_some() && c.get(role, &s, 3).is_some());
+            let stats = c.stats();
+            assert_eq!(stats.evictions, 1);
+            assert_eq!(
+                stats.role(role),
+                CacheRoleStats { hits: 3, misses: 1, inserts: 4 }
+            );
+        }
+    }
+
+    #[test]
+    fn background_roles_are_served_hits_but_never_promote_admit_or_evict() {
+        for role in [CacheRole::Compactor, CacheRole::Gc] {
+            let (c, s) = three_blocks(CacheRole::Main);
+            let scanned: Arc<str> = Arc::from("scanned");
+            assert!(c.get(role, &s, 0).is_some(), "{role:?}");
+            // A scan far larger than the budget.
+            for offset in 0..1000 {
+                assert!(c.get(role, &scanned, offset).is_none());
+                c.insert(role, &scanned, offset, Arc::new(Vec::new()), 40);
+            }
+            let stats = c.stats();
+            assert_eq!(stats.evictions, 0, "{role:?}");
+            assert_eq!(
+                stats.role(role),
+                CacheRoleStats { hits: 1, misses: 1000, inserts: 0 }
+            );
+            assert_eq!((c.len(), c.bytes()), (3, 120));
+            // Block 0 was read by the scan and is still the least recently
+            // used: the next foreground insert evicts it, not block 1.
+            const MAIN: CacheRole = CacheRole::Main;
+            c.insert(MAIN, &s, 3, Arc::new(Vec::new()), 40);
+            assert!(c.get(MAIN, &s, 0).is_none(), "{role:?}");
+            assert!((1..=3).all(|offset| c.get(MAIN, &s, offset).is_some()));
+        }
+    }
+
+    #[test]
+    fn a_scan_keeps_a_background_role_and_downgrades_a_foreground_one() {
+        let cache = Arc::new(BlockCache::new(120));
+        let link = BlockCacheRef::new(cache, "seg");
+        assert_eq!(link.role(), CacheRole::Main);
+        assert_eq!(link.clone().for_scan().role(), CacheRole::Compactor);
+        assert_eq!(link.clone().with_role(CacheRole::Reader).for_scan().role(), CacheRole::Compactor);
+        assert!(link.admits() && !link.clone().for_scan().admits());
+        assert_eq!(link.with_role(CacheRole::Gc).for_scan().role(), CacheRole::Gc);
+        let unlinked = BlockCacheRef::default();
+        assert!(!unlinked.admits() && unlinked.for_scan().get(0).is_none());
     }
 }

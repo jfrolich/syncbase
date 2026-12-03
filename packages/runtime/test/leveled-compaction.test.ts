@@ -15,6 +15,7 @@ import {
   MAX_SEQ_CHECKPOINTS,
   type ManifestV2,
   MemoryObjectStore,
+  MemorySegmentBlockCache,
   ObjectManifestStore,
   type R2BucketLike,
   type RangeReadableSegmentCodec,
@@ -937,6 +938,124 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     expect(readAheadWindows([{ offset: 0, len: 600 }, { offset: 600, len: 600 }, { offset: 1200, len: 10 }], 100).map((w) => w.length)).toEqual([1, 1, 1]);
     expect(readAheadWindows([{ offset: 0, len: 600 }, { offset: 600, len: 600 }, { offset: 1200, len: 10 }], 1200).map((w) => w.length)).toEqual([2, 1]);
     expect(readAheadWindows([], 100)).toEqual([]);
+  });
+
+  test("a compaction leaves the codec's block cache to foreground reads", async () => {
+    const wasm = (await loadSyncbaseWasm()) as unknown as Parameters<typeof createWasmSegmentCodec>[0];
+    const inputs = ["fx-l0-a", "fx-l0-b", "fx-l1-0", "fx-l1-1"];
+    type Hot = { key: string; rowKey: RowKey };
+    // A foreground point read, with a codec of its own each time: only the block cache carries over.
+    const readRow = (r2: R2BucketLike, cache: MemorySegmentBlockCache, h: Hot) =>
+      createWasmSegmentCodec(wasm, { blockCache: cache }).getRawRowsRange!(r2, h.key, [h.rowKey]);
+    const compact = async (role: "compactor" | "main") => {
+      const fx = await buildLeveledFixture(13, ["Issue"]);
+      const r2 = fx.store as unknown as R2BucketLike;
+      const metas = (await workspaceState(fx)).segments.all;
+      // One segment the compaction does not read, and one of its inputs.
+      const hot: Hot[] = ["fx-l2-0", "fx-l1-0"].map((id) => ({
+        key: segmentObjectKey(PREFIX, id),
+        rowKey: metas.find((s) => s.id === id)!.minKey!,
+      }));
+      const readHot = async (cache: MemorySegmentBlockCache) => {
+        for (const h of hot) expect(await readRow(r2, cache, h)).toHaveLength(1);
+      };
+      // Trailer, footer and one data block of each hot segment.
+      const sized = new MemorySegmentBlockCache();
+      await readHot(sized);
+      expect(sized.size).toBe(6);
+      // Exactly full: any insert evicts a hot entry.
+      const cache = new MemorySegmentBlockCache(sized.byteSize);
+      await readHot(cache);
+      const warm = { inserts: cache.inserts, hits: cache.hits, misses: cache.misses, bytes: cache.byteSize };
+      expect([warm.inserts, cache.evictions, warm.bytes]).toEqual([6, 0, sized.byteSize]);
+
+      const codec = createWasmSegmentCodec(wasm, { blockSize: 512, blockCache: cache });
+      const scan = codec.streamRowsRange!.bind(codec);
+      // `"main"` is the control: the same scan read as a foreground role.
+      if (role === "main") codec.streamRowsRange = (bucket, key, c, readAhead) => scan(bucket, key, c, readAhead, "main");
+      const gets = fx.segmentGets.length;
+      const step = (await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec, force: true, options: { tombstoneRetentionMs: null } }))!;
+      expect(step.status).toBe("compacted");
+      expect(step.inputs.map((s) => s.id).sort()).toEqual(inputs);
+      const trailerGets = fx.segmentGets.slice(gets).filter((g) => g.length === 32).map((g) => g.key);
+      return { fx, cache, warm, trailerGets, readUntouched: () => readRow(r2, cache, hot[0]!) };
+    };
+
+    const { fx, cache, warm, trailerGets, readUntouched } = await compact("compactor");
+    // Nothing was added, dropped or marked used.
+    expect([cache.inserts, cache.evictions, cache.size, cache.byteSize]).toEqual([warm.inserts, 0, 6, warm.bytes]);
+    expect([cache.hits, cache.misses]).toEqual([warm.hits, warm.misses]);
+    // The compaction read what the cache held of its input (trailer and footer of `fx-l1-0`) from it.
+    expect([cache.peekHits, cache.peekMisses]).toEqual([2, 6]);
+    expect(trailerGets.sort()).toEqual(["fx-l0-a", "fx-l0-b", "fx-l1-1"].map((id) => segmentObjectKey(PREFIX, id)));
+    // The hot row of the segment that is still there is read without a request to the store.
+    const before = fx.segmentGets.length;
+    expect(await readUntouched()).toHaveLength(1);
+    expect(fx.segmentGets.length).toBe(before);
+
+    // The same compaction as a foreground reader takes the cache over.
+    const polluted = await compact("main");
+    expect(polluted.cache.inserts).toBe(polluted.warm.inserts + 6);
+    expect(polluted.cache.evictions).toBeGreaterThanOrEqual(6);
+    const gets = polluted.fx.segmentGets.length;
+    expect(await polluted.readUntouched()).toHaveLength(1);
+    expect(polluted.fx.segmentGets.length).toBe(gets + 3);
+  });
+
+  test("a scan as `compactor` reads footers the codec holds and keeps none of its own", async () => {
+    const wasm = (await loadSyncbaseWasm()) as unknown as Parameters<typeof createWasmSegmentCodec>[0];
+    const codec = createWasmSegmentCodec(wasm, { blockSize: 512, maxCachedFooters: 2 });
+    const store = new MemoryObjectStore();
+    const r2 = store as unknown as R2BucketLike;
+    const keys = await Promise.all(
+      Array.from({ length: 6 }, async (_, s) => {
+        const rows: TestRow[] = Array.from({ length: 40 }, (_, i) => ({
+          key: { model: "Issue", id: `s${s}-${pad(i)}` },
+          row: {
+            fields: { title: { seq: 1 + i, kind: "scalar", value: `row ${i} of segment ${s} ${"lorem ipsum ".repeat(4)}` } },
+            deletedAt: null,
+            recreatedSeq: 0,
+            syncGroupsSeq: 1,
+            syncGroups: ["team:a"],
+            updatedSeq: 1 + i,
+          },
+        }));
+        const key = segmentObjectKey(PREFIX, `scan-${s}`);
+        await store.put(key, codec.buildSegment(streamSchema, rows, `scan-${s}`, 0, 1));
+        return key;
+      }),
+    );
+    const hot = keys.slice(0, 2);
+    const readHotFooters = async (): Promise<number> => {
+      store.resetStats();
+      for (const key of hot) expect(await codec.readSegmentKeyBounds!(r2, key)).not.toBeNull();
+      return store.rangeReadCount;
+    };
+    const scan = async (key: string, role: "compactor" | "gc" | "main"): Promise<number> => {
+      store.resetStats();
+      let blocks = 0;
+      for await (const _ of codec.streamRowsRange!(r2, key, undefined, undefined, role)) blocks++;
+      expect(blocks).toBeGreaterThan(4);
+      return store.rangeReadCount;
+    };
+    // Trailer and footer of both, then the codec holds as many footers as it may.
+    expect(await readHotFooters()).toBe(4);
+    expect(await readHotFooters()).toBe(0);
+
+    for (const role of ["compactor", "gc"] as const) {
+      // A cold input: trailer, footer and one window of data blocks, every time (its footer is not kept).
+      for (const key of keys.slice(2)) expect(await scan(key, role)).toBe(3);
+      expect(await scan(keys[2]!, role)).toBe(3);
+      // A hot input: its footer comes from the codec.
+      expect(await scan(hot[0]!, role)).toBe(1);
+      // The foreground still finds both of its footers.
+      expect(await readHotFooters()).toBe(0);
+    }
+
+    // A foreground scan of two other segments replaces both.
+    for (const key of keys.slice(2, 4)) expect(await scan(key, "main")).toBe(3);
+    expect(await scan(keys[2]!, "main")).toBe(1);
+    expect(await readHotFooters()).toBe(4);
   });
 
   test("the merge stays correct for keys whose UTF-16 order differs from the engine's byte order", async () => {

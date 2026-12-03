@@ -20,7 +20,9 @@ pub mod storage;
 pub mod value;
 pub mod wire;
 
-pub use block_cache::{BlockCache, DEFAULT_BLOCK_CACHE_BYTES};
+pub use block_cache::{
+    BlockCache, BlockCacheStats, CachePolicy, CacheRole, CacheRoleStats, DEFAULT_BLOCK_CACHE_BYTES,
+};
 pub use compaction::{
     compact_segment_rows, compact_segments, compact_segments_with_migrations, CompactedRows,
 };

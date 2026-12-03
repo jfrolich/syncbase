@@ -59,7 +59,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::block_cache::BlockCache;
+use crate::block_cache::{BlockCache, CacheRole};
 use crate::error::{Error, Result};
 use crate::index::{
     index_object_key, DocSet64, IndexBlock, IndexFileMeta, IndexFooter, IndexReader, ListCursor,
@@ -1838,7 +1838,7 @@ impl<'t> IndexExecution<'t> {
                     Some(r) => r.clone(),
                     None => {
                         let sid = &self.segment_ids[i];
-                        if let Some(rows) = self.shared.and_then(|c| c.data.get(sid, entry.offset)) {
+                        if let Some(rows) = self.shared.and_then(|c| c.data.get(CacheRole::Main, sid, entry.offset)) {
                             self.io.block_cache_hits += 1;
                             self.data.insert(dkey, rows.clone());
                             rows
@@ -1862,7 +1862,7 @@ impl<'t> IndexExecution<'t> {
                                     )?;
                                     let rows = Arc::new(out);
                                     if let Some(c) = self.shared {
-                                        c.data.insert(sid, entry.offset, rows.clone(), raw_len);
+                                        c.data.insert(CacheRole::Main, sid, entry.offset, rows.clone(), raw_len);
                                     }
                                     self.data.insert(dkey, rows.clone());
                                     rows

@@ -10,7 +10,13 @@ import {
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import type { R2BucketLike, SegmentCodec } from "./bindings.ts";
-import { type SegmentBlockCache, segmentBlockCacheKey } from "./object-store.ts";
+import {
+  type CacheRole,
+  type SegmentBlockCache,
+  cacheForRole,
+  cachePolicy,
+  segmentBlockCacheKey,
+} from "./object-store.ts";
 import { type SyncbaseIndexWasm, hasSearchIndex } from "./search-index.ts";
 
 /**
@@ -175,14 +181,17 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
    * never read. Blocks and the rows inside them are sorted by the engine's key
    * order (UTF-8 bytes, see `cmpRowKeysBytewise`). `cache` holds the block
    * bytes when given (the trailer and footer also use the codec's own
-   * `blockCache`). Throws `SegmentObjectMissingError` when the segment object
-   * does not exist.
+   * `blockCache`). `role` (default `"main"`) is who reads (`cachePolicy`): a
+   * compaction passes `"compactor"`, and its scan then leaves `cache`, the
+   * codec's `blockCache` and the codec's footer cache as they were. Throws
+   * `SegmentObjectMissingError` when the segment object does not exist.
    */
   streamRowsRange?(
     r2: R2BucketLike,
     r2Key: string,
     cache?: SegmentBlockCache,
     readAheadBytes?: number,
+    role?: CacheRole,
   ): AsyncIterable<SegmentRow[]>;
 
   /** Smallest and largest row key of a segment, from its footer (null for an empty or missing segment). */
@@ -285,15 +294,20 @@ export function readAheadWindows<B extends { offset: number; len: number }>(
 /**
  * Create a production `RangeReadableSegmentCodec` backed by the compiled Rust
  * `syncbase-wasm` `SBSEG001` binary segment engine.
+ *
+ * `blockCache` holds trailer, footer and data block bytes for calls that
+ * pass no cache of their own. The codec also keeps the footers it parsed,
+ * at most `maxCachedFooters` (default 2,048) per bucket object, oldest out
+ * first. Both follow the `role` of each read.
  */
 export function createWasmSegmentCodec(
   wasm: SyncbaseWasmCodecModule,
-  options?: { blockSize?: number; blockCache?: SegmentBlockCache },
+  options?: { blockSize?: number; blockCache?: SegmentBlockCache; maxCachedFooters?: number },
 ): RangeReadableSegmentCodec {
   // Scope parsed footers to the bucket instance so two buckets sharing a codec
   // never collide on identical segment keys (e.g. multi-tenant or tests).
   const footerCaches = new WeakMap<R2BucketLike, Map<string, RustSegmentFooter>>();
-  const MAX_FOOTERS_PER_BUCKET = 2_048;
+  const MAX_FOOTERS_PER_BUCKET = Math.max(0, options?.maxCachedFooters ?? 2_048);
   const defaultBlockCache = options?.blockCache;
 
   function getBucketFooterCache(r2: R2BucketLike): Map<string, RustSegmentFooter> {
@@ -305,7 +319,10 @@ export function createWasmSegmentCodec(
     return cache;
   }
 
-  /** Range read through `cache` (segment bytes are immutable, so a hit is always valid). */
+  /**
+   * Range read through `cache` (segment bytes are immutable, so a hit is
+   * always valid). `cache` is the view of the reader's role (`cacheForRole`).
+   */
   async function readCached(
     r2: R2BucketLike,
     r2Key: string,
@@ -324,15 +341,21 @@ export function createWasmSegmentCodec(
     return bytes;
   }
 
+  /**
+   * The parsed footer of a segment, as `role` may use the footer cache and
+   * `blockCache` (default: the codec's own).
+   */
   async function loadFooter(
     r2: R2BucketLike,
     r2Key: string,
-    cache: SegmentBlockCache | undefined = defaultBlockCache,
+    blockCache: SegmentBlockCache | undefined,
+    role: CacheRole,
   ): Promise<RustSegmentFooter | null> {
     const footerCache = getBucketFooterCache(r2);
     const cached = footerCache.get(r2Key);
     if (cached) return cached;
 
+    const cache = cacheForRole(blockCache ?? defaultBlockCache, role);
     const trailerBytes = await readCached(
       r2,
       r2Key,
@@ -359,6 +382,7 @@ export function createWasmSegmentCodec(
       footer.bloomSeed = BigInt(seed[1]!);
       footer.bloomLanes = new Uint32Array(footer.key_bloom.lanes);
     }
+    if (!cachePolicy(role).admit || MAX_FOOTERS_PER_BUCKET === 0) return footer;
     if (footerCache.size >= MAX_FOOTERS_PER_BUCKET) {
       const oldest = footerCache.keys().next();
       if (!oldest.done) footerCache.delete(oldest.value);
@@ -400,7 +424,7 @@ export function createWasmSegmentCodec(
 
     async getRawRowsRange(r2, r2Key, keys, cache = defaultBlockCache) {
       if (keys.length === 0) return [];
-      const footer = await loadFooter(r2, r2Key, cache);
+      const footer = await loadFooter(r2, r2Key, cache, "main");
       if (!footer) throw new SegmentObjectMissingError(r2Key);
 
       const byBlock = new Map<number, Set<string>>();
@@ -442,9 +466,11 @@ export function createWasmSegmentCodec(
       return perBlock.flat();
     },
 
-    async *streamRowsRange(r2, r2Key, cache, readAheadBytes = DEFAULT_READ_AHEAD_BYTES) {
-      const footer = await loadFooter(r2, r2Key, cache ?? defaultBlockCache);
+    async *streamRowsRange(r2, r2Key, blockCache, readAheadBytes = DEFAULT_READ_AHEAD_BYTES, role = "main") {
+      const footer = await loadFooter(r2, r2Key, blockCache, role);
       if (!footer) throw new SegmentObjectMissingError(r2Key);
+      // Data blocks only go through a cache the caller gave.
+      const cache = cacheForRole(blockCache, role);
       const decode = (block: RustDataBlockEntry, bytes: Uint8Array): SegmentRow[] =>
         (
           JSON.parse(
@@ -479,7 +505,7 @@ export function createWasmSegmentCodec(
     },
 
     async readSegmentKeyBounds(r2, r2Key, cache = defaultBlockCache) {
-      const footer = await loadFooter(r2, r2Key, cache);
+      const footer = await loadFooter(r2, r2Key, cache, "main");
       if (!footer || footer.data_blocks.length === 0) return null;
       return {
         minKey: footer.data_blocks[0]!.min_key,

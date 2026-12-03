@@ -348,6 +348,11 @@ function sortAndMergeRows(rows: Row[]): Row[] {
  * The rows of a segment in key order, a block at a time. A range-readable
  * codec reads the footer and then one data block per step; any other codec
  * (`JsonFallbackSegmentCodec`) has to load the whole object.
+ *
+ * This is the scan of compaction and reindex, so it reads as the
+ * `"compactor"` cache role (`cachePolicy`): the codec's footer cache and
+ * its `blockCache` serve what they hold and are left as they were. Data
+ * blocks are read from the store, through no cache.
  */
 export async function* segmentBlocks(
   store: ObjectStoreLike,
@@ -357,7 +362,7 @@ export async function* segmentBlocks(
   readAheadBytes: number | undefined,
 ): AsyncGenerator<Row[]> {
   if (isRangeReadableCodec(codec) && codec.streamRowsRange) {
-    yield* codec.streamRowsRange(r2, objectKey, undefined, readAheadBytes);
+    yield* codec.streamRowsRange(r2, objectKey, undefined, readAheadBytes, "compactor");
     return;
   }
   const obj = await store.get(objectKey);

@@ -815,7 +815,7 @@ process.once("SIGTERM", async () => {
 | `speculativeRelay` | `false` | Relay before durability, with `durableSeq`. |
 | `autoCompaction` | `true` | Leveled compaction after flushes, in the owner's process; pass `LeveledCompactionOptions` to tune it. `false`: [compact elsewhere](#compaction-outside-the-owner). |
 | `tombstoneRetentionMs` | 30 days | How long delete markers stay in segments. `null`: forever. |
-| `blockCache` | `DiskSegmentBlockCache` in `<dataDir>/block-cache` | Cache of immutable segment blocks and footers. `null`: none. |
+| `blockCache` | `DiskSegmentBlockCache` in `<dataDir>/block-cache` | Cache of immutable segment blocks and footers for foreground reads; compaction and garbage collection add nothing to it. `null`: none. |
 | `gcIntervalMs`, `gcGraceMs` | 60 s, 10 min | Background garbage collection. |
 | `leaseRenewIntervalMs`, `leaseTtlMs`, `idleEvictMs`, `remoteCacheTtlMs`, `peerRefreshMs` | 5 s, 15 s, 60 s, 10 s, 1 s | Ownership and routing timers. |
 | `isNodeAlive(nodeId, ownerUrl)`, `onLeaseLost(reason)` | — | Health hook for fast failover; fail-stop callback. |

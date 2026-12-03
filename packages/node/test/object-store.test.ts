@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ObjectStoreError, segmentBlockCacheKey } from "@syncbase/runtime";
+import { ObjectStoreError, cacheForRole, segmentBlockCacheKey } from "@syncbase/runtime";
 import { runObjectStoreConformance } from "../../runtime/test/store-conformance.ts";
 import {
   DiskSegmentBlockCache,
@@ -252,6 +252,41 @@ describe("DiskSegmentBlockCache", () => {
       await small.delete(key(0));
       await small.delete(key(2));
       expect(readdirSync(dir)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a compaction scan is served cached blocks and leaves the files and their eviction order alone", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-block-cache-"));
+    try {
+      const key = (n: number) => segmentBlockCacheKey("ws/segments/hot.sbseg", "block", n * 100, 100);
+      const scanned = (n: number) => segmentBlockCacheKey("ws/segments/input.sbseg", "block", n * 100, 100);
+      // Full: blocks 0, 1, 2 with 0 the least recently used.
+      const cache = new DiskSegmentBlockCache(dir, { maxBytes: 300 });
+      for (const n of [0, 1, 2]) await cache.set(key(n), new Uint8Array(100).fill(n + 1));
+      const files = readdirSync(dir).sort();
+      expect(files).toHaveLength(3);
+
+      for (const role of ["compactor", "gc"] as const) {
+        const view = cacheForRole(cache, role)!;
+        expect((await view.get(key(0)))![99]).toBe(1);
+        // A scan far larger than the cache.
+        for (let n = 0; n < 200; n++) {
+          expect(await view.get(scanned(n))).toBeUndefined();
+          await view.set(scanned(n), new Uint8Array(100));
+        }
+      }
+      expect(readdirSync(dir).sort()).toEqual(files);
+      expect([cache.inserts, cache.evictions, cache.size, cache.byteSize]).toEqual([3, 0, 3, 300]);
+      expect([cache.hits, cache.misses, cache.peekHits, cache.peekMisses]).toEqual([0, 0, 2, 400]);
+
+      // Block 0 was read by both scans and is still the first to go.
+      await cache.set(key(3), new Uint8Array(100).fill(4));
+      expect(cache.evictions).toBe(1);
+      expect(await cache.peek(key(0))).toBeUndefined();
+      for (const n of [1, 2, 3]) expect((await cache.get(key(n)))![0]).toBe(n + 1);
+      expect(cacheForRole(cache, "main")).toBe(cache);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

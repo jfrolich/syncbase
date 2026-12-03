@@ -819,23 +819,25 @@ impl SegmentReader {
     }
 
     /// Decoded rows of one data block of `footer`, from the footer's block
-    /// cache when it has one (read, decoded and cached on a miss).
+    /// cache when it has one. The [`crate::block_cache::CacheRole`] of
+    /// `footer.cache` decides whether a hit marks the block used and whether
+    /// a block read here is cached.
     pub fn block_rows<O: ObjectStore + ?Sized>(
         store: &O,
         segment_id: &str,
         footer: &SegmentFooter,
         entry: &DataBlockEntry,
     ) -> Result<CachedBlock> {
-        let Some((cache, seg)) = &footer.cache.0 else {
+        if let Some(rows) = footer.cache.get(entry.offset) {
+            return Ok(rows);
+        }
+        if !footer.cache.admits() {
             return Ok(Arc::new(Self::read_data_block_with_doc_ids(
                 store,
                 segment_id,
                 entry,
                 footer.version,
             )?));
-        };
-        if let Some(rows) = cache.get(seg, entry.offset) {
-            return Ok(rows);
         }
         let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
         let mut raw_len = 0;
@@ -849,8 +851,20 @@ impl SegmentReader {
             |k, v, id| out.push((k, v, id)),
         )?;
         let rows = Arc::new(out);
-        cache.insert(seg, entry.offset, rows.clone(), raw_len);
+        footer.cache.insert(entry.offset, rows.clone(), raw_len);
         Ok(rows)
+    }
+
+    /// [`Self::block_rows`] for a reader that consumes the rows (a block
+    /// the cache also holds is copied).
+    fn block_rows_owned<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        entry: &DataBlockEntry,
+    ) -> Result<Vec<DocRow>> {
+        let rows = Self::block_rows(store, segment_id, footer, entry)?;
+        Ok(Arc::try_unwrap(rows).unwrap_or_else(|shared| shared.as_ref().clone()))
     }
 
     /// Scan rows belonging to a model within optional `[start_id, end_id)` bounds
@@ -915,6 +929,7 @@ impl SegmentReader {
 
     /// Streaming block-by-block iterator over all rows in a segment (keeps only
     /// one decoded data block in memory at a time for streaming k-way compaction).
+    /// A scan: see [`Self::iter_rows_with_doc_ids`].
     pub fn iter_rows<'a, O: ObjectStore + ?Sized>(
         store: &'a O,
         segment_id: String,
@@ -925,12 +940,16 @@ impl SegmentReader {
         }
     }
 
-    /// [`Self::iter_rows`] with each row's document id.
+    /// [`Self::iter_rows`] with each row's document id. A scan of the whole
+    /// segment: blocks the footer's block cache holds are read from it, and
+    /// the scan neither marks them used nor caches the blocks it reads
+    /// ([`BlockCacheRef::for_scan`]).
     pub fn iter_rows_with_doc_ids<'a, O: ObjectStore + ?Sized>(
         store: &'a O,
         segment_id: String,
-        footer: SegmentFooter,
+        mut footer: SegmentFooter,
     ) -> SegmentDocRowIter<'a, O> {
+        footer.cache = footer.cache.for_scan();
         SegmentDocRowIter {
             store,
             segment_id,
@@ -943,7 +962,8 @@ impl SegmentReader {
 
 /// A segment's rows in key order, block by block, owning its position
 /// (unlike [`SegmentDocRowIter`], it borrows the store only per call), so
-/// a resumable job can keep it between steps.
+/// a resumable job can keep it between steps. A scan of the whole segment,
+/// as [`SegmentReader::iter_rows_with_doc_ids`].
 pub struct SegmentCursor {
     segment_id: String,
     footer: SegmentFooter,
@@ -952,7 +972,8 @@ pub struct SegmentCursor {
 }
 
 impl SegmentCursor {
-    pub fn new(segment_id: String, footer: SegmentFooter) -> Self {
+    pub fn new(segment_id: String, mut footer: SegmentFooter) -> Self {
+        footer.cache = footer.cache.for_scan();
         Self {
             segment_id,
             footer,
@@ -994,13 +1015,9 @@ impl SegmentCursor {
                 return Ok(false);
             };
             self.next_block += 1;
-            self.rows = SegmentReader::read_data_block_with_doc_ids(
-                store,
-                &self.segment_id,
-                entry,
-                self.footer.version,
-            )?
-            .into();
+            self.rows =
+                SegmentReader::block_rows_owned(store, &self.segment_id, &self.footer, entry)?
+                    .into();
         }
         Ok(true)
     }
@@ -1040,11 +1057,11 @@ impl<'a, O: ObjectStore + ?Sized> Iterator for SegmentDocRowIter<'a, O> {
             }
             let entry = &self.footer.data_blocks[self.next_block_idx];
             self.next_block_idx += 1;
-            match SegmentReader::read_data_block_with_doc_ids(
+            match SegmentReader::block_rows_owned(
                 self.store,
                 &self.segment_id,
+                &self.footer,
                 entry,
-                self.footer.version,
             ) {
                 Ok(rows) => self.current_rows = rows.into_iter(),
                 Err(e) => return Some(Err(e)),

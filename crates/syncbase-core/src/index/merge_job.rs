@@ -258,7 +258,9 @@ impl IndexMergeJob {
     }
 
     /// A job over `spec`. Trailers and footers already in `cache` are not
-    /// read again.
+    /// read again. The job copies them and never adds to `cache`: its inputs
+    /// leave the index when it is done, so a merge leaves a footer cache of
+    /// queries as it was.
     pub fn new(spec: IndexMergeSpec, cache: &FooterCache) -> Result<Self> {
         if spec.interleave && !spec.delete_sources.is_empty() {
             // Runs of a reindex hold no `__del` lists; refuse ambiguous jobs.
@@ -320,7 +322,8 @@ impl IndexMergeJob {
         self.deleted.values().map(DocSet64::len).sum()
     }
 
-    /// Trailers and footers read so far, for the host to keep.
+    /// Trailers and footers read so far, for a host that keeps a footer
+    /// cache for its merges.
     pub fn footer_cache(&self) -> &FooterCache {
         &self.cache
     }

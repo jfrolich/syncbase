@@ -770,6 +770,57 @@ export interface SegmentBlockCache {
   get(key: string): Uint8Array | undefined | Promise<Uint8Array | undefined>;
   set(key: string, bytes: Uint8Array): void | Promise<void>;
   delete?(key: string): void | Promise<void>;
+  /**
+   * `get` that does not mark the entry used. Background roles read through
+   * it (`cacheForRole`); a cache without it is not read by them at all.
+   */
+  peek?(key: string): Uint8Array | undefined | Promise<Uint8Array | undefined>;
+}
+
+/**
+ * Who reads through a cache (the kinds of SlateDB's `TableStoreKind`; Rust
+ * `CacheRole`):
+ *
+ * - `"main"`: foreground reads of the workspace owner (`RowSource`, the engine).
+ * - `"reader"`: foreground reads of a stateless reader (`EdgeSegmentReader`, edge queries).
+ * - `"compactor"`: compaction and reindex, which scan whole segments.
+ * - `"gc"`: garbage collection.
+ */
+export type CacheRole = "main" | "reader" | "compactor" | "gc";
+
+/** What a read may do to a cache besides being served from it. */
+export interface CachePolicy {
+  /** A hit marks the entry most recently used. */
+  promote: boolean;
+  /** A miss is inserted, which can evict other entries. */
+  admit: boolean;
+}
+
+const FOREGROUND_POLICY: CachePolicy = { promote: true, admit: true };
+const BACKGROUND_POLICY: CachePolicy = { promote: false, admit: false };
+
+/**
+ * The policy of `role`. Foreground roles use a cache in full. A background
+ * role reads every block of its inputs once: it is served what is cached,
+ * but never marks an entry used, inserts one or evicts one, so the working
+ * set of the foreground stays as it was.
+ */
+export function cachePolicy(role: CacheRole): CachePolicy {
+  return role === "compactor" || role === "gc" ? BACKGROUND_POLICY : FOREGROUND_POLICY;
+}
+
+/**
+ * `cache` as `role` may use it (`cachePolicy`): the cache itself for a
+ * foreground role, and for a background role a view that only peeks, or
+ * `undefined` (read the store) when the cache cannot `peek`.
+ */
+export function cacheForRole(
+  cache: SegmentBlockCache | undefined,
+  role: CacheRole,
+): SegmentBlockCache | undefined {
+  if (!cache || cachePolicy(role).admit) return cache;
+  const peek = cache.peek?.bind(cache);
+  return peek && { get: peek, set() {} };
 }
 
 /** `kind` is `"trailer"`, `"footer"`, or `"block"`. */
@@ -789,6 +840,13 @@ export class MemorySegmentBlockCache implements SegmentBlockCache {
   private _bytes = 0;
   public hits = 0;
   public misses = 0;
+  /** `peek` calls that found an entry, and that did not. */
+  public peekHits = 0;
+  public peekMisses = 0;
+  /** Entries `set` stored. */
+  public inserts = 0;
+  /** Entries dropped to stay within `maxBytes`. */
+  public evictions = 0;
 
   constructor(maxBytes = 32 * 1024 * 1024) {
     this.maxBytes = maxBytes;
@@ -815,6 +873,13 @@ export class MemorySegmentBlockCache implements SegmentBlockCache {
     return hit;
   }
 
+  peek(key: string): Uint8Array | undefined {
+    const hit = this._entries.get(key);
+    if (hit) this.peekHits++;
+    else this.peekMisses++;
+    return hit;
+  }
+
   set(key: string, bytes: Uint8Array): void {
     const prev = this._entries.get(key);
     if (prev) {
@@ -824,10 +889,12 @@ export class MemorySegmentBlockCache implements SegmentBlockCache {
     if (bytes.byteLength > this.maxBytes) return;
     this._entries.set(key, bytes);
     this._bytes += bytes.byteLength;
+    this.inserts++;
     for (const [k, v] of this._entries) {
       if (this._bytes <= this.maxBytes) break;
       this._entries.delete(k);
       this._bytes -= v.byteLength;
+      this.evictions++;
     }
   }
 

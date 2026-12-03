@@ -146,6 +146,9 @@ pub struct CompactedRows {
 
 /// The merge step of [`compact_segments_with_migrations`]: every input row
 /// migrated, merged, CRDT-compacted and tombstone-pruned, with its document id.
+///
+/// The inputs are read outside any block cache: their footers come from
+/// `store`, so they carry no [`crate::block_cache::BlockCacheRef`] link.
 pub fn compact_segment_rows<O: ObjectStore + ?Sized, M: CrdtMerger + ?Sized>(
     store: &O,
     segment_ids: &[String],

@@ -1486,6 +1486,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.block_cache.set_budget(bytes);
     }
 
+    /// Counters of the decoded-block cache, per [`crate::CacheRole`]:
+    /// foreground reads are [`crate::CacheRole::Main`], the scans of
+    /// compaction, eviction and export [`crate::CacheRole::Compactor`].
+    pub fn block_cache_stats(&self) -> crate::BlockCacheStats {
+        self.block_cache.stats()
+    }
+
     fn segment_footer(&self, seg_id: &str) -> Result<SegmentFooter> {
         match self.footer_cache.get(seg_id) {
             Some(f) => Ok(f.clone()),
@@ -3128,6 +3135,70 @@ mod tests {
             .collect();
         let stored: BTreeSet<String> = e.objects().list_prefix("").unwrap().into_iter().collect();
         assert_eq!(stored, live);
+    }
+
+    #[test]
+    fn whole_segment_scans_leave_the_block_cache_to_foreground_reads() {
+        use crate::block_cache::CacheRole;
+
+        const SEGMENTS: usize = 4;
+        const ROWS: usize = 160;
+        let id = |seg: usize, row: usize| format!("t{seg}-{row:04}");
+        let mut e = new_engine();
+        for seg in 0..SEGMENTS {
+            for row in 0..ROWS {
+                // About 1 KB a row: a 16 KiB data block holds some 15 of them.
+                let title = format!("{seg}-{row}-{}", "x".repeat(1000));
+                e.commit_authoritative(None, put(&id(seg, row), &title, &[])).unwrap();
+            }
+            e.flush_l0().unwrap().unwrap();
+        }
+        // Room for a few decoded blocks out of about 40.
+        e.set_block_cache_bytes(4 * DEFAULT_BLOCK_SIZE);
+        let hot = [id(0, 0), id(2, ROWS - 1)];
+        let read_hot = |e: &MemEngine| {
+            for id in &hot {
+                assert!(e.get("Todo", id).unwrap().is_some());
+            }
+        };
+        read_hot(&e);
+        let warm = e.block_cache_stats();
+        let cached_bytes = e.block_cache.bytes();
+        assert_eq!(warm.role(CacheRole::Main).inserts, 2);
+        assert_eq!(warm.evictions, 0);
+
+        // A scan of every segment: served the hot blocks, caches nothing.
+        assert_eq!(e.export_confirmed_rows(false).unwrap().len(), SEGMENTS * ROWS);
+        let scanned = e.block_cache_stats();
+        let scan = scanned.role(CacheRole::Compactor);
+        assert_eq!(scan.hits, 2);
+        assert!(scan.misses > 30, "{scan:?}");
+        assert_eq!(scan.inserts, 0);
+        assert_eq!(scanned.evictions, 0);
+        assert_eq!(scanned.role(CacheRole::Main), warm.role(CacheRole::Main));
+        assert_eq!(e.block_cache.bytes(), cached_bytes);
+
+        // A compaction of every segment, stopped halfway: the same.
+        assert!(e.start_job(JobRequest::Compact { tombstone_watermark: 0 }).unwrap());
+        let step = e.step_job(&mut StepBudget::units((SEGMENTS * ROWS / 2) as u64)).unwrap();
+        assert!(matches!(step, JobStep::Running(JobKind::Compact)));
+        let compacting = e.block_cache_stats();
+        let compaction = compacting.role(CacheRole::Compactor);
+        assert_eq!(compaction.hits, scan.hits + 1, "the first block of segment 0");
+        assert!(compaction.misses > scan.misses + 15, "{compaction:?}");
+        assert_eq!(compaction.inserts, 0);
+        assert_eq!(compacting.evictions, 0);
+        assert_eq!(e.block_cache.bytes(), cached_bytes);
+        // The hot rows are still read from the cache.
+        read_hot(&e);
+        let main = e.block_cache_stats().role(CacheRole::Main);
+        assert_eq!((main.hits, main.misses), (2, warm.role(CacheRole::Main).misses));
+
+        e.finish_jobs().unwrap();
+        assert_eq!(e.manifest().segments.len(), 1);
+        let done = e.block_cache_stats();
+        assert_eq!((done.role(CacheRole::Compactor).inserts, done.evictions), (0, 0));
+        read_hot(&e);
     }
 
     #[test]
