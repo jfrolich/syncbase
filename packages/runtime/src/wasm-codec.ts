@@ -1,28 +1,15 @@
 import {
-  type AggregateResult,
   type DeclarativeMigration,
-  type ExplainReport,
-  type QueryResult,
-  type QuerySpec,
   type RowKey,
   type RowState,
   type RustRowStateJson,
   type RustWasmModule,
-  type ScanIndexRangeOptions,
   type SchemaDescriptor,
-  type WireAggregateResult,
-  type WireQueryResult,
-  fromWireAggregateResult,
-  fromWireExplainReport,
-  fromWireQueryResult,
-  isRowDeleted,
   rowStateToRustJson,
   rustJsonToRowState,
-  toWireQuerySpec,
-  tokenizeFullText,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { JsonFallbackSegmentCodec, type R2BucketLike, type SegmentCodec } from "./bindings.ts";
+import type { R2BucketLike, SegmentCodec } from "./bindings.ts";
 import { type SegmentBlockCache, segmentBlockCacheKey } from "./object-store.ts";
 import { type SyncbaseIndexWasm, hasSearchIndex } from "./search-index.ts";
 
@@ -66,14 +53,7 @@ export interface SyncbaseWasmCodecModule {
     compressed?: boolean,
     version?: number | null,
   ): string;
-  decodePostingBlockBytes(blockBytes: Uint8Array, expectedCrc32: number, compressed?: boolean): string;
   readAllSegmentRows(segmentBytes: Uint8Array): string;
-  querySegmentIndex(
-    segmentBytes: Uint8Array,
-    model: string,
-    indexName: string,
-    keyValue: string,
-  ): string;
   compactSegmentBlobs(
     schemaJson: string,
     blobs: Uint8Array[],
@@ -90,28 +70,6 @@ export interface SyncbaseWasmCodecModule {
     targetSchemaVersion: number,
     migrationsJson: string,
   ): Uint8Array;
-  executeDeclarativeQueryOnSegments?(
-    schemaJson: string,
-    segmentBlobs: Uint8Array[],
-    hotRowsJson: string,
-    specJson: string,
-    filterJson?: string | null,
-  ): string;
-  executeDeclarativeAggregateOnSegments?(
-    schemaJson: string,
-    segmentBlobs: Uint8Array[],
-    hotRowsJson: string,
-    specJson: string,
-    filterJson?: string | null,
-  ): string;
-  explainDeclarativeQueryOnSegments?(
-    schemaJson: string,
-    segmentBlobs: Uint8Array[],
-    hotRowsJson: string,
-    specJson: string,
-    filterJson: string | null | undefined,
-    analyze: boolean,
-  ): string;
 }
 
 interface RustTrailer {
@@ -131,29 +89,12 @@ interface RustDataBlockEntry {
   compressed?: boolean;
 }
 
-interface RustPostingKey {
-  model: string;
-  index_name: string;
-  key_value: string;
-}
-
-interface RustPostingBlockEntry {
-  min_key: RustPostingKey;
-  max_key: RustPostingKey;
-  offset: number;
-  len: number;
-  crc32: number;
-  /** LZ4 block (SBSEG v2); absent/false for v1 segments. */
-  compressed?: boolean;
-}
-
 interface RustSegmentFooter {
   version: number;
   min_seq: number;
   max_seq: number;
   row_count: number;
   data_blocks: RustDataBlockEntry[];
-  posting_blocks: RustPostingBlockEntry[];
   sync_groups: string[];
   /** v5+ split-block Bloom filter over every row key (`seed` loses precision in JSON; see `bloomSeed`). */
   key_bloom?: { seed: number; lanes: number[] } | null;
@@ -208,43 +149,9 @@ function findDataBlock(blocks: RustDataBlockEntry[], key: RowKey): number {
 }
 
 export interface RangeReadableSegmentCodec extends SegmentCodec {
-  queryIndexRange(
-    r2: R2BucketLike,
-    r2Key: string,
-    model: string,
-    indexName: string,
-    keyValue: string,
-  ): Promise<Array<{ key: RowKey; row: RowState }>>;
-
-  /**
-   * Serve an index range or composite-prefix query via HTTP Range reads on
-   * ONLY the overlapping posting & data blocks in an R2 `SBSEG001` segment.
-   */
-  queryIndexBoundsRange?(
-    r2: R2BucketLike,
-    r2Key: string,
-    model: string,
-    indexName: string,
-    options?: ScanIndexRangeOptions,
-  ): Promise<Array<{ key: RowKey; row: RowState; indexValue: string }>>;
-
-  /**
-   * Serve a multi-token full-text search via HTTP Range reads on ONLY the
-   * exact `__ft:<fieldName>` posting blocks for the query tokens.
-   */
-  queryFullTextRange?(
-    r2: R2BucketLike,
-    r2Key: string,
-    model: string,
-    fieldName: string,
-    query: string,
-    limit?: number,
-  ): Promise<Array<{ key: RowKey; row: RowState }>>;
-
   /**
    * Point lookups: the RAW stored state of each of `keys` found in the
-   * segment, tombstones included (nothing is filtered, unlike
-   * `queryIndexRange`). Reads only the footer (cached) and the data blocks
+   * segment, tombstones included (nothing is filtered). Reads only the footer (cached) and the data blocks
    * holding the keys, skipping keys the footer's key span or key Bloom filter
    * rules out. `cache` (or the codec's own `blockCache`) holds the immutable
    * trailer, footer and data block bytes. Throws `SegmentObjectMissingError`
@@ -312,7 +219,7 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
 export function isRangeReadableCodec(
   codec: SegmentCodec,
 ): codec is RangeReadableSegmentCodec {
-  return typeof (codec as Partial<RangeReadableSegmentCodec>).queryIndexRange === "function";
+  return typeof (codec as Partial<RangeReadableSegmentCodec>).compactBlobs === "function";
 }
 
 /** Compare strings by Unicode code point, which is the order of their UTF-8 bytes. */
@@ -342,13 +249,6 @@ export function cmpRowKeysBytewise(a: RowKey, b: RowKey): number {
 
 function cmpRowKey(a: RowKey, b: RowKey): number {
   return a.model < b.model ? -1 : a.model > b.model ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
-function cmpPostingKey(a: RustPostingKey, b: RustPostingKey): number {
-  if (a.model !== b.model) return a.model < b.model ? -1 : 1;
-  if (a.index_name !== b.index_name) return a.index_name < b.index_name ? -1 : 1;
-  if (a.key_value !== b.key_value) return a.key_value < b.key_value ? -1 : 1;
-  return 0;
 }
 
 /** Default span of one `streamRowsRange` range GET (256 KB). */
@@ -467,47 +367,6 @@ export function createWasmSegmentCodec(
     return footer;
   }
 
-  async function fetchRowsByKeys(
-    r2: R2BucketLike,
-    r2Key: string,
-    footer: RustSegmentFooter,
-    keys: RowKey[],
-  ): Promise<Array<{ key: RowKey; row: RowState }>> {
-    const byBlock = new Map<RustDataBlockEntry, Set<string>>();
-    for (const key of keys) {
-      for (const block of footer.data_blocks) {
-        if (cmpRowKey(key, block.min_key) >= 0 && cmpRowKey(key, block.max_key) <= 0) {
-          let set = byBlock.get(block);
-          if (!set) {
-            set = new Set();
-            byBlock.set(block, set);
-          }
-          set.add(`${key.model}\x1f${key.id}`);
-          break;
-        }
-      }
-    }
-
-    const out: Array<{ key: RowKey; row: RowState }> = [];
-    for (const [block, wanted] of byBlock) {
-      const obj = await r2.get(r2Key, { range: { offset: block.offset, length: block.len } });
-      if (!obj) continue;
-      const bytes = new Uint8Array(await obj.arrayBuffer());
-      const decoded = JSON.parse(
-        wasm.decodeDataBlockBytes(bytes, block.crc32, block.compressed ?? false, footer.version),
-      ) as Array<[RowKey, RustRowStateJson]>;
-      for (const [k, rawRow] of decoded) {
-        if (wanted.has(`${k.model}\x1f${k.id}`)) {
-          const row = rustJsonToRowState(rawRow);
-          if (!isRowDeleted(row)) {
-            out.push({ key: k, row });
-          }
-        }
-      }
-    }
-    return out;
-  }
-
   return {
     ...(hasSearchIndex(wasm) ? { searchIndex: wasm } : {}),
     ...(options?.blockSize !== undefined ? { blockSize: options.blockSize } : {}),
@@ -537,18 +396,6 @@ export function createWasmSegmentCodec(
         [RowKey, RustRowStateJson, number | null]
       >;
       return triples.map(([key, r, docId]) => ({ key, row: rustJsonToRowState(r), docId: docId ?? null }));
-    },
-
-    queryIndex(segmentBytes, model, indexName, keyValue) {
-      if (indexName === "id") {
-        return this.readRows(segmentBytes).filter(
-          ({ key }) => key.model === model && key.id === keyValue,
-        );
-      }
-      const pairs = JSON.parse(
-        wasm.querySegmentIndex(segmentBytes, model, indexName, keyValue),
-      ) as Array<[RowKey, RustRowStateJson]>;
-      return pairs.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
     },
 
     async getRawRowsRange(r2, r2Key, keys, cache = defaultBlockCache) {
@@ -640,162 +487,6 @@ export function createWasmSegmentCodec(
       };
     },
 
-    async queryIndexRange(r2, r2Key, model, indexName, keyValue) {
-      const footer = await loadFooter(r2, r2Key);
-      if (!footer) return [];
-
-      if (indexName === "id") {
-        return fetchRowsByKeys(r2, r2Key, footer, [{ model, id: keyValue }]);
-      }
-
-      const target: RustPostingKey = {
-        model,
-        index_name: indexName,
-        key_value: keyValue,
-      };
-      const block = footer.posting_blocks.find(
-        (b) => cmpPostingKey(target, b.min_key) >= 0 && cmpPostingKey(target, b.max_key) <= 0,
-      );
-      if (!block) return [];
-
-      const pObj = await r2.get(r2Key, { range: { offset: block.offset, length: block.len } });
-      if (!pObj) return [];
-      const pBytes = new Uint8Array(await pObj.arrayBuffer());
-      const entries = JSON.parse(
-        wasm.decodePostingBlockBytes(pBytes, block.crc32, block.compressed ?? false),
-      ) as Array<[RustPostingKey, RowKey[]]>;
-
-      const match = entries.find(([pk]) => cmpPostingKey(pk, target) === 0);
-      if (!match || match[1].length === 0) return [];
-      return fetchRowsByKeys(r2, r2Key, footer, match[1]);
-    },
-
-    async queryIndexBoundsRange(r2, r2Key, model, indexName, rangeOpts) {
-      const footer = await loadFooter(r2, r2Key);
-      if (!footer) return [];
-
-      const minKey = rangeOpts?.minKey;
-      const maxKey = rangeOpts?.maxKey;
-      const incMin = rangeOpts?.inclusiveMin ?? true;
-      const incMax = rangeOpts?.inclusiveMax ?? true;
-      const lowerBound: RustPostingKey = {
-        model,
-        index_name: indexName,
-        key_value: minKey ?? "",
-      };
-      const upperBound: RustPostingKey | null =
-        maxKey !== undefined ? { model, index_name: indexName, key_value: maxKey } : null;
-
-      // Read ONLY posting blocks whose [min_key, max_key] overlaps (model, indexName, min..max).
-      const candidateBlocks = footer.posting_blocks.filter((b) => {
-        if (b.max_key.model < model) return false;
-        if (b.min_key.model > model) return false;
-        if (b.max_key.model === model && b.max_key.index_name < indexName) return false;
-        if (b.min_key.model === model && b.min_key.index_name > indexName) return false;
-        if (minKey !== undefined && cmpPostingKey(b.max_key, lowerBound) < 0) return false;
-        if (upperBound !== null && cmpPostingKey(b.min_key, upperBound) > 0) return false;
-        return true;
-      });
-      if (candidateBlocks.length === 0) return [];
-
-      const pairs: Array<{ indexValue: string; key: RowKey }> = [];
-      for (const block of candidateBlocks) {
-        const pObj = await r2.get(r2Key, { range: { offset: block.offset, length: block.len } });
-        if (!pObj) continue;
-        const pBytes = new Uint8Array(await pObj.arrayBuffer());
-        const entries = JSON.parse(
-          wasm.decodePostingBlockBytes(pBytes, block.crc32, block.compressed ?? false),
-        ) as Array<[RustPostingKey, RowKey[]]>;
-        for (const [pk, keys] of entries) {
-          if (pk.model !== model || pk.index_name !== indexName) continue;
-          if (minKey !== undefined && (incMin ? pk.key_value < minKey : pk.key_value <= minKey)) {
-            continue;
-          }
-          if (maxKey !== undefined && (incMax ? pk.key_value > maxKey : pk.key_value >= maxKey)) {
-            continue;
-          }
-          for (const k of keys) {
-            pairs.push({ indexValue: pk.key_value, key: k });
-          }
-        }
-      }
-      if (pairs.length === 0) return [];
-
-      const dir = rangeOpts?.descending ? -1 : 1;
-      pairs.sort((a, b) => {
-        if (a.indexValue !== b.indexValue) return (a.indexValue < b.indexValue ? -1 : 1) * dir;
-        return cmpRowKey(a.key, b.key) * dir;
-      });
-
-      const limited =
-        rangeOpts?.limit !== undefined ? pairs.slice(0, rangeOpts.limit) : pairs;
-      const fetched = await fetchRowsByKeys(
-        r2,
-        r2Key,
-        footer,
-        limited.map((p) => p.key),
-      );
-      const rowMap = new Map(fetched.map((r) => [`${r.key.model}\x1f${r.key.id}`, r.row]));
-      const out: Array<{ key: RowKey; row: RowState; indexValue: string }> = [];
-      const seen = new Set<string>();
-      for (const p of limited) {
-        const rk = `${p.key.model}\x1f${p.key.id}`;
-        if (seen.has(rk)) continue;
-        const row = rowMap.get(rk);
-        if (!row) continue;
-        seen.add(rk);
-        out.push({ key: p.key, row, indexValue: p.indexValue });
-      }
-      return out;
-    },
-
-    async queryFullTextRange(r2, r2Key, model, fieldName, query, limit) {
-      const tokens = tokenizeFullText(query);
-      if (tokens.length === 0) return [];
-      const footer = await loadFooter(r2, r2Key);
-      if (!footer) return [];
-
-      const ftIndex = `__ft:${fieldName}`;
-      const blockCache = new Map<RustPostingBlockEntry, Array<[RustPostingKey, RowKey[]]>>();
-      let intersected: Map<string, RowKey> | null = null;
-
-      for (const tok of tokens) {
-        const target: RustPostingKey = { model, index_name: ftIndex, key_value: tok };
-        const block = footer.posting_blocks.find(
-          (b) => cmpPostingKey(target, b.min_key) >= 0 && cmpPostingKey(target, b.max_key) <= 0,
-        );
-        if (!block) return [];
-
-        let entries = blockCache.get(block);
-        if (!entries) {
-          const pObj = await r2.get(r2Key, { range: { offset: block.offset, length: block.len } });
-          if (!pObj) return [];
-          const pBytes = new Uint8Array(await pObj.arrayBuffer());
-          entries = JSON.parse(
-            wasm.decodePostingBlockBytes(pBytes, block.crc32, block.compressed ?? false),
-          ) as Array<[RustPostingKey, RowKey[]]>;
-          blockCache.set(block, entries);
-        }
-
-        const match = entries.find(([pk]) => cmpPostingKey(pk, target) === 0);
-        if (!match || match[1].length === 0) return [];
-
-        const nextSet = new Map<string, RowKey>();
-        for (const k of match[1]) {
-          const rk = `${k.model}\x1f${k.id}`;
-          if (intersected === null || intersected.has(rk)) {
-            nextSet.set(rk, k);
-          }
-        }
-        intersected = nextSet;
-        if (intersected.size === 0) return [];
-      }
-
-      const keys = Array.from(intersected!.values()).sort(cmpRowKey);
-      const sliced = limit !== undefined ? keys.slice(0, limit) : keys;
-      return fetchRowsByKeys(r2, r2Key, footer, sliced);
-    },
-
     compactBlobs(schema, blobs, tombstoneWatermark, outSegmentId, targetLevel) {
       return wasm.compactSegmentBlobs(
         JSON.stringify(schema),
@@ -834,33 +525,37 @@ export function createWasmSegmentCodec(
 
 export type SyncbaseServerWasmModule = RustWasmModule & SyncbaseWasmCodecModule;
 
-let defaultWasmPromise: Promise<SyncbaseServerWasmModule | null> | null = null;
+let defaultWasmPromise: Promise<SyncbaseServerWasmModule> | null = null;
 let defaultCodecPromise: Promise<SegmentCodec> | null = null;
 
 /**
- * Lazily load the compiled Rust `syncbase-wasm` module once per runtime.
- * Returns `null` only in environments where WASM cannot be initialized from disk/URL
- * without an explicit `WebAssembly.Module` (e.g. Cloudflare Workers before `initSyncbaseWasmSync`).
+ * Load the compiled Rust `syncbase-wasm` module once per runtime (no
+ * configuration needed in Bun and Node). The server needs it: it fails
+ * where WASM cannot be initialized without an explicit `WebAssembly.Module`
+ * (Cloudflare Workers: call `initSyncbaseWasmSync` and pass `wasm`).
  */
-export function loadDefaultWasmModule(): Promise<SyncbaseServerWasmModule | null> {
+export function loadDefaultWasmModule(): Promise<SyncbaseServerWasmModule> {
   if (!defaultWasmPromise) {
     defaultWasmPromise = loadSyncbaseWasm()
       .then((mod) => mod as unknown as SyncbaseServerWasmModule)
-      .catch(() => null);
+      .catch((err: unknown) => {
+        defaultWasmPromise = null;
+        throw new Error(
+          `syncbase server: the syncbase-wasm module could not be loaded (${err instanceof Error ? err.message : String(err)}); ` +
+            "pass `wasm` (on Cloudflare Workers, from initSyncbaseWasmSync)",
+        );
+      });
   }
   return defaultWasmPromise;
 }
 
-/**
- * Resolve the default `SegmentCodec`, preferring Rust `syncbase-wasm` `SBSEG001`
- * binary segments and falling back to `JsonFallbackSegmentCodec` only if WASM
- * cannot be loaded automatically.
- */
+/** The `SBSEG001` segment codec of the default `syncbase-wasm` module. */
 export function resolveDefaultSegmentCodec(): Promise<SegmentCodec> {
   if (!defaultCodecPromise) {
-    defaultCodecPromise = loadDefaultWasmModule().then((wasm) =>
-      wasm ? createWasmSegmentCodec(wasm) : JsonFallbackSegmentCodec,
-    );
+    defaultCodecPromise = loadDefaultWasmModule().then((wasm) => createWasmSegmentCodec(wasm));
+    defaultCodecPromise.catch(() => {
+      defaultCodecPromise = null;
+    });
   }
   return defaultCodecPromise;
 }
@@ -891,7 +586,7 @@ const SERVER_FAULT_PREFIXES = [
   "invalid wire tag",
   "object not found",
   "storage error",
-  "segment_blobs[",
+  "validation error",
 ];
 
 export function toDeclarativeQueryError(err: unknown): DeclarativeQueryError {
@@ -908,11 +603,6 @@ export function schemaToRustJson(schema: SchemaDescriptor): string {
   return JSON.stringify(schema);
 }
 
-/** `[RowKey, RowState][]` JSON (tombstones and partial rows included) for `SegmentSnapshot`. */
-export function hotRowsToRustJson(hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>): string {
-  return JSON.stringify(hotRows.map(({ key, row }) => [key, rowStateToRustJson(row)]));
-}
-
 /**
  * Rust `SyncFilter` JSON for an authenticated caller. Rows with empty
  * `syncGroups` stay public; every other row needs one of `syncGroups`, so an
@@ -921,125 +611,4 @@ export function hotRowsToRustJson(hotRows: ReadonlyArray<{ key: RowKey; row: Row
 export function syncFilterJson(syncGroups: readonly string[] | undefined): string | null {
   if (syncGroups === undefined) return null;
   return JSON.stringify({ syncGroups: [...syncGroups], subscriptions: [] });
-}
-
-type DeclarativeSegmentsModule = Required<
-  Pick<
-    SyncbaseWasmCodecModule,
-    | "executeDeclarativeQueryOnSegments"
-    | "executeDeclarativeAggregateOnSegments"
-    | "explainDeclarativeQueryOnSegments"
-  >
->;
-
-async function requireDeclarativeWasm(
-  wasm?: SyncbaseWasmCodecModule,
-): Promise<DeclarativeSegmentsModule> {
-  const mod = wasm ?? (await loadDefaultWasmModule());
-  if (
-    !mod ||
-    typeof mod.executeDeclarativeQueryOnSegments !== "function" ||
-    typeof mod.executeDeclarativeAggregateOnSegments !== "function" ||
-    typeof mod.explainDeclarativeQueryOnSegments !== "function"
-  ) {
-    throw new Error("syncbase-wasm bundle does not export the declarative *OnSegments helpers");
-  }
-  return mod as DeclarativeSegmentsModule;
-}
-
-function runDeclarative(fn: () => string): unknown {
-  let json: string;
-  try {
-    json = fn();
-  } catch (err) {
-    throw toDeclarativeQueryError(err);
-  }
-  return JSON.parse(json);
-}
-
-function wireSpecJson(spec: QuerySpec): string {
-  try {
-    return JSON.stringify(toWireQuerySpec(spec));
-  } catch (err) {
-    throw new DeclarativeQueryError(err instanceof Error ? err.message : String(err), true);
-  }
-}
-
-/**
- * Run a declarative `QuerySpec` over immutable segment blobs (any order and
- * segment version) with `hotRows` merged over their segment state, using the
- * same Rust planner and executor as `WasmEngine`. Pass the caller's
- * `syncGroups` to enforce row-level authorization inside the engine.
- */
-export async function querySegmentsDeclarative(
-  schema: SchemaDescriptor,
-  segmentBlobs: Uint8Array[],
-  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
-  spec: QuerySpec,
-  syncGroups?: readonly string[],
-  wasm?: SyncbaseWasmCodecModule,
-): Promise<QueryResult> {
-  const mod = await requireDeclarativeWasm(wasm);
-  const specJson = wireSpecJson(spec);
-  const wire = runDeclarative(() =>
-    mod.executeDeclarativeQueryOnSegments(
-      schemaToRustJson(schema),
-      segmentBlobs,
-      hotRowsToRustJson(hotRows),
-      specJson,
-      syncFilterJson(syncGroups),
-    ),
-  ) as WireQueryResult;
-  return fromWireQueryResult(wire);
-}
-
-/** Grouped aggregate (`spec.aggregate`) over segment blobs plus hot rows. */
-export async function aggregateSegmentsDeclarative(
-  schema: SchemaDescriptor,
-  segmentBlobs: Uint8Array[],
-  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
-  spec: QuerySpec,
-  syncGroups?: readonly string[],
-  wasm?: SyncbaseWasmCodecModule,
-): Promise<AggregateResult> {
-  if (!spec.aggregate) {
-    throw new DeclarativeQueryError("invalid query: aggregate requires spec.aggregate", true);
-  }
-  const mod = await requireDeclarativeWasm(wasm);
-  const specJson = wireSpecJson(spec);
-  const wire = runDeclarative(() =>
-    mod.executeDeclarativeAggregateOnSegments(
-      schemaToRustJson(schema),
-      segmentBlobs,
-      hotRowsToRustJson(hotRows),
-      specJson,
-      syncFilterJson(syncGroups),
-    ),
-  ) as WireAggregateResult;
-  return fromWireAggregateResult(wire);
-}
-
-/** `EXPLAIN` (or `EXPLAIN ANALYZE` with `analyze`) over segment blobs plus hot rows. */
-export async function explainSegmentsDeclarative(
-  schema: SchemaDescriptor,
-  segmentBlobs: Uint8Array[],
-  hotRows: ReadonlyArray<{ key: RowKey; row: RowState }>,
-  spec: QuerySpec,
-  syncGroups?: readonly string[],
-  analyze = false,
-  wasm?: SyncbaseWasmCodecModule,
-): Promise<ExplainReport> {
-  const mod = await requireDeclarativeWasm(wasm);
-  const specJson = wireSpecJson(spec);
-  const report = runDeclarative(() =>
-    mod.explainDeclarativeQueryOnSegments(
-      schemaToRustJson(schema),
-      segmentBlobs,
-      hotRowsToRustJson(hotRows),
-      specJson,
-      syncFilterJson(syncGroups),
-      analyze,
-    ),
-  ) as ExplainReport;
-  return fromWireExplainReport(report);
 }

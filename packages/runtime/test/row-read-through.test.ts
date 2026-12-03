@@ -17,7 +17,6 @@ import {
   type CommitBatchEntry,
   DEDUP_MODEL,
   EdgeSegmentReader,
-  JsonFallbackSegmentCodec,
   MemoryObjectStore,
   MemorySegmentBlockCache,
   type RangeReadableSegmentCodec,
@@ -391,12 +390,11 @@ describe("RowSource point lookups", () => {
       { key: issue("r020"), row: { ...scalarRow(301, { title: "newer" }), updatedSeq: 301 } },
     ]);
 
-    // The codec lookup itself does not filter tombstones (queryIndexRange does).
+    // The codec lookup itself does not filter tombstones.
     const raw = await codec.getRawRowsRange!(store, segmentKey("l0-a"), [issue("r010"), issue("zzz")]);
     expect(raw).toHaveLength(1);
     expect(raw[0]!.row.deletedAt).toBe(300);
     expect(isRowDeleted(raw[0]!.row)).toBe(true);
-    expect(await codec.queryIndexRange(store, segmentKey("l0-a"), "Issue", "id", "r010")).toEqual([]);
     expect(await codec.readSegmentKeyBounds!(store, segmentKey("l0-a"))).toEqual({
       minKey: issue("r010"),
       maxKey: issue("r020"),
@@ -569,26 +567,8 @@ describe("RowSource point lookups", () => {
     expect(row!.fields.title).toMatchObject({ value: "a1" });
   });
 
-  test("codecs without range reads and segments of an older schema version are read whole, once", async () => {
+  test("segments of an older schema version are read whole, once", async () => {
     const store = new MemoryObjectStore();
-    const rows = Array.from({ length: 20 }, (_, i) => ({
-      key: { model: "Issue", id: `j${i}` },
-      row: scalarRow(i + 1, { title: `t${i}`, votes: i }),
-    }));
-    await store.put("ws/segments/j.sbseg", JsonFallbackSegmentCodec.buildSegment(schema, rows, "j", 0));
-    const meta: SegmentMeta = { id: "j", level: 0, minSeq: 1, maxSeq: 20, byteSize: 0, rowCount: 20, syncGroups: [] };
-    const source = new RowSource({
-      store,
-      codec: JsonFallbackSegmentCodec,
-      segments: () => [meta],
-      segmentKey: (id) => `ws/segments/${id}.sbseg`,
-      maxCachedRows: 0,
-    });
-    expect((await source.getRawRow("Issue", "j7"))!.fields.votes).toMatchObject({ value: 7 });
-    expect(await source.getRawRow("Issue", "j99")).toBeNull();
-    await source.getRawRows(rows.map((r) => r.key));
-    expect(store.fullReadCount).toBe(1);
-
     // Older schema version: rows are migrated (here: a model rename) before lookup.
     const codec = await wasmCodec();
     const old = [{ key: { model: "Ticket", id: "x1" }, row: scalarRow(1, { title: "legacy", votes: 3 }) }];
@@ -1039,21 +1019,18 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       // Dedup rows have no sync groups, which would otherwise make them public.
       expect(boot.rows.map((r) => r.key.id).sort()).toEqual(groups.includes("team:a") ? ["i1", "i2"] : []);
 
-      const partial = await reader.readPartial({
-        workspaceId: "ws-dedup",
-        model: DEDUP_MODEL,
-        indexName: "id",
-        keyValue: "c-1",
-        syncGroups: groups,
-        hotRows: hot,
-      });
-      expect(partial.rows).toEqual([]);
-
-      const query = await reader.readQuery({ workspaceId: "ws-dedup", model: DEDUP_MODEL, schema, syncGroups: groups, hotRows: hot });
-      expect(query.rows).toEqual([]);
+      // `__sb_dedup` is no model of the schema: queries and partial loads refuse it.
+      const tail = (m: string) => seq.readTail(m);
+      const partial = await reader
+        .readPartial({ workspaceId: "ws-dedup", model: DEDUP_MODEL, indexName: "id", keyValue: "c-1", syncGroups: groups, schema, tail })
+        .then(
+          (res) => res.rows,
+          () => [],
+        );
+      expect(partial).toEqual([]);
 
       const declarative = await reader
-        .readDeclarativeQuery({ workspaceId: "ws-dedup", schema, spec: { model: DEDUP_MODEL }, syncGroups: groups, hotRows: hot })
+        .readDeclarativeQuery({ workspaceId: "ws-dedup", schema, spec: { model: DEDUP_MODEL }, syncGroups: groups, tail })
         .then(
           (res) => res.hits,
           () => [],
@@ -1064,13 +1041,13 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       expect(delta.events.some((e) => isSystemModel(e.op.model))).toBe(false);
     }
 
-    // The declarative engine still answers for real models over the same blobs.
+    // The executor still answers for real models over the same segments.
     const issues = await reader.readDeclarativeQuery({
       workspaceId: "ws-dedup",
       schema,
       spec: { model: "Issue" },
       syncGroups: ["team:a"],
-      hotRows: seq.readHotRows(["team:a"]),
+      tail: (m) => seq.readTail(m),
     });
     expect(issues.hits.length).toBe(2);
 

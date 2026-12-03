@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use js_sys::{Array, Uint8Array};
+use js_sys::Uint8Array;
 use syncbase_core::{
     compact_segments, compact_segments_with_migrations,
     eval_declarative_command as core_eval_declarative_command,
@@ -8,13 +8,12 @@ use syncbase_core::{
     migrate_mutation_op as core_migrate_mutation_op, migrate_rows as core_migrate_rows,
     subscription_hash as core_subscription_hash, tokenize_full_text as core_tokenize_full_text,
     BuiltInCrdtMerger, CommandOpIR, MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp,
-    ObjectStore, PostingKey, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor,
-    SegmentBuilder, SegmentReader, MemSnapshot, ServerBatch, SyncFilter, SyncbaseEngine,
+    ObjectStore, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor,
+    SegmentBuilder, SegmentReader, ServerBatch, SyncFilter, SyncbaseEngine,
     SEGMENT_VERSION, encode_row, encode_rows,
 };
 use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsCast;
 
 mod index;
 
@@ -96,18 +95,6 @@ fn parse_spec(spec_json: &str) -> Result<QuerySpec, JsValue> {
     serde_json::from_str(spec_json).map_err(to_js_err)
 }
 
-/// Declarative query over `view`: JSON `QueryResult`.
-fn query_view<O: ObjectStore>(
-    view: &ReadView<'_, O>,
-    spec_json: &str,
-    filter_json: Option<String>,
-) -> Result<String, JsValue> {
-    let spec = parse_spec(spec_json)?;
-    let filter = parse_filter(filter_json)?;
-    let result = view.query(&spec, filter.as_ref()).map_err(to_js_err)?;
-    serde_json::to_string(&result).map_err(to_js_err)
-}
-
 /// Count of rows matching `spec.filter` over `view`.
 fn count_view<O: ObjectStore>(
     view: &ReadView<'_, O>,
@@ -150,72 +137,6 @@ fn explain_view<O: ObjectStore>(
     let mut json = serde_json::to_value(&report).map_err(to_js_err)?;
     json["text"] = serde_json::Value::String(report.format_text());
     serde_json::to_string(&json).map_err(to_js_err)
-}
-
-/// Assemble a read-only snapshot from segment blobs (`Uint8Array[]`, any
-/// order and any segment version) plus `[RowKey, RowState][]` hot rows.
-fn load_snapshot(
-    schema_json: &str,
-    segment_blobs: &Array,
-    hot_rows_json: &str,
-) -> Result<MemSnapshot, JsValue> {
-    let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
-    let mut blobs = Vec::with_capacity(segment_blobs.length() as usize);
-    for (idx, blob) in segment_blobs.iter().enumerate() {
-        let bytes = blob
-            .dyn_into::<Uint8Array>()
-            .map_err(|_| JsValue::from_str(&format!("segment_blobs[{idx}] is not a Uint8Array")))?;
-        blobs.push(bytes.to_vec());
-    }
-    let hot_rows: Vec<(RowKey, RowState)> = if hot_rows_json.trim().is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_str(hot_rows_json).map_err(to_js_err)?
-    };
-    MemSnapshot::new(schema, blobs, hot_rows).map_err(to_js_err)
-}
-
-/// Stateless edge query: run a declarative `QuerySpec` over immutable segment
-/// blobs (merged oldest-to-newest by `min_seq`/`max_seq`) with `hot_rows`
-/// layered on top, through the same index executor as `WasmEngine` (every
-/// row is held in memory and queried through its postings).
-#[wasm_bindgen(js_name = executeDeclarativeQueryOnSegments)]
-pub fn execute_declarative_query_on_segments(
-    schema_json: &str,
-    segment_blobs: Array,
-    hot_rows_json: &str,
-    spec_json: &str,
-    filter_json: Option<String>,
-) -> Result<String, JsValue> {
-    let snapshot = load_snapshot(schema_json, &segment_blobs, hot_rows_json)?;
-    query_view(&snapshot.view(), spec_json, filter_json)
-}
-
-/// Stateless edge aggregate over segment blobs plus hot rows.
-#[wasm_bindgen(js_name = executeDeclarativeAggregateOnSegments)]
-pub fn execute_declarative_aggregate_on_segments(
-    schema_json: &str,
-    segment_blobs: Array,
-    hot_rows_json: &str,
-    spec_json: &str,
-    filter_json: Option<String>,
-) -> Result<String, JsValue> {
-    let snapshot = load_snapshot(schema_json, &segment_blobs, hot_rows_json)?;
-    aggregate_view(&snapshot.view(), spec_json, filter_json)
-}
-
-/// Stateless edge `EXPLAIN` / `EXPLAIN ANALYZE` over segment blobs plus hot rows.
-#[wasm_bindgen(js_name = explainDeclarativeQueryOnSegments)]
-pub fn explain_declarative_query_on_segments(
-    schema_json: &str,
-    segment_blobs: Array,
-    hot_rows_json: &str,
-    spec_json: &str,
-    filter_json: Option<String>,
-    analyze: bool,
-) -> Result<String, JsValue> {
-    let snapshot = load_snapshot(schema_json, &segment_blobs, hot_rows_json)?;
-    explain_view(&snapshot.view(), spec_json, filter_json, analyze)
 }
 
 /// Lowercased, deduplicated, sorted full-text tokens (JSON string array),
@@ -875,23 +796,6 @@ pub fn decode_data_block_bytes(
     serde_json::to_string(&rows).map_err(to_js_err)
 }
 
-/// Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
-/// entry is `compressed`, and decode one posting-list block range.
-#[wasm_bindgen(js_name = decodePostingBlockBytes)]
-pub fn decode_posting_block_bytes(
-    block_bytes: &[u8],
-    expected_crc32: u32,
-    compressed: Option<bool>,
-) -> Result<String, JsValue> {
-    let entries = SegmentReader::decode_posting_block_checked(
-        block_bytes,
-        expected_crc32,
-        compressed.unwrap_or(false),
-    )
-    .map_err(to_js_err)?;
-    serde_json::to_string(&entries).map_err(to_js_err)
-}
-
 /// Stateless helper: decode all rows from a complete segment blob as
 /// `[RowKey, RowState, docId | null][]`.
 #[wasm_bindgen(js_name = readAllSegmentRows)]
@@ -917,98 +821,6 @@ pub fn decode_segment_footer(segment_bytes: &[u8]) -> Result<String, JsValue> {
         .map_err(to_js_err)?;
     let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
     serde_json::to_string(&footer).map_err(to_js_err)
-}
-
-/// Stateless helper: query a posting-list index in a single segment blob.
-#[wasm_bindgen(js_name = querySegmentIndex)]
-pub fn query_segment_index(
-    segment_bytes: &[u8],
-    model: &str,
-    index_name: &str,
-    key_value: &str,
-) -> Result<String, JsValue> {
-    let store = MemoryObjectStore::new();
-    store
-        .put("seg", segment_bytes.to_vec())
-        .map_err(to_js_err)?;
-    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
-    let pk = PostingKey::index(model, index_name, key_value);
-    let keys = SegmentReader::scan_posting(&store, "seg", &footer, &pk).map_err(to_js_err)?;
-    let mut rows = Vec::with_capacity(keys.len());
-    for k in keys {
-        if let Some(row) = SegmentReader::get(&store, "seg", &footer, &k).map_err(to_js_err)? {
-            if !row.is_deleted() {
-                rows.push((k, row));
-            }
-        }
-    }
-    serde_json::to_string(&rows).map_err(to_js_err)
-}
-
-/// Stateless helper: ordered range scan over one posting-list index in a
-/// single segment blob, reading only overlapping posting blocks. Returns JSON
-/// `[keyValue, RowKey][]`.
-#[allow(clippy::too_many_arguments)]
-#[wasm_bindgen(js_name = querySegmentIndexRange)]
-pub fn query_segment_index_range(
-    segment_bytes: &[u8],
-    model: &str,
-    index_name: &str,
-    min_key: Option<String>,
-    max_key: Option<String>,
-    inclusive_min: bool,
-    inclusive_max: bool,
-    limit: Option<u32>,
-    descending: bool,
-) -> Result<String, JsValue> {
-    let store = MemoryObjectStore::new();
-    store
-        .put("seg", segment_bytes.to_vec())
-        .map_err(to_js_err)?;
-    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
-    let hits = SegmentReader::scan_posting_range(
-        &store,
-        "seg",
-        &footer,
-        model,
-        index_name,
-        min_key.as_deref(),
-        max_key.as_deref(),
-        inclusive_min,
-        inclusive_max,
-        limit.map(|n| n as usize),
-        descending,
-    )
-    .map_err(to_js_err)?;
-    serde_json::to_string(&hits).map_err(to_js_err)
-}
-
-/// Stateless helper: AND full-text search in a single segment blob. Returns
-/// JSON `RowKey[]`.
-#[wasm_bindgen(js_name = querySegmentFullText)]
-pub fn query_segment_full_text(
-    segment_bytes: &[u8],
-    model: &str,
-    field_name: &str,
-    query: &str,
-    limit: Option<u32>,
-) -> Result<String, JsValue> {
-    let store = MemoryObjectStore::new();
-    store
-        .put("seg", segment_bytes.to_vec())
-        .map_err(to_js_err)?;
-    let footer = SegmentReader::read_footer(&store, "seg").map_err(to_js_err)?;
-    let keys = SegmentReader::search_full_text(
-        &store,
-        "seg",
-        &footer,
-        model,
-        field_name,
-        query,
-        limit.map(|n| n as usize),
-    )
-    .map_err(to_js_err)?;
-    serde_json::to_string(&keys).map_err(to_js_err)
 }
 
 /// Stateless streaming k-way compaction over multiple segment blobs.

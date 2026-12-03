@@ -279,7 +279,8 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
         indexName: "projectId",
         keyValue: "p1",
         syncGroups: ["proj:p1"],
-        hotRows: seqB.readHotRows(["proj:p1"], "AgentRun"),
+        schema,
+        tail: (m) => seqB.readTail(m),
       });
       expect(runs.rows.length).toBe(1);
       expect(runs.rows[0]!.row.fields.tokensUsed?.kind === "scalar" && runs.rows[0]!.row.fields.tokensUsed.value).toBe(400);
@@ -291,7 +292,8 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
         indexName: "runId",
         keyValue: "r-disk",
         syncGroups: ["proj:p1"],
-        hotRows: seqB.readHotRows(["proj:p1"], "ChatMessage"),
+        schema,
+        tail: (m) => seqB.readTail(m),
       });
       expect(msgs.rows.length).toBe(1);
       const bodyField = msgs.rows[0]!.row.fields.body;

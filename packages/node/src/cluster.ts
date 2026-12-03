@@ -446,6 +446,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           throw new Error("cold read worker does not accept writes");
         },
         readHotRows: () => [],
+        readTail: () => ({}),
         readDelta: async (afterSeq) => {
           const loaded = await new ObjectManifestStore(store, wsKey).load();
           const flushedSeq = loaded?.manifest.flushedSeq ?? 0;
@@ -930,6 +931,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           // Hot rows only ever show durable state: a bootstrap must not carry a write a crash can take back.
           readHotRows: (syncGroups, model) =>
             sequencer.withDurableSnapshot(() => sequencer.readHotRows(syncGroups, model)),
+          readTail: (model) => sequencer.withDurableSnapshot(() => sequencer.readTail(model)),
           getMigrationStatus: () => sequencer.getMigrationStatus(),
         }),
         // HTTP writes share the cross-user batcher with the WebSocket ones.

@@ -20,5 +20,6 @@ export * from "./crdt-coalescer.ts";
 export * from "./fanout.ts";
 export * from "./partitioned-sequencer.ts";
 export * from "./compactor.ts";
+export * from "./edge-query.ts";
 export * from "./wasm-codec.ts";
 export * from "./worker.ts";

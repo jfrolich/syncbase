@@ -1,7 +1,8 @@
 /**
  * Today's server query path: `POST /sync/query` on the worker returned by
  * `createSyncbaseWorker`, which runs `EdgeSegmentReader.readDeclarativeQuery`
- * (whole-segment reads + `querySegmentsDeclarative` in WASM).
+ * (since RFC 0003 Phase 4b: the edge reader, `IndexExecution` over range
+ * reads of the index files and segments).
  *
  * Hot rows: the loader consolidates the whole WAL, so the worker runs with
  * `hotReadSource: "r2-only"` (the sequencer would return no rows anyway).

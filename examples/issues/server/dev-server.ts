@@ -142,14 +142,14 @@ const server = Bun.serve<WsData>({
       const model = url.searchParams.get("model") ?? "";
       const indexName = url.searchParams.get("index") ?? "";
       const keyValue = url.searchParams.get("value") ?? "";
-      const hotRows = sequencer.readHotRows(syncGroups, model);
       const res = await reader.readPartial({
         workspaceId: "demo",
         model,
         indexName,
         keyValue,
         syncGroups,
-        hotRows,
+        schema,
+        tail: (m) => sequencer.readTail(m),
       });
       return respond(req, res);
     }
@@ -164,12 +164,6 @@ const server = Bun.serve<WsData>({
             requests?: Array<{ model: string; indexName: string; keyValue: string }>;
           });
       const reqs = Array.isArray(body?.requests) ? body.requests : [];
-      const hotByModel = new Map<string, ReturnType<typeof sequencer.readHotRows>>();
-      for (const r of reqs) {
-        if (!hotByModel.has(r.model)) {
-          hotByModel.set(r.model, sequencer.readHotRows(syncGroups, r.model));
-        }
-      }
       const results = await Promise.all(
         reqs.map((r) =>
           reader.readPartial({
@@ -178,7 +172,8 @@ const server = Bun.serve<WsData>({
             indexName: r.indexName,
             keyValue: r.keyValue,
             syncGroups,
-            hotRows: hotByModel.get(r.model)!,
+            schema,
+            tail: (m) => sequencer.readTail(m),
           }),
         ),
       );

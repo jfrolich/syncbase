@@ -262,9 +262,9 @@ const fmtBytes = (n: number | undefined) =>
   n === undefined ? "" : n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n >= 1e3 ? `${(n / 1e3).toFixed(1)} KB` : `${n} B`;
 const fmtMs = (n: number | undefined) => (n === undefined || Number.isNaN(n) ? "" : n >= 100 ? n.toFixed(0) : n.toFixed(1));
 
-function markdown(report: { date: string; implementation: string; host: string; sizes: SizeResult[]; notes: string[] }): string {
+function markdown(report: { date: string; label: string; implementation: string; host: string; sizes: SizeResult[]; notes: string[] }): string {
   const out: string[] = [];
-  out.push(`# Search benchmark baseline, ${report.date}`, "");
+  out.push(`# Search benchmark ${report.label}, ${report.date}`, "");
   out.push(`Implementation: \`${report.implementation}\`. Host: ${report.host}.`, "");
   out.push(
     "Columns: *reads* = object `get`s (whole) + range `get`s; *objects* = distinct keys; *bytes* = body bytes read; *ms* = median wall time and *cpu ms* = median user+system CPU time, both in the runner process (store on local disk in the OS page cache, so no network latency); *peak RSS* = `getrusage` max RSS of the runner process, which ran only this class. Cold = fresh reader (empty in-process caches); warm = the same reader again. Bytes are decimal (1 MB = 10^6 B).",
@@ -343,7 +343,7 @@ async function main() {
   results.sort((a, b) => a.rows - b.rows);
 
   const host = `${process.platform} ${process.arch}, Bun ${Bun.version}, ${navigator.hardwareConcurrency} cores`;
-  const report = { date, implementation: impl, host, wasmBundleHash: wasmBundleHash(), limits: { maxRssBytes: MAX_RSS_BYTES, maxLoadMs: MAX_LOAD_MS, maxQueryMs: MAX_QUERY_MS }, sizes: results, notes };
+  const report = { date, label, implementation: impl, host, wasmBundleHash: wasmBundleHash(), limits: { maxRssBytes: MAX_RSS_BYTES, maxLoadMs: MAX_LOAD_MS, maxQueryMs: MAX_QUERY_MS }, sizes: results, notes };
   mkdirSync(RESULTS_DIR, { recursive: true });
   const base = path.join(RESULTS_DIR, `${date}-${label}`);
   writeFileSync(`${base}.json`, JSON.stringify(report, null, 2) + "\n");

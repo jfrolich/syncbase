@@ -49,8 +49,8 @@ class Doc extends Model {
   @crdtField(FractionalOrderCrdtCodec) accessor order!: any;
 }
 
-describe("Server-side /sync/query (range, composite prefix, full-text) & Rust WASM BuiltInCrdtMerger compaction", () => {
-  test("Edge /sync/query serves paginated composite-prefix range scans and multi-token full-text searches via R2 HTTP Range reads", async () => {
+describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerger compaction", () => {
+  test("Edge /sync/query serves paginated range scans and multi-token full-text searches through the index over range reads", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Doc]);
     const r2 = new MemoryR2Bucket();
@@ -105,51 +105,45 @@ describe("Server-side /sync/query (range, composite prefix, full-text) & Rust WA
       upgradeToFanout: async () => new Response("ws"),
     });
 
-    // 1. Composite-prefix + date range paginated query (`team_due` for team=eng, 2026-01-05..2026-01-20, page size 2)
-    const min = encodeCompositeIndexKey(["eng", "2026-01-05"]);
-    const max = encodeCompositeIndexKey(["eng", "2026-01-20"]);
-    const p1Res = await worker.fetch(
-      new Request(
-        `https://edge.test/sync/query?model=Doc&index=team_due&min=${encodeURIComponent(min)}&max=${encodeURIComponent(max)}&limit=2`,
-      ),
-      {},
-    );
-    expect(p1Res.status).toBe(200);
-    const page1 = (await p1Res.json()) as {
-      rows: Array<{ key: { id: string } }>;
-      nextCursor: string | null;
-      hasMore: boolean;
+    const post = async (spec: unknown) => {
+      const res = await worker.fetch(
+        new Request("https://edge.test/sync/query", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ spec }),
+        }),
+        {},
+      );
+      expect(res.status).toBe(200);
+      return (await res.json()) as { hits: Array<{ id: string }>; hasNext: boolean; nextCursor?: unknown };
     };
-    expect(page1.rows.map((r) => r.key.id)).toEqual(["d1", "d2"]);
-    expect(page1.hasMore).toBe(true);
-    expect(page1.nextCursor).not.toBeNull();
 
-    // Fetch page 2 using opaque cursor
-    const p2Res = await worker.fetch(
-      new Request(
-        `https://edge.test/sync/query?model=Doc&index=team_due&min=${encodeURIComponent(min)}&max=${encodeURIComponent(max)}&limit=2&cursor=${encodeURIComponent(page1.nextCursor!)}`,
-      ),
-      {},
-    );
-    const page2 = (await p2Res.json()) as {
-      rows: Array<{ key: { id: string } }>;
-      nextCursor: string | null;
-      hasMore: boolean;
+    // 1. Team + date range, in date order, paged by cursor (page size 2).
+    const range = {
+      model: "Doc",
+      filter: {
+        type: "and",
+        clauses: [
+          { type: "eq", field: "teamId", value: "eng" },
+          { type: "range", field: "dueDate", gte: "2026-01-05", lte: "2026-01-20" },
+        ],
+      },
+      sort: [{ field: "dueDate" }],
+      limit: 2,
     };
-    expect(page2.rows.map((r) => r.key.id)).toEqual(["d3", "d4"]);
-    expect(page2.hasMore).toBe(false);
-    expect(page2.nextCursor).toBeNull();
+    const page1 = await post(range);
+    expect(page1.hits.map((h) => h.id)).toEqual(["d1", "d2"]);
+    expect(page1.hasNext).toBe(true);
+    expect(page1.nextCursor).toBeDefined();
+    const page2 = await post({ ...range, after: page1.nextCursor });
+    expect(page2.hits.map((h) => h.id)).toEqual(["d3", "d4"]);
+    expect(page2.hasNext).toBe(false);
+    expect(page2.nextCursor).toBeUndefined();
 
-    // 2. Multi-token full-text search via R2 posting blocks (sync-group filtered: excludes team:design's d5!)
-    const ftRes = await worker.fetch(
-      new Request(
-        `https://edge.test/sync/query?model=Doc&fullTextField=title&q=${encodeURIComponent("rust range")}`,
-      ),
-      {},
-    );
-    expect(ftRes.status).toBe(200);
-    const ft = (await ftRes.json()) as { rows: Array<{ key: { id: string } }> };
-    expect(ft.rows.map((r) => r.key.id)).toEqual(["d2"]);
+    // 2. Multi-token full-text search through the index (sync-group filtered: excludes team:design's d5!)
+    const ft = await post({ model: "Doc", filter: { type: "text", field: "title", query: "rust range" } });
+    expect(ft.hits.map((h) => h.id)).toEqual(["d2"]);
+    expect(encodeCompositeIndexKey(["eng", "2026-01-05"])).toBe("eng\x1f2026-01-05");
   });
 
   test("L0->L1 Rust WASM compaction folds built-in PN-Counter, LWW-Set, and FractionalOrder CRDT logs without JS hooks", async () => {

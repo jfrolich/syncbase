@@ -45,6 +45,7 @@
 //! (see [`lower`]); scoring is defined in [`score`].
 
 pub mod lower;
+pub mod partitioned;
 pub mod score;
 pub mod view_exec;
 
@@ -690,6 +691,19 @@ pub struct IndexExecution<'t> {
     rows: BTreeMap<RowKey, FetchedRow>,
     finished: bool,
     failed: bool,
+    /// Partition merges ([`partitioned`]) take the page before projection
+    /// and an aggregate's matched rows before the fold.
+    raw: bool,
+    raw_page: Option<RawPage>,
+}
+
+/// A query page before projection, for merging across partitions.
+pub(crate) struct RawPage {
+    pub(crate) rows: Vec<ScoredRow>,
+    pub(crate) matched: u64,
+    pub(crate) has_next: bool,
+    /// Statistics the page was scored with (`_score` sorts only).
+    pub(crate) stats: Option<ScoreStats>,
 }
 
 impl<'t> IndexExecution<'t> {
@@ -773,6 +787,17 @@ impl<'t> IndexExecution<'t> {
     pub(crate) fn force_ordered(mut self, ordered: bool) -> Self {
         self.forced = Some(ordered);
         self
+    }
+
+    /// Keep the page before projection (and an aggregate's matched rows)
+    /// for a merge across partitions.
+    pub(crate) fn raw(mut self) -> Self {
+        self.raw = true;
+        self
+    }
+
+    pub(crate) fn take_raw_page(&mut self) -> Option<RawPage> {
+        self.raw_page.take()
     }
 
     /// Use the engine's caches for blocks (decoded index and data blocks
@@ -899,6 +924,8 @@ impl<'t> IndexExecution<'t> {
             rows: BTreeMap::new(),
             finished: false,
             failed: false,
+            raw: false,
+            raw_page: None,
         };
         exec.counts.tail_rows = exec.tail_universe().len();
         Ok(exec)
@@ -2550,6 +2577,10 @@ impl<'t> IndexExecution<'t> {
                     }
                 }
                 rows.sort_by(|a, b| a.0.cmp(&b.0));
+                if self.raw {
+                    self.counts.rows_matched = rows.len() as u64;
+                    return Ok(IndexOutput::Rows(rows));
+                }
                 let agg = self.spec.aggregate.as_ref().expect("aggregate mode");
                 let res = fold_aggregate(&rows, agg, &self.limits)?;
                 self.counts.rows_matched = rows.len() as u64;
@@ -2644,12 +2675,23 @@ impl<'t> IndexExecution<'t> {
                 sort_values: last.sort_values.clone(),
                 last_id: last.id.clone(),
                 score_stats: self.sorts_by_score().then(|| ev.stats.clone()),
+                partition_score_stats: BTreeMap::new(),
             })
         } else {
             None
         };
         self.counts.rows_matched = matched_total;
         self.counts.rows_returned = page.len() as u64;
+        if self.raw {
+            let stats = self.sorts_by_score().then(|| ev.stats.clone());
+            self.raw_page = Some(RawPage {
+                rows: page,
+                matched: matched_total,
+                has_next,
+                stats,
+            });
+            return Ok(IndexOutput::Count(matched_total));
+        }
         let total = self.spec.include_total.then_some(matched_total as usize);
         let hits = page
             .into_iter()

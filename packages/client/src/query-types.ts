@@ -187,6 +187,8 @@ export interface QueryCursor {
   lastId: string;
   /** Present on cursors of `_score` pages. */
   scoreStats?: ScoreStats;
+  /** A `_score` page merged across partitions: each partition's statistics, by partition id. */
+  partitionScoreStats?: Record<string, ScoreStats>;
 }
 
 export type TimeBucket = "hour" | "day" | "week" | "month";
@@ -411,6 +413,7 @@ export interface WireQueryCursor {
   sortValues: WireValue[];
   lastId: string;
   scoreStats?: ScoreStats;
+  partitionScoreStats?: Record<string, ScoreStats>;
 }
 
 export type WireGroupKey = { name: string; field: string } & GroupForm;
@@ -553,6 +556,7 @@ export function toWireCursor(cursor: QueryCursor): WireQueryCursor {
     sortValues: cursor.sortValues.map(jsValueToWireValue),
     lastId: cursor.lastId,
     ...(cursor.scoreStats ? { scoreStats: cursor.scoreStats } : {}),
+    ...(cursor.partitionScoreStats ? { partitionScoreStats: cursor.partitionScoreStats } : {}),
   };
 }
 
@@ -564,6 +568,7 @@ export function fromWireCursor(cursor: WireQueryCursor): QueryCursor {
     sortValues: cursor.sortValues.map(wireValueToJsValue),
     lastId: cursor.lastId,
     ...(cursor.scoreStats ? { scoreStats: cursor.scoreStats } : {}),
+    ...(cursor.partitionScoreStats ? { partitionScoreStats: cursor.partitionScoreStats } : {}),
   };
 }
 

@@ -1,10 +1,10 @@
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { describe, expect, test } from "bun:test";
 import type { CommittedEvent, RowKey, ServerBatch } from "@syncbase/client";
 import {
   DeltaFold,
   EdgeSegmentReader,
   FaultInjectingObjectStore,
-  JsonFallbackSegmentCodec,
   type ManifestV2,
   MemoryLevelsManifestCache,
   MemoryObjectStore,
@@ -31,10 +31,11 @@ import {
   workspaceStoragePrefix,
   writeLevelsManifest,
   emptyManifestIndex,
+  createWasmSegmentCodec,
 } from "../src/index.ts";
 import { ALL_GROUPS, bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
 
-const codec = JsonFallbackSegmentCodec;
+const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
 
 function seg(id: string, level: number, minId?: string, maxId?: string, groups: string[] = []): SegmentMeta {
   return {
@@ -749,6 +750,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     const hotOnlyOwner = {
       commitBatch: (e: Parameters<WorkspaceSequencer["commitBatch"]>[0]) => seq.commitBatch(e),
       readHotRows: (g: string[], m?: string) => seq.readHotRows(g, m),
+      readTail: (m: string) => seq.readTail(m),
       readDelta: async (afterSeq: number, groups: string[]): Promise<ServerBatch> =>
         afterSeq < seq.manifest.flushedSeq
           ? { events: [], rejected: [], headSeq: seq.manifest.headSeq, rebootstrapRequired: true, hasMore: false }
@@ -787,9 +789,13 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     expect(staleViaWorker.rebootstrapRequired).toBe(true);
     expect((await reader.readDeltaFromPacks("ws", cursor, ["team:a"])).rebootstrapRequired).toBe(true);
     // ...while a client that is only a little behind still catches up.
-    const recent = await seq.readDelta(seq.manifest.flushedSeq - 30, ["team:a"]);
+    // (WASM segments are LZ4-compressed, so this workspace is smaller than one
+    // churn pack: the client is behind by one small consolidation.)
+    await seq.commitBatch(entry(uniqueTag("edit"), Array.from({ length: 5 }, (_, i) => patch(`i-${pad(10 + i)}`, { title: "late" }))));
+    await seq.flushL0ToR2();
+    const recent = await seq.readDelta(seq.manifest.flushedSeq - 5, ["team:a"]);
     expect(recent.rebootstrapRequired).toBe(false);
-    expect(recent.events).toHaveLength(30);
+    expect(recent.events).toHaveLength(5);
     // The re-bootstrap gives the stale client the current state.
     const reboot = await reader.readBootstrap("ws", ["team:a"], seq.readHotRows(["team:a"]));
     expect(reboot.rows).toHaveLength(120);

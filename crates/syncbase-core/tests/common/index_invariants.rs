@@ -430,56 +430,6 @@ pub fn check<O: ObjectStore>(
         }
     }
 
-    // inv 5a against segment postings (re-verified against the current row).
-    let mut from_segments: BTreeMap<PostingKey, BTreeSet<RowKey>> = BTreeMap::new();
-    for seg in &manifest.segments {
-        let footer = SegmentReader::read_footer(objects, &seg.id).unwrap();
-        for pb in &footer.posting_blocks {
-            for (pk, keys) in SegmentReader::read_posting_block(objects, &seg.id, pb).unwrap() {
-                if pk.model == "__sync_group" {
-                    continue;
-                }
-                for rk in keys {
-                    let Some((row, _)) = flushed.get(&rk) else {
-                        continue;
-                    };
-                    let still = !row.is_deleted()
-                        && schema
-                            .extract_index_keys(&rk.model, row)
-                            .iter()
-                            .any(|(i, k)| *i == pk.index_name && *k == pk.key_value);
-                    if still {
-                        from_segments.entry(pk.clone()).or_default().insert(rk);
-                    }
-                }
-            }
-        }
-    }
-    let mut from_index: BTreeMap<PostingKey, BTreeSet<RowKey>> = BTreeMap::new();
-    for (k, docs) in &live {
-        if [DOC_INDEX, SYNC_GROUP_INDEX].contains(&k.index_name.as_str()) {
-            continue;
-        }
-        for id in docs.keys() {
-            let rk = doc_of
-                .get(&(k.model.clone(), *id))
-                .ok_or_else(|| format!("live doc {id} of {k:?} names no live row"))?;
-            from_index.entry(k.clone()).or_default().insert(rk.clone());
-        }
-    }
-    if from_index != from_segments {
-        let keys: BTreeSet<&PostingKey> = from_index.keys().chain(from_segments.keys()).collect();
-        for k in keys {
-            if from_index.get(k) != from_segments.get(k) {
-                return Err(format!(
-                    "index and segment postings differ for {k:?}: index {:?}, segments {:?}",
-                    from_index.get(k),
-                    from_segments.get(k)
-                ));
-            }
-        }
-    }
-
     // inv 5b.
     let stats = recount(schema, &flushed);
     if manifest.index.stats != stats {

@@ -11,7 +11,6 @@ import {
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   EdgeSegmentReader,
-  JsonFallbackSegmentCodec,
   MAX_SEQ_CHECKPOINTS,
   type ManifestV2,
   MemoryObjectStore,
@@ -44,7 +43,7 @@ import {
 } from "../src/index.ts";
 import { bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
 
-const codec = JsonFallbackSegmentCodec;
+const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
 const PREFIX = "workspaces/ws";
 
 function v2Sequencer(
@@ -149,7 +148,8 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     // Only referenced segments and one levels manifest remain; packs are all still there.
     const live = new Set(segments.all.map((s) => segmentObjectKey(PREFIX, s.id)));
     expect(store.keys().filter((k) => k.includes("/segments/")).sort()).toEqual(Array.from(live).sort());
-    expect(store.keys().filter((k) => k.includes("/manifests/"))).toEqual([root.levels as string]);
+    // ...and the index levels object of the search index.
+    expect(store.keys().filter((k) => k.includes("/manifests/")).sort()).toEqual([root.levels as string, root.index.levels as string].sort());
     expect((await listPacksAfter(store, PREFIX, 0)).length).toBe(18);
 
     // A cold restart on the leveled layout keeps working.
@@ -409,11 +409,11 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(manifestReads).toBe(2);
 
     manifestReads = 0;
-    const partial = await new EdgeSegmentReader(racing, codec).readPartial({ workspaceId: "ws", model: "Issue", indexName: "teamId", keyValue: "eng", syncGroups: ["team:a"] });
+    const partial = await new EdgeSegmentReader(racing, codec).readPartial({ workspaceId: "ws", model: "Issue", indexName: "teamId", keyValue: "eng", syncGroups: ["team:a"], schema });
     expect(partial.rows).toHaveLength(24);
     manifestReads = 0;
-    const query = await new EdgeSegmentReader(racing, codec).readQuery({ workspaceId: "ws", model: "Issue", syncGroups: ["team:a"] });
-    expect(query.rows).toHaveLength(24);
+    const query = await new EdgeSegmentReader(racing, codec).readDeclarativeQuery({ workspaceId: "ws", schema, spec: { model: "Issue" }, syncGroups: ["team:a"] });
+    expect(query.hits).toHaveLength(24);
 
     // No race: one manifest read, no reload.
     const calm = new EdgeSegmentReader(store, codec);

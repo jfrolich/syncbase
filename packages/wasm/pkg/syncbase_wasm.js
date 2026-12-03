@@ -1308,10 +1308,14 @@ export class WasmFooterCache {
 if (Symbol.dispose) WasmFooterCache.prototype[Symbol.dispose] = WasmFooterCache.prototype.free;
 
 /**
- * A resumable index query or aggregate (RFC 0003 section 9.1). `step`
- * returns `["need", requestsJson]` or `["done", resultJson]` (a
- * `QueryResult`, `AggregateResult` or count, the wire shapes of the other
- * query exports).
+ * A resumable index query, count or aggregate (RFC 0003 section 9.1)
+ * over one or more partitions (storage roots) of a workspace: construct,
+ * `addPartition` for each (a workspace without partitions is one), then
+ * `step` until done. Requested keys are `"<i>:<key>"`, `i` the position of
+ * the partition in `addPartition` order and `key` a segment id or
+ * `index/<id>.sbidx` under that partition's root. `step` returns
+ * `["need", requestsJson]` or `["done", resultJson]` (a `QueryResult`,
+ * `AggregateResult` or count, the wire shapes of the other query exports).
  */
 export class WasmIndexExecution {
     __destroy_into_raw() {
@@ -1325,12 +1329,43 @@ export class WasmIndexExecution {
         wasm.__wbg_wasmindexexecution_free(ptr, 0);
     }
     /**
-     * Keep the footers this execution read in `cache`.
+     * Keep the footers partition `i` read in `cache` (its root's).
+     * @param {number} i
      * @param {WasmFooterCache} cache
      */
-    absorbInto(cache) {
+    absorbInto(i, cache) {
         _assertClass(cache, WasmFooterCache);
-        wasm.wasmindexexecution_absorbInto(this.__wbg_ptr, cache.__wbg_ptr);
+        wasm.wasmindexexecution_absorbInto(this.__wbg_ptr, i, cache.__wbg_ptr);
+    }
+    /**
+     * Add a partition: `manifest_json` from `indexExecutorManifest`,
+     * `tail_json` its unflushed rows (`TailRow[]`: `{ key, row,
+     * flushedDocId, flushedLens }`), `cache` the footer cache of its root.
+     * @param {string} id
+     * @param {string} manifest_json
+     * @param {string} tail_json
+     * @param {WasmFooterCache} cache
+     */
+    addPartition(id, manifest_json, tail_json, cache) {
+        _assertClass(cache, WasmFooterCache);
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(manifest_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(tail_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmindexexecution_addPartition(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, cache.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * `IndexExplain` JSON plus its rendered `text`: dry before the first
@@ -1356,40 +1391,28 @@ export class WasmIndexExecution {
         }
     }
     /**
-     * `kind`: `"query"`, `"aggregate"` or `"count"`. `manifest_json` comes from
-     * `indexExecutorManifest`; `tail_json` is `TailRow[]`
-     * (`{ key, row, flushedDocId }`); `limits_json` defaults to
-     * `QueryLimits::default()`.
+     * `kind`: `"query"`, `"aggregate"` or `"count"`; `limits_json`
+     * defaults to `QueryLimits::default()`.
      * @param {string} kind
      * @param {string} schema_json
-     * @param {string} manifest_json
      * @param {string} spec_json
-     * @param {string | null | undefined} sync_filter_json
-     * @param {string} tail_json
-     * @param {string | null | undefined} limits_json
-     * @param {WasmFooterCache} cache
+     * @param {string | null} [sync_filter_json]
+     * @param {string | null} [limits_json]
      */
-    constructor(kind, schema_json, manifest_json, spec_json, sync_filter_json, tail_json, limits_json, cache) {
-        _assertClass(cache, WasmFooterCache);
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6;
+    constructor(kind, schema_json, spec_json, sync_filter_json, limits_json) {
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
         try {
             ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
             ptr1 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(manifest_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr2 = passStringToWasm0(spec_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
-            ptr3 = passStringToWasm0(spec_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr3 = isLikeNone(sync_filter_json) ? 0 : passStringToWasm0(sync_filter_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len3 = WASM_VECTOR_LEN;
-            ptr4 = isLikeNone(sync_filter_json) ? 0 : passStringToWasm0(sync_filter_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr4 = isLikeNone(limits_json) ? 0 : passStringToWasm0(limits_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len4 = WASM_VECTOR_LEN;
-            ptr5 = passStringToWasm0(tail_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len5 = WASM_VECTOR_LEN;
-            ptr6 = isLikeNone(limits_json) ? 0 : passStringToWasm0(limits_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len6 = WASM_VECTOR_LEN;
         } catch (e) {
-            if (ptr6) { wasm.__wbindgen_free(ptr6, len6 * 1, 1); }
-            if (ptr5) { wasm.__wbindgen_free(ptr5, len5 * 1, 1); }
             if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
             if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
@@ -1397,7 +1420,7 @@ export class WasmIndexExecution {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.wasmindexexecution_new(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6, cache.__wbg_ptr);
+        const ret = wasm.wasmindexexecution_new(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -1842,36 +1865,6 @@ export function decodeDataBlockBytes(block_bytes, expected_crc32, compressed, ve
 }
 
 /**
- * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
- * entry is `compressed`, and decode one posting-list block range.
- * @param {Uint8Array | number[]} block_bytes
- * @param {number} expected_crc32
- * @param {boolean | null} [compressed]
- * @returns {string}
- */
-export function decodePostingBlockBytes(block_bytes, expected_crc32, compressed) {
-    let deferred4_0;
-    let deferred4_1;
-    try {
-        const val2 = +expected_crc32;
-        const ptr0 = passArray8ToWasm0(block_bytes, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.decodePostingBlockBytes(ptr0, len0, val2, isLikeNone(compressed) ? 0xFFFFFF : compressed ? 1 : 0);
-        var ptr3 = ret[0];
-        var len3 = ret[1];
-        if (ret[3]) {
-            ptr3 = 0; len3 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred4_0 = ptr3;
-        deferred4_1 = len3;
-        return getStringFromWasm0(ptr3, len3);
-    } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
-    }
-}
-
-/**
  * Stateless helper: decode a segment's footer (verifying CRC32) and return JSON.
  * @param {Uint8Array | number[]} segment_bytes
  * @returns {string}
@@ -2027,146 +2020,6 @@ export function evalSyncGroups(templates_json, row_json) {
         return getStringFromWasm0(ptr3, len3);
     } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
-    }
-}
-
-/**
- * Stateless edge aggregate over segment blobs plus hot rows.
- * @param {string} schema_json
- * @param {Array<any>} segment_blobs
- * @param {string} hot_rows_json
- * @param {string} spec_json
- * @param {string | null} [filter_json]
- * @returns {string}
- */
-export function executeDeclarativeAggregateOnSegments(schema_json, segment_blobs, hot_rows_json, spec_json, filter_json) {
-    let deferred6_0;
-    let deferred6_1;
-    try {
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
-        try {
-            ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(hot_rows_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(spec_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-            ptr3 = isLikeNone(filter_json) ? 0 : passStringToWasm0(filter_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len3 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.executeDeclarativeAggregateOnSegments(ptr0, len0, segment_blobs, ptr1, len1, ptr2, len2, ptr3, len3);
-        var ptr5 = ret[0];
-        var len5 = ret[1];
-        if (ret[3]) {
-            ptr5 = 0; len5 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred6_0 = ptr5;
-        deferred6_1 = len5;
-        return getStringFromWasm0(ptr5, len5);
-    } finally {
-        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
-    }
-}
-
-/**
- * Stateless edge query: run a declarative `QuerySpec` over immutable segment
- * blobs (merged oldest-to-newest by `min_seq`/`max_seq`) with `hot_rows`
- * layered on top, through the same index executor as `WasmEngine` (every
- * row is held in memory and queried through its postings).
- * @param {string} schema_json
- * @param {Array<any>} segment_blobs
- * @param {string} hot_rows_json
- * @param {string} spec_json
- * @param {string | null} [filter_json]
- * @returns {string}
- */
-export function executeDeclarativeQueryOnSegments(schema_json, segment_blobs, hot_rows_json, spec_json, filter_json) {
-    let deferred6_0;
-    let deferred6_1;
-    try {
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
-        try {
-            ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(hot_rows_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(spec_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-            ptr3 = isLikeNone(filter_json) ? 0 : passStringToWasm0(filter_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len3 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.executeDeclarativeQueryOnSegments(ptr0, len0, segment_blobs, ptr1, len1, ptr2, len2, ptr3, len3);
-        var ptr5 = ret[0];
-        var len5 = ret[1];
-        if (ret[3]) {
-            ptr5 = 0; len5 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred6_0 = ptr5;
-        deferred6_1 = len5;
-        return getStringFromWasm0(ptr5, len5);
-    } finally {
-        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
-    }
-}
-
-/**
- * Stateless edge `EXPLAIN` / `EXPLAIN ANALYZE` over segment blobs plus hot rows.
- * @param {string} schema_json
- * @param {Array<any>} segment_blobs
- * @param {string} hot_rows_json
- * @param {string} spec_json
- * @param {string | null | undefined} filter_json
- * @param {boolean} analyze
- * @returns {string}
- */
-export function explainDeclarativeQueryOnSegments(schema_json, segment_blobs, hot_rows_json, spec_json, filter_json, analyze) {
-    let deferred7_0;
-    let deferred7_1;
-    try {
-        const val5 = +analyze;
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
-        try {
-            ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(hot_rows_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(spec_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-            ptr3 = isLikeNone(filter_json) ? 0 : passStringToWasm0(filter_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len3 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.explainDeclarativeQueryOnSegments(ptr0, len0, segment_blobs, ptr1, len1, ptr2, len2, ptr3, len3, val5);
-        var ptr6 = ret[0];
-        var len6 = ret[1];
-        if (ret[3]) {
-            ptr6 = 0; len6 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred7_0 = ptr6;
-        deferred7_1 = len6;
-        return getStringFromWasm0(ptr6, len6);
-    } finally {
-        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
     }
 }
 
@@ -2738,155 +2591,6 @@ export function migrateRowsJson(rows_json, from_version, to_version, migrations_
 }
 
 /**
- * Stateless helper: AND full-text search in a single segment blob. Returns
- * JSON `RowKey[]`.
- * @param {Uint8Array | number[]} segment_bytes
- * @param {string} model
- * @param {string} field_name
- * @param {string} query
- * @param {number | null} [limit]
- * @returns {string}
- */
-export function querySegmentFullText(segment_bytes, model, field_name, query, limit) {
-    let deferred7_0;
-    let deferred7_1;
-    try {
-        const val5 = +(isLikeNone(limit) ? Number.MAX_SAFE_INTEGER : (limit) >>> 0);
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
-        try {
-            ptr0 = passArray8ToWasm0(segment_bytes, wasm.__wbindgen_malloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(field_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-            ptr3 = passStringToWasm0(query, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len3 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.querySegmentFullText(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, val5);
-        var ptr6 = ret[0];
-        var len6 = ret[1];
-        if (ret[3]) {
-            ptr6 = 0; len6 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred7_0 = ptr6;
-        deferred7_1 = len6;
-        return getStringFromWasm0(ptr6, len6);
-    } finally {
-        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
-    }
-}
-
-/**
- * Stateless helper: query a posting-list index in a single segment blob.
- * @param {Uint8Array | number[]} segment_bytes
- * @param {string} model
- * @param {string} index_name
- * @param {string} key_value
- * @returns {string}
- */
-export function querySegmentIndex(segment_bytes, model, index_name, key_value) {
-    let deferred6_0;
-    let deferred6_1;
-    try {
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
-        try {
-            ptr0 = passArray8ToWasm0(segment_bytes, wasm.__wbindgen_malloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(index_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-            ptr3 = passStringToWasm0(key_value, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len3 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.querySegmentIndex(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
-        var ptr5 = ret[0];
-        var len5 = ret[1];
-        if (ret[3]) {
-            ptr5 = 0; len5 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred6_0 = ptr5;
-        deferred6_1 = len5;
-        return getStringFromWasm0(ptr5, len5);
-    } finally {
-        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
-    }
-}
-
-/**
- * Stateless helper: ordered range scan over one posting-list index in a
- * single segment blob, reading only overlapping posting blocks. Returns JSON
- * `[keyValue, RowKey][]`.
- * @param {Uint8Array | number[]} segment_bytes
- * @param {string} model
- * @param {string} index_name
- * @param {string | null | undefined} min_key
- * @param {string | null | undefined} max_key
- * @param {boolean} inclusive_min
- * @param {boolean} inclusive_max
- * @param {number | null | undefined} limit
- * @param {boolean} descending
- * @returns {string}
- */
-export function querySegmentIndexRange(segment_bytes, model, index_name, min_key, max_key, inclusive_min, inclusive_max, limit, descending) {
-    let deferred11_0;
-    let deferred11_1;
-    try {
-        const val6 = +inclusive_min;
-        const val7 = +inclusive_max;
-        const val8 = +(isLikeNone(limit) ? Number.MAX_SAFE_INTEGER : (limit) >>> 0);
-        const val9 = +descending;
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
-        try {
-            ptr0 = passArray8ToWasm0(segment_bytes, wasm.__wbindgen_malloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(index_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-            ptr3 = isLikeNone(min_key) ? 0 : passStringToWasm0(min_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len3 = WASM_VECTOR_LEN;
-            ptr4 = isLikeNone(max_key) ? 0 : passStringToWasm0(max_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len4 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
-            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.querySegmentIndexRange(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, val6, val7, val8, val9);
-        var ptr10 = ret[0];
-        var len10 = ret[1];
-        if (ret[3]) {
-            ptr10 = 0; len10 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred11_0 = ptr10;
-        deferred11_1 = len10;
-        return getStringFromWasm0(ptr10, len10);
-    } finally {
-        wasm.__wbindgen_free(deferred11_0, deferred11_1, 1);
-    }
-}
-
-/**
  * Stateless helper: decode all rows from a complete segment blob as
  * `[RowKey, RowState, docId | null][]`.
  * @param {Uint8Array | number[]} segment_bytes
@@ -2972,10 +2676,6 @@ function __wbg_get_imports() {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
         __wbg_get_d7176cfb76d71114: function(arg0, arg1) {
-            const ret = arg0[arg1 >>> 0];
-            return ret;
-        },
-        __wbg_get_unchecked_e6325ad374eff861: function(arg0, arg1) {
             const ret = arg0[arg1 >>> 0];
             return ret;
         },

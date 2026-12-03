@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 export const BENCH_DIR = path.resolve(import.meta.dir, "..");
-export const CACHE_DIR = path.join(BENCH_DIR, ".cache");
+/** Workspaces built by `load.ts` (`SB_BENCH_CACHE_DIR` to keep them elsewhere, e.g. next to a baseline). */
+export const CACHE_DIR = process.env.SB_BENCH_CACHE_DIR ? path.resolve(process.env.SB_BENCH_CACHE_DIR) : path.join(BENCH_DIR, ".cache");
 export const RESULTS_DIR = path.join(BENCH_DIR, "results");
 export const WORKSPACE_ID = "ws-search-bench";
 const WASM_FILE = path.resolve(BENCH_DIR, "../../packages/wasm/pkg/syncbase_wasm_bg.wasm");

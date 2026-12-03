@@ -141,30 +141,38 @@ export class WasmFooterCache {
 }
 
 /**
- * A resumable index query or aggregate (RFC 0003 section 9.1). `step`
- * returns `["need", requestsJson]` or `["done", resultJson]` (a
- * `QueryResult`, `AggregateResult` or count, the wire shapes of the other
- * query exports).
+ * A resumable index query, count or aggregate (RFC 0003 section 9.1)
+ * over one or more partitions (storage roots) of a workspace: construct,
+ * `addPartition` for each (a workspace without partitions is one), then
+ * `step` until done. Requested keys are `"<i>:<key>"`, `i` the position of
+ * the partition in `addPartition` order and `key` a segment id or
+ * `index/<id>.sbidx` under that partition's root. `step` returns
+ * `["need", requestsJson]` or `["done", resultJson]` (a `QueryResult`,
+ * `AggregateResult` or count, the wire shapes of the other query exports).
  */
 export class WasmIndexExecution {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Keep the footers this execution read in `cache`.
+     * Keep the footers partition `i` read in `cache` (its root's).
      */
-    absorbInto(cache: WasmFooterCache): void;
+    absorbInto(i: number, cache: WasmFooterCache): void;
+    /**
+     * Add a partition: `manifest_json` from `indexExecutorManifest`,
+     * `tail_json` its unflushed rows (`TailRow[]`: `{ key, row,
+     * flushedDocId, flushedLens }`), `cache` the footer cache of its root.
+     */
+    addPartition(id: string, manifest_json: string, tail_json: string, cache: WasmFooterCache): void;
     /**
      * `IndexExplain` JSON plus its rendered `text`: dry before the first
      * step, with the I/O counters once done.
      */
     explainJson(): string;
     /**
-     * `kind`: `"query"`, `"aggregate"` or `"count"`. `manifest_json` comes from
-     * `indexExecutorManifest`; `tail_json` is `TailRow[]`
-     * (`{ key, row, flushedDocId }`); `limits_json` defaults to
-     * `QueryLimits::default()`.
+     * `kind`: `"query"`, `"aggregate"` or `"count"`; `limits_json`
+     * defaults to `QueryLimits::default()`.
      */
-    constructor(kind: string, schema_json: string, manifest_json: string, spec_json: string, sync_filter_json: string | null | undefined, tail_json: string, limits_json: string | null | undefined, cache: WasmFooterCache);
+    constructor(kind: string, schema_json: string, spec_json: string, sync_filter_json?: string | null, limits_json?: string | null);
     step(requests_json: string, blobs: Array<any>): Array<any>;
 }
 
@@ -256,12 +264,6 @@ export function compactSegmentBlobsWithMigrations(schema_json: string, blobs: Ui
 export function decodeDataBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number, compressed?: boolean | null, version?: number | null): string;
 
 /**
- * Stateless range-read helper: verify CRC32, LZ4-decompress when the footer
- * entry is `compressed`, and decode one posting-list block range.
- */
-export function decodePostingBlockBytes(block_bytes: Uint8Array | number[], expected_crc32: number, compressed?: boolean | null): string;
-
-/**
  * Stateless helper: decode a segment's footer (verifying CRC32) and return JSON.
  */
 export function decodeSegmentFooter(segment_bytes: Uint8Array | number[]): string;
@@ -288,24 +290,6 @@ export function evalDeclarativeCommand(cmd_ir_json: string, current_row_json: st
  * Takes a JSON array of templates and returns a JSON array of group ids.
  */
 export function evalSyncGroups(templates_json: string, row_json: string): string;
-
-/**
- * Stateless edge aggregate over segment blobs plus hot rows.
- */
-export function executeDeclarativeAggregateOnSegments(schema_json: string, segment_blobs: Array<any>, hot_rows_json: string, spec_json: string, filter_json?: string | null): string;
-
-/**
- * Stateless edge query: run a declarative `QuerySpec` over immutable segment
- * blobs (merged oldest-to-newest by `min_seq`/`max_seq`) with `hot_rows`
- * layered on top, through the same index executor as `WasmEngine` (every
- * row is held in memory and queried through its postings).
- */
-export function executeDeclarativeQueryOnSegments(schema_json: string, segment_blobs: Array<any>, hot_rows_json: string, spec_json: string, filter_json?: string | null): string;
-
-/**
- * Stateless edge `EXPLAIN` / `EXPLAIN ANALYZE` over segment blobs plus hot rows.
- */
-export function explainDeclarativeQueryOnSegments(schema_json: string, segment_blobs: Array<any>, hot_rows_json: string, spec_json: string, filter_json: string | null | undefined, analyze: boolean): string;
 
 /**
  * [`index_after_job`]: `{ runs, levels }` after a job wrote `outputs`.
@@ -394,24 +378,6 @@ export function migratePendingOpJson(op_json: string, from_version: number, to_v
 export function migrateRowsJson(rows_json: string, from_version: number, to_version: number, migrations_json: string): string;
 
 /**
- * Stateless helper: AND full-text search in a single segment blob. Returns
- * JSON `RowKey[]`.
- */
-export function querySegmentFullText(segment_bytes: Uint8Array | number[], model: string, field_name: string, query: string, limit?: number | null): string;
-
-/**
- * Stateless helper: query a posting-list index in a single segment blob.
- */
-export function querySegmentIndex(segment_bytes: Uint8Array | number[], model: string, index_name: string, key_value: string): string;
-
-/**
- * Stateless helper: ordered range scan over one posting-list index in a
- * single segment blob, reading only overlapping posting blocks. Returns JSON
- * `[keyValue, RowKey][]`.
- */
-export function querySegmentIndexRange(segment_bytes: Uint8Array | number[], model: string, index_name: string, min_key: string | null | undefined, max_key: string | null | undefined, inclusive_min: boolean, inclusive_max: boolean, limit: number | null | undefined, descending: boolean): string;
-
-/**
  * Stateless helper: decode all rows from a complete segment blob as
  * `[RowKey, RowState, docId | null][]`.
  */
@@ -444,15 +410,11 @@ export interface InitOutput {
     readonly compactSegmentBlobs: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number) => [number, number, number];
     readonly compactSegmentBlobsWithMigrations: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
     readonly decodeDataBlockBytes: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-    readonly decodePostingBlockBytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly decodeSegmentFooter: (a: number, b: number) => [number, number, number, number];
     readonly decodeSegmentFooterBytes: (a: number, b: number, c: number) => [number, number, number, number];
     readonly decodeSegmentTrailer: (a: number, b: number) => [number, number, number, number];
     readonly evalDeclarativeCommand: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly evalSyncGroups: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-    readonly executeDeclarativeAggregateOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
-    readonly executeDeclarativeQueryOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
-    readonly explainDeclarativeQueryOnSegments: (a: number, b: number, c: any, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly indexAfterJob: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly indexAfterReindex: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly indexApplyUpdate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -467,9 +429,6 @@ export interface InitOutput {
     readonly mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
-    readonly querySegmentFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
-    readonly querySegmentIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
-    readonly querySegmentIndexRange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number, number];
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
     readonly subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly tokenizeFullText: (a: number, b: number) => [number, number, number, number];
@@ -525,9 +484,10 @@ export interface InitOutput {
     readonly wasmfootercache_new: () => number;
     readonly wasmfootercache_retain: (a: number, b: number, c: number) => [number, number];
     readonly wasmfootercache_size: (a: number) => number;
-    readonly wasmindexexecution_absorbInto: (a: number, b: number) => void;
+    readonly wasmindexexecution_absorbInto: (a: number, b: number, c: number) => void;
+    readonly wasmindexexecution_addPartition: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly wasmindexexecution_explainJson: (a: number) => [number, number, number, number];
-    readonly wasmindexexecution_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number, number];
+    readonly wasmindexexecution_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly wasmindexexecution_step: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmindexmerge_absorbInto: (a: number, b: number) => void;
     readonly wasmindexmerge_ioJson: (a: number) => [number, number, number, number];

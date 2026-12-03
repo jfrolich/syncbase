@@ -1839,11 +1839,13 @@ fn selective_query_on_50k_rows_reads_little() {
             io.bytes, store_bytes, io
         );
         assert!(trace.rounds.len() <= MAX_ROUNDS);
-        // 3% of the store. Most of it is whole 32 KB index blocks fetched
-        // for short lists (`__sg`, `__del`, the term) in each of the 8 index
-        // files, and the footers of the segments holding the page.
+        // 4% of the store (3% before segment v7 dropped the posting blocks,
+        // which shrank the store by more than the footers shrank). Most of it
+        // is whole 32 KB index blocks fetched for short lists (`__sg`,
+        // `__del`, the term) in each of the 8 index files, and the footers of
+        // the segments holding the page.
         assert!(
-            io.bytes * 100 < store_bytes * 3,
+            io.bytes * 100 < store_bytes * 4,
             "{} of {store_bytes} bytes",
             io.bytes
         );

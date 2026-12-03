@@ -32,7 +32,7 @@ pub use epoch_wal::{
     ObjectEpochWalStore, OwnershipRecord, Takeover, Versioned,
 };
 pub use error::{Error, Result};
-pub use layer::{MemLayer, MemSnapshot, ModelPostings, ReadView, TextDoc};
+pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
 pub use manifest::{FieldStats, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
@@ -52,6 +52,9 @@ pub use query::index_exec::{
     IndexExecution, IndexExplain, IndexOutput, IoStats, ReadCaches, ScanSpec, ScoreStats, Step,
     Tail, TailRow,
 };
+pub use query::index_exec::partitioned::{
+    PartitionedExecution, PartitionedKind, PartitionedOutput,
+};
 pub use schema::{
     full_text_index_name, ordered_index_name, tokenize_full_text, tokenize_full_text_counts,
     FieldSchema, FieldType,
@@ -64,7 +67,7 @@ pub use schema_ir::{
 };
 pub use segment::{
     DocRow, PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader,
-    SegmentTrailer, DOC_ID_VERSION, ORDERED_POSTINGS_VERSION, SEGMENT_VERSION,
+    SegmentTrailer, DOC_ID_VERSION, KEY_BLOOM_VERSION, NO_POSTINGS_VERSION, SEGMENT_VERSION,
 };
 pub use storage::{
     content_etag, ConditionalGetResult, FaultyObjectStore, MemoryObjectStore, MemoryWalStore,

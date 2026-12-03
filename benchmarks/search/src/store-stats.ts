@@ -35,7 +35,8 @@ export interface StoreStats {
 
 interface Footer {
   data_blocks: Array<{ len: number }>;
-  posting_blocks: Array<{ len: number; min_key: { index_name: string } }>;
+  /** Segment v6 and older (v7 has no posting blocks). */
+  posting_blocks?: Array<{ len: number; min_key: { index_name: string } }>;
 }
 
 export async function storeStats(store: ObjectStoreLike & R2BucketLike, workspaceId: string): Promise<StoreStats> {
@@ -80,7 +81,7 @@ export async function storeStats(store: ObjectStoreLike & R2BucketLike, workspac
     ) as Footer;
     stats.footerBytes += trailer.footerLen;
     for (const b of footer.data_blocks) stats.dataBlockBytes += b.len;
-    for (const b of footer.posting_blocks) {
+    for (const b of footer.posting_blocks ?? []) {
       stats.postingBlockBytes += b.len;
       if (b.min_key.index_name.startsWith("__ft:")) stats.fullTextPostingBlockBytes += b.len;
     }
@@ -93,7 +94,7 @@ export async function storeStats(store: ObjectStoreLike & R2BucketLike, workspac
     const page = await store.list({ prefix: `${prefix}/`, ...(cursor ? { startAfter: cursor } : {}) });
     for (const o of page.objects) {
       stats.totalStoredBytes += o.size;
-      const cls = o.key.endsWith("/manifest.json") ? "manifest" : (/\/(segments|manifests|packs)\//.exec(o.key)?.[1] ?? "other");
+      const cls = o.key.endsWith("/manifest.json") ? "manifest" : (/\/(segments|manifests|packs|index)\//.exec(o.key)?.[1] ?? "other");
       stats.storedBytesByClass[cls] = (stats.storedBytesByClass[cls] ?? 0) + o.size;
     }
     cursor = page.truncated ? page.nextCursor : undefined;

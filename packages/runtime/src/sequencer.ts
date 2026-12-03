@@ -3,7 +3,6 @@ import {
   type CommittedEvent,
   type DeclarativeMigration,
   type LocalEngineAdapter,
-  MemoryLocalEngine,
   type MigrationRegistry,
   type RowKey,
   type RowState,
@@ -12,10 +11,11 @@ import {
   type ServerBatch,
   WasmLocalEngine,
   generateId,
+  isRowDeleted,
   toMigrationRegistry,
+  tokenizeText,
 } from "@syncbase/client";
 import {
-  JsonFallbackSegmentCodec,
   type R2BucketLike,
   type SegmentCodec,
   type SegmentMeta,
@@ -87,8 +87,10 @@ import {
 } from "./index-compaction.ts";
 import {
   IndexLevelsCache,
+  type IndexTailRow,
   type IndexUpdate,
   type SyncbaseIndexWasm,
+  type TailSnapshot,
   applyIndexUpdate,
   consolidateIndex,
   putIndexFile,
@@ -191,10 +193,15 @@ export interface WorkspaceSequencerOptions {
   tombstoneRetentionMs?: number | null;
   /** Cap of a segment's `syncGroups` list (default 64); above it the list is omitted. */
   maxSyncGroupsPerSegment?: number;
+  /** Segment codec (default: the WASM codec of `wasm`). Must be a WASM codec: the server writes the search index. */
   segmentCodec?: SegmentCodec;
-  /** Optional pre-loaded `syncbase-wasm` module (used synchronously when provided; auto-loaded otherwise). */
+  /**
+   * The `syncbase-wasm` module. Optional in Bun and Node, where it is loaded
+   * on first use; required where it cannot be (Cloudflare Workers:
+   * `initSyncbaseWasmSync`).
+   */
   wasm?: SyncbaseServerWasmModule;
-  /** Optional explicit storage engine (defaults to Rust `WasmLocalEngine` when WASM is available). */
+  /** Explicit hot engine (default: a Rust `WasmLocalEngine`). */
   engine?: LocalEngineAdapter;
   commands?: CommandDefinition<any>[];
   beforeWrite?: BeforeWriteHook;
@@ -317,11 +324,9 @@ export class WorkspaceSequencer {
   private _compaction: Promise<unknown> | null = null;
   /** Estimated bytes of `_wal` (tracked only when something uses it). */
   private _walBytes = 0;
-  private readonly _explicitCodec: boolean;
-  private readonly _explicitEngine: boolean;
   private readonly _commands: CommandDefinition<any>[];
   private readonly _commandMap = new Map<string, CommandDefinition<any>>();
-  private _codec: SegmentCodec;
+  private _codec!: SegmentCodec;
   private readonly _beforeWrite?: BeforeWriteHook;
   private readonly _fanoutTargets: FanoutTarget[];
   private readonly _flushThreshold: number;
@@ -336,8 +341,7 @@ export class WorkspaceSequencer {
   private readonly _rateLimitPerSec: number;
   private readonly _onMetric?: (event: SyncbaseMetricEvent) => void;
   private readonly _rateBuckets = new Map<string, { tokens: number; lastMs: number }>();
-  private _engine: LocalEngineAdapter;
-  private _engineBackend: "wasm" | "memory";
+  private _engine!: LocalEngineAdapter;
 
   private readonly _blockCache?: SegmentBlockCache;
   private readonly _rowCacheSize: number;
@@ -370,6 +374,12 @@ export class WorkspaceSequencer {
   private _manifest: WorkspaceManifest;
   private _wal: CommittedEvent[] = [];
   private _dirtyKeys = new Set<string>();
+  /** Keys of the consolidation in flight: not dirty any more, not in a segment yet. */
+  private _flushingKeys: ReadonlySet<string> | null = null;
+  /** Set from a consolidation's manifest swap until its rows' bases are updated (see `readTail`). */
+  private _publishing: Promise<void> | null = null;
+  /** Bumped whenever a consolidation finished publishing: flushed document ids changed. */
+  private _tailGeneration = 0;
   private _dedup = new Map<string, number>();
   private _nextSegmentNum = 1;
   /**
@@ -428,12 +438,17 @@ export class WorkspaceSequencer {
       options.maxSyncGroupsPerSegment ?? DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT;
     this._tombstoneRetentionMs =
       options.tombstoneRetentionMs === undefined ? DEFAULT_TOMBSTONE_RETENTION_MS : options.tombstoneRetentionMs;
-    this._explicitCodec = options.segmentCodec !== undefined;
-    this._explicitEngine = options.engine !== undefined || options.wasm !== undefined;
     this._commands = [...(options.commands ?? [])];
-    this._codec =
-      options.segmentCodec ??
-      (options.wasm ? createWasmSegmentCodec(options.wasm) : JsonFallbackSegmentCodec);
+    const codecWasm = (options.segmentCodec as { searchIndex?: unknown } | undefined)?.searchIndex as
+      | SyncbaseServerWasmModule
+      | undefined;
+    const wasm = options.wasm ?? codecWasm;
+    if (options.segmentCodec && !codecWasm) {
+      throw new Error("WorkspaceSequencer: `segmentCodec` must be a WASM codec (createWasmSegmentCodec)");
+    }
+    // Without a module here, `ensureInitialized()` loads the default one.
+    if (options.segmentCodec) this._codec = options.segmentCodec;
+    else if (wasm) this._codec = createWasmSegmentCodec(wasm);
     this._beforeWrite = options.beforeWrite;
     this._fanoutTargets = options.fanoutTargets ?? [];
     this._flushThreshold = options.flushThresholdEvents ?? 200;
@@ -453,21 +468,9 @@ export class WorkspaceSequencer {
     this._walStore = this._sql
       ? new DoSqliteWalStore(this._sql, { partitionId: options.partitionId })
       : undefined;
-    if (options.engine) {
-      this._engine = options.engine;
-      this._engineBackend = options.engine instanceof WasmLocalEngine ? "wasm" : "memory";
-    } else if (options.wasm) {
-      this._engine = new WasmLocalEngine(options.wasm, options.schema);
-      this._engineBackend = "wasm";
-    } else {
-      this._engine = new MemoryLocalEngine(options.schema);
-      this._engineBackend = "memory";
-    }
-
-    for (const cmd of this._commands) {
-      this._commandMap.set(cmd.name, cmd);
-      this._engine.registerCommand(cmd);
-    }
+    for (const cmd of this._commands) this._commandMap.set(cmd.name, cmd);
+    if (options.engine) this.useEngine(options.engine);
+    else if (wasm) this.useEngine(new WasmLocalEngine(wasm, options.schema));
 
     this._manifest = {
       generation: 0,
@@ -529,11 +532,7 @@ export class WorkspaceSequencer {
     };
   }
 
-  /**
-   * The search index exports of the WASM codec, or `undefined` when the
-   * codec cannot build index files (`JsonFallbackSegmentCodec`): such a
-   * sequencer writes segments with document ids but no index.
-   */
+  /** The search index exports of the WASM codec (`undefined` only before initialization). */
   private get searchIndex(): SyncbaseIndexWasm | undefined {
     return (this._codec as { searchIndex?: SyncbaseIndexWasm }).searchIndex;
   }
@@ -641,26 +640,21 @@ export class WorkspaceSequencer {
     return promise;
   }
 
-  /** Active storage engine backing this sequencer (`"wasm"` by default when available). */
-  get engineBackend(): "wasm" | "memory" {
-    return this._engineBackend;
+  /** Active hot engine backing this sequencer. */
+  get engineBackend(): "wasm" | "custom" {
+    return this._engine instanceof WasmLocalEngine ? "wasm" : "custom";
+  }
+
+  private useEngine(engine: LocalEngineAdapter): void {
+    this._engine = engine;
+    for (const cmd of this._commands) engine.registerCommand(cmd);
   }
 
   private async restoreFromStorage(): Promise<void> {
-    if (!this._explicitEngine || !this._explicitCodec) {
+    if (!this._engine || !this._codec) {
       const wasm = await loadDefaultWasmModule();
-      if (wasm) {
-        if (!this._explicitEngine) {
-          this._engine = new WasmLocalEngine(wasm, this.schema);
-          this._engineBackend = "wasm";
-          for (const cmd of this._commands) {
-            this._engine.registerCommand(cmd);
-          }
-        }
-        if (!this._explicitCodec) {
-          this._codec = createWasmSegmentCodec(wasm);
-        }
-      }
+      if (!this._engine) this.useEngine(new WasmLocalEngine(wasm, this.schema));
+      this._codec ??= createWasmSegmentCodec(wasm);
     }
 
     this._rowSource = new RowSource({
@@ -1671,6 +1665,15 @@ export class WorkspaceSequencer {
     const prevFlushedSeq = this._manifest.flushedSeq;
     const snapshotKeys = new Set(this._dirtyKeys);
     this._dirtyKeys.clear();
+    this._flushingKeys = snapshotKeys;
+    let settlePublishing: (() => void) | null = null;
+    const endPublishing = (published: boolean) => {
+      this._flushingKeys = null;
+      if (published) this._tailGeneration++;
+      this._publishing = null;
+      settlePublishing?.();
+      settlePublishing = null;
+    };
     // The deltas this consolidation covers, kept forever in a pack.
     const packEvents = this._deltaPacks ? this._wal.filter((e) => e.seq <= flushUpToSeq) : null;
     // Client event ids this flush covers, written as `__sb_dedup` rows so they
@@ -1780,6 +1783,11 @@ export class WorkspaceSequencer {
       // Uploaded before the swap, named only by it: a failed or fenced swap
       // leaves an orphan for the sweeper.
       if (indexFile) await putIndexFile(this._objectStore!, this.r2Prefix(), indexFile.id, indexFile.bytes);
+      // From here until the row bases below are updated, readers of the
+      // tail wait: the manifest may already name the new document ids.
+      this._publishing = new Promise<void>((resolve) => {
+        settlePublishing = resolve;
+      });
       await this.withManifestLock(() =>
         this.swapRoot((current) =>
           // Already there: the swap landed but its response was lost.
@@ -1808,9 +1816,48 @@ export class WorkspaceSequencer {
       // Restore dirty keys on a failed upload or swap so the next flush retries
       // them. An uploaded segment stays behind for the orphan sweeper.
       for (const k of snapshotKeys) this._dirtyKeys.add(k);
+      endPublishing(false);
       throw err;
     }
 
+    try {
+      await this.afterConsolidationSwap(flushUpToSeq, dedupSnapshot, flushedDocIds, rows);
+    } finally {
+      endPublishing(true);
+    }
+    this.evictColdRows();
+
+    this._onMetric?.({
+      type: "flush_l0",
+      workspaceId: this.workspaceId,
+      partitionId: this.partitionId,
+      durationMs: Date.now() - startMs,
+      count: userRowCount,
+      bytes: bytes.byteLength,
+    });
+
+    // If new writes crossed the threshold while we were uploading, chain another flush in background mode.
+    if (this._flushMode === "background" && this.shouldFlush()) {
+      const followUp = Promise.resolve().then(() => this.flushL0ToR2()).catch(() => null);
+      this._waitUntil?.(followUp);
+    }
+
+    const compaction = this.maybeAutoCompact();
+    if (compaction) {
+      if (this._flushMode === "inline") await compaction;
+      else this._waitUntil?.(compaction);
+    }
+
+    return meta;
+  }
+
+  /** Bookkeeping after a consolidation's manifest swap: counters, WAL trim, row bases. */
+  private async afterConsolidationSwap(
+    flushUpToSeq: number,
+    dedupSnapshot: Array<[string, number]>,
+    flushedDocIds: Array<number | null> | null,
+    rows: Array<{ key: RowKey; row: RowState }>,
+  ): Promise<void> {
     this._manifest.generation += 1;
     this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, flushUpToSeq);
     if (this._extWal && this._root) {
@@ -1865,30 +1912,6 @@ export class WorkspaceSequencer {
         this._rowSource.recordFlushed(written, (k) => this._dirtyKeys.has(k));
       }
     }
-    this.evictColdRows();
-
-    this._onMetric?.({
-      type: "flush_l0",
-      workspaceId: this.workspaceId,
-      partitionId: this.partitionId,
-      durationMs: Date.now() - startMs,
-      count: userRowCount,
-      bytes: bytes.byteLength,
-    });
-
-    // If new writes crossed the threshold while we were uploading, chain another flush in background mode.
-    if (this._flushMode === "background" && this.shouldFlush()) {
-      const followUp = Promise.resolve().then(() => this.flushL0ToR2()).catch(() => null);
-      this._waitUntil?.(followUp);
-    }
-
-    const compaction = this.maybeAutoCompact();
-    if (compaction) {
-      if (this._flushMode === "inline") await compaction;
-      else this._waitUntil?.(compaction);
-    }
-
-    return meta;
   }
 
   /**
@@ -2082,6 +2105,59 @@ export class WorkspaceSequencer {
       }
     }
     return out;
+  }
+
+  /**
+   * The tail of `model` for the edge reader (RFC 0003 section 9.4): every
+   * row not in a segment yet (dirty, or in the consolidation in flight),
+   * tombstones included, in full, with the document id and full-text
+   * lengths of the flushed version it supersedes, and the `flushedSeq` of
+   * the manifest those ids belong to. A reader holding a manifest with
+   * another `flushedSeq` reloads whichever is older. Rows are not filtered
+   * by sync group: the executor authorizes them. Keyed by partition id
+   * (`""` without partitions).
+   */
+  async readTail(model: string, _partitionIds?: readonly string[]): Promise<Record<string, TailSnapshot>> {
+    await this.ensureInitialized();
+    const fullText = (this.schema.models[model]?.fields ?? []).filter((f) => f.fullText).map((f) => f.name);
+    for (let attempt = 0; ; attempt++) {
+      while (this._publishing) await this._publishing;
+      const generation = this._tailGeneration;
+      const flushedSeq = this._manifest.flushedSeq;
+      const headSeq = this._manifest.headSeq;
+      const keys: RowKey[] = [];
+      const rows: Array<{ key: RowKey; row: RowState }> = [];
+      const collect = (compound: string) => {
+        const [m, id] = compound.split("\x1f") as [string, string];
+        if (m !== model) return;
+        const row = this._engine.getRawConfirmed ? this._engine.getRawConfirmed(m, id) : this._engine.get(m, id);
+        if (!row) return;
+        keys.push({ model: m, id });
+        rows.push({ key: { model: m, id }, row });
+      };
+      for (const k of this._dirtyKeys) collect(k);
+      for (const k of this._flushingKeys ?? []) if (!this._dirtyKeys.has(k)) collect(k);
+      const bases = this._rowSource && keys.length > 0 ? await this._rowSource.flushedBases(keys) : null;
+      if (this._publishing || this._tailGeneration !== generation) {
+        if (attempt >= 8) throw new Error("readTail: consolidations kept landing; retry");
+        continue;
+      }
+      const tail: IndexTailRow[] = rows.map(({ key, row }) => {
+        const base = bases?.get(`${key.model}\x1f${key.id}`) ?? null;
+        const flushedLens: Record<string, number> = {};
+        if (base && !isRowDeleted(base.row)) {
+          for (const f of fullText) {
+            const e = base.row.fields[f];
+            if (e?.kind === "scalar" && typeof e.value === "string") {
+              const n = tokenizeText(e.value).length;
+              if (n > 0) flushedLens[f] = n;
+            }
+          }
+        }
+        return { key, row, flushedDocId: base?.docId ?? null, flushedLens };
+      });
+      return { [this.partitionId ?? ""]: { rows: tail, flushedSeq, headSeq } };
+    }
   }
 
   /** Look up one authoritative row, loading it from segments first when it is cold. */

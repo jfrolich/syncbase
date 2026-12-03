@@ -14,6 +14,7 @@ export {
   compareWireValues,
   orderFirstIsCheaper,
   orderFirstStopAt,
+  tokenizeText,
   validateQuerySpec,
 } from "./query-engine.ts";
 export * from "./wire.ts";

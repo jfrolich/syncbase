@@ -4,17 +4,23 @@ import {
   type ServerBatch,
   type DeclarativeMigration,
   type ExplainReport,
+  type FilterExpr,
   type MigrationRegistry,
+  type QueryCursor,
   type QueryResult,
   type QuerySpec,
   type RowKey,
   type RowState,
   type SchemaDescriptor,
   type SchemaMigration,
+  type WireAggregateResult,
+  type WireQueryResult,
+  fromWireAggregateResult,
+  fromWireExplainReport,
+  fromWireQueryResult,
   isRowDeleted,
   mergeRowStates,
   toMigrationRegistry,
-  tokenizeFullText,
 } from "@syncbase/client";
 import {
   type R2BucketLike,
@@ -22,6 +28,7 @@ import {
   type SegmentMeta,
   type WorkspaceManifest,
 } from "./bindings.ts";
+import { EdgeIndexCaches, runEdgeQuery } from "./edge-query.ts";
 import {
   type LevelsManifestCache,
   type ManifestV2,
@@ -38,28 +45,92 @@ import {
 } from "./object-store.ts";
 import { DeltaFold, catchUpFromPacks, visibleSegmentBytes } from "./pack.ts";
 import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import type { RangeReadStats, SyncbaseIndexWasm, TailSnapshot } from "./search-index.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
-import {
-  aggregateSegmentsDeclarative,
-  explainSegmentsDeclarative,
-  isRangeReadableCodec,
-  querySegmentsDeclarative,
-  resolveDefaultSegmentCodec,
-} from "./wasm-codec.ts";
+import { DeclarativeQueryError, isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
+
+/**
+ * Where the edge reader gets the owner's unflushed rows: `readTail(model)` of
+ * the sequencer (keyed by partition id). `fresh`: the previous snapshot was
+ * older than the manifest; a memoizing source must not return it again.
+ */
+export type TailSource = (
+  model: string,
+  partitionIds: string[],
+  fresh?: boolean,
+) => Promise<Record<string, TailSnapshot>> | Record<string, TailSnapshot>;
 
 /** Inputs shared by the `EdgeSegmentReader.readDeclarative*` methods. */
 export interface DeclarativeReadOptions {
   workspaceId: string;
   schema: SchemaDescriptor;
   spec: QuerySpec;
-  /** Caller's authorized sync groups, always enforced by the Rust engine. */
+  /** Caller's authorized sync groups, always enforced by the Rust executor. */
   syncGroups: string[];
-  /** Unflushed DO rows (tombstones, metadata-only shadows, and partial rows included). */
-  hotRows?: Array<{ key: RowKey; row: RowState }>;
-  /** Override the reader's migration registry for outdated segments. */
-  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
-  /** Override the reader's target schema version for outdated segments. */
-  targetSchemaVersion?: number;
+  /** The owner's unflushed rows (`WorkspaceSequencer.readTail`); none: the answer is as of the manifest. */
+  tail?: TailSource;
+  /** Bytes and requests read, for tests and benchmarks. */
+  stats?: RangeReadStats;
+}
+
+/** Inputs of `readPartial`: the rows of one key of one index, paged by cursor. */
+export interface PartialReadOptions {
+  workspaceId: string;
+  model: string;
+  /** A field, a declared index, or `"id"`. */
+  indexName: string;
+  keyValue: string;
+  syncGroups: string[];
+  tail?: TailSource;
+  /** Server schema: types the index value and runs the query. */
+  schema: SchemaDescriptor;
+  /** Page size (default: every row). */
+  limit?: number;
+  /** `nextCursor` of the previous page. */
+  cursor?: QueryCursor;
+  stats?: RangeReadStats;
+}
+
+export interface PartialReadResult {
+  rows: Array<{ key: RowKey; row: RowState }>;
+  firstSeq: number;
+  schemaVersion: number;
+  /** Present when more rows follow. */
+  nextCursor?: QueryCursor;
+}
+
+/**
+ * The `QuerySpec` of a partial load: `indexName = keyValue` as an `eq`
+ * (an `and` of `eq`s for a compound index, `\x1f`-joined values typed by
+ * field), ordered by `_id`.
+ */
+export function partialQuerySpec(
+  schema: SchemaDescriptor,
+  model: string,
+  indexName: string,
+  keyValue: string,
+): QuerySpec {
+  const m = schema.models[model];
+  const typed = (field: string, raw: string): string | number | boolean => {
+    const t = m?.fields.find((f) => f.name === field)?.fieldType;
+    if (t === "number") {
+      const n = Number(raw);
+      return raw.trim() !== "" && Number.isFinite(n) ? n : raw;
+    }
+    if (t === "boolean") return raw === "1" || raw === "true";
+    return raw;
+  };
+  let filter: FilterExpr;
+  if (indexName === "id" || indexName === "_id") {
+    filter = { type: "eq", field: "_id", value: keyValue };
+  } else {
+    const compound = m?.indexes.find((i) => i.name === indexName && i.fields.length > 0);
+    const fields = compound ? compound.fields : [indexName];
+    const parts = fields.length > 1 ? keyValue.split("\x1f") : [keyValue];
+    const clauses: FilterExpr[] = fields.map((f, i) => ({ type: "eq", field: f, value: typed(f, parts[i] ?? "") }));
+    filter = clauses.length === 1 ? clauses[0]! : { type: "and", clauses };
+  }
+  return { model, filter, sort: [{ field: "_id", direction: "asc" }] };
 }
 
 /**
@@ -281,77 +352,6 @@ export function headSeqWithHotRows(
   return max;
 }
 
-/**
- * Gather the segment blobs of one manifest (a workspace or one partition) that
- * a declarative query needs, oldest first:
- * - an oldest-first run of segments whose `syncGroups` are all outside the
- *   caller's groups is skipped (once a segment is included, every newer one
- *   is too, since it may tombstone or move a row the caller can see; flushes
- *   write full row states, so a newer segment supersedes the skipped copy);
- * - outdated segments (`schemaVersion < target`) are decoded, migrated, and
- *   rebuilt at the target version so the engine indexes the new schema.
- */
-export async function loadDeclarativeSegmentBlobs(params: {
-  r2: R2BucketLike;
-  manifest: WorkspaceManifest | null;
-  segmentKey: (segmentId: string) => string;
-  schema: SchemaDescriptor;
-  syncGroups: readonly string[];
-  targetSchemaVersion: number;
-  migrations: MigrationRegistry;
-  getCodec: () => Promise<SegmentCodec>;
-}): Promise<Uint8Array[]> {
-  const { manifest, migrations: registry } = params;
-  if (!manifest || manifest.segments.length === 0) return [];
-  const target = Math.max(1, params.targetSchemaVersion);
-  const allowed = new Set(params.syncGroups);
-  const ordered = [...manifest.segments].sort(
-    (a, b) => a.minSeq - b.minSeq || a.maxSeq - b.maxSeq,
-  );
-
-  const selected: SegmentMeta[] = [];
-  for (const seg of ordered) {
-    if (isDedupOnlySegment(seg)) continue;
-    const segVer = seg.schemaVersion ?? 1;
-    const mayRecomputeGroups =
-      segVer < target &&
-      registry.canMigrate(segVer, target) &&
-      registry.needsReindex(segVer, target);
-    if (
-      selected.length === 0 &&
-      !mayRecomputeGroups &&
-      seg.syncGroups.length > 0 &&
-      !seg.syncGroups.some((g) => allowed.has(g))
-    ) {
-      continue;
-    }
-    selected.push(seg);
-  }
-
-  const codec = selected.some((s) => (s.schemaVersion ?? 1) < target)
-    ? await params.getCodec()
-    : null;
-  const blobs = await Promise.all(
-    selected.map(async (seg) => {
-      const obj = await params.r2.get(params.segmentKey(seg.id));
-      if (!obj) return null;
-      const bytes = new Uint8Array(await obj.arrayBuffer());
-      const segVer = seg.schemaVersion ?? 1;
-      if (codec && segVer < target && registry.canMigrate(segVer, target)) {
-        const migrated = registry
-          .migrateRows(codec.readRows(bytes), segVer, target)
-          .sort(
-            (a, b) =>
-              a.key.model.localeCompare(b.key.model) || a.key.id.localeCompare(b.key.id),
-          );
-        return codec.buildSegment(params.schema, migrated, `${seg.id}-v${target}`, seg.level, target);
-      }
-      return bytes;
-    }),
-  );
-  return blobs.filter((b): b is Uint8Array => b !== null);
-}
-
 export interface EdgeSegmentReaderOptions {
   /** Authoritative server schema version; older R2 segments are migrated on read. */
   schemaVersion?: number;
@@ -368,6 +368,11 @@ export interface EdgeSegmentReaderOptions {
   objectStore?: ObjectStoreLike;
   /** Cache for immutable pack footers and blocks. */
   blockCache?: SegmentBlockCache;
+  /**
+   * Caches of immutable index and segment footers, index levels objects and
+   * byte ranges for queries; share one per isolate (default: one per reader).
+   */
+  indexCaches?: EdgeIndexCaches;
 }
 
 /** Options of `EdgeSegmentReader.readDeltaFromPacks`. */
@@ -479,6 +484,7 @@ export class EdgeSegmentReader {
   private readonly _levelsCache: LevelsManifestCache;
   private readonly _packStore: ObjectStoreLike | null;
   private readonly _blockCache?: SegmentBlockCache;
+  private readonly _indexCaches: EdgeIndexCaches;
   /** Reads that reloaded `manifest.json` because a listed segment object was gone. */
   public manifestReloads = 0;
 
@@ -498,6 +504,7 @@ export class EdgeSegmentReader {
       options?.objectStore ??
       (typeof (r2 as { list?: unknown }).list === "function" ? wrapR2Bucket(r2) : null);
     this._blockCache = options?.blockCache;
+    this._indexCaches = options?.indexCaches ?? new EdgeIndexCaches({ levels: this._levelsCache });
   }
 
   /** Object key prefix of a workspace. */
@@ -587,83 +594,79 @@ export class EdgeSegmentReader {
     return (await this.readManifestResolved(workspaceId))?.view ?? null;
   }
 
-  /** Segment blobs for a declarative query (see `loadDeclarativeSegmentBlobs`). */
-  private async loadDeclarativeSegments(
-    opts: DeclarativeReadOptions,
-  ): Promise<{ blobs: Uint8Array[]; headSeq: number }> {
-    const target = Math.max(1, opts.targetSchemaVersion ?? this._schemaVersion);
-    const registry =
-      opts.migrations !== undefined ? toMigrationRegistry(opts.migrations) : this._migrations;
-    return this.withManifest(opts.workspaceId, async (manifest, r2) => {
-      const blobs = await loadDeclarativeSegmentBlobs({
-        r2,
-        manifest,
-        segmentKey: (id) => this.segmentKey(opts.workspaceId, id),
-        schema: opts.schema,
-        syncGroups: opts.syncGroups,
-        targetSchemaVersion: target,
-        migrations: registry,
-        getCodec: () => this.getCodec(),
-      });
-      return { blobs, headSeq: manifest?.headSeq ?? 0 };
+  /** The search index exports of the bundle (the WASM codec's). */
+  private async indexWasm(): Promise<SyncbaseIndexWasm> {
+    const codec = await this.getCodec();
+    const wasm = (codec as { searchIndex?: SyncbaseIndexWasm }).searchIndex;
+    if (!wasm) throw new Error("EdgeSegmentReader: queries need the WASM segment codec (search index)");
+    return wasm;
+  }
+
+  private async run(
+    opts: Pick<DeclarativeReadOptions, "workspaceId" | "schema" | "spec" | "syncGroups" | "tail" | "stats">,
+    kind: "query" | "aggregate" | "count",
+    explain?: "dry" | "analyze",
+  ) {
+    const tail = opts.tail;
+    const out = await runEdgeQuery({
+      wasm: await this.indexWasm(),
+      r2: this._r2,
+      schema: opts.schema,
+      schemaVersion: this._schemaVersion,
+      kind,
+      spec: opts.spec,
+      syncGroups: opts.syncGroups,
+      partitions: [{ id: "", prefix: this.prefix(opts.workspaceId) }],
+      readTail: async (ids, fresh) => (tail ? await tail(opts.spec.model, ids, fresh) : {}),
+      caches: this._indexCaches,
+      ...(explain ? { explain } : {}),
+      ...(opts.stats ? { stats: opts.stats } : {}),
     });
+    this.manifestReloads += out.restarts;
+    return out;
   }
 
-  private static headSeqWith(
-    headSeq: number,
-    hotRows: ReadonlyArray<{ row: RowState }>,
-  ): number {
-    return headSeqWithHotRows(headSeq, hotRows);
+  /** Declarative `QuerySpec` over range reads of the index and segments plus the tail. */
+  async readDeclarativeQuery(opts: DeclarativeReadOptions): Promise<QueryResult & { headSeq: number }> {
+    const out = await this.run(opts, "query");
+    return { ...fromWireQueryResult(JSON.parse(out.json!) as WireQueryResult), headSeq: out.headSeq };
   }
 
-  /** Declarative `QuerySpec` over R2 segments + hot rows, sync groups enforced in Rust. */
-  async readDeclarativeQuery(
-    opts: DeclarativeReadOptions,
-  ): Promise<QueryResult & { headSeq: number }> {
-    const hotRows = opts.hotRows ?? [];
-    const { blobs, headSeq } = await this.loadDeclarativeSegments(opts);
-    const result = await querySegmentsDeclarative(
-      opts.schema,
-      blobs,
-      hotRows,
-      opts.spec,
-      opts.syncGroups,
-    );
-    return { ...result, headSeq: EdgeSegmentReader.headSeqWith(headSeq, hotRows) };
+  /** Grouped aggregate over range reads plus the tail. */
+  async readDeclarativeAggregate(opts: DeclarativeReadOptions): Promise<AggregateResult & { headSeq: number }> {
+    if (!opts.spec.aggregate) {
+      throw new DeclarativeQueryError("invalid query: aggregate requires spec.aggregate", true);
+    }
+    const out = await this.run(opts, "aggregate");
+    return { ...fromWireAggregateResult(JSON.parse(out.json!) as WireAggregateResult), headSeq: out.headSeq };
   }
 
-  /** Grouped aggregate over R2 segments + hot rows, sync groups enforced in Rust. */
-  async readDeclarativeAggregate(
-    opts: DeclarativeReadOptions,
-  ): Promise<AggregateResult & { headSeq: number }> {
-    const hotRows = opts.hotRows ?? [];
-    const { blobs, headSeq } = await this.loadDeclarativeSegments(opts);
-    const result = await aggregateSegmentsDeclarative(
-      opts.schema,
-      blobs,
-      hotRows,
-      opts.spec,
-      opts.syncGroups,
-    );
-    return { ...result, headSeq: EdgeSegmentReader.headSeqWith(headSeq, hotRows) };
-  }
-
-  /** `EXPLAIN` / `EXPLAIN ANALYZE` over R2 segments + hot rows, sync groups enforced in Rust. */
+  /** `EXPLAIN` (dry) or `EXPLAIN ANALYZE` (runs it; real I/O counters). */
   async readDeclarativeExplain(
     opts: DeclarativeReadOptions & { analyze?: boolean },
   ): Promise<ExplainReport & { headSeq: number }> {
-    const hotRows = opts.hotRows ?? [];
-    const { blobs, headSeq } = await this.loadDeclarativeSegments(opts);
-    const report = await explainSegmentsDeclarative(
-      opts.schema,
-      blobs,
-      hotRows,
-      opts.spec,
-      opts.syncGroups,
-      opts.analyze ?? false,
-    );
-    return { ...report, headSeq: EdgeSegmentReader.headSeqWith(headSeq, hotRows) };
+    const out = await this.run(opts, opts.spec.aggregate ? "aggregate" : "query", opts.analyze ? "analyze" : "dry");
+    return { ...fromWireExplainReport(out.explain as unknown as ExplainReport), headSeq: out.headSeq };
   }
+
+  /** Rows of one index key (`/sync/partial`), through the index, paged by cursor. */
+  async readPartial(params: PartialReadOptions): Promise<PartialReadResult> {
+    const spec: QuerySpec = {
+      ...partialQuerySpec(params.schema, params.model, params.indexName, params.keyValue),
+      ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      ...(params.cursor ? { after: params.cursor } : {}),
+    };
+    const result = await this.readDeclarativeQuery({
+      workspaceId: params.workspaceId,
+      schema: params.schema,
+      spec,
+      syncGroups: params.syncGroups,
+      ...(params.tail ? { tail: params.tail } : {}),
+      ...(params.stats ? { stats: params.stats } : {}),
+    });
+    return partialResult(params.model, result, this._schemaVersion);
+  }
+
 
   /** Serve a filtered bootstrap snapshot directly from R2 segments. */
   async readBootstrap(
@@ -747,326 +750,18 @@ export class EdgeSegmentReader {
     );
     return { rows, headSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }
-
-  /** Serve an indexed partial slice (`model`, `indexName`, `keyValue`) from R2 segments. */
-  async readPartial(params: {
-    workspaceId: string;
-    model: string;
-    indexName: string;
-    keyValue: string;
-    syncGroups: string[];
-    hotRows?: Array<{ key: RowKey; row: RowState }>;
-  }): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; firstSeq: number; schemaVersion: number }> {
-    return this.withManifest(params.workspaceId, (manifest, r2) =>
-      this.readPartialWith(manifest, r2, params),
-    );
-  }
-
-  private async readPartialWith(
-    manifest: WorkspaceManifest | null,
-    r2: R2BucketLike,
-    params: Parameters<EdgeSegmentReader["readPartial"]>[0],
-  ): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; firstSeq: number; schemaVersion: number }> {
-    const codec = await this.getCodec();
-    const allowed = new Set(params.syncGroups);
-    const merged = new Map<string, { key: RowKey; row: RowState }>();
-
-    if (manifest) {
-      const ordered = [...manifest.segments].sort(
-        (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
-      );
-      for (const seg of ordered) {
-        if (isDedupOnlySegment(seg)) continue;
-        const r2Key = this.segmentKey(params.workspaceId, seg.id);
-        const segVer = seg.schemaVersion ?? 1;
-        const needsMigration =
-          segVer < this._schemaVersion && this._migrations.canMigrate(segVer, this._schemaVersion);
-
-        let items: Array<{ key: RowKey; row: RowState }>;
-        if (needsMigration) {
-          // Outdated segment may have pre-migration field/model names or missing new posting lists:
-          // migrate rows on the fly and evaluate the index predicate directly until compacted.
-          const obj = await r2.get(r2Key);
-          if (!obj) continue;
-          const bytes = new Uint8Array(await obj.arrayBuffer());
-          const migrated = this._migrations.migrateRows(
-            codec.readRows(bytes),
-            segVer,
-            this._schemaVersion,
-          );
-          items = migrated.filter((item) =>
-            matchesPartialPredicate(item, params.model, params.indexName, params.keyValue),
-          );
-        } else if (isRangeReadableCodec(codec)) {
-          items = await codec.queryIndexRange(
-            r2,
-            r2Key,
-            params.model,
-            params.indexName,
-            params.keyValue,
-          );
-        } else {
-          const obj = await r2.get(r2Key);
-          if (!obj) continue;
-          const bytes = new Uint8Array(await obj.arrayBuffer());
-          items = codec.queryIndex(
-            bytes,
-            params.model,
-            params.indexName,
-            params.keyValue,
-          );
-        }
-        for (const item of items) {
-          const k = `${item.key.model}\x1f${item.key.id}`;
-          const prev = merged.get(k);
-          const itemAllowed =
-            item.row.syncGroups.length === 0 ||
-            item.row.syncGroups.some((g) => allowed.has(g));
-          if (!prev && !itemAllowed) continue;
-          merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
-        }
-      }
-    }
-
-    for (const item of params.hotRows ?? []) {
-      if (!matchesPartialPredicate(item, params.model, params.indexName, params.keyValue)) continue;
-      const k = `${item.key.model}\x1f${item.key.id}`;
-      const prev = merged.get(k);
-      const itemAllowed =
-        item.row.syncGroups.length === 0 ||
-        item.row.syncGroups.some((g) => allowed.has(g));
-      if (!prev && !itemAllowed) continue;
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
-    }
-
-    const rows = Array.from(merged.values()).filter(
-      (r) =>
-        !isRowDeleted(r.row) &&
-        !isSystemModel(r.key.model) &&
-        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
-    );
-    return { rows, firstSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
-  }
-
-  /**
-   * Serve a paginated server-side range, composite-prefix, or full-text query
-   * directly off R2 `SBSEG001` posting indexes + hot rows.
-   */
-  async readQuery(params: {
-    workspaceId: string;
-    model: string;
-    schema?: SchemaDescriptor;
-    syncGroups: string[];
-    hotRows?: Array<{ key: RowKey; row: RowState }>;
-    /** Range / composite-prefix index query options. */
-    indexName?: string;
-    minKey?: string;
-    maxKey?: string;
-    prefix?: string;
-    inclusiveMin?: boolean;
-    inclusiveMax?: boolean;
-    descending?: boolean;
-    /** Full-text search query options (`fullText: true` field). */
-    fullTextField?: string;
-    searchQuery?: string;
-    /** Opaque pagination cursor (last returned `sortKey\x1fid`). */
-    cursor?: string;
-    limit?: number;
-  }): Promise<{
-    rows: Array<{ key: RowKey; row: RowState }>;
-    nextCursor: string | null;
-    hasMore: boolean;
-    headSeq: number;
-    schemaVersion: number;
-  }> {
-    return this.withManifest(params.workspaceId, (manifest, r2) =>
-      this.readQueryWith(manifest, r2, params),
-    );
-  }
-
-  private async readQueryWith(
-    manifest: WorkspaceManifest | null,
-    r2: R2BucketLike,
-    params: Parameters<EdgeSegmentReader["readQuery"]>[0],
-  ): Promise<Awaited<ReturnType<EdgeSegmentReader["readQuery"]>>> {
-    const codec = await this.getCodec();
-    const allowed = new Set(params.syncGroups);
-    const merged = new Map<string, { key: RowKey; row: RowState }>();
-
-    const effectiveMin =
-      params.prefix !== undefined ? params.prefix : params.minKey;
-    const effectiveMax =
-      params.prefix !== undefined ? `${params.prefix}\u{10ffff}` : params.maxKey;
-    const incMin = params.inclusiveMin ?? true;
-    const incMax = params.inclusiveMax ?? true;
-
-    const addItem = (item: { key: RowKey; row: RowState }) => {
-      if (item.key.model !== params.model) return;
-      const k = `${item.key.model}\x1f${item.key.id}`;
-      const prev = merged.get(k);
-      const itemAllowed =
-        item.row.syncGroups.length === 0 ||
-        item.row.syncGroups.some((g) => allowed.has(g));
-      if (!prev && !itemAllowed) return;
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
-    };
-
-    if (manifest) {
-      const ordered = [...manifest.segments].sort(
-        (a, b) => b.level - a.level || a.maxSeq - b.maxSeq,
-      );
-      for (const seg of ordered) {
-        if (isDedupOnlySegment(seg)) continue;
-        const r2Key = this.segmentKey(params.workspaceId, seg.id);
-        const segVer = seg.schemaVersion ?? 1;
-        const needsMigration =
-          segVer < this._schemaVersion && this._migrations.canMigrate(segVer, this._schemaVersion);
-
-        let items: Array<{ key: RowKey; row: RowState }>;
-        if (!needsMigration && params.fullTextField && params.searchQuery && isRangeReadableCodec(codec) && codec.queryFullTextRange) {
-          items = await codec.queryFullTextRange(
-            r2,
-            r2Key,
-            params.model,
-            params.fullTextField,
-            params.searchQuery,
-          );
-        } else if (!needsMigration && params.indexName && isRangeReadableCodec(codec) && codec.queryIndexBoundsRange) {
-          const hits = await codec.queryIndexBoundsRange(
-            r2,
-            r2Key,
-            params.model,
-            params.indexName,
-            {
-              minKey: effectiveMin,
-              maxKey: effectiveMax,
-              inclusiveMin: incMin,
-              inclusiveMax: incMax,
-              descending: params.descending,
-            },
-          );
-          items = hits.map(({ key, row }) => ({ key, row }));
-        } else {
-          const obj = await r2.get(r2Key);
-          if (!obj) continue;
-          const bytes = new Uint8Array(await obj.arrayBuffer());
-          items = codec.readRows(bytes);
-          if (needsMigration) {
-            items = this._migrations.migrateRows(items, segVer, this._schemaVersion);
-          }
-        }
-        for (const item of items) addItem(item);
-      }
-    }
-
-    for (const item of params.hotRows ?? []) {
-      addItem(item);
-    }
-
-    // Re-verify live merged rows against exact query predicate so updated/deleted
-    // hot rows never leak stale lower-segment matches.
-    const live = Array.from(merged.values()).filter(
-      (r) =>
-        !isRowDeleted(r.row) &&
-        !isSystemModel(r.key.model) &&
-        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
-    );
-
-    const ftTokens =
-      params.fullTextField && params.searchQuery
-        ? tokenizeFullText(params.searchQuery)
-        : null;
-
-    const scored: Array<{ sortKey: string; key: RowKey; row: RowState }> = [];
-    for (const item of live) {
-      if (ftTokens !== null) {
-        if (ftTokens.length === 0) continue;
-        const fEntry = item.row.fields[params.fullTextField!];
-        if (!fEntry || fEntry.kind !== "scalar" || typeof fEntry.value !== "string") continue;
-        const rowToks = new Set(tokenizeFullText(fEntry.value));
-        if (!ftTokens.every((t) => rowToks.has(t))) continue;
-      }
-
-      let sortKey = item.key.id;
-      if (params.indexName) {
-        const idxVal = extractIndexKeyFromRow(item.row, params.model, params.indexName, params.schema);
-        if (idxVal === undefined) continue;
-        if (effectiveMin !== undefined && (incMin ? idxVal < effectiveMin : idxVal <= effectiveMin)) {
-          continue;
-        }
-        if (effectiveMax !== undefined && (incMax ? idxVal > effectiveMax : idxVal >= effectiveMax)) {
-          continue;
-        }
-        sortKey = `${idxVal}\x1f${item.key.id}`;
-      }
-      scored.push({ sortKey, key: item.key, row: item.row });
-    }
-
-    const dir = params.descending ? -1 : 1;
-    scored.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0) * dir);
-
-    const afterCursor = params.cursor
-      ? scored.filter((item) =>
-          params.descending ? item.sortKey < params.cursor! : item.sortKey > params.cursor!,
-        )
-      : scored;
-
-    const limit = params.limit !== undefined && params.limit > 0 ? params.limit : afterCursor.length;
-    const hasMore = afterCursor.length > limit;
-    const page = afterCursor.slice(0, limit);
-    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1]!.sortKey : null;
-
-    return {
-      rows: page.map(({ key, row }) => ({ key, row })),
-      nextCursor,
-      hasMore,
-      headSeq: manifest?.headSeq ?? 0,
-      schemaVersion: this._schemaVersion,
-    };
-  }
 }
 
-function extractIndexKeyFromRow(
-  row: RowState,
-  modelName: string,
-  indexName: string,
-  schema?: SchemaDescriptor,
-): string | undefined {
-  const composite = schema?.models[modelName]?.indexes.find((i) => i.name === indexName);
-  if (composite && composite.fields.length > 0) {
-    const parts: string[] = [];
-    for (const fname of composite.fields) {
-      const entry = row.fields[fname];
-      if (!entry || entry.kind !== "scalar" || entry.value === null || entry.value === undefined) {
-        return undefined;
-      }
-      parts.push(typeof entry.value === "boolean" ? (entry.value ? "1" : "0") : String(entry.value));
-    }
-    return parts.join("\x1f");
-  }
-  const entry = row.fields[indexName];
-  if (!entry || entry.kind !== "scalar" || entry.value === null || entry.value === undefined) {
-    return undefined;
-  }
-  return typeof entry.value === "boolean" ? (entry.value ? "1" : "0") : String(entry.value);
-}
-
-function matchesPartialPredicate(
-  item: { key: RowKey; row: RowState },
+/** A partial load's rows (full rows; hits carry them) and cursor. */
+export function partialResult(
   model: string,
-  indexName: string,
-  keyValue: string,
-): boolean {
-  if (item.key.model !== model) return false;
-  if (indexName === "id") return item.key.id === keyValue;
-  const entry = item.row.fields[indexName];
-  if (!entry || entry.kind !== "scalar" || entry.value === null || entry.value === undefined) {
-    return false;
-  }
-  if (typeof entry.value === "boolean") {
-    return (entry.value ? "1" : "0") === keyValue || String(entry.value) === keyValue;
-  }
-  return String(entry.value) === keyValue;
+  result: QueryResult & { headSeq: number },
+  schemaVersion: number,
+): PartialReadResult {
+  return {
+    rows: result.hits.map((h) => ({ key: { model, id: h.id }, row: h.row! })),
+    firstSeq: result.headSeq,
+    schemaVersion,
+    ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
+  };
 }
-
-

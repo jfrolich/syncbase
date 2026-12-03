@@ -25,6 +25,7 @@ import {
   type CommitBatchEntry,
   type HibernatableWebSocket,
   type RowEviction,
+  type TailSnapshot,
   WorkspaceFanout,
   WorkspaceSequencer,
   createWasmSegmentCodec,
@@ -294,6 +295,9 @@ export class RoomSequencerDO {
     if (url.pathname === "/hot") {
       return wireResponse(sequencer.readHotRows(groupsParam(url), url.searchParams.get("model") ?? undefined));
     }
+    if (url.pathname === "/tail") {
+      return wireResponse(await sequencer.readTail(url.searchParams.get("model") ?? ""));
+    }
     if (url.pathname === "/delta") {
       const limit = Number(url.searchParams.get("limit") ?? "0");
       return wireResponse(
@@ -364,6 +368,9 @@ export function sequencerClient(env: Env, identity: string) {
       const qs = new URLSearchParams({ syncGroups: syncGroups.join(",") });
       if (model) qs.set("model", model);
       return readWire<Array<{ key: RowKey; row: RowState }>>(await call(`/hot?${qs}`));
+    },
+    async readTail(model: string): Promise<Record<string, TailSnapshot>> {
+      return readWire<Record<string, TailSnapshot>>(await call(`/tail?${new URLSearchParams({ model })}`));
     },
     async row(model: string, id: string): Promise<RowState | null> {
       const qs = new URLSearchParams({ model, id });

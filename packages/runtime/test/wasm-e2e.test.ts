@@ -147,6 +147,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
       indexName: "teamId",
       keyValue: "t2",
       syncGroups: ["team:t2"],
+      schema,
     });
 
     expect(partial.rows.length).toBe(8);
@@ -190,6 +191,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
       indexName: "teamId",
       keyValue: "t2",
       syncGroups: ["team:t2"],
+      schema,
     });
     const iss2 = after.rows.find((r) => r.key.id === "iss-002");
     expect(iss2?.row.fields.title).toEqual({

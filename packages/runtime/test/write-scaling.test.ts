@@ -453,6 +453,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
         seqReadHotRowsCalls++;
         return seq.readHotRows(groups, model);
       },
+      readTail: (model: string) => seq.readTail(model),
     };
 
     const worker = createSyncbaseWorker({
@@ -973,9 +974,10 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
         syncGroups: ["team:eng", "team:design"],
       }),
       getSequencer: () => ({
-        readHotRows: (groups, model) => {
+        readHotRows: (groups, model) => seq.readHotRows(groups, model),
+        readTail: (model) => {
           hotReadCalls++;
-          return seq.readHotRows(groups, model);
+          return seq.readTail(model);
         },
         readDelta: (afterSeq, groups, opts) => seq.readDelta(afterSeq, groups, opts),
         commitBatch: (req) => seq.commitBatch(req),
@@ -1009,7 +1011,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     expect(body.results[1]!.rows.map((r) => r.key.id)).toEqual(["i2"]);
     // Unauthorized sync group returns empty rows!
     expect(body.results[2]!.rows).toEqual([]);
-    // Hot rows for "Issue" were fetched ONCE across all 3 requests!
+    // The tail of "Issue" was fetched ONCE across all 3 requests!
     expect(hotReadCalls).toBe(1);
   });
 });

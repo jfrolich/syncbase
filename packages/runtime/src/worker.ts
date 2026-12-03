@@ -3,6 +3,7 @@ import {
   type MigrationRegistry,
   type PartitionCursorMap,
   type PendingMutation,
+  type QueryCursor,
   type QuerySpec,
   type RowKey,
   type RowState,
@@ -10,11 +11,14 @@ import {
   type SchemaDescriptor,
   type SchemaMigration,
   type ServerBatch,
+  type WireQueryCursor,
   decodeWire,
   encodeWire,
+  fromWireCursor,
 } from "@syncbase/client";
 import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bindings.ts";
-import { EdgeSegmentReader } from "./compactor.ts";
+import { EdgeSegmentReader, type TailSource } from "./compactor.ts";
+import { EdgeIndexCaches, IndexBuildingError } from "./edge-query.ts";
 import type {
   FanoutDeltaLookupResult,
   FanoutHotRowsLookupResult,
@@ -22,6 +26,7 @@ import type {
 import { type LevelsManifestCache, MemoryLevelsManifestCache } from "./manifest-v2.ts";
 import { type KeyPrefixMode, type ObjectStoreLike, wrapR2Bucket } from "./object-store.ts";
 import { PartitionedEdgeSegmentReader } from "./partitioned-sequencer.ts";
+import type { TailSnapshot } from "./search-index.ts";
 import { DeclarativeQueryError } from "./wasm-codec.ts";
 import type { CommitBatchEntry, WorkspaceMigrationStatus } from "./sequencer.ts";
 
@@ -43,6 +48,16 @@ export interface SequencerWorkerClient {
     syncGroups: string[],
     model?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
+  /**
+   * Unflushed rows of `model` with the document ids of the flushed versions
+   * they supersede, per partition id (`""` without partitions): the tail of
+   * `/sync/query`, `/sync/aggregate`, `/sync/explain` and `/sync/partial`
+   * (`WorkspaceSequencer.readTail`, `PartitionedWorkspaceSequencer.readTail`).
+   */
+  readTail(
+    model: string,
+    partitionIds: string[],
+  ): Record<string, TailSnapshot> | Promise<Record<string, TailSnapshot>>;
   getMigrationStatus?(): WorkspaceMigrationStatus | Promise<WorkspaceMigrationStatus>;
 }
 
@@ -74,10 +89,14 @@ export interface SyncbaseWorkerConfig<TEnv> {
    */
   getFanout?(env: TEnv, workspaceId: string, shardKey: string): FanoutWorkerClient;
   /**
-   * Where `/sync/bootstrap` and `/sync/partial` fetch unflushed hot rows:
+   * Where `/sync/bootstrap` fetches unflushed hot rows:
    * - `"fanout-preferred"` (default when `getFanout` is set): use Fan-out hot mirror when warm, else Sequencer
    * - `"sequencer"` (default when `getFanout` is omitted): always read hot rows from Sequencer
    * - `"r2-only"`: skip DO reads completely and serve strictly from R2 + Edge Cache
+   *
+   * Queries and partial loads read their tail from the Sequencer
+   * (`readTail`: the Fan-out mirror has no document ids), except with
+   * `"r2-only"`, which answers them as of the manifest.
    */
   hotReadSource?: HotReadSource;
   /**
@@ -133,6 +152,8 @@ export interface SyncbaseWorkerConfig<TEnv> {
 export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
   // `manifests/<id>.json` objects are immutable: one cache for the isolate.
   const levelsCache: LevelsManifestCache = new MemoryLevelsManifestCache();
+  // Footers, index levels and byte ranges of immutable objects: one set per isolate.
+  const indexCaches = new EdgeIndexCaches({ levels: levelsCache });
   return {
     async fetch(request: Request, env: TEnv): Promise<Response> {
       const auth = await config.authenticate(request, env);
@@ -156,11 +177,14 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         migrations: config.migrations,
         keyPrefixMode: config.keyPrefixMode,
         levelsCache,
+        indexCaches,
         ...(packStore ? { objectStore: packStore } : {}),
       });
       const partReader = new PartitionedEdgeSegmentReader(r2, config.segmentCodec, {
+        schemaVersion: serverSchemaVersion,
         keyPrefixMode: config.keyPrefixMode,
         levelsCache,
+        indexCaches,
         ...(packStore ? { objectStore: packStore } : {}),
       });
       const wantsBinary = (request.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME);
@@ -231,6 +255,35 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         return await seq.readHotRows(auth.syncGroups, model);
       };
 
+      // One tail per model and request (a partial batch shares it), unless
+      // the reader asks for a fresher one.
+      const tails = new Map<string, Promise<Record<string, TailSnapshot>>>();
+      const tail: TailSource = (model, partitionIds, fresh) => {
+        if (hotReadSource === "r2-only") return {};
+        const key = `${model}\x1f${partitionIds.join("\x1f")}`;
+        let snapshot = fresh ? undefined : tails.get(key);
+        if (!snapshot) {
+          snapshot = Promise.resolve(config.getSequencer(env, auth.workspaceId).readTail(model, partitionIds));
+          tails.set(key, snapshot);
+          snapshot.catch(() => tails.delete(key));
+        }
+        return snapshot;
+      };
+
+      const readPartialFor = (r: {
+        model: string;
+        indexName: string;
+        keyValue: string;
+        limit?: number;
+        cursor?: QueryCursor;
+      }) => {
+        const partitions = config.resolvePartitions?.(auth);
+        const base = { ...r, schema: config.schema, syncGroups: auth.syncGroups, tail };
+        return partitions && partitions.length > 0
+          ? partReader.readPartial({ ...base, workspaceId: auth.workspaceId, partitionIds: partitions })
+          : reader.readPartial({ ...base, workspaceId: auth.workspaceId });
+      };
+
       if (url.pathname === "/sync/ws") {
         return config.upgradeToFanout(request, env, auth, shardKey);
       }
@@ -258,29 +311,20 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         if (!model || !indexName || keyValue === null) {
           return new Response("Missing model, index, or value query param", { status: 400 });
         }
-        const hotRows = await loadHotRows(model);
-        const partitions = config.resolvePartitions?.(auth);
-        if (partitions && partitions.length > 0) {
-          const result = await partReader.readPartial({
-            workspaceId: auth.workspaceId,
-            partitionIds: partitions,
-            model,
-            indexName,
-            keyValue,
-            syncGroups: auth.syncGroups,
-            hotRows,
-          });
-          return wireOrJsonResponse(result, wantsBinary);
+        if (!Object.hasOwn(config.schema.models, model)) {
+          return wireOrJsonResponse({ error: `unknown model: ${model}` }, wantsBinary, 400);
         }
-        const result = await reader.readPartial({
-          workspaceId: auth.workspaceId,
-          model,
-          indexName,
-          keyValue,
-          syncGroups: auth.syncGroups,
-          hotRows,
-        });
-        return wireOrJsonResponse(result, wantsBinary);
+        const limitRaw = url.searchParams.get("limit");
+        const cursorRaw = url.searchParams.get("cursor");
+        let cursor: QueryCursor | undefined;
+        try {
+          cursor = cursorRaw ? fromWireCursor(JSON.parse(cursorRaw) as WireQueryCursor) : undefined;
+        } catch {
+          return new Response("Invalid cursor", { status: 400 });
+        }
+        return await queryResponse(wantsBinary, () =>
+          readPartialFor({ model, indexName, keyValue, ...(limitRaw ? { limit: Number(limitRaw) } : {}), ...(cursor ? { cursor } : {}) }),
+        );
       }
 
       if (url.pathname === "/sync/partial-batch" && request.method === "POST") {
@@ -296,67 +340,14 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         if (reqs.length === 0) {
           return wireOrJsonResponse({ results: [] }, wantsBinary);
         }
-        // Deduplicate hot-row fetches per unique model across the whole batch.
-        const hotByModel = new Map<string, Promise<Array<{ key: RowKey; row: RowState }>>>();
         for (const r of reqs) {
-          if (!hotByModel.has(r.model)) {
-            hotByModel.set(r.model, loadHotRows(r.model));
+          if (!Object.hasOwn(config.schema.models, r.model)) {
+            return wireOrJsonResponse({ error: `unknown model: ${r.model}` }, wantsBinary, 400);
           }
         }
-        const partitions = config.resolvePartitions?.(auth);
-        const results = await Promise.all(
-          reqs.map(async (r) => {
-            const hotRows = await hotByModel.get(r.model)!;
-            if (partitions && partitions.length > 0) {
-              return partReader.readPartial({
-                workspaceId: auth.workspaceId,
-                partitionIds: partitions,
-                model: r.model,
-                indexName: r.indexName,
-                keyValue: r.keyValue,
-                syncGroups: auth.syncGroups,
-                hotRows,
-              });
-            }
-            return reader.readPartial({
-              workspaceId: auth.workspaceId,
-              model: r.model,
-              indexName: r.indexName,
-              keyValue: r.keyValue,
-              syncGroups: auth.syncGroups,
-              hotRows,
-            });
-          }),
-        );
-        return wireOrJsonResponse({ results }, wantsBinary);
-      }
-
-      if (url.pathname === "/sync/query" && request.method === "GET") {
-        const model = url.searchParams.get("model");
-        if (!model) {
-          return new Response("Missing model query param", { status: 400 });
-        }
-        const hotRows = await loadHotRows(model);
-        const limitRaw = url.searchParams.get("limit");
-        const result = await reader.readQuery({
-          workspaceId: auth.workspaceId,
-          model,
-          schema: config.schema,
-          syncGroups: auth.syncGroups,
-          hotRows,
-          indexName: url.searchParams.get("index") ?? undefined,
-          minKey: url.searchParams.get("min") ?? undefined,
-          maxKey: url.searchParams.get("max") ?? undefined,
-          prefix: url.searchParams.get("prefix") ?? undefined,
-          inclusiveMin: url.searchParams.get("inclusiveMin") !== "false",
-          inclusiveMax: url.searchParams.get("inclusiveMax") !== "false",
-          descending: url.searchParams.get("desc") === "true" || url.searchParams.get("desc") === "1",
-          fullTextField: url.searchParams.get("fullTextField") ?? undefined,
-          searchQuery: url.searchParams.get("q") ?? undefined,
-          cursor: url.searchParams.get("cursor") ?? undefined,
-          limit: limitRaw ? Number(limitRaw) : undefined,
-        });
-        return wireOrJsonResponse(result, wantsBinary);
+        return await queryResponse(wantsBinary, async () => ({
+          results: await Promise.all(reqs.map((r) => readPartialFor(r))),
+        }));
       }
 
       if (
@@ -382,48 +373,30 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             400,
           );
         }
-        try {
-          // Hot rows carry unflushed tombstones and metadata-only shadows, so the
-          // Rust snapshot shadows stale R2 copies before filtering by `syncGroups`.
-          const hotRows = await loadHotRows(spec.model);
+        return await queryResponse(wantsBinary, async () => {
           const base = {
             workspaceId: auth.workspaceId,
             schema: config.schema,
             spec,
             syncGroups: auth.syncGroups,
-            hotRows,
+            tail,
           };
           const partitions = config.resolvePartitions?.(auth);
           if (partitions && partitions.length > 0) {
-            // Every partition's R2 prefix feeds one Rust snapshot (row merge is
-            // commutative), with pruning and on-read migration per partition.
-            const partBase = {
-              ...base,
-              partitionIds: partitions,
-              migrations: config.migrations,
-              targetSchemaVersion: serverSchemaVersion,
-            };
-            const result =
-              url.pathname === "/sync/query"
-                ? await partReader.readDeclarativeQuery(partBase)
-                : url.pathname === "/sync/aggregate"
-                  ? await partReader.readDeclarativeAggregate(partBase)
-                  : await partReader.readDeclarativeExplain({ ...partBase, analyze });
-            return wireOrJsonResponse(result, wantsBinary);
-          }
-          const result =
-            url.pathname === "/sync/query"
-              ? await reader.readDeclarativeQuery(base)
+            // One execution over every partition, merged in Rust.
+            const partBase = { ...base, partitionIds: partitions };
+            return url.pathname === "/sync/query"
+              ? await partReader.readDeclarativeQuery(partBase)
               : url.pathname === "/sync/aggregate"
-                ? await reader.readDeclarativeAggregate(base)
-                : await reader.readDeclarativeExplain({ ...base, analyze });
-          return wireOrJsonResponse(result, wantsBinary);
-        } catch (err) {
-          if (err instanceof DeclarativeQueryError && err.clientError) {
-            return wireOrJsonResponse({ error: err.message }, wantsBinary, 400);
+                ? await partReader.readDeclarativeAggregate(partBase)
+                : await partReader.readDeclarativeExplain({ ...partBase, analyze });
           }
-          throw err;
-        }
+          return url.pathname === "/sync/query"
+            ? await reader.readDeclarativeQuery(base)
+            : url.pathname === "/sync/aggregate"
+              ? await reader.readDeclarativeAggregate(base)
+              : await reader.readDeclarativeExplain({ ...base, analyze });
+        });
       }
 
       if (url.pathname === "/sync/delta" && request.method === "GET") {
@@ -601,6 +574,28 @@ async function readDeclarativeBody(
     throw new Error("analyze must be a boolean");
   }
   return { spec: spec as unknown as QuerySpec, analyze: obj.analyze === true };
+}
+
+/**
+ * Answer a query or partial load: a client error (bad spec, limit, cursor)
+ * is HTTP 400, an index built for another schema version (a reindex in
+ * progress) a retryable 503.
+ */
+async function queryResponse(binary: boolean, run: () => Promise<unknown>): Promise<Response> {
+  try {
+    return wireOrJsonResponse(await run(), binary);
+  } catch (err) {
+    if (err instanceof DeclarativeQueryError && err.clientError) {
+      return wireOrJsonResponse({ error: err.message }, binary, 400);
+    }
+    if (err instanceof IndexBuildingError) {
+      return new Response(JSON.stringify({ error: err.message, retryable: true }), {
+        status: 503,
+        headers: { "content-type": "application/json", "retry-after": "1" },
+      });
+    }
+    throw err;
+  }
 }
 
 function wireOrJsonResponse(payload: unknown, binary: boolean, status = 200): Response {

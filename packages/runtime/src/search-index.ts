@@ -178,9 +178,10 @@ export interface WasmIndexRunBuilderLike {
 }
 
 export interface WasmIndexExecutionLike {
+  addPartition(id: string, manifestJson: string, tailJson: string, cache: WasmFooterCacheLike): void;
   step(requestsJson: string, blobs: Uint8Array[]): [string, string];
   explainJson(): string;
-  absorbInto(cache: WasmFooterCacheLike): void;
+  absorbInto(partition: number, cache: WasmFooterCacheLike): void;
   free?(): void;
 }
 
@@ -244,14 +245,11 @@ export interface SyncbaseIndexWasm {
   WasmIndexMerge: new (specJson: string, cache: WasmFooterCacheLike) => WasmIndexMergeLike;
   WasmIndexRunBuilder: new (schemaJson: string, budgetBytes?: number | null) => WasmIndexRunBuilderLike;
   WasmIndexExecution: new (
-    kind: "query" | "aggregate",
+    kind: "query" | "aggregate" | "count",
     schemaJson: string,
-    manifestJson: string,
     specJson: string,
     syncFilterJson: string | null | undefined,
-    tailJson: string,
     limitsJson: string | null | undefined,
-    cache: WasmFooterCacheLike,
   ) => WasmIndexExecutionLike;
 }
 
@@ -341,7 +339,7 @@ function levelsCacheFor(store: object, cache?: IndexLevelsCache): IndexLevelsCac
 
 /** The levels object a manifest names, or `null` when it names none. */
 export async function resolveIndexLevels(
-  store: Pick<ObjectStoreLike, "get">,
+  store: { get(key: string): Promise<{ text(): Promise<string> } | "not-modified" | null> },
   index: ManifestIndex,
   cache?: IndexLevelsCache,
 ): Promise<IndexLevelsObject | null> {
@@ -408,20 +406,30 @@ export interface RangeReadStats {
   bytes: number;
 }
 
+/** What `fetchRanges` needs of a store: ranged GETs (an `ObjectStoreLike` or an `R2BucketLike`). */
+export interface RangeReadStore {
+  get(
+    key: string,
+    options?: { range?: { offset: number; length: number } },
+  ): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | "not-modified" | null>;
+}
+
 /**
  * Fetch every requested range in parallel (one round trip), through `cache`
- * when given. Never reads a whole object.
+ * when given. Never reads a whole object. `storeKey` maps a requested key
+ * to its object key (default: `storeKeyOf(prefix, key)`).
  */
 export async function fetchRanges(
-  store: Pick<ObjectStoreLike, "get">,
+  store: RangeReadStore,
   prefix: string,
   requests: readonly BlockRequest[],
-  options: { cache?: SegmentBlockCache; stats?: RangeReadStats } = {},
+  options: { cache?: SegmentBlockCache; stats?: RangeReadStats; storeKey?: (key: string) => string } = {},
 ): Promise<Uint8Array[]> {
   const { cache, stats } = options;
+  const toStoreKey = options.storeKey ?? ((k: string) => storeKeyOf(prefix, k));
   return Promise.all(
     requests.map(async (r) => {
-      const key = storeKeyOf(prefix, r.key);
+      const key = toStoreKey(r.key);
       const cacheKey = `${key}#${r.offset}+${r.len}`;
       if (cache) {
         const hit = await cache.get(cacheKey);
@@ -590,9 +598,23 @@ export function applyIndexUpdate(wasm: SyncbaseIndexWasm, current: ManifestIndex
 
 /** A row the index does not hold yet (Rust `TailRow`). */
 export interface IndexTailRow {
+  /** Full current state, tombstones included. */
   key: RowKey;
   row: RowState;
+  /** Document id of the flushed version this row supersedes, if any. */
   flushedDocId: number | null;
+  /** Token counts of that flushed version's full-text fields (keeps statistics exact). */
+  flushedLens?: Record<string, number>;
+}
+
+/**
+ * The unflushed rows of one partition (`WorkspaceSequencer.readTail`) with
+ * the `flushedSeq` of the manifest their `flushedDocId`s belong to.
+ */
+export interface TailSnapshot {
+  rows: IndexTailRow[];
+  flushedSeq: number;
+  headSeq: number;
 }
 
 /**
@@ -620,42 +642,50 @@ export function executorManifestJson(
 
 export type IndexStep<T> = { need: BlockRequest[]; requestsJson: string } | { done: T };
 
+/** `"<i>:<key>"` of a request: partition position and the key under its root. */
+export function splitPartitionKey(key: string): { partition: number; key: string } {
+  const at = key.indexOf(":");
+  if (at <= 0) throw new Error(`range key ${key} names no partition`);
+  return { partition: Number(key.slice(0, at)), key: key.slice(at + 1) };
+}
+
 /**
- * Typed handle on a Rust `IndexExecution`. `step(blobs)` takes the bytes of
- * the previous `need` (in order) and returns the next `need` or the wire
- * result (`WireQueryResult` / `WireAggregateResult` JSON, parse with
- * `fromWire*`).
+ * Typed handle on a Rust `PartitionedExecution`: one query, count or
+ * aggregate over one or more partitions (storage roots). Add every
+ * partition, then `step(blobs)` with the bytes of the previous `need` (in
+ * order) until done; the result is the wire `QueryResult` /
+ * `AggregateResult` / count JSON (parse with `fromWire*`). Requested keys
+ * are `"<i>:<key>"` (`splitPartitionKey`).
  */
 export class IndexQueryExecution {
   private readonly _exec: WasmIndexExecutionLike;
   private _pending = "";
+  private _partitions = 0;
 
   constructor(
     wasm: SyncbaseIndexWasm,
     params: {
-      kind: "query" | "aggregate";
+      kind: "query" | "aggregate" | "count";
       schemaJson: string;
-      manifestJson: string;
       /** Wire `QuerySpec` JSON (`toWireQuerySpec`). */
       specJson: string;
       syncFilterJson?: string | null;
-      tail: readonly IndexTailRow[];
       limitsJson?: string | null;
-      footerCache: WasmFooterCacheLike;
     },
   ) {
     this._exec = new wasm.WasmIndexExecution(
       params.kind,
       params.schemaJson,
-      params.manifestJson,
       params.specJson,
       params.syncFilterJson ?? null,
-      JSON.stringify(
-        params.tail.map((t) => ({ key: t.key, row: rowStateToRustJson(t.row), flushedDocId: t.flushedDocId })),
-      ),
       params.limitsJson ?? null,
-      params.footerCache,
     );
+  }
+
+  /** Add partition `id` (position = number of partitions added before). */
+  addPartition(id: string, manifestJson: string, tail: readonly IndexTailRow[], footerCache: WasmFooterCacheLike): number {
+    this._exec.addPartition(id, manifestJson, tailRowsJson(tail), footerCache);
+    return this._partitions++;
   }
 
   step(blobs: Uint8Array[] = []): IndexStep<string> {
@@ -673,12 +703,23 @@ export class IndexQueryExecution {
     return JSON.parse(this._exec.explainJson()) as Record<string, unknown> & { text: string };
   }
 
-  /** Keep the footers this execution read for later executions. */
-  keepFooters(cache: WasmFooterCacheLike): void {
-    this._exec.absorbInto(cache);
+  /** Keep the footers partition `i` read in its root's cache. */
+  keepFooters(partition: number, cache: WasmFooterCacheLike): void {
+    this._exec.absorbInto(partition, cache);
   }
 
   free(): void {
     this._exec.free?.();
   }
+}
+
+function tailRowsJson(tail: readonly IndexTailRow[]): string {
+  return JSON.stringify(
+    tail.map((t) => ({
+      key: t.key,
+      row: rowStateToRustJson(t.row),
+      flushedDocId: t.flushedDocId,
+      ...(t.flushedLens && Object.keys(t.flushedLens).length > 0 ? { flushedLens: t.flushedLens } : {}),
+    })),
+  );
 }

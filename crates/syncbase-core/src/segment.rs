@@ -9,7 +9,7 @@ use crate::codec::{BinReader, BinWriter};
 use crate::error::{Error, Result};
 use crate::manifest::SegmentMeta;
 use crate::query::bloom::KeyBloomFilter;
-use crate::schema::{full_text_index_name, tokenize_full_text, SchemaDescriptor};
+use crate::schema::SchemaDescriptor;
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState};
 
@@ -30,14 +30,19 @@ pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
 ///   LEB128 varint. The id is not part of `RowState`. Older versions decode
 ///   every row with no document id. Posting blocks, footer and Bloom filter
 ///   are unchanged from v5.
-pub const SEGMENT_VERSION: u32 = 6;
+/// - Version 7: no posting blocks and no posting directory in the footer
+///   (RFC 0003 Phase 4b: queries read the search index). Readers skip the
+///   posting directory of older footers; their posting blocks are not read.
+pub const SEGMENT_VERSION: u32 = 7;
 
 /// First segment version whose data blocks carry a document id per row.
 pub const DOC_ID_VERSION: u32 = 6;
 
-/// First segment version whose footer carries `key_bloom` and whose posting
-/// blocks hold `__ord:<field>` ordered postings.
-pub const ORDERED_POSTINGS_VERSION: u32 = 5;
+/// First segment version whose footer carries `key_bloom`.
+pub const KEY_BLOOM_VERSION: u32 = 5;
+
+/// First segment version without posting blocks.
+pub const NO_POSTINGS_VERSION: u32 = 7;
 
 /// Minimum encoded size of a `RowKey` (two u32 length prefixes).
 const MIN_ROW_KEY_BYTES: usize = 8;
@@ -218,12 +223,6 @@ impl PostingKey {
         }
     }
 
-    fn encode(&self, w: &mut BinWriter) {
-        w.write_str(&self.model);
-        w.write_str(&self.index_name);
-        w.write_str(&self.key_value);
-    }
-
     fn decode(r: &mut BinReader<'_>) -> Result<Self> {
         Ok(Self {
             model: r.read_str()?,
@@ -247,25 +246,12 @@ pub struct DataBlockEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PostingBlockEntry {
-    pub min_key: PostingKey,
-    pub max_key: PostingKey,
-    pub offset: u64,
-    pub len: u32,
-    pub crc32: u32,
-    /// Stored bytes are an LZ4 block (size-prepended); `false` for v1 segments.
-    #[serde(default)]
-    pub compressed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentFooter {
     pub version: u32,
     pub min_seq: u64,
     pub max_seq: u64,
     pub row_count: u64,
     pub data_blocks: Vec<DataBlockEntry>,
-    pub posting_blocks: Vec<PostingBlockEntry>,
     pub sync_groups: Vec<String>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -291,11 +277,6 @@ impl SegmentFooter {
         self.key_bloom.as_ref().is_none_or(|b| b.may_contain(key))
     }
 
-    /// Whether posting blocks include `__ord:<field>` ordered postings.
-    pub fn has_ordered_postings(&self) -> bool {
-        self.version >= ORDERED_POSTINGS_VERSION
-    }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut w = BinWriter::new();
         w.write_u32(self.version);
@@ -314,16 +295,9 @@ impl SegmentFooter {
                 w.write_bool(b.compressed);
             }
         }
-        w.write_u32(self.posting_blocks.len() as u32);
-        for p in &self.posting_blocks {
-            p.min_key.encode(&mut w);
-            p.max_key.encode(&mut w);
-            w.write_u64(p.offset);
-            w.write_u32(p.len);
-            w.write_u32(p.crc32);
-            if self.version >= 2 {
-                w.write_bool(p.compressed);
-            }
+        if self.version < NO_POSTINGS_VERSION {
+            // An older footer re-encoded without its (unread) posting blocks.
+            w.write_u32(0);
         }
         w.write_u32(self.sync_groups.len() as u32);
         for sg in &self.sync_groups {
@@ -332,7 +306,7 @@ impl SegmentFooter {
         if self.version >= 3 {
             w.write_u32(self.schema_version);
         }
-        if self.version >= ORDERED_POSTINGS_VERSION {
+        if self.version >= KEY_BLOOM_VERSION {
             w.write_bool(self.key_bloom.is_some());
             if let Some(bloom) = &self.key_bloom {
                 bloom.encode(&mut w);
@@ -374,24 +348,20 @@ impl SegmentFooter {
                 compressed,
             });
         }
-        let (pb_len, pb_cap) =
-            r.read_count(2 * MIN_POSTING_KEY_BYTES + 16, "SegmentFooter.posting_blocks")?;
-        let mut posting_blocks = Vec::with_capacity(pb_cap);
-        for _ in 0..pb_len {
-            let min_key = PostingKey::decode(&mut r)?;
-            let max_key = PostingKey::decode(&mut r)?;
-            let offset = r.read_u64()?;
-            let len = r.read_u32()?;
-            let crc32 = r.read_u32()?;
-            let compressed = version >= 2 && r.read_bool()?;
-            posting_blocks.push(PostingBlockEntry {
-                min_key,
-                max_key,
-                offset,
-                len,
-                crc32,
-                compressed,
-            });
+        if version < NO_POSTINGS_VERSION {
+            // Skip the posting directory: nothing reads segment postings.
+            let (pb_len, _) =
+                r.read_count(2 * MIN_POSTING_KEY_BYTES + 16, "SegmentFooter.posting_blocks")?;
+            for _ in 0..pb_len {
+                PostingKey::decode(&mut r)?;
+                PostingKey::decode(&mut r)?;
+                r.read_u64()?;
+                r.read_u32()?;
+                r.read_u32()?;
+                if version >= 2 {
+                    r.read_bool()?;
+                }
+            }
         }
         let (sg_len, sg_cap) = r.read_count(4, "SegmentFooter.sync_groups")?;
         let mut sync_groups = Vec::with_capacity(sg_cap);
@@ -399,7 +369,7 @@ impl SegmentFooter {
             sync_groups.push(r.read_str()?);
         }
         let schema_version = if version >= 3 { r.read_u32()? } else { 1 };
-        let key_bloom = if version >= ORDERED_POSTINGS_VERSION && r.read_bool()? {
+        let key_bloom = if version >= KEY_BLOOM_VERSION && r.read_bool()? {
             Some(KeyBloomFilter::decode(&mut r)?)
         } else {
             None
@@ -410,7 +380,6 @@ impl SegmentFooter {
             max_seq,
             row_count,
             data_blocks,
-            posting_blocks,
             sync_groups,
             schema_version,
             key_bloom,
@@ -452,13 +421,14 @@ impl SegmentBuilder {
     }
 
     /// [`Self::build`] storing `doc_ids[key]` (when present) next to each row.
+    /// The schema is unused since v7 (no posting blocks).
     pub fn build_with_doc_ids(
         &self,
         segment_id: impl Into<String>,
         level: u8,
         rows: &BTreeMap<RowKey, RowState>,
         doc_ids: &BTreeMap<RowKey, u64>,
-        schema: &SchemaDescriptor,
+        _schema: &SchemaDescriptor,
     ) -> (Vec<u8>, SegmentMeta) {
         let segment_id = segment_id.into();
         let doc_id = |key: &RowKey| -> Option<u64> {
@@ -472,7 +442,6 @@ impl SegmentBuilder {
         out.write_raw(SEGMENT_MAGIC);
 
         let mut data_blocks = Vec::new();
-        let mut postings: BTreeMap<PostingKey, Vec<RowKey>> = BTreeMap::new();
         let mut all_sync_groups: BTreeSet<String> = BTreeSet::new();
 
         let mut min_seq = u64::MAX;
@@ -523,21 +492,9 @@ impl SegmentBuilder {
             min_seq = min_seq.min(row.updated_seq);
             max_seq = max_seq.max(row.updated_seq);
 
-            // Build posting lists for live rows.
+            // Sync groups of live rows (manifest pruning).
             if !row.is_deleted() {
-                for (index_name, index_val) in schema.extract_index_keys(&key.model, row) {
-                    postings
-                        .entry(PostingKey::index(&key.model, index_name, index_val))
-                        .or_default()
-                        .push(key.clone());
-                }
-                for sg in &row.sync_groups {
-                    all_sync_groups.insert(sg.clone());
-                    postings
-                        .entry(PostingKey::sync_group(sg))
-                        .or_default()
-                        .push(key.clone());
-                }
+                all_sync_groups.extend(row.sync_groups.iter().cloned());
             }
 
             // Estimate encoded size by writing into scratch buffer.
@@ -559,58 +516,6 @@ impl SegmentBuilder {
         }
         flush_data_block(&mut out, &mut data_blocks, &mut cur_rows);
 
-        // Chunk sorted posting lists into posting blocks.
-        let mut posting_blocks = Vec::new();
-        let mut cur_postings = Vec::<(&PostingKey, &Vec<RowKey>)>::new();
-        let mut cur_posting_bytes = 0usize;
-
-        let flush_posting_block =
-            |out: &mut BinWriter,
-             blocks: &mut Vec<PostingBlockEntry>,
-             cur: &mut Vec<(&PostingKey, &Vec<RowKey>)>| {
-                if cur.is_empty() {
-                    return;
-                }
-                let mut bw = BinWriter::new();
-                bw.write_u32(cur.len() as u32);
-                for (pk, row_keys) in cur.iter() {
-                    pk.encode(&mut bw);
-                    bw.write_u32(row_keys.len() as u32);
-                    for rk in *row_keys {
-                        rk.encode(&mut bw);
-                    }
-                }
-                let (block_bytes, compressed) = compress_block(bw.into_bytes());
-                let crc32 = crc32fast::hash(&block_bytes);
-                let offset = out.len() as u64;
-                let len = block_bytes.len() as u32;
-                out.write_raw(&block_bytes);
-                blocks.push(PostingBlockEntry {
-                    min_key: cur.first().unwrap().0.clone(),
-                    max_key: cur.last().unwrap().0.clone(),
-                    offset,
-                    len,
-                    crc32,
-                    compressed,
-                });
-                cur.clear();
-            };
-
-        for (pk, row_keys) in &postings {
-            let est = pk.model.len()
-                + pk.index_name.len()
-                + pk.key_value.len()
-                + row_keys.len() * 24
-                + 16;
-            if !cur_postings.is_empty() && cur_posting_bytes + est > self.block_size {
-                flush_posting_block(&mut out, &mut posting_blocks, &mut cur_postings);
-                cur_posting_bytes = 0;
-            }
-            cur_postings.push((pk, row_keys));
-            cur_posting_bytes += est;
-        }
-        flush_posting_block(&mut out, &mut posting_blocks, &mut cur_postings);
-
         if min_seq == u64::MAX {
             min_seq = 0;
         }
@@ -621,7 +526,6 @@ impl SegmentBuilder {
             max_seq,
             row_count: rows.len() as u64,
             data_blocks,
-            posting_blocks,
             sync_groups: sync_groups.clone(),
             schema_version: self.schema_version,
             key_bloom: Some(KeyBloomFilter::from_keys(rows.keys())),
@@ -812,29 +716,6 @@ impl SegmentReader {
         Ok(())
     }
 
-    /// Verify CRC32, LZ4-decompress when `compressed`, and decode one
-    /// posting-list block returned by a range read.
-    pub fn decode_posting_block_checked(
-        bytes: &[u8],
-        expected_crc32: u32,
-        compressed: bool,
-    ) -> Result<Vec<(PostingKey, Vec<RowKey>)>> {
-        let raw = unpack_block(bytes, expected_crc32, compressed)?;
-        let mut r = BinReader::new(&raw);
-        let (count, cap) = r.read_count(MIN_POSTING_KEY_BYTES + 4, "posting block entries")?;
-        let mut out = Vec::with_capacity(cap);
-        for _ in 0..count {
-            let pk = PostingKey::decode(&mut r)?;
-            let (n, n_cap) = r.read_count(MIN_ROW_KEY_BYTES, "posting row keys")?;
-            let mut keys = Vec::with_capacity(n_cap);
-            for _ in 0..n {
-                keys.push(RowKey::decode(&mut r)?);
-            }
-            out.push((pk, keys));
-        }
-        Ok(out)
-    }
-
     /// Read only the 32-byte trailer and footer range from object storage.
     pub fn read_footer<O: ObjectStore + ?Sized>(
         store: &O,
@@ -967,176 +848,6 @@ impl SegmentReader {
         let rows = Arc::new(out);
         cache.insert(seg, entry.offset, rows.clone(), raw_len);
         Ok(rows)
-    }
-
-    /// Look up matching `RowKey`s for a posting key (FK equality index or sync group)
-    /// using binary search and a single range read.
-    pub fn scan_posting<O: ObjectStore + ?Sized>(
-        store: &O,
-        segment_id: &str,
-        footer: &SegmentFooter,
-        posting_key: &PostingKey,
-    ) -> Result<Vec<RowKey>> {
-        let idx = footer
-            .posting_blocks
-            .partition_point(|b| &b.max_key < posting_key);
-        if idx >= footer.posting_blocks.len() {
-            return Ok(Vec::new());
-        }
-        let entry = &footer.posting_blocks[idx];
-        if posting_key < &entry.min_key {
-            return Ok(Vec::new());
-        }
-        let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
-        let raw = unpack_block(&bytes, entry.crc32, entry.compressed)?;
-        let mut r = BinReader::new(&raw);
-        let (count, _) = r.read_count(MIN_POSTING_KEY_BYTES + 4, "posting block entries")?;
-        for _ in 0..count {
-            let pk = PostingKey::decode(&mut r)?;
-            let (n, n_cap) = r.read_count(MIN_ROW_KEY_BYTES, "posting row keys")?;
-            let mut keys = Vec::with_capacity(n_cap);
-            for _ in 0..n {
-                keys.push(RowKey::decode(&mut r)?);
-            }
-            if &pk == posting_key {
-                return Ok(keys);
-            }
-        }
-        Ok(Vec::new())
-    }
-
-    /// Range scan over one posting-list index: every `(key_value, RowKey)` with
-    /// `key_value` between `min_key` and `max_key` (each optional, inclusive or
-    /// exclusive). Only posting blocks whose `[min_key, max_key]` footer bounds
-    /// overlap the range are read. Results are deduplicated and sorted by
-    /// `(key_value, RowKey)` (reversed when `descending`), then truncated to `limit`.
-    ///
-    /// Composite indexes (`\x1f`-joined parts) support prefix + range queries,
-    /// e.g. `min_key = "eng\x1f"`, `max_key = "eng\x1f\u{10ffff}"`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn scan_posting_range<O: ObjectStore + ?Sized>(
-        store: &O,
-        segment_id: &str,
-        footer: &SegmentFooter,
-        model: &str,
-        index_name: &str,
-        min_key: Option<&str>,
-        max_key: Option<&str>,
-        inclusive_min: bool,
-        inclusive_max: bool,
-        limit: Option<usize>,
-        descending: bool,
-    ) -> Result<Vec<(String, RowKey)>> {
-        let bounds = PostingRange {
-            model,
-            index_name,
-            min_key,
-            max_key,
-            inclusive_min,
-            inclusive_max,
-        };
-        let mut out: BTreeSet<(String, RowKey)> = BTreeSet::new();
-        for entry in &footer.posting_blocks {
-            if !bounds.overlaps_block(&entry.min_key, &entry.max_key) {
-                continue;
-            }
-            for (pk, keys) in Self::read_posting_block(store, segment_id, entry)? {
-                if bounds.contains(&pk) {
-                    for rk in keys {
-                        out.insert((pk.key_value.clone(), rk));
-                    }
-                }
-            }
-        }
-        let n = limit.unwrap_or(usize::MAX);
-        Ok(if descending {
-            out.into_iter().rev().take(n).collect()
-        } else {
-            out.into_iter().take(n).collect()
-        })
-    }
-
-    /// Add the `RowKey` of every posting in `range` to `out`, reading the
-    /// overlapping posting blocks one at a time in key order. Once `out.len()`
-    /// reaches `stop_at` no further posting (and no further block) is read, so
-    /// a bounded count over a huge range reads only the blocks needed to reach
-    /// the bound. Returns the number of posting blocks read.
-    pub fn collect_posting_range_keys<O: ObjectStore + ?Sized>(
-        store: &O,
-        segment_id: &str,
-        footer: &SegmentFooter,
-        range: &PostingRange<'_>,
-        out: &mut BTreeSet<RowKey>,
-        stop_at: Option<usize>,
-    ) -> Result<usize> {
-        let reached = |out: &BTreeSet<RowKey>| stop_at.is_some_and(|s| out.len() >= s);
-        let mut blocks_read = 0;
-        for entry in &footer.posting_blocks {
-            if reached(out) {
-                break;
-            }
-            if !range.overlaps_block(&entry.min_key, &entry.max_key) {
-                continue;
-            }
-            blocks_read += 1;
-            'block: for (pk, keys) in Self::read_posting_block(store, segment_id, entry)? {
-                if !range.contains(&pk) {
-                    continue;
-                }
-                for rk in keys {
-                    out.insert(rk);
-                    if reached(out) {
-                        break 'block;
-                    }
-                }
-            }
-        }
-        Ok(blocks_read)
-    }
-
-    /// AND full-text search over `field_name`'s `__ft:` token posting lists:
-    /// rows containing every token of `query`, sorted by `RowKey`, truncated to
-    /// `limit`. An empty (token-less) query matches nothing.
-    pub fn search_full_text<O: ObjectStore + ?Sized>(
-        store: &O,
-        segment_id: &str,
-        footer: &SegmentFooter,
-        model: &str,
-        field_name: &str,
-        query: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<RowKey>> {
-        let tokens = tokenize_full_text(query);
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        let index_name = full_text_index_name(field_name);
-        let mut acc: Option<BTreeSet<RowKey>> = None;
-        for token in tokens {
-            let pk = PostingKey::index(model, index_name.as_str(), token);
-            let keys: BTreeSet<RowKey> =
-                Self::scan_posting(store, segment_id, footer, &pk)?.into_iter().collect();
-            let next = match acc {
-                None => keys,
-                Some(prev) => prev.intersection(&keys).cloned().collect(),
-            };
-            if next.is_empty() {
-                return Ok(Vec::new());
-            }
-            acc = Some(next);
-        }
-        let n = limit.unwrap_or(usize::MAX);
-        Ok(acc.unwrap_or_default().into_iter().take(n).collect())
-    }
-
-    /// Range-read and decode one posting block.
-    pub fn read_posting_block<O: ObjectStore + ?Sized>(
-        store: &O,
-        segment_id: &str,
-        entry: &PostingBlockEntry,
-    ) -> Result<Vec<(PostingKey, Vec<RowKey>)>> {
-        let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
-        Self::decode_posting_block_checked(&bytes, entry.crc32, entry.compressed)
     }
 
     /// Scan rows belonging to a model within optional `[start_id, end_id)` bounds
@@ -1361,9 +1072,6 @@ mod tests {
         for b in &mut footer.data_blocks {
             relocate(&mut b.offset, &mut b.len, &mut b.crc32, &mut b.compressed, true);
         }
-        for p in &mut footer.posting_blocks {
-            relocate(&mut p.offset, &mut p.len, &mut p.crc32, &mut p.compressed, false);
-        }
         footer.version = 1;
         let fb = footer.encode();
         let off = out.len() as u64;
@@ -1377,46 +1085,36 @@ mod tests {
         out.into_bytes()
     }
 
-    fn read_everything(bytes: &[u8]) -> (SegmentFooter, Vec<(RowKey, RowState)>, Vec<RowKey>) {
+    fn read_everything(bytes: &[u8]) -> (SegmentFooter, Vec<(RowKey, RowState)>) {
         let store = MemoryObjectStore::new();
         store.put("s", bytes.to_vec()).unwrap();
         let footer = SegmentReader::read_footer(&store, "s").unwrap();
         let all: Vec<_> = SegmentReader::iter_rows(&store, "s".into(), footer.clone())
             .collect::<Result<_>>()
             .unwrap();
-        let team1 = SegmentReader::scan_posting(
-            &store,
-            "s",
-            &footer,
-            &PostingKey::index("Issue", "teamId", "team-1"),
-        )
-        .unwrap();
-        (footer, all, team1)
+        (footer, all)
     }
 
     #[test]
     fn compresses_blocks_and_reads_legacy_v1_segments() {
         let rows = rows(400);
         let (bytes, _) = SegmentBuilder::new(4096).build("seg", 0, &rows, &schema());
-        let (footer, all, team1) = read_everything(&bytes);
+        let (footer, all) = read_everything(&bytes);
         assert_eq!(footer.version, SEGMENT_VERSION);
         assert!(footer.data_blocks.len() > 1);
         assert!(footer.data_blocks.iter().all(|b| b.compressed));
-        assert!(footer.posting_blocks.iter().any(|b| b.compressed));
         assert_eq!(all.len(), 400);
         assert_eq!(all, rows.clone().into_iter().collect::<Vec<_>>());
-        assert_eq!(team1.len(), 133);
 
         let legacy = to_v1(&bytes);
         assert!(
             legacy.len() > bytes.len(),
             "compressed segment should be smaller"
         );
-        let (v1_footer, v1_all, v1_team1) = read_everything(&legacy);
+        let (v1_footer, v1_all) = read_everything(&legacy);
         assert_eq!(v1_footer.version, 1);
         assert!(v1_footer.data_blocks.iter().all(|b| !b.compressed));
         assert_eq!(v1_all, all);
-        assert_eq!(v1_team1, team1);
 
         // Stateless range-read helpers honour the per-block flag.
         let b = &footer.data_blocks[0];
@@ -1424,6 +1122,73 @@ mod tests {
         let decoded = SegmentReader::decode_data_block_checked(block, b.crc32, true).unwrap();
         assert_eq!(decoded.len(), b.row_count as usize);
         assert!(SegmentReader::decode_data_block_checked(block, b.crc32 ^ 1, true).is_err());
+    }
+
+    /// A v6 footer as v6 writers encoded it: the posting directory sits
+    /// between the data blocks and the sync groups.
+    fn encode_v6_footer(f: &SegmentFooter, postings: &[(PostingKey, PostingKey)]) -> Vec<u8> {
+        let mut w = BinWriter::new();
+        w.write_u32(6);
+        w.write_u64(f.min_seq);
+        w.write_u64(f.max_seq);
+        w.write_u64(f.row_count);
+        w.write_u32(f.data_blocks.len() as u32);
+        for b in &f.data_blocks {
+            b.min_key.encode(&mut w);
+            b.max_key.encode(&mut w);
+            w.write_u64(b.offset);
+            w.write_u32(b.len);
+            w.write_u32(b.crc32);
+            w.write_u32(b.row_count);
+            w.write_bool(b.compressed);
+        }
+        w.write_u32(postings.len() as u32);
+        for (i, (lo, hi)) in postings.iter().enumerate() {
+            for pk in [lo, hi] {
+                w.write_str(&pk.model);
+                w.write_str(&pk.index_name);
+                w.write_str(&pk.key_value);
+            }
+            w.write_u64(1000 + i as u64);
+            w.write_u32(64);
+            w.write_u32(0xdead_beef);
+            w.write_bool(true);
+        }
+        w.write_u32(f.sync_groups.len() as u32);
+        for g in &f.sync_groups {
+            w.write_str(g);
+        }
+        w.write_u32(f.schema_version);
+        w.write_bool(f.key_bloom.is_some());
+        if let Some(bloom) = &f.key_bloom {
+            bloom.encode(&mut w);
+        }
+        w.into_bytes()
+    }
+
+    #[test]
+    fn v7_footers_have_no_posting_directory_and_v6_directories_are_skipped() {
+        let rows = rows(400);
+        let (bytes, _) = SegmentBuilder::new(4096).build("seg", 0, &rows, &schema());
+        let (footer, _) = read_everything(&bytes);
+        let v7 = footer.encode();
+        let postings = [
+            (PostingKey::index("Issue", "teamId", "team-0"), PostingKey::index("Issue", "teamId", "team-1")),
+            (PostingKey::sync_group("team:a"), PostingKey::sync_group("team:z")),
+        ];
+        let v6 = encode_v6_footer(&footer, &postings);
+        let empty_v6 = encode_v6_footer(&footer, &[]);
+        // The directory costs bytes in v6 and nothing in v7 (the count is gone too).
+        assert_eq!(v7.len() + 4, empty_v6.len());
+        assert!(v6.len() > empty_v6.len());
+        let decoded = SegmentFooter::decode(&v6).unwrap();
+        assert_eq!(decoded.version, 6);
+        assert_eq!(decoded.data_blocks, footer.data_blocks);
+        assert_eq!(decoded.sync_groups, footer.sync_groups);
+        assert_eq!(decoded.key_bloom, footer.key_bloom);
+        // Re-encoding an older footer writes an empty directory.
+        assert_eq!(decoded.encode(), empty_v6);
+        assert_eq!(SegmentFooter::decode(&v7).unwrap(), footer);
     }
 
     #[test]
@@ -1452,7 +1217,7 @@ mod tests {
         );
         let ids: BTreeMap<RowKey, u64> = rows.keys().take(2).cloned().zip([7, u64::MAX]).collect();
         let (bytes, _) = SegmentBuilder::default().build_with_doc_ids("seg", 0, &rows, &ids, &schema());
-        let (footer, all, _) = read_everything(&bytes);
+        let (footer, all) = read_everything(&bytes);
         assert_eq!(footer.version, SEGMENT_VERSION);
         assert_eq!(all, rows.clone().into_iter().collect::<Vec<_>>());
 

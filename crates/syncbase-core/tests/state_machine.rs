@@ -22,7 +22,7 @@ use syncbase_core::mutation::apply_primitive_op;
 use syncbase_core::{
     FieldSchema, FieldType, FieldValue, IndexSchema, LoadStrategy,
     MemoryObjectStore, MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp,
-    PostingKey, RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, SyncFilter,
+    RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, SyncFilter,
     SyncbaseEngine, Value,
 };
 
@@ -913,23 +913,6 @@ impl Harness {
         for (k, r) in &exported {
             let got = self.engine.get_raw_confirmed(&k.model, &k.id).unwrap().unwrap();
             prop_assert_eq!(engine_proj(&got), engine_proj(r));
-        }
-
-        // Posting lists of a fresh rebuild match the oracle's linear scans.
-        let rows: BTreeMap<RowKey, RowState> = exported.into_iter().collect();
-        let (bytes, _) = SegmentBuilder::default().build("fresh", 0, &rows, &schema());
-        let store = MemoryObjectStore::new();
-        syncbase_core::ObjectStore::put(&store, "fresh", bytes).unwrap();
-        let footer = SegmentReader::read_footer(&store, "fresh").unwrap();
-        for (idx, val) in index_queries() {
-            let got = SegmentReader::scan_posting(&store, "fresh", &footer, &PostingKey::index("Todo", idx, &*val)).unwrap();
-            let want: Vec<RowKey> = self.oracle.scan_index(idx, &val, None).into_iter().map(|(k, _)| k).collect();
-            prop_assert_eq!(got, want, "fresh posting list for {}={:?}", idx, val);
-        }
-        for g in GROUPS {
-            let got = SegmentReader::scan_posting(&store, "fresh", &footer, &PostingKey::sync_group(g)).unwrap();
-            let want: Vec<RowKey> = self.oracle.scan_group(g, None).into_iter().map(|(k, _)| k).collect();
-            prop_assert_eq!(got, want, "fresh sync-group posting list for {}", g);
         }
 
         // RFC 0003 index invariants over both engines' flushed rows.

@@ -18,7 +18,10 @@ Output: `results/<date>-<label>.json` (everything, including every run) and
 
 Environment: `SB_BENCH_MAX_RSS_GB` (default 6), `SB_BENCH_MAX_LOAD_MIN` (30),
 `SB_BENCH_MAX_QUERY_MIN` (15), `SB_BENCH_COLD_RUNS` (3),
-`SB_BENCH_WARM_RUNS` (3 warm runs after each cold run), and two loader knobs,
+`SB_BENCH_WARM_RUNS` (3 warm runs after each cold run), `SB_BENCH_CACHE_DIR`
+(default `.cache`; a load replaces the cached store of its size when the WASM
+bundle changed, so build a new bundle's stores elsewhere to keep a baseline),
+and two loader knobs,
 `SB_BENCH_MAX_LOADED_ROWS` (unset: the sequencer default of 20,000) and
 `SB_BENCH_RESTART_EVERY_ROWS` (unset: never).
 

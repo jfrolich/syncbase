@@ -328,6 +328,12 @@ pub struct QueryCursor {
     /// every other cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_stats: Option<crate::query::index_exec::ScoreStats>,
+    /// A `_score` page merged across partitions: the statistics each
+    /// partition scored it with (statistics are per partition), by
+    /// partition id. Empty in every other cursor.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub partition_score_stats:
+        std::collections::BTreeMap<String, crate::query::index_exec::ScoreStats>,
 }
 
 /// Time bucketing granularities for `dateTrunc` aggregate groups (matches Postindex).

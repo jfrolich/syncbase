@@ -20,6 +20,7 @@ import {
   type DurableObjectStateLike,
   type HibernatableWebSocket,
   type R2BucketLike,
+  type TailSnapshot,
   WorkspaceFanout,
   WorkspaceSequencer,
   compactWorkspaceR2,
@@ -132,6 +133,9 @@ export class SequencerDO {
         await this._ctx.storage.setAlarm?.(Date.now() + 5_000);
       }
       return wireRes(res);
+    }
+    if (url.pathname === "/tail") {
+      return wireRes(await this._sequencer.readTail(url.searchParams.get("model") ?? ""));
     }
     if (url.pathname === "/hot") {
       const groups = (url.searchParams.get("syncGroups") ?? "").split(",").filter(Boolean);
@@ -260,6 +264,10 @@ const syncWorker = createSyncbaseWorker<Env>({
         if (model) qs.set("model", model);
         const res = await stub.fetch(`https://internal/hot?${qs.toString()}`);
         return readWire<Array<{ key: RowKey; row: RowState }>>(res);
+      },
+      async readTail(model) {
+        const res = await stub.fetch(`https://internal/tail?${new URLSearchParams({ model }).toString()}`);
+        return readWire<Record<string, TailSnapshot>>(res);
       },
     };
   },

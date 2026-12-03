@@ -22,7 +22,6 @@ import {
 import { cmd, compileSchemaToIR, defineSchema, f, m } from "@syncbase/schema";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
-  JsonFallbackSegmentCodec,
   MemoryR2Bucket,
   WorkspaceSequencer,
   compactWorkspaceR2,
@@ -276,96 +275,6 @@ describe("Layer 6: Cross-implementation Rust/WASM vs TypeScript differential par
         },
       ),
       { numRuns: 40 },
-    );
-  });
-
-  test("WASM compactBlobs matches TS fallback compactor across random multi-segment L0 streams", async () => {
-    const wasm = await loadSyncbaseWasm();
-    const wasmCodec = createWasmSegmentCodec(wasm as any);
-
-    await fc.assert(
-      fc.asyncProperty(
-        fc.array(fc.array(arbPrimitiveOp, { minLength: 1, maxLength: 6 }), {
-          minLength: 2,
-          maxLength: 4,
-        }),
-        fc.integer({ min: 0, max: 12 }),
-        async (batches, watermark) => {
-          const r2Wasm = new MemoryR2Bucket();
-          const r2Json = new MemoryR2Bucket();
-          const seqWasm = new WorkspaceSequencer({
-            workspaceId: "ws-p",
-            schema: paritySchema,
-            r2: r2Wasm,
-            segmentCodec: wasmCodec,
-            flushThresholdEvents: 1000,
-          });
-          const seqJson = new WorkspaceSequencer({
-            workspaceId: "ws-p",
-            schema: paritySchema,
-            r2: r2Json,
-            segmentCodec: JsonFallbackSegmentCodec,
-            engine: new MemoryLocalEngine(paritySchema),
-            flushThresholdEvents: 1000,
-          });
-
-          let idCounter = 0;
-          for (const ops of batches) {
-            const muts = ops.map((op) => ({
-              localSeq: ++idCounter,
-              clientEventId: `e-${idCounter}`,
-              op,
-            }));
-            await seqWasm.commitBatch({
-              userId: "alice",
-              syncGroups: ["team:eng", "team:design", "team:ops"],
-              mutations: muts,
-            });
-            await seqJson.commitBatch({
-              userId: "alice",
-              syncGroups: ["team:eng", "team:design", "team:ops"],
-              mutations: muts,
-            });
-            await seqWasm.flushL0ToR2();
-            await seqJson.flushL0ToR2();
-          }
-
-          const metaWasm = await compactWorkspaceR2({
-            workspaceId: "ws-p",
-            schema: paritySchema,
-            r2: r2Wasm,
-            sequencer: seqWasm,
-            codec: wasmCodec,
-            tombstoneWatermark: watermark,
-          });
-          const metaJson = await compactWorkspaceR2({
-            workspaceId: "ws-p",
-            schema: paritySchema,
-            r2: r2Json,
-            sequencer: seqJson,
-            codec: JsonFallbackSegmentCodec,
-            tombstoneWatermark: watermark,
-          });
-
-          expect(metaWasm === null).toBe(metaJson === null);
-          if (metaWasm && metaJson) {
-            const objWasm = await r2Wasm.get(seqWasm.segmentR2Key(metaWasm.id));
-            const objJson = await r2Json.get(seqJson.segmentR2Key(metaJson.id));
-            const rowsWasm = wasmCodec
-              .readRows(new Uint8Array(await objWasm!.arrayBuffer()))
-              .filter((r) => !r.key.model.startsWith("__sb_"));
-            const rowsJson = JsonFallbackSegmentCodec.readRows(
-              new Uint8Array(await objJson!.arrayBuffer()),
-            ).filter((r) => !r.key.model.startsWith("__sb_"));
-            expect(normalizeRows(rowsWasm)).toEqual(normalizeRows(rowsJson));
-            // Verify live rows also agree
-            expect(rowsWasm.filter((r) => !isRowDeleted(r.row)).length).toBe(
-              rowsJson.filter((r) => !isRowDeleted(r.row)).length,
-            );
-          }
-        },
-      ),
-      { numRuns: 30 },
     );
   });
 

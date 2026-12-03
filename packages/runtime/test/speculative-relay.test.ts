@@ -4,6 +4,7 @@
  * bus, and the Phase 3 gaps of the partitioned reader and worker.
  */
 
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { describe, expect, test } from "bun:test";
 import {
   Model,
@@ -20,7 +21,6 @@ import {
   FaultInjectingObjectStore,
   type HibernatableWebSocket,
   InProcessFanoutBus,
-  JsonFallbackSegmentCodec,
   type ManifestV2,
   MemoryObjectStore,
   ObjectEpochWalStore,
@@ -37,6 +37,7 @@ import {
   segmentObjectKey,
   syncGroupPartitionResolver,
   workspaceStoragePrefix,
+  createWasmSegmentCodec,
 } from "../src/index.ts";
 import { bunSqlite, entry, put, schema as issueSchema, uniqueTag } from "./phase3-helpers.ts";
 import { deferred, listing, tick } from "./wal-test-helpers.ts";
@@ -50,7 +51,7 @@ const WS = "ws-spec";
 const PREFIX = workspaceStoragePrefix(WS);
 const GROUPS = ["team:all"];
 const schema = buildSchemaDescriptor([Note]);
-const codec = JsonFallbackSegmentCodec;
+const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
 
 async function until(cond: () => boolean, what: string, timeoutMs = 2_000): Promise<void> {
   const start = Date.now();
@@ -624,7 +625,7 @@ describe("RFC 0002 Phase 3 gaps: partitioned reader and worker", () => {
     expect(boot.partitionSeqs).toEqual({ "team:a": 12, "team:b": 12 });
 
     const partialReader = new PartitionedEdgeSegmentReader(racing(), codec);
-    const partial = await partialReader.readPartial({ workspaceId: P_WS, partitionIds: parts2, model: "Issue", indexName: "teamId", keyValue: "eng", syncGroups: parts2 });
+    const partial = await partialReader.readPartial({ workspaceId: P_WS, partitionIds: parts2, model: "Issue", indexName: "teamId", keyValue: "eng", syncGroups: parts2, schema: issueSchema });
     expect(partial.rows).toHaveLength(24);
     expect(partialReader.manifestReloads).toBe(1);
     expect(staleReads).toBe(2);

@@ -1,11 +1,8 @@
 /**
- * RFC 0003 Phase 4a: a test-only host loop for the Rust `IndexExecution`
- * (through WASM). It fetches exactly the ranges the execution asks for, in
- * one parallel round per step, and is checked against a brute-force
- * evaluation over every row and against today's `/sync/query` reader
- * (`EdgeSegmentReader.readQuery`, match sets only: scores differ by design).
- *
- * Not wired into `worker.ts`: that is Phase 4b.
+ * RFC 0003 Phase 4b: the edge reader's host loop (`runEdgeQuery`) over the
+ * Rust `PartitionedExecution` (through WASM). It fetches exactly the ranges
+ * the execution asks for, in one parallel round per step, and is checked
+ * against a brute-force evaluation over every row, flushed and hot.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -21,25 +18,20 @@ import {
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
+  EdgeIndexCaches,
   EdgeSegmentReader,
-  type IndexTailRow,
-  IndexQueryExecution,
   MemoryObjectStore,
   ObjectManifestStore,
   type ObjectStoreLike,
+  type R2BucketLike,
   type RangeReadStats,
   type SegmentCodec,
   type SyncbaseIndexWasm,
-  type WasmFooterCacheLike,
   WorkspaceSequencer,
   createWasmSegmentCodec,
-  executorManifestJson,
-  fetchRanges,
   hasSearchIndex,
   objectStoreAsR2Bucket,
-  resolveAllSegments,
-  resolveIndexLevels,
-  syncFilterJson,
+  runEdgeQuery,
   workspaceStoragePrefix,
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
@@ -83,54 +75,31 @@ interface HostRun {
   explain: Record<string, unknown> & { text: string };
 }
 
-/**
- * The host loop: create an execution from the manifest, then answer each
- * `need` with exactly those ranges until it is done.
- */
+/** The edge reader's loop: manifest, the sequencer's tail, then range reads until done. */
 async function runHostQuery(
   wasm: SyncbaseIndexWasm,
   store: ObjectStoreLike,
   prefix: string,
   spec: QuerySpec,
-  tail: IndexTailRow[],
-  footerCache: WasmFooterCacheLike,
+  seq: WorkspaceSequencer,
+  caches: EdgeIndexCaches,
   syncGroups: string[] | null = null,
 ): Promise<HostRun> {
-  const loaded = (await new ObjectManifestStore(store, prefix).load())!;
-  const segments = await resolveAllSegments(store, prefix, loaded.manifest);
-  const levels = await resolveIndexLevels(store, loaded.manifest.index);
-  const exec = new IndexQueryExecution(wasm, {
-    kind: "query",
-    schemaJson: JSON.stringify(schema),
-    manifestJson: executorManifestJson(wasm, {
-      segments: segments.all,
-      index: loaded.manifest.index,
-      levels,
-      flushedSeq: loaded.manifest.flushedSeq,
-      schemaVersion: loaded.manifest.schemaVersion,
-    }),
-    specJson: JSON.stringify(toWireQuerySpec(spec)),
-    syncFilterJson: syncGroups ? syncFilterJson(syncGroups) : null,
-    tail,
-    footerCache,
-  });
   const stats: RangeReadStats = { requests: 0, bytes: 0 };
-  let rounds = 0;
-  let blobs: Uint8Array[] = [];
-  try {
-    for (;;) {
-      const step = exec.step(blobs);
-      if ("done" in step) {
-        exec.keepFooters(footerCache);
-        return { result: JSON.parse(step.done) as WireQueryResult, rounds, stats, explain: exec.explain() };
-      }
-      rounds++;
-      if (rounds > 64) throw new Error("execution did not finish in 64 rounds");
-      blobs = await fetchRanges(store, prefix, step.need, { stats });
-    }
-  } finally {
-    exec.free();
-  }
+  const out = await runEdgeQuery({
+    wasm,
+    r2: store as unknown as R2BucketLike,
+    schema,
+    schemaVersion: 1,
+    kind: "query",
+    spec,
+    syncGroups: syncGroups ?? undefined,
+    partitions: [{ id: "", prefix }],
+    readTail: () => seq.readTail(spec.model),
+    caches,
+    stats,
+  });
+  return { result: JSON.parse(out.json!) as WireQueryResult, rounds: out.rounds, stats, explain: out.explain };
 }
 
 function tokens(s: string): string[] {
@@ -275,24 +244,18 @@ async function fixture(n: number, seed = 5) {
   for (const r of hot) {
     if (isRowDeleted(r.row)) all.delete(r.key.id);
   }
-  const flushed = await seq.rowSource!.getSegmentRowsWithDocIds(hot.map((r) => r.key));
-  const tail: IndexTailRow[] = hot.map((r) => ({
-    key: r.key,
-    row: r.row,
-    flushedDocId: flushed.get(`${r.key.model}\x1f${r.key.id}`)?.docId ?? null,
-  }));
-  return { wasm, codec, inner, prefix, ws, seq, all, hot, tail };
+  return { wasm, codec, inner, prefix, ws, seq, all, hot };
 }
 
-describe("RFC 0003 Phase 4a: test host loop over IndexExecution", () => {
-  test("match sets equal brute force and today's /sync/query; only requested ranges are read", async () => {
+describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
+  test("match sets equal brute force over flushed and hot rows; only requested ranges are read", async () => {
     const fx = await fixture(3_000);
     const root = (await new ObjectManifestStore(fx.inner, fx.prefix).load())!.manifest;
     // Both index tiers are in use.
     expect(root.index.levels).not.toBeNull();
     const counting = new CountingStore(fx.inner);
     const store = counting as unknown as ObjectStoreLike;
-    const footerCache = new fx.wasm.WasmFooterCache();
+    const caches = new EdgeIndexCaches();
     const filters: FilterExpr[] = [
       { type: "eq", field: "teamId", value: "t7" },
       { type: "range", field: "votes", gte: 90 },
@@ -302,46 +265,23 @@ describe("RFC 0003 Phase 4a: test host loop over IndexExecution", () => {
       { type: "or", clauses: [{ type: "eq", field: "teamId", value: "t1" }, { type: "eq", field: "teamId", value: "t2" }] },
     ];
     for (const filter of filters) {
-      const run = await runHostQuery(fx.wasm, store, fx.prefix, { model: "Issue", filter, limit: 100_000 }, fx.tail, footerCache);
-      const got = run.result.hits.map((h) => h.id).sort();
-      expect(got, JSON.stringify(filter)).toEqual(bruteForce(fx.all, filter));
-      // Text clauses are scored (BM25 with per-partition statistics).
-      if (JSON.stringify(filter).includes('"text"')) {
-        expect(run.result.hits.every((h) => typeof h.score === "number")).toBe(true);
+      for (const groups of [null, ["team:a"]]) {
+        const run = await runHostQuery(fx.wasm, store, fx.prefix, { model: "Issue", filter, limit: 100_000 }, fx.seq, caches, groups);
+        const got = run.result.hits.map((h) => h.id).sort();
+        expect(got, JSON.stringify(filter)).toEqual(bruteForce(fx.all, filter));
+        // Text clauses are scored (BM25 with per-partition statistics).
+        if (JSON.stringify(filter).includes('"text"')) {
+          expect(run.result.hits.every((h) => typeof h.score === "number")).toBe(true);
+        }
+        expect(run.rounds).toBeLessThanOrEqual(7);
+        expect(run.explain.text).toContain("explain Issue (analyzed)");
       }
-      expect(run.rounds).toBeLessThanOrEqual(8);
-      expect(run.explain.text).toContain("explain Issue (analyzed)");
     }
+    // A caller outside every group sees nothing.
+    const none = await runHostQuery(fx.wasm, store, fx.prefix, { model: "Issue", limit: 100 }, fx.seq, caches, ["team:zzz"]);
+    expect(none.result.hits).toEqual([]);
     expect(counting.wholeObjectGets).toEqual([]);
-
-    // Today's /sync/query (full text over segment postings): the same match sets.
-    const reader = new EdgeSegmentReader(objectStoreAsR2Bucket(fx.inner), fx.codec);
-    for (const q of ["needle", "rust", "gamma"]) {
-      const legacy = await reader.readQuery({
-        workspaceId: fx.ws,
-        model: "Issue",
-        schema,
-        syncGroups: ["team:a"],
-        hotRows: fx.hot,
-        fullTextField: "title",
-        searchQuery: q,
-        limit: 100_000,
-      });
-      const run = await runHostQuery(
-        fx.wasm,
-        store,
-        fx.prefix,
-        { model: "Issue", filter: { type: "text", field: "title", query: q }, limit: 100_000 },
-        fx.tail,
-        footerCache,
-        ["team:a"],
-      );
-      // `/sync/query` can return a row deleted (or changed) in a newer
-      // segment that has no posting for the term (pinned below); compare
-      // live rows only.
-      const legacyLive = legacy.rows.filter((r) => fx.all.has(r.key.id)).map((r) => r.key.id);
-      expect(run.result.hits.map((h) => h.id).sort(), q).toEqual(legacyLive.sort());
-    }
+    expect(counting.rangeGets).toBeGreaterThan(0);
   });
 
   test("a selective query reads few bytes in few rounds; a warm footer cache reads fewer", async () => {
@@ -350,27 +290,33 @@ describe("RFC 0003 Phase 4a: test host loop over IndexExecution", () => {
     for (const k of fx.inner.keys().filter((k) => /\.(sbseg|sbidx)$/.test(k))) {
       total += (await (await fx.inner.get(k))!.arrayBuffer()).byteLength;
     }
-    const footerCache = new fx.wasm.WasmFooterCache();
+    // No byte-range cache, so warm reads count what the footer cache saves.
+    const caches = new EdgeIndexCaches({ blocks: { get: () => undefined, set: () => {} } });
     const spec: QuerySpec = { model: "Issue", filter: { type: "text", field: "title", query: "needle" }, limit: 20 };
-    const cold = await runHostQuery(fx.wasm, fx.inner, fx.prefix, spec, fx.tail, footerCache);
-    const warm = await runHostQuery(fx.wasm, fx.inner, fx.prefix, spec, fx.tail, footerCache);
+    const cold = await runHostQuery(fx.wasm, fx.inner, fx.prefix, spec, fx.seq, caches);
+    const warm = await runHostQuery(fx.wasm, fx.inner, fx.prefix, spec, fx.seq, caches);
     expect(cold.result.hits.map((h) => h.id).sort()).toEqual(bruteForce(fx.all, spec.filter!).slice(0, 20));
     expect(warm.result.hits).toEqual(cold.result.hits);
     expect(cold.rounds).toBeLessThanOrEqual(6);
+    expect(warm.rounds).toBeLessThanOrEqual(3);
     expect(total).toBeGreaterThan(0);
-    expect(cold.stats.bytes).toBeLessThan(total * 0.05);
+    // 10% of the store: 5% before segment v7 dropped the posting blocks (the
+    // store is 30% smaller). Most of it is one index block per run for the
+    // term (7 runs, about 38 KB) and the footers of the segments the page
+    // reads (about 15 KB, 24 KB with v6 posting directories).
+    expect(cold.stats.bytes).toBeLessThan(total * 0.1);
     expect(warm.stats.bytes).toBeLessThan(cold.stats.bytes);
     console.log(
       `selective query over ${fx.all.size} rows: cold ${cold.rounds} rounds ${cold.stats.requests} ranges ${cold.stats.bytes} B, ` +
-        `warm ${warm.rounds} rounds ${warm.stats.bytes} B, objects total ${total} B`,
+        `warm ${warm.rounds} rounds ${warm.stats.requests} ranges ${warm.stats.bytes} B, objects total ${total} B`,
     );
   });
 
-  // Earlier-phase bug (Phase 2 `/sync/query`): a full-text query only merges
-  // the segments whose postings match, so a row deleted in a newer segment
-  // comes back with its old version. The index path (above) is right. Remove
-  // `.failing` once `/sync/query` is answered by the index (Phase 4b).
-  test.failing("pinned: /sync/query returns a row deleted in a newer segment", async () => {
+  // Earlier-phase bug (Phase 2 `/sync/query`): a full-text query only merged
+  // the segments whose postings matched, so a row deleted in a newer segment
+  // came back with its old version. The edge reader answers through the
+  // index, whose delete set drops the deleted version.
+  test("pinned: /sync/query does not return a row deleted in a newer segment", async () => {
     const { codec } = await loadIndexWasm();
     const inner = new MemoryObjectStore();
     const seq = new WorkspaceSequencer({
@@ -390,14 +336,13 @@ describe("RFC 0003 Phase 4a: test host loop over IndexExecution", () => {
     await seq.flushL0ToR2();
     await seq.commitBatch(entry(uniqueTag("pin"), [{ op: "delete", model: "Issue", id: "gone" }], ["team:a"]));
     await seq.flushL0ToR2();
-    const legacy = await new EdgeSegmentReader(objectStoreAsR2Bucket(inner), codec).readQuery({
+    const result = await new EdgeSegmentReader(objectStoreAsR2Bucket(inner), codec).readDeclarativeQuery({
       workspaceId: "ws-pin",
-      model: "Issue",
       schema,
+      spec: { model: "Issue", filter: { type: "text", field: "title", query: "needle" } },
       syncGroups: ["team:a"],
-      fullTextField: "title",
-      searchQuery: "needle",
+      tail: (m) => seq.readTail(m),
     });
-    expect(legacy.rows.map((r) => r.key.id)).toEqual([]);
+    expect(result.hits.map((h) => h.id)).toEqual([]);
   });
 });

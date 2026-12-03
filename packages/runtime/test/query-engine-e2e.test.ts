@@ -29,15 +29,17 @@ import {
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   EdgeSegmentReader,
+  IndexBuildingError,
   MemoryR2Bucket,
   PartitionedEdgeSegmentReader,
   PartitionedWorkspaceSequencer,
   type SqlStorageLike,
   WorkspaceSequencer,
-  aggregateSegmentsDeclarative,
   createSyncbaseWorker,
   createWasmSegmentCodec,
-  querySegmentsDeclarative,
+  EdgeIndexCaches,
+  runEdgeQuery,
+  type SyncbaseIndexWasm,
   syncFilterJson,
   syncGroupPartitionResolver,
   toDeclarativeQueryError,
@@ -173,7 +175,7 @@ async function seedWorkspace(opts?: { schemaVersion?: number; minClientSchemaVer
     getSequencer: () => seq,
     upgradeToFanout: async () => new Response("ws"),
   });
-  return { r2, seq, codec, worker };
+  return { r2, seq, codec, worker, commit };
 }
 
 type Worker = Awaited<ReturnType<typeof seedWorkspace>>["worker"];
@@ -340,10 +342,9 @@ describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments
     expect(ids(bin.body)).toEqual([id(1), id(2), id(50), id(51)]);
     expect(bin.body.nextCursor).toEqual((await query(worker, orderFirst)).nextCursor!);
 
-    // GET /sync/query keeps working unchanged next to the POST endpoints.
+    // The old GET /sync/query is gone: POST /sync/query answers ranges, prefixes and text with cursors.
     const legacy = await worker.fetch(new Request("https://edge.test/sync/query?model=Issue&limit=2"), {});
-    expect(legacy.status).toBe(200);
-    expect(((await legacy.json()) as { rows: unknown[] }).rows.length).toBe(2);
+    expect(legacy.status).toBe(404);
   });
 
   test("aggregate: value, expand, bucket, measures, having, orderBy, limit", async () => {
@@ -454,26 +455,18 @@ describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments
   });
 });
 
-describe("Fan-out hot mirror rows (partial patches, bare tombstones, auth shadows)", () => {
-  test("partial hot rows merge over their R2 segment state; tombstones shadow flushed rows", async () => {
-    const { r2, seq, codec } = await seedWorkspace();
+describe("the tail of queries comes from the owner, not the Fan-out mirror", () => {
+  test("unflushed patches, deletes and sync-group moves shadow flushed rows; mirror rows are not used", async () => {
+    const { r2, seq, codec, commit } = await seedWorkspace();
+    await commit([
+      { op: "patch", model: "Issue", id: id(6), fields: { priority: 7 } },
+      { op: "delete", model: "Issue", id: id(8) },
+      { op: "patch", model: "Issue", id: id(10), fields: { teamId: "design" }, syncGroups: ["team:design"] },
+    ]);
     const scalar = (value: ScalarValue, seqNo: number) => ({ kind: "scalar" as const, value, seq: seqNo });
+    // A Fan-out mirror that disagrees (it has no document ids, so queries never read it).
     const mirrorRows: Array<{ key: RowKey; row: RowState }> = [
-      // Partial patch: only `priority`, no sync groups (seq 0 keeps the segment's groups).
-      {
-        key: { model: "Issue", id: id(6) },
-        row: { fields: { priority: scalar(7, 100) }, deletedAt: null, recreatedSeq: 0, syncGroupsSeq: 0, syncGroups: [], updatedSeq: 100 },
-      },
-      // Bare tombstone of a flushed eng row.
-      {
-        key: { model: "Issue", id: id(8) },
-        row: { fields: {}, deletedAt: 101, recreatedSeq: 0, syncGroupsSeq: 0, syncGroups: [], updatedSeq: 101 },
-      },
-      // Metadata-only shadow: eng row moved to team:design in the hot tail.
-      {
-        key: { model: "Issue", id: id(10) },
-        row: { fields: {}, deletedAt: null, recreatedSeq: 0, syncGroupsSeq: 102, syncGroups: ["team:design"], updatedSeq: 102 },
-      },
+      { key: { model: "Issue", id: id(12) }, row: { fields: { priority: scalar(99, 999) }, deletedAt: 999, recreatedSeq: 0, syncGroupsSeq: 0, syncGroups: [], updatedSeq: 999 } },
     ];
     const worker = createSyncbaseWorker({
       schema: SCHEMA,
@@ -490,9 +483,12 @@ describe("Fan-out hot mirror rows (partial patches, bare tombstones, auth shadow
     }, "eng");
     expect(ids(res)).toEqual([id(6), id(12)]);
     expect(res.hits[0]!.fields).toMatchObject({ priority: 7, title: issueFields(6).title as string, teamId: "eng" });
-    expect(res.headSeq).toBe(102);
+    expect(res.headSeq).toBe(seq.manifest.headSeq);
     const byPriority = await query(worker, { model: "Issue", filter: { type: "eq", field: "priority", value: 7 } }, "eng");
     expect(ids(byPriority)).toEqual([id(6)]);
+    // The flushed version of the moved row never matches its old team.
+    const eng = await query(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" } }, "admin");
+    expect(ids(eng)).not.toContain(id(10));
   });
 });
 
@@ -594,16 +590,23 @@ describe("row-level authorization (SyncFilter) is enforced inside the Rust engin
     expect(syncFilterJson(undefined)).toBeNull();
     const { r2, seq } = await seedWorkspace();
     await seq.flushL0ToR2();
-    const manifest = JSON.parse(await (await r2.get(`workspaces/${WS}/manifest.json`))!.text());
-    const blobs = await Promise.all(
-      manifest.l0.map(async (s: { id: string }) =>
-        new Uint8Array(await (await r2.get(`workspaces/${WS}/segments/${s.id}.sbseg`))!.arrayBuffer()),
-      ),
-    );
-    const none = await querySegmentsDeclarative(SCHEMA, blobs, [], { model: "Issue" }, [], wasm);
-    expect(ids(none)).toEqual([id(60)]);
-    const trusted = await querySegmentsDeclarative(SCHEMA, blobs, [], { model: "Issue" }, undefined, wasm);
-    expect(trusted.hits.length).toBe(42);
+    const run = async (syncGroups: string[] | undefined) =>
+      JSON.parse(
+        (await runEdgeQuery({
+          wasm: wasm as unknown as SyncbaseIndexWasm,
+          r2,
+          schema: SCHEMA,
+          schemaVersion: 1,
+          kind: "query",
+          spec: { model: "Issue" },
+          syncGroups,
+          partitions: [{ id: "", prefix: `workspaces/${WS}` }],
+          readTail: async () => ({}),
+          caches: new EdgeIndexCaches(),
+        })).json!,
+      ) as QueryResult;
+    expect(ids(await run([]))).toEqual([id(60)]);
+    expect((await run(undefined)).hits.length).toBe(42);
   });
 });
 
@@ -732,8 +735,8 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
   });
 });
 
-describe("on-read migration, HTTP 426, and HTTP 400", () => {
-  test("outdated schemaVersion 1 segments are migrated on read under schemaVersion 2", async () => {
+describe("schema upgrades, HTTP 426, and HTTP 400", () => {
+  test("queries answer 503 index-building until the sequencer migrated and reindexed schemaVersion 1 segments", async () => {
     @model({ name: "Task", loadStrategy: "instant" })
     class TaskV1 extends Model {
       @field({ fullText: true }) accessor label = "";
@@ -788,6 +791,24 @@ describe("on-read migration, HTTP 426, and HTTP 400", () => {
       upgradeToFanout: async () => new Response("ws"),
     });
 
+    // The index was built for schemaVersion 1: retry once the owner migrated.
+    const pending = await post<{ retryable: boolean }>(worker, "/sync/query", { model: "Task" }, { user: "eng", schemaVersion: 2 });
+    expect(pending.status).toBe(503);
+    expect(pending.body.retryable).toBe(true);
+
+    // The owner under schemaVersion 2 rewrites the segments and reindexes.
+    const seqV2 = new WorkspaceSequencer({
+      workspaceId: WS,
+      schema: schemaV2,
+      schemaVersion: 2,
+      migrations,
+      sql: createMemorySql(),
+      r2,
+      wasm,
+      segmentCodec: codec,
+    });
+    await seqV2.compactLeveled({ force: true });
+
     const res = await post<QueryResult>(
       worker,
       "/sync/query",
@@ -806,24 +827,14 @@ describe("on-read migration, HTTP 426, and HTTP 400", () => {
     );
     expect(agg.body.groups[0]!.columns.s).toBe(6);
 
-    // Without migrations the reader serves raw v1 rows (no `title`).
     const reader = new EdgeSegmentReader(r2, codec, { schemaVersion: 2 });
-    const raw = await reader.readDeclarativeQuery({
+    const direct = await reader.readDeclarativeQuery({
       workspaceId: WS,
       schema: schemaV2,
       spec: { model: "Task", filter: { type: "text", field: "title", query: "rust" } },
       syncGroups: USERS.eng!,
     });
-    expect(raw.hits).toEqual([]);
-    const migrated = await reader.readDeclarativeQuery({
-      workspaceId: WS,
-      schema: schemaV2,
-      spec: { model: "Task", filter: { type: "text", field: "title", query: "rust" } },
-      syncGroups: USERS.eng!,
-      migrations,
-      targetSchemaVersion: 2,
-    });
-    expect(ids(migrated)).toEqual(["t1"]);
+    expect(ids(direct)).toEqual(["t1"]);
 
     // Outdated clients get HTTP 426 on every declarative endpoint.
     for (const path of ["/sync/query", "/sync/aggregate", "/sync/explain"]) {
@@ -914,11 +925,12 @@ async function seedPartitionedWorkspace() {
       return s;
     },
   });
+  const oracleR2 = new MemoryR2Bucket();
   const oracleSeq = new WorkspaceSequencer({
     workspaceId: WS,
     schema: SCHEMA,
     sql: createMemorySql(),
-    r2: new MemoryR2Bucket(),
+    r2: oracleR2,
     wasm,
     segmentCodec: codec,
   });
@@ -971,7 +983,7 @@ async function seedPartitionedWorkspace() {
     "team:design": (await partReader.readManifest(PWS, "team:design"))?.headSeq ?? 0,
     [EMPTY_PARTITION]: 0,
   });
-  return { r2, codec, sharded, parts, oracleSeq, commit, flush, makeWorker, worker, r2OnlyWorker, partReader, r2Heads };
+  return { r2, oracleR2, codec, sharded, parts, oracleSeq, commit, flush, makeWorker, worker, r2OnlyWorker, partReader, r2Heads };
 }
 
 type PartitionedSeed = Awaited<ReturnType<typeof seedPartitionedWorkspace>>;
@@ -998,7 +1010,7 @@ async function seedPartitionedIssues(): Promise<PartitionedSeed & { oracle: Work
     { op: "delete", model: "Issue", id: id(3), syncGroups: ["team:design"] },
     put(51, { ...issueFields(51), title: "hot design rust newcomer", priority: 8 }),
   ], ["team:design"]);
-  const oracle = seed.makeWorker(() => seed.oracleSeq as never);
+  const oracle = seed.makeWorker(() => seed.oracleSeq as never, { r2: seed.oracleR2 });
   return { ...seed, oracle };
 }
 
@@ -1056,11 +1068,23 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     ];
     for (const user of ["admin", "eng"]) {
       for (const shape of shapes) {
+        const full = await query(oracle, { ...shape, limit: null }, user);
+        if (shape.sort?.some((s) => s.field === "_score")) {
+          // BM25 statistics are per partition (RFC 0003 section 9.5), so
+          // scores differ from one sequencer's: the merged order is by each
+          // partition's scores, and a walk returns every match once.
+          const page = await query(worker, shape, user);
+          const scores = page.hits.map((h) => h.score!);
+          expect(scores).toEqual([...scores].sort((a, b) => b - a));
+          const walked = await walk((s) => query(worker, s, user), shape);
+          expect(new Set(walked).size).toBe(walked.length);
+          expect([...walked].sort()).toEqual(ids(full).sort());
+          continue;
+        }
         const got = logical(await query(worker, shape, user));
         const want = logical(await query(oracle, shape, user));
         expect(got).toEqual(want);
         // Keyset pages walk rows from both partitions in one global order; cursors are interchangeable.
-        const full = await query(oracle, { ...shape, limit: null }, user);
         expect(await walk((s) => query(worker, s, user), shape)).toEqual(ids(full));
         let flip = 0;
         expect(await walk((s) => query(++flip % 2 ? worker : oracle, s, user), shape)).toEqual(ids(full));
@@ -1256,7 +1280,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     }
   });
 
-  test("cross-partition row merge is order-independent, including equal-seq ties", async () => {
+  test("the Rust row merge is order-independent and matches TS mergeRowStates, including equal-seq ties", async () => {
     const codec = createWasmSegmentCodec(wasm);
     const scalar = (value: ScalarValue, seqNo: number) => ({ kind: "scalar" as const, value, seq: seqNo });
     const row = (over: Partial<RowState>): RowState => ({
@@ -1288,39 +1312,27 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     ];
     const blobA = codec.buildSegment(SCHEMA, a, "seg-a", 0, 1);
     const blobB = codec.buildSegment(SCHEMA, b, "seg-b", 0, 1);
-    const spec: QuerySpec = { model: "Issue", select: ["_id", "title", "priority"] };
-    const aggSpec: QuerySpec = { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }, { name: "s", kind: "sum", field: "priority" }] } };
-    // Every layout the reader can produce: both partitions as R2 blobs (either
-    // order), or one partition's rows unflushed as hot rows.
-    const layouts: Array<[Uint8Array[], Array<{ key: RowKey; row: RowState }>]> = [
-      [[blobA, blobB], []],
-      [[blobB, blobA], []],
-      [[blobA], b],
-      [[blobB], a],
-    ];
-    const run = async (blobs: Uint8Array[], hot: Array<{ key: RowKey; row: RowState }>, groups: string[]) => {
-      const q = await querySegmentsDeclarative(SCHEMA, blobs, hot, spec, groups, wasm);
-      const g = await aggregateSegmentsDeclarative(SCHEMA, blobs, hot, aggSpec, groups, wasm);
-      return { hits: q.hits.map((h) => [h.id, h.fields] as const), groups: g.groups };
-    };
-    for (const groups of [USERS.admin!, USERS.eng!, ["team:design"]]) {
-      const results = [];
-      for (const [blobs, hot] of layouts) results.push(await run(blobs, hot, groups));
-      for (const r of results) expect(r).toEqual(results[0]!);
-
-      // Both partitions unflushed: hot rows of a key are pre-merged in TS
-      // (`mergeRowStates`), whose canonical-bytes tie-breaker matches Rust
-      // `FieldValue::canonical_bytes()` byte-for-byte (including "alpha" vs "beta").
-      const premerged = new Map<string, { key: RowKey; row: RowState }>();
-      for (const item of [...a, ...b]) {
-        const prev = premerged.get(item.key.id);
-        premerged.set(item.key.id, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
-      }
-      const hotOnly = await run([], [...premerged.values()], groups);
-      expect(hotOnly).toEqual(results[0]!);
+    // The Rust segment merge (compaction) is order-independent and agrees with TS.
+    const rustMerge = (blobs: Uint8Array[]) =>
+      new Map(codec.readRows(codec.compactBlobs(SCHEMA, blobs, 0, "merged", 1)).map((r) => [r.key.id, r.row]));
+    const ab = rustMerge([blobA, blobB]);
+    const ba = rustMerge([blobB, blobA]);
+    for (const [key, row] of ab) {
+      const other = ba.get(key)!;
+      expect(isRowDeleted(other)).toBe(isRowDeleted(row));
+      expect(other.syncGroups).toEqual(row.syncGroups);
+      expect(other.fields).toEqual(row.fields);
     }
-    const admin = await querySegmentsDeclarative(SCHEMA, [blobB, blobA], [], spec, USERS.admin!, wasm);
-    expect(ids(admin)).toEqual([id(1), id(3), id(4)]);
+    for (let i = 0; i < a.length; i++) {
+      const ts = mergeRowStates(a[i]!.row, b[i]!.row);
+      const rust = ab.get(a[i]!.key.id)!;
+      expect(isRowDeleted(rust)).toBe(isRowDeleted(ts));
+      expect(rust.syncGroups).toEqual(ts.syncGroups);
+      expect(rust.fields.title).toEqual(ts.fields.title);
+    }
+    expect(isRowDeleted(ab.get(id(2))!)).toBe(true);
+    expect(ab.get(id(1))!.fields.title).toMatchObject({ value: "alpha" });
+    expect(ab.get(id(3))!.fields.title).toMatchObject({ value: "dst" });
     // TS mergeRowStates agrees with the Rust merge in both orders.
     for (let i = 0; i < a.length; i++) {
       const ab = mergeRowStates(a[i]!.row, b[i]!.row);
@@ -1332,9 +1344,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(isRowDeleted(mergeRowStates(a[1]!.row, b[1]!.row))).toBe(true);
     expect(mergeRowStates(a[3]!.row, b[3]!.row).syncGroups).toEqual(["team:eng"]);
     // Rust: canonical bytes are length-prefixed, so "alpha" (len 5) beats "beta" (len 4).
-    expect(admin.hits.find((h) => h.id === id(1))!.fields.title).toBe("alpha");
     expect(mergeRowStates(a[0]!.row, b[0]!.row).fields.title).toEqual({ kind: "scalar", seq: 10, value: "alpha" });
-    expect(admin.hits.find((h) => h.id === id(3))!.fields.title).toBe("dst");
   });
 
   test("TS mergeRowStates equal-seq tie-breaker matches Rust FieldValue::canonical_bytes across all scalar types", async () => {
@@ -1374,20 +1384,14 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     const rowB = makeRow(fieldsB);
     const blobA = codec.buildSegment(SCHEMA, [{ key, row: rowA }], "tie-a", 0, 1);
     const blobB = codec.buildSegment(SCHEMA, [{ key, row: rowB }], "tie-b", 0, 1);
-    const spec: QuerySpec = { model: "Issue" };
-    const rustAB = await querySegmentsDeclarative(SCHEMA, [blobA, blobB], [], spec, USERS.admin!, wasm);
-    const rustBA = await querySegmentsDeclarative(SCHEMA, [blobB, blobA], [], spec, USERS.admin!, wasm);
-    expect(rustAB.hits).toEqual(rustBA.hits);
-
-    const tsAB = mergeRowStates(rowA, rowB);
-    const tsBA = mergeRowStates(rowB, rowA);
-    const tsHotAB = await querySegmentsDeclarative(SCHEMA, [], [{ key, row: tsAB }], spec, USERS.admin!, wasm);
-    const tsHotBA = await querySegmentsDeclarative(SCHEMA, [], [{ key, row: tsBA }], spec, USERS.admin!, wasm);
-    expect(tsHotAB.hits).toEqual(rustAB.hits);
-    expect(tsHotBA.hits).toEqual(rustAB.hits);
+    const merged = (blobs: Uint8Array[]) => codec.readRows(codec.compactBlobs(SCHEMA, blobs, 0, "tie", 1))[0]!.row;
+    const rustAB = merged([blobA, blobB]);
+    expect(merged([blobB, blobA]).fields).toEqual(rustAB.fields);
+    expect(mergeRowStates(rowA, rowB).fields).toEqual(rustAB.fields);
+    expect(mergeRowStates(rowB, rowA).fields).toEqual(rustAB.fields);
   });
 
-  test("outdated schemaVersion segments are migrated per partition on read; empty partitions are skipped", async () => {
+  test("partitions answer once each owner migrated and reindexed; empty partitions are skipped", async () => {
     @model({ name: "Task", loadStrategy: "instant" })
     class TaskV1 extends Model {
       @field({ fullText: true }) accessor label = "";
@@ -1425,7 +1429,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
       mutations: [t("t1", "migrate rust segments", "eng"), t("t2", "design rust secret", "design"), t("t3", "plain web task", "eng")].map((op, i) => ({ localSeq: i + 1, clientEventId: `m${i}`, op })),
     });
     await sharded.flushAllL0ToR2();
-    const reader = new PartitionedEdgeSegmentReader(r2, codec, { schemaVersion: 2, migrations });
+    const reader = new PartitionedEdgeSegmentReader(r2, codec, { schemaVersion: 2 });
     const base = {
       workspaceId: PWS,
       partitionIds: ["team:eng", "team:design", EMPTY_PARTITION],
@@ -1433,18 +1437,21 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
       spec: { model: "Task", filter: { type: "text", field: "title", query: "rust" } } as QuerySpec,
       syncGroups: USERS.admin!,
     };
+    // Indexed for schemaVersion 1 until each partition's owner migrated.
+    await expect(reader.readDeclarativeQuery(base)).rejects.toBeInstanceOf(IndexBuildingError);
+    for (const pid of ["team:eng", "team:design"]) {
+      const owner = new WorkspaceSequencer({ workspaceId: PWS, partitionId: pid, schema: schemaV2, schemaVersion: 2, migrations, sql: createMemorySql(), r2, wasm, segmentCodec: codec });
+      await owner.compactLeveled({ force: true });
+    }
     const res = await reader.readDeclarativeQuery(base);
     expect(ids(res)).toEqual(["t1", "t2"]);
     expect(res.hits[0]!.fields.title).toBe("migrate rust segments");
     expect(res.partitionSeqs).toEqual({ "team:eng": 2, "team:design": 1, [EMPTY_PARTITION]: 0 });
     expect(res.headSeq).toBe(2);
     expect(ids(await reader.readDeclarativeQuery({ ...base, syncGroups: USERS.eng! }))).toEqual(["t1"]);
-    // Per-call overrides win over the reader defaults.
-    const raw = new PartitionedEdgeSegmentReader(r2, codec);
-    expect((await raw.readDeclarativeQuery(base)).hits).toEqual([]);
-    expect(ids(await raw.readDeclarativeQuery({ ...base, migrations, targetSchemaVersion: 2 }))).toEqual(["t1", "t2"]);
-    const count = await raw.readDeclarativeAggregate({ ...base, spec: { model: "Task", aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, migrations, targetSchemaVersion: 2 });
+    const count = await reader.readDeclarativeAggregate({ ...base, spec: { model: "Task", aggregate: { measures: [{ name: "n", kind: "countAll" }] } } });
     expect(count.groups[0]!.columns.n).toBe(3);
+    const raw = reader;
     // Nothing flushed at all: every partition is empty.
     const empty = await raw.readDeclarativeExplain({ ...base, workspaceId: "ws-none", analyze: true });
     expect(empty.counts.rowsReturned).toBe(0);

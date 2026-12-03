@@ -51,8 +51,9 @@ export interface HibernatableWebSocket {
 
 /**
  * Wraps an `R2BucketLike` with Cloudflare's Edge Cache API (`caches.default`)
- * for immutable segment objects (`*.sbseg`), keyed by R2 object key + exact
- * byte range. Mutable keys (`manifest.json`) always bypass the edge cache.
+ * for immutable segments and index files (`*.sbseg`, `*.sbidx`), keyed by R2
+ * object key + exact byte range. Mutable keys (`manifest.json`) always
+ * bypass the edge cache.
  */
 export function createEdgeCachedR2(bucket: R2BucketLike): R2BucketLike {
   const cfCaches = (globalThis as { caches?: { default?: Cache } }).caches?.default;
@@ -60,7 +61,7 @@ export function createEdgeCachedR2(bucket: R2BucketLike): R2BucketLike {
 
   return {
     async get(key, options) {
-      if (!key.endsWith(".sbseg")) {
+      if (!key.endsWith(".sbseg") && !key.endsWith(".sbidx")) {
         return bucket.get(key, options);
       }
       const rangeTag = options?.range
@@ -167,59 +168,6 @@ export interface SegmentCodec {
     schemaVersion?: number,
   ): Uint8Array;
   readRows(segmentBytes: Uint8Array): Array<{ key: RowKey; row: RowState; docId?: number | null }>;
-  queryIndex(
-    segmentBytes: Uint8Array,
-    model: string,
-    indexName: string,
-    keyValue: string,
-  ): Array<{ key: RowKey; row: RowState }>;
-}
-
-/**
- * Default JS codec used when `syncbase-wasm` is not explicitly injected.
- * Preserves binary Uint8Array fields via base64 so tests exercise full CRDT roundtrips.
- */
-export const JsonFallbackSegmentCodec: SegmentCodec = {
-  buildSegment(_schema, rows) {
-    return new TextEncoder().encode(JSON.stringify(rows, replacer));
-  },
-  readRows(segmentBytes) {
-    return JSON.parse(new TextDecoder().decode(segmentBytes), reviver) as Array<{
-      key: RowKey;
-      row: RowState;
-    }>;
-  },
-  queryIndex(segmentBytes, model, indexName, keyValue) {
-    const rows = this.readRows(segmentBytes);
-    return rows.filter(({ key, row }) => {
-      if (key.model !== model) return false;
-      if (indexName === "id") return key.id === keyValue;
-      const entry = row.fields[indexName];
-      if (!entry || entry.kind !== "scalar" || entry.value === null || entry.value === undefined) {
-        return false;
-      }
-      return String(entry.value) === keyValue;
-    });
-  },
-};
-
-function replacer(_key: string, value: unknown): unknown {
-  if (value instanceof Uint8Array) {
-    return { __u8: Array.from(value) };
-  }
-  return value;
-}
-
-function reviver(_key: string, value: unknown): unknown {
-  if (
-    value &&
-    typeof value === "object" &&
-    "__u8" in value &&
-    Array.isArray((value as { __u8: unknown }).__u8)
-  ) {
-    return new Uint8Array((value as { __u8: number[] }).__u8);
-  }
-  return value;
 }
 
 /**

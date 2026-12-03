@@ -15,7 +15,7 @@ use syncbase_core::segment::TRAILER_LEN;
 use syncbase_core::wire::{decode_wire, encode_wire, WireValue};
 use syncbase_core::{
     CrdtFieldState, FieldEntry, FieldSchema, FieldType, FieldValue,
-    IndexSchema, LoadStrategy, MemoryObjectStore, ModelSchema, ObjectStore, PostingKey, Result,
+    IndexSchema, LoadStrategy, MemoryObjectStore, ModelSchema, ObjectStore, Result,
     RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentFooter, SegmentReader, Value,
 };
 
@@ -189,9 +189,9 @@ fn store_with(bytes: &[u8]) -> MemoryObjectStore {
     store
 }
 
-/// Read and verify everything in a segment: footer, every data block, and
-/// every posting block. Any corruption surfaces as `Err`.
-type WholeSegment = (SegmentFooter, Vec<(RowKey, RowState)>, Vec<(PostingKey, Vec<RowKey>)>);
+/// Read and verify everything in a segment: footer and every data block.
+/// Any corruption surfaces as `Err`.
+type WholeSegment = (SegmentFooter, Vec<(RowKey, RowState)>);
 
 fn read_whole_segment(bytes: &[u8]) -> Result<WholeSegment> {
     let store = store_with(bytes);
@@ -200,36 +200,17 @@ fn read_whole_segment(bytes: &[u8]) -> Result<WholeSegment> {
     for b in &footer.data_blocks {
         rows.extend(SegmentReader::read_data_block(&store, "s", b, footer.version)?);
     }
-    let mut postings = Vec::new();
-    for p in &footer.posting_blocks {
-        let raw = store.get_range("s", p.offset, p.len as usize)?;
-        postings.extend(SegmentReader::decode_posting_block_checked(
-            &raw,
-            p.crc32,
-            p.compressed,
-        )?);
-    }
-    Ok((footer, rows, postings))
+    Ok((footer, rows))
 }
 
-/// Expected posting lists for live rows, computed independently of the builder.
-fn expected_postings(
-    rows: &BTreeMap<RowKey, RowState>,
-    schema: &SchemaDescriptor,
-) -> BTreeMap<PostingKey, Vec<RowKey>> {
-    let mut out: BTreeMap<PostingKey, Vec<RowKey>> = BTreeMap::new();
-    for (k, r) in rows {
-        if r.is_deleted() {
-            continue;
-        }
-        for (index, value) in schema.extract_index_keys(&k.model, r) {
-            out.entry(PostingKey::index(&k.model, index, value)).or_default().push(k.clone());
-        }
-        for g in &r.sync_groups {
-            out.entry(PostingKey::sync_group(g)).or_default().push(k.clone());
-        }
-    }
-    out
+/// Sync groups of live rows, computed independently of the builder.
+fn expected_sync_groups(rows: &BTreeMap<RowKey, RowState>) -> Vec<String> {
+    let groups: std::collections::BTreeSet<String> = rows
+        .values()
+        .filter(|r| !r.is_deleted())
+        .flat_map(|r| r.sync_groups.iter().cloned())
+        .collect();
+    groups.into_iter().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -271,11 +252,11 @@ proptest! {
     }
 
     #[test]
-    fn segment_round_trips_with_postings(rows in arb_rows(), block in 512usize..4096) {
+    fn segment_round_trips(rows in arb_rows(), block in 512usize..4096) {
         let schema = schema();
         let (bytes, meta) = SegmentBuilder::new(block).build("s", 0, &rows, &schema);
         prop_assert_eq!(meta.row_count, rows.len() as u64);
-        let (footer, decoded, postings) = read_whole_segment(&bytes).unwrap();
+        let (footer, decoded) = read_whole_segment(&bytes).unwrap();
         prop_assert_eq!(footer.version, syncbase_core::SEGMENT_VERSION);
         let decoded_bytes: Vec<Vec<u8>> = decoded
             .iter()
@@ -287,13 +268,8 @@ proptest! {
             .collect();
         prop_assert_eq!(decoded_bytes, expected_bytes);
 
-        let expected = expected_postings(&rows, &schema);
-        let got: BTreeMap<PostingKey, Vec<RowKey>> = postings.into_iter().collect();
-        prop_assert_eq!(&got, &expected);
+        prop_assert_eq!(&footer.sync_groups, &expected_sync_groups(&rows));
         let store = store_with(&bytes);
-        for (pk, keys) in &expected {
-            prop_assert_eq!(&SegmentReader::scan_posting(&store, "s", &footer, pk).unwrap(), keys);
-        }
         for (k, r) in rows.iter().take(8) {
             let got = SegmentReader::get(&store, "s", &footer, k).unwrap().unwrap();
             prop_assert_eq!(enc(&got, RowState::encode), enc(r, RowState::encode));
@@ -343,7 +319,7 @@ fn arb_doc_ids(rows: &BTreeMap<RowKey, RowState>) -> impl Strategy<Value = BTree
 proptest! {
     #![proptest_config(cfg(128))]
 
-    /// v6 stores the optional document id next to each row; every read path
+    /// v6+ stores the optional document id next to each row; every read path
     /// returns it, and the row itself is unchanged.
     #[test]
     fn v6_document_ids_round_trip(
@@ -353,7 +329,7 @@ proptest! {
         let (bytes, _) = SegmentBuilder::new(block).build_with_doc_ids("s", 0, &rows, &ids, &schema());
         let store = store_with(&bytes);
         let footer = SegmentReader::read_footer(&store, "s").unwrap();
-        prop_assert_eq!(footer.version, 6);
+        prop_assert_eq!(footer.version, syncbase_core::SEGMENT_VERSION);
         let got: Vec<(RowKey, RowState, Option<u64>)> =
             SegmentReader::iter_rows_with_doc_ids(&store, "s".into(), footer.clone()).map(|r| r.unwrap()).collect();
         prop_assert_eq!(got.len(), rows.len());
@@ -367,7 +343,7 @@ proptest! {
             prop_assert_eq!(id, ids.get(k).copied());
         }
         // The id never leaks into the row-only paths.
-        let (_, plain, _) = read_whole_segment(&bytes).unwrap();
+        let (_, plain) = read_whole_segment(&bytes).unwrap();
         prop_assert_eq!(plain.len(), rows.len());
     }
 
@@ -462,7 +438,6 @@ fn decode_everything(bytes: &[u8]) {
     let _ = SegmentReader::decode_footer_checked(bytes, crc);
     for compressed in [false, true] {
         let _ = SegmentReader::decode_data_block_checked(bytes, crc, compressed);
-        let _ = SegmentReader::decode_posting_block_checked(bytes, crc, compressed);
         for v in 0..=7 {
             let _ = SegmentReader::decode_data_block_checked_versioned(bytes, crc, compressed, v);
             let _ = SegmentReader::decode_data_block_with_doc_ids(bytes, crc, compressed, v);
@@ -514,7 +489,7 @@ proptest! {
             }
             // A strict prefix loses the trailer, so it must never read cleanly
             // into the same rows.
-            if let Ok((_, decoded, _)) = read_whole_segment(truncated) {
+            if let Ok((_, decoded)) = read_whole_segment(truncated) {
                 prop_assert_ne!(decoded.len(), rows.len());
             }
         }
@@ -553,10 +528,9 @@ fn crc_catches_every_single_bit_flip_in_footer_data_and_posting_blocks() {
         rows.insert(RowKey::new("Issue", format!("issue-{i:03}")), row);
     }
     let (bytes, _) = SegmentBuilder::new(512).build("s", 0, &rows, &schema());
-    let (footer, _, _) = read_whole_segment(&bytes).unwrap();
+    let (footer, _) = read_whole_segment(&bytes).unwrap();
     assert!(footer.data_blocks.len() > 1);
     assert!(footer.data_blocks.iter().any(|b| b.compressed));
-    assert!(!footer.posting_blocks.is_empty());
 
     // Everything between the leading magic and the trailer is CRC-protected.
     let protected = 8..bytes.len() - TRAILER_LEN;
@@ -608,12 +582,10 @@ fn crafted_huge_length_headers_fail_fast() {
         assert!(SegmentReader::decode_footer_checked(&bytes, crc32fast::hash(&bytes)).is_err());
     }
 
-    // Data / posting blocks claiming u32::MAX entries, and a posting entry
-    // claiming u32::MAX row keys.
+    // Data blocks claiming u32::MAX entries.
     for bytes in [max.to_vec(), [&1u32.to_le_bytes()[..], &[0u8; 12], &max].concat()] {
         let crc = crc32fast::hash(&bytes);
         assert!(SegmentReader::decode_data_block_checked(&bytes, crc, false).is_err());
-        assert!(SegmentReader::decode_posting_block_checked(&bytes, crc, false).is_err());
     }
     // LZ4 block claiming a 4 GiB decompressed size.
     let bytes = [&max[..], &[0u8; 8]].concat();

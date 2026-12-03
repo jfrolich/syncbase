@@ -126,7 +126,9 @@ describe("Rust syncbase-core parity with TypeScript (SBW1, built-in CRDTs, Schem
     ]);
     const bytes = wasm.buildSegmentFromRows(schema, JSON.stringify(rows), "seg-1", 0, 2048);
     const footer = JSON.parse(wasm.decodeSegmentFooter(bytes));
-    expect(footer.version).toBe(6);
+    expect(footer.version).toBe(7);
+    // v7: no posting blocks (queries read the search index).
+    expect(footer.posting_blocks).toBeUndefined();
     expect(footer.schema_version).toBe(1);
     expect(footer.data_blocks.length).toBeGreaterThan(1);
     expect(footer.data_blocks.every((b: { compressed: boolean }) => b.compressed)).toBe(true);
@@ -137,6 +139,5 @@ describe("Rust syncbase-core parity with TypeScript (SBW1, built-in CRDTs, Schem
     );
     expect(decoded.length).toBe(block.row_count);
     expect(JSON.parse(wasm.readAllSegmentRows(bytes)).length).toBe(200);
-    expect(JSON.parse(wasm.querySegmentIndex(bytes, "Issue", "teamId", "team-1")).length).toBe(50);
   });
 });

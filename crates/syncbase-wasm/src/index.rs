@@ -18,9 +18,9 @@ use syncbase_core::index::server::{
 };
 use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexRun, MergeStep, RunJob};
 use syncbase_core::{
-    BlockRequest, FooterCache, IndexExecution, Manifest, MemoryObjectStore, ObjectStore,
-    QueryLimits, QuerySpec, RowKey, RowState, SchemaDescriptor, SegmentMeta, Step, SyncFilter,
-    Tail, TailRow,
+    BlockRequest, FooterCache, Manifest, MemoryObjectStore, ObjectStore, PartitionedExecution,
+    PartitionedKind, PartitionedOutput, QueryLimits, QuerySpec, RowKey, RowState,
+    SchemaDescriptor, SegmentMeta, Step, SyncFilter, TailRow,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -505,86 +505,75 @@ impl WasmIndexRunBuilder {
     }
 }
 
-/// A resumable index query or aggregate (RFC 0003 section 9.1). `step`
-/// returns `["need", requestsJson]` or `["done", resultJson]` (a
-/// `QueryResult`, `AggregateResult` or count, the wire shapes of the other
-/// query exports).
+/// A resumable index query, count or aggregate (RFC 0003 section 9.1)
+/// over one or more partitions (storage roots) of a workspace: construct,
+/// `addPartition` for each (a workspace without partitions is one), then
+/// `step` until done. Requested keys are `"<i>:<key>"`, `i` the position of
+/// the partition in `addPartition` order and `key` a segment id or
+/// `index/<id>.sbidx` under that partition's root. `step` returns
+/// `["need", requestsJson]` or `["done", resultJson]` (a `QueryResult`,
+/// `AggregateResult` or count, the wire shapes of the other query exports).
 #[wasm_bindgen]
 pub struct WasmIndexExecution {
-    exec: IndexExecution<'static>,
+    exec: PartitionedExecution<'static>,
 }
 
 #[wasm_bindgen]
 impl WasmIndexExecution {
-    /// `kind`: `"query"`, `"aggregate"` or `"count"`. `manifest_json` comes from
-    /// `indexExecutorManifest`; `tail_json` is `TailRow[]`
-    /// (`{ key, row, flushedDocId }`); `limits_json` defaults to
-    /// `QueryLimits::default()`.
+    /// `kind`: `"query"`, `"aggregate"` or `"count"`; `limits_json`
+    /// defaults to `QueryLimits::default()`.
     #[wasm_bindgen(constructor)]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         kind: &str,
         schema_json: &str,
-        manifest_json: &str,
         spec_json: &str,
         sync_filter_json: Option<String>,
-        tail_json: &str,
         limits_json: Option<String>,
-        cache: &WasmFooterCache,
     ) -> Result<WasmIndexExecution, JsValue> {
         let schema: SchemaDescriptor = parse(schema_json, "schema")?;
-        let manifest: Manifest = parse(manifest_json, "manifest")?;
         let spec: QuerySpec = parse(spec_json, "spec")?;
         let filter: Option<SyncFilter> = match sync_filter_json {
             Some(s) if !s.is_empty() => Some(parse(&s, "syncFilter")?),
             _ => None,
         };
-        let rows: Vec<TailRow> = if tail_json.trim().is_empty() {
-            Vec::new()
-        } else {
-            parse(tail_json, "tail")?
-        };
-        let tail = Tail::from_rows(&schema, &spec.model, rows);
         let limits: QueryLimits = match limits_json {
             Some(s) if !s.is_empty() => parse(&s, "limits")?,
             _ => QueryLimits::default(),
         };
-        let exec = match kind {
-            "query" => IndexExecution::query(
-                &schema,
-                &manifest,
-                spec,
-                filter,
-                tail,
-                &limits,
-                &cache.inner,
-            ),
-            "aggregate" => IndexExecution::aggregate(
-                &schema,
-                &manifest,
-                spec,
-                filter,
-                tail,
-                &limits,
-                &cache.inner,
-            ),
-            "count" => IndexExecution::count(
-                &schema,
-                &manifest,
-                spec,
-                filter,
-                tail,
-                &limits,
-                &cache.inner,
-            ),
+        let kind = match kind {
+            "query" => PartitionedKind::Query,
+            "aggregate" => PartitionedKind::Aggregate,
+            "count" => PartitionedKind::Count,
             other => {
                 return Err(JsValue::from_str(&format!(
                     "unknown execution kind '{other}'"
                 )))
             }
-        }
-        .map_err(err)?;
+        };
+        let exec = PartitionedExecution::new(kind, &schema, spec, filter, &limits).map_err(err)?;
         Ok(WasmIndexExecution { exec })
+    }
+
+    /// Add a partition: `manifest_json` from `indexExecutorManifest`,
+    /// `tail_json` its unflushed rows (`TailRow[]`: `{ key, row,
+    /// flushedDocId, flushedLens }`), `cache` the footer cache of its root.
+    #[wasm_bindgen(js_name = addPartition)]
+    pub fn add_partition(
+        &mut self,
+        id: &str,
+        manifest_json: &str,
+        tail_json: &str,
+        cache: &WasmFooterCache,
+    ) -> Result<(), JsValue> {
+        let manifest: Manifest = parse(manifest_json, "manifest")?;
+        let rows: Vec<TailRow> = if tail_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse(tail_json, "tail")?
+        };
+        self.exec
+            .add_partition(id, &manifest, rows, &cache.inner)
+            .map_err(err)
     }
 
     pub fn step(&mut self, requests_json: &str, blobs: Array) -> Result<Array, JsValue> {
@@ -593,10 +582,9 @@ impl WasmIndexExecution {
             Step::Need(reqs) => arr(&["need".into(), to_json(&reqs)?.into()]),
             Step::Done(out) => {
                 let json = match out {
-                    syncbase_core::IndexOutput::Query(q) => to_json(&q)?,
-                    syncbase_core::IndexOutput::Aggregate(a) => to_json(&a)?,
-                    syncbase_core::IndexOutput::Count(n) => to_json(&n)?,
-                    syncbase_core::IndexOutput::Rows(rows) => to_json(&rows)?,
+                    PartitionedOutput::Query(q) => to_json(&q)?,
+                    PartitionedOutput::Aggregate(a) => to_json(&a)?,
+                    PartitionedOutput::Count(n) => to_json(&n)?,
                 };
                 arr(&["done".into(), json.into()])
             }
@@ -613,9 +601,11 @@ impl WasmIndexExecution {
         Ok(json.to_string())
     }
 
-    /// Keep the footers this execution read in `cache`.
+    /// Keep the footers partition `i` read in `cache` (its root's).
     #[wasm_bindgen(js_name = absorbInto)]
-    pub fn absorb_into(&self, cache: &mut WasmFooterCache) {
-        cache.absorb(self.exec.footer_cache());
+    pub fn absorb_into(&self, i: usize, cache: &mut WasmFooterCache) {
+        if let Some(f) = self.exec.footer_cache(i) {
+            cache.absorb(f);
+        }
     }
 }

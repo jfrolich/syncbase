@@ -296,6 +296,8 @@ export async function runCli(argv: string[]): Promise<number> {
         schemaVersion: ir.schemaVersion,
         migrations: registry,
       });
+      // Rebuild the search index for the new schema (queries answer `index-building` until then).
+      await seq.compactIndex();
       const after = await seq.getMigrationStatus();
       console.log(
         JSON.stringify(

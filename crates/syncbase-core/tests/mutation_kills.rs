@@ -273,7 +273,7 @@ mod segment {
     use super::*;
     use syncbase_core::segment::TRAILER_LEN;
     use syncbase_core::{
-        Error, IndexSchema, ObjectStore, PostingKey, SegmentBuilder, SegmentFooter, SegmentReader,
+        Error, IndexSchema, ObjectStore, SegmentBuilder, SegmentFooter, SegmentReader,
         SegmentTrailer,
     };
 
@@ -340,51 +340,8 @@ mod segment {
         assert!(!claims(16));
     }
 
-    /// Posting entries can be much smaller than generous estimates; tiny names
-    /// (one short key per posting) must not be rejected by the untrusted-count
-    /// guard.
-    #[test]
-    fn tiny_posting_entries_decode() {
-        let schema = schema("M", "f");
-        let unique: BTreeMap<RowKey, RowState> = (0..200)
-            .map(|i| (RowKey::new("M", format!("{i}")), row(1, "f", Value::String(format!("{i}")))))
-            .collect();
-        let (bytes, _) = SegmentBuilder::new(512).build("s", 0, &unique, &schema);
-        let store = store_with(&bytes);
-        let footer = SegmentReader::read_footer(&store, "s").unwrap();
-        for p in &footer.posting_blocks {
-            let raw = store.get_range("s", p.offset, p.len as usize).unwrap();
-            SegmentReader::decode_posting_block_checked(&raw, p.crc32, p.compressed).unwrap();
-        }
-        for i in [0, 57, 199] {
-            let hits = SegmentReader::scan_posting(&store, "s", &footer, &PostingKey::index("M", "f", format!("{i}"))).unwrap();
-            assert_eq!(hits, vec![RowKey::new("M", format!("{i}"))]);
-        }
-
-        let rows: BTreeMap<RowKey, RowState> = (0..200)
-            .map(|i| (RowKey::new("M", format!("{i}")), row(1, "f", Value::String(format!("{}", i % 7)))))
-            .collect();
-        let (bytes, _) = SegmentBuilder::new(512).build("s", 0, &rows, &schema);
-        let store = store_with(&bytes);
-        let footer = SegmentReader::read_footer(&store, "s").unwrap();
-        let mut total = 0;
-        for p in &footer.posting_blocks {
-            let raw = store.get_range("s", p.offset, p.len as usize).unwrap();
-            total += SegmentReader::decode_posting_block_checked(&raw, p.crc32, p.compressed)
-                .unwrap()
-                .iter()
-                // v5 segments also carry `__ord:f` ordered postings.
-                .filter(|(pk, _)| pk.index_name == "f")
-                .map(|(_, keys)| keys.len())
-                .sum::<usize>();
-        }
-        assert_eq!(total, 200);
-        let hits = SegmentReader::scan_posting(&store, "s", &footer, &PostingKey::index("M", "f", "3")).unwrap();
-        assert_eq!(hits.len(), (0..200).filter(|i| i % 7 == 3).count());
-    }
-
-    /// `block_size` bounds data and posting blocks (one oversized entry may
-    /// exceed it), and a huge budget yields a single block of each kind.
+    /// `block_size` bounds data blocks (one oversized row may exceed it), and
+    /// a huge budget yields a single block.
     #[test]
     fn builder_honours_block_size() {
         let schema = schema("M", "f");
@@ -395,7 +352,6 @@ mod segment {
         let store = store_with(&bytes);
         let footer = SegmentReader::read_footer(&store, "s").unwrap();
         assert!(footer.data_blocks.len() > 4, "{} data blocks", footer.data_blocks.len());
-        assert!(footer.posting_blocks.len() > 1, "{} posting blocks", footer.posting_blocks.len());
         for b in &footer.data_blocks {
             let raw = store.get_range("s", b.offset, b.len as usize).unwrap();
             let decoded = SegmentReader::decode_data_block_checked(&raw, b.crc32, b.compressed).unwrap();
@@ -410,7 +366,6 @@ mod segment {
         let (bytes, _) = SegmentBuilder::new(1 << 24).build("s", 0, &rows, &schema);
         let footer = SegmentReader::read_footer(&store_with(&bytes), "s").unwrap();
         assert_eq!(footer.data_blocks.len(), 1);
-        assert_eq!(footer.posting_blocks.len(), 1);
     }
 
     #[test]

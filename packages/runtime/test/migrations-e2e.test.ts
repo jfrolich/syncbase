@@ -29,9 +29,11 @@ import {
 } from "@syncbase/schema";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { runCli } from "../../cli/src/index.ts";
+import { loadSchemaIRFromInput } from "../../cli/src/shared.ts";
 import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
+  IndexBuildingError,
   type HibernatableWebSocket,
   MemoryR2Bucket,
   WorkspaceFanout,
@@ -243,7 +245,8 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
 
     // 2. Deploy v2 EdgeSegmentReader BEFORE compaction runs:
     //    - bootstrap migrates v1 rows on the fly
-    //    - partial read on newly indexed `priority = "1"` finds the v1 row on the fly!
+    //    - partial loads go through the index, which is built for v1 until the
+    //      owner migrated and reindexed: retryable `index-building` meanwhile.
     const migrations = compileDeclarativeMigrations(ir2.migrations);
     const edgeV2 = new EdgeSegmentReader(r2, codec, {
       schemaVersion: 2,
@@ -256,15 +259,16 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     expect(bootBeforeCompact.rows[0]!.row.fields.priority?.value).toBe(1);
     expect(bootBeforeCompact.rows[0]!.row.syncGroups).toEqual(["team:eng"]);
 
-    const partialBeforeCompact = await edgeV2.readPartial({
-      workspaceId: "ws-mig",
-      model: "Todo",
-      indexName: "priority",
-      keyValue: "1",
-      syncGroups: ["team:eng"],
-    });
-    expect(partialBeforeCompact.rows.length).toBe(1);
-    expect(partialBeforeCompact.rows[0]!.key.id).toBe("t1");
+    await expect(
+      edgeV2.readPartial({
+        workspaceId: "ws-mig",
+        model: "Todo",
+        indexName: "priority",
+        keyValue: "1",
+        syncGroups: ["team:eng"],
+        schema: desc2,
+      }),
+    ).rejects.toBeInstanceOf(IndexBuildingError);
 
     // 3. Deploy v2 Sequencer (waking from existing R2 manifest + SQLite counters) & accept a v1 client patch!
     const persistedManifestJson = JSON.stringify(seqV1.manifest);
@@ -339,6 +343,8 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     const statusAfter = await seqV2.getMigrationStatus();
     expect(statusAfter.outdatedSegments).toBe(0);
     expect(statusAfter.needsBackfill).toBe(false);
+    // The owner reindexes for v2 (its next compaction step does it on its own).
+    await seqV2.compactIndex();
 
     // Now partial read on newly backfilled `priority = "2"` uses pure HTTP Range reads!
     r2.resetStats();
@@ -348,10 +354,12 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
       indexName: "priority",
       keyValue: "2",
       syncGroups: ["team:eng"],
+      schema: desc2,
     });
     expect(partialAfterCompact.rows.length).toBe(1);
     expect(partialAfterCompact.rows[0]!.row.fields.title?.value).toBe("Patched by v1 client");
-    expect(r2.fullReadCount).toBe(2); // manifest.json + levels manifest; segment itself used ONLY range reads!
+    // manifest.json, the levels manifest and the index levels object; segments and index files are range reads only.
+    expect(r2.fullReadCount).toBe(3);
     expect(r2.rangeReadCount).toBeGreaterThanOrEqual(3);
   });
 
@@ -619,6 +627,7 @@ export default defineSchema({
         indexName: "priority",
         keyValue: "5",
         syncGroups: ["team:eng"],
+        schema: schemaIRToDescriptor(await loadSchemaIRFromInput(schemaFile)),
       });
       expect(partial.rows.length).toBe(1);
       expect(partial.rows[0]!.row.fields.title?.value).toBe("Disk v1 row");
