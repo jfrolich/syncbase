@@ -63,14 +63,21 @@ export class Project extends Model {
   name: "Issue",
   loadStrategy: "partial",
   syncGroups: (i: Issue) => (i.teamId ? [`team:${i.teamId}`] : []),
+  // The views ask for issues of a team / cycle / project in one status, in sortOrder: each
+  // pair has its index, so a view's queries and counts are answered from postings.
+  indexes: [
+    { name: "team_status", fields: ["teamId", "status"] },
+    { name: "cycle_status", fields: ["cycleId", "status"] },
+    { name: "project_status", fields: ["projectId", "status"] },
+  ],
 })
 export class Issue extends Model {
-  @field() accessor identifier = "";
-  @field() accessor title = "";
-  @field<LinearStatus>({ default: () => "todo" }) accessor status: LinearStatus = "todo";
+  @field({ indexed: true }) accessor identifier = "";
+  @field({ fullText: true }) accessor title = "";
+  @field<LinearStatus>({ indexed: true, default: () => "todo" }) accessor status: LinearStatus = "todo";
   @field<LinearPriority>({ type: "number", default: () => 0 }) accessor priority: LinearPriority = 0;
   @field({ type: "number", default: () => 0 }) accessor estimate = 0;
-  @field({ type: "number", default: () => 1000 }) accessor sortOrder = 1000;
+  @field({ type: "number", indexed: true, default: () => 1000 }) accessor sortOrder = 1000;
   @field<string[]>({ type: "json", default: () => [] }) accessor labels: string[] = [];
   @field({ indexed: true }) accessor teamId = "";
   @field({ indexed: true }) accessor assigneeId = "";

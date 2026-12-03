@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as Y from "yjs";
-import { SyncedStore, buildSchemaDescriptor } from "@syncbase/client";
+import { type RustWasmModule, SyncedStore, buildSchemaDescriptor, createInProcessHost } from "@syncbase/client";
 import { EdgeSegmentReader, WorkspaceSequencer, createWasmSegmentCodec } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
@@ -19,12 +19,21 @@ import {
 import { AcpStdioClient } from "../server/acp-client.ts";
 import { FileSystemR2Bucket, openDiskSqlite } from "../server/disk-storage.ts";
 
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+
 describe("examples/agent-orchestrator models, streaming chat & ACP client", () => {
   test("project -> runs -> messages/steps relations, streaming Yjs ChatMessage, ApprovalGate, and recordUsage", async () => {
-    const store = new SyncedStore({
-      models: ORCHESTRATOR_MODELS,
-      commands: ORCHESTRATOR_COMMANDS,
-    });
+    // The app's setup without a server: the engine host (with the commands) and a tab on it.
+    const host = createInProcessHost({ models: ORCHESTRATOR_MODELS, commands: ORCHESTRATOR_COMMANDS, wasm, opfsOptions: { getOpfsRoot: async () => null } });
+    const store = new SyncedStore({ models: ORCHESTRATOR_MODELS, host });
+    /** A query's rows reach the tab (relations read through the host's queries). */
+    const load = async (q: Parameters<typeof store.preload>[0]) => {
+      await store.preload(q);
+      for (let i = 0; i < 3; i++) {
+        await host.settled();
+        await store.settled();
+      }
+    };
 
     const project = store.create(Project, { name: "syncbase", repoPath: "/repo" }, { id: "p1" });
     await project.save();
@@ -42,6 +51,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
       { id: "r1" },
     );
     await run.save();
+    await load(store.query(AgentRun).where("projectId", project.id));
 
     expect(project.runs.items).toEqual([run]);
 
@@ -58,12 +68,14 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
     msg.body.doc.getText("content").insert(16, "on main.");
     msg.status = "done";
     await msg.save();
+    await load(store.query(ChatMessage).where("runId", run.id));
 
     expect(run.messages.items.length).toBe(1);
     expect(msg.body.doc.getText("content").toString()).toBe("Branch is clean on main.");
 
     await store.runCommand(recordUsage, run, { tokens: 1000, costCents: 1.25 });
     await store.runCommand(recordUsage, run, { tokens: 500, costCents: 0.75 });
+    await load(store.query(AgentRun).where("projectId", project.id));
     expect(run.tokensUsed).toBe(1500);
     expect(run.costCents).toBe(2);
 
@@ -75,6 +87,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
       summary: "bun test packages/reactive",
     });
     await step.save();
+    await load(store.query(AgentStep).where("runId", run.id));
     expect(run.steps.items).toEqual([step]);
 
     const gate = store.create(ApprovalGate, {
@@ -87,7 +100,10 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
     await gate.save();
     gate.status = "approved";
     await gate.save();
+    await load(store.query(ApprovalGate).where("runId", run.id));
     expect(store.get(ApprovalGate, gate.id)?.status).toBe("approved");
+    // The host's engine holds every write: a fresh query of the gates sees the approval.
+    expect(store.query(ApprovalGate).where("runId", run.id).all().map((g) => g.status)).toEqual(["approved"]);
   });
 
   test("AcpStdioClient completes JSON-RPC 2.0 initialize, session/new, streaming session/update, and session/request_permission", async () => {

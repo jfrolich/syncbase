@@ -664,8 +664,11 @@ enum ReqKind {
 enum ListReq {
     Key(PostingKey),
     /// Every key of `(model, index)` with `lo <= key <= hi` (bounds inclusive;
-    /// exclusivity is decided per key).
+    /// exclusivity is decided per key). The model is part of the request
+    /// because the engine's list cache is keyed by (file, request), and one
+    /// index file holds the lists of every model.
     Range {
+        model: String,
         index: String,
         lo: Option<String>,
         hi: Option<String>,
@@ -689,8 +692,9 @@ impl ListReq {
         }
     }
 
-    fn whole(index: &str) -> Self {
+    fn whole(model: &str, index: &str) -> Self {
         ListReq::Range {
+            model: model.to_string(),
             index: index.to_string(),
             lo: None,
             hi: None,
@@ -1906,7 +1910,7 @@ impl<'t> IndexExecution<'t> {
                 }
             }
             None if self.lowered.needs_universe() => {
-                reqs.insert(ListReq::whole(SYNC_GROUP_INDEX));
+                reqs.insert(ListReq::whole(&self.spec.model, SYNC_GROUP_INDEX));
             }
             None => {}
         }
@@ -1917,6 +1921,7 @@ impl<'t> IndexExecution<'t> {
                 }
                 Leaf::OrdRange { index, lo, hi, .. } => {
                     reqs.insert(ListReq::Range {
+                        model: self.spec.model.clone(),
                         index: index.clone(),
                         lo: lo.as_ref().map(|b| b.key.clone()),
                         hi: hi.as_ref().map(|b| b.key.clone()),
@@ -1942,7 +1947,7 @@ impl<'t> IndexExecution<'t> {
                     .map(|b| b.block)
                     .collect()
             }
-            ListReq::Range { index, lo, hi } => {
+            ListReq::Range { index, lo, hi, .. } => {
                 let r = ListReq::range(&self.spec.model, index, lo, hi);
                 if !r.overlaps_block(&meta.min_key, &meta.max_key) {
                     return Vec::new();
@@ -2042,7 +2047,7 @@ impl<'t> IndexExecution<'t> {
                                 add_list(&mut kp, key, &blocks)?;
                                 FileList::Key(kp)
                             }
-                            ListReq::Range { index, lo, hi } => {
+                            ListReq::Range { index, lo, hi, .. } => {
                                 let range = ListReq::range(&self.spec.model, index, lo, hi);
                                 let mut per_key: Vec<(String, DocSet64)> = Vec::new();
                                 for blk in &blocks {
@@ -2132,7 +2137,7 @@ impl<'t> IndexExecution<'t> {
             Some(a) => a.clone(),
             None if self.lowered.needs_universe() => {
                 let mut u = self.tail_universe();
-                for (_, ids) in postings.range(&ListReq::whole(SYNC_GROUP_INDEX)) {
+                for (_, ids) in postings.range(&ListReq::whole(&self.spec.model, SYNC_GROUP_INDEX)) {
                     u = u.union(ids);
                 }
                 u
@@ -2293,6 +2298,7 @@ impl<'t> IndexExecution<'t> {
                 all_maybe,
             } => {
                 let req = ListReq::Range {
+                    model: self.spec.model.clone(),
                     index: index.clone(),
                     lo: lo.as_ref().map(|b| b.key.clone()),
                     hi: hi.as_ref().map(|b| b.key.clone()),
@@ -2466,6 +2472,7 @@ impl<'t> IndexExecution<'t> {
             Bound::Included(k) | Bound::Excluded(k) => Some(k.clone()),
         };
         let req = ListReq::Range {
+            model: self.spec.model.clone(),
             index,
             lo: key_of(&lo),
             hi: key_of(&hi),

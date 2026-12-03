@@ -299,6 +299,59 @@ export function useCollection<T extends Model>(
   }, false);
 }
 
+/** A query `useQueryPending` and `usePreload` take (`store.query(...)...`). */
+export type PreloadableQuery = Parameters<SyncedStore["preload"]>[0] & {
+  toSpec(): unknown;
+};
+
+/**
+ * How long a query must wait for the host before `useQueryPending` says so (RFC 0004 section
+ * 10.4): a round trip of a few milliseconds never flashes an indicator.
+ */
+export const QUERY_PENDING_DELAY_MS = 150;
+
+/**
+ * `true` while `query` waits for the host for longer than `QUERY_PENDING_DELAY_MS`: its first
+ * result has not arrived (a view that shows a previous result meanwhile, e.g. through
+ * `useDeferredValue`), or this tab's writes to its model have not been processed, so the
+ * host's re-run may still change it. Never suspends; the query's result keeps showing.
+ * A route change in `startTransition` reports its pending state through `useTransition`.
+ */
+export function useQueryPending(query: PreloadableQuery | null | undefined): boolean {
+  const store = useSyncbase();
+  const raw = useTrackedRender(() => (query ? store.queryPending(query) : false), false);
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (!raw) {
+      setShown(false);
+      return;
+    }
+    const t = setTimeout(() => setShown(true), QUERY_PENDING_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [raw]);
+  return raw && shown;
+}
+
+/**
+ * Preload queries this component will likely show next (fire and forget): the next page of a
+ * list, the views a menu links to. Each runs once per query key; the result stays cached for
+ * the store's `dehydrateAfterMs`, so a later read is synchronous. In event handlers and route
+ * loaders call `store.preload(query)` instead.
+ */
+export function usePreload(
+  select: (store: SyncedStore) => PreloadableQuery | ReadonlyArray<PreloadableQuery | null | undefined | false> | null | undefined | false,
+): void {
+  const store = useSyncbase();
+  const picked = select(store);
+  const queries = (Array.isArray(picked) ? picked : [picked]).filter((q): q is PreloadableQuery => Boolean(q));
+  const key = queries.map((q) => JSON.stringify(q.toSpec())).join("\n");
+  const latest = useRef(queries);
+  latest.current = queries;
+  useEffect(() => {
+    for (const q of latest.current) void store.preload(q).catch(() => {});
+  }, [store, key]);
+}
+
 /**
  * Subscribe to a `@crdtField` on a model (e.g. collaborative rich text editor).
  * Re-renders automatically when local or remote CRDT updates arrive.

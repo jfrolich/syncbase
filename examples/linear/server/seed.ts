@@ -186,3 +186,107 @@ export function linearSeedMutations(): PendingMutation[] {
 
   return seedOps.map((s, idx) => ({ localSeq: idx + 1, clientEventId: `seed-${s.id}`, op: s.op }));
 }
+
+/* ─────────────────────── Bulk issues (benchmarks) ─────────────────────── */
+
+const BULK_TEAMS = [
+  { id: "eng", key: "SYN" },
+  { id: "des", key: "DES" },
+  { id: "plt", key: "PLT" },
+] as const;
+const BULK_USERS = ["u-jaap", "u-elena", "u-marcus", ""];
+const BULK_CYCLES = ["cyc-14", "cyc-15", "", "", ""];
+const BULK_PROJECTS = ["proj-lsm", "proj-crdt", "", ""];
+const BULK_LABELS = ["storage", "perf", "cf", "realtime", "crdt", "memory", "client", "react", "ux", "ui", "wasm", "build", "bug", "docs"];
+/** Status mix of a long-lived workspace: most issues are done or in the backlog. */
+const BULK_STATUSES: Array<[string, number]> = [
+  ["backlog", 0.3],
+  ["todo", 0.18],
+  ["in_progress", 0.1],
+  ["in_review", 0.05],
+  ["done", 0.32],
+  ["canceled", 0.05],
+];
+const VERBS = ["Fix", "Add", "Refactor", "Investigate", "Speed up", "Document", "Remove", "Support", "Migrate", "Test", "Design", "Ship"];
+const NOUNS = [
+  "segment compaction", "range reads", "fan-out batching", "OPFS replica", "live queries", "command palette", "sync groups",
+  "partial slices", "manifest swap", "posting lists", "rich-text editor", "awareness cursors", "board columns", "keyboard shortcuts",
+  "WASM bundle", "edge cache", "reconnect backoff", "schema migrations", "LRU cache", "search index", "row codec", "pending queue",
+];
+const TAILS = ["under load", "for large workspaces", "on mobile", "in the worker", "after reconnect", "with 50k rows", "on Safari", "behind a flag", "in dev", "for offline edits", "", "", ""];
+
+/** A deterministic pseudo-random stream (LCG). */
+function rng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296;
+}
+
+/** Description documents the bulk issues share (a few hundred bytes of rich text each). */
+function bulkDescriptions(): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < 24; i++) {
+    const noun = NOUNS[i % NOUNS.length]!;
+    out.push(
+      richTextUpdate(
+        `## Context\nThe ${noun} path regressed after the last release; users on large workspaces see it first.\n\n## Plan\n1. Reproduce with the benchmark seed (\`${noun.replace(/ /g, "-")}\`)\n2. Profile the slow step and fix the cause\n3. Add a regression test\n\n- Owner reviews before merge\n- Note the numbers in the PR`,
+      ),
+    );
+  }
+  return out;
+}
+
+/**
+ * `count` issues of realistic size (about 1 KB with the description) spread over the three
+ * teams, with the status mix of a long-lived workspace, labels, assignees, cycles and projects.
+ * Deterministic for a given `count`. Each issue is a `put` plus a `crdtUpdate` of its description.
+ */
+export function linearBulkIssueMutations(count: number, firstLocalSeq = 1): PendingMutation[] {
+  const rnd = rng(20261203);
+  const descriptions = bulkDescriptions();
+  const out: PendingMutation[] = [];
+  for (let i = 0; i < count; i++) {
+    const team = BULK_TEAMS[i % BULK_TEAMS.length]!;
+    let r = rnd();
+    let status = "done";
+    for (const [s, w] of BULK_STATUSES) {
+      if (r < w) {
+        status = s;
+        break;
+      }
+      r -= w;
+    }
+    const pick = <T,>(xs: readonly T[]) => xs[Math.floor(rnd() * xs.length)]!;
+    const labels = Array.from(new Set(Array.from({ length: Math.floor(rnd() * 3) }, () => pick(BULK_LABELS))));
+    const id = `bulk-${team.id}-${i}`;
+    const groups = [`team:${team.id}`];
+    out.push({
+      localSeq: firstLocalSeq + out.length,
+      clientEventId: `bulk-${i}`,
+      op: {
+        op: "put",
+        model: "Issue",
+        id,
+        fields: {
+          identifier: `${team.key}-${1000 + Math.floor(i / BULK_TEAMS.length)}`,
+          title: `${pick(VERBS)} ${pick(NOUNS)} ${pick(TAILS)}`.trim(),
+          status,
+          priority: Math.floor(rnd() * 5),
+          estimate: pick([0, 1, 2, 3, 5, 8]),
+          sortOrder: Math.floor(rnd() * 1_000_000),
+          labels,
+          teamId: team.id,
+          assigneeId: pick(BULK_USERS),
+          cycleId: team.id === "eng" ? pick(BULK_CYCLES) : "",
+          projectId: pick(BULK_PROJECTS),
+        },
+        syncGroups: groups,
+      },
+    });
+    out.push({
+      localSeq: firstLocalSeq + out.length,
+      clientEventId: `bulk-${i}-doc`,
+      op: { op: "crdtUpdate", model: "Issue", id, field: "description", update: descriptions[i % descriptions.length]!, syncGroups: groups },
+    });
+  }
+  return out;
+}

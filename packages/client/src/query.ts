@@ -1,3 +1,4 @@
+import { isCapturingRender } from "@syncbase/reactive";
 import type { LiveEntry } from "./cache.ts";
 import { type ModelClass, getModelMeta } from "./decorators.ts";
 import type { Model } from "./model.ts";
@@ -271,6 +272,7 @@ export class SyncbaseQuery<T extends Model> {
   count(options?: { suspend?: boolean }): number {
     if (this._store.cache) {
       if (this._predicates.length > 0) return this.cachedMatches(options).items.length;
+      this.trackSlice(options);
       const cache = this._store.cache;
       const r = cache.read(this.liveEntry("count", this.countSpec()), options?.suspend);
       return r?.count ?? 0;
@@ -292,7 +294,10 @@ export class SyncbaseQuery<T extends Model> {
     if (this._after) {
       throw new Error("SyncbaseQuery.aggregate() cannot be combined with .after(cursor)");
     }
-    if (this._store.cache) return this._store._liveAggregate({ ...this.countSpec(), aggregate: spec }, this._overlay ?? undefined, options?.suspend);
+    if (this._store.cache) {
+      this.trackSlice(options);
+      return this._store._liveAggregate({ ...this.countSpec(), aggregate: spec }, this._overlay ?? undefined, options?.suspend);
+    }
     this.track(options);
     return this._store._aggregateQuery(
       { ...this.countSpec(), aggregate: spec },
@@ -353,6 +358,7 @@ export class SyncbaseQuery<T extends Model> {
   /** @internal The partial slice this query binds, fetched when it is not loaded yet. */
   _ensureSlice(): Promise<void> | null {
     if (!this._slice) return null;
+    if (this._store.cache) return this._store._hostSlice(this._ctor, this._slice.field, this._slice.value, false);
     const col = this._store.where(this._ctor, this._slice.field, this._slice.value);
     return col.isHydrated ? null : col.load().then(() => undefined);
   }
@@ -361,9 +367,14 @@ export class SyncbaseQuery<T extends Model> {
     return this._store._live({ spec, mode, ...(this._overlay !== null ? { overlay: this._overlay } : {}) });
   }
 
-  /** Read the slice binding (subscribe, suspend while it loads), on a host. */
+  /**
+   * Read the slice binding on a host: subscribe, fetch it when it is not loaded, and suspend
+   * while it loads where a read may suspend (`suspend`, by default inside a captured render),
+   * so a view never shows the replica's answer before the slice is in.
+   */
   private trackSlice(options?: { suspend?: boolean }): void {
-    if (this._slice) this._store.where(this._ctor, this._slice.field, this._slice.value).track(options);
+    if (!this._slice) return;
+    this._store._hostSlice(this._ctor, this._slice.field, this._slice.value, options?.suspend ?? isCapturingRender());
   }
 
   /** `page()` from the cache: the host's result, the cached models. */

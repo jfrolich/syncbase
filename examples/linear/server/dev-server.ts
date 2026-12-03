@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import {
+  type PendingMutation,
   SYNCBASE_BINARY_MIME,
   buildSchemaDescriptor,
   decodeWire,
@@ -20,7 +21,7 @@ import {
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { LINEAR_COMMANDS, LINEAR_MODELS } from "../src/shared/models.ts";
-import { LINEAR_SEED_GROUPS, linearSeedMutations } from "./seed.ts";
+import { LINEAR_SEED_GROUPS, linearBulkIssueMutations, linearSeedMutations } from "./seed.ts";
 
 function createSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -65,7 +66,24 @@ await sequencer.commitBatch({
   syncGroups: LINEAR_SEED_GROUPS,
   mutations: linearSeedMutations(),
 });
+// `SEED_ISSUES=50000`: a large workspace of realistic issues (benchmarks/browser).
+const SEED_ISSUES = Number(process.env.SEED_ISSUES ?? 0);
+if (SEED_ISSUES > 0) {
+  const started = performance.now();
+  const bulk = linearBulkIssueMutations(SEED_ISSUES);
+  // The sequencer commits at most 500 mutations per batch.
+  for (let i = 0; i < bulk.length; i += 500) {
+    const res = await sequencer.commitBatch({ userId: "system", syncGroups: LINEAR_SEED_GROUPS, mutations: bulk.slice(i, i + 500) });
+    if (res.events.length !== Math.min(500, bulk.length - i)) throw new Error(`seed batch at ${i} committed ${res.events.length} events`);
+  }
+  console.log(`[syncbase-linear] seeded ${SEED_ISSUES} issues in ${Math.round(performance.now() - started)} ms`);
+}
 await sequencer.flushL0ToR2();
+
+/** `TEST_HOOKS=1` (local benchmarks only): server-side changes and connection drops on request. */
+const TEST_HOOKS = process.env.TEST_HOOKS === "1";
+let testBatchRound = 0;
+const testSockets = new Set<{ close(code?: number, reason?: string): void }>();
 
 interface WsData {
   adapter?: HibernatableWebSocket;
@@ -171,6 +189,33 @@ const server = Bun.serve<WsData>({
         await sequencer.readDelta(Number(url.searchParams.get("lastSeq") ?? "0"), syncGroups),
       );
     }
+    if (TEST_HOOKS && url.pathname === "/api/test/batch" && req.method === "POST") {
+      // Another user changes `n` bulk issues of one team in one server batch (title and priority).
+      // Or (`POST` body `{ ids }`) the given issues: priority and estimate, so they stay in their views.
+      const n = Number(url.searchParams.get("n") ?? 1000);
+      const team = url.searchParams.get("team") ?? "eng";
+      const round = ++testBatchRound;
+      const body = (await req.json().catch(() => null)) as { ids?: string[] } | null;
+      const ids = body?.ids ?? Array.from({ length: n }, (_, k) => `bulk-${team}-${(k * 3 + round) * 3 + ["eng", "des", "plt"].indexOf(team)}`);
+      const mutations = ids.map((id, k): PendingMutation => ({
+        localSeq: k + 1,
+        clientEventId: `test-${round}-${k}`,
+        op: body?.ids
+          ? { op: "patch" as const, model: "Issue", id, fields: { priority: (round + k) % 5, estimate: [1, 2, 3, 5, 8][(round + k) % 5]! } }
+          : { op: "patch" as const, model: "Issue", id, fields: { title: `Server batch ${round} touched ${id}`, priority: (round + k) % 5 } },
+      }));
+      const t = performance.now();
+      // One server batch: the sequencer takes up to 500 mutations per entry, so 1,000 are two entries.
+      const entries = [];
+      for (let k = 0; k < mutations.length; k += 500) entries.push({ userId: "bench", syncGroups: [`team:${team}`], mutations: mutations.slice(k, k + 500) });
+      const res = await sequencer.commitMultiUserBatch(entries);
+      return jsonWithBytes({ ms: performance.now() - t, headSeq: res.headSeq, events: res.events.length });
+    }
+    if (TEST_HOOKS && url.pathname === "/api/test/drop-sockets" && req.method === "POST") {
+      const n = testSockets.size;
+      for (const ws of testSockets) ws.close(1012, "test drop");
+      return jsonWithBytes({ dropped: n });
+    }
     if (url.pathname === "/api/stats") {
       return jsonWithBytes({
         manifest: sequencer.manifest,
@@ -216,6 +261,7 @@ const server = Bun.serve<WsData>({
         deserializeAttachment: () => att,
       };
       ws.data.adapter = adapter;
+      testSockets.add(ws);
       fanout.acceptClient(adapter, {
         clientId: ws.data.clientId,
         userId: ws.data.userId,
@@ -230,6 +276,7 @@ const server = Bun.serve<WsData>({
       }
     },
     close(ws) {
+      testSockets.delete(ws);
       if (ws.data.adapter) fanout.onWebSocketClose(ws.data.adapter);
     },
   },

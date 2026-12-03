@@ -43,7 +43,7 @@ import { ArrowLeft, ChevronUp, Ellipsis, Layers, Lock, Merge, Plus, Trash2, Wifi
 import { Suspense, memo, useEffect, useState } from "react";
 import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
-import { ISSUES_COMMANDS, ISSUES_MODELS, Issue, type IssueStatus, Team, upvoteIssue } from "../shared/models.ts";
+import { ISSUES_MODELS, Issue, type IssueStatus, Team, upvoteIssue } from "../shared/models.ts";
 import { APP_BASE, useIssuesRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
@@ -89,22 +89,27 @@ interface EngineStats {
   sequencerRpcCount: number;
 }
 
-function getInitialUser(): { userId: string; syncGroups: string[] } {
+function getInitialUser(): { userId: string; syncGroups: string[]; firstTeam: string } {
   const userId = new URLSearchParams(window.location.search).get("user") ?? "alice";
   const syncGroups = userId === "carol" ? ["team:design"] : ["team:eng", "team:design", "team:infra"];
-  return { userId, syncGroups };
+  const firstTeam = /\/team\/([^/]+)/.exec(window.location.pathname)?.[1] ?? (userId === "carol" ? "design" : "eng");
+  return { userId, syncGroups, firstTeam };
 }
 
 /* ─────────────────────────────── App ─────────────────────────────── */
 
 export function App() {
-  const [{ userId, syncGroups }] = useState(getInitialUser);
+  const [{ userId, syncGroups, firstTeam }] = useState(getInitialUser);
   const [ready, setReady] = useState(false);
 
   const [{ store, dispose }] = useState(() =>
     createBrowserSyncbase({
       models: ISSUES_MODELS,
-      commands: ISSUES_COMMANDS,
+      // The engine host (with the commands) runs in this worker, shared by the app's tabs.
+      worker: (kind, name) =>
+        kind === "shared"
+          ? new SharedWorker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name })
+          : new Worker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name }),
       baseUrl: SERVER_URL,
       userId,
       syncGroups,
@@ -115,17 +120,23 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     // A replica saved by an earlier visit renders at once; the server catch-up runs behind it.
-    void store.restoreLocal().then((restored) => {
-      if (restored && !cancelled) setReady(true);
+    // The first screen: the teams and the opened team's issues, loaded before it renders.
+    const firstScreen = () =>
+      Promise.all([store.preload(store.query(Team)), store.preload(store.query(Issue).where("teamId", firstTeam))]);
+    void store.restoreLocal().then(async (restored) => {
+      if (!restored) return;
+      await firstScreen();
+      if (!cancelled) setReady(true);
     });
-    void store.connect().then(() => {
+    void store.connect().then(async () => {
+      await firstScreen();
       if (!cancelled) setReady(true);
     });
     return () => {
       cancelled = true;
       dispose();
     };
-  }, [store, dispose]);
+  }, [store, dispose, firstTeam]);
 
   if (!ready) return <BootScreen label="Loading workspace from R2 segments" />;
 
@@ -159,12 +170,8 @@ function Workspace({ userId }: { userId: string }) {
   };
 
   // Engine stats change only when synced data changes, so follow the sync cursor instead of polling
-  // the server. Reading both models subscribes this expression to every applied batch.
-  const { headSeq, pendingCount } = useQuery((st) => {
-    st.all(Team);
-    st.all(Issue);
-    return { headSeq: st.headSeq, pendingCount: st.pendingCount };
-  });
+  // the server. The host's status carries the cursor; nothing here reads rows.
+  const { headSeq, pendingCount } = useQuery((st) => ({ headSeq: st.headSeq, pendingCount: st.pendingCount }));
   useEffect(() => {
     const timer = setTimeout(() => void refreshStats(), 250);
     return () => clearTimeout(timer);

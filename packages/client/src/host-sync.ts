@@ -63,6 +63,11 @@ export interface HostSyncStatus {
   /** The last sync error (cleared by the next success). */
   error: string | null;
   upgradeRequired: UpgradeRequiredInfo | null;
+  /**
+   * The host waits for another build of the app (an older SharedWorker whose tabs are still
+   * open) to let go of the local database (`OpfsWorkerHostOptions.onDatabaseWait`).
+   */
+  waitingForDatabase?: boolean;
 }
 
 /** A tab's part in the sync loop. */

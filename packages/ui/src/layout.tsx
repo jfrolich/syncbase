@@ -2,7 +2,7 @@ import { Dialog as BaseDialog } from "@base-ui/react/dialog";
 import { ScrollArea as BaseScrollArea } from "@base-ui/react/scroll-area";
 import * as stylex from "@stylexjs/stylex";
 import { PanelLeft } from "lucide-react";
-import { type ReactNode, createContext, useContext, useMemo, useState } from "react";
+import { type ReactNode, type Ref, type UIEvent, createContext, useContext, useMemo, useState } from "react";
 import { Button } from "./button.tsx";
 import { TooltipProvider } from "./overlay.tsx";
 import { type SxStyle, isTransitioning, stateClass } from "./sx.ts";
@@ -126,6 +126,7 @@ export function NavItem({
   active = false,
   indent = 0,
   onClick,
+  onPreload,
 }: {
   icon?: ReactNode;
   label: ReactNode;
@@ -133,12 +134,17 @@ export function NavItem({
   active?: boolean;
   indent?: number;
   onClick?: () => void;
+  /** The pointer, a finger or the focus reached the item: load what it opens. */
+  onPreload?: () => void;
 }) {
   const { closeSidebar } = useShell();
   return (
     <button
       type="button"
       aria-current={active ? "page" : undefined}
+      onPointerEnter={onPreload}
+      onTouchStart={onPreload}
+      onFocus={onPreload}
       onClick={() => {
         onClick?.();
         closeSidebar();
@@ -158,10 +164,23 @@ export function PanelHeader({ children, xstyle }: { children: ReactNode; xstyle?
   return <header {...stylex.props(styles.panelHeader, xstyle)}>{children}</header>;
 }
 
-export function ScrollArea({ children, xstyle }: { children: ReactNode; xstyle?: SxStyle }) {
+export function ScrollArea({
+  children,
+  xstyle,
+  viewportRef,
+  onScroll,
+}: {
+  children: ReactNode;
+  xstyle?: SxStyle;
+  /** The scrolling element (virtualized lists read its `scrollTop` and height). */
+  viewportRef?: Ref<HTMLDivElement>;
+  onScroll?: (e: UIEvent<HTMLDivElement>) => void;
+}) {
   return (
     <BaseScrollArea.Root {...stylex.props(styles.scrollRoot, xstyle)}>
-      <BaseScrollArea.Viewport {...stylex.props(styles.scrollViewport)}>{children}</BaseScrollArea.Viewport>
+      <BaseScrollArea.Viewport ref={viewportRef} onScroll={onScroll} {...stylex.props(styles.scrollViewport)}>
+        {children}
+      </BaseScrollArea.Viewport>
       <BaseScrollArea.Scrollbar
         orientation="vertical"
         className={stateClass((s: { hovering: boolean; scrolling: boolean }) => [

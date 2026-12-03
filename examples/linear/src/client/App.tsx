@@ -48,9 +48,12 @@ import {
   SyncbaseProvider,
   useYjsAwareness,
   useCollection,
+  QUERY_PENDING_DELAY_MS,
   useCrdt,
   useModel,
   useQuery,
+  useQueryPending,
+  useReactive,
   useSyncbase,
 } from "@syncbase/react";
 import {
@@ -70,14 +73,27 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { Suspense, memo, useEffect, useEffectEvent, useMemo, useState } from "react";
+import {
+  type MouseEvent as ReactMouseEvent,
+  Suspense,
+  memo,
+  startTransition,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useTransition,
+} from "react";
 import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
 import {
   Comment,
   Cycle,
   Issue,
-  LINEAR_COMMANDS,
   LINEAR_MODELS,
   type LinearPriority,
   type LinearStatus,
@@ -89,6 +105,7 @@ import {
 } from "../shared/models.ts";
 import { convertLegacyDescription } from "../shared/rich-text.ts";
 import { RichTextEditor, useEditingPeers } from "./RichText.tsx";
+import { PAGE, groupCountQuery, groupQuery, preloadView, scopeStatuses } from "./queries.ts";
 import { APP_BASE, type Layout, type ViewScope, useLinearRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
@@ -171,7 +188,11 @@ export function App() {
     () =>
       createBrowserSyncbase({
         models: LINEAR_MODELS,
-        commands: LINEAR_COMMANDS,
+        // The engine host (with the commands) runs in this worker, shared by the app's tabs.
+        worker: (kind, name) =>
+          kind === "shared"
+            ? new SharedWorker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name })
+            : new Worker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name }),
         baseUrl: SERVER_URL,
         userId: userHandle,
         syncGroups: ["team:eng", "team:des", "team:plt"],
@@ -179,6 +200,11 @@ export function App() {
       }),
     [userHandle],
   );
+  const waiting = useReactive(() => store.hostSyncStatus?.waitingForDatabase ?? false);
+  // A handle for the console and the browser benchmark (`benchmarks/browser`).
+  useEffect(() => {
+    (window as unknown as { __syncbase?: unknown }).__syncbase = store;
+  }, [store]);
 
   useEffect(() => {
     let cancelled = false;
@@ -195,7 +221,9 @@ export function App() {
     };
   }, [store, dispose]);
 
-  if (!ready) return <BootScreen label="Syncing workspace" />;
+  if (!ready) {
+    return <BootScreen label={waiting ? "Another version of this app is open in another tab. Reload or close it to continue." : "Syncing workspace"} />;
+  }
 
   return (
     <SyncbaseProvider store={store}>
@@ -214,10 +242,34 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
   const users = useQuery((s) => s.all(User));
 
   // The URL is the navigation state: `/team/eng/all?issue=<id>&layout=board`.
-  const { scope, layout, issueId: selectedIssueId, goTo, openIssue, setLayout } = useLinearRoute();
+  const store = useSyncbase();
+  const route = useLinearRoute();
+  const { scope, layout, issueId: selectedIssueId, setLayout } = route;
   const [search, setSearch] = useState("");
+  // Each keystroke is a new query; the list renders it as a transition, so the previous
+  // results stay until the host answers the new one (RFC 0004 section 10.4).
+  const deferredSearch = useDeferredValue(search);
+  const searchPending = useQueryPending(search !== deferredSearch ? groupQuery(store, scope, scopeStatuses(scope)[0]!, search, PAGE) : null);
+  const [routePending, startRoute] = useTransition();
+  const showPending = useDelayed(routePending, QUERY_PENDING_DELAY_MS) || searchPending;
   const [createStatus, setCreateStatus] = useState<LinearStatus | null>(null);
   const [showPalette, setShowPalette] = useState(false);
+
+  /** Switch view: the target's queries start now, the route changes in a transition. */
+  const goTo = (next: ViewScope) => {
+    void preloadView(store, next);
+    startRoute(() => {
+      void route.goTo(next);
+    });
+  };
+  const preload = (next: ViewScope) => () => void preloadView(store, next);
+  const openIssueRef = useRef(route.openIssue);
+  openIssueRef.current = route.openIssue;
+  const openIssue = useCallback((id: string | null) => {
+    startTransition(() => {
+      void openIssueRef.current(id);
+    });
+  }, []);
 
   const currentUser = users.find((u) => u.handle === currentHandle) ?? users[0];
   const openCreate = (status: LinearStatus = "todo") => setCreateStatus(status);
@@ -304,6 +356,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
                   icon={<TeamBadge team={team} />}
                   label={team.name}
                   trailing={isTeam ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  onPreload={preload({ kind: "team", teamId: team.id, filter: "all" })}
                   onClick={() => goTo({ kind: "team", teamId: team.id, filter: "all" })}
                 />
                 {isTeam && (
@@ -313,6 +366,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
                       icon={<Layers size={14} strokeWidth={1.75} />}
                       label="Issues"
                       active={scope.filter === "all"}
+                      onPreload={preload({ kind: "team", teamId: team.id, filter: "all" })}
                       onClick={() => goTo({ kind: "team", teamId: team.id, filter: "all" })}
                     />
                     <NavItem
@@ -320,6 +374,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
                       icon={<StatusIcon state="progress" size={13} />}
                       label="Active"
                       active={scope.filter === "active"}
+                      onPreload={preload({ kind: "team", teamId: team.id, filter: "active" })}
                       onClick={() => goTo({ kind: "team", teamId: team.id, filter: "active" })}
                     />
                     <NavItem
@@ -327,6 +382,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
                       icon={<StatusIcon state="backlog" size={13} />}
                       label="Backlog"
                       active={scope.filter === "backlog"}
+                      onPreload={preload({ kind: "team", teamId: team.id, filter: "backlog" })}
                       onClick={() => goTo({ kind: "team", teamId: team.id, filter: "backlog" })}
                     />
                   </>
@@ -344,6 +400,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
               label={c.name}
               active={scope.kind === "cycle" && scope.cycleId === c.id}
               trailing={c.active ? <Chip tone="accent">Current</Chip> : undefined}
+              onPreload={preload({ kind: "cycle", cycleId: c.id })}
               onClick={() => goTo({ kind: "cycle", cycleId: c.id })}
             />
           ))}
@@ -356,6 +413,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
               icon={<Box size={14} strokeWidth={1.75} {...stylex.props(dyn.fg(p.color))} />}
               label={p.name}
               active={scope.kind === "project" && scope.projectId === p.id}
+              onPreload={preload({ kind: "project", projectId: p.id })}
               onClick={() => goTo({ kind: "project", projectId: p.id })}
             />
           ))}
@@ -402,16 +460,18 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
       </PanelHeader>
 
       <div {...stylex.props(s.stage, selectedIssueId !== null && s.stageWithDetail)}>
-        <Suspense fallback={<EmptyState title="Loading issues…" />}>
-          <IssuesView
-            scope={scope}
-            layout={layout}
-            search={search}
-            selectedIssueId={selectedIssueId}
-            onSelectIssue={(id) => void openIssue(id)}
-            onCreate={openCreate}
-          />
-        </Suspense>
+        <div aria-busy={showPending} data-search={deferredSearch} {...stylex.props(s.stageMain, showPending && s.stagePending)}>
+          <Suspense fallback={<IssuesFallback />}>
+            <IssuesView
+              scope={scope}
+              layout={layout}
+              search={deferredSearch}
+              selectedIssueId={selectedIssueId}
+              onSelectIssue={openIssue}
+              onCreate={openCreate}
+            />
+          </Suspense>
+        </div>
         {selectedIssueId && (
           <IssueDetail
             issueId={selectedIssueId}
@@ -455,6 +515,32 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
       </Dialog>
     </AppShell>
   );
+}
+
+/** `value`, but `true` only once it has been true for `ms` (a pending state that is quick never shows). */
+function useDelayed(value: boolean, ms: number): boolean {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (!value) {
+      setShown(false);
+      return;
+    }
+    const t = setTimeout(() => setShown(true), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return value && shown;
+}
+
+/**
+ * The issue list's Suspense fallback: only a first mount with nothing cached shows it (a view
+ * switch keeps the previous screen). It marks itself so benchmarks can count fallback mounts.
+ */
+function IssuesFallback() {
+  useLayoutEffect(() => {
+    const w = window as unknown as { __syncbaseFallbacks?: number };
+    w.__syncbaseFallbacks = (w.__syncbaseFallbacks ?? 0) + 1;
+  }, []);
+  return <EmptyState title="Loading issues…" />;
 }
 
 function TeamBadge({ team }: { team: Team }) {
@@ -555,6 +641,35 @@ function ScopeTitle({
 
 /* ─────────────────────────── Issue views ─────────────────────────── */
 
+/** Row and group header heights of the list (they match `s.row` and `s.groupHeader`). */
+const ROW_H = 40;
+const HEADER_H = 36;
+/** Rows rendered above and below the viewport. */
+const OVERSCAN = 12;
+/** Grow a group's page once the viewport is this many rows from its end. */
+const PREFETCH_ROWS = 40;
+
+interface GroupData {
+  status: LinearStatus;
+  total: number;
+  items: Issue[];
+}
+
+/**
+ * The issues of a view, from the host: per status, a count and the first `limit` rows in
+ * manual order (`groupQuery`); `limit` grows as the list scrolls. Nothing here filters or
+ * sorts in JS, so the tab receives what the screen shows.
+ */
+function useViewGroups(scope: ViewScope, search: string, limits: Partial<Record<LinearStatus, number>>): GroupData[] {
+  return useQuery((s) =>
+    scopeStatuses(scope).map((status) => ({
+      status,
+      total: groupCountQuery(s, scope, status, search).count(),
+      items: groupQuery(s, scope, status, search, limits[status] ?? PAGE).all(),
+    })),
+  );
+}
+
 function IssuesView({
   scope,
   layout,
@@ -570,29 +685,26 @@ function IssuesView({
   onSelectIssue: (id: string) => void;
   onCreate: (status: LinearStatus) => void;
 }) {
-  const store = useSyncbase();
-  const collection =
-    scope.kind === "team"
-      ? store.where(Issue, "teamId", scope.teamId)
-      : scope.kind === "cycle"
-        ? store.where(Issue, "cycleId", scope.cycleId)
-        : store.where(Issue, "projectId", scope.projectId);
+  // Pages grow per view; another view or search starts again at one page.
+  const viewKey = `${JSON.stringify(scope)}\u0000${search}`;
+  const [paging, setPaging] = useState<{ key: string; limits: Partial<Record<LinearStatus, number>> }>({ key: viewKey, limits: {} });
+  const limits = paging.key === viewKey ? paging.limits : {};
+  const groups = useViewGroups(scope, search, limits);
+  const grow = (status: LinearStatus, loaded: number, wanted: number) => {
+    // Up to the row the window reaches (a jump down the scrollbar asks once, not a page per
+    // round trip), in whole pages. A transition: the rows shown so far stay until it arrives.
+    const next = Math.max(loaded + PAGE, Math.ceil(wanted / PAGE) * PAGE);
+    startTransition(() =>
+      setPaging((prev) => {
+        const cur = prev.key === viewKey ? prev.limits : {};
+        if ((cur[status] ?? PAGE) >= next) return prev;
+        return { key: viewKey, limits: { ...cur, [status]: next } };
+      }),
+    );
+  };
+  const q = search.trim();
 
-  const rawIssues = useCollection(collection);
-  const q = search.trim().toLowerCase();
-
-  const filtered = rawIssues
-    .filter((i) => {
-      if (scope.kind === "team" && scope.filter === "active") {
-        if (i.status === "backlog" || i.status === "done" || i.status === "canceled") return false;
-      }
-      if (scope.kind === "team" && scope.filter === "backlog" && i.status !== "backlog") return false;
-      if (q && !i.title.toLowerCase().includes(q) && !i.identifier.toLowerCase().includes(q)) return false;
-      return true;
-    })
-    .sort((a, b) => a.sortOrder - b.sortOrder);
-
-  if (filtered.length === 0) {
+  if (groups.every((g) => g.total === 0)) {
     return (
       <EmptyState
         icon={<Layers size={28} strokeWidth={1.25} />}
@@ -612,64 +724,208 @@ function IssuesView({
   if (layout === "board") {
     return (
       <div {...stylex.props(s.board)}>
-        {STATUSES.map((col) => {
-          const items = filtered.filter((i) => i.status === col.key);
-          return (
-            <section key={col.key} {...stylex.props(s.column)}>
-              <header {...stylex.props(s.columnHeader)}>
-                <StatusIcon state={col.glyph} />
-                <span {...stylex.props(s.groupLabel)}>{col.label}</span>
-                <span {...stylex.props(s.count)}>{items.length}</span>
-                <span {...stylex.props(s.grow)} />
-                <Button variant="ghost" size="sm" iconOnly aria-label={`New ${col.label} issue`} onClick={() => onCreate(col.key)}>
-                  <Plus size={14} />
-                </Button>
-              </header>
-              <div {...stylex.props(s.columnBody)}>
-                {items.map((issue) => (
-                  <BoardCard
-                    key={issue.id}
-                    issue={issue}
-                    selected={selectedIssueId === issue.id}
-                    onSelect={() => onSelectIssue(issue.id)}
-                  />
-                ))}
-              </div>
-            </section>
-          );
-        })}
+        {groups.map((g) => (
+          <BoardColumn
+            key={g.status}
+            group={g}
+            selectedIssueId={selectedIssueId}
+            onSelectIssue={onSelectIssue}
+            onCreate={onCreate}
+            onNeedMore={() => grow(g.status, g.items.length, g.items.length + PAGE)}
+          />
+        ))}
       </div>
     );
   }
 
   return (
-    <ScrollArea xstyle={s.listScroll}>
-      {STATUSES.map((group) => {
-        const items = filtered.filter((i) => i.status === group.key);
-        if (items.length === 0) return null;
-        return (
-          <section key={group.key}>
-            <header {...stylex.props(s.groupHeader)}>
-              <StatusIcon state={group.glyph} />
-              <span {...stylex.props(s.groupLabel)}>{group.label}</span>
-              <span {...stylex.props(s.count)}>{items.length}</span>
-              <span {...stylex.props(s.grow)} />
-              <Button variant="ghost" size="sm" iconOnly aria-label={`New ${group.label} issue`} onClick={() => onCreate(group.key)}>
-                <Plus size={14} />
-              </Button>
-            </header>
-            {items.map((issue) => (
-              <IssueRow
-                key={issue.id}
-                issue={issue}
-                selected={selectedIssueId === issue.id}
-                onSelect={() => onSelectIssue(issue.id)}
-              />
-            ))}
-          </section>
-        );
-      })}
+    <VirtualIssueList
+      viewKey={viewKey}
+      groups={groups}
+      selectedIssueId={selectedIssueId}
+      onSelectIssue={onSelectIssue}
+      onCreate={onCreate}
+      onNeedMore={grow}
+    />
+  );
+}
+
+/**
+ * The list view, virtualized: each status group is a section as tall as all its issues (the
+ * host's count), with a sticky header; only the rows in and near the viewport are rendered.
+ * When the viewport nears the end of a group's loaded rows, the group asks for another page.
+ * A row that enters or leaves above the viewport moves the scroll position with it, so the
+ * rows on screen stay put.
+ */
+function VirtualIssueList({
+  viewKey,
+  groups,
+  selectedIssueId,
+  onSelectIssue,
+  onCreate,
+  onNeedMore,
+}: {
+  viewKey: string;
+  groups: GroupData[];
+  selectedIssueId: string | null;
+  onSelectIssue: (id: string) => void;
+  onCreate: (status: LinearStatus) => void;
+  onNeedMore: (status: LinearStatus, loaded: number, wanted: number) => void;
+}) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const [win, setWin] = useState({ top: 0, height: 900 });
+  const shown = groups.filter((g) => g.total > 0);
+
+  // Section offsets from the counts alone (fixed row heights).
+  const sections: Array<{ group: GroupData; top: number }> = [];
+  let y = 0;
+  for (const group of shown) {
+    sections.push({ group, top: y });
+    y += HEADER_H + group.total * ROW_H;
+  }
+
+  // Keep the first visible row where it is when rows enter or leave above it: only on a render
+  // whose rows or counts changed (a render after a scroll keeps the position the user chose).
+  const anchor = useRef<{ key: string; id: string; offset: number } | null>(null);
+  const lastData = useRef<unknown[]>([]);
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (!el) return;
+    // Unchanged results keep their arrays (the cache's identity rule).
+    const data = shown.flatMap((g) => [g.items, g.total]);
+    const changed = data.length !== lastData.current.length || data.some((d, i) => d !== lastData.current[i]);
+    lastData.current = data;
+    const prev = anchor.current;
+    if (changed && prev && prev.key === viewKey) {
+      for (const sec of sections) {
+        const i = sec.group.items.findIndex((it) => it.id === prev.id);
+        if (i < 0) continue;
+        const rowTop = sec.top + HEADER_H + i * ROW_H;
+        const want = rowTop - prev.offset;
+        if (Math.abs(el.scrollTop - want) >= 1 && el.scrollTop > 0) el.scrollTop = want;
+        break;
+      }
+    }
+    // The new anchor: the first row whose top is at or below the viewport's top.
+    const top = el.scrollTop;
+    let next: { key: string; id: string; offset: number } | null = null;
+    for (const sec of sections) {
+      const first = Math.max(0, Math.ceil((top - sec.top - HEADER_H) / ROW_H));
+      const item = sec.group.items[first];
+      if (item && sec.top + HEADER_H + first * ROW_H < top + el.clientHeight) {
+        next = { key: viewKey, id: item.id, offset: sec.top + HEADER_H + first * ROW_H - top };
+        break;
+      }
+    }
+    anchor.current = next;
+  });
+
+  const onScroll = () => {
+    const el = viewport.current;
+    if (el) setWin({ top: el.scrollTop, height: el.clientHeight });
+  };
+  useLayoutEffect(onScroll, []);
+
+  const from = win.top - OVERSCAN * ROW_H;
+  const to = win.top + win.height + OVERSCAN * ROW_H;
+  // Ask for more rows of every group whose loaded end is near the window.
+  useEffect(() => {
+    for (const { group, top } of sections) {
+      const loaded = group.items.length;
+      if (loaded >= group.total) continue;
+      const loadedEnd = top + HEADER_H + loaded * ROW_H;
+      if (loadedEnd < to + PREFETCH_ROWS * ROW_H && top < to) {
+        const wanted = Math.min(group.total, Math.ceil((to - top - HEADER_H) / ROW_H) + PREFETCH_ROWS);
+        onNeedMore(group.status, loaded, wanted);
+      }
+    }
+  });
+
+  return (
+    <ScrollArea xstyle={s.listScroll} viewportRef={viewport} onScroll={onScroll}>
+      <div {...stylex.props(s.listBody)}>
+        {sections.map(({ group, top }) => {
+          const meta = statusMeta(group.status);
+          const first = Math.max(0, Math.floor((from - top - HEADER_H) / ROW_H));
+          const last = Math.min(group.total, Math.ceil((to - top - HEADER_H) / ROW_H));
+          const rows: React.ReactNode[] = [];
+          for (let i = first; i < last; i++) {
+            const issue = group.items[i];
+            rows.push(
+              issue ? (
+                <div key={issue.id} {...stylex.props(s.virtualRow, dyn.rowTop(i * ROW_H))}>
+                  <IssueRow issue={issue} selected={selectedIssueId === issue.id} onSelect={onSelectIssue} />
+                </div>
+              ) : (
+                <div key={`more-${i}`} aria-hidden {...stylex.props(s.virtualRow, s.rowPlaceholder, dyn.rowTop(i * ROW_H))} />
+              ),
+            );
+          }
+          return (
+            <section key={group.status} {...stylex.props(dyn.sectionHeight(HEADER_H + group.total * ROW_H))}>
+              <header {...stylex.props(s.groupHeader)}>
+                <StatusIcon state={meta.glyph} />
+                <span {...stylex.props(s.groupLabel)}>{meta.label}</span>
+                <span {...stylex.props(s.count)}>{group.total}</span>
+                <span {...stylex.props(s.grow)} />
+                <Button variant="ghost" size="sm" iconOnly aria-label={`New ${meta.label} issue`} onClick={() => onCreate(group.status)}>
+                  <Plus size={14} />
+                </Button>
+              </header>
+              <div {...stylex.props(s.groupRows)}>{rows}</div>
+            </section>
+          );
+        })}
+      </div>
     </ScrollArea>
+  );
+}
+
+/** A board column: its first page of cards, and another page when its end scrolls into view. */
+function BoardColumn({
+  group,
+  selectedIssueId,
+  onSelectIssue,
+  onCreate,
+  onNeedMore,
+}: {
+  group: GroupData;
+  selectedIssueId: string | null;
+  onSelectIssue: (id: string) => void;
+  onCreate: (status: LinearStatus) => void;
+  onNeedMore: () => void;
+}) {
+  const meta = statusMeta(group.status);
+  const end = useRef<HTMLDivElement>(null);
+  const more = group.items.length < group.total;
+  const needMore = useEffectEvent(onNeedMore);
+  useEffect(() => {
+    const el = end.current;
+    if (!el || !more) return;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) needMore();
+    }, { rootMargin: "600px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [more, group.items.length]);
+  return (
+    <section {...stylex.props(s.column)}>
+      <header {...stylex.props(s.columnHeader)}>
+        <StatusIcon state={meta.glyph} />
+        <span {...stylex.props(s.groupLabel)}>{meta.label}</span>
+        <span {...stylex.props(s.count)}>{group.total}</span>
+        <span {...stylex.props(s.grow)} />
+        <Button variant="ghost" size="sm" iconOnly aria-label={`New ${meta.label} issue`} onClick={() => onCreate(group.status)}>
+          <Plus size={14} />
+        </Button>
+      </header>
+      <div {...stylex.props(s.columnBody)}>
+        {group.items.map((issue) => (
+          <BoardCard key={issue.id} issue={issue} selected={selectedIssueId === issue.id} onSelect={onSelectIssue} />
+        ))}
+        {more && <div ref={end} {...stylex.props(s.columnEnd)} />}
+      </div>
+    </section>
   );
 }
 
@@ -688,6 +944,15 @@ function useIssueActions(issue: Issue) {
   };
 }
 
+/**
+ * A click that opens a row's issue: not one on the row's own controls, nor one from their popups
+ * (React bubbles a portal's events to the row, though the popup is outside its DOM).
+ */
+function opensIssue(e: ReactMouseEvent<HTMLElement>): boolean {
+  const target = e.target as Element;
+  return e.currentTarget.contains(target) && target.closest("button, [role=listbox], [role=option]") === null;
+}
+
 const IssueRow = memo(function IssueRow({
   issue,
   selected,
@@ -695,7 +960,7 @@ const IssueRow = memo(function IssueRow({
 }: {
   issue: Issue;
   selected: boolean;
-  onSelect: () => void;
+  onSelect: (id: string) => void;
 }) {
   const actions = useIssueActions(issue);
   const assignee = issue.assignee;
@@ -703,8 +968,9 @@ const IssueRow = memo(function IssueRow({
     <div
       role="button"
       tabIndex={0}
-      onClick={onSelect}
-      onKeyDown={(e) => e.key === "Enter" && onSelect()}
+      data-issue-id={issue.id}
+      onClick={(e) => opensIssue(e) && onSelect(issue.id)}
+      onKeyDown={(e) => e.key === "Enter" && onSelect(issue.id)}
       {...stylex.props(s.row, selected && s.rowSelected)}
     >
       <Select
@@ -754,7 +1020,7 @@ const BoardCard = memo(function BoardCard({
 }: {
   issue: Issue;
   selected: boolean;
-  onSelect: () => void;
+  onSelect: (id: string) => void;
 }) {
   const actions = useIssueActions(issue);
   const assignee = issue.assignee;
@@ -762,8 +1028,9 @@ const BoardCard = memo(function BoardCard({
     <div
       role="button"
       tabIndex={0}
-      onClick={onSelect}
-      onKeyDown={(e) => e.key === "Enter" && onSelect()}
+      data-issue-id={issue.id}
+      onClick={(e) => opensIssue(e) && onSelect(issue.id)}
+      onKeyDown={(e) => e.key === "Enter" && onSelect(issue.id)}
       {...stylex.props(s.card, selected && s.cardSelected)}
     >
       <div {...stylex.props(s.cardTop)}>
@@ -807,8 +1074,27 @@ function IssueDetail({
   currentUserId: string;
   onClose: () => void;
 }) {
-  const issue = useModel(Issue, issueId, { suspense: false });
   const users = useQuery((st) => st.all(User));
+  return (
+    <Suspense fallback={<aside {...stylex.props(s.detail)} />}>
+      <IssueDetailLoaded issueId={issueId} users={users} currentUserId={currentUserId} onClose={onClose} />
+    </Suspense>
+  );
+}
+
+/** The open issue, read through the cache: an issue not cached yet suspends (a deep link). */
+function IssueDetailLoaded({
+  issueId,
+  users,
+  currentUserId,
+  onClose,
+}: {
+  issueId: string;
+  users: User[];
+  currentUserId: string;
+  onClose: () => void;
+}) {
+  const issue = useModel(Issue, issueId);
 
   if (!issue) {
     return (
@@ -942,7 +1228,7 @@ function CollaborativeDescription({ issue, user }: { issue: Issue; user: User | 
 
 function Activity({ issue, currentUserId }: { issue: Issue; currentUserId: string }) {
   const store = useSyncbase();
-  const comments = useCollection(issue.comments);
+  const ordered = useQuery((st) => st.query(Comment).where("issueId", issue.id).orderBy("createdAt").all());
   const [body, setBody] = useState("");
 
   const submit = async () => {
@@ -958,8 +1244,6 @@ function Activity({ issue, currentUserId }: { issue: Issue; currentUserId: strin
     });
     await comment.save();
   };
-
-  const ordered = comments.slice().sort((a, b) => a.createdAt - b.createdAt);
 
   return (
     <section {...stylex.props(s.activity)}>
@@ -1153,7 +1437,7 @@ function CommandPalette({
   projects: Project[];
   onRun: (action: PaletteAction) => void;
 }) {
-  const issues = useQuery((st) => st.all(Issue));
+  const issues = useQuery((st) => st.query(Issue).orderBy("sortOrder").limit(50).all());
   const groups: PaletteGroup[] = [
     {
       value: "Actions",
@@ -1182,7 +1466,7 @@ function CommandPalette({
     },
     {
       value: "Issues",
-      items: issues.slice(0, 50).map((i) => ({
+      items: issues.map((i) => ({
         id: `issue-${i.id}`,
         label: `${i.identifier} ${i.title}`,
         icon: <StatusIcon state={statusMeta(i.status).glyph} />,
@@ -1235,6 +1519,8 @@ const COMPACT = "@media (max-width: 1080px)";
 const dyn = stylex.create({
   fg: (c: string) => ({ color: c }),
   tintBg: (c: string) => ({ backgroundColor: c }),
+  rowTop: (px: number) => ({ transform: `translateY(${px}px)` }),
+  sectionHeight: (px: number) => ({ height: px }),
 });
 
 const s = stylex.create({
@@ -1329,10 +1615,22 @@ const s = stylex.create({
     flexGrow: 1,
     minHeight: 0,
   },
+  stageMain: { position: "relative", minWidth: 0, minHeight: 0, display: "grid" },
+  stagePending: { opacity: 0.6, transitionProperty: "opacity", transitionDuration: "120ms" },
   stageWithDetail: {
     gridTemplateColumns: { default: "minmax(0, 1fr) minmax(400px, 42%)", [COMPACT]: "minmax(0, 1fr)" },
   },
-  listScroll: { height: "100%", paddingBottom: 24 },
+  listScroll: { height: "100%" },
+  listBody: { paddingBottom: 24 },
+  groupRows: { position: "relative" },
+  virtualRow: { position: "absolute", top: 0, left: 0, right: 0 },
+  rowPlaceholder: {
+    height: ROW_H,
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: color.border,
+  },
+  columnEnd: { height: 1, flexShrink: 0 },
 
   groupHeader: {
     position: "sticky",

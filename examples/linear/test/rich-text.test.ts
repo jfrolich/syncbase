@@ -3,9 +3,11 @@ import { getSchema } from "@tiptap/react";
 import { StarterKit } from "@tiptap/starter-kit";
 import { yXmlFragmentToProseMirrorRootNode } from "@tiptap/y-tiptap";
 import * as Y from "yjs";
-import { InMemorySyncHub, SyncedStore, createYjsAwareness } from "@syncbase/client";
+import { CrdtFieldController, InMemorySyncHub, SyncedStore, createInProcessHost, createYjsAwareness, createYjsCodec, type RustWasmModule } from "@syncbase/client";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { DESCRIPTION_FRAGMENT, convertLegacyDescription, writeRichText } from "../src/shared/rich-text.ts";
 
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 const schema = getSchema([StarterKit.configure({ undoRedo: false, link: false, trailingNode: false })]);
 
 /** The description as the editor would load it: node types, in order, with their text. */
@@ -55,6 +57,40 @@ describe("Linear rich-text descriptions", () => {
     expect(editorView(alice)).toEqual(["heading:Plan", "paragraph:Ship it."]);
   });
 
+  test("a compacted checkpoint lands in the Y.Doc the editor is bound to", () => {
+    // The description's controller in a tab, with edits from two other clients.
+    const emitted: Uint8Array[] = [];
+    const field = new CrdtFieldController(createYjsCodec(Y), (u) => emitted.push(u));
+    const alice = new Y.Doc();
+    const bob = new Y.Doc();
+    writeRichText(alice.getXmlFragment(DESCRIPTION_FRAGMENT), "Plan");
+    const u1 = Y.encodeStateAsUpdate(alice);
+    Y.applyUpdate(bob, u1);
+    writeRichText(bob.getXmlFragment(DESCRIPTION_FRAGMENT), "Ship");
+    const u2 = Y.encodeStateAsUpdate(bob, Y.encodeStateVector(alice));
+    field.syncFromState({ checkpoint: new Uint8Array(0), updates: [{ seq: 1, bytes: u1 }] });
+    // The editor binds to this doc and watches its fragment.
+    const bound = field.doc as Y.Doc;
+    let seen = 0;
+    bound.getXmlFragment(DESCRIPTION_FRAGMENT).observeDeep(() => seen++);
+
+    // The server compacts: the row now carries a checkpoint of both edits and no updates.
+    field.syncFromState({ checkpoint: Y.mergeUpdates([u1, u2]), checkpointCoveredSeq: 2, updates: [] });
+    expect(field.doc).toBe(bound);
+    expect(editorView(bound)).toEqual(["paragraph:Plan", "paragraph:Ship"]);
+    expect(seen).toBeGreaterThan(0);
+
+    // A later remote edit still reaches the editor's doc, and an edit in the editor is still sent.
+    const carol = new Y.Doc();
+    Y.applyUpdate(carol, Y.mergeUpdates([u1, u2]));
+    writeRichText(carol.getXmlFragment(DESCRIPTION_FRAGMENT), "Done");
+    field.syncFromState({ checkpoint: Y.mergeUpdates([u1, u2]), checkpointCoveredSeq: 2, updates: [{ seq: 3, bytes: Y.encodeStateAsUpdate(carol, Y.encodeStateVector(bound)) }] });
+    expect(editorView(bound)).toEqual(["paragraph:Plan", "paragraph:Ship", "paragraph:Done"]);
+    const before = emitted.length;
+    writeRichText(bound.getXmlFragment(DESCRIPTION_FRAGMENT), "Local");
+    expect(emitted.length).toBeGreaterThan(before);
+  });
+
   test("a cursor shared over a syncbase awareness channel points at the same text for the other user", async () => {
     const hub = new InMemorySyncHub({
       submitMutations: async () => ({ events: [], rejected: [], headSeq: 0 }),
@@ -62,8 +98,10 @@ describe("Linear rich-text descriptions", () => {
       fetchPartial: async () => ({ rows: [], firstSeq: 0 }),
       fetchDelta: async () => ({ events: [], rejected: [], headSeq: 0 }),
     });
+    // Each user's tab on its own engine host, whose one connection carries the awareness frames.
     const open = async (userId: string) => {
-      const store = new SyncedStore({ models: [], transport: hub.createTransport(), userId });
+      const host = createInProcessHost({ models: [], wasm, transport: hub.createTransport(), dbName: `rt-${userId}`, opfsOptions: { getOpfsRoot: async () => null } });
+      const store = new SyncedStore({ models: [], host, userId });
       await store.connect();
       return store;
     };
@@ -83,6 +121,8 @@ describe("Linear rich-text descriptions", () => {
     // Bob types at the start before looking: the position still points after "Hello".
     const textB = (docB.getXmlFragment(DESCRIPTION_FRAGMENT).get(0) as Y.XmlElement).get(0) as Y.XmlText;
     textB.insert(0, ">> ");
+    // Frames cross tab, host, server, host and tab.
+    for (let i = 0; i < 50 && !awB.getStates().has(docA.clientID); i++) await new Promise((r) => setTimeout(r, 2));
     const remote = awB.getStates().get(docA.clientID) as { user: { name: string }; cursor: { head: unknown } };
     expect(remote.user.name).toBe("Alice");
     const head = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(remote.cursor.head), docB);

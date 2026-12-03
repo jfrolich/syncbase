@@ -17,8 +17,7 @@
   ],
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./shared-worker": "./src/syncbase-shared.worker.ts"
+    ".": "./src/index.ts"
   },
   "dependencies": {
     "@syncbase/reactive": "workspace:*"

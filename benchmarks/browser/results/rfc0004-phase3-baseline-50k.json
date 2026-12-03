@@ -1,0 +1,24 @@
+{
+ "label": "baseline-50k",
+ "root": "git archive 95cc166",
+ "samples": 10,
+ "results": [
+  {
+   "rows": 50000,
+   "throttle": 1,
+   "run": 0,
+   "metrics": {
+    "rows": 50000,
+    "throttle": 1,
+    "firstScreenMs": 123919.5,
+    "firstLoadLongTasksOver50": 7,
+    "firstLoadLongestTaskMs": 55513.74,
+    "interactiveMs": 123919.5,
+    "fallbacksAtFirstScreen": 0,
+    "errors": [
+     "session stopped: Error: page did not answer within 120000 ms (main thread busy?)"
+    ]
+   }
+  }
+ ]
+}

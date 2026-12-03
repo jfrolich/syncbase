@@ -224,6 +224,14 @@ export class HostCache {
   private _deletes = 0;
   private readonly _writeWaiters: Array<{ localSeq: number; resolve: () => void; reject: (e: Error) => void }> = [];
   /**
+   * Writes of this tab the host has not processed, by `localSeq` (all ops, commands and CRDT
+   * updates included): a query of their model and view may change when the host answers them
+   * (`writesInFlight`, `useQueryPending`). `_inFlightVersion` changes when the set does.
+   */
+  private readonly _inFlight = new Map<number, string>();
+  private readonly _inFlightByKey = new Map<string, number>();
+  private readonly _inFlightVersion = signal(0);
+  /**
    * Writes sent and not yet confirmed or rejected by the server, by `localSeq`, so `onReject`
    * can name the write a server reject refers to (it may come long after the host's
    * acknowledgement). Bounded: the oldest go past `SENT_WRITES_KEPT` (writes the server never
@@ -448,6 +456,10 @@ export class HostCache {
     const view = opts.overlay;
     const localSeq = this.client.mutate(op, opts);
     this._sent.set(localSeq, { op, ...(view !== undefined ? { overlay: view } : {}) });
+    const flightKey = `${view ?? ""}\u0000${op.model}`;
+    this._inFlight.set(localSeq, flightKey);
+    this._inFlightByKey.set(flightKey, (this._inFlightByKey.get(flightKey) ?? 0) + 1);
+    this._inFlightVersion.bump();
     if (this._sent.size > SENT_WRITES_KEPT) this._sent.delete(this._sent.keys().next().value!);
     if (previews(op)) {
       const p: PatchEntry = { localSeq, view, op };
@@ -473,6 +485,15 @@ export class HostCache {
   /** Writes not processed by the host yet. */
   get pendingPatches(): number {
     return this._patches.length;
+  }
+
+  /**
+   * Whether writes of this tab to `model` in `view` wait for the host (reactive): results of
+   * that model may still change when it answers them.
+   */
+  writesInFlight(view: string | undefined, model: string): boolean {
+    this._inFlightVersion.get();
+    return (this._inFlightByKey.get(`${view ?? ""}\u0000${model}`) ?? 0) > 0;
   }
 
   private markDeleted(vk: string, view: string | undefined, model: string, id: string): void {
@@ -567,6 +588,20 @@ export class HostCache {
         e._settle();
       }
       for (const m of touchedModels) this._opts.onModelRows?.(m);
+      if (!ev.more && this._inFlight.size > 0) {
+        const applied = this.client.appliedLocalSeq;
+        const rejected = new Set(ev.rejects.map((r) => r.localSeq));
+        let changed = false;
+        for (const [seq, key] of this._inFlight) {
+          if (seq > applied && !rejected.has(seq)) continue;
+          this._inFlight.delete(seq);
+          const n = (this._inFlightByKey.get(key) ?? 1) - 1;
+          if (n > 0) this._inFlightByKey.set(key, n);
+          else this._inFlightByKey.delete(key);
+          changed = true;
+        }
+        if (changed) this._inFlightVersion.bump();
+      }
     });
     if (ev.status) this._opts.onStatus?.(ev.status);
     if (!ev.more) {

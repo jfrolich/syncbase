@@ -81,6 +81,11 @@ export interface SyncbaseHostConnection {
   readonly upstream?: boolean;
   /** Name of the host's local database (default `"syncbase"`). */
   readonly dbName?: string;
+  /**
+   * The upstream the host opens when it has none yet (`createBrowserSyncbase`): the first tab
+   * configures the host's one connection.
+   */
+  readonly transport?: { baseUrl: string; token?: string; userId?: string; binary?: boolean; autoReconnect?: boolean };
 }
 
 export interface SyncedStoreOptions {
@@ -306,7 +311,7 @@ export class SyncedStore {
       this.engine = noEngine();
       const dbName = options.host.dbName ?? "syncbase";
       this._hostDbName = dbName;
-      const portClient = new SharedPortClient({ port: options.host.connect(), schema: this.schema, dbName });
+      const portClient = new SharedPortClient({ port: options.host.connect(), schema: this.schema, dbName, ...(options.host.transport ?? {}) });
       this._hostPort = portClient;
       if (options.host.upstream) this._transport = portClient.transport;
       this._persistenceBackend.set("host");
@@ -475,8 +480,11 @@ export class SyncedStore {
     return this._hostSync;
   }
 
+  /** The replica's sync cursor (reactive on a host: views showing it follow the host's status). */
   get headSeq(): number {
-    return this._cache ? this._hostHead : this.engine.headSeq();
+    if (!this._cache) return this.engine.headSeq();
+    this._hostSyncVersion.get();
+    return this._hostHead;
   }
 
   /** Partition cursors (on a host: its sync loop's, as last pushed). */
@@ -2121,7 +2129,11 @@ export class SyncedStore {
   }
 
   private applyHostStatus(st: LiveHostStatus): void {
-    if (st.headSeq > this._hostHead || st.headSeq === 0) this._hostHead = st.headSeq;
+    if (st.headSeq > this._hostHead || st.headSeq === 0) {
+      const moved = st.headSeq !== this._hostHead;
+      this._hostHead = st.headSeq;
+      if (moved) runInTransition(() => this._hostSyncVersion.bump());
+    }
     if (this._pendingCount.peek() !== st.pending) runInTransition(() => this._pendingCount.set(st.pending));
   }
 
@@ -2201,6 +2213,47 @@ export class SyncedStore {
 
   private loadedSubscriptionHashes(): number[] {
     return this.engine.loadedSubscriptionHashes();
+  }
+
+  private readonly _sliceVersion = signal(0);
+  private readonly _queryLoads = new Map<string, { promise: Promise<void>; failedAt?: number }>();
+
+  /**
+   * @internal The partial slice a query binds, on a host (RFC 0004 section 8.3): fetched once
+   * for every query of it (one Promise per slice), and only the slice: the query's own entry
+   * brings the rows it shows. With `suspend`, a read throws that Promise while the slice loads,
+   * so a view never shows the replica's answer before the slice is in. A slice that failed to
+   * load (offline) is not asked for again for 5 s, and reads then show what the replica has.
+   * Returns the load in flight, if any.
+   */
+  _hostSlice(ModelCtor: ModelClass, indexName: string, keyValue: string, suspend: boolean): Promise<void> | null {
+    const meta = getModelMeta(ModelCtor);
+    if (!this._transport || (meta.loadStrategy !== "partial" && meta.loadStrategy !== "lazy")) return null;
+    this._sliceVersion.get();
+    if (this.isSliceLoaded(meta.name, indexName, keyValue)) return null;
+    const key = this.sliceKey(meta.name, indexName, keyValue);
+    let load = this._queryLoads.get(key);
+    if (load?.failedAt !== undefined) {
+      if (Date.now() - load.failedAt < 5_000) return null;
+      load = undefined;
+    }
+    if (!load) {
+      const entry: { promise: Promise<void>; failedAt?: number } = { promise: Promise.resolve() };
+      entry.promise = this.loadPartialSlice(meta.name, indexName, keyValue).then(
+        () => {
+          this._queryLoads.delete(key);
+          runInTransition(() => this._sliceVersion.bump());
+        },
+        () => {
+          entry.failedAt = Date.now();
+          runInTransition(() => this._sliceVersion.bump());
+        },
+      );
+      this._queryLoads.set(key, entry);
+      load = entry;
+    }
+    if (suspend) throw load.promise;
+    return load.promise;
   }
 
   /** @internal The live entry of a query key (subscribed on first use). */
@@ -2301,6 +2354,19 @@ export class SyncedStore {
     } finally {
       release();
     }
+  }
+
+  /**
+   * Whether a query waits for the host (reactive; RFC 0004 section 10.4): its first result has
+   * not arrived, or this tab's writes to its model have not been processed yet, so the host's
+   * re-run may still change it. `useQueryPending` shows this after a delay.
+   */
+  queryPending(query: { _liveEntry(): LiveEntry | null }): boolean {
+    const e = query._liveEntry();
+    if (!e || !this._cache) return false;
+    e.version.get();
+    if (e.status === "pending") return true;
+    return this._cache.writesInFlight(e.view, e.model);
   }
 
   /** Whether a query's result is cached: `"pending"` until the host answered it first. */

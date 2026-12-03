@@ -13,6 +13,12 @@ export interface CrdtCodec<TDoc = unknown> {
   mergeUpdates(updates: Uint8Array[]): Uint8Array;
   /** Subscribe to local edits emitted by the CRDT doc (returning an unsubscribe fn). */
   onLocalUpdate?(doc: TDoc, listener: (update: Uint8Array) => void): () => void;
+  /**
+   * Applying a state that overlaps what the doc has is a merge (Yjs): a new checkpoint is
+   * applied to the live doc, so an editor bound to it stays bound. Without it the controller
+   * builds a new doc from the checkpoint.
+   */
+  readonly mergesState?: boolean;
 }
 
 /**
@@ -115,12 +121,18 @@ export class CrdtFieldController<TDoc = unknown> {
     this._suppressLocal = true;
     try {
       let changed = false;
-      // Rebuild cleanly if a new compacted checkpoint arrived.
+      // A new compacted checkpoint: merged into the doc an editor may be bound to, or (a codec
+      // whose updates do not merge with state they overlap) a new doc built from it.
       const cp = state.checkpoint;
       if (cp.length > 0 && !this._seen.has(cp)) {
         this._seen.add(cp);
         const cpKey = `cp:${bytesKey(cp)}`;
-        if (!this._appliedKeys.has(cpKey)) {
+        if (!this._appliedKeys.has(cpKey) && this.codec.mergesState) {
+          this.codec.applyUpdate(this._doc, cp);
+          this.appliedUpdates++;
+          this._appliedKeys.add(cpKey);
+          changed = true;
+        } else if (!this._appliedKeys.has(cpKey)) {
           this._unsubscribeDoc?.();
           this._doc = this.codec.createDoc();
           this._appliedKeys.clear();

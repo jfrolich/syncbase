@@ -28,6 +28,8 @@ export function createYjsCodec<TDoc extends YjsDocLike>(
 ): CrdtCodec<TDoc> {
   return {
     name: "yjs",
+    // Yjs updates and states merge: a checkpoint lands in the live doc an editor is bound to.
+    mergesState: true,
     createDoc: () => new Y.Doc(),
     applyUpdate: (doc, update) => {
       if (update.byteLength === 0) return;

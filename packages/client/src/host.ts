@@ -659,21 +659,29 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
 interface WorkerGlobalLike {
   onconnect?: ((ev: { ports: ReadonlyArray<SharedPortLike> }) => void) | null;
   postMessage?: (data: unknown, transfer?: unknown[]) => void;
-  addEventListener?: (type: "message", listener: (ev: { data: unknown }) => void) => void;
+  addEventListener?: (type: "message", listener: (ev: { data: unknown; ports?: ReadonlyArray<SharedPortLike> }) => void) => void;
 }
+
+/**
+ * The message a tab posts to a dedicated host worker to hand it a port of its own
+ * (`createBrowserSyncbase` without SharedWorker: the Web-Locks leader's worker serves the leader
+ * tab and, relayed, every other tab, each on its own `MessageChannel`).
+ */
+export const ATTACH_PORT_MESSAGE = "syncbase:attachPort";
 
 /**
  * The worker entry an app bundles (RFC 0004 section 8.1):
  *
  * ```ts
  * // syncbase.worker.ts
- * import { serveSyncbaseHost } from "@syncbase/client/host";
+ * import { serveSyncbaseHost } from "@syncbase/client";
  * import { models, commands, migrations } from "./schema";
  * serveSyncbaseHost({ models, commands, migrations });
  * ```
  *
- * In a SharedWorker every connecting tab gets a port; in a dedicated
- * worker the worker itself is the one port.
+ * In a SharedWorker every connecting tab gets a port. In a dedicated worker each
+ * `{ type: ATTACH_PORT_MESSAGE }` message brings a tab's port (transferred), and the worker
+ * itself is one more port for a single owner that talks to it directly (benchmarks, tests).
  */
 export function serveSyncbaseHost(opts: SyncbaseHostOptions): SharedSyncbaseHost {
   const loadWasm =
@@ -690,9 +698,16 @@ export function serveSyncbaseHost(opts: SyncbaseHostOptions): SharedSyncbaseHost
     };
   } else if (scope.postMessage && scope.addEventListener) {
     const self = scope;
+    const isAttach = (data: unknown) => (data as { type?: unknown } | null)?.type === ATTACH_PORT_MESSAGE;
+    self.addEventListener!("message", (ev) => {
+      if (isAttach(ev.data) && ev.ports?.[0]) host.attachPort(ev.ports[0]);
+    });
     host.attachPort({
       postMessage: (data, transfer) => self.postMessage!(data, transfer),
-      addEventListener: (_t, l) => self.addEventListener!("message", l),
+      addEventListener: (_t, l) =>
+        self.addEventListener!("message", (ev) => {
+          if (!isAttach(ev.data)) l(ev);
+        }),
     });
   }
   return host;

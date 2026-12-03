@@ -35,12 +35,11 @@ import {
   stateClass,
 } from "@syncbase/ui";
 import { color, font, radius, shadow, text } from "@syncbase/ui/tokens.stylex";
-import { createBrowserSyncbase } from "@syncbase/client";
+import { type SyncedStore, createBrowserSyncbase } from "@syncbase/client";
 import {
   SyncbaseDevTools,
   SyncbaseProvider,
   useAwareness,
-  useCollection,
   useCrdt,
   useQuery,
   useSyncbase,
@@ -68,11 +67,10 @@ import type * as Y from "yjs";
 import {
   type AgentDriverId,
   AgentRun,
-  type AgentStep,
+  AgentStep,
   ApprovalGate,
   ChatMessage,
   type InlineToolCall,
-  ORCHESTRATOR_COMMANDS,
   ORCHESTRATOR_MODELS,
   Project,
   type RunStatus,
@@ -138,7 +136,11 @@ export function App() {
   const [{ store, dispose }] = useState(() =>
     createBrowserSyncbase({
       models: ORCHESTRATOR_MODELS,
-      commands: ORCHESTRATOR_COMMANDS,
+      // The engine host (with the commands) runs in this worker, shared by the app's tabs.
+      worker: (kind, name) =>
+        kind === "shared"
+          ? new SharedWorker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name })
+          : new Worker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name }),
       baseUrl: SERVER_URL,
       userId: operator,
       syncGroups: ["proj:syncbase"],
@@ -175,9 +177,8 @@ export function App() {
 
 function OrchestratorShell({ operator }: { operator: string }) {
   const projects = useQuery((st) => st.all(Project));
-  const gates = useQuery((st) => st.all(ApprovalGate));
   const project = projects[0];
-  const pendingGates = gates.filter((g) => g.status === "pending");
+  const pendingGates = useQuery((st) => st.query(ApprovalGate).where("status", "pending").orderBy("createdAt").all());
 
   const [drivers, setDrivers] = useState<DriverOption[]>([]);
   const [defaultDriver, setDefaultDriver] = useState<AgentDriverId>("local");
@@ -254,7 +255,6 @@ function OrchestratorShell({ operator }: { operator: string }) {
             project={project}
             selectedRunId={selectedRunId}
             operator={operator}
-            gates={gates}
             drivers={drivers}
             onSelectRun={selectRun}
             onNewSession={() => setShowNew(true)}
@@ -292,20 +292,16 @@ function RunsNav({
   selectedRunId: string | null;
   onSelect: (id: string) => void;
 }) {
-  const runs = useCollection(project.runs);
-  const sorted = [...runs].sort((a, b) => b.startedAt - a.startedAt);
-  const roots = sorted.filter((r) => !r.parentRunId);
+  const roots = useQuery((st) => rootRunsQuery(st, project.id).all());
   const fallbackId = roots[0]?.id;
-  const childrenOf = (id: string) => sorted.filter((r) => r.parentRunId === id);
 
   return (
     <SidebarSection title="Sessions">
       {roots.map((root) => (
         <Fragment key={root.id}>
           <RunNavItem run={root} active={(selectedRunId ?? fallbackId) === root.id} onSelect={() => onSelect(root.id)} />
-          {childrenOf(root.id).map((child) => (
-            <RunNavItem key={child.id} run={child} indent active={selectedRunId === child.id} onSelect={() => onSelect(child.id)} />
-          ))}
+          {/* The children of a run: an indexed query per root, newest first. */}
+          <ChildRunNavItems parentId={root.id} selectedRunId={selectedRunId} onSelect={onSelect} />
         </Fragment>
       ))}
     </SidebarSection>
@@ -378,6 +374,27 @@ function RunGlyph({ status, size = 14 }: { status: RunStatus; size?: number }) {
   }
 }
 
+/** The project's top-level runs, newest first (indexed: projectId, parentRunId, startedAt). */
+function rootRunsQuery(st: SyncedStore, projectId: string) {
+  return st.query(AgentRun).where("projectId", projectId).where("parentRunId", "").orderBy("startedAt", "desc");
+}
+
+/** The runs a run started, newest first. */
+function childRunsQuery(st: SyncedStore, parentId: string) {
+  return st.query(AgentRun).where("parentRunId", parentId).orderBy("startedAt", "desc");
+}
+
+function ChildRunNavItems({ parentId, selectedRunId, onSelect }: { parentId: string; selectedRunId: string | null; onSelect: (id: string) => void }) {
+  const children = useQuery((st) => childRunsQuery(st, parentId).all());
+  return (
+    <>
+      {children.map((child) => (
+        <RunNavItem key={child.id} run={child} indent active={selectedRunId === child.id} onSelect={() => onSelect(child.id)} />
+      ))}
+    </>
+  );
+}
+
 function ConnectionStatus() {
   const { connectionState, headSeq, pendingCount, persistenceBackend } = useQuery((st) => ({
     connectionState: st.connectionState,
@@ -419,7 +436,6 @@ function RunWorkspace({
   project,
   selectedRunId,
   operator,
-  gates,
   drivers,
   onSelectRun,
   onNewSession,
@@ -427,14 +443,13 @@ function RunWorkspace({
   project: Project;
   selectedRunId: string | null;
   operator: string;
-  gates: ApprovalGate[];
   drivers: DriverOption[];
   onSelectRun: (id: string) => void;
   onNewSession: () => void;
 }) {
-  const runs = useCollection(project.runs);
-  const sorted = [...runs].sort((a, b) => b.startedAt - a.startedAt);
-  const run = runs.find((r) => r.id === selectedRunId) ?? sorted.find((r) => !r.parentRunId) ?? sorted[0];
+  const selected = useQuery((st) => (selectedRunId ? st.get(AgentRun, selectedRunId) : undefined));
+  const newestRoot = useQuery((st) => rootRunsQuery(st, project.id).first());
+  const run = selected ?? newestRoot;
 
   if (!run) {
     return (
@@ -460,9 +475,6 @@ function RunWorkspace({
     <RunView
       run={run}
       operator={operator}
-      gates={gates.filter((g) => g.runId === run.id)}
-      childRuns={runs.filter((r) => r.parentRunId === run.id)}
-      parentRun={runs.find((r) => r.id === run.parentRunId)}
       drivers={drivers}
       onSelectRun={onSelectRun}
     />
@@ -472,23 +484,19 @@ function RunWorkspace({
 function RunView({
   run,
   operator,
-  gates,
-  childRuns,
-  parentRun,
   drivers,
   onSelectRun,
 }: {
   run: AgentRun;
   operator: string;
-  gates: ApprovalGate[];
-  childRuns: AgentRun[];
-  parentRun: AgentRun | undefined;
   drivers: DriverOption[];
   onSelectRun: (id: string) => void;
 }) {
+  const childRuns = useQuery((st) => childRunsQuery(st, run.id).all());
+  const parentRun = useQuery((st) => (run.parentRunId ? st.get(AgentRun, run.parentRunId) : undefined));
   const [driver, setDriver] = useState<AgentDriverId>(run.driver);
   const [showInspector, setShowInspector] = useState(() => window.innerWidth > 1100);
-  const pendingGates = gates.filter((g) => g.status === "pending");
+  const pendingGates = useQuery((st) => st.query(ApprovalGate).where("runId", run.id).where("status", "pending").orderBy("createdAt").all());
   const live = run.status === "running" || run.status === "waiting_approval";
 
   useEffect(() => setDriver(run.driver), [run.id, run.driver]);
@@ -598,9 +606,8 @@ function RunIntro({
 }
 
 function ChatThread({ run }: { run: AgentRun }) {
-  const messages = useCollection(run.messages);
+  const ordered = useQuery((st) => st.query(ChatMessage).where("runId", run.id).orderBy("createdAt").all());
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const ordered = [...messages].sort((a, b) => a.createdAt - b.createdAt);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -940,8 +947,7 @@ const STEP_ICON: Record<StepKind, ReactNode> = {
 };
 
 function Timeline({ run }: { run: AgentRun }) {
-  const steps = useCollection(run.steps);
-  const ordered = [...steps].sort((a, b) => a.createdAt - b.createdAt);
+  const ordered = useQuery((st) => st.query(AgentStep).where("runId", run.id).orderBy("createdAt").all());
   if (ordered.length === 0) return <div {...stylex.props(s.muted, s.pad)}>No steps yet.</div>;
   return (
     <ScrollArea xstyle={s.grow}>

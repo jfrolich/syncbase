@@ -97,6 +97,14 @@ export interface OpfsWorkerHostOptions {
   /** Optional custom OPFS root directory provider (for deterministic unit tests). */
   getOpfsRoot?: () => Promise<OpfsDirectoryHandleLike | null>;
   /**
+   * The browser's OPFS replica is opened by one host at a time: with the default root and Web
+   * Locks available, the host holds the lock `syncbase-db:<dbName>` while it lives. A host of
+   * another build of the app (a new SharedWorker after a deploy or a dev reload that changed
+   * the models) waits until the old one is gone; this is called with `true` while it waits and
+   * `false` once it holds the lock.
+   */
+  onDatabaseWait?: (waiting: boolean) => void;
+  /**
    * Time budget of one step of a background job (flush, compaction, index merge,
    * checkpoint, eviction; RFC 0004 section 10.3) or of a server batch or hydration slice, in
    * ms (default: 3). The engine checks it between units of work, so a step runs up to about
@@ -228,6 +236,8 @@ export class OpfsWorkerHost {
         await yieldMacrotask();
         step();
       });
+    this._customRoot = options.getOpfsRoot !== undefined;
+    this._onDatabaseWait = options.onDatabaseWait;
     this._getOpfsRoot =
       options.getOpfsRoot ??
       (async () => {
@@ -237,6 +247,9 @@ export class OpfsWorkerHost {
         return (await navigator.storage.getDirectory()) as unknown as OpfsDirectoryHandleLike;
       });
   }
+
+  private readonly _customRoot: boolean;
+  private readonly _onDatabaseWait?: (waiting: boolean) => void;
 
   get isReady(): boolean {
     return this._state.status === "ready";
@@ -998,6 +1011,7 @@ export class OpfsWorkerHost {
       const root = await this._getOpfsRoot();
       if (!root) return null;
       const clean = dbName.replace(/[^a-zA-Z0-9._-]/g, "_");
+      if (!this._customRoot) await holdDatabaseLock(`syncbase-db:${clean}`, this._onDatabaseWait);
       const dbDir = await root.getDirectoryHandle(`syncbase-${clean}`, { create: true });
       const segDir = await dbDir.getDirectoryHandle("segments", { create: true });
       return { dbDir, segDir };
@@ -1215,4 +1229,47 @@ export function attachOpfsWorker(wasm: RustWasmModule): OpfsWorkerHost {
     void host.handle(ev.data).then((res) => scope.postMessage(res));
   };
   return host;
+}
+
+interface LockManagerLike {
+  request(name: string, options: { ifAvailable?: boolean; mode?: "exclusive" }, cb: (lock: unknown) => Promise<void>): Promise<void>;
+  request(name: string, cb: (lock: unknown) => Promise<void>): Promise<void>;
+}
+
+/**
+ * Hold the Web Lock `name` for the rest of this worker's life (no-op without Web Locks). When
+ * another host holds it, `onWait(true)` is called and this waits for it; `onWait(false)` once
+ * held.
+ */
+const heldLocks = new Map<string, Promise<void>>();
+
+function holdDatabaseLock(name: string, onWait?: (waiting: boolean) => void): Promise<void> {
+  let held = heldLocks.get(name);
+  if (!held) {
+    held = acquireLock(name, onWait);
+    heldLocks.set(name, held);
+  }
+  return held;
+}
+
+async function acquireLock(name: string, onWait?: (waiting: boolean) => void): Promise<void> {
+  const locks = (globalThis as { navigator?: { locks?: LockManagerLike } }).navigator?.locks;
+  if (!locks) return;
+  const forever = () => new Promise<void>(() => {});
+  const got = await new Promise<boolean>((resolve) => {
+    void locks.request(name, { ifAvailable: true, mode: "exclusive" }, async (lock) => {
+      resolve(lock !== null);
+      if (lock !== null) await forever();
+    });
+  });
+  if (got) return;
+  onWait?.(true);
+  console.warn(`syncbase: another build of this app holds the local database (${name}); waiting until its tabs close or reload`);
+  await new Promise<void>((resolve) => {
+    void locks.request(name, async () => {
+      resolve();
+      await forever();
+    });
+  });
+  onWait?.(false);
 }

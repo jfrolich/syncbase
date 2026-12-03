@@ -1,14 +1,15 @@
 /**
- * Tab-side multi-tab client connecting a browser tab to ONE shared Rust WASM +
- * OPFS `SBSEG001` engine and ONE shared WebSocket:
+ * Tab side of the engine host (RFC 0004 section 11): a browser tab reaches ONE Rust WASM +
+ * OPFS engine and ONE upstream WebSocket shared by every tab of the app:
  *
- * 1. **Desktop (`SharedWorker` available):** connects over `SharedWorker.port`
- *    to `syncbase-shared.worker.ts` (`SharedSyncbaseHost`).
- * 2. **Mobile / fallback (Android Chrome / mobile Safari without `SharedWorker`):**
- *    Web Locks (`navigator.locks`) + `BroadcastChannel` elects ONE leader tab
- *    running `SharedSyncbaseHost` in-tab and proxies follower tabs cleanly with
- *    automatic failover when the leader tab closes.
- * 3. **SSR / Node fallback:** direct `MemoryLocalEngine` + `WebSocketSyncTransport`.
+ * 1. **`SharedWorker` available (desktop):** the app's worker entry (`serveSyncbaseHost`)
+ *    runs in a SharedWorker; each tab talks to it on its port.
+ * 2. **No `SharedWorker` (Android Chrome):** Web Locks elect ONE leader tab, which runs the
+ *    worker entry in a dedicated worker; follower tabs relay over `BroadcastChannel`, and a
+ *    follower takes over when the leader tab closes (`LeaderElectedPort`).
+ *
+ * `createBrowserSyncbase` builds the store on either. `SharedPortClient` is the tab's end of
+ * the port (engine requests, transport and sync requests; live queries share the port).
  */
 
 import type { CommandDefinition } from "./command.ts";
@@ -26,7 +27,8 @@ import {
   type WebLocksLike,
 } from "./shared-syncbase-host.ts";
 import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
-import { SyncedStore } from "./store.ts";
+import { SyncedStore, type SyncedStoreOptions } from "./store.ts";
+import { ATTACH_PORT_MESSAGE } from "./host.ts";
 import {
   type BootstrapResult,
   type ConnectionState,
@@ -444,9 +446,21 @@ class InProcessPortPair {
   }
 }
 
+/** The leader tab's way to reach its host: a port per tab it serves. */
+export interface LeaderHostLink {
+  connect(): SharedPortLike;
+  dispose(): void;
+}
+
 export interface LeaderElectedPortOptions {
   channelName: string;
-  loadWasm: () => Promise<RustWasmModule> | RustWasmModule;
+  /**
+   * The host the leader runs: the app's worker entry in a dedicated worker
+   * (`createBrowserSyncbase`). Without it the leader runs a `SharedSyncbaseHost` in the tab
+   * (`loadWasm`), the classic path kept until RFC 0004 Phase 4.
+   */
+  openHost?: () => LeaderHostLink;
+  loadWasm?: () => Promise<RustWasmModule> | RustWasmModule;
   opfsOptions?: OpfsWorkerHostOptions;
   createUpstream?: () => SyncTransport;
   createChannel?: (name: string) => BroadcastChannelLike;
@@ -465,7 +479,7 @@ export interface LeaderElectedPortOptions {
 export class LeaderElectedPort implements SharedPortLike {
   readonly tabId = `tab-${Math.random().toString(36).slice(2, 10)}`;
   private readonly _channelName: string;
-  private readonly _loadWasm: () => Promise<RustWasmModule> | RustWasmModule;
+  private readonly _openHost: () => LeaderHostLink;
   private readonly _opfsOptions?: OpfsWorkerHostOptions;
   private readonly _createUpstream?: () => SyncTransport;
   private readonly _channel: BroadcastChannelLike;
@@ -477,9 +491,9 @@ export class LeaderElectedPort implements SharedPortLike {
     | { status: "electing" }
     | {
         status: "leader";
-        host: SharedSyncbaseHost;
-        localPair: InProcessPortPair;
-        followerPairs: Map<string, InProcessPortPair>;
+        link: LeaderHostLink;
+        local: SharedPortLike;
+        followers: Map<string, SharedPortLike>;
         releaseLock: () => void;
       }
     | { status: "follower"; leaderId: string }
@@ -492,9 +506,26 @@ export class LeaderElectedPort implements SharedPortLike {
 
   constructor(options: LeaderElectedPortOptions) {
     this._channelName = options.channelName;
-    this._loadWasm = options.loadWasm;
     this._opfsOptions = options.opfsOptions;
     this._createUpstream = options.createUpstream;
+    this._openHost =
+      options.openHost ??
+      (() => {
+        if (!options.loadWasm) throw new Error("LeaderElectedPort needs openHost or loadWasm");
+        const host = new SharedSyncbaseHost({
+          loadWasm: options.loadWasm,
+          opfsOptions: this._opfsOptions,
+          transport: this._createUpstream?.(),
+        });
+        return {
+          connect: () => {
+            const pair = new InProcessPortPair();
+            host.attachPort(pair.b);
+            return pair.a;
+          },
+          dispose: () => host.dispose(),
+        };
+      });
     const createChannel = options.createChannel ?? ((n) => new BroadcastChannel(n));
     this._channel = createChannel(`syncbase-leader:${this._channelName}`);
     this._locks =
@@ -541,7 +572,7 @@ export class LeaderElectedPort implements SharedPortLike {
     const prev = this._role;
     this._role = { status: "closed" };
     if (prev.status === "leader") {
-      prev.host.dispose();
+      prev.link.dispose();
       prev.releaseLock();
     }
     this._channel.removeEventListener("message", this._onChannelMsg);
@@ -556,22 +587,18 @@ export class LeaderElectedPort implements SharedPortLike {
         return;
       }
       const wasFollower = this._role.status === "follower";
-      const host = new SharedSyncbaseHost({
-        loadWasm: this._loadWasm,
-        opfsOptions: this._opfsOptions,
-        transport: this._createUpstream?.(),
-      });
-      const localPair = new InProcessPortPair();
-      localPair.a.addEventListener("message", (ev) => {
+      const link = this._openHost();
+      const local = link.connect();
+      local.addEventListener("message", (ev) => {
         for (const l of this._listeners) l(ev);
       });
-      host.attachPort(localPair.b);
+      local.start?.();
 
       this._role = {
         status: "leader",
-        host,
-        localPair,
-        followerPairs: new Map(),
+        link,
+        local,
+        followers: new Map(),
         releaseLock,
       };
 
@@ -586,9 +613,9 @@ export class LeaderElectedPort implements SharedPortLike {
 
       // If promoted after a previous leader closed, re-initialize & reconnect seamlessly!
       if (wasFollower) {
-        if (this._lastConfigMsg) localPair.a.postMessage(this._lastConfigMsg);
-        if (this._lastInitMsg) localPair.a.postMessage(this._lastInitMsg);
-        if (this._lastConnectMsg) localPair.a.postMessage(this._lastConnectMsg);
+        if (this._lastConfigMsg) local.postMessage(this._lastConfigMsg);
+        if (this._lastInitMsg) local.postMessage(this._lastInitMsg);
+        if (this._lastConnectMsg) local.postMessage(this._lastConnectMsg);
         const replaced = encodeWire({ type: "hostReplaced" } satisfies SharedHostMessage);
         for (const l of this._listeners) l({ data: replaced });
         const recon = encodeWire({ type: "reconnect" } satisfies SharedHostMessage);
@@ -626,7 +653,7 @@ export class LeaderElectedPort implements SharedPortLike {
   private dispatchOutbound(data: unknown): void {
     const bytes = data instanceof Uint8Array ? data : encodeWire(data);
     if (this._role.status === "leader") {
-      this._role.localPair.a.postMessage(bytes);
+      this._role.local.postMessage(bytes);
     } else if (this._role.status === "follower") {
       this._channel.postMessage(
         encodeWire({
@@ -656,10 +683,10 @@ export class LeaderElectedPort implements SharedPortLike {
     if (env.kind === "tab-to-leader") {
       if (this._role.status !== "leader") return;
       const leader = this._role;
-      let pair = leader.followerPairs.get(env.tabId);
-      if (!pair) {
-        pair = new InProcessPortPair();
-        pair.a.addEventListener("message", (ev) => {
+      let follower = leader.followers.get(env.tabId);
+      if (!follower) {
+        follower = leader.link.connect();
+        follower.addEventListener("message", (ev) => {
           const payload = ev.data instanceof Uint8Array ? ev.data : encodeWire(ev.data);
           this._channel.postMessage(
             encodeWire({
@@ -669,13 +696,13 @@ export class LeaderElectedPort implements SharedPortLike {
             } satisfies LeaderEnvelope),
           );
         });
-        leader.host.attachPort(pair.b);
-        leader.followerPairs.set(env.tabId, pair);
+        follower.start?.();
+        leader.followers.set(env.tabId, follower);
       }
-      pair.a.postMessage(env.payload);
+      follower.postMessage(env.payload);
       const decoded = decodeTabMsg(env.payload);
       if (decoded?.type === "bye") {
-        leader.followerPairs.delete(env.tabId);
+        leader.followers.delete(env.tabId);
       }
       return;
     }
@@ -689,46 +716,130 @@ export class LeaderElectedPort implements SharedPortLike {
 
 // ──────────────────── Default Browser Backend Factory ────────────────────
 
+/** A browser worker running the app's worker entry (`serveSyncbaseHost`). */
+export interface SyncbaseWorkerLike {
+  /** A SharedWorker's port. */
+  port?: SharedPortLike;
+  /** A dedicated worker. */
+  postMessage?(data: unknown, transfer?: unknown[]): void;
+  terminate?(): void;
+}
+
 export interface BrowserSyncbaseOptions {
   models: ModelClass[];
-  commands?: CommandDefinition<any>[];
+  /**
+   * The app's worker entry, a module that calls `serveSyncbaseHost({ models, commands, ... })`
+   * (RFC 0004 section 8.1). Construct it with the URL inline so the bundler emits the worker:
+   *
+   * ```ts
+   * worker: (kind, name) =>
+   *   kind === "shared"
+   *     ? new SharedWorker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name })
+   *     : new Worker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name }),
+   * ```
+   *
+   * `"shared"` where the browser has SharedWorker (one host for every tab); otherwise the tab
+   * elected leader through Web Locks runs a `"dedicated"` one and relays the other tabs to it
+   * (section 11). `name` keys the host by database and schema, so a build with other models
+   * never talks to a host still running the old ones.
+   */
+  worker: (kind: "shared" | "dedicated", name: string) => SyncbaseWorkerLike;
   baseUrl: string;
   userId?: string;
   token?: string;
   syncGroups?: string[];
-  /** Database & SharedWorker/lock namespace (default: `"default"`). */
+  /** Database & SharedWorker/lock namespace (default: `syncbase-<userId>`). */
   dbName?: string;
+  /** Must equal the worker entry's `schemaVersion` (default 1). */
   schemaVersion?: number;
-  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
   onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
-  /** Optional custom SharedWorker constructor (defaults to bundling `syncbase-shared.worker.ts`). */
-  createSharedWorker?: () => { port: SharedPortLike };
-  /** Optional WASM loader used in Web-Locks leader fallback when `SharedWorker` isn't available. */
-  loadWasm?: () => Promise<RustWasmModule>;
+  onReject?: SyncedStoreOptions["onReject"];
+  maxCachedModels?: number;
+  dehydrateAfterMs?: number;
 }
 
 /**
- * Default browser backend factory creating a `SyncedStore` backed by:
- * 1. **`SharedWorker` + `OpfsWorkerClient`** (1 Rust WASM + OPFS `SBSEG001` engine
- *    and 1 WebSocket shared across all browser tabs) where `SharedWorker` is supported.
- * 2. **Web-Locks leader tab + `BroadcastChannel`** fallback on mobile browsers
- *    (Android Chrome / mobile Safari) where `SharedWorker` is absent.
- * 3. Direct `WebSocketSyncTransport` + `BrowserPersistenceAdapter` fallback in SSR/Node.
+ * The browser store (RFC 0004): a `SyncedStore` whose engine host runs in the app's worker,
+ * a SharedWorker where the browser has one, else the dedicated worker of the tab elected
+ * leader through Web Locks, which the other tabs reach over `BroadcastChannel`. The host owns
+ * the engine, the OPFS replica and the one upstream connection; the tab keeps a cache.
  */
 export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
   store: SyncedStore;
   mode: MultiTabMode;
   dispose: () => void;
 } {
-  const created = openBrowserSyncbase(options);
-  const unbindPage = pauseAwarenessWhilePageHidden(created.store);
+  if (typeof window === "undefined") {
+    throw new Error("createBrowserSyncbase runs in a browser tab; elsewhere use new SyncedStore({ models, host: createInProcessHost(...) })");
+  }
+  const dbName = options.dbName ?? `syncbase-${options.userId ?? "default"}`;
+  const name = `syncbase:${dbName}:${schemaFingerprint(buildSchemaDescriptor(options.models), options.schemaVersion ?? 1)}`;
+  let port: SharedPortLike;
+  let mode: MultiTabMode;
+  let close: () => void;
+  if (typeof SharedWorker !== "undefined") {
+    const worker = options.worker("shared", name);
+    if (!worker.port) throw new Error("createBrowserSyncbase: worker(\"shared\") must return a SharedWorker");
+    port = worker.port;
+    mode = "shared-worker";
+    close = () => {};
+  } else {
+    const leader = new LeaderElectedPort({
+      channelName: name,
+      openHost: () => {
+        const worker = options.worker("dedicated", name);
+        if (!worker.postMessage) throw new Error("createBrowserSyncbase: worker(\"dedicated\") must return a Worker");
+        return {
+          connect: () => {
+            const channel = new MessageChannel();
+            worker.postMessage!({ type: ATTACH_PORT_MESSAGE }, [channel.port2]);
+            return channel.port1 as unknown as SharedPortLike;
+          },
+          dispose: () => worker.terminate?.(),
+        };
+      },
+    });
+    port = leader;
+    mode = leader.role === "follower" ? "follower-tab" : "leader-tab";
+    close = () => leader.close();
+  }
+  const store = new SyncedStore({
+    models: options.models,
+    host: {
+      connect: () => port,
+      dbName,
+      upstream: true,
+      transport: { baseUrl: options.baseUrl, ...(options.token ? { token: options.token } : {}), ...(options.userId ? { userId: options.userId } : {}) },
+    },
+    ...(options.userId ? { userId: options.userId } : {}),
+    ...(options.syncGroups ? { syncGroups: options.syncGroups } : {}),
+    ...(options.schemaVersion !== undefined ? { schemaVersion: options.schemaVersion } : {}),
+    ...(options.onUpgradeRequired ? { onUpgradeRequired: options.onUpgradeRequired } : {}),
+    ...(options.onReject ? { onReject: options.onReject } : {}),
+    ...(options.maxCachedModels !== undefined ? { maxCachedModels: options.maxCachedModels } : {}),
+    ...(options.dehydrateAfterMs !== undefined ? { dehydrateAfterMs: options.dehydrateAfterMs } : {}),
+  });
+  const unbindPage = pauseAwarenessWhilePageHidden(store);
   return {
-    ...created,
+    store,
+    mode,
     dispose: () => {
       unbindPage();
-      created.dispose();
+      store.dispose();
+      close();
     },
   };
+}
+
+/** A short hash of the schema and its version: the host's name part (FNV-1a). */
+function schemaFingerprint(schema: SchemaDescriptor, version: number): string {
+  const text = `${version}:${JSON.stringify(schema)}`;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(36);
 }
 
 /**
@@ -745,124 +856,6 @@ function pauseAwarenessWhilePageHidden(store: SyncedStore): () => void {
   return () => {
     window.removeEventListener("pagehide", hide);
     window.removeEventListener("pageshow", show);
-  };
-}
-
-function openBrowserSyncbase(options: BrowserSyncbaseOptions): {
-  store: SyncedStore;
-  mode: MultiTabMode;
-  dispose: () => void;
-} {
-  const dbName = options.dbName ?? `syncbase-${options.userId ?? "default"}`;
-  const schema = buildSchemaDescriptor(options.models);
-  const loadDefaultWasm =
-    options.loadWasm ??
-    (async () => {
-      const mod = (await import("@syncbase/wasm")) as {
-        loadSyncbaseWasm: () => Promise<RustWasmModule>;
-      };
-      return mod.loadSyncbaseWasm();
-    });
-
-  // 1. Prefer native SharedWorker (desktop Chrome, Firefox, Edge, desktop Safari).
-  if (typeof SharedWorker !== "undefined" && typeof window !== "undefined") {
-    try {
-      const worker = options.createSharedWorker
-        ? options.createSharedWorker()
-        : new SharedWorker(new URL("./syncbase-shared.worker.ts", import.meta.url), {
-            type: "module",
-            name: `syncbase:${dbName}`,
-          });
-      const shared = new SharedPortClient({
-        port: worker.port as unknown as SharedPortLike,
-        schema,
-        dbName,
-        baseUrl: options.baseUrl,
-        token: options.token,
-        userId: options.userId,
-        backendLabel: "shared-worker:opfs",
-      });
-      const store = new SyncedStore({
-        models: options.models,
-        commands: options.commands,
-        localEngine: shared.engine,
-        transport: shared.transport,
-        userId: options.userId,
-        syncGroups: options.syncGroups,
-        schemaVersion: options.schemaVersion,
-        migrations: options.migrations,
-        onUpgradeRequired: options.onUpgradeRequired,
-      });
-      return {
-        store,
-        mode: "shared-worker",
-        dispose: () => {
-          store.dispose();
-          shared.disconnect();
-        },
-      };
-    } catch {
-      // Fall through cleanly to Web-Locks leader election if bundler/CSP blocks SharedWorker URL.
-    }
-  }
-
-  // 2. Fallback: Web-Locks leader election + BroadcastChannel (Android Chrome / mobile Safari).
-  if (typeof BroadcastChannel !== "undefined" && typeof window !== "undefined") {
-    const leaderPort = new LeaderElectedPort({
-      channelName: dbName,
-      loadWasm: loadDefaultWasm,
-    });
-    const shared = new SharedPortClient({
-      port: leaderPort,
-      schema,
-      dbName,
-      baseUrl: options.baseUrl,
-      token: options.token,
-      userId: options.userId,
-      backendLabel: "leader-tab:opfs",
-    });
-    const store = new SyncedStore({
-      models: options.models,
-      commands: options.commands,
-      localEngine: shared.engine,
-      transport: shared.transport,
-      userId: options.userId,
-      syncGroups: options.syncGroups,
-      schemaVersion: options.schemaVersion,
-      migrations: options.migrations,
-      onUpgradeRequired: options.onUpgradeRequired,
-    });
-    return {
-      store,
-      mode: leaderPort.role === "follower" ? "follower-tab" : "leader-tab",
-      dispose: () => {
-        store.dispose();
-        shared.disconnect();
-      },
-    };
-  }
-
-  // 3. Direct fallback (SSR / Node / headless non-browser tests).
-  const transport = new WebSocketSyncTransport({
-    baseUrl: options.baseUrl,
-    token: options.token,
-    userId: options.userId,
-  });
-  const store = new SyncedStore({
-    models: options.models,
-    commands: options.commands,
-    transport,
-    userId: options.userId,
-    syncGroups: options.syncGroups,
-    persistence: dbName,
-    schemaVersion: options.schemaVersion,
-    migrations: options.migrations,
-    onUpgradeRequired: options.onUpgradeRequired,
-  });
-  return {
-    store,
-    mode: "direct",
-    dispose: () => store.dispose(),
   };
 }
 

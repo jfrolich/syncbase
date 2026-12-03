@@ -309,6 +309,7 @@ export class SharedSyncbaseHost {
   private _liveFlushAgain = false;
 
   private readonly _liveUpdateBudgetMs: number;
+  private _waitingForDb = false;
   /** The sync loop (RFC 0004 section 8.1), active once a tab asks it to connect. */
   private readonly _sync: HostSync;
   /** Models a first bootstrap is loading: their live queries wait (section 6.8). */
@@ -343,7 +344,7 @@ export class SharedSyncbaseHost {
       subscriptions: () => this.computeUnionSubscriptions(),
       holdModels: (models) => this.holdModels(models),
       releaseModel: (model) => this.releaseModel(model),
-      status: (status) => this.broadcast({ type: "syncStatus", status }),
+      status: (status) => this.broadcast({ type: "syncStatus", status: this._waitingForDb ? { ...status, waitingForDatabase: true } : status }),
       opened: (transport) => {
         if (!transport.onConnectionState) this.upstreamState("connected");
       },
@@ -388,6 +389,11 @@ export class SharedSyncbaseHost {
       this._opfsHostPromise = Promise.resolve(this._loadWasm()).then((wasm) => {
         const host = new OpfsWorkerHost(wasm, {
           ...this._opfsOptions,
+          onDatabaseWait: (waiting) => {
+            this._waitingForDb = waiting;
+            this._opfsOptions?.onDatabaseWait?.(waiting);
+            this.broadcast({ type: "syncStatus", status: { ...this._sync.status(null), waitingForDatabase: waiting } });
+          },
           scheduleStep: async (step, priority) => {
             await yieldMacrotask();
             await this._queue.run(priority, async () => step());

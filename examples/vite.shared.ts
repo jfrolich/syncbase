@@ -52,7 +52,9 @@ const WORKSPACE_ENTRIES: Record<string, string> = {
 export function exampleConfig({ port }: { port: number }): UserConfig {
   return defineConfig({
     base: "./",
-    worker: { format: "es" },
+    // The engine host's worker entry (`syncbase.worker.ts`) imports the models: it needs the
+    // decorator transform too.
+    worker: { format: "es", plugins: () => [stage3DecoratorsPlugin()] },
     plugins: [
       stage3DecoratorsPlugin(),
       stylex.vite({
