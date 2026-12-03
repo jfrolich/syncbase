@@ -50,6 +50,8 @@ import {
   DEFAULT_L0_FAN_IN,
   type LeveledCompactionOptions,
   type LeveledCompactionResult,
+  type OrphanSweepOptions,
+  type OrphanSweepResult,
   sweepOrphans,
 } from "./leveled-compaction.ts";
 import {
@@ -1079,11 +1081,12 @@ export class WorkspaceSequencer {
    * they kept, and deletes the unreferenced `segments/`, `index/` and
    * `manifests/` objects older than `graceMs` (default 10 minutes), including
    * what crashed steps of this sequencer's own compactor left behind. A
-   * fenced multi-node owner deletes nothing.
+   * fenced multi-node owner deletes nothing. `kinds` and `dryRun`: see
+   * `sweepOrphans`; a dry run removes no checkpoint and deletes nothing.
    */
   async sweepOrphans(
-    options?: { graceMs?: number; nowMs?: number },
-  ): Promise<{ deleted: string[]; kept: number; expiredCheckpoints: string[] }> {
+    options?: Omit<OrphanSweepOptions, "ownerEpoch" | "compactorEpoch" | "levelsCache">,
+  ): Promise<OrphanSweepResult> {
     await this.ensureInitialized();
     await this.waitForBackgroundWork();
     const sweep = { ...options, ...(this._extWal ? { ownerEpoch: this._ownerEpoch } : {}) };

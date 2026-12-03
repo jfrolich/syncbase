@@ -163,15 +163,21 @@ export async function listAllObjects(
   store: ObjectStoreLike,
   prefix: string,
   opts: WalRetryOptions = {},
-): Promise<Array<{ key: string; size: number }>> {
-  const out: Array<{ key: string; size: number }> = [];
+): Promise<Array<{ key: string; size: number; lastModifiedMs?: number }>> {
+  const out: Array<{ key: string; size: number; lastModifiedMs?: number }> = [];
   let startAfter: string | undefined;
   for (;;) {
     const page = await retryIdempotent(
       () => store.list({ prefix, ...(startAfter !== undefined ? { startAfter } : {}) }),
       opts,
     );
-    for (const o of page.objects) out.push({ key: o.key, size: o.size });
+    for (const o of page.objects) {
+      out.push({
+        key: o.key,
+        size: o.size,
+        ...(o.lastModifiedMs !== undefined ? { lastModifiedMs: o.lastModifiedMs } : {}),
+      });
+    }
     if (!page.truncated || page.objects.length === 0) return out;
     startAfter = page.nextCursor ?? page.objects[page.objects.length - 1]!.key;
   }
@@ -631,11 +637,56 @@ export class PipelinedEpochWalWriter {
 // Orphan sweeper
 // -----------------------------------------------------------------------------
 
-export interface EpochWalSweepResult {
+/**
+ * Opt-in deletion of 0-byte WAL seals (`sweepEpochWalOrphans`, `sweepDeadNodeBundles`).
+ *
+ * A seal is the only thing that stops a process that was paused, not
+ * crashed, from writing into the slot it was fenced at and acknowledging
+ * that write, which nothing would ever read. Deleting a seal is safe only
+ * once no process it fences can still be running: `minAgeMs` should be far
+ * above the longest pause a process can come back from.
+ */
+export interface WalSealSweepOptions {
+  /**
+   * Minimum age of a seal, by the store's `lastModified`. A seal whose age
+   * the store does not report is kept unless this is 0.
+   */
+  minAgeMs: number;
+  /** Report the seals in `wouldDelete` and delete none. */
+  dryRun?: boolean;
+}
+
+export interface WalSealSweepResult {
   deleted: string[];
+  /** Seals a dry run found old enough and no longer needed, left in the store. */
+  wouldDelete: string[];
+}
+
+/** Whether a seal listed with `lastModifiedMs` is at least `minAgeMs` old at `now`. */
+export function walSealOldEnough(lastModifiedMs: number | undefined, minAgeMs: number, now: number): boolean {
+  return minAgeMs <= 0 || (lastModifiedMs !== undefined && now - lastModifiedMs >= minAgeMs);
+}
+
+export interface EpochWalSweepOptions extends WalRetryOptions {
+  now?: () => number;
+  /** Report data files and floor markers in `wouldDelete` and delete none. */
+  dryRun?: boolean;
+  /** `false`: leave data files and floor markers alone (a sweep of seals only). */
+  files?: boolean;
+  /** Also sweep the seals of epochs `< minLiveEpoch`. Left out, every seal is kept. */
+  seals?: WalSealSweepOptions;
+}
+
+export interface EpochWalSweepResult {
+  /** Data files and floor markers deleted. */
+  deleted: string[];
+  /** Data files and floor markers a dry run found, left in the store. */
+  wouldDelete: string[];
+  /** Seals left in the store. */
   keptSeals: number;
   /** Data files younger than `graceMs`, left for a later sweep. */
   skippedYoung: number;
+  seals: WalSealSweepResult;
 }
 
 /**
@@ -644,17 +695,23 @@ export interface EpochWalSweepResult {
  * - in epochs `< minLiveEpoch` (the manifest epoch): every data file and floor marker;
  * - in later epochs: data files past the epoch's seal (pipelined orphans).
  *
- * 0-byte seals are always kept: a seal is what stops a zombie owner of that
- * epoch from ever writing the slot again. `packs/` is never listed or touched.
+ * 0-byte seals are kept: a seal is what stops a zombie owner of that epoch
+ * from ever writing the slot again. Only with `seals` do the seals of epochs
+ * `< minLiveEpoch` that are older than `seals.minAgeMs` go too: recovery
+ * starts at the manifest epoch, so they no longer mark where a log ends, but
+ * see `WalSealSweepOptions` for what deleting them gives up.
+ * `packs/` is never listed or touched.
+ *
  * `graceMs` is measured against each batch's `createdAtMs`, so a file is read
- * before it is deleted; pass `0` to skip the reads.
+ * before it is deleted; pass `0` to skip the reads. `dryRun` reports the keys
+ * in `wouldDelete` and deletes nothing.
  */
 export async function sweepEpochWalOrphans(
   store: ObjectStoreLike,
   prefix: string,
   minLiveEpoch: number,
   graceMs: number,
-  options: WalRetryOptions & { now?: () => number } = {},
+  options: EpochWalSweepOptions = {},
 ): Promise<EpochWalSweepResult> {
   const root = epochWalRoot(prefix.replace(/\/+$/, ""));
   const now = (options.now ?? Date.now)();
@@ -672,15 +729,26 @@ export async function sweepEpochWalOrphans(
     sealOf.set(p.epoch, Math.min(sealOf.get(p.epoch) ?? Infinity, p.batchNum));
   }
 
-  const result: EpochWalSweepResult = { deleted: [], keptSeals: 0, skippedYoung: 0 };
+  const result: EpochWalSweepResult = {
+    deleted: [],
+    wouldDelete: [],
+    keptSeals: 0,
+    skippedYoung: 0,
+    seals: { deleted: [], wouldDelete: [] },
+  };
+  const { seals } = options;
   const candidates: Array<{ key: string; data: boolean }> = [];
+  const doomedSeals: string[] = [];
   for (const o of objects) {
     const p = parseEpochWalKey(o.key);
     if (!p || !o.key.startsWith(root)) continue;
     if (p.kind === "batch" && o.size === 0) {
-      result.keptSeals++;
+      const doomed = seals !== undefined && p.epoch < minLiveEpoch && walSealOldEnough(o.lastModifiedMs, seals.minAgeMs, now);
+      if (doomed) doomedSeals.push(o.key);
+      if (!doomed || seals?.dryRun) result.keptSeals++;
       continue;
     }
+    if (options.files === false) continue;
     if (p.epoch < minLiveEpoch) {
       candidates.push({ key: o.key, data: p.kind === "batch" });
     } else if (p.kind === "batch" && p.batchNum > (sealOf.get(p.epoch) ?? Infinity)) {
@@ -704,11 +772,24 @@ export async function sweepEpochWalOrphans(
     }
     return c.key;
   });
+  const deleteKeys = async (keys: string[]) => {
+    for (let i = 0; i < keys.length; i += 500) {
+      const chunk = keys.slice(i, i + 500);
+      await retryIdempotent(() => store.delete(chunk), options);
+    }
+  };
   const keys = doomed.filter((k): k is string => k !== null);
-  for (let i = 0; i < keys.length; i += 500) {
-    const chunk = keys.slice(i, i + 500);
-    await retryIdempotent(() => store.delete(chunk), options);
+  if (options.dryRun) {
+    result.wouldDelete = keys;
+  } else {
+    await deleteKeys(keys);
+    result.deleted = keys;
   }
-  result.deleted = keys;
+  if (seals?.dryRun) {
+    result.seals.wouldDelete = doomedSeals;
+  } else {
+    await deleteKeys(doomedSeals);
+    result.seals.deleted = doomedSeals;
+  }
   return result;
 }

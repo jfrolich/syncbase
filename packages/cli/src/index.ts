@@ -10,6 +10,7 @@
  * - `syncbase serve --schema <models.ts|schema.ts|lock.json> (--jwt-secret <s> | --dev-auth) [--mode cluster|standalone] ...`
  *   — run a cluster replica (or a standalone server); `syncbase serve --help` lists every flag
  * - `syncbase diagnose --s3-bucket <name> --s3-endpoint <url> ...` — check that an object store honors conditional writes and range reads
+ * - `syncbase gc --s3-bucket <name> --s3-endpoint <url> ... [--apply]` — report (or delete) what garbage collection finds in an object store
  */
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -35,9 +36,11 @@ import {
 } from "@syncbase/schema";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { DIAGNOSE_USAGE, SERVE_USAGE, ServeStartupError, ServeUsageError, runDiagnose, startSyncbaseServe } from "./serve.ts";
+import { GC_USAGE, runGcCommand } from "./gc.ts";
 import { loadSchemaIRFromInput, parseFlags } from "./shared.ts";
 
 export * from "./serve.ts";
+export * from "./gc.ts";
 
 export async function runCli(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
@@ -57,6 +60,8 @@ export async function runCli(argv: string[]): Promise<number> {
         "                                                        Run a server; `serve --help` lists every flag",
         "  diagnose (--s3-bucket <name> --s3-endpoint <url> ... | --object-dir <dir>)",
         "                                                        Check the object store's conditional writes and range reads",
+        "  gc (--s3-bucket <name> --s3-endpoint <url> ... | --object-dir <dir>) [--apply]",
+        "                                                        Report what garbage collection finds; `gc --help` lists every flag",
       ].join("\n"),
     );
     return 0;
@@ -423,6 +428,14 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
     return runDiagnose(rest);
+  }
+
+  if (cmd === "gc") {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      console.log(GC_USAGE);
+      return 0;
+    }
+    return runGcCommand(rest);
   }
 
   console.error(`Unknown command: ${cmd}`);

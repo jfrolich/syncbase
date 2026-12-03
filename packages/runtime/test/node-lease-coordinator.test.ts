@@ -601,7 +601,7 @@ describe("sweepExpiredNodeLeases", () => {
       sweepExpiredNodeLeases(c.store, { graceMs, now: () => c.clock.now, ...(isNodeDead ? { isNodeDead } : {}) });
 
     // Nothing has expired: only the unreadable record goes.
-    expect(await sweep(0)).toEqual({ deleted: ["nodes/garbled.json"], skippedLive: 3, skippedYoung: 0 });
+    expect(await sweep(0)).toEqual({ deleted: ["nodes/garbled.json"], wouldDelete: [], skippedLive: 3, skippedYoung: 0 });
 
     c.clock.now += 14_000;
     expect(await a.renew()).toBe(true);
@@ -613,12 +613,20 @@ describe("sweepExpiredNodeLeases", () => {
         probed.push(id);
         return false;
       }),
-    ).toEqual({ deleted: [], skippedLive: 2, skippedYoung: 1 });
+    ).toEqual({ deleted: [], wouldDelete: [], skippedLive: 2, skippedYoung: 1 });
     // The health check is only asked about the node whose lease ran out.
     expect(probed).toEqual(["crashed"]);
 
     c.clock.now += 4_000; // exactly the grace
-    expect(await sweep(5_000)).toEqual({ deleted: [nodeLeaseKey("crashed")], skippedLive: 2, skippedYoung: 0 });
+    // A dry run names the record and leaves it.
+    expect(await sweepExpiredNodeLeases(c.store, { graceMs: 5_000, now: () => c.clock.now, dryRun: true })).toEqual({
+      deleted: [],
+      wouldDelete: [nodeLeaseKey("crashed")],
+      skippedLive: 2,
+      skippedYoung: 0,
+    });
+    expect(await c.read(nodeLeaseKey("crashed"))).not.toBeNull();
+    expect(await sweep(5_000)).toEqual({ deleted: [nodeLeaseKey("crashed")], wouldDelete: [], skippedLive: 2, skippedYoung: 0 });
     expect(await c.read(nodeLeaseKey("crashed"))).toBeNull();
     expect(await c.read(nodeLeaseKey("a"))).not.toBeNull();
     // Only lease records are touched.
@@ -642,7 +650,7 @@ describe("sweepExpiredNodeLeases", () => {
       now: () => c.clock.now,
       isNodeDead: (id) => id === "paused",
     });
-    expect(res).toEqual({ deleted: [nodeLeaseKey("paused")], skippedLive: 1, skippedYoung: 0 });
+    expect(res).toEqual({ deleted: [nodeLeaseKey("paused")], wouldDelete: [], skippedLive: 1, skippedYoung: 0 });
 
     // The paused node wakes up: it cannot renew, and owns nothing any more.
     expect(await paused.renew()).toBe(false);

@@ -9,6 +9,7 @@
 import path from "node:path";
 import {
   type AuthenticatedUser,
+  DEFAULT_WAL_SEAL_MIN_AGE_MS,
   type KeyPrefixMode,
   type NodeLeaseLostReason,
   ObjectStoreCapabilityError,
@@ -64,6 +65,11 @@ export const SERVE_USAGE = [
   "  --gc-interval-ms <n>        garbage collection interval (0: never)",
   "  --checkpoint-lifetime-ms <n>  keep what a compaction replaced this long for running reads",
   "                              (default 900000; 0: delete at once)",
+  "  --gc-wal-seals dry-run|delete|off",
+  "                              0-byte WAL seals older than --gc-wal-seals-min-age-ms: log how many",
+  "                              there are (default), delete them, or do not look. Delete only when",
+  "                              no replica process can come back after that long.",
+  "  --gc-wal-seals-min-age-ms <n>   default 604800000 (7 days)",
   "  --key-prefix-mode plain|hashed",
   "",
   "Standalone mode:",
@@ -89,6 +95,9 @@ export class ServeStartupError extends Error {
 }
 
 export type ServeMode = "cluster" | "standalone";
+
+/** What garbage collection does with old WAL seals: report them, delete them, or not look. */
+export type GcWalSealsMode = "dry-run" | "delete" | "off";
 
 export interface ServeS3Config {
   bucket: string;
@@ -121,6 +130,9 @@ export interface ServeConfig {
   idleEvictMs?: number;
   gcIntervalMs?: number;
   checkpointLifetimeMs?: number;
+  /** `undefined`: `"dry-run"`. */
+  gcWalSeals?: GcWalSealsMode;
+  gcWalSealsMinAgeMs?: number;
   keyPrefixMode?: KeyPrefixMode;
   /** Standalone mode: the workspace served. */
   workspaceId: string;
@@ -148,6 +160,8 @@ const VALUE_FLAGS = new Set([
   "idle-evict-ms",
   "gc-interval-ms",
   "checkpoint-lifetime-ms",
+  "gc-wal-seals",
+  "gc-wal-seals-min-age-ms",
   "key-prefix-mode",
   "workspace",
 ]);
@@ -193,6 +207,35 @@ function s3Store(s3: ServeS3Config): S3ObjectStore {
 }
 
 const s3Label = (s3: ServeS3Config) => `s3://${s3.bucket}${s3.keyPrefix ? `/${s3.keyPrefix}` : ""}`;
+
+/** Flags that name an object store, shared by `syncbase diagnose` and `syncbase gc`. */
+export const OBJECT_STORE_FLAGS: readonly string[] = [
+  "s3-bucket",
+  "s3-endpoint",
+  "s3-region",
+  "s3-access-key",
+  "s3-secret-key",
+  "s3-prefix",
+  "object-dir",
+];
+
+/**
+ * The store the `--s3-*` flags (or their environment variables) or
+ * `--object-dir` name, and how to call it in a message. Throws
+ * `ServeUsageError` when they name none.
+ */
+export function objectStoreFromFlags(
+  flags: Record<string, string>,
+  env: Env = process.env,
+): { store: ObjectStoreLike; label: string } {
+  const s3 = parseS3Config(flags, env);
+  if (s3) return { store: s3Store(s3), label: s3Label(s3) };
+  if (flags["object-dir"]) {
+    const label = path.resolve(flags["object-dir"]);
+    return { store: new FileSystemObjectStore(label), label };
+  }
+  throw new ServeUsageError("no object store: pass --s3-bucket (or S3_BUCKET), or --object-dir");
+}
 
 /** What an operator has to know when the store fails the startup check. */
 function describeProbeFailure(label: string, err: unknown): string {
@@ -266,6 +309,8 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
   const idleEvictMs = int("idle-evict-ms", undefined);
   const gcIntervalMs = int("gc-interval-ms", undefined);
   const checkpointLifetimeMs = int("checkpoint-lifetime-ms", undefined);
+  const gcWalSeals = oneOf("gc-wal-seals", undefined, ["dry-run", "delete", "off"] as const);
+  const gcWalSealsMinAgeMs = int("gc-wal-seals-min-age-ms", undefined);
 
   return {
     mode,
@@ -289,6 +334,8 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
     ...(idleEvictMs !== undefined ? { idleEvictMs } : {}),
     ...(gcIntervalMs !== undefined ? { gcIntervalMs } : {}),
     ...(checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs } : {}),
+    ...(gcWalSeals ? { gcWalSeals } : {}),
+    ...(gcWalSealsMinAgeMs !== undefined ? { gcWalSealsMinAgeMs } : {}),
     ...(keyPrefixMode ? { keyPrefixMode } : {}),
     workspaceId: get("workspace", "SYNCBASE_WORKSPACE") ?? "default",
   };
@@ -494,6 +541,10 @@ export async function startSyncbaseServe(
     };
   }
 
+  const sealsMode = config.gcWalSeals ?? "dry-run";
+  const sealsMinAgeMs = config.gcWalSealsMinAgeMs ?? DEFAULT_WAL_SEAL_MIN_AGE_MS;
+  // A dry run finds the same seals on every pass: it is logged when their number changes.
+  let sealsReported = 0;
   const cluster = await createClusterSyncbaseServer({
     ...schemaOptions,
     objectStore: store,
@@ -509,6 +560,24 @@ export async function startSyncbaseServe(
     ...(config.idleEvictMs !== undefined ? { idleEvictMs: config.idleEvictMs } : {}),
     ...(config.gcIntervalMs !== undefined ? { gcIntervalMs: config.gcIntervalMs } : {}),
     ...(config.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: config.checkpointLifetimeMs } : {}),
+    gc: {
+      walSeals: {
+        enabled: sealsMode !== "off",
+        dryRun: sealsMode !== "delete",
+        minAgeMs: sealsMinAgeMs,
+      },
+    },
+    onGc: ({ resources }) => {
+      const { deleted, wouldDelete } = resources.walSeals;
+      if (deleted.length > 0) log(`syncbase serve: gc deleted ${deleted.length} old WAL seal(s)`);
+      if (wouldDelete.length !== sealsReported && wouldDelete.length > 0) {
+        log(
+          `syncbase serve: gc found ${wouldDelete.length} WAL seal(s) older than ${sealsMinAgeMs} ms ` +
+            "and deleted none (dry run); --gc-wal-seals delete removes them, `syncbase gc` lists them",
+        );
+      }
+      sealsReported = wouldDelete.length;
+    },
     ...(config.keyPrefixMode ? { keyPrefixMode: config.keyPrefixMode } : {}),
     ...(loaded.ir
       ? {
@@ -543,7 +612,7 @@ export const DIAGNOSE_USAGE = [
   "Takes the --s3-* flags and environment variables of `syncbase serve`. Exits 0 when the store passes.",
 ].join("\n");
 
-const DIAGNOSE_FLAGS = new Set(["s3-bucket", "s3-endpoint", "s3-region", "s3-access-key", "s3-secret-key", "s3-prefix", "object-dir"]);
+const DIAGNOSE_FLAGS = new Set(OBJECT_STORE_FLAGS);
 
 /** `syncbase diagnose`: run the startup check of `syncbase serve` on its own. Returns the exit code. */
 export async function runDiagnose(
@@ -560,16 +629,7 @@ export async function runDiagnose(
       if (!DIAGNOSE_FLAGS.has(name)) throw new ServeUsageError(`unknown flag --${name}`);
       if (value === "true") throw new ServeUsageError(`--${name} needs a value`);
     }
-    const s3 = parseS3Config(flags, opts.env ?? process.env);
-    if (s3) {
-      store = s3Store(s3);
-      label = s3Label(s3);
-    } else if (flags["object-dir"]) {
-      label = path.resolve(flags["object-dir"]);
-      store = new FileSystemObjectStore(label);
-    } else {
-      throw new ServeUsageError("no object store: pass --s3-bucket (or S3_BUCKET), or --object-dir");
-    }
+    ({ store, label } = objectStoreFromFlags(flags, opts.env ?? process.env));
   } catch (err) {
     if (!(err instanceof ServeUsageError)) throw err;
     logError(`syncbase diagnose: ${err.message}\n\n${DIAGNOSE_USAGE}`);

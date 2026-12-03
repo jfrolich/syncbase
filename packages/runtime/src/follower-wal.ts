@@ -35,12 +35,15 @@ import type { NodeLeaseRecord } from "./host-adapters.ts";
 import {
   WalFencedError,
   type WalRetryOptions,
+  type WalSealSweepOptions,
+  type WalSealSweepResult,
   createIfAbsent,
   listAllObjects,
   mapWithConcurrency,
   retryIdempotent,
   walJsonParse,
   walJsonStringify,
+  walSealOldEnough,
 } from "./epoch-wal.ts";
 import { ObjectManifestStore } from "./manifest-v2.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
@@ -1094,15 +1097,37 @@ export interface DeadNodeBundleSweepOptions extends WalRetryOptions {
   now?: () => number;
   /** Override dead-node check; defaults to `nodes/<nodeId>.json` lease expiry + `graceMs`. */
   isNodeDead?: (nodeId: string) => Promise<boolean> | boolean;
-  /** Keep 0-byte seal objects instead of removing the dead node completely (default `false`). */
+  /**
+   * Keep 0-byte seal objects instead of removing the dead node completely
+   * (default `false`). A paused node that wakes up after its seal is gone is
+   * no longer fenced, so pass `true`, or `seals` to delete only old ones.
+   */
   keepSeals?: boolean;
+  /** Report what would be pruned in `wouldDelete` and `wouldPruneNodes`, and delete nothing. */
+  dryRun?: boolean;
+  /** `false`: leave bundle logs, recovered tails and leases alone (a sweep of leftover seals only). */
+  logs?: boolean;
+  /**
+   * Sweep the 0-byte seals of dead nodes by age instead of by `keepSeals`:
+   * the seals of a node go together, once each is older than
+   * `seals.minAgeMs` and nothing else of the node is left (an earlier sweep
+   * pruned its log, or this one does). See `WalSealSweepOptions` for what
+   * deleting a seal gives up.
+   */
+  seals?: WalSealSweepOptions;
 }
 
 export interface DeadNodeBundleSweepResult {
   /** Dead node ids whose logs were pruned. */
   prunedNodes: string[];
-  /** Object keys deleted (bundles, recovered tails, expired leases, and seals unless `keepSeals`). */
+  /** Object keys deleted: bundles, recovered tails, expired leases, and seals unless `keepSeals` or `seals` is set. */
   deleted: string[];
+  /** Dry run: the dead node ids whose logs would have been pruned. */
+  wouldPruneNodes: string[];
+  /** Dry run: the keys that would have been deleted. */
+  wouldDelete: string[];
+  /** Seals swept through the `seals` option. */
+  seals: WalSealSweepResult;
   /** Live nodes left untouched. */
   skippedLive: number;
   /** Dead nodes whose bundle log was not sealed yet (recovery has not finished). */
@@ -1116,7 +1141,12 @@ export interface DeadNodeBundleSweepResult {
 /**
  * Prune bundle logs, recovered tails, and expired leases of dead nodes once
  * every workspace they touched has consolidated past their highest frame and
- * `graceMs` has elapsed.
+ * `graceMs` has elapsed. With `keepSeals` the 0-byte seals of a pruned log
+ * stay; with `seals` they stay until they are old enough.
+ *
+ * Until its seals are gone a pruned node is still found by every recovery
+ * (`FollowerWalStore.recover` lists `nodes/`), which asks the followers for
+ * its tail and stores it again.
  */
 export async function sweepDeadNodeBundles(
   store: ObjectStoreLike,
@@ -1128,7 +1158,7 @@ export async function sweepDeadNodeBundles(
 
   type NodeObjects = {
     leaseKey?: string;
-    bundles: Array<{ seq: number; key: string; size: number }>;
+    bundles: Array<{ seq: number; key: string; size: number; lastModifiedMs?: number }>;
     recovered: string[];
   };
   const byNode = new Map<string, NodeObjects>();
@@ -1153,6 +1183,7 @@ export async function sweepDeadNodeBundles(
         seq: Number(bundleMatch[2]),
         key: o.key,
         size: o.size,
+        ...(o.lastModifiedMs !== undefined ? { lastModifiedMs: o.lastModifiedMs } : {}),
       });
       continue;
     }
@@ -1165,6 +1196,9 @@ export async function sweepDeadNodeBundles(
   const result: DeadNodeBundleSweepResult = {
     prunedNodes: [],
     deleted: [],
+    wouldPruneNodes: [],
+    wouldDelete: [],
+    seals: { deleted: [], wouldDelete: [] },
     skippedLive: 0,
     skippedUnsealed: 0,
     skippedYoung: 0,
@@ -1180,8 +1214,26 @@ export async function sweepDeadNodeBundles(
     return flushed;
   };
 
+  const { seals } = options;
   const toDelete: string[] = [];
+  const prunedNodes: string[] = [];
+  const doomedSeals: string[] = [];
+  /** The node's seals, when `seals` asks for them and every one is old enough. */
+  const oldSeals = (objs: NodeObjects): string[] => {
+    const all = objs.bundles.filter((b) => b.size === 0);
+    return seals && all.every((b) => walSealOldEnough(b.lastModifiedMs, seals.minAgeMs, now)) ? all.map((b) => b.key) : [];
+  };
   for (const [nodeId, objs] of byNode) {
+    // 0. A node an earlier sweep pruned: no lease, no data, only seals. A node that runs has a lease.
+    const sealsOnly =
+      !objs.leaseKey && objs.recovered.length === 0 && objs.bundles.length > 0 && objs.bundles.every((b) => b.size === 0);
+    if (seals && sealsOnly) {
+      if (options.isNodeDead && !(await options.isNodeDead(nodeId))) result.skippedLive++;
+      else doomedSeals.push(...oldSeals(objs));
+      continue;
+    }
+    if (options.logs === false) continue;
+
     // 1. Verify the node is dead (and past graceMs since lease expiry).
     let dead = false;
     let leaseYoung = false;
@@ -1275,20 +1327,38 @@ export async function sweepDeadNodeBundles(
     const nodeDeletes: string[] = [];
     if (objs.leaseKey) nodeDeletes.push(objs.leaseKey);
     for (const b of objs.bundles) {
-      if (keepSeals && b.size === 0) continue;
+      if ((keepSeals || seals) && b.size === 0) continue;
       nodeDeletes.push(b.key);
     }
     for (const k of objs.recovered) nodeDeletes.push(k);
     if (nodeDeletes.length > 0) {
-      result.prunedNodes.push(nodeId);
+      prunedNodes.push(nodeId);
       toDelete.push(...nodeDeletes);
     }
+    // Old seals go with the log. A dry run of the log leaves them, unless they are only reported too.
+    if (seals?.dryRun || !options.dryRun) doomedSeals.push(...oldSeals(objs));
   }
 
-  for (let i = 0; i < toDelete.length; i += 500) {
-    const chunk = toDelete.slice(i, i + 500);
-    await retryIdempotent(() => store.delete(chunk), options);
+  const deleteKeys = async (keys: string[]) => {
+    for (let i = 0; i < keys.length; i += 500) {
+      const chunk = keys.slice(i, i + 500);
+      await retryIdempotent(() => store.delete(chunk), options);
+    }
+  };
+  if (options.dryRun) {
+    result.wouldPruneNodes = prunedNodes;
+    result.wouldDelete = toDelete;
+  } else {
+    await deleteKeys(toDelete);
+    result.prunedNodes = prunedNodes;
+    result.deleted = toDelete;
   }
-  result.deleted = toDelete;
+  // Seals last: a sweep that fails half way never leaves bundles behind an unsealed log.
+  if (seals?.dryRun) {
+    result.seals.wouldDelete = doomedSeals;
+  } else {
+    await deleteKeys(doomedSeals);
+    result.seals.deleted = doomedSeals;
+  }
   return result;
 }

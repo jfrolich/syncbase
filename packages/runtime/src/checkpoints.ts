@@ -350,13 +350,26 @@ export interface RemoveCheckpointOptions extends ResolveCaches {
   ownerEpoch?: number;
   /** The caller is the compactor that claimed this epoch: nothing is removed once `manifest.compactorEpoch` is another. */
   compactorEpoch?: number;
+  /**
+   * Change nothing: no swap, no delete. `removed` is what would leave the
+   * manifest and `wouldDelete` what would be deleted with it.
+   */
+  dryRun?: boolean;
+  /**
+   * Which of the objects only the removed checkpoints kept are deleted
+   * (default: all). The others stay in the store, referenced by nothing, for
+   * `sweepOrphans`. The checkpoint objects themselves are asked about too.
+   */
+  deletable?: (key: string) => boolean;
 }
 
 export interface RemovedCheckpoints {
-  /** Entries removed from `manifest.json`. */
+  /** Entries removed from `manifest.json` (`dryRun`: the entries that would be). */
   removed: ManifestCheckpoint[];
   /** Objects deleted: what only the removed checkpoints kept, and their `manifests/ckpt-*.json`. */
   deleted: string[];
+  /** `dryRun`: the objects that would have been deleted. */
+  wouldDelete: string[];
 }
 
 /**
@@ -385,7 +398,7 @@ async function removeCheckpoints(
       toManifestV2(loaded.manifest),
       all.filter((cp) => !removed.includes(cp)),
     );
-    if ((await manifestStore.swap(loaded.etag, next)) === "conflict") continue;
+    if (!options.dryRun && (await manifestStore.swap(loaded.etag, next)) === "conflict") continue;
 
     // From here no manifest lists the removed entries, so nothing can extend
     // them. Their keys go unless the manifest or a remaining checkpoint names
@@ -419,11 +432,13 @@ async function removeCheckpoints(
         current = latest.manifest;
       }
     }
+    const deletable = options.deletable ? doomed.filter(options.deletable) : doomed;
+    if (options.dryRun) return { removed, deleted: [], wouldDelete: deletable };
     for (const cp of removed) checkpointCache(store).delete(checkpointObjectKey(prefix, cp.id));
-    await store.delete(doomed);
-    return { removed, deleted: doomed };
+    if (deletable.length > 0) await store.delete(deletable);
+    return { removed, deleted: deletable, wouldDelete: [] };
   }
-  return { removed: [], deleted: [] };
+  return { removed: [], deleted: [], wouldDelete: [] };
 }
 
 /**
@@ -432,7 +447,7 @@ async function removeCheckpoints(
  * one CAS swap that changes nothing but `checkpoints` (`epoch`,
  * `compactorEpoch` and the rest are carried over), and nothing is deleted
  * when it is lost. With `ownerEpoch` or `compactorEpoch` a fenced caller
- * removes nothing.
+ * removes nothing. `dryRun` only reports.
  */
 export function reclaimExpiredCheckpoints(
   store: ObjectStoreLike,

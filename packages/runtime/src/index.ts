@@ -15,6 +15,7 @@ export * from "./leveled-compaction.ts";
 export * from "./search-index.ts";
 export * from "./index-compaction.ts";
 export * from "./workspace-compactor.ts";
+export * from "./gc.ts";
 export * from "./auth.ts";
 export * from "./sharding.ts";
 export * from "./sequencer.ts";

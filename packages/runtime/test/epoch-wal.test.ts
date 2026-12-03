@@ -486,6 +486,75 @@ describe("ObjectEpochWalStore", () => {
       expect(res.skippedYoung).toBe(2);
       expect(res.keptSeals).toBe(2);
     });
+
+    test("dryRun names the same files and deletes none", async () => {
+      const store = await scenario();
+      const before = await listing(store, `${WS}/`);
+      const dry = await sweepEpochWalOrphans(store, WS, 3, 3_000, { now: () => 6_000, dryRun: true });
+      expect(dry).toEqual({
+        deleted: [],
+        wouldDelete: [epochWalKey(WS, 1, 1), epochWalKey(WS, 1, 2), epochWalKey(WS, 1, 4)],
+        keptSeals: 2,
+        skippedYoung: 2,
+        seals: { deleted: [], wouldDelete: [] },
+      });
+      expect(await listing(store, `${WS}/`)).toEqual(before);
+      const real = await sweepEpochWalOrphans(store, WS, 3, 3_000, { now: () => 6_000 });
+      expect(real.deleted).toEqual(dry.wouldDelete);
+      expect(real.wouldDelete).toEqual([]);
+    });
+
+    test("seals go only when asked for: below the manifest epoch, past their own age, and after a dry run first", async () => {
+      const store = await scenario();
+      // The manifest is at epoch 2: epoch 1 is consolidated, epoch 2 (sealed by epoch 3's owner) is still read.
+      const seal1 = epochWalKey(WS, 1, 3);
+      const seal2 = epochWalKey(WS, 2, 2);
+      const sealedAt = Date.now();
+      const week = 7 * 24 * 3_600_000;
+      const sweep = (now: number, seals: { minAgeMs: number; dryRun?: boolean }, files = true) =>
+        sweepEpochWalOrphans(store, WS, 2, 0, { now: () => now, seals, files });
+
+      // Too young for a week's margin: kept, and not reported.
+      const young = await sweep(sealedAt + week - 60_000, { minAgeMs: week });
+      expect(young.seals).toEqual({ deleted: [], wouldDelete: [] });
+      expect(young.keptSeals).toBe(2);
+      expect(young.deleted.slice().sort()).toEqual([epochWalKey(WS, 1, 1), epochWalKey(WS, 1, 2), epochWalKey(WS, 1, 4), epochWalKey(WS, 2, 3)]);
+
+      // Old enough: a dry run names the seal of the consolidated epoch only, and it still fences.
+      const dry = await sweep(sealedAt + week + 60_000, { minAgeMs: week, dryRun: true });
+      expect(dry.seals).toEqual({ deleted: [], wouldDelete: [seal1] });
+      expect(dry.keptSeals).toBe(2);
+      expect(await new ObjectEpochWalStore(store, WS).append(1, 3, mkBatch("z", 9))).toBe("fenced");
+
+      // `files: false` sweeps seals only.
+      await store.put(epochWalKey(WS, 1, 7), "debris past the seal");
+      const real = await sweep(sealedAt + week + 60_000, { minAgeMs: week }, false);
+      expect(real).toEqual({ deleted: [], wouldDelete: [], keptSeals: 1, skippedYoung: 0, seals: { deleted: [seal1], wouldDelete: [] } });
+      expect(await store.get(seal1)).toBeNull();
+      expect(await store.get(epochWalKey(WS, 1, 7))).not.toBeNull();
+      // The seal of an epoch recovery still reads is never a candidate, whatever its age.
+      expect((await sweep(sealedAt + 10 * week, { minAgeMs: 0 })).seals.deleted).toEqual([]);
+      expect(await store.get(seal2)).not.toBeNull();
+      expect(seqsOf(await new ObjectEpochWalStore(store, WS).recover(4, 2, 0))).toEqual([3, 4]);
+    });
+
+    test("a seal whose age the store does not report is kept unless the age asked for is 0", async () => {
+      const inner = await scenario();
+      const noAges: ObjectStoreLike = {
+        get: (key, opts) => inner.get(key, opts),
+        put: (key, body, opts) => inner.put(key, body, opts),
+        delete: (keys) => inner.delete(keys),
+        list: async (opts) => {
+          const page = await inner.list(opts);
+          return { ...page, objects: page.objects.map(({ key, size }) => ({ key, size })) };
+        },
+      };
+      const unknown = await sweepEpochWalOrphans(noAges, WS, 3, 0, { now: () => Date.now() + 1e12, seals: { minAgeMs: 1 } });
+      expect(unknown.seals.deleted).toEqual([]);
+      expect(unknown.keptSeals).toBe(2);
+      const zero = await sweepEpochWalOrphans(noAges, WS, 3, 0, { seals: { minAgeMs: 0 } });
+      expect(zero.seals.deleted).toEqual([epochWalKey(WS, 1, 3), epochWalKey(WS, 2, 2)]);
+    });
   });
 });
 

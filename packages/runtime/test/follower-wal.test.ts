@@ -785,4 +785,134 @@ describe("sweepDeadNodeBundles", () => {
     expect(b.fenced).toEqual(["b"]);
     expect(Object.values(await bundlesOf(store, "b")).map((size) => size > 0)).toEqual([true, false]);
   });
+
+  /** Node `a` died with one consolidated bundle; `b` recovered it, so its log is sealed and a tail is stored. */
+  async function consolidatedDeadNode() {
+    const store = new MemoryObjectStore();
+    const c = cluster(store);
+    const a = c.node("a");
+    const b = c.node("b");
+    await store.put(nodeLeaseKey("a"), JSON.stringify({ nodeId: "a", ownerUrl: urlOf("a"), expiresAt: 1 }));
+    await store.put(nodeLeaseKey("b"), JSON.stringify({ nodeId: "b", ownerUrl: urlOf("b"), expiresAt: 9e15 }));
+    await store.put(nodeLeaseKey("c"), JSON.stringify({ nodeId: "c", ownerUrl: urlOf("c"), expiresAt: 9e15 }));
+    await a.wal(WS1).append(1, 1, mkBatch("k-1", 1));
+    await a.bundler.flush();
+    await b.wal(WS1, { isNodeDead: (id) => id === "a" }).recover(2, 0, 0);
+    await new ObjectManifestStore(store, WS1).swap(null, {
+      formatVersion: 3,
+      index: emptyManifestIndex(),
+      epoch: 2,
+      compactorEpoch: 0,
+      flushedSeq: 1,
+      l0: [],
+      levels: null,
+      tombstoneWatermark: 0,
+      schemaVersion: 1,
+    });
+    const ofA = () => store.keys().filter((k) => k.startsWith("nodes/a")).sort();
+    return { store, c, ofA, seal: "nodes/a/bundles/0000000002.sbwal" };
+  }
+
+  test("dryRun names the node and its keys, and leaves every object", async () => {
+    const { store, ofA, seal } = await consolidatedDeadNode();
+    const before = ofA();
+    const opts = { graceMs: 0, now: () => Date.now() + 60_000, keepSeals: true };
+    const dry = await sweepDeadNodeBundles(store, { ...opts, dryRun: true });
+    expect(dry.prunedNodes).toEqual([]);
+    expect(dry.deleted).toEqual([]);
+    expect(dry.wouldPruneNodes).toEqual(["a"]);
+    expect(dry.wouldDelete.slice().sort()).toEqual(before.filter((k) => k !== seal));
+    expect(ofA()).toEqual(before);
+
+    const real = await sweepDeadNodeBundles(store, opts);
+    expect(real.prunedNodes).toEqual(["a"]);
+    expect(real.deleted).toEqual(dry.wouldDelete);
+    expect(real.wouldDelete).toEqual([]);
+    expect(ofA()).toEqual([seal]);
+  });
+
+  test("seals of a pruned node go only when asked for, once old enough, and all at once", async () => {
+    const { store, c, ofA, seal } = await consolidatedDeadNode();
+    const week = 7 * 24 * 3_600_000;
+    const t0 = Date.now();
+    const sweep = (now: number, extra: Parameters<typeof sweepDeadNodeBundles>[1] = {}) =>
+      sweepDeadNodeBundles(store, { graceMs: 0, now: () => now, keepSeals: true, ...extra });
+
+    // The log is pruned in the sweep that also looks at seals: the seal is an hour old, so it stays.
+    const first = await sweep(t0 + 3_600_000, { seals: { minAgeMs: week } });
+    expect(first.prunedNodes).toEqual(["a"]);
+    expect(first.seals).toEqual({ deleted: [], wouldDelete: [] });
+    expect(ofA()).toEqual([seal]);
+
+    // The next recovery still finds the node by its seal, seals its (now empty) log again and stores an empty tail.
+    await c.node("c").wal(WS1, { isNodeDead: (id) => id === "a" }).recover(3, 2, 1);
+    const reSeal = "nodes/a/bundles/0000000001.sbwal";
+    expect(ofA()).toEqual([reSeal, seal, "nodes/a/recovered/0000000001.sbwal"]);
+
+    // A week later, without `seals` nothing but the tail goes, as before.
+    const later = t0 + week + 3_600_000;
+    expect((await sweep(later)).deleted).toEqual(["nodes/a/recovered/0000000001.sbwal"]);
+    expect(ofA()).toEqual([reSeal, seal]);
+
+    // Only seals are left. While one of them is too young neither goes: the newest may be the one that fences.
+    const oneYoung: ObjectStoreLike = {
+      get: (key, o) => store.get(key, o),
+      put: (key, body, o) => store.put(key, body, o),
+      delete: (keys) => store.delete(keys),
+      list: async (o) => {
+        const page = await store.list(o);
+        return { ...page, objects: page.objects.map((e) => (e.key === reSeal ? { ...e, lastModifiedMs: later - 1_000 } : e)) };
+      },
+    };
+    const mixed = await sweepDeadNodeBundles(oneYoung, { graceMs: 0, now: () => later, keepSeals: true, seals: { minAgeMs: week } });
+    expect(mixed.seals).toEqual({ deleted: [], wouldDelete: [] });
+    expect(ofA()).toEqual([reSeal, seal]);
+    // A dry run names both and keeps them.
+    const dry = await sweep(later, { seals: { minAgeMs: week, dryRun: true } });
+    expect(dry.seals).toEqual({ deleted: [], wouldDelete: [reSeal, seal] });
+    expect(ofA()).toEqual([reSeal, seal]);
+    // A node the caller does not consider dead keeps its seals.
+    const alive = await sweep(later, { seals: { minAgeMs: 0 }, isNodeDead: () => false });
+    expect(alive.seals.deleted).toEqual([]);
+    expect(alive.skippedLive).toBe(3);
+    // `logs: false` sweeps seals only: the live nodes' leases are not even read.
+    const real = await sweep(later, { seals: { minAgeMs: week }, logs: false });
+    expect(real).toMatchObject({ prunedNodes: [], deleted: [], skippedLive: 0, seals: { deleted: [reSeal, seal], wouldDelete: [] } });
+    expect(ofA()).toEqual([]);
+    expect(await store.head(nodeLeaseKey("b"))).not.toBeNull();
+
+    // Nothing of the node is left to find: the next recovery does not touch `nodes/a`.
+    await c.node("c").wal(WS1, { isNodeDead: (id) => id === "a" }).recover(4, 2, 1);
+    expect(ofA()).toEqual([]);
+  });
+
+  test("a seal is never swept while its node has a lease, a bundle or a tail left", async () => {
+    const { store, ofA } = await consolidatedDeadNode();
+    const before = ofA();
+    const far = Date.now() + 365 * 24 * 3_600_000;
+    // The lease has run out, but not for as long as the sweep of the log asks: nothing is pruned, so the seal stays.
+    const res = await sweepDeadNodeBundles(store, { graceMs: 2 * far, now: () => far, keepSeals: true, seals: { minAgeMs: 0 } });
+    expect(res).toMatchObject({ prunedNodes: [], skippedYoung: 1, seals: { deleted: [], wouldDelete: [] } });
+    expect(ofA()).toEqual(before);
+    // The same for a node proven dead whose bundles are younger than that.
+    const proven = await sweepDeadNodeBundles(store, {
+      graceMs: 2 * far,
+      now: () => far,
+      keepSeals: true,
+      isNodeDead: (id) => id === "a",
+      seals: { minAgeMs: 0 },
+    });
+    expect(proven).toMatchObject({ prunedNodes: [], skippedYoung: 1, seals: { deleted: [], wouldDelete: [] } });
+    expect(ofA()).toEqual(before);
+    // A dry run of the log leaves the seal too, although it is old enough on its own.
+    const dry = await sweepDeadNodeBundles(store, { graceMs: 0, now: () => far, keepSeals: true, dryRun: true, seals: { minAgeMs: 0 } });
+    expect(dry.wouldPruneNodes).toEqual(["a"]);
+    expect(dry.seals).toEqual({ deleted: [], wouldDelete: [] });
+    expect(ofA()).toEqual(before);
+    // Pruned and old enough in one sweep: the seal goes with the log.
+    const real = await sweepDeadNodeBundles(store, { graceMs: 0, now: () => far, keepSeals: true, seals: { minAgeMs: 0 } });
+    expect(real.prunedNodes).toEqual(["a"]);
+    expect(real.seals.deleted).toEqual(["nodes/a/bundles/0000000002.sbwal"]);
+    expect(ofA()).toEqual([]);
+  });
 });

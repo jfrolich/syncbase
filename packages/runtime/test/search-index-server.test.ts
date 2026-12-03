@@ -21,6 +21,7 @@ import {
   ObjectManifestStore,
   PartitionedWorkspaceSequencer,
   WorkspaceSequencer,
+  checkpointObjectKey,
   checkpointPinnedKeys,
   compactIndexOnce,
   indexFilesOf,
@@ -144,6 +145,93 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
   /** Actions the randomized runs took, and how many checks were exact. */
   const coverage = new Map<string, number>();
   const SEEDS = [1, 7, 42, 2026, 31337, 4242];
+  test("the sweeper removes the files and the levels object of an index merge that died before its swap, and nothing the manifest names", async () => {
+    const { wasm, codec } = await loadIndexWasm();
+    const inner = new MemoryObjectStore();
+    const faults = new FaultInjectingObjectStore(inner);
+    const schema = issueSchema();
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-sweep",
+      schema,
+      sql: bunSqlite(),
+      objectStore: faults,
+      segmentCodec: codec,
+      flushThresholdEvents: 1_000_000,
+      flushThresholdBytes: 0,
+    });
+    const prefix = workspaceStoragePrefix("ws-sweep");
+    const flush = async (id: string, title: string) => {
+      const op: MutationOp = { op: "put", model: "Issue", id, fields: { title, votes: 1, teamId: "a" }, syncGroups: ["team:a"] };
+      await seq.commitBatch(entry(uniqueTag("s"), [op]));
+      await seq.flushL0ToR2();
+    };
+    await flush("a", "rust range");
+    await flush("b", "merge index");
+    // One merged run, its files listed by an index levels object under `manifests/`.
+    await seq.compactLeveled({ force: true });
+    await flush("c", "query level");
+    await flush("d", "fence token");
+    const before = await checkRoot(wasm, inner, prefix, schema, 1);
+    const namedLevels = before.manifest.index.levels!;
+    expect(namedLevels.startsWith(`${prefix}/manifests/idx-`)).toBe(true);
+    // What the compaction replaced is kept by its checkpoint: debris is what neither the manifest nor a checkpoint names.
+    const pinned = async () =>
+      checkpointPinnedKeys(inner, prefix, (await new ObjectManifestStore(inner, prefix).load())!.manifest.checkpoints);
+    const debrisFiles = async () => {
+      const kept = await pinned();
+      return (await unreferencedIndexObjects(inner, prefix)).filter((k) => !kept.has(k));
+    };
+    const debrisLevels = async () => {
+      const kept = await pinned();
+      const named = (await new ObjectManifestStore(inner, prefix).load())!.manifest.index.levels;
+      return inner.keys().filter((k) => k.startsWith(`${prefix}/manifests/idx-`) && k !== named && !kept.has(k));
+    };
+    expect((await pinned()).size).toBeGreaterThan(0);
+    expect(await debrisFiles()).toEqual([]);
+    expect(await debrisLevels()).toEqual([]);
+
+    // A merge of every run uploads its output and a new levels object, then dies at the manifest swap.
+    faults.inject({ op: "put", kind: "timeout", key: /\/manifest\.json$/, times: 1 });
+    await expect(compactIndexOnce({ store: faults, prefix, schema, codec, options: { force: true } })).rejects.toThrow();
+    const orphanFiles = await debrisFiles();
+    const orphanLevels = await debrisLevels();
+    expect(orphanFiles.length).toBeGreaterThan(0);
+    expect(orphanLevels).toHaveLength(1);
+    const orphans = [...orphanFiles, ...orphanLevels].sort();
+    // The dead merge also wrote the checkpoint object for what it was about to replace.
+    const listed = new Set(before.manifest.checkpoints!.map((cp) => checkpointObjectKey(prefix, cp.id)));
+    const orphanCheckpoint = inner.keys().filter((k) => k.startsWith(`${prefix}/manifests/ckpt-`) && !listed.has(k));
+    expect(orphanCheckpoint).toHaveLength(1);
+    const allKeys = inner.keys().sort();
+
+    // Reported under `index`, the levels object included; a sweep of `manifests` takes the checkpoint object only.
+    const dry = await sweepOrphans(inner, prefix, { graceMs: 0, dryRun: true });
+    expect(dry.byKind.index.wouldDelete.slice().sort()).toEqual(orphans);
+    expect(dry.byKind.segments.wouldDelete).toEqual([]);
+    expect(dry.byKind.manifests.wouldDelete).toEqual(orphanCheckpoint);
+    expect(inner.keys().sort()).toEqual(allKeys);
+    expect((await sweepOrphans(inner, prefix, { graceMs: 0, kinds: { index: false } })).deleted).toEqual(orphanCheckpoint);
+    const keysBefore = allKeys.filter((k) => !orphanCheckpoint.includes(k));
+    expect(inner.keys().sort()).toEqual(keysBefore);
+    // Younger than the grace, they may belong to a swap in flight.
+    expect((await sweepOrphans(inner, prefix, { kinds: { segments: false, manifests: false } })).deleted).toEqual([]);
+
+    const swept = await sweepOrphans(inner, prefix, { graceMs: 0, kinds: { segments: false, manifests: false } });
+    expect(swept.deleted.slice().sort()).toEqual(orphans);
+    expect(inner.keys().sort()).toEqual(keysBefore.filter((k) => !orphans.includes(k)));
+    // Every file the manifest names is still there, and the index still matches the rows exactly.
+    const after = await checkRoot(wasm, inner, prefix, schema, 1);
+    expect(after.report.exact).toBe(true);
+    expect(after.manifest.index).toEqual(before.manifest.index);
+    expect(after.manifest.index.levels).toBe(namedLevels);
+    expect(await debrisLevels()).toEqual([]);
+    // The merge runs again and replaces the levels object; nothing is left over but what its checkpoint keeps.
+    expect((await compactIndexOnce({ store: inner, prefix, schema, codec, options: { force: true } }))?.status).toBe("compacted");
+    expect(await debrisFiles()).toEqual([]);
+    expect(await debrisLevels()).toEqual([]);
+    expect((await sweepOrphans(inner, prefix, { graceMs: 0, dryRun: true })).wouldDelete).toEqual([]);
+  });
+
   for (const seed of SEEDS) {
     test(`randomized: WorkspaceSequencer with restarts, schema change, migration, fencing and crashes (seed ${seed})`, async () => {
       const { wasm, codec } = await loadIndexWasm();

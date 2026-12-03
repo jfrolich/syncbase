@@ -12,6 +12,7 @@ import path from "node:path";
 import { signSyncbaseToken } from "@syncbase/runtime";
 import { SyncedStore, WebSocketSyncTransport, buildSchemaDescriptor } from "@syncbase/client";
 import { createLockfile, parseSchemaFromTypeScript, writeLockfile } from "@syncbase/schema";
+import { FileSystemObjectStore } from "@syncbase/node";
 import { startMockS3 } from "../../node/test/mock-s3.ts";
 import {
   ServeStartupError,
@@ -160,6 +161,8 @@ describe("syncbase serve: flags and environment", () => {
         "--idle-evict-ms", "0",
         "--gc-interval-ms", "30000",
         "--checkpoint-lifetime-ms", "60000",
+        "--gc-wal-seals", "delete",
+        "--gc-wal-seals-min-age-ms", "86400000",
         "--key-prefix-mode", "hashed",
         "--workspace", "acme",
       ],
@@ -175,6 +178,8 @@ describe("syncbase serve: flags and environment", () => {
       idleEvictMs: 0,
       gcIntervalMs: 30_000,
       checkpointLifetimeMs: 60_000,
+      gcWalSeals: "delete",
+      gcWalSealsMinAgeMs: 86_400_000,
       keyPrefixMode: "hashed",
       workspaceId: "acme",
     });
@@ -202,6 +207,8 @@ describe("syncbase serve: flags and environment", () => {
     expect(usageError([...ok, "--port", "eighty"])).toContain("--port must be a whole number");
     expect(usageError([...ok, "--port", "70000"])).toContain("--port must be a whole number");
     expect(usageError([...ok, "--gc-interval-ms", "-5"])).toContain("--gc-interval-ms");
+    expect(usageError([...ok, "--gc-wal-seals", "yes"])).toContain("--gc-wal-seals must be dry-run or delete or off");
+    expect(usageError([...ok, "--gc-wal-seals-min-age-ms", "7d"])).toContain("--gc-wal-seals-min-age-ms must be a whole number");
     expect(usageError([...ok, "--advertise", "replica-a:8080"])).toContain("--advertise must be an http(s) URL");
     expect(usageError([...ok, "--s3-bucket", "b"])).toContain("--s3-endpoint");
     expect(usageError([...ok, "--s3-bucket", "b", "--s3-endpoint", "http://s3"])).toContain("--s3-access-key");
@@ -419,6 +426,48 @@ describe("syncbase serve --mode cluster", () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("node lease lost (conflict)");
     expect((await fetch(`${handle.url}/health`)).status).toBe(503);
+  }, 20_000);
+});
+
+describe("syncbase serve: garbage collection of WAL seals", () => {
+  const WEEK = 7 * 24 * 3_600_000;
+  /** All that is left of a replica that was replaced long ago: the seal of its pruned bundle log. */
+  const SEAL = "nodes/old-replica/bundles/0000000003.sbwal";
+
+  async function replica(extra: string[]) {
+    const dir = tmpDir();
+    const objects = new FileSystemObjectStore(path.join(dir, "objects"));
+    await objects.put(SEAL, new Uint8Array(0));
+    const lines: string[] = [];
+    const handle = await serve(
+      ["--schema", SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", dir, "--jwt-secret", SECRET, ...extra],
+      { log: (line) => lines.push(line) },
+    );
+    if (handle.mode !== "cluster") throw new Error("expected a cluster replica");
+    return { cluster: handle.cluster, objects, lines };
+  }
+
+  test("by default seals older than 7 days are a dry run, and every other resource keeps its policy", async () => {
+    const { cluster } = await replica([]);
+    expect(cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: WEEK, intervalMs: 60_000, dryRun: true });
+    expect(cluster.gcPolicies.segments).toEqual({ enabled: true, minAgeMs: 600_000, intervalMs: 60_000, dryRun: false });
+    const off = await replica(["--gc-wal-seals", "off", "--gc-interval-ms", "0"]);
+    expect(off.cluster.gcPolicies.walSeals).toMatchObject({ enabled: false, intervalMs: 0 });
+  }, 20_000);
+
+  test("a dry run logs the seals it found once and keeps them; --gc-wal-seals delete removes them", async () => {
+    const dry = await replica(["--gc-interval-ms", "40", "--gc-wal-seals-min-age-ms", "0"]);
+    expect(dry.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 40, dryRun: true });
+    const found = () => dry.lines.filter((l) => l.includes("gc found 1 WAL seal(s) older than 0 ms and deleted none (dry run)"));
+    await until(() => found().length > 0, "the dry run to be logged");
+    await Bun.sleep(200); // several more passes
+    expect(found()).toHaveLength(1);
+    expect(await dry.objects.get(SEAL)).not.toBeNull();
+
+    const real = await replica(["--gc-interval-ms", "40", "--gc-wal-seals", "delete", "--gc-wal-seals-min-age-ms", "0"]);
+    expect(real.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 40, dryRun: false });
+    await until(() => real.lines.some((l) => l.includes("gc deleted 1 old WAL seal(s)")), "the seal to be deleted");
+    expect(await real.objects.get(SEAL)).toBeNull();
   }, 20_000);
 });
 

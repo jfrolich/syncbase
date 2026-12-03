@@ -53,6 +53,10 @@ import {
   type FollowerFileSystem,
   FollowerReplica,
   FollowerWalStore,
+  type GcPolicyOverrides,
+  type GcReport,
+  type GcResource,
+  type GcSweepOptions,
   type HibernatableWebSocket,
   HttpFanoutBus,
   HttpFollowerTransport,
@@ -75,14 +79,17 @@ import {
   WorkspaceSequencer,
   createSyncbaseWorker,
   createWasmSegmentCodec,
+  emptyGcReport,
   forwardHttpRequest,
+  gcSchedule,
   nodeLeaseKey,
   objectStoreAsR2Bucket,
   ownershipKey,
   rendezvousPickOwner,
-  sweepDeadNodeBundles,
-  sweepEpochWalOrphans,
-  sweepExpiredNodeLeases,
+  resolveGcPolicies,
+  sweepNodesGc,
+  sweepWorkspaceGc,
+  sweepsWorkspaces,
   walJsonParse,
   walJsonStringify,
   workspaceStoragePrefix,
@@ -299,18 +306,37 @@ export interface ClusterServerOptions {
   remoteCacheTtlMs?: number;
   /** How often the list of live replicas is reloaded from the node leases (default 1,000 ms). */
   peerRefreshMs?: number;
-  /** How often `runGc` runs on its own (default 60,000 ms; 0: never). */
+  /**
+   * How often `runGc` runs on its own (default 60,000 ms; 0: never).
+   * `gc.<resource>.intervalMs` sets it for one resource.
+   */
   gcIntervalMs?: number;
   /**
    * Minimum age of an object before `runGc` deletes it (default 10 minutes, like
    * `sweepOrphans`): longer than any flush, compaction or takeover consolidation
    * may take between uploading an object and naming it in the manifest.
+   * `gc.<resource>.minAgeMs` sets it for one resource. Never applies to
+   * `walSeals`, which has its own 7 days.
    */
   gcGraceMs?: number;
+  /**
+   * Garbage collection per resource (`segments`, `manifests`, `index`, `wal`,
+   * `walSeals`, `deadNodeBundles`, `expiredLeases`): `enabled`, `minAgeMs`,
+   * `intervalMs` and `dryRun`, each defaulting to `gcIntervalMs`,
+   * `gcGraceMs` and a real sweep.
+   *
+   * `walSeals` is the exception: by default it only reports the 0-byte WAL
+   * seals older than 7 days (`dryRun: true`). A seal is what fences a replica
+   * that was paused instead of killed, so `gc: { walSeals: { dryRun: false } }`
+   * is for deployments where no process comes back after `minAgeMs`.
+   */
+  gc?: GcPolicyOverrides;
+  /** Called with the result of every pass a timer ran (not with those of `runGc()` calls). */
+  onGc?: (result: ClusterGcResult) => void;
   fetch?: typeof fetch;
 }
 
-/** What one `runGc` pass deleted. */
+/** What one `runGc` pass deleted, and what its dry runs found. */
 export interface ClusterGcResult {
   /**
    * `segments/`, `index/` and `manifests/` objects of workspaces this replica owns that
@@ -325,8 +351,24 @@ export interface ClusterGcResult {
   prunedDeadNodes: string[];
   /** `walMode: "epoch"`: lease records of nodes whose lease expired and was never renewed. */
   expiredLeasesDeleted: string[];
+  /**
+   * The same keys per resource, next to the keys a `dryRun` resource found
+   * and left in the store (`wouldDelete`). WAL seals are only reported here.
+   */
+  resources: GcReport["resources"];
   /** Sweeps that failed; the others still ran. */
   errors: Array<{ scope: string; message: string }>;
+}
+
+export interface ClusterGcRunOptions {
+  /** `minAgeMs` of every resource but `walSeals` for this pass (default: the server's policies). */
+  graceMs?: number;
+  /** `true`: delete nothing in this pass. `false`: a real sweep of every resource but `walSeals`. */
+  dryRun?: boolean;
+  /** Sweep only these resources (default: every enabled one). */
+  resources?: readonly GcResource[];
+  /** Per-resource overrides for this pass; they win over `graceMs` and `dryRun`. */
+  gc?: GcPolicyOverrides;
 }
 
 export interface ClusterWsData {
@@ -431,8 +473,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       : (options.blockCache ?? undefined);
   const autoCompaction = options.autoCompaction ?? true;
   const peerRefreshMs = Math.max(20, options.peerRefreshMs ?? 1_000);
-  const gcIntervalMs = Math.max(0, options.gcIntervalMs ?? 60_000);
-  const gcGraceMs = Math.max(0, options.gcGraceMs ?? 10 * 60_000);
+  const gcPolicies = resolveGcPolicies(options.gc, { intervalMs: options.gcIntervalMs, minAgeMs: options.gcGraceMs });
   const speculativeRelay = options.speculativeRelay === true;
   const idleEvictMs = options.idleEvictMs ?? 60_000;
   const shardRefreshMs = Math.max(20, options.shardRefreshMs ?? 1_000);
@@ -1237,30 +1278,31 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   /**
    * Delete what nothing will read again: expired checkpoints and the
    * unreferenced segments, index files and levels manifests of the workspaces
-   * this replica owns, their old epoch WAL files
-   * (`walMode: "epoch"`), the bundle logs of dead and gracefully stopped nodes
-   * (`walMode: "follower"`), and the expired leases of dead nodes. Calls are serialized. The timer runs it every `gcIntervalMs`.
+   * this replica owns, their old epoch WAL files (`walMode: "epoch"`), the
+   * bundle logs of dead and gracefully stopped nodes (`walMode: "follower"`),
+   * and the expired leases of dead nodes. Old WAL seals are reported, and
+   * deleted only when `gc.walSeals` says so.
+   * Calls are serialized. A timer runs each resource every `intervalMs` of its policy.
    */
-  function runGc(opts: { graceMs?: number } = {}): Promise<ClusterGcResult> {
-    const run = gcRunning.then(() => gcOnce(opts.graceMs ?? gcGraceMs));
+  function runGc(opts: ClusterGcRunOptions = {}): Promise<ClusterGcResult> {
+    const run = gcRunning.then(() =>
+      gcOnce({
+        policies: resolveGcPolicies(opts.gc, { minAgeMs: opts.graceMs, dryRun: opts.dryRun }, gcPolicies),
+        walMode,
+        ...(opts.resources ? { resources: opts.resources } : {}),
+      }),
+    );
     gcRunning = run.catch(() => {});
     return run;
   }
 
-  async function gcOnce(graceMs: number): Promise<ClusterGcResult> {
-    const result: ClusterGcResult = {
-      segmentsDeleted: [],
-      walOrphansDeleted: [],
-      deadNodeBundlesDeleted: [],
-      prunedDeadNodes: [],
-      expiredLeasesDeleted: [],
-      errors: [],
-    };
+  async function gcOnce(sweep: GcSweepOptions): Promise<ClusterGcResult> {
+    const report = emptyGcReport();
     const failed = (scope: string, err: unknown) => {
-      result.errors.push({ scope, message: err instanceof Error ? err.message : String(err) });
+      report.errors.push({ scope, message: err instanceof Error ? err.message : String(err) });
     };
 
-    for (const local of Array.from(workspaces.values())) {
+    for (const local of sweepsWorkspaces(sweep) ? Array.from(workspaces.values()) : []) {
       const owned = local.owned;
       if (state !== "running" || leaseLost) break;
       if (!owned || local.releasing || owned.sequencer.walBroken) continue;
@@ -1268,74 +1310,84 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         // A flush or compaction in flight has uploaded objects its manifest swap does not name yet.
         await owned.sequencer.waitForBackgroundWork();
         if (local.owned !== owned || local.releasing) continue;
-        // Guarded by the owner epoch; debris of this owner's own compactor goes too.
-        const swept = await owned.sequencer.sweepOrphans({ graceMs });
-        result.segmentsDeleted.push(...swept.deleted);
-        // Recovery reads epochs from the manifest epoch on. Before the first manifest there is nothing below it.
-        const manifestEpoch = owned.sequencer.manifestV2?.epoch ?? 0;
-        if (walMode === "epoch" && manifestEpoch > 0 && local.owned === owned) {
-          const wal = await sweepEpochWalOrphans(store, local.workspaceKey, manifestEpoch, graceMs);
-          result.walOrphansDeleted.push(...wal.deleted);
-        }
+        await sweepWorkspaceGc(
+          store,
+          local.workspaceKey,
+          {
+            ...sweep,
+            // Guarded by the owner epoch and queued behind this owner's own compactor, whose debris goes too
+            // (an external compactor's step in flight is left alone). The sequencer reads the manifest again
+            // when a checkpoint left it.
+            sweepOrphans: (orphans) => owned.sequencer.sweepOrphans(orphans),
+            // Recovery reads epochs from the manifest epoch on. Before the first manifest there is nothing below it.
+            manifestEpoch: owned.sequencer.manifestV2?.epoch ?? 0,
+          },
+          report,
+        );
       } catch (err) {
         failed(local.workspaceKey, err);
       }
     }
 
-    if (walMode === "follower" && state === "running" && !leaseLost) {
+    if (state === "running" && !leaseLost) {
       try {
         const now = Date.now();
-        const swept = await sweepDeadNodeBundles(store, {
-          graceMs,
-          // A node paused for longer than any grace must stay fenced when it wakes.
-          keepSeals: true,
-          isNodeDead: async (id) => {
-            if (id === nodeId) return false;
-            const obj = await store.get(nodeLeaseKey(id));
-            if (!obj || obj === "not-modified") return true;
-            let lease: NodeLeaseRecord;
-            try {
-              lease = JSON.parse(await obj.text()) as NodeLeaseRecord;
-            } catch {
-              return true;
-            }
-            // A node that still renews its lease is never touched, whatever a health check said.
-            if (lease.expiresAt > now) return false;
-            // Expired: dead once the grace has passed too, or at once when the node is proven dead.
-            return deadNodes.has(id) || (await isNodeAlive(id, lease.ownerUrl)) === false || now - lease.expiresAt >= graceMs;
+        const graceMs = sweep.policies.deadNodeBundles.minAgeMs;
+        await sweepNodesGc(
+          store,
+          {
+            ...sweep,
+            nowMs: now,
+            isBundleNodeDead: async (id) => {
+              if (id === nodeId) return false;
+              const obj = await store.get(nodeLeaseKey(id));
+              if (!obj || obj === "not-modified") return true;
+              let lease: NodeLeaseRecord;
+              try {
+                lease = JSON.parse(await obj.text()) as NodeLeaseRecord;
+              } catch {
+                return true;
+              }
+              // A node that still renews its lease is never touched, whatever a health check said.
+              if (lease.expiresAt > now) return false;
+              // Expired: dead once the grace has passed too, or at once when the node is proven dead.
+              return deadNodes.has(id) || (await isNodeAlive(id, lease.ownerUrl)) === false || now - lease.expiresAt >= graceMs;
+            },
+            // The other WAL modes keep nothing under `nodes/` but the leases, so an expired one can go on its own.
+            isLeaseNodeDead: async (id, ownerUrl) =>
+              id !== nodeId && (deadNodes.has(id) || (await isNodeAlive(id, ownerUrl)) === false),
           },
-        });
-        result.deadNodeBundlesDeleted.push(...swept.deleted);
-        result.prunedDeadNodes.push(...swept.prunedNodes);
+          report,
+        );
       } catch (err) {
         failed("nodes/", err);
       }
     }
 
-    // The other WAL modes keep nothing under `nodes/` but the leases, so an expired one can go on its own.
-    if (walMode === "epoch" && state === "running" && !leaseLost) {
-      try {
-        const swept = await sweepExpiredNodeLeases(store, {
-          graceMs,
-          isNodeDead: async (id, ownerUrl) =>
-            id !== nodeId && (deadNodes.has(id) || (await isNodeAlive(id, ownerUrl)) === false),
-        });
-        result.expiredLeasesDeleted.push(...swept.deleted);
-      } catch (err) {
-        failed("nodes/", err);
-      }
-    }
-    return result;
+    const { resources } = report;
+    return {
+      segmentsDeleted: [...resources.segments.deleted, ...resources.index.deleted, ...resources.manifests.deleted],
+      walOrphansDeleted: resources.wal.deleted,
+      deadNodeBundlesDeleted: resources.deadNodeBundles.deleted,
+      prunedDeadNodes: report.prunedDeadNodes,
+      expiredLeasesDeleted: resources.expiredLeases.deleted,
+      resources,
+      errors: report.errors,
+    };
   }
 
-  const gcTimer =
-    gcIntervalMs > 0
-      ? setInterval(() => {
-          // `runGc` reports failures in its result; anything else a store hiccup throws ends here too.
-          if (state === "running" && !leaseLost) void runGc().catch(() => {});
-        }, gcIntervalMs)
-      : null;
-  gcTimer?.unref?.();
+  // Resources with the same `intervalMs` share a timer, and so one listing of each prefix.
+  const gcTimers = gcSchedule(gcPolicies).map(({ intervalMs, resources }) => {
+    const timer = setInterval(() => {
+      if (state !== "running" || leaseLost) return;
+      // `runGc` reports failures in its result; anything else a store hiccup throws ends here too.
+      void runGc({ resources })
+        .then((result) => options.onGc?.(result))
+        .catch(() => {});
+    }, intervalMs);
+    timer.unref?.();
+    return timer;
+  });
 
   // ---------------------------------------------------------------------------
   // Requests
@@ -1579,7 +1631,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     clearInterval(shardTimer);
     clearInterval(peerTimer);
     if (evictTimer) clearInterval(evictTimer);
-    if (gcTimer) clearInterval(gcTimer);
+    for (const timer of gcTimers) clearInterval(timer);
     if (!opts.release) {
       state = "stopped";
       for (const handle of bundleTimers) clearTimeout(handle);
@@ -1640,8 +1692,13 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     refreshPeers,
     /** Release idle workspaces now (the timer does this every `idleEvictMs / 2`). `idleMs` overrides the threshold. */
     evictIdle,
-    /** Garbage-collect now (the timer does this every `gcIntervalMs`). `graceMs` overrides `gcGraceMs`. */
+    /**
+     * Garbage-collect now (timers do this per resource). `graceMs` overrides `gcGraceMs`,
+     * `dryRun: true` only reports, `resources` and `gc` narrow and tune the pass.
+     */
     runGc,
+    /** The garbage collection policy of every resource, as resolved from `gc`, `gcIntervalMs` and `gcGraceMs`. */
+    gcPolicies,
     /** The segment block cache of this replica (`undefined` when turned off). */
     blockCache,
     /** Tell this replica a node is dead, e.g. from an orchestrator's health check. */

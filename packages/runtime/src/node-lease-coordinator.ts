@@ -497,11 +497,15 @@ export interface ExpiredNodeLeaseSweepOptions {
    * about a node whose lease is still valid.
    */
   isNodeDead?: (nodeId: string, ownerUrl: string) => boolean | Promise<boolean>;
+  /** Report the lease keys in `wouldDelete` and delete none. */
+  dryRun?: boolean;
 }
 
 export interface ExpiredNodeLeaseSweepResult {
   /** Lease keys deleted. */
   deleted: string[];
+  /** Lease keys a dry run found, left in the store. */
+  wouldDelete: string[];
   /** Nodes whose lease has not expired. */
   skippedLive: number;
   /** Nodes whose lease expired less than `graceMs` ago. */
@@ -526,7 +530,8 @@ export async function sweepExpiredNodeLeases(
 ): Promise<ExpiredNodeLeaseSweepResult> {
   const graceMs = Math.max(0, options.graceMs ?? 60 * 60 * 1000);
   const now = (options.now ?? Date.now)();
-  const result: ExpiredNodeLeaseSweepResult = { deleted: [], skippedLive: 0, skippedYoung: 0 };
+  const result: ExpiredNodeLeaseSweepResult = { deleted: [], wouldDelete: [], skippedLive: 0, skippedYoung: 0 };
+  const expired: string[] = [];
   let startAfter: string | undefined;
   for (;;) {
     const page = await store.list({ prefix: "nodes/", ...(startAfter !== undefined ? { startAfter } : {}) });
@@ -550,12 +555,17 @@ export async function sweepExpiredNodeLeases(
           continue;
         }
       }
-      result.deleted.push(key);
+      expired.push(key);
     }
     if (!page.truncated || page.objects.length === 0) break;
     startAfter = page.nextCursor ?? page.objects[page.objects.length - 1]!.key;
   }
-  for (let i = 0; i < result.deleted.length; i += 500) await store.delete(result.deleted.slice(i, i + 500));
+  if (options.dryRun) {
+    result.wouldDelete = expired;
+    return result;
+  }
+  for (let i = 0; i < expired.length; i += 500) await store.delete(expired.slice(i, i + 500));
+  result.deleted = expired;
   return result;
 }
 

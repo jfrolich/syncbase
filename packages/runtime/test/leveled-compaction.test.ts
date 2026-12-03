@@ -19,6 +19,7 @@ import {
   MemoryObjectStore,
   MemorySegmentBlockCache,
   ObjectManifestStore,
+  type ObjectStoreLike,
   type R2BucketLike,
   type RangeReadableSegmentCodec,
   type SegmentMeta,
@@ -40,6 +41,7 @@ import {
   createWasmSegmentCodec,
   encodeDedupRow,
   listPacksAfter,
+  orphanKindOf,
   parseManifestV2,
   recordSeqCheckpoint,
   resolveAllSegments,
@@ -571,6 +573,77 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect((await bootstrapTitles(store)).length).toBe(4);
     // Without a manifest nothing is known to be an orphan.
     expect((await sweepOrphans(store, "workspaces/other", { graceMs: 0 })).deleted).toEqual([]);
+  });
+
+  test("the orphan sweeper: a dry run reports and deletes nothing, and each kind goes by its own grace or not at all", async () => {
+    const store = new MemoryObjectStore();
+    const seq = v2Sequencer(store, bunSqlite());
+    for (let round = 0; round < 3; round++) {
+      await seq.commitBatch(entry(uniqueTag("k"), [put(`i-${round}`, { title: `t${round}`, votes: 1 }, ["team:a"])]));
+      await seq.flushL0ToR2();
+    }
+    await seq.compactLeveled({ force: true });
+    const referenced = store.keys().sort();
+    expect(referenced.some((k) => k.startsWith(`${PREFIX}/manifests/`))).toBe(true);
+
+    const orphanSeg = `${PREFIX}/segments/seg-l1-crashed-0000.sbseg`;
+    const orphanLevels = `${PREFIX}/manifests/0crashed00-abcdef.json`;
+    const orphanIndexFile = `${PREFIX}/index/idx-t1-crashed-0000.sbidx`;
+    const orphanIndexLevels = `${PREFIX}/manifests/idx-0crashed00-abcdef.json`;
+    const debris = [orphanSeg, orphanLevels, orphanIndexFile, orphanIndexLevels];
+    for (const key of debris) await store.put(key, "debris");
+    expect(debris.map((key) => orphanKindOf(PREFIX, key))).toEqual(["segments", "manifests", "index", "index"]);
+    expect(orphanKindOf(PREFIX, `${PREFIX}/packs/x.sbpack`)).toBeNull();
+    expect(orphanKindOf(PREFIX, `workspaces/other/segments/x.sbseg`)).toBeNull();
+    const all = [...referenced, ...debris].sort();
+
+    // A dry run names all four, by kind, and the store is as it was.
+    const dry = await sweepOrphans(store, PREFIX, { graceMs: 0, dryRun: true });
+    expect(dry.deleted).toEqual([]);
+    expect(dry.wouldDelete.slice().sort()).toEqual(debris.slice().sort());
+    expect(dry.byKind).toEqual({
+      segments: { deleted: [], wouldDelete: [orphanSeg] },
+      manifests: { deleted: [], wouldDelete: [orphanLevels] },
+      index: { deleted: [], wouldDelete: [orphanIndexFile, orphanIndexLevels] },
+    });
+    expect(store.keys().sort()).toEqual(all);
+
+    // One hour later: segments go after a minute, levels manifests need two hours, the index is
+    // only reported and `false` would not even list it.
+    const nowMs = Date.now() + 3_600_000;
+    const mixed = await sweepOrphans(store, PREFIX, {
+      nowMs,
+      graceMs: 60_000,
+      kinds: { manifests: { graceMs: 2 * 3_600_000 }, index: { dryRun: true } },
+    });
+    expect(mixed.byKind).toEqual({
+      segments: { deleted: [orphanSeg], wouldDelete: [] },
+      manifests: { deleted: [], wouldDelete: [] },
+      index: { deleted: [], wouldDelete: [orphanIndexFile, orphanIndexLevels] },
+    });
+    expect(mixed.deleted).toEqual([orphanSeg]);
+    expect(store.keys().sort()).toEqual(all.filter((k) => k !== orphanSeg));
+
+    const listed: string[] = [];
+    const spy: ObjectStoreLike = {
+      get: (key, o) => store.get(key, o),
+      put: (key, body, o) => store.put(key, body, o),
+      delete: (keys) => store.delete(keys),
+      list: (o) => {
+        listed.push(o.prefix);
+        return store.list(o);
+      },
+    };
+    const onlyLevels = await sweepOrphans(spy, PREFIX, { graceMs: 0, kinds: { segments: false, index: false } });
+    expect(onlyLevels.deleted).toEqual([orphanLevels]);
+    expect(listed).toEqual([`${PREFIX}/manifests/`]);
+    // The index levels object lives under `manifests/` and is not a levels manifest: it is still there.
+    expect(store.keys().sort()).toEqual([...referenced, orphanIndexFile, orphanIndexLevels].sort());
+
+    const onlyIndex = await sweepOrphans(store, PREFIX, { graceMs: 0, kinds: { segments: false, manifests: false } });
+    expect(onlyIndex.deleted.slice().sort()).toEqual([orphanIndexFile, orphanIndexLevels].sort());
+    expect(store.keys().sort()).toEqual(referenced);
+    expect((await bootstrapTitles(store)).length).toBe(3);
   });
 
   test("a migration that rekeys every row rewrites the outdated segments in one step", async () => {
@@ -1470,6 +1543,53 @@ describe("compaction checkpoints", () => {
     expect((await sweepOrphans(store, PREFIX, { graceMs: 0, nowMs: t0 + 2 * LIFETIME })).deleted).toEqual([]);
   });
 
+  test("a dry run reports what an expired checkpoint kept and changes nothing; each kind decides for its own objects", async () => {
+    const { store } = await threeSegments();
+    const t0 = Date.now();
+    const step = (await compactLeveledOncePinned({ store, prefix: PREFIX, schema, codec, force: true, options: { nowMs: t0 } }))!;
+    const cp = (await resolved(store)).root.checkpoints![0]!;
+    const cpKey = checkpointObjectKey(PREFIX, cp.id);
+    expect(orphanKindOf(PREFIX, cpKey)).toBe("manifests");
+    const pinnedSegments = step.pinnedKeys.filter((k) => orphanKindOf(PREFIX, k) === "segments").sort();
+    const pinnedOther = step.pinnedKeys.filter((k) => orphanKindOf(PREFIX, k) !== "segments").sort();
+    expect(pinnedSegments).toHaveLength(3);
+    const snapshot = async () => ({ manifest: await (await store.get(`${PREFIX}/manifest.json`))!.text(), keys: dataKeys(store) });
+    const untouched = await snapshot();
+    const expired = { graceMs: 0, nowMs: t0 + LIFETIME };
+
+    // Dry run: the manifest keeps its checkpoint and every object stays.
+    const dry = await sweepOrphans(store, PREFIX, { ...expired, dryRun: true });
+    expect(dry.deleted).toEqual([]);
+    expect(dry.expiredCheckpoints).toEqual([]);
+    expect([...dry.wouldDelete].sort()).toEqual([...step.pinnedKeys, cpKey].sort());
+    expect([...dry.byKind.segments.wouldDelete].sort()).toEqual(pinnedSegments);
+    expect(dry.byKind.manifests.wouldDelete).toContain(cpKey);
+    expect(await snapshot()).toEqual(untouched);
+
+    // `manifests` is what removes checkpoints: off, or the only dry-run kind, and the checkpoint stays.
+    const off = await sweepOrphans(store, PREFIX, { ...expired, kinds: { manifests: false } });
+    expect([off.deleted, off.wouldDelete, off.expiredCheckpoints]).toEqual([[], [], []]);
+    const dryManifests = await sweepOrphans(store, PREFIX, { ...expired, kinds: { manifests: { dryRun: true } } });
+    expect([dryManifests.deleted, dryManifests.expiredCheckpoints]).toEqual([[], []]);
+    expect(dryManifests.wouldDelete).toContain(cpKey);
+    // Segments are swept for real here, so the dry run of `manifests` does not speak for them.
+    expect(dryManifests.byKind.segments).toEqual({ deleted: [], wouldDelete: [] });
+    expect(await snapshot()).toEqual(untouched);
+
+    // The checkpoint goes for real while `segments` only reports: its segments stay, now named by nothing.
+    const mixed = await sweepOrphans(store, PREFIX, { ...expired, kinds: { segments: { dryRun: true } } });
+    expect(mixed.expiredCheckpoints).toEqual([cp.id]);
+    expect([...mixed.deleted].sort()).toEqual([...pinnedOther, cpKey].sort());
+    expect([...mixed.wouldDelete].sort()).toEqual(pinnedSegments);
+    expect((await resolved(store)).root.checkpoints).toBeUndefined();
+    expect(await present(store, pinnedSegments)).toEqual(pinnedSegments);
+
+    // A real sweep of every kind finishes the job.
+    const real = await sweepOrphans(store, PREFIX, expired);
+    expect([...real.deleted].sort()).toEqual(pinnedSegments);
+    expect(dataKeys(store)).toEqual(await namedKeys(store));
+  });
+
   test("steps delete what expired themselves, and the list stays short however often compaction runs", async () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite());
@@ -1664,7 +1784,7 @@ describe("compaction checkpoints", () => {
     expect(dataKeys(store)).toEqual(await namedKeys(store));
     expect(await bootstrapTitles(store)).toEqual(live);
     expect(await readCheckpoint(store, PREFIX, "backup")).toBeNull();
-    expect(await releaseCheckpoint(store, PREFIX, "backup")).toEqual({ removed: [], deleted: [] });
+    expect(await releaseCheckpoint(store, PREFIX, "backup")).toEqual({ removed: [], deleted: [], wouldDelete: [] });
   });
 
   test("a snapshot with a lifetime expires, and an object two checkpoints pin goes with the last of them", async () => {

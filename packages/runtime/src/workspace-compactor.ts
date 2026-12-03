@@ -42,6 +42,8 @@ import {
 import {
   type LeveledCompactionOptions,
   type LeveledCompactionResult,
+  type OrphanSweepOptions,
+  type OrphanSweepResult,
   compactLeveled,
   sweepOrphans,
 } from "./leveled-compaction.ts";
@@ -179,12 +181,11 @@ export class WorkspaceCompactor {
    * what they kept, and also what its own crashed or failed steps left
    * behind, since none of its steps is in flight while the sweep runs.
    * Without a claim it sweeps like anyone else; once another compactor
-   * claimed the workspace it removes no checkpoint. `ownerEpoch`: see
-   * `sweepOrphans` (for a compactor that runs inside an owner).
+   * claimed the workspace it removes no checkpoint. `ownerEpoch`, `kinds`
+   * and `dryRun`: see `sweepOrphans` (`ownerEpoch` is for a compactor that
+   * runs inside an owner).
    */
-  sweepOrphans(
-    options?: { graceMs?: number; nowMs?: number; ownerEpoch?: number },
-  ): Promise<{ deleted: string[]; kept: number; expiredCheckpoints: string[] }> {
+  sweepOrphans(options?: Omit<OrphanSweepOptions, "compactorEpoch" | "levelsCache">): Promise<OrphanSweepResult> {
     return this.serialized(() =>
       sweepOrphans(this._options.store, this._options.prefix, {
         ...options,

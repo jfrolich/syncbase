@@ -1106,6 +1106,64 @@ async function listAll(
   return out;
 }
 
+/** The kinds of object `sweepOrphans` judges. */
+export const ORPHAN_KINDS = ["segments", "manifests", "index"] as const;
+/**
+ * - `segments`: `segments/*.sbseg`.
+ * - `manifests`: the levels manifests `manifests/<id>.json` and the checkpoint objects `manifests/ckpt-<id>.json`.
+ * - `index`: the search index, `index/*.sbidx` and its levels objects `manifests/idx-<id>.json`.
+ */
+export type OrphanKind = (typeof ORPHAN_KINDS)[number];
+
+export interface OrphanSweepKindOptions {
+  /** Minimum age of an orphan of this kind (default: the sweep's `graceMs`). */
+  graceMs?: number;
+  /** Report orphans of this kind in `wouldDelete` and delete none (default: the sweep's `dryRun`). */
+  dryRun?: boolean;
+}
+
+export interface OrphanSweepOptions {
+  /** Minimum age of an orphan before it is deleted (default 10 minutes). */
+  graceMs?: number;
+  nowMs?: number;
+  levelsCache?: LevelsManifestCache;
+  /** Epoch of the owner running the sweep: nothing is deleted once the manifest names a later one. */
+  ownerEpoch?: number;
+  /** The compactor epoch the caller holds: only then are unreferenced outputs of the manifest's compactor epoch deleted. */
+  compactorEpoch?: number;
+  /** Report in `wouldDelete` and change nothing: no object is deleted and no checkpoint leaves the manifest. */
+  dryRun?: boolean;
+  /**
+   * Per kind: `false` leaves the kind alone (it is not even listed), an
+   * object overrides `graceMs` and `dryRun` for it. Kinds left out are swept
+   * with the sweep's own options.
+   */
+  kinds?: Partial<Record<OrphanKind, OrphanSweepKindOptions | boolean>>;
+}
+
+export interface OrphanSweepResult {
+  /** Keys deleted: what the removed checkpoints kept, and the unreferenced objects. */
+  deleted: string[];
+  /** Keys a dry run found and left in the store. */
+  wouldDelete: string[];
+  /** Objects of the swept kinds that are referenced, pinned, too young, or 0-byte. */
+  kept: number;
+  /** Ids of the checkpoints this sweep removed from `manifest.json` (none in a dry run of `manifests`). */
+  expiredCheckpoints: string[];
+  byKind: Record<OrphanKind, { deleted: string[]; wouldDelete: string[] }>;
+}
+
+/** The kind of an object key under `segments/`, `index/` or `manifests/` of `prefix`; `null` for any other key. */
+export function orphanKindOf(prefix: string, key: string): OrphanKind | null {
+  if (key.startsWith(`${prefix}/segments/`)) return "segments";
+  if (key.startsWith(`${prefix}/index/`)) return "index";
+  const manifests = `${prefix}/manifests/`;
+  if (!key.startsWith(manifests)) return null;
+  // `writeIndexLevels` names its objects `idx-<id>.json`. Levels manifests (`<id>.json`) and
+  // checkpoint objects (`ckpt-<id>.json`) are `manifests`.
+  return key.startsWith("idx-", manifests.length) ? "index" : "manifests";
+}
+
 /**
  * Garbage collection of one workspace prefix. First the checkpoints that
  * expired leave `manifest.json` (one CAS swap, `reclaimExpiredCheckpoints`)
@@ -1135,20 +1193,34 @@ async function listAll(
  * compactor epoch can never be referenced again and go after the grace
  * period, whoever sweeps. A caller whose `compactorEpoch` the manifest no
  * longer names (a fenced compactor) removes no checkpoint either.
+ *
+ * `kinds` sweeps segments, levels manifests and the search index each with
+ * its own `graceMs` and `dryRun`, or not at all. Checkpoints belong to
+ * `manifests`: they leave the manifest only in a sweep that deletes that
+ * kind. Of what they kept, such a sweep deletes the kinds it deletes; the
+ * rest is unreferenced from then on and judged like any orphan of its kind.
+ *
+ * A dry run changes nothing: it swaps no manifest and deletes no object. It
+ * reports the unreferenced objects in `wouldDelete`, and a dry run of
+ * `manifests` also the expired checkpoints' objects and what they kept of
+ * the kinds that are a dry run too.
  */
 export async function sweepOrphans(
   store: ObjectStoreLike,
   prefix: string,
-  options: {
-    graceMs?: number;
-    nowMs?: number;
-    levelsCache?: LevelsManifestCache;
-    ownerEpoch?: number;
-    compactorEpoch?: number;
-  } = {},
-): Promise<{ deleted: string[]; kept: number; expiredCheckpoints: string[] }> {
-  const graceMs = options.graceMs ?? 10 * 60 * 1000;
+  options: OrphanSweepOptions = {},
+): Promise<OrphanSweepResult> {
   const now = options.nowMs ?? Date.now();
+  const policy = new Map<OrphanKind, { graceMs: number; dryRun: boolean }>();
+  for (const kind of ORPHAN_KINDS) {
+    const k = options.kinds?.[kind] ?? true;
+    if (k === false) continue;
+    const own = k === true ? {} : k;
+    policy.set(kind, {
+      graceMs: own.graceMs ?? options.graceMs ?? 10 * 60 * 1000,
+      dryRun: own.dryRun ?? options.dryRun === true,
+    });
+  }
   const cacheOpt = options.levelsCache ? { cache: options.levelsCache } : {};
   const fenced = (manifest: ManifestV2) => options.ownerEpoch !== undefined && manifest.epoch > options.ownerEpoch;
   // Who may remove checkpoints: not a fenced owner, and not a compactor the manifest no longer names.
@@ -1156,35 +1228,65 @@ export async function sweepOrphans(
     ...(options.ownerEpoch !== undefined ? { ownerEpoch: options.ownerEpoch } : {}),
     ...(options.compactorEpoch !== undefined ? { compactorEpoch: options.compactorEpoch } : {}),
   };
+  const result: OrphanSweepResult = {
+    deleted: [],
+    wouldDelete: [],
+    kept: 0,
+    expiredCheckpoints: [],
+    byKind: {
+      segments: { deleted: [], wouldDelete: [] },
+      manifests: { deleted: [], wouldDelete: [] },
+      index: { deleted: [], wouldDelete: [] },
+    },
+  };
+  const record = (key: string, kind: OrphanKind, outcome: "deleted" | "wouldDelete") => {
+    result[outcome].push(key);
+    result.byKind[kind][outcome].push(key);
+  };
 
-  const deleted: string[] = [];
-  const expiredCheckpoints: string[] = [];
-  const first = await store.get(manifestObjectKey(prefix));
-  if (first && first !== "not-modified") {
+  const checkpoints = policy.get("manifests");
+  const first = checkpoints ? await store.get(manifestObjectKey(prefix)) : null;
+  if (checkpoints && first && first !== "not-modified") {
     const manifest = parseManifestV2(await first.text());
     if (hasExpiredCheckpoints(manifest, now)) {
-      const reclaimed = await reclaimExpiredCheckpoints(store, prefix, { nowMs: now, ...guards, ...cacheOpt });
-      expiredCheckpoints.push(...reclaimed.removed.map((cp) => cp.id));
-      deleted.push(...reclaimed.deleted);
+      const { dryRun } = checkpoints;
+      const kindOf = (key: string) => orphanKindOf(prefix, key);
+      const reclaimed = await reclaimExpiredCheckpoints(store, prefix, {
+        nowMs: now,
+        ...guards,
+        ...cacheOpt,
+        dryRun,
+        // Only kinds swept the way `manifests` is: what another kind would lose stays for a sweep of that kind.
+        deletable: (key) => policy.get(kindOf(key) ?? "manifests")?.dryRun === dryRun,
+      });
+      if (!dryRun) result.expiredCheckpoints.push(...reclaimed.removed.map((cp) => cp.id));
+      for (const key of reclaimed.deleted) record(key, kindOf(key) ?? "manifests", "deleted");
+      for (const key of reclaimed.wouldDelete) record(key, kindOf(key) ?? "manifests", "wouldDelete");
     }
   }
 
   // List first: everything listed existed before the manifest read below.
-  const listed = [
-    ...(await listAll(store, `${prefix}/segments/`)),
-    ...(await listAll(store, `${prefix}/index/`)),
-    ...(await listAll(store, `${prefix}/manifests/`)),
-  ];
-  if (listed.length === 0) return { deleted, kept: 0, expiredCheckpoints };
+  const listed: Array<{ key: string; size: number; lastModifiedMs?: number; kind: OrphanKind }> = [];
+  const listKinds = async (dir: string) => {
+    for (const obj of await listAll(store, `${prefix}/${dir}/`)) {
+      const kind = orphanKindOf(prefix, obj.key);
+      if (kind && policy.has(kind)) listed.push({ ...obj, kind });
+    }
+  };
+  if (policy.has("segments")) await listKinds("segments");
+  if (policy.has("index")) await listKinds("index");
+  if (policy.has("manifests") || policy.has("index")) await listKinds("manifests");
+  result.kept = listed.length;
+  if (listed.length === 0) return result;
 
   let referenced: Set<string> | null = null;
   let manifestCompactorEpoch = 0;
   for (let attempt = 0; attempt < 2 && !referenced; attempt++) {
     const obj = await store.get(manifestObjectKey(prefix));
     // Without a manifest nothing is known to be unreferenced.
-    if (!obj || obj === "not-modified") return { deleted, kept: listed.length, expiredCheckpoints };
+    if (!obj || obj === "not-modified") return result;
     const manifest = parseManifestV2(await obj.text());
-    if (fenced(manifest)) return { deleted, kept: listed.length, expiredCheckpoints };
+    if (fenced(manifest)) return result;
     manifestCompactorEpoch = manifest.compactorEpoch;
     try {
       referenced = new Set([
@@ -1203,11 +1305,12 @@ export async function sweepOrphans(
       }
     }
   }
-  if (!referenced) return { deleted, kept: listed.length, expiredCheckpoints };
+  if (!referenced) return result;
 
   const orphans: string[] = [];
   for (const obj of listed) {
     if (obj.size === 0 || referenced.has(obj.key)) continue;
+    const { graceMs, dryRun } = policy.get(obj.kind)!;
     if (graceMs > 0 && (obj.lastModifiedMs === undefined || now - obj.lastModifiedMs < graceMs)) continue;
     // Possibly an output of a step the manifest's compactor has in flight.
     const writtenUnder = compactorEpochOfKey(obj.key);
@@ -1218,8 +1321,11 @@ export async function sweepOrphans(
     ) {
       continue;
     }
-    orphans.push(obj.key);
+    if (!dryRun) orphans.push(obj.key);
+    record(obj.key, obj.kind, dryRun ? "wouldDelete" : "deleted");
   }
   if (orphans.length > 0) await store.delete(orphans);
-  return { deleted: [...deleted, ...orphans], kept: listed.length - orphans.length, expiredCheckpoints };
+  const found = new Set([...result.deleted, ...result.wouldDelete]);
+  result.kept = listed.filter((obj) => !found.has(obj.key)).length;
+  return result;
 }

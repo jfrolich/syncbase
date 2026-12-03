@@ -25,6 +25,7 @@ import {
   type OwnershipRecord,
   type SyncbaseMetricEvent,
   WorkspaceCompactor,
+  emptyGcReport,
   epochWalDir,
   epochWalKey,
   manifestObjectKeys,
@@ -35,6 +36,7 @@ import {
   workspaceStoragePrefix,
 } from "@syncbase/runtime";
 import {
+  type ClusterGcResult,
   type ClusterServerOptions,
   type ClusterSyncbaseServer,
   type ClusterWalMode,
@@ -782,8 +784,9 @@ for (const walMode of ["follower", "epoch"] as const) {
       // Debris: what a compaction leaves when it crashes before its manifest swap.
       const orphanSegment = `${key}/segments/seg-crashed-compaction.sbseg`;
       const orphanManifest = `${key}/manifests/crashed.json`;
-      await c.store.put(orphanSegment, "garbage");
-      await c.store.put(orphanManifest, "{}");
+      const orphanIndexFile = `${key}/index/idx-t1-crashed-0000.sbidx`;
+      const orphanIndexLevels = `${key}/manifests/idx-crashed.json`;
+      for (const debris of [orphanSegment, orphanManifest, orphanIndexFile, orphanIndexLevels]) await c.store.put(debris, "garbage");
       let pipelinedOrphan: string | null = null;
       if (walMode === "epoch") {
         // And a batch the dead owner had in flight past the slot its epoch was sealed at.
@@ -810,6 +813,27 @@ for (const walMode of ["follower", "epoch"] as const) {
       const leasesBefore = (await c.keys("nodes/")).map((o) => o.key).filter((k) => /^nodes\/[^/]+\.json$/.test(k));
       expect(leasesBefore).toHaveLength(walMode === "epoch" ? 2 : 3);
 
+      // A dry run names what a real pass would delete and leaves the bucket as it is.
+      const allKeys = async () => (await c.keys("")).map((o) => o.key).filter((k) => !k.startsWith(nodeBundleKeyPrefix(next.nodeId)));
+      const bucketBefore = await allKeys();
+      const dry = await next.runGc({ graceMs: 0, dryRun: true });
+      expect(dry.errors).toEqual([]);
+      expect([dry.segmentsDeleted, dry.walOrphansDeleted, dry.deadNodeBundlesDeleted, dry.prunedDeadNodes, dry.expiredLeasesDeleted]).toEqual([[], [], [], [], []]);
+      expect(dry.resources.segments.wouldDelete).toEqual([orphanSegment]);
+      expect(dry.resources.manifests.wouldDelete).toEqual([orphanManifest]);
+      expect(dry.resources.index.wouldDelete.sort()).toEqual([orphanIndexFile, orphanIndexLevels].sort());
+      if (walMode === "epoch") expect(dry.resources.wal.wouldDelete).toContain(pipelinedOrphan!);
+      else expect(dry.resources.deadNodeBundles.wouldDelete).toContain(nodeLeaseKey(dead.nodeId));
+      expect(await allKeys()).toEqual(bucketBefore);
+      // One resource at a time, each by its own policy: the index is off, levels manifests need an hour.
+      const picky = await next.runGc({
+        graceMs: 0,
+        resources: ["manifests", "index"],
+        gc: { index: { enabled: false }, manifests: { minAgeMs: 3_600_000 } },
+      });
+      expect(picky.resources).toEqual(emptyGcReport().resources);
+      expect(await allKeys()).toEqual(bucketBefore);
+
       // Two calls at once run one after the other: the second finds nothing left.
       const [swept, again] = await Promise.all([next.runGc({ graceMs: 0 }), next.runGc({ graceMs: 0 })]);
       expect(swept.errors).toEqual([]);
@@ -821,8 +845,15 @@ for (const walMode of ["follower", "epoch"] as const) {
         deadNodeBundlesDeleted: [],
         prunedDeadNodes: [],
         expiredLeasesDeleted: [],
+        // Nothing left to report either: the seals are too young to be named by the dry run they get.
+        resources: emptyGcReport().resources,
         errors: [],
       });
+      // The same keys per resource: debris of the search index is its own resource, like levels manifests.
+      expect(swept.resources.segments.deleted).toEqual([orphanSegment]);
+      expect(swept.resources.manifests.deleted).toEqual([orphanManifest]);
+      expect(swept.resources.index.deleted.sort()).toEqual([orphanIndexFile, orphanIndexLevels].sort());
+      expect(await c.store.get(orphanIndexLevels)).toBeNull();
       expect(await c.store.get(orphanSegment)).toBeNull();
 
       if (walMode === "follower") {
@@ -853,6 +884,25 @@ for (const walMode of ["follower", "epoch"] as const) {
       // A replica that owns nothing sweeps without harm.
       const bystander = c.live().find((r) => r !== next)!;
       expect((await bystander.runGc({ graceMs: 0 })).errors).toEqual([]);
+
+      // The seals left behind are a dry run of their own: named once they are old enough, never deleted...
+      const sealsOf = async () =>
+        (walMode === "epoch" ? await c.keys(epochWalDir(key, 1)) : await c.keys(`nodes/${dead.nodeId}/`)).map((o) => o.key);
+      const seals = await sealsOf();
+      expect(seals.length).toBeGreaterThan(0);
+      expect(next.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 7 * 24 * 3_600_000, intervalMs: 0, dryRun: true });
+      const named = await next.runGc({ gc: { walSeals: { minAgeMs: 0 } } });
+      expect(named.errors).toEqual([]);
+      expect(named.resources.walSeals).toEqual({ deleted: [], wouldDelete: seals });
+      // ...not by a real pass of everything else either.
+      expect((await next.runGc({ graceMs: 0, dryRun: false })).resources.walSeals).toEqual({ deleted: [], wouldDelete: [] });
+      expect(await sealsOf()).toEqual(seals);
+      // Only the policy of the seals themselves deletes them. Seals an epoch still read needs are not touched.
+      const unsealed = await next.runGc({ gc: { walSeals: { minAgeMs: 0, dryRun: false } } });
+      expect(unsealed.errors).toEqual([]);
+      expect(unsealed.resources.walSeals).toEqual({ deleted: seals, wouldDelete: [] });
+      expect(await sealsOf()).toEqual([]);
+      expect(walMode === "epoch" ? await c.keys(epochWalDir(key, 2)) : await c.keys(nodeBundleKeyPrefix(next.nodeId))).toEqual(liveWalBefore);
 
       // Everything is still there for an owner that starts from the bucket: the
       // new owner crashes too, and the last replica recovers its WAL and reads
@@ -1041,6 +1091,15 @@ for (const walMode of ["follower", "epoch"] as const) {
 
       // Expired: the collector removes the checkpoints from the manifest and deletes what they kept.
       await until(() => Date.now() > Math.max(...pinned.map((cp) => cp.expiresAtMs!)), "the checkpoints to expire", 10_000);
+      // A dry run reports them and leaves the manifest and every object alone.
+      const dry = await owner.runGc({ graceMs: 0, dryRun: true });
+      expect(dry.errors).toEqual([]);
+      expect(dry.segmentsDeleted).toEqual([]);
+      const wouldGo = [...dry.resources.segments.wouldDelete, ...dry.resources.manifests.wouldDelete, ...dry.resources.index.wouldDelete];
+      for (const k of before) expect(wouldGo).toContain(k);
+      expect((await c.manifest(ws)).checkpoints).toEqual(pinned);
+      expect((await objects()).filter((k) => before.includes(k))).toEqual(before);
+
       const swept = await owner.runGc({ graceMs: 0 });
       expect(swept.errors).toEqual([]);
       for (const k of before) expect(swept.segmentsDeleted).toContain(k);
@@ -1192,6 +1251,98 @@ describe("3-replica cluster follow-up edges", () => {
     } finally {
       for (const s of clients) s.disconnect();
       await Promise.allSettled(replicas.map((r) => r.stop({ release: false })));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe("garbage collection policies", () => {
+  test("gcIntervalMs and gcGraceMs stay the defaults of every resource, gc overrides them one by one, and each interval has its timer", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-cluster-gc-"));
+    const store = new FileSystemObjectStore(path.join(dir, "bucket"));
+    const servers: ClusterSyncbaseServer[] = [];
+    const clients: SyncedStore[] = [];
+    const start = async (overrides: Partial<ClusterServerOptions>) => {
+      const server = await createClusterSyncbaseServer({
+        models: [Memo],
+        objectStore: store,
+        dataDir: path.join(dir, `data-${servers.length}`),
+        authenticate,
+        port: 0,
+        idleEvictMs: 0,
+        ...overrides,
+      });
+      servers.push(server);
+      return server;
+    };
+    const week = 7 * 24 * 3_600_000;
+    try {
+      // Nothing given: as before, plus the seals as a dry run.
+      const plain = await start({});
+      for (const resource of ["segments", "manifests", "index", "wal", "deadNodeBundles", "expiredLeases"] as const) {
+        expect(plain.gcPolicies[resource]).toEqual({ enabled: true, minAgeMs: 600_000, intervalMs: 60_000, dryRun: false });
+      }
+      expect(plain.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: week, intervalMs: 60_000, dryRun: true });
+      await plain.stop({ release: true });
+
+      // The two old options still set every resource (but never the age of a seal).
+      const legacy = await start({ gcIntervalMs: 0, gcGraceMs: 1_234 });
+      expect(legacy.gcPolicies.index).toEqual({ enabled: true, minAgeMs: 1_234, intervalMs: 0, dryRun: false });
+      expect(legacy.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: week, intervalMs: 0, dryRun: true });
+      await legacy.stop({ release: true });
+      await expect(start({ gc: { walSeal: { dryRun: false } } as never })).rejects.toThrow('unknown resource "walSeal"');
+
+      // No timer but for segments, every 40 ms and without a grace; the index is never swept.
+      const passes: ClusterGcResult[] = [];
+      const server = await start({
+        gcIntervalMs: 0,
+        gcGraceMs: 0,
+        flushThresholdEvents: 1,
+        gc: { segments: { intervalMs: 40 }, index: { enabled: false }, walSeals: { dryRun: false, minAgeMs: 3_600_000 } },
+        onGc: (result) => passes.push(result),
+      });
+      expect(server.gcPolicies.segments).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 40, dryRun: false });
+      expect(server.gcPolicies.manifests).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 0, dryRun: false });
+      expect(server.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 3_600_000, intervalMs: 0, dryRun: false });
+
+      const writer = new SyncedStore({
+        models: [Memo],
+        transport: new WebSocketSyncTransport({ baseUrl: server.url, token: "gc-policies|alice", userId: "alice" }),
+        userId: "alice",
+        syncGroups: GROUPS,
+      });
+      clients.push(writer);
+      await writer.connect();
+      await write(writer, "m-1", "one");
+      await until(() => settled(writer), "the write to be acknowledged");
+      const prefix = workspaceStoragePrefix("gc-policies");
+      await until(async () => (await store.get(`${prefix}/manifest.json`)) !== null, "the first consolidation");
+      await server.sequencer("gc-policies")!.waitForBackgroundWork();
+
+      const orphanSegment = `${prefix}/segments/seg-crashed.sbseg`;
+      const orphanManifest = `${prefix}/manifests/crashed.json`;
+      const orphanIndexFile = `${prefix}/index/idx-crashed.sbidx`;
+      for (const key of [orphanSegment, orphanManifest, orphanIndexFile]) await store.put(key, "debris");
+      const seen = passes.length;
+      await until(() => passes.slice(seen).some((p) => p.segmentsDeleted.includes(orphanSegment)), "the segments timer to sweep the orphan");
+      // The timer swept segments and nothing else.
+      expect(await store.get(orphanSegment)).toBeNull();
+      expect(await store.get(orphanManifest)).not.toBeNull();
+      expect(await store.get(orphanIndexFile)).not.toBeNull();
+      expect(passes.every((p) => p.errors.length === 0 && p.resources.manifests.deleted.length === 0)).toBe(true);
+
+      // An explicit pass sweeps every enabled resource, whatever its interval. The index stays off.
+      const swept = await server.runGc();
+      expect(swept.errors).toEqual([]);
+      expect(swept.resources.manifests.deleted).toEqual([orphanManifest]);
+      expect(swept.resources.index).toEqual({ deleted: [], wouldDelete: [] });
+      expect(await store.get(orphanIndexFile)).not.toBeNull();
+      // Unless the pass says otherwise.
+      expect((await server.runGc({ gc: { index: { enabled: true } } })).resources.index.deleted).toEqual([orphanIndexFile]);
+      expect(texts(writer)).toEqual(["one"]);
+    } finally {
+      for (const s of clients) s.dispose();
+      await Promise.allSettled(servers.map((s) => s.stop({ release: false })));
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);

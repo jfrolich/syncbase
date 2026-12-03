@@ -26,7 +26,7 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | `@syncbase/node` | Bun/Node host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
 | `@syncbase/react-native` | React Native bridge (MMKV/AsyncStorage persistence, AppState/NetInfo) |
 | `@syncbase/vite` | Vite plugin: Stage 3 decorators in Rollup/esbuild builds, ES-module workers |
-| `@syncbase/cli` | `syncbase serve`, `diagnose`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token` |
+| `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token` |
 | Swift / Kotlin | UniFFI bindings to the same Rust core (`packages/swift`, `packages/kotlin`) |
 
 `@syncbase/cf` is `export * from "@syncbase/runtime"`: every server symbol below can be imported from either. `@syncbase/node` and `@syncbase/cli` depend on `@syncbase/runtime` directly and never load Cloudflare code.
@@ -756,6 +756,7 @@ syncbase serve --schema src/models.ts --jwt-secret "$SYNCBASE_JWT_SECRET" \
 | `--node-name <name>` | `SYNCBASE_NODE_NAME` | Prefix of the node id. |
 | `--idle-evict-ms`, `--gc-interval-ms` | — | `0` turns either off. |
 | `--checkpoint-lifetime-ms <n>` | — | How long the objects a compaction replaced stay for running reads (default 15 minutes; `0`: deleted at once). See [Garbage collection](#garbage-collection-and-tombstones). |
+| `--gc-wal-seals dry-run\|delete\|off`, `--gc-wal-seals-min-age-ms` | — | What garbage collection does with WAL seals older than the age (default 7 days): log how many there are (default), delete them, or not look. See [Garbage collection](#garbage-collection-and-tombstones). |
 | `--key-prefix-mode plain\|hashed` | — | `hashed` spreads workspaces over hash-prefixed keys. |
 
 Flags win over environment variables. One of `--jwt-secret` and `--dev-auth` is required, and they exclude each other. `syncbase serve --help` prints the full list.
@@ -818,12 +819,13 @@ process.once("SIGTERM", async () => {
 | `tombstoneRetentionMs` | 30 days | How long delete markers stay in segments. `null`: forever. |
 | `checkpointLifetimeMs` | 15 min | How long the objects a compaction replaced stay readable. `0`: deleted at once. |
 | `blockCache` | `DiskSegmentBlockCache` in `<dataDir>/block-cache` | Cache of immutable segment blocks and footers for foreground reads; compaction and garbage collection add nothing to it. `null`: none. |
-| `gcIntervalMs`, `gcGraceMs` | 60 s, 10 min | Background garbage collection. |
+| `gcIntervalMs`, `gcGraceMs` | 60 s, 10 min | Background garbage collection: how often, and the minimum age of what it deletes. |
+| `gc`, `onGc(result)` | — | Per-resource garbage collection policies, and a callback with the result of every background pass. See [Garbage collection](#garbage-collection-and-tombstones). |
 | `leaseRenewIntervalMs`, `leaseTtlMs`, `idleEvictMs`, `remoteCacheTtlMs`, `peerRefreshMs` | 5 s, 15 s, 60 s, 10 s, 1 s | Ownership and routing timers. |
 | `isNodeAlive(nodeId, ownerUrl)`, `onLeaseLost(reason)` | — | Health hook for fast failover; fail-stop callback. |
 | `beforeWrite`, `schemaVersion`, `minClientSchemaVersion`, `migrations`, `rateLimitPerSec`, `onMetric` | — | Same meaning as on Cloudflare. |
 
-The returned server exposes `url`, `port`, `nodeId`, `walMode`, `ownedWorkspaceIds()`, `sequencer(workspaceId)`, `socketCount(workspaceId)`, `runGc()`, `evictIdle()`, `markNodeDead(nodeId)`, `stop({ release })` and `close()` (a crash-like stop that releases nothing).
+The returned server exposes `url`, `port`, `nodeId`, `walMode`, `ownedWorkspaceIds()`, `sequencer(workspaceId)`, `socketCount(workspaceId)`, `runGc()`, `gcPolicies`, `evictIdle()`, `markNodeDead(nodeId)`, `stop({ release })` and `close()` (a crash-like stop that releases nothing).
 
 For one workspace on one machine, `createStandaloneSyncbaseServer({ workspaceId, models, dataDir, authenticate, objectStore? })` (or `syncbase serve --mode standalone`) keeps the WAL in disk SQLite and needs no lease.
 
@@ -867,14 +869,59 @@ The probe sends sequential requests. That concurrent conditional writes have exa
 
 ### Garbage collection and tombstones
 
-Every replica runs `runGc` every `gcIntervalMs` (default 60 s; `0` turns it off, `server.runGc()` runs it now). It deletes only objects older than `gcGraceMs` (default 10 minutes), longer than any flush, compaction or takeover may take between uploading an object and naming it in the manifest:
+Every replica collects garbage in the background, one policy per resource:
 
-- expired compaction checkpoints of the workspaces the replica owns, with the segments, index files and levels objects they kept (these go as soon as the checkpoint expired, whatever their age);
-- unreferenced `segments/`, `index/` and `manifests/` objects of those workspaces. A fenced replica deletes nothing, and the outputs of a compactor running elsewhere are left to that compactor;
-- `walMode: "epoch"`: WAL files of epochs below the manifest epoch, and the lease records of crashed nodes;
-- `walMode: "follower"`: the bundle log and lease of a dead node, once its log is sealed and every workspace in it has consolidated past its frames.
+| Resource | What goes |
+| --- | --- |
+| `segments` | Unreferenced `segments/` objects of the workspaces the replica owns. The outputs of a compactor running elsewhere are left to that compactor. |
+| `manifests` | Unreferenced levels manifests (`manifests/<id>.json`), and expired compaction checkpoints with the segments, index files and levels objects they kept. Those go as soon as the checkpoint expired, whatever their age. |
+| `index` | Unreferenced search index files (`index/`) and index levels objects (`manifests/idx-*.json`). |
+| `wal` | `walMode: "epoch"`: WAL files of epochs below the manifest epoch, and files past a seal. |
+| `deadNodeBundles` | `walMode: "follower"`: the bundle log and lease of a dead node, once its log is sealed and every workspace in it has consolidated past its frames. |
+| `expiredLeases` | `walMode: "epoch"`: the lease records of crashed nodes. |
+| `walSeals` | The 0-byte seals takeovers leave behind: of WAL epochs below the manifest epoch, and of bundle logs that were pruned. |
 
-Seals are never deleted, so a replica that wakes up after any pause is still fenced. `packs/` is never touched.
+Each policy has four settings:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false`: the resource is never swept. |
+| `minAgeMs` | `gcGraceMs` (10 minutes); `walSeals`: 7 days | Only older objects are deleted. The default is longer than any flush, compaction or takeover may take between uploading an object and naming it in the manifest. |
+| `intervalMs` | `gcIntervalMs` (60 s) | How often the replica sweeps the resource (`0`: only `server.runGc()` does). Resources with the same interval are swept in one pass. |
+| `dryRun` | `false`; `walSeals`: `true` | Delete nothing and report the keys in `wouldDelete`. |
+
+```ts
+const server = await createClusterSyncbaseServer({
+  // ...
+  gcIntervalMs: 60_000, // every resource, unless it sets its own
+  gc: {
+    index: { minAgeMs: 60 * 60_000 }, // a reindex of a large workspace takes longer than 10 minutes
+    wal: { intervalMs: 10 * 60_000 },
+    expiredLeases: { enabled: false },
+  },
+  onGc: (result) => metrics.count("gc.deleted", result.segmentsDeleted.length),
+});
+
+// One pass now. Every result lists, per resource, what was deleted and what a dry run found.
+const report = await server.runGc({ dryRun: true });
+report.resources.segments.wouldDelete; // keys
+```
+
+A fenced replica deletes nothing, and a replica waits for its own flushes and compactions before it sweeps a workspace. `packs/` is never touched.
+
+A dry run changes nothing in the store: it deletes no object and removes no checkpoint from a manifest. When a sweep of `manifests` removes an expired checkpoint while `segments` or `index` is off or a dry run, what the checkpoint kept of those stays, unreferenced, for a later sweep of that resource.
+
+**WAL seals.** A seal is what stops a replica that was paused, not killed, from acknowledging a write after another replica took its workspaces over: it fails the conditional write into the sealed slot. Garbage collection therefore only reports the seals that are older than 7 days and no longer mark the end of a log anyone reads; `syncbase serve` logs how many it found. Deleting them is a decision about the deployment: if no replica process can come back after `minAgeMs` (a supervisor that kills what it stops, no VM snapshots restored into the cluster), turn it on with `gc: { walSeals: { dryRun: false } }` or `--gc-wal-seals delete`. `gcGraceMs` and `runGc({ graceMs })` never apply to seals.
+
+**From outside a server.** `syncbase gc` sweeps a whole store once, including workspaces no replica has loaded, and prints the same per-resource report as JSON. It takes the `--s3-*` flags (or `--object-dir`) and `--wal-mode` of `syncbase serve`:
+
+```bash
+syncbase gc                                  # dry run: what is older than a day and unreferenced
+syncbase gc --only segments,index --apply    # delete it
+syncbase gc --apply --delete-wal-seals       # also the seals older than 7 days
+```
+
+Without `--apply` nothing is deleted and no manifest is written. It has no way to wait for a running server's consolidation, so its `--min-age-ms` defaults to one day. The outputs of the compactor a workspace names are never taken from outside, whatever their age. The same sweep is `runGc(store, { walMode, dryRun, minAgeMs, gc })` in `@syncbase/runtime`.
 
 A compaction does not delete the objects it replaces. Its manifest swap adds a checkpoint that keeps them for `checkpointLifetimeMs` (default 15 minutes), so a query or bootstrap that loaded `manifest.json` before the compaction still finds every object it names. The next compaction or `runGc` removes an expired checkpoint and deletes what it kept. Set the lifetime above your longest read plus the clock skew between hosts; `0` deletes at once, and a read that misses an object starts over on the new manifest. Outside the cluster server (Durable Objects), a `WorkspaceSequencer` does the same at every compaction, and `sequencer.reclaimCheckpoints()` does it on demand. `createCheckpoint(store, prefix, { name })`, `readCheckpoint` and `releaseCheckpoint` (`@syncbase/runtime`) pin a whole manifest until you release it.
 
