@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   Model,
   OpfsWorkerHost,
-  SyncedStore,
   WasmLocalEngine,
   buildSchemaDescriptor,
   decodeRow,
@@ -11,6 +10,7 @@ import {
   subscriptionHash,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { emittingTransport, hostStore, memoryOpfs } from "./host-helpers.ts";
 import {
   EdgeSegmentReader,
   MemoryR2Bucket,
@@ -42,14 +42,15 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     }
   });
 
-  test("WasmLocalEngine powers SyncedStore with SBSEG001 flush, segment import, and optimistic rebase", async () => {
-    const wasm = await loadSyncbaseWasm();
-    const schema = buildSchemaDescriptor([Issue]);
-    const localEngine = new WasmLocalEngine(wasm, schema);
-    const store = new SyncedStore({ models: [Issue], localEngine });
+  test("a host-backed SyncedStore: SBSEG001 flush to OPFS, segment import by a new host, and optimistic rebase", async () => {
+    // RFC 0004 Phase 2b: the engine runs in the host, which saves segments to its OPFS replica.
+    const opfs = memoryOpfs();
+    const up1 = emittingTransport();
+    const tab1 = hostStore({ models: [Issue], transport: up1.transport, opfs, syncGroups: ["team:eng"] });
+    await tab1.store.connect();
 
     // Apply initial confirmed row via server batch and flush to immutable SBSEG001 bytes!
-    await store.applyServerBatch({
+    up1.emit({
       headSeq: 1,
       rejected: [],
       events: [
@@ -66,32 +67,37 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
         },
       ],
     });
-
-    const seg = localEngine.flushL0();
-    expect(seg).not.toBeNull();
+    await tab1.settled();
+    await tab1.flush();
+    const segs = [...opfs.files.entries()].filter(([k]) => k.endsWith(".sbseg"));
+    expect(segs.length).toBe(1);
     // Verify SBSEG001 magic header!
-    expect(new TextDecoder().decode(seg!.bytes.subarray(0, 8))).toBe("SBSEG001");
+    expect(new TextDecoder().decode(segs[0]![1].subarray(0, 8))).toBe("SBSEG001");
+    tab1.dispose();
 
-    // Import that exact binary segment into a brand-new WasmLocalEngine (simulating bootstrap/OPFS restore).
-    const freshEngine = new WasmLocalEngine(wasm, schema);
-    freshEngine.importSegment(seg!.id, 0, seg!.bytes);
-    const freshStore = new SyncedStore({ models: [Issue], localEngine: freshEngine });
-    const restored = freshStore.get(Issue, "i1");
+    // A new host on the same OPFS imports that exact segment (an OPFS restore).
+    const up2 = emittingTransport();
+    const tab2 = hostStore({ models: [Issue], transport: up2.transport, opfs, syncGroups: ["team:eng"] });
+    const freshStore = tab2.store;
+    const restored = await freshStore.load(Issue, "i1");
     expect(restored?.title).toBe("Server title");
     expect(restored?.priority).toBe(2);
+    await freshStore.connect();
 
     // Local optimistic edit on restored store, then server rejects it -> reverts cleanly.
     restored!.title = "Optimistic edit";
     await restored!.save();
     expect(restored!.title).toBe("Optimistic edit");
-    const pendingId = freshEngine.pendingMutations()[0]!.clientEventId;
+    const pendingId = tab2.host.host.opfsHost!.liveWrites()[0]!.clientEventId;
 
-    await freshStore.applyServerBatch({
-      headSeq: 2,
+    up2.emit({
+      headSeq: 1,
       rejected: [{ clientEventId: pendingId, reason: "conflict" }],
       events: [],
     });
+    await tab2.settled();
     expect(restored!.title).toBe("Server title");
+    tab2.dispose();
   });
 
   test("Cloudflare R2 + Rust WASM codec serves multi-block partial queries via HTTP Range reads and Rust compaction", async () => {
@@ -237,11 +243,11 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
   test("Rust WASM overlay sits as top LSM layer: posting indexes, sync groups, range scans & named forks", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Issue]);
+    // The engine on its own (a host runs the same engine; its overlays are covered by the host suites).
     const engine = new WasmLocalEngine(wasm, schema);
-    const store = new SyncedStore({ models: [Issue], localEngine: engine });
 
     // Seed two confirmed rows and flush i1 into an immutable SBSEG001 segment while i2 stays in memtable.
-    await store.applyServerBatch({
+    await engine.applyServerBatch({
       headSeq: 1,
       rejected: [],
       events: [
@@ -260,7 +266,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     });
     expect(engine.flushL0()).not.toBeNull();
 
-    await store.applyServerBatch({
+    await engine.applyServerBatch({
       headSeq: 2,
       rejected: [],
       events: [
@@ -316,9 +322,9 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     expect(engine.getConfirmed("Issue", "i2")).not.toBeNull();
 
     // Named fork overlays share the same confirmed base (segments + memtable) with full isolation!
-    store.createOverlay("agent-draft");
-    expect(store.listOverlays()).toEqual(["agent-draft"]);
-    await store.applyLocalToOverlay("agent-draft", {
+    engine.createOverlay("agent-draft");
+    expect(engine.listOverlays()).toEqual(["agent-draft"]);
+    await engine.applyLocalToOverlay("agent-draft", "draft-1", {
       op: "patch",
       model: "Issue",
       id: "i2",
@@ -335,17 +341,17 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     expect(engine.scanIndex("Issue", "teamId", "ops")).toEqual([]);
 
     // Reject the default overlay's delete of i2 so i2 comes back, then promote agent-draft!
-    await store.applyServerBatch({
+    await engine.applyServerBatch({
       headSeq: 3,
       rejected: [{ clientEventId: "ov-2", reason: "denied" }],
       events: [],
     });
     expect(engine.scanIndex("Issue", "teamId", "eng").map((r) => r.key.id)).toEqual(["i2", "i3"]);
 
-    await store.promoteOverlay("agent-draft");
-    expect(store.listOverlays()).toEqual([]);
+    await engine.promoteOverlay("agent-draft");
+    expect(engine.listOverlays()).toEqual([]);
     expect(engine.scanIndex("Issue", "teamId", "ops").map((r) => r.key.id)).toEqual(["i2"]);
-    expect(store.get(Issue, "i2")?.teamId).toBe("ops");
-    expect(store.get(Issue, "i2")?.title).toBe("Moved in draft");
+    expect(engine.get("Issue", "i2")?.fields.teamId).toMatchObject({ value: "ops" });
+    expect(engine.get("Issue", "i2")?.fields.title).toMatchObject({ value: "Moved in draft" });
   });
 });

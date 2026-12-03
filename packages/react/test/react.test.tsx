@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { StrictMode, Suspense, act, memo, startTransition, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToReadableStream } from "react-dom/server";
@@ -83,6 +83,27 @@ async function renderStreamToString(element: React.ReactElement): Promise<string
   await stream.allReady;
   return await new Response(stream).text();
 }
+
+/**
+ * React warns "A component was suspended by an uncached promise" when a replay passes `use` a
+ * different thenable at a position an earlier pass used: every suspension must be on a stable
+ * promise, and a component waiting for two reads in turn must keep each at its own position
+ * (`suspendWithPromise`). Any such warning fails the test that caused it.
+ */
+let uncachedWarnings: string[] = [];
+const consoleError = console.error;
+beforeEach(() => {
+  uncachedWarnings = [];
+  console.error = (...args: unknown[]) => {
+    const msg = args.map(String).join(" ");
+    if (msg.includes("uncached promise")) uncachedWarnings.push(msg);
+    consoleError(...args);
+  };
+});
+afterEach(() => {
+  console.error = consoleError;
+  expect(uncachedWarnings, "React warned about an uncached promise").toEqual([]);
+});
 
 describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
   test("plain components with useModel() and useCollection() suspend while partial slice hydrates and resolve with data", async () => {
@@ -303,8 +324,9 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       // Push a live remote WebSocket delta touching the SAME component while transition is in flight!
       // With transition-priority useState + startTransition, the fallback MUST NOT mount or flash.
+      // It arrives at the host's connection; the host applies it and the tab gets a live update.
       await act(async () => {
-        await store.applyServerBatch({
+        hub._broadcast({
           headSeq: 5,
           rejected: [],
           events: [
@@ -315,6 +337,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
             },
           ],
         });
+        await store.settled();
       });
       expect(container.textContent).not.toContain("FALLBACK");
       expect(fallbackCommits).toBe(0);

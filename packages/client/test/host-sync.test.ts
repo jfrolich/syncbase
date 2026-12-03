@@ -1,0 +1,411 @@
+/**
+ * The host's sync loop (RFC 0004 Phase 2b): focused cases next to the differential suite in
+ * `host-live.test.ts`. A `SyncedStore` on `createInProcessHost` with a scripted server.
+ */
+import { describe, expect, test } from "bun:test";
+import { autorun } from "@syncbase/reactive";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
+import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
+import {
+  Model,
+  SyncedStore,
+  buildSchemaDescriptor,
+  createInProcessHost,
+  field,
+  model,
+  type MutationOp,
+  type RustWasmModule,
+  type SharedPortLike,
+  type StoreReject,
+  type CrdtCodec,
+  type CrdtFieldController,
+  SimpleTextCrdtCodec,
+  SimpleTextDoc,
+  crdtField,
+} from "../src/index.ts";
+import { decodeWire, isSyncbaseBinary } from "../src/wire.ts";
+import { decodeRow } from "../src/row-codec.ts";
+
+@model({ name: "Issue", loadStrategy: "instant" })
+class Issue extends Model {
+  @field() accessor title = "";
+  @field({ indexed: true }) accessor status = "todo";
+  @field({ type: "number", indexed: true }) accessor prio = 0;
+}
+
+const schema = buildSchemaDescriptor([Issue]);
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+
+/** A tab's port that records what the host posts to it. */
+function countingPort(port: SharedPortLike) {
+  const seen: Array<{ type: string; bytes: number }> = [];
+  port.addEventListener("message", (ev) => {
+    const d = ev.data as unknown;
+    let msg: { type?: string; frame?: Uint8Array } | null = null;
+    let bytes = 0;
+    if (d instanceof Uint8Array) {
+      bytes = d.byteLength;
+      if (isSyncbaseBinary(d)) msg = decodeWire(d);
+    } else if (d && typeof d === "object") {
+      msg = d as { type?: string; frame?: Uint8Array };
+      bytes = msg.frame?.byteLength ?? JSON.stringify(d, (_k, v) => (v instanceof Uint8Array ? `<${v.byteLength}>` : v)).length;
+    }
+    seen.push({ type: msg?.type ?? "?", bytes });
+  });
+  return { port, seen };
+}
+
+function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreReject) => void } = {}) {
+  const srv = new ScriptedServer(wasm, schema);
+  const n = opts.rows ?? 0;
+  if (n > 0) {
+    srv.commit(
+      Array.from({ length: n }, (_, i) => ({
+        op: { op: "put", model: "Issue", id: `i${String(i).padStart(5, "0")}`, fields: { title: `t${i}`, status: i % 2 ? "done" : "todo", prio: i % 4 }, syncGroups: [] } as MutationOp,
+      })),
+    );
+  }
+  const transport = srv.transport();
+  const host = createInProcessHost({
+    schema,
+    wasm,
+    dbName: "host-sync",
+    transport,
+    opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 },
+  });
+  const tab = countingPort(host.connect());
+  const store = new SyncedStore({ models: [Issue], host: { connect: () => tab.port, dbName: "host-sync", upstream: true }, syncGroups: opts.groups ?? ["g:1"], ...(opts.onReject ? { onReject: opts.onReject } : {}) });
+  return { srv, transport, host, store, seen: tab.seen };
+}
+
+describe("host sync loop (RFC 0004 Phase 2b)", () => {
+  test("a bootstrap of 2,000 rows with a 50-row view sends the tab the view's rows only", async () => {
+    const { host, store, seen } = setup({ rows: 2_000 });
+    const values: number[] = [];
+    const stop = autorun(() => {
+      try {
+        values.push(store.query(Issue).orderBy("prio").limit(50).page().items.length);
+      } catch {
+        // pending
+      }
+    });
+    await store.connect();
+    await host.settled();
+    await store.settled();
+    expect(values.at(-1)).toBe(50);
+    const cache = store.cache!;
+    // Rows reach the tab only as row fills of its update frames: the view's.
+    expect(cache.stats.rowsReceived).toBeLessThanOrEqual(50);
+    const types = new Set(seen.map((s) => s.type));
+    expect([...types].filter((t) => !["liveUpdate", "liveUpdateEnd", "liveHost", "syncStatus", "connectionState", "engineResult", "rpcResult"].includes(t))).toEqual([]);
+    // Nothing but update frames is larger than a status message.
+    for (const s of seen) if (s.type !== "liveUpdate") expect(s.bytes, `${s.type} message size`).toBeLessThan(2_048);
+    stop();
+    store.dispose?.();
+    host.host.dispose();
+  }, 60_000);
+
+  test("a put without groups on a row the host lacks keeps the event's effective groups", async () => {
+    const { srv, host, store } = setup({ groups: ["g:1"] });
+    srv.commit([{ op: { op: "put", model: "Issue", id: "x", fields: { title: "a", status: "todo", prio: 1 }, syncGroups: ["g:1"] } as MutationOp }]);
+    await store.connect();
+    await host.settled();
+    const engine = host.host.opfsHost!.engine!;
+    expect(engine.getRawConfirmed!("Issue", "x")).toBeDefined();
+    // The host lets the row go (a local eviction); the server's next put has no groups of its own.
+    engine.evictRows!(JSON.stringify([{ model: "Issue", id: "x" }]));
+    expect(engine.getRawConfirmed!("Issue", "x")).toBeUndefined();
+    srv.commit([{ op: { op: "put", model: "Issue", id: "x", fields: { title: "b", status: "done", prio: 2 }, syncGroups: [] } as MutationOp }]);
+    await host.settled();
+    expect(srv.row({ model: "Issue", id: "x" })!.syncGroups).toEqual(["g:1"]);
+    const row = engine.getRawConfirmed!("Issue", "x");
+    expect(row).toBeDefined();
+    expect(decodeRow(row!).syncGroups).toEqual(["g:1"]);
+    host.host.dispose();
+  });
+
+  test("store.get of a row deleted by this tab shows it again when the server re-creates it", async () => {
+    const { srv, host, store } = setup({ groups: [] });
+    srv.commit([{ op: { op: "put", model: "Issue", id: "r", fields: { title: "one", status: "todo", prio: 1 }, syncGroups: [] } as MutationOp }]);
+    await store.connect();
+    await host.settled();
+    await store.load(Issue, "r");
+    const seen: Array<string | null> = [];
+    const stop = autorun(() => {
+      seen.push(store.get(Issue, "r")?.title ?? null);
+    });
+    await store.get(Issue, "r")!.delete();
+    await host.settled();
+    await store.settled();
+    expect(seen.at(-1)).toBe(null);
+    // The server commits the delete, then re-creates the row.
+    srv.process();
+    await host.settled();
+    await store.settled();
+    srv.commit([{ op: { op: "put", model: "Issue", id: "r", fields: { title: "two", status: "todo", prio: 1 }, syncGroups: [] } as MutationOp }]);
+    await host.settled();
+    await store.settled();
+    expect(store.get(Issue, "r")?.title).toBe("two");
+    expect(seen.at(-1)).toBe("two");
+    stop();
+    host.host.dispose();
+  });
+
+  test("a batch that adds a row and moves it out of the groups is one change for the tabs", async () => {
+    const { srv, host, store } = setup({ groups: ["g:1"] });
+    srv.commit([{ op: { op: "put", model: "Issue", id: "a", fields: { title: "a", status: "todo", prio: 1 }, syncGroups: ["g:1"] } as MutationOp }]);
+    await store.connect();
+    await host.settled();
+    const counts: number[] = [];
+    const stop = autorun(() => {
+      try {
+        counts.push(store.query(Issue).count());
+      } catch {
+        // pending
+      }
+    });
+    await host.settled();
+    await store.settled();
+    expect(counts.at(-1)).toBe(1);
+    const before = counts.length;
+    // One commit: a new row in g:1, then a's move to g:2 (an eviction for this client).
+    srv.commit([
+      { op: { op: "put", model: "Issue", id: "b", fields: { title: "b", status: "todo", prio: 1 }, syncGroups: ["g:1"] } as MutationOp },
+      { op: { op: "patch", model: "Issue", id: "a", fields: {}, syncGroups: ["g:2"] } as MutationOp },
+    ]);
+    await host.settled();
+    await store.settled();
+    // 1 -> 1: never 2 (the put shown before the eviction).
+    expect(counts.slice(before - 1)).not.toContain(2);
+    expect(counts.at(-1)).toBe(1);
+    stop();
+    host.host.dispose();
+  });
+
+  test("onReject carries the refused write (the server's reject reaches the store)", async () => {
+    const rejects: StoreReject[] = [];
+    const { srv, host, store } = setup({ groups: ["g:1"], onReject: (r) => rejects.push(r) });
+    await store.connect();
+    await host.settled();
+    const saving = store.create(Issue, { title: "nope", status: "todo", prio: 3 }, { id: "z", syncGroups: ["g:1"] }).save();
+    await host.settled();
+    srv.process(() => "reject");
+    await host.settled();
+    await store.settled();
+    await saving.catch(() => {});
+    expect(rejects.length).toBe(1);
+    const r = rejects[0]!;
+    expect(r.error).toContain("denied");
+    expect(r.op).toMatchObject({ op: "put", model: "Issue", id: "z" });
+    expect(store.get(Issue, "z")).toBeUndefined();
+    host.host.dispose();
+  });
+});
+
+/** The text codec, logging the size of every update a tab's doc applies. */
+const applied: number[] = [];
+const LoggingText: CrdtCodec<SimpleTextDoc> = {
+  ...SimpleTextCrdtCodec,
+  applyUpdate(doc, update) {
+    applied.push(update.byteLength);
+    SimpleTextCrdtCodec.applyUpdate(doc, update);
+  },
+};
+
+@model({ name: "Note", loadStrategy: "instant" })
+class Note extends Model {
+  @field() accessor title = "";
+  @crdtField(LoggingText) accessor body!: CrdtFieldController<SimpleTextDoc>;
+}
+const noteSchema = buildSchemaDescriptor([Note]);
+
+describe("CRDT fields on the host (RFC 0004 section 8.6)", () => {
+  test("two tabs and a third client's edit in a server batch: the update bytes reach each doc once, never the whole document", async () => {
+    const srv = new ScriptedServer(wasm, noteSchema);
+    // A document of about 100 KB, folded into a checkpoint.
+    const big = new SimpleTextDoc();
+    for (let i = 0; i < 100; i++) big.append("seed", "x".repeat(1000), 1_000 + i, `seed-${i}`);
+    const checkpoint = SimpleTextCrdtCodec.encodeState(big);
+    expect(checkpoint.byteLength).toBeGreaterThan(100_000);
+    srv.commit([
+      { op: { op: "put", model: "Note", id: "n1", fields: { title: "doc" }, syncGroups: [] } as MutationOp },
+      { op: { op: "crdtCheckpoint", model: "Note", id: "n1", field: "body", checkpoint, coveredSeq: 0 } as MutationOp },
+    ]);
+    const host = createInProcessHost({ schema: noteSchema, wasm, dbName: "crdt", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
+    const tabs = [countingPort(host.connect()), countingPort(host.connect())];
+    const stores = tabs.map((t) => new SyncedStore({ models: [Note], host: { connect: () => t.port, dbName: "crdt", upstream: true } }));
+    const settle = async () => {
+      for (let i = 0; i < 3; i++) {
+        await host.settled();
+        for (const s of stores) await s.settled();
+      }
+    };
+    for (const s of stores) await s.connect();
+    await settle();
+    const ctrls = await Promise.all(stores.map(async (s) => (await s.load(Note, "n1"))!.body));
+    const texts = () => ctrls.map((c) => c.doc.toString());
+    // First open: the folded state, once per tab.
+    expect(texts().map((t) => t.length)).toEqual([100_000, 100_000]);
+    expect(applied.filter((n) => n >= 100_000)).toHaveLength(2);
+    expect(ctrls.map((c) => c.appliedUpdates)).toEqual([1, 1]);
+
+    // A third client types one character: the server batch carries its update.
+    applied.length = 0;
+    const sent = tabs.map((t) => t.seen.length);
+    const update = new SimpleTextDoc().append("c3", "!", 5_000, "c3-1");
+    srv.commit([{ op: { op: "crdtUpdate", model: "Note", id: "n1", field: "body", update } as MutationOp }]);
+    await settle();
+    expect(texts().map((t) => t.endsWith("!"))).toEqual([true, true]);
+    expect(applied).toEqual([update.byteLength, update.byteLength]);
+    expect(ctrls.map((c) => c.appliedUpdates)).toEqual([2, 2]);
+    // What reached each tab was the update, not the document.
+    for (const [i, t] of tabs.entries()) {
+      const bytes = t.seen.slice(sent[i]).reduce((a, m) => a + m.bytes, 0);
+      expect(bytes).toBeLessThan(2_000);
+    }
+
+    // Tab A types into its doc: the controller does not apply the edit again when the host echoes
+    // it, nor when the server confirms it under its own seq; tab B applies it once.
+    applied.length = 0;
+    ctrls[0]!.doc.append("a", "?", 6_000, "a-1");
+    await settle();
+    srv.process();
+    await settle();
+    expect(texts().map((t) => t.endsWith("!?"))).toEqual([true, true]);
+    expect(ctrls.map((c) => c.appliedUpdates)).toEqual([2, 3]);
+    expect(applied.every((n) => n < 1_000)).toBe(true);
+    // The rows the deltas built equal the whole row a new tab gets.
+    const fresh = countingPort(host.connect());
+    const third = new SyncedStore({ models: [Note], host: { connect: () => fresh.port, dbName: "crdt", upstream: true } });
+    stores.push(third);
+    await third.connect();
+    await settle();
+    await third.load(Note, "n1");
+    const whole = third._peekCrdtState("Note", "n1", "body");
+    expect(whole?.updates.length).toBe(2);
+    for (const s of stores.slice(0, 2)) expect(s._peekCrdtState("Note", "n1", "body")).toEqual(whole);
+    for (const s of stores) s.dispose();
+    host.host.dispose();
+  });
+});
+
+
+describe("host sync loop: reopen, groups and retries (bugs found by the reopen action of host-live)", () => {
+  const put = (id: string, group: string): { op: MutationOp } => ({ op: { op: "put", model: "Issue", id, fields: { title: id, status: "todo", prio: 1 }, syncGroups: [group] } as MutationOp });
+  const open = (srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, extra: Record<string, unknown> = {}) =>
+    createInProcessHost({ schema, wasm, dbName: "reopen", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 }, ...extra });
+  const tab = (host: ReturnType<typeof open>, groups: string[], schemaVersion = 1) => {
+    const port = host.connect();
+    return new SyncedStore({ models: [Issue], host: { connect: () => port, dbName: "reopen", upstream: true }, syncGroups: groups, schemaVersion });
+  };
+  const settle = async (host: ReturnType<typeof open>, stores: SyncedStore[]) => {
+    for (let i = 0; i < 3; i++) {
+      await host.settled();
+      for (const s of stores) await s.settled();
+    }
+  };
+  const pending = (host: ReturnType<typeof open>) => (JSON.parse(host.host.opfsHost!.engine!.pendingMutations!()) as Array<{ op: { id: string; fields?: Record<string, unknown> } }>).map((p) => p.op);
+
+  test("after a reload, the first tab to connect does not purge the other tabs' groups (nor their pending writes)", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("x", "g:1"), put("y", "g:2")]);
+    const opfs = memoryOpfs();
+    const h1 = open(srv, opfs);
+    const a = tab(h1, ["g:1"]);
+    const b = tab(h1, ["g:2"]);
+    await a.connect();
+    await b.connect();
+    await settle(h1, [a, b]);
+    const y = await b.load(Issue, "y");
+    y!.title = "edited offline";
+    await y!.save();
+    await settle(h1, [a, b]);
+    expect(pending(h1).map((o) => o.id)).toEqual(["y"]);
+    await h1.host.opfsHost!.handle({ id: 0, type: "flushL0" } as never);
+    a.dispose();
+    b.dispose();
+    h1.host.dispose();
+
+    const h2 = open(srv, opfs);
+    const a2 = tab(h2, ["g:1"]);
+    await a2.connect();
+    await settle(h2, [a2]);
+    expect(pending(h2).map((o) => o.id)).toEqual(["y"]);
+    expect(h2.host.opfsHost!.engine!.get("Issue", "y")).toBeDefined();
+    a2.dispose();
+    h2.host.dispose();
+  });
+
+  test("groups added while the server is down are bootstrapped when it is back", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("x", "g:1"), put("y", "g:2")]);
+    const h = open(srv, memoryOpfs());
+    const s = tab(h, ["g:1"]);
+    await s.connect();
+    await settle(h, [s]);
+    expect(await s.load(Issue, "y")).toBeUndefined();
+    srv.down = true;
+    for (const t of srv.transports) t.drop();
+    await s.setSyncGroups(["g:1", "g:2"]).catch(() => {});
+    await settle(h, [s]);
+    srv.down = false;
+    for (const t of srv.transports) t.restore();
+    await settle(h, [s]);
+    expect((await s.load(Issue, "y"))?.title).toBe("y");
+    s.dispose();
+    h.host.dispose();
+  });
+
+  test("a catch-up that fails after a reconnect is retried", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("x", "g:1")]);
+    const h = open(srv, memoryOpfs());
+    const s = tab(h, ["g:1"]);
+    await s.connect();
+    await settle(h, [s]);
+    const [t] = [...srv.transports];
+    t!.drop();
+    srv.commit([put("z", "g:1")]);
+    const fetchDelta = t!.fetchDelta.bind(t);
+    let failures = 1;
+    t!.fetchDelta = async (...args: Parameters<typeof fetchDelta>) => {
+      if (failures-- > 0) throw new Error("fetch failed");
+      return fetchDelta(...args);
+    };
+    t!.restore();
+    await settle(h, [s]);
+    expect(h.host.opfsHost!.engine!.get("Issue", "z")).toBeUndefined();
+    const deadline = Date.now() + 3_000;
+    while (!h.host.opfsHost!.engine!.get("Issue", "z") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    expect(h.host.opfsHost!.engine!.get("Issue", "z")).toBeDefined();
+    s.dispose();
+    h.host.dispose();
+  });
+
+  test("unsent writes saved without a replica are migrated when the app's schema version moves on", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("x", "g:1")]);
+    const opfs = memoryOpfs();
+    const h1 = open(srv, opfs);
+    const s1 = tab(h1, ["g:1"]);
+    await s1.connect();
+    await settle(h1, [s1]);
+    const x = await s1.load(Issue, "x");
+    x!.title = "v1 title";
+    await x!.save();
+    await settle(h1, [s1]);
+    expect((opfs as unknown as { keys(): string[] }).keys().some((k) => k.endsWith("manifest.json"))).toBe(false);
+    s1.dispose();
+    h1.host.dispose();
+
+    const migrations = [{ fromVersion: 1, toVersion: 2, up: (row: never) => row, upOp: (op: MutationOp) => (op.op === "patch" ? ({ ...op, fields: { ...op.fields, title: `${String(op.fields.title)} (v2)` } } as MutationOp) : op) }];
+    const h2 = open(srv, opfs, { schemaVersion: 2, migrations });
+    const s2 = tab(h2, ["g:1"], 2);
+    await s2.connect();
+    await settle(h2, [s2]);
+    expect(h2.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "migrated" });
+    expect(pending(h2)[0]?.fields?.title).toEqual({ t: "String", v: "v1 title (v2)" });
+    s2.dispose();
+    h2.host.dispose();
+  });
+});

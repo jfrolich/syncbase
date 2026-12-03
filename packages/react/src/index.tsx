@@ -29,6 +29,7 @@ import {
 import {
   type ReactiveTracker,
   type RenderSession,
+  replaySuspensions,
   suspendWithPromise,
   unwrapCollection,
   wrapModelForSession,
@@ -69,6 +70,7 @@ function createReactiveTracker(
     committedProxyCache: new Map(),
     activeSession: null,
     inRenderTurn: false,
+    suspendedOn: [],
   };
   tracker.reaction = new Reaction((priority) => {
     if (!tracker.mounted) return;
@@ -108,6 +110,8 @@ function useTrackedRender<T>(
     });
   }
   const tracker = trackerRef.current;
+  // Promises an earlier pass of this render attempt suspended on keep their `use` positions.
+  replaySuspensions(tracker);
 
   const session: RenderSession = {
     deps: new Map(),
@@ -146,7 +150,7 @@ function useTrackedRender<T>(
     }
     if (isPromiseLike(err)) {
       // Uses React 19 `use(promise)` when available; if already fulfilled, retries once.
-      suspendWithPromise(err);
+      suspendWithPromise(tracker, err);
       tracker.activeSession = session;
       tracker.inRenderTurn = true;
       captured = runCapture();
@@ -159,6 +163,8 @@ function useTrackedRender<T>(
   // (never during aborted/suspended concurrent renders).
   useIsomorphicLayoutEffect(() => {
     tracker.mounted = true;
+    // Committed: the next render is a new attempt, with new `use` positions.
+    tracker.suspendedOn = [];
     if (tracker.activeSession === session) {
       tracker.activeSession = null;
       tracker.inRenderTurn = false;

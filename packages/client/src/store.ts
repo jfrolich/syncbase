@@ -1,11 +1,10 @@
 import { Signal, batch, isCapturingRender, runInTransition, signal } from "@syncbase/reactive";
 import { HostCache, type LiveEntry, type LiveEntryStatus, type LiveQueryKey } from "./cache.ts";
-import { type LiveHostStatus, type LiveMode, LiveHostClient } from "./host.ts";
-import { encodeRows } from "./row-codec.ts";
+import { type LiveHostStatus, LiveHostClient } from "./host.ts";
+import type { HostSyncStatus, SliceKey } from "./host-sync.ts";
 import { SharedPortClient } from "./shared-syncbase-client.ts";
-import type { SharedPortLike } from "./shared-syncbase-host.ts";
+import type { HostSyncRequest, SharedPortLike } from "./shared-syncbase-host.ts";
 import type { OpfsWorkerRequest } from "./storage.ts";
-import { opToRustJson } from "./wasm-engine.ts";
 import { ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
 import {
@@ -123,6 +122,23 @@ export interface SyncedStoreOptions {
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
   /** Invoked when the server rejects this client because `schemaVersion < minClientSchemaVersion`. */
   onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
+  /**
+   * On a host: called when the host or the server rejects one of this store's writes, after the
+   * cache dropped it (RFC 0004 section 8.10). `op` is the write as the store sent it; the write's
+   * Promise rejects with the same reason.
+   */
+  onReject?: (reject: StoreReject) => void;
+}
+
+/** A write of this store the host or the server refused (`onReject`). */
+export interface StoreReject {
+  clientEventId: string;
+  /** The host's or the server's reason. */
+  error: string;
+  /** The write, as the store sent it (absent only for a write sent before a host change). */
+  op?: MutationOp;
+  /** The named overlay it was written to, if any. */
+  overlay?: string;
 }
 
 export interface StoreDiagnostics {
@@ -161,9 +177,12 @@ export class SyncedStore {
   private readonly _hostPort: SharedPortClient | null = null;
   /** The host's sync cursor (`syncState`, and every update's status). */
   private _hostHead = 0;
-  /** Loaded partial slices, on a host: kept here, saved by the host with its next flush. */
-  private readonly _hostSlices = new Map<string, { model: string; indexName: string; keyValue: string }>();
-  private _hostSlicesSave: ReturnType<typeof setTimeout> | null = null;
+  /** The host's sync loop status (`syncStatus`, RFC 0004 section 8.1). */
+  private _hostSync: HostSyncStatus | null = null;
+  /** Partial slices this store knows are loaded on its host (the host owns and saves them). */
+  private readonly _hostSlices = new Map<string, SliceKey>();
+  /** `connect()` was called and no `disconnect()` since: a new host (failover) is asked to connect too. */
+  private _hostOnline = false;
   /** Overlays this store created and has not discarded or promoted (on a host). */
   private readonly _hostOverlays = new Set<string>();
   /** Point reads a render suspended on: the server fetch (partial models) and the host's answer. */
@@ -302,8 +321,20 @@ export class SyncedStore {
         onModelRows: (model) => this._modelVersions.get(model)?.bump(),
         onStatus: (st) => this.applyHostStatus(st),
         onEntryDropped: (e) => this.onHostEntryDropped(e),
+        ...(options.onReject
+          ? {
+              onReject: (rej) =>
+                options.onReject!({
+                  clientEventId: rej.clientEventId,
+                  error: rej.error,
+                  ...(rej.op ? { op: rej.op } : {}),
+                  ...(rej.overlay !== undefined ? { overlay: rej.overlay } : {}),
+                }),
+            }
+          : {}),
       });
       portClient.onHostReplaced(() => this._rebindHost());
+      portClient.onSyncStatus((st) => this.applySyncStatus(st));
     } else {
       this.engine = options.localEngine ?? new MemoryLocalEngine(this.schema);
     }
@@ -347,11 +378,16 @@ export class SyncedStore {
 
   private attachTransportListeners(): void {
     if (!this._transport || this._unsubTransport.length > 0) return;
-    this._unsubTransport.push(
-      this._transport.onServerBatch((srvBatch) => {
-        void this.applyServerBatch(srvBatch);
-      }),
-    );
+    // On a host its sync loop takes server batches, reconnects, revocations and evictions
+    // (RFC 0004 section 8.1): the store only hears connection state, presence and relays.
+    const onHost = this._cache !== null;
+    if (!onHost) {
+      this._unsubTransport.push(
+        this._transport.onServerBatch((srvBatch) => {
+          void this.applyServerBatch(srvBatch);
+        }),
+      );
+    }
     this._unsubTransport.push(
       this._transport.onAwareness((frame) => {
         runInTransition(() => this.handleIncomingAwareness(frame));
@@ -376,21 +412,21 @@ export class SyncedStore {
         ),
       );
     }
-    if (this._transport.onReconnect) {
+    if (this._transport.onReconnect && !onHost) {
       this._unsubTransport.push(
         this._transport.onReconnect(() => {
           void this.resyncAfterReconnect();
         }),
       );
     }
-    if (this._transport.onRevoke) {
+    if (this._transport.onRevoke && !onHost) {
       this._unsubTransport.push(
         this._transport.onRevoke((removedGroups) => {
           this.revokeSyncGroups(removedGroups);
         }),
       );
     }
-    if (this._transport.onEvict) {
+    if (this._transport.onEvict && !onHost) {
       this._unsubTransport.push(
         this._transport.onEvict((keys, seq) => {
           this.evictRows(keys, seq);
@@ -430,13 +466,22 @@ export class SyncedStore {
     return [...this._syncGroups];
   }
 
+  /**
+   * On a host: its sync loop's status (connection, whether the replica was bootstrapped, sync
+   * progress, cursors, pending writes, last error), as last pushed; `null` before the first.
+   */
+  get hostSyncStatus(): HostSyncStatus | null {
+    this._hostSyncVersion.get();
+    return this._hostSync;
+  }
+
   get headSeq(): number {
     return this._cache ? this._hostHead : this.engine.headSeq();
   }
 
-  /** Partition cursors (empty on a host: its engine keeps one cursor). */
+  /** Partition cursors (on a host: its sync loop's, as last pushed). */
   get partitionSeqs(): PartitionCursorMap {
-    if (this._cache) return {};
+    if (this._cache) return { ...(this._hostSync?.partitionSeqs ?? {}) };
     return this.engine.partitionSeqs ? this.engine.partitionSeqs() : {};
   }
 
@@ -447,12 +492,16 @@ export class SyncedStore {
    */
   get durableSeq(): number {
     const head = this.headSeq;
+    if (this._cache) {
+      const d = this._hostSync?.durableSeq ?? null;
+      return d === null ? head : Math.min(d, head);
+    }
     return this._durableSeq === null ? head : Math.min(this._durableSeq, head);
   }
 
-  /** Own mutations committed above the durable watermark and still held for a possible replay. */
+  /** Own mutations committed above the durable watermark and still held for a possible replay (the host's, on a host). */
   get provisionalMutationCount(): number {
-    return this._provisional.size;
+    return this._cache ? (this._hostSync?.provisional ?? 0) : this._provisional.size;
   }
 
   private _localRestore: Promise<boolean> | null = null;
@@ -500,6 +549,15 @@ export class SyncedStore {
    * offline mutations. Resolves even if offline when local data was restored!
    */
   async connect(): Promise<void> {
+    if (this._cache && this._transport) {
+      // On a host: the host's replica opens and the connect request goes out at once, ahead of
+      // live queries mounted right after this call (a first bootstrap holds them, section 6.8).
+      this.attachTransportListeners();
+      const restored = this.restoreLocal();
+      const connected = this.hostConnect(restored);
+      await restored;
+      return connected;
+    }
     await this.restoreLocal();
 
     if (!this._transport) return;
@@ -520,8 +578,7 @@ export class SyncedStore {
       });
       if (!this._transport.onConnectionState) this.announceAwareness();
 
-      // A host sends its pending writes itself, once per connection.
-      const pending = this._cache ? [] : this.orderedPending();
+      const pending = this.orderedPending();
       if (pending.length > 0) {
         await this._transport.sendMutations(pending);
       }
@@ -576,17 +633,12 @@ export class SyncedStore {
     }
   }
 
-  /** Merge snapshot rows into the engine (the host's on a host). */
+  /** Merge snapshot rows into the engine. */
   private async hydrateIntoEngine(
     rows: Array<{ key: RowKey; row: RowState }>,
     headSeq?: number,
     partitionSeqs?: PartitionCursorMap,
   ): Promise<void> {
-    if (this._cache) {
-      await this.hostRequest({ id: 0, type: "hydrateRows", rows: encodeRows(rows), ...(headSeq !== undefined ? { headSeq } : {}) });
-      await this.refreshHostState();
-      return;
-    }
     const affected = await this.engine.hydrateRows(rows, headSeq, partitionSeqs);
     this.syncAffectedModels(affected);
   }
@@ -637,15 +689,10 @@ export class SyncedStore {
   async performRebootstrap(): Promise<void> {
     if (!this._transport) return;
     if (this._cache) {
-      // Fetched first, then cleared and replaced in one host request: no screen shows the
-      // state in between (RFC 0004 section 6.8).
-      const slices = this.loadedPartialSlices();
-      const boot = await this._transport.fetchBootstrap(this._syncGroups, this.schemaVersion);
-      await this.hostRequest({ id: 0, type: "hydrateRows", rows: encodeRows(boot.rows), headSeq: boot.headSeq, reset: true });
-      this._hostSlices.clear();
-      this._hostHead = 0;
-      await this.refreshHostState();
-      for (const s of slices) await this.loadPartialSlice(s.model, s.indexName, s.keyValue);
+      // The host's sync loop fetches, clears and replaces while tabs keep their screen
+      // (RFC 0004 section 6.8), and fetches its partial slices again.
+      await this.hostSync({ kind: "rebootstrap" });
+      await this._cache.client.sync();
       return;
     }
     const watchedSlices = this.loadedPartialSlices();
@@ -685,7 +732,9 @@ export class SyncedStore {
   async setSyncGroups(nextGroups: string[]): Promise<number> {
     this._syncGroups = [...nextGroups];
     if (this._cache) {
-      const n = (await this.hostRequest({ id: 0, type: "purge", syncGroups: this._syncGroups })) as number;
+      // The host syncs the union of its tabs' groups: rows outside it are purged there.
+      await this.hostInit();
+      const n = (await this.hostSync({ kind: "setSyncGroups", syncGroups: this._syncGroups })) as number;
       await this._cache.client.sync();
       return n;
     }
@@ -1061,7 +1110,6 @@ export class SyncedStore {
   /** Immediately write current confirmed state + pending offline queue to durable persistence. */
   async flushPersistence(): Promise<void> {
     if (this._cache) {
-      await this.saveHostSlices();
       await this.hostRequest({ id: 0, type: "flushL0" });
       return;
     }
@@ -1109,7 +1157,10 @@ export class SyncedStore {
       }
     }
     // On a host the connection is the host's: it closes once no tab of it is connected.
-    if (this._hostPort) this._hostPort.goOffline();
+    if (this._hostPort) {
+      this._hostOnline = false;
+      this._hostPort.goOffline();
+    }
     else this._transport?.disconnect();
   }
 
@@ -1122,7 +1173,6 @@ export class SyncedStore {
     }
     for (const t of this._dehydrateTimers.values()) clearTimeout(t);
     this._dehydrateTimers.clear();
-    if (this._hostSlicesSave) clearTimeout(this._hostSlicesSave);
     this._cache?.dispose();
     this._cache?.client.dispose();
     this._hostPort?.disconnect();
@@ -1504,35 +1554,7 @@ export class SyncedStore {
   }
 
   private async applyServerBatchImmediate(srvBatch: ServerBatch): Promise<AffectedRow[]> {
-    if (this._cache) {
-      // On a host: the host's engine applies it (in slices when large); the cache follows its updates.
-      // Speculative relay (`durableSeq`) is not tracked on a host yet.
-      // As `WasmLocalEngine.applyServerBatch`: writes the server answered as already committed, or
-      // folded into another event, leave the pending queue like rejected ones.
-      const rejected = [...srvBatch.rejected];
-      for (const cid of srvBatch.ackedClientEventIds ?? []) rejected.push({ clientEventId: cid, reason: "already_committed" });
-      for (const ev of srvBatch.events) {
-        for (const cid of ev.coalescedClientEventIds ?? []) {
-          if (cid !== ev.clientEventId) rejected.push({ clientEventId: cid, reason: "coalesced" });
-        }
-      }
-      const batchJson = JSON.stringify({
-        events: srvBatch.events.map((ev) => ({
-          seq: ev.seq,
-          clientEventId: ev.clientEventId,
-          op: opToRustJson(ev.op),
-          ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
-        })),
-        rejected,
-        headSeq: srvBatch.headSeq,
-      });
-      await this.hostRequest({ id: 0, type: "applyServerBatch", batchJson });
-      if (srvBatch.evictedKeys && srvBatch.evictedKeys.length > 0) {
-        await this.evictRows(srvBatch.evictedKeys, srvBatch.headSeq > 0 ? srvBatch.headSeq : undefined);
-      }
-      await this.refreshHostState();
-      return [];
-    }
+    if (this._cache) throw new Error("SyncedStore on a host: the host's sync loop applies server batches");
     const tracksDurability =
       srvBatch.durableSeq !== undefined && !srvBatch.partitionId && !srvBatch.partitionSeqs;
     let engineBatch = srvBatch;
@@ -1702,6 +1724,7 @@ export class SyncedStore {
 
   /** Apply an authoritative server batch sequentially and update touched models atomically. */
   applyServerBatch(srvBatch: ServerBatch): Promise<AffectedRow[]> {
+    if (this._cache) return Promise.reject(new Error("SyncedStore on a host: the host's sync loop applies server batches"));
     return this.enqueueBatchWork(async () => {
       if (this.hasSequenceGap(srvBatch) && this._transport?.fetchDelta) {
         await this.catchUpDeltasOrRebootstrap(true);
@@ -1958,6 +1981,23 @@ export class SyncedStore {
     }
     const unique = Array.from(grouped.values());
 
+    if (this._cache) {
+      // The host fetches the slices and hydrates its engine; the rows reach this tab only as
+      // row fills of its live queries (RFC 0004 section 8.1).
+      try {
+        await this.hostSync({ kind: "loadPartial", slices: unique.map((u) => ({ model: u.model, indexName: u.indexName, keyValue: u.keyValue })) });
+        for (const u of unique) this.markSlice(u.model, u.indexName, u.keyValue);
+        await this._cache.client.sync();
+        runInTransition(() => {
+          for (const u of unique) this.notifyCollectionsForModel(u.model);
+        });
+        for (const u of unique) for (const w of u.waiters) w.resolve();
+      } catch (err) {
+        for (const u of unique) for (const w of u.waiters) w.reject(err);
+      }
+      return;
+    }
+
     try {
       let results: PartialLoadResult[];
       if (unique.length === 1 || !transport.fetchPartialBatch) {
@@ -1993,10 +2033,6 @@ export class SyncedStore {
           result.rows.length > 0 ||
           (result.partitionSeqs && Object.keys(result.partitionSeqs).length > 0)
         ) {
-          if (this._cache) {
-            await this.hydrateIntoEngine(result.rows, result.firstSeq, result.partitionSeqs);
-            continue;
-          }
           const affected = await this.engine.hydrateRows(
             result.rows,
             result.firstSeq,
@@ -2008,8 +2044,6 @@ export class SyncedStore {
         }
       }
 
-      // On a host the rows arrive with the host's update: wait for it before readers resume.
-      if (this._cache) await this._cache.client.sync();
       runInTransition(() => {
         if (allAffected.length > 0) {
           this.syncAffectedModels(allAffected);
@@ -2053,7 +2087,18 @@ export class SyncedStore {
     this._hostInit ??= (async () => {
       const res = await port.request({ id: 0, type: "init", schemaJson: JSON.stringify(this.schema), dbName: this._hostDbName });
       if (!res.ok) throw new Error(res.error);
-      const init = res.result as { headSeq: number; hasSnapshot: boolean; opfs?: boolean };
+      const init = res.result as { headSeq: number; hasSnapshot: boolean; opfs?: boolean; schemaVersion?: number };
+      if (init.schemaVersion !== undefined && init.schemaVersion !== this.schemaVersion) {
+        // Another version of the app runs the host (RFC 0004 section 8.9).
+        const info = {
+          serverSchemaVersion: init.schemaVersion,
+          minClientSchemaVersion: init.schemaVersion,
+          reason: this.schemaVersion < init.schemaVersion ? "the engine host runs a newer schema: reload this tab" : "the engine host runs an older schema: reload the app's other tabs",
+        };
+        this._upgradeRequired.set(info);
+        this._onUpgradeRequired?.(info);
+        throw new UpgradeRequiredError(info);
+      }
       this._persistenceBackend.set(init.opfs ? "host:opfs" : "host:memory");
       await this.refreshHostState();
       return init;
@@ -2071,11 +2116,8 @@ export class SyncedStore {
     if (!res.ok) throw new Error(res.error);
     const st = res.result as { headSeq: number; pending: number; slicesJson: string };
     this.applyHostStatus(st);
-    if (this._hostSlices.size === 0 && st.slicesJson && st.slicesJson !== "[]") {
-      for (const sl of JSON.parse(st.slicesJson) as Array<{ model: string; indexName: string; keyValue: string }>) {
-        this._hostSlices.set(`${sl.model}\x1f${sl.indexName}\x1f${sl.keyValue}`, sl);
-      }
-    }
+    // Slices the host has (restored, or another tab's): this tab reads them without a fetch.
+    for (const sl of JSON.parse(st.slicesJson || "[]") as SliceKey[]) this._hostSlices.set(this.sliceKey(sl.model, sl.indexName, sl.keyValue), sl);
   }
 
   private applyHostStatus(st: LiveHostStatus): void {
@@ -2083,14 +2125,54 @@ export class SyncedStore {
     if (this._pendingCount.peek() !== st.pending) runInTransition(() => this._pendingCount.set(st.pending));
   }
 
+  private readonly _hostSyncVersion = signal(0);
+
+  /** The host's sync loop status: cursors, durable watermark, upgrade notice. */
+  private applySyncStatus(st: HostSyncStatus): void {
+    this._hostSync = st;
+    if (st.headSeq > this._hostHead || st.headSeq === 0) this._hostHead = st.headSeq;
+    runInTransition(() => {
+      if (st.upgradeRequired && !this._upgradeRequired.peek()) {
+        this._upgradeRequired.set(st.upgradeRequired);
+        this._onUpgradeRequired?.(st.upgradeRequired);
+      }
+      this._hostSyncVersion.bump();
+    });
+  }
+
+  /** One request to the host's sync loop. */
+  private async hostSync(req: HostSyncRequest): Promise<unknown> {
+    if (!this._hostPort) throw new Error("SyncedStore has no host");
+    return this._hostPort.sync(req);
+  }
+
+  /**
+   * `connect()` on a host: the host bootstraps (or catches up) and opens its connection, for
+   * every tab on it at once; resolves once it did, and this tab's cache shows it. Offline with a
+   * restored replica it resolves too (the host retries in the background).
+   */
+  private async hostConnect(restored?: Promise<boolean>): Promise<void> {
+    this._hostOnline = true;
+    try {
+      const st = (await this.hostSync({
+        kind: "connect",
+        params: { clientId: this.clientId, userId: this.userId, syncGroups: this._syncGroups, schemaVersion: this.schemaVersion },
+      })) as HostSyncStatus;
+      this.applySyncStatus(st);
+      await this._cache!.client.sync();
+    } catch (err) {
+      if (err instanceof UpgradeRequiredError) {
+        this._upgradeRequired.set(err.info);
+        this._onUpgradeRequired?.(err.info);
+        throw err;
+      }
+      await restored?.catch(() => false);
+      if (this._restore.status !== "restored") throw err;
+    }
+  }
+
   /** Clear the confirmed state (a rebootstrap), keeping pending writes. */
   private async resetConfirmed(): Promise<void> {
-    if (this._cache) {
-      await this.hostRequest({ id: 0, type: "clearOpfs", keepPending: true });
-      this._hostSlices.clear();
-      this._hostHead = 0;
-      return;
-    }
     const cleared = this.engine.resetConfirmedState ? this.engine.resetConfirmedState() : [];
     if (cleared.length > 0) this.syncAffectedModels(cleared);
   }
@@ -2105,15 +2187,6 @@ export class SyncedStore {
       return;
     }
     this._hostSlices.set(this.sliceKey(model, indexName, keyValue), { model, indexName, keyValue });
-    this.scheduleSaveHostSlices();
-  }
-
-  private unmarkSlice(model: string, indexName: string, keyValue: string): void {
-    if (!this._cache) {
-      this.engine.unmarkPartialLoaded?.(model, indexName, keyValue);
-      return;
-    }
-    if (this._hostSlices.delete(this.sliceKey(model, indexName, keyValue))) this.scheduleSaveHostSlices();
   }
 
   private isSliceLoaded(model: string, indexName: string, keyValue: string): boolean {
@@ -2127,24 +2200,7 @@ export class SyncedStore {
   }
 
   private loadedSubscriptionHashes(): number[] {
-    if (!this._cache) return this.engine.loadedSubscriptionHashes();
-    return [...new Set([...this._hostSlices.values()].map((s) => subscriptionHash(s.model, s.indexName, s.keyValue)))].sort((a, b) => a - b);
-  }
-
-  private scheduleSaveHostSlices(): void {
-    if (this._hostSlicesSave) return;
-    this._hostSlicesSave = setTimeout(() => {
-      this._hostSlicesSave = null;
-      void this.saveHostSlices().catch(() => {});
-    }, 0);
-  }
-
-  private async saveHostSlices(): Promise<void> {
-    if (this._hostSlicesSave) {
-      clearTimeout(this._hostSlicesSave);
-      this._hostSlicesSave = null;
-    }
-    await this.hostRequest({ id: 0, type: "saveSlices", slicesJson: JSON.stringify([...this._hostSlices.values()]) });
+    return this.engine.loadedSubscriptionHashes();
   }
 
   /** @internal The live entry of a query key (subscribed on first use). */
@@ -2168,7 +2224,11 @@ export class SyncedStore {
     if (found) {
       // One row's lifecycle, not every row of the model.
       found._lifecycleSignal.get();
-      return found.isDeleted ? undefined : found;
+      if (!found.isDeleted) return found;
+      // A deleted instance leaves the pool; a row that comes back is a new instance, so a
+      // reader of a deleted row re-runs when rows of the model arrive.
+      this._modelVersions.get(meta.name)?.get();
+      return undefined;
     }
     if (!suspend) {
       // Re-run when rows of the model arrive.
@@ -2275,7 +2335,24 @@ export class SyncedStore {
     if (!this._cache) return;
     if (port) this._hostPort!.rebind(port);
     this._hostInit = null;
-    this._cache.client.rebind(port);
+    // The new host knows nothing of this tab's sync. It is asked to connect before the live
+    // queries are sent again, so a new host with an empty replica holds them for its bootstrap
+    // (the views keep their screen, RFC 0004 section 6.8); then the tab's slices.
+    const slices = [...this._hostSlices.values()];
+    const cache = this._cache;
+    if (!this._hostOnline) cache.client.rebind(port);
+    void (async () => {
+      if (!this._hostOnline) {
+        await this.hostInit();
+        if (slices.length > 0) await this.hostSync({ kind: "loadPartial", slices });
+        return;
+      }
+      await this.hostInit().catch(() => {});
+      const connected = this.hostConnect();
+      cache.client.rebind(port);
+      if (slices.length > 0) await this.hostSync({ kind: "loadPartial", slices });
+      await connected;
+    })().catch(() => {});
   }
 
   private hostCollection<T extends Model>(
@@ -2374,14 +2451,15 @@ export class SyncedStore {
     col.notifyChanged();
   }
 
+  /** This tab drops a slice: the host evicts its rows once no tab keeps it. */
   private evictSlice(model: string, indexName: string, keyValue: string, ids: readonly string[]): void {
-    this.unmarkSlice(model, indexName, keyValue);
+    this._hostSlices.delete(this.sliceKey(model, indexName, keyValue));
     const keys = ids.map((id) => ({ model, id }));
     for (const id of ids) {
       const m = this._pool.get(model)?.get(id);
       if (m && !m.isDirty && !m._isObserved()) this._pool.get(model)!.delete(id);
     }
-    if (keys.length > 0) void this.hostRequest({ id: 0, type: "evictRows", keys }).catch(() => {});
+    void this.hostSync({ kind: "unloadSlices", slices: [{ model, indexName, keyValue }], keys }).catch(() => {});
   }
 
   /** Dehydrate an unwatched partial slice: its live entry and its rows go, from the host too. */

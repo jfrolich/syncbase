@@ -68,6 +68,9 @@ export interface CacheStats {
   released: number;
 }
 
+/** Writes `onReject` can still name (`HostCache._sent`). */
+const SENT_WRITES_KEPT = 16_384;
+
 const DELETED_ROW: RowState = { fields: {}, deletedAt: 1, recreatedSeq: 0, syncGroups: [], updatedSeq: 0 };
 
 function sameResult(a: LiveResult, b: LiveResult): boolean {
@@ -186,7 +189,7 @@ export interface HostCacheOptions {
   /** The host's status (sync cursor, pending writes). */
   onStatus?(status: LiveHostStatus): void;
   /** A host or server reject of this tab's write. */
-  onReject?(reject: { localSeq: number; clientEventId: string; error: string; op?: MutationOp }): void;
+  onReject?(reject: { localSeq: number; clientEventId: string; error: string; op?: MutationOp; overlay?: string }): void;
   /** An entry is about to go (its retention ran out, or memory pressure). */
   onEntryDropped?(entry: LiveEntry): void;
 }
@@ -220,6 +223,13 @@ export class HostCache {
   private readonly _deleted = new Set<string>();
   private _deletes = 0;
   private readonly _writeWaiters: Array<{ localSeq: number; resolve: () => void; reject: (e: Error) => void }> = [];
+  /**
+   * Writes sent and not yet confirmed or rejected by the server, by `localSeq`, so `onReject`
+   * can name the write a server reject refers to (it may come long after the host's
+   * acknowledgement). Bounded: the oldest go past `SENT_WRITES_KEPT` (writes the server never
+   * settles, e.g. a discarded overlay's).
+   */
+  private readonly _sent = new Map<number, { op: MutationOp; overlay?: string }>();
   private readonly _releases = new Map<string | undefined, RowKey[]>();
   private _releaseScheduled = false;
   private _sweep: ReturnType<typeof setTimeout> | null = null;
@@ -437,6 +447,8 @@ export class HostCache {
   write(op: MutationOp, opts: { clientEventId: string; overlay?: string }): Promise<void> {
     const view = opts.overlay;
     const localSeq = this.client.mutate(op, opts);
+    this._sent.set(localSeq, { op, ...(view !== undefined ? { overlay: view } : {}) });
+    if (this._sent.size > SENT_WRITES_KEPT) this._sent.delete(this._sent.keys().next().value!);
     if (previews(op)) {
       const p: PatchEntry = { localSeq, view, op };
       this._patches.push(p);
@@ -561,9 +573,11 @@ export class HostCache {
       const applied = this.client.appliedLocalSeq;
       const rejects = new Map(ev.rejects.map((r) => [r.localSeq, r]));
       for (const rej of ev.rejects) {
-        const op = settled.find((p) => p.localSeq === rej.localSeq)?.op;
-        this._opts.onReject?.({ ...rej, ...(op ? { op } : {}) });
+        const w = this._sent.get(rej.localSeq);
+        this._sent.delete(rej.localSeq);
+        this._opts.onReject?.({ ...rej, ...(w ? { op: w.op } : {}), ...(w?.overlay !== undefined ? { overlay: w.overlay } : {}) });
       }
+      for (const seq of ev.header.confirmed ?? []) this._sent.delete(seq);
       let keep = 0;
       for (const w of this._writeWaiters) {
         const rej = rejects.get(w.localSeq);

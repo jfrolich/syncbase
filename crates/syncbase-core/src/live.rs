@@ -65,7 +65,7 @@ use crate::query::exec::{
 };
 use crate::schema::SchemaDescriptor;
 use crate::storage::{ObjectStore, WalStore};
-use crate::value::{RowKey, RowState, Value};
+use crate::value::{FieldEntry, FieldValue, RowKey, RowState, Value};
 
 pub type TabId = u32;
 pub type SubId = u32;
@@ -242,6 +242,128 @@ pub struct UpdateHeader {
     pub reads: Vec<ReadAnswer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_views: Vec<RowViewRange>,
+    /// Rows whose CRDT fields come as deltas against the version the tab
+    /// holds (RFC 0004 section 8.6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crdt_deltas: Vec<CrdtDelta>,
+}
+
+/// A row of the row section whose listed CRDT fields are deltas: the field
+/// in the frame keeps `checkpoint_covered_seq` but has an empty checkpoint
+/// and only the updates the tab does not hold. The tab's field is its held
+/// field's checkpoint and its held updates without those at `drop`, merged
+/// with the frame's updates in `(seq, bytes)` order (the order the engine
+/// keeps). Other fields of the row are whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrdtDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    pub model: String,
+    pub id: String,
+    pub fields: Vec<CrdtFieldDelta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrdtFieldDelta {
+    pub field: String,
+    /// Indexes of held updates the field no longer has (a local update the
+    /// server confirmed under its own seq, a compaction of the updates list).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop: Vec<u32>,
+}
+
+/// A CRDT field as a tab holds it: hashes of its checkpoint and updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldCrdt {
+    checkpoint: u64,
+    covered: u64,
+    updates: Vec<(u64, u64)>,
+}
+
+fn bytes_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (bytes.len() as u64).rotate_left(32)
+}
+
+fn has_crdt(row: &RowState) -> bool {
+    row.fields
+        .values()
+        .any(|f| matches!(f.value, FieldValue::Crdt(_)))
+}
+
+fn crdt_fingerprint(row: &RowState) -> Vec<(String, HeldCrdt)> {
+    row.fields
+        .iter()
+        .filter_map(|(name, f)| match &f.value {
+            FieldValue::Crdt(c) => Some((
+                name.clone(),
+                HeldCrdt {
+                    checkpoint: bytes_hash(&c.checkpoint),
+                    covered: c.checkpoint_covered_seq,
+                    updates: c.updates.iter().map(|(s, b)| (*s, bytes_hash(b))).collect(),
+                },
+            )),
+            FieldValue::Scalar(_) => None,
+        })
+        .collect()
+}
+
+/// Turn the CRDT fields of `row` the tab holds a base of into deltas (see
+/// [`CrdtDelta`]); `new` is the fingerprint of `row`. A field whose
+/// checkpoint changed, or whose updates are not in `(seq, bytes)` order,
+/// goes whole.
+fn crdt_delta(
+    old: &[(String, HeldCrdt)],
+    new: &[(String, HeldCrdt)],
+    row: &mut RowState,
+) -> Vec<CrdtFieldDelta> {
+    let mut out = Vec::new();
+    for (name, n) in new {
+        let Some((_, o)) = old.iter().find(|(f, _)| f == name) else {
+            continue;
+        };
+        if o.checkpoint != n.checkpoint || o.covered != n.covered {
+            continue;
+        }
+        let Some(FieldEntry {
+            value: FieldValue::Crdt(c),
+            ..
+        }) = row.fields.get_mut(name)
+        else {
+            continue;
+        };
+        if !c.updates.windows(2).all(|w| w[0] < w[1]) {
+            continue;
+        }
+        let have: HashSet<(u64, u64)> = o.updates.iter().copied().collect();
+        let now: HashSet<(u64, u64)> = n.updates.iter().copied().collect();
+        let drop: Vec<u32> = o
+            .updates
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| !now.contains(u))
+            .map(|(i, _)| i as u32)
+            .collect();
+        let updates = std::mem::take(&mut c.updates);
+        c.updates = updates
+            .into_iter()
+            .zip(n.updates.iter())
+            .filter(|(_, h)| !have.contains(h))
+            .map(|(u, _)| u)
+            .collect();
+        c.checkpoint = Vec::new();
+        out.push(CrdtFieldDelta {
+            field: name.clone(),
+            drop,
+        });
+    }
+    out
 }
 
 /// Counters of the footprint test (benchmarks and tests).
@@ -465,6 +587,8 @@ struct Tab {
     held_order: VecDeque<(LiveView, RowKey)>,
     /// Held rows a write changed since the last update.
     touched: BTreeSet<(LiveView, RowKey)>,
+    /// CRDT fields of held rows, as last sent (the base of deltas).
+    crdt_held: HashMap<(LiveView, RowKey), Vec<(String, HeldCrdt)>>,
     applied_local_seq: u64,
     sent_local_seq: u64,
     rejects: Vec<LiveReject>,
@@ -1314,6 +1438,8 @@ impl LiveTable {
         let mut reruns = 0u64;
         let mut changed = 0u64;
         let mut partial = false;
+        // Rows the tab did not hold before this update (no delta base).
+        let mut fresh: HashSet<(LiveView, RowKey)> = HashSet::new();
         let resume = t.resume_after.take();
         let (head, tail): (Vec<_>, Vec<_>) = t
             .subs
@@ -1339,6 +1465,7 @@ impl LiveTable {
                     if t.held.get(&hk) != Some(&v) {
                         if !t.held.contains_key(&hk) {
                             t.held_order.push_back(hk.clone());
+                            fresh.insert(hk.clone());
                         }
                         t.held.insert(hk, v);
                         rows.entry(sub.view.clone()).or_default().insert(k, r);
@@ -1430,6 +1557,7 @@ impl LiveTable {
                     if t.held.get(&hk) != Some(&v) {
                         if !t.held.contains_key(&hk) {
                             t.held_order.push_back(hk.clone());
+                            fresh.insert(hk.clone());
                         }
                         t.held.insert(hk, v);
                         rows.entry(view.clone()).or_default().insert(k.clone(), r);
@@ -1478,6 +1606,35 @@ impl LiveTable {
         let t = self.tabs.get_mut(&tab).expect("tab");
         let seq_moved = header.applied_local_seq != t.sent_local_seq;
         t.sent_local_seq = header.applied_local_seq;
+        // CRDT fields of rows the tab holds go as deltas (section 8.6).
+        for (view, m) in rows.iter_mut() {
+            for (key, row) in m.iter_mut() {
+                let hk = (view.clone(), key.clone());
+                if !has_crdt(row) {
+                    t.crdt_held.remove(&hk);
+                    continue;
+                }
+                let fp = crdt_fingerprint(row);
+                if !fresh.contains(&hk) {
+                    if let Some(old) = t.crdt_held.get(&hk) {
+                        let fields = crdt_delta(old, &fp, row);
+                        if !fields.is_empty() {
+                            header.crdt_deltas.push(CrdtDelta {
+                                view: view.name(),
+                                model: key.model.clone(),
+                                id: key.id.clone(),
+                                fields,
+                            });
+                        }
+                    }
+                }
+                t.crdt_held.insert(hk, fp);
+            }
+        }
+        if t.crdt_held.len() > t.held.len() {
+            let held = &t.held;
+            t.crdt_held.retain(|hk, _| held.contains_key(hk));
+        }
         let row_count: usize = rows.values().map(BTreeMap::len).sum();
         if header.results.is_empty()
             && header.rejects.is_empty()

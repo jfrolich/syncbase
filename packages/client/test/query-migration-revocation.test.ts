@@ -1,15 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
-  MemoryPersistence,
   Model,
+  type MutationOp,
   type RustWasmModule,
+  type SchemaMigration,
   SyncedStore,
+  UpgradeRequiredError,
+  buildSchemaDescriptor,
   createInProcessHost,
   defineMigration,
   field,
   model,
 } from "../src/index.ts";
+import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
@@ -70,36 +74,32 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     store.dispose();
   });
 
-  // Not on the host yet: a host opens its own storage, and migrating a persisted replica there
-  // is not built (RFC 0004 section 8.1); this runs today's store-level persistence.
-  test("schema migrations upgrade persisted v1 snapshots to v2 and clear incompatible downgrades", async () => {
-    const persistence = new MemoryPersistence();
-    const storeV1 = new SyncedStore({
-      models: [Task],
-      schemaVersion: 1,
-      persistence,
-      syncGroups: ["team:eng"],
-    });
-    // Hydrate confirmed v1 server row into persisted snapshot
-    await storeV1.applyServerBatch({
-      events: [
-        {
-          seq: 1,
-          clientEventId: null,
-          op: {
-            op: "put",
-            model: "Task",
-            id: "t1",
-            fields: { title: "Legacy task", teamId: "eng", status: "open", priority: 1 },
-            syncGroups: ["team:eng"],
-          },
-        },
-      ],
-      rejected: [],
-      headSeq: 1,
-    });
-    await storeV1.flushPersistence();
+  // On the host (RFC 0004 Phase 2b): the host migrates the replica it saved when it opens it.
+  test("schema migrations upgrade a host's persisted v1 replica to v2 and discard it on a downgrade", async () => {
+    const opfs = memoryOpfs();
+    const srv = new ScriptedServer(wasm, buildSchemaDescriptor([Task]));
+    srv.commit([
+      { op: { op: "put", model: "Task", id: "t1", fields: { title: "Legacy task", teamId: "eng", status: "open", priority: 1 }, syncGroups: ["team:eng"] } as MutationOp },
+    ]);
+    const open = (schemaVersion: number, migrations?: SchemaMigration[], transport = true) =>
+      createInProcessHost({
+        models: [Task],
+        wasm,
+        dbName: "migrations",
+        schemaVersion,
+        ...(migrations ? { migrations } : {}),
+        ...(transport ? { transport: srv.transport() } : {}),
+        opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 },
+      });
+
+    // v1: the host bootstraps the row and saves its replica.
+    const hostV1 = open(1);
+    const storeV1 = new SyncedStore({ models: [Task], host: hostV1, schemaVersion: 1, syncGroups: ["team:eng"] });
+    await storeV1.connect();
+    expect((await storeV1.load(Task, "t1"))?.status).toBe("open");
+    await hostV1.host.opfsHost!.handle({ id: 0, type: "flushL0" });
     storeV1.dispose();
+    hostV1.host.dispose();
 
     const migrateOpenToTodo = defineMigration({
       fromVersion: 1,
@@ -119,26 +119,35 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
       },
     });
 
-    const storeV2 = new SyncedStore({
-      models: [Task],
-      schemaVersion: 2,
-      migrations: [migrateOpenToTodo],
-      persistence,
-      syncGroups: ["team:eng"],
-    });
-    expect(await storeV2.restoreFromPersistence()).toBe(true);
-    expect(storeV2.get(Task, "t1")?.status).toBe("todo");
-    await storeV2.flushPersistence();
+    // v2, offline: the host migrates the replica as it opens it; the tab reads it at once.
+    const hostV2 = open(2, [migrateOpenToTodo], false);
+    const storeV2 = new SyncedStore({ models: [Task], host: hostV2, schemaVersion: 2, syncGroups: ["team:eng"] });
+    expect((await storeV2.load(Task, "t1"))?.status).toBe("todo");
+    expect(hostV2.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "migrated" });
+    // A tab of the old version is refused by the new host.
+    const oldTab = new SyncedStore({ models: [Task], host: hostV2, schemaVersion: 1, syncGroups: ["team:eng"] });
+    await expect(oldTab.connect()).rejects.toBeInstanceOf(UpgradeRequiredError);
+    expect(oldTab.upgradeRequired?.serverSchemaVersion).toBe(2);
+    oldTab.dispose();
+    await hostV2.settled();
     storeV2.dispose();
+    hostV2.host.dispose();
 
-    // Downgrade to v1 without migration path -> clears stale snapshot cleanly instead of corrupting
-    const storeDowngrade = new SyncedStore({
-      models: [Task],
-      schemaVersion: 1,
-      persistence,
-    });
-    expect(await storeDowngrade.restoreFromPersistence()).toBe(false);
-    expect(storeDowngrade.all(Task).length).toBe(0);
+    // The migrated replica was saved at v2: reopening v2 needs no migration.
+    const hostV2b = open(2, [migrateOpenToTodo], false);
+    const storeV2b = new SyncedStore({ models: [Task], host: hostV2b, schemaVersion: 2 });
+    expect((await storeV2b.load(Task, "t1"))?.status).toBe("todo");
+    expect(hostV2b.host.opfsHost!.openedReplica).toEqual({ savedVersion: 2, outcome: "same" });
+    storeV2b.dispose();
+    hostV2b.host.dispose();
+
+    // Downgrade to v1 without a migration path: the replica is discarded, not misread.
+    const hostDown = open(1, undefined, false);
+    const storeDown = new SyncedStore({ models: [Task], host: hostDown, schemaVersion: 1 });
+    expect(await storeDown.load(Task, "t1")).toBeUndefined();
+    expect(hostDown.host.opfsHost!.openedReplica).toEqual({ savedVersion: 2, outcome: "discarded" });
+    storeDown.dispose();
+    hostDown.host.dispose();
   });
 
   test("revokeSyncGroups purges unauthorized cached rows immediately", async () => {

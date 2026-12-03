@@ -25,7 +25,12 @@ export class CrdtFieldController<TDoc = unknown> {
   private _doc: TDoc;
   private readonly _version: Signal<number>;
   private readonly _onEmitLocal: (update: Uint8Array) => void;
+  /** Updates applied to the doc, by content (`bytesKey`): a local edit the host echoes back, or a relayed one the server confirms, is not applied again. */
   private _appliedKeys = new Set<string>();
+  /** Update and checkpoint byte arrays already looked at: a held update (the same array in every later row) costs one lookup, not a hash of its bytes. */
+  private _seen = new WeakSet<Uint8Array>();
+  /** Updates applied to the doc (tests and stats). */
+  appliedUpdates = 0;
   private _suppressLocal = false;
   private _unsubscribeDoc?: () => void;
 
@@ -65,11 +70,12 @@ export class CrdtFieldController<TDoc = unknown> {
 
   /** Commit a binary CRDT update locally and queue it for sync. */
   commitUpdate(update: Uint8Array): void {
-    const key = `local:${bytesKey(update)}`;
+    const key = bytesKey(update);
     this._suppressLocal = true;
     try {
       if (!this._appliedKeys.has(key)) {
         this.codec.applyUpdate(this._doc, update);
+        this.appliedUpdates++;
         this._appliedKeys.add(key);
       }
     } finally {
@@ -84,11 +90,12 @@ export class CrdtFieldController<TDoc = unknown> {
    * for sub-frame collaborative typing, without queuing a local write or mutating seq.
    */
   applyEphemeralUpdate(update: Uint8Array): void {
-    const key = `relay:${bytesKey(update)}`;
+    const key = bytesKey(update);
     if (this._appliedKeys.has(key)) return;
     this._suppressLocal = true;
     try {
       this.codec.applyUpdate(this._doc, update);
+      this.appliedUpdates++;
       this._appliedKeys.add(key);
     } finally {
       this._suppressLocal = false;
@@ -98,32 +105,45 @@ export class CrdtFieldController<TDoc = unknown> {
 
   /**
    * Synchronize this CRDT doc from materialized engine state (checkpoint + ordered updates).
-   * Called after initial hydration or after an optimistic rebase.
+   * Called after initial hydration and for every new version of the row. Applies only what the
+   * doc lacks; an update or checkpoint array seen before costs one lookup (a host-backed store
+   * keeps held updates as the same arrays across row versions, RFC 0004 section 8.6), so a
+   * remote edit costs what its update costs, whatever the document's size.
    */
   syncFromState(state: CrdtFieldState | undefined): void {
     if (!state) return;
     this._suppressLocal = true;
     try {
-      // Rebuild cleanly if a new compacted checkpoint arrived.
-      const cpKey = state.checkpoint.length > 0 ? `cp:${bytesKey(state.checkpoint)}` : "";
-      if (cpKey && !this._appliedKeys.has(cpKey)) {
-        this._unsubscribeDoc?.();
-        this._doc = this.codec.createDoc();
-        this._appliedKeys.clear();
-        this.codec.applyUpdate(this._doc, state.checkpoint);
-        this._appliedKeys.add(cpKey);
-        this.attachDocListener();
-      }
       let changed = false;
+      // Rebuild cleanly if a new compacted checkpoint arrived.
+      const cp = state.checkpoint;
+      if (cp.length > 0 && !this._seen.has(cp)) {
+        this._seen.add(cp);
+        const cpKey = `cp:${bytesKey(cp)}`;
+        if (!this._appliedKeys.has(cpKey)) {
+          this._unsubscribeDoc?.();
+          this._doc = this.codec.createDoc();
+          this._appliedKeys.clear();
+          this._seen = new WeakSet([cp]);
+          this.codec.applyUpdate(this._doc, cp);
+          this.appliedUpdates++;
+          this._appliedKeys.add(cpKey);
+          this.attachDocListener();
+          changed = true;
+        }
+      }
       for (const u of state.updates) {
-        const key = `u:${u.seq}:${bytesKey(u.bytes)}`;
+        if (this._seen.has(u.bytes)) continue;
+        this._seen.add(u.bytes);
+        const key = bytesKey(u.bytes);
         if (!this._appliedKeys.has(key)) {
           this.codec.applyUpdate(this._doc, u.bytes);
+          this.appliedUpdates++;
           this._appliedKeys.add(key);
           changed = true;
         }
       }
-      if (changed || cpKey) {
+      if (changed) {
         this._version.bump();
       }
     } finally {
@@ -143,6 +163,8 @@ export class CrdtFieldController<TDoc = unknown> {
     if (this.codec.onLocalUpdate) {
       this._unsubscribeDoc = this.codec.onLocalUpdate(this._doc, (update) => {
         if (this._suppressLocal) return;
+        // Applied by the editor: the host's echo of it is not applied again.
+        this._appliedKeys.add(bytesKey(update));
         this._version.bump();
         this._onEmitLocal(update);
       });

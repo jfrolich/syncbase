@@ -21,10 +21,11 @@
 import { decodeUpdateFrame } from "./row-codec.ts";
 import { buildSchemaDescriptor, type ModelClass } from "./decorators.ts";
 import { SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
-import type { MutationOp, RowKey, RowState, SchemaDescriptor } from "./types.ts";
+import type { CrdtFieldState, MutationOp, RowKey, RowState, SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
 import type { RustWasmModule } from "./wasm-engine.ts";
 import type { CommandDefinition } from "./command.ts";
+import type { DeclarativeMigration, MigrationRegistry, SchemaMigration } from "./migration.ts";
 
 /** What a subscription returns (Rust `SubMode`). */
 export type LiveMode = "rows" | "ids" | "count" | "aggregate" | "get";
@@ -73,6 +74,57 @@ export interface LiveUpdateHeader {
   removed?: Array<{ view?: string; model: string; id: string }>;
   reads?: Array<{ reqId: number; found: RowKey[] }>;
   rowViews?: Array<{ view?: string; count: number }>;
+  /** Rows whose CRDT fields are deltas against the held row (RFC 0004 section 8.6). */
+  crdtDeltas?: LiveCrdtDelta[];
+}
+
+/**
+ * A row of the frame whose listed CRDT fields are deltas: the frame's field has no checkpoint
+ * and only the updates the tab lacks; the tab's field is its held field's checkpoint and updates
+ * without those at `drop`, merged with the frame's updates in `(seq, bytes)` order.
+ */
+export interface LiveCrdtDelta {
+  view?: string;
+  model: string;
+  id: string;
+  fields: Array<{ field: string; drop?: number[] }>;
+}
+
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return a.length - b.length;
+}
+
+/** The row a delta (`LiveCrdtDelta`) describes, from the held `base` and the frame's `row`. */
+export function applyCrdtDelta(base: RowState, row: RowState, fields: LiveCrdtDelta["fields"]): RowState {
+  const out: RowState = { ...row, fields: { ...row.fields } };
+  for (const d of fields) {
+    const b = base.fields[d.field];
+    const n = row.fields[d.field];
+    if (b?.kind !== "crdt" || n?.kind !== "crdt" || (b.value.checkpointCoveredSeq ?? 0) !== (n.value.checkpointCoveredSeq ?? 0)) {
+      throw new Error(`live update: CRDT delta for ${d.field} without its base`);
+    }
+    const drop = d.drop && d.drop.length > 0 ? new Set(d.drop) : null;
+    const kept = drop ? b.value.updates.filter((_, i) => !drop.has(i)) : b.value.updates;
+    const add = n.value.updates;
+    const updates: CrdtFieldState["updates"] = [];
+    let i = 0;
+    let j = 0;
+    while (i < kept.length || j < add.length) {
+      const x = kept[i];
+      const y = add[j];
+      if (y === undefined || (x !== undefined && (x.seq - y.seq || compareBytes(x.bytes, y.bytes)) < 0)) {
+        updates.push(x!);
+        i++;
+      } else {
+        updates.push(y);
+        j++;
+      }
+    }
+    out.fields[d.field] = { seq: n.seq, kind: "crdt", value: { checkpoint: b.value.checkpoint, checkpointCoveredSeq: n.value.checkpointCoveredSeq, updates } };
+  }
+  return out;
 }
 
 /** Tab to host (RFC 0004 section 6.1). */
@@ -171,6 +223,12 @@ export class LiveHostClient {
   private _staleRows: Map<string, HeldRow> | null = null;
   /** The read sent last by `rebind`; stale rows go once it is answered and the update is whole. */
   private _rebindRead: { reqId: number; answered: boolean } | null = null;
+  /**
+   * Subscriptions sent again by `rebind` the new host has not answered yet. Stale rows stay until
+   * every one is answered: a new host may hold a query (a first bootstrap, RFC 0004 section
+   * 6.8), and its rows must stay readable meanwhile.
+   */
+  private readonly _unanswered = new Set<number>();
   /** Waiters for the end of an update (`sync`). */
   private _syncWaiters: Array<{ reqId: number; answered: boolean; resolve: () => void }> = [];
   private _nextSub = 1;
@@ -252,6 +310,7 @@ export class LiveHostClient {
     this._requests.delete(subId);
     this._results.delete(subId);
     this._heldResults.delete(subId);
+    this._unanswered.delete(subId);
     this.send({ kind: "unsubscribe", subId });
   }
 
@@ -338,7 +397,11 @@ export class LiveHostClient {
     this._durable = false;
     this._appliedLocalSeq = 0;
     this._epoch = 0;
-    for (const req of this._requests.values()) this.send({ kind: "subscribe", req });
+    this._unanswered.clear();
+    for (const req of this._requests.values()) {
+      this._unanswered.add(req.subId);
+      this.send({ kind: "subscribe", req });
+    }
     const resend = [...this._forwarded.values(), ...this._unacked].sort((a, b) => a.localSeq - b.localSeq);
     for (const w of resend) this.send({ kind: "mutate", ...w });
     // Answered after every resubscribe (same queue priority, in order): an update in which each
@@ -415,13 +478,26 @@ export class LiveHostClient {
     this.updates++;
     const eager = frame.rowCount <= EAGER_DECODE_ROWS;
     const rows: LiveUpdateEvent["rows"] = [];
+    let deltas: Map<string, LiveCrdtDelta["fields"]> | null = null;
+    for (const d of h.crdtDeltas ?? []) (deltas ??= new Map()).set(viewKey(d.view, d.model, d.id), d.fields);
     let i = 0;
     for (const rv of h.rowViews ?? []) {
       for (let n = 0; n < rv.count; n++, i++) {
         const key = frame.keyAt(i);
         const vk = viewKey(rv.view, key.model, key.id);
-        const held: HeldRow = eager ? { frame: null, index: i, decoded: frame.rowAt(i).row } : { frame, index: i };
-        if (eager) this.rowsDecoded++;
+        const delta = deltas?.get(vk);
+        let held: HeldRow;
+        if (delta) {
+          // A CRDT delta: applied to the held row. None held: the tab released it and the host
+          // has not seen that yet (it forgets the row when it does), so the delta is dropped.
+          const base = this._rows.has(vk) ? this.row(key.model, key.id, rv.view) : undefined;
+          if (!base) continue;
+          held = { frame: null, index: i, decoded: applyCrdtDelta(base, frame.rowAt(i).row, delta) };
+          this.rowsDecoded++;
+        } else {
+          held = eager ? { frame: null, index: i, decoded: frame.rowAt(i).row } : { frame, index: i };
+          if (eager) this.rowsDecoded++;
+        }
         this._rows.set(vk, held);
         this._staleRows?.delete(vk);
         this._heldRemovals.delete(vk);
@@ -432,6 +508,7 @@ export class LiveHostClient {
     const results: LiveResult[] = [];
     for (const r of h.results ?? []) {
       if (!this._requests.has(r.subId)) continue;
+      this._unanswered.delete(r.subId);
       if (!this._results.has(r.subId)) {
         this._results.set(r.subId, r);
         this._heldResults.delete(r.subId);
@@ -471,7 +548,7 @@ export class LiveHostClient {
       }
       for (const seq of h.confirmed ?? []) this._forwarded.delete(seq);
       // After a rebind, the first full update re-sent every row a result references: the rest is gone.
-      if (this._staleRows && this._rebindRead?.answered) {
+      if (this._staleRows && this._rebindRead?.answered && this._unanswered.size === 0) {
         this._rebindRead = null;
         for (const vk of this._staleRows.keys()) {
           const [view, model, id] = vk.split("\u0000") as [string, string, string];
@@ -519,20 +596,32 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
    * on every rebase while it is pending; a name the host does not know is rejected at `mutate`.
    */
   commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
-  /** Migrations of the app's schema versions (applied by the host when it opens the store). */
-  migrations?: unknown[];
+  /**
+   * The app's schema version (default 1). The host saves it with its replica and migrates a
+   * replica saved at an older version when it opens it (`migrations`); a tab whose
+   * `SyncedStore.schemaVersion` differs is refused at connect (`UpgradeRequiredError`, RFC 0004
+   * section 8.9).
+   */
+  schemaVersion?: number;
+  /** Migrations of the app's schema versions (applied by the host when it opens its replica). */
+  migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
   /** Name of the local database (OPFS directory). */
   dbName?: string;
 }
 
 function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostOptions["loadWasm"] }): SharedSyncbaseHostOptions {
   const schema = opts.schema ?? (opts.models ? buildSchemaDescriptor(opts.models) : undefined);
-  const { commands, ...rest } = opts;
+  const { commands, schemaVersion, migrations, ...rest } = opts;
   return {
     ...rest,
     ...(schema ? { schema } : {}),
     ...(opts.dbName ? { dbName: opts.dbName } : {}),
-    ...(commands ? { opfsOptions: { ...opts.opfsOptions, commands } } : {}),
+    opfsOptions: {
+      ...opts.opfsOptions,
+      ...(commands ? { commands } : {}),
+      ...(schemaVersion !== undefined ? { schemaVersion } : {}),
+      ...(migrations ? { migrations } : {}),
+    },
   };
 }
 

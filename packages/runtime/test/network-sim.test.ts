@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
-  MemoryLocalEngine,
   type MutationOp,
   type PartitionCursorMap,
   type PendingMutation,
@@ -13,7 +12,6 @@ import {
   type ServerBatch,
   type SyncTransport,
   SyncedStore,
-  WasmLocalEngine,
   defineCommand,
   field,
   crdtField,
@@ -22,6 +20,7 @@ import {
   Model,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { emittingTransport, hostStore } from "./host-helpers.ts";
 import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
@@ -165,6 +164,8 @@ interface SimClientNode {
   syncGroups: string[];
   online: boolean;
   store: SyncedStore;
+  /** The store's engine host (RFC 0004 Phase 2b): it runs the sync loop. */
+  tab: ReturnType<typeof hostStore>;
   ws: HibernatableWebSocket;
   batchListeners: Set<(b: ServerBatch) => void>;
   evictListeners: Set<(keys: RowKey[], seq?: number) => void>;
@@ -363,19 +364,18 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       },
     };
 
-    const localEngine = cfg.useWasm
-      ? new WasmLocalEngine(wasm, simSchema)
-      : new MemoryLocalEngine(simSchema);
-
-    const store = new SyncedStore({
+    // A host-backed store: the host's sync loop takes the frames (every client's engine is the
+    // Rust one in a host; `useWasm` no longer picks a TS engine for the moved suite).
+    void cfg.useWasm;
+    const tab = hostStore({
       models: [SimIssue],
       commands: [upvoteCmd],
       transport,
-      localEngine,
       clientId: cfg.clientId,
       userId: cfg.userId,
       syncGroups: cfg.syncGroups,
     });
+    const store = tab.store;
 
     nodes.push({
       clientId: cfg.clientId,
@@ -383,6 +383,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       syncGroups: [...cfg.syncGroups],
       online: true,
       store,
+      tab,
       ws,
       batchListeners,
       evictListeners,
@@ -395,6 +396,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
 
   for (const n of nodes) {
     await n.store.connect();
+    await n.tab.settled();
   }
 
   const deliverDueFrames = async (forceAll = false) => {
@@ -430,31 +432,24 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
             expect(evGroups.some((g) => allowed.has(g))).toBe(true);
           }
         }
-        await node.store.applyServerBatch(f.msg.batch);
+        for (const l of node.batchListeners) l(f.msg.batch);
       } else if (f.msg.type === "evict") {
         const msg = f.msg as { type: "evict"; keys: RowKey[]; seq?: number; headSeq?: number };
-        node.store.evictRows(msg.keys, msg.seq ?? msg.headSeq);
+        for (const l of node.evictListeners) l(msg.keys, msg.seq ?? msg.headSeq);
       } else if (f.msg.type === "revoke") {
         node.syncGroups = node.syncGroups.filter((g) => !f.msg.removedGroups.includes(g));
-        node.store.revokeSyncGroups(f.msg.removedGroups);
+        for (const l of node.revokeListeners) l(f.msg.removedGroups);
       }
+      await node.tab.settled();
     }
   };
 
   const checkAuthorizationInvariantEveryTick = () => {
     for (const n of nodes) {
       const allowed = new Set(n.syncGroups);
-      const rows = n.store.engine.scanModel("SimIssue");
-      for (const { row } of rows) {
-        if (row.syncGroups.length > 0) {
-          // Confirmed rows must ALWAYS intersect allowed groups (pending unauthorized local ops are rejected on commit).
-          const confirmed = n.store.engine.getConfirmed?.("SimIssue", "");
-          void confirmed;
-        }
-      }
-      // Check every confirmed row in the engine directly!
+      // Check every confirmed row in the host's engine directly!
       for (const id of ["i1", "i2", "i3", "i4", "s1"]) {
-        const conf = n.store.engine.getConfirmed?.("SimIssue", id);
+        const conf = n.tab.confirmed("SimIssue", id);
         if (conf && conf.syncGroups.length > 0) {
           expect(conf.syncGroups.some((g) => allowed.has(g))).toBe(true);
         }
@@ -491,26 +486,26 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
           .save();
       } else if (opKind === 1) {
         // Patch without syncGroups (tests New Bug B: must inherit row syncGroups and never leak!)
-        const existing = node.store.get(SimIssue, id);
+        const existing = await node.store.load(SimIssue, id);
         if (existing) {
           existing.title = `p${++writeSeq}`;
           await existing.save();
         }
       } else if (opKind === 2) {
         // Delete
-        const existing = node.store.get(SimIssue, id);
+        const existing = await node.store.load(SimIssue, id);
         if (existing) {
           await existing.delete();
         }
       } else if (opKind === 3) {
         // Semantic command (Bug 5: server expands to primitive patch!)
-        const existing = node.store.get(SimIssue, id);
+        const existing = await node.store.load(SimIssue, id);
         if (existing) {
           await node.store.runCommand(upvoteCmd, existing, { by: 1 });
         }
       } else if (opKind === 4) {
         // CRDT PN-Counter increment
-        const existing = node.store.get(SimIssue, id);
+        const existing = await node.store.load(SimIssue, id);
         if (existing) {
           const doc = new PnCounterDoc();
           const curState = node.store._peekCrdtState("SimIssue", id, "counter");
@@ -523,23 +518,22 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
         }
       } else if (opKind === 5 && node.userId === "bob") {
         // Bob moves a shared [eng, design] row to [design] only -> Alice must receive eviction!
-        const existing = node.store.get(SimIssue, id);
+        const existing = await node.store.load(SimIssue, id);
         if (existing && existing.syncGroups.includes("team:eng") && existing.syncGroups.includes("team:design")) {
           // Send direct patch moving syncGroups via engine/transport
+          // A raw write through the tab's port: the host applies it and sends it upstream.
           const cid = `${node.clientId}:move-${++writeSeq}`;
-          const { pending } = await node.store.engine.applyLocal(cid, {
-            op: "patch",
-            model: "SimIssue",
-            id,
-            fields: { title: `moved-${writeSeq}` },
-            syncGroups: ["team:design"],
-          });
-          if (node.online) {
-            await fanout.onWebSocketMessage(
-              node.ws,
-              JSON.stringify({ type: "mutate", mutations: [pending] }),
-            );
-          }
+          node.store.cache!.client.mutate(
+            {
+              op: "patch",
+              model: "SimIssue",
+              id,
+              fields: { title: `moved-${writeSeq}` },
+              syncGroups: ["team:design"],
+            },
+            { clientEventId: cid },
+          );
+          await node.tab.settled();
         }
       } else if (opKind === 6 && node.userId === "alice") {
         // Unauthorized write attempt: Alice tries to create a row in team:secret -> MUST be rejected!
@@ -564,7 +558,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
           userId: node.userId,
           syncGroups: [...node.syncGroups],
           subscriptions: [],
-          lastSentSeq: node.store.headSeq,
+          lastSentSeq: node.tab.headSeq,
         });
         for (const l of node.reconnectListeners) l();
       }
@@ -590,7 +584,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
           userId: n.userId,
           syncGroups: [...n.syncGroups],
           subscriptions: [],
-          lastSentSeq: isCrash ? n.store.headSeq : (prevAtt?.lastSentSeq ?? n.store.headSeq),
+          lastSentSeq: isCrash ? n.tab.headSeq : (prevAtt?.lastSentSeq ?? n.tab.headSeq),
         });
         if (isCrash) {
           for (const l of n.reconnectListeners) l();
@@ -625,7 +619,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
         userId: n.userId,
         syncGroups: [...n.syncGroups],
         subscriptions: [],
-        lastSentSeq: n.store.headSeq,
+        lastSentSeq: n.tab.headSeq,
       });
     }
   }
@@ -634,16 +628,9 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
   // Resync all clients (handles dropped frames, Fan-out restarts, and rebootstrap after WAL trim)
   for (let round = 0; round < 3; round++) {
     for (const n of nodes) {
-      // Trigger reconnect catchup + flush any offline pending mutations
+      // Trigger reconnect catchup; the host sends its pending writes again on the new connection.
       for (const l of n.reconnectListeners) l();
-      const pending = n.store.engine.pendingMutations();
-      if (pending.length > 0) {
-        const serialized = pending.map((m) => ({
-          ...m,
-          op: m.op.op === "crdtUpdate" ? { ...m.op, update: Array.from(m.op.update) } : m.op,
-        }));
-        await fanout.onWebSocketMessage(n.ws, JSON.stringify({ type: "mutate", mutations: serialized }));
-      }
+      await n.tab.settled();
     }
     await fanout.flushCrdtBuffers();
     await sequencer.waitForBackgroundWork();
@@ -655,13 +642,14 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
 
   // Final catchup pull for any client still behind headSeq (e.g. after Fan-out restart dropped lastSentSeq)
   for (const n of nodes) {
-    if (n.store.headSeq < sequencer.manifest.headSeq) {
-      const delta = await sequencer.readDelta(n.store.headSeq, n.syncGroups);
+    if (n.tab.headSeq < sequencer.manifest.headSeq) {
+      const delta = await sequencer.readDelta(n.tab.headSeq, n.syncGroups);
       if (delta.rebootstrapRequired) {
         await n.store.performRebootstrap();
       } else {
-        await n.store.applyServerBatch(delta);
+        for (const l of n.batchListeners) l(delta);
       }
+      await n.tab.settled();
     }
   }
   await deliverDueFrames(true);
@@ -700,7 +688,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       }
     }
 
-    const clientRows = n.store.engine.scanModel("SimIssue");
+    const clientRows = n.tab.confirmedRows("SimIssue");
     const clientMap = new Map(clientRows.map(({ key, row }) => [key.id, row]));
 
     expect(Array.from(clientMap.keys()).sort()).toEqual(Array.from(expectedIds).sort());
@@ -822,9 +810,12 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
       expect(row.syncGroups.some((g) => allowed.has(g))).toBe(true);
     }
 
-    // Hydrate into a fresh WasmLocalEngine and catch up via vector-clock partitionSeqs!
-    const client = new WasmLocalEngine(wasm, simSchema);
-    await client.hydrateRows(boot.rows, boot.headSeq, boot.partitionSeqs);
+    // A fresh host-backed store bootstraps them, then catches up via vector-clock partitionSeqs!
+    const up = emittingTransport({ rows: boot.rows, headSeq: boot.headSeq, partitionSeqs: boot.partitionSeqs });
+    const client = hostStore({ models: [SimIssue], transport: up.transport, syncGroups: userGroups });
+    await client.store.connect();
+    await client.settled();
+    expect(client.store.partitionSeqs).toEqual(boot.partitionSeqs ?? {});
 
     // Commit one more write per allowed group and verify vector-clock readDelta catches up cleanly!
     const extraBatch = await sharded.commitBatch({
@@ -843,12 +834,14 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
       })),
     });
 
-    const delta = await sharded.readDelta(0, userGroups, { partitionSeqs: client.partitionSeqs() });
+    const delta = await sharded.readDelta(0, userGroups, { partitionSeqs: client.store.partitionSeqs });
     expect(delta.rebootstrapRequired).toBe(false);
-    await client.applyServerBatch(delta);
+    up.emit(delta);
+    await client.settled();
     for (const ev of extraBatch.events) {
-      expect(client.get("SimIssue", ev.op.id)).not.toBeNull();
+      expect(client.confirmed("SimIssue", ev.op.id)).not.toBeNull();
     }
+    client.dispose();
   }
 }
 
@@ -946,25 +939,30 @@ describe("Layer 7: Deterministic seeded network & DO fault simulation", () => {
     const srcSeq = moveRes.partitionSeqs["team:eng"]!;
     expect(destSeq).toBeGreaterThan(srcSeq);
 
+    // Host-backed stores (RFC 0004 Phase 2b): the host maps partition seqs onto its one cursor in
+    // arrival order, so the row's field seqs are the host's, not the destination's.
+    const moveClient = async (first: ServerBatch, second: ServerBatch) => {
+      const up = emittingTransport();
+      const c = hostStore({ models: [SimIssue], transport: up.transport, syncGroups: ["team:eng", "team:design"] });
+      await c.store.connect();
+      up.emit(first);
+      up.emit(second);
+      await c.settled();
+      const row = c.confirmed("SimIssue", "moved-1");
+      c.dispose();
+      return row;
+    };
+
     // Client receiving src tombstone BEFORE dst put converges to live row
-    const c1 = new WasmLocalEngine(wasm, simSchema);
-    await c1.applyServerBatch(moveRes.deleteBatch);
-    await c1.applyServerBatch(moveRes.putBatch);
-    expect(c1.get("SimIssue", "moved-1")?.fields.title).toEqual({
-      seq: destSeq,
-      kind: "scalar",
-      value: "t20",
-    });
+    const r1 = await moveClient(moveRes.deleteBatch, moveRes.putBatch);
+    expect(r1 && !isRowDeleted(r1)).toBe(true);
+    expect(r1?.fields.title).toMatchObject({ kind: "scalar", value: "t20" });
+    expect(r1?.syncGroups).toEqual(["team:design"]);
 
     // Client receiving dst put BEFORE src tombstone ALSO converges to live row
-    const c2 = new WasmLocalEngine(wasm, simSchema);
-    await c2.applyServerBatch(moveRes.putBatch);
-    await c2.applyServerBatch(moveRes.deleteBatch);
-    expect(c2.get("SimIssue", "moved-1")?.fields.title).toEqual({
-      seq: destSeq,
-      kind: "scalar",
-      value: "t20",
-    });
+    const r2c = await moveClient(moveRes.putBatch, moveRes.deleteBatch);
+    expect(r2c && !isRowDeleted(r2c)).toBe(true);
+    expect(r2c?.fields.title).toMatchObject({ kind: "scalar", value: "t20" });
 
     // Flushing both shards to R2 and reading via PartitionedEdgeSegmentReader ALSO keeps moved-1 live!
     await sharded.flushAllL0ToR2();

@@ -16,7 +16,11 @@
  *    eviction of 5,000 flushed rows, an index merge, a compaction and a
  *    50k-row hydration (one request, merged by the host in slices) run; jobs run as the host runs them
  *    (resumable, steps of about 4 ms through its queue);
- * 4. the longest single engine call observed, per job kind its longest step.
+ * 4. the longest single engine call observed, per job kind its longest step;
+ * 5. a read right after a job publishes (RFC 0004 Phase 2b): the first query
+ *    of each of 8 teams after a flush of 20,000 memtable rows, and after an
+ *    eviction of 5,000 flushed rows (cold blocks of the new segments), then
+ *    the same query again (warm).
  * Writes `results/<label>-worker.json` and `.md`. Chrome is not measured
  * (RFC 0004 Phase 3).
  */
@@ -180,6 +184,20 @@ out["delay.indexMerge"] = await queueDelay({ job: "indexMerge" });
 await bench({ bench: "job", job: "memtable", rows: 20000 });
 await bench({ bench: "job", job: "flushL0" });
 out["delay.compaction"] = await queueDelay({ job: "compact" });
+/** First query of each of 8 teams right after `job` publishes, then the same query again. */
+async function coldAfterPublish(job: Record<string, unknown>): Promise<{ cold: ReturnType<typeof sum>; warm: ReturnType<typeof sum> }> {
+  await bench({ bench: "job", ...job });
+  const cold: number[] = [];
+  const warm: number[] = [];
+  for (let i = 0; i < 8; i++) {
+    cold.push(await roundTrip(QUERIES.listSorted50of2500!(i)));
+    warm.push(await roundTrip(QUERIES.listSorted50of2500!(i)));
+  }
+  return { cold: sum(cold), warm: sum(warm) };
+}
+await bench({ bench: "job", job: "memtable", rows: 20000 });
+out["coldAfterPublish.flushL0"] = await coldAfterPublish({ job: "flushL0" });
+out["coldAfterPublish.evict5000Flushed"] = await coldAfterPublish({ job: "evict5000", from: 2 });
 await bench({ bench: "prepare", rows: ROWS });
 out["delay.hydrate50k"] = await queueDelay({ job: "hydrate", rows: ROWS });
 const finalStats = await bench({ bench: "stats", reset: false });
@@ -209,6 +227,13 @@ const md = [
   ...Object.keys(out).filter((k) => k.startsWith("delay.")).map((k) => {
     const v = out[k] as any;
     return `| ${k.slice(6)} | ${v.jobMs} ms | ${v.worstQueryMs} ms | ${v.queries} | ${v.writes} |`;
+  }),
+  "",
+  "| read right after a publish (listSorted50of2500, 8 teams) | cold p50 | cold max | warm p50 | warm max |",
+  "| --- | --- | --- | --- | --- |",
+  ...Object.keys(out).filter((k) => k.startsWith("coldAfterPublish.")).map((k) => {
+    const v = out[k] as any;
+    return `| after ${k.slice(17)} | ${v.cold.p50} ms | ${v.cold.max} ms | ${v.warm.p50} ms | ${v.warm.max} ms |`;
   }),
   "",
   `Longest single engine call per kind (ms; \`step.<job>\` is the longest step of that job): ${JSON.stringify(out.longestEngineCallMs)}`,

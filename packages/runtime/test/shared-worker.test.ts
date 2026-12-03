@@ -16,10 +16,11 @@ import {
   type SyncTransport,
   type WebLocksLike,
   buildSchemaDescriptor,
+  decodeRow,
+  encodeRows,
   encodeWire,
   field,
   model,
-  subscriptionHash,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 
@@ -192,7 +193,8 @@ function createMultiTabEnv() {
 }
 
 describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS across tabs)", () => {
-  test("two tabs share one Rust WASM instance, one upstream WS, union subscriptions, 0ms peerLocal sync, and OPFS SBSEG001 persistence", async () => {
+  // Host-backed tabs (RFC 0004 Phase 2b): the host runs the sync loop for both.
+  test("two host-backed tabs share one Rust WASM instance, one upstream WS, live cross-tab sync, and OPFS SBSEG001 persistence", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Card]);
     const hub = createTestHub();
@@ -235,6 +237,9 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
       },
       opfsOptions: { getOpfsRoot: async () => opfs.root },
       transport: trackedUpstream,
+      // Host-backed tabs: the host opens its engine with the app's schema (as `serveSyncbaseHost` does).
+      schema,
+      dbName: "multi-tab-db",
     });
 
     const [portA, hostPortA] = createPortPair();
@@ -242,21 +247,8 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     host.attachPort(hostPortA);
     host.attachPort(hostPortB);
 
-    const clientA = new SharedPortClient({ port: portA, schema, dbName: "multi-tab-db" });
-    const clientB = new SharedPortClient({ port: portB, schema, dbName: "multi-tab-db" });
-
-    const storeA = new SyncedStore({
-      models: [Card],
-      localEngine: clientA.engine,
-      transport: clientA.transport,
-      userId: "alice",
-    });
-    const storeB = new SyncedStore({
-      models: [Card],
-      localEngine: clientB.engine,
-      transport: clientB.transport,
-      userId: "alice",
-    });
+    const storeA = new SyncedStore({ models: [Card], host: { connect: () => portA, dbName: "multi-tab-db", upstream: true }, userId: "alice" });
+    const storeB = new SyncedStore({ models: [Card], host: { connect: () => portB, dbName: "multi-tab-db", upstream: true }, userId: "alice" });
 
     await storeA.connect();
     await storeB.connect();
@@ -264,20 +256,15 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     // ONE Rust WASM load and ONE upstream WebSocket connect across both tabs!
     expect(wasmLoads).toBe(1);
     expect(upstreamConnects).toBe(1);
-    expect(storeA.persistenceBackend).toBe("shared-worker:opfs");
+    expect(storeA.persistenceBackend).toBe("host:opfs");
+    // (Partial-load subscriptions are the host's union of its tabs' slices: `host-live.test.ts`.)
+    void lastUpstreamSubs;
 
-    // Union of subscriptions across Tab A & Tab B
-    const subEng = subscriptionHash("Card", "boardId", "eng");
-    const subDes = subscriptionHash("Card", "boardId", "design");
-    await clientA.transport.updateSubscriptions([subEng]);
-    await clientB.transport.updateSubscriptions([subDes]);
-    expect(lastUpstreamSubs).toEqual([subEng, subDes].sort((a, b) => a - b));
-
-    // Write in Tab A -> syncs to Tab B and flushes real SBSEG001 segment to OPFS!
+    // Write in Tab A -> reaches Tab B through the host and flushes real SBSEG001 segment to OPFS!
     const card = storeA.create(Card, { title: "Shared WASM card", boardId: "eng" }, { id: "c1" });
     await card.save();
     await Bun.sleep(25);
-    expect(storeB.get(Card, "c1")?.title).toBe("Shared WASM card");
+    expect((await storeB.load(Card, "c1"))?.title).toBe("Shared WASM card");
 
     await storeA.flushPersistence();
     const segFiles = Array.from(opfs.files.keys()).filter((k) => k.endsWith(".sbseg"));
@@ -295,18 +282,13 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
       loadWasm: () => wasm,
       opfsOptions: { getOpfsRoot: async () => opfs.root },
       transport: hub.createTransport(),
+      schema,
+      dbName: "multi-tab-db",
     });
     const [portC, hostPortC] = createPortPair();
     host2.attachPort(hostPortC);
-    const clientC = new SharedPortClient({ port: portC, schema, dbName: "multi-tab-db" });
-    const storeC = new SyncedStore({
-      models: [Card],
-      localEngine: clientC.engine,
-      transport: clientC.transport,
-      userId: "alice",
-    });
-    await clientC.engine.init();
-    expect(storeC.get(Card, "c1")?.title).toBe("Shared WASM card");
+    const storeC = new SyncedStore({ models: [Card], host: { connect: () => portC, dbName: "multi-tab-db", upstream: true }, userId: "alice" });
+    expect((await storeC.load(Card, "c1"))?.title).toBe("Shared WASM card");
     storeC.dispose();
     host2.dispose();
   });
@@ -321,19 +303,16 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
       loadWasm: () => wasm,
       opfsOptions: { getOpfsRoot: async () => opfs.root },
       transport: upstream,
+      schema,
+      dbName: "presence-db",
     });
     const tab = async (clientId: string) => {
       const [port, hostPort] = createPortPair();
       host.attachPort(hostPort);
-      const client = new SharedPortClient({ port, schema, dbName: "presence-db" });
-      const store = new SyncedStore({
-        models: [Card],
-        localEngine: client.engine,
-        transport: client.transport,
-        clientId,
-        userId: "alice",
-      });
+      // A host-backed tab; `client` is its port's client (closing the tab: `client.disconnect()`).
+      const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "presence-db", upstream: true }, clientId, userId: "alice" });
       await store.connect();
+      const client = { disconnect: () => (store as unknown as { _hostPort: { disconnect(): void } })._hostPort.disconnect() };
       return { store, client };
     };
     const tabA = await tab("tab-a");
@@ -394,20 +373,15 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
       });
       const [port, hostPort] = createPortPair();
       host.attachPort(hostPort);
-      const client = new SharedPortClient({ port, schema, dbName: "reopen-db" });
-      const store = new SyncedStore({
-        models: [Card],
-        localEngine: client.engine,
-        transport: client.transport,
-        userId: "alice",
-      });
+      // A host-backed tab: the host restores and bootstraps its replica.
+      const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "reopen-db", upstream: true }, userId: "alice" });
       return { host, store };
     };
 
     const first = open();
     expect(await first.store.restoreLocal()).toBe(false);
     await first.store.connect();
-    expect(first.store.get(Card, "seed-1")?.title).toBe("Seeded");
+    expect((await first.store.load(Card, "seed-1"))?.title).toBe("Seeded");
     const head = first.store.headSeq;
     expect(head).toBeGreaterThan(0);
     // No flushPersistence() and no 40-batch threshold: the idle flush alone must leave a full replica.
@@ -419,10 +393,10 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     const second = open();
     expect(await second.store.restoreLocal()).toBe(true);
     // Readable before any network round trip, and resuming from the saved cursor rather than from zero.
-    expect(second.store.get(Card, "seed-1")?.title).toBe("Seeded");
+    expect((await second.store.load(Card, "seed-1"))?.title).toBe("Seeded");
     expect(second.store.headSeq).toBe(head);
     await second.store.connect();
-    expect(second.store.get(Card, "seed-1")?.title).toBe("Seeded");
+    expect((await second.store.load(Card, "seed-1"))?.title).toBe("Seeded");
     second.store.dispose();
     second.host.dispose();
     seeder.dispose();
@@ -444,22 +418,19 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
         loadWasm: () => wasm,
         opfsOptions: { getOpfsRoot: async () => opfs.root, idleFlushMs: 5 },
         transport: hub.createTransport(),
+        schema,
+        dbName: "restore-then-load",
       });
       const [port, hostPort] = createPortPair();
       host.attachPort(hostPort);
-      const client = new SharedPortClient({ port, schema, dbName: "restore-then-load" });
-      const store = new SyncedStore({
-        models: [Card],
-        localEngine: client.engine,
-        transport: client.transport,
-        userId: "alice",
-      });
+      // A host-backed tab; a partial load is the host's own `hydrateRows` (its sync loop's).
+      const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "restore-then-load", upstream: true }, userId: "alice" });
       const close = async () => {
         await Bun.sleep(40);
         store.dispose();
         host.dispose();
       };
-      return { client, store, close };
+      return { host, store, close };
     };
 
     // Session 1 saves the bootstrapped card.
@@ -473,15 +444,17 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     // restored one had; it must not take its place, in memory or on disk.
     const second = open();
     expect(await second.store.restoreLocal()).toBe(true);
-    const seeded = second.client.engine.get("Card", "seed-1")!;
-    await second.client.engine.hydrateRows([{ key: { model: "Card", id: "later-1" }, row: seeded }], head);
+    const opfsHost = second.host.opfsHost!;
+    const seeded = decodeRow(opfsHost.engine!.get("Card", "seed-1")!);
+    const res = await opfsHost.handle({ id: 0, type: "hydrateRows", rows: encodeRows([{ key: { model: "Card", id: "later-1" }, row: seeded }]), headSeq: head } as never);
+    expect(res.ok).toBe(true);
     expect(second.store.headSeq).toBe(head);
     await second.close();
 
     const third = open();
     expect(await third.store.restoreLocal()).toBe(true);
-    expect(third.store.get(Card, "seed-1")?.title).toBe("Seeded");
-    expect(third.store.get(Card, "later-1")?.title).toBe("Seeded");
+    expect((await third.store.load(Card, "seed-1"))?.title).toBe("Seeded");
+    expect((await third.store.load(Card, "later-1"))?.title).toBe("Seeded");
     await third.close();
     seeder.dispose();
   });
@@ -502,11 +475,12 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
         loadWasm: () => wasm,
         opfsOptions: { getOpfsRoot: async () => opfs.root, idleFlushMs: 5 },
         transport: hub.createTransport(),
+        schema,
+        dbName: "pre-v7",
       });
       const [port, hostPort] = createPortPair();
       host.attachPort(hostPort);
-      const client = new SharedPortClient({ port, schema, dbName: "pre-v7" });
-      const store = new SyncedStore({ models: [Card], localEngine: client.engine, transport: client.transport, userId: "alice" });
+      const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "pre-v7", upstream: true }, userId: "alice" });
       const close = async () => {
         await Bun.sleep(40);
         store.dispose();
@@ -522,7 +496,8 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     const segs = Array.from(opfs.files.keys()).filter((k) => k.endsWith(".sbseg"));
     expect(segs.length).toBeGreaterThan(0);
     const unsent: PendingMutation[] = [
-      { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: "offline-1", fields: { title: "Offline", boardId: "eng" }, syncGroups: [] } },
+      // Written by the host (its own queue, restored into its engine; section 6.5 of RFC 0004).
+      { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: "offline-1", fields: { title: "Offline", boardId: "eng" }, syncGroups: [] }, host: true } as PendingMutation,
     ];
     opfs.files.set("syncbase-pre-v7/pending.sbw1", encodeWire(unsent));
 
@@ -540,11 +515,11 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     expect(second.store.headSeq).toBe(0);
     expect(Array.from(opfs.files.keys()).filter((k) => k.endsWith(".sbseg"))).toEqual([]);
     expect(opfs.files.get("syncbase-pre-v7/pending.sbw1")).toEqual(encodeWire(unsent));
+    expect((await second.store.load(Card, "offline-1"))?.title).toBe("Offline");
     expect(second.store.pendingCount).toBe(1);
-    expect(second.store.get(Card, "offline-1")?.title).toBe("Offline");
     await second.store.connect();
     await Bun.sleep(40);
-    expect(second.store.get(Card, "seed-1")?.title).toBe("Seeded");
+    expect((await second.store.load(Card, "seed-1"))?.title).toBe("Seeded");
     expect(second.store.pendingCount).toBe(0);
     expect(seeder.get(Card, "offline-1")?.title).toBe("Offline");
     await second.close();

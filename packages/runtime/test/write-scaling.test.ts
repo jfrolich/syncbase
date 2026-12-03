@@ -4,7 +4,6 @@ import {
   type CrdtFieldController,
   type CrdtRelayFrame,
   MemoryLocalEngine,
-  MemoryPersistence,
   Model,
   type PartitionCursorMap,
   type ServerBatch,
@@ -19,6 +18,7 @@ import {
   model,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { hostStore, memoryOpfs } from "./host-helpers.ts";
 import {
   type CommitBatchEntry,
   DocumentCrdtRoom,
@@ -814,7 +814,8 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
   });
 
   test("#2 + #3 client integration: SyncedStore applies live crdtRelay frames and persists/resumes partitionSeqs vector clocks", async () => {
-    const persistence = new MemoryPersistence();
+    // Host-backed stores (RFC 0004 Phase 2b): the host keeps the partition cursors with its replica.
+    const opfs = memoryOpfs();
     let emitCrdtRelay!: (frame: CrdtRelayFrame) => void;
     let emitBatch!: (batch: ServerBatch) => void;
     const seenDeltaPartitionSeqs: Array<PartitionCursorMap | undefined> = [];
@@ -883,19 +884,21 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
       },
     });
 
-    const store1 = new SyncedStore({
+    const tab1 = hostStore({
       models: [Issue, AuditLog],
       transport: makeTransport(),
-      persistence,
+      opfs,
       clientId: "client-1",
       userId: "alice",
       syncGroups: ["team:eng", "team:design"],
     });
+    const store1 = tab1.store;
     await store1.connect();
+    await tab1.settled();
     expect(store1.partitionSeqs).toEqual({ "team:eng": 2, "team:design": 1 });
 
     // Read the CRDT field controller, then inject an ephemeral peer crdtRelay frame -> updates live doc immediately!
-    const issue = store1.get(Issue, "doc-live")!;
+    const issue = (await store1.load(Issue, "doc-live"))!;
     expect(issue.body.doc.toString()).toBe("");
     const peerDoc = SimpleTextCrdtCodec.createDoc();
     const peerDelta = peerDoc.append("bob", "Hello live!");
@@ -908,6 +911,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
       userId: "bob",
       timestampMs: Date.now(),
     });
+    await tab1.settled();
     expect(issue.body.doc.toString()).toBe("Hello live!");
 
     // Server batch from team:eng advances only team:eng cursor.
@@ -924,26 +928,28 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
       headSeq: 3,
       partitionSeqs: { "team:eng": 3 },
     });
-    await new Promise((r) => setTimeout(r, 5));
+    await tab1.settled();
     expect(store1.partitionSeqs).toEqual({ "team:eng": 3, "team:design": 1 });
 
-    // Persist snapshot & reload into a fresh store -> resumes via vector-clock fetchDelta!
-    await store1.flushPersistence();
-    store1.dispose();
+    // The host saves its replica; a new host on it resumes via vector-clock fetchDelta!
+    await tab1.flush();
+    tab1.dispose();
 
-    const store2 = new SyncedStore({
+    const tab2 = hostStore({
       models: [Issue, AuditLog],
       transport: makeTransport(),
-      persistence,
+      opfs,
       clientId: "client-1",
       userId: "alice",
       syncGroups: ["team:eng", "team:design"],
     });
+    const store2 = tab2.store;
     await store2.connect();
+    await tab2.settled();
     expect(seenDeltaPartitionSeqs[0]).toEqual({ "team:eng": 3, "team:design": 1 });
     expect(store2.partitionSeqs).toEqual({ "team:eng": 3, "team:design": 2 });
-    expect(store2.get(Issue, "des-after-reload")?.title).toBe("After reload");
-    store2.dispose();
+    expect((await store2.load(Issue, "des-after-reload"))?.title).toBe("After reload");
+    tab2.dispose();
   });
 
   test("POST /sync/partial-batch serves multiple partial slices in one request with hot-row dedup and sync-group enforcement", async () => {

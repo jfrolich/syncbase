@@ -6,9 +6,12 @@
 
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { describe, expect, test } from "bun:test";
+import { autorun } from "@syncbase/reactive";
 import {
   Model,
   type PendingMutation,
+  type RustWasmModule,
+  createInProcessHost,
   type ServerBatch,
   SyncedStore,
   type SyncTransport,
@@ -51,7 +54,8 @@ const WS = "ws-spec";
 const PREFIX = workspaceStoragePrefix(WS);
 const GROUPS = ["team:all"];
 const schema = buildSchemaDescriptor([Note]);
-const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
+const wasm = await loadSyncbaseWasm();
+const codec = createWasmSegmentCodec(wasm);
 
 async function until(cond: () => boolean, what: string, timeoutMs = 2_000): Promise<void> {
   const start = Date.now();
@@ -203,10 +207,21 @@ function makeClient(server: { current: Owner; r2: R2BucketLike }, userId: string
       return () => reconnectListeners.delete(l);
     },
   };
-  const store = new SyncedStore({ models: [Note], transport, userId, syncGroups: GROUPS, clientId: `client-${userId}` });
+  // A host-backed store (RFC 0004 Phase 2b): the host runs the sync loop and the speculative relay.
+  const host = createInProcessHost({ models: [Note], wasm: wasm as unknown as RustWasmModule, transport, opfsOptions: { getOpfsRoot: async () => null } });
+  const store = new SyncedStore({ models: [Note], host, userId, syncGroups: GROUPS, clientId: `client-${userId}` });
+  // A mounted list of the notes: the tab's cache keeps them current (what `texts()` reads).
+  autorun(() => void store.all(Note));
   return {
     store,
+    host,
     received,
+    /** The row as the tab shows it (asks the host for it once; reads the cache after). */
+    get(id: string): Note | undefined {
+      const m = store.get(Note, id);
+      if (!m) void store.load(Note, id).catch(() => {});
+      return m;
+    },
     /** The connection drops (the owner died): nothing more arrives or is sent. */
     drop() {
       online = false;
@@ -249,12 +264,12 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     bucket.blockWal();
     const note = author.store.create(Note, { text: "fast" }, { id: "n1", syncGroups: GROUPS });
     await note.save();
-    await until(() => reader.store.get(Note, "n1") !== undefined, "the collaborator to see the note");
+    await until(() => reader.get("n1") !== undefined, "the collaborator to see the note");
 
     // The PUT has not landed: nothing is in the WAL directory, yet both clients show the note.
     expect(bucket.blockedPuts).toBe(1);
     expect(await listing(bucket.inner, epochWalDir(PREFIX, 1))).toEqual({});
-    expect(reader.store.get(Note, "n1")?.text).toBe("fast");
+    expect(reader.get("n1")?.text).toBe("fast");
     expect(seq.manifest.headSeq).toBe(1);
     expect(seq.durableSeq).toBe(0);
     expect(reader.store.headSeq).toBe(1);
@@ -321,7 +336,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     // Relayed, never made durable.
     bucket.blockWal();
     await author.store.create(Note, { text: "in flight" }, { id: "n2", syncGroups: GROUPS }).save();
-    await until(() => reader.store.get(Note, "n2") !== undefined, "the provisional note on the collaborator");
+    await until(() => reader.get("n2") !== undefined, "the provisional note on the collaborator");
     expect(reader.texts()).toEqual(["durable", "in flight"]);
     expect(reader.store.headSeq).toBe(2);
     expect(reader.store.durableSeq).toBe(1);
@@ -355,7 +370,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
 
     // The collaborator comes back first: its provisional event is gone, the new seq 2 is there.
     reader.reconnect();
-    await until(() => reader.store.get(Note, "n3") !== undefined && reader.store.get(Note, "n2") === undefined, "the collaborator to roll back");
+    await until(() => reader.get("n3") !== undefined && reader.get("n2") === undefined, "the collaborator to roll back");
     expect(reader.texts()).toEqual(["after takeover", "durable"]);
     expect(reader.store.headSeq).toBe(2);
 
@@ -448,7 +463,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     await tick(20);
     expect(acked).toBeNull();
     expect(reader.received).toHaveLength(0);
-    expect(reader.store.get(Note, "g1")).toBeUndefined();
+    expect(reader.get("g1")).toBeUndefined();
     // Not visible to delta readers either, and a durable snapshot waits for it.
     expect(await seq.readDelta(0, GROUPS)).toMatchObject({ events: [], headSeq: 0 });
     let snapshotHead = -1;
@@ -462,7 +477,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     expect(snapshotHead).toBe(1);
     expect(acked!.headSeq).toBe(1);
     expect(acked!.durableSeq).toBeUndefined();
-    await until(() => reader.store.get(Note, "g1") !== undefined, "the broadcast after durability");
+    await until(() => reader.get("g1") !== undefined, "the broadcast after durability");
     expect(reader.received[0]!.durableSeq).toBeUndefined();
     expect(reader.store.durableSeq).toBe(reader.store.headSeq);
 
@@ -531,7 +546,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
       syncGroups: GROUPS,
       mutations: [{ localSeq: 1, clientEventId: "bus-1", op: { op: "put", model: "Note", id: "b1", fields: { text: "over the bus" }, syncGroups: GROUPS } }],
     });
-    await until(() => remote.store.get(Note, "b1") !== undefined, "the delta over the bus");
+    await until(() => remote.get("b1") !== undefined, "the delta over the bus");
     expect(remote.store.durableSeq).toBe(0);
     bucket.unblockWal();
     await until(() => remote.store.durableSeq === 1, "the watermark over the bus");
@@ -544,7 +559,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     });
     await owner.sequencer.waitForBackgroundWork();
     await tick(5);
-    expect(remote.store.get(Note, "b2")).toBeUndefined();
+    expect(remote.get("b2")).toBeUndefined();
     remote.store.dispose();
   });
 });

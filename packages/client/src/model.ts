@@ -67,7 +67,11 @@ export abstract class Model {
     if (initial) {
       for (const [k, v] of Object.entries(initial)) {
         if (k === "id") continue;
-        this._initField(k, v);
+        // A created value is not the field's initializer: a row that later lacks the field
+        // shows the class's initializer or default, not what the instance was created with.
+        const existing = this._fieldSignals.get(k);
+        if (!existing) this._fieldSignals.set(k, signal(v));
+        else if (existing.peek() === undefined) existing.set(v);
       }
     }
   }
@@ -390,7 +394,7 @@ export abstract class Model {
             this._fieldSignals.delete(name);
             changed = true;
           } else {
-            const init = this._fieldInits?.has(name) ? this._fieldInits.get(name) : meta.defaultValue?.();
+            const init = meta.readInitial ? meta.readInitial(this) : this._fieldInits?.has(name) ? this._fieldInits.get(name) : meta.defaultValue?.();
             if (sig.set(init)) changed = true;
           }
         }

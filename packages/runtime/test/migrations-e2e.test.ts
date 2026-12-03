@@ -6,9 +6,12 @@ import {
   type DeclarativeMigration,
   MigrationRegistry,
   Model,
-  type PersistedStoreSnapshot,
-  type SyncPersistence,
+  type MutationOp,
+  type RowKey,
+  type RowState,
   SyncedStore,
+  createInProcessHost,
+  encodeRows,
   buildSchemaDescriptor,
   compileDeclarativeMigrations,
   field,
@@ -28,6 +31,7 @@ import {
   schemaIRToDescriptor,
 } from "@syncbase/schema";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { hostWasm, memoryOpfs } from "./host-helpers.ts";
 import { runCli } from "../../cli/src/index.ts";
 import { loadSchemaIRFromInput } from "../../cli/src/shared.ts";
 import {
@@ -444,76 +448,63 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     expect(ws.getClosed()?.code).toBe(4426);
   });
 
-  test("SyncedStore.restoreFromPersistence upgrades BOTH confirmed rows AND queued offline pendingMutations", async () => {
+  // On the host (RFC 0004 Phase 2b): the host migrates the replica it saved, rows and its pending writes.
+  test("a host reopening its v1 replica at v2 upgrades BOTH confirmed rows AND queued offline pending writes", async () => {
+    const ir1 = compileSchemaToIR(schemaV1Def);
     const ir2 = compileSchemaToIR(schemaV2Def);
-    const persistedV1: PersistedStoreSnapshot = {
-      version: 1,
-      schemaVersion: 1,
-      headSeq: 10,
-      rows: [
-        {
-          key: { model: "Todo", id: "t1" },
-          row: {
-            fields: {
-              label: { seq: 10, kind: "scalar", value: "Confirmed v1 title" },
-              priority: { seq: 10, kind: "scalar", value: "1" },
-              teamId: { seq: 10, kind: "scalar", value: "eng" },
-              legacy: { seq: 10, kind: "scalar", value: "old" },
-            },
-            deletedAt: null,
-            syncGroups: [],
-            updatedSeq: 10,
-          },
-        },
-      ],
-      pendingMutations: [
-        {
-          localSeq: 1,
-          clientEventId: "offline-v1-1",
-          op: {
-            op: "patch",
-            model: "Todo",
-            id: "t1",
-            fields: { label: "Offline v1 edit", priority: "4", legacy: "drop" },
-          },
-        },
-      ],
-      loadedSlices: [],
-      savedAt: Date.now(),
-    };
+    const opfs = memoryOpfs();
+    const open = (schemaVersion: number, opts: Partial<Parameters<typeof createInProcessHost>[0]>) =>
+      createInProcessHost({ wasm: hostWasm, dbName: "todo", schemaVersion, opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 }, ...opts });
 
-    const persistence: SyncPersistence = {
-      backendName: "mock-opfs",
-      async load() {
-        return persistedV1;
+    // v1: a confirmed row (as a bootstrap brings it) and an offline edit of a v1 tab.
+    const v1 = open(1, { schema: schemaIRToDescriptor(ir1) });
+    const tabV1 = v1.connectClient();
+    await tabV1.sync();
+    const confirmed = {
+      key: { model: "Todo", id: "t1" },
+      row: {
+        fields: {
+          label: { seq: 10, kind: "scalar", value: "Confirmed v1 title" },
+          priority: { seq: 10, kind: "scalar", value: "1" },
+          teamId: { seq: 10, kind: "scalar", value: "eng" },
+          legacy: { seq: 10, kind: "scalar", value: "old" },
+        },
+        deletedAt: null,
+        syncGroups: [],
+        updatedSeq: 10,
       },
-      async save() {},
-      async clear() {},
-    };
+    } as unknown as { key: RowKey; row: RowState };
+    const hydrated = await v1.host.opfsHost!.handle({ id: 0, type: "hydrateRows", rows: encodeRows([confirmed]), headSeq: 10 });
+    expect(hydrated.ok).toBe(true);
+    tabV1.mutate(
+      { op: "patch", model: "Todo", id: "t1", fields: { label: "Offline v1 edit", priority: "4", legacy: "drop" } } as MutationOp,
+      { clientEventId: "offline-v1-1" },
+    );
+    await tabV1.sync();
+    await v1.host.opfsHost!.handle({ id: 0, type: "flushL0" });
+    v1.host.dispose();
 
-    const store = new SyncedStore({
-      models: [TodoV2],
-      persistence,
-      schemaVersion: 2,
-      migrations: ir2.migrations,
-    });
-    const restored = await store.restoreFromPersistence();
-    expect(restored).toBe(true);
-
-    const todo = store.get(TodoV2, "t1")!;
+    // v2: the host migrates the replica as it opens it.
+    const v2 = open(2, { models: [TodoV2], migrations: ir2.migrations });
+    const store = new SyncedStore({ models: [TodoV2], host: v2, schemaVersion: 2 });
+    const todo = (await store.load(TodoV2, "t1"))!;
+    expect(v2.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "migrated" });
     expect(todo.title).toBe("Offline v1 edit");
     expect(todo.priority).toBe(4);
     expect(todo.archived).toBe(false);
 
-    // Queued offline mutation was upgraded to v2 so it ships cleanly on reconnect!
-    const pending = store.engine.pendingMutations();
+    // The queued offline write was upgraded to v2 so it ships cleanly on reconnect!
+    const pending = v2.host.opfsHost!.liveWrites();
     expect(pending.length).toBe(1);
+    expect(pending[0]!.clientEventId).toBe("offline-v1-1");
     expect(pending[0]!.op).toEqual({
       op: "patch",
       model: "Todo",
       id: "t1",
       fields: { title: "Offline v1 edit", priority: 4 },
     });
+    store.dispose();
+    v2.host.dispose();
   });
 
   test("CLI `syncbase migrate` plans dry-run and applies R2 segment upgrade on disk", async () => {

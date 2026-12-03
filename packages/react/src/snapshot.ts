@@ -17,13 +17,41 @@ const reactUse = (React as { use?: <T>(usable: PromiseLike<T>) => T }).use;
  * Suspend the active React render with a loading Promise using React 19's
  * `use(promise)` when available (falling back to throwing the Promise).
  * Only returns if React 19 already resolved the cached Promise synchronously.
+ *
+ * React keys the thenables a component passes to `use` by call order, and warns
+ * ("suspended by an uncached promise") when a replay passes a different one at the
+ * same position. A component that waits for two reads in turn (a point read, then a
+ * relation of the row it read) suspends on the first, and on the replay, with the
+ * first answered, on the second: without care the second lands at the first one's
+ * position. So the tracker keeps the promises this render attempt suspended on, and
+ * `replaySuspensions` passes them to `use` again, in order, before anything else
+ * (they are settled, so `use` returns at once), and a new promise takes the next position.
  */
-export function suspendWithPromise(promise: PromiseLike<unknown>): void {
+export function suspendWithPromise(tracker: ReactiveTracker | null, promise: PromiseLike<unknown>): void {
   if (reactUse) {
+    if (tracker && !tracker.suspendedOn.includes(promise)) {
+      // Bounded: a long-lived component whose attempts never commit drops the oldest.
+      if (tracker.suspendedOn.length >= 32) tracker.suspendedOn.shift();
+      tracker.suspendedOn.push(promise);
+    }
     reactUse(promise);
     return;
   }
   throw promise;
+}
+
+/**
+ * At the start of a render: the promises an earlier pass suspended on and that are settled, to
+ * `use` in the same order (see `suspendWithPromise`). Only settled ones (React marks a thenable it
+ * tracks with `status`), so `use` returns at once: a pending one belongs to another render
+ * attempt (a transition still waiting while an urgent update renders the committed screen),
+ * which must not suspend on it.
+ */
+export function replaySuspensions(tracker: ReactiveTracker): void {
+  if (!reactUse || tracker.suspendedOn.length === 0) return;
+  for (const p of tracker.suspendedOn) {
+    if ((p as { status?: string }).status === "fulfilled") reactUse(p);
+  }
 }
 
 export interface RenderSession {
@@ -47,6 +75,8 @@ export interface ReactiveTracker {
    * on user event handlers). Blocks direct mutations during render.
    */
   inRenderTurn: boolean;
+  /** Promises this component suspended on since its last commit, in order (`suspendWithPromise`). */
+  suspendedOn: PromiseLike<unknown>[];
 }
 
 interface ModelProxyEntry {
@@ -213,7 +243,7 @@ function createModelProxyEntry(
               );
             } catch (err) {
               if (isPromiseLike(err)) {
-                suspendWithPromise(err);
+                suspendWithPromise(tracker, err);
                 related = captureReadsInto(tracker, depTarget, session, () =>
                   live._readBelongsTo(prop),
                 );
@@ -409,7 +439,7 @@ export function wrapCollection<T extends Model>(
       raw = captureReadsInto(tracker, ownerEntry, session, () => live.items);
     } catch (err) {
       if (session && isPromiseLike(err)) {
-        suspendWithPromise(err);
+        suspendWithPromise(tracker, err);
         raw = captureReadsInto(tracker, ownerEntry, session, () => live.items);
       } else {
         throw err;

@@ -23,6 +23,8 @@ export interface FieldMeta {
   optional: boolean;
   enumValues?: string[];
   defaultValue?: () => unknown;
+  /** @internal An `accessor` field's initializer value on an instance (what a row lacking the field shows). */
+  readInitial?: (instance: object) => unknown;
 }
 
 export interface BelongsToMeta {
@@ -254,12 +256,19 @@ export function field<T = unknown>(options: FieldOptions<T> = {}) {
 
     if (context.kind === "accessor") {
       const accessorTarget = _target as ClassAccessorDecoratorTarget<any, T>;
+      // The initializer value is read from the accessor's own storage (writes go to the field's
+      // signal, never there). Not from an `init` hook: Bun shares the module-level decorator
+      // state of two decorated classes in one file, so `init` hooks can run with the other
+      // class's field names.
+      pending.fields.get(propName)!.readInitial = (instance) => {
+        try {
+          const v = accessorTarget.get.call(instance);
+          return v !== undefined ? v : options.default?.();
+        } catch {
+          return options.default?.();
+        }
+      };
       return {
-        init(this: any, value: T): T {
-          // The initializer value: what the field shows when a row lacks it.
-          this._noteFieldInit?.(propName, value !== undefined ? value : options.default?.());
-          return value;
-        },
         get(this: any): T {
           if (!this._hasField(propName)) {
             let rawInit: T | undefined;

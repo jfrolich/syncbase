@@ -25,6 +25,7 @@ import {
   type ConnectionState,
   type PartialLoadResult,
   type SyncTransport,
+  RemoteQueryError,
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
   WebSocketSyncTransport,
@@ -32,9 +33,22 @@ import {
 import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
 import { OpfsWorkerHost, yieldMacrotask, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
 import { opToRustJson, type RustWasmEngineInstance, type RustWasmModule } from "./wasm-engine.ts";
-import { toWireQuerySpec } from "./query-types.ts";
+import { toWireQuerySpec, type QuerySpec } from "./query-types.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
-import type { LiveTabMessage } from "./host.ts";
+import type { LiveSubscribeRequest, LiveTabMessage } from "./host.ts";
+import { HostSync, type HostSyncStatus, type HostSyncTabParams, type SliceKey } from "./host-sync.ts";
+
+/**
+ * A tab's request to the host's sync loop (RFC 0004 section 8.1; `host-sync.ts`): small explicit
+ * messages, never rows.
+ */
+export type HostSyncRequest =
+  | { kind: "connect"; params: HostSyncTabParams }
+  | { kind: "setSyncGroups"; syncGroups: string[] }
+  | { kind: "loadPartial"; slices: SliceKey[] }
+  | { kind: "unloadSlices"; slices: SliceKey[]; keys: RowKey[] }
+  | { kind: "rebootstrap" }
+  | { kind: "status" };
 
 /** Minimal MessagePort abstraction (native `MessagePort`, `SharedWorker.port`, or test double). */
 export interface SharedPortLike {
@@ -93,6 +107,15 @@ export type SharedTabMessage =
   | { type: "mutate"; rpcId: number; mutations: PendingMutation[] }
   | { type: "subscribe"; rpcId: number; subscriptions: number[] }
   | { type: "fetchBootstrap"; rpcId: number; syncGroups: string[]; schemaVersion?: number }
+  /** A server-side query of a tab (`SyncedStore.remoteQuery` and friends) over the host's upstream. */
+  | {
+      type: "remote";
+      rpcId: number;
+      method: "remoteQuery" | "remoteAggregate" | "remoteExplain";
+      spec: QuerySpec;
+      schemaVersion?: number;
+      analyze?: boolean;
+    }
   | {
       type: "fetchPartial";
       rpcId: number;
@@ -119,6 +142,8 @@ export type SharedTabMessage =
   | { type: "awareness"; frame: AwarenessFrame }
   /** Live queries (RFC 0004 section 6.1, `host.ts`). */
   | { type: "live"; msg: LiveTabMessage }
+  /** The host's sync loop (`HostSyncRequest`); answered with `rpcResult`. */
+  | { type: "sync"; rpcId: number; req: HostSyncRequest }
   /** The tab goes offline (`SyncedStore.disconnect` on a host): the upstream closes once no tab is connected. */
   | { type: "offline" }
   | { type: "bye" };
@@ -130,7 +155,8 @@ export type SharedHostMessage =
       type: "rpcResult";
       rpcId: number;
       ok: true;
-      result: BootstrapResult | PartialLoadResult | PartialLoadResult[] | ServerBatch | null;
+      /** A remote query's result (`QueryResult`, `AggregateResult`, `ExplainReport`, each with `headSeq`) is `unknown` here. */
+      result: BootstrapResult | PartialLoadResult | PartialLoadResult[] | ServerBatch | HostSyncStatus | number | null | unknown;
     }
   | {
       type: "rpcResult";
@@ -138,12 +164,16 @@ export type SharedHostMessage =
       ok: false;
       error: string;
       upgradeRequired?: UpgradeRequiredInfo;
+      /** The upstream refused a remote query (`RemoteQueryError`): its HTTP status. */
+      remoteQueryStatus?: number;
     }
   | { type: "peerLocal"; originTabId: string; clientEventId: string; op: MutationOp }
   | { type: "delta"; batch: ServerBatch }
   | { type: "awareness"; frame: AwarenessFrame }
   | { type: "crdtRelay"; frame: CrdtRelayFrame }
   | { type: "connectionState"; state: ConnectionState }
+  /** The host's sync loop status (connection, bootstrap, cursors, pending writes), pushed on change. */
+  | { type: "syncStatus"; status: HostSyncStatus }
   | { type: "reconnect" }
   /** Local to a tab: the shared host it talks to was replaced by a new one (leader failover). */
   | { type: "hostReplaced" }
@@ -173,6 +203,8 @@ export interface SharedSyncbaseHostOptions {
   schema?: SchemaDescriptor;
   /** Local database name for such an engine (default `"syncbase"`). */
   dbName?: string;
+  /** Rows per queue task of a first bootstrap (default 512, `host-sync.ts`). */
+  bootstrapChunkRows?: number;
   /**
    * Re-runs of one live update task, in ms (RFC 0004 section 10.3; default 3): a tab's update
    * that takes longer goes out in parts, one queue task each. At least one subscription runs.
@@ -227,6 +259,11 @@ interface TabSession {
   liveTab?: number;
   /** The last update part sent said `more`: the tab waits for the end of that update. */
   liveMidUpdate?: boolean;
+  /** Live subscriptions the engine runs for this tab. */
+  readonly liveSubs: Map<number, LiveSubscribeRequest>;
+  /** Subscriptions and reads of models a first bootstrap is still loading (`HostSync.holdModels`). */
+  readonly heldSubs: Map<number, LiveSubscribeRequest>;
+  heldReads: Array<{ reqId: number; keys: RowKey[]; view?: string }>;
   readonly port: SharedPortLike;
   subscriptions: number[];
   connected: boolean;
@@ -269,8 +306,13 @@ export class SharedSyncbaseHost {
   private _liveTabs = 0;
   private _nextLiveTab = 1;
   private _liveFlush: Promise<void> | null = null;
+  private _liveFlushAgain = false;
 
   private readonly _liveUpdateBudgetMs: number;
+  /** The sync loop (RFC 0004 section 8.1), active once a tab asks it to connect. */
+  private readonly _sync: HostSync;
+  /** Models a first bootstrap is loading: their live queries wait (section 6.8). */
+  private readonly _loadingModels = new Set<string>();
 
   constructor(options: SharedSyncbaseHostOptions) {
     this._loadWasm = options.loadWasm;
@@ -289,9 +331,39 @@ export class SharedSyncbaseHost {
     this._dbName = options.dbName ?? "syncbase";
     this._liveUpdateBudgetMs = options.liveUpdateBudgetMs ?? 3;
     this._transport = options.transport ?? null;
+    this._sync = new HostSync({
+      transport: () => this._transport,
+      ready: async () => {
+        await this.liveEngine();
+        return this._opfsHost!;
+      },
+      run: (priority, task) => this._queue.run(priority, task),
+      flushLive: () => this.scheduleLiveFlush(),
+      sendLiveWrites: () => this.sendLiveWrites(),
+      subscriptions: () => this.computeUnionSubscriptions(),
+      holdModels: (models) => this.holdModels(models),
+      releaseModel: (model) => this.releaseModel(model),
+      status: (status) => this.broadcast({ type: "syncStatus", status }),
+      opened: (transport) => {
+        if (!transport.onConnectionState) this.upstreamState("connected");
+      },
+    }, { ...(options.bootstrapChunkRows !== undefined ? { bootstrapChunkRows: options.bootstrapChunkRows } : {}) });
     if (this._transport) {
       this.attachTransportListeners(this._transport);
     }
+  }
+
+  private upstreamState(state: ConnectionState): void {
+    this._connectionState = state;
+    if (state === "connected") void this.sendLiveWrites();
+    else this._sentLive.clear();
+    this._sync.onConnectionState(state);
+    this.broadcast({ type: "connectionState", state });
+  }
+
+  /** The host's sync loop (tests, tools). */
+  get sync(): HostSync {
+    return this._sync;
   }
 
   get tabCount(): number {
@@ -344,6 +416,9 @@ export class SharedSyncbaseHost {
       subscriptions: [],
       connected: false,
       presence: new Map(),
+      liveSubs: new Map(),
+      heldSubs: new Map(),
+      heldReads: [],
       unsubscribePort: () => port.removeEventListener?.("message", listener),
     };
     this._tabs.set(tabId, session);
@@ -355,6 +430,7 @@ export class SharedSyncbaseHost {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
     this._tabs.delete(tabId);
+    this._sync.detach(tabId);
     if (tab.liveTab !== undefined) {
       this._opfsHost?.engine?.liveDisconnect?.(tab.liveTab);
       this._liveTabs--;
@@ -393,6 +469,7 @@ export class SharedSyncbaseHost {
       } catch {}
     }
     this._tabs.clear();
+    this._sync.dispose();
     for (const u of this._unsubTransport) u();
     this._unsubTransport = [];
     this._transport?.disconnect();
@@ -406,7 +483,9 @@ export class SharedSyncbaseHost {
 
     this._unsubTransport.push(
       transport.onServerBatch((batch) => {
-        this.broadcast({ type: "delta", batch });
+        // Once the host syncs, batches go into its engine; tabs get live updates, never the rows.
+        if (this._sync.active) this._sync.onServerBatch(batch);
+        else this.broadcast({ type: "delta", batch });
       }),
     );
     this._unsubTransport.push(
@@ -423,38 +502,40 @@ export class SharedSyncbaseHost {
     }
     if (transport.onConnectionState) {
       this._unsubTransport.push(
-        transport.onConnectionState((state) => {
-          this._connectionState = state;
-          if (state === "connected") void this.sendLiveWrites();
-          else this._sentLive.clear();
-          this.broadcast({ type: "connectionState", state });
-        }),
+        transport.onConnectionState((state) => this.upstreamState(state)),
       );
     }
     if (transport.onReconnect) {
       this._unsubTransport.push(
         transport.onReconnect(() => {
-          this.broadcast({ type: "reconnect" });
+          // A new connection carries none of the writes the last one did: all are sent again
+          // (after the resync; the server acknowledges the ones it committed).
+          this._sentLive.clear();
+          if (this._sync.active) this._sync.onReconnect();
+          else this.broadcast({ type: "reconnect" });
         }),
       );
     }
     if (transport.onRevoke) {
       this._unsubTransport.push(
         transport.onRevoke((removedGroups) => {
-          this.broadcast({ type: "revoke", removedGroups });
+          if (this._sync.active) this._sync.onRevoke(removedGroups);
+          else this.broadcast({ type: "revoke", removedGroups });
         }),
       );
     }
     if (transport.onEvict) {
       this._unsubTransport.push(
-        transport.onEvict((keys) => {
-          this.broadcast({ type: "evict", keys });
+        transport.onEvict((keys, seq) => {
+          if (this._sync.active) this._sync.onEvict(keys, seq);
+          else this.broadcast({ type: "evict", keys });
         }),
       );
     }
     if (transport.onUpgradeRequired) {
       this._unsubTransport.push(
         transport.onUpgradeRequired((info) => {
+          this._sync.onUpgradeRequired(info);
           this.broadcast({ type: "upgradeRequired", info });
         }),
       );
@@ -472,6 +553,10 @@ export class SharedSyncbaseHost {
 
     if (msg.type === "offline") {
       tab.connected = false;
+      if (this._sync.active) {
+        this._sync.offline(tabId);
+        return;
+      }
       if (![...this._tabs.values()].some((t) => t.connected) && this._transport && this._upstream.status !== "idle") {
         this._upstream = { status: "idle" };
         this._transport.disconnect();
@@ -544,6 +629,18 @@ export class SharedSyncbaseHost {
             error: err instanceof Error ? err.message : String(err),
           },
         });
+      }
+      return;
+    }
+
+    if (msg.type === "sync") {
+      // Before any later message of this tab runs (its subscriptions after a failover).
+      if (msg.req.kind === "connect") this._sync.prepareConnect(this._opfsHost);
+      try {
+        const result = await this.handleSync(tab, msg.req);
+        this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result });
+      } catch (err) {
+        this.sendRpcError(tab, msg.rpcId, err);
       }
       return;
     }
@@ -631,6 +728,16 @@ export class SharedSyncbaseHost {
           this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: results });
           break;
         }
+        case "remote": {
+          const call = transport[msg.method];
+          if (!call) throw new Error(`Upstream transport does not support ${msg.method}`);
+          const result =
+            msg.method === "remoteExplain"
+              ? await transport.remoteExplain!(msg.spec, { analyze: msg.analyze ?? false, ...(msg.schemaVersion !== undefined ? { schemaVersion: msg.schemaVersion } : {}) })
+              : await (call as (spec: QuerySpec, v?: number) => Promise<unknown>).call(transport, msg.spec, msg.schemaVersion);
+          this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result });
+          break;
+        }
         case "fetchDelta": {
           if (!transport.fetchDelta) {
             throw new Error("Upstream transport does not support fetchDelta");
@@ -660,6 +767,8 @@ export class SharedSyncbaseHost {
 
   private async handleLive(tab: TabSession, msg: LiveTabMessage): Promise<void> {
     const engine = await this.liveEngine();
+    // A connect that arrived while the engine opened decides now whether a bootstrap holds queries.
+    this._sync.preparePending(this._opfsHost);
     if (tab.liveTab === undefined) {
       tab.liveTab = this._nextLiveTab++;
       this._liveTabs++;
@@ -670,12 +779,23 @@ export class SharedSyncbaseHost {
     const t = tab.liveTab;
     switch (msg.kind) {
       case "subscribe":
+        if (this._loadingModels.has(msg.req.spec.model)) {
+          tab.heldSubs.set(msg.req.subId, msg.req);
+          return;
+        }
+        tab.liveSubs.set(msg.req.subId, msg.req);
         engine.liveSubscribe!(t, JSON.stringify({ ...msg.req, spec: toWireQuerySpec(msg.req.spec) }));
         return;
       case "unsubscribe":
+        if (tab.heldSubs.delete(msg.subId)) return;
+        tab.liveSubs.delete(msg.subId);
         engine.liveUnsubscribe!(t, msg.subId);
         return;
       case "read":
+        if (msg.keys.some((k) => this._loadingModels.has(k.model))) {
+          tab.heldReads.push({ reqId: msg.reqId, keys: msg.keys, ...(msg.view !== undefined ? { view: msg.view } : {}) });
+          return;
+        }
         engine.liveRead!(t, msg.reqId, msg.view ?? null, JSON.stringify(msg.keys));
         return;
       case "release":
@@ -711,6 +831,71 @@ export class SharedSyncbaseHost {
         }
         return;
     }
+  }
+
+  /** A tab's request to the sync loop. */
+  private async handleSync(tab: TabSession, req: HostSyncRequest): Promise<HostSyncStatus | number | null> {
+    switch (req.kind) {
+      case "connect":
+        tab.connected = true;
+        await this._sync.connect(tab.id, req.params);
+        return this._sync.status(this._opfsHost);
+      case "setSyncGroups":
+        return this._sync.setSyncGroups(tab.id, req.syncGroups);
+      case "loadPartial":
+        await this._sync.loadPartial(tab.id, req.slices);
+        return null;
+      case "unloadSlices":
+        return this._sync.unloadSlices(tab.id, req.slices, req.keys);
+      case "rebootstrap":
+        await this._sync.rebootstrapNow();
+        return null;
+      case "status":
+        await this.liveEngine();
+        return this._sync.status(this._opfsHost);
+    }
+  }
+
+  /**
+   * A first bootstrap loads `models`: live queries of them wait until each model's rows are in
+   * (RFC 0004 section 6.8). Subscriptions already running stop in the engine (the tab keeps the
+   * result it has) and are answered again once the model is in.
+   */
+  private holdModels(models: ReadonlySet<string>): void {
+    const engine = this._opfsHost?.engine;
+    for (const m of models) this._loadingModels.add(m);
+    for (const tab of this._tabs.values()) {
+      if (tab.liveTab === undefined || !engine) continue;
+      for (const [subId, req] of tab.liveSubs) {
+        if (!models.has(req.spec.model)) continue;
+        engine.liveUnsubscribe!(tab.liveTab, subId);
+        tab.liveSubs.delete(subId);
+        tab.heldSubs.set(subId, req);
+      }
+    }
+  }
+
+  /** A model's bootstrap rows are in: its waiting queries run now. */
+  private releaseModel(model: string): void {
+    if (!this._loadingModels.delete(model)) return;
+    const engine = this._opfsHost?.engine;
+    if (!engine) return;
+    for (const tab of this._tabs.values()) {
+      if (tab.liveTab === undefined) continue;
+      for (const [subId, req] of tab.heldSubs) {
+        if (this._loadingModels.has(req.spec.model)) continue;
+        tab.heldSubs.delete(subId);
+        tab.liveSubs.set(subId, req);
+        engine.liveSubscribe!(tab.liveTab, JSON.stringify({ ...req, spec: toWireQuerySpec(req.spec) }));
+      }
+      const reads = tab.heldReads;
+      tab.heldReads = [];
+      for (const r of reads) {
+        if (r.keys.some((k) => this._loadingModels.has(k.model))) tab.heldReads.push(r);
+        else engine.liveRead!(tab.liveTab, r.reqId, r.view ?? null, JSON.stringify(r.keys));
+      }
+    }
+    this.scheduleLiveFlush();
   }
 
   /**
@@ -754,7 +939,13 @@ export class SharedSyncbaseHost {
   private scheduleLiveFlush(): void {
     // While a rebootstrap replaces the rows, tabs keep the screen they have (RFC 0004 section 6.8);
     // the request schedules the flush when it is done.
-    if (this._liveTabs === 0 || this._liveFlush || this._opfsHost?.replacing) return;
+    if (this._liveTabs === 0 || this._opfsHost?.replacing) return;
+    if (this._liveFlush) {
+      // Asked again while one runs (it may be returning because a replace began): it runs again.
+      this._liveFlushAgain = true;
+      return;
+    }
+    this._liveFlushAgain = false;
     this._liveFlush = Promise.resolve().then(async () => {
       try {
         for (let round = 0, split = false; ; round++) {
@@ -764,7 +955,6 @@ export class SharedSyncbaseHost {
           split = false;
           // Acknowledgements only for writes `pending.sbw1` holds (RFC 0004 section 6.5).
           await this._opfsHost?.liveDurable();
-          if (this._opfsHost?.replacing) return;
           const engine = this._opfsHost?.engine;
           if (!engine?.liveTakeUpdate) return;
           // Writes that land while a round runs are picked up by the next one: the check and
@@ -773,9 +963,17 @@ export class SharedSyncbaseHost {
             (t) => t.liveTab !== undefined && (engine.liveHasUpdate ? engine.liveHasUpdate(t.liveTab) : round === 0),
           );
           if (due.length === 0) return;
+          let held = false;
           for (const tab of due) {
+            if (held) break;
             await this._queue.run(0, async () => {
               const e = this._opfsHost?.engine;
+              // A replace (a rebootstrap, a batch with its evictions) began while this flush ran:
+              // its updates wait for the end of it, which flushes again.
+              if (this._opfsHost?.replacing) {
+                held = true;
+                return;
+              }
               if (!e?.liveTakeUpdate || tab.liveTab === undefined) return;
               const frame = e.liveTakeUpdate(tab.liveTab, this._liveUpdateBudgetMs);
               // Nothing else runs between the take and this check: what is left belongs to this update.
@@ -788,9 +986,11 @@ export class SharedSyncbaseHost {
               if (frame || !more) tab.liveMidUpdate = more;
             });
           }
+          if (held) return;
         }
       } finally {
         this._liveFlush = null;
+        if (this._liveFlushAgain) this.scheduleLiveFlush();
       }
     });
   }
@@ -800,6 +1000,7 @@ export class SharedSyncbaseHost {
     // Engine calls made outside a request (tests, tools) reach tabs too.
     this.scheduleLiveFlush();
     for (let i = 0; i < 100; i++) {
+      await this._sync.idle();
       await this._opfsHost?.idle();
       await this._queue.idle();
       if (this._liveFlush) await this._liveFlush;
@@ -858,6 +1059,7 @@ export class SharedSyncbaseHost {
       rpcId,
       ok: false,
       error: err instanceof Error ? err.message : String(err),
+      ...(err instanceof RemoteQueryError ? { remoteQueryStatus: err.status } : {}),
     });
   }
 }

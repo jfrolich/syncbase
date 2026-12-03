@@ -15,8 +15,10 @@ import type { CommandDefinition } from "./command.ts";
 import { type ModelClass, buildSchemaDescriptor } from "./decorators.ts";
 import type { DeclarativeMigration, MigrationRegistry, SchemaMigration } from "./migration.ts";
 import type { OpfsWorkerHostOptions } from "./opfs-worker.ts";
+import type { HostSyncStatus } from "./host-sync.ts";
 import {
   type BroadcastChannelLike,
+  type HostSyncRequest,
   type SharedHostMessage,
   type SharedPortLike,
   SharedSyncbaseHost,
@@ -30,6 +32,7 @@ import {
   type ConnectionState,
   type PartialLoadResult,
   type SyncTransport,
+  RemoteQueryError,
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
   WebSocketSyncTransport,
@@ -100,6 +103,7 @@ export class SharedPortClient {
   private readonly _revokeListeners = new Set<(g: string[]) => void>();
   private readonly _evictListeners = new Set<(k: RowKey[]) => void>();
   private readonly _upgradeListeners = new Set<(i: UpgradeRequiredInfo) => void>();
+  private readonly _syncStatusListeners = new Set<(s: HostSyncStatus) => void>();
   private readonly _onMessage: (ev: { data: unknown }) => void;
 
   constructor(options: SharedPortClientOptions) {
@@ -159,6 +163,26 @@ export class SharedPortClient {
           lastSeq,
           syncGroups,
           options: opts,
+        });
+      },
+      // Server-side queries go over the host's upstream connection.
+      remoteQuery: async (spec, schemaVersion) => {
+        await this.ensureConfigured();
+        return this.sendTransportRpc({ type: "remote", rpcId: 0, method: "remoteQuery", spec, ...(schemaVersion !== undefined ? { schemaVersion } : {}) });
+      },
+      remoteAggregate: async (spec, schemaVersion) => {
+        await this.ensureConfigured();
+        return this.sendTransportRpc({ type: "remote", rpcId: 0, method: "remoteAggregate", spec, ...(schemaVersion !== undefined ? { schemaVersion } : {}) });
+      },
+      remoteExplain: async (spec, opts) => {
+        await this.ensureConfigured();
+        return this.sendTransportRpc({
+          type: "remote",
+          rpcId: 0,
+          method: "remoteExplain",
+          spec,
+          analyze: opts?.analyze ?? false,
+          ...(opts?.schemaVersion !== undefined ? { schemaVersion: opts.schemaVersion } : {}),
         });
       },
       sendAwareness: (frame) => {
@@ -243,6 +267,20 @@ export class SharedPortClient {
   /** One engine request to the host (`OpfsWorkerHost.handle`). */
   request(req: OpfsWorkerRequest): Promise<OpfsWorkerResponse> {
     return this.sendEngineRpc(req);
+  }
+
+  /** A request to the host's sync loop (RFC 0004 section 8.1): its answer, or the host's error. */
+  sync(req: HostSyncRequest): Promise<unknown> {
+    // Posted at once when there is nothing to configure: it keeps its place among the tab's
+    // messages (a `connect` before the live queries mounted right after it).
+    if (!this._config) return this.sendTransportRpc<unknown>({ type: "sync", rpcId: 0, req });
+    return this.ensureConfigured().then(() => this.sendTransportRpc<unknown>({ type: "sync", rpcId: 0, req }));
+  }
+
+  /** The host's sync status, pushed on change. */
+  onSyncStatus(listener: (status: HostSyncStatus) => void): () => void {
+    this._syncStatusListeners.add(listener);
+    return () => this._syncStatusListeners.delete(listener);
   }
 
   /** This tab goes offline; the host closes its upstream once no tab is connected. */
@@ -332,6 +370,7 @@ export class SharedPortClient {
         this._pendingTransport.delete(msg.rpcId);
         if (msg.ok) pending.resolve(msg.result);
         else if (msg.upgradeRequired) pending.reject(new UpgradeRequiredError(msg.upgradeRequired));
+        else if (msg.remoteQueryStatus !== undefined) pending.reject(new RemoteQueryError(msg.error, msg.remoteQueryStatus));
         else pending.reject(new Error(msg.error));
         break;
       }
@@ -349,6 +388,9 @@ export class SharedPortClient {
         break;
       case "connectionState":
         for (const l of this._connListeners) l(msg.state);
+        break;
+      case "syncStatus":
+        for (const l of this._syncStatusListeners) l(msg.status);
         break;
       case "hostReplaced":
         // The new host rebuilt its engine from OPFS, which may be behind this tab or empty.

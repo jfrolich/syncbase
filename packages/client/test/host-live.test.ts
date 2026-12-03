@@ -40,12 +40,11 @@
 import { describe, expect, test } from "bun:test";
 import { autorun } from "@syncbase/reactive";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
+import { ScriptedServer, memoryOpfs, type ScriptedTransport } from "./scripted-server.ts";
 import {
   type LiveHostClient,
   type LiveSubscribeRequest,
   type MutationOp,
-  type OpfsDirectoryHandleLike,
-  type OpfsFileHandleLike,
   type OpfsWorkerRequest,
   type OpfsWorkerResponse,
   type PendingMutation,
@@ -73,6 +72,8 @@ import {
   opToRustJson,
   rowStateToRustJson,
   toWireQuerySpec,
+  decodeRows,
+  SimpleTextDoc as SimpleTextDocImpl,
 } from "../src/index.ts";
 
 @model({ name: "Issue", loadStrategy: "instant" })
@@ -84,7 +85,14 @@ class Issue extends Model {
   @crdtField(SimpleTextCrdtCodec) accessor body!: CrdtFieldController<SimpleTextDoc>;
 }
 
-const schema = buildSchemaDescriptor([Issue]);
+/** A partial model (loaded by slices of `issueId`), for the host's partial loads. */
+@model({ name: "Comment", loadStrategy: "partial" })
+class Comment extends Model {
+  @field({ indexed: true }) accessor issueId = "";
+  @field() accessor text = "";
+}
+
+const schema = buildSchemaDescriptor([Issue, Comment]);
 
 const prioOf = (row: RowState | null) => Number((row?.fields.prio as { value?: unknown } | undefined)?.value ?? 0);
 /** `bump`: prio + payload (mod 4) on its own row. */
@@ -128,34 +136,6 @@ function rng(seed: number) {
   };
 }
 type Rng = ReturnType<typeof rng>;
-
-function memoryOpfs(): OpfsDirectoryHandleLike {
-  const files = new Map<string, Uint8Array>();
-  const dir = (prefix: string): OpfsDirectoryHandleLike => ({
-    async getDirectoryHandle(name) {
-      return dir(`${prefix}${name}/`);
-    },
-    async getFileHandle(name, opts) {
-      const key = `${prefix}${name}`;
-      if (!opts?.create && !files.has(key)) throw new Error(`Not found: ${key}`);
-      const handle: OpfsFileHandleLike = {
-        async createWritable() {
-          return { async write(d: Uint8Array) { files.set(key, new Uint8Array(d)); }, async close() {} };
-        },
-        async getFile() {
-          const b = files.get(key) ?? new Uint8Array();
-          return { async arrayBuffer() { return b.slice().buffer; } };
-        },
-      };
-      return handle;
-    },
-    async removeEntry(name) {
-      const t = `${prefix}${name}`;
-      for (const k of [...files.keys()]) if (k === t || k.startsWith(`${t}/`)) files.delete(k);
-    },
-  });
-  return dir("");
-}
 
 const fieldsOf = (r: Rng) => ({
   title: [r.pick(WORDS), ...(r.chance(0.5) ? [r.pick(WORDS)] : [])].join(" "),
@@ -291,12 +271,18 @@ class World {
     this.stepBudgetMs = this.r.pick([0, 4]);
   }
 
+  /** Extra host options (a transport, `SyncWorld`). */
+  hostExtras(): Record<string, unknown> {
+    return {};
+  }
+
   async open(): Promise<void> {
     this.host = createInProcessHost({
       schema,
       wasm,
       dbName: "live-diff",
       commands,
+      ...this.hostExtras(),
       ...(this.stepBudgetMs === 0 ? { liveUpdateBudgetMs: 0 } : {}),
       opfsOptions: {
         getOpfsRoot: async () => this.opfs,
@@ -560,7 +546,7 @@ class World {
         if (process.env.LIVE_DEBUG) stat(fresh);
         if ((req.mode === "rows" || req.mode === "get") && !fresh.error) {
           for (const id of fresh.ids ?? []) {
-            const held = t.row("Issue", id, req.overlay ?? (req.confirmed ? "__confirmed" : undefined));
+            const held = t.row(req.spec.model, id, req.overlay ?? (req.confirmed ? "__confirmed" : undefined));
             expect(held, `${ctx} tab ${ti} sub ${subId} row ${id}`).toBeDefined();
           }
         }
@@ -878,30 +864,41 @@ class CacheWorld extends World {
     return g.port;
   }
 
+  /** Schema version of the host and its stores (`reopen` moves it on). */
+  schemaVersion = 1;
+
+  /** Store `i` (a tab) on the current host, replacing the one there was. */
+  makeStore(i: number): SyncedStore {
+    const port = this.connectStore(i);
+    // The same user's tab after a reopen: the groups it had.
+    const prev = this.stores[i];
+    const store = new SyncedStore({
+      models: [Issue, Comment],
+      ...(prev ? { syncGroups: prev.syncGroups } : {}),
+      host: { connect: () => port, dbName: "live-diff", upstream: this.host.upstream },
+      maxCachedModels: this.maxCached,
+      dehydrateAfterMs: this.retainMs,
+      schemaVersion: this.schemaVersion,
+    });
+    this.stores[i] = store;
+    const client = store.cache!.client;
+    // Writes the store sends, by tab (Phase 1's checks: pending writes and rejects name a tab's write).
+    const mutate = client.mutate.bind(client);
+    client.mutate = (op, opts = {}) => {
+      const seq = mutate(op, opts);
+      if (opts.clientEventId) this.sentBy.set(opts.clientEventId, i);
+      return seq;
+    };
+    client.onUpdate((_h, ev) => {
+      if (ev.more) cacheStats.partsSeen++;
+    });
+    this.tabs[i] = client;
+    return store;
+  }
+
   override async start(): Promise<void> {
     await this.open();
-    for (let i = 0; i < this.tabCount; i++) {
-      const port = this.connectStore(i);
-      const store = new SyncedStore({
-        models: [Issue],
-        host: { connect: () => port, dbName: "live-diff" },
-        maxCachedModels: this.maxCached,
-        dehydrateAfterMs: this.retainMs,
-      });
-      this.stores.push(store);
-      const client = store.cache!.client;
-      // Writes the store sends, by tab (Phase 1's checks: pending writes and rejects name a tab's write).
-      const mutate = client.mutate.bind(client);
-      client.mutate = (op, opts = {}) => {
-        const seq = mutate(op, opts);
-        if (opts.clientEventId) this.sentBy.set(opts.clientEventId, i);
-        return seq;
-      };
-      client.onUpdate((_h, ev) => {
-        if (ev.more) cacheStats.partsSeen++;
-      });
-      this.tabs.push(client);
-    }
+    for (let i = 0; i < this.tabCount; i++) this.makeStore(i);
     for (let i = 0; i < 2 * this.tabCount; i++) this.mount(this.r.int(this.tabCount));
     await this.checkCache("start", null);
   }
@@ -998,9 +995,9 @@ class CacheWorld extends World {
     }
   }
 
-  async cacheStep(): Promise<CacheAction> {
+  async cacheStep(forced?: CacheAction): Promise<CacheAction> {
     const r = this.r;
-    const action = r.pick(CACHE_ACTIONS.flatMap((a) => (["server", "local", "mount"].includes(a) ? [a, a] : [a])));
+    const action = forced ?? r.pick(CACHE_ACTIONS.flatMap((a) => (["server", "local", "mount"].includes(a) ? [a, a] : [a])));
     const si = r.int(this.stores.length);
     const store = this.stores[si]!;
     const quiet = (p: Promise<unknown>) => {
@@ -1073,7 +1070,8 @@ class CacheWorld extends World {
         store.discardOverlay(OVERLAY);
         break;
       case "rebootstrapAtomic": {
-        // The confirmed state replaced in one host request (`SyncedStore.performRebootstrap`).
+        // The confirmed state replaced while tabs keep their screen (the host's rebootstrap,
+        // `HostSync.rebootstrap`: deliveries held from the clear to the last row).
         await this.settleAll();
         const rows = IDS.slice(0, 2 + r.int(4)).map((id) => {
           const f = fieldsOf(r);
@@ -1081,7 +1079,14 @@ class CacheWorld extends World {
         });
         this.seq = 1;
         this.serverLog = [];
-        await this.rpc({ type: "hydrateRows", rows: encodeRows(rows), headSeq: 1, reset: true } as OpfsWorkerRequest);
+        const opfsHost = this.host.host.opfsHost!;
+        opfsHost.beginReplace();
+        try {
+          await this.rpc({ type: "clearOpfs", keepPending: true } as OpfsWorkerRequest);
+          await this.rpc({ type: "hydrateRows", rows: encodeRows(rows), headSeq: 1 } as OpfsWorkerRequest);
+        } finally {
+          opfsHost.endReplace();
+        }
         break;
       }
       case "mount":
@@ -1211,7 +1216,7 @@ class CacheWorld extends World {
     }
   }
 
-  async checkCache(ctx: string, action: CacheAction | null): Promise<void> {
+  async checkCache(ctx: string, action: string | null): Promise<void> {
     const before = this.mounts.map((m) => m.values.length);
     await this.settleAll();
     await this.check(ctx);
@@ -1260,7 +1265,7 @@ class CacheWorld extends World {
         now = `error: ${err instanceof Error ? err.message : String(err)}`;
       }
       expect(m.values.at(-1), `${ctx} mount ${m.label} shows the cached value`).toEqual(now);
-      if (action && ONE_CHANGE.has(action)) {
+      if (action && (ONE_CHANGE.has(action as CacheAction) || ONE_CHANGE_SYNC.has(action as SyncAction))) {
         cacheStats.flickerChecks++;
         const seen = m.values.slice(Math.max(0, before[mi]! - 1));
         const prev = seen[0];
@@ -1272,6 +1277,444 @@ class CacheWorld extends World {
       }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004 Phase 2b: the host's sync loop against a scripted server
+// ---------------------------------------------------------------------------
+
+/**
+ * The cache world with the host's sync loop (`host-sync.ts`) against a scripted server
+ * (`scripted-server.ts`): every server-side change goes through the host's transport. The
+ * server's own state is a Rust engine; it commits other clients' writes and the writes the
+ * host sent when a step says so (or rejects them), delivers batches live, drops one (a
+ * sequence gap), trims its log (a rebootstrap), drops and restores the connection, revokes a
+ * sync group, moves rows between partitions (partitioned seeds), commits a third client's
+ * CRDT update, and serves bootstraps, catch-up deltas and partial loads. A fresh host with an
+ * empty replica bootstraps in slices with views mounted and mounting meanwhile.
+ *
+ * Besides the cache world's checks, after every step:
+ * - a write leaves the host's pending queue only when the server committed or rejected it,
+ *   or its row was evicted or purged from the host;
+ * - when the transport is connected and quiet (nothing in the server's inbox, nothing held
+ *   or dropped, nothing pending in the host), the host engine's confirmed state equals the
+ *   server's for the host's sync groups (instant rows; partial rows of loaded slices), except
+ *   rows a step evicted locally;
+ * - views mounted during a first bootstrap show nothing but pending, then the final result.
+ * At the end of every seed the server processes everything and, once quiet, the host equals
+ * the server and every write a store made that the host or server did not reject (and that
+ * no eviction dropped) was applied by the server exactly once.
+ */
+const SYNC_ACTIONS = [
+  ...CACHE_ACTIONS,
+  "upDrop", "upRestore", "gap", "walTrim", "groups", "revoke", "partial", "partialUnload", "move",
+  "crdtRemote", "storeOffline", "storeOnline", "freshBootstrap", "serverDown", "reopen",
+] as const;
+type SyncAction = (typeof SYNC_ACTIONS)[number];
+const ONE_CHANGE_SYNC = new Set<SyncAction>(["partial", "crdtRemote", "revoke", "walTrim", "freshBootstrap"]);
+const syncCovered = new Map<SyncAction, number>();
+const syncStats = { migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, movesDestFirst: 0, exactlyOnce: 0, finalConverged: 0 };
+
+const rowKey = (model: string, id: string) => `${model}\u0000${id}`;
+
+class SyncWorld extends CacheWorld {
+  readonly srv: ScriptedServer;
+  transport: ScriptedTransport | null = null;
+  readonly partitioned: boolean;
+  /** Writes the host had pending at some point (what the server must apply once). */
+  readonly everPending = new Set<string>();
+  /** Writes a host eviction or purge dropped (their row went). */
+  readonly dropped = new Set<string>();
+  /** Rows a step evicted from the host on its own (not the server's state any more). */
+  readonly locallyEvicted = new Set<string>();
+  private lastPending = new Map<string, { model: string; id: string }>();
+  private testEvicting = false;
+
+  constructor(seed: number, tabCount: number) {
+    super(seed, tabCount);
+    this.r2 = rng(seed ^ 0x5bd1e995);
+    this.partitioned = seed % 3 === 0;
+    if (this.partitioned) syncStats.partitionedSeeds++;
+    this.srv = new ScriptedServer(wasm, schema, commands, this.partitioned ? { partitions: ["p1", "p2"] } : {});
+  }
+
+  override hostExtras(): Record<string, unknown> {
+    if (this.transport) {
+      this.transport.disconnect();
+      this.srv.transports.delete(this.transport);
+    }
+    this.transport = this.srv.transport();
+    return {
+      transport: this.transport,
+      bootstrapChunkRows: 1 + this.r.int(3),
+      schemaVersion: this.schemaVersion,
+      // Each version's step leaves rows as they are (the server's rows do not change), so the
+      // host must still equal the server afterwards; the step counts the rows it saw.
+      migrations: Array.from({ length: this.schemaVersion - 1 }, (_, v) => ({
+        fromVersion: v + 1,
+        toVersion: v + 2,
+        up: (row: RowState) => {
+          syncStats.migratedRows++;
+          return row;
+        },
+        upOp: (op: MutationOp) => {
+          syncStats.migratedOps++;
+          return op;
+        },
+      })),
+    };
+  }
+
+  override async open(): Promise<void> {
+    await super.open();
+    // Rows a step evicts on its own (Phase 1's `evict` and `jobStart`): no longer the server's state here.
+    const e = this.wasmEngine;
+    const evictRows = e.evictRows!.bind(e);
+    e.evictRows = (keysJson: string) => {
+      if (this.testEvicting) for (const k of JSON.parse(keysJson) as Array<{ model: string; id: string }>) this.locallyEvicted.add(rowKey(k.model, k.id));
+      return evictRows(keysJson);
+    };
+    const startJob = e.startJob.bind(e);
+    e.startJob = (kind: string, arg: number | null, keysJson: string | null) => {
+      if (this.testEvicting && kind === "evict" && keysJson) for (const k of JSON.parse(keysJson) as Array<{ model: string; id: string }>) this.locallyEvicted.add(rowKey(k.model, k.id));
+      return startJob(kind, arg, keysJson);
+    };
+  }
+
+  serverWrites(n: number): Array<{ op: MutationOp }> {
+    return Array.from({ length: n }, () => ({ op: randomWrite(this.r) }));
+  }
+
+  override async start(): Promise<void> {
+    // The server has rows before the first host opens: the first bootstrap brings them.
+    this.srv.commit(IDS.map((id) => ({ op: { op: "put", model: "Issue", id, fields: fieldsOf(this.r), syncGroups: this.r.chance(0.3) ? [this.r.pick(["g:1", "g:2"])] : [] } as MutationOp })));
+    this.srv.commit(IDS.slice(0, 3).map((id, i) => ({ op: { op: "put", model: "Comment", id: `c${i}`, fields: { issueId: id, text: "hi" }, syncGroups: [] } as MutationOp })));
+    await super.start();
+    // Connect while views are mounted, and mount more while the first bootstrap runs.
+    const connecting = this.stores.map((st) => st.connect().catch(() => {}));
+    const during = [this.mount(this.r.int(this.stores.length)), this.mount(this.r.int(this.stores.length))];
+    await Promise.all(connecting);
+    await this.settleAll();
+    this.checkMountedDuringBootstrap(during, "start");
+    await this.checkCache("connected", null);
+  }
+
+  /** Views mounted while a first bootstrap ran: pending, then the final value, nothing between. */
+  checkMountedDuringBootstrap(mounts: Mount[], ctx: string): void {
+    for (const m of mounts) {
+      if (!m.stop) continue;
+      syncStats.heldDuringBootstrap++;
+      const first = JSON.stringify(m.values[0]);
+      const last = JSON.stringify(m.values.at(-1));
+      for (const v of m.values) {
+        const j = JSON.stringify(v);
+        expect(j === first || j === last, `${ctx}: view ${m.label} mounted during the bootstrap showed a partial result: ${JSON.stringify(m.values)}`).toBe(true);
+      }
+    }
+  }
+
+  private trimLog(): void {
+    if (this.partitioned) this.srv.trimmedBelow = Math.max(...Object.values(this.srv.partitionSeqs));
+    else this.srv.trimmedBelow = this.srv.seq;
+  }
+
+  async reopen(): Promise<void> {
+    // The browser closes (every tab goes, then the host, cleanly or not) and opens again
+    // with a new build: the host migrates its replica and pending writes to the next schema
+    // version, and new tabs at that version connect. The old tabs' unsent writes reached
+    // the host first (a tab's write is in the host's `pending.sbw1` once acknowledged).
+    await this.settleAll();
+    for (const m of this.mounts) m.stop?.();
+    this.mounts = [];
+    for (const st of this.stores) st.dispose();
+    if (this.r2.chance(0.5)) await this.rpc({ type: "flushL0" } as OpfsWorkerRequest);
+    const pendingBefore = defaultPending(this.wasmEngine);
+    this.host.host.dispose();
+    const file = (k: string) => (this.opfs as unknown as { get(k: string): Uint8Array | undefined }).get(`syncbase-live-diff/${k}`);
+    const saved = file("manifest.json") !== undefined || (file("pending.sbw1")?.length ?? 0) > 0;
+    this.schemaVersion++;
+    await this.open();
+    const opened = this.host.host.opfsHost!.openedReplica;
+    // Something saved (a replica, or only unsent writes) is migrated from the last version.
+    if (saved) expect(opened, "reopen: the replica is migrated").toEqual({ savedVersion: this.schemaVersion - 1, outcome: "migrated" });
+    else expect(opened?.outcome, "reopen: nothing saved").toBe("same");
+    expect(defaultPending(this.wasmEngine), "reopen: pending writes survive the migration").toEqual(pendingBefore);
+    syncStats.reopens++;
+    for (let i = 0; i < this.tabCount; i++) this.makeStore(i);
+    await Promise.all(this.stores.map((st) => st.connect().catch(() => {})));
+    for (let i = 0; i < 2; i++) this.mount(this.r2.int(this.stores.length));
+    await this.settleAll();
+  }
+
+  /** `reopen` draws from its own stream, so a seed without it runs as it did before it existed. */
+  readonly r2: ReturnType<typeof rng>;
+  reopens = true;
+
+  async syncStep(): Promise<SyncAction> {
+    const r = this.r;
+    if (this.reopens && this.r2.chance(1 / 30)) {
+      await this.reopen();
+      return "reopen";
+    }
+    const pool = SYNC_ACTIONS.filter((a) => (a !== "move" || this.partitioned) && a !== "reopen");
+    const action = r.pick(pool.flatMap((a) => (["server", "local", "mount"].includes(a) ? [a, a] : [a])));
+    const si = r.int(this.stores.length);
+    const store = this.stores[si]!;
+    const t = this.transport!;
+    const quiet = (p: Promise<unknown>) => {
+      this.inFlight.push(p.then(() => undefined, () => undefined));
+    };
+    switch (action) {
+      case "server":
+        this.srv.commit(this.serverWrites(1 + r.int(3)));
+        break;
+      case "serverAsync": {
+        // Batches held at the connection while tabs write and mount; then delivered at once.
+        t.holding = true;
+        this.srv.commit(this.serverWrites(1 + r.int(3)));
+        for (let i = 0, n = 1 + r.int(3); i < n; i++) {
+          await new Promise((res) => setTimeout(res, 0));
+          const k = r.int(3);
+          if (k === 0) this.srv.commit(this.serverWrites(1 + r.int(2)));
+          else if (k === 1) this.asyncWrite(si, randomWrite(r));
+          else this.mount(si);
+        }
+        t.release();
+        break;
+      }
+      case "confirm":
+      case "reject": {
+        // One write (a re-sent one is acknowledged instead): one change.
+        this.srv.process(() => (action === "confirm" ? "commit" : "reject"), 1);
+        break;
+      }
+      case "hydrate":
+      case "partial": {
+        const id = r.pick(IDS);
+        if (r.chance(0.5)) this.srv.commit([{ op: { op: "put", model: "Comment", id: `c${r.int(8)}`, fields: { issueId: id, text: r.pick(WORDS) }, syncGroups: [] } as MutationOp }]);
+        quiet(store.where(Comment, "issueId", id).load());
+        break;
+      }
+      case "partialUnload": {
+        const col = store.where(Comment, "issueId", r.pick(IDS));
+        store.dehydrateSlice(col);
+        break;
+      }
+      case "rebootstrap":
+      case "walTrim": {
+        // Writes land while the host is away and the log is trimmed past its cursor: it bootstraps again.
+        t.drop();
+        this.srv.commit(this.serverWrites(1 + r.int(2)));
+        this.trimLog();
+        t.restore();
+        syncStats.rebootstraps++;
+        break;
+      }
+      case "rebootstrapAtomic":
+        await store.performRebootstrap().catch(() => {});
+        syncStats.rebootstraps++;
+        break;
+      case "upDrop":
+        t.drop();
+        break;
+      case "upRestore":
+        if (!this.srv.down) t.restore();
+        break;
+      case "gap":
+        t.dropNext = 1;
+        this.srv.commit(this.serverWrites(1));
+        this.srv.commit(this.serverWrites(1));
+        syncStats.gaps++;
+        break;
+      case "groups": {
+        const groups = ["g:1", "g:2"].filter(() => r.chance(0.6));
+        quiet(store.setSyncGroups(groups));
+        break;
+      }
+      case "revoke":
+        t.revoke([r.pick(["g:1", "g:2"])]);
+        break;
+      case "move": {
+        const destFirst = r.chance(0.5);
+        if (destFirst) syncStats.movesDestFirst++;
+        this.srv.move({ model: "Issue", id: r.pick(IDS) }, destFirst);
+        break;
+      }
+      case "crdtRemote": {
+        const update = new SimpleTextDocImpl().append("srv", r.pick(WORDS), Date.now() + r.int(1000));
+        this.srv.commit([{ op: { op: "crdtUpdate", model: "Issue", id: r.pick(IDS), field: "body", update } as MutationOp }]);
+        break;
+      }
+      case "storeOffline":
+        store.disconnect();
+        break;
+      case "storeOnline":
+        quiet(store.connect());
+        break;
+      case "serverDown":
+        this.srv.down = !this.srv.down;
+        if (this.srv.down) t.drop();
+        else t.restore();
+        break;
+      case "freshBootstrap": {
+        // The host goes and a new one opens without a replica (its pending writes stay): it
+        // bootstraps from scratch while every store's views stay mounted and new ones mount.
+        await this.settleAll();
+        this.host.host.dispose();
+        for (const k of [...this.opfsKeys()]) if (!k.endsWith("pending.sbw1")) this.opfsDelete(k);
+        this.locallyEvicted.clear();
+        await this.open();
+        for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
+        // A store that is offline never asks the new host to connect: its views are answered from
+        // the replica as it fills (RFC 0004 section 6.8: a bootstrap holds queries from the first
+        // connect on), so only the views of connected stores are held.
+        const online = this.stores.map((st) => (st as unknown as { _hostOnline: boolean })._hostOnline);
+        const during = [this.mount(r.int(this.stores.length)), this.mount(r.int(this.stores.length))];
+        await this.settleAll();
+        this.checkMountedDuringBootstrap(
+          during.filter((m) => online[m.store]),
+          "freshBootstrap",
+        );
+        break;
+      }
+      default: {
+        const evicting = action === "evict" || action === "jobStart" || action === "jobStep";
+        this.testEvicting = evicting;
+        try {
+          await this.cacheStep(action as CacheAction);
+        } finally {
+          this.testEvicting = false;
+        }
+      }
+    }
+    return action;
+  }
+
+  opfsKeys(): string[] {
+    return (this.opfs as unknown as { keys(): string[] }).keys();
+  }
+
+  opfsDelete(key: string): void {
+    (this.opfs as unknown as { del(k: string): void }).del(key);
+  }
+
+  override async checkCache(ctx: string, action: string | null): Promise<void> {
+    await super.checkCache(ctx, action);
+    await this.checkSync(ctx);
+  }
+
+  /** The host's confirmed live rows, by key. */
+  hostRows(): Map<string, RowState> {
+    const out = new Map<string, RowState>();
+    for (const { key, row } of decodeRows(this.wasmEngine.exportConfirmedRows!(false))) if (!isRowDeleted(row)) out.set(rowKey(key.model, key.id), row);
+    return out;
+  }
+
+  async checkSync(ctx: string): Promise<void> {
+    const e = this.wasmEngine;
+    const pending = new Map<string, { model: string; id: string }>();
+    for (const p of JSON.parse(e.pendingMutations!()) as Array<{ clientEventId: string; op: { model: string; id: string } }>) {
+      pending.set(p.clientEventId, { model: p.op.model, id: p.op.id });
+      this.everPending.add(p.clientEventId);
+    }
+    const host = this.hostRows();
+    for (const [cid, key] of this.lastPending) {
+      if (pending.has(cid) || this.srv.committed.has(cid) || this.srv.rejected.has(cid)) continue;
+      // Dropped by the engine: only when its row went (an eviction or a purge).
+      expect(host.has(rowKey(key.model, key.id)), `${ctx}: pending write ${cid} left the host, unsettled, its row still there`).toBe(false);
+      this.dropped.add(cid);
+    }
+    this.lastPending = pending;
+    if (this.isQuiet(pending.size)) {
+      syncStats.quietChecks++;
+      this.checkConverged(ctx, host);
+    }
+  }
+
+  isQuiet(pending: number): boolean {
+    const t = this.transport!;
+    return t.connected && !this.srv.down && this.srv.inbox.length === 0 && t.held.length === 0 && !t.holding && t.dropNext === 0 && !t.gapOpen && pending === 0;
+  }
+
+  /** The host's confirmed state is the server's for the host's sync groups (instant rows; loaded slices of partial ones). */
+  checkConverged(ctx: string, host: Map<string, RowState>): void {
+    const sync = this.host.host.sync;
+    const groups = sync.status(this.host.host.opfsHost).syncGroups;
+    const slices = new Set(sync.slices().filter((sl) => sl.model === "Comment" && sl.indexName === "issueId").map((sl) => sl.keyValue));
+    const server = new Map(this.srv.rows(groups).map((x) => [rowKey(x.key.model, x.key.id), x.row]));
+    const issueId = (row: RowState) => String((row.fields.issueId as { value?: unknown } | undefined)?.value ?? "");
+    const compared = (k: string, row: RowState) => !this.locallyEvicted.has(k) && (k.startsWith("Issue\u0000") || slices.has(issueId(row)));
+    for (const [k, row] of server) {
+      if (!compared(k, row)) continue;
+      expect(visible(host.get(k) ?? null), `${ctx}: host differs from the server on ${k.replace("\u0000", "/")} (groups ${groups})`).toEqual(visible(row));
+    }
+    for (const [k, row] of host) {
+      if (!k.startsWith("Issue\u0000") || this.locallyEvicted.has(k)) continue;
+      expect(server.has(k), `${ctx}: host has ${k.replace("\u0000", "/")}, the server does not show it (groups ${groups})`).toBe(true);
+      void row;
+    }
+  }
+
+  /** End of a seed: everything delivered and processed; then the host equals the server and every write applied once. */
+  async quiesce(ctx: string): Promise<void> {
+    const t = this.transport!;
+    this.srv.down = false;
+    t.dropNext = 0;
+    t.release();
+    for (const st of this.stores) await st.connect().catch(() => {});
+    t.restore();
+    // A gap the host has not seen yet (a dropped batch of a partition nothing was sent on since).
+    if (t.gapOpen) {
+      t.drop();
+      t.restore();
+    }
+    for (let i = 0; i < 12; i++) {
+      await this.settleAll();
+      this.srv.process(() => "commit");
+      await this.settleAll();
+      if (this.srv.inbox.length === 0 && JSON.parse(this.wasmEngine.pendingMutations!()).length === 0) break;
+    }
+    await this.checkCache(`${ctx} quiesced`, null);
+    expect(this.isQuiet(JSON.parse(this.wasmEngine.pendingMutations!()).length), `${ctx}: not quiet at the end`).toBe(true);
+    syncStats.finalConverged++;
+    // Exactly once: every write the host held for the server, unless refused or dropped with its row.
+    const counts = new Map<string, number>();
+    for (const ev of this.srv.log) if (ev.clientEventId) counts.set(ev.clientEventId, (counts.get(ev.clientEventId) ?? 0) + 1);
+    const tabRejected = new Set(this.stores.flatMap((st) => st.cache!.client.rejects.map((x) => x.clientEventId)));
+    for (const cid of this.everPending) {
+      if (this.srv.rejected.has(cid) || tabRejected.has(cid) || this.dropped.has(cid)) continue;
+      expect(counts.get(cid) ?? 0, `${ctx}: write ${cid} applied by the server ${counts.get(cid) ?? 0} times`).toBe(1);
+      syncStats.exactlyOnce++;
+    }
+    for (const [cid, n] of counts) expect(n, `${ctx}: ${cid} committed ${n} times`).toBe(1);
+  }
+}
+
+async function runSyncSeed(seed: number, tabs: number, steps: number, opts: { reopens?: boolean } = {}): Promise<void> {
+  const w = new SyncWorld(seed, tabs);
+  w.reopens = opts.reopens ?? true;
+  await w.start();
+  for (let i = 0; i < steps; i++) {
+    const before = w.srv.log.length;
+    const action = await w.syncStep();
+    // SYNC_TRACE=1: one line per step (the server's new events, the host's rows, head, connection, pending writes, slices).
+    if (process.env.SYNC_TRACE) {
+      await w.settleAll();
+      console.log(`step ${i} ${action}`, JSON.stringify(w.srv.log.slice(before).map((e) => [e.seq, e.partitionId, e.clientEventId, e.op.op, e.op.id, (e.op as { fields?: unknown }).fields])), "host:", [...w.hostRows().keys()].map((k) => k.split("\u0000")[1]).join(","), "head", Number(w.wasmEngine.headSeq()), JSON.stringify(w.host.host.sync.status(w.host.host.opfsHost).connection), "pend", JSON.stringify((JSON.parse(w.wasmEngine.pendingMutations!()) as Array<{ clientEventId: string; op: unknown }>).map((p) => p.op)), "inbox", w.srv.inbox.length, "slices", w.host.host.sync.slices().map((x) => x.keyValue).join(""));
+    }
+    syncCovered.set(action, (syncCovered.get(action) ?? 0) + 1);
+    if ((CACHE_ACTIONS as readonly string[]).includes(action)) cacheCovered.set(action as CacheAction, (cacheCovered.get(action as CacheAction) ?? 0) + 1);
+    w.log.push(action);
+    // A change to a row a step evicted from the host on its own (the server still counts it as
+    // the host's) lands on what the host has left of it, a state the server never had: such a
+    // step is not checked for one change.
+    const onEvicted = w.srv.log.slice(before).some((e) => w.locallyEvicted.has(rowKey(e.key.model, e.key.id)));
+    await w.checkCache(`seed ${seed} step ${i} (${w.log.slice(-6).join(",")})`, onEvicted ? null : action);
+  }
+  await w.quiesce(`seed ${seed}`);
+  for (const m of w.mounts) m.stop?.();
+  for (const st of w.stores) st.dispose();
+  w.host.host.dispose();
 }
 
 async function runCacheSeed(seed: number, tabs: number, steps: number): Promise<void> {
@@ -1295,14 +1738,60 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     }, 120_000);
   }
 
+  // Randomized seeds that found a bug, kept as they ran (3 stores, 80 steps).
+  for (const [seed, found] of [[997500691, "a field a row lost showed the value the instance was created with (Bun accessor init hooks)"]] as const) {
+    test(`regression seed ${seed}: ${found}`, async () => {
+      await runCacheSeed(seed, 3, 80);
+    }, 120_000);
+  }
+
   test("randomized seed", async () => {
     const seed = Number(process.env.CACHE_SEED) || (Date.now() ^ (Math.random() * 0x7fffffff)) >>> 0;
     console.log(`cache randomized seed ${seed}`);
     await runCacheSeed(seed, 3, 80);
   }, 120_000);
 
-  test("every cache action ran", () => {
-    if (process.env.LIVE_DEBUG) console.log(JSON.stringify(cacheStats), JSON.stringify([...cacheCovered]));
+  // The host's sync loop against a scripted server (RFC 0004 Phase 2b): seeds divisible by 3 are partitioned.
+  for (const seed of [21, 22, 23, 24, 25, 26, 27, 28, 29, 30]) {
+    test(`sync loop, fixed seed ${seed} (${2 + (seed % 2)} stores${seed % 3 === 0 ? ", partitioned" : ""})`, async () => {
+      await runSyncSeed(seed, 2 + (seed % 2), 70);
+    }, 180_000);
+  }
+
+  // Randomized sync seeds that found a bug, kept as they ran (3 stores, 90 steps; from before
+  // `reopen`, so without it).
+  const syncRegressions: Array<[number, string]> = [
+    [1104441499, "a batch's evictions reached tabs as a second change"],
+    [377372683, "a write into a row's groups the writer cannot see stayed pending (the server rejects it)"],
+    [1817963088, "store.get of a deleted row missed the row coming back"],
+    [26272702, "a put without groups on a row the host lacked made it ungrouped (event syncGroups)"],
+    [2066087984, "the same, another row"],
+    [1021443426, "a view on an offline store during a fresh bootstrap"],
+    [262991310, "a live flush already running delivered a batch before its evictions"],
+    [1938758110, "acknowledgements with a cursor (the fixture's, not the fanout's) skipped events"],
+  ];
+  for (const [seed, found] of syncRegressions) {
+    test(`sync loop, regression seed ${seed}: ${found}`, async () => {
+      await runSyncSeed(seed, 3, 90, { reopens: false });
+    }, 180_000);
+  }
+
+  test("sync loop, randomized seed", async () => {
+    const seed = Number(process.env.SYNC_SEED) || (Date.now() ^ (Math.random() * 0x7fffffff)) >>> 0;
+    console.log(`sync randomized seed ${seed}`);
+    await runSyncSeed(seed, 3, 90);
+  }, 180_000);
+
+  test("every cache and sync action ran", () => {
+    if (process.env.LIVE_DEBUG) console.log(JSON.stringify(cacheStats), JSON.stringify(syncStats), JSON.stringify([...syncCovered]));
+    expect(SYNC_ACTIONS.filter((a) => !syncCovered.get(a))).toEqual([]);
+    expect(syncStats.quietChecks, "convergence checked while quiet").toBeGreaterThan(0);
+    expect(syncStats.heldDuringBootstrap, "views mounted during a first bootstrap").toBeGreaterThan(0);
+    expect(syncStats.partitionedSeeds).toBeGreaterThan(0);
+    expect(syncStats.movesDestFirst, "a move whose destination put arrives first").toBeGreaterThan(0);
+    expect(syncStats.exactlyOnce, "writes checked applied once").toBeGreaterThan(0);
+    expect(syncStats.reopens, "reopened at a new schema version").toBeGreaterThan(0);
+    expect(syncStats.migratedRows, "replica rows migrated on reopen").toBeGreaterThan(0);
     expect(CACHE_ACTIONS.filter((a) => !cacheCovered.get(a))).toEqual([]);
     expect(cacheStats.flickerChecks).toBeGreaterThan(0);
     expect(cacheStats.heldChecks).toBeGreaterThan(0);

@@ -1634,11 +1634,10 @@ export type OpfsWorkerRequest =
    */
   | { id: number; type: "applyServerBatch"; batchJson: string }
   /**
-   * `rows`: rows frame (`encodeRows`). `reset`: replace the confirmed state (a rebootstrap,
-   * pending writes kept): live tabs get no update until the rows are in, so a screen never
-   * shows the state between the clear and the new rows.
+   * `rows`: rows frame (`encodeRows`). A rebootstrap on an engine host replaces the confirmed
+   * state in the host's sync loop (`OpfsWorkerHost.beginReplace`, RFC 0004 section 6.8).
    */
-  | { id: number; type: "hydrateRows"; rows: Uint8Array; headSeq?: number; reset?: boolean }
+  | { id: number; type: "hydrateRows"; rows: Uint8Array; headSeq?: number }
   | { id: number; type: "importSegment"; segmentId: string; level: number; bytes: Uint8Array }
   | { id: number; type: "flushL0" }
   | { id: number; type: "compactAll"; tombstoneWatermark: number }

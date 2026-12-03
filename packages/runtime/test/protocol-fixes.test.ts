@@ -1,7 +1,10 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   MemoryLocalEngine,
+  type RustWasmModule,
+  createInProcessHost,
   type RowKey,
   type SchemaDescriptor,
   type ServerBatch,
@@ -486,25 +489,39 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       onAwareness: () => () => {},
     };
 
+    // A host-backed store (RFC 0004 Phase 2b): the host's sync loop gets the frames.
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+    const host = createInProcessHost({ models: [IssueModel], wasm, transport, opfsOptions: { getOpfsRoot: async () => null } });
     const store = new SyncedStore({
       models: [IssueModel],
-      transport,
+      host,
       syncGroups: ["team:eng"],
     });
+    await store.connect();
+    const deliver = async (b: ServerBatch) => {
+      for (const l of batchListeners) l(b);
+      await host.settled();
+      await store.settled();
+    };
+    const title = async (id: string) => (await store.load(IssueModel, id))?.title;
+    const sync = () => host.host.sync.status(host.host.opfsHost);
 
     // Deliver frame 0 (seq 1, prevSeq=0) -> no gap!
-    await store.applyServerBatch(sock.sent[0].batch);
+    await deliver(sock.sent[0].batch);
     expect(fetchDeltaCalls).toBe(0);
-    expect(store.headSeq).toBe(1);
+    expect(sync().headSeq).toBe(1);
 
     // DROP frame 1 (seq 3, prevSeq=1) and deliver frame 2 (seq 4, prevSeq=3) directly!
-    // Store MUST detect prevSeq(3) > headSeq(1), fetchDelta(1), recover i3 AND apply i4!
-    await store.applyServerBatch(sock.sent[2].batch);
+    // The host MUST detect prevSeq(3) > headSeq(1), fetchDelta(1), recover i3 AND apply i4!
+    await deliver(sock.sent[2].batch);
     expect(fetchDeltaCalls).toBe(1);
+    expect(sync().headSeq).toBe(4);
     expect(store.headSeq).toBe(4);
-    expect(store.get(IssueModel, "i1")?.title).toBe("One");
-    expect(store.get(IssueModel, "i3")?.title).toBe("Three");
-    expect(store.get(IssueModel, "i4")?.title).toBe("Four");
-    expect(store.get(IssueModel, "o1")).toBeUndefined();
+    expect(await title("i1")).toBe("One");
+    expect(await title("i3")).toBe("Three");
+    expect(await title("i4")).toBe("Four");
+    expect(await store.load(IssueModel, "o1")).toBeUndefined();
+    store.dispose();
+    host.host.dispose();
   });
 });

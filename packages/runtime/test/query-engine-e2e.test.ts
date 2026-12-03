@@ -14,7 +14,6 @@ import {
   type RowKey,
   type RowState,
   type ScalarValue,
-  SyncedStore,
   UpgradeRequiredError,
   WasmLocalEngine,
   WebSocketSyncTransport,
@@ -27,6 +26,7 @@ import {
   SYNCBASE_BINARY_MIME,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { hostStore } from "./host-helpers.ts";
 import {
   EdgeSegmentReader,
   IndexBuildingError,
@@ -616,6 +616,11 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
     globalThis.fetch = realFetch;
   });
 
+  /**
+   * A host-backed store (RFC 0004 Phase 2b): its remote queries go over the host's upstream, its
+   * local queries run on the host after its bootstrap. `local` is the same rows in a
+   * `WasmLocalEngine` of this thread, for the synchronous comparisons.
+   */
   async function hydratedStore(worker: Worker, binary: boolean) {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
       worker.fetch(new Request(input, init), {})) as typeof fetch;
@@ -625,17 +630,27 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
       binary,
       autoReconnect: false,
     });
-    const localEngine = new WasmLocalEngine(wasm, SCHEMA);
-    const store = new SyncedStore({ models: [Issue], localEngine, transport, userId: "eng" });
+    const local = new WasmLocalEngine(wasm, SCHEMA);
     const boot = await transport.fetchBootstrap(USERS.eng!);
-    await localEngine.hydrateRows(boot.rows, boot.headSeq);
-    return { store, transport };
+    await local.hydrateRows(boot.rows, boot.headSeq);
+    const tab = hostStore({ models: [Issue], transport, userId: "eng", syncGroups: USERS.eng! });
+    // The host bootstraps over HTTP; the socket of this test transport does not open.
+    await tab.store.connect().catch(() => {});
+    await tab.settled();
+    return { store: tab.store, tab, local, transport };
+  }
+
+  /** A host-backed read: subscribe, wait for the host, read again from the cache. */
+  async function cached<T>(tab: ReturnType<typeof hostStore>, read: () => T): Promise<T> {
+    read();
+    await tab.settled();
+    return read();
   }
 
   for (const binary of [false, true]) {
     test(`[${binary ? "SBW1" : "JSON"}] remoteQuery / remoteAggregate / remoteExplain match the local engine, cursors cross the boundary`, async () => {
       const { worker } = await seedWorkspace();
-      const { store } = await hydratedStore(worker, binary);
+      const { store, tab, local } = await hydratedStore(worker, binary);
 
       const shapes: QuerySpec[] = [
         { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 4 },
@@ -645,28 +660,28 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
       ];
       for (const shape of shapes) {
         const remote = await store.remoteQuery(shape);
-        const local = store._runQuery(shape);
+        const localResult = local.query!(shape);
         const { headSeq, ...remoteResult } = remote;
         expect(headSeq).toBeGreaterThan(0);
-        expect(ids(remoteResult)).toEqual(ids(local));
+        expect(ids(remoteResult)).toEqual(ids(localResult));
         // BM25 statistics are the view's: the server scores with every row
         // of the workspace, this client with the rows it holds, so `_score`
         // values (and the cursor's `scoreStats`) differ; a cursor carries its
         // statistics, so the walk below scores later pages alike either way.
         expect(remoteResult.hits.map((h) => [h.fields, h.score === undefined])).toEqual(
-          local.hits.map((h) => [h.fields, h.score === undefined]),
+          localResult.hits.map((h) => [h.fields, h.score === undefined]),
         );
         const byScore = shape.sort?.some((f) => f.field === "_score") ?? false;
-        const cursorOf = (c: typeof local.nextCursor) => {
+        const cursorOf = (c: typeof localResult.nextCursor) => {
           if (!c) return c;
           const { scoreStats: _s, sortValues, ...rest } = c;
           return byScore ? rest : { ...rest, sortValues };
         };
-        expect(cursorOf(remoteResult.nextCursor)).toEqual(cursorOf(local.nextCursor));
-        expect(remoteResult.total).toEqual(local.total);
+        expect(cursorOf(remoteResult.nextCursor)).toEqual(cursorOf(localResult.nextCursor));
+        expect(remoteResult.total).toEqual(localResult.total);
 
         // Alternate remote / local pages: every cursor continues on the other engine.
-        const full = store._runQuery({ ...shape, limit: null });
+        const full = local.query!({ ...shape, limit: null });
         let flip = 0;
         const seen = await walk(async (spec) => {
           flip++;
@@ -674,7 +689,7 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
             const { headSeq: _h, ...page } = await store.remoteQuery(spec);
             return page;
           }
-          return store._runQuery(spec);
+          return local.query!(spec);
         }, shape);
         expect(seen).toEqual(ids(full));
       }
@@ -696,15 +711,17 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
       for (const aggregate of aggSpecs) {
         const spec: QuerySpec = { model: "Issue", aggregate };
         const { headSeq: _h, ...remote } = await store.remoteAggregate(spec);
-        expect(remote).toEqual(store._aggregateQuery(spec));
+        expect(remote).toEqual(local.aggregate!(spec));
         const builder = store.query(Issue).whereNe("status", "done");
         const { headSeq: _h2, ...viaBuilder } = await builder.remoteAggregate(aggregate);
-        expect(viaBuilder).toEqual(builder.aggregate(aggregate));
+        // The same aggregate on the host (the tab's cached answer).
+        expect(viaBuilder).toEqual(await cached(tab, () => builder.aggregate(aggregate)));
       }
 
       for (const shape of shapes) {
         const { headSeq: _h, ...remoteDry } = await store.remoteExplain(shape);
         const localDry = await store._explainQuery(shape);
+        expect(localDry.model).toBe(local.explain!(shape, { analyze: false }).model);
         expect(remoteDry.model).toBe(localDry.model);
         expect(remoteDry.done).toBe(false);
         const remoteAnalyzed = await store.remoteExplain(shape, { analyze: true });
@@ -715,7 +732,7 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
       // SyncbaseQuery builder helpers.
       const q = store.query(Issue).search("rust", ["title"]).orderBy("_score", "desc").limit(3);
       const remotePage = await q.remotePage();
-      expect(remotePage.hits.map((h) => h.id)).toEqual(q.page().items.map((i) => i.id));
+      expect(remotePage.hits.map((h) => h.id)).toEqual((await cached(tab, () => q.page())).items.map((i) => i.id));
       expect((await q.remoteExplain({ analyze: true })).done).toBe(true);
       await expect(store.query(Issue).filter(() => true).remotePage()).rejects.toThrow(".filter() predicate");
       await expect(store.query(Issue).filter(() => true).remoteAggregate({ measures: [{ name: "n", kind: "countAll" }] })).rejects.toThrow(".filter() predicate");
@@ -725,13 +742,16 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
       const err = await store.remoteQuery({ model: "Issue", limit: 0 }).catch((e) => e);
       expect(err).toBeInstanceOf(RemoteQueryError);
       expect((err as Error).message).toMatch(/^query limit exceeded: limit \(0\)/);
+      tab.dispose();
     });
   }
 
   test("stores without a remote-capable transport reject cleanly", async () => {
-    const store = new SyncedStore({ models: [Issue], localEngine: new WasmLocalEngine(wasm, SCHEMA) });
+    const tab = hostStore({ models: [Issue] });
+    const store = tab.store;
     await expect(store.remoteQuery({ model: "Issue" })).rejects.toThrow("requires a transport");
     await expect(store.query(Issue).remotePage()).rejects.toThrow("requires a transport");
+    tab.dispose();
   });
 });
 
