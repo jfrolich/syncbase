@@ -11,6 +11,15 @@
 //! After every step both engines' search indexes satisfy the RFC 0003
 //! invariants (`common/index_invariants.rs`), and a flush whose rows keep
 //! their index entries keeps their document ids and writes no index file.
+//!
+//! Resumable jobs (RFC 0004 section 10.3): actions start a flush, a
+//! compaction, an index merge, a checkpoint, an eviction or whatever job is
+//! due, step it a random number of times with random budgets, and abandon
+//! it, while every other action runs between steps. Reads between steps
+//! must equal the oracle (a job changes nothing before it publishes; an
+//! eviction is applied to the oracle when it publishes). A reopen in the
+//! middle of a job is a crash after that step: the reopened engine equals
+//! the oracle and the store holds no object its manifest does not name.
 
 #[path = "common/index_invariants.rs"]
 mod inv;
@@ -23,7 +32,7 @@ use syncbase_core::{
     FieldSchema, FieldType, FieldValue, IndexSchema, LoadStrategy,
     MemoryObjectStore, MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp,
     RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, SyncFilter,
-    SyncbaseEngine, Value,
+    JobKind, JobRequest, JobStep, ObjectStore, StepBudget, SyncbaseEngine, Value,
 };
 
 type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
@@ -498,6 +507,29 @@ enum Action {
     /// `checkpoint_memtable` on the engine: the replay log (hydrations,
     /// evictions, WAL) becomes one memtable checkpoint; reads do not change.
     Checkpoint,
+    /// Start a resumable job on the engine (ignored when one runs, or when
+    /// a frozen memtable waits for its flush and this is not a flush).
+    StartJob(JobSpec),
+    /// Step the running job `times` times with budgets of `units` units.
+    StepJob(u64, u8),
+    /// Abandon the running job.
+    AbandonJob,
+    /// Leave due jobs to the caller (the engine host's mode) or not.
+    SetDefer(bool),
+    /// Release about this many items of finished jobs' memory (layers,
+    /// postings of removed rows, replaced segments).
+    Reclaim(usize),
+}
+
+#[derive(Debug, Clone)]
+enum JobSpec {
+    Flush,
+    Compact,
+    Merge,
+    Checkpoint,
+    Evict(Vec<RowKey>),
+    /// Whatever [`SyncbaseEngine::due_job`] names.
+    Due,
 }
 
 fn arb_key() -> impl Strategy<Value = RowKey> {
@@ -575,6 +607,19 @@ fn arb_action() -> impl Strategy<Value = Action> {
         1 => (prop::collection::vec(arb_key(), 1..4), any::<bool>()).prop_map(|(k, i)| Action::Reload(k, i)),
         1 => Just(Action::Reset),
         1 => Just(Action::Checkpoint),
+        4 => prop_oneof![
+            3 => Just(JobSpec::Flush),
+            1 => Just(JobSpec::Compact),
+            1 => Just(JobSpec::Merge),
+            1 => Just(JobSpec::Checkpoint),
+            2 => prop::collection::vec(arb_key(), 1..4).prop_map(JobSpec::Evict),
+            1 => Just(JobSpec::Due),
+        ]
+        .prop_map(Action::StartJob),
+        6 => (1u64..6, 1u8..4).prop_map(|(u, t)| Action::StepJob(u, t)),
+        1 => Just(Action::AbandonJob),
+        1 => any::<bool>().prop_map(Action::SetDefer),
+        2 => prop_oneof![Just(1usize), Just(3), Just(70_000)].prop_map(Action::Reclaim),
     ]
 }
 
@@ -590,6 +635,9 @@ struct Harness {
     imports: u32,
     /// Schema variant of `engine` (migrations toggle it; `diff` keeps `schema()`).
     variant: bool,
+    /// Keys of the engine's running eviction job: applied to the oracle and
+    /// the differential engine when it publishes.
+    pending_evict: Option<Vec<RowKey>>,
 }
 
 /// Every read the engine exposes, rendered as comparable values.
@@ -755,7 +803,29 @@ impl Harness {
             migrations: Vec::new(),
             imports: 0,
             variant: false,
+            pending_evict: None,
         }
+    }
+
+    /// The running eviction published (a step, or a synchronous call that
+    /// finished it): apply it to the oracle and the differential engine.
+    fn settle_evict(&mut self) {
+        if self.engine.job_kind() == Some(JobKind::Evict) {
+            return;
+        }
+        if let Some(keys) = self.pending_evict.take() {
+            self.diff.evict_rows(&keys).unwrap();
+            for k in &keys {
+                self.oracle.rows.remove(k);
+            }
+        }
+    }
+
+    /// Run the engine's running job (and a frozen memtable's flush) to
+    /// completion, for actions that compare reads before and after.
+    fn finish_jobs(&mut self) {
+        self.engine.finish_jobs().unwrap();
+        self.settle_evict();
     }
 
     /// Seed rows only for keys the oracle has never seen, so the oracle can
@@ -769,6 +839,13 @@ impl Harness {
     }
 
     fn step(&mut self, action: &Action) -> Result<(), TestCaseError> {
+        // Synchronous calls that change confirmed rows finish the running job
+        // first; a running eviction then publishes before them.
+        if self.pending_evict.is_some()
+            && matches!(action, Action::Import(_) | Action::Evict(_) | Action::Purge(_) | Action::Reload(_, true))
+        {
+            self.finish_jobs();
+        }
         match action {
             Action::Op(op) => {
                 let seq = self.engine.head_seq() + 1;
@@ -780,6 +857,13 @@ impl Harness {
                 self.oracle.apply(seq, op);
             }
             Action::Flush => {
+                self.finish_jobs();
+                // Merges a deferring engine left due would run inside the
+                // flush below (when it no longer defers): run them first, so
+                // the comparison is about the flush alone.
+                while let Some(req) = self.engine.due_job() {
+                    self.engine.run_job(req, None).unwrap();
+                }
                 let s = schema_variant(self.variant);
                 let before = inv::flushed_rows(self.engine.objects(), self.engine.manifest());
                 let files_before = self.engine.manifest().index.runs.clone();
@@ -793,11 +877,13 @@ impl Harness {
                 }
             }
             Action::Compact => {
+                self.finish_jobs();
                 let before = engine_reads(&self.engine);
                 self.engine.compact_all(0, None).unwrap();
                 prop_assert_eq!(engine_reads(&self.engine), before, "compact_all changed reads");
             }
             Action::CompactMigrate => {
+                self.finish_jobs();
                 let before = engine_reads(&self.engine);
                 let from = self.engine.schema_version();
                 self.migrations.push(MigrationIR {
@@ -877,12 +963,15 @@ impl Harness {
                 }
             }
             Action::Checkpoint => {
+                self.finish_jobs();
                 let before = engine_reads(&self.engine);
                 self.engine.checkpoint_memtable().unwrap();
                 prop_assert_eq!(engine_reads(&self.engine), before, "checkpoint changed reads");
                 prop_assert!(syncbase_core::WalStore::read_from(self.engine.wal(), 0).unwrap().iter().all(|e| e.seq > self.engine.head_seq()));
             }
             Action::Reset => {
+                // The reset abandons a running eviction.
+                self.pending_evict = None;
                 self.engine.reset_confirmed_state().unwrap();
                 self.diff.reset_confirmed_state().unwrap();
                 self.oracle.rows.clear();
@@ -890,11 +979,71 @@ impl Harness {
                 prop_assert!(self.engine.manifest().index.runs.is_empty());
             }
             Action::Reopen => {
+                // A crash: whatever job runs is lost after its last step.
+                self.pending_evict = None;
+                let defer = self.engine.job_kind().is_some();
                 let engine = std::mem::replace(&mut self.engine, new_engine());
                 let (objects, wal) = engine.into_stores();
                 self.engine = SyncbaseEngine::open(schema_variant(self.variant), objects, wal).unwrap();
+                self.engine.set_defer_jobs(defer);
+                prop_assert_eq!(orphans(&self.engine), Vec::<String>::new(), "objects left after reopen");
+            }
+            Action::StartJob(spec) => {
+                let req = match spec {
+                    JobSpec::Flush => JobRequest::Flush,
+                    JobSpec::Compact => JobRequest::Compact { tombstone_watermark: 0 },
+                    JobSpec::Merge => JobRequest::IndexMerge { force: true },
+                    JobSpec::Checkpoint => JobRequest::Checkpoint,
+                    JobSpec::Evict(keys) => JobRequest::Evict {
+                        keys: keys.iter().cloned().collect(),
+                        allowed_groups: None,
+                    },
+                    JobSpec::Due => match self.engine.due_job() {
+                        Some(r) => r,
+                        None => return self.check(),
+                    },
+                };
+                let evict = match &req {
+                    JobRequest::Evict { keys, .. } => Some(keys.iter().cloned().collect()),
+                    _ => None,
+                };
+                let busy = self.engine.job_kind().is_some()
+                    || (self.engine.has_frozen_memtable() && req != JobRequest::Flush);
+                let started = self.engine.start_job(req);
+                prop_assert_eq!(started.is_err(), busy, "start_job refused or accepted wrongly");
+                if let (Ok(true), Some(keys)) = (started, evict) {
+                    self.pending_evict = Some(keys);
+                }
+            }
+            Action::StepJob(units, times) => {
+                for _ in 0..*times {
+                    let step = self.engine.step_job(&mut StepBudget::units(*units)).unwrap();
+                    if let JobStep::Done(d) = &step {
+                        if d.kind == JobKind::Evict {
+                            self.settle_evict();
+                        }
+                    }
+                    if matches!(step, JobStep::Idle) {
+                        break;
+                    }
+                    // Reads between steps equal the oracle.
+                    self.check()?;
+                }
+            }
+            Action::AbandonJob => {
+                if self.engine.job_kind() == Some(JobKind::Evict) {
+                    self.pending_evict = None;
+                }
+                self.engine.abandon_job();
+                prop_assert_eq!(orphans(&self.engine), Vec::<String>::new(), "abandoned job left objects");
+            }
+            Action::SetDefer(d) => self.engine.set_defer_jobs(*d),
+            Action::Reclaim(max) => {
+                self.engine.reclaim_step(*max);
             }
         }
+        // A synchronous action may have finished a running eviction.
+        self.settle_evict();
         self.check()
     }
 
@@ -921,6 +1070,11 @@ impl Harness {
         inv::check(self.diff.objects(), self.diff.manifest(), &schema(), self.diff.index_deleted())
             .map_err(|e| TestCaseError::fail(format!("differential engine index: {e}")))?;
 
+        // With no job running, the store holds only what the manifest names.
+        if self.engine.job_kind().is_none() {
+            prop_assert_eq!(orphans(&self.engine), Vec::<String>::new(), "orphan objects");
+        }
+
         // Every manifest segment exists and decodes.
         for seg in &self.engine.manifest().segments {
             let footer = SegmentReader::read_footer(self.engine.objects(), &seg.id).unwrap();
@@ -930,6 +1084,24 @@ impl Harness {
         }
         Ok(())
     }
+}
+
+/// Engine-made objects the manifest does not name.
+fn orphans(e: &Engine) -> Vec<String> {
+    let m = e.manifest();
+    let mut named: BTreeSet<String> = m.segments.iter().map(|s| s.id.clone()).collect();
+    named.extend(m.replay.iter().map(|r| r.object.clone()));
+    named.extend(m.index.files().map(|f| syncbase_core::index::index_object_key(&f.id)));
+    // Replaced segments are deleted a step at a time after the manifest that
+    // dropped them; none of them may be named.
+    let releasing: BTreeSet<String> = e.objects_pending_release().into_iter().collect();
+    assert!(releasing.iter().all(|k| !named.contains(k)), "a named segment is queued for release");
+    e.objects()
+        .list_prefix("")
+        .unwrap()
+        .into_iter()
+        .filter(|k| !k.starts_with("imp-") && !named.contains(k) && !releasing.contains(k))
+        .collect()
 }
 
 proptest! {
@@ -942,6 +1114,7 @@ proptest! {
             h.step(action)?;
         }
         // A final reopen + flush + compact must not change anything either.
+        h.step(&Action::SetDefer(false))?;
         h.step(&Action::Reopen)?;
         h.step(&Action::Flush)?;
         h.step(&Action::Compact)?;
@@ -1108,5 +1281,70 @@ fn reopen_between_hydration_and_flush_keeps_rows_and_index() {
         Action::Reopen,
     ] {
         h.step(&step).unwrap();
+    }
+}
+
+/// A crash after every step of every job kind (RFC 0004 section 10.3): the
+/// job is started on a store with flushed rows, index runs, memtable rows,
+/// hydrations and evictions, stepped `k` times by one unit (with writes
+/// between steps), and the engine is dropped and reopened. The reopened
+/// engine equals the oracle and the store holds only named objects
+/// (checked by `step`); `k` grows until the job publishes within `k` steps.
+#[test]
+fn crash_after_every_step_of_every_job_kind() {
+    let title = |s: &str| vec![("title".to_string(), Value::String(s.into())), ("teamId".to_string(), Value::String("eng".into()))];
+    let put = |m: &str, id: &str, t: &str| Action::Op(OpSpec::Put { key: RowKey::new(m, id), fields: title(t), groups: vec!["g:1".into()] });
+    let mut setup = vec![Action::SetDefer(true)];
+    for (i, id) in IDS.iter().enumerate() {
+        setup.push(put("Todo", id, &format!("a{i} b")));
+        setup.push(put("Note", id, "x"));
+        if i % 2 == 1 {
+            setup.push(Action::Flush);
+        }
+    }
+    for id in IDS {
+        setup.push(put("Note", id, "unflushed"));
+    }
+    setup.push(put("Todo", "a", "changed a"));
+    setup.push(Action::Hydrate(vec![(RowKey::new("Todo", "z"), title("z"), vec![])], 1));
+    setup.push(Action::Evict(vec![RowKey::new("Note", "f")]));
+    let between = |i: u32| put("Todo", IDS[i as usize % IDS.len()], &format!("w{i}"));
+    let specs = [
+        JobSpec::Flush,
+        JobSpec::Compact,
+        JobSpec::Merge,
+        JobSpec::Checkpoint,
+        JobSpec::Evict(vec![RowKey::new("Todo", "b"), RowKey::new("Todo", "a"), RowKey::new("Note", "c")]),
+    ];
+    for spec in specs {
+        let mut published_at = None;
+        for k in 0..400u32 {
+            let mut h = Harness::new();
+            for a in &setup {
+                h.step(a).unwrap();
+            }
+            h.step(&Action::StartJob(spec.clone())).unwrap();
+            assert!(h.engine.job_kind().is_some(), "{spec:?} did not start");
+            let mut done = false;
+            for i in 0..k {
+                h.step(&Action::StepJob(1, 1)).unwrap();
+                if h.engine.job_kind().is_none() {
+                    done = true;
+                    break;
+                }
+                if i % 3 == 0 {
+                    h.step(&between(i)).unwrap();
+                }
+            }
+            h.step(&Action::Reopen).unwrap();
+            h.step(&Action::Flush).unwrap();
+            h.step(&Action::Reopen).unwrap();
+            if done {
+                published_at = Some(k);
+                break;
+            }
+        }
+        let steps = published_at.unwrap_or_else(|| panic!("{spec:?} never published"));
+        assert!(steps > 3, "{spec:?} published after {steps} steps: not resumable");
     }
 }

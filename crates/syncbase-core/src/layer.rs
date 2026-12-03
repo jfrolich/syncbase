@@ -57,12 +57,22 @@ pub struct ModelPostings {
     /// Per full-text field: live rows with a token in it and their summed
     /// lengths (the layer's share of `manifest.index.stats`).
     field_stats: BTreeMap<String, FieldStats>,
+    /// Slots of rows removed by [`MemLayer::remove_deferred`] whose
+    /// postings are still in `lists` and `text`: queries hide them until
+    /// [`MemLayer::reclaim_removed`] cleans them up.
+    dead: DocSet,
 }
 
 impl ModelPostings {
     /// Slots of live rows.
     pub fn live(&self) -> &DocSet {
         &self.live
+    }
+
+    /// Slots of removed rows whose postings are not cleaned up yet
+    /// ([`MemLayer::remove_deferred`]); a query hides them.
+    pub fn dead(&self) -> &DocSet {
+        &self.dead
     }
 
     /// Row key of `slot`.
@@ -140,7 +150,45 @@ impl ModelPostings {
     }
 
     fn is_empty(&self) -> bool {
-        self.slot_of.is_empty()
+        self.slot_of.is_empty() && self.dead.is_empty()
+    }
+
+    /// Hide `slot` (its row is gone) without touching its postings: the
+    /// row leaves `live`, its key's slot mapping and the statistics now.
+    fn kill(&mut self, id: &str, slot: u32) {
+        self.slot_of.remove(id);
+        self.live.remove(slot);
+        self.dead.insert(slot);
+        for (field, docs) in &self.text {
+            if let Some(doc) = docs.get(&slot) {
+                if let Some(s) = self.field_stats.get_mut(field) {
+                    s.docs = s.docs.saturating_sub(1);
+                    s.tokens = s.tokens.saturating_sub(u64::from(doc.len));
+                    if *s == FieldStats::default() {
+                        self.field_stats.remove(field);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove the postings of dead `slot` (entries `old`) and free it.
+    fn bury(&mut self, slot: u32, old: Option<&DocEntries>) {
+        if let Some(old) = old {
+            for (index, key) in &old.plain {
+                self.remove_posting(index, key, slot);
+            }
+            for (index, key) in old.full_text.keys() {
+                self.remove_posting(index, key, slot);
+            }
+        }
+        self.text.retain(|_, docs| {
+            docs.remove(&slot);
+            !docs.is_empty()
+        });
+        self.dead.remove(slot);
+        self.keys[slot as usize] = None;
+        self.free.push(slot);
     }
 
     fn apply(&mut self, slot: u32, old: Option<&DocEntries>, new: Option<&DocEntries>) {
@@ -258,6 +306,78 @@ fn bounds_empty(lo: Bound<&str>, hi: Bound<&str>) -> bool {
     }
 }
 
+/// The parts of a [`MemLayer`] being released a chunk at a time. Taking a
+/// layer apart is O(models): the maps are moved whole and emptied by
+/// [`Self::release`].
+#[derive(Debug, Default)]
+pub struct LayerGarbage {
+    rows: BTreeMap<RowKey, RowState>,
+    removed: Vec<(RowKey, u32, RowState)>,
+    models: Vec<ModelPostings>,
+}
+
+/// Remove up to `*left` entries of `map` (each removal is O(1); the scan
+/// for occupied buckets is cheap next to the frees).
+fn release_hash<K: Clone + Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, left: &mut usize) {
+    let take = (*left).min(map.len());
+    let keys: Vec<K> = map.keys().take(take).cloned().collect();
+    for k in keys {
+        map.remove(&k);
+    }
+    *left -= take;
+}
+
+impl LayerGarbage {
+    /// Release up to about `max` items; `true` when nothing is left.
+    pub fn release(&mut self, max: usize) -> bool {
+        let mut left = max;
+        while left > 0 && self.rows.pop_first().is_some() {
+            left -= 1;
+        }
+        let k = left.min(self.removed.len());
+        self.removed.truncate(self.removed.len() - k);
+        left -= k;
+        while left > 0 {
+            let Some(m) = self.models.last_mut() else {
+                break;
+            };
+            let k = left.min(m.keys.len());
+            m.keys.truncate(m.keys.len() - k);
+            left -= k;
+            release_hash(&mut m.slot_of, &mut left);
+            while left > 0 {
+                let Some(mut entry) = m.lists.first_entry() else {
+                    break;
+                };
+                while left > 0 && entry.get_mut().pop_first().is_some() {
+                    left -= 1;
+                }
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            while left > 0 {
+                let Some(mut entry) = m.text.first_entry() else {
+                    break;
+                };
+                release_hash(entry.get_mut(), &mut left);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            if left > 0 {
+                self.models.pop();
+                left -= 1;
+            }
+        }
+        self.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.removed.is_empty() && self.models.is_empty()
+    }
+}
+
 /// An indexed, mutable layer of rows: primary rows by key and, per model,
 /// postings in the keyspace of index files ([`ModelPostings`]), kept exact
 /// for every row's current state on each write.
@@ -274,6 +394,9 @@ pub struct MemLayer {
     version: u64,
     /// Keep rows only, without postings ([`Self::set_rows_only`]).
     rows_only: bool,
+    /// Rows removed by [`Self::remove_deferred`] whose postings are still
+    /// to clean up: key, slot and the row as it was.
+    removed: Vec<(RowKey, u32, RowState)>,
 }
 
 /// Source of [`MemLayer::version`]s, unique across layers.
@@ -310,6 +433,7 @@ impl MemLayer {
         if rows_only {
             self.touch();
             self.models.clear();
+            self.removed.clear();
         } else {
             self.reindex(schema);
         }
@@ -328,6 +452,63 @@ impl MemLayer {
         self.touch();
         self.rows.clear();
         self.models.clear();
+        self.removed.clear();
+    }
+
+    /// Remove a row in time independent of its size: it leaves the rows,
+    /// the live set and the statistics at once, while its postings stay
+    /// behind a mask (queries hide the slot) until [`Self::reclaim_removed`]
+    /// cleans them up. Reads are as after [`Self::remove`].
+    pub fn remove_deferred(&mut self, key: &RowKey) -> Option<RowState> {
+        let prev = self.rows.remove(key)?;
+        self.touch();
+        if self.rows_only {
+            return Some(prev);
+        }
+        if let Some(m) = self.models.get_mut(&key.model) {
+            if let Some(slot) = m.slot(&key.id) {
+                m.kill(&key.id, slot);
+                self.removed.push((key.clone(), slot, prev.clone()));
+            }
+        }
+        Some(prev)
+    }
+
+    /// Rows removed with [`Self::remove_deferred`] whose postings are not
+    /// cleaned up yet.
+    pub fn removed_pending(&self) -> usize {
+        self.removed.len()
+    }
+
+    /// Clean up the postings of up to `max` removed rows; `true` when none
+    /// is left. Queries do not change (the slots were hidden).
+    pub fn reclaim_removed(&mut self, schema: &SchemaDescriptor, max: usize) -> bool {
+        for _ in 0..max {
+            let Some((key, slot, row)) = self.removed.pop() else {
+                return true;
+            };
+            let old = DocEntries::of(schema, &key.model, &row);
+            if let Some(m) = self.models.get_mut(&key.model) {
+                if m.dead.contains(slot) {
+                    m.bury(slot, old.as_ref());
+                }
+                if m.is_empty() {
+                    self.models.remove(&key.model);
+                }
+            }
+        }
+        self.removed.is_empty()
+    }
+
+    /// Take the layer apart for a release spread over steps
+    /// ([`LayerGarbage`]); dropping a large layer at once costs one free per
+    /// string it holds.
+    pub fn into_garbage(self) -> LayerGarbage {
+        LayerGarbage {
+            rows: self.rows,
+            removed: self.removed,
+            models: self.models.into_values().collect(),
+        }
     }
 
     pub fn contains_key(&self, key: &RowKey) -> bool {
@@ -438,6 +619,7 @@ impl MemLayer {
         self.touch();
         let rows = std::mem::take(&mut self.rows);
         self.models.clear();
+        self.removed.clear();
         for (k, r) in rows {
             self.upsert(k, r, schema);
         }
@@ -485,6 +667,46 @@ impl MemLayer {
     }
 }
 
+/// The confirmed memtable: the active layer that takes writes and, while a
+/// flush job writes it, the frozen layer below it (RFC 0004 section 10.3).
+/// A key in both has its full confirmed state in the active layer (a write
+/// over a frozen row starts from it), so a read takes the topmost.
+#[derive(Clone, Copy)]
+pub struct MemStack<'a> {
+    pub frozen: Option<&'a MemLayer>,
+    pub active: &'a MemLayer,
+}
+
+impl<'a> MemStack<'a> {
+    pub fn new(frozen: Option<&'a MemLayer>, active: &'a MemLayer) -> Self {
+        Self { frozen, active }
+    }
+
+    /// The memtable row of `key` (active, else frozen).
+    pub fn get(&self, key: &RowKey) -> Option<&'a RowState> {
+        self.active
+            .get(key)
+            .or_else(|| self.frozen.and_then(|f| f.get(key)))
+    }
+
+    pub fn contains_key(&self, key: &RowKey) -> bool {
+        self.active.contains_key(key) || self.frozen.is_some_and(|f| f.contains_key(key))
+    }
+
+    /// Layers bottom to top (frozen, then active).
+    pub fn layers(&self) -> impl Iterator<Item = &'a MemLayer> + 'a {
+        self.frozen.into_iter().chain(std::iter::once(self.active))
+    }
+
+    pub fn len(&self) -> usize {
+        self.active.len() + self.frozen.map_or(0, MemLayer::len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty() && self.frozen.is_none_or(MemLayer::is_empty)
+    }
+}
+
 /// Read view over the engine's LSM stack:
 /// `[immutable SBSEG001 segments] -> [confirmed memtable] -> [0..N overlay layers]`,
 /// with the search index of the manifest.
@@ -498,12 +720,13 @@ pub struct ReadView<'a, O: ObjectStore> {
     pub(crate) objects: &'a O,
     pub(crate) manifest: &'a Manifest,
     pub(crate) footer_cache: &'a BTreeMap<String, SegmentFooter>,
-    pub(crate) memtable: &'a MemLayer,
+    pub(crate) memtable: MemStack<'a>,
     /// Stacked overlay layers ordered bottom-to-top (last layer has highest precedence).
     pub(crate) overlays: Vec<&'a MemLayer>,
     /// Document ids of the flushed versions of memtable rows, per model:
     /// those versions are superseded by the memtable (RFC 0003 section 9.4).
-    pub(crate) masked: &'a TailMasks,
+    /// One set per memtable layer (frozen, then active); disjoint.
+    pub(crate) masked: [Option<&'a TailMasks>; 2],
     pub(crate) caches: &'a ReadCaches,
 }
 
@@ -514,9 +737,9 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
         objects: &'a O,
         manifest: &'a Manifest,
         footer_cache: &'a BTreeMap<String, SegmentFooter>,
-        memtable: &'a MemLayer,
+        memtable: MemStack<'a>,
         overlays: Vec<&'a MemLayer>,
-        masked: &'a TailMasks,
+        masked: [Option<&'a TailMasks>; 2],
         caches: &'a ReadCaches,
     ) -> Self {
         Self {
@@ -615,12 +838,15 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
             }
         }
 
-        // 2. Confirmed memtable (O(log N + K) BTree range).
-        for (k, v) in self.memtable.scan_range(model, start_id, end_id) {
-            merged
-                .entry(k.clone())
-                .and_modify(|existing| existing.merge_from(v))
-                .or_insert_with(|| v.clone());
+        // 2. Confirmed memtable (O(log N + K) BTree range), frozen layer
+        // first.
+        for layer in self.memtable.layers() {
+            for (k, v) in layer.scan_range(model, start_id, end_id) {
+                merged
+                    .entry(k.clone())
+                    .and_modify(|existing| existing.merge_from(v))
+                    .or_insert_with(|| v.clone());
+            }
         }
 
         // 3. Stacked overlays bottom-to-top (each overlay materializes full rows on top of base).
@@ -840,7 +1066,7 @@ pub fn get_flushed_row_with_doc_id<O: ObjectStore>(
 /// Resolve a confirmed row across immutable segments (oldest-to-newest) and the
 /// confirmed `memtable`.
 pub(crate) fn get_confirmed_row<O: ObjectStore>(
-    memtable: &MemLayer,
+    memtable: MemStack<'_>,
     objects: &O,
     manifest: &Manifest,
     footer_cache: &BTreeMap<String, SegmentFooter>,

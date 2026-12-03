@@ -1230,6 +1230,14 @@ impl<'t> IndexExecution<'t> {
                 }
             }
         }
+        // Rows removed with their postings still in place.
+        for i in 0..tail.layers.len() {
+            if let Some(m) = tail.layer(i).model(name) {
+                for slot in m.dead().to_vec() {
+                    hidden.insert(tail_doc(i, slot));
+                }
+            }
+        }
         for j in 1..tail.layers.len() {
             for (key, _) in tail.layer(j).scan_model(name) {
                 for i in 0..j {

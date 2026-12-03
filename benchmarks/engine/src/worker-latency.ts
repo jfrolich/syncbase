@@ -11,10 +11,12 @@
  * 2. one server write re-running the affected subscriptions of a screen of
  *    10 subscriptions (in-worker time and end to end), and the share of
  *    subscriptions re-run per change;
- * 3. worst queue delay of a query issued every 2 ms while a flushL0, a
- *    memtable checkpoint, an eviction of 5,000 flushed rows, a compaction
- *    and a 50k-row hydration (slices of 500) run;
- * 4. the longest single engine call observed.
+ * 3. worst queue delay of a query issued every 2 ms, with a server write
+ *    landing every 5 ms, while a flushL0, a memtable checkpoint, an
+ *    eviction of 5,000 flushed rows, an index merge, a compaction and a
+ *    50k-row hydration (one request, merged by the host in slices) run; jobs run as the host runs them
+ *    (resumable, steps of about 4 ms through its queue);
+ * 4. the longest single engine call observed, per job kind its longest step.
  * Writes `results/<label>-worker.json` and `.md`. Chrome is not measured
  * (RFC 0004 Phase 3).
  */
@@ -28,7 +30,7 @@ const arg = (n: string, d: string) => {
   return i >= 0 ? process.argv[i + 1]! : d;
 };
 const ROWS = Number(arg("rows", "50000"));
-const label = arg("label", "rfc0004-phase1");
+const label = arg("label", "rfc0004-phase1b");
 
 const worker = new Worker(new URL("./worker-latency-worker.ts", import.meta.url).href);
 const benchWaiters = new Map<number, (d: any) => void>();
@@ -133,15 +135,29 @@ async function writes(tag: string, offset: number) {
 }
 await writes("memtable", 0);
 
-/** Worst delay of a query issued every 2 ms while `job` runs. */
-async function queueDelay(job: Record<string, unknown>): Promise<{ jobMs: number; worstQueryMs: number; queries: number }> {
+/** Worst delay of a query issued every 2 ms, with a server write every 5 ms, while `job` runs. */
+async function queueDelay(job: Record<string, unknown>): Promise<{ jobMs: number; worstQueryMs: number; queries: number; writes: number }> {
+  // Start warm: the setup before a window (a flush, a rewrite of the memtable) leaves cold
+  // caches, and the first read after it is not the job's cost. Reads after the job publishes
+  // inside the window are cold and are counted.
+  for (let i = 0; i < 8; i++) await roundTrip(QUERIES.listSorted50of2500!(i));
   const delays: number[] = [];
+  const started = performance.now();
   let running = true;
+  let writes = 0;
+  const writer = (async () => {
+    while (running) {
+      await bench({ bench: "writeQuick", n: writes++ });
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  })();
   const pump = (async () => {
     let i = 0;
     while (running) {
+      const t0 = performance.now();
       const ms = await roundTrip(QUERIES.listSorted50of2500!(i++));
       delays.push(ms);
+      if (process.env.DIAG && ms > 8) console.error(`DIAG slow query ${ms.toFixed(1)} ms at +${(t0 - started).toFixed(0)} ms (${JSON.stringify(job)})`);
       await new Promise((r) => setTimeout(r, 2));
     }
   })();
@@ -149,7 +165,8 @@ async function queueDelay(job: Record<string, unknown>): Promise<{ jobMs: number
   const r = await bench({ bench: "job", ...job });
   running = false;
   await pump;
-  return { jobMs: +r.ms.toFixed(1), worstQueryMs: pct(delays, 1), queries: delays.length };
+  await writer;
+  return { jobMs: +r.ms.toFixed(1), worstQueryMs: pct(delays, 1), queries: delays.length, writes };
 }
 
 out["delay.flushL0"] = await queueDelay({ job: "flushL0" });
@@ -159,10 +176,15 @@ await bench({ bench: "job", job: "memtable", rows: 20000 });
 out["delay.checkpoint"] = await queueDelay({ job: "checkpoint" });
 await bench({ bench: "job", job: "flushL0" });
 out["delay.evict5000Flushed"] = await queueDelay({ job: "evict5000", from: 1 });
+out["delay.indexMerge"] = await queueDelay({ job: "indexMerge" });
+await bench({ bench: "job", job: "memtable", rows: 20000 });
+await bench({ bench: "job", job: "flushL0" });
 out["delay.compaction"] = await queueDelay({ job: "compact" });
 await bench({ bench: "prepare", rows: ROWS });
 out["delay.hydrate50k"] = await queueDelay({ job: "hydrate", rows: ROWS });
-out.longestEngineCallMs = Object.fromEntries(Object.entries((await bench({ bench: "stats", reset: false })).longest).map(([k, v]) => [k, +(v as number).toFixed(1)]));
+const finalStats = await bench({ bench: "stats", reset: false });
+out.longestEngineCallMs = Object.fromEntries(Object.entries(finalStats.longest).map(([k, v]) => [k, +(v as number).toFixed(1)]));
+out.jobSteps = finalStats.steps;
 worker.terminate();
 
 const dir = path.join(import.meta.dir, "../results");
@@ -182,14 +204,16 @@ const md = [
   "",
   `Share of subscriptions re-run per change (screen of 10, one patch of status and priority per change): memtable ${out["memtable.rerunShare"]}, flushed ${out["flushed.rerunShare"]}.`,
   "",
-  "| job running | job | worst query delay | queries issued |",
-  "| --- | --- | --- | --- |",
+  "| job running | job | worst query delay | queries issued | writes landed |",
+  "| --- | --- | --- | --- | --- |",
   ...Object.keys(out).filter((k) => k.startsWith("delay.")).map((k) => {
     const v = out[k] as any;
-    return `| ${k.slice(6)} | ${v.jobMs} ms | ${v.worstQueryMs} ms | ${v.queries} |`;
+    return `| ${k.slice(6)} | ${v.jobMs} ms | ${v.worstQueryMs} ms | ${v.queries} | ${v.writes} |`;
   }),
   "",
-  `Longest single engine call per kind (ms): ${JSON.stringify(out.longestEngineCallMs)}`,
+  `Longest single engine call per kind (ms; \`step.<job>\` is the longest step of that job): ${JSON.stringify(out.longestEngineCallMs)}`,
+  "",
+  `Job steps taken: ${JSON.stringify(out.jobSteps)}`,
   "",
 ].join("\n");
 writeFileSync(path.join(dir, `${label}-worker.md`), md);

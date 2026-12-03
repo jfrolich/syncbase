@@ -30,7 +30,7 @@ import {
   WebSocketSyncTransport,
 } from "./transport.ts";
 import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
-import { OpfsWorkerHost, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
+import { OpfsWorkerHost, yieldMacrotask, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
 import { opToRustJson, type RustWasmEngineInstance, type RustWasmModule } from "./wasm-engine.ts";
 import { toWireQuerySpec } from "./query-types.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
@@ -166,14 +166,25 @@ export interface SharedSyncbaseHostOptions {
   schema?: SchemaDescriptor;
   /** Local database name for such an engine (default `"syncbase"`). */
   dbName?: string;
+  /**
+   * Re-runs of one live update task, in ms (RFC 0004 section 10.3; default 3): a tab's update
+   * that takes longer goes out in parts, one queue task each. At least one subscription runs.
+   */
+  liveUpdateBudgetMs?: number;
 }
 
 /**
  * The host's queue (RFC 0004 section 10.3): tasks run one at a time, live
  * `subscribe` / `read` / `mutate` (priority 0) ahead of engine requests and
- * server batches (1) and background work (flushes, compactions: 2); FIFO
+ * server batches (1) and steps of background jobs (flushes, compactions,
+ * index merges, checkpoints, evictions: 2; 1 under back-pressure); FIFO
  * within a priority. Engine calls are synchronous, so a task never starts
- * while another runs.
+ * while another runs. The queue drains in microtasks: a message arriving
+ * while it is busy waits until it empties. So work longer than one step is
+ * never one task, and never queues its next part without a macrotask
+ * yield: each step of a job, slice of a large server batch or hydration,
+ * and part of a tab's live update (a 3 ms budget, about 4 ms each) is its
+ * own task, so a query that arrives meanwhile waits for about one of them.
  */
 class HostQueue {
   private readonly _tasks: Array<Array<() => Promise<void>>> = [[], [], []];
@@ -236,6 +247,8 @@ export class SharedSyncbaseHost {
   private _transport: SyncTransport | null;
   private _upstream: UpstreamState = { status: "idle" };
   private _connectionState: ConnectionState = "disconnected";
+  /** Live writes sent on the current upstream connection (each goes once per connection). */
+  private readonly _sentLive = new Set<string>();
   private _unsubTransport: Array<() => void> = [];
   private readonly _tabs = new Map<string, TabSession>();
   private _nextTabId = 1;
@@ -247,6 +260,8 @@ export class SharedSyncbaseHost {
   private _liveTabs = 0;
   private _nextLiveTab = 1;
   private _liveFlush: Promise<void> | null = null;
+
+  private readonly _liveUpdateBudgetMs: number;
 
   constructor(options: SharedSyncbaseHostOptions) {
     this._loadWasm = options.loadWasm;
@@ -263,6 +278,7 @@ export class SharedSyncbaseHost {
         }));
     this._schema = options.schema;
     this._dbName = options.dbName ?? "syncbase";
+    this._liveUpdateBudgetMs = options.liveUpdateBudgetMs ?? 3;
     this._transport = options.transport ?? null;
     if (this._transport) {
       this.attachTransportListeners(this._transport);
@@ -289,7 +305,14 @@ export class SharedSyncbaseHost {
     if (this._opfsHost) return this._opfsHost;
     if (!this._opfsHostPromise) {
       this._opfsHostPromise = Promise.resolve(this._loadWasm()).then((wasm) => {
-        const host = new OpfsWorkerHost(wasm, this._opfsOptions);
+        const host = new OpfsWorkerHost(wasm, {
+          ...this._opfsOptions,
+          scheduleStep: async (step, priority) => {
+            await yieldMacrotask();
+            await this._queue.run(priority, async () => step());
+            this.scheduleLiveFlush();
+          },
+        });
         this._opfsHost = host;
         return host;
       });
@@ -393,6 +416,8 @@ export class SharedSyncbaseHost {
       this._unsubTransport.push(
         transport.onConnectionState((state) => {
           this._connectionState = state;
+          if (state === "connected") void this.sendLiveWrites();
+          else this._sentLive.clear();
           this.broadcast({ type: "connectionState", state });
         }),
       );
@@ -466,12 +491,14 @@ export class SharedSyncbaseHost {
     if (msg.type === "engine") {
       try {
         const host = await this.ensureOpfsHost();
-        const background = msg.req.type === "flushL0" || msg.req.type === "compactAll";
-        // Without live tabs the engine is used as before (no queue).
+        // Jobs (flushes, compactions, evictions) and server batches and hydrations queue their
+        // steps themselves: one awaited inside a queued task would hold the queue. Without live
+        // tabs other requests run unqueued as before.
+        const t = msg.req.type;
+        const background =
+          t === "flushL0" || t === "compactAll" || t === "evictRows" || t === "checkpoint" || t === "indexMerge" || t === "applyServerBatch" || t === "hydrateRows";
         const response =
-          this._liveTabs > 0
-            ? await this._queue.run(background ? 2 : 1, () => host.handle(msg.req))
-            : await host.handle(msg.req);
+          this._liveTabs > 0 && !background ? await this._queue.run(1, () => host.handle(msg.req)) : await host.handle(msg.req);
         if (this._liveTabs > 0) this.scheduleLiveFlush();
         this.sendToTab(tab, { type: "engineResult", rpcId: msg.rpcId, response });
 
@@ -540,6 +567,7 @@ export class SharedSyncbaseHost {
               .connect({ ...msg.params, subscriptions: unionSubs })
               .then(() => {
                 this._upstream = { status: "connected" };
+                void this.sendLiveWrites();
               })
               .catch((err) => {
                 this._upstream = { status: "idle" };
@@ -610,6 +638,8 @@ export class SharedSyncbaseHost {
       tab.liveTab = this._nextLiveTab++;
       this._liveTabs++;
       engine.liveConnect!(tab.liveTab);
+      // Before any update: whether acknowledged writes survive this host (RFC 0004 section 6.7).
+      tab.port.postMessage({ type: "liveHost", durable: this._opfsHost?.durable ?? false });
     }
     const t = tab.liveTab;
     switch (msg.kind) {
@@ -633,36 +663,100 @@ export class SharedSyncbaseHost {
           JSON.stringify(opToRustJson(msg.op)),
           msg.overlay ?? null,
         );
-        // A write of the default view goes to the server like today's writes.
-        if (pendingJson && msg.overlay === undefined && this._transport && this._connectionState === "connected") {
-          const pending = JSON.parse(pendingJson) as PendingMutation;
-          await this._transport.sendMutations([pending]).catch(() => {});
+        // A write of the default view is the host's until the server settles it: saved in
+        // `pending.sbw1` (an update acknowledges it only once it is there) and sent upstream once
+        // per connection, as the tab wrote it.
+        if (pendingJson && msg.overlay === undefined) {
+          const { localSeq } = JSON.parse(pendingJson) as { localSeq: number };
+          void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: msg.op });
+          await this.sendLiveWrites();
         }
         return;
       }
       case "overlay":
         if (msg.action === "create") engine.createOverlay!(msg.name, msg.fromOptimistic ?? false);
         else if (msg.action === "discard") engine.discardOverlay!(msg.name);
-        else engine.promoteOverlay!(msg.name);
+        else {
+          const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }> };
+          // The draft's writes joined the default view's queue: the host's to save and send.
+          void this._opfsHost!.adoptLiveWrites(promoted.pending ?? []);
+          await this.sendLiveWrites();
+        }
         return;
     }
   }
 
-  /** After a host turn: every live tab with something new gets one update frame (transferred). */
+  /**
+   * Send the live writes the engine still has pending and this connection has not carried yet
+   * (all of them after a reconnect or a restart of the host, which restores them from
+   * `pending.sbw1`); the server drops a `clientEventId` it already committed.
+   */
+  private async sendLiveWrites(): Promise<void> {
+    const transport = this._transport;
+    const host = this._opfsHost;
+    if (!transport || !host || this._connectionState !== "connected") return;
+    const todo = host.liveWrites().filter((p) => !this._sentLive.has(p.clientEventId));
+    if (todo.length === 0) return;
+    for (const p of todo) this._sentLive.add(p.clientEventId);
+    await transport.sendMutations(todo).catch(() => {
+      for (const p of todo) this._sentLive.delete(p.clientEventId);
+    });
+  }
+
+  /**
+   * Run an engine job (`flush`, `compact`, `indexMerge`, `checkpoint`, `evict` with `keys`) in
+   * steps through the queue, after the job running now; resolves with its outcome.
+   */
+  async runJob(kind: "flush" | "compact" | "indexMerge" | "checkpoint" | "evict", opts: { keys?: Array<{ model: string; id: string }>; tombstoneWatermark?: number } = {}): Promise<unknown> {
+    const host = await this.ensureOpfsHost();
+    let res;
+    if (kind === "flush") res = await host.handle({ id: 0, type: "flushL0" });
+    else if (kind === "compact") res = await host.handle({ id: 0, type: "compactAll", tombstoneWatermark: opts.tombstoneWatermark ?? 0 });
+    else if (kind === "evict") res = await host.handle({ id: 0, type: "evictRows", keys: opts.keys ?? [] });
+    else res = await host.handle({ id: 0, type: kind === "checkpoint" ? "checkpoint" : "indexMerge" });
+    if (!res.ok) throw new Error(res.error);
+    return res.result;
+  }
+
+  /**
+   * After a host turn: every live tab with something new gets an update frame (transferred).
+   * Each tab's update is one queue task of about `liveUpdateBudgetMs` of re-runs; a tab
+   * with subscriptions left to re-run gets its next part in a later task, so queries and
+   * other tabs' updates run in between.
+   */
   private scheduleLiveFlush(): void {
     if (this._liveTabs === 0 || this._liveFlush) return;
-    this._liveFlush = Promise.resolve().then(() =>
-      this._queue.run(0, async () => {
-        this._liveFlush = null;
-        const engine = this._opfsHost?.engine;
-        if (!engine?.liveTakeUpdate) return;
-        for (const tab of this._tabs.values()) {
-          if (tab.liveTab === undefined) continue;
-          const frame = engine.liveTakeUpdate(tab.liveTab);
-          if (frame) tab.port.postMessage({ type: "liveUpdate", frame }, [frame.buffer]);
+    this._liveFlush = Promise.resolve().then(async () => {
+      try {
+        for (let round = 0, split = false; ; round++) {
+          // The next part of a split update after a macrotask: the queue drains in
+          // microtasks, so without it a query that arrived meanwhile would wait for every part.
+          if (split) await yieldMacrotask();
+          split = false;
+          // Acknowledgements only for writes `pending.sbw1` holds (RFC 0004 section 6.5).
+          await this._opfsHost?.liveDurable();
+          const engine = this._opfsHost?.engine;
+          if (!engine?.liveTakeUpdate) return;
+          // Writes that land while a round runs are picked up by the next one: the check and
+          // the end of this flush run without an await between them.
+          const due = Array.from(this._tabs.values()).filter(
+            (t) => t.liveTab !== undefined && (engine.liveHasUpdate ? engine.liveHasUpdate(t.liveTab) : round === 0),
+          );
+          if (due.length === 0) return;
+          for (const tab of due) {
+            await this._queue.run(0, async () => {
+              const e = this._opfsHost?.engine;
+              if (!e?.liveTakeUpdate || tab.liveTab === undefined) return;
+              const frame = e.liveTakeUpdate(tab.liveTab, this._liveUpdateBudgetMs);
+              if (frame) tab.port.postMessage({ type: "liveUpdate", frame }, [frame.buffer]);
+              if (e.liveHasUpdate?.(tab.liveTab)) split = true;
+            });
+          }
         }
-      }),
-    );
+      } finally {
+        this._liveFlush = null;
+      }
+    });
   }
 
   /** Resolves once queued tasks and pending live updates ran (tests, in-process hosts). */
@@ -670,6 +764,7 @@ export class SharedSyncbaseHost {
     // Engine calls made outside a request (tests, tools) reach tabs too.
     this.scheduleLiveFlush();
     for (let i = 0; i < 100; i++) {
+      await this._opfsHost?.idle();
       await this._queue.idle();
       if (this._liveFlush) await this._liveFlush;
       await new Promise<void>((r) => queueMicrotask(r));

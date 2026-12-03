@@ -13,6 +13,7 @@ use syncbase_core::{
     SEGMENT_VERSION, encode_row, encode_rows,
 };
 use syncbase_core::live::{run_subscription, LiveTable, SubscribeRequest};
+use syncbase_core::{JobRequest, JobStep, StepBudget};
 use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
 
@@ -79,6 +80,28 @@ fn query_frame<O: ObjectStore>(
         }
     }
     Ok(w.into_bytes())
+}
+
+thread_local! {
+    /// `performance.now` of the global scope, when it has one.
+    static PERFORMANCE_NOW: Option<(JsValue, js_sys::Function)> = {
+        let global = js_sys::global();
+        js_sys::Reflect::get(&global, &JsValue::from_str("performance"))
+            .ok()
+            .filter(|p| p.is_object())
+            .and_then(|p| {
+                let now = js_sys::Reflect::get(&p, &JsValue::from_str("now")).ok()?;
+                now.dyn_into::<js_sys::Function>().ok().map(|f| (p, f))
+            })
+    };
+}
+
+/// Milliseconds from `performance.now()` (else `Date.now()`).
+fn now_ms() -> f64 {
+    PERFORMANCE_NOW.with(|p| match p {
+        Some((this, now)) => now.call0(this).ok().and_then(|v| v.as_f64()).unwrap_or_else(js_sys::Date::now),
+        None => js_sys::Date::now(),
+    })
 }
 
 fn to_js_err(e: impl std::fmt::Display) -> JsValue {
@@ -161,6 +184,65 @@ pub struct WasmEngine {
     /// Live queries of the tabs this engine hosts (RFC 0004 section 6);
     /// every write below goes through it.
     live: LiveTable,
+    /// Rows the last finished job changed ([`Self::take_job_affected`]).
+    job_affected: Vec<syncbase_core::AffectedRow>,
+    /// A server batch or hydration applied in slices ([`Self::ingest_step`]).
+    ingest: Option<Ingest>,
+    /// Rows the slices applied so far changed (a row two slices change counts twice).
+    ingest_affected: u32,
+}
+
+/// A command of the app (`defineCommand`) run by the engine: `apply(model,
+/// id, current, payload)` with `current` the target row's bytes (row codec)
+/// or `undefined` and `payload` its JSON, returning the primitive ops' JSON
+/// (`opToRustJson`). The engine runs it when a write applies and again on
+/// every rebase of a pending write, against the row as it is then.
+struct JsCommand(js_sys::Function);
+
+// SAFETY: `wasm32-unknown-unknown` without the atomics feature runs on one
+// thread; `CommandHandler` asks for `Send + Sync` for native engines.
+unsafe impl Send for JsCommand {}
+unsafe impl Sync for JsCommand {}
+
+impl syncbase_core::CommandHandler for JsCommand {
+    fn execute(
+        &self,
+        model: &str,
+        id: &str,
+        current: Option<&RowState>,
+        payload: &syncbase_core::Value,
+    ) -> syncbase_core::Result<Vec<MutationOp>> {
+        let fail = |what: String| syncbase_core::Error::Validation(format!("command on {model}/{id}: {what}"));
+        let row = match current {
+            Some(r) => JsValue::from(Uint8Array::from(encode_row(r).as_slice())),
+            None => JsValue::UNDEFINED,
+        };
+        let payload = serde_json::to_string(payload).map_err(|e| fail(e.to_string()))?;
+        let args = js_sys::Array::of4(
+            &JsValue::from_str(model),
+            &JsValue::from_str(id),
+            &row,
+            &JsValue::from_str(&payload),
+        );
+        let out = self
+            .0
+            .apply(&JsValue::NULL, &args)
+            .map_err(|e| fail(e.as_string().unwrap_or_else(|| format!("{e:?}"))))?;
+        let json = out.as_string().ok_or_else(|| fail("apply returned no JSON".into()))?;
+        serde_json::from_str(&json).map_err(|e| fail(e.to_string()))
+    }
+}
+
+/// What [`WasmEngine::ingest_step`] applies, a slice at a time. Each slice
+/// is a state the server had: a prefix of the batch's events (with the head
+/// at its last event; rejects and the batch's head come with the last
+/// slice), or some of the snapshot rows (the head with the last slice).
+/// Events at or below the head are skipped, so a batch re-sent after a
+/// failed slice is not applied twice.
+enum Ingest {
+    Batch { batch: ServerBatch, next: usize },
+    /// Rows decoded a slice at a time.
+    Rows { rows: syncbase_core::RowsFrameCursor, head_seq: Option<u64> },
 }
 
 #[wasm_bindgen]
@@ -170,7 +252,13 @@ impl WasmEngine {
         let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
         let inner = SyncbaseEngine::open(schema, MemoryObjectStore::new(), MemoryWalStore::new())
             .map_err(to_js_err)?;
-        Ok(Self { inner, live: LiveTable::new() })
+        Ok(Self {
+            inner,
+            live: LiveTable::new(),
+            job_affected: Vec::new(),
+            ingest: None,
+            ingest_affected: 0,
+        })
     }
 
     #[wasm_bindgen(js_name = headSeq)]
@@ -225,6 +313,93 @@ impl WasmEngine {
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
+    /// Register a command (`JsCommand`): writes and server events naming it
+    /// expand through `apply`, and pending ones re-expand on every rebase.
+    #[wasm_bindgen(js_name = registerCommand)]
+    pub fn register_command(&mut self, name: &str, apply: js_sys::Function) {
+        self.inner.register_command(name, JsCommand(apply));
+    }
+
+    /// Start applying a server batch in slices (`ingestStep`); an engine
+    /// host does this for a large batch so queries run between slices.
+    #[wasm_bindgen(js_name = beginServerBatch)]
+    pub fn begin_server_batch(&mut self, batch_json: &str) -> Result<(), JsValue> {
+        if self.ingest.is_some() {
+            return Err(JsValue::from_str("an ingest is in progress"));
+        }
+        let batch: ServerBatch = serde_json::from_str(batch_json).map_err(to_js_err)?;
+        self.ingest = Some(Ingest::Batch { batch, next: 0 });
+        self.ingest_affected = 0;
+        Ok(())
+    }
+
+    /// Start merging snapshot rows (a rows frame) in slices (`ingestStep`).
+    #[wasm_bindgen(js_name = beginHydrate)]
+    pub fn begin_hydrate(&mut self, rows: &[u8], head_seq: Option<u64>) -> Result<(), JsValue> {
+        if self.ingest.is_some() {
+            return Err(JsValue::from_str("an ingest is in progress"));
+        }
+        let rows = syncbase_core::RowsFrameCursor::new(rows.to_vec()).map_err(to_js_err)?;
+        self.ingest = Some(Ingest::Rows { rows, head_seq });
+        self.ingest_affected = 0;
+        Ok(())
+    }
+
+    /// Apply slices of at most `maxSlice` events or rows of the ingest
+    /// begun last until about `budgetMs` passed (at least one slice).
+    /// Returns how many rows the slices changed once it is done (a row two
+    /// slices change counts twice), else `undefined`: the rows themselves
+    /// reach live tabs as updates. On an error the ingest ends (the slices
+    /// before it stay applied).
+    #[wasm_bindgen(js_name = ingestStep)]
+    pub fn ingest_step(&mut self, budget_ms: f64, max_slice: u32) -> Result<Option<u32>, JsValue> {
+        let deadline = now_ms() + budget_ms;
+        let k = (max_slice as usize).max(1);
+        loop {
+            let Some(ingest) = self.ingest.as_mut() else {
+                return Err(JsValue::from_str("no ingest in progress"));
+            };
+            let (applied, done) = match ingest {
+                Ingest::Batch { batch, next } => {
+                    let end = (*next + k).min(batch.events.len());
+                    let last = end == batch.events.len();
+                    let events = batch.events[*next..end].to_vec();
+                    let head = if last {
+                        batch.head_seq
+                    } else {
+                        events.last().map_or(0, |e| e.seq)
+                    };
+                    let rejected = if last { std::mem::take(&mut batch.rejected) } else { Vec::new() };
+                    *next = end;
+                    let slice = ServerBatch { events, rejected, head_seq: head };
+                    (self.live.apply_server_batch(&mut self.inner, &slice), last)
+                }
+                Ingest::Rows { rows, head_seq } => match rows.next_chunk(k) {
+                    Ok(slice) => {
+                        let last = rows.remaining() == 0;
+                        let head = if last { *head_seq } else { None };
+                        (self.live.hydrate_rows(&mut self.inner, &slice, head), last)
+                    }
+                    Err(e) => (Err(e), true),
+                },
+            };
+            match applied {
+                Ok(a) => self.ingest_affected += a.len() as u32,
+                Err(e) => {
+                    self.ingest = None;
+                    return Err(to_js_err(e));
+                }
+            }
+            if done {
+                self.ingest = None;
+                return Ok(Some(self.ingest_affected));
+            }
+            if now_ms() >= deadline {
+                return Ok(None);
+            }
+        }
+    }
+
     /// Budget of the decoded-block cache in decompressed bytes (0 turns it
     /// off; default `syncbase_core::DEFAULT_BLOCK_CACHE_BYTES`).
     #[wasm_bindgen(js_name = setBlockCacheBytes)]
@@ -268,6 +443,7 @@ impl WasmEngine {
     /// JSON metadata (call `exportSegment(id)` to persist bytes to OPFS or R2).
     #[wasm_bindgen(js_name = flushL0)]
     pub fn flush_l0(&mut self) -> Result<Option<String>, JsValue> {
+        self.live.finish_job(&mut self.inner).map_err(to_js_err)?;
         match self.inner.flush_l0().map_err(to_js_err)? {
             Some(meta) => Ok(Some(serde_json::to_string(&meta).map_err(to_js_err)?)),
             None => Ok(None),
@@ -278,7 +454,129 @@ impl WasmEngine {
     /// (`SyncbaseEngine::checkpoint_memtable`).
     #[wasm_bindgen(js_name = checkpointMemtable)]
     pub fn checkpoint_memtable(&mut self) -> Result<(), JsValue> {
+        self.live.finish_job(&mut self.inner).map_err(to_js_err)?;
         self.inner.checkpoint_memtable().map_err(to_js_err)
+    }
+
+    /// Start a resumable job (RFC 0004 section 10.3): `kind` is `flush`,
+    /// `checkpoint`, `compact` (`arg`: tombstone watermark), `indexMerge`
+    /// (`arg`: 1 to merge every run), `evict` (`keysJson`: `RowKey[]`) or
+    /// `due` (whatever `dueJob` names). Returns false when there is nothing
+    /// to do; throws when a job runs already.
+    #[wasm_bindgen(js_name = startJob)]
+    pub fn start_job(&mut self, kind: &str, arg: Option<f64>, keys_json: Option<String>) -> Result<bool, JsValue> {
+        let req = match kind {
+            "flush" => JobRequest::Flush,
+            "checkpoint" => JobRequest::Checkpoint,
+            "compact" => JobRequest::Compact {
+                tombstone_watermark: arg.unwrap_or(0.0) as u64,
+            },
+            "indexMerge" => JobRequest::IndexMerge {
+                force: arg.unwrap_or(0.0) != 0.0,
+            },
+            "evict" => {
+                let keys: Vec<RowKey> =
+                    serde_json::from_str(keys_json.as_deref().unwrap_or("[]")).map_err(to_js_err)?;
+                JobRequest::Evict {
+                    keys: keys.into_iter().collect(),
+                    allowed_groups: None,
+                }
+            }
+            "due" => match self.inner.due_job() {
+                Some(r) => r,
+                None => return Ok(false),
+            },
+            other => return Err(JsValue::from_str(&format!("unknown job kind '{other}'"))),
+        };
+        self.job_affected.clear();
+        self.inner.start_job(req).map_err(to_js_err)
+    }
+
+    /// One step of the running job, of about `budgetMs` milliseconds
+    /// (`performance.now`). Returns JSON `{ state: "idle" | "running" |
+    /// "done", kind?, segment?, affected? }`; an eviction's publishing step
+    /// re-runs affected live subscriptions like `evictRows`.
+    #[wasm_bindgen(js_name = stepJob)]
+    pub fn step_job(&mut self, budget_ms: f64) -> Result<String, JsValue> {
+        let deadline = now_ms() + budget_ms;
+        let expired = move || now_ms() >= deadline;
+        let mut budget = StepBudget::timed(&expired);
+        let step = self
+            .live
+            .step_job(&mut self.inner, &mut budget)
+            .map_err(to_js_err)?;
+        let json = match step {
+            JobStep::Idle => serde_json::json!({ "state": "idle" }),
+            JobStep::Running(kind) => serde_json::json!({ "state": "running", "kind": kind.name() }),
+            JobStep::Done(d) => {
+                // An eviction can change thousands of rows: their JSON is
+                // made only when asked for (`takeJobAffected`), not in the step.
+                let count = d.affected.len();
+                self.job_affected = d.affected;
+                serde_json::json!({
+                    "state": "done",
+                    "kind": d.kind.name(),
+                    "segment": d.segment,
+                    "affectedCount": count,
+                })
+            }
+        };
+        serde_json::to_string(&json).map_err(to_js_err)
+    }
+
+    /// JSON of the rows the last finished job changed (an eviction's), once.
+    #[wasm_bindgen(js_name = takeJobAffected)]
+    pub fn take_job_affected(&mut self) -> Result<String, JsValue> {
+        serde_json::to_string(&std::mem::take(&mut self.job_affected)).map_err(to_js_err)
+    }
+
+    /// Drop the running job and what it wrote (a flush keeps its frozen
+    /// memtable for the next flush).
+    #[wasm_bindgen(js_name = abandonJob)]
+    pub fn abandon_job(&mut self) {
+        self.inner.abandon_job();
+    }
+
+    /// Kind of the running job, if any.
+    #[wasm_bindgen(js_name = jobKind)]
+    pub fn job_kind(&self) -> Option<String> {
+        self.inner.job_kind().map(|k| k.name().to_string())
+    }
+
+    /// Kind of the job the engine wants next when none runs (`flush` of a
+    /// frozen memtable, `indexMerge`, `checkpoint`), if any.
+    #[wasm_bindgen(js_name = dueJob)]
+    pub fn due_job(&self) -> Option<String> {
+        self.inner.due_job().map(|r| {
+            match r {
+                JobRequest::Flush => "flush",
+                JobRequest::Checkpoint => "checkpoint",
+                JobRequest::Compact { .. } => "compact",
+                JobRequest::IndexMerge { .. } => "indexMerge",
+                JobRequest::Evict { .. } => "evict",
+            }
+            .to_string()
+        })
+    }
+
+    /// Leave due jobs to the host (`true`) instead of running them inside
+    /// the write that made them due.
+    #[wasm_bindgen(js_name = setDeferJobs)]
+    pub fn set_defer_jobs(&mut self, defer: bool) {
+        self.inner.set_defer_jobs(defer);
+    }
+
+    /// Release about `max` items of memory finished jobs left; true when
+    /// nothing is left.
+    #[wasm_bindgen(js_name = reclaimStep)]
+    pub fn reclaim_step(&mut self, max: u32) -> bool {
+        self.inner.reclaim_step(max as usize)
+    }
+
+    /// Rows in the active memtable (back-pressure of a host).
+    #[wasm_bindgen(js_name = memtableRows)]
+    pub fn memtable_rows(&self) -> u32 {
+        self.inner.memtable_len() as u32
     }
 
     #[wasm_bindgen(js_name = exportSegment)]
@@ -303,6 +601,7 @@ impl WasmEngine {
 
     #[wasm_bindgen(js_name = compactAll)]
     pub fn compact_all(&mut self, tombstone_watermark: u64) -> Result<Option<String>, JsValue> {
+        self.live.finish_job(&mut self.inner).map_err(to_js_err)?;
         match self
             .inner
             .compact_all(tombstone_watermark, None)
@@ -511,6 +810,18 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = pendingMutations)]
     pub fn pending_mutations(&self) -> Result<String, JsValue> {
         serde_json::to_string(self.inner.pending_mutations()).map_err(to_js_err)
+    }
+
+    /// `clientEventId`s of the default view's pending writes (JSON array).
+    #[wasm_bindgen(js_name = pendingClientEventIds)]
+    pub fn pending_client_event_ids(&self) -> Result<String, JsValue> {
+        let ids: Vec<&str> = self
+            .inner
+            .pending_mutations()
+            .iter()
+            .map(|p| p.client_event_id.as_str())
+            .collect();
+        serde_json::to_string(&ids).map_err(to_js_err)
     }
 
     // -------------------------------------------------------------------------
@@ -819,10 +1130,26 @@ impl WasmEngine {
     }
 
     /// The update frame of `tab` (re-runs its marked subscriptions), or
-    /// `undefined` when nothing changed for it.
+    /// `undefined` when nothing changed for it. With `budgetMs`, it stops
+    /// re-running subscriptions after about that long (at least one runs)
+    /// and `liveHasUpdate(tab)` says another part follows.
     #[wasm_bindgen(js_name = liveTakeUpdate)]
-    pub fn live_take_update(&mut self, tab: u32) -> Result<Option<Vec<u8>>, JsValue> {
-        self.live.take_update(&self.inner, tab).map_err(to_js_err)
+    pub fn live_take_update(&mut self, tab: u32, budget_ms: Option<f64>) -> Result<Option<Vec<u8>>, JsValue> {
+        match budget_ms {
+            None => self.live.take_update(&self.inner, tab),
+            Some(ms) => {
+                let deadline = now_ms() + ms;
+                let expired = move || now_ms() >= deadline;
+                self.live.take_update_within(&self.inner, tab, Some(&expired))
+            }
+        }
+        .map_err(to_js_err)
+    }
+
+    /// Whether `tab` has an update to take (`liveTakeUpdate`).
+    #[wasm_bindgen(js_name = liveHasUpdate)]
+    pub fn live_has_update(&self, tab: u32) -> bool {
+        self.live.has_update(tab)
     }
 
     /// A fresh run of a subscription request (`SubResult` JSON), what a

@@ -1628,12 +1628,21 @@ export type OpfsWorkerQueryKind = "query" | "count" | "aggregate" | "explain";
 export type OpfsWorkerRequest =
   | { id: number; type: "init"; schemaJson: string; dbName: string }
   | { id: number; type: "applyLocal"; clientEventId: string; opJson: string }
+  /**
+   * Answers with the affected rows; one over the host's `ingestDirectBytes` is applied in
+   * slices (RFC 0004 section 10.3) and answers with their number.
+   */
   | { id: number; type: "applyServerBatch"; batchJson: string }
   /** `rows`: rows frame (`encodeRows`). */
   | { id: number; type: "hydrateRows"; rows: Uint8Array; headSeq?: number }
   | { id: number; type: "importSegment"; segmentId: string; level: number; bytes: Uint8Array }
   | { id: number; type: "flushL0" }
   | { id: number; type: "compactAll"; tombstoneWatermark: number }
+  /** Evict rows from the host's engine as a stepped job (RFC 0004 section 10.3); answers with the number of rows it changed. */
+  | { id: number; type: "evictRows"; keys: Array<{ model: string; id: string }> }
+  /** Fold the engine's replay log into a checkpoint, or merge every index run (stepped jobs). */
+  | { id: number; type: "checkpoint" }
+  | { id: number; type: "indexMerge" }
   | { id: number; type: "get"; model: string; rowId: string }
   | { id: number; type: "scanModel"; model: string }
   | { id: number; type: "scanIndex"; model: string; indexName: string; keyValue: string }

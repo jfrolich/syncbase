@@ -10,7 +10,9 @@
 //! overlay create / apply / promote / discard, hydration, eviction, purge,
 //! flush, compaction, memtable checkpoints, a rebootstrap (reset), a
 //! migration that changes the schema, subscribe / unsubscribe / release, and
-//! tab reconnects. After every op each tab takes its update, which re-runs
+//! tab reconnects, and resumable jobs (flush, compaction, index merge,
+//! checkpoint, eviction) started, stepped one random budget at a time with
+//! every other op between steps, and abandoned (RFC 0004 section 10.3). After every op each tab takes its update, which re-runs
 //! only the subscriptions the footprint test marked, and a simulated tab
 //! applies the frame. Then:
 //!
@@ -37,7 +39,8 @@ use syncbase_core::mutation::apply_primitive_op;
 use syncbase_core::{
     CommittedEvent, FieldSchema, FieldType, LoadStrategy, MemoryObjectStore, MemoryWalStore,
     MigrationIR, MigrationStepIR, ModelSchema, MutationOp, QuerySpec, RejectedEvent, RowKey,
-    RowState, SchemaDescriptor, ServerBatch, SyncFilter, SyncbaseEngine, TailView, Value,
+    JobRequest, RowState, SchemaDescriptor, ServerBatch, StepBudget, SyncFilter, SyncbaseEngine,
+    TailView, Value,
 };
 
 type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
@@ -329,6 +332,9 @@ enum Op {
     Unsubscribe(usize, usize),
     Release(usize, usize),
     Reconnect(usize),
+    StartJob(u8, Vec<usize>),
+    StepJob(u64),
+    AbandonJob,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -354,6 +360,9 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0usize..3, 0usize..8).prop_map(|(t, i)| Op::Unsubscribe(t, i)),
         1 => (0usize..3, 0usize..8).prop_map(|(t, i)| Op::Release(t, i)),
         1 => (0usize..3).prop_map(Op::Reconnect),
+        3 => (0u8..6, prop::collection::vec(0..IDS.len(), 1..3)).prop_map(|(k, ids)| Op::StartJob(k, ids)),
+        6 => (1u64..6).prop_map(Op::StepJob),
+        1 => Just(Op::AbandonJob),
     ]
 }
 
@@ -385,6 +394,8 @@ struct World {
     local_seq: u64,
     migrated: bool,
     migrations: Vec<MigrationIR>,
+    /// Take updates in parts of one re-run each (`take_update_within`).
+    parts: bool,
 }
 
 impl World {
@@ -409,6 +420,7 @@ impl World {
             seq: 0,
             cid: 0,
             local_seq: 0,
+            parts: false,
             migrated: false,
             migrations: Vec::new(),
         }
@@ -511,12 +523,40 @@ impl World {
                     .unwrap();
             }
             Op::Flush => {
+                self.live.finish_job(&mut self.e).unwrap();
                 self.e.flush_l0().unwrap();
             }
             Op::Compact => {
+                self.live.finish_job(&mut self.e).unwrap();
                 self.e.compact_all(0, None).unwrap();
             }
-            Op::Checkpoint => self.e.checkpoint_memtable().unwrap(),
+            Op::Checkpoint => {
+                self.live.finish_job(&mut self.e).unwrap();
+                self.e.checkpoint_memtable().unwrap()
+            }
+            Op::StartJob(kind, ids) => {
+                let req = match kind {
+                    0 => JobRequest::Flush,
+                    1 => JobRequest::Compact { tombstone_watermark: 0 },
+                    2 => JobRequest::IndexMerge { force: true },
+                    3 => JobRequest::Checkpoint,
+                    4 => JobRequest::Evict {
+                        keys: ids.iter().map(|i| RowKey::new("Issue", IDS[*i])).collect(),
+                        allowed_groups: None,
+                    },
+                    _ => match self.e.due_job() {
+                        Some(r) => r,
+                        None => return,
+                    },
+                };
+                let _ = self.e.start_job(req);
+            }
+            Op::StepJob(units) => {
+                self.live
+                    .step_job(&mut self.e, &mut StepBudget::units(*units))
+                    .unwrap();
+            }
+            Op::AbandonJob => self.e.abandon_job(),
             Op::Reset => {
                 self.live
                     .apply_unpredicted(&mut self.e, |e| e.reset_confirmed_state())
@@ -578,8 +618,50 @@ impl World {
     /// Every tab takes its update; the simulated tab applies it.
     fn deliver(&mut self) {
         for t in 0..3u32 {
-            let Some(frame) = self.live.take_update(&self.e, t).unwrap() else {
+            if self.parts {
+                // Parts of one re-run each, until nothing is left; between
+                // parts every result the tab has still has its rows.
+                let mut n = 0;
+                while self.live.has_update(t) {
+                    let before = self.tabs[t as usize].applied_local_seq;
+                    self.deliver_frame(t, Some(&|| true));
+                    if self.live.has_update(t) {
+                        assert_eq!(self.tabs[t as usize].applied_local_seq, before, "a partial update acknowledged writes");
+                        self.check_results_held(t as usize);
+                    }
+                    n += 1;
+                    assert!(n < 1000, "updates never end");
+                }
+            } else {
+                self.deliver_frame(t, None);
+                assert!(!self.live.has_update(t), "a whole update left work");
+            }
+        }
+    }
+
+    /// Every id of every result tab `t` has names a row it holds (maybe an
+    /// older version: its subscription is still to re-run).
+    fn check_results_held(&self, t: usize) {
+        let sim = &self.tabs[t];
+        for (id, req) in &self.subs[t] {
+            let Some(res) = sim.results.get(id) else { continue };
+            if !matches!(req.mode, SubMode::Rows | SubMode::Get) || res.error.is_some() {
                 continue;
+            }
+            let vname = req.overlay.clone().or(req.confirmed.then(|| "__confirmed".to_string()));
+            for rid in &res.ids {
+                assert!(
+                    sim.rows.contains_key(&(vname.clone(), RowKey::new("Issue", rid.as_str()))),
+                    "tab {t} sub {id}: row {rid} of its result was removed before the result changed"
+                );
+            }
+        }
+    }
+
+    fn deliver_frame(&mut self, t: u32, expired: Option<&dyn Fn() -> bool>) {
+        {
+            let Some(frame) = self.live.take_update_within(&self.e, t, expired).unwrap() else {
+                return;
             };
             let (h, rows) = decode_update(&frame).unwrap();
             let sim = &mut self.tabs[t as usize];
@@ -679,8 +761,13 @@ fn run(
     subs: Vec<(usize, SubGen)>,
     ops: Vec<Op>,
     max_held: usize,
+    parts: bool,
 ) -> std::result::Result<(), TestCaseError> {
     let mut w = World::new(max_held);
+    w.parts = parts;
+    if parts {
+        w.live.set_touched_chunk(1);
+    }
     for (t, g) in &subs {
         w.subscribe(*t, g);
     }
@@ -703,8 +790,9 @@ proptest! {
         subs in prop::collection::vec((0usize..3, sub_gen()), 1..10),
         ops in prop::collection::vec(op(), 1..40),
         small in prop::bool::weighted(0.25),
+        parts in prop::bool::weighted(0.4),
     ) {
-        run(subs, ops, if small { 3 } else { 1000 })?;
+        run(subs, ops, if small { 3 } else { 1000 }, parts)?;
     }
 }
 

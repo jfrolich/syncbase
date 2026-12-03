@@ -11,7 +11,22 @@
  * discard, hydration, eviction, purge, flushes and compactions, a
  * rebootstrap, subscribe / unsubscribe / release, a tab reconnect (new
  * port, resubscribe, re-send of unacknowledged writes) and a leader change
- * (a new host over the same OPFS files; every tab rebinds to it).
+ * (a new host over the same OPFS files; every tab rebinds to it), and
+ * resumable engine jobs (RFC 0004 section 10.3): a flush, compaction, index
+ * merge, checkpoint or eviction started on the engine and stepped a few
+ * units at a time with every other op between steps (checked between
+ * steps), and host jobs stepped through the host's queue in the background
+ * while later ops run. Server batches and hydrations go through the host's
+ * ingest in slices (forced by a zero direct-apply size in about half the
+ * seeds), some sent without waiting, so later ops run between slices.
+ * Writes include `command` ops run by the host (RFC 0004 section 8.5): one
+ * on its own row, one whose expansion reaches another row depending on the
+ * row it reads, so a rebase can re-expand it elsewhere. A host kill drops
+ * the host without a flush; the new one restores its pending writes from
+ * `pending.sbw1` and the server re-delivers what its state lacks.
+ *
+ * Also checked: the engine's default view has each pending write once, and
+ * only writes a tab sent; a host kill keeps exactly the pending writes.
  *
  * After every op and once the host settled, for every tab:
  * - each subscription's latest result equals a fresh query on the host
@@ -32,6 +47,7 @@ import {
   type OpfsFileHandleLike,
   type OpfsWorkerRequest,
   type OpfsWorkerResponse,
+  type PendingMutation,
   type QuerySpec,
   type RowState,
   type RustWasmModule,
@@ -39,6 +55,7 @@ import {
   Model,
   buildSchemaDescriptor,
   createInProcessHost,
+  defineCommand,
   decodeWire,
   encodeRow,
   encodeRows,
@@ -58,6 +75,26 @@ class Issue extends Model {
 }
 
 const schema = buildSchemaDescriptor([Issue]);
+
+const prioOf = (row: RowState | null) => Number((row?.fields.prio as { value?: unknown } | undefined)?.value ?? 0);
+/** `bump`: prio + payload (mod 4) on its own row. */
+const bump = defineCommand<number>({
+  name: "bump",
+  model: "Issue",
+  apply: ({ model, id, current, payload }) =>
+    current && current.deletedAt === null ? [{ op: "patch", model, id, fields: { prio: (prioOf(current) + payload) % 4 } }] : [],
+});
+/** `spread`: notes its row and, when the row's prio is odd, the next row too (re-expands elsewhere on a rebase). */
+const spread = defineCommand<string>({
+  name: "spread",
+  model: "Issue",
+  apply: ({ model, id, current, payload }) => {
+    const ops: MutationOp[] = [{ op: "patch", model, id, fields: { note: payload } }];
+    if (prioOf(current) % 2 === 1) ops.push({ op: "patch", model, id: IDS[(IDS.indexOf(id) + 1) % IDS.length]!, fields: { note: payload } });
+    return ops;
+  },
+});
+const commands = [bump, spread];
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
 const IDS = ["a", "b", "c", "d", "e", "f"];
@@ -119,6 +156,11 @@ const fieldsOf = (r: Rng) => ({
 
 function randomWrite(r: Rng): MutationOp {
   const id = r.pick(IDS);
+  if (r.chance(0.12)) {
+    return r.chance(0.5)
+      ? ({ op: "command", name: "bump", model: "Issue", id, payload: 1 + r.int(3) } as MutationOp)
+      : ({ op: "command", name: "spread", model: "Issue", id, payload: r.pick(["x", "y"]) } as MutationOp);
+  }
   const k = r.int(10);
   if (k < 4) {
     const g = r.pick(GROUPS);
@@ -198,10 +240,12 @@ function enginePort(port: SharedPortLike) {
 const ACTIONS = [
   "server", "confirm", "reject", "local", "overlayWrite", "overlayCreate", "overlayPromote", "overlayDiscard",
   "hydrate", "evict", "purge", "flush", "compact", "rebootstrap", "subscribe", "unsubscribe", "release",
-  "reconnect", "leaderChange", "read",
+  "reconnect", "leaderChange", "read", "jobStart", "jobStep", "hostJob", "serverAsync", "hostKill",
 ] as const;
 type Action = (typeof ACTIONS)[number];
 const covered = new Map<Action, number>();
+/** Ingest slices and partial live updates the hosts took (coverage of the stepped paths). */
+const pathsRan = { ingestSteps: 0, partialUpdates: 0 };
 
 const stats = { results: 0, errors: 0, nonEmpty: 0, counts: 0 };
 function stat(r: { error?: string; ids?: string[]; count?: number }) {
@@ -223,9 +267,18 @@ class World {
   settledIds = new Set<string>();
   sentBy = new Map<string, number>();
   log: string[] = [];
+  /** Every server event since the last rebootstrap (what the server re-delivers after a host kill). */
+  serverLog: Array<{ seq: number; clientEventId: string | null; op: Record<string, unknown> }> = [];
+  /** Server batches sent without waiting for their answer. */
+  inFlight: Array<Promise<void>> = [];
+  /** Host options of this seed: sliced ingest, tiny job steps. */
+  readonly sliced: boolean;
+  readonly stepBudgetMs: number;
 
   constructor(seed: number, readonly tabCount: number) {
     this.r = rng(seed);
+    this.sliced = this.r.chance(0.5);
+    this.stepBudgetMs = this.r.pick([0, 4]);
   }
 
   async open(): Promise<void> {
@@ -233,11 +286,32 @@ class World {
       schema,
       wasm,
       dbName: "live-diff",
-      opfsOptions: { getOpfsRoot: async () => this.opfs, idleFlushMs: 0, autoFlushThreshold: 1_000_000, compactAtSegments: 1_000 },
+      commands,
+      ...(this.stepBudgetMs === 0 ? { liveUpdateBudgetMs: 0 } : {}),
+      opfsOptions: {
+        getOpfsRoot: async () => this.opfs,
+        idleFlushMs: 0,
+        autoFlushThreshold: 1_000_000,
+        compactAtSegments: 1_000,
+        stepBudgetMs: this.stepBudgetMs,
+        ...(this.sliced ? { ingestDirectBytes: 0, ingestSlice: 1 + this.r.int(2) } : {}),
+      },
     });
     this.engine = enginePort(this.host.connect());
     const init = await this.engine({ type: "init", schemaJson: JSON.stringify(schema), dbName: "live-diff" } as OpfsWorkerRequest);
     expect(init.ok).toBe(true);
+    const e = this.wasmEngine;
+    const ingestStep = e.ingestStep.bind(e);
+    e.ingestStep = (ms: number, max: number) => {
+      pathsRan.ingestSteps++;
+      return ingestStep(ms, max);
+    };
+    const take = e.liveTakeUpdate!.bind(e);
+    e.liveTakeUpdate = (tab: number, ms?: number) => {
+      const out = take(tab, ms);
+      if (e.liveHasUpdate!(tab)) pathsRan.partialUpdates++;
+      return out;
+    };
   }
 
   get wasmEngine() {
@@ -263,6 +337,7 @@ class World {
 
   async server(ops: MutationOp[], cids: Array<string | null> = [], rejected: Array<{ clientEventId: string; reason: string }> = []) {
     const events = ops.map((op, i) => ({ seq: ++this.seq, clientEventId: cids[i] ?? null, op: opToRustJson(op) }));
+    this.serverLog.push(...events);
     await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events, rejected, headSeq: this.seq }) } as OpfsWorkerRequest);
   }
 
@@ -279,6 +354,24 @@ class World {
       case "server":
         await this.server(Array.from({ length: 1 + r.int(3) }, () => randomWrite(r)));
         break;
+      case "serverAsync": {
+        // Not awaited: writes, subscriptions, job steps and more batches run while its slices apply.
+        this.inFlight.push(this.server(Array.from({ length: 1 + r.int(5) }, () => randomWrite(r))));
+        for (let i = 0, n = 1 + r.int(4); i < n; i++) {
+          await new Promise((res) => setTimeout(res, 0));
+          const k = r.int(4);
+          if (k === 0) this.inFlight.push(this.server(Array.from({ length: 1 + r.int(5) }, () => randomWrite(r))));
+          else if (k === 1) {
+            const op = randomWrite(r);
+            const cid = `w${this.sentBy.size + 1}`;
+            this.sent.set(cid, { op, tab });
+            this.sentBy.set(cid, tab);
+            t.mutate(op, { clientEventId: cid });
+          } else if (k === 2) t.subscribe(randomSpec(r));
+          else if (this.wasmEngine.jobKind()) this.wasmEngine.stepJob(0);
+        }
+        break;
+      }
       case "confirm":
       case "reject": {
         const open = this.unsettled();
@@ -345,6 +438,7 @@ class World {
       case "rebootstrap": {
         await this.rpc({ type: "clearOpfs", keepPending: true } as OpfsWorkerRequest);
         this.seq = 0;
+        this.serverLog = [];
         await this.server(Array.from({ length: 2 + r.int(3) }, () => randomWrite(r)));
         break;
       }
@@ -364,6 +458,29 @@ class World {
         }
         break;
       }
+      case "jobStart": {
+        const e = this.wasmEngine;
+        if (e.jobKind()) break;
+        const kind = r.pick(["flush", "flush", "compact", "indexMerge", "checkpoint", "evict"] as const);
+        const keys = kind === "evict" ? JSON.stringify([r.pick(IDS), r.pick(IDS)].map((id) => ({ model: "Issue", id }))) : null;
+        // A frozen memtable waits for its flush: other kinds are refused until it ran.
+        try {
+          e.startJob(kind, kind === "indexMerge" ? 1 : 0, keys);
+        } catch (err) {
+          expect(String(err)).toMatch(/frozen memtable|job is running/);
+        }
+        break;
+      }
+      case "jobStep": {
+        // A zero budget still makes progress (a few units per step).
+        for (let i = 0, n = 1 + r.int(3); i < n; i++) this.wasmEngine.stepJob(0);
+        break;
+      }
+      case "hostJob": {
+        // Stepped through the host's queue in the background; later ops run between its steps.
+        void this.host.host.runJob(r.pick(["flush", "compact", "checkpoint", "indexMerge"] as const));
+        break;
+      }
       case "read": {
         await t.read([{ model: "Issue", id: r.pick(IDS) }]).then(() => undefined);
         break;
@@ -375,6 +492,28 @@ class World {
         const fresh = this.host.connectClient();
         moveTab(old, fresh);
         this.tabs[tab] = fresh;
+        break;
+      }
+      case "hostKill": {
+        // The host goes away without a flush. A new one opens the same OPFS files: it restores
+        // its pending writes from `pending.sbw1`, and the server re-delivers the events its
+        // state lacks. Every tab rebinds.
+        const before = defaultPending(this.wasmEngine);
+        const tabs = this.tabs;
+        this.host.host.dispose();
+        await this.open();
+        expect(defaultPending(this.wasmEngine), "pending writes after a host kill").toEqual(before);
+        const head = Number(this.wasmEngine.headSeq());
+        const missing = this.serverLog.filter((e) => e.seq > head);
+        if (missing.length > 0 || this.seq > head) {
+          await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events: missing, rejected: [], headSeq: this.seq }) } as OpfsWorkerRequest);
+        }
+        this.tabs = tabs.map((old) => {
+          old.dispose();
+          const fresh = this.host.connectClient();
+          moveTab(old, fresh);
+          return fresh;
+        });
         break;
       }
       case "leaderChange": {
@@ -400,8 +539,13 @@ class World {
   }
 
   async check(ctx: string): Promise<void> {
+    await Promise.all(this.inFlight.splice(0));
     await this.host.settled();
     const e = this.wasmEngine;
+    // Each pending write of the default view once, and only writes a tab sent there.
+    const pend = defaultPending(e);
+    expect(new Set(pend).size, `${ctx} a pending write twice`).toBe(pend.length);
+    for (const cid of pend) expect(this.sentBy.has(cid), `${ctx} pending ${cid} no tab sent`).toBe(true);
     for (const [ti, t] of this.tabs.entries()) {
       // Overlay actions on a missing (or existing) overlay fail; nothing else may.
       expect(t.errors.filter((m) => !/overlay/i.test(m)), `${ctx} tab ${ti} errors`).toEqual([]);
@@ -429,10 +573,17 @@ class World {
         expect(encodeRow(t.row(key.model, key.id, view)!), `${ctx} tab ${ti} holds a stale ${view ?? ""}/${key.id}`).toEqual(bytes!);
       }
       expect(t.pendingWrites, `${ctx} tab ${ti} unacknowledged writes`).toBe(0);
+      // A durable host keeps no re-send list in the tab.
+      expect(t.unconfirmedWrites, `${ctx} tab ${ti} re-send list`).toBe(0);
       for (const rej of t.rejects) expect(this.sentBy.get(rej.clientEventId), `${ctx} tab ${ti} reject of another tab's write`).toBe(ti);
     }
   }
 
+}
+
+/** `clientEventId`s of the engine's default-view pending writes, sorted. */
+function defaultPending(e: { pendingMutations?(): string }): string[] {
+  return (JSON.parse(e.pendingMutations!()) as Array<{ clientEventId: string }>).map((p) => p.clientEventId).sort();
 }
 
 /** Carry a tab's subscriptions and unacknowledged writes to a new port. */
@@ -476,6 +627,8 @@ describe("engine host live queries: differential", () => {
     if (process.env.LIVE_DEBUG) console.log(JSON.stringify(stats), JSON.stringify([...covered]));
     const missing = ACTIONS.filter((a) => !covered.get(a));
     expect(missing).toEqual([]);
+    expect(pathsRan.ingestSteps).toBeGreaterThan(0);
+    expect(pathsRan.partialUpdates).toBeGreaterThan(0);
   });
 });
 
@@ -508,6 +661,125 @@ describe("engine host live queries: protocol", () => {
     expect(tab.rejects).toEqual([{ localSeq: 1, clientEventId: "p1", error: "nope" }]);
     expect(tab.row("Issue", "i1")?.fields.note).toMatchObject({ value: "x" });
     void rowStateToRustJson;
+    h.host.dispose();
+  });
+
+  test("acknowledged writes survive a host kill, are sent once per connection, and a new tab sees them", async () => {
+    const opfs = memoryOpfs();
+    const upstream = () => {
+      const sent: PendingMutation[] = [];
+      let listener: ((s: "connected" | "disconnected") => void) | undefined;
+      const transport = {
+        connect: async () => {},
+        disconnect() {},
+        sendMutations: async (m: PendingMutation[]) => void sent.push(...m),
+        updateSubscriptions: async () => {},
+        fetchBootstrap: async () => ({}),
+        fetchPartial: async () => ({}),
+        sendAwareness() {},
+        onServerBatch: () => () => {},
+        onAwareness: () => () => {},
+        onConnectionState: (l: (s: "connected" | "disconnected") => void) => {
+          listener = l;
+          return () => {};
+        },
+      };
+      return { transport, sent, set: (s: "connected" | "disconnected") => listener?.(s) };
+    };
+    const open = (up: ReturnType<typeof upstream>) =>
+      createInProcessHost({
+        schema,
+        wasm,
+        dbName: "kill",
+        commands,
+        transport: up.transport as never,
+        opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0, autoFlushThreshold: 1_000_000 },
+      });
+    const put = { op: "put", model: "Issue", id: "i1", fields: { title: "rust", status: "todo", prio: 1, note: "x" }, syncGroups: [] } as MutationOp;
+    const batch = (events: Array<[number, string | null, MutationOp]>, head: number) =>
+      JSON.stringify({ events: events.map(([seq, cid, op]) => ({ seq, clientEventId: cid, op: opToRustJson(op) })), rejected: [], headSeq: head });
+    const pending = (h: ReturnType<typeof open>) => defaultPending(h.host.opfsHost!.engine!);
+    const field = (t: LiveHostClient, f: string) => (t.row("Issue", "i1")?.fields[f] as { value?: unknown } | undefined)?.value;
+
+    const up1 = upstream();
+    const h1 = open(up1);
+    up1.set("connected");
+    const a = h1.connectClient();
+    a.subscribe({ spec: { model: "Issue" } as QuerySpec, mode: "rows" });
+    await h1.settled();
+    h1.host.opfsHost!.engine!.applyServerBatch(batch([[1, null, put]], 1));
+    a.mutate({ op: "patch", model: "Issue", id: "i1", fields: { note: "y" } } as MutationOp, { clientEventId: "p1" });
+    a.mutate({ op: "command", name: "bump", model: "Issue", id: "i1", payload: 2 } as MutationOp, { clientEventId: "p2" });
+    await h1.settled();
+    expect(a.appliedLocalSeq).toBe(2);
+    // The host is durable: the tab keeps no re-send list.
+    expect(a.unconfirmedWrites).toBe(0);
+    expect(field(a, "prio")).toBe(3);
+    // Upstream gets each write once, as the tab wrote it (not the engine's JSON).
+    expect(up1.sent).toEqual([
+      { localSeq: 1, clientEventId: "p1", op: { op: "patch", model: "Issue", id: "i1", fields: { note: "y" } } },
+      { localSeq: 2, clientEventId: "p2", op: { op: "command", name: "bump", model: "Issue", id: "i1", payload: 2 } },
+    ]);
+
+    // Killed without a flush: the confirmed row is gone with the memtable, the writes are not.
+    h1.host.dispose();
+    a.dispose();
+    const up2 = upstream();
+    const h2 = open(up2);
+    const b = h2.connectClient();
+    b.subscribe({ spec: { model: "Issue" } as QuerySpec, mode: "rows" });
+    await h2.settled();
+    expect(pending(h2)).toEqual(["p1", "p2"]);
+    expect(up2.sent).toEqual([]);
+    up2.set("connected");
+    await h2.settled();
+    expect(up2.sent.map((m) => m.clientEventId)).toEqual(["p1", "p2"]);
+    up2.set("connected");
+    await h2.settled();
+    expect(up2.sent.length).toBe(2);
+    // The server re-delivers what the host's state lacks; the restored writes apply on top.
+    h2.host.opfsHost!.engine!.applyServerBatch(batch([[1, null, put]], 1));
+    await h2.settled();
+    expect(field(b, "note")).toBe("y");
+    expect(field(b, "prio")).toBe(3);
+    // Another user's write: the pending command re-expands against the new row (prio 2 + 2).
+    h2.host.opfsHost!.engine!.applyServerBatch(batch([[2, null, { op: "patch", model: "Issue", id: "i1", fields: { prio: 2 } } as MutationOp]], 2));
+    await h2.settled();
+    expect(field(b, "prio")).toBe(0);
+    // A new connection sends what is still pending once more; the server drops what it committed.
+    up2.set("disconnected");
+    up2.set("connected");
+    await h2.settled();
+    expect(up2.sent.map((m) => m.clientEventId)).toEqual(["p1", "p2", "p1", "p2"]);
+    // The server commits both: nothing pending, and a restart restores nothing.
+    h2.host.opfsHost!.engine!.applyServerBatch(
+      batch(
+        [
+          [3, "p1", { op: "patch", model: "Issue", id: "i1", fields: { note: "y" } } as MutationOp],
+          [4, "p2", { op: "command", name: "bump", model: "Issue", id: "i1", payload: 2 } as MutationOp],
+        ],
+        4,
+      ),
+    );
+    await h2.settled();
+    expect(pending(h2)).toEqual([]);
+    expect(field(b, "prio")).toBe(0);
+    h2.host.dispose();
+    const h3 = open(upstream());
+    h3.connectClient().subscribe({ spec: { model: "Issue" } as QuerySpec, mode: "rows" });
+    await h3.settled();
+    expect(pending(h3)).toEqual([]);
+    h3.host.dispose();
+  });
+
+  test("a command the host does not know is rejected at mutate", async () => {
+    const h = createInProcessHost({ schema, wasm, dbName: "nocmd", commands, opfsOptions: { getOpfsRoot: async () => null } });
+    const tab = h.connectClient();
+    tab.subscribe({ spec: { model: "Issue" } as QuerySpec, mode: "rows" });
+    tab.mutate({ op: "command", name: "nope", model: "Issue", id: "i1", payload: 1 } as MutationOp, { clientEventId: "c1" });
+    await h.settled();
+    expect(tab.rejects.map((r) => r.clientEventId)).toEqual(["c1"]);
+    expect(tab.appliedLocalSeq).toBe(1);
     h.host.dispose();
   });
 });

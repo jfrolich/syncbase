@@ -322,6 +322,27 @@ Every path that changes flushed rows keeps the index, delete set, counters and s
 - **Open** loads the delete set from the `__del` lists of the files the manifest names; index objects it does not name are orphans from an interrupted write and are ignored. It then replays the WAL onto the flushed state, which hydration and import may have advanced to the same seq as a replayed event. An event's own ops apply in order, but its result joins any state at or after its seq by the tie rule of `RowState::merge_from`, as reads do, so the replayed memtable row is again the flushed state merged with the events (the `new` of 8.1).
 - **Object ids** of segments and index files the engine writes carry the generation of the manifest that first names them, which grows with every save that adds an object, so a counter that restarts on open can never reuse a live object's id.
 
+### 8.5 Resumable engine jobs
+
+*Implemented in RFC 0004 Phase 1* (`crates/syncbase-core/src/engine_jobs.rs`). The engine's write paths of 8.1 to 8.4 that are not proportional to one write run as jobs a host steps with a time budget (`start_job`, `step_job`, `abandon_job`; `StepBudget::timed`, checked every 8 units and at every phase boundary before fixed work), so it answers reads and takes writes between steps (RFC 0004 section 10.3). The synchronous entry points (`flush_l0`, `checkpoint_memtable`, `compact_all`, `evict_rows`, `purge_unauthorized_rows`) start the same job and run it to completion; an engine host turns that off for due work (`set_defer_jobs`) and steps index merges and checkpoints itself.
+
+| job | steps | publish |
+| --- | --- | --- |
+| Flush (8.1) | Freezes the memtable and its flushed bases at start (a fresh memtable takes writes); then rows in key order (rule of 8.1 per row, pushed to an incremental `SegmentWriter`), posting lists of the index file (`DocFileWriter::add_lists_while`), sealing | The manifest adds the segment and the run, drops the replay records the frozen memtable covered and trims the WAL; flushed bases of keys rewritten meanwhile become the frozen rows; the frozen layer is handed back as garbage |
+| Checkpoint (8.4) | Walks the live memtable by key; a row written ahead of the cursor is captured as it was before the write | One `Checkpoint` record replaces the records it covers; later records stay |
+| Compaction (8.2, rows) | k-way merge over `SegmentCursor`s with CRDT folding and the tombstone watermark | Replaces the inputs with the output; a forced index merge of every run follows as its own job; overlays are rebased (O(pending writes)) |
+| Index merge (8.2) | `IndexMergeJob` with a 32 KB read-ahead and a pause after 16 KB of output (`with_step_limit`; an empty `Need`), then the delete set of the remaining files | The runs of the merge are replaced |
+| Eviction, purge (8.4) | Scans the segments that can hold a key (rewriting them without the evicted rows), then removals and the `__del`-only index file | A step of its own (a live table reads the rows it changes first): segments, run, replay `Evict` record for memtable rows, pending writes on evicted rows dropped, overlays rebased only when needed |
+
+Invariants:
+
+- **One manifest save per job**, at its last step: before it, reads see the state before the job, after it the state after (writes taken meanwhile stay in the memtable, over the frozen one for a flush; no write is lost or applied twice). One job at a time; only a flush may start while a frozen memtable waits (a frozen memtable is flushed before any other job starts).
+- **Crash at any step:** the store reopens to the last published state; objects a job wrote that no manifest names are deleted on open (`sweep_orphans`, prefixes `seg-l0-`, `seg-l1-`, `seg-ev-`, `seg-hyd-`, `rep-`, `index/idx-`). `abandon_job` deletes them at once and keeps a frozen memtable for the next flush.
+- **Memory a job frees** (a frozen layer, flushed bases, replaced segments with their footers and cached blocks) is released a chunk per `reclaim_step` (one replaced segment per step), not in the publishing step. Rows removed from the memtable by an eviction leave rows, live set and statistics at once; their postings are cleaned up later (queries hide their slots meanwhile).
+- **Reads during a flush** see the active memtable over the frozen one over the segments (`MemStack`); the masks of both layers' flushed bases are disjoint.
+
+Verified by `tests/state_machine.rs` (start, step with unit budgets, abandon and reclaim actions in the random streams, index invariants and an orphan check after every step, reopen after every step; `crash_after_every_step_of_every_job_kind`) and `tests/live_footprint.rs` (jobs stepped between ops with live subscriptions). Native at 50k rows of 1 KB with a 1.5 ms budget, the longest step of any job is 2.2 ms (a flush's publish); in WASM with the host's 3 ms budget, 5.3 ms (an index merge round).
+
 ---
 
 ## 9. Read Path

@@ -128,6 +128,27 @@ impl BlockCache {
         }
     }
 
+    /// [`Self::forget_segment`], at most `max` blocks at a time (a decoded
+    /// block holds many rows to free); `true` once none is left.
+    pub fn forget_segment_some(&self, segment: &str, max: usize) -> bool {
+        let mut inner = self.lock();
+        let gone: Vec<(Key, u64)> = inner
+            .entries
+            .iter()
+            .filter(|((s, _), _)| &**s == segment)
+            .map(|(k, (_, _, tick))| (k.clone(), *tick))
+            .take(max.saturating_add(1))
+            .collect();
+        let done = gone.len() <= max;
+        for (key, tick) in gone.into_iter().take(max) {
+            if let Some((_, size, _)) = inner.entries.remove(&key) {
+                inner.bytes -= size;
+            }
+            inner.order.remove(&tick);
+        }
+        done
+    }
+
     pub fn clear(&self) {
         let mut inner = self.lock();
         let budget = inner.budget;

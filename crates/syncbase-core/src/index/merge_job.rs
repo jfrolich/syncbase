@@ -124,7 +124,9 @@ pub struct MergeIo {
 }
 
 pub enum MergeStep {
-    /// Fetch every range and call [`IndexMergeJob::step`] with them.
+    /// Fetch every range and call [`IndexMergeJob::step`] with them. Empty
+    /// when the job paused after its step limit
+    /// ([`IndexMergeJob::with_step_limit`]): call `step` with no ranges.
     Need(Vec<BlockRequest>),
     /// A finished output file: upload it, then call `step` with no ranges.
     Output(Vec<u8>, Box<IndexFileMeta>),
@@ -242,9 +244,19 @@ pub struct IndexMergeJob {
     io: MergeIo,
     finished: bool,
     failed: bool,
+    /// Output bytes after which a step pauses ([`Self::with_step_limit`]).
+    step_limit: Option<usize>,
 }
 
 impl IndexMergeJob {
+    /// Pause a step (an empty [`MergeStep::Need`]) once it wrote about
+    /// `bytes` of output, so a host stepping the job between other work
+    /// bounds each step even when every block it needs is loaded.
+    pub fn with_step_limit(mut self, bytes: usize) -> Self {
+        self.step_limit = Some(bytes.max(1));
+        self
+    }
+
     /// A job over `spec`. Trailers and footers already in `cache` are not
     /// read again.
     pub fn new(spec: IndexMergeSpec, cache: &FooterCache) -> Result<Self> {
@@ -291,6 +303,7 @@ impl IndexMergeJob {
             io: MergeIo::default(),
             finished: false,
             failed: false,
+            step_limit: None,
         })
     }
 
@@ -350,6 +363,7 @@ impl IndexMergeJob {
                 self.outstanding.len()
             )));
         }
+        let mut written = 0usize;
         loop {
             if let Some((bytes, meta)) = self.ready.pop_front() {
                 return Ok(MergeStep::Output(bytes, Box::new(meta)));
@@ -427,6 +441,7 @@ impl IndexMergeJob {
                     frames.push(ListFrames::new());
                 }
             }
+            let before = self.writer.size();
             merge_list(
                 &key,
                 frames,
@@ -435,8 +450,12 @@ impl IndexMergeJob {
                 &mut self.writer,
                 &mut self.stats,
             )?;
+            written += self.writer.size().saturating_sub(before);
             if !self.writer.is_empty() && self.writer.size() >= self.opts.target_file_bytes {
                 self.cut()?;
+            }
+            if self.step_limit.is_some_and(|limit| written >= limit) {
+                return Ok(MergeStep::Need(Vec::new()));
             }
         }
     }

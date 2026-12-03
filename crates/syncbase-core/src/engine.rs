@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use crate::block_cache::{BlockCache, BlockCacheRef};
 use crate::codec::{BinReader, BinWriter};
-use crate::compaction::{compact_segment_rows, compact_segments};
+use crate::compaction::compact_segment_rows;
 use crate::error::{Error, Result};
 use crate::index::runs::{rebuild_tier, IndexRun};
 use crate::index::maintain::{
-    build_full_index, load_delete_sets, merge_all_index_files, publish_index_file, recount_stats,
+    build_full_index, load_delete_sets, publish_index_file, recount_stats,
     DocChanges, DocEntries, IndexPublish,
 };
 use crate::index::{index_object_key, DeleteSets};
-use crate::layer::{get_confirmed_row, get_flushed_row_with_doc_id, MemLayer, ReadView};
+use crate::layer::{get_confirmed_row, get_flushed_row_with_doc_id, MemLayer, MemStack, ReadView};
 use crate::manifest::{IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta};
 use crate::mutation::{
     apply_primitive_op, assign_sync_groups, BuiltInCrdtMerger, CommandHandler,
@@ -28,6 +28,10 @@ use crate::schema_ir::MigrationIR;
 use crate::segment::{SegmentBuilder, SegmentFooter, SegmentReader, DEFAULT_BLOCK_SIZE};
 use crate::storage::{MemoryObjectStore, ObjectStore, WalStore};
 use crate::value::{decode_rows, encode_rows, RowKey, RowState};
+
+#[path = "engine_jobs.rs"]
+mod jobs;
+pub use jobs::{JobDone, JobKind, JobRequest, JobStep, StepBudget};
 
 /// Flushed version of a memtable row as the document id rule sees it: the
 /// row and its document id when that version is live and indexed.
@@ -107,6 +111,32 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     /// the hot WAL) holds since the last flush or checkpoint; see
     /// [`Self::maybe_checkpoint`].
     replay_logged: usize,
+    /// The memtable a flush job is writing (RFC 0004 section 10.3): reads
+    /// see it below `memtable`, writes go to `memtable`.
+    frozen: Option<jobs::Frozen>,
+    /// The running background job, if any (one at a time).
+    job: Option<jobs::Job>,
+    /// A job the last one asks for next (a forced index merge after
+    /// compaction).
+    followup: Option<JobRequest>,
+    /// Leave due jobs to the caller ([`Self::set_defer_jobs`]) instead of
+    /// running them to completion inside the write that made them due.
+    defer_jobs: bool,
+    /// Memory released a chunk per step ([`Self::reclaim_step`]).
+    garbage: Vec<jobs::Garbage>,
+}
+
+/// The read layers of the memtable from the engine's fields (a free
+/// function so callers can borrow other fields mutably meanwhile).
+fn mem_stack<'a>(frozen: &'a Option<jobs::Frozen>, memtable: &'a MemLayer) -> MemStack<'a> {
+    MemStack::new(frozen.as_ref().map(|f| &f.layer), memtable)
+}
+
+fn mem_masks<'a>(
+    frozen: &'a Option<jobs::Frozen>,
+    bases: &'a FlushedBases,
+) -> [Option<&'a TailMasks>; 2] {
+    [frozen.as_ref().map(|f| &f.bases.masks), Some(&bases.masks)]
 }
 
 /// A memtable checkpoint replaces the replay log once it holds more than
@@ -154,7 +184,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             flushed_bases: FlushedBases::default(),
             read_caches: ReadCaches::new(block_cache),
             replay_logged: 0,
+            frozen: None,
+            job: None,
+            followup: None,
+            defer_jobs: false,
+            garbage: Vec::new(),
         };
+        // Objects of a job interrupted before it published (RFC 0004
+        // section 10.3): nothing names them.
+        engine.sweep_orphans();
         for seg in engine.manifest.segments.clone() {
             let footer = SegmentReader::read_footer(&engine.objects, &seg.id)?;
             engine.cache_footer(seg.id, footer);
@@ -206,6 +244,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// saves the postings' upkeep and memory; its queries fail.
     pub fn set_rows_only(&mut self, rows_only: bool) {
         self.memtable.set_rows_only(rows_only, &self.schema);
+        if let Some(f) = &mut self.frozen {
+            f.layer.set_rows_only(rows_only, &self.schema);
+        }
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -255,9 +296,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.objects,
             &self.manifest,
             &self.footer_cache,
-            &self.memtable,
+            mem_stack(&self.frozen, &self.memtable),
             vec![self.overlay.layer()],
-            &self.flushed_bases.masks,
+            mem_masks(&self.frozen, &self.flushed_bases),
             &self.read_caches,
         )
     }
@@ -270,9 +311,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.objects,
             &self.manifest,
             &self.footer_cache,
-            &self.memtable,
+            mem_stack(&self.frozen, &self.memtable),
             Vec::new(),
-            &self.flushed_bases.masks,
+            mem_masks(&self.frozen, &self.flushed_bases),
             &self.read_caches,
         )
     }
@@ -289,9 +330,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.objects,
             &self.manifest,
             &self.footer_cache,
-            &self.memtable,
+            mem_stack(&self.frozen, &self.memtable),
             vec![ov.layer()],
-            &self.flushed_bases.masks,
+            mem_masks(&self.frozen, &self.flushed_bases),
             &self.read_caches,
         ))
     }
@@ -368,7 +409,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
-        let memtable = &self.memtable;
+        let memtable = mem_stack(&self.frozen, &self.memtable);
         let objects = &self.objects;
         let manifest = &self.manifest;
         let footer_cache = &self.footer_cache;
@@ -410,16 +451,27 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// optimistic overlay (removing the named overlay on success) and return the
     /// newly enqueued pending mutations plus affected rows for the reactive UI.
     pub fn promote_overlay(&mut self, name: &str) -> Result<(Vec<PendingMutation>, Vec<AffectedRow>)> {
-        let source_pending = self
+        // A draft forked from the optimistic view carries the default
+        // view's pending writes: they stay where they are, once.
+        let source_pending: Vec<PendingMutation> = self
             .named_overlays
             .get(name)
             .ok_or_else(|| Error::OverlayNotFound(name.to_string()))?
             .pending()
-            .to_vec();
+            .iter()
+            .filter(|p| {
+                !self
+                    .overlay
+                    .pending()
+                    .iter()
+                    .any(|q| q.client_event_id == p.client_event_id)
+            })
+            .cloned()
+            .collect();
 
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
-        let memtable = &self.memtable;
+        let memtable = mem_stack(&self.frozen, &self.memtable);
         let objects = &self.objects;
         let manifest = &self.manifest;
         let footer_cache = &self.footer_cache;
@@ -464,7 +516,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
-        let memtable = &self.memtable;
+        let memtable = mem_stack(&self.frozen, &self.memtable);
         let objects = &self.objects;
         let manifest = &self.manifest;
         let footer_cache = &self.footer_cache;
@@ -511,7 +563,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             stage_event(
                 &mut staged,
                 &mut bases,
-                &self.memtable,
+                mem_stack(&self.frozen, &self.memtable),
                 &self.objects,
                 &self.manifest,
                 &self.footer_cache,
@@ -529,7 +581,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         self.wal.save_manifest(&next_manifest)?;
         self.replay_logged += new_events.len();
-        for (k, fields) in commit_staged_rows(&mut self.memtable, staged, &self.schema) {
+        for (k, fields) in self.commit_staged(staged) {
             touched.entry(k).or_default().extend(fields);
         }
         self.flushed_bases.commit(&self.schema, bases);
@@ -539,7 +591,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         for (k, fields) in overlay_touched {
             touched.entry(k).or_default().extend(fields);
         }
-        self.rebase_named_overlays()?;
+        // A draft forked from the optimistic view holds copies of the default
+        // view's writes: settled ones leave it too (the confirmed state now
+        // contains them, or the server refused them).
+        self.rebase_named_overlays_settling(&done_client_ids)?;
 
         self.affected_rows(touched)
     }
@@ -604,7 +659,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         self.replay_logged += rows.len();
         self.merge_hydrated(rows, bases);
-        self.maybe_checkpoint()?;
+        self.run_due_jobs()?;
 
         self.rebase_all_overlays(&mut touched)?;
         self.affected_rows(touched)
@@ -620,7 +675,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<Vec<AffectedRow>> {
         let mut out = Vec::with_capacity(touched.len());
         for (key, fields) in touched {
-            let deleted = match self.overlay.layer().get(&key).or_else(|| self.memtable.get(&key)) {
+            let deleted = match self
+                .overlay
+                .layer()
+                .get(&key)
+                .or_else(|| mem_stack(&self.frozen, &self.memtable).get(&key))
+            {
                 Some(row) => row.is_deleted(),
                 None => self.view().get_raw(&key)?.is_none_or(|r| r.is_deleted()),
             };
@@ -641,7 +701,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<Vec<Option<HydrationBase>>> {
         rows.iter()
             .map(|(key, _)| {
-                if self.memtable.contains_key(key) {
+                if mem_stack(&self.frozen, &self.memtable).contains_key(key) {
                     return Ok(None);
                 }
                 let found = get_flushed_row_with_doc_id(
@@ -664,7 +724,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         bases: Vec<Option<(Option<RowState>, FlushedBase)>>,
     ) {
         for ((key, row), base) in rows.into_iter().zip(bases) {
-            let merged = match (self.memtable.get(&key), base) {
+            let merged = match (mem_stack(&self.frozen, &self.memtable).get(&key), base) {
                 (Some(mem), _) => {
                     let mut m = mem.clone();
                     m.merge_from(&row);
@@ -684,7 +744,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 // memtable by now.
                 (None, None) => row,
             };
-            self.memtable.upsert(key, merged, &self.schema);
+            self.mem_upsert(key, merged);
         }
     }
 
@@ -696,38 +756,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         id
     }
 
-    /// Replace the replay log with one checkpoint of the memtable once the
-    /// log holds more than twice the memtable plus [`CHECKPOINT_SLACK`]
-    /// entries: hydrations, evictions and WAL events of a host that never
-    /// flushes then cost memory in proportion to the rows it holds, not to
-    /// every row it ever loaded. Amortized O(1) per logged entry.
-    fn maybe_checkpoint(&mut self) -> Result<()> {
-        if self.replay_logged <= 2 * self.memtable.len() + CHECKPOINT_SLACK {
-            return Ok(());
-        }
-        self.checkpoint_memtable()
-    }
-
     /// Write the memtable as one [`ReplayKind::Checkpoint`] record at the
-    /// current head, drop the other records and trim the WAL up to the head.
+    /// current head, drop the other records and trim the WAL up to the head
+    /// (the checkpoint job run to completion). The engine also checkpoints
+    /// on its own once the replay log holds more than twice the memtable
+    /// plus [`CHECKPOINT_SLACK`] entries ([`Self::due_job`]): hydrations,
+    /// evictions and WAL events of a host that never flushes then cost
+    /// memory in proportion to the rows it holds.
     pub fn checkpoint_memtable(&mut self) -> Result<()> {
-        let head = self.manifest.head_seq;
-        let mut next_manifest = self.manifest.clone();
-        next_manifest.generation += 1;
-        let object = self.replay_object_id(next_manifest.generation);
-        self.objects.put(&object, encode_rows(self.memtable.rows().iter()))?;
-        next_manifest.replay = vec![ReplayRecord {
-            seq: head,
-            kind: ReplayKind::Checkpoint,
-            object,
-            count: self.memtable.len() as u64,
-        }];
-        self.wal.save_manifest(&next_manifest)?;
-        let old: Vec<String> = self.manifest.replay.iter().map(|r| r.object.clone()).collect();
-        self.manifest = next_manifest;
-        self.replay_logged = self.memtable.len();
-        delete_objects(&self.objects, &old);
-        self.wal.trim_up_to(head)
+        self.finish_jobs()?;
+        self.run_job(JobRequest::Checkpoint, None)?;
+        Ok(())
     }
 
     /// Commit a server-side mutation directly (used by the Sequencer), assigning
@@ -745,7 +784,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         stage_event(
             &mut staged,
             &mut bases,
-            &self.memtable,
+            mem_stack(&self.frozen, &self.memtable),
             &self.objects,
             &self.manifest,
             &self.footer_cache,
@@ -756,7 +795,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         next_manifest.head_seq = seq;
         self.wal.append(std::slice::from_ref(&ev))?;
         self.wal.save_manifest(&next_manifest)?;
-        commit_staged_rows(&mut self.memtable, staged, &self.schema);
+        self.commit_staged(staged);
         self.replay_logged += 1;
         self.flushed_bases.commit(&self.schema, bases);
         self.manifest = next_manifest;
@@ -766,73 +805,23 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Flush the confirmed memtable to an immutable L0 segment in `ObjectStore`,
     /// write one L0 search-index file for the rows whose index entries changed
     /// (none when nothing changed), save the manifest once, and trim the hot
-    /// WAL. A crash before the save leaves only orphan objects.
+    /// WAL: the flush job ([`JobRequest::Flush`]) run to completion, then
+    /// the index run merges it makes due. A crash before the save leaves
+    /// only orphan objects. Returns the last segment written (a frozen
+    /// memtable left by an abandoned flush is written first).
     pub fn flush_l0(&mut self) -> Result<Option<SegmentMeta>> {
-        if self.memtable.is_empty() {
-            return Ok(None);
+        while self.job.is_some() {
+            self.step_job(&mut StepBudget::unlimited())?;
         }
-        let seg_id = format!(
-            "seg-l0-{:06}-g{}-s{}",
-            self.next_segment_num,
-            self.manifest.generation + 1,
-            self.manifest.head_seq
-        );
-        let mut num = self.next_segment_num + 1;
-
-        // Document id rule (RFC 0003 section 8.1). The memtable row already
-        // contains its flushed state, so it is the `new` state.
-        let mut changes = DocChanges::new(&self.schema, &self.manifest.index);
-        let mut doc_ids = BTreeMap::new();
-        for (key, row) in self.memtable.rows() {
-            let looked_up;
-            let base = match self.flushed_bases.get(key) {
-                Some(b) => b,
-                None => {
-                    looked_up = indexed_base(get_flushed_row_with_doc_id(
-                        &self.objects,
-                        &self.manifest,
-                        &self.footer_cache,
-                        key,
-                    )?);
-                    &looked_up
-                }
-            };
-            debug_assert!(
-                base.as_ref().is_none_or(|(flushed, _)| contains_state(row, flushed)),
-                "memtable row {key:?} does not contain its flushed state"
-            );
-            if let Some(id) = changes.apply(key, base.as_ref().map(|(r, id)| (r, *id)), row) {
-                doc_ids.insert(key.clone(), id);
+        let mut last = None;
+        while self.frozen.is_some() || !self.memtable.is_empty() {
+            match self.run_job(JobRequest::Flush, None)? {
+                Some(done) => last = done.segment,
+                None => break,
             }
         }
-
-        let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
-            .with_schema_version(self.manifest.schema_version);
-        let (bytes, meta) =
-            builder.build_with_doc_ids(&seg_id, 0, self.memtable.rows(), &doc_ids, &self.schema);
-        self.objects.put(&seg_id, bytes)?;
-        let footer = SegmentReader::read_footer(&self.objects, &seg_id)?;
-
-        let flushed_seq = self.manifest.head_seq;
-        let mut next_manifest = self.manifest.clone();
-        next_manifest.add_flushed_segment(meta.clone(), flushed_seq);
-        let publish =
-            publish_changes(&self.objects, &self.deleted, &mut next_manifest, &changes, &mut num)?;
-        self.wal.save_manifest(&next_manifest)?;
-
-        let replay_objects: Vec<String> =
-            self.manifest.replay.iter().map(|r| r.object.clone()).collect();
-        self.manifest = next_manifest;
-        self.next_segment_num = num;
-        self.deleted = publish.deleted;
-        self.cache_footer(seg_id, footer);
-        self.memtable.clear();
-        self.flushed_bases.clear();
-        self.replay_logged = 0;
-        delete_objects(&self.objects, &publish.obsolete);
-        delete_objects(&self.objects, &replay_objects);
-        self.wal.trim_up_to(flushed_seq)?;
-        Ok(Some(meta))
+        self.run_due_jobs()?;
+        Ok(last)
     }
 
     /// Import a pre-built segment (e.g. a server-built bootstrap slice downloaded
@@ -850,6 +839,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         level: u8,
     ) -> Result<SegmentMeta> {
         let seg_id = segment_id.into();
+        self.finish_jobs()?;
         let scratch = MemoryObjectStore::new();
         scratch.put("import", bytes)?;
         let footer = SegmentReader::read_footer(&scratch, "import")?;
@@ -882,6 +872,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             self.rebase_default_overlay(&BTreeSet::new())?;
         }
         self.rebase_named_overlays()?;
+        self.run_due_jobs()?;
         Ok(meta)
     }
 
@@ -917,7 +908,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             if let Some(id) = id {
                 doc_ids.insert(key.clone(), id);
             }
-            if self.memtable.contains_key(key) {
+            if mem_stack(&self.frozen, &self.memtable).contains_key(key) {
                 let flushed = new_state.into_owned();
                 let base = id.map(|id| (flushed.clone(), id));
                 refresh.push((key.clone(), flushed, base));
@@ -928,7 +919,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .build_with_doc_ids(seg_id, level, rows, &doc_ids, &self.schema);
         self.objects.put(seg_id, bytes)?;
         let footer = SegmentReader::read_footer(&self.objects, seg_id)?;
-        let publish = publish_changes(&self.objects, &self.deleted, next_manifest, &changes, num)?;
+        let publish = publish_changes(&self.objects, &self.deleted, next_manifest, &mut changes, num)?;
         Ok(StagedIncoming {
             meta,
             footer,
@@ -952,7 +943,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             if let Some(mem) = self.memtable.get(&key) {
                 let mut row = flushed;
                 row.merge_from(mem);
-                self.memtable.upsert(key.clone(), row, &self.schema);
+                self.mem_upsert(key.clone(), row);
             }
             self.flushed_bases.insert(&self.schema, key, base);
         }
@@ -975,85 +966,22 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         tombstone_watermark: u64,
         crdt_merger: Option<&dyn CrdtMerger>,
     ) -> Result<Option<SegmentMeta>> {
-        let newest = self
-            .manifest
-            .segments
-            .iter()
-            .map(|s| s.schema_version.max(1))
-            .max()
-            .unwrap_or(1);
-        let remove_ids: Vec<String> = self
-            .manifest
-            .segments
-            .iter()
-            .filter(|s| s.schema_version.max(1) == newest)
-            .map(|s| s.id.clone())
-            .collect();
-        if remove_ids.len() < 2 {
+        self.finish_jobs()?;
+        let done = self.run_job(
+            JobRequest::Compact {
+                tombstone_watermark,
+            },
+            crdt_merger,
+        )?;
+        let Some(done) = done else {
             return Ok(None);
-        }
-        let tombstone_watermark = if remove_ids.len() == self.manifest.segments.len() {
-            tombstone_watermark
-        } else {
-            0
         };
-        let expected_gen = self.manifest.generation;
-        let out_id = format!(
-            "seg-l1-{:06}-g{}",
-            self.next_segment_num,
-            expected_gen + 1
-        );
-        let mut num = self.next_segment_num + 1;
-
-        let default_merger = BuiltInCrdtMerger::new(&self.schema);
-        let merger: &dyn CrdtMerger = crdt_merger.unwrap_or(&default_merger);
-
-        let (bytes, meta) = compact_segments(
-            &self.objects,
-            &remove_ids,
-            &self.schema,
-            tombstone_watermark,
-            merger,
-            &out_id,
-            1,
-        )?;
-        self.objects.put(&out_id, bytes)?;
-        let footer = SegmentReader::read_footer(&self.objects, &out_id)?;
-
-        let mut next_manifest = self.manifest.clone();
-        next_manifest.apply_compaction(
-            expected_gen,
-            &remove_ids,
-            vec![meta.clone()],
-            Some(tombstone_watermark),
-        )?;
-        let generation = next_manifest.generation;
-        let publish = merge_all_index_files(
-            &self.objects,
-            &next_manifest.index.runs,
-            &self.deleted,
-            index_file_ids(&mut num, generation),
-        )?;
-        next_manifest.index.runs = publish.runs;
-        self.wal.save_manifest(&next_manifest)?;
-        self.manifest = next_manifest;
-        self.next_segment_num = num;
-        self.deleted = publish.deleted;
-        self.cache_footer(out_id.clone(), footer);
-
-        for old_id in &remove_ids {
-            let _ = self.objects.delete(old_id);
-            self.forget_footer(old_id);
+        // The index merged whole, as in one save before jobs.
+        if let Some(req) = self.followup.take() {
+            self.run_job(req, None)?;
         }
-        delete_objects(&self.objects, &publish.obsolete);
-
-        // Rebuild any active overlays on top of the newly compacted confirmed state.
-        if self.overlay.pending_len() > 0 {
-            self.rebase_default_overlay(&BTreeSet::new())?;
-        }
-        self.rebase_named_overlays()?;
-
-        Ok(Some(meta))
+        self.run_due_jobs()?;
+        Ok(done.segment)
     }
 
     /// Compact and forward-migrate all segments (even a single outdated segment)
@@ -1073,6 +1001,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         crdt_merger: Option<&dyn CrdtMerger>,
     ) -> Result<Option<SegmentMeta>> {
         let target_ver = target_schema_version.max(1);
+        self.finish_jobs()?;
+        self.followup = None;
         self.schema = new_schema;
         // In-memory postings follow the schema (the old executor missed rows
         // here: memtable postings kept the old schema's keys).
@@ -1293,7 +1223,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// view (tombstones included).
     pub fn tail_rows(&self, view: TailView<'_>) -> Result<Vec<(RowKey, RowState)>> {
         let read = self.tail_view(view)?;
-        let mut keys: BTreeSet<&RowKey> = self.memtable.rows().keys().collect();
+        let mut keys: BTreeSet<&RowKey> = mem_stack(&self.frozen, &self.memtable)
+            .layers()
+            .flat_map(|l| l.rows().keys())
+            .collect();
         match view {
             TailView::Confirmed => {}
             TailView::Optimistic => keys.extend(self.overlay.overlay_rows().keys()),
@@ -1322,18 +1255,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// id (tests).
     #[cfg(test)]
     pub(crate) fn assert_tail_masks(&self) {
-        for key in self.memtable.rows().keys() {
+        let mem = mem_stack(&self.frozen, &self.memtable);
+        for key in mem.layers().flat_map(|l| l.rows().keys()) {
             let found =
                 get_flushed_row_with_doc_id(&self.objects, &self.manifest, &self.footer_cache, key)
                     .unwrap();
             if let Some((row, Some(id))) = found {
                 if !row.is_deleted() {
-                    let masked = self
-                        .flushed_bases
-                        .masks
-                        .ids
-                        .get(&key.model)
-                        .is_some_and(|m| m.contains(id));
+                    let masked = mem_masks(&self.frozen, &self.flushed_bases)
+                        .iter()
+                        .flatten()
+                        .any(|m| m.ids.get(&key.model).is_some_and(|m| m.contains(id)));
                     assert!(masked, "{key:?} flushed doc {id} is not masked");
                 }
             }
@@ -1360,8 +1292,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 merge_row_into(&mut merged, k, &v);
             }
         }
-        for (k, v) in self.memtable.rows() {
-            merge_row_into(&mut merged, k.clone(), v);
+        for layer in mem_stack(&self.frozen, &self.memtable).layers() {
+            for (k, v) in layer.rows() {
+                merge_row_into(&mut merged, k.clone(), v);
+            }
         }
         Ok(merged
             .into_iter()
@@ -1379,6 +1313,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         &mut self,
         allowed_sync_groups: &BTreeSet<String>,
     ) -> Result<Vec<AffectedRow>> {
+        self.finish_jobs()?;
         let unauthorized = |groups: &BTreeSet<String>| {
             !groups.is_empty() && !groups.iter().any(|g| allowed_sync_groups.contains(g))
         };
@@ -1395,14 +1330,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 }
             }
         }
-        let assigns_unauthorized = |op: &MutationOp| {
-            op_any(op, &mut |o| {
-                o.sync_groups().is_some_and(|g| {
-                    !g.is_empty() && !g.iter().any(|x| allowed_sync_groups.contains(x))
-                })
-            })
-        };
-        self.evict_keys(&keys, &assigns_unauthorized)
+        self.evict_keys(keys, Some(allowed_sync_groups.clone()))
     }
 
     /// Durably remove exactly `keys` from confirmed state and every overlay.
@@ -1416,193 +1344,79 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// overlays are rebuilt.
     pub fn evict_rows(&mut self, keys: &[RowKey]) -> Result<Vec<AffectedRow>> {
         let evict: BTreeSet<RowKey> = keys.iter().cloned().collect();
-        self.evict_keys(&evict, &|_| false)
+        self.evict_keys(evict, None)
     }
 
     /// Remove `keys` from the memtable (rows and posting keys) and forget
     /// their flushed bases. Not persisted.
     fn remove_from_memtable(&mut self, keys: &[RowKey]) {
         for k in keys {
-            self.memtable.remove(k, &self.schema);
+            self.before_mem_write(k);
+            self.memtable.remove_deferred(k);
             self.flushed_bases.remove(k);
+        }
+        if !self.defer_jobs {
+            self.memtable.reclaim_removed(&self.schema, usize::MAX);
         }
     }
 
+    /// Write staged rows into the memtable and return the touched fields.
+    fn commit_staged(&mut self, staged: StagedRows) -> BTreeMap<RowKey, BTreeSet<String>> {
+        let mut touched = BTreeMap::new();
+        for (key, (row, changed)) in staged {
+            self.mem_upsert(key.clone(), row);
+            touched.insert(key, changed);
+        }
+        touched
+    }
+
+    /// Every write of a memtable row goes through here.
+    fn mem_upsert(&mut self, key: RowKey, row: RowState) {
+        self.before_mem_write(&key);
+        self.memtable.upsert(key, row, &self.schema);
+    }
+
+    /// Bookkeeping of the running job before `key` changes in the active
+    /// memtable: a row written over a frozen one is remembered (its flushed
+    /// base moves with the flush), and a checkpoint keeps the version it
+    /// started from.
+    fn before_mem_write(&mut self, key: &RowKey) {
+        if let Some(f) = &mut self.frozen {
+            if !self.memtable.contains_key(key) && f.layer.contains_key(key) {
+                f.rewritten.insert(key.clone());
+            }
+        }
+        if let Some(jobs::Job::Checkpoint(c)) = &mut self.job {
+            c.capture(key, &self.memtable);
+        }
+    }
+
+    /// The eviction job run to completion (after any running job).
     fn evict_keys(
         &mut self,
-        evict: &BTreeSet<RowKey>,
-        also_drop: &dyn Fn(&MutationOp) -> bool,
+        keys: BTreeSet<RowKey>,
+        allowed_groups: Option<BTreeSet<String>>,
     ) -> Result<Vec<AffectedRow>> {
-        if evict.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
-        let mut in_memtable = Vec::new();
-        for k in evict {
-            if let Some(row) = self.memtable.get(k) {
-                let fset = touched.entry(k.clone()).or_default();
-                fset.extend(row.fields.keys().cloned());
-                fset.insert("__deleted".to_string());
-                in_memtable.push(k.clone());
-            }
-        }
-
-        let mut remove_ids = Vec::new();
-        let mut add_segments = Vec::new();
-        let mut new_footers = Vec::new();
-        let mut next_num = self.next_segment_num;
-        // Flushed state and document id of every evicted row (all its
-        // versions live in segments whose key range holds it, read below).
-        let mut evicted: BTreeMap<RowKey, (RowState, Option<u64>)> = BTreeMap::new();
-
-        for seg in self.manifest.segments.clone() {
-            let in_range = |k: &RowKey| match (&seg.min_key, &seg.max_key) {
-                (Some(lo), Some(hi)) => k >= lo && k <= hi,
-                _ => true,
-            };
-            let footer = self.segment_footer(&seg.id)?;
-            if !evict
-                .iter()
-                .any(|k| in_range(k) && footer.key_bloom.as_ref().is_none_or(|b| b.may_contain(k)))
-            {
-                continue;
-            }
-            let mut kept: BTreeMap<RowKey, RowState> = BTreeMap::new();
-            let mut kept_ids: BTreeMap<RowKey, u64> = BTreeMap::new();
-            let mut hit = false;
-            for res in
-                SegmentReader::iter_rows_with_doc_ids(&self.objects, seg.id.clone(), footer.clone())
-            {
-                let (k, v, id) = res?;
-                if evict.contains(&k) {
-                    hit = true;
-                    let fset = touched.entry(k.clone()).or_default();
-                    fset.extend(v.fields.keys().cloned());
-                    fset.insert("__deleted".to_string());
-                    match evicted.get_mut(&k) {
-                        Some((row, rid)) => {
-                            row.merge_from(&v);
-                            *rid = (*rid).max(id);
-                        }
-                        None => {
-                            evicted.insert(k, (v, id));
-                        }
-                    }
-                } else {
-                    if let Some(id) = id {
-                        kept_ids.insert(k.clone(), id);
-                    }
-                    kept.insert(k, v);
-                }
-            }
-            if !hit {
-                continue;
-            }
-            remove_ids.push(seg.id.clone());
-            if !kept.is_empty() {
-                let out_id = format!(
-                    "seg-ev-{:06}-g{}",
-                    next_num,
-                    self.manifest.generation + 1
-                );
-                next_num += 1;
-                let (bytes, meta) = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
-                    .with_schema_version(footer.schema_version)
-                    .build_with_doc_ids(&out_id, seg.level, &kept, &kept_ids, &self.schema);
-                self.objects.put(&out_id, bytes)?;
-                new_footers.push((out_id.clone(), SegmentReader::read_footer(&self.objects, &out_id)?));
-                add_segments.push(meta);
-            }
-        }
-
-        if !remove_ids.is_empty() || !in_memtable.is_empty() {
-            let mut next_manifest = self.manifest.clone();
-            if remove_ids.is_empty() {
-                // `apply_compaction` bumps it otherwise.
-                next_manifest.generation += 1;
-            }
-            let mut publish = None;
-            if !remove_ids.is_empty() {
-                next_manifest.apply_compaction(
-                    next_manifest.generation,
-                    &remove_ids,
-                    add_segments,
-                    None,
-                )?;
-                // Evicted documents leave the index through the delete set;
-                // kept rows were rewritten with their ids.
-                let mut changes = DocChanges::new(&self.schema, &self.manifest.index);
-                for (key, (row, id)) in &evicted {
-                    if let (false, Some(id)) = (row.is_deleted(), *id) {
-                        changes.remove(key, row, id);
-                    }
-                }
-                publish = Some(publish_changes(
-                    &self.objects,
-                    &self.deleted,
-                    &mut next_manifest,
-                    &changes,
-                    &mut next_num,
-                )?);
-            }
-            if !in_memtable.is_empty() {
-                let object = format!("rep-{next_num:06}-g{}", next_manifest.generation);
-                next_num += 1;
-                let mut w = BinWriter::new();
-                w.write_u32(in_memtable.len() as u32);
-                for k in &in_memtable {
-                    k.encode(&mut w);
-                }
-                self.objects.put(&object, w.into_bytes())?;
-                next_manifest.replay.push(ReplayRecord {
-                    seq: next_manifest.head_seq,
-                    kind: ReplayKind::Evict,
-                    object,
-                    count: in_memtable.len() as u64,
-                });
-            }
-            self.wal.save_manifest(&next_manifest)?;
-            self.manifest = next_manifest;
-            self.next_segment_num = next_num;
-            for (id, footer) in new_footers {
-                self.cache_footer(id, footer);
-            }
-            for old_id in &remove_ids {
-                let _ = self.objects.delete(old_id);
-                self.forget_footer(old_id);
-            }
-            if let Some(publish) = publish {
-                self.deleted = publish.deleted;
-                delete_objects(&self.objects, &publish.obsolete);
-            }
-        }
-        self.replay_logged += in_memtable.len();
-        self.remove_from_memtable(&in_memtable);
-        self.maybe_checkpoint()?;
-
-        let drop_pending = |p: &PendingMutation| {
-            op_any(&p.op, &mut |o| evict.contains(&o.row_key())) || also_drop(&p.op)
-        };
-        for ov in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()) {
-            for k in evict {
-                if let Some(r) = ov.get(k) {
-                    let fset = touched.entry(k.clone()).or_default();
-                    fset.extend(r.fields.keys().cloned());
-                    fset.insert("__deleted".to_string());
-                }
-            }
-            ov.drop_pending_where(drop_pending);
-        }
-
-        self.rebase_all_overlays(&mut touched)?;
-        self.affected_rows(touched)
+        self.finish_jobs()?;
+        let done = self.run_job(
+            JobRequest::Evict {
+                keys,
+                allowed_groups,
+            },
+            None,
+        )?;
+        self.run_due_jobs()?;
+        Ok(done.map(|d| d.affected).unwrap_or_default())
     }
 
     /// Drop all confirmed state (segments, memtable, hot WAL) and reset
     /// `head_seq`/`flushed_seq` to 0, keeping the schema version. Pending
     /// optimistic mutations are kept and replayed onto the empty base.
     pub fn reset_confirmed_state(&mut self) -> Result<Vec<AffectedRow>> {
+        // What a running job wrote goes with the rest; a frozen memtable
+        // is dropped with the memtable.
+        self.abandon_job();
+        self.followup = None;
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
         for (k, r) in self.export_confirmed_rows(true)? {
             let fset = touched.entry(k).or_default();
@@ -1640,6 +1454,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             self.manifest.index.files().map(|f| index_object_key(&f.id)).collect();
         self.manifest = next_manifest;
         self.memtable.clear();
+        self.frozen = None;
         self.flushed_bases.clear();
         self.replay_logged = 0;
         self.deleted = DeleteSets::new();
@@ -1787,7 +1602,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<BTreeMap<RowKey, BTreeSet<String>>> {
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
-        let memtable = &self.memtable;
+        let memtable = mem_stack(&self.frozen, &self.memtable);
         let objects = &self.objects;
         let manifest = &self.manifest;
         let footer_cache = &self.footer_cache;
@@ -1802,21 +1617,25 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     fn rebase_named_overlays(&mut self) -> Result<()> {
+        self.rebase_named_overlays_settling(&BTreeSet::new())
+    }
+
+    /// Rebase every named overlay, dropping its pending writes in `done_ids`.
+    fn rebase_named_overlays_settling(&mut self, done_ids: &BTreeSet<String>) -> Result<()> {
         if self.named_overlays.is_empty() {
             return Ok(());
         }
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
-        let memtable = &self.memtable;
+        let memtable = mem_stack(&self.frozen, &self.memtable);
         let objects = &self.objects;
         let manifest = &self.manifest;
         let footer_cache = &self.footer_cache;
         let commands = &self.commands;
-        let empty = BTreeSet::new();
 
         for ov in self.named_overlays.values_mut() {
             if ov.pending_len() > 0 || !ov.layer().is_empty() {
-                ov.rebase(&empty, confirmed_head, schema, commands, |key| {
+                ov.rebase(done_ids, confirmed_head, schema, commands, |key| {
                     get_confirmed_row(memtable, objects, manifest, footer_cache, key)
                 })?;
             }
@@ -1834,14 +1653,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         stage_event(
             &mut staged,
             &mut bases,
-            &self.memtable,
+            mem_stack(&self.frozen, &self.memtable),
             &self.objects,
             &self.manifest,
             &self.footer_cache,
             &self.commands,
             ev,
         )?;
-        let touched = commit_staged_rows(&mut self.memtable, staged, &self.schema);
+        let touched = self.commit_staged(staged);
         self.flushed_bases.commit(&self.schema, bases);
         if ev.seq > self.manifest.head_seq {
             self.manifest.head_seq = ev.seq;
@@ -1890,7 +1709,7 @@ fn publish_changes<O: ObjectStore>(
     objects: &O,
     deleted: &DeleteSets,
     next: &mut Manifest,
-    changes: &DocChanges<'_>,
+    changes: &mut DocChanges<'_>,
     num: &mut u64,
 ) -> Result<IndexPublish> {
     let mut new_id = index_file_ids(num, next.generation);
@@ -1899,14 +1718,7 @@ fn publish_changes<O: ObjectStore>(
     } else {
         changes.build_file(&new_id())?
     };
-    let mut publish = publish_index_file(
-        objects,
-        &next.index.runs,
-        deleted,
-        file,
-        changes.deleted(),
-        &mut new_id,
-    )?;
+    let mut publish = publish_index_file(objects, &next.index.runs, deleted, file, changes.deleted())?;
     next.index.runs = std::mem::take(&mut publish.runs);
     next.index.next_doc_id = changes.next_doc_id.clone();
     next.index.stats = changes.stats.clone();
@@ -2014,7 +1826,7 @@ impl FlushedBases {
 fn stage_event<O: ObjectStore>(
     staged: &mut StagedRows,
     bases: &mut StagedBases,
-    layer: &MemLayer,
+    layer: MemStack<'_>,
     objects: &O,
     manifest: &Manifest,
     footer_cache: &BTreeMap<String, SegmentFooter>,
@@ -2115,21 +1927,6 @@ fn reaches_seq(row: &RowState, seq: u64) -> bool {
         || row.deleted_at.is_some_and(|d| d >= seq)
         || row.fields.values().any(|f| f.seq >= seq)
 }
-
-/// Write staged rows into `layer` (infallible) and return the touched fields.
-fn commit_staged_rows(
-    layer: &mut MemLayer,
-    staged: StagedRows,
-    schema: &SchemaDescriptor,
-) -> BTreeMap<RowKey, BTreeSet<String>> {
-    let mut touched = BTreeMap::new();
-    for (key, (row, changed)) in staged {
-        layer.upsert(key.clone(), row, schema);
-        touched.insert(key, changed);
-    }
-    touched
-}
-
 
 fn decode_replay_keys(bytes: &[u8]) -> Result<Vec<RowKey>> {
     let mut r = BinReader::new(bytes);

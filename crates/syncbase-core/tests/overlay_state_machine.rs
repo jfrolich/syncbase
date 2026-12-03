@@ -8,7 +8,11 @@
 //! - `view()` equals the confirmed state plus the remaining pending mutations
 //!   replayed in order (stale commands skipped), rebuilt from scratch;
 //! - `confirmed_view()` equals a reference engine that only saw server batches;
-//! - every named overlay equals the confirmed state plus its own pending ops;
+//! - every named overlay equals the confirmed state plus its own pending ops
+//!   (a server batch drops the writes it settles from them too: a fork of the
+//!   optimistic view carries copies of the default view's writes);
+//! - promoting a fork appends only writes the default view does not have
+//!   pending, so no write is pending twice;
 //! - failed calls leave the engine completely unchanged;
 //! - the engine's search index satisfies the RFC 0003 invariants
 //!   (`common/index_invariants.rs`) over its flushed rows, including after
@@ -368,8 +372,14 @@ impl Harness {
             }
             Action::Promote(n) => {
                 let name = NAMES[*n];
+                // A fork of the optimistic view carries the default view's
+                // pending writes: those stay where they are, once.
                 let named: Vec<PendingMutation> = match self.engine.overlay_pending_mutations(name) {
-                    Ok(p) => p.to_vec(),
+                    Ok(p) => p
+                        .iter()
+                        .filter(|m| !before.pending.iter().any(|d| d.client_event_id == m.client_event_id))
+                        .cloned()
+                        .collect(),
                     Err(_) => Vec::new(),
                 };
                 match self.engine.promote_overlay(name) {
@@ -378,6 +388,8 @@ impl Harness {
                         let mut expected = ids(&before.pending);
                         expected.extend(ids(&named));
                         prop_assert_eq!(ids(self.engine.pending_mutations()), expected);
+                        let unique: BTreeSet<String> = ids(self.engine.pending_mutations()).into_iter().collect();
+                        prop_assert_eq!(unique.len(), self.engine.pending_mutations().len(), "a pending write twice");
                         prop_assert_eq!(ids(&promoted), ids(&named));
                         prop_assert!(!self.engine.list_overlays().contains(&name.to_string()));
                         // Promoting equals applying the fork's ops to the default overlay.
@@ -474,8 +486,12 @@ impl Harness {
                         pending.into_iter().filter(|p| !done.contains(&p.client_event_id)).collect();
                     prop_assert_eq!(self.engine.pending_mutations(), &expected[..]);
                     prop_assert_eq!(self.engine.head_seq(), seq.max(before.head));
+                    // Drafts keep their own writes; copies of settled default
+                    // writes (a fork of the optimistic view) leave them.
                     for (n, _, p) in &before.named {
-                        prop_assert_eq!(self.engine.overlay_pending_mutations(n).unwrap(), &p[..]);
+                        let kept: Vec<PendingMutation> =
+                            p.iter().filter(|m| !done.contains(&m.client_event_id)).cloned().collect();
+                        prop_assert_eq!(self.engine.overlay_pending_mutations(n).unwrap(), &kept[..]);
                     }
                 }
             }
@@ -557,4 +573,45 @@ fn stale_pending_command_is_skipped_not_fatal() {
     let row = e.get("Todo", "a").unwrap().unwrap();
     assert_eq!(row.scalar_field("votes"), Some(&Value::I64(VOTE_CAP)));
     assert_eq!(row.scalar_field("title"), Some(&Value::String("mine".into())));
+}
+
+/// A draft forked from the optimistic view, promoted: the default view's
+/// pending writes it carried stay pending once (not applied twice), and a
+/// write the server confirmed after the fork leaves the draft (the
+/// confirmed state holds it; keeping the copy would apply it twice).
+#[test]
+fn promoting_a_fork_of_the_optimistic_view_applies_each_write_once() {
+    let mut e = new_engine();
+    let put = |id: &str, votes: i64| MutationOp::Put {
+        model: "Todo".into(),
+        id: id.into(),
+        fields: BTreeMap::from([("title".into(), Value::String(id.into())), ("votes".into(), Value::I64(votes))]),
+        sync_groups: vec!["g:1".into()],
+    };
+    let vote = |id: &str| MutationOp::Command {
+        name: "inc".into(),
+        model: "Todo".into(),
+        id: id.into(),
+        payload: Value::Null,
+        sync_groups: None,
+    };
+    let votes = |e: &Engine| match e.view().get("Todo", "a").unwrap().unwrap().scalar_field("votes") {
+        Some(Value::I64(v)) => *v,
+        other => panic!("votes {other:?}"),
+    };
+    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(1, None, put("a", 0))], rejected: vec![], head_seq: 1 })
+        .unwrap();
+    e.apply_local("v1", vote("a")).unwrap();
+    e.apply_local("v2", vote("a")).unwrap();
+    assert_eq!(votes(&e), 2);
+    e.create_overlay("draft", true).unwrap();
+    // The server commits v1 after the fork.
+    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, Some("v1".into()), vote("a"))], rejected: vec![], head_seq: 2 })
+        .unwrap();
+    assert_eq!(e.overlay_pending_mutations("draft").unwrap().iter().map(|p| p.client_event_id.as_str()).collect::<Vec<_>>(), ["v2"]);
+    e.apply_local_to_overlay("draft", "d1", vote("a")).unwrap();
+    let (promoted, _) = e.promote_overlay("draft").unwrap();
+    assert_eq!(promoted.iter().map(|p| p.client_event_id.as_str()).collect::<Vec<_>>(), ["d1"]);
+    assert_eq!(e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect::<Vec<_>>(), ["v2", "d1"]);
+    assert_eq!(votes(&e), 3, "v1 confirmed, v2 and d1 pending: one vote each");
 }

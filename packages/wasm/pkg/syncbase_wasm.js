@@ -16,6 +16,13 @@ export class WasmEngine {
         wasm.__wbg_wasmengine_free(ptr, 0);
     }
     /**
+     * Drop the running job and what it wrote (a flush keeps its frozen
+     * memtable for the next flush).
+     */
+    abandonJob() {
+        wasm.wasmengine_abandonJob(this.__wbg_ptr);
+    }
+    /**
      * Grouped aggregate over the named fork overlay.
      * @param {string} overlay
      * @param {string} spec_json
@@ -187,6 +194,33 @@ export class WasmEngine {
         }
     }
     /**
+     * Start merging snapshot rows (a rows frame) in slices (`ingestStep`).
+     * @param {Uint8Array | number[]} rows
+     * @param {bigint | null} [head_seq]
+     */
+    beginHydrate(rows, head_seq) {
+        const val2 = BigInt.asIntN(64, (isLikeNone(head_seq) ? BigInt(0) : head_seq));
+        const ptr0 = passArray8ToWasm0(rows, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_beginHydrate(this.__wbg_ptr, ptr0, len0, !isLikeNone(head_seq), val2);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Start applying a server batch in slices (`ingestStep`); an engine
+     * host does this for a large batch so queries run between slices.
+     * @param {string} batch_json
+     */
+    beginServerBatch(batch_json) {
+        const ptr0 = passStringToWasm0(batch_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_beginServerBatch(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Fold the replay log into one checkpoint of the whole memtable
      * (`SyncbaseEngine::checkpoint_memtable`).
      */
@@ -351,6 +385,20 @@ export class WasmEngine {
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmengine_discardOverlay(this.__wbg_ptr, ptr0, len0);
         return ret !== 0;
+    }
+    /**
+     * Kind of the job the engine wants next when none runs (`flush` of a
+     * frozen memtable, `indexMerge`, `checkpoint`), if any.
+     * @returns {string | undefined}
+     */
+    dueJob() {
+        const ret = wasm.wasmengine_dueJob(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
     }
     /**
      * Durably evict exact rows (`keysJson`: JSON `RowKey[]`); returns affected rows JSON.
@@ -689,6 +737,24 @@ export class WasmEngine {
         }
     }
     /**
+     * Apply slices of at most `maxSlice` events or rows of the ingest
+     * begun last until about `budgetMs` passed (at least one slice).
+     * Returns how many rows the slices changed once it is done (a row two
+     * slices change counts twice), else `undefined`: the rows themselves
+     * reach live tabs as updates. On an error the ingest ends (the slices
+     * before it stay applied).
+     * @param {number} budget_ms
+     * @param {number} max_slice
+     * @returns {number | undefined}
+     */
+    ingestStep(budget_ms, max_slice) {
+        const ret = wasm.wasmengine_ingestStep(this.__wbg_ptr, budget_ms, max_slice);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] === Number.MAX_SAFE_INTEGER ? undefined : ret[0];
+    }
+    /**
      * @param {string} model
      * @param {string} index_name
      * @param {string} key_value
@@ -711,6 +777,19 @@ export class WasmEngine {
         }
         const ret = wasm.wasmengine_isPartialLoaded(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
         return ret !== 0;
+    }
+    /**
+     * Kind of the running job, if any.
+     * @returns {string | undefined}
+     */
+    jobKind() {
+        const ret = wasm.wasmengine_jobKind(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
     }
     /**
      * @returns {string}
@@ -745,6 +824,15 @@ export class WasmEngine {
      */
     liveDisconnect(tab) {
         wasm.wasmengine_liveDisconnect(this.__wbg_ptr, tab);
+    }
+    /**
+     * Whether `tab` has an update to take (`liveTakeUpdate`).
+     * @param {number} tab
+     * @returns {boolean}
+     */
+    liveHasUpdate(tab) {
+        const ret = wasm.wasmengine_liveHasUpdate(this.__wbg_ptr, tab);
+        return ret !== 0;
     }
     /**
      * Rows `tab` is tracked as holding: JSON `[view | null, RowKey][]`.
@@ -931,12 +1019,15 @@ export class WasmEngine {
     }
     /**
      * The update frame of `tab` (re-runs its marked subscriptions), or
-     * `undefined` when nothing changed for it.
+     * `undefined` when nothing changed for it. With `budgetMs`, it stops
+     * re-running subscriptions after about that long (at least one runs)
+     * and `liveHasUpdate(tab)` says another part follows.
      * @param {number} tab
+     * @param {number | null} [budget_ms]
      * @returns {Uint8Array | undefined}
      */
-    liveTakeUpdate(tab) {
-        const ret = wasm.wasmengine_liveTakeUpdate(this.__wbg_ptr, tab);
+    liveTakeUpdate(tab, budget_ms) {
+        const ret = wasm.wasmengine_liveTakeUpdate(this.__wbg_ptr, tab, !isLikeNone(budget_ms), isLikeNone(budget_ms) ? 0 : budget_ms);
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }
@@ -1000,6 +1091,14 @@ export class WasmEngine {
         return ret >>> 0;
     }
     /**
+     * Rows in the active memtable (back-pressure of a host).
+     * @returns {number}
+     */
+    memtableRows() {
+        const ret = wasm.wasmengine_memtableRows(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @param {string} schema_json
      */
     constructor(schema_json) {
@@ -1012,6 +1111,28 @@ export class WasmEngine {
         this.__wbg_ptr = ret[0];
         WasmEngineFinalization.register(this, this.__wbg_ptr, this);
         return this;
+    }
+    /**
+     * `clientEventId`s of the default view's pending writes (JSON array).
+     * @returns {string}
+     */
+    pendingClientEventIds() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_pendingClientEventIds(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * Pending optimistic mutations of the default overlay as JSON.
@@ -1141,6 +1262,27 @@ export class WasmEngine {
         var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         return v3;
+    }
+    /**
+     * Release about `max` items of memory finished jobs left; true when
+     * nothing is left.
+     * @param {number} max
+     * @returns {boolean}
+     */
+    reclaimStep(max) {
+        const ret = wasm.wasmengine_reclaimStep(this.__wbg_ptr, max);
+        return ret !== 0;
+    }
+    /**
+     * Register a command (`JsCommand`): writes and server events naming it
+     * expand through `apply`, and pending ones re-expand on every rebase.
+     * @param {string} name
+     * @param {Function} apply
+     */
+    registerCommand(name, apply) {
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.wasmengine_registerCommand(this.__wbg_ptr, ptr0, len0, apply);
     }
     /**
      * Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
@@ -1479,6 +1621,14 @@ export class WasmEngine {
         wasm.wasmengine_setBlockCacheBytes(this.__wbg_ptr, bytes);
     }
     /**
+     * Leave due jobs to the host (`true`) instead of running them inside
+     * the write that made them due.
+     * @param {boolean} defer
+     */
+    setDeferJobs(defer) {
+        wasm.wasmengine_setDeferJobs(this.__wbg_ptr, defer);
+    }
+    /**
      * Keep in-memory rows without postings (`true`) or with them
      * (`false`, the default); queries fail without them
      * (`SyncbaseEngine::set_rows_only`).
@@ -1494,6 +1644,84 @@ export class WasmEngine {
         const ret = wasm.wasmengine_setSchemaVersion(this.__wbg_ptr, version);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Start a resumable job (RFC 0004 section 10.3): `kind` is `flush`,
+     * `checkpoint`, `compact` (`arg`: tombstone watermark), `indexMerge`
+     * (`arg`: 1 to merge every run), `evict` (`keysJson`: `RowKey[]`) or
+     * `due` (whatever `dueJob` names). Returns false when there is nothing
+     * to do; throws when a job runs already.
+     * @param {string} kind
+     * @param {number | null} [arg]
+     * @param {string | null} [keys_json]
+     * @returns {boolean}
+     */
+    startJob(kind, arg, keys_json) {
+        const val3 = +(isLikeNone(arg) ? 0 : arg);
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = isLikeNone(keys_json) ? 0 : passStringToWasm0(keys_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_startJob(this.__wbg_ptr, ptr0, len0, !isLikeNone(arg), val3, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
+     * One step of the running job, of about `budgetMs` milliseconds
+     * (`performance.now`). Returns JSON `{ state: "idle" | "running" |
+     * "done", kind?, segment?, affected? }`; an eviction's publishing step
+     * re-runs affected live subscriptions like `evictRows`.
+     * @param {number} budget_ms
+     * @returns {string}
+     */
+    stepJob(budget_ms) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_stepJob(this.__wbg_ptr, budget_ms);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * JSON of the rows the last finished job changed (an eviction's), once.
+     * @returns {string}
+     */
+    takeJobAffected() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_takeJobAffected(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
         }
     }
 }
@@ -2912,9 +3140,55 @@ export function tokenizeFullText(text) {
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
+        __wbg___wbindgen_debug_string_f249a2a76caa9a55: function(arg0, arg1) {
+            const ret = debugString(arg1);
+            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
+        },
+        __wbg___wbindgen_is_function_741ff2bb612836f5: function(arg0) {
+            const ret = typeof(arg0) === 'function';
+            return ret;
+        },
+        __wbg___wbindgen_is_object_8b968c3ab8e96595: function(arg0) {
+            const val = arg0;
+            const ret = typeof(val) === 'object' && val !== null;
+            return ret;
+        },
+        __wbg___wbindgen_is_undefined_be5b34249ff1fc15: function(arg0) {
+            const ret = arg0 === undefined;
+            return ret;
+        },
+        __wbg___wbindgen_number_get_934b640d0889af78: function(arg0, arg1) {
+            const obj = arg1;
+            const ret = typeof(obj) === 'number' ? obj : undefined;
+            getDataViewMemory0().setFloat64((arg0 >>> 0) + 8 * 1, isLikeNone(ret) ? 0 : ret, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, !isLikeNone(ret), true);
+        },
+        __wbg___wbindgen_string_get_7ce8eee7fd327545: function(arg0, arg1) {
+            const obj = arg1;
+            const ret = typeof(obj) === 'string' ? obj : undefined;
+            var ptr1 = isLikeNone(ret) ? 0 : passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            var len1 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
+        },
         __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
+        __wbg_apply_bfe2b07b146427e2: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = arg0.apply(arg1, arg2);
+            return ret;
+        }, arguments); },
+        __wbg_call_40b008ba32f73991: function() { return handleError(function (arg0, arg1) {
+            const ret = arg0.call(arg1);
+            return ret;
+        }, arguments); },
+        __wbg_get_2080c49015e35254: function() { return handleError(function (arg0, arg1) {
+            const ret = Reflect.get(arg0, arg1);
+            return ret;
+        }, arguments); },
         __wbg_get_d7176cfb76d71114: function(arg0, arg1) {
             const ret = arg0[arg1 >>> 0];
             return ret;
@@ -2945,12 +3219,36 @@ function __wbg_get_imports() {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
             return ret;
         },
+        __wbg_now_463ac581d2fc7ea3: function() {
+            const ret = Date.now();
+            return ret;
+        },
+        __wbg_of_41bbc931cc6fa107: function(arg0, arg1, arg2, arg3) {
+            const ret = Array.of(arg0, arg1, arg2, arg3);
+            return ret;
+        },
         __wbg_prototypesetcall_13162965d1fe7aa3: function(arg0, arg1, arg2) {
             Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
         },
         __wbg_push_c9f4893fc209f768: function(arg0, arg1) {
             const ret = arg0.push(arg1);
             return ret;
+        },
+        __wbg_static_accessor_GLOBAL_THIS_003ee833af9699fc: function() {
+            const ret = typeof globalThis === 'undefined' ? undefined : globalThis;
+            return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
+        },
+        __wbg_static_accessor_GLOBAL_e4293fb22cbe77da: function() {
+            const ret = typeof global === 'undefined' ? undefined : global;
+            return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
+        },
+        __wbg_static_accessor_SELF_53bb20457401453d: function() {
+            const ret = typeof self === 'undefined' ? undefined : self;
+            return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
+        },
+        __wbg_static_accessor_WINDOW_b5e0810bfecb7feb: function() {
+            const ret = typeof window === 'undefined' ? undefined : window;
+            return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
@@ -3000,6 +3298,64 @@ function _assertClass(instance, klass) {
     }
 }
 
+function debugString(val) {
+    switch (typeof val) {
+        // primitive types
+        case 'number':
+        case 'boolean':
+        case 'undefined':
+        return `${val}`;
+        case 'string':
+        return JSON.stringify(val);
+        case 'bigint':
+        return `${val}n`;
+        case 'symbol':
+        return val.description !== undefined
+            ? `Symbol(${val.description})`
+            : 'Symbol';
+        case 'function':
+        return typeof val.name === 'string' && val.name !== ''
+            ? `Function(${val.name})`
+            : 'Function';
+        case 'object': {
+            if (val === null) {
+                return 'null';
+            }
+            // objects
+            if (Array.isArray(val)) {
+                return '[' + Array.from(val, debugString).join(', ') + ']';
+            }
+            // errors
+            if (val instanceof Error) {
+                return `${val.name}: ${val.message}\n${val.stack}`;
+            }
+
+            const toStringOutput = toString.call(val);
+            // Test for built-in
+            const className = /\[object ([^\]]+)\]/.exec(toStringOutput)?.[1];
+
+            // Failed to match the standard '[object ClassName]'
+            if (className === undefined) {
+                return toStringOutput;
+            }
+            if (className === 'Object') {
+                // we're a user defined class or Object
+                // JSON.stringify avoids problems with cycles, and is generally much
+                // easier than looping through ownProperties of `val`.
+                try {
+                    return 'Object(' + JSON.stringify(val) + ')';
+                } catch (_) {
+                    return 'Object';
+                }
+            }
+            // TODO we could test for more things here, like `Set`s and `Map`s.
+            return className;
+        }
+        // Per MDN: 'This list of values is exhaustive.'
+        // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/typeof#description
+    }
+}
+
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
@@ -3032,6 +3388,15 @@ function getUint8ArrayMemory0() {
         cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
+}
+
+function handleError(f, args) {
+    try {
+        return f.apply(this, args);
+    } catch (e) {
+        const idx = addToExternrefTable0(e);
+        wasm.__wbindgen_exn_store(idx);
+    }
 }
 
 function isLikeNone(x) {

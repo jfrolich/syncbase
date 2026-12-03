@@ -1,6 +1,9 @@
 import { encodeRows } from "./row-codec.ts";
 import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
-import type { RustWasmEngineInstance, RustWasmModule } from "./wasm-engine.ts";
+import type { CommandDefinition } from "./command.ts";
+import type { PendingMutation } from "./types.ts";
+import { decodeWire, encodeWire } from "./wire.ts";
+import { commandApply, opToRustJson, rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./wasm-engine.ts";
 
 interface SyncAccessHandleLike {
   getSize(): number;
@@ -45,7 +48,14 @@ type OpfsWorkerHostState =
       dbName: string;
       engine: RustWasmEngineInstance;
       dirs: OpfsDirs | null;
+      /** The mirror tabs' pending queue (`savePending`), as they sent it. */
       pendingBytes: Uint8Array | null;
+      /**
+       * Live writes of the default view the host applied and the server has not settled, by
+       * `clientEventId` (RFC 0004 section 6.5): saved in `pending.sbw1` next to the mirror's
+       * entries (marked `host`) before an update acknowledges them.
+       */
+      livePending: Map<string, PendingMutation>;
       dirtySinceFlush: number;
       /** Latest loaded partial-slice markers reported by a tab (JSON array). */
       slicesJson: string;
@@ -77,6 +87,61 @@ export interface OpfsWorkerHostOptions {
   compactAtSegments?: number;
   /** Optional custom OPFS root directory provider (for deterministic unit tests). */
   getOpfsRoot?: () => Promise<OpfsDirectoryHandleLike | null>;
+  /**
+   * Time budget of one step of a background job (flush, compaction, index merge,
+   * checkpoint, eviction; RFC 0004 section 10.3) or of a server batch or hydration slice, in
+   * ms (default: 3). The engine checks it between units of work, so a step runs up to about
+   * one unit over it (steps of about 4 ms): a query waits for at most one step and one live
+   * update part, under 8 ms.
+   */
+  stepBudgetMs?: number;
+  /**
+   * Run one step of a job (`priority` 2; 1 under back-pressure) or of a large server batch or
+   * hydration (1). `SharedSyncbaseHost` queues it behind live queries (priority 0); the
+   * default runs it after a macrotask yield, so messages that arrived meanwhile are handled
+   * first.
+   */
+  scheduleStep?: (step: () => void, priority: 1 | 2) => Promise<void>;
+  /**
+   * Back-pressure (RFC 0004 section 10.3): while a flush runs and the active memtable holds
+   * more rows than this, flush steps queue with server batches and hydration slices
+   * (priority 1); past twice this, ingest waits for the flush to finish (default: 50,000).
+   */
+  maxMemtableRows?: number;
+  /** A server batch or rows frame up to this many bytes is applied in one call; larger ones in slices (default: 64 KB). */
+  ingestDirectBytes?: number;
+  /** Events or rows per ingest slice; a slice is one engine write (default: 64). */
+  ingestSlice?: number;
+  /**
+   * The app's commands (`defineCommand`), run by the engine (RFC 0004 section 8.5): a `command`
+   * op of a live write expands against the engine's row, and again on every rebase. Registered
+   * on every engine this host opens, before its pending writes are restored.
+   */
+  commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
+}
+
+/** Outcome of a job step (`stepJob`). */
+interface JobStepResult {
+  state: "idle" | "running" | "done";
+  kind?: string;
+  segment?: { id: string } | null;
+  /** Rows the job changed (an eviction); their JSON comes from `takeJobAffected`. */
+  affectedCount?: number;
+}
+
+/** Resolve after one macrotask, so pending messages and timers run first. */
+export function yieldMacrotask(): Promise<void> {
+  if (typeof MessageChannel === "function") {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {
+        ch.port1.close();
+        resolve();
+      };
+      ch.port2.postMessage(null);
+    });
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 /**
@@ -97,6 +162,14 @@ export class OpfsWorkerHost {
   private readonly _autoFlushThreshold: number;
   private readonly _idleFlushMs: number;
   private readonly _compactAtSegments: number;
+  private readonly _stepBudgetMs: number;
+  private readonly _scheduleStep: (step: () => void, priority: 1 | 2) => Promise<void>;
+  /** Server batches and hydrations in order: a slice never runs ahead of an earlier ingest. */
+  private _ingest: Promise<unknown> = Promise.resolve();
+  private _ingesting = 0;
+  private readonly _maxMemtableRows: number;
+  private readonly _ingestDirectBytes: number;
+  private readonly _ingestSlice: number;
   private _idleTimer: ReturnType<typeof setTimeout> | null = null;
   /** Serializes flushes and compactions, so two never write the manifest at once. */
   private _io: Promise<unknown> = Promise.resolve();
@@ -116,11 +189,25 @@ export class OpfsWorkerHost {
     hasSnapshot: boolean;
   }> | null = null;
 
+  private readonly _commands: ReadonlyArray<CommandDefinition<any>>;
+
   constructor(wasm: RustWasmModule, options: OpfsWorkerHostOptions = {}) {
     this._wasm = wasm;
+    const defs = options.commands;
+    this._commands = Array.isArray(defs) ? defs : Object.values(defs ?? {});
     this._autoFlushThreshold = options.autoFlushThreshold ?? 40;
     this._idleFlushMs = options.idleFlushMs ?? 300;
     this._compactAtSegments = options.compactAtSegments ?? 8;
+    this._stepBudgetMs = options.stepBudgetMs ?? 3;
+    this._maxMemtableRows = options.maxMemtableRows ?? 50_000;
+    this._ingestDirectBytes = options.ingestDirectBytes ?? 64 * 1024;
+    this._ingestSlice = options.ingestSlice ?? 64;
+    this._scheduleStep =
+      options.scheduleStep ??
+      (async (step) => {
+        await yieldMacrotask();
+        step();
+      });
     this._getOpfsRoot =
       options.getOpfsRoot ??
       (async () => {
@@ -158,29 +245,24 @@ export class OpfsWorkerHost {
         }
         case "applyServerBatch": {
           const ready = this.requireReady();
-          const affected = JSON.parse(ready.engine.applyServerBatch(req.batchJson));
-          ready.dirtySinceFlush++;
-          if (ready.dirtySinceFlush >= this._autoFlushThreshold) {
-            await this.flushL0Internal(ready);
-          } else {
-            this.scheduleIdleFlush(ready);
-          }
+          const affected = await this.ingest(
+            ready,
+            req.batchJson.length,
+            () => ready.engine.applyServerBatch(req.batchJson),
+            () => ready.engine.beginServerBatch(req.batchJson),
+          );
+          this.afterSettle(ready);
           return { id: req.id, ok: true, result: affected };
         }
         case "hydrateRows": {
           const ready = this.requireReady();
-          const affected = JSON.parse(
-            ready.engine.hydrateRows(
-              req.rows,
-              req.headSeq !== undefined ? BigInt(req.headSeq) : undefined,
-            ),
+          const head = req.headSeq !== undefined ? BigInt(req.headSeq) : undefined;
+          const affected = await this.ingest(
+            ready,
+            req.rows.byteLength,
+            () => ready.engine.hydrateRows(req.rows, head),
+            () => ready.engine.beginHydrate(req.rows, head),
           );
-          ready.dirtySinceFlush++;
-          if (ready.dirtySinceFlush >= this._autoFlushThreshold) {
-            await this.flushL0Internal(ready);
-          } else {
-            this.scheduleIdleFlush(ready);
-          }
           return { id: req.id, ok: true, result: affected };
         }
         case "importSegment": {
@@ -199,15 +281,31 @@ export class OpfsWorkerHost {
         }
         case "compactAll": {
           const ready = this.requireReady();
-          const metaJson = ready.engine.compactAll(BigInt(req.tombstoneWatermark));
-          if (!metaJson) return { id: req.id, ok: true, result: null };
-          const meta = JSON.parse(metaJson) as { id: string };
-          const bytes = ready.engine.exportSegment(meta.id);
-          await this.serialized(async () => {
-            await this.writeSegment(ready, meta.id, bytes);
+          const meta = await this.serialized(async () => {
+            const done = await this.runJob(ready, "compact", Number(req.tombstoneWatermark));
+            await this.runDueJobs(ready);
+            if (!done?.segment) return null;
+            await this.writeMissingSegments(ready);
             await this.persistManifest(ready);
+            await this.removeReplacedSegments(ready);
+            return done.segment;
           });
           return { id: req.id, ok: true, result: meta };
+        }
+        case "checkpoint":
+        case "indexMerge": {
+          const ready = this.requireReady();
+          const done = await this.serialized(async () => {
+            const res = await this.runJob(ready, req.type, req.type === "indexMerge" ? 1 : undefined);
+            await this.runDueJobs(ready);
+            return res !== null;
+          });
+          return { id: req.id, ok: true, result: done };
+        }
+        case "evictRows": {
+          const ready = this.requireReady();
+          const affected = await this.evictRows(req.keys);
+          return { id: req.id, ok: true, result: affected };
         }
         case "get": {
           const { engine: eng } = this.requireReady();
@@ -256,9 +354,7 @@ export class OpfsWorkerHost {
         case "savePending": {
           const ready = this.requireReady();
           ready.pendingBytes = req.bytes;
-          if (ready.dirs) {
-            await this.writeOpfsFile(ready.dirs.dbDir, "pending.sbw1", req.bytes);
-          }
+          await this.savePendingFile(ready);
           return { id: req.id, ok: true, result: null };
         }
         case "clearOpfs": {
@@ -266,7 +362,10 @@ export class OpfsWorkerHost {
           // Synchronous part first: requests that arrive while the files are being removed see a clean engine.
           this._resetEpoch++;
           const resetEpoch = this._resetEpoch;
-          if (!req.keepPending) ready.pendingBytes = null;
+          if (!req.keepPending) {
+            ready.pendingBytes = null;
+            ready.livePending.clear();
+          }
           ready.slicesJson = "[]";
           ready.engine.resetConfirmedState?.();
           await this.serialized(async () => {
@@ -311,7 +410,7 @@ export class OpfsWorkerHost {
     }
 
     const promise = (async () => {
-      let engine = new this._wasm.WasmEngine(schemaJson);
+      let engine = this.newEngine(schemaJson);
       const dirs = await this.openOpfs(dbName);
       let pendingBytes: Uint8Array | null = null;
       let slicesJson = "[]";
@@ -321,7 +420,7 @@ export class OpfsWorkerHost {
         if (restored === null) {
           // Another layout, or a segment is missing: a partial replica with a cursor would never
           // be repaired by catch-up, so start empty and let the client bootstrap again.
-          engine = new this._wasm.WasmEngine(schemaJson);
+          engine = this.newEngine(schemaJson);
           segmentsOnDisk.clear();
           await this.wipeConfirmedFiles(dirs);
         } else {
@@ -329,12 +428,31 @@ export class OpfsWorkerHost {
         }
         pendingBytes = await this.readOpfsFile(dirs.dbDir, "pending.sbw1");
       }
+      // The host's own writes go back into its engine (commands are registered); the
+      // mirror's stay in the file for the tabs that restore them.
+      const livePending = new Map<string, PendingMutation>();
+      if (pendingBytes && pendingBytes.length > 0) {
+        const all = decodeWire<Array<PendingMutation & { host?: boolean }>>(pendingBytes);
+        const mirror = all.filter((p) => !p.host);
+        for (const p of all.filter((p) => p.host).sort((a, b) => a.localSeq - b.localSeq)) {
+          try {
+            engine.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
+            livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: p.op });
+          } catch {
+            // Refused now (an unknown command): dropped, as a reject would.
+          }
+        }
+        pendingBytes = mirror.length === all.length ? pendingBytes : mirror.length > 0 ? encodeWire(mirror) : null;
+      }
+      // Due jobs (index merges, checkpoints) are stepped by this host, never run inside a write.
+      engine.setDeferJobs(true);
       this._state = {
         status: "ready",
         dbName,
         engine,
         dirs,
         pendingBytes,
+        livePending,
         dirtySinceFlush: 0,
         slicesJson,
         persistedSlicesJson: slicesJson,
@@ -346,7 +464,7 @@ export class OpfsWorkerHost {
         headSeq,
         opfs: dirs !== null,
         alreadyWarm: false,
-        hasSnapshot: headSeq > 0 || Boolean(pendingBytes && pendingBytes.length > 0),
+        hasSnapshot: headSeq > 0 || Boolean(pendingBytes && pendingBytes.length > 0) || livePending.size > 0,
       };
     })();
 
@@ -365,19 +483,253 @@ export class OpfsWorkerHost {
         this._idleTimer = null;
       }
       ready.dirtySinceFlush = 0;
-      // `flushL0` empties the memtable, so from here every row the current markers cover is in a segment.
-      const metaJson = ready.engine.flushL0();
-      // Captured in the same tick as `flushL0`: batches applied while the writes below are
-      // in flight sit in the memtable, and must not be covered by the persisted cursor.
+      // The flush job freezes the memtable as it starts (same tick): every row the current
+      // markers cover is in the frozen memtable, and batches applied while the job steps and
+      // the writes below are in flight go to the new memtable, not covered by this cursor.
       const headSeq = Number(ready.engine.headSeq());
-      const changed = ready.persistedSlicesJson !== ready.slicesJson || ready.persistedHeadSeq !== headSeq;
-      ready.persistedSlicesJson = ready.slicesJson;
+      const slicesJson = ready.slicesJson;
+      const done = await this.runJob(ready, "flush");
+      const changed = ready.persistedSlicesJson !== slicesJson || ready.persistedHeadSeq !== headSeq;
+      ready.persistedSlicesJson = slicesJson;
+      // Objects are written as the job produced them (new segment files first), the manifest
+      // last: a crash at any await leaves the previous manifest naming complete files.
       const wrote = await this.writeMissingSegments(ready);
       ready.persistedHeadSeq = headSeq;
+      // The pending file first: a manifest whose state settled a write never sits next to a
+      // file that still lists it (a reopen would send it again).
+      if (this.settleLiveWrites(ready)) await this.savePendingFile(ready);
       if (wrote || changed) await this.persistManifest(ready);
+      await this.runDueJobs(ready);
       await this.compactIfNeeded(ready);
-      return metaJson ? (JSON.parse(metaJson) as { id: string }) : null;
+      return done?.segment ?? null;
     });
+  }
+
+  /**
+   * Run one engine job to completion in steps of `stepBudgetMs`, each scheduled with
+   * `scheduleStep` (behind live queries), so the engine answers queries and takes writes
+   * between steps. One job at a time: callers hold the `serialized` chain.
+   */
+  private async runJob(ready: ReadyHost, kind: string, arg?: number, keysJson?: string): Promise<JobStepResult | null> {
+    const engine = ready.engine;
+    // One job at a time: a job started outside this host's chain (a tool, a test) finishes first.
+    while (engine.jobKind()) {
+      await this._scheduleStep(() => void engine.stepJob(this._stepBudgetMs), 2);
+    }
+    if (!engine.startJob(kind, arg ?? null, keysJson ?? null)) return null;
+    for (;;) {
+      let res: JobStepResult = { state: "idle" };
+      await this._scheduleStep(() => {
+        res = JSON.parse(engine.stepJob(this._stepBudgetMs)) as JobStepResult;
+      }, engine.jobKind() === "flush" && engine.memtableRows() > this._maxMemtableRows ? 1 : 2);
+      if (res.state !== "running") {
+        await this.reclaim(ready);
+        return res.state === "done" ? res : null;
+      }
+    }
+  }
+
+  /** Jobs the engine finds due (index merges after flushes, checkpoints of a long replay log). */
+  private async runDueJobs(ready: ReadyHost): Promise<void> {
+    for (let kind = ready.engine.dueJob(); kind; kind = ready.engine.dueJob()) {
+      await this.runJob(ready, "due");
+    }
+  }
+
+  /** Release memory finished jobs left, in steps. */
+  private async reclaim(ready: ReadyHost): Promise<void> {
+    let done = false;
+    while (!done) {
+      await this._scheduleStep(() => {
+        done = ready.engine.reclaimStep(5_000);
+      }, 2);
+    }
+  }
+
+  /**
+   * Apply a server batch or snapshot rows. A small one with no ingest in flight is one engine
+   * call; a large one is applied in slices of `ingestSlice` events or rows, about
+   * `stepBudgetMs` per step through `scheduleStep` (priority 1), in order behind earlier
+   * ingests. Each slice is a prefix of the server's history (RFC 0004 section 10.3), so
+   * reads between slices see a state the server had. Resolves with the affected rows (one
+   * call) or their number (slices; nobody reads the rows of a host request: live tabs get
+   * live updates, a mirror has its own).
+   */
+  private async ingest(ready: ReadyHost, bytes: number, direct: () => string, begin: () => void): Promise<unknown> {
+    const engine = ready.engine;
+    if (this._ingesting === 0 && bytes <= this._ingestDirectBytes) {
+      const affected = JSON.parse(direct());
+      this.afterWrite(ready);
+      return affected;
+    }
+    this._ingesting++;
+    const run = this._ingest.then(async () => {
+      try {
+        // Decoding the request (a copy of a large rows frame) is a step of its own.
+        await this._scheduleStep(begin, 1);
+        let out: number | undefined;
+        while (out === undefined) {
+          // Memory bound: past twice the threshold, wait for the running flush to publish.
+          while (engine.jobKind() === "flush" && engine.memtableRows() > 2 * this._maxMemtableRows) {
+            await this.jobsIdle();
+          }
+          await this._scheduleStep(() => {
+            out = engine.ingestStep(this._stepBudgetMs, this._ingestSlice);
+          }, 1);
+          this.afterWrite(ready);
+        }
+        return out;
+      } finally {
+        this._ingesting--;
+      }
+    });
+    this._ingest = run.catch(() => {});
+    return run;
+  }
+
+  /** After a server batch or hydration slice: flush when enough piled up, else later when idle. */
+  private afterWrite(ready: ReadyHost): void {
+    ready.dirtySinceFlush++;
+    if (ready.dirtySinceFlush >= this._autoFlushThreshold) {
+      // Not awaited: the flush steps through the host's queue, behind this request.
+      void this.flushL0Internal(ready).catch(() => {});
+    } else {
+      this.scheduleIdleFlush(ready);
+      if (ready.engine.dueJob() === "checkpoint") void this.serialized(() => this.runDueJobs(ready)).catch(() => {});
+    }
+  }
+
+  /** Evict rows as a stepped job (RFC 0004 section 10.3); returns how many rows it changed. */
+  async evictRows(keys: Array<{ model: string; id: string }>): Promise<number> {
+    const ready = this.requireReady();
+    return this.serialized(async () => {
+      const done = await this.runJob(ready, "evict", undefined, JSON.stringify(keys));
+      await this.runDueJobs(ready);
+      if (done) {
+        await this.writeMissingSegments(ready);
+        await this.persistManifest(ready);
+        await this.removeReplacedSegments(ready);
+      }
+      return done?.affectedCount ?? 0;
+    });
+  }
+
+  /** Whether acknowledged writes survive a restart of this host (it has OPFS). */
+  get durable(): boolean {
+    return this._state.status === "ready" && this._state.dirs !== null;
+  }
+
+  /**
+   * A live write of the default view the engine applied: saved to `pending.sbw1`. Resolves once
+   * the file holds it (at once without OPFS); `liveDurable` covers every write tracked so far.
+   */
+  trackLiveWrite(p: PendingMutation): Promise<void> {
+    const ready = this.requireReady();
+    ready.livePending.set(p.clientEventId, p);
+    return this.savePendingFile(ready);
+  }
+
+  /**
+   * Track writes an overlay promote moved into the default view's queue (`pending`: as
+   * `promoteOverlay` reports them); resolves once `pending.sbw1` holds them.
+   */
+  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }>): Promise<void> {
+    const ready = this.requireReady();
+    let added = false;
+    for (const p of pending) {
+      if (ready.livePending.has(p.clientEventId)) continue;
+      ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: rustJsonToOp(p.op) });
+      added = true;
+    }
+    return added || this.settleLiveWrites(ready) ? this.savePendingFile(ready) : this._pendingWrite;
+  }
+
+  /**
+   * Resolves once every live write tracked so far is in `pending.sbw1`, and the file no longer
+   * lists writes the engine settled since (a confirm, a reject, an eviction that dropped them),
+   * so a restart never brings one back. Called before every live update.
+   */
+  liveDurable(): Promise<void> {
+    if (this._state.status === "ready" && this.settleLiveWrites(this._state)) void this.savePendingFile(this._state);
+    return this._pendingWrite;
+  }
+
+  /** Live writes still pending in the engine (what the host sends upstream), in order. */
+  liveWrites(): PendingMutation[] {
+    if (this._state.status !== "ready") return [];
+    this.settleLiveWrites(this._state);
+    return [...this._state.livePending.values()].sort((a, b) => a.localSeq - b.localSeq);
+  }
+
+  /** Forget live writes the engine no longer has pending (confirmed, rejected, dropped); whether any went. */
+  private settleLiveWrites(ready: ReadyHost): boolean {
+    if (ready.livePending.size === 0) return false;
+    const pending = new Set(JSON.parse(ready.engine.pendingClientEventIds?.() ?? "[]") as string[]);
+    let gone = false;
+    for (const cid of ready.livePending.keys()) {
+      if (!pending.has(cid)) {
+        ready.livePending.delete(cid);
+        gone = true;
+      }
+    }
+    return gone;
+  }
+
+  /** After server batches: rewrite the file when they settled live writes. */
+  private afterSettle(ready: ReadyHost): void {
+    if (this.settleLiveWrites(ready)) void this.savePendingFile(ready);
+  }
+
+  private _pendingWrite: Promise<void> = Promise.resolve();
+  private _pendingQueued = false;
+
+  /**
+   * Write `pending.sbw1`: the mirror's entries and the host's live writes (marked `host`).
+   * Writes run one at a time; requests made while one is queued share it (it reads the
+   * state when it starts), so every change made before a call is in the file it resolves on.
+   */
+  private savePendingFile(ready: ReadyHost): Promise<void> {
+    if (this._pendingQueued) return this._pendingWrite;
+    this._pendingQueued = true;
+    this._pendingWrite = this._pendingWrite.then(async () => {
+      this._pendingQueued = false;
+      if (!ready.dirs) return;
+      const live = [...ready.livePending.values()].map((p) => ({ ...p, host: true }));
+      const bytes =
+        live.length === 0
+          ? (ready.pendingBytes ?? encodeWire([]))
+          : encodeWire([...(ready.pendingBytes && ready.pendingBytes.length > 0 ? decodeWire<unknown[]>(ready.pendingBytes) : []), ...live]);
+      try {
+        await this.writeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
+      } catch {}
+    });
+    return this._pendingWrite;
+  }
+
+  /** An engine with the app's commands registered. */
+  private newEngine(schemaJson: string): RustWasmEngineInstance {
+    const engine = new this._wasm.WasmEngine(schemaJson);
+    for (const def of this._commands) {
+      if (!engine.registerCommand) throw new Error("syncbase-wasm bundle cannot run commands (rebuild it)");
+      engine.registerCommand(def.name, commandApply(def));
+    }
+    return engine;
+  }
+
+  /** Resolves once every job queued so far finished. */
+  jobsIdle(): Promise<void> {
+    return this._io.then(() => {});
+  }
+
+  /** Resolves once every job, server batch or hydration and `pending.sbw1` write queued so far finished. */
+  async idle(): Promise<void> {
+    for (;;) {
+      const io = this._io;
+      const ingest = this._ingest;
+      const pending = this._pendingWrite;
+      await Promise.all([io, ingest, pending]);
+      if (io === this._io && ingest === this._ingest && pending === this._pendingWrite) return;
+    }
   }
 
   /**
@@ -414,9 +766,17 @@ export class OpfsWorkerHost {
   /** Idle flushes and partial loads leave many small segments: merge them and delete the replaced files. */
   private async compactIfNeeded(ready: ReadyHost): Promise<void> {
     if (!ready.dirs || this.segmentIds(ready).length < this._compactAtSegments) return;
-    if (!ready.engine.compactAll(0n)) return;
+    const done = await this.runJob(ready, "compact", 0);
+    await this.runDueJobs(ready);
+    if (!done) return;
     await this.writeMissingSegments(ready);
     await this.persistManifest(ready);
+    await this.removeReplacedSegments(ready);
+  }
+
+  /** Delete the files of segments the engine no longer names (after the manifest that drops them). */
+  private async removeReplacedSegments(ready: ReadyHost): Promise<void> {
+    if (!ready.dirs) return;
     const live = new Set(this.segmentIds(ready));
     for (const [id, stem] of Array.from(ready.segmentsOnDisk)) {
       if (live.has(id)) continue;

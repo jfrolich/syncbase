@@ -42,6 +42,29 @@ export interface RustWasmEngineInstance {
   /** `rows`: rows frame (`encodeRows`); returns affected rows JSON. */
   hydrateRows(rows: Uint8Array, headSeq?: bigint | null): string;
   flushL0(): string | undefined;
+  /**
+   * Resumable jobs (RFC 0004 section 10.3): `kind` is `flush`, `checkpoint`,
+   * `compact` (`arg`: tombstone watermark), `indexMerge` (`arg` 1: every run),
+   * `evict` (`keysJson`) or `due`. False when there is nothing to do.
+   */
+  startJob(kind: string, arg?: number | null, keysJson?: string | null): boolean;
+  /** One step of about `budgetMs`: JSON `{ state: "idle" | "running" | "done", kind?, segment?, affectedCount? }`. */
+  stepJob(budgetMs: number): string;
+  /** JSON `AffectedRow[]` of the last finished job (an eviction's rows), once. */
+  takeJobAffected(): string;
+  abandonJob(): void;
+  jobKind(): string | undefined;
+  dueJob(): string | undefined;
+  setDeferJobs(defer: boolean): void;
+  reclaimStep(max: number): boolean;
+  /** Register a command: `apply(model, id, rowBytes?, payloadJson)` returns the primitive ops' JSON (`commandApply`). */
+  registerCommand?(name: string, apply: (model: string, id: string, row: Uint8Array | undefined, payloadJson: string) => string): void;
+  /** Apply a server batch (`beginServerBatch`) or rows frame (`beginHydrate`) in slices with `ingestStep`. */
+  beginServerBatch(batchJson: string): void;
+  beginHydrate(rows: Uint8Array, headSeq?: bigint): void;
+  /** Slices of at most `maxSlice` for about `budgetMs`; once done the number of rows they changed, else undefined. */
+  ingestStep(budgetMs: number, maxSlice: number): number | undefined;
+  memtableRows(): number;
   exportSegment(segmentId: string): Uint8Array;
   importSegment(segmentId: string, level: number, bytes: Uint8Array): string;
   compactAll(tombstoneWatermark: bigint): string | undefined;
@@ -53,6 +76,8 @@ export interface RustWasmEngineInstance {
   evictRows?(keysJson: string): string;
   resetConfirmedState?(): string;
   pendingMutations?(): string;
+  /** JSON `string[]`: `clientEventId`s of the default view's pending writes. */
+  pendingClientEventIds?(): string;
   scanModel(model: string, filterJson?: string | null): Uint8Array;
   scanIndex(model: string, indexName: string, keyValue: string, filterJson?: string | null): Uint8Array;
   scanIndexRange?(
@@ -108,7 +133,9 @@ export interface RustWasmEngineInstance {
   liveRelease?(tab: number, view: string | null | undefined, keysJson: string): void;
   liveRead?(tab: number, reqId: number, view: string | null | undefined, keysJson: string): void;
   liveMutate?(tab: number, localSeq: bigint, clientEventId: string, opJson: string, overlay?: string | null): string | undefined;
-  liveTakeUpdate?(tab: number): Uint8Array | undefined;
+  /** With `budgetMs`, a part of the update: `liveHasUpdate` says whether more follows. */
+  liveTakeUpdate?(tab: number, budgetMs?: number): Uint8Array | undefined;
+  liveHasUpdate?(tab: number): boolean;
   liveRunFresh?(requestJson: string): string;
   liveSetMaxHeldRows?(n: number): void;
   liveStats?(reset: boolean): string;
@@ -287,6 +314,45 @@ export function rustJsonToRowState(raw: RustRowStateJson): RowState {
     syncGroups: [...raw.sync_groups],
     updatedSeq: raw.updated_seq,
   };
+}
+
+/** The inverse of `opToRustJson`: an op as the engine reports it (`pendingMutations`). */
+export function rustJsonToOp(raw: Record<string, any>): MutationOp {
+  const scalars = (f: Record<string, RustValueJson>) =>
+    Object.fromEntries(Object.entries(f).map(([k, v]) => [k, rustValueToScalar(v)]));
+  const groups = (g: string[] | null | undefined) => (g ? { syncGroups: g } : {});
+  switch (raw.op as MutationOp["op"]) {
+    case "put":
+      return { op: "put", model: raw.model, id: raw.id, fields: scalars(raw.fields), syncGroups: raw.sync_groups ?? [] };
+    case "patch":
+      return { op: "patch", model: raw.model, id: raw.id, fields: scalars(raw.fields), ...groups(raw.sync_groups) };
+    case "delete":
+      return { op: "delete", model: raw.model, id: raw.id, ...groups(raw.sync_groups) };
+    case "crdtUpdate":
+      return { op: "crdtUpdate", model: raw.model, id: raw.id, field: raw.field, update: new Uint8Array(raw.update), ...groups(raw.sync_groups) };
+    case "crdtCheckpoint":
+      return { op: "crdtCheckpoint", model: raw.model, id: raw.id, field: raw.field, checkpoint: new Uint8Array(raw.checkpoint), coveredSeq: raw.covered_seq };
+    case "command":
+      return { op: "command", name: raw.name, model: raw.model, id: raw.id, payload: rustValueToScalar(raw.payload), ...groups(raw.sync_groups) };
+    case "batch":
+      return { op: "batch", model: raw.model, id: raw.id, ops: (raw.ops as Array<Record<string, any>>).map(rustJsonToOp), ...groups(raw.sync_groups) };
+  }
+  throw new Error(`unknown op ${String(raw.op)}`);
+}
+
+/**
+ * A command as the Rust engine calls it (`registerCommand`): the row it reads arrives as bytes
+ * (row codec) and the payload as Rust value JSON; the ops it returns go back as Rust JSON.
+ */
+export function commandApply(
+  def: CommandDefinition<any>,
+): (model: string, id: string, row: Uint8Array | undefined, payloadJson: string) => string {
+  return (model, id, row, payloadJson) =>
+    JSON.stringify(
+      def
+        .apply({ model, id, current: row ? decodeRow(row) : null, payload: rustValueToScalar(JSON.parse(payloadJson) as RustValueJson) })
+        .map(opToRustJson),
+    );
 }
 
 export function opToRustJson(op: MutationOp): Record<string, unknown> {
@@ -539,6 +605,10 @@ export class WasmLocalEngine implements LocalEngineAdapter {
     }
 
     this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
+    // Forks of the optimistic view carry copies of default writes: settled ones leave them (as in Rust).
+    for (const [name, list] of this._overlayPending) {
+      this._overlayPending.set(name, list.filter((p) => !doneIds.has(p.clientEventId)));
+    }
     const res = JSON.parse(
       this._wasm.applyServerBatch(
         JSON.stringify({
@@ -783,7 +853,9 @@ export class WasmLocalEngine implements LocalEngineAdapter {
     const res = JSON.parse(this._wasm.promoteOverlay(name)) as {
       affected: AffectedRow[];
     };
-    const promoted = this._overlayPending.get(name) ?? [];
+    // Writes the default view has pending (a fork of the optimistic view carries them) stay once.
+    const have = new Set(this._pending.map((p) => p.clientEventId));
+    const promoted = (this._overlayPending.get(name) ?? []).filter((p) => !have.has(p.clientEventId));
     this._overlayPending.delete(name);
     this._pending.push(...promoted);
     return { pending: promoted, affected: res.affected };

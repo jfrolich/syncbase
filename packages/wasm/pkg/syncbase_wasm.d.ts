@@ -9,6 +9,11 @@ export class WasmEngine {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * Drop the running job and what it wrote (a flush keeps its frozen
+     * memtable for the next flush).
+     */
+    abandonJob(): void;
+    /**
      * Grouped aggregate over the named fork overlay.
      */
     aggregateInOverlayJson(overlay: string, spec_json: string, filter_json?: string | null): string;
@@ -20,6 +25,15 @@ export class WasmEngine {
     applyLocalToOverlay(name: string, client_event_id: string, op_json: string): string;
     applyLocal(client_event_id: string, op_json: string): string;
     applyServerBatch(batch_json: string): string;
+    /**
+     * Start merging snapshot rows (a rows frame) in slices (`ingestStep`).
+     */
+    beginHydrate(rows: Uint8Array | number[], head_seq?: bigint | null): void;
+    /**
+     * Start applying a server batch in slices (`ingestStep`); an engine
+     * host does this for a large batch so queries run between slices.
+     */
+    beginServerBatch(batch_json: string): void;
     /**
      * Fold the replay log into one checkpoint of the whole memtable
      * (`SyncbaseEngine::checkpoint_memtable`).
@@ -38,6 +52,11 @@ export class WasmEngine {
     countQueryJson(spec_json: string, filter_json?: string | null): number;
     createOverlay(name: string, from_optimistic: boolean): void;
     discardOverlay(name: string): boolean;
+    /**
+     * Kind of the job the engine wants next when none runs (`flush` of a
+     * frozen memtable, `indexMerge`, `checkpoint`), if any.
+     */
+    dueJob(): string | undefined;
     /**
      * Durably evict exact rows (`keysJson`: JSON `RowKey[]`); returns affected rows JSON.
      */
@@ -75,13 +94,30 @@ export class WasmEngine {
      */
     hydrateRows(rows: Uint8Array | number[], head_seq?: bigint | null): string;
     importSegment(segment_id: string, level: number, bytes: Uint8Array | number[]): string;
+    /**
+     * Apply slices of at most `maxSlice` events or rows of the ingest
+     * begun last until about `budgetMs` passed (at least one slice).
+     * Returns how many rows the slices changed once it is done (a row two
+     * slices change counts twice), else `undefined`: the rows themselves
+     * reach live tabs as updates. On an error the ingest ends (the slices
+     * before it stay applied).
+     */
+    ingestStep(budget_ms: number, max_slice: number): number | undefined;
     isPartialLoaded(model: string, index_name: string, key_value: string): boolean;
+    /**
+     * Kind of the running job, if any.
+     */
+    jobKind(): string | undefined;
     listOverlays(): string;
     /**
      * Connect tab `tab` (a port); a known id starts over.
      */
     liveConnect(tab: number): void;
     liveDisconnect(tab: number): void;
+    /**
+     * Whether `tab` has an update to take (`liveTakeUpdate`).
+     */
+    liveHasUpdate(tab: number): boolean;
     /**
      * Rows `tab` is tracked as holding: JSON `[view | null, RowKey][]`.
      */
@@ -120,13 +156,23 @@ export class WasmEngine {
     liveSubscribe(tab: number, request_json: string): void;
     /**
      * The update frame of `tab` (re-runs its marked subscriptions), or
-     * `undefined` when nothing changed for it.
+     * `undefined` when nothing changed for it. With `budgetMs`, it stops
+     * re-running subscriptions after about that long (at least one runs)
+     * and `liveHasUpdate(tab)` says another part follows.
      */
-    liveTakeUpdate(tab: number): Uint8Array | undefined;
+    liveTakeUpdate(tab: number, budget_ms?: number | null): Uint8Array | undefined;
     liveUnsubscribe(tab: number, sub_id: number): void;
     manifestJson(): string;
     markPartialLoaded(model: string, index_name: string, key_value: string): number;
+    /**
+     * Rows in the active memtable (back-pressure of a host).
+     */
+    memtableRows(): number;
     constructor(schema_json: string);
+    /**
+     * `clientEventId`s of the default view's pending writes (JSON array).
+     */
+    pendingClientEventIds(): string;
     /**
      * Pending optimistic mutations of the default overlay as JSON.
      */
@@ -146,6 +192,16 @@ export class WasmEngine {
      * query frame (see [`query_frame`]).
      */
     query(spec_json: string, filter_json?: string | null): Uint8Array;
+    /**
+     * Release about `max` items of memory finished jobs left; true when
+     * nothing is left.
+     */
+    reclaimStep(max: number): boolean;
+    /**
+     * Register a command (`JsCommand`): writes and server events naming it
+     * expand through `apply`, and pending ones re-expand on every rebase.
+     */
+    registerCommand(name: string, apply: Function): void;
     /**
      * Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
      */
@@ -170,12 +226,36 @@ export class WasmEngine {
      */
     setBlockCacheBytes(bytes: number): void;
     /**
+     * Leave due jobs to the host (`true`) instead of running them inside
+     * the write that made them due.
+     */
+    setDeferJobs(defer: boolean): void;
+    /**
      * Keep in-memory rows without postings (`true`) or with them
      * (`false`, the default); queries fail without them
      * (`SyncbaseEngine::set_rows_only`).
      */
     setRowsOnly(rows_only: boolean): void;
     setSchemaVersion(version: number): void;
+    /**
+     * Start a resumable job (RFC 0004 section 10.3): `kind` is `flush`,
+     * `checkpoint`, `compact` (`arg`: tombstone watermark), `indexMerge`
+     * (`arg`: 1 to merge every run), `evict` (`keysJson`: `RowKey[]`) or
+     * `due` (whatever `dueJob` names). Returns false when there is nothing
+     * to do; throws when a job runs already.
+     */
+    startJob(kind: string, arg?: number | null, keys_json?: string | null): boolean;
+    /**
+     * One step of the running job, of about `budgetMs` milliseconds
+     * (`performance.now`). Returns JSON `{ state: "idle" | "running" |
+     * "done", kind?, segment?, affected? }`; an eviction's publishing step
+     * re-runs affected live subscriptions like `evictRows`.
+     */
+    stepJob(budget_ms: number): string;
+    /**
+     * JSON of the rows the last finished job changed (an eviction's), once.
+     */
+    takeJobAffected(): string;
 }
 
 /**
@@ -490,11 +570,14 @@ export interface InitOutput {
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
     readonly subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly tokenizeFullText: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_abandonJob: (a: number) => void;
     readonly wasmengine_aggregateInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_aggregateJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_beginHydrate: (a: number, b: number, c: number, d: number, e: bigint) => [number, number];
+    readonly wasmengine_beginServerBatch: (a: number, b: number, c: number) => [number, number];
     readonly wasmengine_checkpointMemtable: (a: number) => [number, number];
     readonly wasmengine_commitAuthoritative: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_compactAll: (a: number, b: bigint) => [number, number, number, number];
@@ -503,6 +586,7 @@ export interface InitOutput {
     readonly wasmengine_countQueryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmengine_createOverlay: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmengine_discardOverlay: (a: number, b: number, c: number) => number;
+    readonly wasmengine_dueJob: (a: number) => [number, number];
     readonly wasmengine_evictRows: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_explainInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly wasmengine_explainJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
@@ -516,10 +600,13 @@ export interface InitOutput {
     readonly wasmengine_headSeq: (a: number) => bigint;
     readonly wasmengine_hydrateRows: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
     readonly wasmengine_importSegment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly wasmengine_ingestStep: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_isPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
+    readonly wasmengine_jobKind: (a: number) => [number, number];
     readonly wasmengine_listOverlays: (a: number) => [number, number, number, number];
     readonly wasmengine_liveConnect: (a: number, b: number) => void;
     readonly wasmengine_liveDisconnect: (a: number, b: number) => void;
+    readonly wasmengine_liveHasUpdate: (a: number, b: number) => number;
     readonly wasmengine_liveHeldRows: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
@@ -528,16 +615,20 @@ export interface InitOutput {
     readonly wasmengine_liveSetMaxHeldRows: (a: number, b: number) => void;
     readonly wasmengine_liveStats: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_liveSubscribe: (a: number, b: number, c: number, d: number) => [number, number];
-    readonly wasmengine_liveTakeUpdate: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_liveTakeUpdate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly wasmengine_liveUnsubscribe: (a: number, b: number, c: number) => void;
     readonly wasmengine_manifestJson: (a: number) => [number, number, number, number];
     readonly wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
+    readonly wasmengine_memtableRows: (a: number) => number;
     readonly wasmengine_new: (a: number, b: number) => [number, number, number];
+    readonly wasmengine_pendingClientEventIds: (a: number) => [number, number, number, number];
     readonly wasmengine_pendingMutations: (a: number) => [number, number, number, number];
     readonly wasmengine_promoteOverlay: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_purgeUnauthorizedRows: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_query: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_queryInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly wasmengine_reclaimStep: (a: number, b: number) => number;
+    readonly wasmengine_registerCommand: (a: number, b: number, c: number, d: any) => void;
     readonly wasmengine_resetConfirmedState: (a: number) => [number, number, number, number];
     readonly wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
@@ -550,8 +641,12 @@ export interface InitOutput {
     readonly wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_schemaVersion: (a: number) => number;
     readonly wasmengine_setBlockCacheBytes: (a: number, b: number) => void;
+    readonly wasmengine_setDeferJobs: (a: number, b: number) => void;
     readonly wasmengine_setRowsOnly: (a: number, b: number) => void;
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
+    readonly wasmengine_startJob: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly wasmengine_stepJob: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_takeJobAffected: (a: number) => [number, number, number, number];
     readonly wasmfootercache_clear: (a: number) => void;
     readonly wasmfootercache_new: () => number;
     readonly wasmfootercache_retain: (a: number, b: number, c: number) => [number, number];
@@ -570,12 +665,13 @@ export interface InitOutput {
     readonly wasmindexrunbuilder_new: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmindexrunbuilder_resultJson: (a: number) => [number, number, number, number];
     readonly wasmindexrunbuilder_takeRun: (a: number, b: number, c: number) => [number, number, number];
-    readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-    readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __externref_drop_slice: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;
 }

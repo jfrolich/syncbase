@@ -3,18 +3,18 @@
 //! [`DocEntries`] are the index entries of one live row version. A
 //! [`DocChanges`] applies the document id rule to every row a write path
 //! touches and collects one tier-0 file, the delete-set additions, the id
-//! counters and the statistics. [`publish_index_file`] uploads that file and
-//! runs the compaction policy of [`super::runs`] (shared with the server), returning the next index manifest without
-//! saving it: the caller saves the manifest once, together with its rows.
+//! counters and the statistics. [`publish_index_file`] uploads that file as
+//! a new tier-0 run, returning the next index manifest without saving it:
+//! the caller saves the manifest once, together with its rows. The run
+//! policy of [`super::runs`] (shared with the server) runs as the engine's
+//! index merge jobs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::file::{index_object_key, IndexFileBuilder, IndexFileMeta, IndexSource, StoreIndex};
 use super::frame::{Posting, DELETE_INDEX, DOC_INDEX, SYNC_GROUP_INDEX};
-use super::merge::{merge_index_files, DeleteSets, MergeOptions};
-use super::runs::{
-    add_dead, pick_run_job, run_files, runs_after_job, IndexRun, RunJob, INDEX_FAN_IN,
-};
+use super::merge::DeleteSets;
+use super::runs::{add_dead, run_files, IndexRun};
 use crate::error::Result;
 use crate::manifest::{FieldStats, IndexManifest};
 use crate::schema::{
@@ -168,17 +168,31 @@ pub fn schema_analyzers(schema: &SchemaDescriptor) -> BTreeMap<String, String> {
 /// deleted ids, id counters and statistics. Rows must be applied at most once
 /// each; ids are allocated in application order.
 pub struct DocChanges<'s> {
-    schema: &'s SchemaDescriptor,
+    schema: std::borrow::Cow<'s, SchemaDescriptor>,
     postings: BTreeMap<PostingKey, Vec<Posting>>,
     deleted: BTreeMap<String, BTreeSet<u64>>,
     pub next_doc_id: BTreeMap<String, u64>,
     pub stats: BTreeMap<String, BTreeMap<String, FieldStats>>,
 }
 
+impl DocChanges<'static> {
+    /// A [`DocChanges`] owning a copy of `schema`, for a job that keeps it
+    /// between steps.
+    pub fn owned(schema: &SchemaDescriptor, index: &IndexManifest) -> Self {
+        Self {
+            schema: std::borrow::Cow::Owned(schema.clone()),
+            postings: BTreeMap::new(),
+            deleted: BTreeMap::new(),
+            next_doc_id: index.next_doc_id.clone(),
+            stats: index.stats.clone(),
+        }
+    }
+}
+
 impl<'s> DocChanges<'s> {
     pub fn new(schema: &'s SchemaDescriptor, index: &IndexManifest) -> Self {
         Self {
-            schema,
+            schema: std::borrow::Cow::Borrowed(schema),
             postings: BTreeMap::new(),
             deleted: BTreeMap::new(),
             next_doc_id: index.next_doc_id.clone(),
@@ -198,9 +212,9 @@ impl<'s> DocChanges<'s> {
         old: Option<(&RowState, u64)>,
         new: &RowState,
     ) -> Option<u64> {
-        let new_e = DocEntries::of(self.schema, &key.model, new);
+        let new_e = DocEntries::of(&self.schema, &key.model, new);
         if let Some((old_row, old_id)) = old {
-            let old_e = DocEntries::of(self.schema, &key.model, old_row);
+            let old_e = DocEntries::of(&self.schema, &key.model, old_row);
             if old_e.is_some() && old_e == new_e {
                 return Some(old_id);
             }
@@ -219,7 +233,7 @@ impl<'s> DocChanges<'s> {
 
     /// Remove an indexed live row from the index (eviction).
     pub fn remove(&mut self, key: &RowKey, old_row: &RowState, old_id: u64) {
-        let old_e = DocEntries::of(self.schema, &key.model, old_row);
+        let old_e = DocEntries::of(&self.schema, &key.model, old_row);
         self.delete(key, old_e.as_ref(), old_id);
     }
 
@@ -244,34 +258,82 @@ impl<'s> DocChanges<'s> {
     }
 
     /// Encode this write's file (a new run of tier 0), or `None` when it
-    /// writes no posting.
-    pub fn build_file(&self, id: &str) -> Result<Option<(Vec<u8>, IndexFileMeta)>> {
-        if self.is_empty() {
+    /// writes no posting. Takes the postings out (`deleted`, the counters
+    /// and statistics stay).
+    pub fn build_file(&mut self, id: &str) -> Result<Option<(Vec<u8>, IndexFileMeta)>> {
+        let Some(mut w) = self.file_writer(id) else {
             return Ok(None);
+        };
+        w.add_lists_while(|| true)?;
+        w.finish().map(Some)
+    }
+
+    /// An incremental writer of this write's file ([`Self::build_file`]),
+    /// or `None` when it writes no posting. Takes the postings out.
+    pub fn file_writer(&mut self, id: &str) -> Option<DocFileWriter> {
+        if self.is_empty() {
+            return None;
         }
-        let mut lists: BTreeMap<PostingKey, Vec<Posting>> = BTreeMap::new();
+        let mut deletes: BTreeMap<PostingKey, Vec<Posting>> = BTreeMap::new();
         for (model, ids) in &self.deleted {
-            lists.insert(
+            deletes.insert(
                 PostingKey::index(model.as_str(), DELETE_INDEX, ""),
                 ids.iter().map(|&d| Posting::plain(d)).collect(),
             );
         }
-        let mut b = IndexFileBuilder::new(id).with_analyzers(schema_analyzers(self.schema));
-        // `postings` and `lists` are disjoint (no row list is named `__del`)
-        // and both sorted: interleave them in key order.
-        let mut a = self.postings.iter().peekable();
-        let mut d = lists.iter().peekable();
+        Some(DocFileWriter {
+            builder: IndexFileBuilder::new(id).with_analyzers(schema_analyzers(&self.schema)),
+            postings: std::mem::take(&mut self.postings).into_iter().peekable(),
+            deletes: deletes.into_iter().peekable(),
+        })
+    }
+
+    /// Postings collected so far (a measure of the work left in the file).
+    pub fn posting_lists(&self) -> usize {
+        self.postings.len()
+    }
+}
+
+/// The file of a [`DocChanges`] being encoded list by list.
+pub struct DocFileWriter {
+    builder: IndexFileBuilder,
+    postings: std::iter::Peekable<std::collections::btree_map::IntoIter<PostingKey, Vec<Posting>>>,
+    deletes: std::iter::Peekable<std::collections::btree_map::IntoIter<PostingKey, Vec<Posting>>>,
+}
+
+impl DocFileWriter {
+    /// Add up to `max` lists in key order; `true` once every list is in.
+    pub fn add_lists(&mut self, max: usize) -> Result<bool> {
+        let mut left = max;
+        self.add_lists_while(|| {
+            left = left.saturating_sub(1);
+            left > 0
+        })
+    }
+
+    /// Add lists in key order while `more()` (asked after each list) says
+    /// so; `true` once every list is in.
+    pub fn add_lists_while(&mut self, mut more: impl FnMut() -> bool) -> Result<bool> {
+        // `postings` and `deletes` are disjoint (no row list is named
+        // `__del`) and both sorted: interleave them in key order.
         loop {
-            let take_a = match (a.peek(), d.peek()) {
-                (None, None) => break,
+            let take_a = match (self.postings.peek(), self.deletes.peek()) {
+                (None, None) => return Ok(true),
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
                 (Some((ka, _)), Some((kd, _))) => ka < kd,
             };
-            let (k, ps) = if take_a { a.next() } else { d.next() }.expect("peeked");
-            b.add_list(k, ps.iter().cloned())?;
+            let (k, ps) = if take_a { self.postings.next() } else { self.deletes.next() }
+                .expect("peeked");
+            self.builder.add_list(&k, ps)?;
+            if !more() {
+                return Ok(self.postings.peek().is_none() && self.deletes.peek().is_none());
+            }
         }
-        b.finish().map(Some)
+    }
+
+    pub fn finish(self) -> Result<(Vec<u8>, IndexFileMeta)> {
+        self.builder.finish()
     }
 }
 
@@ -308,8 +370,8 @@ pub fn extend_delete_sets(sets: &mut DeleteSets, ids: &BTreeMap<String, BTreeSet
     }
 }
 
-/// Result of [`publish_index_file`] or [`merge_all_index_files`]: what the
-/// caller's manifest save makes live.
+/// Result of [`publish_index_file`]: what the caller's manifest save makes
+/// live.
 pub struct IndexPublish {
     /// Runs of the next manifest, oldest first.
     pub runs: Vec<IndexRun>,
@@ -319,12 +381,10 @@ pub struct IndexPublish {
     pub obsolete: Vec<String>,
 }
 
-/// Upload `new_file` (a consolidation's file, may be `None`) as a new run of
-/// tier 0, count the documents `new_deleted` supersedes against their runs,
-/// and run the compaction policy of [`super::runs`] until no job is due
-/// (tier merges into one file per run, and reclaims). The delete set after
-/// a merge is re-read from the remaining files, since merges drop the
-/// entries the delete rule allows.
+/// Upload `new_file` (a write's file, may be `None`) as a new run of tier
+/// 0, count the documents `new_deleted` supersedes against their runs and
+/// add them to the delete set. Merges the run policy makes due are the
+/// engine's index merge jobs (`crate::engine::JobRequest::IndexMerge`).
 ///
 /// Nothing is saved: the caller writes the manifest with `runs` and
 /// installs `deleted` only after the save succeeds.
@@ -334,7 +394,6 @@ pub fn publish_index_file<O: ObjectStore + ?Sized>(
     deleted: &DeleteSets,
     new_file: Option<(Vec<u8>, IndexFileMeta)>,
     new_deleted: &BTreeMap<String, BTreeSet<u64>>,
-    next_id: impl FnMut() -> String,
 ) -> Result<IndexPublish> {
     let mut runs = runs.to_vec();
     add_dead(&mut runs, new_deleted);
@@ -344,77 +403,11 @@ pub fn publish_index_file<O: ObjectStore + ?Sized>(
         objects.put(&index_object_key(&meta.id), bytes)?;
         runs.extend(IndexRun::new(0, vec![meta]));
     }
-    compact_runs(objects, runs, deleted, false, next_id)
-}
-
-/// Merge every run into one (`compact_all`), dropping deleted postings and
-/// every delete list. A no-op when the index is one run with nothing to drop.
-pub fn merge_all_index_files<O: ObjectStore + ?Sized>(
-    objects: &O,
-    runs: &[IndexRun],
-    deleted: &DeleteSets,
-    next_id: impl FnMut() -> String,
-) -> Result<IndexPublish> {
-    compact_runs(objects, runs.to_vec(), deleted.clone(), true, next_id)
-}
-
-fn compact_runs<O: ObjectStore + ?Sized>(
-    objects: &O,
-    mut runs: Vec<IndexRun>,
-    mut deleted: DeleteSets,
-    force: bool,
-    mut next_id: impl FnMut() -> String,
-) -> Result<IndexPublish> {
-    let mut obsolete = Vec::new();
-    let mut force = force;
-    let models: BTreeSet<String> = runs
-        .iter()
-        .flat_map(|r| r.doc_ranges.keys().cloned())
-        .chain(deleted.keys().cloned())
-        .collect();
-    while let Some(job) = pick_run_job(&runs, INDEX_FAN_IN, force) {
-        force = false;
-        let outputs = merge_job_files(objects, &job, &deleted, &mut next_id)?;
-        obsolete.extend(job.input_file_ids().iter().map(|id| index_object_key(id)));
-        runs = runs_after_job(&runs, &job, outputs);
-        deleted = load_delete_sets(objects, &runs, models.iter().cloned())?;
-    }
     Ok(IndexPublish {
         runs,
         deleted,
-        obsolete,
+        obsolete: Vec::new(),
     })
-}
-
-/// Run `job` synchronously into one output file (the engine keeps one file
-/// per run).
-fn merge_job_files<O: ObjectStore + ?Sized>(
-    objects: &O,
-    job: &RunJob,
-    deleted: &DeleteSets,
-    next_id: &mut dyn FnMut() -> String,
-) -> Result<Vec<IndexFileMeta>> {
-    let sources: Vec<StoreIndex<'_, O>> = job
-        .inputs
-        .iter()
-        .flat_map(|r| &r.files)
-        .map(|f| StoreIndex::open(objects, index_object_key(&f.id)))
-        .collect::<Result<_>>()?;
-    let refs: Vec<&dyn IndexSource> = sources.iter().map(|s| s as &dyn IndexSource).collect();
-    let opts = MergeOptions {
-        // One output file: the engine keeps one file per run.
-        target_file_bytes: usize::MAX,
-        analyzers: job.analyzers(),
-        keep_deletes: Some(job.keep_deletes.clone()),
-        ..MergeOptions::default()
-    };
-    let mut outputs = Vec::new();
-    merge_index_files(&refs, deleted, &opts, next_id, |bytes, meta| {
-        objects.put(&index_object_key(&meta.id), bytes)?;
-        outputs.push(meta);
-        Ok(())
-    })?;
-    Ok(outputs)
 }
 
 /// Build one index file over `docs` (rows with their document ids, any

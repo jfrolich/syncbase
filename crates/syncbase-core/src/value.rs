@@ -420,6 +420,41 @@ pub fn decode_rows(bytes: &[u8]) -> Result<Vec<(RowKey, RowState)>> {
     Ok(out)
 }
 
+/// A rows frame ([`encode_rows`]) decoded a chunk at a time: a host
+/// merging a large snapshot does not decode it in one call.
+pub struct RowsFrameCursor {
+    bytes: Vec<u8>,
+    pos: usize,
+    left: usize,
+}
+
+impl RowsFrameCursor {
+    pub fn new(bytes: Vec<u8>) -> Result<Self> {
+        let mut r = BinReader::new(&bytes);
+        let (n, _) = r.read_count(8 + 30, "rows frame")?;
+        let pos = bytes.len() - r.remaining();
+        Ok(Self { bytes, pos, left: n })
+    }
+
+    /// Rows not decoded yet.
+    pub fn remaining(&self) -> usize {
+        self.left
+    }
+
+    /// The next at most `max` rows (as [`decode_rows`] would return them).
+    pub fn next_chunk(&mut self, max: usize) -> Result<Vec<(RowKey, RowState)>> {
+        let mut r = BinReader::new(&self.bytes[self.pos..]);
+        let n = max.min(self.left);
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push((RowKey::decode(&mut r)?, RowState::decode(&mut r)?));
+        }
+        self.pos = self.bytes.len() - r.remaining();
+        self.left -= n;
+        Ok(out)
+    }
+}
+
 /// One row state in the row codec ([`RowState::encode`]).
 pub fn encode_row(row: &RowState) -> Vec<u8> {
     let mut w = BinWriter::new();
@@ -496,6 +531,29 @@ mod tests {
             acc.merge_from(p);
         }
         acc
+    }
+
+    #[test]
+    fn rows_frame_cursor_decodes_in_chunks_as_decode_rows() {
+        let rows: Vec<(RowKey, RowState)> = samples()
+            .into_iter()
+            .cycle()
+            .take(11)
+            .enumerate()
+            .map(|(i, r)| (RowKey::new("M", format!("r{i}")), r))
+            .collect();
+        let frame = encode_rows(rows.iter().map(|(k, r)| (k, r)));
+        for chunk in [1, 2, 3, 11, 50] {
+            let mut c = RowsFrameCursor::new(frame.clone()).unwrap();
+            let mut got = Vec::new();
+            while c.remaining() > 0 {
+                got.extend(c.next_chunk(chunk).unwrap());
+            }
+            assert_eq!(got, decode_rows(&frame).unwrap(), "chunks of {chunk}");
+            assert!(c.next_chunk(chunk).unwrap().is_empty());
+        }
+        let mut short = RowsFrameCursor::new(frame[..frame.len() - 3].to_vec()).unwrap();
+        assert!(short.next_chunk(100).is_err(), "a truncated frame is an error");
     }
 
     #[test]

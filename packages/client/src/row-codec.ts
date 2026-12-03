@@ -240,6 +240,30 @@ function writeRowKey(w: Writer, key: RowKey): void {
   w.str(key.id);
 }
 
+/** Order of UTF-8 bytes (= code points), Rust's `String` order; JS `<` compares UTF-16 units. */
+function compareUtf8(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const x = a.charCodeAt(i);
+    const y = b.charCodeAt(i);
+    if (x === y) continue;
+    // A surrogate (a code point above U+FFFF) sorts after every other unit in UTF-8.
+    const sx = x >= 0xd800 && x <= 0xdfff;
+    const sy = y >= 0xd800 && y <= 0xdfff;
+    if (sx !== sy) return sx ? 1 : -1;
+    return x - y;
+  }
+  return a.length - b.length;
+}
+
+/** `xs` in UTF-8 byte order (a copy only when out of order). */
+function inByteOrder(xs: string[]): string[] {
+  for (let i = 1; i < xs.length; i++) {
+    if (compareUtf8(xs[i - 1]!, xs[i]!) > 0) return [...xs].sort(compareUtf8);
+  }
+  return xs;
+}
+
 function writeRow(w: Writer, row: RowState): void {
   w.u64(row.updatedSeq);
   if (row.deletedAt === null || row.deletedAt === undefined) w.u8(0);
@@ -249,10 +273,13 @@ function writeRow(w: Writer, row: RowState): void {
   }
   w.u64(row.recreatedSeq ?? 0);
   w.u64(row.syncGroupsSeq ?? 0);
-  // Rust keeps sync groups and fields in sorted maps; any order decodes.
-  w.u32(row.syncGroups.length);
-  for (const g of row.syncGroups) w.str(g);
-  const names = Object.keys(row.fields);
+  // Sync groups and fields in UTF-8 byte order, as Rust's sorted maps write them: equal rows
+  // encode to equal bytes (a JS object cannot keep that order itself: it lists integer-like
+  // keys such as "0" first). Any order decodes.
+  const groups = inByteOrder(row.syncGroups);
+  w.u32(groups.length);
+  for (const g of groups) w.str(g);
+  const names = inByteOrder(Object.keys(row.fields));
   w.u32(names.length);
   for (const name of names) {
     const entry = row.fields[name]!;

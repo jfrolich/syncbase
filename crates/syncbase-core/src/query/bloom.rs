@@ -131,11 +131,30 @@ impl KeyBloomFilter {
         (block * BLOCK_LANES, hash as u32)
     }
 
+    /// A filter over keys given by their [`Self::key_hash`] (with the
+    /// default seed), for writers that see keys one at a time.
+    pub fn from_hashes(hashes: &[u64]) -> Self {
+        let mut filter = Self::with_capacity(hashes.len(), DEFAULT_SEED);
+        for &h in hashes {
+            filter.insert_hash(h);
+        }
+        filter
+    }
+
+    /// Hash of `key` under the default seed ([`Self::from_hashes`]).
+    pub fn key_hash(key: &RowKey) -> u64 {
+        row_key_hash(DEFAULT_SEED, key)
+    }
+
     pub fn insert(&mut self, key: &RowKey) {
+        self.insert_hash(row_key_hash(self.seed, key));
+    }
+
+    fn insert_hash(&mut self, hash: u64) {
         if self.lanes.is_empty() {
             *self = Self::with_capacity(1, self.seed);
         }
-        let (base, x) = self.locate(row_key_hash(self.seed, key));
+        let (base, x) = self.locate(hash);
         for (lane, salt) in SALT.iter().enumerate() {
             self.lanes[base + lane] |= 1u32 << (x.wrapping_mul(*salt) >> 27);
         }

@@ -44,7 +44,7 @@ impl Ord for HeapItem {
 /// Run `crdt_merger` over every CRDT field of `row`. When the merger folds
 /// updates into the checkpoint, `checkpoint_covered_seq` advances to the highest
 /// folded seq so replicas holding those updates never re-apply them on merge.
-fn compact_crdt_fields<M: CrdtMerger + ?Sized>(
+pub(crate) fn compact_crdt_fields<M: CrdtMerger + ?Sized>(
     key: &RowKey,
     row: &mut RowState,
     crdt_merger: &M,

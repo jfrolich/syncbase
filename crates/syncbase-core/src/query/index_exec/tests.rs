@@ -337,8 +337,18 @@ impl World {
         for tv in [TailView::Optimistic, TailView::Overlay("fork")] {
             let v = self.engine().tail_view(tv).unwrap();
             let tail = view_exec::tail(&v, MODEL).unwrap();
-            let mut masked = v.masked.ids.get(MODEL).cloned().unwrap_or_default();
-            let mut stats = v.masked.stats.get(MODEL).cloned().unwrap_or_default();
+            let mut masked = crate::index::DocSet64::new();
+            let mut stats: BTreeMap<String, crate::manifest::FieldStats> = BTreeMap::new();
+            for m in v.masked.iter().flatten() {
+                if let Some(ids) = m.ids.get(MODEL) {
+                    masked = masked.union(ids);
+                }
+                for (f, s) in m.stats.get(MODEL).into_iter().flatten() {
+                    let t = stats.entry(f.clone()).or_default();
+                    t.docs += s.docs;
+                    t.tokens += s.tokens;
+                }
+            }
             let fresh = view_exec::overlay_masks(&v, MODEL, &mut Default::default()).unwrap();
             masked = masked.union(&fresh.ids);
             for (f, s) in fresh.stats {

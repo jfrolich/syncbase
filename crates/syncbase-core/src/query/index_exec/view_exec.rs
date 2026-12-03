@@ -86,7 +86,9 @@ pub fn full_text_lens(schema: &SchemaDescriptor, model: &str, row: &RowState) ->
 
 /// The in-memory rows of `view` for `model`.
 pub fn tail<'a, O: ObjectStore>(view: &ReadView<'a, O>, model: &str) -> Result<Tail<'a>> {
-    if std::iter::once(view.memtable)
+    if view
+        .memtable
+        .layers()
         .chain(view.overlays.iter().copied())
         .any(MemLayer::rows_only)
     {
@@ -96,14 +98,28 @@ pub fn tail<'a, O: ObjectStore>(view: &ReadView<'a, O>, model: &str) -> Result<T
                 .into(),
         ));
     }
-    let mut masked = view.masked.ids.get(model).cloned().unwrap_or_default();
-    let mut masked_stats = view.masked.stats.get(model).cloned().unwrap_or_default();
+    let mut masked = DocSet64::new();
+    let mut masked_stats: BTreeMap<String, FieldStats> = BTreeMap::new();
+    // The layers' masks are disjoint (a key is in at most one layer's
+    // flushed bases).
+    for m in view.masked.iter().flatten() {
+        if let Some(ids) = m.ids.get(model) {
+            masked = if masked.is_empty() { ids.clone() } else { masked.union(ids) };
+        }
+        for (field, s) in m.stats.get(model).into_iter().flatten() {
+            let t = masked_stats.entry(field.clone()).or_default();
+            t.docs += s.docs;
+            t.tokens += s.tokens;
+        }
+    }
     // Overlay rows over flushed rows the memtable does not hold: their
     // flushed versions come from the engine's cache (a point read on a
     // miss), and what they add to the masks is kept per view.
     if !view.overlays.is_empty() {
         let mut cache = view.caches.flushed_versions(view.manifest);
-        let versions: Vec<u64> = std::iter::once(view.memtable)
+        let versions: Vec<u64> = view
+            .memtable
+            .layers()
             .chain(view.overlays.iter().copied())
             .map(MemLayer::version)
             .collect();
@@ -131,7 +147,7 @@ pub fn tail<'a, O: ObjectStore>(view: &ReadView<'a, O>, model: &str) -> Result<T
             t.tokens += s.tokens;
         }
     }
-    let mut layers = vec![view.memtable];
+    let mut layers: Vec<&MemLayer> = view.memtable.layers().collect();
     layers.extend(view.overlays.iter().copied());
     Ok(Tail::layers(layers, masked, masked_stats))
 }

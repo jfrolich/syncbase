@@ -10,10 +10,25 @@ import { MODEL, STATUSES, generateValues, idOf, schema, snapshotRows } from "./d
 const wasm = await loadSyncbaseWasm();
 const host = serveSyncbaseHost({ schema, dbName: "bench", loadWasm: () => wasm as never, opfsOptions: { getOpfsRoot: async () => null } });
 const engine = (await (host as unknown as { liveEngine(): Promise<any> }).liveEngine()) as any;
+// DIAG=1: log engine calls over 6 ms with the running job.
+if (process.env.DIAG) {
+  const proto = Object.getPrototypeOf(engine);
+  for (const name of Object.getOwnPropertyNames(proto)) {
+    const f = proto[name];
+    if (typeof f !== "function" || name === "constructor") continue;
+    engine[name] = function (...args: unknown[]) {
+      const t = performance.now();
+      const out = f.apply(engine, args);
+      const ms = performance.now() - t;
+      if (ms > 6) console.error(`DIAG ${name} ${ms.toFixed(1)} ms job=${f === proto.jobKind ? "" : proto.jobKind.call(engine)}`);
+      return out;
+    };
+  }
+}
 const scope = globalThis as unknown as { postMessage(d: unknown): void; addEventListener(t: string, l: (ev: { data: any }) => void): void };
 
 let values: ReturnType<typeof generateValues> = [];
-let prepared: ReturnType<typeof generateValues> | null = null;
+let preparedFrame: Uint8Array | null = null;
 let seq = 1;
 const longest: Record<string, number> = {};
 function timed<T>(name: string, f: () => T): T {
@@ -24,6 +39,23 @@ function timed<T>(name: string, f: () => T): T {
   return out;
 }
 const flushUpdates = () => (host as unknown as { settled(): Promise<void> }).settled();
+const runHostJob = (kind: string, opts: Record<string, unknown> = {}) =>
+  (host as unknown as { runJob(kind: string, opts?: Record<string, unknown>): Promise<unknown> }).runJob(kind, opts);
+
+// Every job step the host makes, timed per job kind (the longest single engine call).
+const stepJob = engine.stepJob.bind(engine) as (budgetMs: number) => string;
+const steps: Record<string, number> = {};
+engine.stepJob = (budgetMs: number) => {
+  const kind = engine.jobKind() ?? "none";
+  const t = performance.now();
+  const out = stepJob(budgetMs);
+  const ms = performance.now() - t;
+  longest[`step.${kind}`] = Math.max(longest[`step.${kind}`] ?? 0, ms);
+  steps[kind] = (steps[kind] ?? 0) + 1;
+  return out;
+};
+const reclaimStep = engine.reclaimStep.bind(engine) as (max: number) => boolean;
+engine.reclaimStep = (max: number) => timed("reclaimStep", () => reclaimStep(max));
 
 scope.addEventListener("message", async (ev) => {
   const m = ev.data;
@@ -57,23 +89,31 @@ scope.addEventListener("message", async (ev) => {
       reply({ applyMs: tApplied - t, rerunMs: done - tApplied, frames: frames.length });
       break;
     }
+    case "writeQuick": {
+      // A server write landing while a job runs (no wait for the host to settle).
+      const i = (m.n * 7 + 3) % values.length;
+      seq++;
+      const ev = { seq, clientEventId: null, op: { op: "patch", model: MODEL, id: idOf(i), fields: { priority: { t: "I64", v: m.n % 4 } } } };
+      timed("applyServerBatch", () => engine.applyServerBatch(JSON.stringify({ events: [ev], rejected: [], headSeq: seq })));
+      reply({});
+      break;
+    }
     case "job": {
       const t = performance.now();
-      if (m.job === "flushL0") timed("flushL0", () => engine.flushL0());
-      else if (m.job === "checkpoint") timed("checkpointMemtable", () => engine.checkpointMemtable());
+      // Jobs run as the host runs them: resumable, one step of about 4 ms per queue task.
+      if (m.job === "flushL0") await runHostJob("flush");
+      else if (m.job === "checkpoint") await runHostJob("checkpoint");
       else if (m.job === "evict5000") {
         const keys = Array.from({ length: 5000 }, (_, i) => ({ model: MODEL, id: idOf((m.from ?? 0) + i * 10) }));
-        timed("evictRows5000", () => engine.evictRows(JSON.stringify(keys)));
-      } else if (m.job === "compact") timed("compactAll", () => engine.compactAll(0n));
+        await runHostJob("evict", { keys });
+      } else if (m.job === "compact") await runHostJob("compact");
+      else if (m.job === "indexMerge") await runHostJob("indexMerge");
       else if (m.job === "hydrate") {
-        // Hydration fed in slices of 500 rows, yielding between slices so the
-        // host's queue can serve queries.
-        const more = prepared!;
-        for (let i = 0; i < m.rows; i += 500) {
-          const rows = snapshotRows(more, i, Math.min(m.rows, i + 500)).map((r) => ({ ...r, key: { model: MODEL, id: "h" + r.key.id } }));
-          timed("hydrate500", () => engine.hydrateRows(encodeRows(rows), 1n));
-          await new Promise((r) => setTimeout(r, 0));
-        }
+        // One hydration request of every row (encoded beforehand): the host merges it in
+        // slices through its queue (RFC 0004 section 10.3).
+        const opfs = await (host as unknown as { ensureOpfsHost(): Promise<{ handle(req: unknown): Promise<{ ok: boolean; error?: string }> }> }).ensureOpfsHost();
+        const res = await opfs.handle({ id: 0, type: "hydrateRows", rows: preparedFrame!, headSeq: 1 });
+        if (!res.ok) throw new Error(res.error);
       } else if (m.job === "memtable") {
         // Rewrite rows so the memtable holds them again (for the next flush).
         seq++;
@@ -87,12 +127,15 @@ scope.addEventListener("message", async (ev) => {
       reply({ ms: performance.now() - t });
       break;
     }
-    case "prepare":
-      prepared = generateValues(m.rows);
+    case "prepare": {
+      const more = generateValues(m.rows);
+      const rows = snapshotRows(more, 0, m.rows).map((r) => ({ ...r, key: { model: MODEL, id: "h" + r.key.id } }));
+      preparedFrame = encodeRows(rows);
       reply({});
       break;
+    }
     case "stats":
-      reply({ stats: JSON.parse(engine.liveStats(Boolean(m.reset))), longest });
+      reply({ stats: JSON.parse(engine.liveStats(Boolean(m.reset))), longest, steps });
       break;
   }
 });

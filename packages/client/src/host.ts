@@ -24,6 +24,7 @@ import { SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions
 import type { MutationOp, RowKey, RowState, SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
 import type { RustWasmModule } from "./wasm-engine.ts";
+import type { CommandDefinition } from "./command.ts";
 
 /** What a subscription returns (Rust `SubMode`). */
 export type LiveMode = "rows" | "ids" | "count" | "aggregate" | "get";
@@ -85,6 +86,8 @@ export type LiveTabMessage =
 
 /** Host to tab: one per host turn per tab with something new. */
 export type LiveHostMessage =
+  /** First message of a host to a tab: `durable` when acknowledged writes survive a restart of the host. */
+  | { type: "liveHost"; durable: boolean }
   | { type: "liveUpdate"; frame: Uint8Array }
   | { type: "liveError"; subId?: number; error: string };
 
@@ -119,11 +122,15 @@ export class LiveHostClient {
   /** Writes sent and not yet covered by `appliedLocalSeq`, in order (what a re-send replays). */
   private readonly _unacked: Array<{ localSeq: number; clientEventId: string; op: MutationOp; overlay?: string }> = [];
   /**
-   * Writes of the default view the host acknowledged and the server has not
-   * confirmed or rejected yet: a new host may not have them (the old one
-   * forwarded them), so `rebind` sends them again.
+   * Writes of the default view a host without durable storage acknowledged
+   * and the server has not confirmed or rejected yet: a new host may not have
+   * them, so `rebind` sends them again. A durable host (OPFS) acknowledges a
+   * write only once its `pending.sbw1` holds it, so nothing is kept for it
+   * (RFC 0004 section 6.7).
    */
   private readonly _forwarded = new Map<number, { localSeq: number; clientEventId: string; op: MutationOp; overlay?: string }>();
+  /** The host said acknowledged writes survive its restart (`liveHost`). */
+  private _durable = false;
   readonly rejects: LiveReject[] = [];
   readonly errors: string[] = [];
   updates = 0;
@@ -133,7 +140,8 @@ export class LiveHostClient {
     this._onMessage = (ev) => {
       const msg = ev.data as LiveHostMessage | null;
       if (!msg || typeof msg !== "object") return;
-      if (msg.type === "liveUpdate") this.apply(msg.frame);
+      if (msg.type === "liveHost") this._durable = msg.durable;
+      else if (msg.type === "liveUpdate") this.apply(msg.frame);
       else if (msg.type === "liveError") this.errors.push(msg.error);
     };
     port.addEventListener("message", this._onMessage);
@@ -207,11 +215,14 @@ export class LiveHostClient {
    * A new host (leader change, reconnect to a replaced worker): the tab
    * resubscribes every live query, forgets the rows it held (the new host
    * starts with an empty sent-version map) and re-sends every write the
-   * old host had not acknowledged; the host drops writes whose
-   * `clientEventId` it already applied.
+   * old host had not acknowledged, and those a host without durable
+   * storage had (a durable one restored them from `pending.sbw1`); the
+   * host drops writes whose `clientEventId` it has pending or applied.
    */
   rebind(): void {
     this._rows.clear();
+    // The new host says again whether it is durable.
+    this._durable = false;
     this._appliedLocalSeq = 0;
     for (const req of this._requests.values()) this.send({ kind: "subscribe", req });
     const resend = [...this._forwarded.values(), ...this._unacked].sort((a, b) => a.localSeq - b.localSeq);
@@ -273,7 +284,7 @@ export class LiveHostClient {
     this._appliedLocalSeq = Math.max(this._appliedLocalSeq, h.appliedLocalSeq);
     while (this._unacked.length > 0 && this._unacked[0]!.localSeq <= this._appliedLocalSeq) {
       const w = this._unacked.shift()!;
-      if (w.overlay === undefined) this._forwarded.set(w.localSeq, w);
+      if (w.overlay === undefined && !this._durable) this._forwarded.set(w.localSeq, w);
     }
     for (const rej of h.rejects ?? []) {
       this.rejects.push(rej);
@@ -311,8 +322,12 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
   models?: ModelClass[];
   /** Or the schema itself. */
   schema?: SchemaDescriptor;
-  /** Commands run in the host (RFC 0004 section 8.5); a name the host does not know is rejected at `mutate`. */
-  commands?: Record<string, unknown>;
+  /**
+   * Commands run in the host (RFC 0004 section 8.5): `defineCommand` results, as a list or
+   * a record. A `command` op expands against the host engine's row when it applies and again
+   * on every rebase while it is pending; a name the host does not know is rejected at `mutate`.
+   */
+  commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
   /** Migrations of the app's schema versions (applied by the host when it opens the store). */
   migrations?: unknown[];
   /** Name of the local database (OPFS directory). */
@@ -321,7 +336,13 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
 
 function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostOptions["loadWasm"] }): SharedSyncbaseHostOptions {
   const schema = opts.schema ?? (opts.models ? buildSchemaDescriptor(opts.models) : undefined);
-  return { ...opts, ...(schema ? { schema } : {}), ...(opts.dbName ? { dbName: opts.dbName } : {}) };
+  const { commands, ...rest } = opts;
+  return {
+    ...rest,
+    ...(schema ? { schema } : {}),
+    ...(opts.dbName ? { dbName: opts.dbName } : {}),
+    ...(commands ? { opfsOptions: { ...opts.opfsOptions, commands } } : {}),
+  };
 }
 
 /**

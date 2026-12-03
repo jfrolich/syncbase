@@ -391,107 +391,157 @@ impl SegmentBuilder {
         doc_ids: &BTreeMap<RowKey, u64>,
         _schema: &SchemaDescriptor,
     ) -> (Vec<u8>, SegmentMeta) {
-        let segment_id = segment_id.into();
-        let doc_id = |key: &RowKey| -> Option<u64> {
-            if doc_ids.is_empty() {
-                None
-            } else {
-                doc_ids.get(key).copied()
-            }
-        };
+        let mut w = self.writer(segment_id, level);
+        for (key, row) in rows {
+            w.push(key, row, doc_ids.get(key).copied());
+        }
+        w.finish()
+    }
+
+    /// An incremental writer with this builder's settings: rows are pushed
+    /// one at a time in ascending key order, and each data block is encoded
+    /// and compressed as soon as it is full, so a resumable job can spread
+    /// the work over steps ([`SegmentWriter`]).
+    pub fn writer(&self, segment_id: impl Into<String>, level: u8) -> SegmentWriter {
         let mut out = BinWriter::new();
         out.write_raw(SEGMENT_MAGIC);
-
-        let mut data_blocks = Vec::new();
-        let mut all_sync_groups: BTreeSet<String> = BTreeSet::new();
-
-        let mut min_seq = u64::MAX;
-        let mut max_seq = 0u64;
-        let mut min_key: Option<RowKey> = None;
-        let mut max_key: Option<RowKey> = None;
-
-        // Chunk sorted rows into fixed-budget data blocks.
-        let mut cur_block = BinWriter::with_capacity(self.block_size);
-        let mut cur_rows = Vec::<(&RowKey, &RowState, Option<u64>)>::new();
-
-        let flush_data_block =
-            |out: &mut BinWriter,
-             blocks: &mut Vec<DataBlockEntry>,
-             cur_rows: &mut Vec<(&RowKey, &RowState, Option<u64>)>| {
-                if cur_rows.is_empty() {
-                    return;
-                }
-                let mut bw = BinWriter::new();
-                bw.write_u32(cur_rows.len() as u32);
-                for (k, v, id) in cur_rows.iter() {
-                    k.encode(&mut bw);
-                    v.encode(&mut bw);
-                    write_doc_id(&mut bw, *id);
-                }
-                let (block_bytes, compressed) = compress_block(bw.into_bytes());
-                let crc32 = crc32fast::hash(&block_bytes);
-                let offset = out.len() as u64;
-                let len = block_bytes.len() as u32;
-                out.write_raw(&block_bytes);
-                blocks.push(DataBlockEntry {
-                    min_key: cur_rows.first().unwrap().0.clone(),
-                    max_key: cur_rows.last().unwrap().0.clone(),
-                    offset,
-                    len,
-                    crc32,
-                    row_count: cur_rows.len() as u32,
-                    compressed,
-                });
-                cur_rows.clear();
-            };
-
-        for (key, row) in rows {
-            if min_key.is_none() {
-                min_key = Some(key.clone());
-            }
-            max_key = Some(key.clone());
-            min_seq = min_seq.min(row.updated_seq);
-            max_seq = max_seq.max(row.updated_seq);
-
-            // Sync groups of live rows (manifest pruning).
-            if !row.is_deleted() {
-                all_sync_groups.extend(row.sync_groups.iter().cloned());
-            }
-
-            // Estimate encoded size by writing into scratch buffer.
-            let id = doc_id(key);
-            let before = cur_block.len();
-            key.encode(&mut cur_block);
-            row.encode(&mut cur_block);
-            write_doc_id(&mut cur_block, id);
-            let added = cur_block.len() - before;
-
-            if !cur_rows.is_empty() && cur_block.len() > self.block_size && added > 0 {
-                flush_data_block(&mut out, &mut data_blocks, &mut cur_rows);
-                cur_block = BinWriter::with_capacity(self.block_size);
-                key.encode(&mut cur_block);
-                row.encode(&mut cur_block);
-                write_doc_id(&mut cur_block, id);
-            }
-            cur_rows.push((key, row, id));
+        SegmentWriter {
+            block_size: self.block_size,
+            schema_version: self.schema_version,
+            segment_id: segment_id.into(),
+            level,
+            out,
+            data_blocks: Vec::new(),
+            sync_groups: BTreeSet::new(),
+            min_seq: u64::MAX,
+            max_seq: 0,
+            min_key: None,
+            max_key: None,
+            cur: BinWriter::with_capacity(self.block_size),
+            cur_rows: 0,
+            cur_first: None,
+            key_hashes: Vec::new(),
         }
-        flush_data_block(&mut out, &mut data_blocks, &mut cur_rows);
+    }
+}
 
-        if min_seq == u64::MAX {
-            min_seq = 0;
+/// A segment being written row by row ([`SegmentBuilder::writer`]). The
+/// bytes equal [`SegmentBuilder::build_with_doc_ids`] over the same rows.
+pub struct SegmentWriter {
+    block_size: usize,
+    schema_version: u32,
+    segment_id: String,
+    level: u8,
+    out: BinWriter,
+    data_blocks: Vec<DataBlockEntry>,
+    sync_groups: BTreeSet<String>,
+    min_seq: u64,
+    max_seq: u64,
+    min_key: Option<RowKey>,
+    max_key: Option<RowKey>,
+    /// Encoded rows of the open block.
+    cur: BinWriter,
+    cur_rows: u32,
+    cur_first: Option<RowKey>,
+    /// Bloom hashes of every key ([`KeyBloomFilter::key_hash`]).
+    key_hashes: Vec<u64>,
+}
+
+impl SegmentWriter {
+    /// Rows pushed so far.
+    pub fn row_count(&self) -> usize {
+        self.key_hashes.len()
+    }
+
+    /// Append one row; keys must ascend.
+    pub fn push(&mut self, key: &RowKey, row: &RowState, doc_id: Option<u64>) {
+        debug_assert!(self.max_key.as_ref().is_none_or(|m| m < key), "segment keys must ascend");
+        if self.min_key.is_none() {
+            self.min_key = Some(key.clone());
         }
-        let sync_groups: Vec<String> = all_sync_groups.into_iter().collect();
+        self.min_seq = self.min_seq.min(row.updated_seq);
+        self.max_seq = self.max_seq.max(row.updated_seq);
+        // Sync groups of live rows (manifest pruning).
+        if !row.is_deleted() {
+            for g in &row.sync_groups {
+                if !self.sync_groups.contains(g) {
+                    self.sync_groups.insert(g.clone());
+                }
+            }
+        }
+        self.key_hashes.push(KeyBloomFilter::key_hash(key));
+        let before = self.cur.len();
+        key.encode(&mut self.cur);
+        row.encode(&mut self.cur);
+        write_doc_id(&mut self.cur, doc_id);
+        if self.cur_rows > 0 && self.cur.len() > self.block_size && self.cur.len() > before {
+            // The block is full without this row: close it, and this row
+            // opens the next one.
+            let bytes = std::mem::replace(&mut self.cur, BinWriter::with_capacity(self.block_size))
+                .into_bytes();
+            let (prev, this) = bytes.split_at(before);
+            let last = self.max_key.take().expect("block has rows");
+            self.close_block(prev, last);
+            self.cur.write_raw(this);
+        }
+        if self.cur_rows == 0 {
+            self.cur_first = Some(key.clone());
+        }
+        self.cur_rows += 1;
+        self.max_key = Some(key.clone());
+    }
+
+    fn close_block(&mut self, rows: &[u8], last: RowKey) {
+        let mut bw = BinWriter::with_capacity(rows.len() + 4);
+        bw.write_u32(self.cur_rows);
+        bw.write_raw(rows);
+        let (block_bytes, compressed) = compress_block(bw.into_bytes());
+        let crc32 = crc32fast::hash(&block_bytes);
+        let offset = self.out.len() as u64;
+        let len = block_bytes.len() as u32;
+        self.out.write_raw(&block_bytes);
+        self.data_blocks.push(DataBlockEntry {
+            min_key: self.cur_first.take().expect("block has rows"),
+            max_key: last,
+            offset,
+            len,
+            crc32,
+            row_count: self.cur_rows,
+            compressed,
+        });
+        self.cur_rows = 0;
+    }
+
+    /// Close the last block and write the footer and trailer.
+    pub fn finish(self) -> (Vec<u8>, SegmentMeta) {
+        let (bytes, meta, _) = self.finish_with_footer();
+        (bytes, meta)
+    }
+
+    /// [`Self::finish`], and the footer as [`SegmentReader::read_footer`]
+    /// would decode it (without decoding it).
+    pub fn finish_with_footer(mut self) -> (Vec<u8>, SegmentMeta, SegmentFooter) {
+        if self.cur_rows > 0 {
+            let rows = std::mem::take(&mut self.cur).into_bytes();
+            let last = self.max_key.clone().expect("block has rows");
+            self.close_block(&rows, last);
+        }
+        let min_seq = if self.min_seq == u64::MAX { 0 } else { self.min_seq };
+        let max_seq = self.max_seq;
+        let row_count = self.key_hashes.len() as u64;
+        let sync_groups: Vec<String> = std::mem::take(&mut self.sync_groups).into_iter().collect();
         let footer = SegmentFooter {
             version: SEGMENT_VERSION,
             min_seq,
             max_seq,
-            row_count: rows.len() as u64,
-            data_blocks,
+            row_count,
+            data_blocks: std::mem::take(&mut self.data_blocks),
             sync_groups: sync_groups.clone(),
             schema_version: self.schema_version,
-            key_bloom: Some(KeyBloomFilter::from_keys(rows.keys())),
+            key_bloom: Some(KeyBloomFilter::from_hashes(&self.key_hashes)),
             cache: BlockCacheRef::default(),
         };
+        let mut out = self.out;
         let footer_bytes = footer.encode();
         let footer_offset = out.len() as u64;
         let footer_len = footer_bytes.len() as u32;
@@ -514,14 +564,14 @@ impl SegmentBuilder {
 
         let bytes = out.into_bytes();
         let meta = SegmentMeta {
-            id: segment_id,
-            level,
+            id: self.segment_id,
+            level: self.level,
             min_seq,
             max_seq,
-            min_key,
-            max_key,
+            min_key: self.min_key,
+            max_key: self.max_key,
             byte_size: bytes.len() as u64,
-            row_count: rows.len() as u64,
+            row_count,
             sync_groups,
             schema_version: self.schema_version,
             footer: FooterLoc {
@@ -530,7 +580,7 @@ impl SegmentBuilder {
                 crc32: footer_crc32,
             },
         };
-        (bytes, meta)
+        (bytes, meta, footer)
     }
 }
 
@@ -888,6 +938,71 @@ impl SegmentReader {
             next_block_idx: 0,
             current_rows: Vec::new().into_iter(),
         }
+    }
+}
+
+/// A segment's rows in key order, block by block, owning its position
+/// (unlike [`SegmentDocRowIter`], it borrows the store only per call), so
+/// a resumable job can keep it between steps.
+pub struct SegmentCursor {
+    segment_id: String,
+    footer: SegmentFooter,
+    next_block: usize,
+    rows: std::collections::VecDeque<DocRow>,
+}
+
+impl SegmentCursor {
+    pub fn new(segment_id: String, footer: SegmentFooter) -> Self {
+        Self {
+            segment_id,
+            footer,
+            next_block: 0,
+            rows: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn segment_id(&self) -> &str {
+        &self.segment_id
+    }
+
+    pub fn footer(&self) -> &SegmentFooter {
+        &self.footer
+    }
+
+    /// The next row, reading the next data block when the current one is
+    /// used up.
+    pub fn next<O: ObjectStore + ?Sized>(&mut self, store: &O) -> Result<Option<DocRow>> {
+        if self.fill(store)? {
+            Ok(self.rows.pop_front())
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Key of the next row (reading a block if needed).
+    pub fn peek_key<O: ObjectStore + ?Sized>(&mut self, store: &O) -> Result<Option<&RowKey>> {
+        if self.fill(store)? {
+            Ok(self.rows.front().map(|(k, _, _)| k))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn fill<O: ObjectStore + ?Sized>(&mut self, store: &O) -> Result<bool> {
+        while self.rows.is_empty() {
+            let Some(entry) = self.footer.data_blocks.get(self.next_block) else {
+                return Ok(false);
+            };
+            self.next_block += 1;
+            self.rows = SegmentReader::read_data_block_with_doc_ids(
+                store,
+                &self.segment_id,
+                entry,
+                self.footer.version,
+            )?
+            .into();
+        }
+        Ok(true)
     }
 }
 

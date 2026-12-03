@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::BinWriter;
-use crate::engine::{SyncbaseEngine, TailView};
+use crate::engine::{JobStep, StepBudget, SyncbaseEngine, TailView};
 use crate::error::{Error, Result};
 use crate::mutation::{MutationOp, PendingMutation};
 use crate::protocol::{AffectedRow, ServerBatch, SyncFilter};
@@ -470,6 +470,12 @@ struct Tab {
     rejects: Vec<LiveReject>,
     confirmed: Vec<u64>,
     reads: Vec<(u32, LiveView, Vec<RowKey>)>,
+    /// Where a partial update stopped: the next one re-runs dirty
+    /// subscriptions after this one first, so none starves.
+    resume_after: Option<SubId>,
+    /// The last budgeted update sent fresh results and left a backlog of
+    /// held rows for the next one (which then works on them first).
+    deferred_touched: bool,
 }
 
 /// Old versions of predicted rows, per view, read before a write.
@@ -484,6 +490,8 @@ pub struct LiveTable {
     tabs: BTreeMap<TabId, Tab>,
     epoch: u64,
     max_held_rows: usize,
+    /// Held rows a budgeted update re-checks between clock checks.
+    touched_chunk: usize,
     /// Origin of every write a tab sent that the server has not settled:
     /// client event id to tab and local sequence.
     origin: HashMap<String, (TabId, u64)>,
@@ -504,6 +512,7 @@ impl LiveTable {
             tabs: BTreeMap::new(),
             epoch: 0,
             max_held_rows: DEFAULT_MAX_HELD_ROWS,
+            touched_chunk: 64,
             origin: HashMap::new(),
             applied_ids: HashSet::new(),
             applied_order: VecDeque::new(),
@@ -530,6 +539,12 @@ impl LiveTable {
     /// sent again when a result references it.
     pub fn set_max_held_rows(&mut self, n: usize) {
         self.max_held_rows = n.max(1);
+    }
+
+    /// Held rows a budgeted update ([`Self::take_update_within`]) re-checks
+    /// between looks at the clock (default 64).
+    pub fn set_touched_chunk(&mut self, n: usize) {
+        self.touched_chunk = n.max(1);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1116,6 +1131,7 @@ impl LiveTable {
         if self.tabs.is_empty() {
             return e.evict_rows(keys);
         }
+        self.finish_job(e)?;
         let predicted = Self::with_pending(e, keys.iter().cloned());
         let probe = self.probe(e, predicted);
         let affected = e.evict_rows(keys)?;
@@ -1144,6 +1160,40 @@ impl LiveTable {
         // The named overlay is gone with its promotion.
         self.overlay_discarded(name);
         Ok(res)
+    }
+
+    /// One step of the engine's running job ([`SyncbaseEngine::step_job`]).
+    /// The step that publishes an eviction is observed like
+    /// [`Self::evict_rows`]; other jobs change no row of any view.
+    pub fn step_job<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        budget: &mut StepBudget<'_>,
+    ) -> Result<JobStep> {
+        if self.tabs.is_empty() {
+            return e.step_job(budget);
+        }
+        let probe = e.job_publish_keys().cloned().map(|keys| {
+            let keys = Self::with_pending(e, keys);
+            self.probe(e, keys)
+        });
+        let step = e.step_job(budget)?;
+        if let (Some(probe), JobStep::Done(d)) = (probe, &step) {
+            self.observe(e, probe, &d.affected);
+        }
+        Ok(step)
+    }
+
+    /// Run the engine's running job to completion through [`Self::step_job`]
+    /// (before a synchronous call that would finish it unobserved).
+    pub fn finish_job<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+    ) -> Result<()> {
+        while e.job_kind().is_some() {
+            self.step_job(e, &mut StepBudget::unlimited())?;
+        }
+        Ok(())
     }
 
     /// A write whose rows are not predicted (purge, reset, import,
@@ -1215,16 +1265,47 @@ impl LiveTable {
         e: &SyncbaseEngine<O, W>,
         tab: TabId,
     ) -> Result<Option<Vec<u8>>> {
+        self.take_update_within(e, tab, None)
+    }
+
+    /// Whether `tab` has something for its next update: a subscription to
+    /// re-run, a held row to re-check, a read to answer, a reject or
+    /// confirmation, or acknowledged writes not reported yet.
+    pub fn has_update(&self, tab: TabId) -> bool {
+        self.tabs.get(&tab).is_some_and(|t| {
+            t.subs.values().any(|s| s.dirty)
+                || !t.touched.is_empty()
+                || !t.reads.is_empty()
+                || !t.rejects.is_empty()
+                || !t.confirmed.is_empty()
+                || t.applied_local_seq != t.sent_local_seq
+        })
+    }
+
+    /// [`Self::take_update`] that stops once `expired` says so, after at
+    /// least one subscription re-ran or a few held rows were re-checked: the
+    /// frame then carries what was done so far, and leaves the rest (other
+    /// subscriptions, held rows a write touched, acknowledgements, rejects)
+    /// to the next update ([`Self::has_update`]). Held rows are re-checked
+    /// only after every dirty subscription re-ran. Acknowledgements wait for
+    /// the last part, so a tab never learns a write was applied before
+    /// every subscription shows it; a held row is removed only once no
+    /// subscription result still names it.
+    pub fn take_update_within<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &SyncbaseEngine<O, W>,
+        tab: TabId,
+        expired: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<Vec<u8>>> {
         let epoch = self.epoch;
         let max_held = self.max_held_rows;
+        let chunk = self.touched_chunk;
         let Some(t) = self.tabs.get_mut(&tab) else {
             return Ok(None);
         };
         let mut header = UpdateHeader {
             epoch,
-            applied_local_seq: t.applied_local_seq,
-            rejects: std::mem::take(&mut t.rejects),
-            confirmed: std::mem::take(&mut t.confirmed),
+            applied_local_seq: t.sent_local_seq,
             ..Default::default()
         };
         // Rows to send per view, in a stable order.
@@ -1232,10 +1313,21 @@ impl LiveTable {
         let mut scratch = BinWriter::new();
         let mut reruns = 0u64;
         let mut changed = 0u64;
-        for sub in t.subs.values_mut() {
+        let mut partial = false;
+        let resume = t.resume_after.take();
+        let (head, tail): (Vec<_>, Vec<_>) = t
+            .subs
+            .iter_mut()
+            .partition(|(id, _)| resume.is_none_or(|r| **id > r));
+        for (&sub_id, sub) in head.into_iter().chain(tail) {
             if !sub.dirty {
                 continue;
             }
+            if reruns > 0 && expired.is_some_and(|f| f()) {
+                partial = true;
+                break;
+            }
+            t.resume_after = Some(sub_id);
             sub.dirty = false;
             reruns += 1;
             let (result, result_rows) = run_subscription(e, &sub.req);
@@ -1259,18 +1351,45 @@ impl LiveTable {
                 sub.last = Some(result);
             }
         }
-        // Held rows a write changed: send the new version, or drop the row.
-        let touched = std::mem::take(&mut t.touched);
-        for (view, key) in touched {
+        // Held rows a write changed: send the new version, or drop the row
+        // (only once every subscription re-ran: a stale result may name it).
+        // Checked `touched_chunk` at a time against the budget; the rest wait.
+        // A backlog of held rows (an eviction touches every row the tab
+        // holds) waits for the next part when this one re-ran subscriptions:
+        // their results go out first. Alternating, so acknowledgements,
+        // which wait for the backlog, still come.
+        if expired.is_some() && reruns > 0 && t.touched.len() > chunk && !t.deferred_touched {
+            partial = true;
+        }
+        t.deferred_touched = partial && reruns > 0 && !t.touched.is_empty();
+        let mut views: Vec<(LiveView, Option<crate::layer::ReadView<'_, O>>)> = Vec::new();
+        let mut checked = 0usize;
+        while !partial {
+            let Some((view, key)) = t.touched.pop_first() else {
+                break;
+            };
+            if checked > 0 && checked.is_multiple_of(chunk) && expired.is_some_and(|f| f()) {
+                t.touched.insert((view, key));
+                partial = true;
+                break;
+            }
+            checked += 1;
             let Some(&have) = t.held.get(&(view.clone(), key.clone())) else {
                 continue;
             };
             if rows.get(&view).is_some_and(|m| m.contains_key(&key)) {
                 continue;
             }
-            let now = e
-                .tail_view(view.tail())
-                .ok()
+            let i = match views.iter().position(|(v, _)| *v == view) {
+                Some(i) => i,
+                None => {
+                    views.push((view.clone(), e.tail_view(view.tail()).ok()));
+                    views.len() - 1
+                }
+            };
+            let now = views[i]
+                .1
+                .as_ref()
                 .and_then(|rv| rv.get_raw(&key).ok().flatten())
                 .filter(|r| !r.is_deleted());
             match now {
@@ -1290,6 +1409,13 @@ impl LiveTable {
                     });
                 }
             }
+        }
+        drop(views);
+        // Acknowledgements and rejects go with the last part.
+        if !partial {
+            header.applied_local_seq = t.applied_local_seq;
+            header.rejects = std::mem::take(&mut t.rejects);
+            header.confirmed = std::mem::take(&mut t.confirmed);
         }
         // One-shot reads.
         for (req_id, view, keys) in std::mem::take(&mut t.reads) {
@@ -1350,8 +1476,8 @@ impl LiveTable {
         self.stats.reruns += reruns;
         self.stats.changed_results += changed;
         let t = self.tabs.get_mut(&tab).expect("tab");
-        let seq_moved = t.applied_local_seq != t.sent_local_seq;
-        t.sent_local_seq = t.applied_local_seq;
+        let seq_moved = header.applied_local_seq != t.sent_local_seq;
+        t.sent_local_seq = header.applied_local_seq;
         let row_count: usize = rows.values().map(BTreeMap::len).sum();
         if header.results.is_empty()
             && header.rejects.is_empty()
