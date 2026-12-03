@@ -10,6 +10,9 @@ import {
   Model,
   type PartialLoadRequest,
   type ReactiveCollection,
+  type RustWasmModule,
+  type SyncTransport,
+  createInProcessHost,
   SimpleTextCrdtCodec,
   type SimpleTextDoc,
   SyncedStore,
@@ -21,6 +24,7 @@ import {
   model,
 } from "@syncbase/client";
 import { SuspenseResource, runInTransition, signal } from "@syncbase/reactive";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
   SyncbaseProvider,
   useCollection,
@@ -54,6 +58,24 @@ class Todo extends Model {
   get displayLabel(): string {
     return `${this.title} (${this.done ? "done" : "open"})`;
   }
+}
+
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+
+/**
+ * Every store here reads an in-process engine host through its cache (RFC 0004): rows and
+ * query results come from the host one message hop later, so tests preload what a route
+ * loader would, and wait for the host (`store.settled()`) where a write's effect on other
+ * queries is checked.
+ */
+function hostStore(transport?: SyncTransport): SyncedStore {
+  const host = createInProcessHost({
+    models: [User, Team, Todo],
+    wasm,
+    ...(transport ? { transport } : {}),
+    opfsOptions: { getOpfsRoot: async () => null },
+  });
+  return new SyncedStore({ models: [User, Team, Todo], host });
 }
 
 async function renderStreamToString(element: React.ReactElement): Promise<string> {
@@ -106,9 +128,9 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     };
 
     const hub = new InMemorySyncHub(backend);
-    const store = new SyncedStore({ models: [User, Team, Todo], transport: hub.createTransport() });
+    const store = hostStore(hub.createTransport());
     await store.connect();
-    const team = store.get(Team, "eng")!;
+    const team = (await store.load(Team, "eng"))!;
 
     // 1. Plain component using `useModel` and reading `team.todos.items` directly (no observer()).
     function TodoList({ teamId }: { teamId: string }) {
@@ -148,7 +170,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
   });
 
   test("useCrdt() renders live CRDT document text", async () => {
-    const store = new SyncedStore({ models: [User, Team, Todo] });
+    const store = hostStore();
     const todo = store.create(Todo, { title: "Doc", teamId: "eng" }, { id: "d1" });
     await todo.save();
     todo.body.doc.append("c1", "Rich text works", 1);
@@ -206,10 +228,10 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       };
 
       const hub = new InMemorySyncHub(backend);
-      const store = new SyncedStore({ models: [User, Team, Todo], transport: hub.createTransport() });
+      const store = hostStore(hub.createTransport());
       await store.connect();
       // Pre-hydrate "eng" so initial mount renders immediately.
-      await store.get(Team, "eng")!.todos.load();
+      await (await store.load(Team, "eng"))!.todos.load();
 
       let fallbackCommits = 0;
       function Fallback() {
@@ -300,7 +322,8 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       // Now resolve the "design" partial fetch -> transitions directly to Design without any fallback flash!
       await act(async () => {
         releaseDesignFetch();
-        await Promise.resolve();
+        await store.where(Todo, "teamId", "design").load();
+        await store.settled();
       });
       expect(container.textContent).toContain("Design");
       expect(container.textContent).toContain("Design Icons");
@@ -351,9 +374,9 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       };
 
       const hub = new InMemorySyncHub(backend);
-      const store = new SyncedStore({ models: [User, Team, Todo], transport: hub.createTransport() });
+      const store = hostStore(hub.createTransport());
       await store.connect();
-      await store.get(Team, "eng")!.todos.load();
+      await (await store.load(Team, "eng"))!.todos.load();
 
       // Store-driven selection signal updated via runInTransition -> must NOT flash Suspense fallback!
       const selectedTeam = signal("eng");
@@ -438,7 +461,8 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       await act(async () => {
         releaseOps();
-        await Promise.resolve();
+        await store.where(Todo, "teamId", "ops").load();
+        await store.settled();
       });
       expect(container.textContent).toContain("Ops:Ops Task");
       expect(fallbackCommits).toBe(0);
@@ -454,7 +478,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
   test("tracking Proxy preserves React.memo structural sharing, tracks @belongsTo & custom getters, blocks render mutations, and allows direct mutations in handlers", async () => {
     const dom = installMinimalDom();
     try {
-      const store = new SyncedStore({ models: [User, Team, Todo] });
+      const store = hostStore();
       const alice = store.create(User, { name: "Alice" }, { id: "u1" });
       const bob = store.create(User, { name: "Bob" }, { id: "u2" });
       await alice.save();
@@ -466,6 +490,8 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       const t2 = store.create(Todo, { title: "Beta", done: false, teamId: "core", assigneeId: "u2" }, { id: "t2" });
       await t1.save();
       await t2.save();
+      // A route loader's preload: the list's first result is cached before the first render.
+      await team.todos.load();
 
       const rowRenders: Record<string, number> = { t1: 0, t2: 0 };
       let capturedSnapshot: Todo | null = null;
@@ -586,13 +612,14 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
   test("useModel(instance) isolates heavy child re-renders and useModel(Class, id) is O(1) per-row", async () => {
     const dom = installMinimalDom();
     try {
-      const store = new SyncedStore({ models: [User, Team, Todo] });
+      const store = hostStore();
       const team = store.create(Team, { name: "Core" }, { id: "core" });
       await team.save();
       const t1 = store.create(Todo, { title: "One", teamId: "core" }, { id: "t1" });
       const t2 = store.create(Todo, { title: "Two", teamId: "core" }, { id: "t2" });
       await t1.save();
       await t2.save();
+      await team.todos.load();
 
       let listRenders = 0;
       let t1ChildRenders = 0;
@@ -654,6 +681,26 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       expect(t2ChildRenders).toBe(2);
       expect(singleRowRenders).toBe(1);
 
+      // A row outside the list (the host's update names no result of this screen): no re-render.
+      await act(async () => {
+        await store.create(Todo, { title: "Elsewhere", teamId: "other" }, { id: "t3" }).save();
+        await store.settled();
+      });
+      expect(listRenders).toBe(1);
+      expect(t1ChildRenders + t2ChildRenders + singleRowRenders).toBe(4);
+
+      // A row enters the list: the list re-renders once, the rows it had keep their objects
+      // (memo holds), so they do not re-render (RFC 0004 section 10.1).
+      await act(async () => {
+        await store.create(Todo, { title: "Three", teamId: "core" }, { id: "t4" }).save();
+        await store.settled();
+      });
+      expect(container.textContent).toContain("Three");
+      expect(listRenders).toBe(2);
+      expect(t1ChildRenders).toBe(1);
+      expect(t2ChildRenders).toBe(2);
+      expect(singleRowRenders).toBe(1);
+
       await act(async () => {
         root.unmount();
       });
@@ -708,10 +755,10 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       };
 
       const hub = new InMemorySyncHub(backend);
-      const store = new SyncedStore({ models: [User, Team, Todo], transport: hub.createTransport() });
+      const store = hostStore(hub.createTransport());
       await store.connect();
       // Pre-load the team's todos (1 single call); Users u1, u2, u3 are NOT loaded yet!
-      await store.get(Team, "eng")!.todos.load();
+      await (await store.load(Team, "eng"))!.todos.load();
       expect(singleCalls).toBe(1);
       expect(batchCalls.length).toBe(0);
 

@@ -1,12 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
   MemoryPersistence,
   Model,
+  type RustWasmModule,
   SyncedStore,
+  createInProcessHost,
   defineMigration,
   field,
   model,
 } from "../src/index.ts";
+
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
 @model({ name: "Task", loadStrategy: "instant" })
 class Task extends Model {
@@ -16,12 +21,22 @@ class Task extends Model {
   @field() accessor status = "todo";
 }
 
+/** A store on an in-process engine host (RFC 0004): reads come from its cache. */
+function hostStore(syncGroups: string[]): SyncedStore {
+  const host = createInProcessHost({ models: [Task], wasm, opfsOptions: { getOpfsRoot: async () => null } });
+  return new SyncedStore({ models: [Task], host, syncGroups });
+}
+
+/** Read once (subscribes), wait for the host's answers, read again from the cache. */
+async function cached<T>(store: SyncedStore, read: () => T): Promise<T> {
+  read();
+  await store.settled();
+  return read();
+}
+
 describe("@syncbase/client query builder, schema migrations & sync-group revocation", () => {
   test("SyncbaseQuery supports where, whereIn, whereRange, search, orderBy, offset, limit, first, count", async () => {
-    const store = new SyncedStore({
-      models: [Task],
-      syncGroups: ["team:eng", "team:design"],
-    });
+    const store = hostStore(["team:eng", "team:design"]);
     const rows = [
       { id: "t1", title: "Rust segment range reader", teamId: "eng", priority: 1, status: "in_progress" },
       { id: "t2", title: "Cloudflare R2 range cache", teamId: "eng", priority: 2, status: "todo" },
@@ -41,12 +56,22 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
       .search("range")
       .orderBy("priority", "desc");
 
+    // Nothing cached yet: a read outside a render answers empty and reports pending.
+    expect(q.all()).toEqual([]);
+    expect(store.queryStatus(q)).toBe("pending");
+    await store.preload(q);
+    expect(store.queryStatus(q)).toBe("ready");
     expect(q.all().map((t) => t.id)).toEqual(["t2", "t1"]);
-    expect(q.first()?.id).toBe("t2");
-    expect(q.count()).toBe(2);
-    expect(store.query(Task).orderBy("priority", "asc").offset(1).limit(2).all().map((t) => t.id)).toEqual(["t2", "t3"]);
+    expect((await cached(store, () => q.first()))?.id).toBe("t2");
+    expect(await cached(store, () => q.count())).toBe(2);
+    const paged = store.query(Task).orderBy("priority", "asc").offset(1).limit(2);
+    await store.preload(paged);
+    expect(paged.all().map((t) => t.id)).toEqual(["t2", "t3"]);
+    store.dispose();
   });
 
+  // Not on the host yet: a host opens its own storage, and migrating a persisted replica there
+  // is not built (RFC 0004 section 8.1); this runs today's store-level persistence.
   test("schema migrations upgrade persisted v1 snapshots to v2 and clear incompatible downgrades", async () => {
     const persistence = new MemoryPersistence();
     const storeV1 = new SyncedStore({
@@ -117,17 +142,15 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
   });
 
   test("revokeSyncGroups purges unauthorized cached rows immediately", async () => {
-    const store = new SyncedStore({
-      models: [Task],
-      syncGroups: ["team:eng", "team:secret"],
-    });
+    const store = hostStore(["team:eng", "team:secret"]);
     await store.create(Task, { title: "Public eng", teamId: "eng" }, { id: "t1", syncGroups: ["team:eng"] }).save();
     await store.create(Task, { title: "Top secret", teamId: "secret" }, { id: "t2", syncGroups: ["team:secret"] }).save();
 
-    expect(store.all(Task).length).toBe(2);
-    const evicted = store.revokeSyncGroups(["team:secret"]);
+    expect((await cached(store, () => store.all(Task))).length).toBe(2);
+    const evicted = await store.revokeSyncGroups(["team:secret"]);
     expect(evicted).toBe(1);
     expect(store.all(Task).map((t) => t.id)).toEqual(["t1"]);
     expect(store.get(Task, "t2")).toBeUndefined();
+    store.dispose();
   });
 });

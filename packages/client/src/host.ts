@@ -88,32 +88,91 @@ export type LiveTabMessage =
 export type LiveHostMessage =
   /** First message of a host to a tab: `durable` when acknowledged writes survive a restart of the host. */
   | { type: "liveHost"; durable: boolean }
-  | { type: "liveUpdate"; frame: Uint8Array }
+  /**
+   * `more`: a later part of the same update follows (a large update goes out in parts,
+   * RFC 0004 section 10.3); `status`: the host's sync cursor and pending writes after it.
+   */
+  | { type: "liveUpdate"; frame: Uint8Array; more?: boolean; status?: LiveHostStatus }
+  /** The last part of an update had nothing left to send: what the earlier parts held applies now. */
+  | { type: "liveUpdateEnd"; frame?: undefined; status?: LiveHostStatus }
   | { type: "liveError"; subId?: number; error: string };
+
+/** The host's sync state, sent with every update. */
+export interface LiveHostStatus {
+  headSeq: number;
+  /** Writes of the default view the host holds for the server (all tabs). */
+  pending: number;
+}
 
 /** A row of the tab: the frame it came in and its index, decoded on first read. */
 interface HeldRow {
-  frame: ReturnType<typeof decodeUpdateFrame<LiveUpdateHeader>>;
+  frame: ReturnType<typeof decodeUpdateFrame<LiveUpdateHeader>> | null;
   index: number;
   decoded?: RowState;
 }
 
-const viewKey = (view: string | undefined, model: string, id: string) => `${view ?? ""}\u0000${model}\u0000${id}`;
+/** What one applied update changed in the tab (`onUpdate`), in one synchronous step. */
+export interface LiveUpdateEvent {
+  header: LiveUpdateHeader;
+  /** Another part of this update follows: results of subscriptions already answered wait for the last one. */
+  more: boolean;
+  /** Rows that arrived (new or a new version), by view. */
+  rows: Array<{ view?: string; model: string; id: string }>;
+  /** Rows the tab dropped: removed by the host, or not sent again after a rebind. */
+  removed: Array<{ view?: string; model: string; id: string }>;
+  /** Results applied in this step (first results of new subscriptions arrive at once; changes with the last part). */
+  results: LiveResult[];
+  /** Rejects applied in this step. */
+  rejects: LiveReject[];
+  status?: LiveHostStatus;
+}
+
+const EMPTY_FRAME: ReturnType<typeof decodeUpdateFrame<LiveUpdateHeader>> = {
+  header: { epoch: 0, appliedLocalSeq: 0 },
+  rowCount: 0,
+  keyAt: () => {
+    throw new RangeError("empty update");
+  },
+  rowAt: () => {
+    throw new RangeError("empty update");
+  },
+};
+
+export const viewKey = (view: string | undefined, model: string, id: string) => `${view ?? ""}\u0000${model}\u0000${id}`;
+
+/** Rows of a frame up to this many are decoded as the frame arrives (RFC 0004 section 7.3); larger frames lazily. */
+export const EAGER_DECODE_ROWS = 200;
 
 /**
  * A tab's end of the live protocol on one port. Keeps the latest result
  * of every subscription and the rows the host sent (by view), applies
- * updates in order, and numbers optimistic writes. Phase 2 builds the
- * main-thread cache and patch layer on top of it.
+ * updates in order, and numbers optimistic writes. The main-thread cache
+ * (`cache.ts`) is built on it.
+ *
+ * An update in parts (`more`): rows apply as each part arrives (a row only
+ * ever gets newer); the first result of a subscription applies at once;
+ * changed results of subscriptions that already had one, removals,
+ * acknowledgements and rejects apply together with the last part, so the
+ * tab never shows some of the results of one change without the others
+ * (RFC 0004 section 6.2).
  */
 export class LiveHostClient {
-  private readonly _port: SharedPortLike;
+  private _port: SharedPortLike;
   private readonly _onMessage: (ev: { data: unknown }) => void;
   private readonly _results = new Map<number, LiveResult>();
   private readonly _requests = new Map<number, LiveSubscribeRequest>();
   private readonly _rows = new Map<string, HeldRow>();
-  private readonly _listeners = new Set<(header: LiveUpdateHeader) => void>();
+  private readonly _listeners = new Set<(header: LiveUpdateHeader, ev: LiveUpdateEvent) => void>();
   private readonly _reads = new Map<number, (found: RowKey[]) => void>();
+  /** Changed results and removals of an update whose last part has not arrived. */
+  private readonly _heldResults = new Map<number, LiveResult>();
+  private readonly _heldRemovals = new Map<string, { view?: string; model: string; id: string }>();
+  /** Rows held before a rebind, not yet sent again by the new host (dropped after its first full update). */
+  private _staleRows: Map<string, HeldRow> | null = null;
+  /** The read sent last by `rebind`; stale rows go once it is answered and the update is whole. */
+  private _rebindRead: { reqId: number; answered: boolean } | null = null;
+  /** Waiters for the end of an update (`sync`). */
+  private _syncWaiters: Array<{ reqId: number; answered: boolean; resolve: () => void }> = [];
   private _nextSub = 1;
   private _nextRead = 1;
   private _localSeq = 0;
@@ -134,6 +193,8 @@ export class LiveHostClient {
   readonly rejects: LiveReject[] = [];
   readonly errors: string[] = [];
   updates = 0;
+  /** Rows decoded so far (main-thread cost counters, `cache.ts` stats). */
+  rowsDecoded = 0;
 
   constructor(port: SharedPortLike) {
     this._port = port;
@@ -141,11 +202,16 @@ export class LiveHostClient {
       const msg = ev.data as LiveHostMessage | null;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "liveHost") this._durable = msg.durable;
-      else if (msg.type === "liveUpdate") this.apply(msg.frame);
+      else if (msg.type === "liveUpdate") this.apply(msg.frame, msg.more === true, msg.status);
+      else if (msg.type === "liveUpdateEnd") this.apply(null, false, msg.status);
       else if (msg.type === "liveError") this.errors.push(msg.error);
     };
     port.addEventListener("message", this._onMessage);
     port.start?.();
+  }
+
+  get port(): SharedPortLike {
+    return this._port;
   }
 
   get epoch(): number {
@@ -165,6 +231,11 @@ export class LiveHostClient {
     return this._forwarded.size;
   }
 
+  /** The update in flight has parts left (results wait for them). */
+  get midUpdate(): boolean {
+    return this._heldResults.size > 0 || this._heldRemovals.size > 0;
+  }
+
   private send(msg: LiveTabMessage): void {
     this._port.postMessage({ type: "live", msg });
   }
@@ -180,6 +251,7 @@ export class LiveHostClient {
   unsubscribe(subId: number): void {
     this._requests.delete(subId);
     this._results.delete(subId);
+    this._heldResults.delete(subId);
     this.send({ kind: "unsubscribe", subId });
   }
 
@@ -201,9 +273,36 @@ export class LiveHostClient {
     });
   }
 
+  /**
+   * Resolves once the host processed every message this tab sent before the
+   * call and the update carrying their effect (all its parts) is applied.
+   */
+  sync(): Promise<void> {
+    const reqId = this._nextRead++;
+    return new Promise((resolve) => {
+      const w = { reqId, answered: false, resolve };
+      this._syncWaiters.push(w);
+      this._reads.set(reqId, () => {
+        w.answered = true;
+      });
+      this.send({ kind: "read", reqId, keys: [] });
+    });
+  }
+
+  /** Forget a row here only (the cache evicted it; `release` tells the host, once per turn). */
+  forget(model: string, id: string, view?: string): void {
+    const vk = viewKey(view, model, id);
+    this._rows.delete(vk);
+    this._staleRows?.delete(vk);
+  }
+
   /** Drop rows from the cache and tell the host. */
   release(keys: RowKey[], view?: string): void {
-    for (const k of keys) this._rows.delete(viewKey(view, k.model, k.id));
+    for (const k of keys) {
+      const vk = viewKey(view, k.model, k.id);
+      this._rows.delete(vk);
+      this._staleRows?.delete(vk);
+    }
     this.send({ kind: "release", keys, ...(view !== undefined ? { view } : {}) });
   }
 
@@ -212,21 +311,48 @@ export class LiveHostClient {
   }
 
   /**
-   * A new host (leader change, reconnect to a replaced worker): the tab
-   * resubscribes every live query, forgets the rows it held (the new host
-   * starts with an empty sent-version map) and re-sends every write the
-   * old host had not acknowledged, and those a host without durable
-   * storage had (a durable one restored them from `pending.sbw1`); the
-   * host drops writes whose `clientEventId` it has pending or applied.
+   * A new host (leader change, reconnect to a replaced worker, `port` when
+   * the tab reaches it on a new port): the tab resubscribes every live
+   * query and re-sends every write the old host had not acknowledged, and
+   * those a host without durable storage had (a durable one restored them
+   * from `pending.sbw1`); the host drops writes whose `clientEventId` it has
+   * pending or applied. The new host starts with an empty sent-version map:
+   * rows the tab held stay readable until the new host's first full update,
+   * which sends again every row a result references; rows it did not send
+   * are dropped then. Results stay until their new answer arrives.
    */
-  rebind(): void {
+  rebind(port?: SharedPortLike): void {
+    if (port && port !== this._port) {
+      this._port.removeEventListener?.("message", this._onMessage);
+      this._port = port;
+      port.addEventListener("message", this._onMessage);
+      port.start?.();
+    }
+    const stale = this._staleRows ?? new Map<string, HeldRow>();
+    for (const [k, v] of this._rows) stale.set(k, v);
     this._rows.clear();
-    // The new host says again whether it is durable.
+    this._staleRows = stale;
+    this._heldResults.clear();
+    this._heldRemovals.clear();
+    // The new host says again whether it is durable, and counts epochs from its own start.
     this._durable = false;
     this._appliedLocalSeq = 0;
+    this._epoch = 0;
     for (const req of this._requests.values()) this.send({ kind: "subscribe", req });
     const resend = [...this._forwarded.values(), ...this._unacked].sort((a, b) => a.localSeq - b.localSeq);
     for (const w of resend) this.send({ kind: "mutate", ...w });
+    // Answered after every resubscribe (same queue priority, in order): an update in which each
+    // result was answered again, so stale rows are dropped then; also wakes `sync` waiters.
+    const reqId = this._nextRead++;
+    const mark = { reqId, answered: false };
+    this._rebindRead = mark;
+    this._reads.set(reqId, () => {
+      mark.answered = true;
+    });
+    this.send({ kind: "read", reqId, keys: [] });
+    for (const w of this._syncWaiters) {
+      if (!w.answered) this.send({ kind: "read", reqId: w.reqId, keys: [] });
+    }
   }
 
   result(subId: number): LiveResult | undefined {
@@ -241,21 +367,38 @@ export class LiveHostClient {
     return [...this._requests.keys()];
   }
 
+  /** Whether the tab holds this row (decoded or not). */
+  has(model: string, id: string, view?: string): boolean {
+    const k = viewKey(view, model, id);
+    return this._rows.has(k) || (this._staleRows?.has(k) ?? false);
+  }
+
   row(model: string, id: string, view?: string): RowState | undefined {
-    const held = this._rows.get(viewKey(view, model, id));
+    const k = viewKey(view, model, id);
+    const held = this._rows.get(k) ?? this._staleRows?.get(k);
     if (!held) return undefined;
-    held.decoded ??= held.frame.rowAt(held.index).row;
+    if (!held.decoded) {
+      held.decoded = held.frame!.rowAt(held.index).row;
+      held.frame = null;
+      this.rowsDecoded++;
+    }
     return held.decoded;
   }
 
   heldRows(): Array<{ view?: string; key: RowKey }> {
-    return [...this._rows.keys()].map((k) => {
+    const keys = new Set([...this._rows.keys(), ...(this._staleRows?.keys() ?? [])]);
+    return [...keys].map((k) => {
       const [view, model, id] = k.split("\u0000") as [string, string, string];
       return { ...(view ? { view } : {}), key: { model, id } };
     });
   }
 
-  onUpdate(listener: (header: LiveUpdateHeader) => void): () => void {
+  /** Rows held, without decoding (stats). */
+  get rowCount(): number {
+    return this._rows.size + (this._staleRows?.size ?? 0);
+  }
+
+  onUpdate(listener: (header: LiveUpdateHeader, ev: LiveUpdateEvent) => void): () => void {
     this._listeners.add(listener);
     return () => this._listeners.delete(listener);
   }
@@ -264,38 +407,86 @@ export class LiveHostClient {
     this._port.removeEventListener?.("message", this._onMessage);
   }
 
-  private apply(bytes: Uint8Array): void {
-    const frame = decodeUpdateFrame<LiveUpdateHeader>(bytes);
-    const h = frame.header;
+  private apply(bytes: Uint8Array | null, more: boolean, status?: LiveHostStatus): void {
+    const frame = bytes ? decodeUpdateFrame<LiveUpdateHeader>(bytes) : EMPTY_FRAME;
+    const h = bytes ? frame.header : { epoch: this._epoch, appliedLocalSeq: this._appliedLocalSeq };
     if (h.epoch < this._epoch) throw new Error(`live update epoch ${h.epoch} after ${this._epoch}`);
     this._epoch = h.epoch;
     this.updates++;
+    const eager = frame.rowCount <= EAGER_DECODE_ROWS;
+    const rows: LiveUpdateEvent["rows"] = [];
     let i = 0;
     for (const rv of h.rowViews ?? []) {
       for (let n = 0; n < rv.count; n++, i++) {
         const key = frame.keyAt(i);
-        this._rows.set(viewKey(rv.view, key.model, key.id), { frame, index: i });
+        const vk = viewKey(rv.view, key.model, key.id);
+        const held: HeldRow = eager ? { frame: null, index: i, decoded: frame.rowAt(i).row } : { frame, index: i };
+        if (eager) this.rowsDecoded++;
+        this._rows.set(vk, held);
+        this._staleRows?.delete(vk);
+        this._heldRemovals.delete(vk);
+        rows.push({ ...(rv.view !== undefined ? { view: rv.view } : {}), model: key.model, id: key.id });
       }
     }
-    for (const r of h.removed ?? []) this._rows.delete(viewKey(r.view, r.model, r.id));
+    for (const r of h.removed ?? []) this._heldRemovals.set(viewKey(r.view, r.model, r.id), r);
+    const results: LiveResult[] = [];
     for (const r of h.results ?? []) {
-      if (this._requests.has(r.subId)) this._results.set(r.subId, r);
+      if (!this._requests.has(r.subId)) continue;
+      if (!this._results.has(r.subId)) {
+        this._results.set(r.subId, r);
+        this._heldResults.delete(r.subId);
+        results.push(r);
+      } else {
+        this._heldResults.set(r.subId, r);
+      }
     }
-    this._appliedLocalSeq = Math.max(this._appliedLocalSeq, h.appliedLocalSeq);
-    while (this._unacked.length > 0 && this._unacked[0]!.localSeq <= this._appliedLocalSeq) {
-      const w = this._unacked.shift()!;
-      if (w.overlay === undefined && !this._durable) this._forwarded.set(w.localSeq, w);
-    }
-    for (const rej of h.rejects ?? []) {
-      this.rejects.push(rej);
-      this._forwarded.delete(rej.localSeq);
-    }
-    for (const seq of h.confirmed ?? []) this._forwarded.delete(seq);
     for (const read of h.reads ?? []) {
       this._reads.get(read.reqId)?.(read.found);
       this._reads.delete(read.reqId);
     }
-    for (const l of this._listeners) l(h);
+    const removed: LiveUpdateEvent["removed"] = [];
+    const rejects: LiveReject[] = [];
+    if (!more) {
+      for (const [vk, r] of this._heldRemovals) {
+        this._rows.delete(vk);
+        this._staleRows?.delete(vk);
+        removed.push(r);
+      }
+      this._heldRemovals.clear();
+      for (const [subId, r] of this._heldResults) {
+        if (!this._requests.has(subId)) continue;
+        this._results.set(subId, r);
+        results.push(r);
+      }
+      this._heldResults.clear();
+      this._appliedLocalSeq = Math.max(this._appliedLocalSeq, h.appliedLocalSeq);
+      while (this._unacked.length > 0 && this._unacked[0]!.localSeq <= this._appliedLocalSeq) {
+        const w = this._unacked.shift()!;
+        if (w.overlay === undefined && !this._durable) this._forwarded.set(w.localSeq, w);
+      }
+      for (const rej of h.rejects ?? []) {
+        this.rejects.push(rej);
+        rejects.push(rej);
+        this._forwarded.delete(rej.localSeq);
+      }
+      for (const seq of h.confirmed ?? []) this._forwarded.delete(seq);
+      // After a rebind, the first full update re-sent every row a result references: the rest is gone.
+      if (this._staleRows && this._rebindRead?.answered) {
+        this._rebindRead = null;
+        for (const vk of this._staleRows.keys()) {
+          const [view, model, id] = vk.split("\u0000") as [string, string, string];
+          removed.push({ ...(view ? { view } : {}), model, id });
+        }
+        this._staleRows = null;
+      }
+    }
+    const ev: LiveUpdateEvent = { header: h, more, rows, removed, results, rejects, ...(status ? { status } : {}) };
+    for (const l of this._listeners) l(h, ev);
+    if (!more && this._syncWaiters.length > 0) {
+      const done = this._syncWaiters.filter((w) => w.answered);
+      this._syncWaiters = this._syncWaiters.filter((w) => !w.answered);
+      for (const w of done) w.resolve();
+    }
   }
 }
 
@@ -355,6 +546,9 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
   connectClient(): LiveHostClient;
   /** Resolves once every queued host task and update delivery ran. */
   settled(): Promise<void>;
+  /** The host has an upstream transport (a `SyncedStore` on it syncs). */
+  readonly upstream: boolean;
+  readonly dbName: string;
 } {
   const wasm = opts.wasm;
   const host = new SharedSyncbaseHost(hostOptions({ ...opts, loadWasm: opts.loadWasm ?? (() => wasm!) }));
@@ -368,6 +562,8 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
     connect,
     connectClient: () => new LiveHostClient(connect()),
     settled: () => host.settled(),
+    upstream: Boolean(opts.transport || opts.createTransport),
+    dbName: opts.dbName ?? "syncbase",
   };
 }
 

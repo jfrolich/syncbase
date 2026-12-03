@@ -704,11 +704,11 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
 
       for (const shape of shapes) {
         const { headSeq: _h, ...remoteDry } = await store.remoteExplain(shape);
-        const localDry = store._explainQuery(shape);
+        const localDry = await store._explainQuery(shape);
         expect(remoteDry.model).toBe(localDry.model);
         expect(remoteDry.done).toBe(false);
         const remoteAnalyzed = await store.remoteExplain(shape, { analyze: true });
-        const localAnalyzed = store._explainQuery(shape, { analyze: true });
+        const localAnalyzed = await store._explainQuery(shape, { analyze: true });
         expect(remoteAnalyzed.counts.rowsReturned).toBe(localAnalyzed.counts.rowsReturned);
       }
 

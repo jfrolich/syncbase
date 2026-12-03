@@ -3,6 +3,8 @@ import {
   type DependencySource,
   type UpdatePriority,
   batch,
+  enterRenderCapture,
+  exitRenderCapture,
   getCurrentTracker,
   notifyObserver,
   popTracker,
@@ -396,10 +398,12 @@ export class Reaction implements DependencyObserver {
       onDependencyChanged() {},
     };
     pushTracker(collector);
+    enterRenderCapture();
     try {
       const result = fn();
       return { result, deps };
     } finally {
+      exitRenderCapture();
       popTracker();
     }
   }

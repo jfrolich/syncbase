@@ -3,7 +3,7 @@ import { CrdtFieldController } from "./crdt.ts";
 import { type ModelMeta, getModelMeta } from "./decorators.ts";
 import { type ReactiveCollection } from "./collection.ts";
 import type { SyncedStore } from "./store.ts";
-import { type RowState, type ScalarValue, generateId } from "./types.ts";
+import { type RowState, type ScalarValue, generateId, isRowDeleted } from "./types.ts";
 
 export interface ModelInitOptions {
   id?: string;
@@ -45,10 +45,18 @@ export abstract class Model {
   /** Monotonic per-row version signal driving structural-sharing snapshots & `useModel`. */
   private readonly _rowVersion = signal(0);
   private readonly _fieldSignals = new Map<string, Signal<unknown>>();
+  /** Each field's initializer value (or `default`), for a row that lacks the field. */
+  private _fieldInits: Map<string, unknown> | undefined;
   private readonly _dirtyFields = new Map<string, ScalarValue>();
   private readonly _crdtControllers = new Map<string, CrdtFieldController<any>>();
   private readonly _collections = new Map<string, ReactiveCollection<any>>();
   private _explicitSyncGroups?: string[];
+  /**
+   * The row this instance shows, not decoded yet (a store on the host's cache creates
+   * instances for result ids without decoding their rows, RFC 0004 section 7.3): read on
+   * first access to a field, the lifecycle or the row version.
+   */
+  private _lazyRow: (() => RowState | undefined) | null = null;
 
   constructor(store?: SyncedStore | null, initial?: Record<string, unknown>, opts?: ModelInitOptions) {
     this.id = opts?.id ?? (typeof initial?.id === "string" ? initial.id : generateId());
@@ -73,10 +81,12 @@ export abstract class Model {
   }
 
   get lifecycle(): ModelLifecycle {
+    this._ensureHydrated();
     return this._lifecycle.get();
   }
 
   get isNew(): boolean {
+    this._ensureHydrated();
     return this._lifecycle.peek() === "new";
   }
 
@@ -85,17 +95,46 @@ export abstract class Model {
   }
 
   get isDeleted(): boolean {
+    this._ensureHydrated();
     return this._lifecycle.get() === "deleted";
   }
 
   /** Internal per-row version signal used by React snapshot proxies & `useModel`. */
   get _rowVersionSignal(): Signal<number> {
+    this._ensureHydrated();
     return this._rowVersion;
   }
 
   /** Internal lifecycle signal (`new` | `persisted` | `deleted`) for React proxies. */
   get _lifecycleSignal(): Signal<ModelLifecycle> {
+    this._ensureHydrated();
     return this._lifecycle;
+  }
+
+  /** @internal Show `row()` from the first read on, without decoding it now. */
+  _setLazyRow(row: () => RowState | undefined): void {
+    this._lazyRow = row;
+  }
+
+  /** @internal Whether the row is still undecoded (`_setLazyRow`). */
+  get _isLazy(): boolean {
+    return this._lazyRow !== null;
+  }
+
+  /** @internal Whether anything observes this instance (a mounted view): its row stays cached. */
+  _isObserved(): boolean {
+    if (this._rowVersion.subscriberCount > 0 || this._lifecycle.subscriberCount > 0) return true;
+    for (const sig of this._fieldSignals.values()) if (sig.subscriberCount > 0) return true;
+    for (const ctrl of this._crdtControllers.values()) if (ctrl._versionSignal.subscriberCount > 0) return true;
+    return false;
+  }
+
+  private _ensureHydrated(): void {
+    const lazy = this._lazyRow;
+    if (lazy === null) return;
+    this._lazyRow = null;
+    const row = lazy();
+    if (row) this._hydrateFromRow(row, isRowDeleted(row));
   }
 
   /** Underlying live `Model` instance (used to unwrap read-only snapshot proxies). */
@@ -105,6 +144,7 @@ export abstract class Model {
 
   /** Internal helper returning (or initializing) a field's Signal without tracking. */
   _getFieldSignal(name: string): Signal<unknown> {
+    this._ensureHydrated();
     let sig = this._fieldSignals.get(name);
     if (!sig) {
       const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
@@ -115,6 +155,7 @@ export abstract class Model {
   }
 
   get syncGroups(): string[] {
+    this._ensureHydrated();
     if (this._explicitSyncGroups) {
       return this._explicitSyncGroups;
     }
@@ -196,11 +237,18 @@ export abstract class Model {
 
   /** Internal helper checking whether a field signal has been initialized. */
   _hasField(name: string): boolean {
+    this._ensureHydrated();
     return this._fieldSignals.has(name);
+  }
+
+  /** Internal helper called by decorators during construction: a field's initializer value. */
+  _noteFieldInit(name: string, value: unknown): void {
+    if (value !== undefined) (this._fieldInits ??= new Map()).set(name, value);
   }
 
   /** Internal helper called by decorators during initialization. */
   _initField(name: string, value: unknown): void {
+    this._noteFieldInit(name, value);
     const existing = this._fieldSignals.get(name);
     if (!existing) {
       this._fieldSignals.set(name, signal(value));
@@ -211,6 +259,7 @@ export abstract class Model {
 
   /** Internal helper called by `@field` getter. */
   _readField(name: string): unknown {
+    this._ensureHydrated();
     let sig = this._fieldSignals.get(name);
     if (!sig) {
       const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
@@ -222,6 +271,7 @@ export abstract class Model {
 
   /** Non-tracking field read used when freezing immutable per-row snapshots. */
   _peekField(name: string): unknown {
+    this._ensureHydrated();
     let sig = this._fieldSignals.get(name);
     if (!sig) {
       const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
@@ -233,6 +283,7 @@ export abstract class Model {
 
   /** Internal helper called by `@field` setter. Marks field dirty for `save()`. */
   _writeField(name: string, value: unknown): void {
+    this._ensureHydrated();
     batch(() => {
       let sig = this._fieldSignals.get(name);
       if (!sig) {
@@ -295,6 +346,7 @@ export abstract class Model {
 
   /** Internal helper called by `@crdtField` getter. */
   _readCrdtField<TDoc = unknown>(propName: string): CrdtFieldController<TDoc> {
+    this._ensureHydrated();
     let ctrl = this._crdtControllers.get(propName) as CrdtFieldController<TDoc> | undefined;
     if (!ctrl) {
       const cf = this.modelMeta.crdtFields.get(propName);
@@ -321,9 +373,28 @@ export abstract class Model {
   }
 
   /** Apply materialized row state from the engine into this model's signals atomically. */
-  _hydrateFromRow(row: RowState, isDeleted: boolean): void {
+  _hydrateFromRow(row: RowState, isDeleted: boolean, exact = false): void {
+    // A newer row replaces one not decoded yet.
+    this._lazyRow = null;
     batch(() => {
       let changed = this._lifecycle.set(isDeleted ? "deleted" : "persisted");
+      if (exact) {
+        // The row is all there is (a store on the host's cache): a field it lacks shows its
+        // default, so a rejected write leaves no trace.
+        for (const [name, sig] of this._fieldSignals) {
+          if (name in row.fields || this._dirtyFields.has(name)) continue;
+          const meta = this.modelMeta.fields.get(name);
+          if (!meta) continue;
+          if (sig.subscriberCount === 0) {
+            // Read again from the field's initializer or default.
+            this._fieldSignals.delete(name);
+            changed = true;
+          } else {
+            const init = this._fieldInits?.has(name) ? this._fieldInits.get(name) : meta.defaultValue?.();
+            if (sig.set(init)) changed = true;
+          }
+        }
+      }
       if (row.syncGroups.length > 0) {
         this._explicitSyncGroups = [...row.syncGroups];
       }

@@ -1,4 +1,11 @@
-import { Signal, batch, runInTransition, signal } from "@syncbase/reactive";
+import { Signal, batch, isCapturingRender, runInTransition, signal } from "@syncbase/reactive";
+import { HostCache, type LiveEntry, type LiveEntryStatus, type LiveQueryKey } from "./cache.ts";
+import { type LiveHostStatus, type LiveMode, LiveHostClient } from "./host.ts";
+import { encodeRows } from "./row-codec.ts";
+import { SharedPortClient } from "./shared-syncbase-client.ts";
+import type { SharedPortLike } from "./shared-syncbase-host.ts";
+import type { OpfsWorkerRequest } from "./storage.ts";
+import { opToRustJson } from "./wasm-engine.ts";
 import { ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
 import {
@@ -26,14 +33,18 @@ import {
   executeQuery,
   explainQuery,
 } from "./query-engine.ts";
-import type {
-  AggregateResult,
-  AggregateSpec,
-  ExplainReport,
-  FilterExpr,
-  QueryHit,
-  QueryResult,
-  QuerySpec,
+import {
+  type AggregateResult,
+  type AggregateSpec,
+  type ExplainReport,
+  type FilterExpr,
+  type QueryHit,
+  type QueryResult,
+  type QuerySpec,
+  type WireAggregateResult,
+  fromWireAggregateResult,
+  fromWireExplainReport,
+  toWireQuerySpec,
 } from "./query-types.ts";
 import { type LocalEngineAdapter, MemoryLocalEngine } from "./storage.ts";
 import {
@@ -61,15 +72,37 @@ import {
   subscriptionHash,
 } from "./types.ts";
 
+/**
+ * An engine host a store reads through (RFC 0004 section 8.1): `createInProcessHost(...)`,
+ * or anything that hands out ports to a `SharedSyncbaseHost`.
+ */
+export interface SyncbaseHostConnection {
+  connect(): SharedPortLike;
+  /** The host has an upstream transport (the store then syncs through it). */
+  readonly upstream?: boolean;
+  /** Name of the host's local database (default `"syncbase"`). */
+  readonly dbName?: string;
+}
+
 export interface SyncedStoreOptions {
   models: ModelClass[];
   commands?: CommandDefinition<any>[];
   transport?: SyncTransport;
   localEngine?: LocalEngineAdapter;
+  /**
+   * The engine host (RFC 0004): the store keeps a cache of the host's rows and live query
+   * results, and a patch layer of its unprocessed writes, instead of an engine. The host owns
+   * the engine, its storage, the upstream transport and the commands; `localEngine`,
+   * `transport`, `persistence` and `commands` are not used with it.
+   */
+  host?: SyncbaseHostConnection;
   clientId?: string;
   userId?: string;
   syncGroups?: string[];
-  /** Soft memory cap on hydrated models before LRU dehydration of unwatched collections. */
+  /**
+   * Soft memory cap on hydrated models before LRU dehydration of unwatched collections. On a
+   * host: rows cached beyond those live queries reference (default 5,000, RFC 0004 section 9).
+   */
   maxCachedModels?: number;
   /**
    * Idle grace period (ms) after a partial/lazy collection becomes unwatched
@@ -118,7 +151,25 @@ export class SyncedStore {
   readonly userId: string;
   readonly schemaVersion: number;
   readonly schema: SchemaDescriptor;
+  /**
+   * Today's local engine (the mirror). A store on a host has none: any use throws, so no
+   * read on that store can fall back to it (RFC 0004 Phase 2; removed in Phase 4).
+   */
   readonly engine: LocalEngineAdapter;
+  /** The main-thread cache, on a host (`options.host`). */
+  private readonly _cache: HostCache | null = null;
+  private readonly _hostPort: SharedPortClient | null = null;
+  /** The host's sync cursor (`syncState`, and every update's status). */
+  private _hostHead = 0;
+  /** Loaded partial slices, on a host: kept here, saved by the host with its next flush. */
+  private readonly _hostSlices = new Map<string, { model: string; indexName: string; keyValue: string }>();
+  private _hostSlicesSave: ReturnType<typeof setTimeout> | null = null;
+  /** Overlays this store created and has not discarded or promoted (on a host). */
+  private readonly _hostOverlays = new Set<string>();
+  /** Point reads a render suspended on: the server fetch (partial models) and the host's answer. */
+  private readonly _pointLoads = new Map<string, Promise<void>>();
+  private _hostInit: Promise<{ headSeq: number; hasSnapshot: boolean }> | null = null;
+  private _hostDbName = "syncbase";
 
   private readonly _migrations: MigrationRegistry;
   private readonly _modelCtors = new Map<string, ModelClass>();
@@ -212,7 +263,7 @@ export class SyncedStore {
     this._onUpgradeRequired = options.onUpgradeRequired;
     this._syncGroups = [...(options.syncGroups ?? [])];
     this._transport = options.transport;
-    this._maxCachedModels = options.maxCachedModels ?? 50_000;
+    this._maxCachedModels = options.maxCachedModels ?? (options.host ? 5_000 : 50_000);
     this._alwaysDehydrateOnIdle = options.dehydrateAfterMs !== undefined;
     this._dehydrateAfterMs = options.dehydrateAfterMs ?? 30_000;
     if (typeof options.persistence === "string") {
@@ -229,21 +280,47 @@ export class SyncedStore {
     }
 
     this.schema = buildSchemaDescriptor(options.models);
-    this.engine = options.localEngine ?? new MemoryLocalEngine(this.schema);
+    if (options.host) {
+      if (options.localEngine || options.transport || options.persistence) {
+        throw new Error("SyncedStore on a host: pass the transport and storage to the host, not to the store");
+      }
+      this.engine = noEngine();
+      const dbName = options.host.dbName ?? "syncbase";
+      this._hostDbName = dbName;
+      const portClient = new SharedPortClient({ port: options.host.connect(), schema: this.schema, dbName });
+      this._hostPort = portClient;
+      if (options.host.upstream) this._transport = portClient.transport;
+      this._persistenceBackend.set("host");
+      const client = new LiveHostClient(portClient.port);
+      this._cache = new HostCache({
+        client,
+        defaultPool: this._pool,
+        ctorOf: (name) => this._modelCtors.get(name),
+        construct: (ctor, id) => new ctor(this, undefined, { id, isNew: false }),
+        maxRows: this._maxCachedModels,
+        retainMs: this._dehydrateAfterMs,
+        onModelRows: (model) => this._modelVersions.get(model)?.bump(),
+        onStatus: (st) => this.applyHostStatus(st),
+        onEntryDropped: (e) => this.onHostEntryDropped(e),
+      });
+      portClient.onHostReplaced(() => this._rebindHost());
+    } else {
+      this.engine = options.localEngine ?? new MemoryLocalEngine(this.schema);
+    }
 
-    for (const cmd of options.commands ?? []) {
+    for (const cmd of options.host ? [] : (options.commands ?? [])) {
       this.engine.registerCommand(cmd);
     }
 
     if (this._transport) {
       this.attachTransportListeners();
     }
-    if (this._persistence?.onPeerUpdate) {
+    if (!this._cache && this._persistence?.onPeerUpdate) {
       this._unsubPeer = this._persistence.onPeerUpdate((snap) => {
         void this.mergePeerSnapshot(snap);
       });
     }
-    if (typeof (this.engine as { onPeerLocal?: unknown }).onPeerLocal === "function") {
+    if (!this._cache && typeof (this.engine as { onPeerLocal?: unknown }).onPeerLocal === "function") {
       const unsub = (
         this.engine as unknown as {
           onPeerLocal: (cb: (affected: AffectedRow[]) => void) => () => void;
@@ -258,9 +335,14 @@ export class SyncedStore {
         unsub();
       };
     }
-    if (this.engine.backendName) {
+    if (!this._cache && this.engine.backendName) {
       this._persistenceBackend.set(this.engine.backendName);
     }
+  }
+
+  /** The main-thread cache when the store reads a host (RFC 0004), else `null`. */
+  get cache(): HostCache | null {
+    return this._cache;
   }
 
   private attachTransportListeners(): void {
@@ -349,10 +431,12 @@ export class SyncedStore {
   }
 
   get headSeq(): number {
-    return this.engine.headSeq();
+    return this._cache ? this._hostHead : this.engine.headSeq();
   }
 
+  /** Partition cursors (empty on a host: its engine keeps one cursor). */
   get partitionSeqs(): PartitionCursorMap {
+    if (this._cache) return {};
     return this.engine.partitionSeqs ? this.engine.partitionSeqs() : {};
   }
 
@@ -362,7 +446,7 @@ export class SyncedStore {
    * been applied here.
    */
   get durableSeq(): number {
-    const head = this.engine.headSeq();
+    const head = this.headSeq;
     return this._durableSeq === null ? head : Math.min(this._durableSeq, head);
   }
 
@@ -380,6 +464,11 @@ export class SyncedStore {
    */
   restoreLocal(): Promise<boolean> {
     this._localRestore ??= (async () => {
+      if (this._cache) {
+        const init = await this.hostInit();
+        if (init.headSeq > 0 || init.hasSnapshot) this._restore = { status: "restored" };
+        return this._restore.status === "restored";
+      }
       if (this.engine.init) {
         const initRes = await this.engine.init();
         if (this.engine.backendName) {
@@ -424,14 +513,15 @@ export class SyncedStore {
         clientId: this.clientId,
         userId: this.userId,
         syncGroups: this._syncGroups,
-        lastSeq: this.engine.headSeq(),
+        lastSeq: this.headSeq,
         partitionSeqs: Object.keys(pSeqs).length > 0 ? pSeqs : undefined,
-        subscriptions: this.engine.loadedSubscriptionHashes(),
+        subscriptions: this.loadedSubscriptionHashes(),
         schemaVersion: this.schemaVersion,
       });
       if (!this._transport.onConnectionState) this.announceAwareness();
 
-      const pending = this.orderedPending();
+      // A host sends its pending writes itself, once per connection.
+      const pending = this._cache ? [] : this.orderedPending();
       if (pending.length > 0) {
         await this._transport.sendMutations(pending);
       }
@@ -455,8 +545,7 @@ export class SyncedStore {
     if (cur.status === "done") return Promise.resolve();
     if (cur.status === "bootstrapping") return cur.promise;
     const promise = (async () => {
-      const hasCursor =
-        this.engine.headSeq() > 0 || Object.keys(this.partitionSeqs).length > 0;
+      const hasCursor = this.headSeq > 0 || Object.keys(this.partitionSeqs).length > 0;
       if (hasCursor && this._transport?.fetchDelta) {
         await this.catchUpDeltasOrRebootstrap();
       } else {
@@ -483,18 +572,28 @@ export class SyncedStore {
       boot.partitionSeqs && Object.keys(boot.partitionSeqs).length > 0,
     );
     if (boot.rows.length > 0 || boot.headSeq > 0 || hasPartitionSeqs) {
-      const affected = await this.engine.hydrateRows(
-        boot.rows,
-        boot.headSeq,
-        boot.partitionSeqs,
-      );
-      this.syncAffectedModels(affected);
+      await this.hydrateIntoEngine(boot.rows, boot.headSeq, boot.partitionSeqs);
     }
+  }
+
+  /** Merge snapshot rows into the engine (the host's on a host). */
+  private async hydrateIntoEngine(
+    rows: Array<{ key: RowKey; row: RowState }>,
+    headSeq?: number,
+    partitionSeqs?: PartitionCursorMap,
+  ): Promise<void> {
+    if (this._cache) {
+      await this.hostRequest({ id: 0, type: "hydrateRows", rows: encodeRows(rows), ...(headSeq !== undefined ? { headSeq } : {}) });
+      await this.refreshHostState();
+      return;
+    }
+    const affected = await this.engine.hydrateRows(rows, headSeq, partitionSeqs);
+    this.syncAffectedModels(affected);
   }
 
   private async catchUpDeltasOrRebootstrap(inline = false): Promise<void> {
     if (!this._transport?.fetchDelta) return;
-    let cursor = this.engine.headSeq();
+    let cursor = this.headSeq;
     let pSeqs = this.partitionSeqs;
     for (let page = 0; page < 50; page++) {
       const hasPartitions = Object.keys(pSeqs).length > 0;
@@ -537,9 +636,20 @@ export class SyncedStore {
    */
   async performRebootstrap(): Promise<void> {
     if (!this._transport) return;
-    const watchedSlices = this.engine.loadedPartialSlices ? this.engine.loadedPartialSlices() : [];
-    const cleared = this.engine.resetConfirmedState ? this.engine.resetConfirmedState() : [];
-    if (cleared.length > 0) this.syncAffectedModels(cleared);
+    if (this._cache) {
+      // Fetched first, then cleared and replaced in one host request: no screen shows the
+      // state in between (RFC 0004 section 6.8).
+      const slices = this.loadedPartialSlices();
+      const boot = await this._transport.fetchBootstrap(this._syncGroups, this.schemaVersion);
+      await this.hostRequest({ id: 0, type: "hydrateRows", rows: encodeRows(boot.rows), headSeq: boot.headSeq, reset: true });
+      this._hostSlices.clear();
+      this._hostHead = 0;
+      await this.refreshHostState();
+      for (const s of slices) await this.loadPartialSlice(s.model, s.indexName, s.keyValue);
+      return;
+    }
+    const watchedSlices = this.loadedPartialSlices();
+    await this.resetConfirmed();
     await this.fetchInitialBootstrap();
     for (const s of watchedSlices) {
       await this.loadPartialSlice(s.model, s.indexName, s.keyValue);
@@ -572,8 +682,13 @@ export class SyncedStore {
    * Update this client's authorized sync groups (e.g. after team/project removal)
    * and immediately purge any locally cached rows no longer authorized.
    */
-  setSyncGroups(nextGroups: string[]): number {
+  async setSyncGroups(nextGroups: string[]): Promise<number> {
     this._syncGroups = [...nextGroups];
+    if (this._cache) {
+      const n = (await this.hostRequest({ id: 0, type: "purge", syncGroups: this._syncGroups })) as number;
+      await this._cache.client.sync();
+      return n;
+    }
     const allowed = new Set(this._syncGroups);
     const evicted = this.engine.purgeUnauthorizedRows
       ? this.engine.purgeUnauthorizedRows(allowed)
@@ -589,7 +704,7 @@ export class SyncedStore {
   }
 
   /** Revoke specific sync groups and purge all cached & persisted rows belonging only to them. */
-  revokeSyncGroups(removedGroups: string[]): number {
+  revokeSyncGroups(removedGroups: string[]): Promise<number> {
     const removed = new Set(removedGroups);
     return this.setSyncGroups(this._syncGroups.filter((g) => !removed.has(g)));
   }
@@ -600,8 +715,13 @@ export class SyncedStore {
    * (`updatedSeq > atSeq`) are preserved so delayed/duplicated eviction frames cannot
    * clobber a row that subsequently moved back into this client's syncGroups.
    */
-  evictRows(keys: RowKey[], atSeq?: number): number {
+  async evictRows(keys: RowKey[], atSeq?: number): Promise<number> {
     if (keys.length === 0) return 0;
+    if (this._cache) {
+      const n = (await this.hostRequest({ id: 0, type: "evictRows", keys, ...(atSeq !== undefined ? { atSeq } : {}) })) as number;
+      await this._cache.client.sync();
+      return n;
+    }
     const filtered =
       atSeq === undefined
         ? keys
@@ -626,6 +746,8 @@ export class SyncedStore {
 
   /** Restore confirmed rows, hydrated slice markers, and pending offline queue from persistence. */
   async restoreFromPersistence(): Promise<boolean> {
+    // A host restores its own storage.
+    if (this._cache) return this.restoreLocal();
     const cur = this._restore;
     if (cur.status === "restored") return true;
     if (cur.status === "restoring") return cur.promise;
@@ -691,6 +813,12 @@ export class SyncedStore {
 
   /** Clear durable browser persistence (e.g. on sign-out or DevTools reset). */
   async clearPersistence(): Promise<void> {
+    if (this._cache) {
+      await this.hostRequest({ id: 0, type: "clearOpfs" });
+      this._hostSlices.clear();
+      await this._cache.client.sync();
+      return;
+    }
     if (typeof (this.engine as { clearOpfs?: unknown }).clearOpfs === "function") {
       await (this.engine as unknown as { clearOpfs: () => Promise<void> }).clearOpfs();
     }
@@ -711,7 +839,7 @@ export class SyncedStore {
       schemaVersion: this.schemaVersion,
       connectionState: this._connectionState.get(),
       persistenceBackend: this._persistenceBackend.get(),
-      headSeq: this.engine.headSeq(),
+      headSeq: this.headSeq,
       partitionSeqs: this.partitionSeqs,
       pendingCount: this._pendingCount.get(),
       syncGroups: [...this._syncGroups],
@@ -735,18 +863,22 @@ export class SyncedStore {
     options?: { filter?: FilterExpr; overlay?: string },
   ): AggregateResult {
     const model = getModelMeta(ModelCtor).name;
-    this._trackQuery(model, options?.overlay);
     const query: QuerySpec = { model, aggregate: spec };
     if (options?.filter) query.filter = options.filter;
+    if (this._cache) return this._liveAggregate(query, options?.overlay, undefined);
+    this._trackQuery(model, options?.overlay);
     return this._aggregateQuery(query, options?.overlay);
   }
 
-  /** Planner report for a query over `ModelCtor` (`analyze: true` also executes it). */
-  explain<T extends Model>(
+  /**
+   * Planner report for a query over `ModelCtor` (`analyze: true` also executes it). Asynchronous:
+   * on a host the engine that plans the query is not on this thread (RFC 0004 section 8.2).
+   */
+  async explain<T extends Model>(
     ModelCtor: ModelClass<T>,
     spec: Omit<QuerySpec, "model"> = {},
     options?: { analyze?: boolean; overlay?: string },
-  ): ExplainReport {
+  ): Promise<ExplainReport> {
     const model = getModelMeta(ModelCtor).name;
     return this._explainQuery({ ...spec, model }, options, options?.overlay);
   }
@@ -827,7 +959,18 @@ export class SyncedStore {
   }
 
   /** @internal */
-  _explainQuery(spec: QuerySpec, opts?: { analyze?: boolean }, overlay?: string): ExplainReport {
+  async _explainQuery(spec: QuerySpec, opts?: { analyze?: boolean }, overlay?: string): Promise<ExplainReport> {
+    if (this._cache) {
+      const report = (await this.hostRequest({
+        id: 0,
+        type: "query",
+        kind: "explain",
+        specJson: JSON.stringify(toWireQuerySpec(spec)),
+        ...(overlay !== undefined ? { overlay } : {}),
+        analyze: opts?.analyze ?? false,
+      })) as ExplainReport;
+      return fromWireExplainReport(report);
+    }
     const eng = this.engine;
     const analyze = { analyze: opts?.analyze ?? false };
     if (overlay !== undefined) {
@@ -917,6 +1060,11 @@ export class SyncedStore {
 
   /** Immediately write current confirmed state + pending offline queue to durable persistence. */
   async flushPersistence(): Promise<void> {
+    if (this._cache) {
+      await this.saveHostSlices();
+      await this.hostRequest({ id: 0, type: "flushL0" });
+      return;
+    }
     if (typeof (this.engine as { flushL0ToOpfs?: unknown }).flushL0ToOpfs === "function") {
       await this._localQueue;
       await (
@@ -960,7 +1108,9 @@ export class SyncedStore {
         this._transport?.sendAwareness(this.awarenessFrame(channel, EMPTY_PAYLOAD));
       }
     }
-    this._transport?.disconnect();
+    // On a host the connection is the host's: it closes once no tab of it is connected.
+    if (this._hostPort) this._hostPort.goOffline();
+    else this._transport?.disconnect();
   }
 
   dispose(): void {
@@ -972,6 +1122,10 @@ export class SyncedStore {
     }
     for (const t of this._dehydrateTimers.values()) clearTimeout(t);
     this._dehydrateTimers.clear();
+    if (this._hostSlicesSave) clearTimeout(this._hostSlicesSave);
+    this._cache?.dispose();
+    this._cache?.client.dispose();
+    this._hostPort?.disconnect();
     this._unsubPeer?.();
     this._persistence?.close?.();
     for (const u of this._unsubTransport) u();
@@ -992,7 +1146,13 @@ export class SyncedStore {
   }
 
   /** Synchronous point lookup from object pool or local engine (non-suspending). */
+  /**
+   * Point lookup. On a host: the cached model; inside a React render a row that is not
+   * cached suspends until the host answered (RFC 0004 section 8.3), elsewhere it is
+   * `undefined` (`await store.load(Model, id)` fetches first).
+   */
   get<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
+    if (this._cache) return this.hostGet(ModelCtor, id, isCapturingRender());
     const meta = getModelMeta(ModelCtor);
     this._modelVersions.get(meta.name)?.get();
     return this._peekModel(ModelCtor, id);
@@ -1001,6 +1161,10 @@ export class SyncedStore {
   /** @internal Non-tracking point lookup (used by per-row `useModel` & snapshot proxies). */
   _peekModel<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
     const meta = getModelMeta(ModelCtor);
+    if (this._cache) {
+      const m = this._cache.pool(undefined, meta.name).get(id) ?? this._cache.model(undefined, meta.name, id);
+      return m && !m.isDeleted ? (m as T) : undefined;
+    }
     const pool = this._pool.get(meta.name);
     if (!pool) return undefined;
     const existing = pool.get(id);
@@ -1022,6 +1186,7 @@ export class SyncedStore {
    * hydrated, or triggers a partial fetch by primary key and throws the Promise.
    */
   getSuspense<T extends Model>(ModelCtor: ModelClass<T>, id: string): T | undefined {
+    if (this._cache) return this.hostGet(ModelCtor, id, true);
     const found = this._peekModel(ModelCtor, id);
     if (found) {
       // O(1) per-row tracking: watch only this row's lifecycle, not every row in the table.
@@ -1049,6 +1214,7 @@ export class SyncedStore {
 
   /** Return all currently hydrated live instances of `ModelCtor` (reactive). */
   all<T extends Model>(ModelCtor: ModelClass<T>): T[] {
+    if (this._cache) return this.query(ModelCtor).all();
     const meta = getModelMeta(ModelCtor);
     this._modelVersions.get(meta.name)?.get();
     const rows = this.engine.scanModel(meta.name);
@@ -1076,6 +1242,11 @@ export class SyncedStore {
     }
 
     const subHash = subscriptionHash(meta.name, indexName, keyValue);
+    if (this._cache) {
+      const col = this.hostCollection(ModelCtor, indexName, keyValue, colKey, subHash);
+      this._collections.set(colKey, col);
+      return col;
+    }
 
     const col = new ReactiveCollection<T>({
       modelName: meta.name,
@@ -1176,6 +1347,13 @@ export class SyncedStore {
    * store's confirmed base without duplicating confirmed data.
    */
   createOverlay(name: string, opts?: { fromOptimistic?: boolean }): void {
+    if (this._cache) {
+      if (this._hostOverlays.has(name)) throw new Error(`Overlay '${name}' already exists`);
+      this._hostOverlays.add(name);
+      this._cache.dropView(name);
+      this._cache.client.overlay("create", name, opts?.fromOptimistic ?? false);
+      return;
+    }
     if (!this.engine.createOverlay) {
       throw new Error("LocalEngineAdapter does not support named overlays");
     }
@@ -1186,11 +1364,19 @@ export class SyncedStore {
 
   /** List active named overlays on the underlying engine. */
   listOverlays(): string[] {
+    // On a host: the overlays this store created (another tab's are not listed).
+    if (this._cache) return [...this._hostOverlays];
     return this.engine.listOverlays ? this.engine.listOverlays() : [];
   }
 
   /** Discard a named overlay in O(1), leaving confirmed state untouched. */
   discardOverlay(name: string): boolean {
+    if (this._cache) {
+      if (!this._hostOverlays.delete(name)) return false;
+      this._cache.client.overlay("discard", name);
+      this._cache.dropView(name);
+      return true;
+    }
     if (!this.engine.discardOverlay) return false;
     const discarded = this.engine.discardOverlay(name);
     this._overlayPools.delete(name);
@@ -1200,6 +1386,10 @@ export class SyncedStore {
 
   /** Apply a mutation into a named overlay without affecting the live reactive view. */
   async applyLocalToOverlay(name: string, op: MutationOp): Promise<void> {
+    if (this._cache) {
+      await this._cache.write(op, { clientEventId: `${this.clientId}:${generateId()}`, overlay: name });
+      return;
+    }
     if (!this.engine.applyLocalToOverlay) {
       throw new Error("LocalEngineAdapter does not support named overlays");
     }
@@ -1213,6 +1403,14 @@ export class SyncedStore {
    * updating reactive models/collections immediately and shipping them to the server.
    */
   async promoteOverlay(name: string): Promise<void> {
+    if (this._cache) {
+      this._hostOverlays.delete(name);
+      this._cache.client.overlay("promote", name);
+      // The host sends the promoted writes upstream; their rows arrive with this update.
+      await this._cache.client.sync();
+      this._cache.dropView(name);
+      return;
+    }
     if (!this.engine.promoteOverlay) {
       throw new Error("LocalEngineAdapter does not support named overlays");
     }
@@ -1298,7 +1496,7 @@ export class SyncedStore {
       !srvBatch.partitionId &&
       !srvBatch.partitionSeqs &&
       srvBatch.prevSeq !== undefined &&
-      srvBatch.prevSeq > this.engine.headSeq()
+      srvBatch.prevSeq > this.headSeq
     ) {
       return true;
     }
@@ -1306,6 +1504,35 @@ export class SyncedStore {
   }
 
   private async applyServerBatchImmediate(srvBatch: ServerBatch): Promise<AffectedRow[]> {
+    if (this._cache) {
+      // On a host: the host's engine applies it (in slices when large); the cache follows its updates.
+      // Speculative relay (`durableSeq`) is not tracked on a host yet.
+      // As `WasmLocalEngine.applyServerBatch`: writes the server answered as already committed, or
+      // folded into another event, leave the pending queue like rejected ones.
+      const rejected = [...srvBatch.rejected];
+      for (const cid of srvBatch.ackedClientEventIds ?? []) rejected.push({ clientEventId: cid, reason: "already_committed" });
+      for (const ev of srvBatch.events) {
+        for (const cid of ev.coalescedClientEventIds ?? []) {
+          if (cid !== ev.clientEventId) rejected.push({ clientEventId: cid, reason: "coalesced" });
+        }
+      }
+      const batchJson = JSON.stringify({
+        events: srvBatch.events.map((ev) => ({
+          seq: ev.seq,
+          clientEventId: ev.clientEventId,
+          op: opToRustJson(ev.op),
+          ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
+        })),
+        rejected,
+        headSeq: srvBatch.headSeq,
+      });
+      await this.hostRequest({ id: 0, type: "applyServerBatch", batchJson });
+      if (srvBatch.evictedKeys && srvBatch.evictedKeys.length > 0) {
+        await this.evictRows(srvBatch.evictedKeys, srvBatch.headSeq > 0 ? srvBatch.headSeq : undefined);
+      }
+      await this.refreshHostState();
+      return [];
+    }
     const tracksDurability =
       srvBatch.durableSeq !== undefined && !srvBatch.partitionId && !srvBatch.partitionSeqs;
     let engineBatch = srvBatch;
@@ -1506,6 +1733,7 @@ export class SyncedStore {
    */
   dehydrateSlice(col: ReactiveCollection<any>): number {
     if (col.isWatched) return 0;
+    if (this._cache) return this.hostDehydrateSlice(col);
     const pool = this._pool.get(col.modelName);
     if (!pool) return 0;
 
@@ -1545,6 +1773,15 @@ export class SyncedStore {
 
   /** Evict least-recently-used unwatched model instances & cold slices when over memory budget. */
   dehydrateUnused(targetLimit = this._maxCachedModels): number {
+    if (this._cache) {
+      // On a host the cache bounds itself (pinned rows of live queries, an LRU of the rest).
+      const before = this._cache.stats.released;
+      const max = this._cache.maxRows;
+      this._cache.maxRows = targetLimit;
+      this._cache.evict();
+      this._cache.maxRows = max;
+      return this._cache.stats.released - before;
+    }
     const total = this.totalPoolSize();
     if (total <= targetLimit) return 0;
 
@@ -1617,7 +1854,7 @@ export class SyncedStore {
   }
 
   _peekCrdtState(model: string, id: string, field: string): CrdtFieldState | undefined {
-    const row = this.engine.get(model, id);
+    const row = this._cache ? this._cache.row(undefined, model, id) : this.engine.get(model, id);
     const entry = row?.fields[field];
     if (entry && entry.kind === "crdt") {
       return entry.value;
@@ -1627,6 +1864,12 @@ export class SyncedStore {
 
   private async commitLocalOp(op: MutationOp): Promise<void> {
     const clientEventId = `${this.clientId}:${generateId()}`;
+    if (this._cache) {
+      // Shown at once from the patch layer; resolves once the host processed it. The host
+      // saves it and sends it upstream.
+      await this._cache.write(op, { clientEventId });
+      return;
+    }
     const applied = this._localQueue.then(async () => {
       const { pending, affected } = await this.engine.applyLocal(clientEventId, op);
       this.syncAffectedModels(affected);
@@ -1651,7 +1894,7 @@ export class SyncedStore {
     keyValue: string,
   ): Promise<void> {
     if (!this._transport) {
-      this.engine.markPartialLoaded(modelName, indexName, keyValue);
+      this.markSlice(modelName, indexName, keyValue);
       return;
     }
 
@@ -1684,7 +1927,7 @@ export class SyncedStore {
     const transport = this._transport;
     if (!transport) {
       for (const item of queued) {
-        this.engine.markPartialLoaded(item.model, item.indexName, item.keyValue);
+        this.markSlice(item.model, item.indexName, item.keyValue);
         item.resolve();
       }
       return;
@@ -1745,11 +1988,15 @@ export class SyncedStore {
       for (let i = 0; i < unique.length; i++) {
         const u = unique[i]!;
         const result = results[i] ?? { rows: [], firstSeq: 0 };
-        this.engine.markPartialLoaded(u.model, u.indexName, u.keyValue);
+        this.markSlice(u.model, u.indexName, u.keyValue);
         if (
           result.rows.length > 0 ||
           (result.partitionSeqs && Object.keys(result.partitionSeqs).length > 0)
         ) {
+          if (this._cache) {
+            await this.hydrateIntoEngine(result.rows, result.firstSeq, result.partitionSeqs);
+            continue;
+          }
           const affected = await this.engine.hydrateRows(
             result.rows,
             result.firstSeq,
@@ -1761,6 +2008,8 @@ export class SyncedStore {
         }
       }
 
+      // On a host the rows arrive with the host's update: wait for it before readers resume.
+      if (this._cache) await this._cache.client.sync();
       runInTransition(() => {
         if (allAffected.length > 0) {
           this.syncAffectedModels(allAffected);
@@ -1782,6 +2031,377 @@ export class SyncedStore {
         for (const w of u.waiters) w.reject(err);
       }
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // A store on an engine host (RFC 0004): the cache, and explicit host requests
+  // ---------------------------------------------------------------------------
+
+  /** One engine request to the host; its result, or the host's error. */
+  private async hostRequest(req: OpfsWorkerRequest): Promise<unknown> {
+    if (!this._hostPort) throw new Error("SyncedStore has no host");
+    await this.hostInit();
+    const res = await this._hostPort.request(req);
+    if (!res.ok) throw new Error(res.error);
+    return res.result;
+  }
+
+  /** Open the host's engine with this store's schema (once; the host answers at once when open). */
+  private hostInit(): Promise<{ headSeq: number; hasSnapshot: boolean }> {
+    if (!this._hostPort) throw new Error("SyncedStore has no host");
+    const port = this._hostPort;
+    this._hostInit ??= (async () => {
+      const res = await port.request({ id: 0, type: "init", schemaJson: JSON.stringify(this.schema), dbName: this._hostDbName });
+      if (!res.ok) throw new Error(res.error);
+      const init = res.result as { headSeq: number; hasSnapshot: boolean; opfs?: boolean };
+      this._persistenceBackend.set(init.opfs ? "host:opfs" : "host:memory");
+      await this.refreshHostState();
+      return init;
+    })();
+    const attempt = this._hostInit;
+    attempt.catch(() => {
+      if (this._hostInit === attempt) this._hostInit = null;
+    });
+    return attempt;
+  }
+
+  /** The host's cursor, pending writes and slice markers. */
+  private async refreshHostState(): Promise<void> {
+    const res = await this._hostPort!.request({ id: 0, type: "syncState" });
+    if (!res.ok) throw new Error(res.error);
+    const st = res.result as { headSeq: number; pending: number; slicesJson: string };
+    this.applyHostStatus(st);
+    if (this._hostSlices.size === 0 && st.slicesJson && st.slicesJson !== "[]") {
+      for (const sl of JSON.parse(st.slicesJson) as Array<{ model: string; indexName: string; keyValue: string }>) {
+        this._hostSlices.set(`${sl.model}\x1f${sl.indexName}\x1f${sl.keyValue}`, sl);
+      }
+    }
+  }
+
+  private applyHostStatus(st: LiveHostStatus): void {
+    if (st.headSeq > this._hostHead || st.headSeq === 0) this._hostHead = st.headSeq;
+    if (this._pendingCount.peek() !== st.pending) runInTransition(() => this._pendingCount.set(st.pending));
+  }
+
+  /** Clear the confirmed state (a rebootstrap), keeping pending writes. */
+  private async resetConfirmed(): Promise<void> {
+    if (this._cache) {
+      await this.hostRequest({ id: 0, type: "clearOpfs", keepPending: true });
+      this._hostSlices.clear();
+      this._hostHead = 0;
+      return;
+    }
+    const cleared = this.engine.resetConfirmedState ? this.engine.resetConfirmedState() : [];
+    if (cleared.length > 0) this.syncAffectedModels(cleared);
+  }
+
+  private sliceKey(model: string, indexName: string, keyValue: string): string {
+    return `${model}\x1f${indexName}\x1f${keyValue}`;
+  }
+
+  private markSlice(model: string, indexName: string, keyValue: string): void {
+    if (!this._cache) {
+      this.engine.markPartialLoaded(model, indexName, keyValue);
+      return;
+    }
+    this._hostSlices.set(this.sliceKey(model, indexName, keyValue), { model, indexName, keyValue });
+    this.scheduleSaveHostSlices();
+  }
+
+  private unmarkSlice(model: string, indexName: string, keyValue: string): void {
+    if (!this._cache) {
+      this.engine.unmarkPartialLoaded?.(model, indexName, keyValue);
+      return;
+    }
+    if (this._hostSlices.delete(this.sliceKey(model, indexName, keyValue))) this.scheduleSaveHostSlices();
+  }
+
+  private isSliceLoaded(model: string, indexName: string, keyValue: string): boolean {
+    if (!this._cache) return this.engine.isPartialLoaded(model, indexName, keyValue);
+    return this._hostSlices.has(this.sliceKey(model, indexName, keyValue));
+  }
+
+  private loadedPartialSlices(): Array<{ model: string; indexName: string; keyValue: string }> {
+    if (this._cache) return [...this._hostSlices.values()];
+    return this.engine.loadedPartialSlices ? this.engine.loadedPartialSlices() : [];
+  }
+
+  private loadedSubscriptionHashes(): number[] {
+    if (!this._cache) return this.engine.loadedSubscriptionHashes();
+    return [...new Set([...this._hostSlices.values()].map((s) => subscriptionHash(s.model, s.indexName, s.keyValue)))].sort((a, b) => a - b);
+  }
+
+  private scheduleSaveHostSlices(): void {
+    if (this._hostSlicesSave) return;
+    this._hostSlicesSave = setTimeout(() => {
+      this._hostSlicesSave = null;
+      void this.saveHostSlices().catch(() => {});
+    }, 0);
+  }
+
+  private async saveHostSlices(): Promise<void> {
+    if (this._hostSlicesSave) {
+      clearTimeout(this._hostSlicesSave);
+      this._hostSlicesSave = null;
+    }
+    await this.hostRequest({ id: 0, type: "saveSlices", slicesJson: JSON.stringify([...this._hostSlices.values()]) });
+  }
+
+  /** @internal The live entry of a query key (subscribed on first use). */
+  _live(q: LiveQueryKey): LiveEntry {
+    return this._cache!.entry(q);
+  }
+
+  /** @internal Aggregate through a live entry. */
+  _liveAggregate(spec: QuerySpec, overlay: string | undefined, suspend: boolean | undefined): AggregateResult {
+    const cache = this._cache!;
+    const e = cache.entry({ spec, mode: "aggregate", ...(overlay !== undefined ? { overlay } : {}) });
+    const r = cache.read(e, suspend);
+    if (!r?.aggregate) return { groups: [] } as unknown as AggregateResult;
+    return fromWireAggregateResult(r.aggregate as WireAggregateResult);
+  }
+
+  private hostGet<T extends Model>(ModelCtor: ModelClass<T>, id: string, suspend: boolean): T | undefined {
+    const cache = this._cache!;
+    const meta = getModelMeta(ModelCtor);
+    const found = (cache.pool(undefined, meta.name).get(id) ?? cache.model(undefined, meta.name, id)) as T | undefined;
+    if (found) {
+      // One row's lifecycle, not every row of the model.
+      found._lifecycleSignal.get();
+      return found.isDeleted ? undefined : found;
+    }
+    if (!suspend) {
+      // Re-run when rows of the model arrive.
+      this._modelVersions.get(meta.name)?.get();
+      return undefined;
+    }
+    const e = this.pointEntry(meta.name, id);
+    const slice = this.pointSlice(meta, id);
+    // One Promise for the fetch and the host's answer, so a replayed render suspends on the same one.
+    if (slice || !e.result) {
+      const key = `id:${meta.name}:${id}`;
+      let p = this._pointLoads.get(key);
+      if (!p) {
+        p = (slice ?? Promise.resolve()).then(() => e.ready()).finally(() => this._pointLoads.delete(key));
+        this._pointLoads.set(key, p);
+      }
+      e.version.get();
+      throw p;
+    }
+    const r = cache.read(e, true);
+    if (!r?.ids?.includes(id)) return undefined;
+    const m = cache.model(undefined, meta.name, id) as T | undefined;
+    m?._lifecycleSignal.get();
+    return m && !m.isDeleted ? m : undefined;
+  }
+
+  private pointEntry(model: string, id: string): LiveEntry {
+    return this._cache!.entry({ spec: { model }, mode: "get", ids: [id] });
+  }
+
+  /** A partial (or lazy) model's row the server was not asked for yet: its fetch. */
+  private pointSlice(meta: ReturnType<typeof getModelMeta>, id: string): Promise<void> | null {
+    if (!this._transport || meta.loadStrategy === "instant" || meta.loadStrategy === "local") return null;
+    if (this.isSliceLoaded(meta.name, "id", id)) return null;
+    const loadKey = `id:${meta.name}:${id}`;
+    let p = this._inFlightLoads.get(loadKey);
+    if (!p) {
+      p = this.loadPartialSlice(meta.name, "id", id).finally(() => {
+        this._inFlightLoads.delete(loadKey);
+      });
+      this._inFlightLoads.set(loadKey, p);
+    }
+    return p;
+  }
+
+  /**
+   * Fetch a row into the cache (RFC 0004 section 8.3): resolves with the model, or `undefined`
+   * when there is none. The row stays cached `dehydrateAfterMs` (longer while a view shows it).
+   */
+  async load<T extends Model>(ModelCtor: ModelClass<T>, id: string): Promise<T | undefined> {
+    if (!this._cache) return this.get(ModelCtor, id);
+    const meta = getModelMeta(ModelCtor);
+    const e = this.pointEntry(meta.name, id);
+    await this.pointSlice(meta, id);
+    await e.ready();
+    return this.hostGet(ModelCtor, id, false);
+  }
+
+  /**
+   * Subscribe a query and wait for its first result (route loaders, hover, tests): a later
+   * read of the same query is answered from the cache.
+   */
+  async preload(query: { _liveEntry(): LiveEntry | null; _ensureSlice(): Promise<void> | null }): Promise<void> {
+    const e = query._liveEntry();
+    if (!e || !this._cache) return;
+    const release = this._cache.hold(e);
+    try {
+      await query._ensureSlice();
+      await e.ready();
+    } finally {
+      release();
+    }
+  }
+
+  /** Whether a query's result is cached: `"pending"` until the host answered it first. */
+  queryStatus(query: { _liveEntry(): LiveEntry | null }): LiveEntryStatus {
+    const e = query._liveEntry();
+    return e ? e.status : "ready";
+  }
+
+  /**
+   * Resolves once everything this store sent the host (writes, subscriptions, engine requests,
+   * server batches it was handed) is processed and the updates carrying it are applied. Tests
+   * and tools; an app reads `queryStatus` or suspends instead.
+   */
+  async settled(): Promise<void> {
+    if (!this._cache) {
+      await this._batchQueue;
+      await this._localQueue;
+      return;
+    }
+    for (let i = 0; i < 20; i++) {
+      const before = this._cache.client.updates;
+      await this._batchQueue;
+      await this._localQueue;
+      await this._sendQueue;
+      await this._cache.client.sync();
+      if (this._cache.client.updates === before + 1 && this._batchDepth === 0 && this._partialBatchQueue.length === 0) return;
+    }
+  }
+
+  /** @internal The host behind the port was replaced (leader failover), or the tab reached it on a new port. */
+  _rebindHost(port?: SharedPortLike): void {
+    if (!this._cache) return;
+    if (port) this._hostPort!.rebind(port);
+    this._hostInit = null;
+    this._cache.client.rebind(port);
+  }
+
+  private hostCollection<T extends Model>(
+    ModelCtor: ModelClass<T>,
+    indexName: string,
+    keyValue: string,
+    colKey: string,
+    subHash: number,
+  ): ReactiveCollection<T> {
+    const cache = this._cache!;
+    const meta = getModelMeta(ModelCtor);
+    const spec: QuerySpec = { model: meta.name, filter: { type: "eq", field: indexName, value: keyValue } };
+    const entry = () => cache.entry({ spec, mode: "rows" });
+    const needsSlice = () =>
+      Boolean(this._transport) && (meta.loadStrategy === "partial" || meta.loadStrategy === "lazy");
+    let release: (() => void) | null = null;
+    return new ReactiveCollection<T>({
+      modelName: meta.name,
+      indexName,
+      keyValue,
+      getItems: () => {
+        const e = entry();
+        e.version.get();
+        if (!e.result || e.result.error) return [];
+        return cache.items(e, e.result) as T[];
+      },
+      hydrator: {
+        isHydrated: () => (!needsSlice() || this.isSliceLoaded(meta.name, indexName, keyValue)) && entry().status !== "pending",
+        ensureHydrated: async () => {
+          const e = entry();
+          const held = cache.hold(e);
+          try {
+            if (needsSlice() && !this.isSliceLoaded(meta.name, indexName, keyValue)) {
+              await this.loadPartialSlice(meta.name, indexName, keyValue);
+            }
+            await e.ready();
+          } finally {
+            held();
+          }
+        },
+        onWatched: () => {
+          release?.();
+          release = cache.hold(entry());
+          const pendingTimer = this._dehydrateTimers.get(colKey);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            this._dehydrateTimers.delete(colKey);
+          }
+          const prev = this._activeSubscriptions.get(subHash) ?? 0;
+          this._activeSubscriptions.set(subHash, prev + 1);
+          if (prev === 0 && this._transport) {
+            void this._transport.updateSubscriptions(Array.from(this._activeSubscriptions.keys())).catch(() => {});
+          }
+        },
+        onUnwatched: () => {
+          release?.();
+          release = null;
+          const prev = this._activeSubscriptions.get(subHash) ?? 0;
+          if (prev <= 1) {
+            this._activeSubscriptions.delete(subHash);
+            if (this._transport) {
+              void this._transport.updateSubscriptions(Array.from(this._activeSubscriptions.keys())).catch(() => {});
+            }
+          } else {
+            this._activeSubscriptions.set(subHash, prev - 1);
+          }
+          if (needsSlice() && this._dehydrateAfterMs >= 0) {
+            const existingTimer = this._dehydrateTimers.get(colKey);
+            if (existingTimer) clearTimeout(existingTimer);
+            const timer = setTimeout(() => {
+              this._dehydrateTimers.delete(colKey);
+              const curCol = this._collections.get(colKey);
+              if (!curCol || curCol.isWatched) return;
+              if (this._alwaysDehydrateOnIdle) this.dehydrateSlice(curCol);
+            }, this._dehydrateAfterMs);
+            if (typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") timer.unref();
+            this._dehydrateTimers.set(colKey, timer);
+          }
+        },
+      },
+    });
+  }
+
+  /**
+   * A live entry is going (retention ran out, or memory pressure): when it is a partial slice's
+   * collection, the slice goes too, from the host as well, so a later read fetches it again.
+   */
+  private onHostEntryDropped(e: LiveEntry): void {
+    const f = e.req.spec.filter;
+    if (e.req.mode !== "rows" || e.view !== undefined || !f || f.type !== "eq" || typeof f.value !== "string") return;
+    const meta = this._modelCtors.get(e.model) ? getModelMeta(this._modelCtors.get(e.model)!) : null;
+    if (!meta || !this._transport || (meta.loadStrategy !== "partial" && meta.loadStrategy !== "lazy")) return;
+    const col = this._collections.get(`${e.model}\x1f${f.field}\x1f${f.value}`);
+    if (!col || col.isWatched || !this.isSliceLoaded(e.model, f.field, f.value)) return;
+    this.evictSlice(e.model, f.field, f.value, e.result?.ids ?? []);
+    col.notifyChanged();
+  }
+
+  private evictSlice(model: string, indexName: string, keyValue: string, ids: readonly string[]): void {
+    this.unmarkSlice(model, indexName, keyValue);
+    const keys = ids.map((id) => ({ model, id }));
+    for (const id of ids) {
+      const m = this._pool.get(model)?.get(id);
+      if (m && !m.isDirty && !m._isObserved()) this._pool.get(model)!.delete(id);
+    }
+    if (keys.length > 0) void this.hostRequest({ id: 0, type: "evictRows", keys }).catch(() => {});
+  }
+
+  /** Dehydrate an unwatched partial slice: its live entry and its rows go, from the host too. */
+  private hostDehydrateSlice(col: ReactiveCollection<any>): number {
+    const cache = this._cache!;
+    const e = cache.entries().find((x) => {
+      const f = x.req.spec.filter;
+      return x.model === col.modelName && x.view === undefined && x.req.mode === "rows" && f?.type === "eq" && f.field === col.indexName && f.value === col.keyValue;
+    });
+    const ids = e?.result?.ids ?? [];
+    if (e) cache.drop(e);
+    // Protected: rows a watched collection of the model shows.
+    const watched = new Set<string>();
+    for (const other of this._collections.values()) {
+      if (other !== col && other.isWatched && other.modelName === col.modelName) for (const item of other.current) watched.add(item.id);
+    }
+    const evict = ids.filter((id) => !watched.has(id));
+    this.evictSlice(col.modelName, col.indexName, col.keyValue, evict);
+    col.notifyChanged();
+    return evict.length;
   }
 
   private materializeModel<T extends Model>(
@@ -1942,10 +2562,21 @@ export class SyncedStore {
   }
 
   private maybeDehydrateLru(): void {
+    if (this._cache) return;
     let total = 0;
     for (const m of this._pool.values()) total += m.size;
     if (total > this._maxCachedModels) {
       this.dehydrateUnused(this._maxCachedModels);
     }
   }
+}
+
+/** The `engine` of a store on a host: there is none (RFC 0004), so any use is a bug. */
+function noEngine(): LocalEngineAdapter {
+  return new Proxy({} as LocalEngineAdapter, {
+    get(_t, prop) {
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      throw new Error(`SyncedStore on a host has no local engine (engine.${String(prop)}): read through the cache`);
+    },
+  });
 }

@@ -68,10 +68,12 @@ export interface SharedPortClientOptions {
  * - `transport`: `SyncTransport` (talking to the single shared WebSocket host)
  */
 export class SharedPortClient {
-  readonly engine: OpfsWorkerClient;
+  private _engine: OpfsWorkerClient | null = null;
+  private readonly _engineOptions: { schema: SchemaDescriptor; dbName: string; backendLabel: string };
   readonly transport: SyncTransport;
+  private readonly _hostReplacedListeners = new Set<() => void>();
 
-  private readonly _port: SharedPortLike;
+  private _port: SharedPortLike;
   private readonly _config?: {
     baseUrl: string;
     token?: string;
@@ -112,12 +114,11 @@ export class SharedPortClient {
       };
     }
 
-    this.engine = new OpfsWorkerClient({
+    this._engineOptions = {
       schema: options.schema,
       dbName: options.dbName,
       backendLabel: options.backendLabel ?? "shared-worker:opfs",
-      sendRpc: (req, localOp) => this.sendEngineRpc(req, localOp),
-    });
+    };
 
     this.transport = {
       connect: async (params) => {
@@ -145,6 +146,10 @@ export class SharedPortClient {
       fetchPartial: async (params) => {
         await this.ensureConfigured();
         return this.sendTransportRpc<PartialLoadResult>({ type: "fetchPartial", rpcId: 0, params });
+      },
+      fetchPartialBatch: async (requests) => {
+        await this.ensureConfigured();
+        return this.sendTransportRpc<PartialLoadResult[]>({ type: "fetchPartialBatch", rpcId: 0, requests });
       },
       fetchDelta: async (lastSeq, syncGroups, opts) => {
         await this.ensureConfigured();
@@ -199,6 +204,56 @@ export class SharedPortClient {
     };
     this._port.addEventListener("message", this._onMessage);
     this._port.start?.();
+  }
+
+  /**
+   * The mirror engine of a tab on today's path (a `LocalEngineAdapter`), created on first
+   * use. A store built on the host's cache (RFC 0004) never creates it: it sends engine
+   * requests with `request` and reads live queries on the same port.
+   */
+  get engine(): OpfsWorkerClient {
+    this._engine ??= new OpfsWorkerClient({
+      ...this._engineOptions,
+      sendRpc: (req, localOp) => this.sendEngineRpc(req, localOp),
+    });
+    return this._engine;
+  }
+
+  /**
+   * Talk to a host on another port (leader failover, a tab that reached the host again).
+   * Requests in flight on the old port fail.
+   */
+  rebind(port: SharedPortLike): void {
+    if (port === this._port) return;
+    this._port.removeEventListener?.("message", this._onMessage);
+    this._port = port;
+    port.addEventListener("message", this._onMessage);
+    port.start?.();
+    for (const p of this._pendingEngine.values()) p.reject(new Error("host replaced"));
+    this._pendingEngine.clear();
+    for (const p of this._pendingTransport.values()) p.reject(new Error("host replaced"));
+    this._pendingTransport.clear();
+  }
+
+  /** The port this client talks on (live messages share it). */
+  get port(): SharedPortLike {
+    return this._port;
+  }
+
+  /** One engine request to the host (`OpfsWorkerHost.handle`). */
+  request(req: OpfsWorkerRequest): Promise<OpfsWorkerResponse> {
+    return this.sendEngineRpc(req);
+  }
+
+  /** This tab goes offline; the host closes its upstream once no tab is connected. */
+  goOffline(): void {
+    this._port.postMessage(encodeWire({ type: "offline" } satisfies SharedTabMessage));
+  }
+
+  /** The host behind the port was replaced (leader failover): live tabs rebind. */
+  onHostReplaced(listener: () => void): () => void {
+    this._hostReplacedListeners.add(listener);
+    return () => this._hostReplacedListeners.delete(listener);
   }
 
   disconnect(): void {
@@ -281,7 +336,7 @@ export class SharedPortClient {
         break;
       }
       case "peerLocal":
-        void this.engine.receivePeerLocal(msg.clientEventId, msg.op);
+        if (this._engine) void this._engine.receivePeerLocal(msg.clientEventId, msg.op);
         break;
       case "delta":
         for (const l of this._batchListeners) l(msg.batch);
@@ -297,7 +352,8 @@ export class SharedPortClient {
         break;
       case "hostReplaced":
         // The new host rebuilt its engine from OPFS, which may be behind this tab or empty.
-        void this.engine.reseedHost();
+        if (this._engine) void this._engine.reseedHost();
+        for (const l of this._hostReplacedListeners) l();
         break;
       case "reconnect":
         for (const l of this._reconnectListeners) l();

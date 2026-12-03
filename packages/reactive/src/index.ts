@@ -5,6 +5,7 @@ export {
   batch,
   getCurrentTracker,
   getCurrentUpdatePriority,
+  isCapturingRender,
   runInTransition,
   untrack,
 } from "./tracking.ts";

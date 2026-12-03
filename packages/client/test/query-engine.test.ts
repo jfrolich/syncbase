@@ -776,7 +776,7 @@ describe("SyncbaseQuery over SyncedStore", () => {
         .whereExpr({ type: "or", clauses: [{ type: "eq", field: "status", value: "done" }, { type: "eq", field: "teamId", value: "ops" }] })
         .whereNot({ type: "eq", field: "priority", value: 0 });
       expect(orQ.all().every((i) => (i.status === "done" || i.teamId === "ops") && i.priority !== 0)).toBe(true);
-      expect(orQ.explain({ analyze: true }).counts.rowsReturned).toBe(orQ.all().length);
+      expect((await orQ.explain({ analyze: true })).counts.rowsReturned).toBe(orQ.all().length);
 
       // Search pushes down as BM25-scored text.
       const searched = store.query(Issue).search("rust segment", ["title"]).orderBy("_score", "desc").page();
@@ -832,10 +832,10 @@ describe("SyncbaseQuery over SyncedStore", () => {
         store.aggregate(Issue, { measures: [{ name: "n", kind: "countAll" }] }, { filter: { type: "eq", field: "teamId", value: "ops" } })
           .groups[0]!.columns.n,
       ).toBe(8);
-      const ex = store.query(Issue).where("status", "todo").orderBy("priority").limit(2).explain({ analyze: true });
+      const ex = await store.query(Issue).where("status", "todo").orderBy("priority").limit(2).explain({ analyze: true });
       expect(ex.done).toBe(true);
       expect(ex.counts.rowsReturned).toBe(2);
-      expect(store.explain(Issue, { filter: { type: "text", field: "title", query: "rust" } }).text).toStartWith("explain Issue (dry)");
+      expect((await store.explain(Issue, { filter: { type: "text", field: "title", query: "rust" } })).text).toStartWith("explain Issue (dry)");
     });
 
     test(`[${kind}] autorun re-runs on optimistic, server, and overlay changes`, async () => {

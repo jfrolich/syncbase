@@ -815,6 +815,8 @@ export class InMemorySyncTransport implements SyncTransport {
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
   /** Optional artificial delay (ms) for testing Suspense and optimistic overlays. */
   public delayMs = 0;
+  /** Batches held while a connect fetches its catch-up. */
+  private _holding: ServerBatch[] | null = null;
 
   constructor(hub: InMemorySyncHub, backend: InMemoryServerBackend) {
     this._hub = hub;
@@ -832,11 +834,26 @@ export class InMemorySyncTransport implements SyncTransport {
     this._connectionId = params.clientId;
     this._syncGroups = [...params.syncGroups];
     this._connected = true;
-    for (const l of this._connListeners) l("connected");
-    const delta = await this._backend.fetchDelta(params.lastSeq, this._syncGroups);
-    if (delta.events.length > 0 || delta.headSeq > params.lastSeq) {
-      this._deliverBatch(delta);
+    // Live batches that arrive while the catch-up is fetched go after it, as a server sends
+    // them: a client applies a log in order (an engine skips events at or below its head).
+    const held: ServerBatch[] = [];
+    this._holding = held;
+    try {
+      const delta = await this._backend.fetchDelta(params.lastSeq, this._syncGroups);
+      this._holding = null;
+      if (delta.events.length > 0 || delta.headSeq > params.lastSeq) {
+        this._deliverBatch(delta);
+      }
+      for (const b of held) {
+        const events = b.events.filter((ev) => ev.seq > delta.headSeq);
+        if (events.length > 0 || b.rejected.length > 0) this._deliverBatch({ ...b, events });
+      }
+    } finally {
+      if (this._holding === held) this._holding = null;
     }
+    // Connected once caught up: a client that sends its queued writes on "connected" sends them
+    // after the catch-up, whose head then never covers a write it has not delivered.
+    for (const l of this._connListeners) l("connected");
   }
 
   disconnect(): void {
@@ -914,6 +931,10 @@ export class InMemorySyncTransport implements SyncTransport {
 
   _deliverBatch(batch: ServerBatch): void {
     if (!this._connected) return;
+    if (this._holding) {
+      this._holding.push(batch);
+      return;
+    }
     const allowed = new Set(this._syncGroups);
     const filteredEvents: CommittedEvent[] = batch.events.filter((ev) => {
       const groups = extractOpSyncGroups(ev.op);

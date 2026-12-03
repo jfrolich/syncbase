@@ -89,6 +89,18 @@ scope.addEventListener("message", async (ev) => {
       reply({ applyMs: tApplied - t, rerunMs: done - tApplied, frames: frames.length });
       break;
     }
+    case "patchIds": {
+      // One server batch patching `field` of the given rows (cache-main-thread.ts), then the
+      // host turn: updates posted to the tabs before this reply.
+      const events = (m.ids as string[]).map((id) => {
+        seq++;
+        return { seq, clientEventId: null, op: { op: "patch", model: MODEL, id, fields: { [m.field]: m.field === "priority" ? { t: "I64", v: m.value } : { t: "String", v: `${m.value}` } } } };
+      });
+      engine.applyServerBatch(JSON.stringify({ events, rejected: [], headSeq: seq }));
+      await flushUpdates();
+      reply({});
+      break;
+    }
     case "writeQuick": {
       // A server write landing while a job runs (no wait for the host to settle).
       const i = (m.n * 7 + 3) % values.length;

@@ -1,4 +1,4 @@
-import { encodeRows } from "./row-codec.ts";
+import { decodeRow, encodeRows } from "./row-codec.ts";
 import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
 import type { CommandDefinition } from "./command.ts";
 import type { PendingMutation } from "./types.ts";
@@ -257,13 +257,22 @@ export class OpfsWorkerHost {
         case "hydrateRows": {
           const ready = this.requireReady();
           const head = req.headSeq !== undefined ? BigInt(req.headSeq) : undefined;
-          const affected = await this.ingest(
-            ready,
-            req.rows.byteLength,
-            () => ready.engine.hydrateRows(req.rows, head),
-            () => ready.engine.beginHydrate(req.rows, head),
-          );
-          return { id: req.id, ok: true, result: affected };
+          if (req.reset) this._replacing++;
+          try {
+            if (req.reset) {
+              const cleared = await this.handle({ id: req.id, type: "clearOpfs", keepPending: true });
+              if (!cleared.ok) return cleared;
+            }
+            const affected = await this.ingest(
+              ready,
+              req.rows.byteLength,
+              () => ready.engine.hydrateRows(req.rows, head),
+              () => ready.engine.beginHydrate(req.rows, head),
+            );
+            return { id: req.id, ok: true, result: affected };
+          } finally {
+            if (req.reset) this._replacing--;
+          }
         }
         case "importSegment": {
           const ready = this.requireReady();
@@ -304,8 +313,38 @@ export class OpfsWorkerHost {
         }
         case "evictRows": {
           const ready = this.requireReady();
-          const affected = await this.evictRows(req.keys);
+          const atSeq = req.atSeq;
+          // A row the server wrote again after the eviction was decided stays.
+          const keys =
+            atSeq === undefined
+              ? req.keys
+              : req.keys.filter((k) => {
+                  const bytes = ready.engine.getRawConfirmed?.(k.model, k.id);
+                  return !bytes || decodeRow(bytes).updatedSeq <= atSeq;
+                });
+          const affected = keys.length === 0 ? 0 : await this.evictRows(keys);
           return { id: req.id, ok: true, result: affected };
+        }
+        case "purge": {
+          const ready = this.requireReady();
+          const affected = JSON.parse(ready.engine.purgeUnauthorizedRows!(JSON.stringify(req.syncGroups))) as Array<{ deleted?: boolean }>;
+          this.scheduleIdleFlush(ready);
+          // Rows that went (others are listed when the overlays were rebuilt around them).
+          return { id: req.id, ok: true, result: affected.filter((a) => a.deleted).length };
+        }
+        case "syncState": {
+          const ready = this.requireReady();
+          return {
+            id: req.id,
+            ok: true,
+            result: {
+              headSeq: Number(ready.engine.headSeq()),
+              pending: ready.livePending.size,
+              slicesJson: ready.slicesJson,
+              resetEpoch: this._resetEpoch,
+              opfs: ready.dirs !== null,
+            },
+          };
         }
         case "get": {
           const { engine: eng } = this.requireReady();
@@ -614,6 +653,13 @@ export class OpfsWorkerHost {
     });
   }
 
+  private _replacing = 0;
+
+  /** A rebootstrap is replacing the confirmed state: live updates wait until it is done. */
+  get replacing(): boolean {
+    return this._replacing > 0;
+  }
+
   /** Whether acknowledged writes survive a restart of this host (it has OPFS). */
   get durable(): boolean {
     return this._state.status === "ready" && this._state.dirs !== null;
@@ -652,6 +698,11 @@ export class OpfsWorkerHost {
   liveDurable(): Promise<void> {
     if (this._state.status === "ready" && this.settleLiveWrites(this._state)) void this.savePendingFile(this._state);
     return this._pendingWrite;
+  }
+
+  /** Live writes of the default view the host holds for the server (settled ones go before each update). */
+  get livePendingCount(): number {
+    return this._state.status === "ready" ? this._state.livePending.size : 0;
   }
 
   /** Live writes still pending in the engine (what the host sends upstream), in order. */

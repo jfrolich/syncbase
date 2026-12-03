@@ -1633,13 +1633,24 @@ export type OpfsWorkerRequest =
    * slices (RFC 0004 section 10.3) and answers with their number.
    */
   | { id: number; type: "applyServerBatch"; batchJson: string }
-  /** `rows`: rows frame (`encodeRows`). */
-  | { id: number; type: "hydrateRows"; rows: Uint8Array; headSeq?: number }
+  /**
+   * `rows`: rows frame (`encodeRows`). `reset`: replace the confirmed state (a rebootstrap,
+   * pending writes kept): live tabs get no update until the rows are in, so a screen never
+   * shows the state between the clear and the new rows.
+   */
+  | { id: number; type: "hydrateRows"; rows: Uint8Array; headSeq?: number; reset?: boolean }
   | { id: number; type: "importSegment"; segmentId: string; level: number; bytes: Uint8Array }
   | { id: number; type: "flushL0" }
   | { id: number; type: "compactAll"; tombstoneWatermark: number }
-  /** Evict rows from the host's engine as a stepped job (RFC 0004 section 10.3); answers with the number of rows it changed. */
-  | { id: number; type: "evictRows"; keys: Array<{ model: string; id: string }> }
+  /**
+   * Evict rows from the host's engine as a stepped job (RFC 0004 section 10.3); answers with the
+   * number of rows it changed. With `atSeq`, rows whose confirmed state is newer are kept.
+   */
+  | { id: number; type: "evictRows"; keys: Array<{ model: string; id: string }>; atSeq?: number }
+  /** Drop every row whose non-empty sync groups miss `syncGroups`; answers with how many went. */
+  | { id: number; type: "purge"; syncGroups: string[] }
+  /** The host's sync cursor, pending writes and loaded-slice markers (`SyncedStore` on a host). */
+  | { id: number; type: "syncState" }
   /** Fold the engine's replay log into a checkpoint, or merge every index run (stepped jobs). */
   | { id: number; type: "checkpoint" }
   | { id: number; type: "indexMerge" }

@@ -255,6 +255,11 @@ export function field<T = unknown>(options: FieldOptions<T> = {}) {
     if (context.kind === "accessor") {
       const accessorTarget = _target as ClassAccessorDecoratorTarget<any, T>;
       return {
+        init(this: any, value: T): T {
+          // The initializer value: what the field shows when a row lacks it.
+          this._noteFieldInit?.(propName, value !== undefined ? value : options.default?.());
+          return value;
+        },
         get(this: any): T {
           if (!this._hasField(propName)) {
             let rawInit: T | undefined;

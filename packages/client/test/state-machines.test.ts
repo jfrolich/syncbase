@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
-  MemoryPersistence,
+  type OpfsDirectoryHandleLike,
+  type OpfsFileHandleLike,
+  createInProcessHost,
   Model,
   OpfsWorkerClient,
   OpfsWorkerHost,
@@ -19,9 +22,50 @@ class Note extends Model {
   @field() accessor title = "";
 }
 
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+
+/** OPFS in memory: a host reopened on it finds what the last one wrote. */
+function memoryOpfs(): OpfsDirectoryHandleLike {
+  const files = new Map<string, Uint8Array>();
+  const dir = (prefix: string): OpfsDirectoryHandleLike => ({
+    async getDirectoryHandle(name) {
+      return dir(`${prefix}${name}/`);
+    },
+    async getFileHandle(name, opts) {
+      const key = `${prefix}${name}`;
+      if (!opts?.create && !files.has(key)) throw new Error(`Not found: ${key}`);
+      const handle: OpfsFileHandleLike = {
+        async createWritable() {
+          return {
+            async write(d: Uint8Array) {
+              files.set(key, new Uint8Array(d));
+            },
+            async close() {},
+          };
+        },
+        async getFile() {
+          const b = files.get(key) ?? new Uint8Array();
+          return {
+            async arrayBuffer() {
+              return b.slice().buffer;
+            },
+          };
+        },
+      };
+      return handle;
+    },
+    async removeEntry(name) {
+      const t = `${prefix}${name}`;
+      for (const k of [...files.keys()]) if (k === t || k.startsWith(`${t}/`)) files.delete(k);
+    },
+  });
+  return dir("");
+}
+
 describe("explicit client state machines", () => {
   test("Model lifecycle: new -> persisted -> deleted, and hydration resets it", async () => {
-    const store = new SyncedStore({ models: [Note] });
+    const host = createInProcessHost({ models: [Note], wasm, opfsOptions: { getOpfsRoot: async () => null } });
+    const store = new SyncedStore({ models: [Note], host });
     const note = store.create(Note, { title: "a" });
     expect(note.lifecycle).toBe("new");
     expect(note.isNew).toBe(true);
@@ -201,12 +245,16 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
 
 describe("SyncedStore sync lifecycle", () => {
   test("concurrent connect() calls restore and bootstrap once", async () => {
-    const persistence = new MemoryPersistence();
-    const seed = new SyncedStore({ models: [Note], persistence });
+    // The host owns the replica: a write made offline is in its pending queue on OPFS.
+    const opfs = memoryOpfs();
+    const opfsOptions = { getOpfsRoot: async () => opfs, idleFlushMs: 0 };
+    const seedHost = createInProcessHost({ models: [Note], wasm, opfsOptions });
+    const seed = new SyncedStore({ models: [Note], host: seedHost });
     const draft = seed.create(Note, { title: "offline draft" }, { id: "n1" });
     await draft.save();
     await seed.flushPersistence();
     seed.dispose();
+    seedHost.host.dispose();
 
     let bootstraps = 0;
     const sent: number[] = [];
@@ -229,11 +277,13 @@ describe("SyncedStore sync lifecycle", () => {
       onServerBatch: () => () => {},
       onAwareness: () => () => {},
     };
-    const store = new SyncedStore({ models: [Note], persistence, transport });
+    const host = createInProcessHost({ models: [Note], wasm, transport, opfsOptions });
+    const store = new SyncedStore({ models: [Note], host });
     await Promise.all([store.connect(), store.connect()]);
     expect(bootstraps).toBe(1);
     expect(store.pendingCount).toBe(1);
-    expect(store.get(Note, "n1")?.title).toBe("offline draft");
+    expect((await store.load(Note, "n1"))?.title).toBe("offline draft");
     store.dispose();
+    host.host.dispose();
   });
 });

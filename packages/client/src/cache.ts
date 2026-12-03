@@ -1,0 +1,702 @@
+/**
+ * The main-thread cache of RFC 0004 (sections 4, 6.5, 9 and 10.1): what a
+ * `SyncedStore` built on an engine host reads instead of an engine.
+ *
+ * - **Live entries**: one per query key (spec, mode, view, ids), each a
+ *   subscription on the host. An entry keeps the last result the host sent
+ *   and a version signal that changes only when that result changes (same
+ *   ids, order, totals, cursor: same object). It lives while something
+ *   watches its signal, and `retainMs` after the last read or watcher, so a
+ *   remount (React StrictMode, a route back) finds it without a round trip.
+ * - **Rows** are the host's, by view (`LiveHostClient`); a model instance per
+ *   (view, model, id) shows its row, decoded on first read. Rows referenced
+ *   by a live entry are pinned; the others sit in an LRU of `maxRows` and go
+ *   back to the host in one `release` per turn.
+ * - **Patch layer**: this tab's writes the host has not processed, in order.
+ *   A row shows the host's row with them applied (field overwrites of
+ *   `put`, `patch`, `delete`; commands and CRDT updates are not previewed).
+ *   An entry is dropped in the same synchronous step that applies the
+ *   update whose `appliedLocalSeq` covers it, or that rejects it.
+ *
+ * The cache evaluates no filter, sort or merge: result membership and order
+ * are the host's. A write the patch layer shows changes rows, never results,
+ * except that a row the tab deleted leaves every result at once (it no
+ * longer exists for this tab), see `items`.
+ *
+ * Cost of applying an update: proportional to the rows it carries and the
+ * results that changed (their ids). Rows are decoded lazily above
+ * `EAGER_DECODE_ROWS` per frame; a model instance is created when a result
+ * is read, and decodes its row when a field is read.
+ */
+
+import { type Signal, batch, isCapturingRender, runInTransition, signal } from "@syncbase/reactive";
+import { getModelMeta, type ModelClass } from "./decorators.ts";
+import type { LiveHostClient, LiveHostStatus, LiveMode, LiveResult, LiveSubscribeRequest, LiveUpdateEvent } from "./host.ts";
+import { viewKey } from "./host.ts";
+import type { Model } from "./model.ts";
+import type { QuerySpec } from "./query-types.ts";
+import { type MutationOp, type RowKey, type RowState, isRowDeleted } from "./types.ts";
+
+export type LiveEntryStatus = "pending" | "ready" | "error";
+
+/** What a live entry subscribes to. */
+export interface LiveQueryKey {
+  spec: QuerySpec;
+  mode: LiveMode;
+  overlay?: string;
+  ids?: string[];
+}
+
+/** Main-thread work counters (benchmarks and the "nothing scales with loaded rows" test). */
+export interface CacheStats {
+  /** Updates applied (all parts). */
+  updates: number;
+  /** Rows that arrived. */
+  rowsReceived: number;
+  /** Model instances created. */
+  modelsCreated: number;
+  /** Model instances re-hydrated from a row (a decode each). */
+  modelsHydrated: number;
+  /** Results that changed and were applied. */
+  resultsApplied: number;
+  /** Results the host sent again unchanged (kept their identity). */
+  resultsUnchanged: number;
+  /** Result item arrays built, and their total length. */
+  itemArrays: number;
+  itemArrayLength: number;
+  /** Rows released to the host (LRU). */
+  released: number;
+}
+
+const DELETED_ROW: RowState = { fields: {}, deletedAt: 1, recreatedSeq: 0, syncGroups: [], updatedSeq: 0 };
+
+function sameResult(a: LiveResult, b: LiveResult): boolean {
+  if (a.error !== b.error || a.total !== b.total || (a.hasNext ?? false) !== (b.hasNext ?? false) || a.count !== b.count) return false;
+  const ai = a.ids ?? [];
+  const bi = b.ids ?? [];
+  if (ai.length !== bi.length) return false;
+  for (let i = 0; i < ai.length; i++) if (ai[i] !== bi[i]) return false;
+  if (JSON.stringify(a.nextCursor) !== JSON.stringify(b.nextCursor)) return false;
+  if (JSON.stringify(a.scores) !== JSON.stringify(b.scores)) return false;
+  return JSON.stringify(a.aggregate) === JSON.stringify(b.aggregate);
+}
+
+/** Apply one write of the patch layer to a row (a field overwrite; `undefined`: no row). */
+export function applyPatch(base: RowState | undefined, op: MutationOp): RowState | undefined {
+  switch (op.op) {
+    case "put": {
+      const fields = { ...(base?.fields ?? {}) };
+      for (const [k, v] of Object.entries(op.fields)) fields[k] = { seq: fields[k]?.seq ?? 0, kind: "scalar", value: v };
+      return {
+        ...(base ?? { updatedSeq: 0, syncGroups: [] }),
+        fields,
+        deletedAt: null,
+        recreatedSeq: 0,
+        syncGroups: op.syncGroups.length > 0 ? [...op.syncGroups] : (base?.syncGroups ?? []),
+      };
+    }
+    case "patch": {
+      if (!base) return undefined;
+      const fields = { ...base.fields };
+      for (const [k, v] of Object.entries(op.fields)) fields[k] = { seq: fields[k]?.seq ?? 0, kind: "scalar", value: v };
+      return { ...base, fields, ...(op.syncGroups ? { syncGroups: [...op.syncGroups] } : {}) };
+    }
+    case "delete":
+      if (!base) return undefined;
+      return { ...base, deletedAt: Number.MAX_SAFE_INTEGER, recreatedSeq: 0, ...(op.syncGroups ? { syncGroups: [...op.syncGroups] } : {}) };
+    default:
+      // Commands and CRDT updates are not previewed: their effect arrives with the host's update.
+      return base;
+  }
+}
+
+/** Whether the patch layer previews `op` (RFC 0004 section 6.5). */
+const previews = (op: MutationOp) => op.op === "put" || op.op === "patch" || op.op === "delete";
+
+interface PatchEntry {
+  localSeq: number;
+  view: string | undefined;
+  op: MutationOp;
+}
+
+export class LiveEntry {
+  readonly key: string;
+  readonly req: Omit<LiveSubscribeRequest, "subId">;
+  readonly model: string;
+  readonly view: string | undefined;
+  subId: number | null = null;
+  result: LiveResult | null = null;
+  /** Bumped when the result changes; watched by views that read it. */
+  readonly version: Signal<number>;
+  watchers = 0;
+  holds = 0;
+  lastUsed = 0;
+  /** Ids this entry pins (rows and point reads). */
+  pinned: readonly string[] = [];
+  items: { result: LiveResult; deletes: number; items: Model[] } | null = null;
+  private _ready: { promise: Promise<void>; resolve: () => void } | null = null;
+
+  constructor(key: string, req: Omit<LiveSubscribeRequest, "subId">, onWatched: () => void, onUnwatched: () => void) {
+    this.key = key;
+    this.req = req;
+    this.model = req.spec.model;
+    this.view = req.overlay ?? (req.confirmed ? "__confirmed" : undefined);
+    this.version = signal(0, { onWatched, onUnwatched });
+  }
+
+  get status(): LiveEntryStatus {
+    if (!this.result) return "pending";
+    return this.result.error ? "error" : "ready";
+  }
+
+  /** Resolves when the first result arrived. */
+  ready(): Promise<void> {
+    if (this.result) return Promise.resolve();
+    if (!this._ready) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      this._ready = { promise, resolve };
+    }
+    return this._ready.promise;
+  }
+
+  /** @internal */
+  _settle(): void {
+    this._ready?.resolve();
+    this._ready = null;
+  }
+}
+
+export interface HostCacheOptions {
+  client: LiveHostClient;
+  /** Model classes by name. */
+  ctorOf(model: string): ModelClass | undefined;
+  /** Instances of the default view are the store's pool (`SyncedStore` passes it). */
+  defaultPool: Map<string, Map<string, Model>>;
+  /** Creates an instance bound to the store. */
+  construct(ctor: ModelClass, id: string): Model;
+  /** Unwatched rows kept (default 5,000, RFC 0004 section 9). */
+  maxRows?: number;
+  /** How long an entry nobody watches stays (default 30 s). */
+  retainMs?: number;
+  /** Rows of a model arrived or went (the store's model version signal). */
+  onModelRows?(model: string): void;
+  /** The host's status (sync cursor, pending writes). */
+  onStatus?(status: LiveHostStatus): void;
+  /** A host or server reject of this tab's write. */
+  onReject?(reject: { localSeq: number; clientEventId: string; error: string; op?: MutationOp }): void;
+  /** An entry is about to go (its retention ran out, or memory pressure). */
+  onEntryDropped?(entry: LiveEntry): void;
+}
+
+export class HostCache {
+  readonly client: LiveHostClient;
+  readonly stats: CacheStats = {
+    updates: 0,
+    rowsReceived: 0,
+    modelsCreated: 0,
+    modelsHydrated: 0,
+    resultsApplied: 0,
+    resultsUnchanged: 0,
+    itemArrays: 0,
+    itemArrayLength: 0,
+    released: 0,
+  };
+  maxRows: number;
+  readonly retainMs: number;
+  private readonly _opts: HostCacheOptions;
+  private readonly _entries = new Map<string, LiveEntry>();
+  private readonly _bySub = new Map<number, LiveEntry>();
+  private readonly _pins = new Map<string, number>();
+  /** Unpinned rows, oldest first. */
+  private readonly _lru = new Map<string, { view: string | undefined; model: string; id: string }>();
+  /** Instances of named overlays and the confirmed view. */
+  private readonly _viewPools = new Map<string, Map<string, Map<string, Model>>>();
+  private readonly _patches: PatchEntry[] = [];
+  private readonly _patchByKey = new Map<string, PatchEntry[]>();
+  /** Rows the patch layer deleted, by view (`items` leaves them out); `_deletes` counts changes. */
+  private readonly _deleted = new Set<string>();
+  private _deletes = 0;
+  private readonly _writeWaiters: Array<{ localSeq: number; resolve: () => void; reject: (e: Error) => void }> = [];
+  private readonly _releases = new Map<string | undefined, RowKey[]>();
+  private _releaseScheduled = false;
+  private _sweep: ReturnType<typeof setTimeout> | null = null;
+  private _sweepAt = Infinity;
+  private _disposed = false;
+  private readonly _offUpdate: () => void;
+
+  constructor(opts: HostCacheOptions) {
+    this._opts = opts;
+    this.client = opts.client;
+    this.maxRows = opts.maxRows ?? 5_000;
+    this.retainMs = opts.retainMs ?? 30_000;
+    this._offUpdate = this.client.onUpdate((_h, ev) => this.applyUpdate(ev));
+  }
+
+  dispose(): void {
+    this._disposed = true;
+    this._offUpdate();
+    if (this._sweep) clearTimeout(this._sweep);
+  }
+
+  // -- entries -----------------------------------------------------------------
+
+  /** The entry of `key` (subscribed on first use); `touch` counts a read. */
+  entry(q: LiveQueryKey): LiveEntry {
+    const req: Omit<LiveSubscribeRequest, "subId"> = {
+      spec: q.spec,
+      mode: q.mode,
+      ...(q.overlay !== undefined ? { overlay: q.overlay } : {}),
+      ...(q.ids ? { ids: q.ids } : {}),
+    };
+    const key = JSON.stringify(req);
+    let e = this._entries.get(key);
+    if (!e) {
+      const created: LiveEntry = new LiveEntry(
+        key,
+        req,
+        () => {
+          created.watchers++;
+        },
+        () => {
+          created.watchers--;
+          this.touch(created);
+        },
+      );
+      e = created;
+      this._entries.set(key, e);
+      e.subId = this.client.subscribe(req);
+      this._bySub.set(e.subId, e);
+    }
+    this.touch(e);
+    return e;
+  }
+
+  /** Keep `e` while held (a watched collection, a preload in flight). */
+  hold(e: LiveEntry): () => void {
+    e.holds++;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      e.holds--;
+      this.touch(e);
+    };
+  }
+
+  entries(): LiveEntry[] {
+    return [...this._entries.values()];
+  }
+
+  /** A read of `e`: it stays at least `retainMs` from now. */
+  touch(e: LiveEntry): void {
+    e.lastUsed = Date.now();
+    this.scheduleSweep(e.lastUsed + this.retainMs);
+  }
+
+  private scheduleSweep(at: number): void {
+    if (this._disposed || at >= this._sweepAt) return;
+    if (this._sweep) clearTimeout(this._sweep);
+    this._sweepAt = at;
+    const t = setTimeout(() => {
+      this._sweep = null;
+      this._sweepAt = Infinity;
+      this.sweep();
+    }, Math.max(0, at - Date.now()) + 1);
+    if (typeof t === "object" && "unref" in t && typeof t.unref === "function") t.unref();
+    this._sweep = t;
+  }
+
+  /** Drop entries nobody watched or held for `retainMs`. */
+  sweep(now = Date.now()): void {
+    let next = Infinity;
+    for (const e of [...this._entries.values()]) {
+      if (e.watchers > 0 || e.holds > 0) continue;
+      const due = e.lastUsed + this.retainMs;
+      if (due <= now) this.drop(e);
+      else next = Math.min(next, due);
+    }
+    if (next !== Infinity) this.scheduleSweep(next);
+    this.evict();
+  }
+
+  /** Unsubscribe `e` now; its rows go to the LRU. */
+  drop(e: LiveEntry): void {
+    if (this._entries.get(e.key) !== e) return;
+    this._opts.onEntryDropped?.(e);
+    this._entries.delete(e.key);
+    if (e.subId !== null) {
+      this._bySub.delete(e.subId);
+      this.client.unsubscribe(e.subId);
+      e.subId = null;
+    }
+    this.repin(e, []);
+    e._settle();
+  }
+
+  // -- reads -------------------------------------------------------------------
+
+  /** Read `e` in a view: `suspend` throws its first result's Promise while pending. */
+  read(e: LiveEntry, suspend: boolean | undefined): LiveResult | null {
+    e.version.get();
+    this.touch(e);
+    if (!e.result) {
+      if (suspend ?? isCapturingRender()) throw e.ready();
+      return null;
+    }
+    if (e.result.error) throw new Error(e.result.error);
+    return e.result;
+  }
+
+  /** The models of a rows / point-read result, in order (rows the tab deleted are left out). */
+  items(e: LiveEntry, result: LiveResult): Model[] {
+    const cached = e.items;
+    if (cached && cached.result === result && cached.deletes === this._deletes) return cached.items;
+    const ids = result.ids ?? [];
+    const out: Model[] = [];
+    const checkDeletes = this._deleted.size > 0;
+    for (const id of ids) {
+      if (checkDeletes && this._deleted.has(viewKey(e.view, e.model, id))) continue;
+      const m = this.model(e.view, e.model, id);
+      if (m) out.push(m);
+    }
+    this.stats.itemArrays++;
+    this.stats.itemArrayLength += out.length;
+    // The same models in the same order: the same array (React memo, identity rule).
+    const prev = cached?.items;
+    const same = prev !== undefined && prev.length === out.length && out.every((m, i) => m === prev[i]);
+    const items = same ? prev : out;
+    e.items = { result, deletes: this._deletes, items };
+    return items;
+  }
+
+  /** The instance of a row (created, not decoded, when the tab holds the row). */
+  model(view: string | undefined, model: string, id: string): Model | undefined {
+    const pool = this.pool(view, model);
+    const existing = pool.get(id);
+    if (existing) return existing;
+    const vk = viewKey(view, model, id);
+    if (!this.client.has(model, id, view) && !this._patchByKey.has(vk)) return undefined;
+    const ctor = this._opts.ctorOf(model);
+    if (!ctor) return undefined;
+    const m = this._opts.construct(ctor, id);
+    m._setLazyRow(() => this.row(view, model, id));
+    pool.set(id, m);
+    this.stats.modelsCreated++;
+    return m;
+  }
+
+  /** Whether the tab holds a live (not deleted) row of `(view, model, id)`. */
+  cached(view: string | undefined, model: string, id: string): boolean {
+    const r = this.row(view, model, id);
+    return r !== undefined && !isRowDeleted(r);
+  }
+
+  pool(view: string | undefined, model: string): Map<string, Model> {
+    let byModel: Map<string, Map<string, Model>>;
+    if (view === undefined) byModel = this._opts.defaultPool;
+    else {
+      let p = this._viewPools.get(view);
+      if (!p) {
+        p = new Map();
+        this._viewPools.set(view, p);
+      }
+      byModel = p;
+    }
+    let pool = byModel.get(model);
+    if (!pool) {
+      pool = new Map();
+      byModel.set(model, pool);
+    }
+    return pool;
+  }
+
+  /** The row the tab shows: the host's with this tab's unprocessed writes applied. */
+  row(view: string | undefined, model: string, id: string): RowState | undefined {
+    const base = this.client.row(model, id, view);
+    const ps = this._patchByKey.get(viewKey(view, model, id));
+    if (!ps) return base;
+    let r = base;
+    for (const p of ps) r = applyPatch(r, p.op);
+    return r;
+  }
+
+  /** Rows the tab holds in a view (tests, diagnostics). */
+  rowCount(): number {
+    return this.client.rowCount;
+  }
+
+  // -- writes ------------------------------------------------------------------
+
+  /**
+   * Send a write: it shows at once on the rows it overwrites (urgent), and the Promise
+   * resolves once the host processed it (rejects when the host refused it).
+   */
+  write(op: MutationOp, opts: { clientEventId: string; overlay?: string }): Promise<void> {
+    const view = opts.overlay;
+    const localSeq = this.client.mutate(op, opts);
+    if (previews(op)) {
+      const p: PatchEntry = { localSeq, view, op };
+      this._patches.push(p);
+      const vk = viewKey(view, op.model, op.id);
+      let list = this._patchByKey.get(vk);
+      if (!list) {
+        list = [];
+        this._patchByKey.set(vk, list);
+      }
+      list.push(p);
+      this.markDeleted(vk, view, op.model, op.id);
+      this._lru.delete(vk);
+      batch(() => this.rehydrate(view, op.model, op.id));
+      // A row the tab creates and does not hold yet: the host sends it and keeps it current.
+      if (op.op === "put" && !this.client.has(op.model, op.id, view)) void this.client.read([{ model: op.model, id: op.id }], view);
+    }
+    return new Promise<void>((resolve, reject) => {
+      this._writeWaiters.push({ localSeq, resolve, reject });
+    });
+  }
+
+  /** Writes not processed by the host yet. */
+  get pendingPatches(): number {
+    return this._patches.length;
+  }
+
+  private markDeleted(vk: string, view: string | undefined, model: string, id: string): void {
+    const r = this.row(view, model, id);
+    const del = this._patchByKey.has(vk) && r !== undefined && isRowDeleted(r);
+    if (del !== this._deleted.has(vk)) {
+      if (del) this._deleted.add(vk);
+      else this._deleted.delete(vk);
+      this._deletes++;
+      // Results of the model drop (or get back) the row in the same frame.
+      for (const e of this._entries.values()) {
+        if (e.model === model && e.view === view && e.result?.ids?.includes(id)) e.version.bump();
+      }
+    }
+  }
+
+  /** Show the current row on an instance that already decoded one. */
+  private rehydrate(view: string | undefined, model: string, id: string): void {
+    const m = this.pool(view, model).get(id);
+    if (!m || m._isLazy) return;
+    const r = this.row(view, model, id);
+    this.stats.modelsHydrated++;
+    if (r) m._hydrateFromRow(r, isRowDeleted(r), true);
+    else if (this.client.has(model, id, view) || this._patchByKey.has(viewKey(view, model, id))) return;
+    else if (!m.isNew) {
+      // No row and no write: a create the host rejected, or a row that went.
+      m._hydrateFromRow(DELETED_ROW, true, true);
+    }
+  }
+
+  // -- updates -----------------------------------------------------------------
+
+  private applyUpdate(ev: LiveUpdateEvent): void {
+    this.stats.updates++;
+    this.stats.rowsReceived += ev.rows.length;
+    const touchedModels = new Set<string>();
+    const rehydrate = new Map<string, { view: string | undefined; model: string; id: string }>();
+    const settled: PatchEntry[] = [];
+    // Host changes render as a transition (RFC 0004 section 10.4).
+    runInTransition(() => {
+      // Writes the host processed or refused: their effect is in the host's rows now (or gone).
+      if (!ev.more) {
+        const applied = this.client.appliedLocalSeq;
+        const rejected = new Set(ev.rejects.map((r) => r.localSeq));
+        let keep = 0;
+        for (const p of this._patches) {
+          if (p.localSeq <= applied || rejected.has(p.localSeq)) settled.push(p);
+          else this._patches[keep++] = p;
+        }
+        this._patches.length = keep;
+        for (const p of settled) {
+          const vk = viewKey(p.view, p.op.model, p.op.id);
+          const list = this._patchByKey.get(vk)!.filter((x) => x !== p);
+          if (list.length > 0) this._patchByKey.set(vk, list);
+          else this._patchByKey.delete(vk);
+          rehydrate.set(vk, { view: p.view, model: p.op.model, id: p.op.id });
+        }
+      }
+      for (const r of ev.rows) {
+        const vk = viewKey(r.view, r.model, r.id);
+        touchedModels.add(r.model);
+        rehydrate.set(vk, { view: r.view, model: r.model, id: r.id });
+        if (!this._pins.has(vk)) this.lruTouch(vk, r);
+      }
+      for (const r of ev.removed) {
+        const vk = viewKey(r.view, r.model, r.id);
+        touchedModels.add(r.model);
+        rehydrate.delete(vk);
+        this._lru.delete(vk);
+        const pool = this.pool(r.view, r.model);
+        const m = pool.get(r.id);
+        if (m && !this._patchByKey.has(vk)) {
+          pool.delete(r.id);
+          m._hydrateFromRow(DELETED_ROW, true, true);
+        }
+      }
+      for (const [vk, { view, model, id }] of rehydrate) {
+        this.rehydrate(view, model, id);
+        if (this._patchByKey.has(vk) || this._deleted.has(vk)) this.markDeleted(vk, view, model, id);
+      }
+      for (const r of ev.results) {
+        const e = this._bySub.get(r.subId);
+        if (!e) continue;
+        if (e.result && sameResult(e.result, r)) {
+          this.stats.resultsUnchanged++;
+          continue;
+        }
+        this.stats.resultsApplied++;
+        e.result = r;
+        if (e.req.mode === "rows" || e.req.mode === "get") this.repin(e, r.error ? [] : (r.ids ?? []));
+        e.version.bump();
+        e._settle();
+      }
+      for (const m of touchedModels) this._opts.onModelRows?.(m);
+    });
+    if (ev.status) this._opts.onStatus?.(ev.status);
+    if (!ev.more) {
+      const applied = this.client.appliedLocalSeq;
+      const rejects = new Map(ev.rejects.map((r) => [r.localSeq, r]));
+      for (const rej of ev.rejects) {
+        const op = settled.find((p) => p.localSeq === rej.localSeq)?.op;
+        this._opts.onReject?.({ ...rej, ...(op ? { op } : {}) });
+      }
+      let keep = 0;
+      for (const w of this._writeWaiters) {
+        const rej = rejects.get(w.localSeq);
+        if (rej) w.reject(new Error(rej.error));
+        else if (w.localSeq <= applied) w.resolve();
+        else this._writeWaiters[keep++] = w;
+      }
+      this._writeWaiters.length = keep;
+    }
+    this.evict();
+  }
+
+  private repin(e: LiveEntry, ids: readonly string[]): void {
+    const old = e.pinned;
+    e.pinned = ids;
+    for (const id of ids) {
+      const vk = viewKey(e.view, e.model, id);
+      this._pins.set(vk, (this._pins.get(vk) ?? 0) + 1);
+      this._lru.delete(vk);
+    }
+    for (const id of old) {
+      const vk = viewKey(e.view, e.model, id);
+      const n = (this._pins.get(vk) ?? 1) - 1;
+      if (n > 0) this._pins.set(vk, n);
+      else {
+        this._pins.delete(vk);
+        if (this.client.has(e.model, id, e.view)) this.lruTouch(vk, { view: e.view, model: e.model, id });
+      }
+    }
+  }
+
+  private lruTouch(vk: string, r: { view?: string; model: string; id: string }): void {
+    this._lru.delete(vk);
+    this._lru.set(vk, { view: r.view, model: r.model, id: r.id });
+  }
+
+  /** Rows pinned by live entries (tests). */
+  pinnedCount(): number {
+    return this._pins.size;
+  }
+
+  /** Unpinned rows cached (tests). */
+  lruCount(): number {
+    return this._lru.size;
+  }
+
+  /**
+   * Bound the cache to `maxRows` (pinned and unpinned rows together, RFC 0004 section 9):
+   * unpinned rows go first, oldest first, except rows a mounted view still shows or with
+   * writes in flight; then, while still over, entries nobody watches or holds (oldest read
+   * first), whose rows then go the same way. Rows of watched entries stay whatever their
+   * number. Evicted rows go to the host in one `release` per turn.
+   */
+  evict(): void {
+    // Mid-update the new results wait for the last part, so rows they name are not pinned yet:
+    // releasing one would make the host re-run the subscription and send it again (an update
+    // that never ends). The bound applies again at the end of the update.
+    if (this.client.midUpdate) return;
+    if (this._pins.size + this._lru.size <= this.maxRows) return;
+    this.evictLru();
+    if (this._pins.size + this._lru.size <= this.maxRows) return;
+    const idle = [...this._entries.values()]
+      .filter((e) => e.watchers === 0 && e.holds === 0 && e.pinned.length > 0)
+      .sort((a, b) => a.lastUsed - b.lastUsed);
+    for (const e of idle) {
+      if (this._pins.size + this._lru.size <= this.maxRows) break;
+      this.drop(e);
+      this.evictLru();
+    }
+  }
+
+  private evictLru(): void {
+    let budget = this._lru.size;
+    for (const [vk, r] of this._lru) {
+      if (this._pins.size + this._lru.size <= this.maxRows || budget-- <= 0) break;
+      const pool = this.pool(r.view, r.model);
+      const m = pool.get(r.id);
+      if (this._patchByKey.has(vk) || m?._isObserved()) {
+        // Still on screen: kept, and looked at again last.
+        this.lruTouch(vk, r);
+        continue;
+      }
+      this._lru.delete(vk);
+      pool.delete(r.id);
+      this.client.forget(r.model, r.id, r.view);
+      this.queueRelease(r.view, { model: r.model, id: r.id });
+    }
+  }
+
+  private queueRelease(view: string | undefined, key: RowKey): void {
+    let list = this._releases.get(view);
+    if (!list) {
+      list = [];
+      this._releases.set(view, list);
+    }
+    list.push(key);
+    this.stats.released++;
+    if (this._releaseScheduled) return;
+    this._releaseScheduled = true;
+    queueMicrotask(() => {
+      this._releaseScheduled = false;
+      for (const [v, keys] of this._releases) {
+        // A row that came back meanwhile (a result referenced it again) stays.
+        const gone = keys.filter((k) => !this.client.has(k.model, k.id, v));
+        if (gone.length > 0) this.client.release(gone, v);
+      }
+      this._releases.clear();
+    });
+  }
+
+  /**
+   * Forget every row of an overlay that went away (discard, promote); its instances
+   * show the rows as deleted.
+   */
+  dropView(view: string): void {
+    const p = this._viewPools.get(view);
+    if (!p) return;
+    batch(() => {
+      for (const pool of p.values()) for (const m of pool.values()) m._hydrateFromRow(DELETED_ROW, true, true);
+    });
+    this._viewPools.delete(view);
+  }
+
+  /** Instances of a model in every view (diagnostics). */
+  instanceCount(): number {
+    let n = 0;
+    for (const p of this._opts.defaultPool.values()) n += p.size;
+    for (const v of this._viewPools.values()) for (const p of v.values()) n += p.size;
+    return n;
+  }
+
+  /** The model of a class (helper for callers holding a ctor). */
+  static modelName(ctor: ModelClass): string {
+    return getModelMeta(ctor).name;
+  }
+}

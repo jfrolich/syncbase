@@ -93,6 +93,10 @@ The host is the only source of truth on the device. The cache is a view of the h
 
 Within one message, results and rows are consistent: the host computes all affected results at the same epoch and sends the rows they reference in the same frame. A tab therefore never renders an id whose row it does not hold, except rows of a result it chose to receive without rows (`ids` mode, section 6.2).
 
+**Updates in parts** (*decided in Phase 2*). An update the host splits to stay in its budget (10.3) arrives as several `liveUpdate` messages; every part but the last says `more: true`. The cache applies each part's rows as they arrive (a row is the host's newest version either way), and the first result of a new subscription at once (nothing showed before it). Changed results of subscriptions the tab already shows, removals, `appliedLocalSeq` and rejects wait for the last part, so a screen never shows half of one change. When the last part has nothing to send (its re-runs changed nothing), the host sends `liveUpdateEnd` so the tab applies what it held. While an update is mid-way the cache does not evict (section 9): rows a held result names are not pinned yet, and releasing one makes the host send it again. Each message also carries the host's `status` (`headSeq`, pending write count).
+
+**Epochs per host** (*decided in Phase 2*). A tab that reaches a new host (failover, a restart) counts that host's epochs from 0. It keeps showing what it has until the new host answers its subscriptions again, then replaces it.
+
 ## 6. Protocol
 
 All messages are binary frames (`Uint8Array`, transferred). A frame is a u32-length JSON header followed by row sections in the engine's row codec (`RowKey::encode`, `RowState::encode`; `packages/client/src/row-codec.ts` is the TypeScript side and is already used at the WASM boundary).
@@ -166,6 +170,15 @@ The host keeps per tab a map `(view, key) -> sent version`. *Decided in Phase 1:
 
 The patch layer applies only field overwrites (`put`, `patch`, `delete`) to rows the tab holds. That is not a merge rule: it shows the value the user typed until the host's row, which contains the same write, arrives. It never changes result membership or order; those come from the host one round trip later (section 10.1). CRDT updates and `command` ops are not previewed: they are sent and their effect arrives in the next `update`. *Decided here, owner may overrule:* a command could declare a field-level preview if a round trip of a few milliseconds proves visible.
 
+**As built in Phase 2** (`packages/client/src/cache.ts`):
+
+- The patch layer is a list of `{localSeq, view, op}` plus an index by row. `row(view, model, id)` is the host's row with that row's entries applied; nothing else reads it.
+- Entries with `localSeq <= appliedLocalSeq`, and rejected ones, are dropped in the same synchronous step (one `batch`) that applies the update's rows. The rows a dropped entry touched are re-hydrated from the host's row, so a reject leaves no trace. A field the host's row lacks shows its initializer value again, observed or not.
+- A server change to a row under a pending write shows at once, with the write still on top.
+- *Decided in Phase 2, rules for membership:* the patch layer never moves a row between results. Two exceptions. A row this tab deleted leaves every result at once: results are filtered when their items are built, without a re-run. A row this tab created is visible to `get` at once, but enters query results only with the host's update. After a write to a row the tab does not hold, the cache asks the host to `read` it, so `get` keeps showing it once the patch is dropped.
+- `save()`, `delete()`, `runCommand()` and the other write calls resolve once the host has processed the write (`appliedLocalSeq` covers it), and reject with the host's or the server's reason. They do not resolve on the server's confirm.
+- A host-backed store never sends writes upstream; the host does (above).
+
 ### 6.6 Named overlays
 
 `createOverlay`, `applyLocalToOverlay`, `promoteOverlay` and `discardOverlay` become `overlay` and `mutate { overlay }` messages. Subscriptions with `overlay` run in that overlay. The tab's patch layer keeps overlay writes separately so `query.inOverlay(name)` previews them like default writes.
@@ -179,6 +192,9 @@ With a SharedWorker (or the Web-Locks leader's worker) the host serves every tab
 ### 6.8 Reconnect and rebootstrap
 
 Unchanged in the host. A rebootstrap that replaces rows bumps the epoch and re-runs every subscription; the tab receives full results and the changed rows in one `update`, so the screen changes in one commit.
+
+*As built in Phase 2:* a host-backed store fetches the bootstrap first, then sends one `hydrateRows` request with `reset: true`: the host clears the confirmed state (pending writes kept) and ingests the rows. Live updates wait until that request is done, so no screen shows the state in between. Partial slices the store had loaded are fetched again after it.
+
 
 ## 7. Boundary Format
 
@@ -229,6 +245,8 @@ const store = new SyncedStore({ models, host: createInProcessHost({ models, comm
 
 `localEngine`, `store.engine`, `LocalEngineAdapter`, `MemoryLocalEngine`, `WasmLocalEngine` (public) and `OpfsWorkerClient` are removed. `maxCachedModels` stays and now caps the cache (section 9).
 
+*As built in Phase 2:* `host` is a `SyncbaseHostConnection` (`{ connect(): SharedPortLike; dbName; upstream? }`; `createInProcessHost` returns one). The store throws if `host` comes with `localEngine`, `transport` or `persistence`: the host owns all three. On a host-backed store, `store.engine` throws, and the TS mirror is never created. The old construction keeps working until Phase 4 deletes it (section 12). `store.cache` exposes the cache to tests and diagnostics.
+
 ### 8.2 Queries
 
 `query.all()`, `first()`, `count()`, `page()` and `aggregate()` keep their signatures. Each call subscribes (once per query key) and returns the cached result. When nothing is cached yet, with `{ suspend: true }` (the default under React hooks) it throws a Promise; without it, it returns an empty result and `store.queryStatus(query)` reports `"pending"`.
@@ -253,6 +271,8 @@ await store.preload(store.query(Issue).where("teamId", id).limit(50)); // route 
 
 `.filter(fn)` (JS predicates) keeps working by running over the full cached result of the declarative part, which therefore subscribes without `limit`. *Decided here, owner may overrule:* it stays, with a dev warning when the declarative part matches over 2,000 rows, because it is the one read that scales with matches.
 
+*As built in Phase 2:* `suspend` defaults to "inside a captured render": a new flag in `@syncbase/reactive`'s tracking, set by `Reaction.capture`, which the React hooks use. A hook suspends; a plain `autorun` or event handler gets the pending value. `page()`, `count()` and `aggregate()` read the host's result as sent, and the cache does no sorting, filtering or merging of its own. `explain()` returns a Promise in both modes, and so do `setSyncGroups`, `revokeSyncGroups` and `evictRows`.
+
 ### 8.3 Point reads and models
 
 Before:
@@ -264,6 +284,8 @@ const col = store.where(Issue, "teamId", id); // ReactiveCollection over the mir
 ```
 
 After: same calls. Inside a tracked render, `store.get` returns the cached model or suspends (`getSuspense` semantics, also for rows the server has, not only partial loads). Outside one (an event handler, a timer, a test) nothing can suspend: `store.get` returns the cached model or `undefined`, and `await store.load(Issue, id)` (and `await store.preload(query)` for queries) fetches first. A handler normally acts on a row that is on screen, which is pinned in the cache (section 9), so the synchronous call keeps working there. *Decided here, owner may overrule:* `undefined` for an uncached row outside render, not a throw. `store.all(M)` is `store.query(M).all()`; `store.where(M, index, value)` is a live query on that equality key, and its `ReactiveCollection` keeps `items` (suspending) and `current` (previous or empty).
+
+*As built in Phase 2:* a point read in a render suspends on a single Promise per id, covering the server fetch (partial models) and the host's answer, so a replayed render suspends on the same Promise. Sibling partial fetches in one tick still go out as one `fetchPartialBatch`; the host relays the batch upstream through a new `fetchPartialBatch` message. A partial model's slice loads through the host (`hydrateRows`) and is marked loaded in the store. When the cache drops the slice's entry, the store unmarks the slice and evicts its rows from the host.
 
 ### 8.4 Relations through snapshot proxies
 
@@ -279,6 +301,8 @@ After: same calls. Inside a tracked render, `store.get` returns the cached model
 
 The `Y.Doc` (or other CRDT document) behind `@crdtField` and `useCrdt` lives on the main thread, because editors bind to it. Local updates go to the host as `crdtUpdate` ops; the host folds them (Rust `yrs`) and sends remote updates to tabs that hold the document as update bytes, not as a folded state, so the tab applies them to its live doc. The first open sends the folded state once. `useCrdt` and `CrdtFieldController` keep their signatures. `store._peekCrdtState` becomes a `read` of the field.
 
+*Phase 2 status:* CRDT edits go to the host as `crdtUpdate` ops, which are not previewed. A remote change arrives as the folded state in the row, and the controller syncs from that state (`syncFromState`). `_peekCrdtState` reads the cached row. Not built: sending update bytes instead of the folded state, and the one-time folded first open. Both are Phase 3 work, needed before large Yjs documents.
+
 ### 8.7 `@syncbase/react`
 
 `useQuery`, `useModel`, `useCollection`, `useCrdt`, `useAwareness` keep their signatures. New:
@@ -287,6 +311,22 @@ The `Y.Doc` (or other CRDT document) behind `@crdtField` and `useCrdt` lives on 
 const pending = useQueryPending(query);              // true while a re-run after a change is in flight
 usePreload((store) => store.query(Issue).where("teamId", hoveredTeam).limit(50)); // fire and forget
 ```
+
+*Phase 2 status:* the existing hooks run unchanged on a host-backed store; `useQueryPending` and `usePreload` are Phase 3. The React suite (`packages/react/test/react.test.tsx`) runs on `createInProcessHost` with preloads where a route loader would load. It includes StrictMode, transitions, Suspense batching and a re-render counter.
+
+### 8.9 Behaviour changes found in Phase 2
+
+Beyond 8.1 to 8.7, a host-backed store differs in these ways (*decided in Phase 2, owner may overrule*):
+
+- **Writes** resolve on `appliedLocalSeq` (the host processed them) and reject on a host or server reject (section 6.5), not on the server's confirm. `pendingCount` is the host's count (`status.pending`).
+- **Sync orchestration stays on the main thread** for now. The store runs connect, bootstrap, catch-up, partial loads and server batches, each as an explicit engine request to the host on the same port. The host sends live writes upstream itself, so the store sends no pending writes on connect. Moving the sync loop into the host is Phase 3 or 4.
+- **`disconnect()`** sends `offline` to the host, which closes its upstream once no tab is online.
+- **`listOverlays()`** lists the overlays this store created, not those of other tabs on the same host.
+- **`partitionSeqs`** is `{}`, and the speculative relay's `durableSeq` is not tracked on a host. Partitioned server batches are applied as one batch.
+- **Migrations** of a persisted replica are not run by the host. `query-migration-revocation.test.ts` keeps its migration test on the old persistence path. This must land before Phase 4.
+- **`onReject`** is a cache option, not yet a public store callback.
+- **`store.load(M, id)`**, **`store.preload(query)`**, **`store.queryStatus(query)`** and **`store.settled()`** are new. `settled()` resolves once the host traffic a test or a loader started has been answered.
+- **A field the host's row lacks** shows its initializer value, not `undefined`, including after a reject or a rebootstrap that dropped it.
 
 ### 8.8 Examples
 
@@ -311,6 +351,15 @@ Memory at 50k loaded rows (issues with descriptions, measured RSS growth):
 
 The worker's own resident layer costs 5.3 KB per row at 50k (memtable row, postings, full-text tokens); 32 MB of decoded blocks for flushed rows is the block cache budget (`setBlockCacheBytes`).
 
+**As built in Phase 2** (`HostCache`, *decided in Phase 2, owner may overrule*):
+
+- **Entries.** A live entry (a query key, a point read, a `where` collection) has watchers: the subscribers of its version signal, counted through `onWatched`/`onUnwatched`. It also has holds: preloads and loads in flight. An entry with neither stays for `dehydrateAfterMs` (30 s) after its last use, then unsubscribes. A sweep timer checks for that and is unref'd. React StrictMode's mount, unmount and mount in one turn never reaches zero watchers for long enough to drop anything. A remount within the window shows the cached value at once, with no round trip.
+- **Bound.** `maxCachedModels` (5,000) bounds pinned and unpinned rows together. Pins are the rows that `rows` and `get` results name. When over the bound, the cache first evicts LRU rows, oldest first, skipping rows a mounted view observes and rows with patches. If still over, it drops idle entries (no watchers, no holds), least recently used first, and their rows become evictable. Rows of watched entries stay, however many there are. Nothing is evicted while an update is mid-way (section 5).
+- **Release.** Evicted rows go to the host in one `release` per microtask turn, skipping any row a later result referenced again in the same turn.
+- **Rows.** Rows arrive encoded and are decoded lazily: an update of more than 200 rows (`EAGER_DECODE_ROWS`) keeps them as bytes until read. Model instances are created on first read and hydrate from a row when first read (`_setLazyRow`).
+
+Measured main-thread heap (Bun, after a full GC; `benchmarks/engine/results/rfc0004-phase2.md`): with a 50-row view and a 2,500-row view mounted (2,550 rows held, 2,550 model instances of 1 KB issues), the store adds 8.4 MB at 5,000 loaded rows and 7.6 MB at 50,000. It is the same at both sizes: the main thread holds what the views show, not what is loaded. A 5,000-row cache of these rows therefore costs about 16 MB, not the 30 MB estimated above.
+
 ## 10. Frame Budget and Flicker
 
 ### 10.1 Main-thread cost per frame
@@ -323,6 +372,27 @@ The worker's own resident layer costs 5.3 KB per row at 50k (memtable row, posti
 | today: run the query in the TS engine | 36 ms | 36 ms |
 
 Nothing scales with loaded rows. Pass/fail target (Phase 3, Chrome, 50k rows): main-thread script time per update under 2 ms for a 50-row view and under 4 ms for a virtualized 2,500-row view, excluding React render.
+
+**Measured in Phase 2** (Bun, host in a real Worker, `benchmarks/engine/src/cache-main-thread.ts`, results in `results/rfc0004-phase2.{md,json}`). Each number is the main thread's synchronous handling of the host's update messages (decode, cache, patch layer and the reactions of the mounted views), p50 / p95 / max over 30 runs:
+
+| update | 5,000 rows loaded | 50,000 rows loaded | rows decoded / objects created / hydrated |
+| --- | --- | --- | --- |
+| 50 rendered rows, a field they render | 0.23 / 0.60 / 1.04 ms | 0.19 / 0.28 / 0.32 ms | 50 / 0 / 50 at both sizes |
+| 50 rendered rows, a field they do not render | 0.13 / 0.21 / 0.25 ms | 0.15 / 0.32 / 0.37 ms | 50 / 0 / 50 at both sizes |
+| every row of a 2,500-row result, 50 rendered | 1.60 / 1.73 / 2.65 ms | 1.49 / 2.37 / 3.11 ms | 77 and 59 / 0 / 77 and 59 |
+| field edit, synchronous (`issue.title = x; save()`) | 0.016 / 0.027 / 0.031 ms | 0.023 / 0.038 / 0.040 ms | - |
+| field edit, the host's acknowledgement | 0.014 / 0.027 / 0.040 ms | 0.025 / 0.034 / 0.043 ms | 1 / 0 / 1 |
+
+All three targets are met: under 2 ms for 50 rows, under 4 ms for 2,500, and under 1 ms for a field edit. The numbers are the same at 5k and 50k loaded rows, and the counts show why: rows decoded and objects hydrated follow the rows rendered and changed, never the rows loaded. In the 2,500-row update the counts are 59 and 77: the 50 rendered rows plus the rows a view read again. The 2,450 rows not rendered stay encoded.
+
+*Identity* (*decided in Phase 2*):
+
+- An unchanged result keeps its array.
+- A result whose ids did not change keeps its array even when its rows changed: the instances update in place.
+- A changed result gets a new array that reuses the same instances.
+- A row keeps its model instance for as long as it is cached.
+
+`cache.test.ts` (identity) and the re-render counter in `react.test.tsx` check this: a field edit re-renders only the row that shows the field, and a row entering a list re-renders the list once and none of the rows it had.
 
 ### 10.2 Worker query latency
 
@@ -428,7 +498,7 @@ Starts after RFC 0003 Phase 4b. `main` stays green after every phase; until Phas
 | Phase | Work | Verification (pass/fail) |
 | --- | --- | --- |
 | 1 | Host side: subscription table, footprint test in Rust (section 6.3), `update` frames with row fills and the sent-version map, `appliedLocalSeq` and rejects, resumable `flushL0` / eviction / compaction jobs and the prioritized queue (10.3), `serveSyncbaseHost`, `createInProcessHost`. Runs next to today's mirror: the tab subscribes and compares, nothing reads the cache. **Status:** done. Resumable jobs, sliced large writes and live updates, the host's durable pending queue (6.5, 6.7) and commands in the host (8.5) landed in a second part; differential suite `packages/client/test/host-live.test.ts` (with job steps, sliced ingest, commands and host kills), property tests `crates/syncbase-core/tests/live_footprint.rs` and `state_machine.rs` (job start, step, abandon, reclaim, a crash after every step), benchmark `benchmarks/engine/src/worker-latency.ts`. Open: the eviction's worst queue delay is 7.6 to 9.3 ms (10.3) | Differential suite in Bun: random op streams (server batches, local writes, rejects, overlays, hydration, eviction, reconnect and rebootstrap, two and three tabs on one host, leader change) and random query specs; after every step each subscription's latest result equals a fresh query on the host engine at the same epoch, and every id in a result has its row in the tab. Rust property test: the footprint test never skips a subscription whose result changed. Worker latency benchmark at 50k rows: query p95 under 8 ms for the queries of 10.2 except index scans, worst queue delay under 8 ms during `flushL0` and hydration |
-| 2 | Main-thread cache and patch layer behind the existing `SyncedStore` API: queries, `get`, `where`, relations and commands read the cache; `explain` async; `queryStatus`, `preload`. The mirror still exists and is checked against, not read | Differential suite of Phase 1 extended to cache contents: after every step and after the host's `update` is applied, every cached result and row equals the host engine's; with writes in flight, cached rows equal host rows with the unacknowledged patch entries applied; rejects leave no trace. Existing client, React and example tests pass unchanged except the listed API changes |
+| 2 | Main-thread cache and patch layer behind the existing `SyncedStore` API: queries, `get`, `where`, relations and commands read the cache; `explain` async; `queryStatus`, `preload`. The mirror still exists and is checked against, not read. **Status:** done, with one change: a host-backed store never creates or reads the mirror (*decided by the owner: no backward compatibility, no flags*), so the check is against the host engine. New in `packages/client/src/cache.ts`, with host-mode branches in `store.ts` and `query.ts`, plus a few new host protocol messages: `liveUpdateEnd`, `offline`, `fetchPartialBatch`, and the engine requests `purge`, `syncState`, `evictRows` with `atSeq`, and `hydrateRows` with `reset`. Ported to the host, with no copies left on the old path: `client.test.ts`, `lru-dehydration.test.ts`, `state-machines.test.ts`, `query-migration-revocation.test.ts` (except its migration test, section 8.9) and `react.test.tsx`. API changes are in section 8.9; numbers are in sections 9 and 10.1. Open: migrations on a host, partitioned batches and `durableSeq`, CRDT update bytes (8.6), `useQueryPending` and `usePreload`, and the Phase 1 leftovers (the eviction's queue delay of 6 to 9 ms in 10.3, and a cold read after a publish of 7 ms for 50 rows) | Differential suite of Phase 1 extended to cache contents: after every step and after the host's `update` is applied, every cached result and row equals the host engine's; with writes in flight, cached rows equal host rows with the unacknowledged patch entries applied; rejects leave no trace. Existing client, React and example tests pass unchanged except the listed API changes. *Run:* `host-live.test.ts` "main-thread cache: differential" runs stores on the host through the `SyncedStore` API with mounted views that record every value. It has 8 fixed seeds and a randomized one, and a coverage test that requires all 31 actions, updates in parts, cache releases and remounts with no round trip. After every step it checks that the cache equals the host at the same epoch and that the patch layer is empty. It also checks that no result names a row the cache cannot produce and that no mounted view showed a value other than its old one and its new one. With the host's update held at the tab's port, it checks that every held row shows the host's row with the tab's writes. |
 | 3 | React bindings (`runInTransition` for updates, `useQueryPending`, `usePreload`), examples switched (section 8.8), Chrome benchmark harness | Chrome, 50k issues, `examples/linear` scripted: click-to-paint p95 under 33 ms for status change, view switch and search keystroke; no dropped frames (no frame over 50 ms) while a server batch of 1,000 rows and a `flushL0` run; main-thread script per update under 2 ms (50 rows) and 4 ms (2,500 rows virtualized); no Suspense fallback rendered after first paint in the scripted session |
 | 4 | Delete section 12. Fanout and sequencer on WASM | Full test suite, runtime suites, `bench:engine` and the Chrome benchmark rerun; bundle size of `@syncbase/client` main-thread code recorded (expected to fall by the size of `query-engine.ts` and `storage.ts`) |
 

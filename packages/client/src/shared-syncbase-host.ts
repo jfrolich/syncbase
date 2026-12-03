@@ -105,6 +105,11 @@ export type SharedTabMessage =
       };
     }
   | {
+      type: "fetchPartialBatch";
+      rpcId: number;
+      requests: Array<{ model: string; indexName: string; keyValue: string; syncGroups: string[]; schemaVersion?: number }>;
+    }
+  | {
       type: "fetchDelta";
       rpcId: number;
       lastSeq: number;
@@ -114,6 +119,8 @@ export type SharedTabMessage =
   | { type: "awareness"; frame: AwarenessFrame }
   /** Live queries (RFC 0004 section 6.1, `host.ts`). */
   | { type: "live"; msg: LiveTabMessage }
+  /** The tab goes offline (`SyncedStore.disconnect` on a host): the upstream closes once no tab is connected. */
+  | { type: "offline" }
   | { type: "bye" };
 
 /** SharedSyncbaseHost -> Tab messages. */
@@ -123,7 +130,7 @@ export type SharedHostMessage =
       type: "rpcResult";
       rpcId: number;
       ok: true;
-      result: BootstrapResult | PartialLoadResult | ServerBatch | null;
+      result: BootstrapResult | PartialLoadResult | PartialLoadResult[] | ServerBatch | null;
     }
   | {
       type: "rpcResult";
@@ -218,6 +225,8 @@ interface TabSession {
   readonly id: string;
   /** Number of this port in the engine's live table, once it sent a live message. */
   liveTab?: number;
+  /** The last update part sent said `more`: the tab waits for the end of that update. */
+  liveMidUpdate?: boolean;
   readonly port: SharedPortLike;
   subscriptions: number[];
   connected: boolean;
@@ -461,6 +470,15 @@ export class SharedSyncbaseHost {
       return;
     }
 
+    if (msg.type === "offline") {
+      tab.connected = false;
+      if (![...this._tabs.values()].some((t) => t.connected) && this._transport && this._upstream.status !== "idle") {
+        this._upstream = { status: "idle" };
+        this._transport.disconnect();
+      }
+      return;
+    }
+
     if (msg.type === "awareness") {
       const { frame } = msg;
       if ((frame.kind ?? "state") === "state") {
@@ -477,7 +495,8 @@ export class SharedSyncbaseHost {
     }
 
     if (msg.type === "live") {
-      const urgent = msg.msg.kind !== "overlay" && msg.msg.kind !== "release";
+      // Overlay actions keep their order with the writes and subscriptions around them.
+      const urgent = msg.msg.kind !== "release";
       await this._queue
         .run(urgent ? 0 : 1, () => this.handleLive(tab, msg.msg))
         .catch((err: unknown) => {
@@ -605,6 +624,13 @@ export class SharedSyncbaseHost {
           this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: partial });
           break;
         }
+        case "fetchPartialBatch": {
+          const results = transport.fetchPartialBatch
+            ? await transport.fetchPartialBatch(msg.requests)
+            : await Promise.all(msg.requests.map((r) => transport.fetchPartial(r)));
+          this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: results });
+          break;
+        }
         case "fetchDelta": {
           if (!transport.fetchDelta) {
             throw new Error("Upstream transport does not support fetchDelta");
@@ -669,7 +695,8 @@ export class SharedSyncbaseHost {
         if (pendingJson && msg.overlay === undefined) {
           const { localSeq } = JSON.parse(pendingJson) as { localSeq: number };
           void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: msg.op });
-          await this.sendLiveWrites();
+          // Not awaited: the queue would wait for the network (queries behind it).
+          void this.sendLiveWrites();
         }
         return;
       }
@@ -680,7 +707,7 @@ export class SharedSyncbaseHost {
           const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }> };
           // The draft's writes joined the default view's queue: the host's to save and send.
           void this._opfsHost!.adoptLiveWrites(promoted.pending ?? []);
-          await this.sendLiveWrites();
+          void this.sendLiveWrites();
         }
         return;
     }
@@ -725,7 +752,9 @@ export class SharedSyncbaseHost {
    * other tabs' updates run in between.
    */
   private scheduleLiveFlush(): void {
-    if (this._liveTabs === 0 || this._liveFlush) return;
+    // While a rebootstrap replaces the rows, tabs keep the screen they have (RFC 0004 section 6.8);
+    // the request schedules the flush when it is done.
+    if (this._liveTabs === 0 || this._liveFlush || this._opfsHost?.replacing) return;
     this._liveFlush = Promise.resolve().then(async () => {
       try {
         for (let round = 0, split = false; ; round++) {
@@ -735,6 +764,7 @@ export class SharedSyncbaseHost {
           split = false;
           // Acknowledgements only for writes `pending.sbw1` holds (RFC 0004 section 6.5).
           await this._opfsHost?.liveDurable();
+          if (this._opfsHost?.replacing) return;
           const engine = this._opfsHost?.engine;
           if (!engine?.liveTakeUpdate) return;
           // Writes that land while a round runs are picked up by the next one: the check and
@@ -748,8 +778,14 @@ export class SharedSyncbaseHost {
               const e = this._opfsHost?.engine;
               if (!e?.liveTakeUpdate || tab.liveTab === undefined) return;
               const frame = e.liveTakeUpdate(tab.liveTab, this._liveUpdateBudgetMs);
-              if (frame) tab.port.postMessage({ type: "liveUpdate", frame }, [frame.buffer]);
-              if (e.liveHasUpdate?.(tab.liveTab)) split = true;
+              // Nothing else runs between the take and this check: what is left belongs to this update.
+              const more = e.liveHasUpdate?.(tab.liveTab) ?? false;
+              if (more) split = true;
+              const status = { headSeq: Number(e.headSeq()), pending: this._opfsHost?.livePendingCount ?? 0 };
+              if (frame) tab.port.postMessage({ type: "liveUpdate", frame, ...(more ? { more } : {}), status }, [frame.buffer]);
+              // A last part with nothing in it still ends the update the tab holds results for.
+              else if (tab.liveMidUpdate && !more) tab.port.postMessage({ type: "liveUpdateEnd", status });
+              if (frame || !more) tab.liveMidUpdate = more;
             });
           }
         }

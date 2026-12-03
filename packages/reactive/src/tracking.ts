@@ -31,6 +31,26 @@ export function getCurrentUpdatePriority(): UpdatePriority {
   return transitionDepth > 0 ? "transition" : "urgent";
 }
 
+let renderCaptureDepth = 0;
+
+/**
+ * True while a React render captures its reads (`Reaction.capture`): reads that are not
+ * cached may suspend there (RFC 0004 section 8.2), and nowhere else by default.
+ */
+export function isCapturingRender(): boolean {
+  return renderCaptureDepth > 0;
+}
+
+/** @internal `Reaction.capture` brackets a render with these. */
+export function enterRenderCapture(): void {
+  renderCaptureDepth++;
+}
+
+/** @internal */
+export function exitRenderCapture(): void {
+  renderCaptureDepth--;
+}
+
 export function getCurrentTracker(): DependencyObserver | null {
   return trackerStack.length > 0 ? (trackerStack[trackerStack.length - 1] ?? null) : null;
 }

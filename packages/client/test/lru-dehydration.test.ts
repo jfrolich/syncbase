@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { autorun } from "@syncbase/reactive";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
+  type RustWasmModule,
+  type SyncTransport,
+  createInProcessHost,
   type InMemoryServerBackend,
   InMemorySyncHub,
   MemoryLocalEngine,
@@ -15,6 +19,14 @@ import {
 class Ticket extends Model {
   @field() accessor title = "";
   @field({ indexed: true }) accessor teamId = "";
+}
+
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+
+/** A store on an in-process engine host syncing through `transport` (RFC 0004). */
+function hostStore(transport: SyncTransport, opts: { maxCachedModels?: number; dehydrateAfterMs?: number }): SyncedStore {
+  const host = createInProcessHost({ models: [Ticket], wasm, transport, opfsOptions: { getOpfsRoot: async () => null } });
+  return new SyncedStore({ models: [Ticket], host, userId: "alice", ...opts });
 }
 
 function createHubWithSeed() {
@@ -69,12 +81,7 @@ describe("Automatic LRU dehydration (onUnwatched timers & maxCachedModels memory
     await seed("t1", "Eng task 1", "eng");
     await seed("t2", "Eng task 2", "eng");
 
-    const store = new SyncedStore({
-      models: [Ticket],
-      transport: hub.createTransport(),
-      userId: "alice",
-      dehydrateAfterMs: 40,
-    });
+    const store = hostStore(hub.createTransport(), { dehydrateAfterMs: 40 });
     await store.connect();
 
     const col = store.where(Ticket, "teamId", "eng");
@@ -111,13 +118,7 @@ describe("Automatic LRU dehydration (onUnwatched timers & maxCachedModels memory
     await seed("b2", "Beta 2", "beta");
     await seed("c1", "Gamma 1", "gamma");
 
-    const store = new SyncedStore({
-      models: [Ticket],
-      transport: hub.createTransport(),
-      userId: "alice",
-      maxCachedModels: 3,
-      dehydrateAfterMs: 60,
-    });
+    const store = hostStore(hub.createTransport(), { maxCachedModels: 3, dehydrateAfterMs: 60 });
     await store.connect();
 
     const colAlpha = store.where(Ticket, "teamId", "alpha");
@@ -135,6 +136,7 @@ describe("Automatic LRU dehydration (onUnwatched timers & maxCachedModels memory
     // Loading gamma pushes total hydrated models to 5 > maxCachedModels (3),
     // automatically evicting unwatched oldest slice (alpha) while preserving watched beta!
     await colGamma.load();
+    await store.settled();
     expect(colAlpha.isHydrated).toBe(false);
     expect(colBeta.isHydrated).toBe(true);
     expect(store.get(Ticket, "b1")?.title).toBe("Beta 1");

@@ -38,6 +38,7 @@
  *   reject names a write of that tab.
  */
 import { describe, expect, test } from "bun:test";
+import { autorun } from "@syncbase/reactive";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
   type LiveHostClient,
@@ -57,9 +58,17 @@ import {
   createInProcessHost,
   defineCommand,
   decodeWire,
+  type CrdtFieldController,
+  type SimpleTextDoc,
+  type SyncbaseQuery,
+  SimpleTextCrdtCodec,
+  SyncedStore,
+  crdtField,
   encodeRow,
   encodeRows,
   field,
+  decodeRow,
+  isRowDeleted,
   model,
   opToRustJson,
   rowStateToRustJson,
@@ -72,6 +81,7 @@ class Issue extends Model {
   @field({ indexed: true }) accessor status = "todo";
   @field({ type: "number", indexed: true }) accessor prio = 0;
   @field() accessor note = "";
+  @crdtField(SimpleTextCrdtCodec) accessor body!: CrdtFieldController<SimpleTextDoc>;
 }
 
 const schema = buildSchemaDescriptor([Issue]);
@@ -341,13 +351,26 @@ class World {
     await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events, rejected, headSeq: this.seq }) } as OpfsWorkerRequest);
   }
 
+  /** A tab writes while a batch applies (`serverAsync`). */
+  asyncWrite(tab: number, op: MutationOp): void {
+    const cid = `w${this.sentBy.size + 1}`;
+    this.sent.set(cid, { op, tab });
+    this.sentBy.set(cid, tab);
+    this.tabs[tab]!.mutate(op, { clientEventId: cid });
+  }
+
+  /** A tab subscribes while a batch applies (`serverAsync`). */
+  asyncSubscribe(tab: number): void {
+    this.tabs[tab]!.subscribe(randomSpec(this.r));
+  }
+
   unsettled(): Array<[string, { op: MutationOp; tab: number }]> {
     return [...this.sent].filter(([cid]) => !this.settledIds.has(cid));
   }
 
-  async step(): Promise<Action> {
+  async step(forced?: Action): Promise<Action> {
     const r = this.r;
-    const action = r.pick(ACTIONS.flatMap((a) => (["server", "local", "subscribe"].includes(a) ? [a, a, a] : [a])));
+    const action = forced ?? r.pick(ACTIONS.flatMap((a) => (["server", "local", "subscribe"].includes(a) ? [a, a, a] : [a])));
     const tab = r.int(this.tabs.length);
     const t = this.tabs[tab]!;
     switch (action) {
@@ -361,13 +384,8 @@ class World {
           await new Promise((res) => setTimeout(res, 0));
           const k = r.int(4);
           if (k === 0) this.inFlight.push(this.server(Array.from({ length: 1 + r.int(5) }, () => randomWrite(r))));
-          else if (k === 1) {
-            const op = randomWrite(r);
-            const cid = `w${this.sentBy.size + 1}`;
-            this.sent.set(cid, { op, tab });
-            this.sentBy.set(cid, tab);
-            t.mutate(op, { clientEventId: cid });
-          } else if (k === 2) t.subscribe(randomSpec(r));
+          else if (k === 1) this.asyncWrite(tab, randomWrite(r));
+          else if (k === 2) this.asyncSubscribe(tab);
           else if (this.wasmEngine.jobKind()) this.wasmEngine.stepJob(0);
         }
         break;
@@ -487,11 +505,7 @@ class World {
       }
       case "reconnect": {
         // The tab's port closes and a new one opens on the same host.
-        const old = this.tabs[tab]!;
-        old.dispose();
-        const fresh = this.host.connectClient();
-        moveTab(old, fresh);
-        this.tabs[tab] = fresh;
+        this.tabs[tab]!.rebind(this.host.connect());
         break;
       }
       case "hostKill": {
@@ -508,12 +522,7 @@ class World {
         if (missing.length > 0 || this.seq > head) {
           await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events: missing, rejected: [], headSeq: this.seq }) } as OpfsWorkerRequest);
         }
-        this.tabs = tabs.map((old) => {
-          old.dispose();
-          const fresh = this.host.connectClient();
-          moveTab(old, fresh);
-          return fresh;
-        });
+        for (const t of tabs) t.rebind(this.host.connect());
         break;
       }
       case "leaderChange": {
@@ -526,12 +535,7 @@ class World {
         await this.open();
         // The server's state the new host catches up to: re-deliver what OPFS lacks.
         this.seq = Math.max(seq, Number(this.wasmEngine.headSeq()));
-        this.tabs = tabs.map((old) => {
-          old.dispose();
-          const fresh = this.host.connectClient();
-          moveTab(old, fresh);
-          return fresh;
-        });
+        for (const t of tabs) t.rebind(this.host.connect());
         break;
       }
     }
@@ -584,18 +588,6 @@ class World {
 /** `clientEventId`s of the engine's default-view pending writes, sorted. */
 function defaultPending(e: { pendingMutations?(): string }): string[] {
   return (JSON.parse(e.pendingMutations!()) as Array<{ clientEventId: string }>).map((p) => p.clientEventId).sort();
-}
-
-/** Carry a tab's subscriptions and unacknowledged writes to a new port. */
-function moveTab(old: LiveHostClient, fresh: LiveHostClient): void {
-  const o = old as unknown as { _requests: Map<number, LiveSubscribeRequest>; _nextSub: number; _unacked: unknown[]; _forwarded: Map<number, unknown>; _localSeq: number };
-  const f = fresh as unknown as typeof o;
-  for (const [id, req] of o._requests) f._requests.set(id, req);
-  f._nextSub = o._nextSub;
-  f._unacked.push(...o._unacked);
-  for (const [k, v] of o._forwarded) f._forwarded.set(k, v);
-  f._localSeq = o._localSeq;
-  fresh.rebind();
 }
 
 async function runSeed(seed: number, tabs: number, steps: number): Promise<void> {
@@ -781,5 +773,541 @@ describe("engine host live queries: protocol", () => {
     expect(tab.rejects.map((r) => r.clientEventId)).toEqual(["c1"]);
     expect(tab.appliedLocalSeq).toBe(1);
     h.host.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RFC 0004 Phase 2: the main-thread cache, through the SyncedStore API
+// ---------------------------------------------------------------------------
+
+/**
+ * Differential suite of the cache: every tab is a `SyncedStore` on the host
+ * (the real API: models, queries, `get`, `where`, commands, CRDT edits,
+ * overlays), with mounted queries (autoruns that record every value their
+ * signals take). Random op streams of Phase 1 (server batches, confirms and
+ * rejects, hydration, eviction, jobs, reconnect, rebootstrap, host kill,
+ * leader change, updates in parts) plus mounts, unmounts, StrictMode-style
+ * remounts, retention expiry, cache evictions under a small
+ * `maxCachedModels`, and writes held before the host's update is delivered.
+ *
+ * After every step, once settled, for every store:
+ * - every cached result equals a fresh run on the host engine at the same
+ *   epoch (Phase 1's check, on the store's port) and every mounted view
+ *   shows its entry's result;
+ * - every cached row equals the host's row in its view, and every decoded
+ *   model instance shows that row's fields and lifecycle;
+ * - the patch layer is empty (each write was processed: applied or rejected,
+ *   and a reject left no trace);
+ * - no result references a row the cache cannot produce;
+ * - a mounted view never took a value that differs from both the value
+ *   before the step and the one after it, in a step with one change.
+ * With writes in flight and the host's update held at the tab's port, every
+ * row the tab holds equals the host's row (which already has the writes),
+ * that is: the host's row as last sent with the patch layer on top.
+ */
+
+const CACHE_ACTIONS = [
+  "server", "serverAsync", "confirm", "reject", "local", "localHeld", "command", "crdt", "overlayCreate",
+  "overlayWrite", "overlayPromote", "overlayDiscard", "hydrate", "evict", "flush", "compact", "rebootstrap",
+  "rebootstrapAtomic", "mount", "unmount", "remount", "strictMount", "expire", "cacheEvict", "load",
+  "reconnect", "leaderChange", "hostKill", "jobStart", "jobStep", "hostJob",
+] as const;
+type CacheAction = (typeof CACHE_ACTIONS)[number];
+/** Actions that make one change: a mounted view may only go from its old value to its new one. */
+const ONE_CHANGE = new Set<CacheAction>(["server", "confirm", "reject", "local", "localHeld", "command", "crdt", "overlayWrite", "hydrate", "evict", "rebootstrapAtomic", "mount", "unmount", "remount", "strictMount", "expire", "cacheEvict", "load"]);
+const cacheCovered = new Map<CacheAction, number>();
+const cacheStats = { flickerChecks: 0, heldChecks: 0, partsSeen: 0, released: 0, remountsWithoutRoundTrip: 0 };
+
+/** A port whose incoming messages can be held (a tab whose host update is not delivered yet). */
+function gatedPort(port: SharedPortLike) {
+  const held: Array<{ data: unknown }> = [];
+  const listeners = new Set<(ev: { data: unknown }) => void>();
+  let closed = false;
+  port.addEventListener("message", (ev) => {
+    if (closed) held.push(ev);
+    else for (const l of listeners) l(ev);
+  });
+  const gated: SharedPortLike = {
+    postMessage: (d, t) => port.postMessage(d, t),
+    addEventListener: (_t, l) => listeners.add(l),
+    removeEventListener: (_t, l) => listeners.delete(l),
+  };
+  return {
+    port: gated,
+    hold: () => {
+      closed = true;
+    },
+    release: () => {
+      closed = false;
+      for (const ev of held.splice(0)) for (const l of listeners) l(ev);
+    },
+  };
+}
+
+/** What a view shows of a row: liveness, sync groups and scalar fields. */
+function visible(row: RowState | undefined | null): unknown {
+  if (!row || isRowDeleted(row)) return null;
+  const fields: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row.fields)) if (v.kind === "scalar") fields[k] = v.value;
+  return { fields, syncGroups: [...row.syncGroups].sort() };
+}
+
+interface Mount {
+  store: number;
+  label: string;
+  read: () => unknown;
+  values: unknown[];
+  stop: (() => void) | null;
+}
+
+class CacheWorld extends World {
+  stores: SyncedStore[] = [];
+  gates: Array<ReturnType<typeof gatedPort>> = [];
+  mounts: Mount[] = [];
+  readonly maxCached: number;
+  readonly retainMs = 600_000;
+
+  constructor(seed: number, tabCount: number) {
+    super(seed, tabCount);
+    this.maxCached = this.r.pick([3, 6, 5_000]);
+  }
+
+  connectStore(i: number): SharedPortLike {
+    const g = gatedPort(this.host.connect());
+    this.gates[i] = g;
+    return g.port;
+  }
+
+  override async start(): Promise<void> {
+    await this.open();
+    for (let i = 0; i < this.tabCount; i++) {
+      const port = this.connectStore(i);
+      const store = new SyncedStore({
+        models: [Issue],
+        host: { connect: () => port, dbName: "live-diff" },
+        maxCachedModels: this.maxCached,
+        dehydrateAfterMs: this.retainMs,
+      });
+      this.stores.push(store);
+      const client = store.cache!.client;
+      // Writes the store sends, by tab (Phase 1's checks: pending writes and rejects name a tab's write).
+      const mutate = client.mutate.bind(client);
+      client.mutate = (op, opts = {}) => {
+        const seq = mutate(op, opts);
+        if (opts.clientEventId) this.sentBy.set(opts.clientEventId, i);
+        return seq;
+      };
+      client.onUpdate((_h, ev) => {
+        if (ev.more) cacheStats.partsSeen++;
+      });
+      this.tabs.push(client);
+    }
+    for (let i = 0; i < 2 * this.tabCount; i++) this.mount(this.r.int(this.tabCount));
+    await this.checkCache("start", null);
+  }
+
+  /** A random view on a random store: a page, a count, an aggregate, a point read or a `where` collection. */
+  mount(si: number, reuse?: Mount): Mount {
+    const store = this.stores[si]!;
+    let m = reuse;
+    if (!m) {
+      const r = this.r;
+      const req = randomSpec(r);
+      const spec = req.spec;
+      const q = (): SyncbaseQuery<Issue> => {
+        let x = store.query(Issue);
+        if (spec.filter) x = x.whereExpr(spec.filter);
+        for (const so of spec.sort ?? []) x = x.orderBy(so.field as never, so.direction ?? "asc");
+        if (spec.limit != null) x = x.limit(spec.limit);
+        if (spec.offset != null) x = x.offset(spec.offset);
+        if (spec.includeTotal) x = x.withTotal();
+        if (req.overlay) x = x.inOverlay(req.overlay);
+        return x;
+      };
+      const kind = r.pick(["page", "page", "count", "aggregate", "get", "where"] as const);
+      const id = r.pick(IDS);
+      const status = r.pick(STATUSES);
+      const read =
+        kind === "page"
+          ? () => {
+              const p = q().page();
+              return { ids: p.items.map((i) => i.id), total: p.total, hasNext: p.hasNext };
+            }
+          : kind === "count"
+            ? () => q().count()
+            : kind === "aggregate"
+              ? () => JSON.stringify(q().aggregate({ groups: [{ name: "s", field: "status", form: "value" }], measures: [{ name: "n", kind: "countAll" }] } as never))
+              : kind === "get"
+                ? () => {
+                    const it = store.get(Issue, id);
+                    return it ? { id, title: it.title, status: it.status, prio: it.prio, note: it.note } : null;
+                  }
+                : () => store.where(Issue, "status", status).current.map((i) => i.id);
+      m = { store: si, label: `${kind}${kind === "get" ? `:${id}` : ""}`, read, values: [], stop: null };
+      if (kind === "get") void store.load(Issue, id);
+      this.mounts.push(m);
+    }
+    const mm = m;
+    mm.stop?.();
+    mm.stop = autorun(() => {
+      let v: unknown;
+      try {
+        v = mm.read();
+      } catch (err) {
+        v = `error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      mm.values.push(v);
+    });
+    return mm;
+  }
+
+  async settleAll(): Promise<void> {
+    for (let i = 0; i < 4; i++) {
+      await Promise.all(this.inFlight.splice(0));
+      await this.host.settled();
+      for (const st of this.stores) await st.settled();
+    }
+    await this.host.settled();
+  }
+
+  /** A write through the store's API (`Model` methods, `runCommand`); returns its Promise. */
+  apiWrite(si: number, op: MutationOp): Promise<unknown> {
+    const store = this.stores[si]!;
+    const pooled = store.cache!.pool(undefined, "Issue").get(op.id);
+    switch (op.op) {
+      case "put":
+        if (pooled && !pooled.isDeleted) {
+          const it = pooled as Issue;
+          Object.assign(it, op.fields);
+          return it.save();
+        }
+        return store.create(Issue, op.fields, { id: op.id, syncGroups: op.syncGroups }).save();
+      case "patch":
+        if (!pooled || pooled.isDeleted) return Promise.resolve();
+        Object.assign(pooled as Issue, op.fields);
+        return pooled.save();
+      case "delete":
+        if (!pooled || pooled.isDeleted) return Promise.resolve();
+        return pooled.delete();
+      case "command": {
+        const cmd = commands.find((c) => c.name === op.name)!;
+        return store.runCommand(cmd as never, op.id, op.payload as never);
+      }
+      default:
+        return Promise.resolve();
+    }
+  }
+
+  async cacheStep(): Promise<CacheAction> {
+    const r = this.r;
+    const action = r.pick(CACHE_ACTIONS.flatMap((a) => (["server", "local", "mount"].includes(a) ? [a, a] : [a])));
+    const si = r.int(this.stores.length);
+    const store = this.stores[si]!;
+    const quiet = (p: Promise<unknown>) => {
+      this.inFlight.push(p.then(() => undefined, () => undefined));
+    };
+    switch (action) {
+      case "server":
+      case "serverAsync":
+      case "confirm":
+      case "reject":
+      case "hydrate":
+      case "evict":
+      case "flush":
+      case "compact":
+      case "rebootstrap":
+      case "jobStart":
+      case "jobStep":
+      case "hostJob":
+        // Host-side changes (Phase 1's ops; `serverAsync` also writes through tabs' ports).
+        await this.hostOp(action);
+        break;
+      case "local": {
+        const op = randomWrite(r);
+        if (op.op === "command") break;
+        quiet(this.apiWrite(si, op));
+        break;
+      }
+      case "localHeld": {
+        // Writes in flight: the host processes them, the tab's update waits at its port.
+        await this.settleAll();
+        const gate = this.gates[si]!;
+        gate.hold();
+        for (let i = 0, n = 1 + r.int(3); i < n; i++) {
+          const op = randomWrite(r);
+          if (op.op === "command") continue;
+          quiet(this.apiWrite(si, op));
+        }
+        await this.host.settled();
+        this.checkHeld(si);
+        gate.release();
+        break;
+      }
+      case "command": {
+        const id = r.pick(IDS);
+        const op = r.chance(0.5)
+          ? ({ op: "command", name: "bump", model: "Issue", id, payload: 1 + r.int(3) } as MutationOp)
+          : ({ op: "command", name: "spread", model: "Issue", id, payload: r.pick(["x", "y"]) } as MutationOp);
+        quiet(this.apiWrite(si, op));
+        break;
+      }
+      case "crdt": {
+        const it = store.cache!.pool(undefined, "Issue").get(r.pick(IDS)) as Issue | undefined;
+        if (it && !it.isDeleted) it.body.doc.append(`c${si}`, r.pick(WORDS), Date.now() + r.int(1000));
+        break;
+      }
+      case "overlayCreate":
+        try {
+          store.createOverlay(OVERLAY, { fromOptimistic: r.chance(0.5) });
+        } catch {}
+        break;
+      case "overlayWrite": {
+        const op = randomWrite(r);
+        quiet(store.applyLocalToOverlay(OVERLAY, op));
+        break;
+      }
+      case "overlayPromote":
+        if (store.listOverlays().includes(OVERLAY)) quiet(store.promoteOverlay(OVERLAY));
+        break;
+      case "overlayDiscard":
+        store.discardOverlay(OVERLAY);
+        break;
+      case "rebootstrapAtomic": {
+        // The confirmed state replaced in one host request (`SyncedStore.performRebootstrap`).
+        await this.settleAll();
+        const rows = IDS.slice(0, 2 + r.int(4)).map((id) => {
+          const f = fieldsOf(r);
+          return { key: { model: "Issue", id }, row: { fields: Object.fromEntries(Object.entries(f).map(([k, v]) => [k, { seq: 1, kind: "scalar", value: v }])), deletedAt: null, recreatedSeq: 0, syncGroupsSeq: 1, syncGroups: [], updatedSeq: 1 } as unknown as RowState };
+        });
+        this.seq = 1;
+        this.serverLog = [];
+        await this.rpc({ type: "hydrateRows", rows: encodeRows(rows), headSeq: 1, reset: true } as OpfsWorkerRequest);
+        break;
+      }
+      case "mount":
+        this.mount(si);
+        break;
+      case "unmount": {
+        const live = this.mounts.filter((m) => m.stop);
+        if (live.length === 0) break;
+        const m = live[r.int(live.length)]!;
+        m.stop!();
+        m.stop = null;
+        break;
+      }
+      case "remount": {
+        // Within the retention window: no round trip, the last value at once.
+        const idle = this.mounts.filter((m) => !m.stop);
+        if (idle.length === 0) break;
+        const m = idle[r.int(idle.length)]!;
+        const updates = this.stores[m.store]!.cache!.client.updates;
+        // The entry kept its subscription while unmounted, so the remount shows its current
+        // value at once (the flicker check below sees an empty-then-full).
+        this.mount(m.store, m);
+        await Promise.resolve();
+        if (this.stores[m.store]!.cache!.client.updates === updates) cacheStats.remountsWithoutRoundTrip++;
+        break;
+      }
+      case "strictMount": {
+        // React StrictMode: mount, unmount, mount in one turn; one subscription, kept.
+        const m = this.mount(si);
+        const subs = store.cache!.client.subscriptions().length;
+        m.stop!();
+        m.stop = null;
+        this.mount(si, m);
+        expect(store.cache!.client.subscriptions().length, "StrictMode remount resubscribed").toBe(subs);
+        break;
+      }
+      case "expire":
+        // Retention ran out for everything unmounted.
+        store.cache!.sweep(Date.now() + 2 * this.retainMs);
+        break;
+      case "cacheEvict":
+        store.dehydrateUnused(r.int(4));
+        break;
+      case "load":
+        quiet(store.load(Issue, r.pick(IDS)));
+        break;
+      case "reconnect":
+        store._rebindHost(this.connectStore(si));
+        break;
+      case "leaderChange":
+      case "hostKill":
+        await this.hostOp(action);
+        for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
+        break;
+    }
+    return action;
+  }
+
+  // `serverAsync`: through the store's API, as everything a store's client does goes through its cache.
+  override asyncWrite(tab: number, op: MutationOp): void {
+    if (op.op === "command") return;
+    this.inFlight.push(this.apiWrite(tab, op).then(() => undefined, () => undefined));
+  }
+
+  override asyncSubscribe(tab: number): void {
+    this.mount(tab);
+  }
+
+  /** Phase 1's host-side ops (tabs are the stores' clients; rebinds are done by the caller). */
+  async hostOp(action: Action | "leaderChange" | "hostKill"): Promise<void> {
+    const r = this.r;
+    switch (action) {
+      case "confirm":
+      case "reject": {
+        // A write a store sent that the host still has pending.
+        const pend = JSON.parse(this.wasmEngine.pendingMutations!()) as Array<{ clientEventId: string; op: Record<string, unknown> }>;
+        if (pend.length === 0) return;
+        const p = pend[r.int(pend.length)]!;
+        const events = action === "confirm" ? [{ seq: ++this.seq, clientEventId: p.clientEventId, op: p.op }] : [];
+        this.serverLog.push(...events);
+        await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events, rejected: action === "reject" ? [{ clientEventId: p.clientEventId, reason: "denied" }] : [], headSeq: this.seq }) } as OpfsWorkerRequest);
+        return;
+      }
+      case "leaderChange":
+      case "hostKill": {
+        if (action === "leaderChange") await this.rpc({ type: "flushL0" } as OpfsWorkerRequest);
+        const seq = this.seq;
+        this.host.host.dispose();
+        await this.open();
+        const head = Number(this.wasmEngine.headSeq());
+        const missing = this.serverLog.filter((e) => e.seq > head);
+        if (missing.length > 0) {
+          await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events: missing, rejected: [], headSeq: seq }) } as OpfsWorkerRequest);
+        }
+        this.seq = Math.max(seq, Number(this.wasmEngine.headSeq()));
+        return;
+      }
+      default: {
+        // Reuse Phase 1's step for the host-side kinds by forcing its pick.
+        await this.step(action as Action);
+      }
+    }
+  }
+
+  /** Writes in flight, the host's update held: rows the tab holds show the host's rows. */
+  checkHeld(si: number): void {
+    cacheStats.heldChecks++;
+    const store = this.stores[si]!;
+    const cache = store.cache!;
+    const e = this.wasmEngine;
+    expect(cache.pendingPatches, "held writes are in the patch layer").toBeGreaterThanOrEqual(0);
+    for (const { view, key } of cache.client.heldRows()) {
+      if (view !== undefined) continue;
+      const bytes = e.get(key.model, key.id);
+      const host = bytes ? decodeRow(bytes) : null;
+      expect(visible(cache.row(view, key.model, key.id)), `held write: ${key.id} as the tab shows it`).toEqual(visible(host));
+      const m = cache.pool(undefined, key.model).get(key.id) as Issue | undefined;
+      if (m && !m._isLazy && visible(host)) {
+        const f = (visible(host) as { fields: Record<string, string | number> }).fields;
+        expect({ title: m.title, status: m.status, prio: m.prio, note: m.note } as unknown, `held write: model ${key.id}`).toEqual({
+          title: f.title ?? "",
+          status: f.status ?? "todo",
+          prio: f.prio ?? 0,
+          note: f.note ?? "",
+        });
+      }
+    }
+  }
+
+  async checkCache(ctx: string, action: CacheAction | null): Promise<void> {
+    const before = this.mounts.map((m) => m.values.length);
+    await this.settleAll();
+    await this.check(ctx);
+    const e = this.wasmEngine;
+    for (const [si, store] of this.stores.entries()) {
+      const cache = store.cache!;
+      expect(cache.pendingPatches, `${ctx} store ${si} patch layer after settle`).toBe(0);
+      for (const entry of cache.entries()) {
+        const r = entry.result;
+        if (!r || r.error || (entry.req.mode !== "rows" && entry.req.mode !== "get")) continue;
+        for (const id of r.ids ?? []) {
+          expect(cache.client.has(entry.model, id, entry.view), `${ctx} store ${si} result ${entry.key} references ${id} it cannot produce`).toBe(true);
+        }
+        expect(cache.items(entry, r).map((m) => m.id), `${ctx} store ${si} items of ${entry.key}`).toEqual(r.ids ?? []);
+      }
+      // Decoded instances show their row.
+      for (const view of [undefined, OVERLAY, "__confirmed"]) {
+        for (const [id, m] of cache.pool(view, "Issue")) {
+          if (m._isLazy) continue;
+          const row = cache.row(view, "Issue", id);
+          const v = visible(row) as { fields: Record<string, string | number> } | null;
+          if (!cache.client.has("Issue", id, view)) continue;
+          expect(m.isDeleted, `${ctx} store ${si} ${view ?? ""}/${id} lifecycle`).toBe(v === null);
+          if (!v) continue;
+          const it = m as Issue;
+          expect({ title: it.title, status: it.status, prio: it.prio, note: it.note } as unknown, `${ctx} store ${si} ${view ?? ""}/${id} fields`).toEqual({
+            title: v.fields.title ?? "",
+            status: v.fields.status ?? "todo",
+            prio: v.fields.prio ?? 0,
+            note: v.fields.note ?? "",
+          });
+          if (view === undefined) {
+            const bytes = e.get("Issue", id);
+            expect(visible(bytes ? decodeRow(bytes) : null), `${ctx} store ${si} ${id} equals the host's`).toEqual(v);
+          }
+        }
+      }
+      cacheStats.released += cache.stats.released;
+    }
+    for (const [mi, m] of this.mounts.entries()) {
+      if (!m.stop) continue;
+      let now: unknown;
+      try {
+        now = m.read();
+      } catch (err) {
+        now = `error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      expect(m.values.at(-1), `${ctx} mount ${m.label} shows the cached value`).toEqual(now);
+      if (action && ONE_CHANGE.has(action)) {
+        cacheStats.flickerChecks++;
+        const seen = m.values.slice(Math.max(0, before[mi]! - 1));
+        const prev = seen[0];
+        const last = seen.at(-1);
+        for (const v of seen.slice(1, -1)) {
+          const ok = JSON.stringify(v) === JSON.stringify(prev) || JSON.stringify(v) === JSON.stringify(last);
+          expect(ok, `${ctx} mount ${m.label} flickered: ${JSON.stringify(seen)}`).toBe(true);
+        }
+      }
+    }
+  }
+}
+
+async function runCacheSeed(seed: number, tabs: number, steps: number): Promise<void> {
+  const w = new CacheWorld(seed, tabs);
+  await w.start();
+  for (let i = 0; i < steps; i++) {
+    const action = await w.cacheStep();
+    cacheCovered.set(action, (cacheCovered.get(action) ?? 0) + 1);
+    w.log.push(action);
+    await w.checkCache(`seed ${seed} step ${i} (${w.log.slice(-6).join(",")})`, action);
+  }
+  for (const m of w.mounts) m.stop?.();
+  for (const st of w.stores) st.dispose();
+  w.host.host.dispose();
+}
+
+describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
+  for (const seed of [11, 12, 13, 14, 15, 16, 17, 18]) {
+    test(`fixed seed ${seed} (${2 + (seed % 2)} stores)`, async () => {
+      await runCacheSeed(seed, 2 + (seed % 2), 60);
+    }, 120_000);
+  }
+
+  test("randomized seed", async () => {
+    const seed = Number(process.env.CACHE_SEED) || (Date.now() ^ (Math.random() * 0x7fffffff)) >>> 0;
+    console.log(`cache randomized seed ${seed}`);
+    await runCacheSeed(seed, 3, 80);
+  }, 120_000);
+
+  test("every cache action ran", () => {
+    if (process.env.LIVE_DEBUG) console.log(JSON.stringify(cacheStats), JSON.stringify([...cacheCovered]));
+    expect(CACHE_ACTIONS.filter((a) => !cacheCovered.get(a))).toEqual([]);
+    expect(cacheStats.flickerChecks).toBeGreaterThan(0);
+    expect(cacheStats.heldChecks).toBeGreaterThan(0);
+    expect(cacheStats.remountsWithoutRoundTrip).toBeGreaterThan(0);
+    expect(cacheStats.partsSeen, "updates in parts").toBeGreaterThan(0);
+    expect(cacheStats.released, "cache evictions released rows").toBeGreaterThan(0);
   });
 });

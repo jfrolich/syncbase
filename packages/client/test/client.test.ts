@@ -1,6 +1,15 @@
+/**
+ * The store's core API on the engine host (RFC 0004): every store here is built on
+ * `createInProcessHost` and reads its cache; the host runs the engine, the commands and
+ * the upstream transport.
+ */
 import { describe, expect, test } from "bun:test";
 import { autorun, isPromiseLike } from "@syncbase/reactive";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
+  type RustWasmModule,
+  type SyncTransport,
+  createInProcessHost,
   type CrdtFieldController,
   type InMemoryServerBackend,
   InMemorySyncHub,
@@ -57,6 +66,27 @@ const incrementVotes = defineCommand<{ delta: number }>({
     ];
   },
 });
+
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+
+/** A store on its own in-process host (no OPFS), syncing through `transport` when given. */
+function hostStore(opts: { transport?: SyncTransport; clientId?: string; userId?: string; syncGroups?: string[] } = {}) {
+  const { transport, ...rest } = opts;
+  const host = createInProcessHost({
+    models: [Team, Todo],
+    wasm,
+    commands: [incrementVotes],
+    ...(transport ? { transport } : {}),
+    opfsOptions: { getOpfsRoot: async () => null },
+  });
+  const store = new SyncedStore({ models: [Team, Todo], host, ...rest });
+  return store;
+}
+
+/** Until every store's host traffic (and the server's echo between them) settled. */
+async function settle(...stores: SyncedStore[]): Promise<void> {
+  for (let i = 0; i < 3; i++) for (const s of stores) await s.settled();
+}
 
 function createInMemoryBackend(): InMemoryServerBackend {
   const schema = buildSchemaDescriptor([Team, Todo]);
@@ -135,7 +165,7 @@ function createInMemoryBackend(): InMemoryServerBackend {
 
 describe("@syncbase/client", () => {
   test("Stage 3 decorators support model.save(), model.delete(), relations, and reactive reads", async () => {
-    const store = new SyncedStore({ models: [Team, Todo], commands: [incrementVotes] });
+    const store = hostStore();
 
     const team = store.create(Team, { name: "Engineering" }, { id: "eng" });
     await team.save();
@@ -156,12 +186,19 @@ describe("@syncbase/client", () => {
     expect(titles).toEqual(["Build syncbase", "Build syncbase v2"]);
     expect(todo.done).toBe(true);
     expect(todo.team).toBe(team);
+    // The collection is a live query: its first result comes from the host.
+    await team.todos.load();
     expect(team.todos.items).toEqual([todo]);
 
-    await todo.delete();
+    // A delete leaves every result in the same frame (patch layer), before the host answers.
+    const del = todo.delete();
     expect(todo.isDeleted).toBe(true);
     expect(team.todos.items).toEqual([]);
+    await del;
+    await store.settled();
+    expect(team.todos.items).toEqual([]);
     dispose();
+    store.dispose();
   });
 
   test("multi-client sync, semantic command replay, CRDT concurrent edits, and awareness", async () => {
@@ -171,22 +208,8 @@ describe("@syncbase/client", () => {
     const tA = hub.createTransport();
     const tB = hub.createTransport();
 
-    const storeA = new SyncedStore({
-      models: [Team, Todo],
-      commands: [incrementVotes],
-      transport: tA,
-      clientId: "client-a",
-      userId: "alice",
-      syncGroups: ["team:eng"],
-    });
-    const storeB = new SyncedStore({
-      models: [Team, Todo],
-      commands: [incrementVotes],
-      transport: tB,
-      clientId: "client-b",
-      userId: "bob",
-      syncGroups: ["team:eng"],
-    });
+    const storeA = hostStore({ transport: tA, clientId: "client-a", userId: "alice", syncGroups: ["team:eng"] });
+    const storeB = hostStore({ transport: tB, clientId: "client-b", userId: "bob", syncGroups: ["team:eng"] });
 
     await storeA.connect();
     await storeB.connect();
@@ -196,9 +219,12 @@ describe("@syncbase/client", () => {
 
     const todoA = storeA.create(Todo, { title: "Collaborative doc", teamId: "eng", votes: 10 }, { id: "t1" });
     await todoA.save();
+    await settle(storeA, storeB);
 
-    // Client B receives the team + todo via live delta.
-    const todoB = storeB.get(Todo, "t1");
+    // Client B receives the team + todo via live delta; outside a render a row that is not
+    // cached is fetched with `load`.
+    expect(storeB.get(Todo, "t1")).toBeUndefined();
+    const todoB = await storeB.load(Todo, "t1");
     expect(todoB?.title).toBe("Collaborative doc");
     expect(todoB?.votes).toBe(10);
 
@@ -222,6 +248,7 @@ describe("@syncbase/client", () => {
     // Client B reconnects: server batch replays +5 and "hello ", rejects "FORBIDDEN",
     // then commits B's +3 semantic command and "world" CRDT update!
     await storeB.connect();
+    await settle(storeA, storeB);
 
     // Both clients converge to identical state:
     // - votes: 10 + 5 + 3 = 18 (semantic intent preserved!)
@@ -236,36 +263,30 @@ describe("@syncbase/client", () => {
     // Ephemeral awareness (rich-text cursor) propagates without bumping headSeq.
     const seqBefore = storeA.headSeq;
     storeA.setAwareness("doc:t1", new TextEncoder().encode(JSON.stringify({ cursor: 6 })));
+    // Frames cross each host's port (a message hop) before reaching the other store.
+    await settle(storeA, storeB);
     const peersOnB = storeB.awareness("doc:t1");
     expect(peersOnB.has("client-a")).toBe(true);
     expect(storeA.headSeq).toBe(seqBefore);
+    storeA.dispose();
+    storeB.dispose();
   });
 
   test("partial collection throws Suspense Promise until hydrated and isolates sync groups", async () => {
     const backend = createInMemoryBackend();
     const hub = new InMemorySyncHub(backend);
 
-    const writer = new SyncedStore({
-      models: [Team, Todo],
-      transport: hub.createTransport(),
-      userId: "admin",
-      syncGroups: ["team:eng", "team:secret"],
-    });
+    const writer = hostStore({ transport: hub.createTransport(), userId: "admin", syncGroups: ["team:eng", "team:secret"] });
     await writer.connect();
     await writer.create(Team, { name: "Eng" }, { id: "eng" }).save();
     await writer.create(Todo, { title: "Public eng task", teamId: "eng" }, { id: "t-eng" }).save();
     await writer.create(Todo, { title: "Secret task", teamId: "secret" }, { id: "t-sec" }).save();
 
     // Fresh client only authorized for team:eng.
-    const reader = new SyncedStore({
-      models: [Team, Todo],
-      transport: hub.createTransport(),
-      userId: "dev",
-      syncGroups: ["team:eng"],
-    });
+    const reader = hostStore({ transport: hub.createTransport(), userId: "dev", syncGroups: ["team:eng"] });
     await reader.connect();
 
-    const engTeam = reader.get(Team, "eng")!;
+    const engTeam = (await reader.load(Team, "eng"))!;
     expect(engTeam.name).toBe("Eng");
 
     // Reading partial collection `engTeam.todos.items` before hydration throws a Promise!
@@ -280,7 +301,7 @@ describe("@syncbase/client", () => {
 
     // Now hydrated synchronously, containing only authorized eng todos.
     expect(engTeam.todos.items.map((t) => t.title)).toEqual(["Public eng task"]);
-    expect(reader.get(Todo, "t-sec")).toBeUndefined();
+    expect(await reader.load(Todo, "t-sec")).toBeUndefined();
 
     // FNV-1a 30-bit subscription hash matches Rust bounds.
     const h = subscriptionHash("Todo", "teamId", "eng");
@@ -292,22 +313,8 @@ describe("@syncbase/client", () => {
     const backend = createInMemoryBackend();
     const hub = new InMemorySyncHub(backend);
 
-    const storeA = new SyncedStore({
-      models: [Team, Todo],
-      commands: [incrementVotes],
-      transport: hub.createTransport(),
-      clientId: "c-a",
-      userId: "alice",
-      syncGroups: ["team:eng", "team:design"],
-    });
-    const storeB = new SyncedStore({
-      models: [Team, Todo],
-      commands: [incrementVotes],
-      transport: hub.createTransport(),
-      clientId: "c-b",
-      userId: "bob",
-      syncGroups: ["team:eng", "team:design"],
-    });
+    const storeA = hostStore({ transport: hub.createTransport(), clientId: "c-a", userId: "alice", syncGroups: ["team:eng", "team:design"] });
+    const storeB = hostStore({ transport: hub.createTransport(), clientId: "c-b", userId: "bob", syncGroups: ["team:eng", "team:design"] });
     await storeA.connect();
     await storeB.connect();
 
@@ -345,29 +352,26 @@ describe("@syncbase/client", () => {
       id: "t1",
     });
 
-    // Live store view is untouched; each overlay sees its own indexed state.
-    expect(storeA.engine.scanIndex("Todo", "teamId", "eng").map((r) => r.key.id)).toEqual(["t1"]);
-    expect(storeA.engine.scanIndex("Todo", "teamId", "design")).toEqual([]);
-
-    expect(
-      storeA.engine.scanIndexInOverlay!("draft-move", "Todo", "teamId", "design").map(
-        (r) => r.key.id,
-      ),
-    ).toEqual(["t1"]);
-    expect(storeA.engine.scanIndexInOverlay!("draft-move", "Todo", "teamId", "eng")).toEqual([]);
-    expect(
-      storeA.engine.scanSyncGroupInOverlay!("draft-move", "team:design", "Todo").map(
-        (r) => r.key.id,
-      ),
-    ).toEqual(["t1"]);
-    expect(storeA.engine.getInOverlay!("sandbox-del", "Todo", "t1")).toBeNull();
-    expect(storeA.engine.scanIndexInOverlay!("sandbox-del", "Todo", "teamId", "eng")).toEqual([]);
+    // Live store view is untouched; each overlay sees its own indexed state (queries in the overlay).
+    const ids = async (q: { all(): Todo[] }) => {
+      await storeA.preload(q as never);
+      return q.all().map((t) => t.id);
+    };
+    const byTeam = (team: string, overlay?: string) => storeA.query(Todo).where("teamId", team).inOverlay(overlay ?? null);
+    expect(await ids(byTeam("eng"))).toEqual(["t1"]);
+    expect(await ids(byTeam("design"))).toEqual([]);
+    expect(await ids(byTeam("design", "draft-move"))).toEqual(["t1"]);
+    expect(await ids(byTeam("eng", "draft-move"))).toEqual([]);
+    expect(byTeam("design", "draft-move").all()[0]!.syncGroups).toEqual(["team:design"]);
+    expect(await ids(storeA.query(Todo).whereExpr({ type: "eq", field: "_id", value: "t1" }).inOverlay("sandbox-del"))).toEqual([]);
+    expect(await ids(byTeam("eng", "sandbox-del"))).toEqual([]);
 
     // Meanwhile storeB commits +5 votes on the server -> storeA's named overlay rebases automatically!
     await storeB.runCommand(incrementVotes, "t1", { delta: 5 });
-    const draftAfterServer = storeA.engine.getInOverlay!("draft-move", "Todo", "t1");
-    expect(draftAfterServer?.fields.votes).toEqual({ seq: expect.any(Number), kind: "scalar", value: 19 });
-    expect(draftAfterServer?.fields.teamId).toEqual({ seq: expect.any(Number), kind: "scalar", value: "design" });
+    await settle(storeA, storeB);
+    const draftAfterServer = byTeam("design", "draft-move").all()[0]!;
+    expect(draftAfterServer.votes).toBe(19);
+    expect(draftAfterServer.teamId).toBe("design");
 
     // Discard sandbox-del; promote draft-move -> ships to server & updates both stores reactively!
     expect(storeA.discardOverlay("sandbox-del")).toBe(true);
@@ -376,9 +380,13 @@ describe("@syncbase/client", () => {
 
     expect(todo.votes).toBe(19);
     expect(todo.teamId).toBe("design");
-    expect(storeA.engine.scanIndex("Todo", "teamId", "design").map((r) => r.key.id)).toEqual(["t1"]);
-    expect(storeA.engine.scanIndex("Todo", "teamId", "eng")).toEqual([]);
-    expect(storeB.get(Todo, "t1")?.votes).toBe(19);
-    expect(storeB.get(Todo, "t1")?.teamId).toBe("design");
+    await settle(storeA, storeB);
+    expect(await ids(byTeam("design"))).toEqual(["t1"]);
+    expect(await ids(byTeam("eng"))).toEqual([]);
+    const onB = await storeB.load(Todo, "t1");
+    expect(onB?.votes).toBe(19);
+    expect(onB?.teamId).toBe("design");
+    storeA.dispose();
+    storeB.dispose();
   });
 });
