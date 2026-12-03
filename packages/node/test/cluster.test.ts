@@ -8,13 +8,23 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Model, type ServerBatch, SyncedStore, WebSocketSyncTransport, field, model } from "@syncbase/client";
+import {
+  Model,
+  type ServerBatch,
+  SyncedStore,
+  WebSocketSyncTransport,
+  buildSchemaDescriptor,
+  field,
+  model,
+} from "@syncbase/client";
 import {
   type AuthenticatedUser,
+  FaultInjectingObjectStore,
   type ManifestV2,
   type NodeLeaseLostReason,
   type OwnershipRecord,
   type SyncbaseMetricEvent,
+  WorkspaceCompactor,
   epochWalDir,
   epochWalKey,
   nodeBundleKeyPrefix,
@@ -906,6 +916,88 @@ for (const walMode of ["follower", "epoch"] as const) {
       await fresh.connect();
       await until(() => texts(fresh).length === 5, "every write on a fresh client");
       expect(texts(fresh)).toEqual(texts(a));
+    }, 30_000);
+
+    test("with autoCompaction off, a WorkspaceCompactor outside the replicas lands its step across the owner's crash and takeover", async () => {
+      const c = (current = await startCluster(walMode, { autoCompaction: false, gcIntervalMs: 0 }));
+      const ws = "external-compactor";
+      const key = workspaceStoragePrefix(ws);
+      const a = c.client(ws, "alice");
+      await a.connect();
+      const expected: string[] = [];
+      const first = async () => c.ownerOf(ws)!;
+      for (let i = 0; i < 4; i++) {
+        await write(a, `first-${i}`, `first owner ${i}`);
+        expected.push(`first owner ${i}`);
+        await until(() => settled(a), "a write on the first owner");
+        await (await first()).sequencer(ws)!.flushL0ToR2();
+      }
+      await write(a, "hot", "only in the first owner's WAL");
+      expected.push("only in the first owner's WAL");
+      await until(() => settled(a), "the hot write");
+      const dead = await first();
+      await dead.sequencer(ws)!.waitForBackgroundWork();
+      // Four consolidations and nobody compacted.
+      const before = await c.manifest(ws);
+      expect(before).toMatchObject({ epoch: 1, compactorEpoch: 0, flushedSeq: 4, levels: null });
+      expect(before.l0).toHaveLength(4);
+      expect(c.metrics.some((m) => m.type === "compact")).toBe(false);
+
+      // The compactor of another process: the bucket and the schema are all it has.
+      let beforeSwap: (() => Promise<void>) | null = null;
+      const bucket = new FaultInjectingObjectStore(c.store, {
+        delayMs: (op, k) => (beforeSwap && op === "put" && k === `${key}/manifest.json` ? 1 : 0),
+        sleep: async () => {
+          const run = beforeSwap;
+          beforeSwap = null;
+          await run?.();
+        },
+      });
+      const compactor = new WorkspaceCompactor({ store: bucket, prefix: key, schema: buildSchemaDescriptor([Memo]) });
+      expect(await compactor.claim()).toBe(1);
+
+      // Its outputs are uploaded; before it swaps, the owner crashes and a survivor takes over and consolidates.
+      let next: ClusterSyncbaseServer | undefined;
+      beforeSwap = async () => {
+        await c.crash(dead);
+        await until(() => c.ownerOf(ws) !== undefined, "a survivor to take over", 15_000);
+        next = c.ownerOf(ws)!;
+        await until(() => settled(a), "the client to reconnect");
+        await write(a, "second", "second owner");
+        expected.push("second owner");
+        await until(() => settled(a), "a write on the second owner");
+        await next.sequencer(ws)!.flushL0ToR2();
+      };
+      const ran = await compactor.compact({ force: true });
+      expect(ran.rows.map((r) => [r.status, r.swapAttempts, r.inputs.length])).toEqual([["compacted", 2, 4]]);
+      expect(ran.index.every((r) => r.status === "compacted")).toBe(true);
+      expect(next).toBeDefined();
+      expect(next).not.toBe(dead);
+
+      // The new owner's epoch and segments, the compactor's levels, and the compactor epoch nobody else touched.
+      const after = await c.manifest(ws);
+      expect(after).toMatchObject({ epoch: 2, compactorEpoch: 1, flushedSeq: 6 });
+      expect(after.levels).not.toBeNull();
+      expect(after.l0.map((s) => s.id).filter((id) => before.l0.some((s) => s.id === id))).toEqual([]);
+      expect(after.l0.length).toBeGreaterThan(0);
+      expect(c.metrics.some((m) => m.type === "compact")).toBe(false);
+
+      // The owner writes over the layout it did not make, its GC keeps all of it, and a cold client reads every write.
+      await write(a, "third", "after the compaction");
+      expected.push("after the compaction");
+      await until(() => settled(a), "a write after the compaction");
+      await next!.sequencer(ws)!.flushL0ToR2();
+      const swept = await next!.runGc({ graceMs: 0 });
+      expect(swept.errors).toEqual([]);
+      const reader = c.client(ws, "bob", c.live().find((r) => r !== next)!.url);
+      await reader.connect();
+      await until(() => texts(reader).length === expected.length, "every write on a fresh client");
+      expect(texts(reader)).toEqual([...expected].sort());
+      expect(texts(a)).toEqual([...expected].sort());
+
+      // The compactor is still the one in charge.
+      expect((await compactor.compact({ force: true })).rows.map((r) => r.status)).toEqual(["compacted"]);
+      expect(await c.manifest(ws)).toMatchObject({ epoch: 2, compactorEpoch: 1, flushedSeq: 7, l0: [] });
     }, 30_000);
   });
 }

@@ -83,7 +83,6 @@ import {
   sweepDeadNodeBundles,
   sweepEpochWalOrphans,
   sweepExpiredNodeLeases,
-  sweepOrphans,
   walJsonParse,
   walJsonStringify,
   workspaceStoragePrefix,
@@ -248,7 +247,11 @@ export interface ClusterServerOptions {
 
   /** Default: a `DiskSegmentBlockCache` in `<dataDir>/block-cache`. `null`: no block cache. */
   blockCache?: SegmentBlockCache | null;
-  /** Leveled compaction after flushes (default `true`; `false` turns it off). */
+  /**
+   * Leveled compaction after flushes, in the owner's process (default `true`).
+   * `false` turns it off: run a `WorkspaceCompactor` per workspace elsewhere
+   * (another process or worker on the same object store) instead.
+   */
   autoCompaction?: LeveledCompactionOptions | boolean;
   /** How long delete markers stay in segments before bottom-level compaction may drop them (default 30 days; `null`: forever). */
   tombstoneRetentionMs?: number | null;
@@ -1254,7 +1257,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         // A flush or compaction in flight has uploaded objects its manifest swap does not name yet.
         await owned.sequencer.waitForBackgroundWork();
         if (local.owned !== owned || local.releasing) continue;
-        const swept = await sweepOrphans(store, local.workspaceKey, { graceMs, ownerEpoch: owned.epoch });
+        // Guarded by the owner epoch; debris of this owner's own compactor goes too.
+        const swept = await owned.sequencer.sweepOrphans({ graceMs });
         result.segmentsDeleted.push(...swept.deleted);
         // Recovery reads epochs from the manifest epoch on. Before the first manifest there is nothing below it.
         const manifestEpoch = owned.sequencer.manifestV2?.epoch ?? 0;

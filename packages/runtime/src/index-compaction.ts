@@ -15,8 +15,10 @@
  * CAS-swaps `manifest.json`.
  *
  * - A step is rebased onto a manifest that only gained runs from
- *   consolidation (and superseded counts on existing runs) meanwhile;
- *   anything else aborts it and its outputs are deleted.
+ *   consolidation (and superseded counts on existing runs) meanwhile, also
+ *   across an owner takeover; anything else aborts it and its outputs are
+ *   deleted. It runs under one `manifest.compactorEpoch`, like a row
+ *   compaction step (`leveled-compaction.ts`).
  * - A merge keeps a `__del` entry only when its id lies in the range of a
  *   run outside the merge; a merge of every run drops them all.
  * - A reindex (section 8.3) runs when `manifest.index.schema` is not the
@@ -42,15 +44,22 @@ import {
   toMigrationRegistry,
 } from "@syncbase/client";
 import type { SegmentCodec, SegmentMeta } from "./bindings.ts";
-import { chainSegments, mergeSortedStreams, segmentBlocks } from "./leveled-compaction.ts";
 import {
+  assertCompactorSchemaVersion,
+  chainSegments,
+  discardStepOutputs,
+  mergeSortedStreams,
+  segmentBlocks,
+} from "./leveled-compaction.ts";
+import {
+  CompactorFencedError,
   type LevelsManifestCache,
   type ManifestV2,
   ObjectManifestStore,
+  compactorObjectId,
   resolveAllSegments,
   segmentObjectKey,
   toManifestV2,
-  uniqueObjectId,
 } from "./manifest-v2.ts";
 import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
 import {
@@ -98,6 +107,8 @@ export interface CompactIndexParams {
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
   levelsCache?: LevelsManifestCache;
   indexLevelsCache?: IndexLevelsCache;
+  /** The compactor epoch this step runs under; see `CompactLeveledParams.compactorEpoch`. */
+  compactorEpoch?: number;
   /** How often a swap that lost to a consolidation is rebased (default 8). */
   maxSwapAttempts?: number;
   /** Runs before every swap attempt (tests interleave writes here). */
@@ -105,7 +116,7 @@ export interface CompactIndexParams {
 }
 
 export interface IndexCompactionResult {
-  /** `"aborted"`: the manifest changed other than by consolidation; outputs were deleted. */
+  /** `"aborted"`: the manifest changed other than by consolidation (or a compactor claimed under a step without `compactorEpoch`); outputs were deleted. */
   status: "compacted" | "aborted";
   kind: "merge" | "reclaim" | "force" | "reindex";
   /** Tier of the output run. */
@@ -135,6 +146,13 @@ function wasmOf(codec: SegmentCodec): SyncbaseIndexWasm | null {
   return isRangeReadableCodec(codec) && codec.searchIndex ? codec.searchIndex : null;
 }
 
+function caches(params: CompactIndexParams): { cache?: LevelsManifestCache; indexLevelsCache?: IndexLevelsCache } {
+  return {
+    ...(params.levelsCache ? { cache: params.levelsCache } : {}),
+    ...(params.indexLevelsCache ? { indexLevelsCache: params.indexLevelsCache } : {}),
+  };
+}
+
 /** True when the index was built for another schema (or version) than `fingerprint`. */
 export function indexNeedsReindex(index: ManifestIndex, fingerprint: string, hasRows: boolean): boolean {
   if (index.schema === fingerprint) return false;
@@ -160,8 +178,12 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
   const loaded = await manifestStore.load();
   if (!loaded) return null;
   const base = loaded.manifest;
+  if (params.compactorEpoch !== undefined && base.compactorEpoch !== params.compactorEpoch) {
+    throw new CompactorFencedError(params.compactorEpoch, base.compactorEpoch);
+  }
   const schemaJson = JSON.stringify(params.schema);
   const targetVersion = Math.max(1, params.schemaVersion ?? base.schemaVersion ?? 1);
+  assertCompactorSchemaVersion(base, targetVersion);
   const fingerprint = wasm.indexSchemaFingerprint(schemaJson, targetVersion);
   const segments = await resolveAllSegments(store, prefix, base, params.levelsCache ? { cache: params.levelsCache } : {});
   const levels = await resolveIndexLevels(store, base.index, params.indexLevelsCache);
@@ -183,7 +205,7 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
   if (!job) return null;
 
   const footerCache = footerCacheFor(wasm, store, prefix);
-  const runId = uniqueObjectId();
+  const runId = compactorObjectId(params.compactorEpoch);
   const specJson = wasm.indexJobMergeSpec(
     jobJson,
     indexJson,
@@ -236,7 +258,10 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
     swapAttempts: swap.attempts,
   };
   if (!swap.swapped) {
-    await store.delete(uploaded).catch(() => {});
+    await discardStepOutputs(store, prefix, swap.manifest, uploaded, caches(params));
+    if (swap.fenced && params.compactorEpoch !== undefined) {
+      throw new CompactorFencedError(params.compactorEpoch, swap.manifest.compactorEpoch);
+    }
     return {
       ...common,
       status: "aborted",
@@ -268,7 +293,8 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
 /**
  * CAS-swap `manifest.json` to `base`'s index with its runs replaced by
  * `layout.runs` and `levels` set to `levelsKey`, rebased onto manifests that
- * only gained runs from consolidation (Rust `rebase_index`).
+ * only gained runs from consolidation (Rust `rebase_index`). `fenced`: the
+ * manifest names another compactor epoch than `base`.
  */
 async function swapIndex(p: {
   wasm: SyncbaseIndexWasm;
@@ -281,7 +307,7 @@ async function swapIndex(p: {
   reindexJson: string | null;
   maxAttempts?: number;
   beforeSwap?: (attempt: number) => Promise<void> | void;
-}): Promise<{ swapped: boolean; manifest: ManifestV2; etag: string; attempts: number }> {
+}): Promise<{ swapped: boolean; fenced: boolean; manifest: ManifestV2; etag: string; attempts: number }> {
   const maxAttempts = Math.max(1, p.maxAttempts ?? 8);
   let current = p.base;
   let etag = p.etag;
@@ -289,7 +315,9 @@ async function swapIndex(p: {
   while (attempts < maxAttempts) {
     attempts++;
     await p.beforeSwap?.(attempts);
-    if (current.epoch !== p.base.epoch) break;
+    if (current.compactorEpoch !== p.base.compactorEpoch) {
+      return { swapped: false, fenced: true, manifest: toManifestV2(current), etag, attempts };
+    }
     const rebased = JSON.parse(
       p.wasm.indexRebase(
         JSON.stringify(p.base.index),
@@ -303,13 +331,18 @@ async function swapIndex(p: {
     if (!rebased) break;
     const next: ManifestV2 = { ...toManifestV2(current), index: parseManifestIndex(rebased) };
     const res = await p.manifestStore.swap(etag, next);
-    if (res !== "conflict") return { swapped: true, manifest: next, etag: res.etag, attempts };
+    if (res !== "conflict") return { swapped: true, fenced: false, manifest: next, etag: res.etag, attempts };
     const latest = await p.manifestStore.load();
     if (!latest) break;
     current = latest.manifest;
     etag = latest.etag;
+    // "conflict" also answers a swap that was applied and then retried by the
+    // store: the manifest naming this step's levels object is that swap.
+    if (p.levelsKey !== null && current.index.levels === p.levelsKey) {
+      return { swapped: true, fenced: false, manifest: toManifestV2(current), etag, attempts };
+    }
   }
-  return { swapped: false, manifest: toManifestV2(current), etag, attempts };
+  return { swapped: false, fenced: false, manifest: toManifestV2(current), etag, attempts };
 }
 
 async function reindex(
@@ -329,7 +362,7 @@ async function reindex(
   const maxFileBytes = Math.max(1, opts.maxFileBytes ?? 16 * 1024 * 1024);
   const readAhead = opts.readAheadBytes;
   const r2 = objectStoreAsR2Bucket(store);
-  const runId = uniqueObjectId();
+  const runId = compactorObjectId(p.compactorEpoch);
   const uploaded: string[] = [];
   let bytesWritten = 0;
   let bytesRead = 0;
@@ -448,7 +481,10 @@ async function reindex(
     swapAttempts: swap.attempts,
   };
   if (!swap.swapped) {
-    await store.delete(uploaded).catch(() => {});
+    await discardStepOutputs(store, prefix, swap.manifest, uploaded, caches(p));
+    if (swap.fenced && p.compactorEpoch !== undefined) {
+      throw new CompactorFencedError(p.compactorEpoch, swap.manifest.compactorEpoch);
+    }
     return {
       ...common,
       status: "aborted",

@@ -44,7 +44,7 @@ import {
   DEFAULT_L0_FAN_IN,
   type LeveledCompactionOptions,
   type LeveledCompactionResult,
-  compactLeveled,
+  sweepOrphans,
 } from "./leveled-compaction.ts";
 import {
   DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT,
@@ -81,7 +81,6 @@ import { RowSource, encodeDedupRow, isSystemModel, rowKeyBounds, segmentFooterLo
 import {
   type IndexCompactionResult,
   type IndexCompactionStepOptions,
-  compactIndexUntilDone,
   indexCompactionOptionsJson,
   indexNeedsReindex,
 } from "./index-compaction.ts";
@@ -100,6 +99,7 @@ import {
   createWasmSegmentCodec,
   loadDefaultWasmModule,
 } from "./wasm-codec.ts";
+import { WorkspaceCompactor } from "./workspace-compactor.ts";
 
 export { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
 
@@ -171,6 +171,13 @@ export interface WorkspaceSequencerOptions {
   /**
    * Run leveled compaction after a consolidation leaves `l0FanIn` (default 8)
    * or more `l0` segments. `true` uses the default options.
+   *
+   * It runs in a `WorkspaceCompactor` of this sequencer, fenced by
+   * `manifest.compactorEpoch`. Leave it off to compact elsewhere (another
+   * process, worker or Durable Object running its own `WorkspaceCompactor`
+   * on the same store): the sequencer picks up what that compactor swaps in.
+   * When another compactor claims the workspace while this is on, the
+   * sequencer stops compacting on its own.
    */
   autoCompaction?: LeveledCompactionOptions | boolean;
   /**
@@ -322,6 +329,8 @@ export class WorkspaceSequencer {
   /** Serializes root swaps and reloads, so a reload never overwrites a newer root. */
   private _manifestLock: Promise<unknown> = Promise.resolve();
   private _compaction: Promise<unknown> | null = null;
+  /** Runs this sequencer's compactions under its own `manifest.compactorEpoch` (created on first use). */
+  private _compactor: WorkspaceCompactor | null = null;
   /** Estimated bytes of `_wal` (tracked only when something uses it). */
   private _walBytes = 0;
   private readonly _commands: CommandDefinition<any>[];
@@ -928,33 +937,64 @@ export class WorkspaceSequencer {
   }
 
   /**
+   * The `manifest.compactorEpoch` this sequencer's compactor holds: `null`
+   * before its first compaction, and once another compactor fenced it.
+   */
+  get compactorEpoch(): number | null {
+    return this._compactor && !this._compactor.fenced ? this._compactor.compactorEpoch : null;
+  }
+
+  /**
+   * This sequencer's `WorkspaceCompactor`. `reclaim`: when another compactor
+   * fenced it, start a new one, which claims the workspace back.
+   */
+  private embeddedCompactor(reclaim: boolean): WorkspaceCompactor {
+    if (!this._compactor || (reclaim && this._compactor.fenced)) {
+      this._compactor = new WorkspaceCompactor({
+        store: this._objectStore,
+        prefix: this.r2Prefix(),
+        schema: this.schema,
+        codec: this._codec,
+        schemaVersion: this.schemaVersion,
+        migrations: this.migrations,
+        crdtCompactors: this._crdtCompactors,
+        compaction: {
+          maxSyncGroupsPerSegment: this._maxSyncGroupsPerSegment,
+          tombstoneRetentionMs: this._tombstoneRetentionMs,
+          ...this._autoCompaction,
+        },
+        indexCompaction: this._indexCompaction,
+        levelsCache: this._levelsCache,
+        indexLevelsCache: this._indexLevelsCache,
+      });
+    }
+    return this._compactor;
+  }
+
+  /**
    * Run leveled compaction for this workspace now and adopt the result.
-   * `force` compacts `l0` even below `l0FanIn`.
+   * `force` compacts `l0` even below `l0FanIn`. The sequencer's compactor
+   * claims `manifest.compactorEpoch` first, which fences a
+   * `WorkspaceCompactor` running elsewhere.
    */
   async compactLeveled(
     options?: LeveledCompactionOptions & { force?: boolean },
   ): Promise<LeveledCompactionResult[]> {
     await this.ensureInitialized();
-    const { force, ...rest } = options ?? {};
-    const results = await compactLeveled({
-      store: this._objectStore!,
-      prefix: this.r2Prefix(),
-      schema: this.schema,
-      codec: this._codec,
-      options: {
-        maxSyncGroupsPerSegment: this._maxSyncGroupsPerSegment,
-        tombstoneRetentionMs: this._tombstoneRetentionMs,
-        ...this._autoCompaction,
-        ...rest,
-      },
-      force,
-      schemaVersion: this.schemaVersion,
-      migrations: this.migrations,
-      crdtCompactors: this._crdtCompactors,
-      levelsCache: this._levelsCache,
-    });
-    if (results.length > 0) {
+    return this.runCompaction(this.embeddedCompactor(true), options);
+  }
+
+  private async runCompaction(
+    compactor: WorkspaceCompactor,
+    options?: LeveledCompactionOptions & { force?: boolean },
+  ): Promise<LeveledCompactionResult[]> {
+    const claimed = compactor.compactorEpoch;
+    const results = await compactor.compactLeveled(options);
+    // The claim swapped the manifest too: without a reload the next consolidation's swap conflicts once.
+    if (results.length > 0 || compactor.compactorEpoch !== claimed) {
       await this.refreshManifest();
+    }
+    if (results.length > 0) {
       this._rowSource?.invalidate();
       for (const r of results) {
         if (r.status !== "compacted") continue;
@@ -968,7 +1008,7 @@ export class WorkspaceSequencer {
         });
       }
     }
-    await this.runIndexCompaction(force === true);
+    await this.runIndexCompaction(compactor, options?.force === true);
     return results;
   }
 
@@ -979,46 +1019,57 @@ export class WorkspaceSequencer {
    */
   async compactIndex(options?: IndexCompactionStepOptions): Promise<IndexCompactionResult[]> {
     await this.ensureInitialized();
-    return this.runIndexCompaction(options?.force === true, options);
+    return this.runIndexCompaction(this.embeddedCompactor(true), options?.force === true, options);
   }
 
   private async runIndexCompaction(
+    compactor: WorkspaceCompactor,
     force: boolean,
     options?: IndexCompactionStepOptions,
   ): Promise<IndexCompactionResult[]> {
     if (!this.searchIndex) return (this._lastIndexCompaction = []);
-    const results = await compactIndexUntilDone({
-      store: this._objectStore!,
-      prefix: this.r2Prefix(),
-      schema: this.schema,
-      codec: this._codec,
-      options: { ...this._indexCompaction, ...options, force },
-      schemaVersion: this.schemaVersion,
-      migrations: this.migrations,
-      levelsCache: this._levelsCache,
-      indexLevelsCache: this._indexLevelsCache,
-    });
+    const claimed = compactor.compactorEpoch;
+    const results = await compactor.compactIndex({ ...options, force });
     this._lastIndexCompaction = results;
-    if (results.length > 0) {
+    if (results.length > 0 || compactor.compactorEpoch !== claimed) {
       await this.refreshManifest();
-      for (const r of results) {
-        if (r.status !== "compacted") continue;
-        this._onMetric?.({
-          type: "compact",
-          workspaceId: this.workspaceId,
-          partitionId: this.partitionId,
-          durationMs: 0,
-          count: r.outputs.length,
-          bytes: r.bytesWritten,
-        });
-      }
+    }
+    for (const r of results) {
+      if (r.status !== "compacted") continue;
+      this._onMetric?.({
+        type: "compact",
+        workspaceId: this.workspaceId,
+        partitionId: this.partitionId,
+        durationMs: 0,
+        count: r.outputs.length,
+        bytes: r.bytesWritten,
+      });
     }
     return results;
+  }
+
+  /**
+   * `sweepOrphans` for this workspace, once no flush or compaction of this
+   * sequencer is in flight: deletes the unreferenced `segments/`, `index/`
+   * and `manifests/` objects older than `graceMs` (default 10 minutes),
+   * including what crashed steps of this sequencer's own compactor left
+   * behind. A fenced multi-node owner deletes nothing.
+   */
+  async sweepOrphans(options?: { graceMs?: number; nowMs?: number }): Promise<{ deleted: string[]; kept: number }> {
+    await this.ensureInitialized();
+    await this.waitForBackgroundWork();
+    const sweep = { ...options, ...(this._extWal ? { ownerEpoch: this._ownerEpoch } : {}) };
+    // The compactor queues the sweep behind its steps.
+    return this._compactor && !this._compactor.fenced
+      ? this._compactor.sweepOrphans(sweep)
+      : sweepOrphans(this._objectStore, this.r2Prefix(), { ...sweep, levelsCache: this._levelsCache });
   }
 
   private maybeAutoCompact(): Promise<unknown> | null {
     const auto = this._autoCompaction;
     if (!auto || !this._root || this._compaction) return this._compaction;
+    // Another compactor claimed the workspace: compaction is its job now.
+    if (this._compactor?.fenced) return null;
     // Not while waking: `compactLeveled` waits for initialization, and a
     // takeover's consolidation runs inside it (awaited in inline mode, a
     // deadlock). The next consolidation starts it.
@@ -1029,7 +1080,7 @@ export class WorkspaceSequencer {
       (wasm.indexJobDue(JSON.stringify(this._root.index), indexCompactionOptionsJson(this._indexCompaction)) ||
         indexNeedsReindex(this._root.index, this.indexFingerprint(wasm), this._manifest.segments.length > 0));
     if (this._root.l0.length < Math.max(1, auto.l0FanIn ?? DEFAULT_L0_FAN_IN) && !indexDue) return null;
-    const run = this.compactLeveled()
+    const run = this.runCompaction(this.embeddedCompactor(false))
       .catch((err: unknown) => {
         this._onMetric?.({
           type: "reject",

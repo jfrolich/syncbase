@@ -23,6 +23,14 @@ export interface ManifestV2 {
   formatVersion: 3;
   /** Monotonic owner epoch (0 on Durable Objects unless migrating between hosts). */
   epoch: number;
+  /**
+   * Monotonic compactor epoch, independent of `epoch`: a compactor claims the
+   * workspace by raising it (`WorkspaceCompactor.claim`), and a compaction
+   * swap only lands while the manifest still names the epoch the step ran
+   * under. Consolidation and takeover swaps carry it over unchanged. 0 until
+   * a compactor claimed.
+   */
+  compactorEpoch: number;
   /** Segments and packs cover everything `<=` this. */
   flushedSeq: number;
   /** Segments written by consolidation since `levels` was last rewritten. May overlap in key range. */
@@ -54,6 +62,26 @@ export interface ManifestV2 {
 export interface SeqCheckpoint {
   seq: number;
   atMs: number;
+}
+
+/**
+ * Thrown by a compaction step, and by `WorkspaceCompactor`, when
+ * `manifest.compactorEpoch` is not the epoch the compactor runs under:
+ * another compactor claimed the workspace (or the manifest was replaced).
+ * Whatever the step uploaded is deleted first. The compactor must stop; a
+ * new one claims a new epoch.
+ */
+export class CompactorFencedError extends Error {
+  /** The epoch the fenced compactor ran under. */
+  readonly compactorEpoch: number;
+  /** The epoch `manifest.json` names now. */
+  readonly manifestCompactorEpoch: number;
+  constructor(compactorEpoch: number, manifestCompactorEpoch: number) {
+    super(`Compactor fenced: manifest compactorEpoch is ${manifestCompactorEpoch}, this compactor runs under ${compactorEpoch}`);
+    this.name = "CompactorFencedError";
+    this.compactorEpoch = compactorEpoch;
+    this.manifestCompactorEpoch = manifestCompactorEpoch;
+  }
 }
 
 export const MAX_SEQ_CHECKPOINTS = 32;
@@ -220,6 +248,7 @@ export function emptyManifestV2(options: { schemaVersion?: number; partitionId?:
   return {
     formatVersion: 3,
     epoch: 0,
+    compactorEpoch: 0,
     flushedSeq: 0,
     l0: [],
     levels: null,
@@ -240,6 +269,7 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
   return {
     formatVersion: 3,
     epoch: raw.epoch ?? 0,
+    compactorEpoch: raw.compactorEpoch ?? 0,
     flushedSeq: raw.flushedSeq ?? 0,
     l0: Array.isArray(raw.l0) ? raw.l0 : [],
     levels: raw.levels ?? null,
@@ -256,6 +286,7 @@ export function toManifestV2(manifest: ManifestV2): ManifestV2 {
   return {
     formatVersion: 3,
     epoch: manifest.epoch,
+    compactorEpoch: manifest.compactorEpoch,
     flushedSeq: manifest.flushedSeq,
     l0: manifest.l0,
     levels: manifest.levels,
@@ -296,6 +327,24 @@ export function uniqueObjectId(nowMs: number = Date.now()): string {
     ? c.randomUUID().replace(/-/g, "").slice(0, 12)
     : `${Math.random().toString(36).slice(2, 10)}${(uniqueCounter++).toString(36)}`;
   return `${nowMs.toString(36).padStart(9, "0")}-${random}`;
+}
+
+/**
+ * `uniqueObjectId()` for the objects of one step of a compactor that claimed
+ * `compactorEpoch`: the epoch is part of the id (`<id>_c<epoch>`), so
+ * `sweepOrphans` can tell the outputs of a step that may still be in flight
+ * (the manifest's epoch) from those of a fenced compactor. Without an epoch
+ * the id is a plain `uniqueObjectId()`.
+ */
+export function compactorObjectId(compactorEpoch?: number): string {
+  const id = uniqueObjectId();
+  return compactorEpoch !== undefined && compactorEpoch > 0 ? `${id}_c${compactorEpoch}` : id;
+}
+
+/** The compactor epoch in an object key written with a `compactorObjectId`, or `null`. */
+export function compactorEpochOfKey(key: string): number | null {
+  const match = /_c(\d+)(?=[-.])/.exec(key.slice(key.lastIndexOf("/") + 1));
+  return match ? Number(match[1]) : null;
 }
 
 /** Every `manifests/` object key a manifest points at. */
@@ -486,14 +535,19 @@ const LEVELS_HTTP_METADATA = {
   cacheControl: "public, max-age=31536000, immutable",
 };
 
-/** Upload one immutable `manifests/<id>.json` object and return its key. */
+/**
+ * Upload one immutable `manifests/<id>.json` object and return its key.
+ * `compactorEpoch`: the epoch of the compactor writing it (`compactorObjectId`).
+ */
 export async function writeLevelsManifest(
   store: ObjectStoreLike,
   prefix: string,
   segments: SegmentMeta[],
   level?: number,
+  compactorEpoch?: number,
 ): Promise<string> {
-  const id = level === undefined ? uniqueObjectId() : `${uniqueObjectId()}-l${level}`;
+  const unique = compactorObjectId(compactorEpoch);
+  const id = level === undefined ? unique : `${unique}-l${level}`;
   const key = levelsManifestObjectKey(prefix, id);
   const body: LevelsManifest = {
     formatVersion: 1,

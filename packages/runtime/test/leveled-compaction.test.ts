@@ -752,7 +752,7 @@ async function buildLeveledFixture(seed: number, models: string[]): Promise<Fixt
   }
 
   const levels = await writeLevelsManifest(store, PREFIX, [...l1, ...l2]);
-  const root: ManifestV2 = { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, flushedSeq: 4_000, l0: [l0a, l0b], levels, tombstoneWatermark: 0, schemaVersion: 1 };
+  const root: ManifestV2 = { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, compactorEpoch: 0, flushedSeq: 4_000, l0: [l0a, l0b], levels, tombstoneWatermark: 0, schemaVersion: 1 };
   await new ObjectManifestStore(store, PREFIX).swap(null, root);
 
   const fixture: Fixture = { store, wasmCodec, copies, segmentGets: [], segmentPuts: [], timeline: [] };
@@ -957,7 +957,7 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
       await store.put(segmentObjectKey(PREFIX, `u-${tag}`), bytes);
       metas.push({ id: `u-${tag}`, level: 0, minSeq: 1, maxSeq: 30, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! });
     }
-    await new ObjectManifestStore(store, PREFIX).swap(null, { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, flushedSeq: 30, l0: metas, levels: null, tombstoneWatermark: 0, schemaVersion: 1 });
+    await new ObjectManifestStore(store, PREFIX).swap(null, { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, compactorEpoch: 0, flushedSeq: 30, l0: metas, levels: null, tombstoneWatermark: 0, schemaVersion: 1 });
     const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema: streamSchema, codec: wasmCodec, force: true }))!;
     expect(step.outputs).toHaveLength(1);
     const obj = await store.get(segmentObjectKey(PREFIX, step.outputs[0]!.id));
@@ -1106,7 +1106,7 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
       expect(recordSeqCheckpoint({ tombstoneWatermark: 3 }, 9, 1_000, off)).toEqual({ tombstoneWatermark: 3, seqCheckpoints: [] });
     }
     // A checkpoint list survives a manifest round trip, and an explicit floor still wins in a compaction.
-    const root: ManifestV2 = { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, flushedSeq: 9, l0: [], levels: null, tombstoneWatermark: 3, schemaVersion: 1, seqCheckpoints: [{ seq: 9, atMs: 1_000 }] };
+    const root: ManifestV2 = { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, compactorEpoch: 0, flushedSeq: 9, l0: [], levels: null, tombstoneWatermark: 3, schemaVersion: 1, seqCheckpoints: [{ seq: 9, atMs: 1_000 }] };
     expect(parseManifestV2(serializeManifestV2(root))).toEqual(root);
     expect(serializeManifestV2({ ...root, seqCheckpoints: [] })).not.toContain("seqCheckpoints");
   });

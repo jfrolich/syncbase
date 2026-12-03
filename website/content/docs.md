@@ -813,7 +813,7 @@ process.once("SIGTERM", async () => {
 | `port`, `hostname`, `advertiseUrl`, `nodeName`, `clusterPeers`, `clusterSecret` | — | As the `syncbase serve` flags. |
 | `walMode`, `followerQuorum`, `bundleFlushIntervalMs` | `"follower"`, `1`, `100` | See [WAL modes](#wal-modes). |
 | `speculativeRelay` | `false` | Relay before durability, with `durableSeq`. |
-| `autoCompaction` | `true` | Leveled compaction after flushes; pass `LeveledCompactionOptions` to tune it. |
+| `autoCompaction` | `true` | Leveled compaction after flushes, in the owner's process; pass `LeveledCompactionOptions` to tune it. `false`: [compact elsewhere](#compaction-outside-the-owner). |
 | `tombstoneRetentionMs` | 30 days | How long delete markers stay in segments. `null`: forever. |
 | `blockCache` | `DiskSegmentBlockCache` in `<dataDir>/block-cache` | Cache of immutable segment blocks and footers. `null`: none. |
 | `gcIntervalMs`, `gcGraceMs` | 60 s, 10 min | Background garbage collection. |
@@ -867,13 +867,38 @@ The probe sends sequential requests. That concurrent conditional writes have exa
 
 Every replica runs `runGc` every `gcIntervalMs` (default 60 s; `0` turns it off, `server.runGc()` runs it now). It deletes only objects older than `gcGraceMs` (default 10 minutes), longer than any flush, compaction or takeover may take between uploading an object and naming it in the manifest:
 
-- unreferenced `segments/` and `manifests/` objects of the workspaces the replica owns. A fenced replica deletes nothing;
+- unreferenced `segments/`, `index/` and `manifests/` objects of the workspaces the replica owns. A fenced replica deletes nothing, and the outputs of a compactor running elsewhere are left to that compactor;
 - `walMode: "epoch"`: WAL files of epochs below the manifest epoch, and the lease records of crashed nodes;
 - `walMode: "follower"`: the bundle log and lease of a dead node, once its log is sealed and every workspace in it has consolidated past its frames.
 
 Seals are never deleted, so a replica that wakes up after any pause is still fenced. `packs/` is never touched.
 
 Deleted rows leave a tombstone in segments. Compaction drops a tombstone once it is older than `tombstoneRetentionMs` (default 30 days) and the merge writes into the bottom level for its key range, so a delete can never be undone by an older segment. Delta packs keep every delete event, so catch-up is unaffected.
+
+### Compaction outside the owner
+
+Compaction (rows and the search index) is fenced by its own `manifest.compactorEpoch`, not by the owner's `epoch`, so it does not have to run where commits run. Turn the embedded compactor off (`autoCompaction: false` on `createClusterSyncbaseServer`, or leave it unset on a `WorkspaceSequencer`) and run a `WorkspaceCompactor` per workspace in another process, worker or Durable Object:
+
+```ts
+import { WorkspaceCompactor, workspaceStoragePrefix } from "@syncbase/runtime";
+
+const compactor = new WorkspaceCompactor({
+  store,                                        // the same object store
+  prefix: workspaceStoragePrefix(workspaceId),
+  schema,                                       // and the schema, version and migrations the owners run
+  compaction: { maxSegmentBytes: 8 * 1024 * 1024 },
+  onFenced: () => stopThisWorker(),
+});
+
+await compactor.compact();        // every row and index step that is due; call it on a timer or an alarm
+await compactor.sweepOrphans();   // unreferenced objects, including what its own crashed steps left
+```
+
+- The first call claims the workspace by raising `compactorEpoch`. A compactor that claimed earlier is fenced: its step in flight deletes its outputs, and every later call throws `CompactorFencedError`. Start a new `WorkspaceCompactor` to claim again.
+- Owners are not involved. Consolidations and owner takeovers that land during a step are kept: the step's swap is rebased onto them.
+- A compactor that crashes leaves objects no manifest names. The next one starts from the manifest; the sweep removes the rest.
+- Run one compactor per workspace. If the embedded one is also on, whichever claimed last compacts and the other stops; a sequencer that was fenced compacts again once it is recreated, or when `sequencer.compactLeveled()` is called, which claims for the sequencer.
+- A compactor whose `schemaVersion` is behind the workspace's refuses to run. Deploy compactors together with the owners.
 
 ## Wire protocol
 
@@ -930,7 +955,7 @@ Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `St
 
 - **Segments (`SBSEG001`)** — immutable, block-based files: data blocks sorted by `(model, id)` with per-field `(seq, value)` entries, tombstones, sync groups and CRDT state; posting-list index blocks; a directory, footer and 32-byte trailer with CRC32. A lookup needs a few HTTP range reads (on R2) or file reads (on OPFS) and under 1 MB of memory.
 - **One format everywhere** — the same segments live in R2 and in the browser's OPFS. A cold client bootstraps by range-reading cacheable, immutable files from the edge.
-- **Manifest v2** — `manifest.json` is a small live root (`epoch`, `flushedSeq`, the recent `l0` segments, a `levels` pointer, `tombstoneWatermark`, `schemaVersion`) swapped with `If-Match` CAS. All compacted L1+ segments are listed in an immutable `manifests/<id>.json`, rewritten only by compaction. Normal commits never touch the manifest.
+- **Manifest v2** — `manifest.json` is a small live root (`epoch`, `compactorEpoch`, `flushedSeq`, the recent `l0` segments, a `levels` pointer, `tombstoneWatermark`, `schemaVersion`) swapped with `If-Match` CAS. All compacted L1+ segments are listed in an immutable `manifests/<id>.json`, rewritten only by compaction. Normal commits never touch the manifest.
 - **Consolidation** — when the hot WAL reaches ~256 KB (or an event cap) the owner writes one L0 segment and one delta pack, CAS-swaps the manifest, then trims the WAL.
 - **Leveled compaction** — automatic. Segments are capped at ~16 MB (`maxSegmentBytes`). Once `l0` holds 8 segments they are merged with only the L1 segments whose key range overlaps; deeper levels compact the same way. A step is a block-streaming k-way merge: each input is range-read in 256 KB read-ahead windows (`readAheadBytes`) and never loaded whole, so memory is bounded by `k` windows plus one output segment. The merge resolves per-field LWW, folds CRDT updates into checkpoints, rebuilds postings and prunes tombstones past the retention window at the bottom level only.
 - **Per-segment migrations** — after a schema change, outdated segments are rewritten one at a time, block by block, in the level they are already in, with one manifest swap. Until then rows are migrated on read.
@@ -950,7 +975,7 @@ Verified with proptest state machines against brute-force oracles, crash-consist
 | Sequencer throughput | ~1,000 requests/s per DO; fan-out batches many writes into one request. Shard large workspaces with `PartitionedWorkspaceSequencer`. |
 | Segment size | Capped at ~16 MB (`maxSegmentBytes`); a single row larger than the cap gets its own segment. |
 | Tombstone retention | 30 days (`tombstoneRetentionMs`), then dropped at the bottom level. Delta packs keep every event. |
-| Memory per Worker isolate | 128 MB (lower `maxSegmentBytes` if compaction runs inside one) |
+| Memory per Worker isolate | 128 MB (lower `maxSegmentBytes` if compaction runs inside one, or run a `WorkspaceCompactor` in an isolate of its own) |
 
 ## Not yet
 

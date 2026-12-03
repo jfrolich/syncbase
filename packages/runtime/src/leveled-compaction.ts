@@ -11,8 +11,13 @@
  *
  * A compaction uploads its output segments and a new immutable
  * `manifests/<id>.json`, CAS-swaps `manifest.json`, and only then deletes what
- * it replaced. It never blocks consolidation: when a consolidation added `l0`
- * segments in the meantime, the swap is rebased onto the newer manifest.
+ * it replaced. It never blocks consolidation: when a consolidation (also one
+ * of a new owner, which raises `manifest.epoch`) added `l0` segments in the
+ * meantime, the swap is rebased onto the newer manifest.
+ *
+ * Fencing: a step runs under one `manifest.compactorEpoch` (the one its
+ * compactor claimed, see `WorkspaceCompactor`) and its swap only lands over a
+ * manifest that still names it, whatever the writer's `epoch` did meanwhile.
  *
  * Memory: a step is a streaming k-way merge. Each input stream (one per
  * overlapping upper segment, one for a chain of disjoint lower segments) holds
@@ -40,6 +45,7 @@ import {
 import type { R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
 import { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
 import {
+  CompactorFencedError,
   DEFAULT_MAX_SYNC_GROUPS_PER_SEGMENT,
   type LevelsManifestCache,
   LevelsManifestMissingError,
@@ -48,6 +54,8 @@ import {
   DEFAULT_TOMBSTONE_RETENTION_MS,
   capSyncGroups,
   cmpRowKeys,
+  compactorEpochOfKey,
+  compactorObjectId,
   levelsManifestKeys,
   manifestObjectKey,
   parseManifestV2,
@@ -58,13 +66,18 @@ import {
   segmentObjectKey,
   sortLevelSegments,
   toManifestV2,
-  uniqueObjectId,
   writeLevelsManifest,
 } from "./manifest-v2.ts";
 import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
 import { approxBytes } from "./pack.ts";
 import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds, segmentFooterLoc } from "./row-source.ts";
-import { IndexLevelsMissingError, indexFilesOf, indexObjectKey, resolveIndexLevels } from "./search-index.ts";
+import {
+  type IndexLevelsCache,
+  IndexLevelsMissingError,
+  indexFilesOf,
+  indexObjectKey,
+  resolveIndexLevels,
+} from "./search-index.ts";
 import {
   SegmentObjectMissingError,
   cmpRowKeysBytewise,
@@ -129,6 +142,14 @@ export interface CompactLeveledParams {
   /** Collapse CRDT update lists into checkpoints while merging. */
   crdtCompactors?: Record<string, CrdtMergeFn>;
   levelsCache?: LevelsManifestCache;
+  /**
+   * The compactor epoch this step runs under (`WorkspaceCompactor` passes the
+   * one it claimed). The step throws `CompactorFencedError` when
+   * `manifest.compactorEpoch` is anything else, before it starts or at its
+   * swap (after deleting what it uploaded). Unset: the step runs under the
+   * epoch it finds and is aborted when a compactor claims meanwhile.
+   */
+  compactorEpoch?: number;
   /** How often a swap that lost to a consolidation is rebased before giving up (default 8). */
   maxSwapAttempts?: number;
   /** Runs before every swap attempt (tests use it to interleave a consolidation). */
@@ -136,7 +157,11 @@ export interface CompactLeveledParams {
 }
 
 export interface LeveledCompactionResult {
-  /** `"aborted"`: another compaction or a new owner changed the manifest; the outputs were deleted again. */
+  /**
+   * `"aborted"`: the manifest changed in a way the step cannot be rebased onto
+   * (another compaction replaced the levels or its inputs, or a compactor
+   * claimed under a step without `compactorEpoch`); the outputs were deleted again.
+   */
   status: "compacted" | "aborted";
   /**
    * The step rewrote outdated segments to the target schema version instead of
@@ -443,6 +468,19 @@ function pickJob(
   return null;
 }
 
+/**
+ * A compactor behind the workspace (an old deploy next to newer owners) would
+ * stamp rows of a version it does not know with its own, and rebuild the
+ * index for a schema the owners left behind.
+ */
+export function assertCompactorSchemaVersion(manifest: ManifestV2, targetVersion: number): void {
+  if (manifest.schemaVersion > targetVersion) {
+    throw new Error(
+      `Workspace is at schema version ${manifest.schemaVersion}, ahead of this compactor's ${targetVersion}: compact with the owners' schema version and migrations`,
+    );
+  }
+}
+
 /** Run one compaction step if one is due. Returns `null` when there is nothing to do. */
 export async function compactLeveledOnce(
   params: CompactLeveledParams,
@@ -460,10 +498,15 @@ export async function compactLeveledOnce(
   const loaded = await manifestStore.load();
   if (!loaded) return null;
   const base = loaded.manifest;
+  if (params.compactorEpoch !== undefined && base.compactorEpoch !== params.compactorEpoch) {
+    throw new CompactorFencedError(params.compactorEpoch, base.compactorEpoch);
+  }
+  const compactorEpoch = base.compactorEpoch;
   const resolved = await resolveAllSegments(store, prefix, base, cacheOpt);
 
   const registry = toMigrationRegistry(params.migrations);
   const targetVersion = Math.max(1, params.schemaVersion ?? base.schemaVersion ?? 1);
+  assertCompactorSchemaVersion(base, targetVersion);
   const needsMigration = (seg: SegmentMeta) =>
     (seg.schemaVersion ?? 1) < targetVersion && registry.canMigrate(seg.schemaVersion ?? 1, targetVersion);
 
@@ -511,7 +554,8 @@ export async function compactLeveledOnce(
 
   const uploadedKeys: string[] = [];
   let prunedTombstones = 0;
-  const runId = uniqueObjectId();
+  // Every object of the step carries the claimed epoch in its id (`sweepOrphans`).
+  const runId = compactorObjectId(params.compactorEpoch);
   let outputNum = 0;
 
   /** What a merged row becomes on its way out; `null` drops it. */
@@ -788,7 +832,7 @@ export async function compactLeveledOnce(
       const flat = Array.from(nextByLevel.keys())
         .sort((a, b) => a - b)
         .flatMap((level) => nextByLevel.get(level)!);
-      const key = await writeLevelsManifest(store, prefix, flat);
+      const key = await writeLevelsManifest(store, prefix, flat, undefined, params.compactorEpoch);
       newManifestKeys.push(key);
       nextLevels = key;
     } else {
@@ -800,7 +844,7 @@ export async function compactLeveledOnce(
           map[level] = reuse;
           continue;
         }
-        const key = await writeLevelsManifest(store, prefix, nextByLevel.get(level)!, level);
+        const key = await writeLevelsManifest(store, prefix, nextByLevel.get(level)!, level, params.compactorEpoch);
         newManifestKeys.push(key);
         map[level] = key;
       }
@@ -817,12 +861,14 @@ export async function compactLeveledOnce(
     segments.every((s) => (s.schemaVersion ?? 1) >= targetVersion),
   );
 
-  // Swap, rebasing onto a manifest that only gained `l0` segments in the meantime.
+  // Swap, rebasing onto a manifest that only gained `l0` segments in the
+  // meantime (from the owner, or from a new owner that took over).
   const maxAttempts = Math.max(1, params.maxSwapAttempts ?? 8);
   let current = base;
   let etag = loaded.etag;
   let swapped: { manifest: ManifestV2; etag: string } | null = null;
   let attempts = 0;
+  let fenced = false;
   while (attempts < maxAttempts) {
     attempts++;
     await params.beforeSwap?.(attempts);
@@ -852,9 +898,20 @@ export async function compactLeveledOnce(
     if (!latest) break;
     current = latest.manifest;
     etag = latest.etag;
+    // "conflict" also answers a swap that was applied and then retried by the
+    // store: the manifest naming this step's levels objects is that swap.
+    const namedLevels = new Set(levelsManifestKeys(current.levels));
+    if (newManifestKeys.length > 0 && newManifestKeys.every((key) => namedLevels.has(key))) {
+      swapped = { manifest: toManifestV2(current), etag };
+      break;
+    }
+    if (current.compactorEpoch !== compactorEpoch) {
+      // Another compactor claimed the workspace: this step must not land.
+      fenced = true;
+      break;
+    }
     const l0Ids = new Set(current.l0.map((s) => s.id));
     const rebasable =
-      current.epoch === base.epoch &&
       levelsFingerprint(current) === baseFingerprint &&
       Array.from(l0Replace.keys()).every((id) => l0Ids.has(id));
     if (!rebasable) break;
@@ -862,7 +919,10 @@ export async function compactLeveledOnce(
 
   const sourceLevel = job ? job.sourceLevel : 0;
   if (!swapped) {
-    await store.delete([...uploadedKeys, ...newManifestKeys]).catch(() => {});
+    await discardStepOutputs(store, prefix, current, [...uploadedKeys, ...newManifestKeys], cacheOpt);
+    if (fenced && params.compactorEpoch !== undefined) {
+      throw new CompactorFencedError(params.compactorEpoch, current.compactorEpoch);
+    }
     return {
       status: "aborted",
       migration: !job,
@@ -927,6 +987,47 @@ export async function compactLeveled(
 // Orphan sweeper
 // -----------------------------------------------------------------------------
 
+/** Every `segments/`, `index/` and `manifests/` object key `manifest` names. */
+export async function manifestObjectKeys(
+  store: ObjectStoreLike,
+  prefix: string,
+  manifest: ManifestV2,
+  options: { cache?: LevelsManifestCache; indexLevelsCache?: IndexLevelsCache } = {},
+): Promise<Set<string>> {
+  const segments = await resolveAllSegments(store, prefix, manifest, options.cache ? { cache: options.cache } : {});
+  const indexLevels = await resolveIndexLevels(store, manifest.index, options.indexLevelsCache);
+  return new Set([
+    ...segments.all.map((s) => segmentObjectKey(prefix, s.id)),
+    ...levelsManifestKeys(manifest.levels),
+    ...indexFilesOf(manifest.index, indexLevels).map((f) => indexObjectKey(prefix, f.id)),
+    ...(manifest.index.levels ? [manifest.index.levels] : []),
+  ]);
+}
+
+/**
+ * Delete what a compaction step uploaded (`keys`) once its swap did not land
+ * on `latest`, the manifest it lost to. Keys `latest` names are kept: a swap
+ * the store reported as lost may have been applied (and built upon) after
+ * all. When `latest` cannot be resolved nothing is deleted and the orphan
+ * sweeper takes over.
+ */
+export async function discardStepOutputs(
+  store: ObjectStoreLike,
+  prefix: string,
+  latest: ManifestV2,
+  keys: string[],
+  options: { cache?: LevelsManifestCache; indexLevelsCache?: IndexLevelsCache } = {},
+): Promise<void> {
+  if (keys.length === 0) return;
+  try {
+    const named = await manifestObjectKeys(store, prefix, latest, options);
+    const unnamed = keys.filter((key) => !named.has(key));
+    if (unnamed.length > 0) await store.delete(unnamed);
+  } catch {
+    // Left for `sweepOrphans`.
+  }
+}
+
 async function listAll(
   store: ObjectStoreLike,
   prefix: string,
@@ -957,11 +1058,25 @@ async function listAll(
  * With `ownerEpoch` (the epoch of the owner running the sweep) nothing is
  * deleted once the manifest names a later epoch: a fenced owner must not
  * judge what the owner that replaced it is still about to reference.
+ *
+ * A compactor that claimed an epoch writes it into the ids of its outputs
+ * (`compactorObjectId`), and a step of the manifest's compactor epoch may
+ * take longer than any grace period. So its unreferenced outputs are only
+ * deleted for a caller that passes that epoch as `compactorEpoch`: the
+ * compactor itself, which knows no step of its own is in flight
+ * (`WorkspaceCompactor.sweepOrphans`). Outputs of an earlier compactor epoch
+ * can never be referenced again and go after the grace period, whoever sweeps.
  */
 export async function sweepOrphans(
   store: ObjectStoreLike,
   prefix: string,
-  options: { graceMs?: number; nowMs?: number; levelsCache?: LevelsManifestCache; ownerEpoch?: number } = {},
+  options: {
+    graceMs?: number;
+    nowMs?: number;
+    levelsCache?: LevelsManifestCache;
+    ownerEpoch?: number;
+    compactorEpoch?: number;
+  } = {},
 ): Promise<{ deleted: string[]; kept: number }> {
   const graceMs = options.graceMs ?? 10 * 60 * 1000;
   const now = options.nowMs ?? Date.now();
@@ -974,6 +1089,7 @@ export async function sweepOrphans(
   if (listed.length === 0) return { deleted: [], kept: 0 };
 
   let referenced: Set<string> | null = null;
+  let manifestCompactorEpoch = 0;
   for (let attempt = 0; attempt < 2 && !referenced; attempt++) {
     const obj = await store.get(manifestObjectKey(prefix));
     // Without a manifest nothing is known to be unreferenced.
@@ -982,20 +1098,14 @@ export async function sweepOrphans(
     if (options.ownerEpoch !== undefined && manifest.epoch > options.ownerEpoch) {
       return { deleted: [], kept: listed.length };
     }
+    manifestCompactorEpoch = manifest.compactorEpoch;
     try {
-      const segments = await resolveAllSegments(
+      referenced = await manifestObjectKeys(
         store,
         prefix,
         manifest,
         options.levelsCache ? { cache: options.levelsCache } : {},
       );
-      const indexLevels = await resolveIndexLevels(store, manifest.index);
-      referenced = new Set([
-        ...segments.all.map((s) => segmentObjectKey(prefix, s.id)),
-        ...levelsManifestKeys(manifest.levels),
-        ...indexFilesOf(manifest.index, indexLevels).map((f) => indexObjectKey(prefix, f.id)),
-        ...(manifest.index.levels ? [manifest.index.levels] : []),
-      ]);
     } catch (err) {
       if (!(err instanceof LevelsManifestMissingError) && !(err instanceof IndexLevelsMissingError)) throw err;
     }
@@ -1006,6 +1116,15 @@ export async function sweepOrphans(
   for (const obj of listed) {
     if (obj.size === 0 || referenced.has(obj.key)) continue;
     if (graceMs > 0 && (obj.lastModifiedMs === undefined || now - obj.lastModifiedMs < graceMs)) continue;
+    // Possibly an output of a step the manifest's compactor has in flight.
+    const writtenUnder = compactorEpochOfKey(obj.key);
+    if (
+      writtenUnder !== null &&
+      writtenUnder >= manifestCompactorEpoch &&
+      options.compactorEpoch !== manifestCompactorEpoch
+    ) {
+      continue;
+    }
     orphans.push(obj.key);
   }
   if (orphans.length > 0) await store.delete(orphans);

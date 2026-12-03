@@ -1,0 +1,724 @@
+/**
+ * `WorkspaceCompactor`: compaction fenced by `manifest.compactorEpoch`,
+ * outside the `WorkspaceSequencer`.
+ *
+ * - Two compactors: the one that claimed last runs, the other is fenced
+ *   before a step and at its swap.
+ * - A compactor against the writer: consolidations and owner takeovers land
+ *   in the middle of its row and index steps (randomized, checked against a
+ *   reference workspace and Rust's index invariants); every step still lands.
+ * - Crashes: before the swap, after it, and a swap whose answer was lost.
+ * - The sequencer's own compactor, schema versions, and the orphan sweeper.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { type RowKey, type RowState, isRowDeleted } from "@syncbase/client";
+import {
+  CompactorFencedError,
+  EdgeSegmentReader,
+  FaultInjectingObjectStore,
+  MemoryObjectStore,
+  ObjectEpochWalStore,
+  ObjectManifestStore,
+  ObjectStoreError,
+  type ObjectStoreLike,
+  type SyncbaseMetricEvent,
+  WorkspaceCompactor,
+  type WorkspaceCompactorOptions,
+  WorkspaceSequencer,
+  compactWorkspaceR2,
+  compactorEpochOfKey,
+  manifestObjectKey,
+  manifestObjectKeys,
+  parseManifestV2,
+  sweepOrphans,
+  workspaceStoragePrefix,
+} from "../src/index.ts";
+import { bunSqlite, entry, sortRows, uniqueTag } from "./phase3-helpers.ts";
+import { checkRoot, issueSchema, loadIndexWasm, randomOp, rng, upperTitles } from "./search-index-helpers.ts";
+
+const GROUPS = ["team:a", "team:b"];
+const schema = issueSchema();
+const { wasm, codec } = await loadIndexWasm();
+
+let workspaceNum = 0;
+
+/** A fresh workspace on a fresh store. */
+function workspace() {
+  const ws = `ws-compactor-${++workspaceNum}`;
+  const prefix = workspaceStoragePrefix(ws);
+  const store = new MemoryObjectStore();
+  return { ws, prefix, store, manifestKey: manifestObjectKey(prefix) };
+}
+
+type Workspace = ReturnType<typeof workspace>;
+
+const put = (id: string, title: string, group = "team:a") =>
+  ({
+    op: "put" as const,
+    model: "Issue",
+    id,
+    fields: { title, body: "body", votes: 1, teamId: group.slice(5) },
+    syncGroups: [group],
+  });
+
+/** A single-node writer (DO SQLite WAL) that never compacts on its own unless `options` say so. */
+function sqlWriter(w: Workspace, options: Partial<ConstructorParameters<typeof WorkspaceSequencer>[0]> = {}) {
+  return new WorkspaceSequencer({
+    workspaceId: w.ws,
+    schema,
+    sql: bunSqlite(),
+    objectStore: w.store,
+    segmentCodec: codec,
+    flushThresholdEvents: 1_000_000,
+    flushThresholdBytes: 0,
+    ...options,
+  });
+}
+
+/** A multi-node owner of `epoch` (epoch WAL in the object store). Opening one with a higher epoch is a takeover. */
+function owner(w: Workspace, epoch: number, options: Partial<ConstructorParameters<typeof WorkspaceSequencer>[0]> = {}) {
+  return new WorkspaceSequencer({
+    workspaceId: w.ws,
+    schema,
+    objectStore: w.store,
+    segmentCodec: codec,
+    walStore: new ObjectEpochWalStore(w.store, w.prefix, { retryBaseDelayMs: 1 }),
+    ownerEpoch: epoch,
+    flushThresholdEvents: 1_000_000,
+    flushThresholdBytes: 0,
+    autoCompaction: false,
+    ...options,
+  });
+}
+
+function compactorOn(w: Workspace, store: ObjectStoreLike = w.store, options: Partial<WorkspaceCompactorOptions> = {}) {
+  return new WorkspaceCompactor({ store, prefix: w.prefix, schema, codec, ...options });
+}
+
+/** `count` consolidations of one new row each, plus an update of the first row from the second on. */
+async function flushRounds(seq: WorkspaceSequencer, tag: string, count: number): Promise<void> {
+  for (let i = 0; i < count; i++) {
+    await seq.commitBatch(
+      entry(uniqueTag(tag), [put(`${tag}-${i}`, `rust range ${i}`), ...(i > 0 ? [put(`${tag}-0`, `merge index ${i}`)] : [])], GROUPS),
+    );
+    await seq.flushL0ToR2();
+  }
+}
+
+async function manifestOf(w: Workspace) {
+  return (await new ObjectManifestStore(w.store, w.prefix).load())!.manifest;
+}
+
+/** Live rows a client of every group bootstraps, as `[id, title]`. */
+async function liveTitles(store: MemoryObjectStore, ws: string): Promise<Array<[string, unknown]>> {
+  const boot = await new EdgeSegmentReader(store, codec).readBootstrap(ws, GROUPS);
+  return sortRows(boot.rows as Array<{ key: RowKey; row: RowState }>)
+    .filter((r) => !isRowDeleted(r.row))
+    .map((r) => [r.key.id, r.row.fields.title?.kind === "scalar" ? r.row.fields.title.value : null]);
+}
+
+/** `segments/`, `index/` and `manifests/` objects the manifest does not name. */
+async function unreferenced(w: Workspace): Promise<string[]> {
+  const named = await manifestObjectKeys(w.store, w.prefix, await manifestOf(w));
+  return w.store
+    .keys()
+    .filter((k) => [`${w.prefix}/segments/`, `${w.prefix}/index/`, `${w.prefix}/manifests/`].some((p) => k.startsWith(p)))
+    .filter((k) => !named.has(k) && !k.endsWith(".sbwal"))
+    .sort();
+}
+
+/** A view of the store on which `beforeSwap` (when set) runs ahead of every `manifest.json` PUT. */
+function hookedStore(w: Workspace) {
+  const hook: { beforeSwap: (() => Promise<void>) | null } = { beforeSwap: null };
+  const store = new FaultInjectingObjectStore(w.store, {
+    delayMs: (op, key) => (hook.beforeSwap && op === "put" && key === w.manifestKey ? 1 : 0),
+    sleep: async () => {
+      await hook.beforeSwap?.();
+    },
+  });
+  return { store, hook };
+}
+
+/** Hold the next `manifest.json` PUT on a hooked store until `release()`. */
+function pauseAtSwap(hooked: ReturnType<typeof hookedStore>) {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let arrive!: () => void;
+  const reached = new Promise<void>((resolve) => {
+    arrive = resolve;
+  });
+  hooked.hook.beforeSwap = async () => {
+    hooked.hook.beforeSwap = null;
+    arrive();
+    await held;
+  };
+  return { reached, release };
+}
+
+describe("manifest.compactorEpoch", () => {
+  test("defaults to 0, and consolidations, an owner takeover and the legacy compactor carry it over", async () => {
+    const w = workspace();
+    expect(parseManifestV2({ formatVersion: 3, epoch: 4, flushedSeq: 9 }).compactorEpoch).toBe(0);
+
+    const first = owner(w, 1);
+    await flushRounds(first, "a", 2);
+    expect(await manifestOf(w)).toMatchObject({ epoch: 1, compactorEpoch: 0 });
+
+    const compactor = compactorOn(w);
+    expect(compactor.compactorEpoch).toBeNull();
+    expect(await compactor.claim()).toBe(1);
+    // Claiming again is a no-op.
+    expect(await compactor.claim()).toBe(1);
+    expect(await manifestOf(w)).toMatchObject({ epoch: 1, compactorEpoch: 1, flushedSeq: 3 });
+
+    // The owner's next swap starts from a stale etag and is rebased onto the claim.
+    await flushRounds(first, "b", 1);
+    expect(await manifestOf(w)).toMatchObject({ epoch: 1, compactorEpoch: 1, flushedSeq: 4 });
+
+    // A new owner recovers the hot WAL of the old one and raises `epoch` only.
+    await first.commitBatch(entry(uniqueTag("hot"), [put("hot", "only in the wal")], GROUPS));
+    const second = owner(w, 2);
+    await second.ensureInitialized();
+    await flushRounds(second, "c", 1);
+    expect(await manifestOf(w)).toMatchObject({ epoch: 2, compactorEpoch: 1, flushedSeq: 6 });
+
+    // The whole-workspace compactor swaps through the owner.
+    await compactWorkspaceR2({ workspaceId: w.ws, schema, r2: w.store, sequencer: second, codec });
+    const after = await manifestOf(w);
+    expect(after).toMatchObject({ epoch: 2, compactorEpoch: 1, l0: [] });
+
+    // Before the first manifest there is nothing to claim.
+    const empty = workspace();
+    const early = compactorOn(empty);
+    expect(await early.claim()).toBeNull();
+    expect(await early.compact()).toEqual({ rows: [], index: [] });
+    expect(empty.store.keys()).toEqual([]);
+  });
+});
+
+describe("two compactors racing on compactorEpoch", () => {
+  for (const kind of ["rows", "index"] as const) {
+    test(`a ${kind} step of the compactor that claimed first is fenced at its swap, then before it starts`, async () => {
+      const w = workspace();
+      const seq = sqlWriter(w);
+      await flushRounds(seq, "r", 4);
+      const before = await manifestOf(w);
+
+      const hooked = hookedStore(w);
+      const fencedErrors: CompactorFencedError[] = [];
+      const stale = compactorOn(w, hooked.store, { onFenced: (err) => fencedErrors.push(err) });
+      expect(await stale.claim()).toBe(1);
+
+      // The stale compactor has uploaded its outputs and is about to swap.
+      const paused = pauseAtSwap(hooked);
+      const run = kind === "rows" ? stale.compactLeveled({ force: true }) : stale.compactIndex({ force: true });
+      const outcome = run.then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await paused.reached;
+      const uploaded = w.store.keys().filter((k) => compactorEpochOfKey(k) === 1);
+      expect(uploaded.length).toBeGreaterThan(0);
+
+      // Another compactor claims and does nothing else: levels, `l0` and the index are as the step read them.
+      const current = compactorOn(w);
+      expect(await current.claim()).toBe(2);
+      paused.release();
+
+      const err = await outcome;
+      expect(err).toBeInstanceOf(CompactorFencedError);
+      expect(err).toMatchObject({ compactorEpoch: 1, manifestCompactorEpoch: 2 });
+      expect(stale.fenced).toBe(true);
+      expect(fencedErrors).toEqual([err as CompactorFencedError]);
+      // Nothing of the step is left, and the manifest only lost the claim race.
+      expect(w.store.keys().filter((k) => compactorEpochOfKey(k) === 1)).toEqual([]);
+      expect(await manifestOf(w)).toEqual({ ...before, compactorEpoch: 2 });
+
+      // From now on it fails without touching the store.
+      hooked.store.resetCounters();
+      for (const call of [() => stale.compact(), () => stale.compactLeveled(), () => stale.compactIndex(), () => stale.claim(), () => stale.sweepOrphans()]) {
+        await expect(call()).rejects.toBeInstanceOf(CompactorFencedError);
+      }
+      expect(hooked.store.counters).toMatchObject({ get: 0, put: 0, delete: 0, list: 0 });
+      expect(fencedErrors).toHaveLength(1);
+
+      // The compactor that claimed last compacts everything.
+      const done = await current.compact({ force: true });
+      expect(done.rows.map((r) => r.status)).toEqual(["compacted"]);
+      expect(done.index.map((r) => r.status)).toEqual(["compacted"]);
+      const after = await manifestOf(w);
+      expect(after).toMatchObject({ compactorEpoch: 2, l0: [] });
+      expect(after.index.runs).toHaveLength(1);
+      expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+      expect(await liveTitles(w.store, w.ws)).toEqual([
+        ["r-0", "merge index 3"],
+        ["r-1", "rust range 1"],
+        ["r-2", "rust range 2"],
+        ["r-3", "rust range 3"],
+      ]);
+      expect(await unreferenced(w)).toEqual([]);
+    });
+  }
+
+  test("a compactor that learns of the newer claim only when it loads the manifest uploads nothing", async () => {
+    const w = workspace();
+    await flushRounds(sqlWriter(w), "r", 4);
+    const counting = new FaultInjectingObjectStore(w.store);
+    const stale = compactorOn(w, counting);
+    await stale.claim();
+    await compactorOn(w).claim();
+    counting.resetCounters();
+    await expect(stale.compact({ force: true })).rejects.toMatchObject({ compactorEpoch: 1, manifestCompactorEpoch: 2 });
+    expect(counting.counters).toMatchObject({ get: 1, put: 0, delete: 0 });
+  });
+
+  test("claims made at the same time get distinct epochs, and only the highest one compacts", async () => {
+    const w = workspace();
+    const seq = sqlWriter(w);
+    await flushRounds(seq, "r", 4);
+    const compactors = [compactorOn(w), compactorOn(w), compactorOn(w)];
+    const epochs = await Promise.all(compactors.map((c) => c.claim()));
+    expect([...epochs].sort()).toEqual([1, 2, 3]);
+    expect((await manifestOf(w)).compactorEpoch).toBe(3);
+
+    const outcomes = await Promise.all(
+      compactors.map((c) =>
+        c.compact({ force: true }).then(
+          (res) => res.rows.length + res.index.length,
+          (err: unknown) => (err instanceof CompactorFencedError ? "fenced" : err),
+        ),
+      ),
+    );
+    expect(outcomes.map((o, i) => [epochs[i], o]).sort()).toEqual([
+      [1, "fenced"],
+      [2, "fenced"],
+      [3, 2],
+    ]);
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+    expect((await liveTitles(w.store, w.ws)).length).toBe(4);
+    expect(await unreferenced(w)).toEqual([]);
+  });
+});
+
+describe("a compactor racing the writer", () => {
+  const coverage = new Map<string, number>();
+  const count = (what: string) => coverage.set(what, (coverage.get(what) ?? 0) + 1);
+
+  for (const seed of [3, 11, 77, 2027, 9001]) {
+    test(`randomized: consolidations and owner takeovers land inside row and index steps (seed ${seed})`, async () => {
+      const r = rng(seed);
+      const w = workspace();
+      // The same commits on one owner that never compacts: what the rows must be.
+      // (Tombstones stay for the default 30 days in both, so both judge every write alike.)
+      const reference = workspace();
+      const referenceSeq = sqlWriter({ ...reference, ws: w.ws });
+
+      let ownerEpoch = 0;
+      const open = () => owner(w, ++ownerEpoch);
+      let seq = open();
+      const hooked = hookedStore(w);
+      const compactor = compactorOn(w, hooked.store, {
+        compaction: { l0FanIn: 3, maxSegmentBytes: 4 * 1024, levelSizeMultiplier: 2 },
+        indexCompaction: { fanIn: 3, maxFileBytes: 2 * 1024 },
+      });
+
+      const commit = async () => {
+        const ops = Array.from({ length: 1 + r.int(6) }, () => randomOp(r, 40, GROUPS));
+        const batch = entry(uniqueTag(`s${seed}`), ops, GROUPS);
+        await seq.commitBatch(batch);
+        await referenceSeq.commitBatch(batch);
+      };
+      /** What the writer does between (and inside) compaction steps. `consolidate`: change the manifest for sure. */
+      const writerStep = async (consolidate: boolean): Promise<string> => {
+        await commit();
+        if (r.next() < 0.25) {
+          // The owner dies with acknowledged writes in its WAL; the next one recovers and consolidates them.
+          seq = open();
+          await seq.ensureInitialized();
+          return "takeover";
+        }
+        if (consolidate || r.next() < 0.7) {
+          await seq.flushL0ToR2();
+          return "consolidation";
+        }
+        return "commit";
+      };
+
+      for (let step = 0; step < 30; step++) {
+        const at = `seed ${seed} step ${step}`;
+        for (let i = 1 + r.int(3); i > 0; i--) await writerStep(false);
+
+        // The writer moves the manifest while the compactor is between upload and swap, at most twice in a row.
+        let inARow = 0;
+        const during: string[] = [];
+        hooked.hook.beforeSwap = async () => {
+          if (inARow >= 2 || r.next() < 0.3) {
+            inARow = 0;
+            return;
+          }
+          inARow++;
+          during.push(await writerStep(true));
+        };
+        const force = r.next() < 0.3;
+        const ran = await compactor.compact({ force });
+        hooked.hook.beforeSwap = null;
+
+        for (const [name, results] of [["row", ran.rows], ["index", ran.index]] as const) {
+          for (const res of results) {
+            expect(res.status, `${at}: ${name} step after ${during.join(", ")}`).toBe("compacted");
+            if (res.swapAttempts > 1) count(`${name}-step-rebased`);
+            count(`${name}-${"kind" in res ? res.kind : res.migration ? "migration" : `l${res.sourceLevel}`}`);
+          }
+        }
+        for (const what of during) count(`${what}-during-step`);
+
+        const manifest = await manifestOf(w);
+        // One claim for the whole run, whatever the owners did.
+        expect(manifest.compactorEpoch, at).toBe(1);
+        expect(manifest.epoch, at).toBeLessThanOrEqual(ownerEpoch);
+        try {
+          await checkRoot(wasm, w.store, w.prefix, schema, 1);
+        } catch (err) {
+          throw new Error(`${at} after ${during.join(", ")}: ${(err as Error).message}`);
+        }
+      }
+
+      await seq.flushL0ToR2();
+      await referenceSeq.flushL0ToR2();
+      const last = await compactor.compact({ force: true });
+      expect([...last.rows, ...last.index].every((res) => res.status === "compacted")).toBe(true);
+      expect(compactor.fenced).toBe(false);
+      expect(compactor.compactorEpoch).toBe(1);
+      const end = await manifestOf(w);
+      expect(end).toMatchObject({ compactorEpoch: 1, epoch: ownerEpoch, l0: [] });
+      expect(end.flushedSeq).toBe(referenceSeq.manifestV2!.flushedSeq);
+      expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+      expect(await liveTitles(w.store, w.ws)).toEqual(await liveTitles(reference.store, w.ws));
+      // The owner accepts and rejects writes over the layout it never wrote exactly as the reference does.
+      await commit();
+      expect(seq.manifest.headSeq).toBe(referenceSeq.manifest.headSeq);
+      await compactor.sweepOrphans({ graceMs: 0 });
+      expect(await unreferenced(w)).toEqual([]);
+    });
+  }
+
+  test("the randomized runs rebased row and index steps over consolidations and takeovers", () => {
+    for (const what of [
+      "row-step-rebased",
+      "index-step-rebased",
+      "consolidation-during-step",
+      "takeover-during-step",
+      "row-l0",
+      "row-l1",
+      "index-merge",
+      "index-force",
+    ]) {
+      expect(coverage.get(what) ?? 0, what).toBeGreaterThan(0);
+    }
+  });
+
+  test("a reindex is rebased over the takeover and consolidation of an owner on the new schema", async () => {
+    const w = workspace();
+    const first = owner(w, 1);
+    await flushRounds(first, "r", 3);
+
+    // The deploy that adds a full-text field: a compactor and, a moment later, an owner on the new schema.
+    const next = issueSchema(true);
+    const hooked = hookedStore(w);
+    const compactor = compactorOn(w, hooked.store, { schema: next });
+    await compactor.claim();
+    const paused = pauseAtSwap(hooked);
+    const run = compactor.compactIndex();
+    await paused.reached;
+
+    const second = owner(w, 2, { schema: next });
+    await second.ensureInitialized();
+    await second.commitBatch(entry(uniqueTag("n"), [put("n-0", "query level"), put("r-1", "fence token")], GROUPS));
+    await second.flushL0ToR2();
+    paused.release();
+
+    const results = await run;
+    // (A reclaim of the rebuilt run follows: the consolidation superseded one of its four documents.)
+    expect(results.map((res) => [res.kind, res.status, res.swapAttempts])).toEqual([
+      ["reindex", "compacted", 2],
+      ["reclaim", "compacted", 1],
+    ]);
+    expect(await manifestOf(w)).toMatchObject({ epoch: 2, compactorEpoch: 1, flushedSeq: 7 });
+    const checked = await checkRoot(wasm, w.store, w.prefix, next, 1);
+    expect(checked.report.exact).toBe(true);
+    expect(checked.manifest.index.stats.Issue?.body?.docs).toBe(4);
+  });
+});
+
+describe("compactor crash recovery", () => {
+  test("a compactor that dies before its swap leaves debris only the next compactor epoch makes sweepable", async () => {
+    const w = workspace();
+    const seq = sqlWriter(w);
+    await flushRounds(seq, "r", 4);
+    const before = await manifestOf(w);
+
+    const faulty = new FaultInjectingObjectStore(w.store);
+    const crashed = compactorOn(w, faulty);
+    await crashed.claim();
+    // The process dies when it sends the swap: the request never reaches the store.
+    faulty.inject({ op: "put", kind: "timeout", key: w.manifestKey });
+    await expect(crashed.compactLeveled({ force: true })).rejects.toBeInstanceOf(ObjectStoreError);
+    expect(crashed.fenced).toBe(false);
+    expect(await manifestOf(w)).toEqual({ ...before, compactorEpoch: 1 });
+    const debris = await unreferenced(w);
+    expect(debris.length).toBeGreaterThan(0);
+    expect(debris.every((k) => compactorEpochOfKey(k) === 1)).toBe(true);
+
+    // To anyone else the step may still be in flight, however old its objects are.
+    expect((await sweepOrphans(w.store, w.prefix, { graceMs: 0 })).deleted).toEqual([]);
+    expect((await seq.sweepOrphans({ graceMs: 0 })).deleted).toEqual([]);
+
+    // The writer goes on, and a new compactor starts from the manifest.
+    await flushRounds(seq, "s", 1);
+    const next = compactorOn(w);
+    const ran = await next.compact({ force: true });
+    expect(next.compactorEpoch).toBe(2);
+    expect(ran.rows.map((res) => res.status)).toEqual(["compacted"]);
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+    expect((await liveTitles(w.store, w.ws)).map(([id]) => id)).toEqual(["r-0", "r-1", "r-2", "r-3", "s-0"]);
+
+    // Epoch 1 is fenced for good: its debris goes with anyone's sweep, after the grace period.
+    expect(await unreferenced(w)).toEqual(debris);
+    expect((await seq.sweepOrphans()).deleted).toEqual([]);
+    expect((await seq.sweepOrphans({ graceMs: 0 })).deleted.sort()).toEqual(debris);
+    expect(await unreferenced(w)).toEqual([]);
+  });
+
+  test("a compactor that keeps running sweeps what its own failed step left", async () => {
+    const w = workspace();
+    await flushRounds(sqlWriter(w), "r", 4);
+    const faulty = new FaultInjectingObjectStore(w.store);
+    const compactor = compactorOn(w, faulty);
+    await compactor.claim();
+    faulty.inject({ op: "put", kind: "timeout", key: w.manifestKey });
+    await expect(compactor.compactIndex({ force: true })).rejects.toBeInstanceOf(ObjectStoreError);
+    const debris = await unreferenced(w);
+    expect(debris.length).toBeGreaterThan(0);
+    expect((await compactor.sweepOrphans()).deleted).toEqual([]);
+    expect((await compactor.sweepOrphans({ graceMs: 0 })).deleted.sort()).toEqual(debris);
+    // And it compacts on, under the epoch it holds.
+    const ran = await compactor.compact({ force: true });
+    expect([...ran.rows, ...ran.index].map((res) => res.status)).toEqual(["compacted", "compacted"]);
+    expect((await manifestOf(w)).compactorEpoch).toBe(1);
+    expect(await unreferenced(w)).toEqual([]);
+  });
+
+  test("a compactor that dies right after its swap leaves its inputs to the sweeper, and nothing is lost", async () => {
+    const w = workspace();
+    const seq = sqlWriter(w);
+    await flushRounds(seq, "r", 4);
+    const inputs = (await manifestOf(w)).l0.map((s) => `${w.prefix}/segments/${s.id}.sbseg`).sort();
+
+    const faulty = new FaultInjectingObjectStore(w.store);
+    const crashed = compactorOn(w, faulty);
+    await crashed.claim();
+    // The swap is applied; the process dies before it reads the answer.
+    faulty.inject({ op: "put", kind: "dropped-after-write", key: w.manifestKey });
+    await expect(crashed.compactLeveled({ force: true })).rejects.toBeInstanceOf(ObjectStoreError);
+
+    const swapped = await manifestOf(w);
+    expect(swapped.l0).toEqual([]);
+    expect(swapped.levels).not.toBeNull();
+    expect(await unreferenced(w)).toEqual(inputs);
+    expect((await liveTitles(w.store, w.ws)).length).toBe(4);
+
+    // The writer adopts the layout, and the next compactor goes on from it.
+    await flushRounds(seq, "s", 1);
+    const next = compactorOn(w);
+    const ran = await next.compact({ force: true });
+    expect([...ran.rows, ...ran.index].map((res) => res.status)).toEqual(["compacted", "compacted"]);
+    expect((await next.sweepOrphans({ graceMs: 0 })).deleted.sort()).toEqual(inputs);
+    expect(await unreferenced(w)).toEqual([]);
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+    expect((await liveTitles(w.store, w.ws)).length).toBe(5);
+  });
+
+  for (const kind of ["rows", "index"] as const) {
+    test(`a ${kind} swap the store applied and then answered with a conflict keeps its outputs`, async () => {
+      const w = workspace();
+      const seq = sqlWriter(w);
+      await flushRounds(seq, "r", 4);
+      // A store client that retries a PUT whose first answer was lost: the retry fails its `If-Match`.
+      let lose = false;
+      const retrying = new FaultInjectingObjectStore(w.store);
+      const innerPut = retrying.put.bind(retrying);
+      retrying.put = async (key, value, options) => {
+        const res = await innerPut(key, value, options);
+        if (lose && key === w.manifestKey && res !== "conflict") {
+          lose = false;
+          return "conflict";
+        }
+        return res;
+      };
+      const compactor = compactorOn(w, retrying);
+      await compactor.claim();
+      lose = true;
+      const results =
+        kind === "rows" ? await compactor.compactLeveled({ force: true }) : await compactor.compactIndex({ force: true });
+      expect(lose).toBe(false);
+      expect(results.map((res) => res.status)).toEqual(["compacted"]);
+      expect(results[0]!.outputs.length).toBeGreaterThan(0);
+      // Everything the manifest names is there, and the inputs are gone.
+      expect(await unreferenced(w)).toEqual([]);
+      expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+      expect((await liveTitles(w.store, w.ws)).length).toBe(4);
+    });
+  }
+});
+
+describe("the sequencer's own compactor", () => {
+  test("claims an epoch for its automatic compaction, and stands down when another compactor claims", async () => {
+    const w = workspace();
+    const metrics: SyncbaseMetricEvent[] = [];
+    const seq = sqlWriter(w, { autoCompaction: { l0FanIn: 3 }, indexCompaction: { fanIn: 3 }, onMetric: (ev) => metrics.push(ev) });
+    const compactionErrors = () => metrics.filter((m) => m.type === "reject" && m.reason?.startsWith("compaction_error"));
+    expect(seq.compactorEpoch).toBeNull();
+    await flushRounds(seq, "a", 2);
+    expect((await manifestOf(w)).compactorEpoch).toBe(0);
+    await flushRounds(seq, "b", 1);
+    // The third consolidation made a compaction due: the sequencer claimed for it.
+    expect(seq.compactorEpoch).toBe(1);
+    const first = await manifestOf(w);
+    expect(first).toMatchObject({ compactorEpoch: 1, l0: [] });
+    expect(compactorEpochOfKey(first.levels as string)).toBe(1);
+    expect(metrics.filter((m) => m.type === "compact")).toHaveLength(2);
+    // Its manifest is current: the next consolidation swaps at once.
+    expect(seq.manifestV2).toEqual(first);
+
+    // A compactor elsewhere takes the workspace over.
+    const external = compactorOn(w, w.store, { compaction: { l0FanIn: 3 }, indexCompaction: { fanIn: 3 } });
+    expect(await external.claim()).toBe(2);
+    await flushRounds(seq, "c", 3);
+    // The sequencer found out when its compaction was due, and consolidation went on regardless.
+    expect(compactionErrors().map((m) => m.reason)).toEqual([
+      "compaction_error: Compactor fenced: manifest compactorEpoch is 2, this compactor runs under 1",
+    ]);
+    expect(seq.compactorEpoch).toBeNull();
+    await flushRounds(seq, "d", 3);
+    expect(compactionErrors()).toHaveLength(1);
+    expect(await manifestOf(w)).toMatchObject({ compactorEpoch: 2, flushedSeq: 14 });
+    expect((await manifestOf(w)).l0).toHaveLength(6);
+
+    // The other compactor does the work, and the sequencer reads and writes over its layout.
+    const ran = await external.compact();
+    expect(ran.rows.map((res) => res.status)).toEqual(["compacted"]);
+    expect(ran.index.length).toBeGreaterThan(0);
+    await seq.commitBatch(entry(uniqueTag("e"), [{ op: "patch", model: "Issue", id: "a-1", fields: { title: "patched over the compacted row" } }], GROUPS));
+    await seq.flushL0ToR2();
+    expect(new Map(await liveTitles(w.store, w.ws)).get("a-1")).toBe("patched over the compacted row");
+    expect((await liveTitles(w.store, w.ws)).length).toBe(9);
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+
+    // Asking the sequencer to compact is a takeover in the other direction.
+    const forced = await seq.compactLeveled({ force: true });
+    expect(forced.map((res) => res.status)).toEqual(["compacted"]);
+    expect(seq.compactorEpoch).toBe(3);
+    await expect(external.compact()).rejects.toBeInstanceOf(CompactorFencedError);
+    expect((await manifestOf(w)).compactorEpoch).toBe(3);
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+  });
+});
+
+describe("a compactor and the owners' schema version", () => {
+  test("it migrates and reindexes to the owners' version, and refuses to run behind it", async () => {
+    const w = workspace();
+    await flushRounds(sqlWriter(w), "r", 3);
+    // The owners move to version 2 (titles upper-cased); what was flushed before is still at version 1.
+    const v2 = sqlWriter(w, { schemaVersion: 2, migrations: [upperTitles] });
+    await v2.commitBatch(entry(uniqueTag("n"), [put("n-0", "written at v2")], GROUPS));
+    await v2.flushL0ToR2();
+    const before = await manifestOf(w);
+    expect(before.schemaVersion).toBe(2);
+    expect(before.l0.map((s) => s.schemaVersion)).toEqual([1, 1, 1, 2]);
+
+    // A compactor of the old deploy would write version 2 rows as version 1.
+    const behind = compactorOn(w, w.store, { schemaVersion: 1 });
+    await expect(behind.compact({ force: true })).rejects.toThrow(/schema version 2, ahead of this compactor's 1/);
+    expect(behind.fenced).toBe(false);
+    expect(await manifestOf(w)).toEqual({ ...before, compactorEpoch: 1 });
+    expect(await unreferenced(w)).toEqual([]);
+
+    const compactor = compactorOn(w, w.store, { schemaVersion: 2, migrations: [upperTitles] });
+    const ran = await compactor.compact();
+    expect(ran.rows.map((res) => [res.status, res.migration, res.inputs.length])).toEqual([["compacted", true, 3]]);
+    expect(ran.index.map((res) => [res.status, res.kind])).toEqual([["compacted", "reindex"]]);
+    const after = await manifestOf(w);
+    // Rewritten in place, in `l0` (user rows and `__sb_dedup` rows in segments of their own).
+    expect(after.l0.length).toBeGreaterThanOrEqual(4);
+    expect(after.l0.every((s) => s.schemaVersion === 2)).toBe(true);
+    expect(await liveTitles(w.store, w.ws)).toEqual([
+      ["n-0", "written at v2"],
+      ["r-0", "MERGE INDEX 2"],
+      ["r-1", "RUST RANGE 1"],
+      ["r-2", "RUST RANGE 2"],
+    ]);
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 2)).report.exact).toBe(true);
+    // The owner writes on over the migrated segments.
+    await v2.commitBatch(entry(uniqueTag("n"), [{ op: "patch", model: "Issue", id: "r-1", fields: { title: "patched at v2" } }], GROUPS));
+    await v2.flushL0ToR2();
+    expect(new Map(await liveTitles(w.store, w.ws)).get("r-1")).toBe("patched at v2");
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 2)).report.exact).toBe(true);
+  });
+});
+
+describe("orphan sweeper and compactor epochs", () => {
+  test("every object a claimed compactor writes carries its epoch, and consolidation's carry none", async () => {
+    const w = workspace();
+    const seq = sqlWriter(w);
+    await flushRounds(seq, "r", 4);
+    const consolidated = w.store.keys();
+    expect(consolidated.filter((k) => compactorEpochOfKey(k) !== null)).toEqual([]);
+
+    const compactor = compactorOn(w, w.store, { compactorEpoch: 7 });
+    // A host that kept its epoch resumes under it without a swap; the manifest decides whether it still holds.
+    await expect(compactor.compact({ force: true })).rejects.toMatchObject({ compactorEpoch: 7, manifestCompactorEpoch: 0 });
+    for (let i = 0; i < 7; i++) await compactorOn(w).claim();
+    const resumed = compactorOn(w, w.store, { compactorEpoch: 7 });
+    await resumed.compact({ force: true });
+    expect((await manifestOf(w)).compactorEpoch).toBe(7);
+    const written = w.store.keys().filter((k) => !consolidated.includes(k));
+    // Row segments (user rows, and `__sb_dedup` rows apart), their levels object, an index file and its levels object.
+    expect(written.map((k) => [k.slice(w.prefix.length + 1).split("/")[0], compactorEpochOfKey(k)]).sort()).toEqual([
+      ["index", 7],
+      ["manifests", 7],
+      ["manifests", 7],
+      ["segments", 7],
+      ["segments", 7],
+    ]);
+    expect(await unreferenced(w)).toEqual([]);
+
+    expect(compactorEpochOfKey("workspaces/ws/segments/seg-l0-000004-s12-0mabc1234-0123456789ab.sbseg")).toBeNull();
+    expect(compactorEpochOfKey("workspaces/ws_c9/segments/seg-l1-crashed-0000.sbseg")).toBeNull();
+    expect(compactorEpochOfKey("workspaces/ws/manifests/0mabc1234-0123456789ab_c12-l2.json")).toBe(12);
+  });
+
+  test("the grace period still protects a fenced compactor's objects, and unstamped orphans go as before", async () => {
+    const w = workspace();
+    await flushRounds(sqlWriter(w), "r", 2);
+    const compactor = compactorOn(w);
+    await compactor.claim();
+    const stamped = `${w.prefix}/segments/seg-l1-0mabc1234-0123456789ab_c1-0000.sbseg`;
+    const older = `${w.prefix}/index/idx-t1-0mabc1234-0123456789ab_c0-0.sbidx`;
+    const plain = `${w.prefix}/segments/seg-l1-crashed-0000.sbseg`;
+    for (const key of [stamped, plain]) await w.store.put(key, "debris");
+
+    expect((await sweepOrphans(w.store, w.prefix)).deleted).toEqual([]);
+    expect((await sweepOrphans(w.store, w.prefix, { graceMs: 0 })).deleted).toEqual([plain]);
+    // A compactor that does not hold the manifest's epoch is no better placed than anyone.
+    expect((await sweepOrphans(w.store, w.prefix, { graceMs: 0, compactorEpoch: 0 })).deleted).toEqual([]);
+    expect((await sweepOrphans(w.store, w.prefix, { graceMs: 0, compactorEpoch: 2 })).deleted).toEqual([]);
+
+    await compactorOn(w).claim();
+    await w.store.put(older, "debris");
+    expect((await sweepOrphans(w.store, w.prefix)).deleted).toEqual([]);
+    expect((await sweepOrphans(w.store, w.prefix, { graceMs: 60_000, nowMs: Date.now() + 120_000 })).deleted.sort()).toEqual([older, stamped].sort());
+  });
+});
