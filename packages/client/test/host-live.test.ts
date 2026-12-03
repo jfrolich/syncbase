@@ -1800,6 +1800,16 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     }, 180_000);
   }
 
+  // Randomized sync seeds with `reopen` that found a bug, kept as they ran.
+  const reopenRegressions: Array<[number, string]> = [
+    [331756567, "groups that grew while offline were saved before their rows came, so a host restart never rebootstrapped them"],
+  ];
+  for (const [seed, found] of reopenRegressions) {
+    test(`sync loop, regression seed ${seed}: ${found}`, async () => {
+      await runSyncSeed(seed, 3, 90);
+    }, 180_000);
+  }
+
   test("sync loop, randomized seed", async () => {
     const seed = Number(process.env.SYNC_SEED) || (Date.now() ^ (Math.random() * 0x7fffffff)) >>> 0;
     console.log(`sync randomized seed ${seed}`);

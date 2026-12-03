@@ -154,6 +154,34 @@ impl OptimisticOverlay {
         self.layer = layer;
         Ok(touched)
     }
+
+    /// Row `key` with every pending write replayed over the confirmed rows
+    /// `base_lookup` names, without changing this overlay: a server answer's
+    /// row shown under this view's pending writes (RFC 0004 section 6.8).
+    /// `None` when the replayed row does not exist.
+    pub fn replay_key<F>(
+        &self,
+        key: &RowKey,
+        confirmed_head_seq: u64,
+        schema: &SchemaDescriptor,
+        commands: &CommandRegistry,
+        base_lookup: F,
+    ) -> Result<Option<RowState>>
+    where
+        F: Fn(&RowKey) -> Result<Option<RowState>>,
+    {
+        let mut layer = MemLayer::new();
+        for p in &self.pending {
+            let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
+            if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, &base_lookup)? {
+                commit_staged(&mut layer, staged, schema);
+            }
+        }
+        match layer.get(key) {
+            Some(r) => Ok(Some(r.clone())),
+            None => base_lookup(key),
+        }
+    }
 }
 
 /// Rows (with changed field names) produced by applying one pending mutation.

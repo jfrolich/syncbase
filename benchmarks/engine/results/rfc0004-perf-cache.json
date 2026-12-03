@@ -1,0 +1,184 @@
+{
+  "label": "rfc0004-perf",
+  "bun": "1.4.0",
+  "results": [
+    {
+      "rows": 5000,
+      "loadMs": 56.5,
+      "firstLoadMainThreadMs": 6.6,
+      "update50Body": {
+        "p50": 0.155,
+        "p95": 0.21,
+        "max": 0.407,
+        "decoded": 50,
+        "created": 0,
+        "hydrated": 50,
+        "messages": 1
+      },
+      "update50Title": {
+        "p50": 0.203,
+        "p95": 0.288,
+        "max": 0.448,
+        "decoded": 50,
+        "created": 0,
+        "hydrated": 50,
+        "messages": 1
+      },
+      "rowRendersPer50RowBodyUpdate": 0,
+      "update2500": {
+        "p50": 1.602,
+        "p95": 2.229,
+        "max": 2.853,
+        "decoded": 77,
+        "created": 0,
+        "hydrated": 77,
+        "messages": 2
+      },
+      "fieldEditSync": {
+        "p50": 0.019,
+        "p95": 0.028,
+        "max": 0.032
+      },
+      "fieldEditAck": {
+        "p50": 0.015,
+        "p95": 0.028,
+        "max": 0.035,
+        "decoded": 1,
+        "created": 0,
+        "hydrated": 2,
+        "messages": 2
+      },
+      "heapMB": {
+        "beforeStore": 1.6,
+        "viewsMounted": 7.8,
+        "afterRuns": 8.6
+      },
+      "cachedInstances": 2550,
+      "heldRows": 2550
+    },
+    {
+      "rows": 50000,
+      "loadMs": 449.2,
+      "firstLoadMainThreadMs": 3.72,
+      "update50Body": {
+        "p50": 0.166,
+        "p95": 0.357,
+        "max": 0.373,
+        "decoded": 50,
+        "created": 0,
+        "hydrated": 50,
+        "messages": 1
+      },
+      "update50Title": {
+        "p50": 0.187,
+        "p95": 0.222,
+        "max": 0.225,
+        "decoded": 50,
+        "created": 0,
+        "hydrated": 50,
+        "messages": 1
+      },
+      "rowRendersPer50RowBodyUpdate": 0,
+      "update2500": {
+        "p50": 1.473,
+        "p95": 2.082,
+        "max": 2.293,
+        "decoded": 59,
+        "created": 0,
+        "hydrated": 59,
+        "messages": 2
+      },
+      "fieldEditSync": {
+        "p50": 0.025,
+        "p95": 0.045,
+        "max": 0.05
+      },
+      "fieldEditAck": {
+        "p50": 0.025,
+        "p95": 0.042,
+        "max": 0.043,
+        "decoded": 1,
+        "created": 0,
+        "hydrated": 2,
+        "messages": 2
+      },
+      "heapMB": {
+        "beforeStore": 8.4,
+        "viewsMounted": 13.8,
+        "afterRuns": 9.4
+      },
+      "cachedInstances": 2550,
+      "heldRows": 2550
+    }
+  ],
+  "loads": [
+    {
+      "rows": 5000,
+      "firstScreenMs": 82.7,
+      "bootstrapCompleteMs": 83.4,
+      "mainThread": {
+        "longestTaskMs": 0.294,
+        "totalScriptMs": 2.13,
+        "messages": 43,
+        "screens": 3
+      },
+      "rowsDecodedOnMainThread": 50,
+      "rowsHeldByTab": 50,
+      "queryRoundTripDuringBootstrap": {
+        "p50": 1.883,
+        "p95": 4.235,
+        "max": 4.235,
+        "n": 15
+      },
+      "viewQueryRoundTripAfter": [
+        1.1,
+        0.7,
+        0.9
+      ],
+      "host": {
+        "bench": "stats",
+        "id": 1,
+        "worstLiveWaitMs": 0.07,
+        "p95LiveWaitMs": 0.01,
+        "liveTasks": 61,
+        "longestEngineCallMs": 4.01,
+        "longestEngineCallName": "ingestStep",
+        "bootstrapHostMs": 83
+      }
+    },
+    {
+      "rows": 50000,
+      "firstScreenMs": 1005.6,
+      "bootstrapCompleteMs": 1005.6,
+      "mainThread": {
+        "longestTaskMs": 0.305,
+        "totalScriptMs": 5.45,
+        "messages": 266,
+        "screens": 3
+      },
+      "rowsDecodedOnMainThread": 50,
+      "rowsHeldByTab": 50,
+      "queryRoundTripDuringBootstrap": {
+        "p50": 2.166,
+        "p95": 5.388,
+        "max": 66.12,
+        "n": 150
+      },
+      "viewQueryRoundTripAfter": [
+        13.5,
+        11.3,
+        13.4
+      ],
+      "host": {
+        "bench": "stats",
+        "id": 1,
+        "worstLiveWaitMs": 0.49,
+        "p95LiveWaitMs": 0,
+        "liveTasks": 466,
+        "longestEngineCallMs": 66.11,
+        "longestEngineCallName": "liveTakeUpdate",
+        "bootstrapHostMs": 1006.6
+      }
+    }
+  ]
+}

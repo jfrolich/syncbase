@@ -108,8 +108,18 @@ export interface RustWasmEngineInstance {
   /** Live queries (RFC 0004 section 6, `host-protocol.ts`). */
   liveConnect?(tab: number): void;
   liveDisconnect?(tab: number): void;
+  /** Keep no WAL and no replay log: the store is reopened from its flushed state only. */
+  setUnlogged?(unlogged: boolean): void;
+  /** The flushed state a saved store reopens with, the objects it names, and their bytes. */
+  storedManifestJson?(): string;
+  storedObjectKeys?(): string;
+  exportObject?(key: string): Uint8Array;
   liveSubscribe?(tab: number, requestJson: string): void;
   liveUnsubscribe?(tab: number, subId: number): void;
+  /** RFC 0004 section 6.8: hold a query whose slice is not loaded; the server's answer; the slice is in. */
+  liveHoldRemote?(tab: number, subId: number): boolean;
+  liveRemoteAnswer?(tab: number, subId: number, resultJson: string, rows: Uint8Array): boolean;
+  liveGoLocal?(tab: number, subId: number): void;
   liveRelease?(tab: number, view: string | null | undefined, keysJson: string): void;
   liveRead?(tab: number, reqId: number, view: string | null | undefined, keysJson: string): void;
   liveMutate?(tab: number, localSeq: bigint, clientEventId: string, opJson: string, overlay?: string | null): string | undefined;
@@ -149,7 +159,11 @@ export function queryResultFromFrame(bytes: Uint8Array): QueryResult {
 }
 
 export interface RustWasmModule {
-  WasmEngine: new (schemaJson: string) => RustWasmEngineInstance;
+  WasmEngine: {
+    new (schemaJson: string): RustWasmEngineInstance;
+    /** Open a store saved with `storedManifestJson` and `storedObjectKeys` (RFC 0004 section 10.6). */
+    openStored?(schemaJson: string, manifestJson: string, keysJson: string, blobs: Uint8Array[]): RustWasmEngineInstance;
+  };
   subscription_hash(model: string, indexName: string, keyValue: string): number;
 }
 

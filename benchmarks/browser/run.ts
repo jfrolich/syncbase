@@ -37,6 +37,8 @@ const LABEL = arg("label", "rfc0004-phase3");
 const ROWS = arg("rows", "50000,5000").split(",").map(Number);
 const RUNS = Number(arg("runs", "3"));
 const THROTTLE = !flag("no-throttle");
+/** Only the phone column (4x CPU), for working on it. */
+const PHONE_ONLY = flag("phone-only");
 const SAMPLES = Number(arg("samples", "10"));
 const PORT = Number(arg("port", String(18900 + Math.floor(Math.random() * 90))));
 const HEADFUL = flag("headful");
@@ -238,6 +240,44 @@ async function filmstrip(frames: Array<{ t: number; img: string }>, t: { input: 
   const cols = Math.min(6, files.length);
   const proc = Bun.spawn(["ffmpeg", "-y", "-loglevel", "error", "-pattern_type", "glob", "-i", path.join(dir, "*.jpg"), "-vf", `scale=480:-1,tile=${cols}x${Math.ceil(files.length / cols)}:padding=4`, "-frames:v", "1", path.join(dir, "strip.png")], { stdout: "ignore", stderr: "ignore" });
   await proc.exited.catch(() => {});
+  await recording(dir, files, shots.map((x) => x.t));
+}
+
+/** The frames of `dir` (`files`, shown at times `at` in ms) as a video at their real pace (`recording.mp4`). */
+async function recording(dir: string, files: string[], at: number[]): Promise<void> {
+  if (files.length === 0) return;
+  const lines: string[] = [];
+  files.forEach((f, i) => {
+    lines.push(`file '${f}'`);
+    lines.push(`duration ${(Math.max(1, (at[i + 1] ?? at[i]! + 500) - at[i]!) / 1000).toFixed(4)}`);
+  });
+  // The last frame again: the concat demuxer ignores the last duration otherwise.
+  lines.push(`file '${files.at(-1)}'`);
+  writeFileSync(path.join(dir, "frames.txt"), lines.join("\n") + "\n");
+  const proc = Bun.spawn(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", path.join(dir, "frames.txt"), "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", "-r", "60", path.join(dir, "recording.mp4")], { stdout: "ignore", stderr: "ignore" });
+  await proc.exited.catch(() => {});
+}
+
+/**
+ * `--trace-breakdown`: the frames of a load (from navigation to `untilMs` after it) as a
+ * filmstrip and a recording. Starts filming; the returned function stops and writes them.
+ */
+async function filmLoad(page: Page, name: string): Promise<(paintMs: number) => Promise<void>> {
+  if (!filmstripDir) return async () => {};
+  const shots: Array<{ wall: number; img: string }> = [];
+  const off = page.on("Page.screencastFrame", (f: any) => {
+    shots.push({ wall: f.metadata.timestamp * 1000, img: f.data });
+    void page.send("Page.screencastFrameAck", { sessionId: f.sessionId }).catch(() => {});
+  });
+  await page.send("Page.startScreencast", { format: "jpeg", quality: 70, everyNthFrame: 1 });
+  return async (paintMs: number) => {
+    await Bun.sleep(1000);
+    await page.send("Page.stopScreencast").catch(() => {});
+    off();
+    const origin = await page.eval<number>("performance.timeOrigin");
+    const frames = shots.map((x) => ({ t: x.wall - origin, img: x.img }));
+    await filmstrip(frames, { input: 0, paint: paintMs + 880 }, path.join(filmstripDir, name));
+  };
 }
 
 /**
@@ -361,6 +401,50 @@ async function trace<T>(page: Page, fn: () => Promise<T>): Promise<{ value: T; t
   return { value, tasks };
 }
 
+/**
+ * Load attribution (RFC 0004 section 10.6): the page's navigation and the engine host's phases
+ * (`SharedSyncbaseHost.trace`, read from the SharedWorker) from `from` (an absolute time,
+ * `timeOrigin + now`) for `windowMs`, one line each, ms from `from`.
+ */
+async function loadTimeline(chrome: Chrome, page: Page, from: number, windowMs: number, paintAbs?: number): Promise<string[]> {
+  const lines: Array<[number, string]> = [];
+  const nav = await page
+    .eval<{ origin: number; nav: Record<string, number> | null }>(
+      `(() => { const n = performance.getEntriesByType("navigation")[0]; return { origin: performance.timeOrigin, nav: n ? { responseEnd: n.responseEnd, domContentLoaded: n.domContentLoadedEventEnd, load: n.loadEventEnd } : null }; })()`,
+    )
+    .catch(() => null);
+  if (nav?.nav && Math.abs(nav.origin - from) < 5) {
+    lines.push([nav.nav.responseEnd!, "page  html received"]);
+    lines.push([nav.nav.domContentLoaded!, "page  DOMContentLoaded (main bundle ran)"]);
+  }
+  const wt = (await chrome.targets()).find((t) => t.type === "shared_worker");
+  if (wt) {
+    const w = await chrome.attach(wt.targetId);
+    const r = await w
+      .send("Runtime.evaluate", {
+        expression: `JSON.stringify({ origin: performance.timeOrigin, res: performance.getEntriesByType("resource").map((e) => ({ name: e.name.split("/").pop(), start: e.startTime, end: e.responseEnd, size: e.encodedBodySize })), trace: self.__syncbaseHost ? self.__syncbaseHost.trace.entries : [] })`,
+        returnByValue: true,
+      })
+      .catch(() => null);
+    const v = r?.result?.value ? (JSON.parse(r.result.value) as { origin: number; res: Array<{ name: string; start: number; end: number; size: number }>; trace: Array<{ name: string; at: number; ms: number; n?: number; bytes?: number; busyMs?: number }> }) : null;
+    if (v) {
+      if (v.origin >= from - 1 && v.origin < from + windowMs) lines.push([v.origin - from, "worker started"]);
+      for (const e of v.res) {
+        const at = v.origin + e.start - from;
+        if (at >= -1 && at < windowMs) lines.push([at, `worker fetch ${e.name} ${(e.end - e.start).toFixed(1)} ms${e.size ? ` ${(e.size / 1e3).toFixed(0)} KB` : ""}`]);
+      }
+      for (const e of v.trace) {
+        const at = e.at - from;
+        if (at < -1 || at > windowMs) continue;
+        if (e.name === "live.update" && e.ms < 1 && (e.bytes ?? 0) < 1000) continue;
+        lines.push([at, `host  ${e.name} ${e.ms.toFixed(1)} ms${e.n !== undefined ? ` n=${e.n}` : ""}${e.bytes ? ` ${(e.bytes / 1e3).toFixed(0)} KB` : ""}${e.busyMs !== undefined ? ` busy ${e.busyMs.toFixed(0)} ms` : ""}`]);
+      }
+    }
+  }
+  if (paintAbs !== undefined) lines.push([paintAbs - from, "page  first paint of the screen"]);
+  return lines.sort((a, b) => a[0] - b[0]).slice(0, 200).map(([t, x]) => `  ${t.toFixed(0).padStart(6)}  ${x}`);
+}
+
 const p = (xs: number[], q: number) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.ceil(xs.length * q) - 1)]! : NaN);
 const r2 = (x: number) => Math.round(x * 100) / 100;
 
@@ -394,6 +478,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     // 1. First load from an empty replica: the default view (team eng, all issues).
     log(`  step 1: First load from an empty replica: the default view (team eng`);
     log(`rows=${rows} throttle=${throttle}: first load`);
+    const filmed = await filmLoad(page, "first-load");
     const first = await trace(page, async () => {
       await page.goto(`${ORIGIN}/team/eng/all`);
       void throttleWorkers();
@@ -402,8 +487,10 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
       await Bun.sleep(1500);
       return { firstRows, paint };
     });
+    await filmed(first.value.paint);
     const nav0 = await page.eval<number>("performance.timeOrigin");
     m.firstScreenMs = r2(first.value.paint);
+    m.loadTimelines = { "first load (empty replica)": await loadTimeline(chrome, page, nav0, first.value.paint + 3000, nav0 + first.value.paint) };
     const fl = await page.eval<{ long: Array<{ start: number; dur: number }> }>("({ long: __sbBench.long })");
     m.firstLoadLongTasksOver50 = fl.long.length;
     const traceOrigin = first.tasks.length ? Math.min(...first.tasks.map((t) => t.start)) : 0;
@@ -422,6 +509,11 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
       log(`  server-cold switch to ${team}: ${t?.toFixed(0)} ms`);
       (m.serverColdSwitchMs ??= []).push(r2(t ?? NaN));
       await waitRows(page, 10);
+      if (lastTiming) {
+        // The slice keeps loading after the screen: its phases too.
+        await Bun.sleep(3000);
+        m.loadTimelines![`server-cold switch to ${team}`] = await loadTimeline(chrome, page, nav0 + lastTiming.input, 3500, nav0 + lastTiming.paint);
+      }
     }
     await navClick(page, "Sync Engine", 0);
     await waitRows(page, 10);
@@ -633,6 +725,8 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     });
     await release;
     m.secondLoadFirstScreenMs = r2(await page2.eval<number>(`new Promise((r) => requestAnimationFrame(() => { const c = new MessageChannel(); c.port1.onmessage = () => r(performance.now()); c.port2.postMessage(0); }))`));
+    const nav2 = await page2.eval<number>("performance.timeOrigin");
+    m.loadTimelines!["second load (OPFS replica)"] = await loadTimeline(chrome, page2, nav2, m.secondLoadFirstScreenMs + 2000, nav2 + m.secondLoadFirstScreenMs);
     const l2 = await page2.eval<any[]>("__sbBench.long");
     m.secondLoadLongTasksOver50 = l2.length;
     m.errors = errors.slice(0, 10);
@@ -667,8 +761,13 @@ async function perUpdate(page: Page, kind: "50" | "2500"): Promise<{ hostMs: num
       await navClick(page, "Issues", 0);
       const filter = await page.center("main input[placeholder=Filter]");
       await press(page, filter!.x, filter!.y);
+      // A tap does not always focus the input on the phone (the emulated touch lands while the
+      // view's transition is still running), and the keys then go nowhere: focus it first.
+      await page.eval(`document.querySelector("main input[placeholder=Filter]")?.focus()`);
       await page.type("ship command palette");
       await Bun.sleep(1000);
+      const typed = await page.eval<string>(`document.querySelector("main input[placeholder=Filter]")?.value ?? ""`);
+      if (typed !== "ship command palette") throw new Error(`the filter holds "${typed}", not the typed text`);
     } else {
       await navClick(page, "Backlog", 0);
       await Bun.sleep(500);
@@ -687,11 +786,17 @@ async function perUpdate(page: Page, kind: "50" | "2500"): Promise<{ hostMs: num
   const ids = await page.eval<string[]>(
     `(() => { const es = ${store}.cache.entries().filter((x) => x.req.mode === "rows" && x.watchers > 0 && x.result?.ids && x.model === "Issue"); const all = new Set(); for (const e of es) for (const id of e.result.ids) all.add(id); return [...all]; })()`,
   );
+  // A batch of no rows sends nothing, and the wait below would time out.
+  if (ids.length === 0) throw new Error(`the ${kind}-row view at ${await page.eval<string>("location.pathname")} shows no issues: ${await page.eval<string>("__sbBench.screen ? __sbBench.screen() : ''")}`);
+  // The batch goes to the team the view shows (the phone's navigation can leave it on another one).
+  const team = (await page.eval<string>("location.pathname")).match(/^\/team\/([^/]+)/)?.[1] ?? "eng";
   const out = { hostMs: [] as number[], reactMs: [] as number[], messages: [] as number[], rows: ids.length };
   for (let i = 0; i < SAMPLES; i++) {
     await page.eval("__sbBench.clear()");
-    await post(`/api/test/batch?team=eng`, { ids });
-    await page.waitFor("__sbBench.host.length > 0", 10_000);
+    await post(`/api/test/batch?team=${team}`, { ids });
+    await page.waitFor("__sbBench.host.length > 0", 10_000).catch(async (e) => {
+      throw new Error(`${e}: no host update for a batch of ${ids.length} issues (${ids.slice(0, 3).join(", ")}) at ${await page.eval<string>("location.pathname")}, screen ${(await page.eval<string>("__sbBench.screen()")).slice(0, 300)}`);
+    });
     await Bun.sleep(600);
     const w = await page.eval<{ host: any[]; react: any[] }>("({ host: __sbBench.host, react: __sbBench.react })");
     out.hostMs.push(r2(w.host.reduce((a, h) => a + h.dur, 0)));
@@ -716,7 +821,7 @@ const results: RunResult[] = [];
 for (const rows of ROWS) {
   const server = await startServer(rows);
   try {
-    for (const throttle of THROTTLE ? [1, 4] : [1]) {
+    for (const throttle of PHONE_ONLY ? [4] : THROTTLE ? [1, 4] : [1]) {
       const runs = throttle === 1 ? RUNS : 1;
       for (let run = 0; run < runs; run++) {
         const t = performance.now();

@@ -115,6 +115,8 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     /// the hot WAL) holds since the last flush or checkpoint; see
     /// [`Self::maybe_checkpoint`].
     replay_logged: usize,
+    /// Keep no WAL and no replay log ([`Self::set_unlogged`]).
+    unlogged: bool,
     /// The memtable a flush job is writing (RFC 0004 section 10.3): reads
     /// see it below `memtable`, writes go to `memtable`.
     frozen: Option<jobs::Frozen>,
@@ -208,6 +210,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             flushed_bases: FlushedBases::default(),
             read_caches: ReadCaches::new(block_cache),
             replay_logged: 0,
+            unlogged: false,
             frozen: None,
             job: None,
             followup: None,
@@ -284,6 +287,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         if let Some(f) = &mut self.frozen {
             f.layer.set_rows_only(rows_only, &self.schema);
         }
+    }
+
+    /// Keep no WAL and no replay log (`true`): server events, hydrated rows
+    /// and evictions change the memtable without a WAL entry or replay
+    /// object, and no memtable checkpoint runs. For a store that is only
+    /// ever reopened from its flushed state ([`Self::stored_manifest`]; the
+    /// browser host, RFC 0004 section 10.6): it saves keeping every
+    /// unflushed row twice. Takes effect for later writes; a reopen of this
+    /// store's own objects replays nothing written while it was set.
+    pub fn set_unlogged(&mut self, unlogged: bool) {
+        self.unlogged = unlogged;
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -613,11 +627,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         let mut next_manifest = self.manifest.clone();
         next_manifest.head_seq = head.max(batch.head_seq);
-        if !new_events.is_empty() {
+        if !new_events.is_empty() && !self.unlogged {
             self.wal.append(&new_events)?;
+            self.replay_logged += new_events.len();
         }
         self.wal.save_manifest(&next_manifest)?;
-        self.replay_logged += new_events.len();
         for (k, fields) in self.commit_staged(staged) {
             touched.entry(k).or_default().extend(fields);
         }
@@ -651,6 +665,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         rows: &[(RowKey, RowState)],
         head_seq: Option<u64>,
     ) -> Result<Vec<AffectedRow>> {
+        if self.unlogged {
+            // No replay object to keep: the rows need no encoding.
+            return self.hydrate_decoded(rows.to_vec(), None, head_seq);
+        }
         self.hydrate_rows_frame(encode_rows(rows.iter().map(|(k, r)| (k, r))), head_seq)
     }
 
@@ -664,6 +682,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         head_seq: Option<u64>,
     ) -> Result<Vec<AffectedRow>> {
         let rows = decode_rows(&frame)?;
+        self.hydrate_decoded(rows, Some(frame), head_seq)
+    }
+
+    /// Hydrate decoded `rows`; `frame` is their encoding, kept as the replay
+    /// object unless the engine is unlogged.
+    fn hydrate_decoded(
+        &mut self,
+        rows: Vec<(RowKey, RowState)>,
+        frame: Option<Vec<u8>>,
+        head_seq: Option<u64>,
+    ) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
         let mut max_seq = 0u64;
         for (key, row) in &rows {
@@ -680,9 +709,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         if !rows.is_empty() || target > self.manifest.head_seq {
             let mut next_manifest = self.manifest.clone();
             next_manifest.head_seq = target;
-            if !rows.is_empty() {
+            if !rows.is_empty() && !self.unlogged {
                 next_manifest.generation += 1;
                 let object = self.replay_object_id(next_manifest.generation);
+                let frame = frame.unwrap_or_else(|| encode_rows(rows.iter().map(|(k, r)| (k, r))));
                 self.objects.put(&object, frame)?;
                 next_manifest.replay.push(ReplayRecord {
                     seq: self.manifest.head_seq,
@@ -694,7 +724,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             self.wal.save_manifest(&next_manifest)?;
             self.manifest = next_manifest;
         }
-        self.replay_logged += rows.len();
+        if !self.unlogged {
+            self.replay_logged += rows.len();
+        }
         self.merge_hydrated(rows, bases);
         self.run_due_jobs()?;
 
@@ -830,10 +862,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         )?;
         let mut next_manifest = self.manifest.clone();
         next_manifest.head_seq = seq;
-        self.wal.append(std::slice::from_ref(&ev))?;
+        if !self.unlogged {
+            self.wal.append(std::slice::from_ref(&ev))?;
+            self.replay_logged += 1;
+        }
         self.wal.save_manifest(&next_manifest)?;
         self.commit_staged(staged);
-        self.replay_logged += 1;
         self.flushed_bases.commit(&self.schema, bases);
         self.manifest = next_manifest;
         Ok(ev)
@@ -1323,6 +1357,68 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Confirmed row (segments + memtable, no overlays) including tombstones.
     pub fn get_raw_confirmed(&self, model: &str, id: &str) -> Result<Option<RowState>> {
         self.confirmed_view().get_raw(&RowKey::new(model, id))
+    }
+
+    /// The flushed state as a reopened store restores it (RFC 0004 section
+    /// 10.6): the manifest with its replay log dropped and its head at the
+    /// last flush, so a store opened from it and [`Self::stored_object_keys`]
+    /// holds exactly what segments and index files hold. The memtable and
+    /// the WAL after the flush are not in it: their events come again from
+    /// the server (a catch-up from `flushed_seq`).
+    pub fn stored_manifest(&self) -> Manifest {
+        let mut m = self.manifest.clone();
+        m.replay.clear();
+        m.head_seq = m.flushed_seq;
+        m
+    }
+
+    /// The objects [`Self::stored_manifest`] names: segments and index files.
+    pub fn stored_object_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.manifest.segments.iter().map(|s| s.id.clone()).collect();
+        keys.extend(self.manifest.index.files().map(|f| index_object_key(&f.id)));
+        keys
+    }
+
+    /// Row `key` in `view` when its confirmed state is `base` (a server
+    /// answer for a row this engine does not hold whole, RFC 0004 section
+    /// 6.8) merged with the confirmed version held here, the newer version
+    /// of each field winning as hydration merges; the optimistic view adds
+    /// its pending writes. A named overlay reads its own view. `None` when
+    /// the row is deleted.
+    pub fn row_over_base(
+        &self,
+        key: &RowKey,
+        base: &RowState,
+        view: TailView<'_>,
+    ) -> Result<Option<RowState>> {
+        if let TailView::Overlay(name) = view {
+            return Ok(self.overlay_view(name)?.get_raw(key)?.filter(|r| !r.is_deleted()));
+        }
+        let memtable = mem_stack(&self.frozen, &self.memtable);
+        let (objects, manifest, footers) = (&self.objects, &self.manifest, &self.footer_cache);
+        let mut merged = base.clone();
+        if let Some(held) = get_confirmed_row(memtable, objects, manifest, footers, key)? {
+            merged.merge_from(&held);
+        }
+        let row = match view {
+            TailView::Optimistic if self.overlay.layer().get(key).is_some() => {
+                self.overlay.replay_key(
+                    key,
+                    manifest.head_seq,
+                    &self.schema,
+                    &self.commands,
+                    |k| {
+                        if k == key {
+                            Ok(Some(merged.clone()))
+                        } else {
+                            get_confirmed_row(memtable, objects, manifest, footers, k)
+                        }
+                    },
+                )?
+            }
+            _ => Some(merged),
+        };
+        Ok(row.filter(|r| !r.is_deleted()))
     }
 
     /// Every confirmed row merged across segments and memtable, sorted by key.
@@ -2457,7 +2553,13 @@ mod tests {
             e.overlay
                 .layer()
                 .model("Todo")
-                .and_then(|m| m.list("team_status", "design\x1fdone"))
+                .and_then(|m| {
+                    let key = crate::query::canonical::encode_compound_ordered_key(&[
+                        &Value::String("design".into()),
+                        &Value::String("done".into()),
+                    ])?;
+                    m.list("__ordx:team_status", &key)
+                })
                 .is_some()
         };
         assert!(overlay_list(&engine));

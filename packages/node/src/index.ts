@@ -27,6 +27,7 @@ import {
   type CrdtMergeFn,
   type DurableObjectStateLike,
   EdgeSegmentReader,
+  readInstantBootstrap,
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
@@ -429,12 +430,20 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         }
 
         if (url.pathname === "/sync/bootstrap") {
-          const hot = sequencer.readHotRows(auth.syncGroups);
-          const boot = await reader.readBootstrap(options.workspaceId, auth.syncGroups, hot);
-          return respond(req, {
-            rows: boot.rows.filter((r) => instantModels.has(r.key.model)),
-            headSeq: sequencer.manifest.headSeq,
-          });
+          return respond(
+            req,
+            await readInstantBootstrap({
+              reader,
+              workspaceId: options.workspaceId,
+              schema,
+              syncGroups: auth.syncGroups,
+              tail: (m) => sequencer.readTail(m),
+              fallback: async () => {
+                const boot = await reader.readBootstrap(options.workspaceId, auth.syncGroups, sequencer.readHotRows(auth.syncGroups));
+                return { rows: boot.rows.filter((r) => instantModels.has(r.key.model)), headSeq: sequencer.manifest.headSeq };
+              },
+            }),
+          );
         }
 
         if (url.pathname === "/sync/partial") {

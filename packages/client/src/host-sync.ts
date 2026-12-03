@@ -43,6 +43,7 @@ import {
   subscriptionHash,
 } from "./types.ts";
 import { opToRustJson } from "./engine-binding.ts";
+import type { HostTrace } from "./host-trace.ts";
 
 /** What the host pushes to its tabs (`syncStatus`), from which a store serves its sync observables. */
 export interface HostSyncStatus {
@@ -104,6 +105,14 @@ export interface HostSyncDeps {
    * live queries of a loading model wait, so their first answer is final (section 6.8).
    */
   holdModels(models: ReadonlySet<string>): void;
+  /**
+   * Before a slice's rows are fetched: resolves once the server answered the queries waiting
+   * for it (RFC 0004 section 6.8), so the slice's large read does not delay the screen's small
+   * ones on the server.
+   */
+  beforeSliceFetch?(slices: SliceKey[]): Promise<void>;
+  /** Phases of loads, for benchmarks (`host-trace.ts`). */
+  trace?: HostTrace;
   releaseModel(model: string): void;
   status(status: HostSyncStatus): void;
   /** `transport.connect` resolved: a transport without connection events is connected from now on. */
@@ -137,6 +146,8 @@ export class HostSync {
   private _bootstrapped = false;
   /** The tabs' groups grew and the rows of the new ones are not in yet (a rebootstrap is due). */
   private _groupsBehind = false;
+  /** While `_groupsBehind`: the groups whose rows the replica has (what it saves). */
+  private _groupsHeld: string[] = [];
   private _connection: ConnectionState = "disconnected";
   private _syncing: HostSyncStatus["syncing"] = null;
   private _error: string | null = null;
@@ -361,6 +372,17 @@ export class HostSync {
       this._deps.flushLive();
       return n;
     });
+  }
+
+  /** Whether a slice's rows are in the replica (loaded this session, or restored with it). */
+  sliceLoaded(host: OpfsWorkerHost, slice: SliceKey): boolean {
+    if (host.engine) this.restoreSlices(host);
+    return this._slices.has(sliceKey(slice));
+  }
+
+  /** The groups a slice is fetched for (a server answer of a held query covers the same rows). */
+  sliceGroups(): string[] {
+    return this._groups ?? this.unionGroups();
   }
 
   /** Slices loaded (any tab's, and restored ones). */
@@ -597,7 +619,9 @@ export class HostSync {
     const prev = this._groups ?? (host.engine && (this.replicaRestored(host) || this._bootstrapped) ? host.syncGroups : null);
     const next = revoking || prev === null ? this.unionGroups() : [...new Set([...prev, ...this.unionGroups()])].sort();
     this._groups = next;
-    host.setSyncGroups(next);
+    // While a rebootstrap is due, the replica keeps (and saves) only the groups it has rows of,
+    // so a restart before it runs finds the groups grown again.
+    host.setSyncGroups(this._groupsBehind ? next.filter((g) => this._groupsHeld.includes(g)) : next);
     if (prev === null && !revoking) return 0;
     if (prev !== null && prev.length === next.length && prev.every((g, i) => g === next[i])) return 0;
     let purged = 0;
@@ -614,8 +638,9 @@ export class HostSync {
       // Until the new groups' rows are in, the replica (and what it saves) has only the groups it
       // had: a failed rebootstrap (the server is down) runs again with the next connect, also
       // after a restart.
+      this._groupsHeld = this._groupsBehind ? this._groupsHeld.filter((g) => next.includes(g)) : prev.filter((g) => next.includes(g));
       this._groupsBehind = true;
-      host.setSyncGroups(prev.filter((g) => next.includes(g)));
+      host.setSyncGroups(this._groupsHeld);
       await this.enqueue(() => this.rebootstrap());
       if (this._upstream.status === "online") await this.reconnectUpstream();
     }
@@ -735,8 +760,13 @@ export class HostSync {
     this._syncing = { phase: "bootstrap", rows: 0 };
     this.pushStatus();
     try {
+      const trace = this._deps.trace;
+      const t0 = trace?.now() ?? 0;
       const boot = await transport.fetchBootstrap(this._groups ?? this.unionGroups(), p.schemaVersion);
+      trace?.add("bootstrap.fetch", t0, { n: boot.rows.length });
+      const t1 = trace?.now() ?? 0;
       await this.ingestBootstrap(host, boot, true);
+      trace?.add("bootstrap.ingest", t1, { n: boot.rows.length });
     } finally {
       this._syncing = null;
       this.pushStatus();
@@ -1058,12 +1088,20 @@ export class HostSync {
       else this._fetching.set(sliceKey(s), { slice: s, n: 1 });
     }
     let results: PartialLoadResult[];
+    const trace = this._deps.trace;
     try {
+      let t = trace?.now() ?? 0;
       await this.syncSubscriptions();
+      trace?.add("slice.subscribe", t, { n: slices.length });
+      t = trace?.now() ?? 0;
+      await this._deps.beforeSliceFetch?.(slices);
+      trace?.add("slice.awaitRemote", t);
+      t = trace?.now() ?? 0;
       const p = this.defaultParams();
-      const reqs: PartialLoadRequest[] = slices.map((s) => ({ ...s, syncGroups: this._groups ?? this.unionGroups(), schemaVersion: p.schemaVersion }));
+      const reqs: PartialLoadRequest[] = slices.map((s) => ({ ...s, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
       if (reqs.length === 1 || !transport.fetchPartialBatch) results = await Promise.all(reqs.map((r) => transport.fetchPartial(r)));
       else results = await transport.fetchPartialBatch(reqs);
+      trace?.add("slice.fetch", t, { n: results.reduce((a, r) => a + r.rows.length, 0) });
     } catch (err) {
       this.doneFetching(slices);
       void this.syncSubscriptions();
@@ -1084,7 +1122,12 @@ export class HostSync {
             replacing = true;
             await this.catchUp(host);
           }
-          await this.write(() => host.hydrateRows(encodeRows(r.rows)));
+          let t = trace?.now() ?? 0;
+          const bytes = encodeRows(r.rows);
+          trace?.add("slice.encode", t, { n: r.rows.length, bytes: bytes.byteLength });
+          t = trace?.now() ?? 0;
+          await this.write(() => host.hydrateRows(bytes));
+          trace?.add("slice.hydrate", t, { n: r.rows.length });
         }
         mark();
       } finally {

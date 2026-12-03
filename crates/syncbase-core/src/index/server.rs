@@ -126,7 +126,9 @@ pub const SYSTEM_MODEL_PREFIX: &str = "__sb_";
 /// model: indexed, full-text fields and their analyzer, declared indexes)
 /// plus `schema_version`, whose migrations may rewrite indexed values.
 pub fn schema_fingerprint(schema: &SchemaDescriptor, schema_version: u32) -> String {
-    let mut canon = format!("v{schema_version};");
+    // The index file version names which lists an index keeps: a store
+    // built by another one is built again.
+    let mut canon = format!("v{schema_version};k{};", super::file::INDEX_VERSION);
     for m in schema.models.values() {
         canon.push_str(&format!("m:{};", m.name));
         let mut fields: Vec<_> = m

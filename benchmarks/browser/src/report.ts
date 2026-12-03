@@ -42,6 +42,11 @@ export interface Metrics {
   flicker?: string[];
   /** `--trace-breakdown`: per interaction, the attribution of its input-to-paint time. */
   breakdown?: Record<string, string[]>;
+  /**
+   * Load attribution (RFC 0004 section 10.6): per load (first load, each server-cold switch,
+   * the OPFS reopen), the page's and the engine host's phases in time order.
+   */
+  loadTimelines?: Record<string, string[]>;
   errors: string[];
 }
 
@@ -183,6 +188,21 @@ export function renderMarkdown(label: string, results: RunResult[], meta: { root
       for (const [kind, text] of Object.entries(r.metrics.breakdown!)) {
         lines.push("");
         lines.push(`${kind}, ${r.rows.toLocaleString("en-US")} issues${r.throttle > 1 ? `, ${r.throttle}x CPU` : ""}, run ${r.run + 1}:`);
+        lines.push("");
+        lines.push("```text");
+        lines.push(...text);
+        lines.push("```");
+      }
+    }
+  }
+  const timed = results.filter((r) => r.metrics.loadTimelines && Object.keys(r.metrics.loadTimelines).length > 0 && r.run === 0);
+  if (timed.length) {
+    lines.push("");
+    lines.push("## Load attribution (first run of each column: the page's and the engine host's phases, ms from the load's start; `n` rows or subscriptions, `busy` the worker's own time in a stepped phase)");
+    for (const r of timed) {
+      for (const [kind, text] of Object.entries(r.metrics.loadTimelines!)) {
+        lines.push("");
+        lines.push(`${kind}, ${r.rows.toLocaleString("en-US")} issues${r.throttle > 1 ? `, ${r.throttle}x CPU` : ""}:`);
         lines.push("");
         lines.push("```text");
         lines.push(...text);

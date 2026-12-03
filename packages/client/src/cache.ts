@@ -45,6 +45,8 @@ export interface LiveQueryKey {
   mode: LiveMode;
   overlay?: string;
   ids?: string[];
+  /** The partial slice the query reads (not part of its identity: it follows from the spec). */
+  slice?: LiveSubscribeRequest["slice"];
 }
 
 /** Main-thread work counters (benchmarks and the "nothing scales with loaded rows" test). */
@@ -277,6 +279,7 @@ export class HostCache {
     const key = JSON.stringify(req);
     let e = this._entries.get(key);
     if (!e) {
+      const sent = q.slice ? { ...req, slice: q.slice } : req;
       const created: LiveEntry = new LiveEntry(
         key,
         req,
@@ -290,7 +293,7 @@ export class HostCache {
       );
       e = created;
       this._entries.set(key, e);
-      e.subId = this.client.subscribe(req);
+      e.subId = this.client.subscribe(sent);
       this._bySub.set(e.subId, e);
     }
     this.touch(e);

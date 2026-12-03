@@ -5,6 +5,12 @@
  * Cloudflare Durable Objects / Workers.
  */
 export class WasmEngine {
+    static __wrap(ptr) {
+        const obj = Object.create(WasmEngine.prototype);
+        obj.__wbg_ptr = ptr;
+        WasmEngineFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
         this.__wbg_ptr = 0;
@@ -519,6 +525,20 @@ export class WasmEngine {
         return v1;
     }
     /**
+     * The bytes of one stored object.
+     * @param {string} key
+     * @returns {Uint8Array}
+     */
+    exportObject(key) {
+        const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_exportObject(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * @param {string} segment_id
      * @returns {Uint8Array}
      */
@@ -826,6 +846,14 @@ export class WasmEngine {
         wasm.wasmengine_liveDisconnect(this.__wbg_ptr, tab);
     }
     /**
+     * The subscription's rows are local: the engine answers it from now on.
+     * @param {number} tab
+     * @param {number} sub_id
+     */
+    liveGoLocal(tab, sub_id) {
+        wasm.wasmengine_liveGoLocal(this.__wbg_ptr, tab, sub_id);
+    }
+    /**
      * Whether `tab` has an update to take (`liveTakeUpdate`).
      * @param {number} tab
      * @returns {boolean}
@@ -856,6 +884,18 @@ export class WasmEngine {
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
         }
+    }
+    /**
+     * The subscription's rows are not local yet: no answer until
+     * `liveRemoteAnswer` or `liveGoLocal` (RFC 0004 section 6.8). Returns
+     * whether it waits (point reads and named overlays never do).
+     * @param {number} tab
+     * @param {number} sub_id
+     * @returns {boolean}
+     */
+    liveHoldRemote(tab, sub_id) {
+        const ret = wasm.wasmengine_liveHoldRemote(this.__wbg_ptr, tab, sub_id);
+        return ret !== 0;
     }
     /**
      * `mutate`: apply an optimistic write once (see
@@ -945,6 +985,36 @@ export class WasmEngine {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * The server's answer for a waiting subscription: `resultJson` a
+     * `SubResult` (wire), `rows` a rows frame of the rows it names.
+     * Returns whether it was taken (`false`: gone, or local already).
+     * @param {number} tab
+     * @param {number} sub_id
+     * @param {string} result_json
+     * @param {Uint8Array | number[]} rows
+     * @returns {boolean}
+     */
+    liveRemoteAnswer(tab, sub_id, result_json, rows) {
+        const val3 = +tab;
+        const val4 = +sub_id;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(result_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(rows, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_liveRemoteAnswer(this.__wbg_ptr, val3, val4, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
     }
     /**
      * A fresh run of a subscription request (`SubResult` JSON), what a
@@ -1111,6 +1181,37 @@ export class WasmEngine {
         this.__wbg_ptr = ret[0];
         WasmEngineFinalization.register(this, this.__wbg_ptr, this);
         return this;
+    }
+    /**
+     * Open a store saved with `storedManifestJson` and the objects of
+     * `storedObjectKeys` (`keysJson`, and their bytes in `blobs` in that
+     * order): nothing is decoded or indexed again (RFC 0004 section 10.6).
+     * @param {string} schema_json
+     * @param {string} manifest_json
+     * @param {string} keys_json
+     * @param {Array<any>} blobs
+     * @returns {WasmEngine}
+     */
+    static openStored(schema_json, manifest_json, keys_json, blobs) {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(manifest_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(keys_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_openStored(ptr0, len0, ptr1, len1, ptr2, len2, blobs);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmEngine.__wrap(ret[0]);
     }
     /**
      * `clientEventId`s of the default view's pending writes (JSON array).
@@ -1647,6 +1748,14 @@ export class WasmEngine {
         }
     }
     /**
+     * Keep no WAL and no replay log (`SyncbaseEngine::set_unlogged`): for
+     * a store saved and reopened from its flushed state only.
+     * @param {boolean} unlogged
+     */
+    setUnlogged(unlogged) {
+        wasm.wasmengine_setUnlogged(this.__wbg_ptr, unlogged);
+    }
+    /**
      * Start a resumable job (RFC 0004 section 10.3): `kind` is `flush`,
      * `checkpoint`, `compact` (`arg`: tombstone watermark), `indexMerge`
      * (`arg`: 1 to merge every run), `evict` (`keysJson`: `RowKey[]`) or
@@ -1689,6 +1798,50 @@ export class WasmEngine {
         let deferred2_1;
         try {
             const ret = wasm.wasmengine_stepJob(this.__wbg_ptr, budget_ms);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The manifest a saved store reopens with (`openStored`): the flushed state.
+     * @returns {string}
+     */
+    storedManifestJson() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_storedManifestJson(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The objects that manifest names (JSON array of keys).
+     * @returns {string}
+     */
+    storedObjectKeys() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_storedObjectKeys(this.__wbg_ptr);
             var ptr1 = ret[0];
             var len1 = ret[1];
             if (ret[3]) {
@@ -3249,6 +3402,10 @@ function __wbg_get_imports() {
         },
         __wbg_length_b03a0fabb109b1e9: function(arg0) {
             const ret = arg0.length;
+            return ret;
+        },
+        __wbg_new_13de428334042d26: function(arg0) {
+            const ret = new Uint8Array(arg0);
             return ret;
         },
         __wbg_new_37eb45aaf5eeb820: function() {

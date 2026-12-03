@@ -36,6 +36,8 @@ import {
   isRowDeleted,
   opToRustJson,
 } from "../src/index.ts";
+import { queryResultFromFrame } from "../src/engine-binding.ts";
+import { toWireQuerySpec, type QueryResult, type QuerySpec } from "../src/query-types.ts";
 
 interface LogEvent extends CommittedEvent {
   /** Row groups after the event (who sees it). */
@@ -376,7 +378,10 @@ export class ScriptedTransport implements SyncTransport {
   readonly revokes = new Set<Listener<string[]>>();
   readonly evicts = new Set<(keys: RowKey[], seq?: number) => void>();
   /** Calls made, for "no row crosses the main thread" accounting. */
-  readonly calls = { bootstrap: 0, delta: 0, partial: 0, connect: 0, sent: 0 };
+  readonly calls = { bootstrap: 0, delta: 0, partial: 0, connect: 0, sent: 0, query: 0 };
+  /** Hold `remoteQuery` answers until `releaseQueries` (a slow server). */
+  holdQueries = false;
+  private readonly heldQueries: Array<() => void> = [];
 
   constructor(readonly server: ScriptedServer) {}
 
@@ -457,6 +462,23 @@ export class ScriptedTransport implements SyncTransport {
     await Promise.resolve();
     if (this.server.down) throw new Error("server unreachable");
     return reqs.map((r) => structuredClone(this.server.partial(r)));
+  }
+
+  /** `POST /sync/query`: the server's rows of `opts.syncGroups` (the connection's groups without). */
+  async remoteQuery(spec: QuerySpec, _schemaVersion?: number, opts?: { syncGroups?: string[] }): Promise<QueryResult & { headSeq: number }> {
+    this.calls.query++;
+    await Promise.resolve();
+    if (this.holdQueries) await new Promise<void>((r) => this.heldQueries.push(r));
+    if (this.server.down) throw new Error("server unreachable");
+    const filter = JSON.stringify({ syncGroups: opts?.syncGroups ?? this.groups, subscriptions: [] });
+    const frame = this.server.engine.query!(JSON.stringify(toWireQuerySpec(spec)), filter);
+    return { ...structuredClone(queryResultFromFrame(frame)), headSeq: this.server.seq };
+  }
+
+  /** Answer the held `remoteQuery` calls (as the server is now). */
+  releaseQueries(): void {
+    this.holdQueries = false;
+    for (const r of this.heldQueries.splice(0)) r();
   }
 
   sendAwareness(): void {}

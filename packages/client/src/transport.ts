@@ -104,8 +104,15 @@ export interface SyncTransport {
     syncGroups: string[],
     options?: { limit?: number; partitionSeqs?: PartitionCursorMap; schemaVersion?: number },
   ): Promise<ServerBatch>;
-  /** Run a declarative `QuerySpec` on the server (`POST /sync/query`). */
-  remoteQuery?(spec: QuerySpec, schemaVersion?: number): Promise<QueryResult & { headSeq: number }>;
+  /**
+   * Run a declarative `QuerySpec` on the server (`POST /sync/query`), over the caller's groups
+   * or, with `opts.syncGroups`, the ones of them it names.
+   */
+  remoteQuery?(
+    spec: QuerySpec,
+    schemaVersion?: number,
+    opts?: { syncGroups?: string[] },
+  ): Promise<QueryResult & { headSeq: number }>;
   /** Run a grouped aggregate (`spec.aggregate`) on the server (`POST /sync/aggregate`). */
   remoteAggregate?(
     spec: QuerySpec,
@@ -576,8 +583,10 @@ export class WebSocketSyncTransport implements SyncTransport {
   async remoteQuery(
     spec: QuerySpec,
     schemaVersion?: number,
+    opts?: { syncGroups?: string[] },
   ): Promise<QueryResult & { headSeq: number }> {
-    return this.postDeclarative("/sync/query", { spec }, "Remote query", schemaVersion);
+    const body = opts?.syncGroups ? { spec, syncGroups: opts.syncGroups } : { spec };
+    return this.postDeclarative("/sync/query", body, "Remote query", schemaVersion);
   }
 
   async remoteAggregate(

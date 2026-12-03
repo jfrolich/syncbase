@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   type PendingMutation,
+  type QuerySpec,
   SYNCBASE_BINARY_MIME,
   buildSchemaDescriptor,
   decodeWire,
@@ -16,8 +17,11 @@ import {
   type SqlStorageLike,
   WorkspaceFanout,
   WorkspaceSequencer,
+  compactIndexUntilDone,
   compactWorkspaceR2,
   createWasmSegmentCodec,
+  readInstantBootstrap,
+  wrapR2Bucket,
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { LINEAR_COMMANDS, LINEAR_MODELS } from "../src/shared/models.ts";
@@ -79,6 +83,21 @@ if (SEED_ISSUES > 0) {
   console.log(`[syncbase-linear] seeded ${SEED_ISSUES} issues in ${Math.round(performance.now() - started)} ms`);
 }
 await sequencer.flushL0ToR2();
+if (SEED_ISSUES > 0) {
+  // A deployed server compacts its segments and merges its index runs in the background; the
+  // seed above wrote one segment and one index run per 30 events. Queries (`/sync/query`, and
+  // through them partial slices and the bootstrap) read the compacted state, as they would there.
+  const started = performance.now();
+  await compactWorkspaceR2({ workspaceId: "linear-demo", schema, r2, sequencer, codec });
+  await compactIndexUntilDone({
+    store: wrapR2Bucket(r2),
+    prefix: reader.prefix("linear-demo"),
+    schema,
+    codec,
+    options: { force: true, checkpointLifetimeMs: 0 },
+  });
+  console.log(`[syncbase-linear] compacted in ${Math.round(performance.now() - started)} ms`);
+}
 
 /** `TEST_HOOKS=1` (local benchmarks only): server-side changes and connection drops on request. */
 const TEST_HOOKS = process.env.TEST_HOOKS === "1";
@@ -134,12 +153,34 @@ const server = Bun.serve<WsData>({
       return new Response("Upgrade failed", { status: 400 });
     }
     if (url.pathname === "/sync/bootstrap") {
-      const hot = sequencer.readHotRows(syncGroups);
-      const boot = await reader.readBootstrap("linear-demo", syncGroups, hot);
-      return respond(req, {
-        rows: boot.rows.filter((r) => INSTANT_MODELS.has(r.key.model)),
-        headSeq: sequencer.manifest.headSeq,
-      });
+      return respond(
+        req,
+        await readInstantBootstrap({
+          reader,
+          workspaceId: "linear-demo",
+          schema,
+          syncGroups,
+          tail: (m) => sequencer.readTail(m),
+          fallback: async () => {
+            const boot = await reader.readBootstrap("linear-demo", syncGroups, sequencer.readHotRows(syncGroups));
+            return { rows: boot.rows.filter((r) => INSTANT_MODELS.has(r.key.model)), headSeq: sequencer.manifest.headSeq };
+          },
+        }),
+      );
+    }
+    if ((url.pathname === "/sync/query" || url.pathname === "/sync/aggregate") && req.method === "POST") {
+      // Declarative queries over the server's index (remote-first views, RFC 0004 section 6.8).
+      const body = (await req.json()) as { spec: QuerySpec; syncGroups?: string[] };
+      const groups = body.syncGroups ? body.syncGroups.filter((g) => syncGroups.includes(g)) : syncGroups;
+      const base = { workspaceId: "linear-demo", schema, spec: body.spec, syncGroups: groups, tail: (m: string) => sequencer.readTail(m) };
+      try {
+        return respond(req, url.pathname === "/sync/query" ? await reader.readDeclarativeQuery(base) : await reader.readDeclarativeAggregate(base));
+      } catch (err) {
+        return new Response(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }), {
+          status: 400,
+          headers: cors({ "content-type": "application/json" }),
+        });
+      }
     }
     if (url.pathname === "/sync/partial") {
       const model = url.searchParams.get("model") ?? "";

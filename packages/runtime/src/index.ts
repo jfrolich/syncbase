@@ -24,6 +24,7 @@ export * from "./fanout.ts";
 export * from "./partitioned-sequencer.ts";
 export * from "./compactor.ts";
 export * from "./edge-query.ts";
+export * from "./bootstrap.ts";
 export * from "./wasm-codec.ts";
 export * from "./rust-engine.ts";
 export * from "./row-merge.ts";

@@ -20,10 +20,12 @@ import {
 } from "./transport.ts";
 import { OpfsWorkerHost, yieldMacrotask, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
 import { opToRustJson, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
-import { toWireQuerySpec, type QuerySpec } from "./query-types.ts";
+import { toWireCursor, toWireQuerySpec, type FilterExpr, type QuerySpec } from "./query-types.ts";
+import { encodeRows } from "./row-codec.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
 import type { LiveSubscribeRequest, LiveTabMessage } from "./host.ts";
-import { HostSync, type HostSyncStatus, type HostSyncTabParams, type SliceKey } from "./host-sync.ts";
+import { HostTrace } from "./host-trace.ts";
+import { HostSync, type HostSyncStatus, type HostSyncTabParams, type SliceKey, sliceKey } from "./host-sync.ts";
 
 /**
  * A tab's request to the host's sync loop (RFC 0004 section 8.1; `host-sync.ts`): small explicit
@@ -204,6 +206,16 @@ class HostQueue {
   }
 }
 
+/** A live query waiting for its slice (RFC 0004 section 6.8). */
+interface WaitingSub {
+  req: LiveSubscribeRequest;
+  slice: SliceKey;
+  /** The engine took the server's answer. */
+  answered: boolean;
+  /** The server's answer is being fetched. */
+  asking: Promise<void> | null;
+}
+
 interface TabSession {
   readonly id: string;
   /** Number of this port in the engine's live table, once it sent a live message. */
@@ -216,8 +228,15 @@ interface TabSession {
   ackedSeq?: number;
   /** Live subscriptions the engine runs for this tab. */
   readonly liveSubs: Map<number, LiveSubscribeRequest>;
+  /** The tab asked to connect (`sync connect`) and not to go offline since. */
+  online?: boolean;
   /** Subscriptions and reads of models a first bootstrap is still loading (`HostSync.holdModels`). */
   readonly heldSubs: Map<number, LiveSubscribeRequest>;
+  /**
+   * Subscriptions whose slice is not loaded yet (RFC 0004 section 6.8): the engine holds them
+   * (`liveHoldRemote`) until the server answers them (`answered`) or the slice is in.
+   */
+  readonly remoteSubs: Map<number, WaitingSub>;
   heldReads: Array<{ reqId: number; keys: RowKey[]; view?: string }>;
   readonly port: SharedPortLike;
   subscriptions: number[];
@@ -262,6 +281,8 @@ export class SharedSyncbaseHost {
   private readonly _sync: HostSync;
   /** Models a first bootstrap is loading: their live queries wait (section 6.8). */
   private readonly _loadingModels = new Set<string>();
+  /** Phases of loads (benchmarks, `host-trace.ts`). */
+  readonly trace = new HostTrace();
 
   constructor(options: SharedSyncbaseHostOptions) {
     this._loadWasm = options.loadWasm;
@@ -291,6 +312,8 @@ export class SharedSyncbaseHost {
       sendLiveWrites: () => this.sendLiveWrites(),
       subscriptions: () => this.computeUnionSubscriptions(),
       holdModels: (models) => this.holdModels(models),
+      beforeSliceFetch: (slices) => this.remoteAnswersFor(slices),
+      trace: this.trace,
       releaseModel: (model) => this.releaseModel(model),
       status: (status) => this.broadcast({ type: "syncStatus", status: this._waitingForDb ? { ...status, waitingForDatabase: true } : status }),
       opened: (transport) => {
@@ -304,8 +327,13 @@ export class SharedSyncbaseHost {
 
   private upstreamState(state: ConnectionState): void {
     this._connectionState = state;
-    if (state === "connected") void this.sendLiveWrites();
-    else this._sentLive.clear();
+    if (state === "connected") {
+      void this.sendLiveWrites();
+      // Queries still waiting for their slice (the fetch failed offline): asked again.
+      for (const tab of this._tabs.values()) {
+        for (const w of tab.remoteSubs.values()) this.fetchForWaiting(tab, w);
+      }
+    } else this._sentLive.clear();
     this._sync.onConnectionState(state);
     this.broadcast({ type: "connectionState", state });
   }
@@ -337,6 +365,7 @@ export class SharedSyncbaseHost {
       this._opfsHostPromise = Promise.resolve(this._loadWasm()).then((wasm) => {
         const host = new OpfsWorkerHost(wasm, {
           ...this._opfsOptions,
+          trace: this.trace,
           onDatabaseWait: (waiting) => {
             this._waitingForDb = waiting;
             this._opfsOptions?.onDatabaseWait?.(waiting);
@@ -371,6 +400,7 @@ export class SharedSyncbaseHost {
       presence: new Map(),
       liveSubs: new Map(),
       heldSubs: new Map(),
+      remoteSubs: new Map(),
       heldReads: [],
       unsubscribePort: () => port.removeEventListener?.("message", listener),
     };
@@ -492,6 +522,7 @@ export class SharedSyncbaseHost {
     }
 
     if (msg.type === "offline") {
+      tab.online = false;
       this._sync.offline(tabId);
       return;
     }
@@ -542,7 +573,12 @@ export class SharedSyncbaseHost {
 
     if (msg.type === "sync") {
       // Before any later message of this tab runs (its subscriptions after a failover).
-      if (msg.req.kind === "connect") this._sync.prepareConnect(this._opfsHost);
+      if (msg.req.kind === "connect") {
+        this._sync.prepareConnect(this._opfsHost);
+        tab.online = true;
+        // Queries this tab subscribed before it asked to connect: the server can answer them now.
+        for (const w of tab.remoteSubs.values()) this.fetchForWaiting(tab, w);
+      }
       try {
         const result = await this.handleSync(tab, msg.req);
         this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result });
@@ -649,12 +685,12 @@ export class SharedSyncbaseHost {
           tab.heldSubs.set(msg.req.subId, msg.req);
           return;
         }
-        tab.liveSubs.set(msg.req.subId, msg.req);
-        engine.liveSubscribe!(t, JSON.stringify({ ...msg.req, spec: toWireQuerySpec(msg.req.spec) }));
+        this.subscribeLive(tab, engine, msg.req);
         return;
       case "unsubscribe":
         if (tab.heldSubs.delete(msg.subId)) return;
         tab.liveSubs.delete(msg.subId);
+        tab.remoteSubs.delete(msg.subId);
         engine.liveUnsubscribe!(t, msg.subId);
         return;
       case "read":
@@ -700,6 +736,99 @@ export class SharedSyncbaseHost {
     }
   }
 
+  /**
+   * Subscribe a tab's live query in the engine. A query of a partial slice the host has not
+   * loaded is held (RFC 0004 section 6.8): its first answer is the server's (`remoteQuery` on
+   * the upstream, `askRemote`) while the slice loads, or the replica's once it is in, never the
+   * replica's half of it. The host loads the slice itself, so the query does not depend on the
+   * tab asking for it.
+   */
+  private subscribeLive(tab: TabSession, engine: RustWasmEngineInstance, req: LiveSubscribeRequest): void {
+    const { slice, ...rest } = req;
+    tab.liveSubs.set(req.subId, req);
+    engine.liveSubscribe!(tab.liveTab!, JSON.stringify({ ...rest, spec: toWireQuerySpec(req.spec) }));
+    if (!slice || !this._transport || !this._opfsHost || this._sync.sliceLoaded(this._opfsHost, slice)) return;
+    if (!engine.liveHoldRemote?.(tab.liveTab!, req.subId)) return;
+    const w: WaitingSub = { req, slice, answered: false, asking: null };
+    tab.remoteSubs.set(req.subId, w);
+    this.fetchForWaiting(tab, w);
+  }
+
+  /** Load a waiting query's slice (released once in) and ask the server for its answer meanwhile. */
+  private fetchForWaiting(tab: TabSession, w: WaitingSub): void {
+    if (!this.wantsOnline()) return;
+    void this._sync.loadPartial(tab.id, [w.slice]).then(
+      () => this.slicesReady([w.slice]),
+      () => {},
+    );
+    if (!w.answered && !w.asking) this.askRemote(tab, w);
+  }
+
+  /** A tab asked to connect and not to go offline since. */
+  private wantsOnline(): boolean {
+    for (const t of this._tabs.values()) if (t.online) return true;
+    return false;
+  }
+
+  /** Slices are loaded: the queries that waited for them run in the engine from now on. */
+  private slicesReady(slices: SliceKey[]): void {
+    const keys = new Set(slices.map(sliceKey));
+    void this._queue.run(0, async () => {
+      const engine = this._opfsHost?.engine;
+      for (const tab of this._tabs.values()) {
+        for (const [subId, w] of tab.remoteSubs) {
+          if (!keys.has(sliceKey(w.slice))) continue;
+          tab.remoteSubs.delete(subId);
+          if (tab.liveTab !== undefined) engine?.liveGoLocal?.(tab.liveTab, subId);
+        }
+      }
+    }).then(() => this.scheduleLiveFlush());
+  }
+
+  /**
+   * The server's answer for a query waiting for its slice (RFC 0004 section 6.8). Queries that
+   * rank full-text matches wait for the replica instead (the server's BM25 statistics cover
+   * other rows, so its scores and order differ), as do aggregates, queries of a named overlay
+   * or with a sync filter of their own. A failed request leaves the query waiting for its slice.
+   */
+  private askRemote(tab: TabSession, w: WaitingSub): void {
+    const transport = this._transport;
+    const req = w.req;
+    if (!transport?.remoteQuery || !this.wantsOnline() || !remoteEligible(req)) return;
+    const version = this._opfsHost?.schemaVersion;
+    const t0 = this.trace.now();
+    w.asking = remoteAnswer(transport, req, version, this._sync.sliceGroups())
+      .then((answer) =>
+        this._queue.run(0, async () => {
+          this.trace.add("remote.answer", t0, { bytes: answer.rows.byteLength });
+          const engine = this._opfsHost?.engine;
+          if (tab.remoteSubs.get(req.subId) !== w || tab.liveTab === undefined || !engine?.liveRemoteAnswer) return;
+          w.answered = engine.liveRemoteAnswer(tab.liveTab, req.subId, answer.resultJson, answer.rows);
+        }),
+      )
+      .then(
+        () => this.scheduleLiveFlush(),
+        // A failed answer leaves the view pending until its slice is local (RFC 0004 section 6.8).
+        () => {},
+      )
+      .finally(() => {
+        w.asking = null;
+      });
+  }
+
+  /** The server's answers still due for queries waiting for `slices` (at most 2 s). */
+  private async remoteAnswersFor(slices: SliceKey[]): Promise<void> {
+    const keys = new Set(slices.map(sliceKey));
+    const due: Promise<void>[] = [];
+    for (const tab of this._tabs.values()) {
+      for (const w of tab.remoteSubs.values()) if (w.asking && keys.has(sliceKey(w.slice))) due.push(w.asking);
+    }
+    if (due.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled(due), new Promise<void>((r) => (timer = setTimeout(r, 2_000)))]);
+    clearTimeout(timer);
+  }
+
   /** A tab's request to the sync loop. */
   private async handleSync(tab: TabSession, req: HostSyncRequest): Promise<HostSyncStatus | number | null> {
     switch (req.kind) {
@@ -710,6 +839,7 @@ export class SharedSyncbaseHost {
         return this._sync.setSyncGroups(tab.id, req.syncGroups);
       case "loadPartial":
         await this._sync.loadPartial(tab.id, req.slices);
+        this.slicesReady(req.slices);
         return null;
       case "unloadSlices":
         return this._sync.unloadSlices(tab.id, req.slices, req.keys);
@@ -751,8 +881,7 @@ export class SharedSyncbaseHost {
       for (const [subId, req] of tab.heldSubs) {
         if (this._loadingModels.has(req.spec.model)) continue;
         tab.heldSubs.delete(subId);
-        tab.liveSubs.set(subId, req);
-        engine.liveSubscribe!(tab.liveTab, JSON.stringify({ ...req, spec: toWireQuerySpec(req.spec) }));
+        this.subscribeLive(tab, engine, req);
       }
       const reads = tab.heldReads;
       tab.heldReads = [];
@@ -860,7 +989,9 @@ export class SharedSyncbaseHost {
               const host = this._opfsHost;
               const durable = host?.liveDurable() ?? Promise.resolve();
               const durableNow = host?.liveWritesDurable ?? true;
+              const t0 = this.trace.now();
               const frame = e.liveTakeUpdate(tab.liveTab, this._liveUpdateBudgetMs);
+              if (frame) this.trace.add("live.update", t0, { bytes: frame.byteLength });
               // Nothing else runs between the take and this check: what is left belongs to this update.
               const more = e.liveHasUpdate?.(tab.liveTab) ?? false;
               if (more) split = true;
@@ -957,6 +1088,52 @@ export class SharedSyncbaseHost {
       ...(err instanceof RemoteQueryError ? { remoteQueryStatus: err.status } : {}),
     });
   }
+}
+
+/** Whether the server can answer a held query as the replica will (RFC 0004 section 6.8). */
+function remoteEligible(req: LiveSubscribeRequest): boolean {
+  if (req.mode !== "rows" && req.mode !== "ids" && req.mode !== "count") return false;
+  if (req.overlay !== undefined || req.confirmed || req.syncFilter) return false;
+  if (req.spec.sort?.some((s) => s.field === "_score")) return false;
+  return !hasText(req.spec.filter);
+}
+
+function hasText(f: FilterExpr | null | undefined): boolean {
+  if (!f) return false;
+  if (f.type === "text") return true;
+  if (f.type === "and" || f.type === "or") return f.clauses.some(hasText);
+  if (f.type === "not") return hasText(f.clause);
+  return false;
+}
+
+/**
+ * Ask the server for a held query's answer: the `SubResult` the engine would give (wire JSON)
+ * and the rows it names (a rows frame), all fields of every row.
+ */
+async function remoteAnswer(
+  transport: SyncTransport,
+  req: LiveSubscribeRequest,
+  schemaVersion: number | undefined,
+  syncGroups: string[],
+): Promise<{ resultJson: string; rows: Uint8Array }> {
+  const { select: _select, ...spec } = req.spec;
+  // The rows of the groups the slice is fetched for: the answer the replica gives once it is in.
+  const opts = { syncGroups };
+  if (req.mode === "count") {
+    // The server refuses `limit: 0`: one row, and its total.
+    const r = await transport.remoteQuery!({ ...spec, limit: 1, includeTotal: true }, schemaVersion, opts);
+    return { resultJson: JSON.stringify({ subId: req.subId, count: r.total ?? 0 }), rows: encodeRows([]) };
+  }
+  const r = await transport.remoteQuery!(spec, schemaVersion, opts);
+  const result = {
+    subId: req.subId,
+    ids: r.hits.map((h) => h.id),
+    ...(r.total !== undefined ? { total: r.total } : {}),
+    ...(r.hasNext ? { hasNext: true } : {}),
+    ...(r.nextCursor ? { nextCursor: toWireCursor(r.nextCursor) } : {}),
+  };
+  const rows = req.mode === "rows" ? r.hits.flatMap((h) => (h.row ? [{ key: { model: spec.model, id: h.id }, row: h.row }] : [])) : [];
+  return { resultJson: JSON.stringify(result), rows: encodeRows(rows) };
 }
 
 function decodeTabMsg(data: unknown): SharedTabMessage | null {

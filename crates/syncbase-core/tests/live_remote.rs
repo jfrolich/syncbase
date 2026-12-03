@@ -1,0 +1,368 @@
+//! Remote answers of live queries (RFC 0004 section 6.8): a subscription
+//! whose rows are not local is held (`hold_remote`), answered by the
+//! server's result (`remote_answer`), and run locally once its rows are in
+//! (`go_local`). Against the server as the oracle: while answered, the tab
+//! shows the server's ids, each row as the engine shows it over the server's
+//! base (pending writes on top); once local, the engine's own result; and
+//! when nothing changed in between, going local sends the tab nothing that
+//! changes what it shows.
+
+use std::collections::BTreeMap;
+
+use proptest::prelude::*;
+use syncbase_core::live::{
+    decode_update, run_subscription, LiveTable, SubMode, SubResult, SubscribeRequest,
+};
+use syncbase_core::{
+    CommittedEvent, FieldSchema, FieldType, LoadStrategy, MemoryObjectStore, MemoryWalStore,
+    ModelSchema, MutationOp, QuerySpec, RowKey, RowState, SchemaDescriptor, ServerBatch,
+    SyncbaseEngine, Value,
+};
+
+type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
+
+const IDS: usize = 12;
+
+fn field(name: &str, t: FieldType, indexed: bool) -> FieldSchema {
+    FieldSchema {
+        name: name.into(),
+        field_type: t,
+        indexed,
+        lazy: false,
+        crdt_codec: None,
+        full_text: false,
+    }
+}
+
+fn schema() -> SchemaDescriptor {
+    let mut s = SchemaDescriptor::new();
+    s.add_model(ModelSchema {
+        name: "Issue".into(),
+        load_strategy: LoadStrategy::Partial,
+        fields: vec![
+            field("teamId", FieldType::String, true),
+            field("prio", FieldType::Number, true),
+            field("title", FieldType::String, false),
+        ],
+        indexes: vec![],
+        allowed_sync_group_prefixes: Default::default(),
+    });
+    s
+}
+
+fn id(i: usize) -> String {
+    format!("i{i:02}")
+}
+
+fn put(i: usize, team: &str, prio: i64, title: &str) -> MutationOp {
+    MutationOp::Put {
+        model: "Issue".into(),
+        id: id(i),
+        fields: BTreeMap::from([
+            ("teamId".to_string(), Value::String(team.into())),
+            ("prio".to_string(), Value::I64(prio)),
+            ("title".to_string(), Value::String(title.into())),
+        ]),
+        sync_groups: vec![],
+    }
+}
+
+fn request(mode: SubMode) -> SubscribeRequest {
+    let spec: QuerySpec = serde_json::from_value(serde_json::json!({
+        "model": "Issue",
+        "filter": { "type": "eq", "field": "teamId", "value": { "t": "String", "v": "eng" } },
+        "sort": [{ "field": "prio" }, { "field": "_id" }],
+        "limit": 5,
+        "includeTotal": true,
+    }))
+    .unwrap();
+    SubscribeRequest {
+        sub_id: 1,
+        spec,
+        mode,
+        overlay: None,
+        confirmed: false,
+        ids: vec![],
+        sync_filter: None,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    /// The server commits a whole row; the host gets the event only when `delivered`.
+    Server {
+        i: usize,
+        eng: bool,
+        prio: i64,
+        title: u8,
+        delivered: bool,
+    },
+    /// The tab writes the row's title (a pending write of the optimistic view).
+    Local { i: usize, title: u8 },
+    /// The tab takes its update.
+    Take,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        (0..IDS, any::<bool>(), 0..4i64, 0..4u8, any::<bool>()).prop_map(
+            |(i, eng, prio, title, delivered)| Step::Server {
+                i,
+                eng,
+                prio,
+                title,
+                delivered
+            }
+        ),
+        (0..IDS, 0..4u8).prop_map(|(i, title)| Step::Local { i, title }),
+        Just(Step::Take),
+    ]
+}
+
+struct World {
+    host: Engine,
+    server: Engine,
+    live: LiveTable,
+    seq: u64,
+    local: u64,
+    /// What the tab shows: its result and the rows it holds.
+    result: Option<SubResult>,
+    rows: BTreeMap<RowKey, RowState>,
+    mode: SubMode,
+}
+
+impl World {
+    fn new(seed: &[(bool, i64)], mode: SubMode) -> Self {
+        let open = || {
+            SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap()
+        };
+        let mut w = World {
+            host: open(),
+            server: open(),
+            live: LiveTable::new(),
+            seq: 0,
+            local: 0,
+            result: None,
+            rows: BTreeMap::new(),
+            mode,
+        };
+        for (i, (eng, prio)) in seed.iter().enumerate() {
+            // The host does not hold the slice: only the server has the rows.
+            w.commit(put(i, if *eng { "eng" } else { "des" }, *prio, "t0"), false);
+        }
+        w.live.connect(0);
+        w.live.subscribe(0, request(mode), &schema()).unwrap();
+        assert!(w.live.hold_remote(0, 1));
+        assert!(w.live.is_waiting(0, 1));
+        w
+    }
+
+    fn commit(&mut self, op: MutationOp, delivered: bool) {
+        self.seq += 1;
+        let batch = ServerBatch {
+            events: vec![CommittedEvent::new(self.seq, None, op)],
+            rejected: vec![],
+            head_seq: self.seq,
+        };
+        self.server.apply_server_batch(&batch).unwrap();
+        if delivered {
+            self.live
+                .apply_server_batch(&mut self.host, &batch)
+                .unwrap();
+        }
+    }
+
+    /// The server's answer, as `POST /sync/query` gives it.
+    fn answer(&mut self) {
+        let (result, rows) = run_subscription(&self.server, &request(self.mode));
+        assert!(self.live.remote_answer(0, 1, result, rows));
+    }
+
+    /// The slice comes: the host hydrates the server's rows of it, then runs the query.
+    fn go_local(&mut self) {
+        let rows: Vec<(RowKey, RowState)> = (0..IDS)
+            .filter_map(|i| {
+                let key = RowKey::new("Issue", id(i));
+                let row = self.server.confirmed_view().get_raw(&key).unwrap()?;
+                Some((key, row))
+            })
+            .collect();
+        self.live
+            .hydrate_rows(&mut self.host, &rows, Some(self.seq))
+            .unwrap();
+        self.live.go_local(0, 1);
+    }
+
+    /// Take the tab's update; returns whether it changed what the tab shows.
+    fn take(&mut self) -> bool {
+        let Some(frame) = self.live.take_update(&self.host, 0).unwrap() else {
+            return false;
+        };
+        let (h, rows) = decode_update(&frame).unwrap();
+        let before = (self.result.clone(), self.shown());
+        for r in h.results {
+            if r.sub_id == 1 {
+                self.result = Some(r);
+            }
+        }
+        for gone in h.removed {
+            if gone.view.is_none() {
+                self.rows.remove(&RowKey::new(gone.model, gone.id));
+            }
+        }
+        for (k, r) in rows {
+            self.rows.insert(k, r);
+        }
+        before != (self.result.clone(), self.shown())
+    }
+
+    /// The rows the tab's result shows.
+    fn shown(&self) -> Vec<(String, Option<RowState>)> {
+        let ids = self
+            .result
+            .as_ref()
+            .map(|r| r.ids.clone())
+            .unwrap_or_default();
+        ids.into_iter()
+            .map(|i| {
+                let row = self.rows.get(&RowKey::new("Issue", i.as_str())).cloned();
+                (i, row)
+            })
+            .collect()
+    }
+}
+
+/// Fields of a row as a view shows them (sequence numbers aside).
+fn visible(row: &RowState) -> BTreeMap<String, String> {
+    row.fields
+        .iter()
+        .map(|(k, v)| (k.clone(), format!("{:?}", v.value)))
+        .collect()
+}
+
+fn run(
+    seed: Vec<(bool, i64)>,
+    before: Vec<Step>,
+    after: Vec<Step>,
+    mode: SubMode,
+) -> Result<(), TestCaseError> {
+    let mut w = World::new(&seed, mode);
+    // Waiting: the tab gets nothing for the query.
+    w.take();
+    prop_assert!(w.result.is_none(), "a waiting query has no result");
+    w.answer();
+    w.take();
+    let answered = w.result.clone().expect("the answer reaches the tab");
+    let (server_result, server_rows) = run_subscription(&w.server, &request(mode));
+    prop_assert_eq!(&answered, &server_result);
+    if mode == SubMode::Rows {
+        for (k, r) in &server_rows {
+            prop_assert_eq!(
+                w.rows.get(k).map(visible),
+                Some(visible(r)),
+                "row {:?} as the server has it",
+                k
+            );
+        }
+    }
+    let quiet = before.is_empty();
+    for s in before {
+        apply(&mut w, s);
+        // While answered, the ids are the server's answer.
+        prop_assert_eq!(w.result.as_ref().map(|r| &r.ids), Some(&answered.ids));
+    }
+    w.take();
+    // Each shown row is the engine's over the server's base: pending writes on top.
+    w.go_local();
+    let changed = w.take();
+    if quiet {
+        prop_assert!(
+            !changed,
+            "going local with nothing changed changed the view"
+        );
+    }
+    for s in after {
+        apply(&mut w, s);
+    }
+    w.take();
+    let (fresh, rows) = run_subscription(&w.host, &request(mode));
+    prop_assert_eq!(w.result.as_ref(), Some(&fresh), "local result");
+    if mode == SubMode::Rows {
+        for (k, r) in rows {
+            prop_assert_eq!(
+                w.rows.get(&k).map(visible),
+                Some(visible(&r)),
+                "row {:?} as the engine has it",
+                k
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply(w: &mut World, s: Step) {
+    match s {
+        Step::Server {
+            i,
+            eng,
+            prio,
+            title,
+            delivered,
+        } => w.commit(
+            put(
+                i,
+                if eng { "eng" } else { "des" },
+                prio,
+                &format!("s{title}"),
+            ),
+            delivered,
+        ),
+        Step::Local { i, title } => {
+            w.local += 1;
+            let op = MutationOp::Patch {
+                model: "Issue".into(),
+                id: id(i),
+                fields: BTreeMap::from([("title".to_string(), Value::String(format!("l{title}")))]),
+                sync_groups: None,
+            };
+            w.live
+                .apply_local(&mut w.host, &format!("c{}", w.local), op)
+                .unwrap();
+        }
+        Step::Take => {
+            w.take();
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn remote_answers_match_the_server_and_go_local_without_a_change(
+        seed in proptest::collection::vec((any::<bool>(), 0..4i64), IDS),
+        before in proptest::collection::vec(step(), 0..6),
+        after in proptest::collection::vec(step(), 0..6),
+        rows in any::<bool>(),
+    ) {
+        run(seed, before, after, if rows { SubMode::Rows } else { SubMode::Count })?;
+    }
+}
+
+#[test]
+fn going_local_with_nothing_changed_sends_no_change() {
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (i % 3 != 0, (i % 4) as i64)).collect();
+    run(seed, vec![], vec![], SubMode::Rows).unwrap();
+}
+
+#[test]
+fn an_answer_for_a_query_that_runs_locally_is_dropped() {
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (i % 2 == 0, 1)).collect();
+    let mut w = World::new(&seed, SubMode::Rows);
+    w.go_local();
+    let (result, rows) = run_subscription(&w.server, &request(SubMode::Rows));
+    assert!(!w.live.remote_answer(0, 1, result, rows));
+    w.take();
+    let (fresh, _) = run_subscription(&w.host, &request(SubMode::Rows));
+    assert_eq!(w.result.as_ref(), Some(&fresh));
+}

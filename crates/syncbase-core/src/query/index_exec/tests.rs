@@ -1357,7 +1357,24 @@ fn check_scans(
 ) -> std::result::Result<(), TestCaseError> {
     let schema = engine.schema();
     let rows = view.scan_model(MODEL, sf).unwrap();
+    let model = schema.get_model(MODEL).unwrap();
     let keys_of = |r: &RowState, index: &str| -> Vec<String> {
+        // The equality keys of an index the store keeps no equality list of
+        // (an `indexed` field, a compound index): a scan still answers them.
+        let sources = model.equality_sources(index);
+        if !sources.is_empty() && !model.stores_equality_list(index) {
+            if r.is_deleted() {
+                return Vec::new();
+            }
+            return sources
+                .iter()
+                .filter_map(|fields| {
+                    let parts: Option<Vec<String>> =
+                        fields.iter().map(|f| r.scalar_field(f).and_then(|v| v.to_index_key())).collect();
+                    parts.map(|p| p.join("\x1f"))
+                })
+                .collect();
+        }
         crate::index::maintain::DocEntries::of(schema, MODEL, r)
             .map(|e| {
                 e.plain

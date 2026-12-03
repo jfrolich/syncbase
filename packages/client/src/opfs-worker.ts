@@ -3,6 +3,7 @@ import type { CommandDefinition } from "./command.ts";
 import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration, toMigrationRegistry } from "./migration.ts";
 import type { PartitionCursorMap, PendingMutation } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
+import type { HostTrace } from "./host-trace.ts";
 import { commandApply, opToRustJson, rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 
 interface SyncAccessHandleLike {
@@ -33,7 +34,8 @@ export interface OpfsDirectoryHandleLike {
 
 interface OpfsDirs {
   dbDir: OpfsDirectoryHandleLike;
-  segDir: OpfsDirectoryHandleLike;
+  /** The engine's stored objects: segments and index files. */
+  objDir: OpfsDirectoryHandleLike;
 }
 
 /**
@@ -60,7 +62,7 @@ type OpfsWorkerHostState =
       /** Markers as of the last flush: every row they cover is in a segment on disk. */
       persistedSlicesJson: string;
       /** Engine segment id -> file stem in OPFS, for every segment whose bytes are on disk. */
-      segmentsOnDisk: Map<string, string>;
+      objectsOnDisk: Map<string, string>;
       /** Head sequence as of the last flush: every event up to it is in a segment on disk. */
       persistedHeadSeq: number;
       /**
@@ -77,9 +79,11 @@ type ReadyHost = Extract<OpfsWorkerHostState, { status: "ready" }>;
 
 /**
  * Layout version of `manifest.json`. A replica written in another layout is discarded and
- * re-synced. Version 2 names segment files uniquely per session (see `writeSegment`).
+ * re-synced. Version 3 saves the engine's own stored state (RFC 0004 section 10.6): every
+ * segment and index file the engine names, under file names unique per session (see
+ * `writeObject`), and its manifest, so a reopen decodes and indexes nothing.
  */
-const OPFS_FORMAT = 2;
+const OPFS_FORMAT = 3;
 
 export interface OpfsWorkerHostOptions {
   /** Auto-flush dirty L0 `SBSEG001` segments to OPFS after this many server batches (default: 40). */
@@ -116,6 +120,8 @@ export interface OpfsWorkerHostOptions {
    * first.
    */
   scheduleStep?: (step: () => void, priority: 1 | 2) => Promise<void>;
+  /** Phases of the open, ingests and jobs (benchmarks, `host-trace.ts`). */
+  trace?: HostTrace;
   /**
    * Back-pressure (RFC 0004 section 10.3): while a flush runs and the active memtable holds
    * more rows than this, flush steps queue with server batches and hydration slices
@@ -235,6 +241,7 @@ export class OpfsWorkerHost {
       });
     this._customRoot = options.getOpfsRoot !== undefined;
     this._onDatabaseWait = options.onDatabaseWait;
+    this._trace = options.trace;
     this._getOpfsRoot =
       options.getOpfsRoot ??
       (async () => {
@@ -247,6 +254,7 @@ export class OpfsWorkerHost {
 
   private readonly _customRoot: boolean;
   private readonly _onDatabaseWait?: (waiting: boolean) => void;
+  private readonly _trace?: HostTrace;
 
   get isReady(): boolean {
     return this._state.status === "ready";
@@ -336,9 +344,8 @@ export class OpfsWorkerHost {
       const done = await this.runJob(ready, "compact", Number(tombstoneWatermark));
       await this.runDueJobs(ready);
       if (!done?.segment) return null;
-      await this.writeMissingSegments(ready);
       await this.persistManifest(ready);
-      await this.removeReplacedSegments(ready);
+      await this.removeReplacedObjects(ready);
       return done.segment;
     });
   }
@@ -371,9 +378,8 @@ export class OpfsWorkerHost {
       const done = await this.runJob(ready, "evict", undefined, JSON.stringify(kept));
       await this.runDueJobs(ready);
       if (done) {
-        await this.writeMissingSegments(ready);
         await this.persistManifest(ready);
-        await this.removeReplacedSegments(ready);
+        await this.removeReplacedObjects(ready);
       }
       return done?.affectedCount ?? 0;
     });
@@ -429,7 +435,7 @@ export class OpfsWorkerHost {
       ready.persistedSlicesJson = "[]";
       ready.persistedHeadSeq = 0;
       ready.persistedPartitionSeqs = {};
-      ready.segmentsOnDisk.clear();
+      ready.objectsOnDisk.clear();
       if (!ready.dirs) return;
       await this.wipeConfirmedFiles(ready.dirs);
       if (!keepPending) {
@@ -460,25 +466,30 @@ export class OpfsWorkerHost {
     }
 
     const promise = (async () => {
+      const tOpen = this._trace?.now() ?? 0;
       this._schemaJson = schemaJson;
-      let engine = this.newEngine(schemaJson);
+      let engine: RustWasmEngineInstance | null = null;
+      const tDirs = this._trace?.now() ?? 0;
       const dirs = await this.openOpfs(dbName);
+      this._trace?.add("open.dirs", tDirs);
       let pendingBytes: Uint8Array | null = null;
       let slicesJson = "[]";
       let partitionSeqs: PartitionCursorMap = {};
       let syncGroups: string[] | null = null;
-      const segmentsOnDisk = new Map<string, string>();
+      const objectsOnDisk = new Map<string, string>();
       let savedVersion = this._schemaVersion;
       let migrated = false;
       if (dirs) {
-        const restored = await this.restoreSegmentsFromOpfs(engine, dirs, segmentsOnDisk);
+        const tRestore = this._trace?.now() ?? 0;
+        const restored = await this.restoreFromOpfs(schemaJson, dirs, objectsOnDisk);
+        this._trace?.add("open.restore", tRestore, { n: objectsOnDisk.size });
         if (restored === null) {
-          // Another layout, or a segment is missing: a partial replica with a cursor would never
+          // Another layout, or a file is missing: a partial replica with a cursor would never
           // be repaired by catch-up, so start empty and let the client bootstrap again.
-          engine = this.newEngine(schemaJson);
-          segmentsOnDisk.clear();
+          objectsOnDisk.clear();
           await this.wipeConfirmedFiles(dirs);
         } else {
+          engine = restored.engine;
           slicesJson = restored.slicesJson;
           partitionSeqs = restored.partitionSeqs;
           syncGroups = restored.syncGroups;
@@ -498,10 +509,11 @@ export class OpfsWorkerHost {
         if (savedVersion !== this._schemaVersion) {
           // The replica was saved by another version of the app (RFC 0004 section 8.9).
           const canMigrate = savedVersion < this._schemaVersion && this._migrations.canMigrate(savedVersion, this._schemaVersion);
-          const head = engine.headSeq();
-          const rows = canMigrate ? this._migrations.migrateRows(decodeRows(engine.exportConfirmedRows!(false)), savedVersion, this._schemaVersion) : [];
+          const old = engine ?? this.newEngine(schemaJson);
+          const head = old.headSeq();
+          const rows = canMigrate ? this._migrations.migrateRows(decodeRows(old.exportConfirmedRows!(false)), savedVersion, this._schemaVersion) : [];
           engine = this.newEngine(schemaJson);
-          segmentsOnDisk.clear();
+          objectsOnDisk.clear();
           // The old segments go; the migrated rows are written by the next flush (until then, a
           // reopen finds no replica and bootstraps again: never a half-migrated one).
           await this.wipeConfirmedFiles(dirs);
@@ -529,6 +541,7 @@ export class OpfsWorkerHost {
           await this.writeOpfsFile(dirs.dbDir, "schema.json", new TextEncoder().encode(JSON.stringify({ schemaVersion: this._schemaVersion })));
         }
       }
+      engine ??= this.newEngine(schemaJson);
       // The pending writes go back into the engine (commands are registered).
       const livePending = new Map<string, PendingMutation>();
       if (pendingBytes && pendingBytes.length > 0) {
@@ -552,7 +565,7 @@ export class OpfsWorkerHost {
         dirtySinceFlush: 0,
         slicesJson,
         persistedSlicesJson: slicesJson,
-        segmentsOnDisk,
+        objectsOnDisk,
         persistedHeadSeq: migrated ? 0 : Number(engine.headSeq()),
         partitionSeqs,
         persistedPartitionSeqs: migrated ? {} : { ...partitionSeqs },
@@ -561,6 +574,7 @@ export class OpfsWorkerHost {
       // A migrated replica is saved again at once (segments of the new version, then the manifest).
       if (migrated) void this.flushL0().catch(() => {});
       const headSeq = Number(engine.headSeq());
+      this._trace?.add("open", tOpen, { n: livePending.size });
       return {
         headSeq,
         schemaVersion: this._schemaVersion,
@@ -586,6 +600,8 @@ export class OpfsWorkerHost {
         this._idleTimer = null;
       }
       ready.dirtySinceFlush = 0;
+      const tFlush = this._trace?.now() ?? 0;
+      const rowsBefore = ready.engine.memtableRows();
       // The flush job freezes the memtable as it starts (same tick): every row the current
       // markers cover is in the frozen memtable, and batches applied while the job steps and
       // the writes below are in flight go to the new memtable, not covered by this cursor.
@@ -599,14 +615,13 @@ export class OpfsWorkerHost {
         JSON.stringify(ready.persistedPartitionSeqs) !== JSON.stringify(partitionSeqs);
       ready.persistedSlicesJson = slicesJson;
       ready.persistedPartitionSeqs = partitionSeqs;
-      // Objects are written as the job produced them (new segment files first), the manifest
-      // last: a crash at any await leaves the previous manifest naming complete files.
-      const wrote = await this.writeMissingSegments(ready);
       ready.persistedHeadSeq = headSeq;
       // The pending file first: a manifest whose state settled a write never sits next to a
-      // file that still lists it (a reopen would send it again).
+      // file that still lists it (a reopen would send it again). Then the new objects, the
+      // manifest last: a crash at any await leaves the previous manifest naming complete files.
       if (this.settleLiveWrites(ready)) await this.savePendingFile(ready);
-      if (wrote || changed) await this.persistManifest(ready);
+      await this.persistManifest(ready, changed);
+      this._trace?.add("flush", tFlush, { n: rowsBefore });
       await this.runDueJobs(ready);
       await this.compactIfNeeded(ready);
       return done?.segment ?? null;
@@ -673,8 +688,15 @@ export class OpfsWorkerHost {
     this._ingesting++;
     const run = this._ingest.then(async () => {
       try {
+        const t0 = this._trace?.now() ?? 0;
+        let busy = 0;
+        let steps = 0;
         // Decoding the request (a copy of a large rows frame) is a step of its own.
-        await this._scheduleStep(begin, 1);
+        await this._scheduleStep(() => {
+          const s = performance.now();
+          begin();
+          busy += performance.now() - s;
+        }, 1);
         let out: number | undefined;
         while (out === undefined) {
           // Memory bound: past twice the threshold, wait for the running flush to publish.
@@ -682,10 +704,14 @@ export class OpfsWorkerHost {
             await this.jobsIdle();
           }
           await this._scheduleStep(() => {
+            const s = performance.now();
             out = engine.ingestStep(this._stepBudgetMs, this._ingestSlice);
+            busy += performance.now() - s;
+            steps++;
           }, 1);
           this.afterWrite(ready);
         }
+        this._trace?.add("ingest", t0, { n: steps, bytes, busyMs: busy });
         return out;
       } finally {
         this._ingesting--;
@@ -872,14 +898,21 @@ export class OpfsWorkerHost {
     } catch {}
   }
 
-  /** An engine with the app's commands registered. */
+  /** An engine with the app's commands registered, unlogged. */
   private newEngine(schemaJson: string): RustWasmEngineInstance {
     const engine = new this._wasm.WasmEngine(schemaJson);
+    this.prepareEngine(engine);
+    return engine;
+  }
+
+  private prepareEngine(engine: RustWasmEngineInstance): void {
+    // A replica is saved and reopened from its flushed state only (`persistManifest`): the
+    // engine's WAL and replay log would hold every unflushed row a second time.
+    engine.setUnlogged?.(true);
     for (const def of this._commands) {
       if (!engine.registerCommand) throw new Error("syncbase-wasm bundle cannot run commands (rebuild it)");
       engine.registerCommand(def.name, commandApply(def));
     }
-    return engine;
   }
 
   /** Resolves once every job queued so far finished. */
@@ -896,22 +929,6 @@ export class OpfsWorkerHost {
       await Promise.all([io, ingest, pending]);
       if (io === this._io && ingest === this._ingest && pending === this._pendingWrite) return;
     }
-  }
-
-  /**
-   * Write every segment the engine holds that is not in OPFS yet. Besides the L0
-   * segment just flushed, that covers the segments `hydrateRows` builds directly
-   * (bootstrap and partial loads), which never pass through the memtable.
-   */
-  private async writeMissingSegments(ready: ReadyHost): Promise<boolean> {
-    if (!ready.dirs) return false;
-    let wrote = false;
-    for (const id of this.segmentIds(ready)) {
-      if (ready.segmentsOnDisk.has(id)) continue;
-      await this.writeSegment(ready, id, ready.engine.exportSegment(id));
-      wrote = true;
-    }
-    return wrote;
   }
 
   private serialized<T>(task: () => Promise<T>): Promise<T> {
@@ -935,20 +952,19 @@ export class OpfsWorkerHost {
     const done = await this.runJob(ready, "compact", 0);
     await this.runDueJobs(ready);
     if (!done) return;
-    await this.writeMissingSegments(ready);
     await this.persistManifest(ready);
-    await this.removeReplacedSegments(ready);
+    await this.removeReplacedObjects(ready);
   }
 
-  /** Delete the files of segments the engine no longer names (after the manifest that drops them). */
-  private async removeReplacedSegments(ready: ReadyHost): Promise<void> {
+  /** Delete the files of objects the engine no longer names (after the manifest that drops them). */
+  private async removeReplacedObjects(ready: ReadyHost): Promise<void> {
     if (!ready.dirs) return;
-    const live = new Set(this.segmentIds(ready));
-    for (const [id, stem] of Array.from(ready.segmentsOnDisk)) {
-      if (live.has(id)) continue;
-      ready.segmentsOnDisk.delete(id);
+    const live = new Set(this.storedKeys(ready));
+    for (const [key, file] of Array.from(ready.objectsOnDisk)) {
+      if (live.has(key)) continue;
+      ready.objectsOnDisk.delete(key);
       try {
-        await ready.dirs.segDir.removeEntry(`${stem}.sbseg`);
+        await ready.dirs.objDir.removeEntry(file);
       } catch {}
     }
   }
@@ -956,6 +972,10 @@ export class OpfsWorkerHost {
   private segmentIds(ready: ReadyHost): string[] {
     const manifest = JSON.parse(ready.engine.manifestJson()) as { segments?: Array<{ id: string }> };
     return (manifest.segments ?? []).map((seg) => seg.id);
+  }
+
+  private storedKeys(ready: ReadyHost): string[] {
+    return JSON.parse(ready.engine.storedObjectKeys!()) as string[];
   }
 
   private requireReady(): ReadyHost {
@@ -970,30 +990,37 @@ export class OpfsWorkerHost {
       const clean = dbName.replace(/[^a-zA-Z0-9._-]/g, "_");
       if (!this._customRoot) await holdDatabaseLock(`syncbase-db:${clean}`, this._onDatabaseWait);
       const dbDir = await root.getDirectoryHandle(`syncbase-${clean}`, { create: true });
-      const segDir = await dbDir.getDirectoryHandle("segments", { create: true });
-      return { dbDir, segDir };
+      const objDir = await dbDir.getDirectoryHandle("objects", { create: true });
+      return { dbDir, objDir };
     } catch {
       return null;
     }
   }
 
   /**
-   * Import the replica saved by an earlier session. Returns its loaded-slice markers,
-   * `"[]"` when there is no replica, or `null` when it cannot be used (other layout, missing or
+   * Open the replica saved by an earlier session: the engine reopened from its stored manifest
+   * and objects (nothing decoded or indexed), with the loaded-slice markers. `{ engine: null }`
+   * when there is no replica, `null` when it cannot be used (other layout, a missing or
    * unreadable file).
    */
-  private async restoreSegmentsFromOpfs(
-    engine: RustWasmEngineInstance,
-    { dbDir, segDir }: OpfsDirs,
-    segmentsOnDisk: Map<string, string>,
-  ): Promise<{ slicesJson: string; partitionSeqs: PartitionCursorMap; syncGroups: string[] | null; schemaVersion: number | null } | null> {
+  private async restoreFromOpfs(
+    schemaJson: string,
+    { dbDir, objDir }: OpfsDirs,
+    objectsOnDisk: Map<string, string>,
+  ): Promise<{
+    engine: RustWasmEngineInstance | null;
+    slicesJson: string;
+    partitionSeqs: PartitionCursorMap;
+    syncGroups: string[] | null;
+    schemaVersion: number | null;
+  } | null> {
     const manifestBytes = await this.readOpfsFile(dbDir, "manifest.json");
-    if (!manifestBytes) return { slicesJson: "[]", partitionSeqs: {}, syncGroups: null, schemaVersion: null };
+    if (!manifestBytes) return { engine: null, slicesJson: "[]", partitionSeqs: {}, syncGroups: null, schemaVersion: null };
     let manifest: {
       format?: number;
-      segments?: Array<{ id: string; level: number }>;
+      engine?: unknown;
+      files?: Record<string, string>;
       loadedSlices?: unknown[];
-      headSeq?: number;
       partitionSeqs?: PartitionCursorMap;
       syncGroups?: string[];
       schemaVersion?: number;
@@ -1003,24 +1030,26 @@ export class OpfsWorkerHost {
     } catch {
       return null;
     }
-    if (manifest.format !== OPFS_FORMAT) return null;
-    for (const seg of manifest.segments ?? []) {
-      const bytes = await this.readOpfsFile(segDir, `${seg.id}.sbseg`);
+    if (manifest.format !== OPFS_FORMAT || !manifest.engine || !manifest.files || !this._wasm.WasmEngine.openStored) return null;
+    const keys = Object.keys(manifest.files);
+    const blobs: Uint8Array[] = [];
+    for (const key of keys) {
+      const bytes = await this.readOpfsFile(objDir, manifest.files[key]!);
       if (!bytes) return null;
-      // Imported under its file stem, which no segment the engine creates later can be named.
-      // A segment this build cannot read (an older segment format, corrupt bytes) makes the
-      // replica unusable like a missing file: the caller wipes it and the client bootstraps again.
-      try {
-        engine.importSegment(seg.id, seg.level, bytes);
-      } catch {
-        return null;
-      }
-      segmentsOnDisk.set(seg.id, seg.id);
+      blobs.push(bytes);
+      objectsOnDisk.set(key, manifest.files[key]!);
     }
-    if (typeof manifest.headSeq === "number" && manifest.headSeq > Number(engine.headSeq())) {
-      engine.hydrateRows(encodeRows([]), BigInt(manifest.headSeq));
+    let engine: RustWasmEngineInstance;
+    // A store this build cannot open (an older format, corrupt bytes) is unusable like a missing
+    // file: the caller wipes it and the client bootstraps again.
+    try {
+      engine = this._wasm.WasmEngine.openStored(schemaJson, JSON.stringify(manifest.engine), JSON.stringify(keys), blobs);
+    } catch {
+      return null;
     }
+    this.prepareEngine(engine);
     return {
+      engine,
       slicesJson: Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]",
       partitionSeqs: manifest.partitionSeqs && typeof manifest.partitionSeqs === "object" ? { ...manifest.partitionSeqs } : {},
       syncGroups: Array.isArray(manifest.syncGroups) ? [...manifest.syncGroups] : null,
@@ -1035,51 +1064,61 @@ export class OpfsWorkerHost {
       await dirs.dbDir.removeEntry("manifest.json");
     } catch {}
     try {
+      await dirs.dbDir.removeEntry("objects", { recursive: true });
+    } catch {}
+    try {
       await dirs.dbDir.removeEntry("segments", { recursive: true });
     } catch {}
     try {
-      dirs.segDir = await dirs.dbDir.getDirectoryHandle("segments", { create: true });
+      dirs.objDir = await dirs.dbDir.getDirectoryHandle("objects", { create: true });
     } catch {}
   }
 
   /**
-   * Write one segment under a file name unique to this session. The engine restarts its segment
-   * numbering whenever it is rebuilt from OPFS, so its own ids repeat across sessions: reusing
-   * them as file names would overwrite a file that the saved manifest still refers to.
+   * Write one stored object under a file name unique to this session: an object id the engine
+   * makes after a reopen can repeat one an earlier session wrote without naming it in a manifest
+   * (it crashed in between), and a file a saved manifest names must never be overwritten.
    */
-  private async writeSegment(ready: ReadyHost, segmentId: string, bytes: Uint8Array): Promise<void> {
+  private async writeObject(ready: ReadyHost, key: string, bytes: Uint8Array): Promise<void> {
     if (!ready.dirs) return;
-    const stem = `${this._fileNonce}-${segmentId}`;
-    await this.writeOpfsFile(ready.dirs.segDir, `${stem}.sbseg`, bytes);
-    ready.segmentsOnDisk.set(segmentId, stem);
+    // `seg-…` objects are `SBSEG001` segments, `index/idx-…` objects `SBIDX001` index files.
+    const file = key.startsWith("index/") ? `${this._fileNonce}-${key.slice("index/".length)}.sbidx` : `${this._fileNonce}-${key}.sbseg`;
+    await this.writeOpfsFile(ready.dirs.objDir, file, bytes);
+    ready.objectsOnDisk.set(key, file);
   }
 
-  private async persistManifest(ready: ReadyHost): Promise<void> {
-    const { engine, dirs, persistedHeadSeq, persistedPartitionSeqs, syncGroups, segmentsOnDisk } = ready;
-    if (!dirs) return;
+  /**
+   * Save the engine's stored state: the objects it names that are not on disk yet, then
+   * `manifest.json` with its stored manifest (the flushed state, RFC 0004 section 10.6), the
+   * loaded-slice markers, cursors and groups. The state is taken at once (a job publishing
+   * meanwhile does not mix in), and the manifest goes last, so a crash leaves the previous one
+   * naming complete files. Without `force`, nothing is written when no object was missing.
+   */
+  private async persistManifest(ready: ReadyHost, force = true): Promise<boolean> {
+    const { engine, dirs, persistedPartitionSeqs, syncGroups, objectsOnDisk } = ready;
+    if (!dirs) return false;
+    const stored = JSON.parse(engine.storedManifestJson!()) as unknown;
+    const keys = this.storedKeys(ready);
+    const missing = keys.filter((k) => !objectsOnDisk.has(k)).map((k) => [k, engine.exportObject!(k)] as const);
+    if (missing.length === 0 && !force) return false;
+    for (const [key, bytes] of missing) await this.writeObject(ready, key, bytes);
     // A slice unloaded since the last flush (its rows evicted) is not claimed: the manifest may
     // go out with an eviction before the next flush.
     if (ready.persistedSlicesJson !== ready.slicesJson) {
       const current = new Set((JSON.parse(ready.slicesJson) as unknown[]).map((x) => JSON.stringify(x)));
       ready.persistedSlicesJson = JSON.stringify((JSON.parse(ready.persistedSlicesJson) as unknown[]).filter((x) => current.has(JSON.stringify(x))));
     }
-    const persistedSlicesJson = ready.persistedSlicesJson;
-    const manifest = JSON.parse(engine.manifestJson()) as Record<string, unknown> & {
-      segments?: Array<{ id: string }>;
+    const manifest: Record<string, unknown> = {
+      format: OPFS_FORMAT,
+      engine: stored,
+      files: Object.fromEntries(keys.map((k) => [k, objectsOnDisk.get(k)!])),
+      loadedSlices: JSON.parse(ready.persistedSlicesJson) as unknown[],
+      schemaVersion: this._schemaVersion,
     };
-    // List only segments whose bytes are on disk, under their file stems.
-    manifest.segments = (manifest.segments ?? []).flatMap((seg) => {
-      const stem = segmentsOnDisk.get(seg.id);
-      return stem === undefined ? [] : [{ ...seg, id: stem }];
-    });
-    manifest.format = OPFS_FORMAT;
-    manifest.loadedSlices = JSON.parse(persistedSlicesJson) as unknown[];
-    manifest.headSeq = persistedHeadSeq;
     if (Object.keys(persistedPartitionSeqs).length > 0) manifest.partitionSeqs = persistedPartitionSeqs;
     if (syncGroups) manifest.syncGroups = syncGroups;
-    manifest.schemaVersion = this._schemaVersion;
-    const bytes = new TextEncoder().encode(JSON.stringify(manifest));
-    await this.writeOpfsFile(dirs.dbDir, "manifest.json", bytes);
+    await this.writeOpfsFile(dirs.dbDir, "manifest.json", new TextEncoder().encode(JSON.stringify(manifest)));
+    return true;
   }
 
   private async writeOpfsFile(

@@ -166,6 +166,38 @@ pub struct ModelSchema {
     pub allowed_sync_group_prefixes: Vec<String>,
 }
 
+impl ModelSchema {
+    fn is_indexed(&self, field: &str) -> bool {
+        self.fields.iter().any(|f| f.indexed && f.name == field)
+    }
+
+    /// The field lists whose `Value::to_index_key` equality keys (joined by
+    /// `\x1f`) the name `index` stands for in a key scan: the `indexed`
+    /// field of that name, and every declared index of that name.
+    pub fn equality_sources(&self, index: &str) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        if self.is_indexed(index) {
+            out.push(vec![index.to_string()]);
+        }
+        for idx in &self.indexes {
+            if idx.name == index && !idx.fields.is_empty() {
+                out.push(idx.fields.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether the store keeps an equality list named `index` (one list per
+    /// index, RFC 0004 section 10.6): only for a declared single-field index
+    /// over a field that is not `indexed`. An `indexed` field keeps only its
+    /// `__ord:` list and a compound index only its `__ordx:` list; a key scan
+    /// of their names is answered from those ([`Self::equality_sources`]).
+    pub fn stores_equality_list(&self, index: &str) -> bool {
+        let sources = self.equality_sources(index);
+        !sources.is_empty() && sources.iter().all(|f| f.len() == 1 && !self.is_indexed(&f[0]))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaDescriptor {
     pub models: BTreeMap<String, ModelSchema>,
@@ -199,11 +231,6 @@ impl SchemaDescriptor {
         let full_text = index_name.strip_prefix(FULL_TEXT_INDEX_PREFIX);
         let mut keys = Vec::new();
         for f in &model.fields {
-            if f.indexed && f.name == index_name {
-                if let Some(k) = row.scalar_field(&f.name).and_then(|v| v.to_index_key()) {
-                    keys.push(k);
-                }
-            }
             if f.indexed && ordered == Some(f.name.as_str()) {
                 if let Some(k) = row.scalar_field(&f.name).and_then(encode_ordered_index_key) {
                     keys.push(k);
@@ -214,16 +241,11 @@ impl SchemaDescriptor {
             if idx.fields.len() >= 2 && compound_ordered == Some(idx.name.as_str()) {
                 keys.extend(compound_ordered_key(idx, row));
             }
-            if idx.fields.is_empty() || idx.name != index_name {
+            if idx.fields.len() != 1 || idx.name != index_name || !model.stores_equality_list(&idx.name) {
                 continue;
             }
-            let parts: Option<Vec<String>> = idx
-                .fields
-                .iter()
-                .map(|f| row.scalar_field(f).and_then(|v| v.to_index_key()))
-                .collect();
-            if let Some(parts) = parts {
-                keys.push(parts.join("\x1f"));
+            if let Some(k) = row.scalar_field(&idx.fields[0]).and_then(|v| v.to_index_key()) {
+                keys.push(k);
             }
         }
         for f in &model.fields {
@@ -239,14 +261,42 @@ impl SchemaDescriptor {
     /// Extract `(index_name, encoded_key)` entries for a live row based on the
     /// model's declared indexed fields and compound indexes:
     ///
-    /// - `indexed` field `f`: an equality posting under `f` (`Value::to_index_key`)
-    ///   plus an ordered posting under `__ord:f` (`encode_ordered_index_key`,
-    ///   every non-null value) for range, prefix, and ordered scans.
-    /// - compound index: one `\x1f`-joined equality posting, and for two or
-    ///   more fields one ordered posting under `__ordx:<index>`
-    ///   ([`encode_compound_ordered_key`]).
+    /// One list per index (RFC 0004 section 10.6):
+    ///
+    /// - `indexed` field `f`: an ordered posting under `__ord:f`
+    ///   (`encode_ordered_index_key`, every non-null value), which answers
+    ///   equality, range, prefix and ordered scans.
+    /// - index of two or more fields: an ordered posting under
+    ///   `__ordx:<index>` ([`encode_compound_ordered_key`]).
+    /// - index of one field that is not `indexed`: an equality posting under
+    ///   the index name (`Value::to_index_key`); over an `indexed` field it
+    ///   adds nothing.
     /// - `full_text` field `f`: one `__ft:f` posting per token.
     pub fn extract_index_keys(&self, model_name: &str, row: &RowState) -> Vec<(String, String)> {
+        let mut keys = self.extract_plain_index_keys(model_name, row);
+        let Some(model) = self.models.get(model_name) else {
+            return keys;
+        };
+        if row.is_deleted() {
+            return keys;
+        }
+        for f in &model.fields {
+            if !f.full_text {
+                continue;
+            }
+            if let Some(Value::String(s)) = row.scalar_field(&f.name) {
+                let index_name = full_text_index_name(&f.name);
+                for token in tokenize_full_text(s) {
+                    keys.push((index_name.clone(), token));
+                }
+            }
+        }
+        keys
+    }
+
+    /// [`Self::extract_index_keys`] without the full-text tokens (whose
+    /// frequencies [`crate::index::maintain::DocEntries`] counts itself).
+    pub fn extract_plain_index_keys(&self, model_name: &str, row: &RowState) -> Vec<(String, String)> {
         if row.is_deleted() {
             return Vec::new();
         }
@@ -262,9 +312,6 @@ impl SchemaDescriptor {
             let Some(val) = row.scalar_field(&f.name) else {
                 continue;
             };
-            if let Some(eq_key) = val.to_index_key() {
-                keys.push((f.name.clone(), eq_key));
-            }
             if let Some(ord_key) = encode_ordered_index_key(val) {
                 keys.push((ordered_index_name(&f.name), ord_key));
             }
@@ -274,38 +321,16 @@ impl SchemaDescriptor {
             if idx.fields.is_empty() {
                 continue;
             }
-            let mut parts = Vec::with_capacity(idx.fields.len());
-            let mut all_present = true;
-            for fname in &idx.fields {
-                if let Some(val) = row.scalar_field(fname).and_then(|v| v.to_index_key()) {
-                    parts.push(val);
-                } else {
-                    all_present = false;
-                    break;
+            if idx.fields.len() == 1 {
+                if model.stores_equality_list(&idx.name) {
+                    if let Some(k) = row.scalar_field(&idx.fields[0]).and_then(|v| v.to_index_key()) {
+                        keys.push((idx.name.clone(), k));
+                    }
                 }
-            }
-            if all_present {
-                keys.push((idx.name.clone(), parts.join("\x1f")));
-            }
-            if idx.fields.len() >= 2 {
-                if let Some(k) = compound_ordered_key(idx, row) {
-                    keys.push((compound_ordered_index_name(&idx.name), k));
-                }
+            } else if let Some(k) = compound_ordered_key(idx, row) {
+                keys.push((compound_ordered_index_name(&idx.name), k));
             }
         }
-
-        for f in &model.fields {
-            if !f.full_text {
-                continue;
-            }
-            if let Some(Value::String(s)) = row.scalar_field(&f.name) {
-                let index_name = full_text_index_name(&f.name);
-                for token in tokenize_full_text(s) {
-                    keys.push((index_name.clone(), token));
-                }
-            }
-        }
-
         keys
     }
 }

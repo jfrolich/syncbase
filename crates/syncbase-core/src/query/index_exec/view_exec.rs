@@ -2,6 +2,7 @@
 //! the [`Tail`], and its shared [`ReadCaches`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeBounds;
 
 use super::{
     FooterCache, IndexExecution, IndexExplain, IndexOutput, OverlayMasks, ScanSpec, Tail,
@@ -12,7 +13,7 @@ use crate::index::DocSet64;
 use crate::layer::{get_flushed_row_with_doc_id, MemLayer, ReadView};
 use crate::manifest::FieldStats;
 use crate::protocol::SyncFilter;
-use crate::query::{AggregateResult, QueryLimits, QueryResult, QuerySpec};
+use crate::query::{AggregateResult, FilterExpr, QueryLimits, QueryResult, QuerySpec};
 use crate::schema::{tokenize_full_text_counts, SchemaDescriptor};
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState, Value};
@@ -293,7 +294,180 @@ pub fn scan<O: ObjectStore>(
     spec: &ScanSpec,
     filter: Option<&SyncFilter>,
 ) -> Result<Vec<(RowKey, RowState)>> {
+    if let Some(sources) = derived_equality(view.schema, spec) {
+        return derived_scan(view, spec, &sources, filter);
+    }
     run(view, ViewJob::Scan(spec, false), filter, &QueryLimits::default())?.into_rows()
+}
+
+/// The field lists of `spec.index` when it names equality keys the store
+/// keeps no list of (an `indexed` field or a compound index, RFC 0004
+/// section 10.6): the scan is answered from their ordered lists.
+fn derived_equality(schema: &SchemaDescriptor, spec: &ScanSpec) -> Option<Vec<Vec<String>>> {
+    let model = schema.get_model(&spec.model)?;
+    let sources = model.equality_sources(&spec.index);
+    (!sources.is_empty() && !model.stores_equality_list(&spec.index)).then_some(sources)
+}
+
+/// The equality keys (`Value::to_index_key`, parts joined by `\x1f`) `row`
+/// held under an index of `sources`: what its list listed.
+fn equality_keys(sources: &[Vec<String>], row: &RowState) -> Vec<String> {
+    let mut out: Vec<String> = sources
+        .iter()
+        .filter_map(|fields| {
+            let parts: Option<Vec<String>> = fields
+                .iter()
+                .map(|f| row.scalar_field(f).and_then(Value::to_index_key))
+                .collect();
+            parts.map(|p| p.join("\x1f"))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Every value whose equality key is `key`, one per type that can print it:
+/// a row's value matches `key` only if it `values_equal`s one of these.
+fn equality_candidates(key: &str) -> Vec<Value> {
+    let mut out = vec![Value::String(key.to_string()), Value::Json(key.to_string())];
+    if key == "1" || key == "0" {
+        out.push(Value::Bool(key == "1"));
+    }
+    if let Ok(i) = key.parse::<i64>() {
+        out.push(Value::I64(i));
+    }
+    if let Ok(f) = key.parse::<f64>() {
+        out.push(Value::F64(f));
+    }
+    if key.len().is_multiple_of(2) && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        let bytes = (0..key.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&key[i..i + 2], 16).expect("hex"));
+        out.push(Value::Bytes(bytes.collect()));
+    }
+    out
+}
+
+/// A filter every row holding `key` under `fields` matches (a superset: the
+/// caller keeps the rows whose keys are `key`). `None` when `key` splits
+/// into one part per field in more than 64 ways (the caller reads every row
+/// with the fields).
+fn equality_filter(fields: &[String], key: &str) -> Option<FilterExpr> {
+    let eq = |field: &str, part: &str| FilterExpr::Or {
+        clauses: equality_candidates(part)
+            .into_iter()
+            .map(|value| FilterExpr::Eq { field: field.to_string(), value })
+            .collect(),
+    };
+    if fields.len() == 1 {
+        return Some(eq(&fields[0], key));
+    }
+    // A part may hold the separator itself: every split into `fields.len()` parts.
+    let cuts: Vec<usize> = key.match_indices('\x1f').map(|(i, _)| i).collect();
+    let mut splits = Vec::new();
+    let mut chosen = Vec::new();
+    fn walk(cuts: &[usize], from: usize, need: usize, chosen: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if need == 0 {
+            out.push(chosen.clone());
+            return;
+        }
+        for (i, &cut) in cuts.iter().enumerate().skip(from) {
+            if out.len() > 64 {
+                return;
+            }
+            chosen.push(cut);
+            walk(cuts, i + 1, need - 1, chosen, out);
+            chosen.pop();
+        }
+    }
+    walk(&cuts, 0, fields.len() - 1, &mut chosen, &mut splits);
+    if splits.len() > 64 {
+        return None;
+    }
+    let clauses: Vec<FilterExpr> = splits
+        .into_iter()
+        .map(|split| {
+            let mut start = 0;
+            let mut parts = Vec::with_capacity(fields.len());
+            for cut in split {
+                parts.push(&key[start..cut]);
+                start = cut + 1;
+            }
+            parts.push(&key[start..]);
+            FilterExpr::And {
+                clauses: fields.iter().zip(parts).map(|(f, p)| eq(f, p)).collect(),
+            }
+        })
+        .collect();
+    Some(FilterExpr::Or { clauses })
+}
+
+/// [`scan`] of a derived equality index: a query over the ordered lists for
+/// rows that may hold the keys, then exactly the rows whose equality keys
+/// (`equality_keys`) a list of the old layout would have listed, in its
+/// order: `(key, row id)`, each row once at its first key in range,
+/// reversed when descending.
+fn derived_scan<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec: &ScanSpec,
+    sources: &[Vec<String>],
+    filter: Option<&SyncFilter>,
+) -> Result<Vec<(RowKey, RowState)>> {
+    let point = spec.is_point().then(|| spec.lo.as_ref().expect("point").0.as_str());
+    let candidates = FilterExpr::Or {
+        clauses: sources
+            .iter()
+            .map(|fields| {
+                point.and_then(|key| equality_filter(fields, key)).unwrap_or_else(|| FilterExpr::And {
+                    clauses: fields.iter().map(|f| FilterExpr::Exists { field: f.clone() }).collect(),
+                })
+            })
+            .collect(),
+    };
+    let query = QuerySpec {
+        filter: Some(candidates),
+        sort: vec![crate::query::SortField::asc("_id")],
+        ..QuerySpec::new(spec.model.as_str())
+    };
+    let limits = QueryLimits {
+        max_clauses: usize::MAX,
+        max_membership_values: usize::MAX,
+        ..QueryLimits::default()
+    };
+    let (lo, hi) = spec.bounds();
+    let in_range = |k: &str| (lo, hi).contains(&k);
+    let mut rows: Vec<(String, RowKey, RowState)> = Vec::new();
+    for hit in query_all(view, &query, filter, &limits)? {
+        let Some(row) = hit.row else { continue };
+        let keys = equality_keys(sources, &row);
+        let key = if spec.descending {
+            keys.iter().rev().find(|k| in_range(k))
+        } else {
+            keys.iter().find(|k| in_range(k))
+        };
+        if let Some(key) = key {
+            rows.push((key.clone(), RowKey::new(spec.model.as_str(), hit.id.as_str()), row));
+        }
+    }
+    rows.sort_by(|a, b| (&a.0, &a.1.id).cmp(&(&b.0, &b.1.id)));
+    if spec.descending {
+        rows.reverse();
+    }
+    if let Some(n) = spec.limit {
+        rows.truncate(n);
+    }
+    Ok(rows.into_iter().map(|(_, k, r)| (k, r)).collect())
+}
+
+/// Every hit of `spec` (unlimited), page by page.
+fn query_all<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec: &QuerySpec,
+    filter: Option<&SyncFilter>,
+    limits: &QueryLimits,
+) -> Result<Vec<crate::query::QueryHit>> {
+    Ok(run(view, ViewJob::Query(spec), filter, limits)?.into_query()?.hits)
 }
 
 /// [`scan`] encoded as a rows frame ([`crate::value::encode_rows`]) straight
@@ -303,6 +477,17 @@ pub fn scan_frame<O: ObjectStore>(
     spec: &ScanSpec,
     filter: Option<&SyncFilter>,
 ) -> Result<Vec<u8>> {
+    if derived_equality(view.schema, spec).is_some() {
+        let rows = scan(view, spec, filter)?;
+        let mut w = crate::codec::BinWriter::new();
+        w.write_u32(rows.len() as u32);
+        for (key, row) in &rows {
+            w.write_str(&key.model);
+            w.write_str(&key.id);
+            row.encode(&mut w);
+        }
+        return Ok(w.into_bytes());
+    }
     let mut exec = execution(view, ViewJob::Scan(spec, false), filter, &QueryLimits::default())?
         .borrow_rows();
     exec.run_cached(view.objects, view.manifest)?;
@@ -322,6 +507,9 @@ pub fn scan_count<O: ObjectStore>(
     spec: &ScanSpec,
     filter: Option<&SyncFilter>,
 ) -> Result<usize> {
+    if derived_equality(view.schema, spec).is_some() {
+        return Ok(scan(view, spec, filter)?.len());
+    }
     Ok(run(view, ViewJob::Scan(spec, true), filter, &QueryLimits::default())?.into_count()? as usize)
 }
 

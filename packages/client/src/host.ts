@@ -42,6 +42,11 @@ export interface LiveSubscribeRequest {
   /** Ids of a `get` subscription. */
   ids?: string[];
   syncFilter?: { syncGroups: string[]; subscriptions: number[] };
+  /**
+   * The partial slice whose rows the query reads (RFC 0004 section 6.8): until the host holds
+   * them, it answers the query from the server (remote-first), or holds it.
+   */
+  slice?: { model: string; indexName: string; keyValue: string };
 }
 
 /** A subscription's result (Rust `SubResult`). */

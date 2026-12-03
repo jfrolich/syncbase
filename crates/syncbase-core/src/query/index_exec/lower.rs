@@ -14,6 +14,10 @@
 //! | predicate | `indexed` f | other f |
 //! | --- | --- | --- |
 //! | `eq`, `in` (non-null) | `__ord:f` point keys, exact unless the key is lossy | single-field index: equality key, superset; else residual |
+//!
+//! An `and` that binds every field of a compound index with `eq` also reads
+//! that index's `__ordx:` key as a superset hint when some field is not
+//! `indexed`.
 //! | `eq null`, `exists` | every `__ord:f` key (complement for `eq null`), exact | residual |
 //! | `ne`, `notIn` | complement of `eq` / `in` | as `eq` / `in` |
 //! | `range` | `__ord:f` key range, exact except lossy keys equal to a bound | residual |
@@ -31,9 +35,11 @@ use std::collections::BTreeSet;
 
 use crate::query::ast::FilterExpr;
 use crate::query::canonical::{
-    encode_ordered_index_key, ordered_prefix_range, prefix_successor, ORDERED_KEY_MAX_CHARS,
+    encode_compound_ordered_key, encode_ordered_index_key, ordered_prefix_range, prefix_successor, ORDERED_KEY_MAX_CHARS,
 };
-use crate::schema::{full_text_index_name, full_text_query_terms, ordered_index_name, ModelSchema};
+use crate::schema::{
+    compound_ordered_index_name, full_text_index_name, full_text_query_terms, ordered_index_name, ModelSchema,
+};
 use crate::segment::PostingKey;
 use crate::value::Value;
 
@@ -212,7 +218,7 @@ fn single_field_index(model: &ModelSchema, field: &str) -> Option<String> {
     model
         .indexes
         .iter()
-        .find(|i| i.fields.len() == 1 && i.fields[0] == field)
+        .find(|i| i.fields.len() == 1 && i.fields[0] == field && model.stores_equality_list(&i.name))
         .map(|i| i.name.clone())
 }
 
@@ -442,18 +448,20 @@ impl Lowerer<'_> {
             if idx.fields.iter().all(|f| is_indexed(self.model, f)) {
                 continue;
             }
-            let parts: Option<Vec<String>> = idx
+            let values: Option<Vec<&Value>> = idx
                 .fields
                 .iter()
                 .map(|f| {
                     clauses.iter().find_map(|c| match c {
-                        FilterExpr::Eq { field, value } if field == f => exact_equality_key(value),
+                        FilterExpr::Eq { field, value } if field == f && !matches!(value, Value::Null) => Some(value),
                         _ => None,
                     })
                 })
                 .collect();
-            if let Some(parts) = parts {
-                let key = PostingKey::index(self.model_name, idx.name.as_str(), parts.join("\x1f"));
+            // Every value `values_equal` to one of these has the same compound key (numbers
+            // share one encoding, truncation is the same), so the list is a superset.
+            if let Some(key) = values.and_then(|v| encode_compound_ordered_key(&v)) {
+                let key = PostingKey::index(self.model_name, compound_ordered_index_name(&idx.name), key);
                 out.push(self.leaf(Leaf::Key { key, exact: false }));
             }
         }

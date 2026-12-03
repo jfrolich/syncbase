@@ -729,14 +729,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let num = self.reserve_numbers(2);
         let seg_id = format!("seg-l0-{num:06}-g{gen}-s{head}");
         let writer = self.segment_builder(self.manifest.schema_version).writer(&seg_id, 0);
+        let rows = self.frozen.as_ref().expect("frozen").layer.len();
+        let mut changes = DocChanges::owned(&self.schema, &self.manifest.index)
+            .with_block_transformer(self.block_transformer().clone());
+        changes.reserve_rows(rows);
         Some(Job::Flush(FlushJob {
             seg_id,
             index_id: format!("idx-{:06}-g{gen}", num + 1),
             phase: FlushPhase::Rows,
             cursor: None,
-            changes: DocChanges::owned(&self.schema, &self.manifest.index)
-                .with_block_transformer(self.block_transformer().clone()),
-            ids: HashMap::new(),
+            changes,
+            ids: HashMap::with_capacity(rows),
             writer: Some(writer),
             file: None,
             written: Vec::new(),
@@ -795,7 +798,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         if let FlushPhase::File = j.phase {
             if let Some(f) = &mut j.file {
-                if !f.add_lists_while(|| budget.spend(1))? {
+                if !f.add_lists_while(|n| budget.spend(n))? {
                     return Ok(None);
                 }
                 let (bytes, meta) = j.file.take().expect("file").finish()?;
@@ -1371,7 +1374,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         if let EvictPhase::File = j.phase {
             if let Some(f) = &mut j.file {
-                if !f.add_lists_while(|| budget.spend(1))? {
+                if !f.add_lists_while(|n| budget.spend(n))? {
                     return Ok(None);
                 }
                 let (bytes, meta) = j.file.take().expect("file").finish()?;
@@ -1428,7 +1431,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 extend_delete_sets(&mut deleted, j.changes.deleted());
                 publish_deleted = Some(deleted);
             }
-            if !in_memtable.is_empty() {
+            if !in_memtable.is_empty() && !self.unlogged {
                 let num = self.reserve_numbers(1);
                 let object = format!("rep-{num:06}-g{}", next.generation);
                 let mut w = BinWriter::new();
@@ -1458,7 +1461,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 self.deleted = d;
             }
         }
-        self.replay_logged += in_memtable.len();
+        if !self.unlogged {
+            self.replay_logged += in_memtable.len();
+        }
         self.remove_from_memtable(&in_memtable);
 
         // Overlays: drop pending writes on evicted rows (and, for a purge,

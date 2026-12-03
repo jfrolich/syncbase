@@ -175,7 +175,6 @@ export class SyncedStore {
   private readonly _dehydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private _syncGroups: string[];
   private _unsubPort: Array<() => void> = [];
-  private readonly _sliceVersion = signal(0);
   private readonly _queryLoads = new Map<string, { promise: Promise<void>; failedAt?: number }>();
 
   constructor(options: SyncedStoreOptions) {
@@ -978,15 +977,14 @@ export class SyncedStore {
   /**
    * @internal The partial slice a query binds (RFC 0004 section 8.3): fetched once
    * for every query of it (one Promise per slice), and only the slice: the query's own entry
-   * brings the rows it shows. With `suspend`, a read throws that Promise while the slice loads,
-   * so a view never shows the replica's answer before the slice is in. A slice that failed to
-   * load (offline) is not asked for again for 5 s, and reads then show what the replica has.
-   * Returns the load in flight, if any.
+   * brings the rows it shows. A query's read does not wait for it: the host holds the query's
+   * first answer until it can give a whole one, from the server while the slice loads or from
+   * the replica once it is in (section 6.8). A slice that failed to load (offline) is not
+   * asked for again for 5 s. Returns the load in flight, if any.
    */
-  _hostSlice(ModelCtor: ModelClass, indexName: string, keyValue: string, suspend: boolean): Promise<void> | null {
+  _hostSlice(ModelCtor: ModelClass, indexName: string, keyValue: string): Promise<void> | null {
     const meta = getModelMeta(ModelCtor);
     if (!this._upstream || (meta.loadStrategy !== "partial" && meta.loadStrategy !== "lazy")) return null;
-    this._sliceVersion.get();
     if (this.isSliceLoaded(meta.name, indexName, keyValue)) return null;
     const key = this.sliceKey(meta.name, indexName, keyValue);
     let load = this._queryLoads.get(key);
@@ -999,18 +997,26 @@ export class SyncedStore {
       entry.promise = this.loadPartialSlice(meta.name, indexName, keyValue).then(
         () => {
           this._queryLoads.delete(key);
-          runInTransition(() => this._sliceVersion.bump());
         },
         () => {
           entry.failedAt = Date.now();
-          runInTransition(() => this._sliceVersion.bump());
         },
       );
       this._queryLoads.set(key, entry);
       load = entry;
     }
-    if (suspend) suspendOn(load.promise);
     return load.promise;
+  }
+
+  /**
+   * @internal The partial slice `.where(field, value)` binds, for a model this store loads by
+   * slice (`partial` or `lazy`, with an upstream); `null` otherwise. Sent with the query's
+   * subscription, so the host answers it remotely while the slice loads (section 6.8).
+   */
+  _sliceOf(ModelCtor: ModelClass, indexName: string, keyValue: string): { model: string; indexName: string; keyValue: string } | null {
+    const meta = getModelMeta(ModelCtor);
+    if (!this._upstream || (meta.loadStrategy !== "partial" && meta.loadStrategy !== "lazy")) return null;
+    return { model: meta.name, indexName, keyValue };
   }
 
   /** @internal The live entry of a query key (subscribed on first use). */
@@ -1019,9 +1025,14 @@ export class SyncedStore {
   }
 
   /** @internal Aggregate through a live entry. */
-  _liveAggregate(spec: QuerySpec, overlay: string | undefined, suspend: boolean | undefined): AggregateResult {
+  _liveAggregate(
+    spec: QuerySpec,
+    overlay: string | undefined,
+    suspend: boolean | undefined,
+    slice?: { model: string; indexName: string; keyValue: string } | null,
+  ): AggregateResult {
     const cache = this._cache;
-    const e = cache.entry({ spec, mode: "aggregate", ...(overlay !== undefined ? { overlay } : {}) });
+    const e = cache.entry({ spec, mode: "aggregate", ...(overlay !== undefined ? { overlay } : {}), ...(slice ? { slice } : {}) });
     const r = cache.read(e, suspend);
     if (!r?.aggregate) return { groups: [] } as unknown as AggregateResult;
     return fromWireAggregateResult(r.aggregate as WireAggregateResult);
@@ -1106,7 +1117,9 @@ export class SyncedStore {
     if (!e) return;
     const release = this._cache.hold(e);
     try {
-      await query._ensureSlice();
+      // The slice loads meanwhile; the first answer does not wait for it (the host answers from
+      // the server until it is in, RFC 0004 section 6.8).
+      query._ensureSlice()?.catch(() => {});
       await e.ready();
     } finally {
       release();

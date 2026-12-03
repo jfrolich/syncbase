@@ -9,7 +9,7 @@
 //! policy of [`super::runs`] (shared with the server) runs as the engine's
 //! index merge jobs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::file::{index_object_key, IndexFileBuilder, IndexFileMeta, IndexSource, StoreIndex};
 use super::frame::{Posting, DELETE_INDEX, DOC_INDEX, SYNC_GROUP_INDEX};
@@ -47,7 +47,7 @@ impl DocEntries {
     /// Entries of `row`, or `None` for a tombstone (which has no document).
     ///
     /// Equality, compound and `__ord:` keys come from
-    /// [`SchemaDescriptor::extract_index_keys`]; full-text tokens use the same
+    /// [`SchemaDescriptor::extract_plain_index_keys`]; full-text tokens use the same
     /// tokenizer with frequencies ([`tokenize_full_text_counts`]); `__sg`
     /// holds one key per sync group, or `""` for a row without groups.
     pub fn of(schema: &SchemaDescriptor, model: &str, row: &RowState) -> Option<Self> {
@@ -55,11 +55,7 @@ impl DocEntries {
             return None;
         }
         let mut e = DocEntries::default();
-        for (index, key) in schema.extract_index_keys(model, row) {
-            if !index.starts_with(FULL_TEXT_INDEX_PREFIX) {
-                e.plain.insert((index, key));
-            }
-        }
+        e.plain.extend(schema.extract_plain_index_keys(model, row));
         if row.sync_groups.is_empty() {
             e.plain
                 .insert((SYNC_GROUP_INDEX.to_string(), String::new()));
@@ -171,7 +167,10 @@ pub fn schema_analyzers(schema: &SchemaDescriptor) -> BTreeMap<String, String> {
 pub struct DocChanges<'s> {
     schema: std::borrow::Cow<'s, SchemaDescriptor>,
     transformer: BlockTransformerRef,
-    postings: BTreeMap<PostingKey, Vec<Posting>>,
+    /// Hashed while rows are applied (one probe per posting, no ordered
+    /// search over long shared key prefixes); sorted once when the file is
+    /// written.
+    postings: HashMap<PostingKey, Vec<Posting>>,
     deleted: BTreeMap<String, BTreeSet<u64>>,
     pub next_doc_id: BTreeMap<String, u64>,
     pub stats: BTreeMap<String, BTreeMap<String, FieldStats>>,
@@ -184,7 +183,7 @@ impl DocChanges<'static> {
         Self {
             schema: std::borrow::Cow::Owned(schema.clone()),
             transformer: BlockTransformerRef::default(),
-            postings: BTreeMap::new(),
+            postings: HashMap::new(),
             deleted: BTreeMap::new(),
             next_doc_id: index.next_doc_id.clone(),
             stats: index.stats.clone(),
@@ -197,11 +196,18 @@ impl<'s> DocChanges<'s> {
         Self {
             schema: std::borrow::Cow::Borrowed(schema),
             transformer: BlockTransformerRef::default(),
-            postings: BTreeMap::new(),
+            postings: HashMap::new(),
             deleted: BTreeMap::new(),
             next_doc_id: index.next_doc_id.clone(),
             stats: index.stats.clone(),
         }
+    }
+
+    /// Make room for the lists of about `rows` rows at once: a map that
+    /// grows while a stepped job applies rows rehashes everything in one
+    /// step.
+    pub fn reserve_rows(&mut self, rows: usize) {
+        self.postings.reserve(rows.saturating_mul(2));
     }
 
     /// Store this write's file ([`Self::build_file`], [`Self::file_writer`])
@@ -275,7 +281,7 @@ impl<'s> DocChanges<'s> {
         let Some(mut w) = self.file_writer(id) else {
             return Ok(None);
         };
-        w.add_lists_while(|| true)?;
+        w.add_lists_while(|_| true)?;
         w.finish().map(Some)
     }
 
@@ -296,7 +302,9 @@ impl<'s> DocChanges<'s> {
             builder: IndexFileBuilder::new(id)
                 .with_analyzers(schema_analyzers(&self.schema))
                 .with_block_transformer(self.transformer.clone()),
-            postings: std::mem::take(&mut self.postings).into_iter().peekable(),
+            unsorted: std::mem::take(&mut self.postings).into_iter(),
+            runs: Vec::new(),
+            heap: None,
             deletes: deletes.into_iter().peekable(),
         })
     }
@@ -307,10 +315,25 @@ impl<'s> DocChanges<'s> {
     }
 }
 
+/// Lists sorted per step: a step sorts at most this many (a bounded step,
+/// RFC 0004 section 10.3), and the file merges the sorted runs.
+const SORT_RUN: usize = 2048;
+/// Budget units of sorting one run: enough that a timed budget looks at the
+/// clock after each ([`crate::StepBudget::spend`] does every few units).
+pub const SORT_RUN_UNITS: u64 = 8;
+
+/// Lists in descending key order: the least is popped off the end.
+type SortedRun = Vec<(PostingKey, Vec<Posting>)>;
+
 /// The file of a [`DocChanges`] being encoded list by list.
 pub struct DocFileWriter {
     builder: IndexFileBuilder,
-    postings: std::iter::Peekable<std::collections::btree_map::IntoIter<PostingKey, Vec<Posting>>>,
+    /// Lists not sorted yet, taken [`SORT_RUN`] at a time into `runs`.
+    unsorted: std::collections::hash_map::IntoIter<PostingKey, Vec<Posting>>,
+    runs: Vec<SortedRun>,
+    /// Min-heap of the indexes of `runs` with lists left, by their least
+    /// list's key; built once every run is sorted.
+    heap: Option<Vec<usize>>,
     deletes: std::iter::Peekable<std::collections::btree_map::IntoIter<PostingKey, Vec<Posting>>>,
 }
 
@@ -318,35 +341,94 @@ impl DocFileWriter {
     /// Add up to `max` lists in key order; `true` once every list is in.
     pub fn add_lists(&mut self, max: usize) -> Result<bool> {
         let mut left = max;
-        self.add_lists_while(|| {
-            left = left.saturating_sub(1);
+        self.add_lists_while(|n| {
+            left = left.saturating_sub(n as usize);
             left > 0
         })
     }
 
-    /// Add lists in key order while `more()` (asked after each list) says
-    /// so; `true` once every list is in.
-    pub fn add_lists_while(&mut self, mut more: impl FnMut() -> bool) -> Result<bool> {
-        // `postings` and `deletes` are disjoint (no row list is named
-        // `__del`) and both sorted: interleave them in key order.
+    /// Add lists in key order while `more(units)` (asked after each list,
+    /// one unit, and after sorting each run of [`SORT_RUN`] lists,
+    /// [`SORT_RUN_UNITS`]) says so; `true` once every list is in.
+    pub fn add_lists_while(&mut self, mut more: impl FnMut(u64) -> bool) -> Result<bool> {
+        // Sort the lists a run at a time.
         loop {
-            let take_a = match (self.postings.peek(), self.deletes.peek()) {
+            let mut run: SortedRun = self.unsorted.by_ref().take(SORT_RUN).collect();
+            if run.is_empty() {
+                break;
+            }
+            run.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            self.runs.push(run);
+            if !more(SORT_RUN_UNITS) {
+                return Ok(false);
+            }
+        }
+        // The runs and `deletes` are disjoint (no row list is named `__del`)
+        // and each sorted: merge them in key order (`heap`: the runs with
+        // lists left, least head first).
+        if self.heap.is_none() {
+            let mut heap: Vec<usize> = (0..self.runs.len()).filter(|&i| !self.runs[i].is_empty()).collect();
+            for i in (0..heap.len() / 2).rev() {
+                sift_down(&mut heap, i, &self.runs);
+            }
+            self.heap = Some(heap);
+        }
+        loop {
+            let heap = self.heap.as_mut().expect("heap");
+            let least = heap.first().map(|&i| (i, &self.runs[i].last().expect("a list").0));
+            let take_delete = match (least, self.deletes.peek()) {
                 (None, None) => return Ok(true),
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (Some((ka, _)), Some((kd, _))) => ka < kd,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (Some((_, k)), Some((kd, _))) => kd < k,
             };
-            let (k, ps) = if take_a { self.postings.next() } else { self.deletes.next() }
-                .expect("peeked");
+            let (k, ps) = match least {
+                Some((i, _)) if !take_delete => {
+                    let list = self.runs[i].pop().expect("a list");
+                    if self.runs[i].is_empty() {
+                        let last = heap.pop().expect("a run");
+                        if !heap.is_empty() {
+                            heap[0] = last;
+                        }
+                    }
+                    if !heap.is_empty() {
+                        sift_down(heap, 0, &self.runs);
+                    }
+                    list
+                }
+                _ => self.deletes.next().expect("a list"),
+            };
             self.builder.add_list(&k, ps)?;
-            if !more() {
-                return Ok(self.postings.peek().is_none() && self.deletes.peek().is_none());
+            if !more(1) {
+                let heap = self.heap.as_ref().expect("heap");
+                return Ok(self.deletes.peek().is_none() && heap.is_empty());
             }
         }
     }
 
     pub fn finish(self) -> Result<(Vec<u8>, IndexFileMeta)> {
         self.builder.finish()
+    }
+}
+
+/// Restore the heap order of `heap` (run indexes by their least key) below
+/// position `i`.
+fn sift_down(heap: &mut [usize], mut i: usize, runs: &[SortedRun]) {
+    let key = |r: usize| &runs[r].last().expect("a list").0;
+    loop {
+        let (l, r) = (2 * i + 1, 2 * i + 2);
+        let mut least = i;
+        if l < heap.len() && key(heap[l]) < key(heap[least]) {
+            least = l;
+        }
+        if r < heap.len() && key(heap[r]) < key(heap[least]) {
+            least = r;
+        }
+        if least == i {
+            return;
+        }
+        heap.swap(i, least);
+        i = least;
     }
 }
 

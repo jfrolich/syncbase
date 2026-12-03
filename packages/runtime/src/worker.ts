@@ -19,6 +19,7 @@ import {
 import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bindings.ts";
 import { EdgeSegmentReader, type TailSource } from "./compactor.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
+import { readInstantBootstrap } from "./bootstrap.ts";
 import type {
   FanoutDeltaLookupResult,
   FanoutHotRowsLookupResult,
@@ -289,7 +290,6 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       }
 
       if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
-        const hotRows = await loadHotRows();
         const partitions = config.resolvePartitions?.(auth);
         // A bootstrap carries the instant models (a client holds them whole and subscribes to
         // them with their model hash); the others load by slice (`/sync/partial`).
@@ -302,12 +302,19 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             auth.workspaceId,
             partitions,
             auth.syncGroups,
-            hotRows,
+            await loadHotRows(),
           );
           return wireOrJsonResponse(instantOnly(result), wantsBinary);
         }
-        const result = await reader.readBootstrap(auth.workspaceId, auth.syncGroups, hotRows);
-        return wireOrJsonResponse(instantOnly(result), wantsBinary);
+        const result = await readInstantBootstrap({
+          reader,
+          workspaceId: auth.workspaceId,
+          schema: config.schema,
+          syncGroups: auth.syncGroups,
+          tail,
+          fallback: async () => instantOnly(await reader.readBootstrap(auth.workspaceId, auth.syncGroups, await loadHotRows())),
+        });
+        return wireOrJsonResponse({ ...result, schemaVersion: serverSchemaVersion }, wantsBinary);
       }
 
       if (url.pathname === "/sync/partial" && request.method === "GET") {
@@ -362,13 +369,14 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           url.pathname === "/sync/aggregate" ||
           url.pathname === "/sync/explain")
       ) {
-        let parsed: { spec: QuerySpec; analyze: boolean };
+        let parsed: { spec: QuerySpec; analyze: boolean; syncGroups?: string[] };
         try {
           parsed = await readDeclarativeBody(request);
         } catch (err) {
           return wireOrJsonResponse({ error: errorMessage(err) }, wantsBinary, 400);
         }
         const { spec, analyze } = parsed;
+        const syncGroups = narrowSyncGroups(auth.syncGroups, parsed.syncGroups);
         if (!Object.hasOwn(config.schema.models, spec.model)) {
           return wireOrJsonResponse({ error: `unknown model: ${spec.model}` }, wantsBinary, 400);
         }
@@ -384,7 +392,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             workspaceId: auth.workspaceId,
             schema: config.schema,
             spec,
-            syncGroups: auth.syncGroups,
+            syncGroups,
             tail,
           };
           const partitions = config.resolvePartitions?.(auth);
@@ -547,7 +555,7 @@ function errorMessage(err: unknown): string {
  */
 async function readDeclarativeBody(
   request: Request,
-): Promise<{ spec: QuerySpec; analyze: boolean }> {
+): Promise<{ spec: QuerySpec; analyze: boolean; syncGroups?: string[] }> {
   const ct = request.headers.get("content-type") ?? "";
   let body: unknown;
   if (ct.includes(SYNCBASE_BINARY_MIME)) {
@@ -579,7 +587,24 @@ async function readDeclarativeBody(
   if (obj.analyze !== undefined && typeof obj.analyze !== "boolean") {
     throw new Error("analyze must be a boolean");
   }
-  return { spec: spec as unknown as QuerySpec, analyze: obj.analyze === true };
+  if (obj.syncGroups !== undefined && (!Array.isArray(obj.syncGroups) || obj.syncGroups.some((g) => typeof g !== "string"))) {
+    throw new Error("syncGroups must be an array of strings");
+  }
+  return {
+    spec: spec as unknown as QuerySpec,
+    analyze: obj.analyze === true,
+    ...(obj.syncGroups ? { syncGroups: obj.syncGroups as string[] } : {}),
+  };
+}
+
+/**
+ * The groups a declarative read covers: the caller's, narrowed to the ones it names (a client
+ * answering a view its replica will hold asks for the replica's groups, RFC 0004 section 6.8).
+ */
+export function narrowSyncGroups(auth: readonly string[], requested: readonly string[] | undefined): string[] {
+  if (!requested) return [...auth];
+  const allowed = new Set(auth);
+  return requested.filter((g) => allowed.has(g));
 }
 
 /**

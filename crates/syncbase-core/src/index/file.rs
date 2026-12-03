@@ -17,8 +17,12 @@ use crate::storage::ObjectStore;
 
 /// Magic at the start of the file and at the end of the trailer.
 pub const INDEX_MAGIC: &[u8; 8] = b"SBIDX001";
-/// Format version recorded in the trailer.
-pub const INDEX_VERSION: u32 = 1;
+/// Format version recorded in the trailer. Version 2 keeps one list per
+/// index (RFC 0004 section 10.6): no equality list for an `indexed` field or
+/// a compound index. The block layout is version 1's, so a version 1 file
+/// still reads (its extra lists are never asked for); a reader of version 1
+/// would miss the lists version 2 leaves out, so it refuses version 2.
+pub const INDEX_VERSION: u32 = 2;
 /// Fixed trailer length.
 pub const INDEX_TRAILER_LEN: usize = 32;
 /// Target size of an uncompressed block.
@@ -330,7 +334,7 @@ impl IndexReader {
         let footer_crc32 = r.read_u32()?;
         let version = r.read_u32()?;
         let reserved = r.read_u32()?;
-        if version != INDEX_VERSION || reserved != 0 {
+        if !(1..=INDEX_VERSION).contains(&version) || reserved != 0 {
             return Err(corrupt(format!("unsupported index version {version}")));
         }
         if footer_offset < INDEX_MAGIC.len() as u64 {

@@ -12,7 +12,7 @@ use syncbase_core::{
     SegmentBuilder, SegmentReader, ServerBatch, SyncFilter, SyncbaseEngine,
     SEGMENT_VERSION, encode_row, encode_rows,
 };
-use syncbase_core::live::{run_subscription, LiveTable, SubscribeRequest};
+use syncbase_core::live::{run_subscription, LiveTable, SubResult, SubscribeRequest};
 use syncbase_core::{JobRequest, JobStep, StepBudget};
 use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
@@ -261,6 +261,59 @@ impl WasmEngine {
         })
     }
 
+    /// Open a store saved with `storedManifestJson` and the objects of
+    /// `storedObjectKeys` (`keysJson`, and their bytes in `blobs` in that
+    /// order): nothing is decoded or indexed again (RFC 0004 section 10.6).
+    #[wasm_bindgen(js_name = openStored)]
+    pub fn open_stored(
+        schema_json: &str,
+        manifest_json: &str,
+        keys_json: &str,
+        blobs: js_sys::Array,
+    ) -> Result<WasmEngine, JsValue> {
+        let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
+        let manifest: syncbase_core::manifest::Manifest =
+            serde_json::from_str(manifest_json).map_err(to_js_err)?;
+        let keys: Vec<String> = serde_json::from_str(keys_json).map_err(to_js_err)?;
+        if keys.len() != blobs.length() as usize {
+            return Err(JsValue::from_str("openStored: one blob per key"));
+        }
+        let objects = MemoryObjectStore::new();
+        for (i, key) in keys.iter().enumerate() {
+            let bytes = Uint8Array::new(&blobs.get(i as u32)).to_vec();
+            objects.put(key, bytes).map_err(to_js_err)?;
+        }
+        let wal = MemoryWalStore::new();
+        syncbase_core::storage::WalStore::save_manifest(&wal, &manifest).map_err(to_js_err)?;
+        let inner = SyncbaseEngine::open(schema, objects, wal).map_err(to_js_err)?;
+        Ok(Self {
+            inner,
+            live: LiveTable::new(),
+            job_affected: Vec::new(),
+            ingest: None,
+            ingest_affected: 0,
+        })
+    }
+
+    /// The manifest a saved store reopens with (`openStored`): the flushed state.
+    #[wasm_bindgen(js_name = storedManifestJson)]
+    pub fn stored_manifest_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.stored_manifest()).map_err(to_js_err)
+    }
+
+    /// The objects that manifest names (JSON array of keys).
+    #[wasm_bindgen(js_name = storedObjectKeys)]
+    pub fn stored_object_keys(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.stored_object_keys()).map_err(to_js_err)
+    }
+
+    /// The bytes of one stored object.
+    #[wasm_bindgen(js_name = exportObject)]
+    pub fn export_object(&self, key: &str) -> Result<Uint8Array, JsValue> {
+        let bytes = self.inner.objects().get(key).map_err(to_js_err)?;
+        Ok(Uint8Array::from(bytes.as_slice()))
+    }
+
     #[wasm_bindgen(js_name = headSeq)]
     pub fn head_seq(&self) -> u64 {
         self.inner.head_seq()
@@ -272,6 +325,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = setRowsOnly)]
     pub fn set_rows_only(&mut self, rows_only: bool) {
         self.inner.set_rows_only(rows_only);
+    }
+
+    /// Keep no WAL and no replay log (`SyncbaseEngine::set_unlogged`): for
+    /// a store saved and reopened from its flushed state only.
+    #[wasm_bindgen(js_name = setUnlogged)]
+    pub fn set_unlogged(&mut self, unlogged: bool) {
+        self.inner.set_unlogged(unlogged);
     }
 
     #[wasm_bindgen(js_name = schemaVersion)]
@@ -1089,6 +1149,30 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = liveUnsubscribe)]
     pub fn live_unsubscribe(&mut self, tab: u32, sub_id: u32) {
         self.live.unsubscribe(tab, sub_id);
+    }
+
+    /// The subscription's rows are not local yet: no answer until
+    /// `liveRemoteAnswer` or `liveGoLocal` (RFC 0004 section 6.8). Returns
+    /// whether it waits (point reads and named overlays never do).
+    #[wasm_bindgen(js_name = liveHoldRemote)]
+    pub fn live_hold_remote(&mut self, tab: u32, sub_id: u32) -> bool {
+        self.live.hold_remote(tab, sub_id)
+    }
+
+    /// The server's answer for a waiting subscription: `resultJson` a
+    /// `SubResult` (wire), `rows` a rows frame of the rows it names.
+    /// Returns whether it was taken (`false`: gone, or local already).
+    #[wasm_bindgen(js_name = liveRemoteAnswer)]
+    pub fn live_remote_answer(&mut self, tab: u32, sub_id: u32, result_json: &str, rows: &[u8]) -> Result<bool, JsValue> {
+        let result: SubResult = serde_json::from_str(result_json).map_err(to_js_err)?;
+        let rows = syncbase_core::decode_rows(rows).map_err(to_js_err)?;
+        Ok(self.live.remote_answer(tab, sub_id, result, rows))
+    }
+
+    /// The subscription's rows are local: the engine answers it from now on.
+    #[wasm_bindgen(js_name = liveGoLocal)]
+    pub fn live_go_local(&mut self, tab: u32, sub_id: u32) {
+        self.live.go_local(tab, sub_id);
     }
 
     /// `release` (`keysJson`: `RowKey[]`) of rows in `view` (none: default).

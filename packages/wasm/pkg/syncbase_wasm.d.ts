@@ -74,6 +74,10 @@ export class WasmEngine {
      * All confirmed rows as a rows frame (`syncbase_core::encode_rows`).
      */
     exportConfirmedRows(include_tombstones?: boolean | null): Uint8Array;
+    /**
+     * The bytes of one stored object.
+     */
+    exportObject(key: string): Uint8Array;
     exportSegment(segment_id: string): Uint8Array;
     /**
      * Flush the confirmed memtable into an immutable segment and return its
@@ -115,6 +119,10 @@ export class WasmEngine {
     liveConnect(tab: number): void;
     liveDisconnect(tab: number): void;
     /**
+     * The subscription's rows are local: the engine answers it from now on.
+     */
+    liveGoLocal(tab: number, sub_id: number): void;
+    /**
      * Whether `tab` has an update to take (`liveTakeUpdate`).
      */
     liveHasUpdate(tab: number): boolean;
@@ -122,6 +130,12 @@ export class WasmEngine {
      * Rows `tab` is tracked as holding: JSON `[view | null, RowKey][]`.
      */
     liveHeldRows(tab: number): string;
+    /**
+     * The subscription's rows are not local yet: no answer until
+     * `liveRemoteAnswer` or `liveGoLocal` (RFC 0004 section 6.8). Returns
+     * whether it waits (point reads and named overlays never do).
+     */
+    liveHoldRemote(tab: number, sub_id: number): boolean;
     /**
      * `mutate`: apply an optimistic write once (see
      * `LiveTable::mutate`). Returns the pending mutation JSON to forward
@@ -136,6 +150,12 @@ export class WasmEngine {
      * `release` (`keysJson`: `RowKey[]`) of rows in `view` (none: default).
      */
     liveRelease(tab: number, view: string | null | undefined, keys_json: string): void;
+    /**
+     * The server's answer for a waiting subscription: `resultJson` a
+     * `SubResult` (wire), `rows` a rows frame of the rows it names.
+     * Returns whether it was taken (`false`: gone, or local already).
+     */
+    liveRemoteAnswer(tab: number, sub_id: number, result_json: string, rows: Uint8Array | number[]): boolean;
     /**
      * A fresh run of a subscription request (`SubResult` JSON), what a
      * differential compares live results with.
@@ -169,6 +189,12 @@ export class WasmEngine {
      */
     memtableRows(): number;
     constructor(schema_json: string);
+    /**
+     * Open a store saved with `storedManifestJson` and the objects of
+     * `storedObjectKeys` (`keysJson`, and their bytes in `blobs` in that
+     * order): nothing is decoded or indexed again (RFC 0004 section 10.6).
+     */
+    static openStored(schema_json: string, manifest_json: string, keys_json: string, blobs: Array<any>): WasmEngine;
     /**
      * `clientEventId`s of the default view's pending writes (JSON array).
      */
@@ -238,6 +264,11 @@ export class WasmEngine {
     setRowsOnly(rows_only: boolean): void;
     setSchemaVersion(version: number): void;
     /**
+     * Keep no WAL and no replay log (`SyncbaseEngine::set_unlogged`): for
+     * a store saved and reopened from its flushed state only.
+     */
+    setUnlogged(unlogged: boolean): void;
+    /**
      * Start a resumable job (RFC 0004 section 10.3): `kind` is `flush`,
      * `checkpoint`, `compact` (`arg`: tombstone watermark), `indexMerge`
      * (`arg`: 1 to merge every run), `evict` (`keysJson`: `RowKey[]`) or
@@ -252,6 +283,14 @@ export class WasmEngine {
      * re-runs affected live subscriptions like `evictRows`.
      */
     stepJob(budget_ms: number): string;
+    /**
+     * The manifest a saved store reopens with (`openStored`): the flushed state.
+     */
+    storedManifestJson(): string;
+    /**
+     * The objects that manifest names (JSON array of keys).
+     */
+    storedObjectKeys(): string;
     /**
      * JSON of the rows the last finished job changed (an eviction's), once.
      */
@@ -606,6 +645,7 @@ export interface InitOutput {
     readonly wasmengine_explainInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly wasmengine_explainJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly wasmengine_exportConfirmedRows: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_exportObject: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_exportSegment: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_flushL0: (a: number) => [number, number, number, number];
     readonly wasmengine_get: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
@@ -621,11 +661,14 @@ export interface InitOutput {
     readonly wasmengine_listOverlays: (a: number) => [number, number, number, number];
     readonly wasmengine_liveConnect: (a: number, b: number) => void;
     readonly wasmengine_liveDisconnect: (a: number, b: number) => void;
+    readonly wasmengine_liveGoLocal: (a: number, b: number, c: number) => void;
     readonly wasmengine_liveHasUpdate: (a: number, b: number) => number;
     readonly wasmengine_liveHeldRows: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_liveHoldRemote: (a: number, b: number, c: number) => number;
     readonly wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly wasmengine_liveRelease: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly wasmengine_liveRemoteAnswer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmengine_liveRunFresh: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_liveSetMaxHeldRows: (a: number, b: number) => void;
     readonly wasmengine_liveStats: (a: number, b: number) => [number, number, number, number];
@@ -636,6 +679,7 @@ export interface InitOutput {
     readonly wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly wasmengine_memtableRows: (a: number) => number;
     readonly wasmengine_new: (a: number, b: number) => [number, number, number];
+    readonly wasmengine_openStored: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number, number];
     readonly wasmengine_pendingClientEventIds: (a: number) => [number, number, number, number];
     readonly wasmengine_pendingMutations: (a: number) => [number, number, number, number];
     readonly wasmengine_promoteOverlay: (a: number, b: number, c: number) => [number, number, number, number];
@@ -659,8 +703,11 @@ export interface InitOutput {
     readonly wasmengine_setDeferJobs: (a: number, b: number) => void;
     readonly wasmengine_setRowsOnly: (a: number, b: number) => void;
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
+    readonly wasmengine_setUnlogged: (a: number, b: number) => void;
     readonly wasmengine_startJob: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmengine_stepJob: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_storedManifestJson: (a: number) => [number, number, number, number];
+    readonly wasmengine_storedObjectKeys: (a: number) => [number, number, number, number];
     readonly wasmengine_takeJobAffected: (a: number) => [number, number, number, number];
     readonly wasmfootercache_clear: (a: number) => void;
     readonly wasmfootercache_new: () => number;
