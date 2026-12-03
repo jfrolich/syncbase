@@ -21,7 +21,7 @@ use syncbase_core::{
     acquire_lease, acquire_ownership, manifest_key, pack_key, pack_start_after, read_manifest,
     read_ownership, release_lease, release_ownership, renew_lease, swap_manifest,
     takeover_ownership, CommittedEvent, ConditionalGetResult, EpochWalBatch, Error,
-    FaultyObjectStore, FsObjectStore, ManifestLevels, ManifestV2, MemoryObjectStore, MutationOp,
+    FaultyObjectStore, FooterLoc, FsObjectStore, ManifestLevels, ManifestV2, MemoryObjectStore, MutationOp,
     NodeLease, ObjectEpochWalStore, ObjectStore, OwnershipRecord, PutCondition, SegmentMeta,
     StoreOp, Value, Versioned, WriteFault,
 };
@@ -963,7 +963,7 @@ fn segment_meta(id: &str, level: u8, min_seq: u64, max_seq: u64, rows: &Rows) ->
         row_count: rows.len() as u64,
         sync_groups: vec![],
         schema_version: 1,
-        footer: None,
+        footer: FooterLoc { offset: 8, len: 0, crc32: 0 },
     }
 }
 

@@ -1674,7 +1674,7 @@ fn ranked_query_reads_only_its_lists_and_the_page() {
     assert!(trace2.rounds.len() <= 3, "{:?}", exec2.io());
     let io = exec2.io();
     assert_eq!(
-        io.index_trailers + io.index_footers + io.segment_trailers + io.segment_footers,
+        io.index_footers + io.segment_footers,
         0,
         "{io:?}"
     );
@@ -1993,7 +1993,11 @@ fn selective_query_on_50k_rows_reads_little() {
         // (`__sg`, `__del`, the term; whole 32 KB blocks) in each, and one
         // segment footer and data block per hit of the page (the segments
         // holding it, nothing else).
-        assert_eq!(io.index_trailers + io.segment_trailers, 0, "{io:?}");
+        assert_eq!(
+            io.requests,
+            io.index_footers + io.index_blocks + io.segment_footers + io.data_blocks,
+            "{io:?}"
+        );
         assert!(io.index_footers <= 8, "{io:?}");
         assert!(io.index_blocks <= 32, "{io:?}");
         assert!(io.segment_footers <= res.hits.len() as u64, "{io:?}");

@@ -1,6 +1,6 @@
 # RFC 0004: Engine in the Worker, Cache on the Main Thread
 
-- **Status:** Draft, approved for implementation after RFC 0003 Phase 4b. Decisions marked *decided here, owner may overrule* were made by the author without a review.
+- **Status:** Phase 1 (host side) implemented; Phases 2 to 4 open. Decisions marked *decided here, owner may overrule* were made by the author without a review; *decided in Phase 1* marks what the implementation settled.
 - **Date:** 2026-12-02
 - **Target Packages:** `@syncbase/client` (store, query, model, collection, worker host and client, shared host and client, persistence), `@syncbase/react`, `@syncbase/react-native`, `@syncbase/runtime` (fanout, sequencer), `syncbase-wasm`, `syncbase-ffi`, `examples/linear`, `examples/issues`
 - **Client / Wire Impact:** No sync protocol change. The protocol between the main thread and the engine host is new and private (section 6). Several public reads become cache reads that can suspend (section 8).
@@ -101,7 +101,7 @@ All messages are binary frames (`Uint8Array`, transferred). A frame is a u32-len
 
 | message | fields | meaning |
 | --- | --- | --- |
-| `subscribe` | `subId`, `spec` (`QuerySpec`), `overlay?`, `mode` (`rows` / `ids` / `count` / `aggregate`) | Start a live query. The host answers with a `result`. |
+| `subscribe` | `subId`, `spec` (`QuerySpec`), `overlay?`, `confirmed?`, `mode` (`rows` / `ids` / `count` / `aggregate` / `get`), `ids?` (for `get`), `syncFilter?` | Start a live query. The host answers in its next `update`. Point reads that should stay live are `get` subscriptions (*decided in Phase 1*). |
 | `unsubscribe` | `subId` | Stop it. The host forgets the subscription. |
 | `read` | `reqId`, `keys` | One-shot row fetch (point reads, relation targets not in cache). |
 | `mutate` | `localSeq`, `clientEventId`, `op`, `overlay?` | Optimistic write. `op` includes `command` ops, executed in the host. |
@@ -111,38 +111,46 @@ All messages are binary frames (`Uint8Array`, transferred). A frame is a u32-len
 
 ### 6.2 Host to tab
 
-One message type, `update`, sent at most once per host turn per tab:
+One message type, `update`, sent at most once per host turn per tab (`{ type: "liveUpdate", frame }`, the frame transferred):
 
 ```
 update {
   epoch,
-  appliedLocalSeq,                // highest localSeq of this tab the engine has applied
+  appliedLocalSeq,                // highest localSeq of this tab the host has processed (applied, or rejected and listed in rejects)
   rejects: [{ localSeq, clientEventId, error }],
-  results: [{ subId, ids, total?, hasNext, nextCursor?, scores?, count?, aggregate? }],
+  confirmed: [localSeq],          // this tab's writes the server confirmed (decided in Phase 1, see 6.7)
+  results: [{ subId, ids, total?, hasNext, nextCursor?, scores?, count?, aggregate?, error? }],
+  rowViews: [{ view?, count }]    // the row section, grouped by view (default, an overlay name, "__confirmed")
   rows: section of (key, RowState) // rows referenced by results or reads that the tab does not hold at this version
-  removed: [key]                  // rows deleted or evicted that the tab holds
+  removed: [{ view?, model, id }] // rows deleted or evicted that the tab holds, or dropped by the held-row bound
   reads: [{ reqId, found: [key] }]
 }
 ```
 
-`results` lists only subscriptions whose output changed. A subscription whose ids, totals and cursor are unchanged but whose rows changed costs only its rows.
+`results` lists only subscriptions whose output changed. A subscription whose ids, totals and cursor are unchanged but whose rows changed costs only its rows. A subscription that cannot run (an overlay that does not exist, an invalid spec) answers a result with `error` and no ids. Errors of other messages (an overlay action on a missing overlay, an unknown model) answer `{ type: "liveError", subId?, error }`.
+
+**Implementation (Phase 1).** `syncbase_core::live` (`crates/syncbase-core/src/live.rs`): `LiveTable` holds the tabs, their subscriptions and held rows; `WasmEngine` routes every write through it (`applyLocal`, `applyServerBatch`, `hydrateRows`, `evictRows`, `purgeUnauthorizedRows`, `resetConfirmedState`, `importSegment`, overlay calls) and exposes `liveConnect`, `liveSubscribe`, `liveUnsubscribe`, `liveRead`, `liveRelease`, `liveMutate`, `liveTakeUpdate`, `liveRunFresh`, `liveStats`, `liveSetMaxHeldRows`, `liveHeldRows`. With no tab connected a write costs nothing extra (the engine is called directly). Writes only mark subscriptions; `liveTakeUpdate(tab)` re-runs the marked ones once per host turn and encodes the frame, so a server batch of 250 events re-runs each affected subscription once.
 
 ### 6.3 Which queries a change affects
 
-Each subscription has a **footprint**, computed once from its spec by the Rust planner:
+*Decided in Phase 1 (deviates from the draft, which planned a posting-key diff):* the test compares each changed row's **old and new version in the subscription's view** and evaluates the subscription's own filter on both with `eval_filter_in`, the executor's row check, so it cannot disagree with the executor; posting keys and `AffectedRow` field lists are only a cheaper approximation of that and were not needed. Before a write the host reads the rows the write can change (its expansion: a command runs against the view's rows, a batch's inner ops count; plus the rows the pending writes of every overlay touch, which a rebase recomputes) in every view a subscription or held row needs: the *probe*. After the write it reads them again, adds every row the engine reported, and for each row whose version changed in a view, with `mo` / `mn` whether the old / new version matches (live, allowed by the subscription's sync filter, and the filter):
 
-- the model;
-- the equality keys of the filter's top-level conjunction on indexed fields, `(index, value)`, when there are any;
-- for sorted queries, the sort fields; for text clauses, the text field;
-- the overlay.
+| subscription | re-run when |
+| --- | --- |
+| `get` (point reads) | the row's liveness changed (contents are row fills) |
+| `count` | `mo != mn` |
+| `aggregate` | `mo` or `mn` |
+| hits (`rows`, `ids`) | `mo != mn`; or both match and the row's sort tuple changed (a row in the result with an unchanged sort tuple costs only its row fill; one outside a limited window stays outside); or the query scores full text and the row's liveness, sync groups or any full-text field changed (BM25 statistics of the view, and with them every score, changed) |
 
-After an engine change the host has the affected rows (the engine already returns `AffectedRow`s with old and new index keys from the posting diff). A subscription is re-run when any affected row is of its model and either the subscription has no equality key or the row's old or new index keys contain it. Rows whose change touches no field the query filters or sorts on, and which are already in the result, do not re-run it: only their row is sent. This test is in Rust (`syncbase-core`, next to the planner), so it cannot disagree with the executor.
+A row the probe did not predict (a command re-expanded on a rebase to other rows) counts as unknown and re-runs every subscription of its model in that view. A write predicting more than 4,096 rows, or rows it cannot name (a purge, a rebootstrap, a segment import, a migration), re-runs every subscription of the models involved (all of them for an unnamed write), and the footprints are recomputed for the new schema. Candidates come from an index, so a change never visits every subscription: a subscription with a top-level equality (`field = value`, also `_id`) is filed under that value and is only a candidate for rows whose old or new version holds it; the others (and full-text-scoring ones) are candidates for every row of their model. Measured share of subscriptions re-run per change on the benchmark screen (10 subscriptions over 50k issues, one patch of status and priority per change): 17% with the rows in memory, 14% flushed (`benchmarks/engine/results/rfc0004-phase1-worker.md`); 0% when a patch changes nothing a subscription filters or sorts on.
 
-Re-runs are coalesced per host turn: a server batch of 250 events re-runs each affected subscription once.
+Verification: `crates/syncbase-core/tests/live_footprint.rs` drives random op streams (server batches with puts, patches, deletes, recreations and sync-group moves; confirmations and rejects; local writes and batches; overlay create, apply, promote, discard; hydration, eviction, purge, flush, compaction, checkpoints, a rebootstrap, a migration that changes the schema; subscribe, unsubscribe, release, reconnect) over random subscriptions of every mode and view and checks after every op that each latest result equals a fresh run, that every result row is in the tab at its current version, and that host and tab agree on held rows. Mutating the test (dropping the statistics rule, the sort rule, the aggregate rule, or the old value from the candidate index) makes it fail.
 
 ### 6.4 Row fills
 
-The host keeps per tab a map `key -> sent version` (`updatedSeq` plus the optimistic generation). A row goes into an `update` when a result references it and the tab's version differs, or when the tab holds it and it changed. `release` removes entries. The map is the only per-tab state besides subscriptions and is bounded by the tab's cache (section 9).
+The host keeps per tab a map `(view, key) -> sent version`. *Decided in Phase 1:* the version is a 64-bit hash of the row's encoding (an optimistic edit does not move `updatedSeq`, so `updatedSeq` alone cannot tell two optimistic versions apart). A row goes into an `update` when a result references it and the tab's version differs, or when the tab holds it and it changed; a held row that is deleted, evicted or leaves its view (an overlay discarded or promoted) is listed in `removed`. `release` removes entries; a released row that a live result still references is sent again with the next update, so every id of a result keeps its row in the tab.
+
+**Bound** (*decided in Phase 1*). The map holds at most `max(maxHeldRows, rows referenced by the tab's live results)` entries; `maxHeldRows` defaults to 20,000 (four times the 5,000-row cache default, `liveSetMaxHeldRows`). Past it the host drops the oldest entries no live result references and lists them in `removed`, so the tab drops them too: the host never believes a tab holds a row it does not, and a row dropped this way is sent again when a result references it. A tab that drops cache entries on its own reports them with `release`.
 
 ### 6.5 Optimistic writes
 
@@ -152,6 +160,8 @@ The host keeps per tab a map `key -> sent version` (`updatedSeq` plus the optimi
 4. The tab drops patch entries with `localSeq <= appliedLocalSeq`: the rows in that update already include them.
 5. A rejected write (validation in the host, or later by the server) arrives in `rejects`, together with rows and results recomputed without it. The tab drops its entry and shows the rows as sent. `onReject` callbacks fire on the main thread.
 
+**Idempotency** (*decided in Phase 1*). A `mutate` whose `clientEventId` is in the engine's pending list (default view, or the named overlay it targets), or among the last 16,384 ids the host applied, is not applied again; `appliedLocalSeq` covers it either way. A write the engine refuses (validation, an unknown command, a missing overlay) is a reject in the same update. Server rejects of a tab's write reach that tab through the host's map of unsettled `clientEventId`s to `(tab, localSeq)`.
+
 The patch layer applies only field overwrites (`put`, `patch`, `delete`) to rows the tab holds. That is not a merge rule: it shows the value the user typed until the host's row, which contains the same write, arrives. It never changes result membership or order; those come from the host one round trip later (section 10.1). CRDT updates and `command` ops are not previewed: they are sent and their effect arrives in the next `update`. *Decided here, owner may overrule:* a command could declare a field-level preview if a round trip of a few milliseconds proves visible.
 
 ### 6.6 Named overlays
@@ -160,7 +170,7 @@ The patch layer applies only field overwrites (`put`, `patch`, `delete`) to rows
 
 ### 6.7 Several tabs
 
-With a SharedWorker (or the Web-Locks leader's worker) the host serves every tab. Subscriptions, sent-version maps and `appliedLocalSeq` are per port. A write from tab A re-runs tab B's subscriptions, so B sees A's optimistic rows with the same latency as A sees its own membership changes. When the leader changes, tabs resubscribe every live query and reset their sent-version map (the new host starts with an empty one), then drop their patch entries as the new host acknowledges the writes the old one forwarded; writes the old host never received are re-sent from the patch layer, which still holds them. A re-send is safe because the host drops a `mutate` whose `clientEventId` it has already applied or forwarded (the engine's pending list and the server's dedup table are keyed by it), and answers it with the current `appliedLocalSeq`.
+With a SharedWorker (or the Web-Locks leader's worker) the host serves every tab. Subscriptions, sent-version maps and `appliedLocalSeq` are per port. A write from tab A re-runs tab B's subscriptions, so B sees A's optimistic rows with the same latency as A sees its own membership changes. When the leader changes, tabs resubscribe every live query and reset their sent-version map (the new host starts with an empty one), then drop their patch entries as the new host acknowledges the writes the old one forwarded; writes the old host never received are re-sent from the patch layer, which still holds them. *Decided in Phase 1:* a tab keeps a write the host acknowledged until `confirmed` (or a reject) names it, and re-sends those too, in `localSeq` order with the unacknowledged ones (`LiveHostClient.rebind`): the new host opens OPFS, which holds flushed segments but not the old host's pending queue, so without them a write the old host forwarded would disappear until the server's confirmation arrives. Phase 2 keeps such writes out of the patch layer (they are in the host's rows) and only in this re-send list. A re-send is safe because the host drops a `mutate` whose `clientEventId` it has already applied or forwarded (the engine's pending list and the server's dedup table are keyed by it), and answers it with the current `appliedLocalSeq`.
 
 ### 6.8 Reconnect and rebootstrap
 
@@ -312,24 +322,37 @@ Nothing scales with loaded rows. Pass/fail target (Phase 3, Chrome, 50k rows): m
 
 Target: p95 under 8 ms per query at 50k rows, re-run of all affected subscriptions of one change under 8 ms at p95 for a screen of 10 subscriptions.
 
-| query (50k rows, WASM, memtable / flushed) | p50 | meets 8 ms? |
-| --- | --- | --- |
-| count of 2,500 | 2.6 / 3.2 ms | yes; counts from postings (RFC 0003 executor) would make it under 0.5 ms |
-| list 50 of 2,500, unsorted | 2.9 / 3.3 ms | yes |
-| list 50 of 2,500, sorted on `priority` | 13.1 / 15.7 ms | **no**: needs the ordered-index top-k of RFC 0003 Phase 4b |
-| full-text top 20 | 0.7 / 0.8 ms | yes |
-| index scan of 2,500 rows | 4.8 / 5.1 ms | yes; only `.filter(fn)` and unsized collections need it |
-| point read | 1.9 / 2.4 us | yes |
+Engine calls (`bun run bench:engine`, after RFC 0003 Phase 4b, `benchmarks/engine/results/phase4b-step3.md`) and end to end through the host in a Bun Worker (`bun benchmarks/engine/src/worker-latency.ts`, subscribe to result frame on the main thread, both hops; `results/rfc0004-phase1-worker.md`):
 
-Phase 1 cannot meet the target for sorted lists before Phase 4b lands; that is why this RFC starts after it.
+| query (50k rows, WASM, memtable / flushed) | engine call p50 | through the worker, p95 | meets 8 ms? |
+| --- | --- | --- | --- |
+| count of 2,500 | 6.6 us / 45 us | 0.17 / 0.04 ms | yes |
+| list 50 of 2,500, unsorted | 258 / 390 us | 0.33 / 0.42 ms | yes |
+| list 50 of 2,500, sorted on `priority` | 305 / 451 us | 0.54 / 0.43 ms | yes |
+| full-text top 20 | 247 / 362 us | 0.47 / 0.59 ms | yes |
+| index scan of 2,500 rows | 4.1 / 3.8 ms | not measured | not a target |
+| point read | 1.9 / 2.4 us | 0.07 / 0.05 ms | yes |
+| one server write, re-run of the affected subscriptions of a screen of 10 | - | 0.77 / 1.06 ms (in the worker: 0.74 / 1.04 ms) | yes |
+
+Load: 422 ms hydrate, 750 ms batch (engine); the host in the worker loads 50k rows in about 400 ms.
 
 ### 10.3 Worker responsiveness
 
-A query waits behind whatever engine call is running. Worst single calls today at 50k rows: `flushL0` 721 ms, eviction of 5,000 flushed rows 448 ms, a hydrate batch of 5,000 rows 34 ms. A memtable checkpoint (RFC 0003 section 8.4: the engine folds its replay log into one object once the log passes twice the memtable) encodes the whole memtable in one call and is not measured; it belongs in the same list. Rules:
+A query waits behind whatever engine call is running. Worst single calls at 50k rows after RFC 0003 Phase 4b: `flushL0` 459 ms (native profile: index build at consolidation, `DocEntries::of` about 24% and posting sort and lists about 30%, segment LZ4 15%, the rest allocation), eviction of 5,000 flushed rows 233 ms (string copies rebuilding the kept rows 49%, LZ4 27%, rebasing 2,000 optimistic patches 19%, block decode 13%), a hydrate batch of 5,000 rows 53 ms. A memtable checkpoint (RFC 0003 section 8.4) of 20,000 memtable rows takes 5.8 ms in one call; the longest re-run of a host turn (`liveTakeUpdate`) observed was 4.3 ms. Worst queue delay of a query issued every 2 ms through the worker while each runs (`results/rfc0004-phase1-worker.md`):
+
+| running | job | worst query delay | meets 8 ms? |
+| --- | --- | --- | --- |
+| `flushL0` of 50k rows | 493 ms | 497 ms | **no** |
+| memtable checkpoint (20k rows) | 5.8 ms | 6.5 ms | yes |
+| eviction of 5,000 flushed rows | 274 ms | 288 ms | **no** |
+| compaction (`compactAll`) | 220 ms | 220 ms | **no** |
+| hydration of 50k rows in slices of 500 | 580 ms | 5.1 ms | yes |
+
+**Phase 1 status:** hydration in slices and the host queue are in; `flushL0`, eviction of flushed rows, compaction and index merges are still single engine calls, so the target below is not met for them. Making them resumable (and the crash test of every step) is the open part of Phase 1. Rules:
 
 - Hydration is fed in slices of 500 rows (about 3.5 ms each).
 - `flushL0`, memtable checkpoints, compaction, index merges and evictions of flushed rows run as resumable jobs with a step budget of 4 ms, like `IndexMergeJob` (RFC 0003 section 6.3). The engine keeps serving reads between steps from the memtable and the old segments.
-- The host's queue runs `subscribe` and `read` ahead of background job steps and server batches.
+- The host's queue runs `subscribe` and `read` ahead of background job steps and server batches. *Implemented in Phase 1* (`HostQueue` in `shared-syncbase-host.ts`: live messages at priority 0, engine requests and server batches 1, `flushL0` / `compactAll` requests 2; engaged once a live tab connected, so a host without live tabs behaves as before).
 
 Target: worst queue delay for a query under 8 ms, so worst click-to-result under 16 ms plus the query.
 
@@ -364,6 +387,8 @@ Slow worker (during a long job before 10.3 lands, or on a slow phone): the previ
 | React Native | native engine (`syncbase-ffi`) on a background thread | JSI binding passing `ArrayBuffer`s |
 | Store without persistence | any of the above with in-memory storage | same |
 
+*Implemented in Phase 1* (`packages/client/src/host.ts`): `serveSyncbaseHost({ models | schema, commands?, migrations?, dbName? })` attaches every SharedWorker port (or the dedicated worker itself) to one `SharedSyncbaseHost`, which opens the engine with the app's schema when a live tab arrives before any `init`; `createInProcessHost({ ..., wasm })` returns the host, `connect()` (a port whose messages arrive in a microtask, by reference) and `settled()`; `LiveHostClient` is a tab's end of one port. The existing SharedWorker, dedicated-worker and Web-Locks plumbing is extended, not duplicated: live messages share the ports of today's engine and transport requests. Commands passed to the host are not yet executed by it (the engine registry is not reachable from JS), so a `command` op in `mutate` is rejected as unknown; Phase 2 wires them.
+
 SSR renders from a store whose live queries were awaited with `store.preload` before `renderToString`; a read of something not preloaded suspends, which streaming SSR handles. Tests use the in-process host, so they run the same protocol as the browser.
 
 ## 12. What Is Deleted
@@ -371,7 +396,8 @@ SSR renders from a store whose live queries were awaited with `store.preload` be
 - `packages/client/src/query-engine.ts` (2,763 lines) and `MemoryLocalEngine` with the TypeScript merge, posting and overlay code in `storage.ts`.
 - The mirror in `worker-engine.ts` and the synchronous read half of `LocalEngineAdapter`.
 - The TS/Rust parity suites (including the fast-check `WasmLocalEngine` / `MemoryLocalEngine` parity test) and the TypeScript BM25 scorer vectors check (`indexBm25Score`), kept only while `MemoryLocalEngine` existed.
-- Server users of `MemoryLocalEngine`: `packages/runtime/src/fanout.ts` uses one as a hot row cache (`exportConfirmedRows`, `applyServerBatch`); it switches to the WASM engine the runtime already loads. `WorkspaceSequencer` without `wasm` falls back to `MemoryLocalEngine` and `JsonFallbackSegmentCodec`; the fallback is removed and WASM is required (it is auto-loaded today).
+- Server users of `MemoryLocalEngine`: `packages/runtime/src/fanout.ts` uses one as a hot row cache (`exportConfirmedRows`, `applyServerBatch`); it switches to the WASM engine the runtime already loads. The sequencer's `MemoryLocalEngine` fallback and `JsonFallbackSegmentCodec` are **already gone** (RFC 0003 Phase 4b step 2: the server requires WASM, auto-loaded in Bun and Node).
+- Test oracles built on `MemoryLocalEngine`: `packages/runtime/test/edge-read-concurrency.test.ts` uses it as the brute-force oracle of the edge reader (`buildOracle`), and the client parity suites compare against it. Phase 4 needs a replacement oracle before deleting it: an exhaustive evaluator over the oracle's rows (filter with `eval_filter_in` semantics, sort, page, BM25 with the view's exact statistics), in Rust behind a test-only WASM export or as a small TypeScript test helper that never ships.
 
 ## 13. Implementation Plan
 
@@ -379,7 +405,7 @@ Starts after RFC 0003 Phase 4b. `main` stays green after every phase; until Phas
 
 | Phase | Work | Verification (pass/fail) |
 | --- | --- | --- |
-| 1 | Host side: subscription table, footprint test in Rust (section 6.3), `update` frames with row fills and the sent-version map, `appliedLocalSeq` and rejects, resumable `flushL0` / eviction / compaction jobs and the prioritized queue (10.3), `serveSyncbaseHost`, `createInProcessHost`. Runs next to today's mirror: the tab subscribes and compares, nothing reads the cache | Differential suite in Bun: random op streams (server batches, local writes, rejects, overlays, hydration, eviction, reconnect and rebootstrap, two and three tabs on one host, leader change) and random query specs; after every step each subscription's latest result equals a fresh query on the host engine at the same epoch, and every id in a result has its row in the tab. Rust property test: the footprint test never skips a subscription whose result changed. Worker latency benchmark at 50k rows: query p95 under 8 ms for the queries of 10.2 except index scans, worst queue delay under 8 ms during `flushL0` and hydration |
+| 1 | Host side: subscription table, footprint test in Rust (section 6.3), `update` frames with row fills and the sent-version map, `appliedLocalSeq` and rejects, resumable `flushL0` / eviction / compaction jobs and the prioritized queue (10.3), `serveSyncbaseHost`, `createInProcessHost`. Runs next to today's mirror: the tab subscribes and compares, nothing reads the cache. **Status:** done except the resumable jobs (10.3); differential suite `packages/client/test/host-live.test.ts`, property test `crates/syncbase-core/tests/live_footprint.rs`, benchmark `benchmarks/engine/src/worker-latency.ts` | Differential suite in Bun: random op streams (server batches, local writes, rejects, overlays, hydration, eviction, reconnect and rebootstrap, two and three tabs on one host, leader change) and random query specs; after every step each subscription's latest result equals a fresh query on the host engine at the same epoch, and every id in a result has its row in the tab. Rust property test: the footprint test never skips a subscription whose result changed. Worker latency benchmark at 50k rows: query p95 under 8 ms for the queries of 10.2 except index scans, worst queue delay under 8 ms during `flushL0` and hydration |
 | 2 | Main-thread cache and patch layer behind the existing `SyncedStore` API: queries, `get`, `where`, relations and commands read the cache; `explain` async; `queryStatus`, `preload`. The mirror still exists and is checked against, not read | Differential suite of Phase 1 extended to cache contents: after every step and after the host's `update` is applied, every cached result and row equals the host engine's; with writes in flight, cached rows equal host rows with the unacknowledged patch entries applied; rejects leave no trace. Existing client, React and example tests pass unchanged except the listed API changes |
 | 3 | React bindings (`runInTransition` for updates, `useQueryPending`, `usePreload`), examples switched (section 8.8), Chrome benchmark harness | Chrome, 50k issues, `examples/linear` scripted: click-to-paint p95 under 33 ms for status change, view switch and search keystroke; no dropped frames (no frame over 50 ms) while a server batch of 1,000 rows and a `flushL0` run; main-thread script per update under 2 ms (50 rows) and 4 ms (2,500 rows virtualized); no Suspense fallback rendered after first paint in the scripted session |
 | 4 | Delete section 12. Fanout and sequencer on WASM | Full test suite, runtime suites, `bench:engine` and the Chrome benchmark rerun; bundle size of `@syncbase/client` main-thread code recorded (expected to fall by the size of `query-engine.ts` and `storage.ts`) |

@@ -77,7 +77,7 @@ import {
   packObjectKey,
   visibleSegmentBytes,
 } from "./pack.ts";
-import { RowSource, encodeDedupRow, isSystemModel, rowKeyBounds, withFooter } from "./row-source.ts";
+import { RowSource, encodeDedupRow, isSystemModel, rowKeyBounds, segmentFooterLoc } from "./row-source.ts";
 import {
   type IndexCompactionResult,
   type IndexCompactionStepOptions,
@@ -1763,7 +1763,7 @@ export class WorkspaceSequencer {
       syncGroups: capSyncGroups(syncGroupSet, this._maxSyncGroupsPerSegment, hasPublicRow),
       schemaVersion: this.schemaVersion,
       ...(rowKeyBounds(rows) ?? {}),
-      ...withFooter(bytes),
+      footer: segmentFooterLoc(bytes),
     };
     const immutable = {
       contentType: "application/octet-stream",

@@ -39,6 +39,7 @@ const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
 
 function seg(id: string, level: number, minId?: string, maxId?: string, groups: string[] = []): SegmentMeta {
   return {
+    footer: { offset: 8, len: 1, crc32: 0 },
     id,
     level,
     minSeq: 1,

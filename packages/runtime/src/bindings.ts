@@ -147,8 +147,8 @@ export interface SegmentMeta {
   /** Key bounds of `__sb_dedup` rows in this segment when mixed with user rows (L0). */
   dedupMinKey?: RowKey;
   dedupMaxKey?: RowKey;
-  /** The footer's location (absent in metas written before it was recorded). */
-  footer?: FooterLoc;
+  /** The footer's location (required: stores written before it was recorded are rebuilt). */
+  footer: FooterLoc;
 }
 
 export interface WorkspaceManifest {

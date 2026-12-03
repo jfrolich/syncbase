@@ -342,7 +342,7 @@ mod tests {
             deletes: 0,
             byte_size: 100,
             analyzers: BTreeMap::new(),
-            footer: None,
+            footer: crate::manifest::FooterLoc { offset: 8, len: 60, crc32: 0 },
         };
         IndexRun::new(tier, vec![f]).unwrap().with_dead(dead)
     }

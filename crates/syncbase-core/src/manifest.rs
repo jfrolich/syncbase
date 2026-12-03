@@ -37,10 +37,10 @@ pub struct SegmentMeta {
     pub sync_groups: Vec<String>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    /// The footer's location; absent in manifests written before it was
-    /// recorded (the reader then reads the trailer first).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub footer: Option<FooterLoc>,
+    /// The footer's location, so a reader fetches the footer without
+    /// reading the trailer first. Required: stores written before it was
+    /// recorded are rebuilt.
+    pub footer: FooterLoc,
 }
 
 /// Exact statistics of one full-text field over the live documents of a
@@ -286,7 +286,7 @@ mod tests {
             row_count: 2,
             sync_groups: vec![],
             schema_version: 3,
-            footer: None,
+            footer: FooterLoc { offset: 8, len: 1, crc32: 0 },
         }
     }
 

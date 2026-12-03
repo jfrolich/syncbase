@@ -356,9 +356,7 @@ impl WasmFooterCache {
     pub fn retain(&mut self, live_keys_json: &str) -> Result<(), JsValue> {
         let live: BTreeSet<String> = parse(live_keys_json, "keys")?;
         self.inner.index.retain(|k, _| live.contains(k));
-        self.inner.index_trailers.retain(|k, _| live.contains(k));
         self.inner.segments.retain(|k, _| live.contains(k));
-        self.inner.segment_trailers.retain(|k, _| live.contains(k));
         Ok(())
     }
 }
@@ -371,17 +369,11 @@ impl WasmFooterCache {
                 .entry(k.clone())
                 .or_insert_with(|| v.clone());
         }
-        for (k, v) in &other.index_trailers {
-            self.inner.index_trailers.entry(k.clone()).or_insert(*v);
-        }
         for (k, v) in &other.segments {
             self.inner
                 .segments
                 .entry(k.clone())
                 .or_insert_with(|| v.clone());
-        }
-        for (k, v) in &other.segment_trailers {
-            self.inner.segment_trailers.entry(k.clone()).or_insert(*v);
         }
     }
 }

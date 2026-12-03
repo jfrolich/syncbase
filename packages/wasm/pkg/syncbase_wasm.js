@@ -187,6 +187,16 @@ export class WasmEngine {
         }
     }
     /**
+     * Fold the replay log into one checkpoint of the whole memtable
+     * (`SyncbaseEngine::checkpoint_memtable`).
+     */
+    checkpointMemtable() {
+        const ret = wasm.wasmengine_checkpointMemtable(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @param {string | null | undefined} client_event_id
      * @param {string} op_json
      * @returns {string}
@@ -722,6 +732,227 @@ export class WasmEngine {
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
         }
+    }
+    /**
+     * Connect tab `tab` (a port); a known id starts over.
+     * @param {number} tab
+     */
+    liveConnect(tab) {
+        wasm.wasmengine_liveConnect(this.__wbg_ptr, tab);
+    }
+    /**
+     * @param {number} tab
+     */
+    liveDisconnect(tab) {
+        wasm.wasmengine_liveDisconnect(this.__wbg_ptr, tab);
+    }
+    /**
+     * Rows `tab` is tracked as holding: JSON `[view | null, RowKey][]`.
+     * @param {number} tab
+     * @returns {string}
+     */
+    liveHeldRows(tab) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_liveHeldRows(this.__wbg_ptr, tab);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * `mutate`: apply an optimistic write once (see
+     * `LiveTable::mutate`). Returns the pending mutation JSON to forward
+     * to the server, or `undefined` (a re-send or a reject).
+     * @param {number} tab
+     * @param {bigint} local_seq
+     * @param {string} client_event_id
+     * @param {string} op_json
+     * @param {string | null} [overlay]
+     * @returns {string | undefined}
+     */
+    liveMutate(tab, local_seq, client_event_id, op_json, overlay) {
+        const val4 = +tab;
+        const val5 = BigInt.asIntN(64, local_seq);
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(client_event_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(op_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = isLikeNone(overlay) ? 0 : passStringToWasm0(overlay, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_liveMutate(this.__wbg_ptr, val4, val5, ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v6;
+        if (ret[0] !== 0) {
+            v6 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v6;
+    }
+    /**
+     * `read` (`keysJson`: `RowKey[]`), answered in the next update.
+     * @param {number} tab
+     * @param {number} req_id
+     * @param {string | null | undefined} view
+     * @param {string} keys_json
+     */
+    liveRead(tab, req_id, view, keys_json) {
+        const val3 = +tab;
+        const val4 = +req_id;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = isLikeNone(view) ? 0 : passStringToWasm0(view, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(keys_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_liveRead(this.__wbg_ptr, val3, val4, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * `release` (`keysJson`: `RowKey[]`) of rows in `view` (none: default).
+     * @param {number} tab
+     * @param {string | null | undefined} view
+     * @param {string} keys_json
+     */
+    liveRelease(tab, view, keys_json) {
+        const val3 = +tab;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = isLikeNone(view) ? 0 : passStringToWasm0(view, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(keys_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_liveRelease(this.__wbg_ptr, val3, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * A fresh run of a subscription request (`SubResult` JSON), what a
+     * differential compares live results with.
+     * @param {string} request_json
+     * @returns {string}
+     */
+    liveRunFresh(request_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmengine_liveRunFresh(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Bound on the rows a tab is tracked as holding.
+     * @param {number} n
+     */
+    liveSetMaxHeldRows(n) {
+        wasm.wasmengine_liveSetMaxHeldRows(this.__wbg_ptr, n);
+    }
+    /**
+     * Footprint counters (`LiveStats` JSON); `reset` clears them after.
+     * @param {boolean} reset
+     * @returns {string}
+     */
+    liveStats(reset) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_liveStats(this.__wbg_ptr, reset);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * `subscribe` (`SubscribeRequest` JSON); the result comes with the
+     * next `liveTakeUpdate(tab)`.
+     * @param {number} tab
+     * @param {string} request_json
+     */
+    liveSubscribe(tab, request_json) {
+        const val2 = +tab;
+        const ptr0 = passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_liveSubscribe(this.__wbg_ptr, val2, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * The update frame of `tab` (re-runs its marked subscriptions), or
+     * `undefined` when nothing changed for it.
+     * @param {number} tab
+     * @returns {Uint8Array | undefined}
+     */
+    liveTakeUpdate(tab) {
+        const ret = wasm.wasmengine_liveTakeUpdate(this.__wbg_ptr, tab);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * @param {number} tab
+     * @param {number} sub_id
+     */
+    liveUnsubscribe(tab, sub_id) {
+        wasm.wasmengine_liveUnsubscribe(this.__wbg_ptr, tab, sub_id);
     }
     /**
      * @returns {string}

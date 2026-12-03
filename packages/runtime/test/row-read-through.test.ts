@@ -1,3 +1,4 @@
+import { segmentFooterLoc } from "../src/row-source.ts";
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
@@ -358,6 +359,7 @@ describe("RowSource point lookups", () => {
       const bytes = codec.buildSegment(schema, rows, id, level, 1);
       await store.put(segmentKey(id), bytes);
       segments.push({
+        footer: segmentFooterLoc(bytes),
         id,
         level,
         minSeq: Math.min(...rows.map((r) => r.row.updatedSeq)),
@@ -572,8 +574,9 @@ describe("RowSource point lookups", () => {
     // Older schema version: rows are migrated (here: a model rename) before lookup.
     const codec = await wasmCodec();
     const old = [{ key: { model: "Ticket", id: "x1" }, row: scalarRow(1, { title: "legacy", votes: 3 }) }];
-    await store.put("ws/segments/old.sbseg", codec.buildSegment(schema, old, "old", 0, 1));
-    const oldMeta: SegmentMeta = { id: "old", level: 0, minSeq: 1, maxSeq: 1, byteSize: 0, rowCount: 1, syncGroups: [], schemaVersion: 1 };
+    const oldBytes = codec.buildSegment(schema, old, "old", 0, 1);
+    await store.put("ws/segments/old.sbseg", oldBytes);
+    const oldMeta: SegmentMeta = { id: "old", level: 0, minSeq: 1, maxSeq: 1, byteSize: 0, rowCount: 1, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(oldBytes) };
     const migrating = new RowSource({
       store,
       codec,

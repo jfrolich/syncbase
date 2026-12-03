@@ -78,6 +78,9 @@ struct Part<'t> {
     /// The engine manifest, tail rows and footers, kept until the first
     /// step decides whether matched rows are read too.
     spare: Option<(Manifest, Vec<TailRow>, FooterCache)>,
+    /// The same inputs for a hit query with an offset, kept to continue
+    /// past a page that superseded rows emptied before its offset.
+    inputs: Option<(Manifest, Vec<TailRow>, FooterCache)>,
     /// Reads every matched row (counts and totals over partitions).
     matched: Option<IndexExecution<'t>>,
     matched_rows: Option<Vec<(RowKey, RowState)>>,
@@ -109,8 +112,22 @@ pub struct PartitionedExecution<'t> {
     /// Merged matched rows (more than one partition, counts and totals).
     matched_total: Option<u64>,
     phase: Phase,
+    /// I/O of executions replaced by a continuation (see `merge_pages`).
+    io_before: IoStats,
     finished: bool,
     failed: bool,
+}
+
+/// What merging the partitions' pages gave.
+enum Merged {
+    Page(QueryResult),
+    /// Every hit up to the bound (the last hit some partition with more
+    /// reached) was before the offset: continue after the bound, skipping
+    /// the rest of the offset.
+    Continue {
+        after: QueryCursor,
+        offset: usize,
+    },
 }
 
 impl<'t> PartitionedExecution<'t> {
@@ -150,6 +167,7 @@ impl<'t> PartitionedExecution<'t> {
             returned: None,
             matched_total: None,
             phase: Phase::Start,
+            io_before: IoStats::default(),
             finished: false,
             failed: false,
         })
@@ -175,6 +193,8 @@ impl<'t> PartitionedExecution<'t> {
             PartitionedKind::Aggregate => false,
         };
         let spare = wants_matched.then(|| (manifest.clone(), tail.clone(), cache.clone()));
+        let inputs = (self.kind == PartitionedKind::Query && self.spec.offset.unwrap_or(0) > 0)
+            .then(|| (manifest.clone(), tail.clone(), cache.clone()));
         let tail = Tail::from_rows(&self.schema, &self.spec.model, tail);
         let sf = self.sync_filter.clone();
         let exec = match self.kind {
@@ -213,6 +233,7 @@ impl<'t> PartitionedExecution<'t> {
             out: None,
             page: None,
             spare,
+            inputs,
             matched: None,
             matched_rows: None,
             versions: None,
@@ -303,7 +324,10 @@ impl<'t> PartitionedExecution<'t> {
                     self.begin_versions()?;
                     self.phase = Phase::Versions;
                 }
-                _ => return self.merge().map(Step::Done),
+                _ => match self.merge()? {
+                    Some(out) => return Ok(Step::Done(out)),
+                    None => continue,
+                },
             }
         }
     }
@@ -481,7 +505,9 @@ impl<'t> PartitionedExecution<'t> {
             .collect()
     }
 
-    fn merge(&mut self) -> Result<PartitionedOutput> {
+    /// The merged output, or `None` after restarting the partitions for a
+    /// continuation (`Merged::Continue`).
+    fn merge(&mut self) -> Result<Option<PartitionedOutput>> {
         let multi = self.parts.len() > 1;
         if multi {
             let mut n = 0u64;
@@ -504,7 +530,7 @@ impl<'t> PartitionedExecution<'t> {
                 };
                 self.matched_total = Some(n);
                 self.returned = Some(n);
-                Ok(PartitionedOutput::Count(n))
+                Ok(Some(PartitionedOutput::Count(n)))
             }
             PartitionedKind::Aggregate => {
                 let mut rows: Vec<(RowKey, RowState)> = Vec::new();
@@ -518,17 +544,64 @@ impl<'t> PartitionedExecution<'t> {
                 let agg = self.spec.aggregate.as_ref().expect("checked in new");
                 let res = fold_aggregate(&rows, agg, &self.limits)?;
                 self.returned = Some(res.groups.len() as u64);
-                Ok(PartitionedOutput::Aggregate(res))
+                Ok(Some(PartitionedOutput::Aggregate(res)))
             }
-            PartitionedKind::Query => {
-                let res = self.merge_pages()?;
-                self.returned = Some(res.hits.len() as u64);
-                Ok(PartitionedOutput::Query(res))
-            }
+            PartitionedKind::Query => match self.merge_pages()? {
+                Merged::Page(res) => {
+                    self.returned = Some(res.hits.len() as u64);
+                    Ok(Some(PartitionedOutput::Query(res)))
+                }
+                Merged::Continue { after, offset } => {
+                    self.restart(after, offset)?;
+                    Ok(None)
+                }
+            },
         }
     }
 
-    fn merge_pages(&mut self) -> Result<QueryResult> {
+    /// Run the hit query again from `after`, skipping `offset` more hits:
+    /// fresh executions over the same inputs, with every partition's
+    /// statistics in the cursor so scores stay those of the first round.
+    /// Totals were counted in the first round and are kept.
+    fn restart(&mut self, after: QueryCursor, offset: usize) -> Result<()> {
+        self.spec.after = Some(after);
+        self.spec.offset = Some(offset);
+        let mut io = std::mem::take(&mut self.io_before);
+        for p in &self.parts {
+            add_io(&mut io, &p.exec.explain().io);
+            io.rounds = io.rounds.max(p.exec.explain().io.rounds);
+        }
+        self.io_before = io;
+        for i in 0..self.parts.len() {
+            let (manifest, tail, cache) = self.parts[i]
+                .inputs
+                .clone()
+                .ok_or_else(|| Error::Validation("continuation without inputs".into()))?;
+            let spec = self.part_spec(&self.parts[i].id);
+            let tail = Tail::from_rows(&self.schema, &self.spec.model, tail);
+            let exec = IndexExecution::query(
+                &self.schema,
+                &manifest,
+                spec,
+                self.sync_filter.clone(),
+                tail,
+                &self.limits,
+                &cache,
+            )?
+            .raw();
+            let p = &mut self.parts[i];
+            p.exec = exec;
+            p.out = None;
+            p.page = None;
+            p.matched = None;
+            p.matched_rows = None;
+            p.versions = None;
+        }
+        self.phase = Phase::Match;
+        Ok(())
+    }
+
+    fn merge_pages(&mut self) -> Result<Merged> {
         let sort = self.spec.sort.clone();
         let multi = self.parts.len() > 1;
         let mut rows: Vec<ScoredRow> = Vec::new();
@@ -582,6 +655,7 @@ impl<'t> PartitionedExecution<'t> {
             rows.retain(|r| compare_sort_tuples(&r.sort_values, &r.id, v, id, &sort).is_le());
         }
         let offset = self.spec.offset.unwrap_or(0);
+        let reached = rows.len();
         let mut page: Vec<ScoredRow> = rows.into_iter().skip(offset).collect();
         let mut has_next = more && self.spec.limit.is_some();
         if let Some(l) = self.spec.limit {
@@ -596,11 +670,25 @@ impl<'t> PartitionedExecution<'t> {
             (false, _, _) => None,
             (true, Some(last), _) => Some((last.sort_values.clone(), last.id.clone())),
             (true, None, Some(b)) if offset == 0 => Some(b.clone()),
-            (true, None, _) => {
+            (true, None, Some((sort_values, last_id))) => {
+                // Superseded rows emptied the page before its offset: the
+                // `reached` hits up to the bound are all before it.
+                return Ok(Merged::Continue {
+                    after: QueryCursor {
+                        version: 1,
+                        model: self.spec.model.clone(),
+                        binding_hash: query_binding_hash(&self.spec),
+                        sort_values: sort_values.clone(),
+                        last_id: last_id.clone(),
+                        score_stats: None,
+                        partition_score_stats: stats,
+                    },
+                    offset: offset - reached,
+                });
+            }
+            (true, None, None) => {
                 return Err(Error::Validation(
-                    "rows superseded across partitions emptied the page before its offset; \
-                     page with a cursor instead"
-                        .into(),
+                    "an empty page with more hits needs a bound".into(),
                 ))
             }
         };
@@ -631,12 +719,12 @@ impl<'t> PartitionedExecution<'t> {
             .into_iter()
             .map(|r| materialize_hit(r, select.as_deref()))
             .collect();
-        Ok(QueryResult {
+        Ok(Merged::Page(QueryResult {
             hits,
             total,
             has_next,
             next_cursor,
-        })
+        }))
     }
 
     /// Plan and cost so far: the partitions' plans are the same, their I/O
@@ -673,6 +761,9 @@ impl<'t> PartitionedExecution<'t> {
             // A round of the merged execution is one round of every partition.
             e.io.rounds = e.io.rounds.max(o.io.rounds);
         }
+        let rounds = e.io.rounds;
+        add_io(&mut e.io, &self.io_before);
+        e.io.rounds = rounds + self.io_before.rounds;
         e.done = self.finished;
         if let Some(n) = self.matched_total {
             e.counts.rows_matched = n;
@@ -697,12 +788,10 @@ fn add_io(a: &mut IoStats, b: &IoStats) {
     a.requests += b.requests;
     a.bytes += b.bytes;
     a.objects += b.objects;
-    a.index_trailers += b.index_trailers;
     a.index_footers += b.index_footers;
     a.index_footer_bytes += b.index_footer_bytes;
     a.index_blocks += b.index_blocks;
     a.index_block_bytes += b.index_block_bytes;
-    a.segment_trailers += b.segment_trailers;
     a.segment_footers += b.segment_footers;
     a.segment_footer_bytes += b.segment_footer_bytes;
     a.data_blocks += b.data_blocks;

@@ -54,10 +54,10 @@ pub struct IndexFileMeta {
     /// Analyzer id per full-text field this file was built with.
     #[serde(default)]
     pub analyzers: BTreeMap<String, String>,
-    /// The footer's location; absent in manifests written before it was
-    /// recorded (the reader then reads the trailer first).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub footer: Option<crate::manifest::FooterLoc>,
+    /// The footer's location, so a reader fetches the footer without
+    /// reading the trailer first. Required: stores written before it was
+    /// recorded are rebuilt.
+    pub footer: crate::manifest::FooterLoc,
 }
 
 /// Footer entry of one block.
@@ -820,7 +820,7 @@ impl IndexWriter {
             deletes: self.deletes,
             byte_size: out.len() as u64,
             analyzers,
-            footer: Some(loc),
+            footer: loc,
         };
         Ok((out, meta))
     }

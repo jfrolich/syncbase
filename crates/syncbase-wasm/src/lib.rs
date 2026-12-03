@@ -12,6 +12,7 @@ use syncbase_core::{
     SegmentBuilder, SegmentReader, ServerBatch, SyncFilter, SyncbaseEngine,
     SEGMENT_VERSION, encode_row, encode_rows,
 };
+use syncbase_core::live::{run_subscription, LiveTable, SubscribeRequest};
 use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
 
@@ -157,6 +158,9 @@ pub fn subscription_hash(model: &str, index_name: &str, key_value: &str) -> u32 
 #[wasm_bindgen]
 pub struct WasmEngine {
     inner: SyncbaseEngine<MemoryObjectStore, MemoryWalStore>,
+    /// Live queries of the tabs this engine hosts (RFC 0004 section 6);
+    /// every write below goes through it.
+    live: LiveTable,
 }
 
 #[wasm_bindgen]
@@ -166,7 +170,7 @@ impl WasmEngine {
         let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
         let inner = SyncbaseEngine::open(schema, MemoryObjectStore::new(), MemoryWalStore::new())
             .map_err(to_js_err)?;
-        Ok(Self { inner })
+        Ok(Self { inner, live: LiveTable::new() })
     }
 
     #[wasm_bindgen(js_name = headSeq)]
@@ -201,8 +205,8 @@ impl WasmEngine {
     pub fn apply_local(&mut self, client_event_id: &str, op_json: &str) -> Result<String, JsValue> {
         let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
         let (pending, affected) = self
-            .inner
-            .apply_local(client_event_id, op)
+            .live
+            .apply_local(&mut self.inner, client_event_id, op)
             .map_err(to_js_err)?;
         serde_json::to_string(&serde_json::json!({
             "pending": pending,
@@ -214,7 +218,10 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = applyServerBatch)]
     pub fn apply_server_batch(&mut self, batch_json: &str) -> Result<String, JsValue> {
         let batch: ServerBatch = serde_json::from_str(batch_json).map_err(to_js_err)?;
-        let affected = self.inner.apply_server_batch(&batch).map_err(to_js_err)?;
+        let affected = self
+            .live
+            .apply_server_batch(&mut self.inner, &batch)
+            .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
@@ -233,10 +240,13 @@ impl WasmEngine {
         rows: &[u8],
         head_seq: Option<u64>,
     ) -> Result<String, JsValue> {
-        let affected = self
-            .inner
-            .hydrate_rows_frame(rows.to_vec(), head_seq)
-            .map_err(to_js_err)?;
+        let affected = if self.live.is_empty() {
+            self.inner.hydrate_rows_frame(rows.to_vec(), head_seq)
+        } else {
+            let decoded = syncbase_core::decode_rows(rows).map_err(to_js_err)?;
+            self.live.hydrate_rows(&mut self.inner, &decoded, head_seq)
+        }
+        .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
@@ -264,6 +274,13 @@ impl WasmEngine {
         }
     }
 
+    /// Fold the replay log into one checkpoint of the whole memtable
+    /// (`SyncbaseEngine::checkpoint_memtable`).
+    #[wasm_bindgen(js_name = checkpointMemtable)]
+    pub fn checkpoint_memtable(&mut self) -> Result<(), JsValue> {
+        self.inner.checkpoint_memtable().map_err(to_js_err)
+    }
+
     #[wasm_bindgen(js_name = exportSegment)]
     pub fn export_segment(&self, segment_id: &str) -> Result<Uint8Array, JsValue> {
         let bytes = self.inner.objects().get(segment_id).map_err(to_js_err)?;
@@ -278,8 +295,8 @@ impl WasmEngine {
         bytes: &[u8],
     ) -> Result<String, JsValue> {
         let meta = self
-            .inner
-            .import_segment(bytes.to_vec(), segment_id, level)
+            .live
+            .apply_unpredicted(&mut self.inner, |e| e.import_segment(bytes.to_vec(), segment_id, level))
             .map_err(to_js_err)?;
         serde_json::to_string(&meta).map_err(to_js_err)
     }
@@ -466,8 +483,8 @@ impl WasmEngine {
         let allowed: BTreeSet<String> =
             serde_json::from_str(allowed_groups_json).map_err(to_js_err)?;
         let affected = self
-            .inner
-            .purge_unauthorized_rows(&allowed)
+            .live
+            .apply_unpredicted(&mut self.inner, |e| e.purge_unauthorized_rows(&allowed))
             .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }
@@ -476,14 +493,17 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = evictRows)]
     pub fn evict_rows(&mut self, keys_json: &str) -> Result<String, JsValue> {
         let keys: Vec<RowKey> = serde_json::from_str(keys_json).map_err(to_js_err)?;
-        let affected = self.inner.evict_rows(&keys).map_err(to_js_err)?;
+        let affected = self.live.evict_rows(&mut self.inner, &keys).map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
     /// Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
     #[wasm_bindgen(js_name = resetConfirmedState)]
     pub fn reset_confirmed_state(&mut self) -> Result<String, JsValue> {
-        let affected = self.inner.reset_confirmed_state().map_err(to_js_err)?;
+        let affected = self
+            .live
+            .apply_unpredicted(&mut self.inner, |e| e.reset_confirmed_state())
+            .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
@@ -501,7 +521,9 @@ impl WasmEngine {
     pub fn create_overlay(&mut self, name: &str, from_optimistic: bool) -> Result<(), JsValue> {
         self.inner
             .create_overlay(name, from_optimistic)
-            .map_err(to_js_err)
+            .map_err(to_js_err)?;
+        self.live.overlay_created(name);
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = listOverlays)]
@@ -511,7 +533,11 @@ impl WasmEngine {
 
     #[wasm_bindgen(js_name = discardOverlay)]
     pub fn discard_overlay(&mut self, name: &str) -> bool {
-        self.inner.discard_overlay(name)
+        let gone = self.inner.discard_overlay(name);
+        if gone {
+            self.live.overlay_discarded(name);
+        }
+        gone
     }
 
     #[wasm_bindgen(js_name = applyLocalToOverlay)]
@@ -523,8 +549,8 @@ impl WasmEngine {
     ) -> Result<String, JsValue> {
         let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
         let (pending, affected) = self
-            .inner
-            .apply_local_to_overlay(name, client_event_id, op)
+            .live
+            .apply_local_to_overlay(&mut self.inner, name, client_event_id, op)
             .map_err(to_js_err)?;
         serde_json::to_string(&serde_json::json!({
             "pending": pending,
@@ -535,7 +561,10 @@ impl WasmEngine {
 
     #[wasm_bindgen(js_name = promoteOverlay)]
     pub fn promote_overlay(&mut self, name: &str) -> Result<String, JsValue> {
-        let (pending, affected) = self.inner.promote_overlay(name).map_err(to_js_err)?;
+        let (pending, affected) = self
+            .live
+            .promote_overlay(&mut self.inner, name)
+            .map_err(to_js_err)?;
         serde_json::to_string(&serde_json::json!({
             "pending": pending,
             "affected": affected,
@@ -719,6 +748,114 @@ impl WasmEngine {
     ) -> Result<String, JsValue> {
         let view = self.inner.overlay_view(overlay).map_err(to_js_err)?;
         explain_view(&view, spec_json, filter_json, analyze)
+    }
+
+    // -------------------------------------------------------------------------
+    // Live queries (RFC 0004 section 6): subscriptions per tab, update frames
+    // -------------------------------------------------------------------------
+
+    /// Connect tab `tab` (a port); a known id starts over.
+    #[wasm_bindgen(js_name = liveConnect)]
+    pub fn live_connect(&mut self, tab: u32) {
+        self.live.connect(tab);
+    }
+
+    #[wasm_bindgen(js_name = liveDisconnect)]
+    pub fn live_disconnect(&mut self, tab: u32) {
+        self.live.disconnect(tab);
+    }
+
+    /// `subscribe` (`SubscribeRequest` JSON); the result comes with the
+    /// next `liveTakeUpdate(tab)`.
+    #[wasm_bindgen(js_name = liveSubscribe)]
+    pub fn live_subscribe(&mut self, tab: u32, request_json: &str) -> Result<(), JsValue> {
+        let req: SubscribeRequest = serde_json::from_str(request_json).map_err(to_js_err)?;
+        self.live
+            .subscribe(tab, req, self.inner.schema())
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = liveUnsubscribe)]
+    pub fn live_unsubscribe(&mut self, tab: u32, sub_id: u32) {
+        self.live.unsubscribe(tab, sub_id);
+    }
+
+    /// `release` (`keysJson`: `RowKey[]`) of rows in `view` (none: default).
+    #[wasm_bindgen(js_name = liveRelease)]
+    pub fn live_release(&mut self, tab: u32, view: Option<String>, keys_json: &str) -> Result<(), JsValue> {
+        let keys: Vec<RowKey> = serde_json::from_str(keys_json).map_err(to_js_err)?;
+        self.live.release(tab, view.as_deref(), &keys);
+        Ok(())
+    }
+
+    /// `read` (`keysJson`: `RowKey[]`), answered in the next update.
+    #[wasm_bindgen(js_name = liveRead)]
+    pub fn live_read(&mut self, tab: u32, req_id: u32, view: Option<String>, keys_json: &str) -> Result<(), JsValue> {
+        let keys: Vec<RowKey> = serde_json::from_str(keys_json).map_err(to_js_err)?;
+        self.live.read(tab, req_id, view.as_deref(), keys);
+        Ok(())
+    }
+
+    /// `mutate`: apply an optimistic write once (see
+    /// `LiveTable::mutate`). Returns the pending mutation JSON to forward
+    /// to the server, or `undefined` (a re-send or a reject).
+    #[wasm_bindgen(js_name = liveMutate)]
+    pub fn live_mutate(
+        &mut self,
+        tab: u32,
+        local_seq: u64,
+        client_event_id: &str,
+        op_json: &str,
+        overlay: Option<String>,
+    ) -> Result<Option<String>, JsValue> {
+        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        match self
+            .live
+            .mutate(&mut self.inner, tab, local_seq, client_event_id, op, overlay.as_deref())
+        {
+            Some(p) => Ok(Some(serde_json::to_string(&p).map_err(to_js_err)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The update frame of `tab` (re-runs its marked subscriptions), or
+    /// `undefined` when nothing changed for it.
+    #[wasm_bindgen(js_name = liveTakeUpdate)]
+    pub fn live_take_update(&mut self, tab: u32) -> Result<Option<Vec<u8>>, JsValue> {
+        self.live.take_update(&self.inner, tab).map_err(to_js_err)
+    }
+
+    /// A fresh run of a subscription request (`SubResult` JSON), what a
+    /// differential compares live results with.
+    #[wasm_bindgen(js_name = liveRunFresh)]
+    pub fn live_run_fresh(&self, request_json: &str) -> Result<String, JsValue> {
+        let req: SubscribeRequest = serde_json::from_str(request_json).map_err(to_js_err)?;
+        let (res, _) = run_subscription(&self.inner, &req);
+        serde_json::to_string(&res).map_err(to_js_err)
+    }
+
+    /// Bound on the rows a tab is tracked as holding.
+    #[wasm_bindgen(js_name = liveSetMaxHeldRows)]
+    pub fn live_set_max_held_rows(&mut self, n: u32) {
+        self.live.set_max_held_rows(n as usize);
+    }
+
+    /// Footprint counters (`LiveStats` JSON); `reset` clears them after.
+    #[wasm_bindgen(js_name = liveStats)]
+    pub fn live_stats(&mut self, reset: bool) -> Result<String, JsValue> {
+        let s = serde_json::to_string(&self.live.stats()).map_err(to_js_err)?;
+        if reset {
+            self.live.reset_stats();
+        }
+        Ok(s)
+    }
+
+    /// Rows `tab` is tracked as holding: JSON `[view | null, RowKey][]`.
+    #[wasm_bindgen(js_name = liveHeldRows)]
+    pub fn live_held_rows(&self, tab: u32) -> Result<String, JsValue> {
+        let rows: Vec<(Option<String>, RowKey)> =
+            self.live.held_rows(tab).into_iter().map(|(v, k, _)| (v, k)).collect();
+        serde_json::to_string(&rows).map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = markPartialLoaded)]

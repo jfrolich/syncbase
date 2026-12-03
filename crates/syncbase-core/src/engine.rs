@@ -1263,6 +1263,22 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.refresh_memtable(refresh);
         Ok(())
     }
+    /// The rows `op` writes if it were applied on top of `view` now: the
+    /// keys of its expansion (commands run against the view's rows, inner
+    /// ops of a batch in order). `None` when it cannot be expanded (an
+    /// unknown command); a caller predicting changed rows then assumes any.
+    pub fn op_row_keys(&self, op: &MutationOp, view: TailView<'_>) -> Option<BTreeSet<RowKey>> {
+        if !matches!(op, MutationOp::Command { .. } | MutationOp::Batch { .. }) {
+            return Some(BTreeSet::from([op.row_key()]));
+        }
+        let read = self.tail_view(view).ok()?;
+        let lookup = |k: &RowKey| read.get_raw(k);
+        let ops = self.commands.expand(op, self.manifest.head_seq + 1, &lookup).ok()?;
+        let mut keys: BTreeSet<RowKey> = ops.iter().map(MutationOp::row_key).collect();
+        keys.insert(op.row_key());
+        Some(keys)
+    }
+
     /// The read view a [`TailView`] names.
     pub fn tail_view(&self, view: TailView<'_>) -> Result<ReadView<'_, O>> {
         match view {

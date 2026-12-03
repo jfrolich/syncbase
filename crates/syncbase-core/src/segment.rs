@@ -524,11 +524,11 @@ impl SegmentBuilder {
             row_count: rows.len() as u64,
             sync_groups,
             schema_version: self.schema_version,
-            footer: Some(FooterLoc {
+            footer: FooterLoc {
                 offset: footer_offset,
                 len: footer_len,
                 crc32: footer_crc32,
-            }),
+            },
         };
         (bytes, meta)
     }

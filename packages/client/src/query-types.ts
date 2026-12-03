@@ -327,12 +327,10 @@ export interface ExplainIo {
   requests: number;
   bytes: number;
   objects: number;
-  indexTrailers: number;
   indexFooters: number;
   indexFooterBytes: number;
   indexBlocks: number;
   indexBlockBytes: number;
-  segmentTrailers: number;
   segmentFooters: number;
   segmentFooterBytes: number;
   dataBlocks: number;
@@ -809,7 +807,7 @@ export function formatExplainText(report: ExplainReport): string {
     `  universe:   ${report.needsUniverse}`,
     `  scoring:    ${report.scoreTerms.length === 0 ? "none" : report.scoreTerms.join(" ")}`,
     `  selection:  ${report.selection}`,
-    `  io:         rounds=${io.rounds} requests=${io.requests} objects=${io.objects} bytes=${io.bytes} index[trailers=${io.indexTrailers} footers=${io.indexFooters}/${io.indexFooterBytes}B blocks=${io.indexBlocks}/${io.indexBlockBytes}B] segments[trailers=${io.segmentTrailers} footers=${io.segmentFooters}/${io.segmentFooterBytes}B data=${io.dataBlocks}/${io.dataBlockBytes}B] cache_hits=${io.footerCacheHits} block_cache_hits=${io.blockCacheHits}`,
+    `  io:         rounds=${io.rounds} requests=${io.requests} objects=${io.objects} bytes=${io.bytes} index[footers=${io.indexFooters}/${io.indexFooterBytes}B blocks=${io.indexBlocks}/${io.indexBlockBytes}B] segments[footers=${io.segmentFooters}/${io.segmentFooterBytes}B data=${io.dataBlocks}/${io.dataBlockBytes}B] cache_hits=${io.footerCacheHits} block_cache_hits=${io.blockCacheHits}`,
     `  docs:       sure=${c.sureDocs} maybe=${c.maybeDocs} resolved=${c.docsResolved} rows_fetched=${c.rowsFetched} tail=${c.tailRows} matched=${c.rowsMatched} returned=${c.rowsReturned}`,
   ].join("\n");
 }
@@ -854,12 +852,10 @@ export function emptyExplainIo(): ExplainIo {
     requests: 0,
     bytes: 0,
     objects: 0,
-    indexTrailers: 0,
     indexFooters: 0,
     indexFooterBytes: 0,
     indexBlocks: 0,
     indexBlockBytes: 0,
-    segmentTrailers: 0,
     segmentFooters: 0,
     segmentFooterBytes: 0,
     dataBlocks: 0,

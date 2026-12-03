@@ -20,6 +20,11 @@ export class WasmEngine {
     applyLocalToOverlay(name: string, client_event_id: string, op_json: string): string;
     applyLocal(client_event_id: string, op_json: string): string;
     applyServerBatch(batch_json: string): string;
+    /**
+     * Fold the replay log into one checkpoint of the whole memtable
+     * (`SyncbaseEngine::checkpoint_memtable`).
+     */
+    checkpointMemtable(): void;
     commitAuthoritative(client_event_id: string | null | undefined, op_json: string): string;
     compactAll(tombstone_watermark: bigint): string | undefined;
     countIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): number;
@@ -72,6 +77,53 @@ export class WasmEngine {
     importSegment(segment_id: string, level: number, bytes: Uint8Array | number[]): string;
     isPartialLoaded(model: string, index_name: string, key_value: string): boolean;
     listOverlays(): string;
+    /**
+     * Connect tab `tab` (a port); a known id starts over.
+     */
+    liveConnect(tab: number): void;
+    liveDisconnect(tab: number): void;
+    /**
+     * Rows `tab` is tracked as holding: JSON `[view | null, RowKey][]`.
+     */
+    liveHeldRows(tab: number): string;
+    /**
+     * `mutate`: apply an optimistic write once (see
+     * `LiveTable::mutate`). Returns the pending mutation JSON to forward
+     * to the server, or `undefined` (a re-send or a reject).
+     */
+    liveMutate(tab: number, local_seq: bigint, client_event_id: string, op_json: string, overlay?: string | null): string | undefined;
+    /**
+     * `read` (`keysJson`: `RowKey[]`), answered in the next update.
+     */
+    liveRead(tab: number, req_id: number, view: string | null | undefined, keys_json: string): void;
+    /**
+     * `release` (`keysJson`: `RowKey[]`) of rows in `view` (none: default).
+     */
+    liveRelease(tab: number, view: string | null | undefined, keys_json: string): void;
+    /**
+     * A fresh run of a subscription request (`SubResult` JSON), what a
+     * differential compares live results with.
+     */
+    liveRunFresh(request_json: string): string;
+    /**
+     * Bound on the rows a tab is tracked as holding.
+     */
+    liveSetMaxHeldRows(n: number): void;
+    /**
+     * Footprint counters (`LiveStats` JSON); `reset` clears them after.
+     */
+    liveStats(reset: boolean): string;
+    /**
+     * `subscribe` (`SubscribeRequest` JSON); the result comes with the
+     * next `liveTakeUpdate(tab)`.
+     */
+    liveSubscribe(tab: number, request_json: string): void;
+    /**
+     * The update frame of `tab` (re-runs its marked subscriptions), or
+     * `undefined` when nothing changed for it.
+     */
+    liveTakeUpdate(tab: number): Uint8Array | undefined;
+    liveUnsubscribe(tab: number, sub_id: number): void;
     manifestJson(): string;
     markPartialLoaded(model: string, index_name: string, key_value: string): number;
     constructor(schema_json: string);
@@ -443,6 +495,7 @@ export interface InitOutput {
     readonly wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_checkpointMemtable: (a: number) => [number, number];
     readonly wasmengine_commitAuthoritative: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_compactAll: (a: number, b: bigint) => [number, number, number, number];
     readonly wasmengine_countIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
@@ -465,6 +518,18 @@ export interface InitOutput {
     readonly wasmengine_importSegment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly wasmengine_isPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly wasmengine_listOverlays: (a: number) => [number, number, number, number];
+    readonly wasmengine_liveConnect: (a: number, b: number) => void;
+    readonly wasmengine_liveDisconnect: (a: number, b: number) => void;
+    readonly wasmengine_liveHeldRows: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly wasmengine_liveRelease: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly wasmengine_liveRunFresh: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_liveSetMaxHeldRows: (a: number, b: number) => void;
+    readonly wasmengine_liveStats: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_liveSubscribe: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly wasmengine_liveTakeUpdate: (a: number, b: number) => [number, number, number, number];
+    readonly wasmengine_liveUnsubscribe: (a: number, b: number, c: number) => void;
     readonly wasmengine_manifestJson: (a: number) => [number, number, number, number];
     readonly wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly wasmengine_new: (a: number, b: number) => [number, number, number];

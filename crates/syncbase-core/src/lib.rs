@@ -7,6 +7,7 @@ pub mod epoch_wal;
 pub mod error;
 pub mod index;
 pub mod layer;
+pub mod live;
 pub mod manifest;
 pub mod mutation;
 pub mod overlay;
@@ -33,7 +34,7 @@ pub use epoch_wal::{
 };
 pub use error::{Error, Result};
 pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
-pub use manifest::{FieldStats, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
+pub use manifest::{FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     PendingMutation,

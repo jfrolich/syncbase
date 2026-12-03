@@ -225,8 +225,8 @@ proptest! {
         let (expected, _) = merge_index_files_to_vec(&refs, &deleted, &opts, "e").unwrap();
 
         let spec = IndexMergeSpec {
-            inputs: inputs.iter().map(|c| c.iter().map(|m| MergeFile { key: index_object_key(&m.id), byte_size: m.byte_size }).collect()).collect(),
-            delete_sources: all.iter().map(|m| MergeFile { key: index_object_key(&m.id), byte_size: m.byte_size }).collect(),
+            inputs: inputs.iter().map(|c| c.iter().map(MergeFile::of).collect()).collect(),
+            delete_sources: all.iter().map(MergeFile::of).collect(),
             models: vec!["Issue".into(), "Team".into()],
             target_file_bytes: target,
             analyzers: BTreeMap::new(),
@@ -356,10 +356,7 @@ fn merge_job_rejects_unrequested_and_short_ranges() {
         vec![Posting::plain(1), Posting::plain(2)],
     );
     let (bytes, meta) = build(&lists, 4096, "a");
-    let file = MergeFile {
-        key: index_object_key(&meta.id),
-        byte_size: meta.byte_size,
-    };
+    let file = MergeFile::of(&meta);
     let spec = IndexMergeSpec {
         inputs: vec![vec![file.clone()]],
         delete_sources: vec![file],

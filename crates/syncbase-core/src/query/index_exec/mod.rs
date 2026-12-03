@@ -10,17 +10,17 @@
 //! calls `step` again with the bytes, until [`Step::Done`].
 //! [`IndexExecution::run`] is that loop over [`ObjectStore::get_range`].
 //!
-//! Rounds of a cold query (a warm [`FooterCache`] skips 1, 2 and 6):
+//! Rounds of a cold query (a warm [`FooterCache`] skips 1 and 5; footer
+//! locations come from the manifest, so no trailer is read):
 //!
-//! 1. trailers of the index files that can hold the model's keys, and of the
-//!    row segments that can hold its rows (32 bytes each)
-//! 2. index footers
-//! 3. posting blocks of the filter's lists, the `__del` lists, the caller's
+//! 1. footers of the index files that can hold the model's keys, and of the
+//!    row segments that `_id` lookups need
+//! 2. posting blocks of the filter's lists, the `__del` lists, the caller's
 //!    `__sg` lists, and the data blocks of `_id` lookups
-//! 4. only for an ordered walk (below): the `__ord:` list of the sort field
-//! 5. `__doc` blocks of the documents whose row ids decide the page
-//! 6. footers of the row segments holding those rows
-//! 7. data blocks of those rows
+//! 3. only for an ordered walk (below): the `__ord:` list of the sort field
+//! 4. `__doc` blocks of the documents whose row ids decide the page
+//! 5. footers of the row segments holding those rows
+//! 6. data blocks of those rows
 //!
 //! # Tail
 //!
@@ -63,7 +63,7 @@ use crate::block_cache::BlockCache;
 use crate::error::{Error, Result};
 use crate::index::{
     index_object_key, DocSet64, IndexBlock, IndexFileMeta, IndexFooter, IndexReader, ListCursor,
-    IndexTrailer, Payload, DELETE_INDEX, DOC_INDEX, INDEX_TRAILER_LEN, INDEX_VERSION,
+    IndexTrailer, Payload, DELETE_INDEX, DOC_INDEX, INDEX_VERSION,
     SYNC_GROUP_INDEX,
 };
 use crate::layer::MemLayer;
@@ -77,7 +77,7 @@ use crate::query::exec::{
 };
 use crate::schema::{full_text_index_name, ordered_index_name, ModelSchema, SchemaDescriptor};
 use crate::segment::{
-    DocRow, PostingKey, PostingRange, SegmentFooter, SegmentReader, SegmentTrailer, TRAILER_LEN,
+    DocRow, PostingKey, PostingRange, SegmentFooter, SegmentReader, TRAILER_LEN,
 };
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState, Value};
@@ -157,8 +157,6 @@ pub struct TailRow {
 pub struct FooterCache {
     pub index: BTreeMap<String, Arc<IndexFooter>>,
     pub segments: BTreeMap<String, Arc<SegmentFooter>>,
-    pub index_trailers: BTreeMap<String, crate::index::IndexTrailer>,
-    pub segment_trailers: BTreeMap<String, SegmentTrailer>,
 }
 
 impl FooterCache {
@@ -170,20 +168,12 @@ impl FooterCache {
         for (k, v) in &other.segments {
             self.segments.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        for (k, v) in &other.index_trailers {
-            self.index_trailers.entry(k.clone()).or_insert(*v);
-        }
-        for (k, v) in &other.segment_trailers {
-            self.segment_trailers.entry(k.clone()).or_insert(*v);
-        }
     }
 
     /// Keep only entries of objects `live` names.
     pub fn retain(&mut self, live: &BTreeSet<String>) {
         self.index.retain(|k, _| live.contains(k));
         self.segments.retain(|k, _| live.contains(k));
-        self.index_trailers.retain(|k, _| live.contains(k));
-        self.segment_trailers.retain(|k, _| live.contains(k));
     }
 
     pub fn len(&self) -> usize {
@@ -496,12 +486,10 @@ pub struct IoStats {
     pub bytes: u64,
     /// Distinct objects touched.
     pub objects: u64,
-    pub index_trailers: u64,
     pub index_footers: u64,
     pub index_footer_bytes: u64,
     pub index_blocks: u64,
     pub index_block_bytes: u64,
-    pub segment_trailers: u64,
     pub segment_footers: u64,
     pub segment_footer_bytes: u64,
     pub data_blocks: u64,
@@ -562,9 +550,9 @@ impl IndexExplain {
             format!("  scoring:    {}", if self.score_terms.is_empty() { "none".to_string() } else { self.score_terms.join(" ") }),
             format!("  selection:  {}", self.selection),
             format!(
-                "  io:         rounds={} requests={} objects={} bytes={} index[trailers={} footers={}/{}B blocks={}/{}B] segments[trailers={} footers={}/{}B data={}/{}B] cache_hits={} block_cache_hits={}",
-                io.rounds, io.requests, io.objects, io.bytes, io.index_trailers, io.index_footers,
-                io.index_footer_bytes, io.index_blocks, io.index_block_bytes, io.segment_trailers,
+                "  io:         rounds={} requests={} objects={} bytes={} index[footers={}/{}B blocks={}/{}B] segments[footers={}/{}B data={}/{}B] cache_hits={} block_cache_hits={}",
+                io.rounds, io.requests, io.objects, io.bytes, io.index_footers,
+                io.index_footer_bytes, io.index_blocks, io.index_block_bytes,
                 io.segment_footers, io.segment_footer_bytes, io.data_blocks, io.data_block_bytes,
                 io.footer_cache_hits, io.block_cache_hits
             ),
@@ -665,10 +653,8 @@ impl ScanSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReqKind {
-    IndexTrailer,
     IndexFooter,
     IndexBlock,
-    SegmentTrailer,
     SegmentFooter,
     DataBlock,
 }
@@ -1364,7 +1350,6 @@ impl<'t> IndexExecution<'t> {
             self.io.requests += 1;
             self.io.bytes += req.len;
             match kind {
-                ReqKind::IndexTrailer => self.io.index_trailers += 1,
                 ReqKind::IndexFooter => {
                     self.io.index_footers += 1;
                     self.io.index_footer_bytes += req.len;
@@ -1373,7 +1358,6 @@ impl<'t> IndexExecution<'t> {
                     self.io.index_blocks += 1;
                     self.io.index_block_bytes += req.len;
                 }
-                ReqKind::SegmentTrailer => self.io.segment_trailers += 1,
                 ReqKind::SegmentFooter => {
                     self.io.segment_footers += 1;
                     self.io.segment_footer_bytes += req.len;
@@ -1419,7 +1403,7 @@ impl<'t> IndexExecution<'t> {
     ) -> Result<IndexOutput> {
         let out = self.run(store)?;
         if let Some(c) = self.shared {
-            if self.io.index_footers + self.io.segment_footers + self.io.index_trailers > 0 {
+            if self.io.index_footers + self.io.segment_footers > 0 {
                 c.keep_footers(&self.cache, manifest);
             }
         }
@@ -1714,7 +1698,6 @@ impl<'t> IndexExecution<'t> {
         let mut complete = true;
         for i in 0..self.files.len() {
             let key = index_object_key(&self.files[i].id);
-            let size = self.files[i].byte_size;
             if let Some(f) = self.cache.index.get(&key) {
                 if self.cache_hits.insert(key.clone()) {
                     self.io.footer_cache_hits += 1;
@@ -1722,35 +1705,16 @@ impl<'t> IndexExecution<'t> {
                 out.push(f.clone());
                 continue;
             }
-            if let (Some(loc), false) =
-                (self.files[i].footer, self.cache.index_trailers.contains_key(&key))
-            {
-                self.cache.index_trailers.insert(
-                    key.clone(),
-                    IndexTrailer {
-                        footer_offset: loc.offset,
-                        footer_len: loc.len,
-                        footer_crc32: loc.crc32,
-                        version: INDEX_VERSION,
-                    },
-                );
-            }
-            let treq = trailer_request(&key, size, INDEX_TRAILER_LEN)?;
-            if !self.cache.index_trailers.contains_key(&key) {
-                match self.supplied.remove(&treq) {
-                    Some(bytes) => {
-                        let t = IndexReader::decode_trailer(&bytes)?;
-                        self.cache.index_trailers.insert(key.clone(), t);
-                    }
-                    None => {
-                        self.want(treq, ReqKind::IndexTrailer);
-                        complete = false;
-                        continue;
-                    }
-                }
-            }
-            let trailer = self.cache.index_trailers[&key];
-            let (offset, len) = IndexReader::footer_range(&trailer, size)?;
+            // The manifest names the footer's location (what the trailer
+            // says), so the trailer is never read.
+            let loc = self.files[i].footer;
+            let trailer = IndexTrailer {
+                footer_offset: loc.offset,
+                footer_len: loc.len,
+                footer_crc32: loc.crc32,
+                version: INDEX_VERSION,
+            };
+            let (offset, len) = IndexReader::footer_range(&trailer, self.files[i].byte_size)?;
             let freq = BlockRequest {
                 key: key.clone(),
                 offset,
@@ -1781,48 +1745,23 @@ impl<'t> IndexExecution<'t> {
             return Ok(Some(f));
         }
         let id = seg.id.clone();
-        let size = seg.byte_size;
-        if let (Some(loc), false) = (seg.footer, self.cache.segment_trailers.contains_key(&id)) {
-            let t = SegmentTrailer {
-                footer_offset: loc.offset,
-                footer_len: loc.len,
-                footer_crc32: loc.crc32,
-                schema_version: seg.schema_version,
-            };
-            self.cache.segment_trailers.insert(id.clone(), t);
-        }
-        if !self.cache.segment_trailers.contains_key(&id) {
-            let treq = trailer_request(&id, size, TRAILER_LEN)?;
-            match self.supplied.remove(&treq) {
-                Some(bytes) => {
-                    let t = SegmentReader::decode_trailer(&bytes)?;
-                    self.cache.segment_trailers.insert(id.clone(), t);
-                }
-                None => {
-                    self.want(treq, ReqKind::SegmentTrailer);
-                    return Ok(None);
-                }
-            }
-        }
-        let t = self.cache.segment_trailers[&id];
-        let end = t.footer_offset.checked_add(u64::from(t.footer_len));
-        if end.is_none_or(|e| e > size - TRAILER_LEN as u64) || t.footer_offset < 8 {
+        let loc = seg.footer;
+        let end = loc.offset.checked_add(u64::from(loc.len));
+        let data_end = seg.byte_size.checked_sub(TRAILER_LEN as u64);
+        if data_end.is_none() || end.is_none_or(|e| Some(e) > data_end) || loc.offset < 8 {
             return Err(Error::CorruptSegment(format!(
                 "segment '{id}' footer range {}+{} exceeds its data",
-                t.footer_offset, t.footer_len
+                loc.offset, loc.len
             )));
         }
         let freq = BlockRequest {
             key: id.clone(),
-            offset: t.footer_offset,
-            len: u64::from(t.footer_len),
+            offset: loc.offset,
+            len: u64::from(loc.len),
         };
         match self.supplied.remove(&freq) {
             Some(bytes) => {
-                let footer = Arc::new(SegmentReader::decode_footer_checked(
-                    &bytes,
-                    t.footer_crc32,
-                )?);
+                let footer = Arc::new(SegmentReader::decode_footer_checked(&bytes, loc.crc32)?);
                 self.cache.segments.insert(id, footer.clone());
                 Ok(Some(footer))
             }
@@ -3414,19 +3353,6 @@ pub fn order_first_is_cheaper(c: u64, m: u64, k: u64) -> bool {
     !(c <= k * 2 || c * c < k * m)
 }
 
-fn trailer_request(key: &str, size: u64, trailer_len: usize) -> Result<BlockRequest> {
-    let len = trailer_len as u64;
-    if size < len + 8 {
-        return Err(Error::CorruptSegment(format!(
-            "object '{key}' is {size} bytes, too small for a trailer"
-        )));
-    }
-    Ok(BlockRequest {
-        key: key.to_string(),
-        offset: size - len,
-        len,
-    })
-}
 
 fn add_list(kp: &mut KeyPostings, key: &PostingKey, blocks: &[Arc<IndexBlock>]) -> Result<()> {
     let mut cursor = ListCursor::from_blocks(blocks.iter().map(|b| &**b), key);

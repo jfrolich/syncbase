@@ -1,0 +1,1523 @@
+//! Live queries of an engine host (RFC 0004 section 6): the subscription
+//! table of every connected tab, the footprint test that decides which
+//! subscriptions a change can affect, and the `update` frames with row fills.
+//!
+//! A [`LiveTable`] sits next to one [`SyncbaseEngine`]. Every engine write
+//! goes through it ([`LiveTable::apply_local`], [`LiveTable::apply_server_batch`],
+//! ...): before the write it reads the rows the write can change in every
+//! view a subscription reads (the *probe*), after it the same rows again, and
+//! for each changed row it marks the subscriptions whose result can differ.
+//! [`LiveTable::take_update`] re-runs the marked subscriptions of one tab (once
+//! per host turn, however many writes marked them) and encodes what the tab
+//! does not hold yet.
+//!
+//! # The footprint test
+//!
+//! For a changed row with version `old` before and `new` after the write, in
+//! the subscription's view, `mo` / `mn` say whether each version matches the
+//! subscription (live, allowed by its sync filter, and `eval_filter_in`, the
+//! executor's own row check, so the test cannot disagree with the executor):
+//!
+//! - point reads: re-run when the row's liveness changed (row contents are
+//!   row fills, not result changes);
+//! - counts: re-run when `mo != mn`;
+//! - aggregates: re-run when `mo || mn`;
+//! - hits: re-run when `mo != mn`; when both match, re-run when the row is
+//!   not in the last result of an unlimited query (cannot happen unless the
+//!   last result is stale) or its sort tuple changed; a row in the result
+//!   whose sort tuple is unchanged costs only its row fill. A query that
+//!   scores full text (a `text` clause on a `fullText` field) also re-runs
+//!   when the row's liveness or any of its full-text fields changed, since
+//!   BM25 statistics of the view (and with them every hit's score) changed.
+//!
+//! A row whose old version was not probed (a write touched a row nobody
+//! predicted, such as a command re-expanded on a rebase) re-runs every
+//! subscription of its model in that view. Writes that replace many rows at
+//! once (more than [`MAX_PROBED_KEYS`], a rebootstrap, a migration, a
+//! segment import, a purge) re-run every subscription of the models involved.
+//!
+//! Candidates come from an index, so a change never visits every
+//! subscription: a subscription whose filter has a top-level equality
+//! (`field = value`, also `_id`) is filed under that value and is only a
+//! candidate for rows whose old or new version holds it; the others are
+//! candidates for every row of their model.
+//!
+//! # Frames
+//!
+//! An update frame is a `u32` length and the JSON [`UpdateHeader`], then the
+//! row section: a `u32` row count `n`, `n` `u32` offsets (from the start of
+//! the row data that follows) so a tab can decode one row alone, and the
+//! rows, each a `RowKey` and a `RowState` in the row codec. Rows are grouped
+//! by view (`UpdateHeader::row_views`, in order).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::codec::BinWriter;
+use crate::engine::{SyncbaseEngine, TailView};
+use crate::error::{Error, Result};
+use crate::mutation::{MutationOp, PendingMutation};
+use crate::protocol::{AffectedRow, ServerBatch, SyncFilter};
+use crate::query::ast::{FilterExpr, QueryCursor, QuerySpec};
+use crate::query::exec::{
+    allows_sync_filter, compare_sort_tuples, eval_filter_in, extract_sort_values, AggregateResult,
+};
+use crate::schema::SchemaDescriptor;
+use crate::storage::{ObjectStore, WalStore};
+use crate::value::{RowKey, RowState, Value};
+
+pub type TabId = u32;
+pub type SubId = u32;
+
+/// A write predicting more rows than this re-runs every subscription of the
+/// models involved instead of probing each row.
+pub const MAX_PROBED_KEYS: usize = 4096;
+
+/// Default bound on the rows a tab is tracked as holding (see
+/// [`LiveTable::set_max_held_rows`]).
+pub const DEFAULT_MAX_HELD_ROWS: usize = 20_000;
+
+/// Client event ids remembered after their write was applied, so a re-sent
+/// `mutate` (leader change) is answered without applying it twice.
+const APPLIED_IDS_KEPT: usize = 16_384;
+
+/// The read view of a subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LiveView {
+    /// The default optimistic view (`SyncbaseEngine::view`).
+    Optimistic,
+    /// Segments and the confirmed memtable.
+    Confirmed,
+    /// A named overlay.
+    Overlay(String),
+}
+
+impl LiveView {
+    fn tail(&self) -> TailView<'_> {
+        match self {
+            LiveView::Optimistic => TailView::Optimistic,
+            LiveView::Confirmed => TailView::Confirmed,
+            LiveView::Overlay(n) => TailView::Overlay(n),
+        }
+    }
+
+    fn name(&self) -> Option<String> {
+        match self {
+            LiveView::Optimistic => None,
+            LiveView::Confirmed => Some("__confirmed".into()),
+            LiveView::Overlay(n) => Some(n.clone()),
+        }
+    }
+}
+
+/// What a subscription returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubMode {
+    /// Ids, and the rows the tab does not hold at their version.
+    Rows,
+    /// Ids only.
+    Ids,
+    Count,
+    Aggregate,
+    /// Point reads of `ids` (live rows among them).
+    Get,
+}
+
+/// `subscribe` (RFC 0004 section 6.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeRequest {
+    pub sub_id: SubId,
+    pub spec: QuerySpec,
+    pub mode: SubMode,
+    /// A named overlay to read; the default optimistic view without one.
+    #[serde(default)]
+    pub overlay: Option<String>,
+    /// Read the confirmed view (no optimistic writes).
+    #[serde(default)]
+    pub confirmed: bool,
+    /// Ids of a `get` subscription.
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub sync_filter: Option<SyncFilter>,
+}
+
+impl SubscribeRequest {
+    /// The view the subscription reads.
+    pub fn view(&self) -> LiveView {
+        match (&self.overlay, self.confirmed) {
+            (Some(n), _) => LiveView::Overlay(n.clone()),
+            (None, true) => LiveView::Confirmed,
+            (None, false) => LiveView::Optimistic,
+        }
+    }
+}
+
+/// A subscription's result as the tab receives it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubResult {
+    pub sub_id: SubId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_next: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<QueryCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scores: Option<Vec<Option<f64>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<AggregateResult>,
+    /// The query failed (an overlay that no longer exists, an invalid spec).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A write of a tab that will not be applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveReject {
+    pub local_seq: u64,
+    pub client_event_id: String,
+    pub error: String,
+}
+
+/// Rows of one view in the row section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowViewRange {
+    /// `None` for the default view; an overlay name; `"__confirmed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    pub count: u32,
+}
+
+/// A row the tab must drop (deleted, evicted, or no longer tracked).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    pub model: String,
+    pub id: String,
+}
+
+/// Answer to a one-shot `read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadAnswer {
+    pub req_id: u32,
+    pub found: Vec<RowKey>,
+}
+
+/// JSON header of an update frame (RFC 0004 section 6.2).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateHeader {
+    pub epoch: u64,
+    /// Highest `localSeq` of this tab the host has processed: applied (the
+    /// rows of this update include it) or rejected (listed in `rejects` of
+    /// this or an earlier update).
+    pub applied_local_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejects: Vec<LiveReject>,
+    /// `localSeq`s of this tab's writes the server confirmed since the last
+    /// update. A tab keeps a write it saw acknowledged until it is confirmed
+    /// or rejected, so after a leader change it can send it to the new host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<SubResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<RemovedRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<ReadAnswer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_views: Vec<RowViewRange>,
+}
+
+/// Counters of the footprint test (benchmarks and tests).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveStats {
+    /// Writes observed that changed at least one subscribed view.
+    pub changes: u64,
+    /// Subscriptions live at those writes, summed.
+    pub subs_at_changes: u64,
+    /// Subscriptions those writes marked for a re-run, summed.
+    pub marked: u64,
+    /// Queries run by `take_update` (re-runs, coalesced per turn).
+    pub reruns: u64,
+    /// Re-runs whose result differed from the last one sent.
+    pub changed_results: u64,
+    /// Writes that fell back to re-running every subscription of a model.
+    pub fallbacks: u64,
+}
+
+/// Rows a write may change, predicted before it runs.
+#[derive(Debug, Clone)]
+pub enum Keys {
+    Known(BTreeSet<RowKey>),
+    /// Every row of these models.
+    Models(BTreeSet<String>),
+    /// Every row.
+    All,
+}
+
+impl Keys {
+    fn known(keys: impl IntoIterator<Item = RowKey>) -> Self {
+        let set: BTreeSet<RowKey> = keys.into_iter().collect();
+        if set.len() > MAX_PROBED_KEYS {
+            Keys::Models(set.into_iter().map(|k| k.model).collect())
+        } else {
+            Keys::Known(set)
+        }
+    }
+}
+
+/// Canonical form of a value for the equality index: equal under
+/// `values_equal` exactly when equal here (numbers across `I64`/`F64`).
+fn canon(v: &Value) -> Option<String> {
+    Some(match v {
+        Value::Null => "z".into(),
+        Value::Bool(b) => format!("b{b}"),
+        Value::I64(i) => format!("n{i}"),
+        Value::F64(f) => {
+            if f.is_nan() {
+                return None;
+            }
+            if f.fract() == 0.0 && *f >= -9.2e18 && *f <= 9.2e18 {
+                format!("n{}", *f as i64)
+            } else {
+                format!("f{}", f.to_bits())
+            }
+        }
+        Value::String(s) => format!("s{s}"),
+        Value::Bytes(b) => format!("x{b:?}"),
+        Value::Json(j) => format!("j{j}"),
+    })
+}
+
+fn field_value(row: &RowState, id: &str, field: &str) -> Value {
+    if field == "_id" {
+        return Value::String(id.to_string());
+    }
+    row.scalar_field(field).cloned().unwrap_or(Value::Null)
+}
+
+/// The equality a subscription is filed under: a top-level `eq` clause.
+fn equality_key(filter: Option<&FilterExpr>) -> Option<(String, String)> {
+    let eq = |e: &FilterExpr| match e {
+        FilterExpr::Eq { field, value } => canon(value).map(|c| (field.clone(), c)),
+        _ => None,
+    };
+    match filter? {
+        FilterExpr::And { clauses } => clauses.iter().find_map(eq),
+        e => eq(e),
+    }
+}
+
+fn scores_full_text(filter: Option<&FilterExpr>, schema: &SchemaDescriptor, model: &str) -> bool {
+    fn walk(e: &FilterExpr, ft: &dyn Fn(&str) -> bool) -> bool {
+        match e {
+            FilterExpr::Text { field: Some(f), .. } => ft(f),
+            FilterExpr::And { clauses } | FilterExpr::Or { clauses } => {
+                clauses.iter().any(|c| walk(c, ft))
+            }
+            FilterExpr::Not { clause } => walk(clause, ft),
+            _ => false,
+        }
+    }
+    let Some(m) = schema.get_model(model) else {
+        return false;
+    };
+    let ft = |f: &str| m.fields.iter().any(|x| x.name == f && x.full_text);
+    filter.is_some_and(|e| walk(e, &ft))
+}
+
+struct Sub {
+    req: SubscribeRequest,
+    view: LiveView,
+    key: Option<(String, String)>,
+    scored: bool,
+    last: Option<SubResult>,
+    /// Ids of `last` (hits and point reads).
+    members: HashSet<String>,
+    dirty: bool,
+}
+
+impl Sub {
+    fn model(&self) -> &str {
+        &self.req.spec.model
+    }
+
+    fn matches(&self, id: &str, row: Option<&RowState>, schema: &SchemaDescriptor) -> bool {
+        let Some(row) = row else { return false };
+        if row.is_deleted() || !allows_sync_filter(row, self.req.sync_filter.as_ref()) {
+            return false;
+        }
+        match self.req.mode {
+            SubMode::Get => self.req.ids.iter().any(|i| i == id),
+            _ => match &self.req.spec.filter {
+                None => true,
+                Some(f) => eval_filter_in(f, id, row, schema.get_model(self.model())),
+            },
+        }
+    }
+
+    /// The footprint test: can the change of row `id` from `old` to `new`
+    /// (in this subscription's view) change its result? `old` is `None`
+    /// when unknown.
+    fn affected(
+        &self,
+        id: &str,
+        old: Option<Option<&RowState>>,
+        new: Option<&RowState>,
+        schema: &SchemaDescriptor,
+    ) -> bool {
+        let Some(old) = old else { return true };
+        let mo = self.matches(id, old, schema);
+        let mn = self.matches(id, new, schema);
+        match self.req.mode {
+            SubMode::Get | SubMode::Count => mo != mn,
+            SubMode::Aggregate => mo || mn,
+            SubMode::Rows | SubMode::Ids => {
+                if self.scored && text_changed(old, new, schema, self.model()) {
+                    return true;
+                }
+                if !mo && !mn {
+                    return false;
+                }
+                if mo != mn {
+                    return true;
+                }
+                let limited = self.req.spec.limit.is_some();
+                if !self.members.contains(id) && !limited && self.req.spec.after.is_none() {
+                    return true;
+                }
+                let sort = &self.req.spec.sort;
+                if sort.is_empty() {
+                    return false;
+                }
+                let (o, n) = (old.expect("matched"), new.expect("matched"));
+                let ov = extract_sort_values(sort, id, o, None);
+                let nv = extract_sort_values(sort, id, n, None);
+                !compare_sort_tuples(&ov, id, &nv, id, sort).is_eq()
+            }
+        }
+    }
+}
+
+/// Whether the row's liveness or any full-text field of the model changed.
+fn text_changed(
+    old: Option<&RowState>,
+    new: Option<&RowState>,
+    schema: &SchemaDescriptor,
+    model: &str,
+) -> bool {
+    let o = old.filter(|r| !r.is_deleted());
+    let n = new.filter(|r| !r.is_deleted());
+    if o.is_some() != n.is_some() {
+        return true;
+    }
+    let (Some(o), Some(n)) = (o, n) else {
+        return false;
+    };
+    if o.sync_groups != n.sync_groups {
+        return true;
+    }
+    let Some(m) = schema.get_model(model) else {
+        return true;
+    };
+    m.fields
+        .iter()
+        .filter(|f| f.full_text)
+        .any(|f| o.scalar_field(&f.name) != n.scalar_field(&f.name))
+}
+
+/// Version of a row as a tab holds it: a hash of its encoding.
+fn row_version(row: &RowState, scratch: &mut BinWriter) -> u64 {
+    *scratch = BinWriter::new();
+    row.encode(scratch);
+    let bytes = std::mem::take(scratch).into_bytes();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in &bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (bytes.len() as u64).rotate_left(32)
+}
+
+#[derive(Default)]
+struct Tab {
+    subs: BTreeMap<SubId, Sub>,
+    /// Version of every row the tab holds, per view.
+    held: HashMap<(LiveView, RowKey), u64>,
+    /// Order rows entered `held` (oldest first), for the bound.
+    held_order: VecDeque<(LiveView, RowKey)>,
+    /// Held rows a write changed since the last update.
+    touched: BTreeSet<(LiveView, RowKey)>,
+    applied_local_seq: u64,
+    sent_local_seq: u64,
+    rejects: Vec<LiveReject>,
+    confirmed: Vec<u64>,
+    reads: Vec<(u32, LiveView, Vec<RowKey>)>,
+}
+
+/// Old versions of predicted rows, per view, read before a write.
+pub struct Probe {
+    keys: Keys,
+    old: HashMap<(LiveView, RowKey), Option<RowState>>,
+    views: Vec<LiveView>,
+}
+
+/// The subscription table of one engine host.
+pub struct LiveTable {
+    tabs: BTreeMap<TabId, Tab>,
+    epoch: u64,
+    max_held_rows: usize,
+    /// Origin of every write a tab sent that the server has not settled:
+    /// client event id to tab and local sequence.
+    origin: HashMap<String, (TabId, u64)>,
+    applied_ids: HashSet<String>,
+    applied_order: VecDeque<String>,
+    stats: LiveStats,
+}
+
+impl Default for LiveTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveTable {
+    pub fn new() -> Self {
+        Self {
+            tabs: BTreeMap::new(),
+            epoch: 0,
+            max_held_rows: DEFAULT_MAX_HELD_ROWS,
+            origin: HashMap::new(),
+            applied_ids: HashSet::new(),
+            applied_order: VecDeque::new(),
+            stats: LiveStats::default(),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn stats(&self) -> LiveStats {
+        self.stats
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = LiveStats::default();
+    }
+
+    /// Bound the rows a tab is tracked as holding. Past it, rows no live
+    /// result of the tab references are dropped (oldest first) and listed in
+    /// the next update's `removed`, so the tab drops them too: the host never
+    /// believes a tab holds a row it does not, and a row the tab dropped is
+    /// sent again when a result references it.
+    pub fn set_max_held_rows(&mut self, n: usize) {
+        self.max_held_rows = n.max(1);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs
+            .values()
+            .all(|t| t.subs.is_empty() && t.held.is_empty())
+    }
+
+    pub fn subscription_count(&self) -> usize {
+        self.tabs.values().map(|t| t.subs.len()).sum()
+    }
+
+    // -- tabs and subscriptions ---------------------------------------------
+
+    /// Connect a tab (a port). A tab id that was connected before starts over.
+    pub fn connect(&mut self, tab: TabId) {
+        self.tabs.insert(tab, Tab::default());
+    }
+
+    /// Forget a tab and everything it subscribed. Its unsettled writes keep
+    /// their origin until the server settles them (nobody to tell then).
+    pub fn disconnect(&mut self, tab: TabId) {
+        self.tabs.remove(&tab);
+    }
+
+    pub fn subscribe(
+        &mut self,
+        tab: TabId,
+        req: SubscribeRequest,
+        schema: &SchemaDescriptor,
+    ) -> Result<()> {
+        if schema.get_model(&req.spec.model).is_none() {
+            return Err(Error::UnknownModel(req.spec.model.clone()));
+        }
+        let view = req.view();
+        let key = match req.mode {
+            SubMode::Get if req.ids.len() == 1 => {
+                canon(&Value::String(req.ids[0].clone())).map(|c| ("_id".to_string(), c))
+            }
+            SubMode::Get => None,
+            _ => equality_key(req.spec.filter.as_ref()),
+        };
+        let scored = matches!(req.mode, SubMode::Rows | SubMode::Ids)
+            && scores_full_text(req.spec.filter.as_ref(), schema, &req.spec.model);
+        let t = self.tabs.entry(tab).or_default();
+        t.subs.insert(
+            req.sub_id,
+            Sub {
+                req,
+                view,
+                key,
+                scored,
+                last: None,
+                members: HashSet::new(),
+                dirty: true,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn unsubscribe(&mut self, tab: TabId, sub: SubId) {
+        if let Some(t) = self.tabs.get_mut(&tab) {
+            t.subs.remove(&sub);
+        }
+    }
+
+    /// The tab dropped these rows from its cache (`release`). A row a live
+    /// result of the tab still references is sent again with the next
+    /// update (its subscription re-runs), so every id of a result keeps its
+    /// row in the tab.
+    pub fn release(&mut self, tab: TabId, view: Option<&str>, keys: &[RowKey]) {
+        let view = view_of(view);
+        if let Some(t) = self.tabs.get_mut(&tab) {
+            for k in keys {
+                t.held.remove(&(view.clone(), k.clone()));
+                for s in t.subs.values_mut() {
+                    if s.view == view
+                        && s.model() == k.model
+                        && matches!(s.req.mode, SubMode::Rows | SubMode::Get)
+                        && s.members.contains(&k.id)
+                    {
+                        s.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A one-shot fetch (`read`): answered in the next update with the rows
+    /// the tab does not hold at their version.
+    pub fn read(&mut self, tab: TabId, req_id: u32, view: Option<&str>, keys: Vec<RowKey>) {
+        let view = view_of(view);
+        self.tabs
+            .entry(tab)
+            .or_default()
+            .reads
+            .push((req_id, view, keys));
+    }
+
+    /// The last result sent for a subscription (tests).
+    pub fn last_result(&self, tab: TabId, sub: SubId) -> Option<&SubResult> {
+        self.tabs.get(&tab)?.subs.get(&sub)?.last.as_ref()
+    }
+
+    /// Every row a tab is tracked as holding, with its version.
+    pub fn held_rows(&self, tab: TabId) -> Vec<(Option<String>, RowKey, u64)> {
+        self.tabs
+            .get(&tab)
+            .map(|t| {
+                t.held
+                    .iter()
+                    .map(|((v, k), h)| (v.name(), k.clone(), *h))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Re-run every subscription (a rebootstrap, a schema change).
+    pub fn invalidate_all(&mut self) {
+        self.epoch += 1;
+        self.stats.fallbacks += 1;
+        for t in self.tabs.values_mut() {
+            for s in t.subs.values_mut() {
+                s.dirty = true;
+            }
+            let held: Vec<_> = t.held.keys().cloned().collect();
+            t.touched.extend(held);
+        }
+    }
+
+    // -- observing writes -----------------------------------------------------
+
+    fn views(&self) -> Vec<LiveView> {
+        let mut v: BTreeSet<LiveView> = BTreeSet::new();
+        for t in self.tabs.values() {
+            v.extend(t.subs.values().map(|s| s.view.clone()));
+            v.extend(t.held.keys().map(|(view, _)| view.clone()));
+        }
+        v.into_iter().collect()
+    }
+
+    fn subscribed_models(&self) -> BTreeSet<&str> {
+        self.tabs
+            .values()
+            .flat_map(|t| t.subs.values().map(Sub::model))
+            .collect()
+    }
+
+    /// Read the old versions of the rows `keys` predicts, in every view a
+    /// subscription or a held row needs.
+    pub fn probe<O: ObjectStore, W: WalStore>(
+        &self,
+        e: &SyncbaseEngine<O, W>,
+        keys: Keys,
+    ) -> Probe {
+        let views = self.views();
+        let mut old = HashMap::new();
+        if let Keys::Known(set) = &keys {
+            let models = self.subscribed_models();
+            for view in &views {
+                let Ok(rv) = e.tail_view(view.tail()) else {
+                    continue;
+                };
+                for k in set {
+                    let held = self
+                        .tabs
+                        .values()
+                        .any(|t| t.held.contains_key(&(view.clone(), k.clone())));
+                    if !held && !models.contains(k.model.as_str()) {
+                        continue;
+                    }
+                    old.insert((view.clone(), k.clone()), rv.get_raw(k).ok().flatten());
+                }
+            }
+        }
+        Probe { keys, old, views }
+    }
+
+    /// After a write: compare every changed row with its probed version and
+    /// mark the subscriptions and held rows it affects. `affected` are the
+    /// rows the engine reported; rows it reported that the probe did not
+    /// predict count as unknown old versions.
+    pub fn observe<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &SyncbaseEngine<O, W>,
+        probe: Probe,
+        affected: &[AffectedRow],
+    ) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let schema = e.schema().clone();
+        let mut marked = 0u64;
+        let mut any = false;
+        let subs_now = self.subscription_count() as u64;
+        match &probe.keys {
+            Keys::All => {
+                self.invalidate_all();
+                self.stats.changes += 1;
+                self.stats.subs_at_changes += subs_now;
+                self.stats.marked += subs_now;
+                return;
+            }
+            Keys::Models(models) => {
+                let mut models = models.clone();
+                models.extend(affected.iter().map(|a| a.key.model.clone()));
+                self.epoch += 1;
+                self.stats.fallbacks += 1;
+                for t in self.tabs.values_mut() {
+                    for s in t.subs.values_mut() {
+                        if models.contains(s.model()) {
+                            s.dirty = true;
+                            marked += 1;
+                        }
+                    }
+                    let held: Vec<_> = t
+                        .held
+                        .keys()
+                        .filter(|(_, k)| models.contains(&k.model))
+                        .cloned()
+                        .collect();
+                    t.touched.extend(held);
+                }
+                self.stats.changes += 1;
+                self.stats.subs_at_changes += subs_now;
+                self.stats.marked += marked;
+                return;
+            }
+            Keys::Known(_) => {}
+        }
+        let Keys::Known(predicted) = &probe.keys else {
+            unreachable!()
+        };
+        let mut keys: BTreeSet<RowKey> = predicted.clone();
+        keys.extend(affected.iter().map(|a| a.key.clone()));
+        let mut views = probe.views.clone();
+        for v in self.views() {
+            if !views.contains(&v) {
+                views.push(v);
+            }
+        }
+        // Candidate index over the subscriptions not marked yet: filed by
+        // equality value, or by model.
+        type Ref = (TabId, SubId);
+        let mut keyed: HashMap<(&LiveView, &str, &str, &str), Vec<Ref>> = HashMap::new();
+        let mut keyed_fields: HashMap<(&LiveView, &str), BTreeSet<&str>> = HashMap::new();
+        let mut unkeyed: HashMap<(&LiveView, &str), Vec<Ref>> = HashMap::new();
+        for (tid, t) in &self.tabs {
+            for (sid, s) in &t.subs {
+                if s.dirty {
+                    continue;
+                }
+                match (&s.key, s.scored) {
+                    (Some((f, v)), false) => {
+                        keyed
+                            .entry((&s.view, s.model(), f, v))
+                            .or_default()
+                            .push((*tid, *sid));
+                        keyed_fields
+                            .entry((&s.view, s.model()))
+                            .or_default()
+                            .insert(f);
+                    }
+                    _ => unkeyed
+                        .entry((&s.view, s.model()))
+                        .or_default()
+                        .push((*tid, *sid)),
+                }
+            }
+        }
+        let mut marks: Vec<Ref> = Vec::new();
+        let mut touched: Vec<(TabId, (LiveView, RowKey))> = Vec::new();
+        for view in &views {
+            let Ok(rv) = e.tail_view(view.tail()) else {
+                // The overlay is gone: its subscriptions answer an error.
+                for (tid, t) in &self.tabs {
+                    for (sid, s) in &t.subs {
+                        if &s.view == view {
+                            marks.push((*tid, *sid));
+                        }
+                    }
+                }
+                continue;
+            };
+            for k in &keys {
+                let new = rv.get_raw(k).ok().flatten();
+                let old = probe.old.get(&(view.clone(), k.clone()));
+                if let Some(o) = old {
+                    if same_row(o.as_ref(), new.as_ref()) {
+                        continue;
+                    }
+                }
+                any = true;
+                let old_ref: Option<Option<&RowState>> = old.map(|o| o.as_ref());
+                for (tid, t) in &self.tabs {
+                    let hk = (view.clone(), k.clone());
+                    if t.held.contains_key(&hk) {
+                        touched.push((*tid, hk));
+                    }
+                }
+                let mut cands: Vec<Ref> = unkeyed
+                    .get(&(view, k.model.as_str()))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(fields) = keyed_fields.get(&(view, k.model.as_str())) {
+                    for f in fields {
+                        match old_ref {
+                            // Unknown old version: every value is possible.
+                            None => {
+                                for ((v, m, kf, _), refs) in &keyed {
+                                    if *v == view && *m == k.model && kf == f {
+                                        cands.extend(refs);
+                                    }
+                                }
+                            }
+                            Some(o) => {
+                                let mut vals = BTreeSet::new();
+                                for r in [o, new.as_ref()].into_iter().flatten() {
+                                    if let Some(c) = canon(&field_value(r, &k.id, f)) {
+                                        vals.insert(c);
+                                    }
+                                }
+                                for c in vals {
+                                    if let Some(refs) =
+                                        keyed.get(&(view, k.model.as_str(), f, c.as_str()))
+                                    {
+                                        cands.extend(refs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (tid, sid) in cands {
+                    let s = &self.tabs[&tid].subs[&sid];
+                    if s.affected(&k.id, old_ref, new.as_ref(), &schema) {
+                        marks.push((tid, sid));
+                    }
+                }
+            }
+        }
+        for (tid, hk) in touched {
+            if let Some(t) = self.tabs.get_mut(&tid) {
+                t.touched.insert(hk);
+            }
+        }
+        let scratch_marks = marks;
+        for (tid, sid) in scratch_marks {
+            if let Some(s) = self.tabs.get_mut(&tid).and_then(|t| t.subs.get_mut(&sid)) {
+                if !s.dirty {
+                    s.dirty = true;
+                    marked += 1;
+                }
+            }
+        }
+        if any || marked > 0 {
+            self.epoch += 1;
+            self.stats.changes += 1;
+            self.stats.subs_at_changes += subs_now;
+            self.stats.marked += marked;
+        }
+    }
+
+    // -- writes -----------------------------------------------------------------
+
+    fn pending_keys<O: ObjectStore, W: WalStore>(
+        e: &SyncbaseEngine<O, W>,
+        pending: &[PendingMutation],
+        view: TailView<'_>,
+        out: &mut BTreeSet<RowKey>,
+    ) -> bool {
+        for p in pending {
+            match e.op_row_keys(&p.op, view) {
+                Some(k) => out.extend(k),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Keys a write on the confirmed state can change in any view: `extra`
+    /// plus the rows the pending writes of every overlay touch (their
+    /// rebases recompute them).
+    fn with_pending<O: ObjectStore, W: WalStore>(
+        e: &SyncbaseEngine<O, W>,
+        extra: impl IntoIterator<Item = RowKey>,
+    ) -> Keys {
+        let mut set: BTreeSet<RowKey> = extra.into_iter().collect();
+        if set.len() > MAX_PROBED_KEYS {
+            return Keys::known(set);
+        }
+        if !Self::pending_keys(e, e.pending_mutations(), TailView::Optimistic, &mut set) {
+            return Keys::All;
+        }
+        for name in e.list_overlays() {
+            let Ok(p) = e.overlay_pending_mutations(&name) else {
+                continue;
+            };
+            let p = p.to_vec();
+            if !Self::pending_keys(e, &p, TailView::Overlay(&name), &mut set) {
+                return Keys::All;
+            }
+        }
+        Keys::known(set)
+    }
+
+    fn remember_applied(&mut self, cid: &str) {
+        if self.applied_ids.insert(cid.to_string()) {
+            self.applied_order.push_back(cid.to_string());
+            while self.applied_order.len() > APPLIED_IDS_KEPT {
+                if let Some(old) = self.applied_order.pop_front() {
+                    self.applied_ids.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// `mutate` from a tab (RFC 0004 section 6.5): apply an optimistic write
+    /// once. A `clientEventId` already applied (still pending, or settled
+    /// recently) is not applied again; either way `appliedLocalSeq` covers
+    /// `local_seq` in the next update. A write the engine refuses is a reject.
+    /// Returns the pending mutation to forward to the server, or `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mutate<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        tab: TabId,
+        local_seq: u64,
+        client_event_id: &str,
+        op: MutationOp,
+        overlay: Option<&str>,
+    ) -> Option<PendingMutation> {
+        let dup = self.applied_ids.contains(client_event_id)
+            || e.pending_mutations()
+                .iter()
+                .any(|p| p.client_event_id == client_event_id)
+            || overlay.is_some_and(|n| {
+                e.overlay_pending_mutations(n)
+                    .is_ok_and(|p| p.iter().any(|p| p.client_event_id == client_event_id))
+            });
+        let res = if dup {
+            Ok(None)
+        } else {
+            match overlay {
+                None => self
+                    .apply_local(e, client_event_id, op)
+                    .map(|(p, _)| Some(p)),
+                Some(n) => self
+                    .apply_local_to_overlay(e, n, client_event_id, op)
+                    .map(|(p, _)| Some(p)),
+            }
+        };
+        let t = self.tabs.entry(tab).or_default();
+        t.applied_local_seq = t.applied_local_seq.max(local_seq);
+        match res {
+            Ok(p) => {
+                if p.is_some() {
+                    if overlay.is_none() {
+                        self.origin
+                            .insert(client_event_id.to_string(), (tab, local_seq));
+                    }
+                    self.remember_applied(client_event_id);
+                }
+                p
+            }
+            Err(err) => {
+                t.rejects.push(LiveReject {
+                    local_seq,
+                    client_event_id: client_event_id.to_string(),
+                    error: err.to_string(),
+                });
+                None
+            }
+        }
+    }
+
+    pub fn apply_local<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        client_event_id: &str,
+        op: MutationOp,
+    ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
+        if self.tabs.is_empty() {
+            return e.apply_local(client_event_id.to_string(), op);
+        }
+        let keys = match e.op_row_keys(&op, TailView::Optimistic) {
+            Some(k) => Keys::known(k),
+            None => Keys::All,
+        };
+        let probe = self.probe(e, keys);
+        let res = e.apply_local(client_event_id.to_string(), op)?;
+        self.observe(e, probe, &res.1);
+        Ok(res)
+    }
+
+    pub fn apply_local_to_overlay<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        name: &str,
+        client_event_id: &str,
+        op: MutationOp,
+    ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
+        if self.tabs.is_empty() {
+            return e.apply_local_to_overlay(name, client_event_id.to_string(), op);
+        }
+        let keys = match e.op_row_keys(&op, TailView::Overlay(name)) {
+            Some(k) => Keys::known(k),
+            None => Keys::All,
+        };
+        let probe = self.probe(e, keys);
+        let res = e.apply_local_to_overlay(name, client_event_id.to_string(), op)?;
+        self.observe(e, probe, &res.1);
+        Ok(res)
+    }
+
+    pub fn apply_server_batch<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        batch: &ServerBatch,
+    ) -> Result<Vec<AffectedRow>> {
+        if self.tabs.is_empty() {
+            return e.apply_server_batch(batch);
+        }
+        let mut predicted = BTreeSet::new();
+        let mut unknown = false;
+        for ev in &batch.events {
+            match e.op_row_keys(&ev.op, TailView::Confirmed) {
+                Some(k) => predicted.extend(k),
+                None => unknown = true,
+            }
+        }
+        let keys = if unknown {
+            Keys::All
+        } else {
+            Self::with_pending(e, predicted)
+        };
+        let probe = self.probe(e, keys);
+        let affected = e.apply_server_batch(batch)?;
+        self.observe(e, probe, &affected);
+        for ev in &batch.events {
+            for cid in ev.confirmed_client_ids() {
+                if let Some((tab, local_seq)) = self.origin.remove(cid) {
+                    if let Some(t) = self.tabs.get_mut(&tab) {
+                        t.confirmed.push(local_seq);
+                    }
+                }
+            }
+        }
+        for rej in &batch.rejected {
+            if let Some((tab, local_seq)) = self.origin.remove(&rej.client_event_id) {
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.rejects.push(LiveReject {
+                        local_seq,
+                        client_event_id: rej.client_event_id.clone(),
+                        error: rej.reason.clone(),
+                    });
+                }
+            }
+        }
+        Ok(affected)
+    }
+
+    pub fn hydrate_rows<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        rows: &[(RowKey, RowState)],
+        head_seq: Option<u64>,
+    ) -> Result<Vec<AffectedRow>> {
+        if self.tabs.is_empty() {
+            return e.hydrate_rows(rows, head_seq);
+        }
+        let keys = Self::with_pending(e, rows.iter().map(|(k, _)| k.clone()));
+        let probe = self.probe(e, keys);
+        let affected = e.hydrate_rows(rows, head_seq)?;
+        self.observe(e, probe, &affected);
+        Ok(affected)
+    }
+
+    pub fn evict_rows<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        keys: &[RowKey],
+    ) -> Result<Vec<AffectedRow>> {
+        if self.tabs.is_empty() {
+            return e.evict_rows(keys);
+        }
+        let predicted = Self::with_pending(e, keys.iter().cloned());
+        let probe = self.probe(e, predicted);
+        let affected = e.evict_rows(keys)?;
+        self.observe(e, probe, &affected);
+        Ok(affected)
+    }
+
+    pub fn promote_overlay<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        name: &str,
+    ) -> Result<(Vec<PendingMutation>, Vec<AffectedRow>)> {
+        if self.tabs.is_empty() {
+            return e.promote_overlay(name);
+        }
+        let mut set = BTreeSet::new();
+        let pending = e.overlay_pending_mutations(name)?.to_vec();
+        let keys = if Self::pending_keys(e, &pending, TailView::Overlay(name), &mut set) {
+            Keys::known(set)
+        } else {
+            Keys::All
+        };
+        let probe = self.probe(e, keys);
+        let res = e.promote_overlay(name)?;
+        self.observe(e, probe, &res.1);
+        // The named overlay is gone with its promotion.
+        self.overlay_discarded(name);
+        Ok(res)
+    }
+
+    /// A write whose rows are not predicted (purge, reset, import,
+    /// migration): every subscription re-runs after it.
+    pub fn apply_unpredicted<O: ObjectStore, W: WalStore, T>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        f: impl FnOnce(&mut SyncbaseEngine<O, W>) -> Result<T>,
+    ) -> Result<T> {
+        let out = f(e)?;
+        let schema = e.schema().clone();
+        for t in self.tabs.values_mut() {
+            for s in t.subs.values_mut() {
+                s.scored = matches!(s.req.mode, SubMode::Rows | SubMode::Ids)
+                    && scores_full_text(s.req.spec.filter.as_ref(), &schema, &s.req.spec.model);
+            }
+        }
+        if !self.tabs.is_empty() {
+            let probe = Probe {
+                keys: Keys::All,
+                old: HashMap::new(),
+                views: Vec::new(),
+            };
+            self.observe(e, probe, &[]);
+        }
+        Ok(out)
+    }
+
+    /// A named overlay was created: subscriptions that named it (and
+    /// answered an error) run in it now.
+    pub fn overlay_created(&mut self, name: &str) {
+        let view = LiveView::Overlay(name.to_string());
+        for t in self.tabs.values_mut() {
+            for s in t.subs.values_mut() {
+                if s.view == view {
+                    s.dirty = true;
+                }
+            }
+        }
+        self.epoch += 1;
+    }
+
+    /// A named overlay was discarded: its subscriptions answer an error.
+    pub fn overlay_discarded(&mut self, name: &str) {
+        let view = LiveView::Overlay(name.to_string());
+        let mut any = false;
+        for t in self.tabs.values_mut() {
+            for s in t.subs.values_mut() {
+                if s.view == view {
+                    s.dirty = true;
+                    any = true;
+                }
+            }
+            let held: Vec<_> = t.held.keys().filter(|(v, _)| v == &view).cloned().collect();
+            any |= !held.is_empty();
+            t.touched.extend(held);
+        }
+        if any {
+            self.epoch += 1;
+        }
+    }
+
+    // -- updates ----------------------------------------------------------------
+
+    /// Re-run the marked subscriptions of `tab` and encode its update frame,
+    /// or `None` when nothing changed for it.
+    pub fn take_update<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &SyncbaseEngine<O, W>,
+        tab: TabId,
+    ) -> Result<Option<Vec<u8>>> {
+        let epoch = self.epoch;
+        let max_held = self.max_held_rows;
+        let Some(t) = self.tabs.get_mut(&tab) else {
+            return Ok(None);
+        };
+        let mut header = UpdateHeader {
+            epoch,
+            applied_local_seq: t.applied_local_seq,
+            rejects: std::mem::take(&mut t.rejects),
+            confirmed: std::mem::take(&mut t.confirmed),
+            ..Default::default()
+        };
+        // Rows to send per view, in a stable order.
+        let mut rows: BTreeMap<LiveView, BTreeMap<RowKey, RowState>> = BTreeMap::new();
+        let mut scratch = BinWriter::new();
+        let mut reruns = 0u64;
+        let mut changed = 0u64;
+        for sub in t.subs.values_mut() {
+            if !sub.dirty {
+                continue;
+            }
+            sub.dirty = false;
+            reruns += 1;
+            let (result, result_rows) = run_subscription(e, &sub.req);
+            sub.members = result.ids.iter().cloned().collect();
+            if matches!(sub.req.mode, SubMode::Rows | SubMode::Get) {
+                for (k, r) in result_rows {
+                    let v = row_version(&r, &mut scratch);
+                    let hk = (sub.view.clone(), k.clone());
+                    if t.held.get(&hk) != Some(&v) {
+                        if !t.held.contains_key(&hk) {
+                            t.held_order.push_back(hk.clone());
+                        }
+                        t.held.insert(hk, v);
+                        rows.entry(sub.view.clone()).or_default().insert(k, r);
+                    }
+                }
+            }
+            if sub.last.as_ref() != Some(&result) {
+                changed += 1;
+                header.results.push(result.clone());
+                sub.last = Some(result);
+            }
+        }
+        // Held rows a write changed: send the new version, or drop the row.
+        let touched = std::mem::take(&mut t.touched);
+        for (view, key) in touched {
+            let Some(&have) = t.held.get(&(view.clone(), key.clone())) else {
+                continue;
+            };
+            if rows.get(&view).is_some_and(|m| m.contains_key(&key)) {
+                continue;
+            }
+            let now = e
+                .tail_view(view.tail())
+                .ok()
+                .and_then(|rv| rv.get_raw(&key).ok().flatten())
+                .filter(|r| !r.is_deleted());
+            match now {
+                Some(r) => {
+                    let v = row_version(&r, &mut scratch);
+                    if v != have {
+                        t.held.insert((view.clone(), key.clone()), v);
+                        rows.entry(view).or_default().insert(key, r);
+                    }
+                }
+                None => {
+                    t.held.remove(&(view.clone(), key.clone()));
+                    header.removed.push(RemovedRow {
+                        view: view.name(),
+                        model: key.model,
+                        id: key.id,
+                    });
+                }
+            }
+        }
+        // One-shot reads.
+        for (req_id, view, keys) in std::mem::take(&mut t.reads) {
+            let mut found = Vec::new();
+            if let Ok(rv) = e.tail_view(view.tail()) {
+                for k in keys {
+                    let Some(r) = rv.get_raw(&k).ok().flatten().filter(|r| !r.is_deleted()) else {
+                        continue;
+                    };
+                    let v = row_version(&r, &mut scratch);
+                    let hk = (view.clone(), k.clone());
+                    if t.held.get(&hk) != Some(&v) {
+                        if !t.held.contains_key(&hk) {
+                            t.held_order.push_back(hk.clone());
+                        }
+                        t.held.insert(hk, v);
+                        rows.entry(view.clone()).or_default().insert(k.clone(), r);
+                    }
+                    found.push(k);
+                }
+            }
+            header.reads.push(ReadAnswer { req_id, found });
+        }
+        // The bound on held rows.
+        if t.held.len() > max_held {
+            let mut pinned: HashSet<(LiveView, RowKey)> = HashSet::new();
+            for s in t.subs.values() {
+                if matches!(s.req.mode, SubMode::Rows | SubMode::Get) {
+                    for id in &s.members {
+                        pinned.insert((s.view.clone(), RowKey::new(s.model(), id.as_str())));
+                    }
+                }
+            }
+            let mut keep = VecDeque::with_capacity(t.held_order.len());
+            while let Some(hk) = t.held_order.pop_front() {
+                if !t.held.contains_key(&hk) {
+                    continue;
+                }
+                if t.held.len() > max_held
+                    && !pinned.contains(&hk)
+                    && !rows.get(&hk.0).is_some_and(|m| m.contains_key(&hk.1))
+                {
+                    t.held.remove(&hk);
+                    header.removed.push(RemovedRow {
+                        view: hk.0.name(),
+                        model: hk.1.model,
+                        id: hk.1.id,
+                    });
+                } else {
+                    keep.push_back(hk);
+                }
+            }
+            t.held_order = keep;
+        } else if t.held_order.len() > 2 * t.held.len() + 64 {
+            let held = &t.held;
+            t.held_order.retain(|hk| held.contains_key(hk));
+        }
+        self.stats.reruns += reruns;
+        self.stats.changed_results += changed;
+        let t = self.tabs.get_mut(&tab).expect("tab");
+        let seq_moved = t.applied_local_seq != t.sent_local_seq;
+        t.sent_local_seq = t.applied_local_seq;
+        let row_count: usize = rows.values().map(BTreeMap::len).sum();
+        if header.results.is_empty()
+            && header.rejects.is_empty()
+            && header.confirmed.is_empty()
+            && header.removed.is_empty()
+            && header.reads.is_empty()
+            && row_count == 0
+            && !seq_moved
+        {
+            return Ok(None);
+        }
+        header.row_views = rows
+            .iter()
+            .map(|(v, m)| RowViewRange {
+                view: v.name(),
+                count: m.len() as u32,
+            })
+            .collect();
+        Ok(Some(encode_update(
+            &header,
+            rows.values().flat_map(|m| m.iter()),
+        )?))
+    }
+}
+
+fn view_of(name: Option<&str>) -> LiveView {
+    match name {
+        None => LiveView::Optimistic,
+        Some("__confirmed") => LiveView::Confirmed,
+        Some(n) => LiveView::Overlay(n.to_string()),
+    }
+}
+
+fn same_row(a: Option<&RowState>, b: Option<&RowState>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            let (mut x, mut y) = (BinWriter::new(), BinWriter::new());
+            a.encode(&mut x);
+            b.encode(&mut y);
+            x.into_bytes() == y.into_bytes()
+        }
+        _ => false,
+    }
+}
+
+/// Run a subscription now (what a fresh query on the host answers): its
+/// result and the rows it references.
+pub fn run_subscription<O: ObjectStore, W: WalStore>(
+    e: &SyncbaseEngine<O, W>,
+    req: &SubscribeRequest,
+) -> (SubResult, Vec<(RowKey, RowState)>) {
+    let mut out = SubResult {
+        sub_id: req.sub_id,
+        ..Default::default()
+    };
+    let live_view = req.view();
+    let view = match e.tail_view(live_view.tail()) {
+        Ok(v) => v,
+        Err(err) => {
+            out.error = Some(err.to_string());
+            return (out, Vec::new());
+        }
+    };
+    let sf = req.sync_filter.as_ref();
+    let spec = &req.spec;
+    let res: Result<Vec<(RowKey, RowState)>> = (|| match req.mode {
+        SubMode::Count => {
+            out.count = Some(view.count_query(spec, sf)? as u64);
+            Ok(Vec::new())
+        }
+        SubMode::Aggregate => {
+            out.aggregate = Some(view.aggregate(spec, sf)?);
+            Ok(Vec::new())
+        }
+        SubMode::Get => {
+            let mut rows = Vec::new();
+            for id in &req.ids {
+                let key = RowKey::new(spec.model.as_str(), id.as_str());
+                if let Some(r) = view.get_raw(&key)? {
+                    if !r.is_deleted() && allows_sync_filter(&r, sf) {
+                        out.ids.push(id.clone());
+                        rows.push((key, r));
+                    }
+                }
+            }
+            Ok(rows)
+        }
+        SubMode::Rows | SubMode::Ids => {
+            let mut s = spec.clone();
+            s.select = None;
+            let r = view.query(&s, sf)?;
+            out.total = r.total;
+            out.has_next = r.has_next;
+            out.next_cursor = r.next_cursor;
+            let scored = r.hits.iter().any(|h| h.score.is_some());
+            let mut scores = Vec::with_capacity(r.hits.len());
+            let mut rows = Vec::with_capacity(r.hits.len());
+            for h in r.hits {
+                scores.push(h.score);
+                if let Some(row) = h.row {
+                    rows.push((RowKey::new(spec.model.as_str(), h.id.as_str()), row));
+                }
+                out.ids.push(h.id);
+            }
+            if scored {
+                out.scores = Some(scores);
+            }
+            Ok(rows)
+        }
+    })();
+    match res {
+        Ok(rows) => (out, rows),
+        Err(err) => {
+            let id = out.sub_id;
+            (
+                SubResult {
+                    sub_id: id,
+                    error: Some(err.to_string()),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+        }
+    }
+}
+
+/// Encode an update frame (see the module docs).
+pub fn encode_update<'r>(
+    header: &UpdateHeader,
+    rows: impl Iterator<Item = (&'r RowKey, &'r RowState)>,
+) -> Result<Vec<u8>> {
+    let json = serde_json::to_vec(header).map_err(|e| Error::Validation(e.to_string()))?;
+    let mut data = BinWriter::new();
+    let mut offsets = Vec::new();
+    for (k, r) in rows {
+        offsets.push(data.len() as u32);
+        k.encode(&mut data);
+        r.encode(&mut data);
+    }
+    let data = data.into_bytes();
+    let mut w = BinWriter::with_capacity(json.len() + data.len() + 8 + offsets.len() * 4);
+    w.write_bytes(&json);
+    w.write_u32(offsets.len() as u32);
+    for o in offsets {
+        w.write_u32(o);
+    }
+    w.write_raw(&data);
+    Ok(w.into_bytes())
+}
+
+/// Decode an update frame (tests and native hosts).
+pub fn decode_update(bytes: &[u8]) -> Result<(UpdateHeader, Vec<(RowKey, RowState)>)> {
+    let mut r = crate::codec::BinReader::new(bytes);
+    let json = r.read_bytes()?;
+    let header: UpdateHeader =
+        serde_json::from_slice(&json).map_err(|e| Error::Validation(e.to_string()))?;
+    let n = r.read_u32()? as usize;
+    for _ in 0..n {
+        r.read_u32()?;
+    }
+    let mut rows = Vec::with_capacity(n);
+    for _ in 0..n {
+        let k = RowKey::decode(&mut r)?;
+        let s = RowState::decode(&mut r)?;
+        rows.push((k, s));
+    }
+    Ok((header, rows))
+}

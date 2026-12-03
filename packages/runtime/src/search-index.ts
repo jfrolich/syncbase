@@ -47,8 +47,8 @@ export interface IndexFileMeta {
   byteSize: number;
   /** Analyzer id per `<model>.<field>`. */
   analyzers: Record<string, string>;
-  /** The footer's location (absent in metas written before it was recorded). */
-  footer?: FooterLoc;
+  /** The footer's location (required: stores written before it was recorded are rebuilt). */
+  footer: FooterLoc;
 }
 
 /**

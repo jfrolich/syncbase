@@ -40,6 +40,7 @@ export const wasmengine_aggregateJson: (a: number, b: number, c: number, d: numb
 export const wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
+export const wasmengine_checkpointMemtable: (a: number) => [number, number];
 export const wasmengine_commitAuthoritative: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_compactAll: (a: number, b: bigint) => [number, number, number, number];
 export const wasmengine_countIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
@@ -62,6 +63,18 @@ export const wasmengine_hydrateRows: (a: number, b: number, c: number, d: number
 export const wasmengine_importSegment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const wasmengine_isPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
 export const wasmengine_listOverlays: (a: number) => [number, number, number, number];
+export const wasmengine_liveConnect: (a: number, b: number) => void;
+export const wasmengine_liveDisconnect: (a: number, b: number) => void;
+export const wasmengine_liveHeldRows: (a: number, b: number) => [number, number, number, number];
+export const wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+export const wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+export const wasmengine_liveRelease: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+export const wasmengine_liveRunFresh: (a: number, b: number, c: number) => [number, number, number, number];
+export const wasmengine_liveSetMaxHeldRows: (a: number, b: number) => void;
+export const wasmengine_liveStats: (a: number, b: number) => [number, number, number, number];
+export const wasmengine_liveSubscribe: (a: number, b: number, c: number, d: number) => [number, number];
+export const wasmengine_liveTakeUpdate: (a: number, b: number) => [number, number, number, number];
+export const wasmengine_liveUnsubscribe: (a: number, b: number, c: number) => void;
 export const wasmengine_manifestJson: (a: number) => [number, number, number, number];
 export const wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
 export const wasmengine_new: (a: number, b: number) => [number, number, number];

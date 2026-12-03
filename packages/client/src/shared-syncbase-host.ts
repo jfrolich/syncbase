@@ -17,6 +17,7 @@ import type {
   PartitionCursorMap,
   PendingMutation,
   RowKey,
+  SchemaDescriptor,
   ServerBatch,
 } from "./types.ts";
 import {
@@ -30,12 +31,14 @@ import {
 } from "./transport.ts";
 import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
 import { OpfsWorkerHost, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
-import type { RustWasmModule } from "./wasm-engine.ts";
+import { opToRustJson, type RustWasmEngineInstance, type RustWasmModule } from "./wasm-engine.ts";
+import { toWireQuerySpec } from "./query-types.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
+import type { LiveTabMessage } from "./host.ts";
 
 /** Minimal MessagePort abstraction (native `MessagePort`, `SharedWorker.port`, or test double). */
 export interface SharedPortLike {
-  postMessage(data: unknown): void;
+  postMessage(data: unknown, transfer?: unknown[]): void;
   addEventListener(type: "message", listener: (ev: { data: unknown }) => void): void;
   removeEventListener?(type: "message", listener: (ev: { data: unknown }) => void): void;
   start?(): void;
@@ -109,6 +112,8 @@ export type SharedTabMessage =
       options?: { limit?: number; partitionSeqs?: PartitionCursorMap; schemaVersion?: number };
     }
   | { type: "awareness"; frame: AwarenessFrame }
+  /** Live queries (RFC 0004 section 6.1, `host.ts`). */
+  | { type: "live"; msg: LiveTabMessage }
   | { type: "bye" };
 
 /** SharedSyncbaseHost -> Tab messages. */
@@ -154,10 +159,54 @@ export interface SharedSyncbaseHostOptions {
     binary?: boolean;
     autoReconnect?: boolean;
   }) => SyncTransport;
+  /**
+   * Schema to open the engine with when a live tab arrives before any tab
+   * sent `init` (`serveSyncbaseHost` passes the app's models).
+   */
+  schema?: SchemaDescriptor;
+  /** Local database name for such an engine (default `"syncbase"`). */
+  dbName?: string;
+}
+
+/**
+ * The host's queue (RFC 0004 section 10.3): tasks run one at a time, live
+ * `subscribe` / `read` / `mutate` (priority 0) ahead of engine requests and
+ * server batches (1) and background work (flushes, compactions: 2); FIFO
+ * within a priority. Engine calls are synchronous, so a task never starts
+ * while another runs.
+ */
+class HostQueue {
+  private readonly _tasks: Array<Array<() => Promise<void>>> = [[], [], []];
+  private _running: Promise<void> | null = null;
+
+  run<T>(priority: 0 | 1 | 2, task: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this._tasks[priority]!.push(() => task().then(resolve, reject));
+      this._running ??= this.drain();
+    });
+  }
+
+  private async drain(): Promise<void> {
+    try {
+      for (;;) {
+        const next = this._tasks.find((q) => q.length > 0)?.shift();
+        if (!next) return;
+        await next();
+      }
+    } finally {
+      this._running = null;
+    }
+  }
+
+  idle(): Promise<void> {
+    return this._running ?? Promise.resolve();
+  }
 }
 
 interface TabSession {
   readonly id: string;
+  /** Number of this port in the engine's live table, once it sent a live message. */
+  liveTab?: number;
   readonly port: SharedPortLike;
   subscriptions: number[];
   connected: boolean;
@@ -191,6 +240,13 @@ export class SharedSyncbaseHost {
   private readonly _tabs = new Map<string, TabSession>();
   private _nextTabId = 1;
   private _lastUnionSubs: number[] = [];
+  private readonly _schema?: SchemaDescriptor;
+  private readonly _dbName: string;
+  private readonly _queue = new HostQueue();
+  /** Set once a live tab connected: engine requests then go through the queue. */
+  private _liveTabs = 0;
+  private _nextLiveTab = 1;
+  private _liveFlush: Promise<void> | null = null;
 
   constructor(options: SharedSyncbaseHostOptions) {
     this._loadWasm = options.loadWasm;
@@ -205,6 +261,8 @@ export class SharedSyncbaseHost {
           binary: cfg.binary,
           autoReconnect: cfg.autoReconnect,
         }));
+    this._schema = options.schema;
+    this._dbName = options.dbName ?? "syncbase";
     this._transport = options.transport ?? null;
     if (this._transport) {
       this.attachTransportListeners(this._transport);
@@ -265,6 +323,10 @@ export class SharedSyncbaseHost {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
     this._tabs.delete(tabId);
+    if (tab.liveTab !== undefined) {
+      this._opfsHost?.engine?.liveDisconnect?.(tab.liveTab);
+      this._liveTabs--;
+    }
     tab.unsubscribePort();
     try {
       tab.port.close?.();
@@ -389,10 +451,28 @@ export class SharedSyncbaseHost {
       return;
     }
 
+    if (msg.type === "live") {
+      const urgent = msg.msg.kind !== "overlay" && msg.msg.kind !== "release";
+      await this._queue
+        .run(urgent ? 0 : 1, () => this.handleLive(tab, msg.msg))
+        .catch((err: unknown) => {
+          const subId = msg.msg.kind === "subscribe" ? msg.msg.req.subId : undefined;
+          tab.port.postMessage({ type: "liveError", ...(subId !== undefined ? { subId } : {}), error: err instanceof Error ? err.message : String(err) });
+        });
+      this.scheduleLiveFlush();
+      return;
+    }
+
     if (msg.type === "engine") {
       try {
         const host = await this.ensureOpfsHost();
-        const response = await host.handle(msg.req);
+        const background = msg.req.type === "flushL0" || msg.req.type === "compactAll";
+        // Without live tabs the engine is used as before (no queue).
+        const response =
+          this._liveTabs > 0
+            ? await this._queue.run(background ? 2 : 1, () => host.handle(msg.req))
+            : await host.handle(msg.req);
+        if (this._liveTabs > 0) this.scheduleLiveFlush();
         this.sendToTab(tab, { type: "engineResult", rpcId: msg.rpcId, response });
 
         // Instant 0ms offline cross-tab optimistic sync: echo local writes to sibling tabs!
@@ -508,6 +588,93 @@ export class SharedSyncbaseHost {
       }
     } catch (err) {
       this.sendRpcError(tab, msg.rpcId, err);
+    }
+  }
+
+  /** The engine for live tabs, opened with the host's schema if no tab sent `init` yet. */
+  private async liveEngine(): Promise<RustWasmEngineInstance> {
+    const host = await this.ensureOpfsHost();
+    if (!host.engine) {
+      if (!this._schema) throw new Error("SharedSyncbaseHost: no engine yet and no schema (pass models to serveSyncbaseHost)");
+      const res = await host.handle({ id: 0, type: "init", schemaJson: JSON.stringify(this._schema), dbName: this._dbName });
+      if (!res.ok) throw new Error(res.error);
+    }
+    const engine = host.engine!;
+    if (typeof engine.liveSubscribe !== "function") throw new Error("syncbase-wasm bundle has no live queries (rebuild it)");
+    return engine;
+  }
+
+  private async handleLive(tab: TabSession, msg: LiveTabMessage): Promise<void> {
+    const engine = await this.liveEngine();
+    if (tab.liveTab === undefined) {
+      tab.liveTab = this._nextLiveTab++;
+      this._liveTabs++;
+      engine.liveConnect!(tab.liveTab);
+    }
+    const t = tab.liveTab;
+    switch (msg.kind) {
+      case "subscribe":
+        engine.liveSubscribe!(t, JSON.stringify({ ...msg.req, spec: toWireQuerySpec(msg.req.spec) }));
+        return;
+      case "unsubscribe":
+        engine.liveUnsubscribe!(t, msg.subId);
+        return;
+      case "read":
+        engine.liveRead!(t, msg.reqId, msg.view ?? null, JSON.stringify(msg.keys));
+        return;
+      case "release":
+        engine.liveRelease!(t, msg.view ?? null, JSON.stringify(msg.keys));
+        return;
+      case "mutate": {
+        const pendingJson = engine.liveMutate!(
+          t,
+          BigInt(msg.localSeq),
+          msg.clientEventId,
+          JSON.stringify(opToRustJson(msg.op)),
+          msg.overlay ?? null,
+        );
+        // A write of the default view goes to the server like today's writes.
+        if (pendingJson && msg.overlay === undefined && this._transport && this._connectionState === "connected") {
+          const pending = JSON.parse(pendingJson) as PendingMutation;
+          await this._transport.sendMutations([pending]).catch(() => {});
+        }
+        return;
+      }
+      case "overlay":
+        if (msg.action === "create") engine.createOverlay!(msg.name, msg.fromOptimistic ?? false);
+        else if (msg.action === "discard") engine.discardOverlay!(msg.name);
+        else engine.promoteOverlay!(msg.name);
+        return;
+    }
+  }
+
+  /** After a host turn: every live tab with something new gets one update frame (transferred). */
+  private scheduleLiveFlush(): void {
+    if (this._liveTabs === 0 || this._liveFlush) return;
+    this._liveFlush = Promise.resolve().then(() =>
+      this._queue.run(0, async () => {
+        this._liveFlush = null;
+        const engine = this._opfsHost?.engine;
+        if (!engine?.liveTakeUpdate) return;
+        for (const tab of this._tabs.values()) {
+          if (tab.liveTab === undefined) continue;
+          const frame = engine.liveTakeUpdate(tab.liveTab);
+          if (frame) tab.port.postMessage({ type: "liveUpdate", frame }, [frame.buffer]);
+        }
+      }),
+    );
+  }
+
+  /** Resolves once queued tasks and pending live updates ran (tests, in-process hosts). */
+  async settled(): Promise<void> {
+    // Engine calls made outside a request (tests, tools) reach tabs too.
+    this.scheduleLiveFlush();
+    for (let i = 0; i < 100; i++) {
+      await this._queue.idle();
+      if (this._liveFlush) await this._liveFlush;
+      await new Promise<void>((r) => queueMicrotask(r));
+      await this._queue.idle();
+      if (!this._liveFlush) return;
     }
   }
 

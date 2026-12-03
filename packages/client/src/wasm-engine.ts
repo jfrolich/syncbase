@@ -100,6 +100,19 @@ export interface RustWasmEngineInstance {
   scanSyncGroupInOverlay?(name: string, syncGroup: string, model?: string | null): Uint8Array;
   /** Query frame (`decodeQueryFrame`). */
   query?(specJson: string, filterJson?: string | null): Uint8Array;
+  /** Live queries (RFC 0004 section 6, `host-protocol.ts`). */
+  liveConnect?(tab: number): void;
+  liveDisconnect?(tab: number): void;
+  liveSubscribe?(tab: number, requestJson: string): void;
+  liveUnsubscribe?(tab: number, subId: number): void;
+  liveRelease?(tab: number, view: string | null | undefined, keysJson: string): void;
+  liveRead?(tab: number, reqId: number, view: string | null | undefined, keysJson: string): void;
+  liveMutate?(tab: number, localSeq: bigint, clientEventId: string, opJson: string, overlay?: string | null): string | undefined;
+  liveTakeUpdate?(tab: number): Uint8Array | undefined;
+  liveRunFresh?(requestJson: string): string;
+  liveSetMaxHeldRows?(n: number): void;
+  liveStats?(reset: boolean): string;
+  liveHeldRows?(tab: number): string;
   queryInOverlay?(overlay: string, specJson: string, filterJson?: string | null): Uint8Array;
   setBlockCacheBytes?(bytes: number): void;
   countQueryJson?(specJson: string, filterJson?: string | null): number;

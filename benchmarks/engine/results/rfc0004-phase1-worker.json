@@ -1,0 +1,128 @@
+{
+  "rows": 50000,
+  "bun": "1.4.0",
+  "loadMs": 412,
+  "memtable.count2500": {
+    "p50": 0.04,
+    "p95": 0.17,
+    "max": 0.49
+  },
+  "memtable.listUnsorted50of2500": {
+    "p50": 0.25,
+    "p95": 0.33,
+    "max": 0.7
+  },
+  "memtable.listSorted50of2500": {
+    "p50": 0.31,
+    "p95": 0.54,
+    "max": 1.53
+  },
+  "memtable.fullTextTop20": {
+    "p50": 0.32,
+    "p95": 0.47,
+    "max": 0.51
+  },
+  "memtable.point": {
+    "p50": 0.03,
+    "p95": 0.07,
+    "max": 0.12
+  },
+  "memtable.writeAndRerun10Subs": {
+    "p50": 0.38,
+    "p95": 0.74,
+    "max": 0.95
+  },
+  "memtable.writeAndRerun10SubsEndToEnd": {
+    "p50": 0.39,
+    "p95": 0.77,
+    "max": 0.99
+  },
+  "memtable.rerunShare": 0.17,
+  "memtable.footprintStats": {
+    "changes": 220,
+    "subsAtChanges": 2200,
+    "marked": 374,
+    "reruns": 374,
+    "changedResults": 301,
+    "fallbacks": 0
+  },
+  "delay.flushL0": {
+    "jobMs": 492.7,
+    "worstQueryMs": 496.77,
+    "queries": 5
+  },
+  "flushed.count2500": {
+    "p50": 0.03,
+    "p95": 0.04,
+    "max": 0.08
+  },
+  "flushed.listUnsorted50of2500": {
+    "p50": 0.37,
+    "p95": 0.42,
+    "max": 0.49
+  },
+  "flushed.listSorted50of2500": {
+    "p50": 0.39,
+    "p95": 0.43,
+    "max": 0.46
+  },
+  "flushed.fullTextTop20": {
+    "p50": 0.4,
+    "p95": 0.59,
+    "max": 0.65
+  },
+  "flushed.point": {
+    "p50": 0.05,
+    "p95": 0.05,
+    "max": 0.06
+  },
+  "flushed.writeAndRerun10Subs": {
+    "p50": 0.31,
+    "p95": 1.04,
+    "max": 1.41
+  },
+  "flushed.writeAndRerun10SubsEndToEnd": {
+    "p50": 0.32,
+    "p95": 1.06,
+    "max": 1.44
+  },
+  "flushed.rerunShare": 0.14,
+  "flushed.footprintStats": {
+    "changes": 220,
+    "subsAtChanges": 2200,
+    "marked": 308,
+    "reruns": 308,
+    "changedResults": 121,
+    "fallbacks": 0
+  },
+  "delay.checkpoint": {
+    "jobMs": 5.8,
+    "worstQueryMs": 6.47,
+    "queries": 3
+  },
+  "delay.evict5000Flushed": {
+    "jobMs": 274.1,
+    "worstQueryMs": 287.54,
+    "queries": 4
+  },
+  "delay.compaction": {
+    "jobMs": 219.9,
+    "worstQueryMs": 220.2,
+    "queries": 5
+  },
+  "delay.hydrate50k": {
+    "jobMs": 579.5,
+    "worstQueryMs": 5.11,
+    "queries": 103
+  },
+  "longestEngineCallMs": {
+    "hydrate5000": 54.3,
+    "applyServerBatch": 1.2,
+    "liveTakeUpdate": 4.3,
+    "flushL0": 492.7,
+    "checkpointMemtable": 5.8,
+    "evictRows5000": 273.7,
+    "compactAll": 219.9,
+    "hydrate500": 6.1
+  }
+}

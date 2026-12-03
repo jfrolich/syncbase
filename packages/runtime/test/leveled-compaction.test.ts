@@ -1,3 +1,4 @@
+import { segmentFooterLoc } from "../src/row-source.ts";
 import { describe, expect, test } from "bun:test";
 import {
   MigrationRegistry,
@@ -237,7 +238,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const putSeg = async (id: string, level: number, rows: typeof oldRows): Promise<SegmentMeta> => {
       const bytes = codec.buildSegment(schema, rows, id, level, 1);
       await store.put(segmentObjectKey(PREFIX, id), bytes);
-      return { id, level, minSeq: 1, maxSeq: 3, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: ["team:a"], schemaVersion: 1, ...rowKeyBounds(rows)! };
+      return { id, level, minSeq: 1, maxSeq: 3, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: ["team:a"], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! };
     };
     const l2a = await putSeg("seg-l2-old", 2, oldRows);
     const l2z = await putSeg("seg-l2-zebra", 2, zebraRows);
@@ -731,7 +732,7 @@ async function buildLeveledFixture(seed: number, models: string[]): Promise<Fixt
     await store.put(segmentObjectKey(PREFIX, id), bytes);
     copies.push(wasmCodec.readRows(bytes));
     const seqs = rows.map((r) => r.row.updatedSeq);
-    return { id, level, minSeq: Math.min(...seqs), maxSeq: Math.max(...seqs), byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, ...rowKeyBounds(rows)! };
+    return { id, level, minSeq: Math.min(...seqs), maxSeq: Math.max(...seqs), byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! };
   };
   const leveled = async (level: number, parts: number, layer: TestRow[]): Promise<SegmentMeta[]> => {
     const user = layer.filter((r) => !isSystemModel(r.key.model));
@@ -954,7 +955,7 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
       const rows = ids.map((id, i) => mk(id, 10 * (n + 1) + i, `${tag} ${i}`));
       const bytes = wasmCodec.buildSegment(streamSchema, rows, `u-${tag}`, 0, 1);
       await store.put(segmentObjectKey(PREFIX, `u-${tag}`), bytes);
-      metas.push({ id: `u-${tag}`, level: 0, minSeq: 1, maxSeq: 30, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, ...rowKeyBounds(rows)! });
+      metas.push({ id: `u-${tag}`, level: 0, minSeq: 1, maxSeq: 30, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! });
     }
     await new ObjectManifestStore(store, PREFIX).swap(null, { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, flushedSeq: 30, l0: metas, levels: null, tombstoneWatermark: 0, schemaVersion: 1 });
     const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema: streamSchema, codec: wasmCodec, force: true }))!;
@@ -1142,7 +1143,7 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
         const rows = firstRows.filter((r) => ids.includes(r.key.id));
         const bytes = codec.buildSegment(schema, rows, id, level, 1);
         await store.put(segmentObjectKey(PREFIX, id), bytes);
-        return { id, level, minSeq: 1, maxSeq: offlineSince, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: ["team:a"], schemaVersion: 1, ...rowKeyBounds(rows)! };
+        return { id, level, minSeq: 1, maxSeq: offlineSince, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: ["team:a"], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! };
       };
       const l1 = await putSeg("seg-l1-first", 1, ["doomed", "keeper", "late"]);
       const l2 = await putSeg("seg-l2-first", 2, ["shadowed", "zebra"]);

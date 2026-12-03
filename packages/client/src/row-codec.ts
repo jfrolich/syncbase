@@ -349,3 +349,47 @@ export function decodeQueryFrame<T>(bytes: Uint8Array): { result: T; rows: Array
   for (let i = 0; i < hits; i++) rows[i] = r.u8() === 1 ? readRow(r) : undefined;
   return { result, rows };
 }
+
+/**
+ * An update frame of the engine host (RFC 0004 sections 6.2 and 7,
+ * Rust `syncbase_core::live::encode_update`): a `u32` length and the JSON
+ * header, then a `u32` row count `n`, `n` `u32` offsets into the row data
+ * that follows, and the rows (`RowKey`, `RowState`), grouped by view as
+ * `header.rowViews` lists them. `rowAt(i)` decodes one row alone, so a
+ * tab can keep the buffer and decode rows when they are first read.
+ */
+export function decodeUpdateFrame<H>(bytes: Uint8Array): {
+  header: H;
+  rowCount: number;
+  keyAt(i: number): RowKey;
+  rowAt(i: number): { key: RowKey; row: RowState };
+} {
+  const r = new Reader(bytes);
+  const n = r.u32();
+  const header = JSON.parse(decoder.decode(bytes.subarray(r.pos, r.pos + n))) as H;
+  r.pos += n;
+  const count = r.u32();
+  const table = r.pos;
+  const data = table + count * 4;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const at = (i: number): Reader => {
+    if (i < 0 || i >= count) throw new RangeError(`row ${i} of ${count}`);
+    const rr = new Reader(bytes);
+    rr.pos = data + view.getUint32(table + i * 4, true);
+    return rr;
+  };
+  return {
+    header,
+    rowCount: count,
+    keyAt(i) {
+      const rr = at(i);
+      return { model: rr.str(), id: rr.str() };
+    },
+    rowAt(i) {
+      const rr = at(i);
+      const model = rr.str();
+      const id = rr.str();
+      return { key: { model, id }, row: readRow(rr) };
+    },
+  };
+}

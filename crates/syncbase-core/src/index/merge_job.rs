@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use super::block::{IndexBlock, ListCursor};
 use super::docset64::DocSet64;
 use super::file::{
-    IndexFileMeta, IndexFooter, IndexReader, IndexWriter, DEFAULT_INDEX_BLOCK_SIZE,
+    IndexFileMeta, IndexFooter, IndexReader, IndexTrailer, IndexWriter, DEFAULT_INDEX_BLOCK_SIZE,
     DEFAULT_INDEX_FILE_BYTES, INDEX_MAGIC, INDEX_TRAILER_LEN,
 };
 use super::frame::DELETE_INDEX;
@@ -42,12 +42,34 @@ use crate::segment::PostingKey;
 /// Default read-ahead window per input (256 KB, as row compaction).
 pub const DEFAULT_MERGE_READ_AHEAD_BYTES: u64 = 256 * 1024;
 
-/// One index file a job reads: its object key and size.
+/// One index file a job reads: its object key, size and footer location
+/// (`IndexFileMeta::footer`), so the job never reads a trailer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeFile {
     pub key: String,
     pub byte_size: u64,
+    pub footer: crate::manifest::FooterLoc,
+}
+
+impl MergeFile {
+    /// The job's view of an index file.
+    pub fn of(f: &IndexFileMeta) -> Self {
+        Self {
+            key: super::index_object_key(&f.id),
+            byte_size: f.byte_size,
+            footer: f.footer,
+        }
+    }
+
+    fn trailer(&self) -> IndexTrailer {
+        IndexTrailer {
+            footer_offset: self.footer.offset,
+            footer_len: self.footer.len,
+            footer_crc32: self.footer.crc32,
+            version: super::file::INDEX_VERSION,
+        }
+    }
 }
 
 fn default_target() -> u64 {
@@ -111,7 +133,6 @@ pub enum MergeStep {
 
 #[derive(Debug, Clone)]
 enum Pending {
-    Trailer(String),
     Footer(String),
     Delete {
         file: String,
@@ -250,9 +271,6 @@ impl IndexMergeJob {
         };
         let mut keep = FooterCache::default();
         for f in spec.inputs.iter().flatten().chain(&spec.delete_sources) {
-            if let Some(t) = cache.index_trailers.get(&f.key) {
-                keep.index_trailers.insert(f.key.clone(), *t);
-            }
             if let Some(footer) = cache.index.get(&f.key) {
                 keep.index.insert(f.key.clone(), footer.clone());
             }
@@ -480,12 +498,13 @@ impl IndexMergeJob {
 
     fn absorb(&mut self, pending: Pending, req: &BlockRequest, bytes: Vec<u8>) -> Result<()> {
         match pending {
-            Pending::Trailer(key) => {
-                let t = IndexReader::decode_trailer(&bytes)?;
-                self.cache.index_trailers.insert(key, t);
-            }
             Pending::Footer(key) => {
-                let t = self.cache.index_trailers[&key];
+                let t = self
+                    .files()
+                    .into_iter()
+                    .find(|f| f.key == key)
+                    .map(|f| f.trailer())
+                    .ok_or_else(|| Error::Validation(format!("index merge: no input '{key}'")))?;
                 let footer = IndexReader::decode_footer_checked(&bytes, &t)?;
                 self.cache.index.insert(key, Arc::new(footer));
             }
@@ -531,29 +550,12 @@ impl IndexMergeJob {
     }
 
     fn load_footers(&mut self) -> Result<Vec<(BlockRequest, Pending)>> {
-        let files = self.files();
         let mut need = Vec::new();
-        for f in &files {
-            if !self.cache.index_trailers.contains_key(&f.key) {
-                need.push((
-                    BlockRequest {
-                        key: f.key.clone(),
-                        offset: f.byte_size - INDEX_TRAILER_LEN as u64,
-                        len: INDEX_TRAILER_LEN as u64,
-                    },
-                    Pending::Trailer(f.key.clone()),
-                ));
-            }
-        }
-        if !need.is_empty() {
-            return Ok(need);
-        }
-        for f in &files {
+        for f in &self.files() {
             if self.cache.index.contains_key(&f.key) {
                 continue;
             }
-            let t = self.cache.index_trailers[&f.key];
-            let (offset, len) = IndexReader::footer_range(&t, f.byte_size)?;
+            let (offset, len) = IndexReader::footer_range(&f.trailer(), f.byte_size)?;
             need.push((
                 BlockRequest {
                     key: f.key.clone(),

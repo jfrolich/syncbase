@@ -1196,6 +1196,41 @@ describe("edge reader: rows live in two partitions", () => {
         expect(ag.body.groups).toEqual(o.visible("admin").aggregate(agg).groups);
       }
     });
+
+    test(`regression: superseded rows that empty a page before its offset continue past them (was an error) (${flushed ? "flushed" : "hot"})`, async () => {
+      const p = await partitioned();
+      // team:a ranks three rows first that all moved to team:b with votes
+      // 0 (team:b's newer versions do not match `votes >= 1`), so the
+      // first `offset + limit` hits of team:a are all superseded.
+      await p.commit("team:a", [put("m-1", "team:a", "rust", 10), put("m-2", "team:a", "rust", 9), put("m-3", "team:a", "rust", 8), put("a-1", "team:a", "rust", 3), put("a-2", "team:a", "rust", 2), put("a-3", "team:a", "rust", 1)]);
+      if (flushed) await p.sharded.flushAllL0ToR2();
+      // Partitions number their own seqs: team:b's second batch is newer than team:a's first.
+      await p.commit("team:b", [put("b-1", "team:b", "rust", 1)]);
+      await p.commit("team:b", [put("m-1", "team:b", "rust", 0), put("m-2", "team:b", "rust", 0), put("m-3", "team:b", "rust", 0)]);
+      if (flushed) await p.sharded.flushAllL0ToR2();
+      const o = await p.oracle();
+      const base: QuerySpec = { model: "Issue", filter: { type: "range", field: "votes", gte: 1 }, sort: [{ field: "votes", direction: "desc" }], includeTotal: true };
+      const all = expectedPage(o, "admin", base, true).hits.map((h) => h.id);
+      expect(all).toEqual(["a-1", "a-2", "a-3", "b-1"]);
+      for (const limit of [1, 2]) {
+        for (let offset = 1; offset <= all.length + 1; offset++) {
+          const spec = { ...base, limit, offset };
+          const res = await call<QueryResult>(p.worker, "POST", "/sync/query", { spec }, "admin");
+          expect(res.status, `${limit}/${offset}: ${JSON.stringify(res.body)}`).toBe(200);
+          expect(res.body.total).toBe(all.length);
+          // Pages through the cursor to the end: exactly the hits from the offset on.
+          const ids = res.body.hits.map((h) => h.id);
+          let next = res.body;
+          for (let i = 0; next.hasNext && i < 10; i++) {
+            const r = await call<QueryResult>(p.worker, "POST", "/sync/query", { spec: { ...base, limit, after: next.nextCursor } }, "admin");
+            expect(r.status).toBe(200);
+            ids.push(...r.body.hits.map((h) => h.id));
+            next = r.body;
+          }
+          expect(ids, `${limit}/${offset}`).toEqual(all.slice(offset));
+        }
+      }
+    });
   }
 });
 

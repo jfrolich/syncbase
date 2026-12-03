@@ -135,6 +135,11 @@ export class OpfsWorkerHost {
     return this._state.status === "ready";
   }
 
+  /** The engine once `init` succeeded (live queries run on it, `SharedSyncbaseHost`). */
+  get engine(): RustWasmEngineInstance | null {
+    return this._state.status === "ready" ? this._state.engine : null;
+  }
+
   get hasOpfs(): boolean {
     return this._state.status === "ready" && this._state.dirs !== null;
   }
@@ -447,7 +452,8 @@ export class OpfsWorkerHost {
 
   /**
    * Import the replica saved by an earlier session. Returns its loaded-slice markers,
-   * `"[]"` when there is no replica, or `null` when it cannot be used (other layout, missing file).
+   * `"[]"` when there is no replica, or `null` when it cannot be used (other layout, missing or
+   * unreadable file).
    */
   private async restoreSegmentsFromOpfs(
     engine: RustWasmEngineInstance,
@@ -472,7 +478,13 @@ export class OpfsWorkerHost {
       const bytes = await this.readOpfsFile(segDir, `${seg.id}.sbseg`);
       if (!bytes) return null;
       // Imported under its file stem, which no segment the engine creates later can be named.
-      engine.importSegment(seg.id, seg.level, bytes);
+      // A segment this build cannot read (an older segment format, corrupt bytes) makes the
+      // replica unusable like a missing file: the caller wipes it and the client bootstraps again.
+      try {
+        engine.importSegment(seg.id, seg.level, bytes);
+      } catch {
+        return null;
+      }
       segmentsOnDisk.set(seg.id, seg.id);
     }
     if (typeof manifest.headSeq === "number" && manifest.headSeq > Number(engine.headSeq())) {

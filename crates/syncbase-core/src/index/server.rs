@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::docset64::DocSet64;
-use super::file::{index_object_key, IndexFileBuilder, IndexFileMeta, DEFAULT_INDEX_FILE_BYTES};
+use super::file::{IndexFileBuilder, IndexFileMeta, DEFAULT_INDEX_FILE_BYTES};
 use super::runs::{
     add_dead, pick_run_job, rebuild_tier, run_files, runs_after_job, IndexRun, RunJob,
     INDEX_FAN_IN,
@@ -377,7 +377,7 @@ pub fn apply_update(current: &ServerIndex, update: &IndexUpdate) -> Result<Serve
 /// The engine [`Manifest`] the resumable executor
 /// ([`crate::query::index_exec::IndexExecution`]) reads: every row segment,
 /// and every run (oldest first) with its files. Object keys in its requests
-/// are segment ids and [`index_object_key`]s.
+/// are segment ids and [`super::index_object_key`]s.
 pub fn executor_manifest(
     segments: Vec<SegmentMeta>,
     index: &ServerIndex,
@@ -457,7 +457,7 @@ pub fn index_job_due(index: &ServerIndex, opts: &IndexCompactionOptions) -> bool
 }
 
 /// The [`IndexMergeSpec`] of `job`. `all` is every run of the index with its
-/// files (the delete set's sources); object keys are [`index_object_key`]s.
+/// files (the delete set's sources); object keys are [`super::index_object_key`]s.
 pub fn job_merge_spec(
     job: &RunJob,
     all: &[IndexRun],
@@ -466,10 +466,7 @@ pub fn job_merge_spec(
     max_file_bytes: u64,
     read_ahead_bytes: Option<u64>,
 ) -> IndexMergeSpec {
-    let file = |f: &IndexFileMeta| MergeFile {
-        key: index_object_key(&f.id),
-        byte_size: f.byte_size,
-    };
+    let file = MergeFile::of;
     IndexMergeSpec {
         inputs: job
             .inputs
@@ -631,10 +628,7 @@ pub fn runs_merge_spec(
             .map(|chain| {
                 chain
                     .iter()
-                    .map(|f| MergeFile {
-                        key: index_object_key(&f.id),
-                        byte_size: f.byte_size,
-                    })
+                    .map(MergeFile::of)
                     .collect()
             })
             .collect(),

@@ -104,19 +104,12 @@ export function isDedupOnlySegment(seg: SegmentMeta): boolean {
  * footer offset u64, length u32, CRC32 u32, little-endian), for its
  * `SegmentMeta.footer`.
  */
-export function segmentFooterLoc(bytes: Uint8Array): FooterLoc | undefined {
-  if (bytes.byteLength < 40) return undefined;
+export function segmentFooterLoc(bytes: Uint8Array): FooterLoc {
+  const magic = bytes.byteLength >= 40 ? String.fromCharCode(...bytes.subarray(bytes.byteLength - 8)) : "";
+  if (magic !== "SBSEG001") throw new Error("segment bytes without an SBSEG001 trailer");
   const t = new DataView(bytes.buffer, bytes.byteOffset + bytes.byteLength - 32, 32);
-  const magic = String.fromCharCode(...bytes.subarray(bytes.byteLength - 8));
-  if (magic !== "SBSEG001") return undefined;
   const offset = Number(t.getBigUint64(0, true));
   return { offset, len: t.getUint32(8, true), crc32: t.getUint32(12, true) };
-}
-
-/** `{ footer }` of a segment's bytes, or nothing. */
-export function withFooter(bytes: Uint8Array): { footer?: FooterLoc } {
-  const footer = segmentFooterLoc(bytes);
-  return footer ? { footer } : {};
 }
 
 export function rowKeyBounds(
