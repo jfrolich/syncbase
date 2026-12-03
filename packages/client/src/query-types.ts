@@ -169,12 +169,24 @@ export interface SortField {
 }
 
 /** Keyset cursor bound to `(model, filter, sort)` via an FNV-1a `bindingHash`. */
+/**
+ * BM25 statistics a `_score` page was scored with (Rust `ScoreStats`), so
+ * later pages score identically: per scored full-text field its live
+ * documents and summed length, per field and token its document frequency.
+ */
+export interface ScoreStats {
+  fields: Record<string, { docs: number; tokens: number }>;
+  df: Record<string, Record<string, number>>;
+}
+
 export interface QueryCursor {
   version: number;
   model: string;
   bindingHash: string;
   sortValues: QueryValue[];
   lastId: string;
+  /** Present on cursors of `_score` pages. */
+  scoreStats?: ScoreStats;
 }
 
 export type TimeBucket = "hour" | "day" | "week" | "month";
@@ -294,7 +306,8 @@ export interface ExplainOperator {
   alternatives?: ExplainAlternative[];
 }
 
-export interface ExplainReport {
+/** The TypeScript `MemoryLocalEngine` planner's own plan report. */
+export interface PlannerExplainReport {
   analyzed: boolean;
   model: string;
   logicalPlan: string;
@@ -303,7 +316,60 @@ export interface ExplainReport {
   planner: PlannerStats;
   operators: ExplainOperator[];
   actual?: ExecutionStats;
-  /** Rendered `ExplainReport::format_text()`. */
+  text?: string;
+}
+
+/** I/O an execution requested (Rust `IoStats`; zero for in-memory engines). */
+export interface ExplainIo {
+  rounds: number;
+  requests: number;
+  bytes: number;
+  objects: number;
+  indexTrailers: number;
+  indexFooters: number;
+  indexFooterBytes: number;
+  indexBlocks: number;
+  indexBlockBytes: number;
+  segmentTrailers: number;
+  segmentFooters: number;
+  segmentFooterBytes: number;
+  dataBlocks: number;
+  dataBlockBytes: number;
+  footerCacheHits: number;
+  blockCacheHits: number;
+}
+
+/** What an execution did with documents and rows (Rust `ExecCounts`). */
+export interface ExplainCounts {
+  sureDocs: number;
+  maybeDocs: number;
+  docsResolved: number;
+  rowsFetched: number;
+  tailRows: number;
+  rowsMatched: number;
+  rowsReturned: number;
+}
+
+/**
+ * Plan and cost of a query: the Rust index executor's `IndexExplain`
+ * (RFC 0003 section 9). The TypeScript `MemoryLocalEngine` fills the same
+ * shape from its own planner (no I/O, document counts from its rows).
+ */
+export interface ExplainReport {
+  model: string;
+  /** The lowered filter: exact lists, superset lists, ranges, residuals. */
+  filter: string;
+  /** Predicates the index cannot answer; their candidates are row-checked. */
+  residuals: string[];
+  needsUniverse: boolean;
+  /** `field:token` of every scoring term. */
+  scoreTerms: string[];
+  selection: string;
+  /** Analyzed (the execution ran) rather than dry. */
+  done: boolean;
+  io: ExplainIo;
+  counts: ExplainCounts;
+  /** Rendered `IndexExplain::format_text()`. */
   text?: string;
 }
 
@@ -344,6 +410,7 @@ export interface WireQueryCursor {
   bindingHash: string;
   sortValues: WireValue[];
   lastId: string;
+  scoreStats?: ScoreStats;
 }
 
 export type WireGroupKey = { name: string; field: string } & GroupForm;
@@ -485,6 +552,7 @@ export function toWireCursor(cursor: QueryCursor): WireQueryCursor {
     bindingHash: cursor.bindingHash,
     sortValues: cursor.sortValues.map(jsValueToWireValue),
     lastId: cursor.lastId,
+    ...(cursor.scoreStats ? { scoreStats: cursor.scoreStats } : {}),
   };
 }
 
@@ -495,6 +563,7 @@ export function fromWireCursor(cursor: WireQueryCursor): QueryCursor {
     bindingHash: cursor.bindingHash,
     sortValues: cursor.sortValues.map(wireValueToJsValue),
     lastId: cursor.lastId,
+    ...(cursor.scoreStats ? { scoreStats: cursor.scoreStats } : {}),
   };
 }
 
@@ -568,12 +637,9 @@ export function fromWireAggregateResult(result: WireAggregateResult): AggregateR
   };
 }
 
-/** Normalize a WASM `ExplainReport` JSON (Rust omits empty `alternatives`). */
+/** A WASM `IndexExplain` JSON (already in its wire shape). */
 export function fromWireExplainReport(report: ExplainReport): ExplainReport {
-  return {
-    ...report,
-    operators: report.operators.map((op) => ({ ...op, alternatives: op.alternatives ?? [] })),
-  };
+  return report;
 }
 
 // =============================================================================
@@ -727,8 +793,24 @@ const PLANNER_OUTCOME_DEBUG: Record<PlannerOutcome, string> = {
   "work-limit": "WorkLimit",
 };
 
-/** Port of `ExplainReport::format_text`. */
+/** Port of `IndexExplain::format_text`. */
 export function formatExplainText(report: ExplainReport): string {
+  const io = report.io;
+  const c = report.counts;
+  return [
+    `explain ${report.model} (${report.done ? "analyzed" : "dry"})`,
+    `  filter:     ${report.filter}`,
+    `  residuals:  ${report.residuals.length === 0 ? "none" : report.residuals.join("; ")}`,
+    `  universe:   ${report.needsUniverse}`,
+    `  scoring:    ${report.scoreTerms.length === 0 ? "none" : report.scoreTerms.join(" ")}`,
+    `  selection:  ${report.selection}`,
+    `  io:         rounds=${io.rounds} requests=${io.requests} objects=${io.objects} bytes=${io.bytes} index[trailers=${io.indexTrailers} footers=${io.indexFooters}/${io.indexFooterBytes}B blocks=${io.indexBlocks}/${io.indexBlockBytes}B] segments[trailers=${io.segmentTrailers} footers=${io.segmentFooters}/${io.segmentFooterBytes}B data=${io.dataBlocks}/${io.dataBlockBytes}B] cache_hits=${io.footerCacheHits} block_cache_hits=${io.blockCacheHits}`,
+    `  docs:       sure=${c.sureDocs} maybe=${c.maybeDocs} resolved=${c.docsResolved} rows_fetched=${c.rowsFetched} tail=${c.tailRows} matched=${c.rowsMatched} returned=${c.rowsReturned}`,
+  ].join("\n");
+}
+
+/** Text of a {@link PlannerExplainReport} (the removed Rust planner's format). */
+export function formatPlannerExplainText(report: PlannerExplainReport): string {
   const lines: string[] = [];
   const mode = report.analyzed ? "analyzed" : "dry";
   lines.push(`explain ${report.model} (${mode})`);
@@ -758,4 +840,26 @@ export function formatExplainText(report: ExplainReport): string {
     );
   }
   return lines.join("\n");
+}
+
+/** Zero I/O, for executions over in-memory rows. */
+export function emptyExplainIo(): ExplainIo {
+  return {
+    rounds: 0,
+    requests: 0,
+    bytes: 0,
+    objects: 0,
+    indexTrailers: 0,
+    indexFooters: 0,
+    indexFooterBytes: 0,
+    indexBlocks: 0,
+    indexBlockBytes: 0,
+    segmentTrailers: 0,
+    segmentFooters: 0,
+    segmentFooterBytes: 0,
+    dataBlocks: 0,
+    dataBlockBytes: 0,
+    footerCacheHits: 0,
+    blockCacheHits: 0,
+  };
 }

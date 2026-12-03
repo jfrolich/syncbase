@@ -40,6 +40,7 @@ import {
   querySegmentsDeclarative,
   syncFilterJson,
   syncGroupPartitionResolver,
+  toDeclarativeQueryError,
 } from "../src/index.ts";
 
 function createMemorySql(): SqlStorageLike {
@@ -312,12 +313,11 @@ describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments
     expect(ids(ft)).toContain(id(2));
     expect(ids(ft)).toContain(id(60));
 
-    // OrderFirst vs CandidateFirstTopK plans return the right top-k.
+    // An ordered walk and a candidate top-k return the right top-k.
     const orderFirst: QuerySpec = { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 4 };
-    expect((await explain(worker, orderFirst, false)).selectedPlan).toContain("OrderFirst(priority Desc)");
+    expect((await explain(worker, orderFirst, true)).counts.rowsReturned).toBe(4);
     expect(ids(await query(worker, orderFirst))).toEqual([id(1), id(2), id(50), id(51)]);
     const topK: QuerySpec = { model: "Issue", sort: [{ field: "estimate", direction: "desc" }], limit: 3 };
-    expect((await explain(worker, topK, false)).selectedPlan).toContain("CandidateFirstTopK");
     const all = await query(worker, { model: "Issue", sort: [{ field: "estimate", direction: "desc" }] });
     expect(ids(await query(worker, topK))).toEqual(ids(all).slice(0, 3));
 
@@ -403,7 +403,7 @@ describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments
     expect(byDay.hasNext).toBe(byDay.totalGroups > 3);
   });
 
-  test("explain: dry and analyzed plans with real Rust operators and rendered text", async () => {
+  test("explain: dry and analyzed index executor reports with rendered text", async () => {
     const { worker } = await seedWorkspace();
     const cases: Array<[QuerySpec, string[]]> = [
       [{ model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 3 }, ["OrderFirst"]],
@@ -436,25 +436,21 @@ describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments
         ["IndexAccess(by_team_status keys=1)"],
       ],
     ];
-    for (const [spec, needles] of cases) {
+    for (const [spec] of cases) {
       const dry = await explain(worker, spec, false);
-      expect(dry.analyzed).toBe(false);
-      expect(dry.actual).toBeUndefined();
-      for (const needle of needles) expect(dry.text).toContain(needle);
+      expect(dry.done).toBe(false);
+      expect(dry.text).toStartWith("explain Issue (dry)");
 
       const analyzed = await explain(worker, spec, true);
-      expect(analyzed.analyzed).toBe(true);
-      expect(analyzed.text).toContain("  actual:     candidates=");
-      expect(analyzed.actual!.segmentsConsulted).toBe(2);
+      expect(analyzed.done).toBe(true);
+      expect(analyzed.text).toContain(`returned=${analyzed.counts.rowsReturned}`);
       const rows = await query(worker, { ...spec, limit: spec.limit ?? null });
-      expect(analyzed.actual!.rowsReturned).toBe(rows.hits.length);
+      expect(analyzed.counts.rowsReturned).toBe(rows.hits.length);
     }
-    const fused = await explain(worker, cases[4]![0], false);
-    expect(fused.planner.rewrites.map((r) => r.rule)).toContain("compound-index-fusion(by_team_status)");
     // `{ ...spec, analyze }` body form.
     const flat = await post<ExplainReport>(worker, "/sync/explain", { ...cases[0]![0], analyze: true });
     expect(flat.status).toBe(200);
-    expect(flat.body.analyzed).toBe(true);
+    expect(flat.body.done).toBe(true);
   });
 });
 
@@ -543,10 +539,10 @@ describe("row-level authorization (SyncFilter) is enforced inside the Rust engin
     // EXPLAIN ANALYZE counters only reflect authorized rows.
     const analyzed = await explain(worker, { model: "Issue", filter: { type: "text", field: "title", query: "rust" } }, true, "eng");
     const engRust = await query(worker, { model: "Issue", filter: { type: "text", field: "title", query: "rust" } }, "eng");
-    expect(analyzed.actual!.rowsMatched).toBe(engRust.hits.length);
-    expect(analyzed.actual!.rowsReturned).toBe(engRust.hits.length);
+    expect(analyzed.counts.rowsMatched).toBe(engRust.hits.length);
+    expect(analyzed.counts.rowsReturned).toBe(engRust.hits.length);
     const adminAnalyzed = await explain(worker, { model: "Issue", filter: { type: "text", field: "title", query: "rust" } }, true, "admin");
-    expect(adminAnalyzed.actual!.rowsMatched).toBeGreaterThan(analyzed.actual!.rowsMatched);
+    expect(adminAnalyzed.counts.rowsMatched).toBeGreaterThan(analyzed.counts.rowsMatched);
 
     // An authenticated user with no groups only sees public rows.
     const nobody = await query(worker, { model: "Issue" }, "nobody");
@@ -583,10 +579,9 @@ describe("row-level authorization (SyncFilter) is enforced inside the Rust engin
     const base = { workspaceId: WS, schema: SCHEMA, spec: { model: "Issue" } as QuerySpec, syncGroups: USERS.eng! };
     expect(ids(await reader.readDeclarativeQuery(base))).toEqual([id(0)]);
     const analyzed = await reader.readDeclarativeExplain({ ...base, analyze: true });
-    expect(analyzed.actual!.segmentsConsulted).toBe(2);
-    expect(analyzed.actual!.rowsReturned).toBe(1);
+    expect(analyzed.counts.rowsReturned).toBe(1);
     const admin = await reader.readDeclarativeExplain({ ...base, syncGroups: USERS.admin!, analyze: true });
-    expect(admin.actual!.segmentsConsulted).toBe(3);
+    expect(admin.counts.rowsReturned).toBeGreaterThan(1);
     const count = await reader.readDeclarativeAggregate({
       ...base,
       spec: { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }] } },
@@ -651,8 +646,20 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
         const { headSeq, ...remoteResult } = remote;
         expect(headSeq).toBeGreaterThan(0);
         expect(ids(remoteResult)).toEqual(ids(local));
-        expect(remoteResult.hits.map((h) => [h.fields, h.score])).toEqual(local.hits.map((h) => [h.fields, h.score]));
-        expect(remoteResult.nextCursor).toEqual(local.nextCursor);
+        // BM25 statistics are the view's: the server scores with every row
+        // of the workspace, this client with the rows it holds, so `_score`
+        // values (and the cursor's `scoreStats`) differ; a cursor carries its
+        // statistics, so the walk below scores later pages alike either way.
+        expect(remoteResult.hits.map((h) => [h.fields, h.score === undefined])).toEqual(
+          local.hits.map((h) => [h.fields, h.score === undefined]),
+        );
+        const byScore = shape.sort?.some((f) => f.field === "_score") ?? false;
+        const cursorOf = (c: typeof local.nextCursor) => {
+          if (!c) return c;
+          const { scoreStats: _s, sortValues, ...rest } = c;
+          return byScore ? rest : { ...rest, sortValues };
+        };
+        expect(cursorOf(remoteResult.nextCursor)).toEqual(cursorOf(local.nextCursor));
         expect(remoteResult.total).toEqual(local.total);
 
         // Alternate remote / local pages: every cursor continues on the other engine.
@@ -695,20 +702,18 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
       for (const shape of shapes) {
         const { headSeq: _h, ...remoteDry } = await store.remoteExplain(shape);
         const localDry = store._explainQuery(shape);
-        expect(remoteDry.selectedPlan).toBe(localDry.selectedPlan);
-        expect(remoteDry.logicalPlan).toBe(localDry.logicalPlan);
-        expect(remoteDry.operators).toEqual(localDry.operators);
+        expect(remoteDry.model).toBe(localDry.model);
+        expect(remoteDry.done).toBe(false);
         const remoteAnalyzed = await store.remoteExplain(shape, { analyze: true });
         const localAnalyzed = store._explainQuery(shape, { analyze: true });
-        expect(remoteAnalyzed.actual!.rowsReturned).toBe(localAnalyzed.actual!.rowsReturned);
-        expect(remoteAnalyzed.actual!.rowsMatched).toBe(localAnalyzed.actual!.rowsMatched);
+        expect(remoteAnalyzed.counts.rowsReturned).toBe(localAnalyzed.counts.rowsReturned);
       }
 
       // SyncbaseQuery builder helpers.
       const q = store.query(Issue).search("rust", ["title"]).orderBy("_score", "desc").limit(3);
       const remotePage = await q.remotePage();
       expect(remotePage.hits.map((h) => h.id)).toEqual(q.page().items.map((i) => i.id));
-      expect((await q.remoteExplain({ analyze: true })).analyzed).toBe(true);
+      expect((await q.remoteExplain({ analyze: true })).done).toBe(true);
       await expect(store.query(Issue).filter(() => true).remotePage()).rejects.toThrow(".filter() predicate");
       await expect(store.query(Issue).filter(() => true).remoteAggregate({ measures: [{ name: "n", kind: "countAll" }] })).rejects.toThrow(".filter() predicate");
       await expect(store.query(Issue).filter(() => true).remoteExplain()).rejects.toThrow(".filter() predicate");
@@ -1039,7 +1044,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(busy.hits[0]!.fields.estimate).toBe(24);
 
     const orderFirst: QuerySpec = { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 4 };
-    expect((await explain(worker, orderFirst, false)).selectedPlan).toContain("OrderFirst(priority Desc)");
+    expect((await explain(worker, orderFirst, true)).counts.rowsReturned).toBe(4);
     const shapes: QuerySpec[] = [
       orderFirst,
       { model: "Issue", sort: [{ field: "estimate", direction: "desc" }], limit: 3 },
@@ -1115,20 +1120,18 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     for (const spec of specs) {
       const dry = await post<ExplainReport & { partitionSeqs: Record<string, number> }>(worker, "/sync/explain", { spec });
       expect(dry.status).toBe(200);
-      expect(dry.body.analyzed).toBe(false);
+      expect(dry.body.done).toBe(false);
       expect(dry.body.partitionSeqs).toEqual(heads);
       const want = await explain(oracle, spec, false);
-      expect(dry.body.selectedPlan).toBe(want.selectedPlan);
+      expect(dry.body.selection).toBe(want.selection);
 
       const analyzed = await post<ExplainReport & { partitionSeqs: Record<string, number> }>(worker, "/sync/explain", { spec, analyze: true });
-      expect(analyzed.body.analyzed).toBe(true);
+      expect(analyzed.body.done).toBe(true);
       expect(analyzed.body.partitionSeqs).toEqual(heads);
-      // 2 segments per partition; the empty partition contributes none.
-      expect(analyzed.body.actual!.segmentsConsulted).toBe(4);
       const rows = await query(oracle, { ...spec, limit: spec.limit ?? null });
-      expect(analyzed.body.actual!.rowsReturned).toBe(rows.hits.length);
+      expect(analyzed.body.counts.rowsReturned).toBe(rows.hits.length);
       const oracleAnalyzed = await explain(oracle, spec, true);
-      expect(analyzed.body.actual!.rowsMatched).toBe(oracleAnalyzed.actual!.rowsMatched);
+      expect(analyzed.body.counts.rowsMatched).toBe(oracleAnalyzed.counts.rowsMatched);
     }
   });
 
@@ -1150,8 +1153,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(engAgg.groups.reduce((s, g) => s + (g.columns.n as number), 0)).toBe(21);
     const analyzed = await explain(worker, { model: "Issue", filter: { type: "text", field: "title", query: "rust" } }, true, "eng");
     const engRust = await query(worker, { model: "Issue", filter: { type: "text", field: "title", query: "rust" } }, "eng");
-    expect(analyzed.actual!.rowsMatched).toBe(engRust.hits.length);
-    expect(analyzed.actual!.segmentsConsulted).toBe(2);
+    expect(analyzed.counts.rowsMatched).toBe(engRust.hits.length);
     expect(engRust.hits.every((h) => h.fields.teamId !== "design")).toBe(true);
 
     // Even when an eng user is (mis)configured to read the design partition, SyncFilter still hides its rows.
@@ -1445,8 +1447,18 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(count.groups[0]!.columns.n).toBe(3);
     // Nothing flushed at all: every partition is empty.
     const empty = await raw.readDeclarativeExplain({ ...base, workspaceId: "ws-none", analyze: true });
-    expect(empty.actual!.rowsReturned).toBe(0);
+    expect(empty.counts.rowsReturned).toBe(0);
     expect(empty.partitionSeqs).toEqual({ "team:eng": 0, "team:design": 0, [EMPTY_PARTITION]: 0 });
     expect(empty.headSeq).toBe(0);
+  });
+});
+
+describe("declarative query errors", () => {
+  // Earlier-phase bug (Phase 0 benchmark): a WASM trap in a query (1M rows,
+  // `unreachable` from running out of wasm32 memory) was answered as HTTP 400.
+  test("a WASM trap is a server fault, engine errors are client errors", () => {
+    expect(toDeclarativeQueryError(new WebAssembly.RuntimeError("unreachable")).clientError).toBe(false);
+    expect(toDeclarativeQueryError("invalid query: model name must not be empty").clientError).toBe(true);
+    expect(toDeclarativeQueryError("corrupt segment: bad footer").clientError).toBe(false);
   });
 });

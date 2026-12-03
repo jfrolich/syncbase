@@ -20,7 +20,7 @@ use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexRu
 use syncbase_core::{
     BlockRequest, FooterCache, IndexExecution, Manifest, MemoryObjectStore, ObjectStore,
     QueryLimits, QuerySpec, RowKey, RowState, SchemaDescriptor, SegmentMeta, Step, SyncFilter,
-    TailRow,
+    Tail, TailRow,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -507,16 +507,16 @@ impl WasmIndexRunBuilder {
 
 /// A resumable index query or aggregate (RFC 0003 section 9.1). `step`
 /// returns `["need", requestsJson]` or `["done", resultJson]` (a
-/// `QueryResult` or `AggregateResult`, the wire shapes of the other query
-/// exports).
+/// `QueryResult`, `AggregateResult` or count, the wire shapes of the other
+/// query exports).
 #[wasm_bindgen]
 pub struct WasmIndexExecution {
-    exec: IndexExecution,
+    exec: IndexExecution<'static>,
 }
 
 #[wasm_bindgen]
 impl WasmIndexExecution {
-    /// `kind`: `"query"` or `"aggregate"`. `manifest_json` comes from
+    /// `kind`: `"query"`, `"aggregate"` or `"count"`. `manifest_json` comes from
     /// `indexExecutorManifest`; `tail_json` is `TailRow[]`
     /// (`{ key, row, flushedDocId }`); `limits_json` defaults to
     /// `QueryLimits::default()`.
@@ -539,11 +539,12 @@ impl WasmIndexExecution {
             Some(s) if !s.is_empty() => Some(parse(&s, "syncFilter")?),
             _ => None,
         };
-        let tail: Vec<TailRow> = if tail_json.trim().is_empty() {
+        let rows: Vec<TailRow> = if tail_json.trim().is_empty() {
             Vec::new()
         } else {
             parse(tail_json, "tail")?
         };
+        let tail = Tail::from_rows(&schema, &spec.model, rows);
         let limits: QueryLimits = match limits_json {
             Some(s) if !s.is_empty() => parse(&s, "limits")?,
             _ => QueryLimits::default(),
@@ -559,6 +560,15 @@ impl WasmIndexExecution {
                 &cache.inner,
             ),
             "aggregate" => IndexExecution::aggregate(
+                &schema,
+                &manifest,
+                spec,
+                filter,
+                tail,
+                &limits,
+                &cache.inner,
+            ),
+            "count" => IndexExecution::count(
                 &schema,
                 &manifest,
                 spec,
@@ -585,6 +595,8 @@ impl WasmIndexExecution {
                 let json = match out {
                     syncbase_core::IndexOutput::Query(q) => to_json(&q)?,
                     syncbase_core::IndexOutput::Aggregate(a) => to_json(&a)?,
+                    syncbase_core::IndexOutput::Count(n) => to_json(&n)?,
+                    syncbase_core::IndexOutput::Rows(rows) => to_json(&rows)?,
                 };
                 arr(&["done".into(), json.into()])
             }

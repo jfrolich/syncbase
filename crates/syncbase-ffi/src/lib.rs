@@ -110,7 +110,7 @@ fn aggregate_view<O: ObjectStore>(
     to_json(&view.aggregate(&spec, filter.as_ref())?)
 }
 
-/// Dry (or analyzed) plan over `view`: JSON `ExplainReport` plus its
+/// Dry (or analyzed) plan over `view`: JSON `IndexExplain` plus its
 /// rendered `text`.
 fn explain_view<O: ObjectStore>(
     view: &ReadView<'_, O>,
@@ -383,13 +383,17 @@ impl SyncbaseNativeEngine {
         query: String,
         limit: Option<u32>,
     ) -> FfiResult<String> {
-        to_json(&self.lock()?.search_full_text(
-            &model,
-            &field_name,
-            &query,
-            limit.map(|n| n as usize),
-            None,
-        )?)
+        // A `text` query in id order (the index executor serves it).
+        let mut spec = QuerySpec::new(model)
+            .with_filter(syncbase_core::FilterExpr::text(Some(field_name), query));
+        spec.limit = limit.map(|n| n as usize);
+        let res = self.lock()?.view().query(&spec, None)?;
+        let rows: Vec<(RowKey, RowState)> = res
+            .hits
+            .into_iter()
+            .filter_map(|h| Some((RowKey::new(spec.model.as_str(), h.id), h.row?)))
+            .collect();
+        to_json(&rows)
     }
 
     /// Declarative query (`QuerySpec` JSON) over the optimistic view: JSON
@@ -461,7 +465,7 @@ impl SyncbaseNativeEngine {
     }
 
     /// `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
-    /// view: JSON `ExplainReport` plus a rendered `text` field.
+    /// view: JSON `IndexExplain` plus a rendered `text` field.
     pub fn explain_json(
         &self,
         spec_json: String,

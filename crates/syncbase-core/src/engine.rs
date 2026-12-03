@@ -21,8 +21,8 @@ use crate::mutation::{
 };
 use crate::overlay::OptimisticOverlay;
 use crate::protocol::{subscription_hash, AffectedRow, ServerBatch, SyncFilter};
-use crate::query::index_exec::{execute_index_aggregate, execute_index_query, TailRow};
-use crate::query::{AggregateResult, QueryLimits, QueryResult, QuerySpec};
+use crate::query::index_exec::view_exec::{full_text_lens, TailMasks};
+use crate::query::index_exec::ReadCaches;
 use crate::schema::SchemaDescriptor;
 use crate::schema_ir::MigrationIR;
 use crate::segment::{SegmentBuilder, SegmentFooter, SegmentReader, DEFAULT_BLOCK_SIZE};
@@ -33,7 +33,7 @@ use crate::value::{decode_rows, encode_rows, RowKey, RowState};
 /// row and its document id when that version is live and indexed.
 type FlushedBase = Option<(RowState, u64)>;
 
-/// The read view an index query answers for ([`SyncbaseEngine::index_tail`]).
+/// A read view of the engine ([`SyncbaseEngine::tail_view`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailView<'a> {
     /// Segments and the confirmed memtable.
@@ -99,7 +99,10 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     /// second segment lookup. Invariant: merging the flushed state into the
     /// memtable row leaves it unchanged, so the memtable row is the state
     /// being flushed.
-    flushed_bases: BTreeMap<RowKey, FlushedBase>,
+    flushed_bases: FlushedBases,
+    /// Caches every query of this engine shares (footers, decoded index
+    /// and data blocks).
+    read_caches: ReadCaches,
     /// Rows, keys and WAL events the replay log (`manifest.replay` plus
     /// the hot WAL) holds since the last flush or checkpoint; see
     /// [`Self::maybe_checkpoint`].
@@ -133,6 +136,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &manifest.index.runs,
             manifest.index.next_doc_id.keys().cloned(),
         )?;
+        let block_cache = Arc::new(BlockCache::default());
         let mut engine = Self {
             schema,
             objects,
@@ -140,14 +144,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             manifest,
             memtable: MemLayer::new(),
             footer_cache: BTreeMap::new(),
-            block_cache: Arc::new(BlockCache::default()),
+            block_cache: block_cache.clone(),
             overlay: OptimisticOverlay::new(),
             named_overlays: BTreeMap::new(),
             commands: CommandRegistry::new(),
             loaded_partials: HashSet::new(),
             next_segment_num,
             deleted,
-            flushed_bases: BTreeMap::new(),
+            flushed_bases: FlushedBases::default(),
+            read_caches: ReadCaches::new(block_cache),
             replay_logged: 0,
         };
         for seg in engine.manifest.segments.clone() {
@@ -243,6 +248,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.memtable,
             vec![self.overlay.layer()],
+            &self.flushed_bases.masks,
+            &self.read_caches,
         )
     }
 
@@ -256,6 +263,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.memtable,
             Vec::new(),
+            &self.flushed_bases.masks,
+            &self.read_caches,
         )
     }
 
@@ -273,6 +282,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.memtable,
             vec![ov.layer()],
+            &self.flushed_bases.masks,
+            &self.read_caches,
         ))
     }
 
@@ -512,7 +523,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         for (k, fields) in commit_staged_rows(&mut self.memtable, staged, &self.schema) {
             touched.entry(k).or_default().extend(fields);
         }
-        commit_bases(&mut self.flushed_bases, bases);
+        self.flushed_bases.commit(&self.schema, bases);
         self.manifest = next_manifest;
 
         let overlay_touched = self.rebase_default_overlay(&done_client_ids)?;
@@ -651,7 +662,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     m
                 }
                 (None, Some((flushed, base))) => {
-                    self.flushed_bases.entry(key.clone()).or_insert(base);
+                    self.flushed_bases.insert_if_absent(&self.schema, key.clone(), base);
                     match flushed {
                         Some(mut f) => {
                             f.merge_from(&row);
@@ -738,7 +749,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.wal.save_manifest(&next_manifest)?;
         commit_staged_rows(&mut self.memtable, staged, &self.schema);
         self.replay_logged += 1;
-        commit_bases(&mut self.flushed_bases, bases);
+        self.flushed_bases.commit(&self.schema, bases);
         self.manifest = next_manifest;
         Ok(ev)
     }
@@ -934,7 +945,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 row.merge_from(mem);
                 self.memtable.upsert(key.clone(), row, &self.schema);
             }
-            self.flushed_bases.insert(key, base);
+            self.flushed_bases.insert(&self.schema, key, base);
         }
     }
 
@@ -1054,6 +1065,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<Option<SegmentMeta>> {
         let target_ver = target_schema_version.max(1);
         self.schema = new_schema;
+        // In-memory postings follow the schema (the old executor missed rows
+        // here: memtable postings kept the old schema's keys).
+        self.memtable.reindex(&self.schema);
+        self.overlay.reindex(&self.schema);
+        for ov in self.named_overlays.values_mut() {
+            ov.reindex(&self.schema);
+        }
+        self.flushed_bases.relens(&self.schema);
         let has_outdated = self
             .manifest
             .segments
@@ -1218,6 +1237,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Re-read the flushed base of every memtable row (after segments were
     /// rewritten under a migration) and merge it into the memtable row.
     fn refresh_all_flushed_bases(&mut self) -> Result<()> {
+        // Renumbered ids: a row's old id may be another row's new one, so
+        // start from no bases (every memtable row gets its base again).
+        self.flushed_bases.clear();
         let mut refresh = Vec::new();
         for key in self.memtable.rows().keys() {
             if let Some((row, id)) =
@@ -1226,86 +1248,71 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 let base = indexed_base(Some((row.clone(), id)));
                 refresh.push((key.clone(), row, base));
             } else {
-                self.flushed_bases.insert(key.clone(), None);
+                self.flushed_bases.insert(&self.schema, key.clone(), None);
             }
         }
         self.refresh_memtable(refresh);
         Ok(())
     }
-    // -------------------------------------------------------------------------
-    // Search index reads (RFC 0003 Phase 3; no caller yet)
-    // -------------------------------------------------------------------------
+    /// The read view a [`TailView`] names.
+    pub fn tail_view(&self, view: TailView<'_>) -> Result<ReadView<'_, O>> {
+        match view {
+            TailView::Confirmed => Ok(self.confirmed_view()),
+            TailView::Optimistic => Ok(self.view()),
+            TailView::Overlay(name) => self.overlay_view(name),
+        }
+    }
 
-    /// The rows of `view` that the search index does not hold (RFC 0003
-    /// section 9.4): every memtable row and, for an optimistic or named
-    /// overlay view, every row of that overlay, each with its full state in
-    /// the view (tombstones included) and the document id of its flushed
-    /// version. Memtable rows take that id from `flushed_bases`; overlay-only
-    /// rows look it up in the segments.
-    pub fn index_tail(&self, view: TailView<'_>) -> Result<Vec<TailRow>> {
-        let (read, overlay) = match view {
-            TailView::Confirmed => (self.confirmed_view(), None),
-            TailView::Optimistic => (self.view(), Some(&self.overlay)),
-            TailView::Overlay(name) => (
-                self.overlay_view(name)?,
-                Some(
-                    self.named_overlays
-                        .get(name)
-                        .ok_or_else(|| Error::OverlayNotFound(name.to_string()))?,
-                ),
-            ),
-        };
+    /// The rows of `view` the index does not hold: every memtable row and,
+    /// for an overlay view, every row of that overlay, with its state in the
+    /// view (tombstones included).
+    pub fn tail_rows(&self, view: TailView<'_>) -> Result<Vec<(RowKey, RowState)>> {
+        let read = self.tail_view(view)?;
         let mut keys: BTreeSet<&RowKey> = self.memtable.rows().keys().collect();
-        if let Some(ov) = overlay {
-            keys.extend(ov.overlay_rows().keys());
+        match view {
+            TailView::Confirmed => {}
+            TailView::Optimistic => keys.extend(self.overlay.overlay_rows().keys()),
+            TailView::Overlay(name) => {
+                if let Some(ov) = self.named_overlays.get(name) {
+                    keys.extend(ov.overlay_rows().keys());
+                }
+            }
         }
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            let Some(row) = read.get_raw(key)? else {
-                continue;
-            };
-            let base = match self.flushed_bases.get(key) {
-                Some(base) if self.memtable.contains_key(key) => base.clone(),
-                _ => indexed_base(get_flushed_row_with_doc_id(
-                    &self.objects,
-                    &self.manifest,
-                    &self.footer_cache,
-                    key,
-                )?),
-            };
-            out.push(TailRow {
-                key: key.clone(),
-                row,
-                flushed_doc_id: base.map(|(_, id)| id),
-            });
+            if let Some(row) = read.get_raw(key)? {
+                out.push((key.clone(), row));
+            }
         }
         Ok(out)
     }
 
-    /// Answer `spec` from the search index plus [`Self::index_tail`] of
-    /// `view`, reading the index and segments by range from this engine's
-    /// object store.
-    pub fn index_query(
-        &self,
-        view: TailView<'_>,
-        spec: &QuerySpec,
-        sync_filter: Option<&SyncFilter>,
-        limits: &QueryLimits,
-    ) -> Result<QueryResult> {
-        let tail = self.index_tail(view)?;
-        execute_index_query(&self.objects, &self.schema, &self.manifest, spec, sync_filter, tail, limits)
+    /// Document ids and statistics of the flushed versions the memtable
+    /// supersedes (what a query of this engine masks).
+    pub fn tail_masks(&self) -> &TailMasks {
+        &self.flushed_bases.masks
     }
 
-    /// [`Self::index_query`] for a grouped aggregate.
-    pub fn index_aggregate(
-        &self,
-        view: TailView<'_>,
-        spec: &QuerySpec,
-        sync_filter: Option<&SyncFilter>,
-        limits: &QueryLimits,
-    ) -> Result<AggregateResult> {
-        let tail = self.index_tail(view)?;
-        execute_index_aggregate(&self.objects, &self.schema, &self.manifest, spec, sync_filter, tail, limits)
+    /// Every memtable row with a live flushed version masks its document
+    /// id (tests).
+    #[cfg(test)]
+    pub(crate) fn assert_tail_masks(&self) {
+        for key in self.memtable.rows().keys() {
+            let found =
+                get_flushed_row_with_doc_id(&self.objects, &self.manifest, &self.footer_cache, key)
+                    .unwrap();
+            if let Some((row, Some(id))) = found {
+                if !row.is_deleted() {
+                    let masked = self
+                        .flushed_bases
+                        .masks
+                        .ids
+                        .get(&key.model)
+                        .is_some_and(|m| m.contains(id));
+                    assert!(masked, "{key:?} flushed doc {id} is not masked");
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1724,20 +1731,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         )
     }
 
-    /// AND full-text search over a `full_text` field across every LSM layer
-    /// (see `ReadView::search_full_text`).
-    pub fn search_full_text(
-        &self,
-        model: &str,
-        field_name: &str,
-        query: &str,
-        limit: Option<usize>,
-        filter: Option<&SyncFilter>,
-    ) -> Result<Vec<(RowKey, RowState)>> {
-        self.view()
-            .search_full_text(model, field_name, query, limit, filter)
-    }
-
     /// Scan all live rows belonging to `sync_group` using posting-list indexes
     /// across segments, confirmed memtable, and optimistic overlay.
     pub fn scan_sync_group(
@@ -1824,7 +1817,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             ev,
         )?;
         let touched = commit_staged_rows(&mut self.memtable, staged, &self.schema);
-        commit_bases(&mut self.flushed_bases, bases);
+        self.flushed_bases.commit(&self.schema, bases);
         if ev.seq > self.manifest.head_seq {
             self.manifest.head_seq = ev.seq;
         }
@@ -1928,9 +1921,64 @@ type StagedRows = BTreeMap<RowKey, (RowState, BTreeSet<String>)>;
 /// Flushed versions read while staging rows that enter the memtable.
 type StagedBases = BTreeMap<RowKey, FlushedBase>;
 
-fn commit_bases(into: &mut BTreeMap<RowKey, FlushedBase>, bases: StagedBases) {
-    for (k, b) in bases {
-        into.entry(k).or_insert(b);
+/// The flushed base of every memtable row ([`SyncbaseEngine`] field docs)
+/// and the [`TailMasks`] they imply: queries treat the flushed version of a
+/// memtable row as superseded.
+#[derive(Debug, Default)]
+struct FlushedBases {
+    /// Base, and the full-text field lengths of its row when indexed.
+    map: BTreeMap<RowKey, (FlushedBase, BTreeMap<String, u32>)>,
+    masks: TailMasks,
+}
+
+impl FlushedBases {
+    fn get(&self, key: &RowKey) -> Option<&FlushedBase> {
+        self.map.get(key).map(|(b, _)| b)
+    }
+
+    fn insert(&mut self, schema: &SchemaDescriptor, key: RowKey, base: FlushedBase) {
+        self.remove(&key);
+        let lens = match &base {
+            Some((row, id)) => {
+                let lens = full_text_lens(schema, &key.model, row);
+                self.masks.apply(&key.model, *id, &lens, true);
+                lens
+            }
+            None => BTreeMap::new(),
+        };
+        self.map.insert(key, (base, lens));
+    }
+
+    fn insert_if_absent(&mut self, schema: &SchemaDescriptor, key: RowKey, base: FlushedBase) {
+        if !self.map.contains_key(&key) {
+            self.insert(schema, key, base);
+        }
+    }
+
+    fn commit(&mut self, schema: &SchemaDescriptor, bases: StagedBases) {
+        for (k, b) in bases {
+            self.insert_if_absent(schema, k, b);
+        }
+    }
+
+    /// Recompute field lengths after a schema change.
+    fn relens(&mut self, schema: &SchemaDescriptor) {
+        let map = std::mem::take(&mut self.map);
+        self.masks.clear();
+        for (k, (b, _)) in map {
+            self.insert(schema, k, b);
+        }
+    }
+
+    fn remove(&mut self, key: &RowKey) {
+        if let Some((Some((_, id)), lens)) = self.map.remove(key) {
+            self.masks.apply(&key.model, id, &lens, false);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.masks.clear();
     }
 }
 
@@ -2074,7 +2122,6 @@ mod tests {
     use crate::mutation::CommandHandler;
     use crate::protocol::RejectedEvent;
     use crate::schema::{FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema};
-    use crate::segment::PostingKey;
     use crate::storage::{MemoryObjectStore, MemoryWalStore};
     use crate::value::{CrdtFieldState, FieldValue, Value};
 
@@ -2537,8 +2584,14 @@ mod tests {
             .unwrap();
 
         // Verify the overlay MemLayer itself maintains live posting lists!
-        let pk_design_done = PostingKey::index("Todo", "team_status", "design\x1fdone");
-        assert!(engine.overlay.scan_posting(&pk_design_done).is_some());
+        let overlay_list = |e: &SyncbaseEngine<MemoryObjectStore, MemoryWalStore>| {
+            e.overlay
+                .layer()
+                .model("Todo")
+                .and_then(|m| m.list("team_status", "design\x1fdone"))
+                .is_some()
+        };
+        assert!(overlay_list(&engine));
 
         // Single-field index scan sees the overlay automatically.
         let eng_ids: Vec<String> = engine
@@ -2624,7 +2677,7 @@ mod tests {
             })
             .unwrap();
 
-        assert!(engine.overlay.scan_posting(&pk_design_done).is_none());
+        assert!(!overlay_list(&engine));
         let after_eng: Vec<String> = engine
             .scan_index("Todo", "teamId", "eng", None)
             .unwrap()

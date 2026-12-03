@@ -14,7 +14,7 @@ use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::segment::TRAILER_LEN;
 use syncbase_core::wire::{decode_wire, encode_wire, WireValue};
 use syncbase_core::{
-    extract_posting_keys, CrdtFieldState, FieldEntry, FieldSchema, FieldType, FieldValue,
+    CrdtFieldState, FieldEntry, FieldSchema, FieldType, FieldValue,
     IndexSchema, LoadStrategy, MemoryObjectStore, ModelSchema, ObjectStore, PostingKey, Result,
     RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentFooter, SegmentReader, Value,
 };
@@ -219,8 +219,14 @@ fn expected_postings(
 ) -> BTreeMap<PostingKey, Vec<RowKey>> {
     let mut out: BTreeMap<PostingKey, Vec<RowKey>> = BTreeMap::new();
     for (k, r) in rows {
-        for pk in extract_posting_keys(k, r, schema) {
-            out.entry(pk).or_default().push(k.clone());
+        if r.is_deleted() {
+            continue;
+        }
+        for (index, value) in schema.extract_index_keys(&k.model, r) {
+            out.entry(PostingKey::index(&k.model, index, value)).or_default().push(k.clone());
+        }
+        for g in &r.sync_groups {
+            out.entry(PostingKey::sync_group(g)).or_default().push(k.clone());
         }
     }
     out

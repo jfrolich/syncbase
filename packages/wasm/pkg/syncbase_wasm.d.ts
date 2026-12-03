@@ -113,10 +113,6 @@ export class WasmEngine {
     scanSyncGroup(sync_group: string, model?: string | null): Uint8Array;
     schemaVersion(): number;
     /**
-     * AND full-text search over a `fullText` field across every layer.
-     */
-    searchFullText(model: string, field_name: string, query: string, limit?: number | null, filter_json?: string | null): Uint8Array;
-    /**
      * Budget of the decoded-block cache in decompressed bytes (0 turns it
      * off; default `syncbase_core::DEFAULT_BLOCK_CACHE_BYTES`).
      */
@@ -147,8 +143,8 @@ export class WasmFooterCache {
 /**
  * A resumable index query or aggregate (RFC 0003 section 9.1). `step`
  * returns `["need", requestsJson]` or `["done", resultJson]` (a
- * `QueryResult` or `AggregateResult`, the wire shapes of the other query
- * exports).
+ * `QueryResult`, `AggregateResult` or count, the wire shapes of the other
+ * query exports).
  */
 export class WasmIndexExecution {
     free(): void;
@@ -163,7 +159,7 @@ export class WasmIndexExecution {
      */
     explainJson(): string;
     /**
-     * `kind`: `"query"` or `"aggregate"`. `manifest_json` comes from
+     * `kind`: `"query"`, `"aggregate"` or `"count"`. `manifest_json` comes from
      * `indexExecutorManifest`; `tail_json` is `TailRow[]`
      * (`{ key, row, flushedDocId }`); `limits_json` defaults to
      * `QueryLimits::default()`.
@@ -301,7 +297,8 @@ export function executeDeclarativeAggregateOnSegments(schema_json: string, segme
 /**
  * Stateless edge query: run a declarative `QuerySpec` over immutable segment
  * blobs (merged oldest-to-newest by `min_seq`/`max_seq`) with `hot_rows`
- * layered on top, using the same planner and executor as `WasmEngine`.
+ * layered on top, through the same index executor as `WasmEngine` (every
+ * row is held in memory and queried through its postings).
  */
 export function executeDeclarativeQueryOnSegments(schema_json: string, segment_blobs: Array<any>, hot_rows_json: string, spec_json: string, filter_json?: string | null): string;
 
@@ -522,7 +519,6 @@ export interface InitOutput {
     readonly wasmengine_scanSyncGroup: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_schemaVersion: (a: number) => number;
-    readonly wasmengine_searchFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly wasmengine_setBlockCacheBytes: (a: number, b: number) => void;
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
     readonly wasmfootercache_clear: (a: number) => void;

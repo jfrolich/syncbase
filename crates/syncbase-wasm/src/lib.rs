@@ -9,7 +9,7 @@ use syncbase_core::{
     subscription_hash as core_subscription_hash, tokenize_full_text as core_tokenize_full_text,
     BuiltInCrdtMerger, CommandOpIR, MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp,
     ObjectStore, PostingKey, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor,
-    SegmentBuilder, SegmentReader, SegmentSnapshot, ServerBatch, SyncFilter, SyncbaseEngine,
+    SegmentBuilder, SegmentReader, MemSnapshot, ServerBatch, SyncFilter, SyncbaseEngine,
     SEGMENT_VERSION, encode_row, encode_rows,
 };
 use syncbase_core::query::KeyBloomFilter;
@@ -158,7 +158,7 @@ fn load_snapshot(
     schema_json: &str,
     segment_blobs: &Array,
     hot_rows_json: &str,
-) -> Result<SegmentSnapshot, JsValue> {
+) -> Result<MemSnapshot, JsValue> {
     let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
     let mut blobs = Vec::with_capacity(segment_blobs.length() as usize);
     for (idx, blob) in segment_blobs.iter().enumerate() {
@@ -172,12 +172,13 @@ fn load_snapshot(
     } else {
         serde_json::from_str(hot_rows_json).map_err(to_js_err)?
     };
-    SegmentSnapshot::new(schema, blobs, hot_rows).map_err(to_js_err)
+    MemSnapshot::new(schema, blobs, hot_rows).map_err(to_js_err)
 }
 
 /// Stateless edge query: run a declarative `QuerySpec` over immutable segment
 /// blobs (merged oldest-to-newest by `min_seq`/`max_seq`) with `hot_rows`
-/// layered on top, using the same planner and executor as `WasmEngine`.
+/// layered on top, through the same index executor as `WasmEngine` (every
+/// row is held in memory and queried through its postings).
 #[wasm_bindgen(js_name = executeDeclarativeQueryOnSegments)]
 pub fn execute_declarative_query_on_segments(
     schema_json: &str,
@@ -462,24 +463,6 @@ impl WasmEngine {
                 descending,
                 filter.as_ref(),
             )
-            .map_err(to_js_err)?;
-        Ok(rows_frame(&rows))
-    }
-
-    /// AND full-text search over a `fullText` field across every layer.
-    #[wasm_bindgen(js_name = searchFullText)]
-    pub fn search_full_text(
-        &self,
-        model: &str,
-        field_name: &str,
-        query: &str,
-        limit: Option<u32>,
-        filter_json: Option<String>,
-    ) -> Result<Vec<u8>, JsValue> {
-        let filter = parse_filter(filter_json)?;
-        let rows = self
-            .inner
-            .search_full_text(model, field_name, query, limit.map(|n| n as usize), filter.as_ref())
             .map_err(to_js_err)?;
         Ok(rows_frame(&rows))
     }

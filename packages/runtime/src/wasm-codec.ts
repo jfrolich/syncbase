@@ -894,9 +894,12 @@ const SERVER_FAULT_PREFIXES = [
   "segment_blobs[",
 ];
 
-function toDeclarativeQueryError(err: unknown): DeclarativeQueryError {
+export function toDeclarativeQueryError(err: unknown): DeclarativeQueryError {
   const message = err instanceof Error ? err.message : String(err);
-  const serverFault = SERVER_FAULT_PREFIXES.some((p) => message.startsWith(p));
+  // A trap (`unreachable`, out of memory) is a server fault whatever its
+  // message; engine errors arrive as strings.
+  const trap = typeof WebAssembly !== "undefined" && err instanceof WebAssembly.RuntimeError;
+  const serverFault = trap || SERVER_FAULT_PREFIXES.some((p) => message.startsWith(p));
   return new DeclarativeQueryError(message, !serverFault);
 }
 

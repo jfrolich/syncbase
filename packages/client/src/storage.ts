@@ -7,11 +7,13 @@ import {
   executeAggregate,
   executeCount,
   executeQuery,
+  explainPlan,
   explainQuery,
 } from "./query-engine.ts";
 import {
   type AggregateResult,
   type ExplainReport,
+  type PlannerExplainReport,
   type QueryResult,
   type QuerySpec,
   rowScalarToWireValue,
@@ -95,12 +97,6 @@ export interface LocalEngineAdapter {
     model: string,
     indexName: string,
     opts?: ScanIndexRangeOptions,
-  ): Array<{ key: RowKey; row: RowState }>;
-  searchFullText?(
-    model: string,
-    fieldName: string,
-    query: string,
-    limit?: number,
   ): Array<{ key: RowKey; row: RowState }>;
   scanRange?(model: string, opts?: ScanRangeOptions): Array<{ key: RowKey; row: RowState }>;
   scanSyncGroup?(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }>;
@@ -1146,37 +1142,6 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
     return sliced.map(({ key, row }) => ({ key, row }));
   }
 
-  searchFullText(
-    model: string,
-    fieldName: string,
-    query: string,
-    limit?: number,
-  ): Array<{ key: RowKey; row: RowState }> {
-    const tokens = tokenizeFullText(query);
-    if (tokens.length === 0) return [];
-    const ftIndex = `__ft:${fieldName}`;
-    const rows = this.scanModel(model);
-    const matched: Array<{ key: RowKey; row: RowState }> = [];
-
-    for (const item of rows) {
-      const entry = item.row.fields[fieldName];
-      if (!entry || entry.kind !== "scalar" || typeof entry.value !== "string") continue;
-      const rowTokens = new Set(tokenizeFullText(entry.value));
-      if (tokens.every((t) => rowTokens.has(t))) {
-        matched.push(item);
-      } else {
-        // Also support posting-list match when pre-indexed
-        const posting = this._confirmed.postings.get(postingKeyIndex(model, ftIndex, tokens[0]!));
-        if (posting && tokens.every((t) => rowTokens.has(t))) {
-          matched.push(item);
-        }
-      }
-    }
-
-    matched.sort((a, b) => (a.key.id < b.key.id ? -1 : a.key.id > b.key.id ? 1 : 0));
-    return limit !== undefined ? matched.slice(0, limit) : matched;
-  }
-
   unmarkPartialLoaded(model: string, indexName: string, keyValue: string): void {
     const hash = subscriptionHash(model, indexName, keyValue);
     this._loadedPartials.delete(hash);
@@ -1492,6 +1457,12 @@ export class MemoryLocalEngine implements LocalEngineAdapter {
 
   explain(spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {
     return explainQuery(this.queryView(this._overlay), spec, opts);
+  }
+
+  /** The TypeScript planner's own report (operators, rewrites, alternatives). */
+  explainPlan(spec: QuerySpec, opts?: { analyze?: boolean; overlay?: string }): PlannerExplainReport {
+    const layer = opts?.overlay ? this.requireOverlay(opts.overlay).layer : this._overlay;
+    return explainPlan(this.queryView(layer), spec, opts);
   }
 
   explainInOverlay(overlay: string, spec: QuerySpec, opts?: { analyze?: boolean }): ExplainReport {

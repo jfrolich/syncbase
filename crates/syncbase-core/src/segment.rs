@@ -781,7 +781,7 @@ impl SegmentReader {
     }
 
     /// [`Self::decode_data_block_into`] reporting the decompressed size.
-    fn decode_data_block_sized(
+    pub(crate) fn decode_data_block_sized(
         bytes: &[u8],
         expected_crc32: u32,
         compressed: bool,

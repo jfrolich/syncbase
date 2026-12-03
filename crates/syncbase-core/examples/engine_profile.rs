@@ -10,7 +10,9 @@
 //! `hydrate_rows` or `apply_server_batch` call), then times point reads,
 //! a 2,500-match count and list, `evict_rows` of 5,000 loaded rows,
 //! `flush_l0`, reads of flushed rows, and `evict_rows` of 5,000 flushed rows. With `LOAD_ONLY=1` each loop only loads; `EVICT_ONLY=1` loads, then
-//! evicts and reloads 5,000 rows 20 times.
+//! evicts and reloads 5,000 rows 20 times. `EXPLAIN=1` prints the analyzed
+//! plan of a full-text query; `SCAN_LOOP=<n>` repeats the flushed index scan
+//! and full-text query `n` times (to attach `sample`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -152,6 +154,18 @@ fn main() {
     )
     .unwrap();
     let ids: Vec<String> = (0..5000).map(|i| id_of((i * 7919 + 13) % rows)).collect();
+    // `benchmarks/engine`'s `fullTextTop20`: `WORDS[(i * 13) % 300]`.
+    let text_spec = |i: usize| -> QuerySpec {
+        let w = (i * 13) % 300;
+        let word = format!("w{}{}", radix36(w as u32), "x".repeat(w % 7));
+        serde_json::from_value(serde_json::json!({
+            "model": "Issue",
+            "filter": {"type": "text", "field": "title", "query": word},
+            "sort": [{"field": "_score", "direction": "desc"}],
+            "limit": 20
+        }))
+        .unwrap()
+    };
 
     for l in 0..loops {
         let mut engine =
@@ -210,7 +224,17 @@ fn main() {
             let t = Instant::now();
             engine.view().query(&list_spec, None).unwrap();
             let list_ms = t.elapsed().as_secs_f64() * 1e3;
-            format!("get first {cold:.1} us, repeated {warm:.1} us, count {n} in {count_ms:.1} ms, list 50 in {list_ms:.1} ms")
+            let text_us = per_call_us(100, |i| {
+                engine.view().query(&text_spec(i), None).unwrap();
+            });
+            let scan_us = per_call_us(20, |i| {
+                let team = format!("t{}", (i % 4) * 5);
+                engine.view().scan_index("Issue", "teamId", &team, None).unwrap();
+            });
+            if std::env::var("EXPLAIN").is_ok() {
+                println!("{}", engine.view().explain(&text_spec(1), None, true).unwrap().format_text());
+            }
+            format!("get first {cold:.1} us, repeated {warm:.1} us, count {n} in {count_ms:.1} ms, list 50 in {list_ms:.1} ms, full text top 20 {text_us:.0} us, scanIndex {scan_us:.0} us")
         };
         let loaded = reads(&engine);
         let evict: Vec<RowKey> = (0..5000)
@@ -223,6 +247,14 @@ fn main() {
         engine.flush_l0().unwrap();
         let flush_ms = t.elapsed().as_secs_f64() * 1e3;
         let flushed = reads(&engine);
+        if let Ok(n) = std::env::var("SCAN_LOOP") {
+            // Profiling aid: repeat the flushed scan (and full-text query).
+            for i in 0..n.parse::<usize>().unwrap() {
+                let team = format!("t{}", (i % 4) * 5);
+                engine.view().scan_index("Issue", "teamId", &team, None).unwrap();
+                engine.view().query(&text_spec(i), None).unwrap();
+            }
+        }
         let evict: Vec<RowKey> = (0..5000)
             .map(|i| RowKey::new("Issue", id_of(i * 10 % rows)))
             .collect();

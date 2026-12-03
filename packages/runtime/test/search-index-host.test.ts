@@ -310,7 +310,7 @@ describe("RFC 0003 Phase 4a: test host loop over IndexExecution", () => {
         expect(run.result.hits.every((h) => typeof h.score === "number")).toBe(true);
       }
       expect(run.rounds).toBeLessThanOrEqual(8);
-      expect(run.explain.text).toContain("index explain Issue");
+      expect(run.explain.text).toContain("explain Issue (analyzed)");
     }
     expect(counting.wholeObjectGets).toEqual([]);
 

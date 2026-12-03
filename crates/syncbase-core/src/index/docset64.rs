@@ -37,6 +37,34 @@ impl DocSet64 {
         self.parts.is_empty()
     }
 
+    /// The set holding `set` as its ids `hi << 32 | low`.
+    pub fn from_part(hi: u32, set: DocSet) -> Self {
+        let mut parts = BTreeMap::new();
+        if !set.is_empty() {
+            parts.insert(hi, set);
+        }
+        Self { parts }
+    }
+
+    /// Low 32 bits of the ids whose high 32 bits are `hi`.
+    pub fn part(&self, hi: u32) -> Option<&DocSet> {
+        self.parts.get(&hi)
+    }
+
+    /// The ids below `hi << 32` and the ids at or above it.
+    pub fn split_at_part(&self, hi: u32) -> (Self, Self) {
+        let mut low = self.parts.clone();
+        let high = low.split_off(&hi);
+        (Self { parts: low }, Self { parts: high })
+    }
+
+    /// Smallest id, if any.
+    pub fn first(&self) -> Option<u64> {
+        let (&hi, s) = self.parts.iter().next()?;
+        let lo = s.to_vec().first().copied()?;
+        Some(u64::from(hi) << 32 | u64::from(lo))
+    }
+
     /// Cardinality.
     pub fn len(&self) -> u64 {
         self.parts.values().map(|s| s.len() as u64).sum()

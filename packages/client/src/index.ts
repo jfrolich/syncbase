@@ -9,6 +9,7 @@ export {
   executeAggregate,
   executeCount,
   executeQuery,
+  explainPlan,
   explainQuery,
   compareWireValues,
   orderFirstIsCheaper,

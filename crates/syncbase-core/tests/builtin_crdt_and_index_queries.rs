@@ -7,7 +7,7 @@ use syncbase_core::{
     compact_segments, decode_wire, encode_wire, tokenize_full_text, BuiltInCrdtMerger, FieldSchema,
     FieldType, FieldValue, FractionalOrder, IndexSchema, LoadStrategy, LwwSet, MemoryObjectStore,
     MemoryWalStore, ModelSchema, MutationOp, ObjectStore, PnCounter, RowKey, SchemaDescriptor,
-    SegmentReader, SyncFilter, SyncbaseEngine, Value,
+    FilterExpr, QuerySpec, SegmentReader, SyncFilter, SyncbaseEngine, Value,
 };
 
 type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
@@ -138,6 +138,15 @@ fn commit(e: &mut Engine, op: MutationOp) {
 
 fn ids(rows: &[(RowKey, syncbase_core::RowState)]) -> Vec<String> {
     rows.iter().map(|(k, _)| k.id.clone()).collect()
+}
+
+/// Ids of the optimistic view's rows whose title holds every token of `q`,
+/// in id order.
+fn search(e: &Engine, q: &str, limit: Option<usize>, sf: Option<&SyncFilter>) -> Vec<String> {
+    let mut spec = QuerySpec::new("Doc").with_filter(FilterExpr::text(Some("title".into()), q));
+    spec.limit = limit;
+    let res = e.view().query(&spec, sf).unwrap();
+    res.hits.into_iter().map(|h| h.id).collect()
 }
 
 fn crdt_state(e: &Engine, id: &str, field: &str) -> syncbase_core::CrdtFieldState {
@@ -528,9 +537,7 @@ fn range_scan_respects_sync_filter() {
         )
         .unwrap();
     assert_eq!(ids(&rows), ["p", "o"]);
-    let hits = e
-        .search_full_text("Doc", "title", "secret", None, Some(&filter))
-        .unwrap();
+    let hits = search(&e, "secret", None, Some(&filter));
     assert!(hits.is_empty());
 }
 
@@ -546,26 +553,16 @@ fn tokenizer_splits_lowercases_dedups_and_sorts() {
 #[test]
 fn full_text_multi_token_search_across_layers_with_updates_and_deletes() {
     let mut e = populated();
-    let hits = e
-        .search_full_text("Doc", "title", "login", None, None)
-        .unwrap();
-    assert_eq!(ids(&hits), ["a", "b", "c", "f", "g"]);
-    let hits = e
-        .search_full_text("Doc", "title", "LOGIN bug", None, None)
-        .unwrap();
-    assert_eq!(ids(&hits), ["a", "c"]);
-    let hits = e
-        .search_full_text("Doc", "title", "login", Some(2), None)
-        .unwrap();
-    assert_eq!(ids(&hits), ["a", "b"]);
-    assert!(e
-        .search_full_text("Doc", "title", "login nothing", None, None)
-        .unwrap()
-        .is_empty());
-    assert!(e
-        .search_full_text("Doc", "title", " !! ", None, None)
-        .unwrap()
-        .is_empty());
+    let hits = search(&e, "login", None, None);
+    assert_eq!(hits, ["a", "b", "c", "f", "g"]);
+    let hits = search(&e, "LOGIN bug", None, None);
+    assert_eq!(hits, ["a", "c"]);
+    let hits = search(&e, "login", Some(2), None);
+    assert_eq!(hits, ["a", "b"]);
+    assert!(search(&e, "login nothing", None, None).is_empty());
+    // A token-less text filter is no constraint (the removed
+    // `search_full_text` returned nothing instead).
+    assert_eq!(search(&e, " !! ", None, None).len(), 7);
 
     // Confirmed memtable edit: `a` no longer mentions login; delete `c`.
     commit(
@@ -584,18 +581,12 @@ fn full_text_multi_token_search_across_layers_with_updates_and_deletes() {
     .unwrap();
     e.apply_local("l2", del("f")).unwrap();
 
-    let hits = e
-        .search_full_text("Doc", "title", "login", None, None)
-        .unwrap();
-    assert_eq!(ids(&hits), ["b", "d", "g"]);
-    let hits = e
-        .search_full_text("Doc", "title", "bug login", None, None)
-        .unwrap();
-    assert_eq!(ids(&hits), ["d"]);
-    let hits = e
-        .search_full_text("Doc", "title", "logout", None, None)
-        .unwrap();
-    assert_eq!(ids(&hits), ["a"]);
+    let hits = search(&e, "login", None, None);
+    assert_eq!(hits, ["b", "d", "g"]);
+    let hits = search(&e, "bug login", None, None);
+    assert_eq!(hits, ["d"]);
+    let hits = search(&e, "logout", None, None);
+    assert_eq!(hits, ["a"]);
 
     // Tokens are also queryable as an ordinary `__ft:` range index.
     let pref = e
@@ -616,10 +607,8 @@ fn full_text_multi_token_search_across_layers_with_updates_and_deletes() {
     // Everything survives flush + compaction.
     e.flush_l0().unwrap();
     e.compact_all(0, None).unwrap();
-    let hits = e
-        .search_full_text("Doc", "title", "bug login", None, None)
-        .unwrap();
-    assert_eq!(ids(&hits), ["d"]);
+    let hits = search(&e, "bug login", None, None);
+    assert_eq!(hits, ["d"]);
 }
 
 #[test]

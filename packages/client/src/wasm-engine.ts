@@ -64,13 +64,6 @@ export interface RustWasmEngineInstance {
     descending?: boolean,
     filterJson?: string | null,
   ): Uint8Array;
-  searchFullText?(
-    model: string,
-    fieldName: string,
-    query: string,
-    limit?: number | null,
-    filterJson?: string | null,
-  ): Uint8Array;
   scanRange?(
     model: string,
     startId?: string | null,
@@ -691,18 +684,6 @@ export class WasmLocalEngine implements LocalEngineAdapter {
         opts?.descending ?? false,
         null,
       ));
-  }
-
-  searchFullText(
-    model: string,
-    fieldName: string,
-    query: string,
-    limit?: number,
-  ): Array<{ key: RowKey; row: RowState }> {
-    if (!this._wasm.searchFullText) {
-      throw new Error("WasmEngine bundle does not export searchFullText");
-    }
-    return decodeRows(this._wasm.searchFullText(model, fieldName, query, limit ?? null, null));
   }
 
   scanSyncGroup(syncGroup: string, model?: string): Array<{ key: RowKey; row: RowState }> {

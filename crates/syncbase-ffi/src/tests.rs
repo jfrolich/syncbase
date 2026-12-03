@@ -726,46 +726,32 @@ fn explain_json_renders_text_and_costs_selection() {
     let path = dir.path().to_string_lossy().to_string();
     let e = query_engine(&path);
 
-    // 3 `qa` candidates out of ~80 rows: candidate-first heap wins.
+    // Dry: the plan, nothing read yet.
     let v: Json =
         serde_json::from_str(&e.explain_json(spec_json("qa", 2), None, false).unwrap()).unwrap();
-    assert_eq!(v["analyzed"], false);
-    assert!(v.get("actual").is_none());
-    assert_eq!(
-        v["selectedPlan"],
-        "IndexAccess(teamId keys=1) -> CandidateFirstTopK(k=3)"
-    );
+    assert_eq!(v["done"], false);
     let text = v["text"].as_str().unwrap();
     assert!(text.starts_with("explain Issue (dry)"), "{text}");
-    assert!(
-        text.contains("OrderFirst not-selected(selective-candidates-cheaper)"),
-        "{text}"
-    );
+    assert!(text.contains("OrderedWalk or Candidates by cost"), "{text}");
+
+    // 3 `qa` candidates, k = 3: every candidate is cheaper than a walk.
+    let v: Json =
+        serde_json::from_str(&e.explain_json(spec_json("qa", 2), None, true).unwrap()).unwrap();
+    assert_eq!(v["done"], true);
+    assert!(v["selection"].as_str().unwrap().starts_with("Candidates(k=3)"), "{v}");
 
     // ~50 `design` candidates, k = 2: walking `__ord:priority` wins.
     let v: Json = serde_json::from_str(
-        &e.explain_json(spec_json("design", 1), Some(eng_filter()), true)
-            .unwrap(),
+        &e.explain_json(spec_json("design", 1), None, true).unwrap(),
     )
     .unwrap();
-    assert_eq!(v["analyzed"], true);
-    assert_eq!(
-        v["selectedPlan"],
-        "IndexAccess(teamId keys=1) -> OrderFirst(priority Asc)"
-    );
+    assert!(v["selection"].as_str().unwrap().starts_with("OrderedWalk(__ord:priority"), "{v}");
     let text = v["text"].as_str().unwrap();
     assert!(text.starts_with("explain Issue (analyzed)"), "{text}");
-    assert!(
-        text.contains("CandidateFirstTopK not-selected(order-first-cheaper)"),
-        "{text}"
-    );
-    assert!(text.contains("  actual:"), "{text}");
-    assert_eq!(v["actual"]["segmentsConsulted"], 2);
-    assert_eq!(v["actual"]["overlaysConsulted"], 1);
     // The rendered text is exactly the core `format_text` of the same report.
     let mut report = v.clone();
     report.as_object_mut().unwrap().remove("text");
-    let report: syncbase_core::ExplainReport = serde_json::from_value(report).unwrap();
+    let report: syncbase_core::IndexExplain = serde_json::from_value(report).unwrap();
     assert_eq!(report.format_text(), text);
 
     let v: Json = serde_json::from_str(
@@ -773,13 +759,8 @@ fn explain_json_renders_text_and_costs_selection() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(v["actual"]["rowsReturned"], 3);
-    assert_eq!(v["actual"]["overlaysConsulted"], 1);
+    assert_eq!(v["counts"]["rowsReturned"], 3);
     assert!(v["text"].as_str().unwrap().contains("returned=3"));
-    let dry = e
-        .explain_in_overlay_json("fork".into(), spec_json("qa", 2), Some(eng_filter()), false)
-        .unwrap();
-    assert!(dry.contains("CandidateFirstTopK(k=3)"));
 }
 
 #[test]
@@ -963,8 +944,7 @@ fn named_overlay_lifecycle_through_native_engine() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(v["actual"]["rowsReturned"], 2);
-    assert_eq!(v["actual"]["overlaysConsulted"], 1);
+    assert_eq!(v["counts"]["rowsReturned"], 2);
 
     // Missing overlays and malformed ops are errors.
     assert!(matches!(

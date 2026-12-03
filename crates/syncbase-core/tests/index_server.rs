@@ -968,7 +968,7 @@ fn rebase_carries_superseded_counts_landed_during_a_merge() {
 #[test]
 fn a_term_lookup_reads_one_file_per_run() {
     use syncbase_core::index::IndexReader;
-    use syncbase_core::{FilterExpr, IndexExecution, QueryLimits, QuerySpec};
+    use syncbase_core::{FilterExpr, IndexExecution, QueryLimits, QuerySpec, Tail};
     let mut s = Server::new();
     for i in 0..90usize {
         put_issue(&mut s, &format!("r{i:03}"), &[i % 6, (i / 6) % 6, (i * 7) % 5], i % 3);
@@ -989,7 +989,7 @@ fn a_term_lookup_reads_one_file_per_run() {
     let mut spec = QuerySpec::new("Issue");
     spec.filter = Some(FilterExpr::Text { field: Some("title".into()), query: "gamma".into() });
     spec.limit = Some(5);
-    let mut exec = IndexExecution::query(&s.schema, &m, spec, None, Vec::new(), &QueryLimits::default(), &FooterCache::default()).unwrap();
+    let mut exec = IndexExecution::query(&s.schema, &m, spec, None, Tail::empty(), &QueryLimits::default(), &FooterCache::default()).unwrap();
     exec.run(&store).unwrap();
     // Files whose requested blocks hold the term's key, per run.
     let term = PostingKey::index("Issue", "__ft:title", "gamma");

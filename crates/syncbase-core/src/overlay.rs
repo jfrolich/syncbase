@@ -5,7 +5,6 @@ use crate::error::{Error, Result};
 use crate::layer::MemLayer;
 use crate::mutation::{apply_primitive_op, CommandRegistry, MutationOp, PendingMutation};
 use crate::schema::SchemaDescriptor;
-use crate::segment::PostingKey;
 use crate::value::{RowKey, RowState};
 
 /// Optimistic local overlay sitting as the top `MemLayer` of the engine's merged
@@ -54,19 +53,17 @@ impl OptimisticOverlay {
         self.layer.get(key)
     }
 
-    pub fn scan_posting<'s>(
-        &'s self,
-        pk: &'s PostingKey,
-    ) -> Option<Box<dyn Iterator<Item = RowKey> + 's>> {
-        self.layer.scan_posting(pk)
-    }
-
     /// Drop pending mutations matching `pred` (the layer is rebuilt on the next
     /// `rebase`). Returns how many were dropped.
     pub fn drop_pending_where(&mut self, pred: impl Fn(&PendingMutation) -> bool) -> usize {
         let before = self.pending.len();
         self.pending.retain(|p| !pred(p));
         before - self.pending.len()
+    }
+
+    /// Rebuild the layer's postings for a new schema.
+    pub fn reindex(&mut self, schema: &SchemaDescriptor) {
+        self.layer.reindex(schema);
     }
 
     pub fn clear_materialized(&mut self) {

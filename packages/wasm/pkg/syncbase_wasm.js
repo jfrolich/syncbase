@@ -1240,42 +1240,6 @@ export class WasmEngine {
         return ret >>> 0;
     }
     /**
-     * AND full-text search over a `fullText` field across every layer.
-     * @param {string} model
-     * @param {string} field_name
-     * @param {string} query
-     * @param {number | null} [limit]
-     * @param {string | null} [filter_json]
-     * @returns {Uint8Array}
-     */
-    searchFullText(model, field_name, query, limit, filter_json) {
-        const val5 = +(isLikeNone(limit) ? Number.MAX_SAFE_INTEGER : (limit) >>> 0);
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
-        try {
-            ptr0 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(field_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(query, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-            ptr3 = isLikeNone(filter_json) ? 0 : passStringToWasm0(filter_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len3 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.wasmengine_searchFullText(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, val5, ptr3, len3);
-        if (ret[3]) {
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        var v6 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-        return v6;
-    }
-    /**
      * Budget of the decoded-block cache in decompressed bytes (0 turns it
      * off; default `syncbase_core::DEFAULT_BLOCK_CACHE_BYTES`).
      * @param {number} bytes
@@ -1346,8 +1310,8 @@ if (Symbol.dispose) WasmFooterCache.prototype[Symbol.dispose] = WasmFooterCache.
 /**
  * A resumable index query or aggregate (RFC 0003 section 9.1). `step`
  * returns `["need", requestsJson]` or `["done", resultJson]` (a
- * `QueryResult` or `AggregateResult`, the wire shapes of the other query
- * exports).
+ * `QueryResult`, `AggregateResult` or count, the wire shapes of the other
+ * query exports).
  */
 export class WasmIndexExecution {
     __destroy_into_raw() {
@@ -1392,7 +1356,7 @@ export class WasmIndexExecution {
         }
     }
     /**
-     * `kind`: `"query"` or `"aggregate"`. `manifest_json` comes from
+     * `kind`: `"query"`, `"aggregate"` or `"count"`. `manifest_json` comes from
      * `indexExecutorManifest`; `tail_json` is `TailRow[]`
      * (`{ key, row, flushedDocId }`); `limits_json` defaults to
      * `QueryLimits::default()`.
@@ -2114,7 +2078,8 @@ export function executeDeclarativeAggregateOnSegments(schema_json, segment_blobs
 /**
  * Stateless edge query: run a declarative `QuerySpec` over immutable segment
  * blobs (merged oldest-to-newest by `min_seq`/`max_seq`) with `hot_rows`
- * layered on top, using the same planner and executor as `WasmEngine`.
+ * layered on top, through the same index executor as `WasmEngine` (every
+ * row is held in memory and queried through its postings).
  * @param {string} schema_json
  * @param {Array<any>} segment_blobs
  * @param {string} hot_rows_json

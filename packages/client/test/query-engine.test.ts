@@ -21,7 +21,7 @@ import {
   WasmLocalEngine,
   buildSchemaDescriptor,
   executeQuery,
-  explainQuery,
+  explainPlan,
   field,
   formatF64Ryu,
   fromWireQueryResult,
@@ -190,12 +190,12 @@ function parity(spec: QuerySpec): QueryResult {
   expectSameResult(mem.queryInOverlay("draft", spec), wasm.queryInOverlay("draft", spec));
   expect(mem.countQuery(spec)).toBe(wasm.countQuery(spec));
   expect(mem.countQueryInOverlay("draft", spec)).toBe(wasm.countQueryInOverlay("draft", spec));
-  // Every plan (OrderFirst / TopK / FullSort / KeyOrder) gets the same explain plan text.
-  const ma = mem.explain(spec);
-  const wa = wasm.explain(spec);
-  expect(ma.selectedPlan).toBe(wa.selectedPlan);
-  expect(ma.normalizedPlan).toBe(wa.normalizedPlan);
-  expect(ma.text).toBe(wa.text!);
+  // Plans differ (the TypeScript planner, the Rust index executor); the
+  // analyzed reports return the same rows.
+  const ma = mem.explain(spec, { analyze: true });
+  const wa = wasm.explain(spec, { analyze: true });
+  expect(ma.model).toBe(wa.model);
+  expect(ma.counts.rowsReturned).toBe(wa.counts.rowsReturned);
   return a;
 }
 
@@ -432,22 +432,25 @@ describe("MemoryLocalEngine === WasmLocalEngine parity", () => {
     });
   }
 
-  test("text: BM25 _score ordering on fullText and substring fields", () => {
-    for (const filter of [
-      { type: "text", field: "title", query: "rust segment" },
-      { type: "text", query: "rust" },
-      { type: "or", clauses: [{ type: "text", field: "title", query: "rust" }, { type: "text", field: "body", query: "notes" }] },
-    ] satisfies FilterExpr[]) {
+  test("text: BM25 _score ordering on fullText fields; substring text scores 0", () => {
+    // Only `text` on a fullText field scores (index BM25); substring text
+    // filters with score 0.
+    for (const [filter, scored] of [
+      [{ type: "text", field: "title", query: "rust segment" }, true],
+      [{ type: "text", query: "rust" }, false],
+      [{ type: "or", clauses: [{ type: "text", field: "title", query: "rust" }, { type: "text", field: "body", query: "notes" }] }, true],
+    ] satisfies Array<[FilterExpr, boolean]>) {
       const res = parity({ model: "Issue", filter, sort: [{ field: "_score", direction: "desc" }], limit: 6 });
       expect(res.hits.length).toBeGreaterThan(0);
-      for (const h of res.hits) expect(h.score).toBeGreaterThan(0);
+      if (scored) expect(res.hits[0]!.score).toBeGreaterThan(0);
+      else for (const h of res.hits) expect(h.score).toBe(0);
       const scores = res.hits.map((h) => h.score!);
       expect([...scores].sort((a, b) => b - a)).toEqual(scores);
     }
   });
 
   test("selection strategies: OrderFirst, CandidateFirstTopK, FullSort, KeyOrder and nulls", () => {
-    const plans = (spec: QuerySpec) => wasm.explain(spec).selectedPlan;
+    const plans = (spec: QuerySpec) => mem.explainPlan(spec).selectedPlan;
     const orderFirst: QuerySpec = { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 4 };
     expect(plans(orderFirst)).toContain("OrderFirst(priority Desc)");
     parity(orderFirst);
@@ -600,9 +603,8 @@ describe("MemoryLocalEngine === WasmLocalEngine parity", () => {
         expect(a).toEqual(wasm.aggregate(spec));
         expect(mem.aggregateInOverlay("draft", spec)).toEqual(wasm.aggregateInOverlay("draft", spec));
         expect(a.totalGroups).toBeGreaterThanOrEqual(a.groups.length);
-        const ex = mem.explain(spec);
-        expect(ex.text).toBe(wasm.explain(spec).text!);
-        expect(ex.selectedPlan).toContain("HashAggregate");
+        expect(mem.explainPlan(spec).selectedPlan).toContain("HashAggregate");
+        expect(wasm.explain(spec, { analyze: true }).counts.rowsReturned).toBe(a.groups.length);
       }
     }
     const byTag = mem.aggregate({ model: "Issue", aggregate: specs[3]! });
@@ -638,8 +640,7 @@ describe("MemoryLocalEngine === WasmLocalEngine parity", () => {
     expect(mem.countQueryInOverlay("draft", { model: "Issue" })).toBe(wasm.countQueryInOverlay("draft", { model: "Issue" }));
     const ex = mem.explainInOverlay("draft", sortedDraft, { analyze: true });
     const wx = wasm.explainInOverlay("draft", sortedDraft, { analyze: true });
-    expect(ex.selectedPlan).toBe(wx.selectedPlan);
-    expect(ex.actual!.rowsReturned).toBe(wx.actual!.rowsReturned);
+    expect(ex.counts.rowsReturned).toBe(wx.counts.rowsReturned);
     expect(() => mem.queryInOverlay("missing", { model: "Issue" })).toThrow();
     expect(() => wasm.queryInOverlay("missing", { model: "Issue" })).toThrow("overlay not found: missing");
   });
@@ -680,29 +681,27 @@ describe("MemoryLocalEngine === WasmLocalEngine parity", () => {
       [{ model: "Issue", filter: { type: "eq", field: "_id", value: id(1) } }, ["PrimaryKeyLookup"]],
     ];
     for (const [spec, needles] of cases) {
+      // The TypeScript planner's operators.
+      const plan = mem.explainPlan(spec);
+      for (const needle of needles) expect(plan.text).toContain(needle);
+      if (needles[0]!.startsWith("IndexEq(by_team_status")) {
+        expect(plan.planner.rewrites.map((r) => r.rule)).toContain("compound-index-fusion(by_team_status)");
+      }
+      // Both engines' shared report: dry, then analyzed with the same rows.
       const dryMem = mem.explain(spec);
       const dryWasm = wasm.explain(spec);
-      expect(dryMem).toEqual(dryWasm);
-      expect(dryWasm.analyzed).toBe(false);
-      expect(dryWasm.actual).toBeUndefined();
-      for (const needle of needles) expect(dryWasm.text).toContain(needle);
-      if (needles[0]!.startsWith("IndexEq(by_team_status")) {
-        expect(dryWasm.planner.rewrites.map((r) => r.rule)).toContain("compound-index-fusion(by_team_status)");
-      }
-
+      expect(dryMem.done).toBe(false);
+      expect(dryWasm.done).toBe(false);
+      expect(dryWasm.text).toStartWith("explain Issue (dry)");
+      expect(dryMem.text).toStartWith("explain Issue (dry)");
       const am = mem.explain(spec, { analyze: true });
       const aw = wasm.explain(spec, { analyze: true });
-      expect(aw.analyzed).toBe(true);
-      expect(aw.text).toContain("  actual:     candidates=");
-      expect(am.text).toContain("  io:         bloom_skips=");
-      const { actual: actualMem, text: _tm, ...restMem } = am;
-      const { actual: actualWasm, text: _tw, ...restWasm } = aw;
-      expect(restMem).toEqual(restWasm);
-      expect(actualMem!.rowsReturned).toBe(actualWasm!.rowsReturned);
-      expect(actualWasm!.segmentsConsulted).toBe(1);
+      expect(aw.done).toBe(true);
+      expect(aw.text).toContain(`returned=${aw.counts.rowsReturned}`);
+      expect(am.counts.rowsReturned).toBe(aw.counts.rowsReturned);
     }
-    const shortCircuit = wasm.explain(cases[6]![0], { analyze: true });
-    expect(shortCircuit.actual!.shortCircuited).toBe(true);
+    // A contradiction matches nothing.
+    expect(wasm.explain(cases[6]![0], { analyze: true }).counts.rowsMatched).toBe(0);
   });
 });
 
@@ -777,13 +776,7 @@ describe("SyncbaseQuery over SyncedStore", () => {
         .whereExpr({ type: "or", clauses: [{ type: "eq", field: "status", value: "done" }, { type: "eq", field: "teamId", value: "ops" }] })
         .whereNot({ type: "eq", field: "priority", value: 0 });
       expect(orQ.all().every((i) => (i.status === "done" || i.teamId === "ops") && i.priority !== 0)).toBe(true);
-      expect(orQ.explain().selectedPlan).toContain("ModelScan(filtered)");
-      expect(
-        store
-          .query(Issue)
-          .whereExpr({ type: "or", clauses: [{ type: "eq", field: "status", value: "done" }, { type: "eq", field: "teamId", value: "ops" }] })
-          .explain().selectedPlan,
-      ).toBe("IndexUnion(branches=[status, teamId]) -> KeyOrder");
+      expect(orQ.explain({ analyze: true }).counts.rowsReturned).toBe(orQ.all().length);
 
       // Search pushes down as BM25-scored text.
       const searched = store.query(Issue).search("rust segment", ["title"]).orderBy("_score", "desc").page();
@@ -840,9 +833,9 @@ describe("SyncbaseQuery over SyncedStore", () => {
           .groups[0]!.columns.n,
       ).toBe(8);
       const ex = store.query(Issue).where("status", "todo").orderBy("priority").limit(2).explain({ analyze: true });
-      expect(ex.analyzed).toBe(true);
-      expect(ex.text).toContain("IndexAccess");
-      expect(store.explain(Issue, { filter: { type: "text", field: "title", query: "rust" } }).text).toContain("IndexFullText");
+      expect(ex.done).toBe(true);
+      expect(ex.counts.rowsReturned).toBe(2);
+      expect(store.explain(Issue, { filter: { type: "text", field: "title", query: "rust" } }).text).toStartWith("explain Issue (dry)");
     });
 
     test(`[${kind}] autorun re-runs on optimistic, server, and overlay changes`, async () => {
@@ -1029,7 +1022,7 @@ describe("worker-backed engines (OpfsWorkerClient / SharedSyncbaseClient)", () =
     for (const spec of specs) {
       expectSameResult(client.query(spec), await client.queryInWorker(spec));
       expect(client.countQuery(spec)).toBe(await client.countQueryInWorker(spec));
-      expect(client.explain(spec).text).toBe((await client.explainInWorker(spec)).text!);
+      expect(client.explain(spec).model).toBe((await client.explainInWorker(spec)).model);
     }
     const agg: QuerySpec = {
       model: "Issue",
@@ -1037,7 +1030,7 @@ describe("worker-backed engines (OpfsWorkerClient / SharedSyncbaseClient)", () =
     };
     expect(client.aggregate(agg)).toEqual(await client.aggregateInWorker(agg));
     const analyzed = await client.explainInWorker(specs[0]!, { analyze: true });
-    expect(analyzed.actual?.rowsReturned).toBe(3);
+    expect(analyzed.counts.rowsReturned).toBe(3);
 
     // Named overlays live in the tab mirror; promotion ships the edits to the worker.
     const store = new SyncedStore({ models: [Issue], localEngine: client });
@@ -1146,17 +1139,20 @@ describe("OrderFirst cost model parity", () => {
     limit,
   });
 
-  /** Selection operator of both engines (identical), with results checked equal. */
+  /**
+   * The TypeScript planner's selection (operator and costed alternatives),
+   * with results checked equal across engines. The Rust executor's ported
+   * cost rule picks the same side: an ordered walk exactly when the
+   * TypeScript planner picks OrderFirst.
+   */
   function selection(spec: QuerySpec, overlay?: string) {
-    const em = overlay ? tm.explainInOverlay(overlay, spec) : tm.explain(spec);
-    const ew = overlay ? tw.explainInOverlay(overlay, spec) : tw.explain(spec);
-    expect(em).toEqual(ew);
+    const em = tm.explainPlan(spec, overlay ? { overlay } : undefined);
     const rm = overlay ? tm.queryInOverlay(overlay, spec) : tm.query(spec);
     const rw = overlay ? tw.queryInOverlay(overlay, spec) : tw.query(spec);
     expectSameResult(rm, rw);
-    const analyzed = overlay ? tw.explainInOverlay(overlay, spec, { analyze: true }) : tw.explain(spec, { analyze: true });
-    expect(analyzed.selectedPlan).toBe(ew.selectedPlan);
-    const sel = ew.operators[2]!;
+    const ew = overlay ? tw.explainInOverlay(overlay, spec, { analyze: true }) : tw.explain(spec, { analyze: true });
+    const sel = em.operators[2]!;
+    expect(ew.selection.startsWith("OrderedWalk")).toBe(sel.operator === "OrderFirst");
     return {
       operator: sel.operator,
       alternatives: Object.fromEntries((sel.alternatives ?? []).map((a) => [a.operator, [a.eligible, a.reason]])),
@@ -1194,7 +1190,7 @@ describe("OrderFirst cost model parity", () => {
       sort: [{ field: "rank" }],
       limit: 4,
     };
-    expect(tw.explain(staged).operators[0]!.operator).toBe("StagedConjunction");
+    expect(tm.explainPlan(staged).operators[0]!.operator).toBe("StagedConjunction");
     expect(selection(staged).operator).toBe("CandidateFirstTopK");
   });
 
@@ -1235,7 +1231,7 @@ describe("OrderFirst cost model parity", () => {
       sort: [{ field: "rank" }],
       limit: 4,
     };
-    expect(tw.explain(union).operators[0]!.operator).toBe("IndexUnion");
+    expect(tm.explainPlan(union).operators[0]!.operator).toBe("IndexUnion");
     expect(selection(union)).toEqual(costedOrderFirst);
     // Raising k to 7 flips the same union (18*18 = 324 < 7*60 = 420) to CandidateFirstTopK.
     expect(selection({ ...union, limit: 6 })).toEqual(topK);
@@ -1252,7 +1248,7 @@ describe("OrderFirst cost model parity", () => {
       sort: [{ field: "rank" }],
       limit: 4,
     };
-    expect(tw.explain(mixedUnion).operators[0]!.operator).toBe("IndexUnion");
+    expect(tm.explainPlan(mixedUnion).operators[0]!.operator).toBe("IndexUnion");
     expect(selection(mixedUnion)).toEqual(topK);
     // StagedConjunction where a broad equality (common=42) meets a selective range (rank>=55, c=5).
     const stagedSelectiveRange: QuerySpec = {
@@ -1267,7 +1263,7 @@ describe("OrderFirst cost model parity", () => {
       sort: [{ field: "rank" }],
       limit: 4,
     };
-    expect(tw.explain(stagedSelectiveRange).operators[0]!.operator).toBe("StagedConjunction");
+    expect(tm.explainPlan(stagedSelectiveRange).operators[0]!.operator).toBe("StagedConjunction");
     expect(selection(stagedSelectiveRange)).toEqual(topK);
   });
 
@@ -1288,7 +1284,7 @@ describe("OrderFirst cost model parity", () => {
       schema: TASK_SCHEMA,
       scanModel: (m: string) => tm.scanModel(m),
     };
-    const sel = explainQuery(bare, byStatus("rare")).operators[2]!;
+    const sel = explainPlan(bare, byStatus("rare")).operators[2]!;
     expect(sel.operator).toBe("OrderFirst");
     expect(sel.alternatives![0]).toEqual({ operator: "CandidateFirstTopK", eligible: true, reason: "order-first-early-termination" });
     expect(executeQuery(bare, byStatus("rare")).hits.map((h) => h.id)).toEqual(tm.query(byStatus("rare")).hits.map((h) => h.id));
@@ -1307,7 +1303,7 @@ describe("OrderFirst cost model parity", () => {
         hasOrderedPostings: false,
       },
     };
-    const rangePreV5 = explainQuery(preV5, {
+    const rangePreV5 = explainPlan(preV5, {
       model: "Task",
       filter: { type: "range", field: "rank", gte: 55 },
       sort: [{ field: "rank" }],
@@ -1319,7 +1315,7 @@ describe("OrderFirst cost model parity", () => {
       eligible: true,
       reason: "order-first-early-termination",
     });
-    const unionPreV5 = explainQuery(preV5, {
+    const unionPreV5 = explainPlan(preV5, {
       model: "Task",
       filter: {
         type: "or",
@@ -1337,7 +1333,7 @@ describe("OrderFirst cost model parity", () => {
       eligible: true,
       reason: "order-first-early-termination",
     });
-    expect(explainQuery(preV5, byStatus("rare")).operators[2]!.operator).toBe("CandidateFirstTopK");
+    expect(explainPlan(preV5, byStatus("rare")).operators[2]!.operator).toBe("CandidateFirstTopK");
   });
 
   test("facts are layer-aware: optimistic and fork edits, stale postings, and tombstones", async () => {

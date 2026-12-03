@@ -33,10 +33,26 @@ use crate::query::ast::FilterExpr;
 use crate::query::canonical::{
     encode_ordered_index_key, ordered_prefix_range, ORDERED_KEY_MAX_CHARS,
 };
-use crate::query::planner::exact_equality_key;
 use crate::schema::{full_text_index_name, ordered_index_name, tokenize_full_text, ModelSchema};
 use crate::segment::PostingKey;
 use crate::value::Value;
+
+/// Largest magnitude below which every integral `f64` prints (`Display`) as
+/// its exact integer, so `I64` and `F64` equality keys agree.
+const EXACT_FLOAT_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+
+/// Equality-index key for `value` when the `Value::to_index_key` posting is
+/// guaranteed to list every row whose value `values_equal`s it. Numbers are
+/// only exact away from zero (`-0` vs `0`) and below 2^53 (where `f64`
+/// `Display` stops printing exact integers); other numbers need `__ord:`.
+pub(crate) fn exact_equality_key(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::I64(i) => (*i != 0 && i.unsigned_abs() < 1 << 53).then(|| i.to_string()),
+        Value::F64(f) => (*f != 0.0 && f.abs() < EXACT_FLOAT_INT).then(|| value.to_index_key())?,
+        other => other.to_index_key(),
+    }
+}
 
 /// One `__ord:` bound: the encoded key, whether it is inclusive, and whether
 /// a row whose key equals it must be checked (lossy keys).
@@ -432,6 +448,36 @@ impl Lowerer<'_> {
             }
         }
         out
+    }
+}
+
+/// Lower a raw list scan: one exact list or key range of `scan.index`.
+pub fn lower_scan(model_name: &str, scan: &super::ScanSpec) -> Lowered {
+    let leaf = if scan.is_point() {
+        Leaf::Key {
+            key: PostingKey::index(model_name, scan.index.as_str(), scan.lo.as_ref().expect("point").0.as_str()),
+            exact: true,
+        }
+    } else {
+        let bound = |b: &Option<(String, bool)>| {
+            b.as_ref().map(|(key, inclusive)| OrdBound {
+                key: key.clone(),
+                inclusive: *inclusive,
+                check_lossy: false,
+            })
+        };
+        Leaf::OrdRange {
+            index: scan.index.clone(),
+            lo: bound(&scan.lo),
+            hi: bound(&scan.hi),
+            all_maybe: false,
+        }
+    };
+    Lowered {
+        root: Node::Leaf(0),
+        leaves: vec![leaf],
+        score_terms: BTreeSet::new(),
+        has_text: false,
     }
 }
 

@@ -17,6 +17,8 @@ import {
   type ExplainAlternative,
   type ExplainOperator,
   type ExplainReport,
+  type PlannerExplainReport,
+  type ScoreStats,
   type PlannerOutcome,
   type PlannerStats,
   type QueryLimits,
@@ -30,7 +32,9 @@ import {
   type WireQuerySpec,
   type WireSortField,
   type WireValue,
+  emptyExplainIo,
   formatExplainText,
+  formatPlannerExplainText,
   formatF64Debug,
   formatF64Display,
   fromWireCursor,
@@ -2095,67 +2099,102 @@ function collectMatchingRows(
   return out;
 }
 
-function collectTextTerms(filter: WireFilterExpr | null): Array<[string | null, string[]]> {
-  const out: Array<[string | null, string[]]> = [];
+/**
+ * `(field, token)` pairs the Rust index executor scores: tokens of `text`
+ * clauses on full-text fields outside a `not`, ascending and deduplicated.
+ * Other `text` clauses filter without scoring (score 0).
+ */
+function collectScoreTerms(filter: WireFilterExpr | null, model: ModelSchema): Array<[string, string]> {
+  const seen = new Set<string>();
+  const out: Array<[string, string]> = [];
   const walk = (f: WireFilterExpr) => {
     switch (f.type) {
-      case "text": {
-        const toks = tokenizeText(f.query);
-        if (toks.length > 0) out.push([f.field, toks]);
+      case "text":
+        if (f.field !== null && isFullTextField(model, f.field)) {
+          for (const t of tokenizeFullTextExact(f.query)) {
+            const k = `${f.field}\u0000${t}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              out.push([f.field, t]);
+            }
+          }
+        }
         return;
-      }
       case "and":
       case "or":
         for (const c of f.clauses) walk(c);
-        return;
-      case "not":
-        walk(f.clause);
         return;
       default:
         return;
     }
   };
   if (filter) walk(filter);
-  return out;
+  return out.sort((a, b) => compareStrings(a[0], b[0]) || compareStrings(a[1], b[1]));
 }
 
-/** Okapi BM25 (`k1 = 1.2`, `b = 0.75`) with the exact float evaluation order of `exec.rs`. */
-function computeBm25Scores(docs: Doc[], clauses: Array<[string | null, string[]]>): number[] {
-  const K1 = 1.2;
-  const B = 0.75;
-  const n = docs.length;
-  const scores = new Array<number>(n).fill(0);
-  if (n === 0 || clauses.length === 0) return scores;
-  for (const [field, queryTerms] of clauses) {
-    const docTokens = docs.map((d) => tokenizeText(rowTextHaystack(d, field)));
-    const avgDl = Math.max(docTokens.reduce((s, t) => s + t.length, 0) / n, 1.0);
-    const sorted = [...queryTerms].sort(compareStrings);
-    const unique = sorted.filter((t, i) => i === 0 || t !== sorted[i - 1]);
-    for (const term of unique) {
-      let df = 0;
-      const tfs: number[] = [];
-      for (const toks of docTokens) {
-        let tf = 0;
-        for (const t of toks) if (t === term) tf++;
-        if (tf > 0) df++;
-        tfs.push(tf);
-      }
-      const idf = Math.log((n - df + 0.5) / (df + 0.5) + 1.0);
-      for (let i = 0; i < n; i++) {
-        const tf = tfs[i]!;
-        if (tf === 0) continue;
-        const dl = docTokens[i]!.length;
-        const denom = tf + K1 * (1.0 - B + B * (dl / avgDl));
-        scores[i] = scores[i]! + idf * ((tf * (K1 + 1.0)) / denom);
-      }
+/** Token counts and length of a full-text field value (Rust `tokenize_full_text_counts`). */
+function fieldTokenCounts(doc: Doc, field: string): { counts: Map<string, number>; len: number } | null {
+  const v = doc.scalar(field);
+  if (v?.t !== "String") return null;
+  const tokens = tokenizeText(v.v);
+  if (tokens.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const t of tokens) counts.set(t, (counts.get(t) ?? 0) + 1);
+  return { counts, len: tokens.length };
+}
+
+/**
+ * Statistics of the query's score terms: the cursor's for a later `_score`
+ * page, else exact over every live row of the model in the view (Rust adds
+ * the index files' list counts, which also hold superseded documents until
+ * a merge drops them, so its document frequencies can be slightly higher).
+ */
+function queryScoreStats(view: QueryReadView, spec: WireQuerySpec, model: ModelSchema): ScoreStats {
+  const sortsByScore = spec.sort.some((s) => s.field === "_score");
+  if (sortsByScore && spec.after?.scoreStats) return spec.after.scoreStats;
+  const terms = collectScoreTerms(spec.filter, model);
+  const stats: ScoreStats = { fields: {}, df: {} };
+  if (terms.length === 0) return stats;
+  const fields = [...new Set(terms.map(([f]) => f))];
+  for (const f of fields) {
+    stats.fields[f] = { docs: 0, tokens: 0 };
+    stats.df[f] = {};
+  }
+  for (const [f, t] of terms) stats.df[f]![t] = 0;
+  for (const { key, row } of view.scanModel(spec.model)) {
+    const doc = new Doc(key.id, row);
+    for (const f of fields) {
+      const tc = fieldTokenCounts(doc, f);
+      if (!tc) continue;
+      const fs = stats.fields[f]!;
+      fs.docs += 1;
+      fs.tokens += tc.len;
+      const df = stats.df[f]!;
+      for (const t of Object.keys(df)) if (tc.counts.has(t)) df[t] = df[t]! + 1;
     }
   }
-  return scores;
+  return stats;
+}
+
+/** Index BM25 of each document over `terms` (ascending `(field, token)`). */
+function indexScores(docs: Doc[], terms: Array<[string, string]>, stats: ScoreStats): number[] {
+  return docs.map((doc) => {
+    const parts: IndexBm25Term[] = [];
+    const byField = new Map<string, ReturnType<typeof fieldTokenCounts>>();
+    for (const [f, t] of terms) {
+      if (!byField.has(f)) byField.set(f, fieldTokenCounts(doc, f));
+      const tc = byField.get(f);
+      const tf = tc?.counts.get(t) ?? 0;
+      if (!tc || tf === 0) continue;
+      const fs = stats.fields[f] ?? { docs: 0, tokens: 0 };
+      parts.push({ tf, len: tc.len, df: stats.df[f]?.[t] ?? 0, docs: fs.docs, tokens: fs.tokens });
+    }
+    return indexBm25Score(parts);
+  });
 }
 
 // -----------------------------------------------------------------------------
-// Index BM25 (RFC 0003 section 9.5). Not used yet: `MemoryLocalEngine` switches
-// from `computeBm25Scores` to these in Phase 4, together with the Rust engines.
+// Index BM25 (RFC 0003 section 9.5), the scoring of every engine.
 // Twin of `crates/syncbase-core/src/query/index_exec/score.rs`, checked bit for
 // bit against `test/fixtures/bm25-vectors.json`, which Rust generates.
 //
@@ -2364,8 +2403,8 @@ function executeQueryInternal(
   const matched = collectMatchingRows(view, plan, spec, model, stats);
   stats.rowsMatched = matched.length;
 
-  const scores =
-    plan.scoring.k === "bm25" ? computeBm25Scores(matched, collectTextTerms(spec.filter)) : null;
+  const scoreStats = plan.scoring.k === "bm25" ? queryScoreStats(view, spec, model) : null;
+  const scores = scoreStats ? indexScores(matched, collectScoreTerms(spec.filter, model), scoreStats) : null;
   let rows: ScoredRow[] = matched.map((doc, i) => {
     const score = scores ? scores[i]! : null;
     return { doc, score, sortValues: extractSortValues(spec.sort, doc, score) };
@@ -2396,6 +2435,7 @@ function executeQueryInternal(
           bindingHash: binding,
           sortValues: last.sortValues,
           lastId: last.doc.id,
+          ...(scoreStats && spec.sort.some((s) => s.field === "_score") ? { scoreStats } : {}),
         }
       : null;
   stats.rowsReturned = page.length;
@@ -2723,12 +2763,14 @@ export function executeAggregate(
   return executeAggregateInternal(view, asWire(spec), limits)[0];
 }
 
-export function explainQuery(
+/** The TypeScript planner's plan of `spec` (with execution stats when
+ * `analyze`). */
+export function explainPlan(
   view: QueryReadView,
   spec: QuerySpec,
   opts: { analyze?: boolean; countOnly?: boolean } = {},
   limits: QueryLimits = DEFAULT_QUERY_LIMITS,
-): ExplainReport {
+): PlannerExplainReport {
   const wire = asWire(spec);
   const analyze = opts.analyze ?? false;
   const countOnly = opts.countOnly ?? false;
@@ -2748,7 +2790,7 @@ export function explainQuery(
       actual = executeQueryInternal(view, wire, limits)[1];
     }
   }
-  const report: ExplainReport = {
+  const report: PlannerExplainReport = {
     analyzed: analyze,
     model: plan.model,
     logicalPlan: plan.logicalDescription,
@@ -2758,6 +2800,40 @@ export function explainQuery(
     operators: plan.operators,
   };
   if (actual) report.actual = actual;
+  report.text = formatPlannerExplainText(report);
+  return report;
+}
+
+/** `spec`'s plan in the shared {@link ExplainReport} shape (the Rust
+ * `IndexExplain`), filled from the TypeScript planner: no I/O (rows are in
+ * memory), every candidate examined counts as a fetched row. */
+export function explainQuery(
+  view: QueryReadView,
+  spec: QuerySpec,
+  opts: { analyze?: boolean; countOnly?: boolean } = {},
+  limits: QueryLimits = DEFAULT_QUERY_LIMITS,
+): ExplainReport {
+  const plan = explainPlan(view, spec, opts, limits);
+  const actual = plan.actual;
+  const report: ExplainReport = {
+    model: plan.model,
+    filter: plan.normalizedPlan,
+    residuals: [],
+    needsUniverse: false,
+    scoreTerms: [],
+    selection: plan.selectedPlan,
+    done: plan.analyzed,
+    io: emptyExplainIo(),
+    counts: {
+      sureDocs: 0,
+      maybeDocs: 0,
+      docsResolved: 0,
+      rowsFetched: actual?.candidatesExamined ?? 0,
+      tailRows: 0,
+      rowsMatched: actual?.rowsMatched ?? 0,
+      rowsReturned: actual?.rowsReturned ?? 0,
+    },
+  };
   report.text = formatExplainText(report);
   return report;
 }

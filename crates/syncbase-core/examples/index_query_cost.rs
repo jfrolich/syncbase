@@ -130,7 +130,8 @@ fn run(
     cache: &FooterCache,
     blocks: &mut BTreeMap<BlockRequest, Vec<u8>>,
 ) -> (Run, FooterCache) {
-    let tail = e.index_tail(TailView::Confirmed).unwrap();
+    let view = e.tail_view(TailView::Confirmed).unwrap();
+    let tail = syncbase_core::query::index_exec::view_exec::tail(&view, &spec.model).unwrap();
     let mut cpu = Duration::ZERO;
     let t = Instant::now();
     let mut exec = IndexExecution::query(

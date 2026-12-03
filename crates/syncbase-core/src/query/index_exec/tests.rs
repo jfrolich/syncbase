@@ -1,6 +1,7 @@
-//! Tests of the index executor: a differential suite against today's
-//! executor and a brute-force oracle over random engine workloads, I/O
-//! properties, fuzzing of supplied bytes, and the shared scoring vectors.
+//! Tests of the executor: a differential suite against a brute-force oracle
+//! over random engine workloads (flushed rows through index files, in-memory
+//! rows through their layer postings), I/O properties, fuzzing of supplied
+//! bytes, and the shared scoring vectors.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +20,8 @@ use crate::query::ast::{
     QueryLimits, QuerySpec, SortDirection, SortField,
 };
 use crate::query::canonical::{compare_values, ORDERED_KEY_MAX_CHARS};
-use crate::query::exec::{eval_filter_in, execute_aggregate, execute_query};
+use crate::query::exec::eval_filter_in;
+use super::view_exec::{self, ViewJob};
 use crate::schema::{
     tokenize_full_text, tokenize_full_text_counts, FieldSchema, FieldType, IndexSchema,
     ModelSchema, SchemaDescriptor,
@@ -247,6 +249,8 @@ enum WStep {
     Purge(Vec<String>),
     Reopen,
     Checkpoint,
+    /// Many rows at once, never flushed here: a large in-memory tail.
+    Bulk(Vec<(String, Fields, Vec<String>)>),
 }
 
 fn arb_seed() -> impl Strategy<Value = Vec<(String, Fields, Vec<String>)>> {
@@ -267,6 +271,11 @@ fn arb_wstep() -> impl Strategy<Value = WStep> {
         1 => arb_groups().prop_map(WStep::Purge),
         1 => Just(WStep::Reopen),
         1 => Just(WStep::Checkpoint),
+        1 => prop::collection::vec(
+            ((0..200u16).prop_map(|i| format!("b{i:03}")), arb_fields(), arb_groups()),
+            20..80,
+        )
+        .prop_map(WStep::Bulk),
     ]
 }
 
@@ -319,6 +328,13 @@ impl World {
     }
 
     fn apply(&mut self, n: usize, step: &WStep) {
+        self.apply_inner(n, step);
+        // Superseded flushed versions stay masked (a migration once lost
+        // masks when renumbered ids collided).
+        self.engine().assert_tail_masks();
+    }
+
+    fn apply_inner(&mut self, n: usize, step: &WStep) {
         match step {
             WStep::Commit(ops) => {
                 self.seq = self.seq.max(self.engine().head_seq());
@@ -403,6 +419,31 @@ impl World {
                 self.e().purge_unauthorized_rows(&allowed).unwrap();
             }
             WStep::Checkpoint => self.e().checkpoint_memtable().unwrap(),
+            WStep::Bulk(rows) => {
+                self.seq = self.seq.max(self.engine().head_seq());
+                let mut events = Vec::new();
+                for (id, f, g) in rows {
+                    self.seq += 1;
+                    events.push(CommittedEvent::new(
+                        self.seq,
+                        None,
+                        MutationOp::Put {
+                            model: MODEL.into(),
+                            id: id.clone(),
+                            fields: f.clone(),
+                            sync_groups: g.clone(),
+                        },
+                    ));
+                }
+                let head = self.seq;
+                self.e()
+                    .apply_server_batch(&ServerBatch {
+                        events,
+                        rejected: vec![],
+                        head_seq: head,
+                    })
+                    .unwrap();
+            }
             WStep::Reopen => {
                 let (objects, wal) = self.engine.take().unwrap().into_stores();
                 let mut engine =
@@ -667,10 +708,10 @@ struct Trace {
     rounds: Vec<Vec<BlockRequest>>,
 }
 
-fn drive(
-    mut exec: IndexExecution,
+fn drive<'t>(
+    mut exec: IndexExecution<'t>,
     store: &MemoryObjectStore,
-) -> (IndexOutput, Trace, IndexExecution) {
+) -> (IndexOutput, Trace, IndexExecution<'t>) {
     let mut trace = Trace::default();
     let mut supplied = Vec::new();
     loop {
@@ -719,37 +760,65 @@ fn sync_filters() -> Vec<Option<SyncFilter>> {
     ]
 }
 
-fn run_new(
-    engine: &Engine,
+fn run_new<'e>(
+    engine: &'e Engine,
     view: TailView<'_>,
     spec: &QuerySpec,
     sf: Option<&SyncFilter>,
-) -> (IndexOutput, Trace, IndexExecution) {
-    let tail = engine.index_tail(view).unwrap();
-    let exec = if spec.aggregate.is_some() {
-        IndexExecution::aggregate(
-            engine.schema(),
-            engine.manifest(),
-            spec.clone(),
-            sf.cloned(),
-            tail,
-            &QueryLimits::default(),
-            &FooterCache::default(),
-        )
+) -> (IndexOutput, Trace, IndexExecution<'e>) {
+    let job = if spec.aggregate.is_some() {
+        ViewJob::Aggregate(spec)
     } else {
-        IndexExecution::query(
-            engine.schema(),
-            engine.manifest(),
-            spec.clone(),
-            sf.cloned(),
-            tail,
-            &QueryLimits::default(),
-            &FooterCache::default(),
-        )
-    }
-    .unwrap();
-    drive(exec, engine.objects())
+        ViewJob::Query(spec)
+    };
+    run_job(engine, view, job, sf)
 }
+
+fn run_job<'e>(
+    engine: &'e Engine,
+    view: TailView<'_>,
+    job: ViewJob<'_>,
+    sf: Option<&SyncFilter>,
+) -> (IndexOutput, Trace, IndexExecution<'e>) {
+    drive(cold_exec(engine, view, job, sf).unwrap(), engine.objects())
+}
+
+/// An execution of `job` over `view` with nothing cached (every range is
+/// requested through `step`).
+fn cold_exec<'e>(
+    engine: &'e Engine,
+    view: TailView<'_>,
+    job: ViewJob<'_>,
+    sf: Option<&SyncFilter>,
+) -> crate::error::Result<IndexExecution<'e>> {
+    let v = engine.tail_view(view)?;
+    let limits = QueryLimits::default();
+    let empty = FooterCache::default();
+    let (schema, manifest) = (engine.schema(), engine.manifest());
+    let sf = sf.cloned();
+    match job {
+        ViewJob::Query(s) => {
+            let tail = view_exec::tail(&v, &s.model)?;
+            IndexExecution::query(schema, manifest, s.clone(), sf, tail, &limits, &empty)
+        }
+        ViewJob::Count(s) => {
+            let tail = view_exec::tail(&v, &s.model)?;
+            IndexExecution::count(schema, manifest, s.clone(), sf, tail, &limits, &empty)
+        }
+        ViewJob::Aggregate(s) => {
+            let tail = view_exec::tail(&v, &s.model)?;
+            IndexExecution::aggregate(schema, manifest, s.clone(), sf, tail, &limits, &empty)
+        }
+        ViewJob::Scan(s, c) => {
+            let tail = view_exec::tail(&v, &s.model)?;
+            IndexExecution::scan(schema, manifest, s.clone(), c, sf, tail, &empty)
+        }
+    }
+}
+
+/// Most rounds a query may take: 7 (section 9.2 plus the ordered walk's
+/// `__ord:` list).
+const MAX_ROUNDS: usize = 7;
 
 // ---------------------------------------------------------------------------
 // Brute-force scoring oracle (independent of the executor)
@@ -918,6 +987,34 @@ fn index_stats(engine: &Engine) -> OracleStats {
     }
 }
 
+/// Statistics a query of `tv` scores with, recounted over every live row of
+/// the view: per full-text field the documents with a token and their summed
+/// length, per token the documents holding it.
+fn view_stats(engine: &Engine, tv: TailView<'_>) -> OracleStats {
+    let view = engine.tail_view(tv).unwrap();
+    let model = engine.schema().get_model(MODEL).unwrap();
+    let mut fields: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut df: BTreeMap<(String, String), u64> = BTreeMap::new();
+    for (_, r) in view.scan_model(MODEL, None).unwrap() {
+        for f in model.fields.iter().filter(|f| f.full_text) {
+            let Some(Value::String(s)) = r.scalar_field(&f.name) else {
+                continue;
+            };
+            let (tokens, len) = tokenize_full_text_counts(s);
+            if tokens.is_empty() {
+                continue;
+            }
+            let e = fields.entry(f.name.clone()).or_default();
+            e.0 += 1;
+            e.1 += u64::from(len);
+            for (t, _) in tokens {
+                *df.entry((f.name.clone(), t)).or_default() += 1;
+            }
+        }
+    }
+    OracleStats { fields, df }
+}
+
 /// Exact statistics recounted over the live flushed rows.
 fn exact_stats(engine: &Engine) -> OracleStats {
     let schema = engine.schema();
@@ -976,9 +1073,8 @@ struct Tally {
     with_tail: usize,
     pages: usize,
     deleted_docs: u64,
-    /// Queries where today's executor disagrees with the brute-force oracle
-    /// (the index executor must then match the oracle).
-    old_wrong: usize,
+    /// Pages served by an ordered walk.
+    ordered: usize,
 }
 
 fn check_query(
@@ -995,39 +1091,16 @@ fn check_query(
         "view={tv:?} sf={sf:?} spec={}",
         serde_json::to_string(spec).unwrap()
     );
-    // (a) every match against today's executor.
+    // (a) every match.
     let all = all_rows(spec);
-    let old = execute_query(view, &all, sf, &limits);
-    let (new, trace, exec) = match &old {
-        Ok(_) => run_new(engine, tv, &all, sf),
-        Err(_) => {
-            let new = IndexExecution::query(
-                engine.schema(),
-                engine.manifest(),
-                all.clone(),
-                sf.cloned(),
-                vec![],
-                &limits,
-                &FooterCache::default(),
-            );
-            prop_assert!(
-                new.is_err(),
-                "{ctx}: today's executor rejects the query, the index executor does not"
-            );
-            return Ok(());
-        }
-    };
-    let old = old.unwrap();
+    if all.validate(&limits).is_err() {
+        prop_assert!(cold_exec(engine, tv, ViewJob::Query(&all), sf).is_err());
+        return Ok(());
+    }
+    let (new, trace, exec) = run_new(engine, tv, &all, sf);
     let new = new.into_query().unwrap();
     let expect = oracle(view, &all, sf, stats);
     let oracle_set: BTreeSet<String> = expect.iter().map(|e| e.0.clone()).collect();
-    let old_right = ids_of(&old).into_iter().collect::<BTreeSet<_>>() == oracle_set;
-    if !old_right {
-        tally.old_wrong += 1;
-        if std::env::var_os("SB_TALLY").is_some() {
-            eprintln!("today's executor disagrees with the oracle: {ctx}");
-        }
-    }
     tally.queries += 1;
     tally.max_rounds = tally.max_rounds.max(trace.rounds.len());
     tally.nonempty += usize::from(!new.hits.is_empty());
@@ -1035,22 +1108,13 @@ fn check_query(
     tally.with_maybe += usize::from(exec.counts().maybe_docs > 0);
     tally.with_tail += usize::from(exec.counts().tail_rows > 0);
     prop_assert!(
-        trace.rounds.len() <= 6,
+        trace.rounds.len() <= MAX_ROUNDS,
         "{ctx}: {} rounds",
         trace.rounds.len()
     );
     let new_set: BTreeSet<String> = ids_of(&new).into_iter().collect();
     prop_assert_eq!(&new_set, &oracle_set, "{} match set (oracle)", ctx);
     prop_assert_eq!(new.total, Some(expect.len()), "{} total", ctx);
-    let by_score = sorts_by_score(spec);
-    if old_right {
-        let old_set: BTreeSet<String> = ids_of(&old).into_iter().collect();
-        prop_assert_eq!(&new_set, &old_set, "{} match set", ctx);
-        prop_assert_eq!(new.total, old.total, "{} total", ctx);
-        if !by_score {
-            prop_assert_eq!(ids_of(&new), ids_of(&old), "{} order", ctx);
-        }
-    }
     for h in &new.hits {
         prop_assert_eq!(
             h.score.is_some(),
@@ -1059,7 +1123,7 @@ fn check_query(
             ctx
         );
     }
-    // (b) ordered ids and scores against the brute-force oracle.
+    // (b) ordered ids, scores and rows against the oracle.
     prop_assert_eq!(
         ids_of(&new),
         expect.iter().map(|e| e.0.clone()).collect::<Vec<_>>(),
@@ -1092,6 +1156,21 @@ fn check_query(
             new.hits.len()
         );
     }
+    // The engine's own path (shared caches) answers the same.
+    let mut first = spec.clone();
+    first.include_total = true;
+    if first.validate(&limits).is_ok() {
+        let (cold, _, _) = run_new(engine, tv, &first, sf);
+        prop_assert_eq!(
+            format!("{:?}", view.query(&first, sf).unwrap()),
+            format!("{:?}", cold.into_query().unwrap()),
+            "{} cached",
+            ctx
+        );
+    }
+    // (c) the count.
+    let (count, _, _) = run_job(engine, tv, ViewJob::Count(spec), sf);
+    prop_assert_eq!(count.into_count().unwrap(), expect.len() as u64, "{} count", ctx);
 
     // Pages: walk the cursor to the end.
     let Some(limit) = spec.limit else {
@@ -1102,8 +1181,6 @@ fn check_query(
         ..spec.clone()
     };
     let mut seen_new: Vec<String> = Vec::new();
-    let mut old_page_spec = page_spec.clone();
-    let mut old_pages_right = old_right;
     let mut pages = 0;
     loop {
         pages += 1;
@@ -1114,9 +1191,27 @@ fn check_query(
         }
         let (out, trace, exec) = run_new(engine, tv, &page_spec, sf);
         let page = out.into_query().unwrap();
+        // Both selections give the same page.
+        for ordered in [true, false] {
+            let forced = cold_exec(engine, tv, ViewJob::Query(&page_spec), sf)
+                .unwrap()
+                .force_ordered(ordered);
+            let (o, t, e) = drive(forced, engine.objects());
+            prop_assert!(t.rounds.len() <= MAX_ROUNDS);
+            tally.ordered += usize::from(e.strategy == Some(Selector::Ordered));
+            // Debug text: rows may hold NaN.
+            prop_assert_eq!(
+                format!("{:?}", o.into_query().unwrap()),
+                format!("{:?}", page),
+                "{} page {} forced ordered={}",
+                ctx,
+                pages,
+                ordered
+            );
+        }
         tally.max_rounds = tally.max_rounds.max(trace.rounds.len());
         prop_assert!(
-            trace.rounds.len() <= 6,
+            trace.rounds.len() <= MAX_ROUNDS,
             "{ctx}: {} rounds on a page",
             trace.rounds.len()
         );
@@ -1128,7 +1223,11 @@ fn check_query(
             ctx
         );
         let c = exec.counts();
-        if c.maybe_docs == 0 && !exec.rest_needs_rows() && exec.id_lookup_keys().is_empty() {
+        if c.maybe_docs == 0
+            && !exec.rest_needs_rows()
+            && exec.strategy != Some(Selector::Ordered)
+            && exec.id_lookup_keys().is_empty()
+        {
             prop_assert!(
                 c.rows_fetched as usize <= page.hits.len(),
                 "{ctx}: page fetched {} rows for {} hits",
@@ -1137,39 +1236,10 @@ fn check_query(
             );
             check_data_blocks_hold_page(engine, &trace, &page)?;
         }
-        if !by_score && old_pages_right {
-            let old_page = execute_query(view, &old_page_spec, sf, &limits).unwrap();
-            // Today's limited plans can miss a row whose sort value comes
-            // from an older segment version; compare only while it agrees
-            // with the oracle's order.
-            let want: Vec<String> = expect
-                .iter()
-                .skip(spec.offset.unwrap_or(0) + seen_new.len())
-                .take(limit)
-                .map(|e| e.0.clone())
-                .collect();
-            if ids_of(&old_page) != want {
-                tally.old_wrong += 1;
-                old_pages_right = false;
-            }
-        }
-        if !by_score && old_pages_right {
-            let old_page = execute_query(view, &old_page_spec, sf, &limits).unwrap();
-            prop_assert_eq!(ids_of(&page), ids_of(&old_page), "{} page {}", ctx, pages);
-            prop_assert_eq!(
-                page.has_next,
-                old_page.has_next,
-                "{} page {} has_next",
-                ctx,
-                pages
-            );
-            old_page_spec.after = old_page.next_cursor.clone();
-            old_page_spec.offset = None;
-        }
         seen_new.extend(ids_of(&page));
         match page.next_cursor {
             Some(c) => {
-                prop_assert_eq!(c.score_stats.is_some(), by_score, "{} cursor stats", ctx);
+                prop_assert_eq!(c.score_stats.is_some(), sorts_by_score(spec), "{} cursor stats", ctx);
                 page_spec.after = Some(c);
                 page_spec.offset = None;
             }
@@ -1182,6 +1252,115 @@ fn check_query(
         expect_ids.truncate(seen_new.len());
     }
     prop_assert_eq!(seen_new, expect_ids, "{} paged to the end", ctx);
+    Ok(())
+}
+
+/// Index scans, counts and sync-group scans of `tv` against brute force.
+fn check_scans(
+    engine: &Engine,
+    tv: TailView<'_>,
+    view: &ReadView<'_, MemoryObjectStore>,
+    sf: Option<&SyncFilter>,
+) -> std::result::Result<(), TestCaseError> {
+    let schema = engine.schema();
+    let rows = view.scan_model(MODEL, sf).unwrap();
+    let keys_of = |r: &RowState, index: &str| -> Vec<String> {
+        crate::index::maintain::DocEntries::of(schema, MODEL, r)
+            .map(|e| {
+                e.plain
+                    .iter()
+                    .filter(|(i, _)| i == index)
+                    .map(|(_, k)| k.clone())
+                    .chain(e.full_text.keys().filter(|(i, _)| i == index).map(|(_, k)| k.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (index, key) in [
+        ("team", "eng"),
+        ("__ord:status", "s:todo"),
+        ("by_team_kind", "eng\x1fbug"),
+        ("__ft:title", "beta"),
+        ("__sg", "g:a"),
+        ("__sg", ""),
+    ] {
+        let want: Vec<String> = rows
+            .iter()
+            .filter(|(_, r)| keys_of(r, index).iter().any(|k| k == key))
+            .map(|(k, _)| k.id.clone())
+            .collect();
+        let got = view.scan_index(MODEL, index, key, sf).unwrap();
+        let ids: Vec<String> = got.iter().map(|(k, _)| k.id.clone()).collect();
+        prop_assert_eq!(&ids, &want, "{:?} scan_index {} {:?}", tv, index, key);
+        for (k, r) in &got {
+            let expect = rows.iter().find(|(kk, _)| kk == k).map(|(_, r)| r);
+            prop_assert_eq!(format!("{:?}", Some(r)), format!("{expect:?}"), "row of {:?}", k);
+        }
+        prop_assert_eq!(view.count_index(MODEL, index, key, sf).unwrap(), want.len());
+    }
+    // Ordered range scans, both directions, with limits.
+    for (lo, hi, desc, limit) in [
+        (Some(("s:d", true)), Some(("s:t", false)), false, None),
+        (None, Some(("s:doing", true)), true, Some(3)),
+        (Some(("s:do", false)), None, false, Some(2)),
+        (None, None, true, None),
+    ] {
+        let mut want: Vec<(String, String)> = Vec::new();
+        for (k, r) in &rows {
+            let mut ks: Vec<String> = keys_of(r, "__ord:status")
+                .into_iter()
+                .filter(|v| {
+                    lo.is_none_or(|(l, inc): (&str, bool)| if inc { v.as_str() >= l } else { v.as_str() > l })
+                        && hi.is_none_or(|(h, inc): (&str, bool)| if inc { v.as_str() <= h } else { v.as_str() < h })
+                })
+                .collect();
+            ks.sort();
+            let pick = if desc { ks.pop() } else { ks.into_iter().next() };
+            if let Some(v) = pick {
+                want.push((v, k.id.clone()));
+            }
+        }
+        want.sort();
+        if desc {
+            want.reverse();
+        }
+        let want: Vec<String> = want
+            .into_iter()
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|(_, id)| id)
+            .collect();
+        let got: Vec<String> = view
+            .scan_index_range(
+                MODEL,
+                "__ord:status",
+                lo.map(|b| b.0),
+                hi.map(|b| b.0),
+                lo.is_none_or(|b| b.1),
+                hi.is_none_or(|b| b.1),
+                limit,
+                desc,
+                sf,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        prop_assert_eq!(got, want, "{:?} range {:?}..{:?} desc={}", tv, lo, hi, desc);
+    }
+    if sf.is_none() {
+        let want: Vec<String> = rows
+            .iter()
+            .filter(|(_, r)| r.sync_groups.contains("g:b"))
+            .map(|(k, _)| k.id.clone())
+            .collect();
+        let got: Vec<String> = view
+            .scan_sync_group("g:b", Some(MODEL))
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.id)
+            .collect();
+        prop_assert_eq!(got, want, "{:?} sync group", tv);
+    }
     Ok(())
 }
 
@@ -1230,16 +1409,9 @@ fn check_aggregate(
         "view={tv:?} sf={sf:?} spec={}",
         serde_json::to_string(spec).unwrap()
     );
-    let Ok(old) = execute_aggregate(view, spec, sf, &limits) else {
+    if spec.validate(&limits).is_err() {
         return Ok(());
-    };
-    let (new, trace, _) = run_new(engine, tv, spec, sf);
-    prop_assert!(
-        trace.rounds.len() <= 6,
-        "{ctx}: {} rounds",
-        trace.rounds.len()
-    );
-    let new = new.into_aggregate().unwrap();
+    }
     // The same fold over the oracle's matches, in key order.
     let model = view.schema().get_model(MODEL).unwrap();
     let rows: Vec<(RowKey, RowState)> = view
@@ -1253,13 +1425,27 @@ fn check_aggregate(
         })
         .collect();
     let expect =
-        crate::query::exec::fold_aggregate(&rows, spec.aggregate.as_ref().unwrap(), &limits)
-            .unwrap();
-    // Compare through JSON so that NaN group keys compare equal.
-    let json = |a: &crate::query::exec::AggregateResult| serde_json::to_string(a).unwrap();
-    prop_assert_eq!(json(&new), json(&expect), "{} (oracle)", ctx);
-    if json(&old) == json(&expect) {
-        prop_assert_eq!(json(&new), json(&old), "{}", ctx);
+        crate::query::exec::fold_aggregate(&rows, spec.aggregate.as_ref().unwrap(), &limits);
+    let Ok(exec) = cold_exec(engine, tv, ViewJob::Aggregate(spec), sf) else {
+        prop_assert!(expect.is_err(), "{ctx}: rejected");
+        return Ok(());
+    };
+    let mut exec = exec;
+    let new = exec.run(engine.objects());
+    match (new, expect) {
+        (Ok(new), Ok(expect)) => {
+            prop_assert!(
+                exec.io().rounds as usize <= MAX_ROUNDS,
+                "{ctx}: {} rounds",
+                exec.io().rounds
+            );
+            let new = new.into_aggregate().unwrap();
+            // Compare through JSON so that NaN group keys compare equal.
+            let json = |a: &crate::query::exec::AggregateResult| serde_json::to_string(a).unwrap();
+            prop_assert_eq!(json(&new), json(&expect), "{} (oracle)", ctx);
+        }
+        (Err(_), Err(_)) => {}
+        (n, e) => prop_assert!(false, "{ctx}: executor {:?}, oracle {:?}", n.is_ok(), e.is_ok()),
     }
     Ok(())
 }
@@ -1277,8 +1463,8 @@ fn run_case(
     {
         let engine = world.engine();
         tally.deleted_docs = engine.index_deleted().values().map(|s| s.len()).sum();
-        let stats = index_stats(engine);
         for (tv, view) in views(engine) {
+            let stats = view_stats(engine, tv);
             for sf in sync_filters() {
                 for spec in specs {
                     check_query(engine, tv, &view, spec, sf.as_ref(), &stats, &mut tally)?;
@@ -1286,6 +1472,7 @@ fn run_case(
                 for spec in aggs {
                     check_aggregate(engine, tv, &view, spec, sf.as_ref())?;
                 }
+                check_scans(engine, tv, &view, sf.as_ref())?;
             }
         }
     }
@@ -1320,7 +1507,7 @@ proptest! {
     #![proptest_config(cfg(48))]
 
     #[test]
-    fn index_executor_matches_todays_executor_and_the_oracle(
+    fn executor_matches_the_oracle(
         steps in prop::collection::vec(arb_wstep(), 1..40),
         specs in prop::collection::vec(prop_oneof![2 => arb_spec(), 1 => arb_ranked_spec()], 1..6),
         aggs in prop::collection::vec(arb_aggregate(), 0..2),
@@ -1328,8 +1515,8 @@ proptest! {
         let t = run_case(&steps, &specs, &aggs)?;
         if std::env::var_os("SB_TALLY").is_some() {
             eprintln!(
-                "tally: queries={} nonempty={} scored={} maybe={} tail={} pages={} max_rounds={} deleted={} old_wrong={}",
-                t.queries, t.nonempty, t.scored, t.with_maybe, t.with_tail, t.pages, t.max_rounds, t.deleted_docs, t.old_wrong
+                "tally: queries={} nonempty={} scored={} maybe={} tail={} pages={} ordered={} max_rounds={} deleted={}",
+                t.queries, t.nonempty, t.scored, t.with_maybe, t.with_tail, t.pages, t.ordered, t.max_rounds, t.deleted_docs
             );
         }
     }
@@ -1401,13 +1588,12 @@ fn ranked_query_reads_only_its_lists_and_the_page() {
     assert_eq!(c.rows_fetched, 2, "{:?}", c);
     assert!(trace.rounds.len() <= 6, "{} rounds", trace.rounds.len());
     // Warm: footers cached, so postings, __doc and data blocks only.
-    let tail = engine.index_tail(TailView::Confirmed).unwrap();
     let warm = IndexExecution::query(
         engine.schema(),
         engine.manifest(),
         spec.clone(),
         None,
-        tail,
+        Tail::empty(),
         &QueryLimits::default(),
         exec.footer_cache(),
     )
@@ -1456,7 +1642,7 @@ fn unrequested_and_short_ranges_are_errors() {
             engine.manifest(),
             spec.clone(),
             None,
-            vec![],
+            Tail::empty(),
             &QueryLimits::default(),
             &FooterCache::default(),
         )
@@ -1500,7 +1686,8 @@ proptest! {
             world.apply(n, s);
         }
         let engine = world.engine();
-        let tail = engine.index_tail(TailView::Optimistic).unwrap();
+        let v = engine.view();
+        let tail = view_exec::tail(&v, &spec.model).unwrap();
         let Ok(mut exec) = IndexExecution::query(
             engine.schema(),
             engine.manifest(),
@@ -1642,21 +1829,16 @@ fn selective_query_on_50k_rows_reads_little() {
     ] {
         let (out, trace, exec) = run_new(&engine, TailView::Confirmed, &spec, Some(&sf));
         let res = out.into_query().unwrap();
-        let old = execute_query(
-            &engine.confirmed_view(),
-            &spec,
-            Some(&sf),
-            &QueryLimits::default(),
-        )
-        .unwrap();
+        let view = engine.confirmed_view();
+        let expect = oracle(&view, &all_rows(&spec), Some(&sf), &view_stats(&engine, TailView::Confirmed));
         let set = |r: &QueryResult| ids_of(r).into_iter().collect::<BTreeSet<_>>();
-        assert_eq!(set(&res), set(&old));
+        assert_eq!(set(&res), expect.iter().map(|e| e.0.clone()).collect::<BTreeSet<_>>());
         let io = exec.io();
         eprintln!(
             "50k selective: {} of {} store bytes, {:?}",
             io.bytes, store_bytes, io
         );
-        assert!(trace.rounds.len() <= 6);
+        assert!(trace.rounds.len() <= MAX_ROUNDS);
         // 3% of the store. Most of it is whole 32 KB index blocks fetched
         // for short lists (`__sg`, `__del`, the term) in each of the 8 index
         // files, and the footers of the segments holding the page.
@@ -1857,7 +2039,7 @@ fn bm25_vectors_fixture_is_current() {
 /// `__ord:` ranges span many frames and blocks (the random workloads above
 /// fit in one block per file).
 #[test]
-fn multi_block_store_matches_todays_executor_and_the_oracle() {
+fn multi_block_store_matches_the_oracle() {
     let mut engine = SyncbaseEngine::open(
         schema_variant(false),
         MemoryObjectStore::new(),
@@ -1967,7 +2149,6 @@ fn multi_block_store_matches_todays_executor_and_the_oracle() {
         })
         .sum();
     assert!(blocks > 12, "only {blocks} index blocks");
-    let stats = index_stats(&engine);
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: std::env::var("PROPTEST_CASES")
             .ok()
@@ -1977,6 +2158,7 @@ fn multi_block_store_matches_todays_executor_and_the_oracle() {
     });
     let tally = std::cell::RefCell::new(Tally::default());
     let views = views(&engine);
+    let stats: Vec<OracleStats> = views.iter().map(|(tv, _)| view_stats(&engine, *tv)).collect();
     let filters = sync_filters();
     runner
         .run(
@@ -1993,7 +2175,7 @@ fn multi_block_store_matches_todays_executor_and_the_oracle() {
                     view,
                     &spec,
                     filters[f].as_ref(),
-                    &stats,
+                    &stats[v],
                     &mut tally.borrow_mut(),
                 )
             },
@@ -2038,10 +2220,7 @@ fn score_cursor_keeps_first_page_statistics() {
         .with_filter(FilterExpr::text(Some("title".into()), "alpha"))
         .with_sort(vec![SortField::desc("_score")])
         .with_limit(3);
-    let limits = QueryLimits::default();
-    let first = engine
-        .index_query(TailView::Confirmed, &spec, None, &limits)
-        .unwrap();
+    let first = engine.confirmed_view().query(&spec, None).unwrap();
     let cursor = first.next_cursor.clone().unwrap();
     let stats = cursor.score_stats.clone().unwrap();
     assert_eq!(stats.field("title").docs, 12);
@@ -2060,12 +2239,8 @@ fn score_cursor_keeps_first_page_statistics() {
     }
     engine.flush_l0().unwrap();
     let second = engine
-        .index_query(
-            TailView::Confirmed,
-            &spec.clone().with_after(cursor),
-            None,
-            &limits,
-        )
+        .confirmed_view()
+        .query(&spec.clone().with_after(cursor), None)
         .unwrap();
     let st = OracleStats {
         fields: stats
@@ -2085,9 +2260,7 @@ fn score_cursor_keeps_first_page_statistics() {
         );
     }
     // A fresh first page uses the new statistics.
-    let fresh = engine
-        .index_query(TailView::Confirmed, &spec, None, &limits)
-        .unwrap();
+    let fresh = engine.confirmed_view().query(&spec, None).unwrap();
     assert_eq!(
         fresh
             .next_cursor
@@ -2137,7 +2310,7 @@ fn explain_reports_plan_and_io() {
         engine.manifest(),
         spec,
         None,
-        vec![],
+        Tail::empty(),
         &QueryLimits::default(),
         &FooterCache::default(),
     )
@@ -2189,11 +2362,8 @@ fn reopen_after_equal_seq_hydration_keeps_index_and_rows_in_sync() {
     w.apply(2, &WStep::Flush);
     let e = w.engine();
     let spec = QuerySpec::new(MODEL).with_filter(FilterExpr::text(Some("body".into()), "alpha"));
-    let old = execute_query(&e.confirmed_view(), &spec, None, &QueryLimits::default()).unwrap();
-    let new = e
-        .index_query(TailView::Confirmed, &spec, None, &QueryLimits::default())
-        .unwrap();
-    assert_eq!(ids_of(&new), ids_of(&old));
+    let new = e.confirmed_view().query(&spec, None).unwrap();
+    assert_eq!(ids_of(&new), vec!["t13".to_string()]);
 }
 
 /// The same replay bug through an import and sync groups: the imported
@@ -2211,14 +2381,13 @@ fn reopen_after_equal_seq_import_keeps_sync_groups_in_sync() {
     run_case(&steps, &[QuerySpec::new(MODEL)], &[]).unwrap();
 }
 
-/// Two places where today's executor misses rows that match by its own
-/// predicate (`eval_filter_in` over the merged row) and the index executor
-/// finds them. Both disappear in Phase 4, which deletes that path.
+/// Rows the old executor (segment postings, deleted in RFC 0003 Phase 4b)
+/// missed although they match by its own predicate; pinned against the
+/// rows, as plain regressions.
 #[test]
-fn index_executor_finds_rows_todays_executor_misses() {
-    let limits = QueryLimits::default();
+fn rows_the_old_executor_missed() {
     // 1. A compound key whose fields come from different segment versions:
-    //    segment postings are computed per version, so no segment holds it.
+    //    segment postings were computed per version, so no segment held it.
     let mut w = World::new();
     w.apply(
         0,
@@ -2242,19 +2411,13 @@ fn index_executor_finds_rows_todays_executor_misses() {
         FilterExpr::eq("kind", Value::String("chore".into())),
     ]));
     let e = w.engine();
-    let new = e
-        .index_query(TailView::Confirmed, &spec, None, &limits)
-        .unwrap();
-    assert_eq!(ids_of(&new), vec!["t13".to_string()]);
-    let old = execute_query(&e.confirmed_view(), &spec, None, &limits).unwrap();
-    eprintln!(
-        "compound key across versions: today's executor returns {:?}",
-        ids_of(&old)
-    );
+    assert_eq!(ids_of(&e.confirmed_view().query(&spec, None).unwrap()), vec!["t13".to_string()]);
+    w.apply(3, &WStep::Flush);
+    let e = w.engine();
+    assert_eq!(ids_of(&e.confirmed_view().query(&spec, None).unwrap()), vec!["t13".to_string()]);
 
-    // 2. A migration that makes a field full text leaves memtable postings of
-    //    the old schema, so today's `text` lookup on that field misses rows
-    //    that were not flushed.
+    // 2. A migration that makes a field full text: in-memory postings must
+    //    follow the new schema (the old executor kept the old schema's).
     let mut w = World::new();
     w.apply(
         0,
@@ -2267,13 +2430,55 @@ fn index_executor_finds_rows_todays_executor_misses() {
     w.apply(1, &WStep::Migrate);
     let spec = QuerySpec::new(MODEL).with_filter(FilterExpr::text(Some("notes".into()), "planner"));
     let e = w.engine();
-    let new = e
-        .index_query(TailView::Confirmed, &spec, None, &limits)
-        .unwrap();
-    assert_eq!(ids_of(&new), vec!["t00".to_string()]);
-    let old = execute_query(&e.confirmed_view(), &spec, None, &limits).unwrap();
-    eprintln!(
-        "memtable after migration: today's executor returns {:?}",
-        ids_of(&old)
+    assert_eq!(ids_of(&e.confirmed_view().query(&spec, None).unwrap()), vec!["t00".to_string()]);
+
+    // 3. A limited sort whose sort value comes from an older segment version
+    //    (`sort: done desc, limit: 1`).
+    let mut w = World::new();
+    w.apply(0, &WStep::Commit(vec![put("t01", &[("done", Value::Bool(true))], &[])]));
+    w.apply(1, &WStep::Commit(vec![put("t02", &[("done", Value::Bool(false))], &[])]));
+    w.apply(2, &WStep::Flush);
+    w.apply(
+        3,
+        &WStep::Commit(vec![MutationOp::Patch {
+            model: MODEL.into(),
+            id: "t01".into(),
+            fields: [("title".to_string(), Value::String("x".into()))].into(),
+            sync_groups: None,
+        }]),
     );
+    w.apply(4, &WStep::Flush);
+    let spec = QuerySpec::new(MODEL)
+        .with_sort(vec![SortField::desc("done")])
+        .with_limit(1);
+    let e = w.engine();
+    assert_eq!(ids_of(&e.confirmed_view().query(&spec, None).unwrap()), vec!["t01".to_string()]);
+}
+
+/// A migration renumbers flushed rows; a memtable row's old id may then be
+/// another row's new id, and refreshing bases one by one un-masked it, so
+/// the superseded flushed version matched next to its memtable version.
+#[test]
+fn migration_renumbering_keeps_superseded_rows_masked() {
+    let mut w = World::new();
+    let team = |t: &str| [("team", Value::String(t.into()))];
+    // `z0` gets id 0, `a1..a3` ids 1..3; renumbering in key order swaps
+    // `z0`'s old id 0 to `a1`.
+    w.apply(0, &WStep::Commit(vec![put("z0", &team("eng"), &[])]));
+    w.apply(1, &WStep::Flush);
+    w.apply(
+        2,
+        &WStep::Commit(["a1", "a2", "a3"].iter().map(|id| put(id, &team("eng"), &[])).collect()),
+    );
+    w.apply(3, &WStep::Flush);
+    w.apply(
+        4,
+        &WStep::Commit(["z0", "a1", "a2", "a3"].iter().map(|id| put(id, &team("ops"), &[])).collect()),
+    );
+    // `apply` asserts every superseded flushed version is masked.
+    w.apply(5, &WStep::Migrate);
+    let spec = QuerySpec::new(MODEL).with_total();
+    let res = w.engine().confirmed_view().query(&spec, None).unwrap();
+    assert_eq!(ids_of(&res), vec!["a1", "a2", "a3", "z0"]);
+    assert_eq!(res.total, Some(4));
 }

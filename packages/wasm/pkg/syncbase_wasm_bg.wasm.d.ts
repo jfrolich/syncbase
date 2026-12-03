@@ -88,7 +88,6 @@ export const wasmengine_scanRangeInOverlay: (a: number, b: number, c: number, d:
 export const wasmengine_scanSyncGroup: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const wasmengine_schemaVersion: (a: number) => number;
-export const wasmengine_searchFullText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
 export const wasmengine_setBlockCacheBytes: (a: number, b: number) => void;
 export const wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
 export const wasmfootercache_clear: (a: number) => void;

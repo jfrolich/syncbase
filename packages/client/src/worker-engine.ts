@@ -336,15 +336,6 @@ export class OpfsWorkerClient implements LocalEngineAdapter {
     return this._mirror.scanIndexRange(model, indexName, options);
   }
 
-  searchFullText(
-    model: string,
-    fieldName: string,
-    query: string,
-    limit?: number,
-  ): Array<{ key: RowKey; row: RowState }> {
-    return this._mirror.searchFullText(model, fieldName, query, limit);
-  }
-
   unmarkPartialLoaded(model: string, indexName: string, keyValue: string): void {
     this.scheduleSaveSlices();
     this._mirror.unmarkPartialLoaded(model, indexName, keyValue);

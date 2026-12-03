@@ -15,7 +15,6 @@ pub mod query;
 pub mod schema;
 pub mod schema_ir;
 pub mod segment;
-pub mod snapshot;
 pub mod storage;
 pub mod value;
 pub mod wire;
@@ -33,7 +32,7 @@ pub use epoch_wal::{
     ObjectEpochWalStore, OwnershipRecord, Takeover, Versioned,
 };
 pub use error::{Error, Result};
-pub use layer::{extract_posting_keys, MemLayer, ReadCounterSnapshot, ReadView};
+pub use layer::{MemLayer, MemSnapshot, ModelPostings, ReadView, TextDoc};
 pub use manifest::{FieldStats, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
@@ -44,14 +43,14 @@ pub use protocol::{
     subscription_hash, AffectedRow, AwarenessFrame, RejectedEvent, ServerBatch, SyncFilter,
 };
 pub use query::{
-    execute_aggregate, execute_count, execute_query, explain_query, plan_query, AggregateResult,
-    AggregateRow, AggregateSpec, DocSet, ExplainReport, FilterExpr, GroupForm, GroupKey,
-    MeasureKind, MeasureSpec, NullsOrder, PhysicalPlan, QueryCursor, QueryHit, QueryLimits,
-    QueryResult, QuerySpec, SortDirection, SortField, TimeBucket,
+    AggregateResult, AggregateRow, AggregateSpec, DocSet, FilterExpr, GroupForm, GroupKey,
+    MeasureKind, MeasureSpec, NullsOrder, QueryCursor, QueryHit, QueryLimits, QueryResult,
+    QuerySpec, SortDirection, SortField, TimeBucket,
 };
 pub use query::index_exec::{
     execute_index_aggregate, execute_index_query, BlockRequest, ExecCounts, FooterCache,
-    IndexExecution, IndexExplain, IndexOutput, IoStats, ScoreStats, Step, TailRow,
+    IndexExecution, IndexExplain, IndexOutput, IoStats, ReadCaches, ScanSpec, ScoreStats, Step,
+    Tail, TailRow,
 };
 pub use schema::{
     full_text_index_name, ordered_index_name, tokenize_full_text, tokenize_full_text_counts,
@@ -67,7 +66,6 @@ pub use segment::{
     DocRow, PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader,
     SegmentTrailer, DOC_ID_VERSION, ORDERED_POSTINGS_VERSION, SEGMENT_VERSION,
 };
-pub use snapshot::SegmentSnapshot;
 pub use storage::{
     content_etag, ConditionalGetResult, FaultyObjectStore, MemoryObjectStore, MemoryWalStore,
     ObjectEntry, ObjectRead, ObjectStore, PutCondition, StoreOp, WalStore, WriteFault,
