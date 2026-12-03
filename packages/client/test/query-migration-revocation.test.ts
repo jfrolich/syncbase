@@ -97,7 +97,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     const storeV1 = new SyncedStore({ models: [Task], host: hostV1, schemaVersion: 1, syncGroups: ["team:eng"] });
     await storeV1.connect();
     expect((await storeV1.load(Task, "t1"))?.status).toBe("open");
-    await hostV1.host.opfsHost!.handle({ id: 0, type: "flushL0" });
+    await hostV1.host.opfsHost!.flushL0();
     storeV1.dispose();
     hostV1.host.dispose();
 

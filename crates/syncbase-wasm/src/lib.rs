@@ -1335,6 +1335,26 @@ pub fn merge_builtin_crdt(
     Ok(Uint8Array::from(merged.as_slice()))
 }
 
+/// Join two row states in the row codec (`RowState::merge_from`: commutative,
+/// associative, idempotent). The server merges the versions of a row that
+/// several segments, runs or partitions hold with it.
+#[wasm_bindgen(js_name = mergeRowStates)]
+pub fn merge_row_states(a: &[u8], b: &[u8]) -> Result<Uint8Array, JsValue> {
+    let decode = |bytes: &[u8]| {
+        RowState::decode(&mut syncbase_core::codec::BinReader::new(bytes)).map_err(to_js_err)
+    };
+    let mut row = decode(a)?;
+    row.merge_from(&decode(b)?);
+    Ok(Uint8Array::from(encode_row(&row).as_slice()))
+}
+
+/// The number of full-text tokens of `text` before deduplication: a field's
+/// length in BM25 (`tokenize_full_text_counts`).
+#[wasm_bindgen(js_name = fullTextLength)]
+pub fn full_text_length(text: &str) -> u32 {
+    syncbase_core::tokenize_full_text_counts(text).1
+}
+
 /// Interpolate `{field}` sync-group templates from a JSON row object.
 /// Takes a JSON array of templates and returns a JSON array of group ids.
 #[wasm_bindgen(js_name = evalSyncGroups)]

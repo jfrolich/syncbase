@@ -4,14 +4,14 @@ import {
   LwwSetCrdtCodec,
   Model,
   PnCounterCrdtCodec,
+  type RustWasmModule,
   SyncedStore,
+  createInProcessHost,
   field,
   model,
 } from "@syncbase/client";
-import {
-  attachReactNativeLifecycle,
-  createKeyValuePersistence,
-} from "../src/index.ts";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
+import { type KeyValueBackend, attachReactNativeLifecycle, createKeyValueOpfsRoot } from "../src/index.ts";
 
 @model({ name: "Item", loadStrategy: "instant" })
 class Item extends Model {
@@ -19,33 +19,46 @@ class Item extends Model {
 }
 
 describe("@syncbase/react-native persistence & lifecycle + built-in CRDT merges", () => {
-  test("createKeyValuePersistence works with both binary (MMKV) and string (AsyncStorage) backends", async () => {
+  test("createKeyValueOpfsRoot keeps a host's replica in binary (MMKV) and string (AsyncStorage) backends", async () => {
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+    const bytesMap = new Map<string, Uint8Array>();
     const strMap = new Map<string, string>();
-    const persist = createKeyValuePersistence(
+    const backends: KeyValueBackend[] = [
+      {
+        getBytes: (k) => bytesMap.get(k) ?? null,
+        setBytes: (k, v) => void bytesMap.set(k, v),
+        delete: (k) => void bytesMap.delete(k),
+      },
       {
         getString: (k) => strMap.get(k) ?? null,
-        setString: (k, v) => {
-          strMap.set(k, v);
-        },
-        delete: (k) => {
-          strMap.delete(k);
-        },
+        setString: (k, v) => void strMap.set(k, v),
+        delete: (k) => void strMap.delete(k),
       },
-      "rn-demo",
-      "async-storage",
-    );
+    ];
+    for (const backend of backends) {
+      const open = () => {
+        const root = createKeyValueOpfsRoot(backend, "rn-demo");
+        const host = createInProcessHost({ models: [Item], wasm, dbName: "rn-demo", opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0 } });
+        return { host, store: new SyncedStore({ models: [Item], host }) };
+      };
+      const s1 = open();
+      const item = s1.store.create(Item, { name: "Saved on mobile" }, { id: "m1" });
+      await item.save();
+      await s1.store.settled();
+      await s1.store.flushPersistence();
+      s1.store.dispose();
+      s1.host.host.dispose();
 
-    const s1 = new SyncedStore({ models: [Item], persistence: persist });
-    const item = s1.create(Item, { name: "Saved on mobile" }, { id: "m1" });
-    await item.save();
-    await s1.flushPersistence();
-    s1.dispose();
-
-    const s2 = new SyncedStore({ models: [Item], persistence: persist });
-    expect(await s2.restoreFromPersistence()).toBe(true);
-    expect(s2.persistenceBackend).toBe("async-storage");
-    expect(s2.get(Item, "m1")?.name).toBe("Saved on mobile");
-    s2.dispose();
+      // The app restarts: a new host reopens the replica (and its pending write) from the backend.
+      const s2 = open();
+      expect(await s2.store.restoreLocal()).toBe(true);
+      expect((await s2.store.load(Item, "m1"))?.name).toBe("Saved on mobile");
+      expect(s2.store.pendingCount).toBe(1);
+      s2.store.dispose();
+      s2.host.host.dispose();
+    }
+    expect(bytesMap.size).toBeGreaterThan(1);
+    expect(strMap.size).toBeGreaterThan(1);
   });
 
   test("attachReactNativeLifecycle flushes & disconnects on background and reconnects on foreground/online", async () => {

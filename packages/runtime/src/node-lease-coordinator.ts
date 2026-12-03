@@ -367,6 +367,17 @@ export class NodeLeaseCoordinator implements OwnerCoordinator {
     await this._store.put(key, JSON.stringify(next), { onlyIf: { etag: current.etag } });
   }
 
+  /**
+   * Stop owning `workspaceKey` here without touching `own.json` (fail-stop: lost lease, fenced,
+   * broken WAL). The record keeps naming this node, so the next owner takes over from it
+   * (`previousNodeId`) and recovers the WAL tail this node never flushed, and no replica serves
+   * the workspace as released (`peekOwnership` `"unowned"`: segments hold everything).
+   */
+  abandon(workspaceKey: string, epoch: number): void {
+    const owned = this._owned.get(workspaceKey);
+    if (owned && owned.epoch === epoch) this._owned.delete(workspaceKey);
+  }
+
   /** Release every owned workspace (graceful shutdown). */
   async releaseAll(target?: ClusterNode): Promise<void> {
     const owned = Array.from(this._owned, ([workspaceKey, info]) => ({ workspaceKey, epoch: info.epoch }));

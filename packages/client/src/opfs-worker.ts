@@ -1,10 +1,9 @@
 import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
-import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration, toMigrationRegistry } from "./migration.ts";
 import type { PartitionCursorMap, PendingMutation } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
-import { commandApply, opToRustJson, rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./wasm-engine.ts";
+import { commandApply, opToRustJson, rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 
 interface SyncAccessHandleLike {
   getSize(): number;
@@ -49,12 +48,10 @@ type OpfsWorkerHostState =
       dbName: string;
       engine: RustWasmEngineInstance;
       dirs: OpfsDirs | null;
-      /** The mirror tabs' pending queue (`savePending`), as they sent it. */
-      pendingBytes: Uint8Array | null;
       /**
        * Live writes of the default view the host applied and the server has not settled, by
-       * `clientEventId` (RFC 0004 section 6.5): saved in `pending.sbw1` next to the mirror's
-       * entries (marked `host`) before an update acknowledges them.
+       * `clientEventId` (RFC 0004 section 6.5): saved in `pending.sbw1` before an update
+       * acknowledges them.
        */
       livePending: Map<string, PendingMutation>;
       dirtySinceFlush: number;
@@ -286,197 +283,162 @@ export class OpfsWorkerHost {
     return this._state.status === "ready" && this._state.dirs !== null;
   }
 
-  async handle(req: OpfsWorkerRequest): Promise<OpfsWorkerResponse> {
-    try {
-      switch (req.type) {
-        case "init": {
-          const res = await this.initOnce(req.schemaJson, req.dbName);
-          return { id: req.id, ok: true, result: { ...res, resetEpoch: this._resetEpoch } };
-        }
-        case "applyLocal": {
-          const { engine: eng } = this.requireReady();
-          const res = JSON.parse(eng.applyLocal(req.clientEventId, req.opJson));
-          return { id: req.id, ok: true, result: res };
-        }
-        case "applyServerBatch": {
-          const ready = this.requireReady();
-          const affected = await this.ingest(
-            ready,
-            req.batchJson.length,
-            () => ready.engine.applyServerBatch(req.batchJson),
-            () => ready.engine.beginServerBatch(req.batchJson),
-          );
-          this.afterSettle(ready);
-          return { id: req.id, ok: true, result: affected };
-        }
-        case "hydrateRows": {
-          const ready = this.requireReady();
-          const head = req.headSeq !== undefined ? BigInt(req.headSeq) : undefined;
-          const affected = await this.ingest(
-            ready,
-            req.rows.byteLength,
-            () => ready.engine.hydrateRows(req.rows, head),
-            () => ready.engine.beginHydrate(req.rows, head),
-          );
-          return { id: req.id, ok: true, result: affected };
-        }
-        case "importSegment": {
-          const ready = this.requireReady();
-          const meta = JSON.parse(ready.engine.importSegment(req.segmentId, req.level, req.bytes));
-          await this.serialized(async () => {
-            await this.writeSegment(ready, req.segmentId, req.bytes);
-            await this.persistManifest(ready);
+  /**
+   * Open the engine with `schemaJson` and restore the replica `dbName` (once: a second call
+   * answers with the open engine's cursor).
+   */
+  async init(schemaJson: string, dbName: string): Promise<{
+    headSeq: number;
+    opfs: boolean;
+    alreadyWarm: boolean;
+    hasSnapshot: boolean;
+    schemaVersion: number;
+    resetEpoch: number;
+  }> {
+    const res = await this.initOnce(schemaJson, dbName);
+    return { ...res, resetEpoch: this._resetEpoch };
+  }
+
+  /** Apply a server batch (wire JSON); one over `ingestDirectBytes` is applied in slices. Answers with the affected rows (or their number, sliced). */
+  async applyServerBatch(batchJson: string): Promise<unknown> {
+    const ready = this.requireReady();
+    const affected = await this.ingest(
+      ready,
+      batchJson.length,
+      () => ready.engine.applyServerBatch(batchJson),
+      () => ready.engine.beginServerBatch(batchJson),
+    );
+    this.afterSettle(ready);
+    return affected;
+  }
+
+  /** Merge a rows frame (`encodeRows`) into the confirmed state, in slices when large. */
+  async hydrateRows(rows: Uint8Array, headSeq?: number): Promise<unknown> {
+    const ready = this.requireReady();
+    const head = headSeq !== undefined ? BigInt(headSeq) : undefined;
+    return this.ingest(
+      ready,
+      rows.byteLength,
+      () => ready.engine.hydrateRows(rows, head),
+      () => ready.engine.beginHydrate(rows, head),
+    );
+  }
+
+  /** Flush the memtable into a segment and save it (a stepped job). */
+  flushL0(): Promise<{ id: string } | null> {
+    return this.flushL0Internal(this.requireReady());
+  }
+
+  /** Compact every segment into one (a stepped job) and save the replica. */
+  compactAll(tombstoneWatermark: number): Promise<{ id: string } | null> {
+    const ready = this.requireReady();
+    return this.serialized(async () => {
+      const done = await this.runJob(ready, "compact", Number(tombstoneWatermark));
+      await this.runDueJobs(ready);
+      if (!done?.segment) return null;
+      await this.writeMissingSegments(ready);
+      await this.persistManifest(ready);
+      await this.removeReplacedSegments(ready);
+      return done.segment;
+    });
+  }
+
+  /** Fold the engine's replay log into a checkpoint, or merge every index run (stepped jobs). */
+  runMaintenance(kind: "checkpoint" | "indexMerge"): Promise<boolean> {
+    const ready = this.requireReady();
+    return this.serialized(async () => {
+      const res = await this.runJob(ready, kind, kind === "indexMerge" ? 1 : undefined);
+      await this.runDueJobs(ready);
+      return res !== null;
+    });
+  }
+
+  /**
+   * Evict rows as a stepped job (RFC 0004 section 10.3); returns how many rows it changed. With
+   * `atSeq`, a row the server wrote again after the eviction was decided stays.
+   */
+  async evictRows(keys: Array<{ model: string; id: string }>, atSeq?: number): Promise<number> {
+    const ready = this.requireReady();
+    const kept =
+      atSeq === undefined
+        ? keys
+        : keys.filter((k) => {
+            const bytes = ready.engine.getRawConfirmed?.(k.model, k.id);
+            return !bytes || decodeRow(bytes).updatedSeq <= atSeq;
           });
-          return { id: req.id, ok: true, result: meta };
-        }
-        case "flushL0": {
-          const ready = this.requireReady();
-          const meta = await this.flushL0Internal(ready);
-          return { id: req.id, ok: true, result: meta };
-        }
-        case "compactAll": {
-          const ready = this.requireReady();
-          const meta = await this.serialized(async () => {
-            const done = await this.runJob(ready, "compact", Number(req.tombstoneWatermark));
-            await this.runDueJobs(ready);
-            if (!done?.segment) return null;
-            await this.writeMissingSegments(ready);
-            await this.persistManifest(ready);
-            await this.removeReplacedSegments(ready);
-            return done.segment;
-          });
-          return { id: req.id, ok: true, result: meta };
-        }
-        case "checkpoint":
-        case "indexMerge": {
-          const ready = this.requireReady();
-          const done = await this.serialized(async () => {
-            const res = await this.runJob(ready, req.type, req.type === "indexMerge" ? 1 : undefined);
-            await this.runDueJobs(ready);
-            return res !== null;
-          });
-          return { id: req.id, ok: true, result: done };
-        }
-        case "evictRows": {
-          const ready = this.requireReady();
-          const atSeq = req.atSeq;
-          // A row the server wrote again after the eviction was decided stays.
-          const keys =
-            atSeq === undefined
-              ? req.keys
-              : req.keys.filter((k) => {
-                  const bytes = ready.engine.getRawConfirmed?.(k.model, k.id);
-                  return !bytes || decodeRow(bytes).updatedSeq <= atSeq;
-                });
-          const affected = keys.length === 0 ? 0 : await this.evictRows(keys);
-          return { id: req.id, ok: true, result: affected };
-        }
-        case "purge": {
-          const ready = this.requireReady();
-          const affected = JSON.parse(ready.engine.purgeUnauthorizedRows!(JSON.stringify(req.syncGroups))) as Array<{ deleted?: boolean }>;
-          this.scheduleIdleFlush(ready);
-          // Rows that went (others are listed when the overlays were rebuilt around them).
-          return { id: req.id, ok: true, result: affected.filter((a) => a.deleted).length };
-        }
-        case "syncState": {
-          const ready = this.requireReady();
-          return {
-            id: req.id,
-            ok: true,
-            result: {
-              headSeq: Number(ready.engine.headSeq()),
-              pending: ready.livePending.size,
-              slicesJson: ready.slicesJson,
-              resetEpoch: this._resetEpoch,
-              opfs: ready.dirs !== null,
-            },
-          };
-        }
-        case "get": {
-          const { engine: eng } = this.requireReady();
-          // Rows answer in the row codec (`decodeRow` / `decodeRows`).
-          return { id: req.id, ok: true, result: eng.get(req.model, req.rowId) ?? null };
-        }
-        case "scanModel": {
-          const { engine: eng } = this.requireReady();
-          return { id: req.id, ok: true, result: eng.scanModel(req.model) };
-        }
-        case "scanIndex": {
-          const { engine: eng } = this.requireReady();
-          return { id: req.id, ok: true, result: eng.scanIndex(req.model, req.indexName, req.keyValue) };
-        }
-        case "query": {
-          const { engine: eng } = this.requireReady();
-          return { id: req.id, ok: true, result: runWorkerQuery(eng, req) };
-        }
-        case "exportSnapshot": {
-          const ready = this.requireReady();
-          const confirmedRows = ready.engine.exportConfirmedRows
-            ? ready.engine.exportConfirmedRows(false)
-            : encodeRows([]);
-          return {
-            id: req.id,
-            ok: true,
-            result: {
-              headSeq: Number(ready.engine.headSeq()),
-              confirmedRows,
-              pendingBytes: ready.pendingBytes,
-              opfs: ready.dirs !== null,
-              slicesJson: ready.slicesJson,
-              resetEpoch: this._resetEpoch,
-            },
-          };
-        }
-        case "saveSlices": {
-          const ready = this.requireReady();
-          const current = req.resetEpoch === undefined || req.resetEpoch === this._resetEpoch;
-          if (current && ready.slicesJson !== req.slicesJson) {
-            ready.slicesJson = req.slicesJson;
-            this.scheduleIdleFlush(ready);
-          }
-          return { id: req.id, ok: true, result: null };
-        }
-        case "savePending": {
-          const ready = this.requireReady();
-          ready.pendingBytes = req.bytes;
-          await this.savePendingFile(ready);
-          return { id: req.id, ok: true, result: null };
-        }
-        case "clearOpfs": {
-          const ready = this.requireReady();
-          // Synchronous part first: requests that arrive while the files are being removed see a clean engine.
-          this._resetEpoch++;
-          const resetEpoch = this._resetEpoch;
-          if (!req.keepPending) {
-            ready.pendingBytes = null;
-            ready.livePending.clear();
-          }
-          ready.slicesJson = "[]";
-          ready.partitionSeqs = {};
-          ready.engine.resetConfirmedState?.();
-          await this.serialized(async () => {
-            ready.persistedSlicesJson = "[]";
-            ready.persistedHeadSeq = 0;
-            ready.persistedPartitionSeqs = {};
-            ready.segmentsOnDisk.clear();
-            if (!ready.dirs) return;
-            await this.wipeConfirmedFiles(ready.dirs);
-            if (!req.keepPending) {
-              try {
-                await ready.dirs.dbDir.removeEntry("pending.sbw1");
-              } catch {}
-            }
-          });
-          return { id: req.id, ok: true, result: { resetEpoch } };
-        }
+    if (kept.length === 0) return 0;
+    return this.serialized(async () => {
+      const done = await this.runJob(ready, "evict", undefined, JSON.stringify(kept));
+      await this.runDueJobs(ready);
+      if (done) {
+        await this.writeMissingSegments(ready);
+        await this.persistManifest(ready);
+        await this.removeReplacedSegments(ready);
       }
+      return done?.affectedCount ?? 0;
+    });
+  }
+
+  /** Drop every row whose non-empty sync groups miss `syncGroups`; returns how many went. */
+  purge(syncGroups: string[]): number {
+    const ready = this.requireReady();
+    const affected = JSON.parse(ready.engine.purgeUnauthorizedRows!(JSON.stringify(syncGroups))) as Array<{ deleted?: boolean }>;
+    this.scheduleIdleFlush(ready);
+    // Rows that went (others are listed when the overlays were rebuilt around them).
+    return affected.filter((a) => a.deleted).length;
+  }
+
+  /** The host's sync cursor, pending writes and loaded-slice markers (`SyncedStore`). */
+  syncState(): { headSeq: number; pending: number; slicesJson: string; resetEpoch: number; opfs: boolean } {
+    const ready = this.requireReady();
+    return {
+      headSeq: Number(ready.engine.headSeq()),
+      pending: ready.livePending.size,
+      slicesJson: ready.slicesJson,
+      resetEpoch: this._resetEpoch,
+      opfs: ready.dirs !== null,
+    };
+  }
+
+  /** Planner report (wire JSON) for a wire `QuerySpec`, in the optimistic view or a named overlay. */
+  explain(specJson: string, analyze: boolean, overlay?: string): unknown {
+    const eng = this.requireReady().engine;
+    try {
+      return JSON.parse(
+        overlay !== undefined ? eng.explainInOverlayJson!(overlay, specJson, null, analyze) : eng.explainJson!(specJson, null, analyze),
+      );
     } catch (err) {
-      return {
-        id: req.id,
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
+      throw err instanceof Error ? err : new Error(String(err));
     }
+  }
+
+  /**
+   * Clear the confirmed state and its files. `keepPending` (a rebootstrap) leaves the pending
+   * writes and `pending.sbw1` alone.
+   */
+  async clearOpfs(keepPending = false): Promise<{ resetEpoch: number }> {
+    const ready = this.requireReady();
+    // Synchronous part first: requests that arrive while the files are being removed see a clean engine.
+    this._resetEpoch++;
+    const resetEpoch = this._resetEpoch;
+    if (!keepPending) ready.livePending.clear();
+    ready.slicesJson = "[]";
+    ready.partitionSeqs = {};
+    ready.engine.resetConfirmedState?.();
+    await this.serialized(async () => {
+      ready.persistedSlicesJson = "[]";
+      ready.persistedHeadSeq = 0;
+      ready.persistedPartitionSeqs = {};
+      ready.segmentsOnDisk.clear();
+      if (!ready.dirs) return;
+      await this.wipeConfirmedFiles(ready.dirs);
+      if (!keepPending) {
+        try {
+          await ready.dirs.dbDir.removeEntry("pending.sbw1");
+        } catch {}
+      }
+    });
+    return { resetEpoch };
   }
 
   private async initOnce(
@@ -552,7 +514,7 @@ export class OpfsWorkerHost {
             syncGroups = null;
           }
           if (pendingBytes && pendingBytes.length > 0) {
-            const all = decodeWire<Array<PendingMutation & { host?: boolean }>>(pendingBytes);
+            const all = decodeWire<PendingMutation[]>(pendingBytes);
             const kept = canMigrate ? this._migrations.migratePendingMutations(all, savedVersion, this._schemaVersion) : [];
             pendingBytes = kept.length > 0 ? encodeWire(kept) : null;
             await this.writeOpfsFile(dirs.dbDir, "pending.sbw1", pendingBytes ?? new Uint8Array());
@@ -567,13 +529,10 @@ export class OpfsWorkerHost {
           await this.writeOpfsFile(dirs.dbDir, "schema.json", new TextEncoder().encode(JSON.stringify({ schemaVersion: this._schemaVersion })));
         }
       }
-      // The host's own writes go back into its engine (commands are registered); the
-      // mirror's stay in the file for the tabs that restore them.
+      // The pending writes go back into the engine (commands are registered).
       const livePending = new Map<string, PendingMutation>();
       if (pendingBytes && pendingBytes.length > 0) {
-        const all = decodeWire<Array<PendingMutation & { host?: boolean }>>(pendingBytes);
-        const mirror = all.filter((p) => !p.host);
-        for (const p of all.filter((p) => p.host).sort((a, b) => a.localSeq - b.localSeq)) {
+        for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
           try {
             engine.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
             livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: p.op });
@@ -581,7 +540,6 @@ export class OpfsWorkerHost {
             // Refused now (an unknown command): dropped, as a reject would.
           }
         }
-        pendingBytes = mirror.length === all.length ? pendingBytes : mirror.length > 0 ? encodeWire(mirror) : null;
       }
       // Due jobs (index merges, checkpoints) are stepped by this host, never run inside a write.
       engine.setDeferJobs(true);
@@ -590,7 +548,6 @@ export class OpfsWorkerHost {
         dbName,
         engine,
         dirs,
-        pendingBytes,
         livePending,
         dirtySinceFlush: 0,
         slicesJson,
@@ -602,7 +559,7 @@ export class OpfsWorkerHost {
         syncGroups,
       };
       // A migrated replica is saved again at once (segments of the new version, then the manifest).
-      if (migrated) void this.handle({ id: 0, type: "flushL0" }).catch(() => {});
+      if (migrated) void this.flushL0().catch(() => {});
       const headSeq = Number(engine.headSeq());
       return {
         headSeq,
@@ -610,7 +567,7 @@ export class OpfsWorkerHost {
         opfs: dirs !== null,
         alreadyWarm: false,
         hasSnapshot:
-          headSeq > 0 || Object.keys(partitionSeqs).length > 0 || Boolean(pendingBytes && pendingBytes.length > 0) || livePending.size > 0,
+          headSeq > 0 || Object.keys(partitionSeqs).length > 0 || livePending.size > 0,
       };
     })();
 
@@ -703,8 +660,8 @@ export class OpfsWorkerHost {
    * `stepBudgetMs` per step through `scheduleStep` (priority 1), in order behind earlier
    * ingests. Each slice is a prefix of the server's history (RFC 0004 section 10.3), so
    * reads between slices see a state the server had. Resolves with the affected rows (one
-   * call) or their number (slices; nobody reads the rows of a host request: live tabs get
-   * live updates, a mirror has its own).
+   * call) or their number (slices; nobody reads the rows of a host request: tabs get live
+   * updates).
    */
   private async ingest(ready: ReadyHost, bytes: number, direct: () => string, begin: () => void): Promise<unknown> {
     const engine = ready.engine;
@@ -748,21 +705,6 @@ export class OpfsWorkerHost {
       this.scheduleIdleFlush(ready);
       if (ready.engine.dueJob() === "checkpoint") void this.serialized(() => this.runDueJobs(ready)).catch(() => {});
     }
-  }
-
-  /** Evict rows as a stepped job (RFC 0004 section 10.3); returns how many rows it changed. */
-  async evictRows(keys: Array<{ model: string; id: string }>): Promise<number> {
-    const ready = this.requireReady();
-    return this.serialized(async () => {
-      const done = await this.runJob(ready, "evict", undefined, JSON.stringify(keys));
-      await this.runDueJobs(ready);
-      if (done) {
-        await this.writeMissingSegments(ready);
-        await this.persistManifest(ready);
-        await this.removeReplacedSegments(ready);
-      }
-      return done?.affectedCount ?? 0;
-    });
   }
 
   private _replacing = 0;
@@ -903,7 +845,7 @@ export class OpfsWorkerHost {
   }
 
   /**
-   * Write `pending.sbw1`: the mirror's entries and the host's live writes (marked `host`).
+   * Write `pending.sbw1`: the host's pending writes of the default view.
    * Writes run one at a time; requests made while one is queued share it (it reads the
    * state when it starts), so every change made before a call is in the file it resolves on.
    */
@@ -924,11 +866,7 @@ export class OpfsWorkerHost {
 
   private async writePendingNow(ready: ReadyHost): Promise<void> {
     if (!ready.dirs) return;
-    const live = [...ready.livePending.values()].map((p) => ({ ...p, host: true }));
-    const bytes =
-      live.length === 0
-        ? (ready.pendingBytes ?? encodeWire([]))
-        : encodeWire([...(ready.pendingBytes && ready.pendingBytes.length > 0 ? decodeWire<unknown[]>(ready.pendingBytes) : []), ...live]);
+    const bytes = encodeWire([...ready.livePending.values()]);
     try {
       await this.writeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
     } catch {}
@@ -1197,57 +1135,6 @@ export class OpfsWorkerHost {
       return null;
     }
   }
-}
-
-/** Run one declarative query RPC against the worker's Rust engine: a query frame for `query`, wire JSON otherwise. */
-function runWorkerQuery(
-  eng: RustWasmEngineInstance,
-  req: Extract<OpfsWorkerRequest, { type: "query" }>,
-): unknown {
-  const missing = (name: string): never => {
-    throw new Error(`WasmEngine bundle does not export ${name}`);
-  };
-  const { overlay, specJson } = req;
-  const analyze = req.analyze ?? false;
-  try {
-    switch (req.kind) {
-      case "query":
-        // A query frame (bytes): the caller decodes it with `queryResultFromFrame`.
-        return overlay !== undefined
-          ? (eng.queryInOverlay ?? missing("queryInOverlay")).call(eng, overlay, specJson, null)
-          : (eng.query ?? missing("query")).call(eng, specJson, null);
-      case "count":
-        return overlay !== undefined
-          ? (eng.countQueryInOverlayJson ?? missing("countQueryInOverlayJson")).call(eng, overlay, specJson, null)
-          : (eng.countQueryJson ?? missing("countQueryJson")).call(eng, specJson, null);
-      case "aggregate":
-        return JSON.parse(
-          overlay !== undefined
-            ? (eng.aggregateInOverlayJson ?? missing("aggregateInOverlayJson")).call(eng, overlay, specJson, null)
-            : (eng.aggregateJson ?? missing("aggregateJson")).call(eng, specJson, null),
-        );
-      case "explain":
-        return JSON.parse(
-          overlay !== undefined
-            ? (eng.explainInOverlayJson ?? missing("explainInOverlayJson")).call(eng, overlay, specJson, null, analyze)
-            : (eng.explainJson ?? missing("explainJson")).call(eng, specJson, null, analyze),
-        );
-    }
-  } catch (err) {
-    throw err instanceof Error ? err : new Error(String(err));
-  }
-}
-
-export function attachOpfsWorker(wasm: RustWasmModule): OpfsWorkerHost {
-  const host = new OpfsWorkerHost(wasm);
-  const scope = globalThis as unknown as {
-    onmessage: ((ev: MessageEvent<OpfsWorkerRequest>) => void) | null;
-    postMessage: (msg: OpfsWorkerResponse) => void;
-  };
-  scope.onmessage = (ev) => {
-    void host.handle(ev.data).then((res) => scope.postMessage(res));
-  };
-  return host;
 }
 
 interface LockManagerLike {

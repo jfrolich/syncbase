@@ -19,6 +19,7 @@ import {
   type ScalarValue,
   type SchemaDescriptor,
   isRowDeleted,
+  modelSubscriptionHash,
   subscriptionHash,
 } from "@syncbase/client";
 import { isSystemModel } from "./row-source.ts";
@@ -487,35 +488,40 @@ export async function planCommit(
 
       // Compute FNV-1a subscription hashes for Fan-out DO filtering.
       const updatedRow = view.getRow(opToApply.model, opToApply.id);
-      subHashesBySeq[seq] = computeRowSubHashes(
-        ctx.schema,
-        opToApply.model,
-        opToApply.id,
-        updatedRow ?? currentRow,
-      );
+      subHashesBySeq[seq] = computeRowSubHashes(ctx.schema, opToApply.model, opToApply.id, updatedRow ?? currentRow, currentRow);
     }
   }
 
   return { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq };
 }
 
+/**
+ * The subscription hashes of an event (fan-out filtering, RFC 0004 section 8.9): the model's
+ * (`modelSubscriptionHash`, which a client holding the whole model subscribes with), the row's
+ * id, and each indexed value of the row after the event and before it (`prev`): a row leaving a
+ * slice reaches the clients holding that slice.
+ */
 export function computeRowSubHashes(
   schema: SchemaDescriptor,
   model: string,
   id: string,
   row: RowState | null,
+  prev: RowState | null = null,
 ): number[] {
-  const hashes = [subscriptionHash(model, "id", id)];
+  const hashes = new Set([modelSubscriptionHash(model), subscriptionHash(model, "id", id)]);
   const m = schema.models[model];
-  if (!m || !row) return hashes;
-  for (const f of m.fields) {
-    if (!f.indexed) continue;
-    const entry = row.fields[f.name];
-    if (entry && entry.kind === "scalar" && entry.value !== null && entry.value !== undefined) {
-      hashes.push(subscriptionHash(model, f.name, String(entry.value)));
+  if (!m) return [...hashes];
+  for (const r of [row, prev]) {
+    if (!r) continue;
+    for (const f of m.fields) {
+      if (!f.indexed) continue;
+      const entry = r.fields[f.name];
+      if (entry && entry.kind === "scalar" && entry.value !== null && entry.value !== undefined) {
+        hashes.add(subscriptionHash(model, f.name, String(entry.value)));
+      }
     }
   }
-  return hashes;
+  return [...hashes];
 }
 
 export function buildFullRowSyncOp(

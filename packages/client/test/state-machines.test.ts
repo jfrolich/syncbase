@@ -5,14 +5,15 @@ import {
   type OpfsFileHandleLike,
   createInProcessHost,
   Model,
-  OpfsWorkerClient,
   OpfsWorkerHost,
-  type OpfsWorkerResponse,
   type RustWasmModule,
+  type SharedPortLike,
   type SyncTransport,
   SyncedStore,
   WebSocketSyncTransport,
   buildSchemaDescriptor,
+  decodeWire,
+  encodeWire,
   field,
   model,
 } from "../src/index.ts";
@@ -85,42 +86,49 @@ describe("explicit client state machines", () => {
     store.dispose();
   });
 
-  test("OpfsWorkerClient shares one init round trip and retries after a failed init", async () => {
-    const posted: Array<{ id: number; type: string }> = [];
-    let listener: ((ev: { data: OpfsWorkerResponse }) => void) | undefined;
-    const client = new OpfsWorkerClient({
-      schema: buildSchemaDescriptor([Note]),
-      dbName: "sm-test",
-      worker: {
-        postMessage: (msg) => posted.push(msg as { id: number; type: string }),
-        addEventListener: (_type, l) => {
-          listener = l;
-        },
+  test("a store shares one init round trip with its host and retries after a failed init", async () => {
+    // The store's end of a host port: engine requests are answered by the test.
+    const posted: Array<{ rpcId: number; type: string }> = [];
+    const listeners = new Set<(ev: { data: unknown }) => void>();
+    const port: SharedPortLike = {
+      postMessage: (data) => {
+        const msg = decodeWire<{ type: string; rpcId: number; req?: { type: string } }>(data as Uint8Array);
+        if (msg.type === "engine") posted.push({ rpcId: msg.rpcId, type: msg.req!.type });
       },
-    });
-    const reply = (id: number, ok: boolean) =>
-      listener!({
-        data: (ok
-          ? { id, ok: true, result: { headSeq: 0 } }
-          : { id, ok: false, error: "no opfs" }) as OpfsWorkerResponse,
-      });
+      addEventListener: (_t, l) => listeners.add(l),
+      removeEventListener: (_t, l) => listeners.delete(l),
+    };
+    const reply = (rpcId: number, result: { ok: true; result: unknown } | { ok: false; error: string }) => {
+      for (const l of listeners) l({ data: encodeWire({ type: "rpcResult", rpcId, ...result }) });
+    };
+    const store = new SyncedStore({ models: [Note], host: { connect: () => port } });
+    const inits = () => posted.filter((m) => m.type === "init");
 
-    const first = Promise.allSettled([client.init(), client.init()]);
+    const first = Promise.allSettled([store.restoreLocal(), store.restoreLocal()]);
     await Promise.resolve();
-    expect(posted.filter((m) => m.type === "init")).toHaveLength(1);
-    reply(posted[0]!.id, false);
+    expect(inits()).toHaveLength(1);
+    reply(inits()[0]!.rpcId, { ok: false, error: "no opfs" });
     const settled = await first;
     expect(settled.map((r) => r.status)).toEqual(["rejected", "rejected"]);
-    expect(await client.flushL0ToOpfs()).toBeNull();
-
-    const c = client.init();
+    // A failed open is not kept: the next request opens the host again.
+    const flush = store.flushPersistence();
     await Promise.resolve();
-    expect(posted.filter((m) => m.type === "init")).toHaveLength(2);
-    reply(posted[1]!.id, true);
-    expect(await c).toEqual({ headSeq: 0 });
-    // Ready: later calls answer from the mirror without another round trip.
-    expect(await client.init()).toEqual({ headSeq: 0 });
-    expect(posted.filter((m) => m.type === "init")).toHaveLength(2);
+    expect(inits()).toHaveLength(2);
+    reply(inits()[1]!.rpcId, { ok: false, error: "no opfs" });
+    await expect(flush).rejects.toThrow("no opfs");
+
+    const c = store.restoreLocal();
+    await Promise.resolve();
+    expect(inits()).toHaveLength(3);
+    reply(inits()[2]!.rpcId, { ok: true, result: { headSeq: 0, hasSnapshot: false, opfs: false } });
+    await new Promise((r) => setTimeout(r, 0));
+    const state = posted.find((m) => m.type === "syncState")!;
+    reply(state.rpcId, { ok: true, result: { headSeq: 0, pending: 0, slicesJson: "[]" } });
+    expect(await c).toBe(false);
+    // Open: later calls answer without another round trip.
+    expect(await store.restoreLocal()).toBe(false);
+    expect(inits()).toHaveLength(3);
+    store.dispose();
   });
 
   test("OpfsWorkerHost stays uninitialized when init fails", async () => {
@@ -133,10 +141,8 @@ describe("explicit client state machines", () => {
       subscription_hash: () => 0,
     } as unknown as RustWasmModule;
     const host = new OpfsWorkerHost(wasm);
-    const init = await host.handle({ id: 1, type: "init", schemaJson: "{}", dbName: "x" });
-    expect(init).toEqual({ id: 1, ok: false, error: "bad schema" });
-    const get = await host.handle({ id: 2, type: "get", model: "Note", rowId: "n1" });
-    expect(get).toEqual({ id: 2, ok: false, error: "OpfsWorkerHost not initialized" });
+    await expect(host.init("{}", "x")).rejects.toThrow("bad schema");
+    expect(() => host.syncState()).toThrow("OpfsWorkerHost not initialized");
   });
 });
 

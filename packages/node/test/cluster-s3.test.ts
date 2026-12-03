@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Model, type ServerBatch, SyncedStore, WebSocketSyncTransport, field, model } from "@syncbase/client";
+import { transportStore } from "../../client/test/transport-store.ts";
 import {
   type AuthenticatedUser,
   type ManifestV2,
@@ -141,7 +142,7 @@ async function startS3Cluster(walMode: ClusterWalMode, overrides: Partial<Cluste
       await replica.stop({ release: true });
     },
     client(workspaceId, userId, replica) {
-      const s = new SyncedStore({
+      const s = transportStore({
         models: [Memo],
         transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId }),
         userId,

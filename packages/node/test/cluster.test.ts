@@ -17,6 +17,7 @@ import {
   field,
   model,
 } from "@syncbase/client";
+import { transportStore } from "../../client/test/transport-store.ts";
 import {
   type AuthenticatedUser,
   FaultInjectingObjectStore,
@@ -214,7 +215,7 @@ async function startCluster(walMode: ClusterWalMode, overrides: Partial<ClusterS
       await replica.stop({ release: true });
     },
     client(workspaceId, userId, baseUrl = lb.url) {
-      const s = new SyncedStore({
+      const s = transportStore({
         models: [Memo],
         transport: new WebSocketSyncTransport({ baseUrl, token: `${workspaceId}|${userId}`, userId }),
         userId,
@@ -1207,7 +1208,7 @@ describe("3-replica cluster follow-up edges", () => {
       const ws = "lease-lost";
       const lb = startLoadBalancer(() => replicas.map((r) => r.url));
       try {
-        const client = new SyncedStore({
+        const client = transportStore({
           models: [Memo],
           transport: new WebSocketSyncTransport({
             baseUrl: lb.url,
@@ -1248,6 +1249,71 @@ describe("3-replica cluster follow-up edges", () => {
       } finally {
         lb.stop();
       }
+    } finally {
+      for (const s of clients) s.disconnect();
+      await Promise.allSettled(replicas.map((r) => r.stop({ release: false })));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("a replica that loses its lease leaves own.json naming it (its WAL tail is unflushed), so a survivor's delta never answers below the committed head", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-cluster-lease-lost-read-"));
+    const inner = new FileSystemObjectStore(path.join(dir, "bucket"));
+    const lost: string[] = [];
+    const replicas: ClusterSyncbaseServer[] = [];
+    const clients: SyncedStore[] = [];
+    try {
+      for (let i = 0; i < 3; i++) {
+        const replica = await createClusterSyncbaseServer({
+          models: [Memo],
+          objectStore: inner,
+          dataDir: path.join(dir, `replica-${i}`),
+          nodeName: `r${i}`,
+          port: 0,
+          authenticate,
+          walMode: "epoch",
+          flushThresholdEvents: 1_000_000,
+          flushThresholdBytes: 0,
+          leaseRenewIntervalMs: 80,
+          leaseTtlMs: 350,
+          shardRefreshMs: 40,
+          idleEvictMs: 0,
+          clusterSecret: "cluster-test-secret",
+          onLeaseLost: () => lost.push(replica.nodeId),
+        });
+        replicas.push(replica);
+      }
+      await Promise.all(replicas.map((r) => r.refreshPeers()));
+      const ws = "lease-lost-read";
+      const client = transportStore({
+        models: [Memo],
+        transport: new WebSocketSyncTransport({ baseUrl: replicas[0]!.url, token: `${ws}|alice`, userId: "alice" }),
+        userId: "alice",
+        syncGroups: GROUPS,
+      });
+      clients.push(client);
+      await client.connect();
+      await write(client, "only", "in the WAL");
+      await until(() => settled(client), "the write to be acknowledged");
+      // No socket left to reconnect and trigger a takeover: only the reads below reach the survivors.
+      client.disconnect();
+      const owner = replicas.find((r) => r.ownedWorkspaceIds().includes(ws))!;
+      const ownKey = `${workspaceStoragePrefix(ws)}/own.json`;
+      const ownership = async () => JSON.parse(await (await inner.get(ownKey))!.text()) as OwnershipRecord;
+      expect((await ownership()).nodeId).toBe(owner.nodeId);
+
+      await inner.delete(nodeLeaseKey(owner.nodeId));
+      await until(() => lost.includes(owner.nodeId), "onLeaseLost on the owner", 10_000);
+      // Before the fix the dropped workspace was released (nodeId "") without a flush.
+      await Bun.sleep(200);
+      expect((await ownership()).nodeId).toBe(owner.nodeId);
+
+      const survivor = replicas.find((r) => r !== owner)!;
+      const res = await fetch(`${survivor.url}/sync/delta?lastSeq=1`, { headers: { authorization: `Bearer ${ws}|probe` } });
+      expect(res.status).toBe(200);
+      const delta = (await res.json()) as ServerBatch;
+      expect(delta.rebootstrapRequired ?? false).toBe(false);
+      expect(delta.headSeq).toBe(1);
     } finally {
       for (const s of clients) s.disconnect();
       await Promise.allSettled(replicas.map((r) => r.stop({ release: false })));
@@ -1305,7 +1371,7 @@ describe("garbage collection policies", () => {
       expect(server.gcPolicies.manifests).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 0, dryRun: false });
       expect(server.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 3_600_000, intervalMs: 0, dryRun: false });
 
-      const writer = new SyncedStore({
+      const writer = transportStore({
         models: [Memo],
         transport: new WebSocketSyncTransport({ baseUrl: server.url, token: "gc-policies|alice", userId: "alice" }),
         userId: "alice",
@@ -1371,7 +1437,7 @@ describe("single replica with default options", () => {
       return server;
     };
     const connect = async (server: ClusterSyncbaseServer, userId: string) => {
-      const s = new SyncedStore({
+      const s = transportStore({
         models: [Memo],
         transport: new WebSocketSyncTransport({ baseUrl: server.url, token: `solo|${userId}`, userId }),
         userId,

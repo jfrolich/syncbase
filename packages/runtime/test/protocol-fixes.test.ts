@@ -2,7 +2,6 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
-  MemoryLocalEngine,
   type RustWasmModule,
   createInProcessHost,
   type RowKey,
@@ -22,6 +21,7 @@ import {
   MemoryR2Bucket,
   type SqlStorageLike,
   WorkspaceFanout,
+  RustEngine,
   WorkspaceSequencer,
   compactWorkspaceR2,
 } from "../src/index.ts";
@@ -263,7 +263,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     expect(cmdEv.syncGroups).toEqual(["team:eng"]);
 
     // A client with NO command handler registered can still apply the broadcast batch!
-    const dumbClient = new MemoryLocalEngine(schema);
+    const dumbClient = new RustEngine((await loadSyncbaseWasm()) as unknown as RustWasmModule, schema);
     await dumbClient.applyServerBatch(broadcastEvents[0]!);
     expect(dumbClient.get("Issue", "i1")?.fields.votes).toEqual({
       seq: 2,

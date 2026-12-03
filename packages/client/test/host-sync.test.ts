@@ -321,7 +321,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     await y!.save();
     await settle(h1, [a, b]);
     expect(pending(h1).map((o) => o.id)).toEqual(["y"]);
-    await h1.host.opfsHost!.handle({ id: 0, type: "flushL0" } as never);
+    await h1.host.opfsHost!.flushL0();
     a.dispose();
     b.dispose();
     h1.host.dispose();
@@ -380,6 +380,51 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     expect(h.host.opfsHost!.engine!.get("Issue", "z")).toBeDefined();
     s.dispose();
     h.host.dispose();
+  });
+
+  test.each([["one log", undefined], ["partitioned", ["p0", "p1"]]] as const)("a write whose row a rebootstrap brought in before its own event arrived leaves the pending queue and pending.sbw1 (%s)", async (_name, partitions) => {
+    // The cluster failover order (packages/node cluster.test "onLeaseLost ..."): the write is
+    // committed while the host is rebootstrapping, the snapshot already holds its row (and seq),
+    // and the live event carrying its clientEventId arrives after, at or below the replica's head.
+    const srv = new ScriptedServer(wasm, schema, [], partitions ? { partitions: [...partitions] } : {});
+    srv.commit([put("x", "g:1")]);
+    const opfs = memoryOpfs();
+    const h1 = open(srv, opfs);
+    const s1 = tab(h1, ["g:1"]);
+    await s1.connect();
+    await settle(h1, [s1]);
+    const [t] = [...srv.transports];
+    t!.holding = true;
+    const x = await s1.load(Issue, "x");
+    x!.title = "committed during the rebootstrap";
+    await x!.save();
+    await settle(h1, [s1]);
+    expect(srv.submissions.size).toBe(1);
+    srv.process();
+    await s1.performRebootstrap();
+    await settle(h1, [s1]);
+    if (partitions) expect(h1.host.opfsHost!.partitionSeqs).toEqual(Object.fromEntries(Object.entries(srv.partitionSeqs).filter(([, seq]) => seq > 0)));
+    else expect(Number(h1.host.opfsHost!.engine!.headSeq())).toBe(srv.seq);
+    t!.release();
+    await settle(h1, [s1]);
+    expect(pending(h1)).toEqual([]);
+    expect(s1.pendingCount).toBe(0);
+    expect((await s1.load(Issue, "x"))?.title).toBe("committed during the rebootstrap");
+    await h1.host.opfsHost!.flushL0();
+    s1.dispose();
+    h1.host.dispose();
+
+    // Reopened, the host neither keeps the write nor sends it again.
+    const sent = srv.submissions.get([...srv.submissions.keys()][0]!);
+    const h2 = open(srv, opfs);
+    const s2 = tab(h2, ["g:1"]);
+    await s2.connect();
+    await settle(h2, [s2]);
+    expect(pending(h2)).toEqual([]);
+    expect(srv.submissions.get([...srv.submissions.keys()][0]!)).toBe(sent);
+    expect(srv.inbox).toEqual([]);
+    s2.dispose();
+    h2.host.dispose();
   });
 
   test("unsent writes saved without a replica are migrated when the app's schema version moves on", async () => {

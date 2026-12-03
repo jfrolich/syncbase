@@ -28,6 +28,7 @@ import {
   field,
   model,
 } from "@syncbase/client";
+import { transportStore } from "../../client/test/transport-store.ts";
 import {
   type AuthenticatedUser,
   type ManifestV2,
@@ -216,7 +217,7 @@ async function startLiveCluster(walMode: ClusterWalMode, overrides: Partial<Clus
       await replica.stop({ release: true });
     },
     client(workspaceId, userId, replica) {
-      const s = new SyncedStore({
+      const s = transportStore({
         models: [Memo],
         transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId }),
         userId,

@@ -113,11 +113,13 @@ public final class SyncbaseClient {
     private var reconnectAttempt = 0
     private var isDisposed = false
     private var activeSubscriptions: Set<UInt32> = []
+    private let instantModelHashes: Set<UInt32>
 
     public init(config: SyncbaseClientConfig, session: URLSession = .shared) throws {
         self.config = config
         self.clientId = UUID().uuidString.lowercased()
         self.session = session
+        self.instantModelHashes = Self.instantModelHashes(schemaJSON: config.schemaJSON)
         self.engine = try SyncbaseNativeEngine.open(
             schemaJson: config.schemaJSON,
             storageDir: config.storageDirectory?.path
@@ -445,9 +447,22 @@ public final class SyncbaseClient {
         }
     }
 
+    /// The model hash (`subscriptionHash(model, "*", "")`) of each instant model: the bootstrap
+    /// carries them whole, so a subscription set names them, or the server filters their events
+    /// out once the set is non-empty (RFC 0004 section 8.9).
+    private static func instantModelHashes(schemaJSON: String) -> Set<UInt32> {
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(schemaJSON.utf8)) as? [String: Any],
+              let models = obj["models"] as? [String: Any] else { return [] }
+        var hashes: Set<UInt32> = []
+        for (name, model) in models where (model as? [String: Any])?["loadStrategy"] as? String == "instant" {
+            hashes.insert(subscriptionHash(model: name, indexName: "*", keyValue: ""))
+        }
+        return hashes
+    }
+
     private func sendSubscriptionsOverWS() {
         guard let ws = webSocketTask, connectionState == .connected else { return }
-        let list = activeSubscriptions.sorted().map(String.init).joined(separator: ",")
+        let list = activeSubscriptions.union(instantModelHashes).sorted().map(String.init).joined(separator: ",")
         let json = "{\"type\":\"subscribe\",\"subscriptions\":[\(list)]}"
         Task {
             if let wire = try? encodeWireJson(json: json) {

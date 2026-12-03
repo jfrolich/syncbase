@@ -2,11 +2,11 @@ import {
   type AwarenessFrame,
   type CommittedEvent,
   type CrdtRelayFrame,
-  MemoryLocalEngine,
   type PartitionCursorMap,
   type PendingMutation,
   type RowKey,
   type RowState,
+  type RustWasmModule,
   type SchemaDescriptor,
   type ServerBatch,
   decodeWire,
@@ -14,6 +14,8 @@ import {
   isSyncbaseBinary,
 } from "@syncbase/client";
 import type { DurableObjectStateLike, HibernatableWebSocket } from "./bindings.ts";
+import { RustEngine } from "./rust-engine.ts";
+import { loadDefaultWasmModule } from "./wasm-codec.ts";
 import type { FanoutBus } from "./host-adapters.ts";
 import {
   type CrdtCoalescerOptions,
@@ -70,6 +72,8 @@ export interface WorkspaceFanoutOptions {
   hotTailMaxEvents?: number;
   /** Optional schema enabling Fan-out hot-row mirroring for offloaded bootstrap/partial reads. */
   schema?: SchemaDescriptor;
+  /** The WASM module of the hot-row mirror's engine (default: loaded once, `loadDefaultWasmModule`). */
+  wasm?: RustWasmModule;
   /** Optional pre-Sequencer CRDT delta coalescing + immediate peer relay. */
   crdtCoalescing?: FanoutCrdtCoalescingOptions;
   /** Server schema version advertised during WebSocket handshake (default: 1). */
@@ -136,7 +140,14 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _schemaVersion: number;
   private readonly _minClientSchemaVersion: number;
   private readonly _crdtCoalescer?: DocumentCrdtCoalescer<HibernatableWebSocket>;
-  private readonly _hotRowEngine?: MemoryLocalEngine;
+  /**
+   * The hot-row mirror: a rows-only Rust engine (no postings; it serves no queries) that folds
+   * every relayed batch, opened with the first one.
+   */
+  private _hotRowEngine: Promise<RustEngine> | null = null;
+  private _hotRowEngineReady: RustEngine | null = null;
+  private readonly _hotRowSchema?: SchemaDescriptor;
+  private readonly _hotRowWasm?: RustWasmModule;
 
   /**
    * Cross-user write pump:
@@ -181,9 +192,8 @@ export class WorkspaceFanout implements FanoutTarget {
       Math.min(this._schemaVersion, options?.minClientSchemaVersion ?? 1),
     );
 
-    if (options?.schema) {
-      this._hotRowEngine = new MemoryLocalEngine(options.schema);
-    }
+    this._hotRowSchema = options?.schema;
+    this._hotRowWasm = options?.wasm;
 
     if (options?.crdtCoalescing) {
       this._crdtCoalescer = new DocumentCrdtCoalescer<HibernatableWebSocket>(
@@ -277,7 +287,7 @@ export class WorkspaceFanout implements FanoutTarget {
           lastSeq?: number;
           partitionSeqs?: PartitionCursorMap;
         }
-      | { type: "subscribe"; subscriptions: number[] }
+      | { type: "subscribe"; subscriptions: number[]; ackId?: number }
       | { type: "mutate"; mutations: Array<PendingMutation & { op: any }> }
       | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } };
 
@@ -326,6 +336,12 @@ export class WorkspaceFanout implements FanoutTarget {
         }
       }
       ws.serializeAttachment(att);
+      // The set is in force for every event fanned out from now on: a client that fetches a
+      // slice after this answer misses none of its events (RFC 0004 section 8.9).
+      if (msg.type === "subscribe" && typeof msg.ackId === "number") {
+        const payload = { type: "subscribed", ackId: msg.ackId };
+        ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
+      }
       return;
     }
 
@@ -745,12 +761,13 @@ export class WorkspaceFanout implements FanoutTarget {
    * `/sync/bootstrap` and `/sync/partial` can avoid hitting the Sequencer DO.
    */
   readHotRows(syncGroups: string[], model?: string): FanoutHotRowsLookupResult {
-    if (!this._hotRowEngine || !this._hotRowMirrorWarm) {
+    const engine = this._hotRowEngineReady;
+    if (!engine || !this._hotRowMirrorWarm) {
       return { warm: false, rows: [] };
     }
     const allowed = new Set(syncGroups);
     const rows: Array<{ key: RowKey; row: RowState }> = [];
-    for (const item of this._hotRowEngine.exportConfirmedRows()) {
+    for (const item of engine.exportConfirmedRows(true)) {
       if (model && item.key.model !== model) continue;
       const isAllowed =
         item.row.syncGroups.length === 0 || item.row.syncGroups.some((g) => allowed.has(g));
@@ -839,10 +856,18 @@ export class WorkspaceFanout implements FanoutTarget {
       }
     }
 
-    if (this._hotRowEngine && batch.events.length > 0) {
-      await this._hotRowEngine.applyServerBatch(batch);
+    if (this._hotRowSchema && batch.events.length > 0) {
+      const engine = await (this._hotRowEngine ??= this.openHotRowEngine(this._hotRowSchema));
+      await engine.applyServerBatch(batch);
       this._hotRowMirrorWarm = true;
     }
+  }
+
+  private async openHotRowEngine(schema: SchemaDescriptor): Promise<RustEngine> {
+    const engine = new RustEngine(this._hotRowWasm ?? (await loadDefaultWasmModule()), schema);
+    engine.setRowsOnly(true);
+    this._hotRowEngineReady = engine;
+    return engine;
   }
 
   /** Relay immediately to every other socket that shares a sync group with the sender. */

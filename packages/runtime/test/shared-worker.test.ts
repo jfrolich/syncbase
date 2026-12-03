@@ -4,17 +4,17 @@ import {
   type InMemoryServerBackend,
   InMemorySyncHub,
   LeaderElectedPort,
-  MemoryLocalEngine,
   Model,
   type OpfsDirectoryHandleLike,
   type OpfsFileHandleLike,
   type PendingMutation,
-  SharedPortClient,
   type SharedPortLike,
   SharedSyncbaseHost,
   SyncedStore,
   type SyncTransport,
+  type RustWasmModule,
   type WebLocksLike,
+  createInProcessHost,
   buildSchemaDescriptor,
   decodeRow,
   encodeRows,
@@ -23,6 +23,8 @@ import {
   model,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { ServerEngine } from "../../client/test/server-engine.ts";
+import { transportStore } from "../../client/test/transport-store.ts";
 
 @model({ name: "Card", loadStrategy: "instant" })
 class Card extends Model {
@@ -103,7 +105,7 @@ function createMemoryOpfsRoot(): {
 
 function createTestHub() {
   const schema = buildSchemaDescriptor([Card]);
-  const srv = new MemoryLocalEngine(schema);
+  const srv = new ServerEngine(schema);
   let seq = 0;
   const log: Array<{ seq: number; clientEventId: string | null; op: any }> = [];
   const backend: InMemoryServerBackend = {
@@ -111,10 +113,9 @@ function createTestHub() {
       const events = [];
       for (const m of mutations) {
         seq++;
-        const ev = { seq, clientEventId: m.clientEventId, op: m.op };
-        log.push(ev);
-        await srv.applyServerBatch({ events: [ev], rejected: [], headSeq: seq });
-        events.push(ev);
+        const [ev] = await srv.applyServerBatch({ events: [{ seq, clientEventId: m.clientEventId, op: m.op }], rejected: [], headSeq: seq });
+        log.push(ev!);
+        events.push(ev!);
       }
       return { events, rejected: [], headSeq: seq };
     },
@@ -192,7 +193,7 @@ function createMultiTabEnv() {
   return { createChannel, locks };
 }
 
-describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS across tabs)", () => {
+describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS across tabs)", () => {
   // Host-backed tabs (RFC 0004 Phase 2b): the host runs the sync loop for both.
   test("two host-backed tabs share one Rust WASM instance, one upstream WS, live cross-tab sync, and OPFS SBSEG001 persistence", async () => {
     const wasm = await loadSyncbaseWasm();
@@ -312,12 +313,12 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
       // A host-backed tab; `client` is its port's client (closing the tab: `client.disconnect()`).
       const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "presence-db", upstream: true }, clientId, userId: "alice" });
       await store.connect();
-      const client = { disconnect: () => (store as unknown as { _hostPort: { disconnect(): void } })._hostPort.disconnect() };
+      const client = { disconnect: () => (store as unknown as { _port: { disconnect(): void } })._port.disconnect() };
       return { store, client };
     };
     const tabA = await tab("tab-a");
     const tabB = await tab("tab-b");
-    const remote = new SyncedStore({ models: [Card], transport: hub.createTransport(), clientId: "remote", userId: "bob" });
+    const remote = transportStore({ models: [Card], transport: hub.createTransport(), clientId: "remote", userId: "bob" });
     await remote.connect();
     const payload = (n: number) => new Uint8Array([n]);
 
@@ -360,7 +361,7 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     const opfs = createMemoryOpfsRoot();
 
     // Someone else fills the workspace first, so this client's rows arrive through bootstrap.
-    const seeder = new SyncedStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
+    const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
     await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
     await Bun.sleep(20);
@@ -408,7 +409,7 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     const hub = createTestHub();
     const opfs = createMemoryOpfsRoot();
 
-    const seeder = new SyncedStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
+    const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
     await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
     await Bun.sleep(20);
@@ -446,8 +447,7 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     expect(await second.store.restoreLocal()).toBe(true);
     const opfsHost = second.host.opfsHost!;
     const seeded = decodeRow(opfsHost.engine!.get("Card", "seed-1")!);
-    const res = await opfsHost.handle({ id: 0, type: "hydrateRows", rows: encodeRows([{ key: { model: "Card", id: "later-1" }, row: seeded }]), headSeq: head } as never);
-    expect(res.ok).toBe(true);
+    await opfsHost.hydrateRows(encodeRows([{ key: { model: "Card", id: "later-1" }, row: seeded }]), head);
     expect(second.store.headSeq).toBe(head);
     await second.close();
 
@@ -465,7 +465,7 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     const hub = createTestHub();
     const opfs = createMemoryOpfsRoot();
 
-    const seeder = new SyncedStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
+    const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
     await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
     await Bun.sleep(20);
@@ -527,88 +527,82 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
   });
 
   test("Web-Locks leader election fallback (Android Chrome / mobile Safari) elects 1 leader and fails over seamlessly", async () => {
-    const wasm = await loadSyncbaseWasm();
-    const schema = buildSchemaDescriptor([Card]);
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     const hub = createTestHub();
     const opfs = createMemoryOpfsRoot();
     const env = createMultiTabEnv();
 
-    let upstreamCreated = 0;
-    const createUpstream = () => {
-      upstreamCreated++;
-      return hub.createTransport();
+    // The leader tab's host: one Rust engine on the shared OPFS root and one upstream.
+    let hostsOpened = 0;
+    const openHost = () => {
+      hostsOpened++;
+      const h = createInProcessHost({
+        models: [Card],
+        wasm,
+        transport: hub.createTransport(),
+        dbName: "mobile-fallback",
+        opfsOptions: { getOpfsRoot: async () => opfs.root, idleFlushMs: 5 },
+      });
+      return { connect: () => h.connect(), dispose: () => h.host.dispose() };
     };
+    const tab = (port: LeaderElectedPort) =>
+      new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "mobile-fallback", upstream: true }, userId: "alice" });
+    const leaderPort = () => new LeaderElectedPort({ channelName: "mobile-fallback", openHost, createChannel: env.createChannel, locks: env.locks });
 
-    const port1 = new LeaderElectedPort({
-      channelName: "mobile-fallback",
-      loadWasm: () => wasm,
-      opfsOptions: { getOpfsRoot: async () => opfs.root },
-      createUpstream,
-      createChannel: env.createChannel,
-      locks: env.locks,
-    });
+    const port1 = leaderPort();
     await Bun.sleep(10);
     expect(port1.role).toBe("leader");
-    expect(upstreamCreated).toBe(1);
+    expect(hostsOpened).toBe(1);
 
-    const port2 = new LeaderElectedPort({
-      channelName: "mobile-fallback",
-      loadWasm: () => wasm,
-      opfsOptions: { getOpfsRoot: async () => opfs.root },
-      createUpstream,
-      createChannel: env.createChannel,
-      locks: env.locks,
-    });
+    const port2 = leaderPort();
     await Bun.sleep(10);
     expect(port2.role).toBe("follower");
-    // Follower did NOT open a second WebSocket!
-    expect(upstreamCreated).toBe(1);
+    // The follower did NOT open a second host (and WebSocket)!
+    expect(hostsOpened).toBe(1);
 
-    const c1 = new SharedPortClient({ port: port1, schema, dbName: "mobile-fallback", backendLabel: "leader-tab:opfs" });
-    const c2 = new SharedPortClient({ port: port2, schema, dbName: "mobile-fallback", backendLabel: "follower-tab:opfs" });
-    const s1 = new SyncedStore({ models: [Card], localEngine: c1.engine, transport: c1.transport, userId: "alice" });
-    const s2 = new SyncedStore({ models: [Card], localEngine: c2.engine, transport: c2.transport, userId: "alice" });
-
+    const s1 = tab(port1);
+    const s2 = tab(port2);
     await s1.connect();
     await s2.connect();
 
     await s1.create(Card, { title: "Before failover", boardId: "eng" }, { id: "m1" }).save();
     await Bun.sleep(30);
-    expect(s2.get(Card, "m1")?.title).toBe("Before failover");
+    expect((await s2.load(Card, "m1"))?.title).toBe("Before failover");
 
-    // Leader tab closes -> Follower automatically wins the Web Lock and promotes to Leader!
+    // Leader tab closes -> the follower wins the Web Lock, opens the one host and every store rebinds.
     s1.dispose();
-    c1.disconnect();
+    port1.close();
+    // Written while no host runs: the tab keeps it until the new host takes it.
+    await s2.create(Card, { title: "During failover", boardId: "eng" }, { id: "m2" }).save();
     await Bun.sleep(30);
     expect(port2.role).toBe("leader");
-    expect(upstreamCreated).toBe(2);
+    expect(hostsOpened).toBe(2);
 
-    // Promoted Tab 2 continues writing cleanly through its new single upstream WS!
-    await s2.create(Card, { title: "After failover", boardId: "eng" }, { id: "m2" }).save();
-    await Bun.sleep(25);
-    expect(s2.get(Card, "m2")?.title).toBe("After failover");
+    // The promoted tab keeps writing through its new single upstream.
+    await s2.create(Card, { title: "After failover", boardId: "eng" }, { id: "m3" }).save();
+    await Bun.sleep(30);
+    expect((await s2.load(Card, "m2"))?.title).toBe("During failover");
+    expect((await s2.load(Card, "m3"))?.title).toBe("After failover");
+    expect(s2.pendingCount).toBe(0);
 
-    // The old leader closed before anything reached OPFS, so the new host's engine started empty.
-    // Tab 2 re-seeds it: a tab attaching now must get the rows from before the failover too.
-    const port3 = new LeaderElectedPort({
-      channelName: "mobile-fallback",
-      loadWasm: () => wasm,
-      opfsOptions: { getOpfsRoot: async () => opfs.root },
-      createUpstream,
-      createChannel: env.createChannel,
-      locks: env.locks,
-    });
+    // A tab attaching now reads every row, from before and after the failover, from the new host.
+    const port3 = leaderPort();
     await Bun.sleep(10);
     expect(port3.role).toBe("follower");
-    const c3 = new SharedPortClient({ port: port3, schema, dbName: "mobile-fallback", backendLabel: "follower-tab:opfs" });
-    const s3 = new SyncedStore({ models: [Card], localEngine: c3.engine, transport: c3.transport, userId: "alice" });
-    await c3.engine.init();
-    expect(s3.get(Card, "m1")?.title).toBe("Before failover");
-    expect(s3.get(Card, "m2")?.title).toBe("After failover");
+    const s3 = tab(port3);
+    await s3.connect();
+    expect((await s3.load(Card, "m1"))?.title).toBe("Before failover");
+    expect((await s3.load(Card, "m2"))?.title).toBe("During failover");
+    expect((await s3.load(Card, "m3"))?.title).toBe("After failover");
+    // And the server has the write made during the failover, once.
+    const remote = transportStore({ models: [Card], transport: hub.createTransport(), userId: "bob" });
+    await remote.connect();
+    expect((await remote.load(Card, "m2"))?.title).toBe("During failover");
+    expect(remote.all(Card).map((c) => c.id).sort()).toEqual(["m1", "m2", "m3"]);
+    remote.dispose();
     s3.dispose();
-    c3.disconnect();
-
+    port3.close();
     s2.dispose();
-    c2.disconnect();
+    port2.close();
   });
 });

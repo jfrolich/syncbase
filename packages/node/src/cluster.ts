@@ -1042,7 +1042,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     local.owned = null;
     for (const shard of owned.shards.values()) shard.remove();
     owned.shards.clear();
-    void coordinator.release(local.workspaceKey, owned.epoch).catch(() => {});
+    // Not `release`: the WAL tail is unflushed, so the workspace must not read as cleanly released.
+    coordinator.abandon(local.workspaceKey, owned.epoch);
     local.fanout.closeAllSockets(1012, "owner changed");
     local.ownerIdentity = null;
   }

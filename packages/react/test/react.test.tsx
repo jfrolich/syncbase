@@ -6,7 +6,6 @@ import {
   type CrdtFieldController,
   type InMemoryServerBackend,
   InMemorySyncHub,
-  MemoryLocalEngine,
   Model,
   type PartialLoadRequest,
   type ReactiveCollection,
@@ -25,6 +24,7 @@ import {
 } from "@syncbase/client";
 import { SuspenseResource, runInTransition, signal } from "@syncbase/reactive";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
+import { ServerEngine } from "../../client/test/server-engine.ts";
 import { installMinimalDom } from "./minimal-dom.ts";
 import {
   SyncbaseProvider,
@@ -109,7 +109,7 @@ afterEach(() => {
 describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
   test("plain components with useModel() and useCollection() suspend while partial slice hydrates and resolve with data", async () => {
     const schema = buildSchemaDescriptor([User, Team, Todo]);
-    const serverEngine = new MemoryLocalEngine(schema);
+    const serverEngine = new ServerEngine(schema);
     await serverEngine.applyServerBatch({
       headSeq: 2,
       rejected: [],
@@ -214,7 +214,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     const dom = installMinimalDom();
     try {
       const schema = buildSchemaDescriptor([User, Team, Todo]);
-      const serverEngine = new MemoryLocalEngine(schema);
+      const serverEngine = new ServerEngine(schema);
       await serverEngine.applyServerBatch({
         headSeq: 4,
         rejected: [],
@@ -365,7 +365,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     const dom = installMinimalDom();
     try {
       const schema = buildSchemaDescriptor([User, Team, Todo]);
-      const serverEngine = new MemoryLocalEngine(schema);
+      const serverEngine = new ServerEngine(schema);
       await serverEngine.applyServerBatch({
         headSeq: 4,
         rejected: [],
@@ -737,7 +737,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     const dom = installMinimalDom();
     try {
       const schema = buildSchemaDescriptor([User, Team, Todo]);
-      const serverEngine = new MemoryLocalEngine(schema);
+      const serverEngine = new ServerEngine(schema);
       await serverEngine.applyServerBatch({
         headSeq: 7,
         rejected: [],

@@ -123,9 +123,7 @@ scope.addEventListener("message", async (ev) => {
       else if (m.job === "hydrate") {
         // One hydration request of every row (encoded beforehand): the host merges it in
         // slices through its queue (RFC 0004 section 10.3).
-        const opfs = await (host as unknown as { ensureOpfsHost(): Promise<{ handle(req: unknown): Promise<{ ok: boolean; error?: string }> }> }).ensureOpfsHost();
-        const res = await opfs.handle({ id: 0, type: "hydrateRows", rows: preparedFrame!, headSeq: 1 });
-        if (!res.ok) throw new Error(res.error);
+        await host.withEngine((o) => o.hydrateRows(preparedFrame!, 1), { stepped: true });
       } else if (m.job === "memtable") {
         // Rewrite rows so the memtable holds them again (for the next flush).
         seq++;

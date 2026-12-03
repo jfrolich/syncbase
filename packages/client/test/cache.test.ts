@@ -49,8 +49,7 @@ function setup(opts: { maxCachedModels?: number; liveUpdateBudgetMs?: number } =
   const server = async (ops: MutationOp[], rejected: Array<{ clientEventId: string; reason: string }> = []) => {
     if (!host.host.opfsHost) await store.settled();
     const events = ops.map((op) => ({ seq: ++seq, clientEventId: null, op: opToRustJson(op) }));
-    const res = await host.host.opfsHost!.handle({ id: 0, type: "applyServerBatch", batchJson: JSON.stringify({ events, rejected, headSeq: seq }) });
-    if (!res.ok) throw new Error(res.error);
+    await host.host.opfsHost!.applyServerBatch(JSON.stringify({ events, rejected, headSeq: seq }));
     await settle();
   };
   const settle = async () => {

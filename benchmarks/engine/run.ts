@@ -1,11 +1,13 @@
 /**
- * Engine benchmark driver: TypeScript `MemoryLocalEngine` against the Rust
- * `WasmLocalEngine`, rows loaded by `hydrateRows` and by `applyServerBatch`.
+ * Engine benchmark driver: the Rust engine (WASM), rows loaded by
+ * `hydrateRows` and by `applyServerBatch`. The TypeScript engine it was
+ * compared with is gone (RFC 0004 Phase 4); its last numbers are in
+ * `results/rfc0004-phase3b-engine.md` (the `ts/*` columns).
  *
  *   bun run bench:engine [--rows 50000] [--label after] [--runs 1]
  *
- * Every (engine, load) pair runs `src/scenario.ts` in its own Bun process;
- * with `--runs n` each pair runs n times and every number is the median.
+ * Every load runs `src/scenario.ts` in its own Bun process; with `--runs n`
+ * each runs n times and every number is the median.
  * Writes `results/<label>.json` and `results/<label>.md`.
  * `SB_WASM_FILE=<path>` benchmarks another build of the WASM bundle.
  */
@@ -22,9 +24,7 @@ const rows = arg("rows", "50000");
 const label = arg("label", new Date().toISOString().slice(0, 10));
 const runs = Number(arg("runs", "1"));
 const pairs = [
-  ["ts", "hydrate"],
   ["wasm", "hydrate"],
-  ["ts", "batch"],
   ["wasm", "batch"],
 ] as const;
 
@@ -32,7 +32,7 @@ type Result = Record<string, unknown>;
 
 async function scenario(engine: string, load: string): Promise<Result> {
   const child = Bun.spawn(
-    ["bun", path.join(import.meta.dir, "src/scenario.ts"), "--engine", engine, "--load", load, "--rows", rows],
+    ["bun", path.join(import.meta.dir, "src/scenario.ts"), "--load", load, "--rows", rows],
     { stdout: "pipe", stderr: "inherit", env: process.env },
   );
   const text = await new Response(child.stdout).text();
@@ -119,6 +119,7 @@ const md = [
   "",
   `${rows} rows of about 1 KB, p50 of each operation, Bun ${Bun.version}, ${runs} run(s) per column (median).`,
   "Columns: engine / how the rows were loaded. \"flushed\" rows are read from row segments after `flushL0`.",
+  "The TypeScript engine (`ts/*` columns until RFC 0004 Phase 4) is gone; its last numbers are in `rfc0004-phase3b-engine.md`.",
   "",
   `| operation | ${cols.join(" | ")} |`,
   `| --- | ${cols.map(() => "---").join(" | ")} |`,

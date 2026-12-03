@@ -1,23 +1,32 @@
 import { describe, expect, test } from "bun:test";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
   type CrdtFieldController,
   type InMemoryServerBackend,
+  type MutationOp,
+  type RustWasmModule,
   InMemorySyncHub,
-  MemoryLocalEngine,
-  MemoryPersistence,
   Model,
   SimpleTextCrdtCodec,
   type SimpleTextDoc,
   SyncedStore,
   buildSchemaDescriptor,
+  commandApply,
   crdtField,
+  createInProcessHost,
+  decodeRow,
+  decodeRows,
   decodeWire,
   defineCommand,
   encodeWire,
   field,
   isSyncbaseBinary,
   model,
+  opToRustJson,
 } from "../src/index.ts";
+import { memoryOpfs } from "./scripted-server.ts";
+
+const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
 @model({ name: "Note", loadStrategy: "instant" })
 class Note extends Model {
@@ -67,44 +76,54 @@ describe("@syncbase/client binary SBW1 wire codec & durable offline persistence"
   });
 
   test("offline writes + CRDT edits + semantic commands survive simulated reload and flush on reconnect", async () => {
-    const schema = buildSchemaDescriptor([Note]);
-    const srv = new MemoryLocalEngine(schema);
-    srv.registerCommand(likeNote);
+    // The server: a Rust engine folding the log; commands expand on the server, as the runtime's do.
+    const srv = new wasm.WasmEngine(JSON.stringify(buildSchemaDescriptor([Note])));
     let seq = 0;
-    const log: Array<{ seq: number; clientEventId: string | null; op: any }> = [];
+    const log: Array<{ seq: number; clientEventId: string | null; op: MutationOp }> = [];
+    const expand = (op: MutationOp): MutationOp => {
+      if (op.op !== "command") return op;
+      const row = srv.get(op.model, op.id);
+      const ops = likeNote.apply({ model: op.model, id: op.id, current: row ? decodeRow(row) : null, payload: op.payload as { by: number } });
+      return ops.length === 1 ? ops[0]! : { op: "batch", model: op.model, id: op.id, ops };
+    };
     const backend: InMemoryServerBackend = {
       async submitMutations(_u, _g, mutations) {
         const events = [];
         for (const m of mutations) {
           seq++;
-          const ev = { seq, clientEventId: m.clientEventId, op: m.op };
+          const ev = { seq, clientEventId: m.clientEventId, op: expand(m.op) };
           log.push(ev);
-          await srv.applyServerBatch({ events: [ev], rejected: [], headSeq: seq });
+          srv.applyServerBatch(JSON.stringify({ events: [{ ...ev, op: opToRustJson(ev.op) }], rejected: [], headSeq: seq }));
           events.push(ev);
         }
         return { events, rejected: [], headSeq: seq };
       },
       async fetchBootstrap() {
-        return { rows: srv.scanModel("Note"), headSeq: seq };
+        return { rows: decodeRows(srv.exportConfirmedRows!(false)), headSeq: seq };
       },
-      async fetchPartial(params) {
-        return { rows: srv.scanIndex(params.model, params.indexName, params.keyValue), firstSeq: seq };
+      async fetchPartial() {
+        return { rows: [], firstSeq: seq };
       },
       async fetchDelta(afterSeq) {
         return { events: log.filter((e) => e.seq > afterSeq), rejected: [], headSeq: seq };
       },
     };
     const hub = new InMemorySyncHub(backend);
-    const persistence = new MemoryPersistence();
+    // The browser's OPFS: the replica and `pending.sbw1` of the engine host survive a reload.
+    const opfs = memoryOpfs();
+    const browserHost = () =>
+      createInProcessHost({
+        models: [Note],
+        commands: [likeNote],
+        wasm,
+        transport: hub.createTransport(),
+        dbName: "notes",
+        opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 },
+      });
 
     // Session 1: connect, hydrate, go offline, make local edits + CRDT + semantic command, reload!
-    const store1 = new SyncedStore({
-      models: [Note],
-      commands: [likeNote],
-      transport: hub.createTransport(),
-      userId: "alice",
-      persistence,
-    });
+    const host1 = browserHost();
+    const store1 = new SyncedStore({ models: [Note], host: host1, userId: "alice" });
     await store1.connect();
 
     const note = store1.create(Note, { title: "Initial" }, { id: "n1" });
@@ -117,21 +136,18 @@ describe("@syncbase/client binary SBW1 wire codec & durable offline persistence"
     await note.save();
     note.body.doc.append("alice", "Offline CRDT paragraph");
     await store1.runCommand(likeNote, note, { by: 3 });
+    await store1.settled();
     expect(store1.pendingCount).toBeGreaterThanOrEqual(3);
     await store1.flushPersistence();
     store1.dispose();
+    host1.host.dispose();
 
     // Session 2 (after browser reload): restores offline state immediately BEFORE connecting, then flushes on connect!
-    const store2 = new SyncedStore({
-      models: [Note],
-      commands: [likeNote],
-      transport: hub.createTransport(),
-      userId: "alice",
-      persistence,
-    });
-    const restored = await store2.restoreFromPersistence();
+    const host2 = browserHost();
+    const store2 = new SyncedStore({ models: [Note], host: host2, userId: "alice" });
+    const restored = await store2.restoreLocal();
     expect(restored).toBe(true);
-    const restoredNote = store2.get(Note, "n1");
+    const restoredNote = await store2.load(Note, "n1");
     expect(restoredNote?.title).toBe("Edited Offline");
     expect(restoredNote?.likes).toBe(3);
     expect(restoredNote?.body.doc.toString()).toBe("Offline CRDT paragraph");
@@ -139,16 +155,13 @@ describe("@syncbase/client binary SBW1 wire codec & durable offline persistence"
 
     // Reconnect and verify everything flushes cleanly to a second peer (bob)!
     await store2.connect();
+    await store2.settled();
     expect(store2.pendingCount).toBe(0);
 
-    const bob = new SyncedStore({
-      models: [Note],
-      commands: [likeNote],
-      transport: hub.createTransport(),
-      userId: "bob",
-    });
+    const bobHost = createInProcessHost({ models: [Note], commands: [likeNote], wasm, transport: hub.createTransport(), opfsOptions: { getOpfsRoot: async () => null } });
+    const bob = new SyncedStore({ models: [Note], host: bobHost, userId: "bob" });
     await bob.connect();
-    const bobNote = bob.get(Note, "n1");
+    const bobNote = await bob.load(Note, "n1");
     expect(bobNote?.title).toBe("Edited Offline");
     expect(bobNote?.likes).toBe(3);
     expect(bobNote?.body.doc.toString()).toBe("Offline CRDT paragraph");

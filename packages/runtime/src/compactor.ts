@@ -19,9 +19,9 @@ import {
   fromWireExplainReport,
   fromWireQueryResult,
   isRowDeleted,
-  mergeRowStates,
   toMigrationRegistry,
 } from "@syncbase/client";
+import { mergeRowStates } from "./row-merge.ts";
 import {
   type R2BucketLike,
   type SegmentCodec,

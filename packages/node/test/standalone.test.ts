@@ -4,11 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import {
   Model,
-  SyncedStore,
   WebSocketSyncTransport,
   field,
   model,
 } from "@syncbase/client";
+import { transportStore } from "../../client/test/transport-store.ts";
 import { createJwtAuthenticator, signSyncbaseToken } from "@syncbase/runtime";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
 
@@ -45,13 +45,13 @@ describe("@syncbase/node standalone self-hosted server", () => {
       const unauth = await fetch(`${srv.url}/sync/bootstrap`);
       expect(unauth.status).toBe(401);
 
-      const storeA = new SyncedStore({
+      const storeA = transportStore({
         models: [Memo],
         transport: new WebSocketSyncTransport({ baseUrl: srv.url, token: tokenA, userId: "alice" }),
         userId: "alice",
         syncGroups: ["team:all"],
       });
-      const storeB = new SyncedStore({
+      const storeB = transportStore({
         models: [Memo],
         transport: new WebSocketSyncTransport({ baseUrl: srv.url, token: tokenB, userId: "bob" }),
         userId: "bob",

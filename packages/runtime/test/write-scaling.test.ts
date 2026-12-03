@@ -3,15 +3,14 @@ import { describe, expect, test } from "bun:test";
 import {
   type CrdtFieldController,
   type CrdtRelayFrame,
-  MemoryLocalEngine,
   Model,
   type PartitionCursorMap,
+  type RustWasmModule,
   type ServerBatch,
   SimpleTextCrdtCodec,
   type SimpleTextDoc,
   type SyncTransport,
   SyncedStore,
-  WasmLocalEngine,
   buildSchemaDescriptor,
   crdtField,
   field,
@@ -27,6 +26,7 @@ import {
   MemoryR2Bucket,
   PartitionedEdgeSegmentReader,
   PartitionedWorkspaceSequencer,
+  RustEngine,
   type SqlStorageLike,
   WorkspaceFanout,
   WorkspaceSequencer,
@@ -534,10 +534,9 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     fanout.acceptClient(wsAlice, { clientId: "c-alice", userId: "alice", syncGroups: ["team:eng"], subscriptions: [] });
     fanout.acceptClient(wsBob, { clientId: "c-bob", userId: "bob", syncGroups: ["team:eng"], subscriptions: [] });
 
-    // Local engines (both TS MemoryLocalEngine and real Rust WasmLocalEngine!) queue Alice's pending ops.
-    const wasm = await loadSyncbaseWasm();
-    const memEngine = new MemoryLocalEngine(schema);
-    const wasmEngine = new WasmLocalEngine(wasm, schema);
+    // Alice's local engine (the Rust engine) queues her pending ops.
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+    const wasmEngine = new RustEngine(wasm, schema);
 
     const aliceDoc = SimpleTextCrdtCodec.createDoc();
     const bobDoc = SimpleTextCrdtCodec.createDoc();
@@ -547,7 +546,6 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
       const uA = aliceDoc.append("alice", `a${i}`);
       const idA = `alice-k-${i}`;
       const opA = { op: "crdtUpdate" as const, model: "Issue", id: "doc-1", field: "body", update: uA, syncGroups: ["team:eng"] };
-      await memEngine.applyLocal(idA, opA);
       await wasmEngine.applyLocal(idA, opA);
       await fanout.onWebSocketMessage(
         wsAlice,
@@ -586,7 +584,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     expect(fanout.crdtStats?.mergedUpdatesEmitted).toBe(1);
     expect(seq.manifest.headSeq).toBe(1);
 
-    // Apply the single authoritative delta to BOTH TS MemoryLocalEngine and Rust WasmLocalEngine:
+    // Apply the single authoritative delta to Alice's engine:
     // all 10 of Alice's pending mutations confirm and clear cleanly!
     const deltaMsg = wsAlice.parsedMessages().find((m) => m.type === "delta");
     expect(deltaMsg).toBeDefined();
@@ -599,13 +597,11 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     };
     expect(serverBatch.events[0].coalescedClientEventIds.length).toBe(20);
 
-    await memEngine.applyServerBatch(serverBatch);
     await wasmEngine.applyServerBatch(serverBatch);
-    expect(memEngine.pendingMutations().length).toBe(0);
     expect(wasmEngine.pendingMutations().length).toBe(0);
 
     // Reconstruct CRDT text from confirmed engine state: contains all 20 edits from Alice & Bob!
-    const verifyDocText = (row: ReturnType<typeof memEngine.get>) => {
+    const verifyDocText = (row: ReturnType<typeof wasmEngine.get>) => {
       const entry = row?.fields.body;
       expect(entry?.kind).toBe("crdt");
       const d = SimpleTextCrdtCodec.createDoc();
@@ -615,12 +611,10 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
       }
       return d.toString();
     };
-    const memText = verifyDocText(memEngine.get("Issue", "doc-1"));
     const wasmText = verifyDocText(wasmEngine.get("Issue", "doc-1"));
-    expect(memText).toBe(wasmText);
     for (let i = 0; i < 10; i++) {
-      expect(memText).toContain(`a${i}`);
-      expect(memText).toContain(`b${i}`);
+      expect(wasmText).toContain(`a${i}`);
+      expect(wasmText).toContain(`b${i}`);
     }
 
     fanout.dispose();
@@ -717,17 +711,10 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     expect(partitions.get("team:design")!.manifest.headSeq).toBe(1);
     expect(partitions.get("stream:audit")!.manifest.headSeq).toBe(1);
 
-    // BOTH TS MemoryLocalEngine and Rust WasmLocalEngine handle overlapping seq=1 across partitions without collision!
-    const wasm = await loadSyncbaseWasm();
-    const mem = new MemoryLocalEngine(schema);
-    const wasmEng = new WasmLocalEngine(wasm, schema);
-    await mem.applyServerBatch(batch);
+    // The Rust engine handles overlapping seq=1 across partitions without collision!
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+    const wasmEng = new RustEngine(wasm, schema);
     await wasmEng.applyServerBatch(batch);
-
-    expect(mem.get("Issue", "eng-1")?.fields.title).toMatchObject({ value: "Eng task" });
-    expect(mem.get("Issue", "des-1")?.fields.title).toMatchObject({ value: "Design task" });
-    expect(mem.get("AuditLog", "log-1")?.fields.message).toMatchObject({ value: "created eng-1" });
-    expect(mem.partitionSeqs()).toEqual({ "team:eng": 2, "team:design": 1, "stream:audit": 1 });
 
     expect(wasmEng.get("Issue", "eng-1")?.fields.title).toMatchObject({ value: "Eng task" });
     expect(wasmEng.get("Issue", "des-1")?.fields.title).toMatchObject({ value: "Design task" });

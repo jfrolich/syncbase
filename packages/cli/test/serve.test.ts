@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { signSyncbaseToken } from "@syncbase/runtime";
 import { SyncedStore, WebSocketSyncTransport, buildSchemaDescriptor } from "@syncbase/client";
+import { transportStore } from "../../client/test/transport-store.ts";
 import { createLockfile, parseSchemaFromTypeScript, writeLockfile } from "@syncbase/schema";
 import { FileSystemObjectStore } from "@syncbase/node";
 import { startMockS3 } from "../../node/test/mock-s3.ts";
@@ -58,7 +59,7 @@ async function serve(argv: string[], opts: Parameters<typeof startSyncbaseServe>
 }
 
 function client(baseUrl: string, token: string, userId: string): SyncedStore {
-  const store = new SyncedStore({
+  const store = transportStore({
     models: [Memo],
     commands: [shout],
     transport: new WebSocketSyncTransport({ baseUrl, token, userId }),

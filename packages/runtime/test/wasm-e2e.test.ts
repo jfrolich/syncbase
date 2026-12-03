@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   Model,
   OpfsWorkerHost,
-  WasmLocalEngine,
+  type RustWasmModule,
   buildSchemaDescriptor,
   decodeRow,
   field,
@@ -14,6 +14,7 @@ import { emittingTransport, hostStore, memoryOpfs } from "./host-helpers.ts";
 import {
   EdgeSegmentReader,
   MemoryR2Bucket,
+  RustEngine,
   WorkspaceSequencer,
   compactWorkspaceR2,
   createWasmSegmentCodec,
@@ -207,36 +208,29 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     });
   });
 
-  test("OpfsWorkerHost handles init, applyLocal, flushL0, and get over Rust WASM", async () => {
+  test("OpfsWorkerHost handles init, a local write, flushL0, and get over Rust WASM", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Issue]);
     const host = new OpfsWorkerHost(wasm);
 
-    const initRes = await host.handle({
-      id: 1,
-      type: "init",
-      schemaJson: JSON.stringify(schema),
-      dbName: "test-db",
-    });
-    expect(initRes.ok).toBe(true);
+    const init = await host.init(JSON.stringify(schema), "test-db");
+    expect(init.headSeq).toBe(0);
 
-    const applyRes = await host.handle({
-      id: 2,
-      type: "applyLocal",
-      clientEventId: "c-1",
-      opJson: JSON.stringify({
+    host.engine!.applyLocal(
+      "c-1",
+      JSON.stringify({
         op: "put",
         model: "Issue",
         id: "w-1",
         fields: { title: { t: "String", v: "Stored in Worker" }, teamId: { t: "String", v: "eng" } },
         sync_groups: ["team:eng"],
       }),
-    });
-    expect(applyRes.ok).toBe(true);
+    );
+    await host.flushL0();
 
-    const getRes = await host.handle({ id: 3, type: "get", model: "Issue", rowId: "w-1" });
-    expect(getRes.ok).toBe(true);
-    const row = decodeRow((getRes as { ok: true; result: Uint8Array }).result);
+    const raw = host.engine!.get("Issue", "w-1");
+    expect(raw).toBeDefined();
+    const row = decodeRow(raw!);
     expect(row.fields.title).toEqual({ seq: 1, kind: "scalar", value: "Stored in Worker" });
   });
 
@@ -244,7 +238,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Issue]);
     // The engine on its own (a host runs the same engine; its overlays are covered by the host suites).
-    const engine = new WasmLocalEngine(wasm, schema);
+    const engine = new RustEngine(wasm as unknown as RustWasmModule, schema);
 
     // Seed two confirmed rows and flush i1 into an immutable SBSEG001 segment while i2 stays in memtable.
     await engine.applyServerBatch({

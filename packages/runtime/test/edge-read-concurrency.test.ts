@@ -9,9 +9,10 @@
  *   queries in between (single and partitioned, with sync-group filters,
  *   sorts, text and cursors paged to the end while writes land between
  *   pages). Every answer equals brute force over the server's rows at the
- *   `headSeq` it reports. The oracle is the TypeScript engine over the rows
- *   the committed events produce (an implementation independent of the
- *   index, the segments and the Rust executor).
+ *   `headSeq` it reports. The oracle (`query-oracle.ts`) tests every row
+ *   against the filter, sorts and pages, over the rows the committed events
+ *   produce in a rows-only Rust engine: nothing of the index, the planner,
+ *   `index_exec`, the segments or the edge reader.
  * - Forced interleavings: a consolidation between the tail read and the
  *   manifest read, and between the manifest read and the first range read;
  *   the bound on reloads; a compaction that deletes an object mid-query (and
@@ -30,13 +31,13 @@ import {
   type AggregateResult,
   type ExplainReport,
   type FilterExpr,
-  MemoryLocalEngine,
   type MutationOp,
   type QueryCursor,
   type QueryResult,
   type QuerySpec,
   type RowKey,
   type RowState,
+  type RustWasmModule,
   type SchemaDescriptor,
   type SchemaMigration,
   type ServerBatch,
@@ -57,6 +58,7 @@ import {
   type ObjectStoreLike,
   PartitionedWorkspaceSequencer,
   type R2BucketLike,
+  RustEngine,
   type SegmentCodec,
   type SyncbaseIndexWasm,
   WorkspaceSequencer,
@@ -70,6 +72,9 @@ import {
   syncGroupPartitionResolver,
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
+import { QueryOracle } from "./query-oracle.ts";
+
+const rustWasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
 // ---------------------------------------------------------------------------
 // Schema, data and randomness
@@ -195,14 +200,21 @@ function randomSpec(r: Rng): QuerySpec {
 }
 
 // ---------------------------------------------------------------------------
-// The oracle: the TypeScript engine over the rows committed events produce
+// The oracle: brute force over the rows committed events produce
 // ---------------------------------------------------------------------------
+
+/** A rows-only Rust engine (no index): what the events fold to, read by key range. */
+function rowsEngine(schema: SchemaDescriptor): RustEngine {
+  const engine = new RustEngine(rustWasm, schema);
+  engine.setRowsOnly(true);
+  return engine;
+}
 
 /** Rows of one storage root (the workspace or one partition), from its committed events. */
 class EventRows {
-  readonly engine: MemoryLocalEngine;
+  engine: RustEngine;
   constructor(readonly schema: SchemaDescriptor) {
-    this.engine = new MemoryLocalEngine(schema);
+    this.engine = rowsEngine(schema);
   }
   /** Largest seq of an applied event. */
   headSeq = 0;
@@ -213,12 +225,12 @@ class EventRows {
   /** Apply a migration to every row, as a forced compaction does. */
   async migrate(m: SchemaMigration): Promise<void> {
     const rows = this.engine.exportConfirmedRows().map(({ key, row }) => ({ key, row: m.up(row, key) as RowState }));
-    const next = new MemoryLocalEngine(this.schema);
+    const next = rowsEngine(this.schema);
     if (rows.length > 0) await next.hydrateRows(rows);
-    (this as { engine: MemoryLocalEngine }).engine = next;
+    this.engine = next;
   }
   rows(): Array<{ key: RowKey; row: RowState }> {
-    return this.engine.exportConfirmedRows().filter((r) => !isRowDeleted(r.row));
+    return this.engine.scanModel("Issue").filter((r) => !isRowDeleted(r.row));
   }
 }
 
@@ -227,9 +239,9 @@ const visibleTo = (groups: readonly string[] | null) => (row: RowState) =>
 
 interface Oracle {
   /** Every live row (largest `updatedSeq` when live in two partitions). */
-  all: MemoryLocalEngine;
+  all: QueryOracle;
   /** The live rows a user sees. */
-  visible(user: string): MemoryLocalEngine;
+  visible(user: string): QueryOracle;
   rowsOf(user: string): Array<{ key: RowKey; row: RowState }>;
 }
 
@@ -256,20 +268,16 @@ async function buildOracle(
     }
     return [...merged.values()];
   };
-  const load = async (rs: Array<{ key: RowKey; row: RowState }>) => {
-    const e = new MemoryLocalEngine(schema);
-    if (rs.length > 0) await e.hydrateRows(rs);
-    return e;
-  };
-  const all = await load(mergedOf([...roots.keys()]));
-  const perUser = new Map<string, { engine: MemoryLocalEngine; rows: Array<{ key: RowKey; row: RowState }> }>();
+  const fullText = new Set(schema.models.Issue!.fields.filter((f) => f.fullText).map((f) => f.name));
+  const all = new QueryOracle(mergedOf([...roots.keys()]), fullText);
+  const perUser = new Map<string, { oracle: QueryOracle; rows: Array<{ key: RowKey; row: RowState }> }>();
   for (const [u, groups] of Object.entries(USERS)) {
     const rows = mergedOf(rootsFor(groups)).filter((r) => visibleTo(groups)(r.row));
-    perUser.set(u, { engine: await load(rows), rows });
+    perUser.set(u, { oracle: new QueryOracle(rows, fullText), rows });
   }
   return {
     all,
-    visible: (u) => perUser.get(u)!.engine,
+    visible: (u) => perUser.get(u)!.oracle,
     rowsOf: (u) => perUser.get(u)!.rows,
   };
 }

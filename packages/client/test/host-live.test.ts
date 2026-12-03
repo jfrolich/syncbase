@@ -45,8 +45,6 @@ import {
   type LiveHostClient,
   type LiveSubscribeRequest,
   type MutationOp,
-  type OpfsWorkerRequest,
-  type OpfsWorkerResponse,
   type PendingMutation,
   type QuerySpec,
   type RowState,
@@ -208,23 +206,46 @@ function randomSpec(r: Rng): Omit<LiveSubscribeRequest, "subId"> {
   return base;
 }
 
-/** A legacy engine port of the host: the requests today's mirror sends. */
-function enginePort(port: SharedPortLike) {
-  let rpcId = 1;
-  const waiting = new Map<number, (r: OpfsWorkerResponse) => void>();
-  port.addEventListener("message", (ev) => {
-    const data = ev.data;
-    if (!(data instanceof Uint8Array)) return;
-    const msg = decodeWire<{ type: string; rpcId: number; response: OpfsWorkerResponse }>(data);
-    if (msg.type === "engineResult") waiting.get(msg.rpcId)?.(msg.response);
-  });
-  return (req: Omit<OpfsWorkerRequest, "id">): Promise<OpfsWorkerResponse> => {
-    const id = rpcId++;
-    return new Promise((resolve) => {
-      waiting.set(id, resolve);
-      port.postMessage({ type: "engine", rpcId: id, req: { ...req, id } });
-    });
-  };
+/**
+ * What the suite does to the host's engine besides the tabs' traffic: server batches, hydrations,
+ * flushes, compactions, slice markers and clears, as the host's sync loop does them.
+ */
+type EngineReq =
+  | { type: "applyServerBatch"; batchJson: string }
+  | { type: "hydrateRows"; rows: Uint8Array; headSeq?: number }
+  | { type: "flushL0" }
+  | { type: "compactAll"; tombstoneWatermark: number }
+  | { type: "saveSlices"; slicesJson: string }
+  | { type: "clearOpfs"; keepPending?: boolean };
+
+/** A message hop of an in-process port (a microtask), so the host interleaves as with a request. */
+const hop = () => new Promise<void>((r) => queueMicrotask(r));
+
+/** Run `req` on the host's engine: ingest and jobs step through the queue themselves, the rest queue behind live queries. */
+async function engineRequest(host: ReturnType<typeof createInProcessHost>, req: EngineReq): Promise<void> {
+  await hop();
+  const h = host.host;
+  switch (req.type) {
+    case "applyServerBatch":
+      await h.withEngine((o) => o.applyServerBatch(req.batchJson), { stepped: true });
+      break;
+    case "hydrateRows":
+      await h.withEngine((o) => o.hydrateRows(req.rows, req.headSeq), { stepped: true });
+      break;
+    case "flushL0":
+      await h.withEngine((o) => o.flushL0(), { stepped: true });
+      break;
+    case "compactAll":
+      await h.withEngine((o) => o.compactAll(req.tombstoneWatermark), { stepped: true });
+      break;
+    case "saveSlices":
+      await h.withEngine((o) => o.setSlices(req.slicesJson));
+      break;
+    case "clearOpfs":
+      await h.withEngine((o) => o.clearOpfs(req.keepPending ?? false));
+      break;
+  }
+  await hop();
 }
 
 const ACTIONS = [
@@ -249,7 +270,6 @@ class World {
   readonly r: Rng;
   readonly opfs = memoryOpfs();
   host!: ReturnType<typeof createInProcessHost>;
-  engine!: (req: Omit<OpfsWorkerRequest, "id">) => Promise<OpfsWorkerResponse>;
   tabs: LiveHostClient[] = [];
   seq = 0;
   /** Writes each tab sent: clientEventId -> op (what the server may confirm or reject). */
@@ -293,9 +313,10 @@ class World {
         ...(this.sliced ? { ingestDirectBytes: 0, ingestSlice: 1 + this.r.int(2) } : {}),
       },
     });
-    this.engine = enginePort(this.host.connect());
-    const init = await this.engine({ type: "init", schemaJson: JSON.stringify(schema), dbName: "live-diff" } as OpfsWorkerRequest);
-    expect(init.ok).toBe(true);
+    // The suite's own port stays attached (a tab with no live queries), as when it sent its
+    // requests on one: the host never sees its last tab go while the world runs.
+    this.host.connect();
+    await this.host.host.withEngine((o) => o.init(JSON.stringify(schema), "live-diff"));
     const e = this.wasmEngine;
     const ingestStep = e.ingestStep.bind(e);
     e.ingestStep = (ms: number, max: number) => {
@@ -326,15 +347,18 @@ class World {
     this.wasmEngine.liveSetMaxHeldRows?.(n);
   }
 
-  async rpc(req: Omit<OpfsWorkerRequest, "id">): Promise<void> {
-    const res = await this.engine(req);
-    if (!res.ok) throw new Error(`${req.type}: ${res.error}`);
+  async rpc(req: EngineReq): Promise<void> {
+    try {
+      await engineRequest(this.host, req);
+    } catch (err) {
+      throw new Error(`${req.type}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   async server(ops: MutationOp[], cids: Array<string | null> = [], rejected: Array<{ clientEventId: string; reason: string }> = []) {
     const events = ops.map((op, i) => ({ seq: ++this.seq, clientEventId: cids[i] ?? null, op: opToRustJson(op) }));
     this.serverLog.push(...events);
-    await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events, rejected, headSeq: this.seq }) } as OpfsWorkerRequest);
+    await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events, rejected, headSeq: this.seq }) });
   }
 
   /** A tab writes while a batch applies (`serverAsync`). */
@@ -419,28 +443,28 @@ class World {
           } as unknown as RowState;
           return { key: { model: "Issue", id }, row };
         });
-        await this.rpc({ type: "hydrateRows", rows: encodeRows(rows), headSeq: this.seq } as OpfsWorkerRequest);
+        await this.rpc({ type: "hydrateRows", rows: encodeRows(rows), headSeq: this.seq });
         break;
       }
       case "evict": {
         const keys = [r.pick(IDS), r.pick(IDS)].map((id) => ({ model: "Issue", id }));
         this.wasmEngine.evictRows!(JSON.stringify(keys));
         // Engine calls outside a request still reach tabs with the next host turn.
-        await this.rpc({ type: "flushL0" } as OpfsWorkerRequest);
+        await this.rpc({ type: "flushL0" });
         break;
       }
       case "purge":
         this.wasmEngine.purgeUnauthorizedRows!(JSON.stringify(["g:1"]));
-        await this.rpc({ type: "saveSlices", slicesJson: "[]" } as OpfsWorkerRequest);
+        await this.rpc({ type: "saveSlices", slicesJson: "[]" });
         break;
       case "flush":
-        await this.rpc({ type: "flushL0" } as OpfsWorkerRequest);
+        await this.rpc({ type: "flushL0" });
         break;
       case "compact":
-        await this.rpc({ type: "compactAll", tombstoneWatermark: 0 } as OpfsWorkerRequest);
+        await this.rpc({ type: "compactAll", tombstoneWatermark: 0 });
         break;
       case "rebootstrap": {
-        await this.rpc({ type: "clearOpfs", keepPending: true } as OpfsWorkerRequest);
+        await this.rpc({ type: "clearOpfs", keepPending: true });
         this.seq = 0;
         this.serverLog = [];
         await this.server(Array.from({ length: 2 + r.int(3) }, () => randomWrite(r)));
@@ -506,7 +530,7 @@ class World {
         const head = Number(this.wasmEngine.headSeq());
         const missing = this.serverLog.filter((e) => e.seq > head);
         if (missing.length > 0 || this.seq > head) {
-          await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events: missing, rejected: [], headSeq: this.seq }) } as OpfsWorkerRequest);
+          await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events: missing, rejected: [], headSeq: this.seq }) });
         }
         for (const t of tabs) t.rebind(this.host.connect());
         break;
@@ -514,7 +538,7 @@ class World {
       case "leaderChange": {
         // The leader goes away; a new host opens the same OPFS files and every
         // tab rebinds to it (resubscribes, re-sends unacknowledged writes).
-        await this.rpc({ type: "flushL0" } as OpfsWorkerRequest);
+        await this.rpc({ type: "flushL0" });
         const seq = this.seq;
         const tabs = this.tabs;
         this.host.host.dispose();
@@ -1082,8 +1106,8 @@ class CacheWorld extends World {
         const opfsHost = this.host.host.opfsHost!;
         opfsHost.beginReplace();
         try {
-          await this.rpc({ type: "clearOpfs", keepPending: true } as OpfsWorkerRequest);
-          await this.rpc({ type: "hydrateRows", rows: encodeRows(rows), headSeq: 1 } as OpfsWorkerRequest);
+          await this.rpc({ type: "clearOpfs", keepPending: true });
+          await this.rpc({ type: "hydrateRows", rows: encodeRows(rows), headSeq: 1 });
         } finally {
           opfsHost.endReplace();
         }
@@ -1167,19 +1191,19 @@ class CacheWorld extends World {
         const p = pend[r.int(pend.length)]!;
         const events = action === "confirm" ? [{ seq: ++this.seq, clientEventId: p.clientEventId, op: p.op }] : [];
         this.serverLog.push(...events);
-        await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events, rejected: action === "reject" ? [{ clientEventId: p.clientEventId, reason: "denied" }] : [], headSeq: this.seq }) } as OpfsWorkerRequest);
+        await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events, rejected: action === "reject" ? [{ clientEventId: p.clientEventId, reason: "denied" }] : [], headSeq: this.seq }) });
         return;
       }
       case "leaderChange":
       case "hostKill": {
-        if (action === "leaderChange") await this.rpc({ type: "flushL0" } as OpfsWorkerRequest);
+        if (action === "leaderChange") await this.rpc({ type: "flushL0" });
         const seq = this.seq;
         this.host.host.dispose();
         await this.open();
         const head = Number(this.wasmEngine.headSeq());
         const missing = this.serverLog.filter((e) => e.seq > head);
         if (missing.length > 0) {
-          await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events: missing, rejected: [], headSeq: seq }) } as OpfsWorkerRequest);
+          await this.rpc({ type: "applyServerBatch", batchJson: JSON.stringify({ events: missing, rejected: [], headSeq: seq }) });
         }
         this.seq = Math.max(seq, Number(this.wasmEngine.headSeq()));
         return;
@@ -1427,7 +1451,7 @@ class SyncWorld extends CacheWorld {
     for (const m of this.mounts) m.stop?.();
     this.mounts = [];
     for (const st of this.stores) st.dispose();
-    if (this.r2.chance(0.5)) await this.rpc({ type: "flushL0" } as OpfsWorkerRequest);
+    if (this.r2.chance(0.5)) await this.rpc({ type: "flushL0" });
     const pendingBefore = defaultPending(this.wasmEngine);
     this.host.host.dispose();
     const file = (k: string) => (this.opfs as unknown as { get(k: string): Uint8Array | undefined }).get(`syncbase-live-diff/${k}`);

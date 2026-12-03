@@ -23,7 +23,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { loadSyncbaseWasm } from "../../../packages/wasm/src/index.ts";
-import { type MutationOp, type ScalarValue, WasmLocalEngine } from "../../../packages/client/src/index.ts";
+import { type MutationOp, type RustWasmModule, type ScalarValue } from "../../../packages/client/src/index.ts";
+import { RustEngine } from "../../../packages/runtime/src/rust-engine.ts";
 import {
   type ObjectStoreBytes,
   type ObjectStorePutOptions,
@@ -115,7 +116,7 @@ async function main() {
   const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
   const flushMs: number[] = [];
   let compactions = 0;
-  const engine = new WasmLocalEngine(wasm, SCHEMA);
+  const engine = new RustEngine(wasm as unknown as RustWasmModule, SCHEMA);
   const seq = new WorkspaceSequencer({
     workspaceId: WORKSPACE_ID,
     schema: SCHEMA,

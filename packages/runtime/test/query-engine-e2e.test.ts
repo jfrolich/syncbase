@@ -6,6 +6,7 @@ import {
   type DeclarativeMigration,
   type ExplainReport,
   Model,
+  type RustWasmModule,
   type MutationOp,
   type QueryCursor,
   type QueryResult,
@@ -15,12 +16,10 @@ import {
   type RowState,
   type ScalarValue,
   UpgradeRequiredError,
-  WasmLocalEngine,
   WebSocketSyncTransport,
   buildSchemaDescriptor,
   decodeWire,
   field,
-  mergeRowStates,
   isRowDeleted,
   model,
   SYNCBASE_BINARY_MIME,
@@ -33,9 +32,11 @@ import {
   MemoryR2Bucket,
   PartitionedEdgeSegmentReader,
   PartitionedWorkspaceSequencer,
+  RustEngine,
   type SqlStorageLike,
   WorkspaceSequencer,
   createSyncbaseWorker,
+  mergeRowStates,
   createWasmSegmentCodec,
   EdgeIndexCaches,
   runEdgeQuery,
@@ -610,7 +611,7 @@ describe("row-level authorization (SyncFilter) is enforced inside the Rust engin
   });
 });
 
-describe("client remote transport <-> local WasmLocalEngine parity", () => {
+describe("client remote transport <-> local Rust engine parity", () => {
   const realFetch = globalThis.fetch;
   afterEach(() => {
     globalThis.fetch = realFetch;
@@ -619,7 +620,7 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
   /**
    * A host-backed store (RFC 0004 Phase 2b): its remote queries go over the host's upstream, its
    * local queries run on the host after its bootstrap. `local` is the same rows in a
-   * `WasmLocalEngine` of this thread, for the synchronous comparisons.
+   * `RustEngine` of this thread, for the synchronous comparisons.
    */
   async function hydratedStore(worker: Worker, binary: boolean) {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
@@ -630,7 +631,7 @@ describe("client remote transport <-> local WasmLocalEngine parity", () => {
       binary,
       autoReconnect: false,
     });
-    const local = new WasmLocalEngine(wasm, SCHEMA);
+    const local = new RustEngine(wasm as unknown as RustWasmModule, SCHEMA);
     const boot = await transport.fetchBootstrap(USERS.eng!);
     await local.hydrateRows(boot.rows, boot.headSeq);
     const tab = hostStore({ models: [Issue], transport, userId: "eng", syncGroups: USERS.eng! });
@@ -1300,7 +1301,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     }
   });
 
-  test("the Rust row merge is order-independent and matches TS mergeRowStates, including equal-seq ties", async () => {
+  test("the Rust row merge is order-independent and mergeRowStates (its WASM export) agrees with compaction, including equal-seq ties", async () => {
     const codec = createWasmSegmentCodec(wasm);
     const scalar = (value: ScalarValue, seqNo: number) => ({ kind: "scalar" as const, value, seq: seqNo });
     const row = (over: Partial<RowState>): RowState => ({
@@ -1332,7 +1333,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     ];
     const blobA = codec.buildSegment(SCHEMA, a, "seg-a", 0, 1);
     const blobB = codec.buildSegment(SCHEMA, b, "seg-b", 0, 1);
-    // The Rust segment merge (compaction) is order-independent and agrees with TS.
+    // The Rust segment merge (compaction) is order-independent and agrees with `mergeRowStates`.
     const rustMerge = (blobs: Uint8Array[]) =>
       new Map(codec.readRows(codec.compactBlobs(SCHEMA, blobs, 0, "merged", 1)).map((r) => [r.key.id, r.row]));
     const ab = rustMerge([blobA, blobB]);
@@ -1344,16 +1345,16 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
       expect(other.fields).toEqual(row.fields);
     }
     for (let i = 0; i < a.length; i++) {
-      const ts = mergeRowStates(a[i]!.row, b[i]!.row);
+      const merged = mergeRowStates(a[i]!.row, b[i]!.row);
       const rust = ab.get(a[i]!.key.id)!;
-      expect(isRowDeleted(rust)).toBe(isRowDeleted(ts));
-      expect(rust.syncGroups).toEqual(ts.syncGroups);
-      expect(rust.fields.title).toEqual(ts.fields.title);
+      expect(isRowDeleted(rust)).toBe(isRowDeleted(merged));
+      expect(rust.syncGroups).toEqual(merged.syncGroups);
+      expect(rust.fields.title).toEqual(merged.fields.title);
     }
     expect(isRowDeleted(ab.get(id(2))!)).toBe(true);
     expect(ab.get(id(1))!.fields.title).toMatchObject({ value: "alpha" });
     expect(ab.get(id(3))!.fields.title).toMatchObject({ value: "dst" });
-    // TS mergeRowStates agrees with the Rust merge in both orders.
+    // `mergeRowStates` is order-independent too.
     for (let i = 0; i < a.length; i++) {
       const ab = mergeRowStates(a[i]!.row, b[i]!.row);
       const ba = mergeRowStates(b[i]!.row, a[i]!.row);
@@ -1367,7 +1368,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(mergeRowStates(a[0]!.row, b[0]!.row).fields.title).toEqual({ kind: "scalar", seq: 10, value: "alpha" });
   });
 
-  test("TS mergeRowStates equal-seq tie-breaker matches Rust FieldValue::canonical_bytes across all scalar types", async () => {
+  test("mergeRowStates and compaction break equal-seq ties alike (FieldValue::canonical_bytes) across all scalar types", async () => {
     const codec = createWasmSegmentCodec(wasm);
     const makeRow = (fields: RowState["fields"]): RowState => ({
       fields,

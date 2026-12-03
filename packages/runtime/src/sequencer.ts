@@ -2,19 +2,18 @@ import {
   type CommandDefinition,
   type CommittedEvent,
   type DeclarativeMigration,
-  type LocalEngineAdapter,
   type MigrationRegistry,
   type RowKey,
   type RowState,
   type SchemaDescriptor,
   type SchemaMigration,
   type ServerBatch,
-  WasmLocalEngine,
   generateId,
   isRowDeleted,
   toMigrationRegistry,
-  tokenizeText,
 } from "@syncbase/client";
+import { RustEngine } from "./rust-engine.ts";
+import { fullTextLength } from "./row-merge.ts";
 import {
   type R2BucketLike,
   type SegmentCodec,
@@ -229,8 +228,8 @@ export interface WorkspaceSequencerOptions {
    * `initSyncbaseWasmSync`).
    */
   wasm?: SyncbaseServerWasmModule;
-  /** Explicit hot engine (default: a Rust `WasmLocalEngine`). */
-  engine?: LocalEngineAdapter;
+  /** Explicit hot engine (default: a rows-only `RustEngine`). */
+  engine?: RustEngine;
   commands?: CommandDefinition<any>[];
   beforeWrite?: BeforeWriteHook;
   fanoutTargets?: FanoutTarget[];
@@ -372,7 +371,7 @@ export class WorkspaceSequencer {
   private readonly _rateLimitPerSec: number;
   private readonly _onMetric?: (event: SyncbaseMetricEvent) => void;
   private readonly _rateBuckets = new Map<string, { tokens: number; lastMs: number }>();
-  private _engine!: LocalEngineAdapter;
+  private _engine!: RustEngine;
 
   private readonly _blockCache?: SegmentBlockCache;
   private readonly _rowCacheSize: number;
@@ -502,7 +501,7 @@ export class WorkspaceSequencer {
       : undefined;
     for (const cmd of this._commands) this._commandMap.set(cmd.name, cmd);
     if (options.engine) this.useEngine(options.engine);
-    else if (wasm) this.useEngine(new WasmLocalEngine(wasm, options.schema));
+    else if (wasm) this.useEngine(new RustEngine(wasm, options.schema));
 
     this._manifest = {
       generation: 0,
@@ -674,21 +673,21 @@ export class WorkspaceSequencer {
 
   /** Active hot engine backing this sequencer. */
   get engineBackend(): "wasm" | "custom" {
-    return this._engine instanceof WasmLocalEngine ? "wasm" : "custom";
+    return this._engine instanceof RustEngine ? "wasm" : "custom";
   }
 
-  private useEngine(engine: LocalEngineAdapter): void {
+  private useEngine(engine: RustEngine): void {
     this._engine = engine;
     // The hot engine serves point reads and key scans; queries run on the
     // index reader over the tail, so it keeps no postings (RFC 0003 9.7).
-    if (engine instanceof WasmLocalEngine) engine.setRowsOnly(true);
+    engine.setRowsOnly(true);
     for (const cmd of this._commands) engine.registerCommand(cmd);
   }
 
   private async restoreFromStorage(): Promise<void> {
     if (!this._engine || !this._codec) {
       const wasm = await loadDefaultWasmModule();
-      if (!this._engine) this.useEngine(new WasmLocalEngine(wasm, this.schema));
+      if (!this._engine) this.useEngine(new RustEngine(wasm, this.schema));
       this._codec ??= createWasmSegmentCodec(wasm);
     }
 
@@ -2274,7 +2273,7 @@ export class WorkspaceSequencer {
           for (const f of fullText) {
             const e = base.row.fields[f];
             if (e?.kind === "scalar" && typeof e.value === "string") {
-              const n = tokenizeText(e.value).length;
+              const n = fullTextLength(e.value);
               if (n > 0) flushedLens[f] = n;
             }
           }

@@ -291,6 +291,12 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
         const hotRows = await loadHotRows();
         const partitions = config.resolvePartitions?.(auth);
+        // A bootstrap carries the instant models (a client holds them whole and subscribes to
+        // them with their model hash); the others load by slice (`/sync/partial`).
+        const instantOnly = <T extends { rows: Array<{ key: RowKey }> }>(result: T): T => ({
+          ...result,
+          rows: result.rows.filter((r) => config.schema.models[r.key.model]?.loadStrategy === "instant"),
+        });
         if (partitions && partitions.length > 0) {
           const result = await partReader.readBootstrap(
             auth.workspaceId,
@@ -298,10 +304,10 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             auth.syncGroups,
             hotRows,
           );
-          return wireOrJsonResponse(result, wantsBinary);
+          return wireOrJsonResponse(instantOnly(result), wantsBinary);
         }
         const result = await reader.readBootstrap(auth.workspaceId, auth.syncGroups, hotRows);
-        return wireOrJsonResponse(result, wantsBinary);
+        return wireOrJsonResponse(instantOnly(result), wantsBinary);
       }
 
       if (url.pathname === "/sync/partial" && request.method === "GET") {

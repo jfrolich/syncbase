@@ -2492,6 +2492,19 @@ export function evalSyncGroups(templates_json, row_json) {
 }
 
 /**
+ * The number of full-text tokens of `text` before deduplication: a field's
+ * length in BM25 (`tokenize_full_text_counts`).
+ * @param {string} text
+ * @returns {number}
+ */
+export function fullTextLength(text) {
+    const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.fullTextLength(ptr0, len0);
+    return ret >>> 0;
+}
+
+/**
  * [`index_after_job`]: `{ runs, levels }` after a job wrote `outputs`.
  * @param {string} index_json
  * @param {string} levels_json
@@ -2972,6 +2985,33 @@ export function mergeBuiltinCrdt(codec_name, updates) {
         throw e;
     }
     const ret = wasm.mergeBuiltinCrdt(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Join two row states in the row codec (`RowState::merge_from`: commutative,
+ * associative, idempotent). The server merges the versions of a row that
+ * several segments, runs or partitions hold with it.
+ * @param {Uint8Array | number[]} a
+ * @param {Uint8Array | number[]} b
+ * @returns {Uint8Array}
+ */
+export function mergeRowStates(a, b) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passArray8ToWasm0(a, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArray8ToWasm0(b, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.mergeRowStates(ptr0, len0, ptr1, len1);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }

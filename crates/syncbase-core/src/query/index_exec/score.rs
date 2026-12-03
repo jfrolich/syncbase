@@ -6,11 +6,11 @@
 //! implementations differ in the last bit (system libm natively, Rust's
 //! `libm` port in WASM, the JavaScript engine's own in TypeScript), so the
 //! score of a document would otherwise depend on where it was computed. The
-//! TypeScript twin in `packages/client/src/query-engine.ts`
-//! (`indexBm25Score`) uses the same operations in the same order, checked bit
-//! for bit against `packages/client/test/fixtures/bm25-vectors.json`.
+//! scores of a set of vectors are pinned bit for bit in
+//! `crates/syncbase-core/tests/fixtures/bm25-vectors.json`
+//! (`bm25_vectors_fixture_is_current`).
 //!
-//! Order of operations (identical on both sides):
+//! Order of operations:
 //!
 //! ```text
 //! n     = docs as f64                     (FieldStats.docs of the term's field)

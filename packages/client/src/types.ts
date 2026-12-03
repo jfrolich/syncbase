@@ -247,6 +247,15 @@ export interface CrdtRelayFrame {
 }
 
 /**
+ * The subscription hash of a whole model (`subscriptionHash(model, "*", "")`): a client holding
+ * every row of the model (an instant one) subscribes with it, and every event of the model
+ * carries it (RFC 0004 section 8.9).
+ */
+export function modelSubscriptionHash(model: string): number {
+  return subscriptionHash(model, "*", "");
+}
+
+/**
  * 30-bit FNV-1a subscription hash identical to `syncbase_core::subscription_hash`.
  */
 export function subscriptionHash(

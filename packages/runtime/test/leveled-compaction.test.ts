@@ -1,4 +1,5 @@
 import { segmentFooterLoc } from "../src/row-source.ts";
+import { mergeRowStates } from "../src/row-merge.ts";
 import { describe, expect, test } from "bun:test";
 import {
   MigrationRegistry,
@@ -7,7 +8,6 @@ import {
   type SchemaDescriptor,
   defineMigration,
   isRowDeleted,
-  mergeRowStates,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {

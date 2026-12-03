@@ -4,10 +4,10 @@
  * query frame (transferred) or as decoded `QueryResult` objects (structured clone).
  */
 
-import { WasmLocalEngine } from "../../../packages/client/src/index.ts";
-import type { QuerySpec } from "../../../packages/client/src/index.ts";
-import { queryResultFromFrame } from "../../../packages/client/src/wasm-engine.ts";
+import type { QuerySpec, RustWasmModule } from "../../../packages/client/src/index.ts";
+import { queryResultFromFrame } from "../../../packages/client/src/engine-binding.ts";
 import { toWireQuerySpec } from "../../../packages/client/src/query-types.ts";
+import { RustEngine } from "../../../packages/runtime/src/rust-engine.ts";
 import { loadSyncbaseWasm } from "../../../packages/wasm/src/index.ts";
 import { MODEL, generateValues, schema, snapshotRows } from "./data.ts";
 
@@ -15,7 +15,7 @@ declare const self: Worker;
 
 const rows = Number(process.env.SB_BOUNDARY_ROWS ?? "50000");
 const wasm = await loadSyncbaseWasm();
-const eng = new WasmLocalEngine(wasm as never, schema as never);
+const eng = new RustEngine(wasm as unknown as RustWasmModule, schema as never);
 const values = generateValues(rows);
 for (let b = 0; b < rows; b += 5000) await eng.hydrateRows(snapshotRows(values, b, Math.min(rows, b + 5000)), rows);
 const raw = (eng as unknown as { raw: { query(spec: string, cursor: null): Uint8Array } }).raw;

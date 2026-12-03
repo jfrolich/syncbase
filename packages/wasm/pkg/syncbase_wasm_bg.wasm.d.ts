@@ -18,6 +18,7 @@ export const decodeSegmentFooterBytes: (a: number, b: number, c: number) => [num
 export const decodeSegmentTrailer: (a: number, b: number) => [number, number, number, number];
 export const evalDeclarativeCommand: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const evalSyncGroups: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const fullTextLength: (a: number, b: number) => number;
 export const indexAfterJob: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
 export const indexAfterReindex: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const indexApplyUpdate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -30,6 +31,7 @@ export const indexRebase: (a: number, b: number, c: number, d: number, e: number
 export const indexRunsMergeSpec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const indexSchemaFingerprint: (a: number, b: number, c: number) => [number, number, number, number];
 export const mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const mergeRowStates: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const readAllSegmentRows: (a: number, b: number) => [number, number, number, number];

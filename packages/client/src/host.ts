@@ -23,7 +23,7 @@ import { buildSchemaDescriptor, type ModelClass } from "./decorators.ts";
 import { SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
 import type { CrdtFieldState, MutationOp, RowKey, RowState, SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
-import type { RustWasmModule } from "./wasm-engine.ts";
+import type { RustWasmModule } from "./engine-binding.ts";
 import type { CommandDefinition } from "./command.ts";
 import type { DeclarativeMigration, MigrationRegistry, SchemaMigration } from "./migration.ts";
 
@@ -276,7 +276,10 @@ export class LiveHostClient {
         // Mid-update it waits for the update's last part (which applies acknowledgements).
         if (!this.midUpdate && this._heldAck > this._appliedLocalSeq) this.apply(null, false);
       }
-      else if (msg.type === "liveError") this.errors.push(msg.error);
+      else if (msg.type === "liveError") {
+        this.errors.push(msg.error);
+        if (msg.subId !== undefined) this.fail(msg.subId, msg.error);
+      }
     };
     port.addEventListener("message", this._onMessage);
     port.start?.();
@@ -484,6 +487,21 @@ export class LiveHostClient {
 
   dispose(): void {
     this._port.removeEventListener?.("message", this._onMessage);
+  }
+
+  /**
+   * The host could not run a subscription (its engine refused the request, e.g. an unknown
+   * model): its result is that error, so a read of it fails instead of waiting forever.
+   */
+  private fail(subId: number, error: string): void {
+    if (!this._requests.has(subId)) return;
+    this._unanswered.delete(subId);
+    const r: LiveResult = { subId, error };
+    this._results.set(subId, r);
+    this._heldResults.delete(subId);
+    const header: LiveUpdateHeader = { epoch: this._epoch, appliedLocalSeq: this._appliedLocalSeq };
+    const ev: LiveUpdateEvent = { header, more: this.midUpdate, rows: [], removed: [], results: [r], rejects: [] };
+    for (const l of this._listeners) l(header, ev);
   }
 
   private apply(bytes: Uint8Array | null, more: boolean, status?: LiveHostStatus, ackCap?: number): void {

@@ -47,19 +47,16 @@ export interface QueryPage<T> {
 type SortableField<T> = (keyof T & string) | "_id" | "_score";
 
 /**
- * Chainable, reactive query builder over `SyncedStore`, executed by the local
- * engine's declarative query pushdown (`engine.query` / `countQuery` /
- * `aggregate` / `explain`, Rust `syncbase-core::query` under `syncbase-wasm`).
+ * Chainable, reactive query builder over `SyncedStore`. Each read subscribes a live query
+ * on the engine host (Rust `syncbase-core::query`, RFC 0004 section 8.2) and returns the
+ * cached result.
  *
- * - The first `.where(field, stringValue)` also binds the indexed partial-load
- *   slice `store.where(ctor, field, value)`: it subscribes to that slice and,
- *   with `{ suspend: true }`, throws its hydration Promise for `<Suspense>`.
- * - Every execution tracks the model's row version (and the named overlay's
- *   version for `.inOverlay(name)`), so `useQuery()` / `autorun()` /
- *   `useQuery()` re-run when rows change optimistically, in the overlay, or
- *   through a server batch.
- * - Declarative clauses run in the engine. Opaque `.filter(fn)` predicates run
- *   afterwards in JS over the engine's sorted matches, followed by `offset` /
+ * - The first `.where(field, stringValue)` also binds the indexed partial-load slice: the
+ *   host fetches it once, and with `{ suspend: true }` a read suspends while it loads.
+ * - A read with nothing cached yet suspends (`{ suspend: true }`, the default inside a
+ *   React render) or returns an empty result while `store.queryStatus(query)` is `"pending"`.
+ * - Declarative clauses run in the host's engine. Opaque `.filter(fn)` predicates run
+ *   afterwards in JS over the declarative part's whole result, followed by `offset` /
  *   `limit` (keyset `.after()` and `.aggregate()` reject them).
  */
 export class SyncbaseQuery<T extends Model> {
@@ -228,28 +225,30 @@ export class SyncbaseQuery<T extends Model> {
    * partial `.where()` slice and `suspend: true`, throws its hydration Promise.
    */
   page(options?: { suspend?: boolean }): QueryPage<T> {
-    if (this._store.cache) return this.cachedPage(options);
-    this.track(options);
-    if (this._predicates.length > 0) return this.pageWithPredicates();
+    this.trackSlice(options);
+    if (this._predicates.length > 0) return this.pageWithPredicates(options);
+    const cache = this._store.cache;
     if (this._limit === 0) {
       const page: QueryPage<T> = { items: [], hasNext: false };
-      if (this._includeTotal) {
-        page.total = this._store._countQuery(this.countSpec(), this._overlay ?? undefined);
-      }
+      if (this._includeTotal) page.total = cache.read(this.liveEntry("count", this.countSpec()), options?.suspend)?.count ?? 0;
       return page;
     }
-    const result = this._store._runQuery(this.toSpec(), this._overlay ?? undefined);
-    const items: T[] = [];
-    let scores: Map<string, number> | undefined;
-    for (const hit of result.hits) {
-      const item = this._store._hydrateHit(this._ctor, hit, this._overlay ?? undefined);
-      if (item) items.push(item);
-      if (hit.score !== undefined) (scores ??= new Map()).set(hit.id, hit.score);
+    const e = this.liveEntry("rows", this.toSpec());
+    const r = cache.read(e, options?.suspend);
+    if (!r) return { items: [], hasNext: false };
+    const items = cache.items(e, r) as T[];
+    const page: QueryPage<T> = { items, hasNext: r.hasNext ?? false };
+    if (r.total !== undefined) page.total = r.total;
+    if (r.nextCursor) page.nextCursor = fromWireCursor(r.nextCursor as WireQueryCursor);
+    if (r.scores) {
+      const scores = new Map<string, number>();
+      const ids = r.ids ?? [];
+      for (let i = 0; i < ids.length; i++) {
+        const sc = r.scores[i];
+        if (sc !== null && sc !== undefined) scores.set(ids[i]!, sc);
+      }
+      page.scores = scores;
     }
-    const page: QueryPage<T> = { items, hasNext: result.hasNext };
-    if (result.total !== undefined) page.total = result.total;
-    if (result.nextCursor) page.nextCursor = result.nextCursor;
-    if (scores) page.scores = scores;
     return page;
   }
 
@@ -270,18 +269,10 @@ export class SyncbaseQuery<T extends Model> {
 
   /** Number of matches, ignoring `offset`, `limit`, and `after`. */
   count(options?: { suspend?: boolean }): number {
-    if (this._store.cache) {
-      if (this._predicates.length > 0) return this.cachedMatches(options).items.length;
-      this.trackSlice(options);
-      const cache = this._store.cache;
-      const r = cache.read(this.liveEntry("count", this.countSpec()), options?.suspend);
-      return r?.count ?? 0;
-    }
-    this.track(options);
-    if (this._predicates.length > 0) {
-      return this.matchesWithPredicates().items.length;
-    }
-    return this._store._countQuery(this.countSpec(), this._overlay ?? undefined);
+    if (this._predicates.length > 0) return this.matches(options).items.length;
+    this.trackSlice(options);
+    const r = this._store.cache.read(this.liveEntry("count", this.countSpec()), options?.suspend);
+    return r?.count ?? 0;
   }
 
   /** Grouped aggregate over the matching rows (row sort / paging do not apply). */
@@ -294,15 +285,8 @@ export class SyncbaseQuery<T extends Model> {
     if (this._after) {
       throw new Error("SyncbaseQuery.aggregate() cannot be combined with .after(cursor)");
     }
-    if (this._store.cache) {
-      this.trackSlice(options);
-      return this._store._liveAggregate({ ...this.countSpec(), aggregate: spec }, this._overlay ?? undefined, options?.suspend);
-    }
-    this.track(options);
-    return this._store._aggregateQuery(
-      { ...this.countSpec(), aggregate: spec },
-      this._overlay ?? undefined,
-    );
+    this.trackSlice(options);
+    return this._store._liveAggregate({ ...this.countSpec(), aggregate: spec }, this._overlay ?? undefined, options?.suspend);
   }
 
   /** Planner report for `toSpec()` (`analyze: true` also executes it); asynchronous (RFC 0004 section 8.2). */
@@ -345,12 +329,8 @@ export class SyncbaseQuery<T extends Model> {
     }
   }
 
-  /**
-   * @internal The live entry this query reads on a store with a host (`null` otherwise):
-   * `preload` and `queryStatus` use it.
-   */
-  _liveEntry(): LiveEntry | null {
-    if (!this._store.cache) return null;
+  /** @internal The live entry this query reads: `preload` and `queryStatus` use it. */
+  _liveEntry(): LiveEntry {
     if (this._limit === 0 && this._predicates.length === 0) return this.liveEntry("count", this.countSpec());
     return this.liveEntry("rows", this.toSpec());
   }
@@ -358,9 +338,7 @@ export class SyncbaseQuery<T extends Model> {
   /** @internal The partial slice this query binds, fetched when it is not loaded yet. */
   _ensureSlice(): Promise<void> | null {
     if (!this._slice) return null;
-    if (this._store.cache) return this._store._hostSlice(this._ctor, this._slice.field, this._slice.value, false);
-    const col = this._store.where(this._ctor, this._slice.field, this._slice.value);
-    return col.isHydrated ? null : col.load().then(() => undefined);
+    return this._store._hostSlice(this._ctor, this._slice.field, this._slice.value, false);
   }
 
   private liveEntry(mode: "rows" | "count", spec: QuerySpec): LiveEntry {
@@ -368,7 +346,7 @@ export class SyncbaseQuery<T extends Model> {
   }
 
   /**
-   * Read the slice binding on a host: subscribe, fetch it when it is not loaded, and suspend
+   * Read the slice binding: subscribe, fetch it when it is not loaded, and suspend
    * while it loads where a read may suspend (`suspend`, by default inside a captured render),
    * so a view never shows the replica's answer before the slice is in.
    */
@@ -377,44 +355,15 @@ export class SyncbaseQuery<T extends Model> {
     this._store._hostSlice(this._ctor, this._slice.field, this._slice.value, options?.suspend ?? isCapturingRender());
   }
 
-  /** `page()` from the cache: the host's result, the cached models. */
-  private cachedPage(options?: { suspend?: boolean }): QueryPage<T> {
-    this.trackSlice(options);
-    if (this._predicates.length > 0) return this.pageWithPredicates(options);
-    const cache = this._store.cache!;
-    if (this._limit === 0) {
-      const page: QueryPage<T> = { items: [], hasNext: false };
-      if (this._includeTotal) page.total = cache.read(this.liveEntry("count", this.countSpec()), options?.suspend)?.count ?? 0;
-      return page;
-    }
-    const e = this.liveEntry("rows", this.toSpec());
-    const r = cache.read(e, options?.suspend);
-    if (!r) return { items: [], hasNext: false };
-    const items = cache.items(e, r) as T[];
-    const page: QueryPage<T> = { items, hasNext: r.hasNext ?? false };
-    if (r.total !== undefined) page.total = r.total;
-    if (r.nextCursor) page.nextCursor = fromWireCursor(r.nextCursor as WireQueryCursor);
-    if (r.scores) {
-      const scores = new Map<string, number>();
-      const ids = r.ids ?? [];
-      for (let i = 0; i < ids.length; i++) {
-        const sc = r.scores[i];
-        if (sc !== null && sc !== undefined) scores.set(ids[i]!, sc);
-      }
-      page.scores = scores;
-    }
-    return page;
-  }
-
   /** The declarative part's whole result from the cache, then the JS predicates. */
-  private cachedMatches(options?: { suspend?: boolean }): { items: T[]; scores?: Map<string, number> } {
+  private matches(options?: { suspend?: boolean }): { items: T[]; scores?: Map<string, number> } {
     if (this._after) {
       throw new Error(
         "SyncbaseQuery.after(cursor) cannot be combined with a JS .filter() predicate: express the filter with where*/whereExpr",
       );
     }
     this.trackSlice(options);
-    const cache = this._store.cache!;
+    const cache = this._store.cache;
     const e = this.liveEntry("rows", this.toSpec());
     const r = cache.read(e, options?.suspend);
     if (!r) return { items: [] };
@@ -452,34 +401,8 @@ export class SyncbaseQuery<T extends Model> {
     return spec;
   }
 
-  private track(options?: { suspend?: boolean }): void {
-    if (this._slice) {
-      this._store.where(this._ctor, this._slice.field, this._slice.value).track(options);
-    }
-    this._store._trackQuery(getModelMeta(this._ctor).name, this._overlay ?? undefined);
-  }
-
-  /** Engine filter + sort, then JS predicates (order preserved). */
-  private matchesWithPredicates(): { items: T[]; scores?: Map<string, number> } {
-    if (this._after) {
-      throw new Error(
-        "SyncbaseQuery.after(cursor) cannot be combined with a JS .filter() predicate: express the filter with where*/whereExpr",
-      );
-    }
-    const result = this._store._runQuery(this.toSpec(), this._overlay ?? undefined);
-    const items: T[] = [];
-    let scores: Map<string, number> | undefined;
-    for (const hit of result.hits) {
-      const item = this._store._hydrateHit(this._ctor, hit, this._overlay ?? undefined);
-      if (!item || !this._predicates.every((p) => p(item))) continue;
-      items.push(item);
-      if (hit.score !== undefined) (scores ??= new Map()).set(hit.id, hit.score);
-    }
-    return scores ? { items, scores } : { items };
-  }
-
   private pageWithPredicates(options?: { suspend?: boolean }): QueryPage<T> {
-    const { items: matches, scores } = this._store.cache ? this.cachedMatches(options) : this.matchesWithPredicates();
+    const { items: matches, scores } = this.matches(options);
     const end = this._limit !== null ? this._offset + this._limit : matches.length;
     const items = matches.slice(this._offset, end);
     const page: QueryPage<T> = { items, hasNext: matches.length > end };

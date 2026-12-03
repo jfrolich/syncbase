@@ -2,7 +2,6 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
   type CommittedEvent,
-  MemoryLocalEngine,
   type SchemaDescriptor,
   toMigrationRegistry,
 } from "@syncbase/client";
@@ -13,6 +12,8 @@ import {
   InProcessFanoutBus,
   LocalOwnerCoordinator,
   type NodeLeaseRecord,
+  RustEngine,
+  loadDefaultWasmModule,
   OutputGate,
   OutputGateBrokenError,
   type OwnershipRecord,
@@ -225,7 +226,7 @@ describe("DoSqliteWalStore", () => {
 
 describe("planCommit over a plain CommitView (no sequencer, no storage)", () => {
   test("commits, rejects and acknowledges against any view that applies events", async () => {
-    const engine = new MemoryLocalEngine(schema);
+    const engine = new RustEngine(await loadDefaultWasmModule(), schema);
     let headSeq = 0;
     const dedup = new Set<string>();
     const log: CommittedEvent[] = [];
@@ -269,8 +270,8 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
     expect(plan.events.map((e) => [e.seq, e.clientEventId])).toEqual([[1, "c1"]]);
     expect(plan.rejected.map((r) => r.clientEventId)).toEqual(["c2", "c3"]);
     expect(plan.events[0]!.syncGroups).toEqual(["team:a"]);
-    // One hash for the row id, one for the indexed teamId.
-    expect(plan.subHashesBySeq[1]).toHaveLength(2);
+    // The model's hash, the row id's, and the indexed teamId's.
+    expect(plan.subHashesBySeq[1]).toHaveLength(3);
     expect(log).toEqual(plan.events);
 
     // A user in both groups moves the row: the plan carries the eviction for fan-out.

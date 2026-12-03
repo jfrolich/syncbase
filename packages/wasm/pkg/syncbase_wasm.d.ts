@@ -430,6 +430,12 @@ export function evalDeclarativeCommand(cmd_ir_json: string, current_row_json: st
 export function evalSyncGroups(templates_json: string, row_json: string): string;
 
 /**
+ * The number of full-text tokens of `text` before deduplication: a field's
+ * length in BM25 (`tokenize_full_text_counts`).
+ */
+export function fullTextLength(text: string): number;
+
+/**
  * [`index_after_job`]: `{ runs, levels }` after a job wrote `outputs`.
  */
 export function indexAfterJob(index_json: string, levels_json: string, job_json: string, outputs_json: string): string;
@@ -506,6 +512,13 @@ export function indexSchemaFingerprint(schema_json: string, schema_version: numb
 export function mergeBuiltinCrdt(codec_name: string, updates: Uint8Array[]): Uint8Array;
 
 /**
+ * Join two row states in the row codec (`RowState::merge_from`: commutative,
+ * associative, idempotent). The server merges the versions of a row that
+ * several segments, runs or partitions hold with it.
+ */
+export function mergeRowStates(a: Uint8Array | number[], b: Uint8Array | number[]): Uint8Array;
+
+/**
  * Stateless helper: upgrade a single offline `MutationOp` via declarative `MigrationIR[]`.
  */
 export function migratePendingOpJson(op_json: string, from_version: number, to_version: number, migrations_json: string): string;
@@ -553,6 +566,7 @@ export interface InitOutput {
     readonly decodeSegmentTrailer: (a: number, b: number) => [number, number, number, number];
     readonly evalDeclarativeCommand: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly evalSyncGroups: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly fullTextLength: (a: number, b: number) => number;
     readonly indexAfterJob: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly indexAfterReindex: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly indexApplyUpdate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -565,6 +579,7 @@ export interface InitOutput {
     readonly indexRunsMergeSpec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly indexSchemaFingerprint: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly mergeRowStates: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];

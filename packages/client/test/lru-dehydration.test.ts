@@ -7,13 +7,13 @@ import {
   createInProcessHost,
   type InMemoryServerBackend,
   InMemorySyncHub,
-  MemoryLocalEngine,
   Model,
   SyncedStore,
   buildSchemaDescriptor,
   field,
   model,
 } from "../src/index.ts";
+import { ServerEngine } from "./server-engine.ts";
 
 @model({ name: "Ticket", loadStrategy: "partial" })
 class Ticket extends Model {
@@ -31,7 +31,7 @@ function hostStore(transport: SyncTransport, opts: { maxCachedModels?: number; d
 
 function createHubWithSeed() {
   const schema = buildSchemaDescriptor([Ticket]);
-  const srv = new MemoryLocalEngine(schema);
+  const srv = new ServerEngine(schema);
   let seq = 0;
   let partialFetches = 0;
 
@@ -40,9 +40,8 @@ function createHubWithSeed() {
       const events = [];
       for (const m of mutations) {
         seq++;
-        const ev = { seq, clientEventId: m.clientEventId, op: m.op };
-        await srv.applyServerBatch({ events: [ev], rejected: [], headSeq: seq });
-        events.push(ev);
+        const [ev] = await srv.applyServerBatch({ events: [{ seq, clientEventId: m.clientEventId, op: m.op }], rejected: [], headSeq: seq });
+        events.push(ev!);
       }
       return { events, rejected: [], headSeq: seq };
     },

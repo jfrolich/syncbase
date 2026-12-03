@@ -1,38 +1,25 @@
 /**
- * Unified multi-tab Syncbase host (`SharedSyncbaseHost`) owning:
- * 1. **ONE** Rust `syncbase-wasm` + OPFS `SBSEG001` engine (`OpfsWorkerHost`) — so
- *    multi-tab workspaces with 100k+ rows share one WASM memory image & one OPFS owner.
- * 2. **ONE** upstream `SyncTransport` (1 WebSocket per browser!) — computing the
- *    union of all connected tabs' subscriptions and fanning out deltas, awareness,
- *    CRDT relays, revocations, and connection state.
+ * The engine host (`SharedSyncbaseHost`, RFC 0004) serving every tab of an app, owning:
+ * 1. **ONE** Rust `syncbase-wasm` engine with its OPFS replica (`OpfsWorkerHost`), on which
+ *    the tabs' live queries and writes run (`host.ts`).
+ * 2. **ONE** upstream `SyncTransport` (one WebSocket per browser) and the sync loop
+ *    (`host-sync.ts`); presence, CRDT relays and connection state are fanned out to tabs.
  *
- * Runs either inside a browser `SharedWorker` (desktop Chrome/Firefox/Safari) or
- * inside the Web-Locks elected leader tab (Android Chrome / mobile Safari fallback).
+ * Runs in a browser `SharedWorker`, in the Web-Locks leader tab's dedicated worker (no
+ * SharedWorker), or in-process (`createInProcessHost`).
  */
 
-import type {
-  AwarenessFrame,
-  CrdtRelayFrame,
-  MutationOp,
-  PartitionCursorMap,
-  PendingMutation,
-  RowKey,
-  SchemaDescriptor,
-  ServerBatch,
-} from "./types.ts";
+import type { AwarenessFrame, CrdtRelayFrame, RowKey, SchemaDescriptor } from "./types.ts";
 import {
-  type BootstrapResult,
   type ConnectionState,
-  type PartialLoadResult,
   type SyncTransport,
   RemoteQueryError,
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
   WebSocketSyncTransport,
 } from "./transport.ts";
-import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
 import { OpfsWorkerHost, yieldMacrotask, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
-import { opToRustJson, type RustWasmEngineInstance, type RustWasmModule } from "./wasm-engine.ts";
+import { opToRustJson, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 import { toWireQuerySpec, type QuerySpec } from "./query-types.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
 import type { LiveSubscribeRequest, LiveTabMessage } from "./host.ts";
@@ -49,6 +36,26 @@ export type HostSyncRequest =
   | { kind: "unloadSlices"; slices: SliceKey[]; keys: RowKey[] }
   | { kind: "rebootstrap" }
   | { kind: "status" };
+
+/**
+ * A tab's request to the host's engine (`SyncedStore`): open it (`init`), its cursor and
+ * slices, evictions, a flush, clearing the replica, and a planner report. Rows reach tabs
+ * only through live queries.
+ */
+export type HostEngineRequest =
+  | { type: "init"; schemaJson: string; dbName: string }
+  /** The host's sync cursor, pending writes and loaded-slice markers. */
+  | { type: "syncState" }
+  /** Evict rows (a stepped job); with `atSeq`, rows whose confirmed state is newer stay. Answers with how many changed. */
+  | { type: "evictRows"; keys: RowKey[]; atSeq?: number }
+  | { type: "flushL0" }
+  /** Clear the replica and the pending writes. */
+  | { type: "clearOpfs" }
+  /** Planner report (`ExplainReport` in wire form) for a wire `QuerySpec` (`toWireQuerySpec`). */
+  | { type: "explain"; specJson: string; overlay?: string; analyze: boolean };
+
+/** A server-side query a tab runs over the host's upstream. */
+export type RemoteMethod = "remoteQuery" | "remoteAggregate" | "remoteExplain";
 
 /** Minimal MessagePort abstraction (native `MessagePort`, `SharedWorker.port`, or test double). */
 export interface SharedPortLike {
@@ -79,7 +86,7 @@ export interface WebLocksLike {
   ): Promise<T>;
 }
 
-/** Tab -> SharedSyncbaseHost messages (multiplexes engine + transport on one port). */
+/** Tab -> host messages (engine requests, the sync loop, presence and live queries share one port). */
 export type SharedTabMessage =
   | {
       type: "configure";
@@ -90,74 +97,23 @@ export type SharedTabMessage =
       binary?: boolean;
       autoReconnect?: boolean;
     }
-  | { type: "engine"; rpcId: number; req: OpfsWorkerRequest; localOp?: { clientEventId: string; op: MutationOp } }
-  | {
-      type: "connect";
-      rpcId: number;
-      params: {
-        clientId: string;
-        userId: string;
-        syncGroups: string[];
-        lastSeq: number;
-        partitionSeqs?: PartitionCursorMap;
-        subscriptions: number[];
-        schemaVersion?: number;
-      };
-    }
-  | { type: "mutate"; rpcId: number; mutations: PendingMutation[] }
+  | { type: "engine"; rpcId: number; req: HostEngineRequest }
+  /** The partial slices a tab watches (subscription hashes). */
   | { type: "subscribe"; rpcId: number; subscriptions: number[] }
-  | { type: "fetchBootstrap"; rpcId: number; syncGroups: string[]; schemaVersion?: number }
   /** A server-side query of a tab (`SyncedStore.remoteQuery` and friends) over the host's upstream. */
-  | {
-      type: "remote";
-      rpcId: number;
-      method: "remoteQuery" | "remoteAggregate" | "remoteExplain";
-      spec: QuerySpec;
-      schemaVersion?: number;
-      analyze?: boolean;
-    }
-  | {
-      type: "fetchPartial";
-      rpcId: number;
-      params: {
-        model: string;
-        indexName: string;
-        keyValue: string;
-        syncGroups: string[];
-        schemaVersion?: number;
-      };
-    }
-  | {
-      type: "fetchPartialBatch";
-      rpcId: number;
-      requests: Array<{ model: string; indexName: string; keyValue: string; syncGroups: string[]; schemaVersion?: number }>;
-    }
-  | {
-      type: "fetchDelta";
-      rpcId: number;
-      lastSeq: number;
-      syncGroups: string[];
-      options?: { limit?: number; partitionSeqs?: PartitionCursorMap; schemaVersion?: number };
-    }
+  | { type: "remote"; rpcId: number; method: RemoteMethod; spec: QuerySpec; schemaVersion?: number; analyze?: boolean }
   | { type: "awareness"; frame: AwarenessFrame }
   /** Live queries (RFC 0004 section 6.1, `host.ts`). */
   | { type: "live"; msg: LiveTabMessage }
   /** The host's sync loop (`HostSyncRequest`); answered with `rpcResult`. */
   | { type: "sync"; rpcId: number; req: HostSyncRequest }
-  /** The tab goes offline (`SyncedStore.disconnect` on a host): the upstream closes once no tab is connected. */
+  /** The tab goes offline (`SyncedStore.disconnect`): the upstream closes once no tab is connected. */
   | { type: "offline" }
   | { type: "bye" };
 
-/** SharedSyncbaseHost -> Tab messages. */
+/** Host -> tab messages (live updates travel on the same port, `host.ts`). */
 export type SharedHostMessage =
-  | { type: "engineResult"; rpcId: number; response: OpfsWorkerResponse }
-  | {
-      type: "rpcResult";
-      rpcId: number;
-      ok: true;
-      /** A remote query's result (`QueryResult`, `AggregateResult`, `ExplainReport`, each with `headSeq`) is `unknown` here. */
-      result: BootstrapResult | PartialLoadResult | PartialLoadResult[] | ServerBatch | HostSyncStatus | number | null | unknown;
-    }
+  | { type: "rpcResult"; rpcId: number; ok: true; result: unknown }
   | {
       type: "rpcResult";
       rpcId: number;
@@ -167,18 +123,13 @@ export type SharedHostMessage =
       /** The upstream refused a remote query (`RemoteQueryError`): its HTTP status. */
       remoteQueryStatus?: number;
     }
-  | { type: "peerLocal"; originTabId: string; clientEventId: string; op: MutationOp }
-  | { type: "delta"; batch: ServerBatch }
   | { type: "awareness"; frame: AwarenessFrame }
   | { type: "crdtRelay"; frame: CrdtRelayFrame }
   | { type: "connectionState"; state: ConnectionState }
   /** The host's sync loop status (connection, bootstrap, cursors, pending writes), pushed on change. */
   | { type: "syncStatus"; status: HostSyncStatus }
-  | { type: "reconnect" }
-  /** Local to a tab: the shared host it talks to was replaced by a new one (leader failover). */
+  /** Local to a tab: the host it talks to was replaced by a new one (leader failover). */
   | { type: "hostReplaced" }
-  | { type: "revoke"; removedGroups: string[] }
-  | { type: "evict"; keys: RowKey[] }
   | { type: "upgradeRequired"; info: UpgradeRequiredInfo };
 
 export interface SharedSyncbaseHostOptions {
@@ -270,16 +221,10 @@ interface TabSession {
   heldReads: Array<{ reqId: number; keys: RowKey[]; view?: string }>;
   readonly port: SharedPortLike;
   subscriptions: number[];
-  connected: boolean;
   /** Channels this tab has awareness state on, so peers can be told when the tab goes away. */
   presence: Map<string, { clientId: string; userId: string }>;
   unsubscribePort: () => void;
 }
-
-type UpstreamState =
-  | { status: "idle" }
-  | { status: "connecting"; promise: Promise<void> }
-  | { status: "connected" };
 
 export class SharedSyncbaseHost {
   private readonly _loadWasm: () => Promise<RustWasmModule> | RustWasmModule;
@@ -295,7 +240,6 @@ export class SharedSyncbaseHost {
   private _opfsHost: OpfsWorkerHost | null = null;
   private _opfsHostPromise: Promise<OpfsWorkerHost> | null = null;
   private _transport: SyncTransport | null;
-  private _upstream: UpstreamState = { status: "idle" };
   private _connectionState: ConnectionState = "disconnected";
   /** Live writes sent on the current upstream connection (each goes once per connection). */
   private readonly _sentLive = new Set<string>();
@@ -424,7 +368,6 @@ export class SharedSyncbaseHost {
       id: tabId,
       port,
       subscriptions: [],
-      connected: false,
       presence: new Map(),
       liveSubs: new Map(),
       heldSubs: new Map(),
@@ -459,16 +402,8 @@ export class SharedSyncbaseHost {
 
     void this.syncUnionSubscriptions();
 
-    if (this._tabs.size === 0) {
-      // Last tab closed: flush dirty L0 SBSEG001 segment to OPFS and close the single WebSocket!
-      if (this._opfsHost?.isReady) {
-        void this._opfsHost.handle({ id: 0, type: "flushL0" }).catch(() => {});
-      }
-      if (this._transport && this._upstream.status !== "idle") {
-        this._upstream = { status: "idle" };
-        this._transport.disconnect();
-      }
-    }
+    // The last tab closed: the memtable goes to the replica (the sync loop closed the connection).
+    if (this._tabs.size === 0 && this._opfsHost?.isReady) void this._opfsHost.flushL0().catch(() => {});
   }
 
   dispose(): void {
@@ -484,7 +419,6 @@ export class SharedSyncbaseHost {
     this._unsubTransport = [];
     this._transport?.disconnect();
     this._transport = null;
-    this._upstream = { status: "idle" };
   }
 
   private attachTransportListeners(transport: SyncTransport): void {
@@ -493,9 +427,8 @@ export class SharedSyncbaseHost {
 
     this._unsubTransport.push(
       transport.onServerBatch((batch) => {
-        // Once the host syncs, batches go into its engine; tabs get live updates, never the rows.
+        // Batches go into the engine; tabs get live updates, never the rows.
         if (this._sync.active) this._sync.onServerBatch(batch);
-        else this.broadcast({ type: "delta", batch });
       }),
     );
     this._unsubTransport.push(
@@ -522,7 +455,6 @@ export class SharedSyncbaseHost {
           // (after the resync; the server acknowledges the ones it committed).
           this._sentLive.clear();
           if (this._sync.active) this._sync.onReconnect();
-          else this.broadcast({ type: "reconnect" });
         }),
       );
     }
@@ -530,7 +462,6 @@ export class SharedSyncbaseHost {
       this._unsubTransport.push(
         transport.onRevoke((removedGroups) => {
           if (this._sync.active) this._sync.onRevoke(removedGroups);
-          else this.broadcast({ type: "revoke", removedGroups });
         }),
       );
     }
@@ -538,7 +469,6 @@ export class SharedSyncbaseHost {
       this._unsubTransport.push(
         transport.onEvict((keys, seq) => {
           if (this._sync.active) this._sync.onEvict(keys, seq);
-          else this.broadcast({ type: "evict", keys });
         }),
       );
     }
@@ -562,15 +492,7 @@ export class SharedSyncbaseHost {
     }
 
     if (msg.type === "offline") {
-      tab.connected = false;
-      if (this._sync.active) {
-        this._sync.offline(tabId);
-        return;
-      }
-      if (![...this._tabs.values()].some((t) => t.connected) && this._transport && this._upstream.status !== "idle") {
-        this._upstream = { status: "idle" };
-        this._transport.disconnect();
-      }
+      this._sync.offline(tabId);
       return;
     }
 
@@ -605,40 +527,15 @@ export class SharedSyncbaseHost {
     if (msg.type === "engine") {
       try {
         const host = await this.ensureOpfsHost();
-        // Jobs (flushes, compactions, evictions) and server batches and hydrations queue their
-        // steps themselves: one awaited inside a queued task would hold the queue. Without live
-        // tabs other requests run unqueued as before.
-        const t = msg.req.type;
-        const background =
-          t === "flushL0" || t === "compactAll" || t === "evictRows" || t === "checkpoint" || t === "indexMerge" || t === "applyServerBatch" || t === "hydrateRows";
-        const response =
-          this._liveTabs > 0 && !background ? await this._queue.run(1, () => host.handle(msg.req)) : await host.handle(msg.req);
+        // Jobs (flushes, evictions) queue their steps themselves: one awaited inside a queued
+        // task would hold the queue. Without live tabs other requests run unqueued.
+        const background = msg.req.type === "flushL0" || msg.req.type === "evictRows";
+        const result =
+          this._liveTabs > 0 && !background ? await this._queue.run(1, () => this.engineRequest(host, msg.req)) : await this.engineRequest(host, msg.req);
         if (this._liveTabs > 0) this.scheduleLiveFlush();
-        this.sendToTab(tab, { type: "engineResult", rpcId: msg.rpcId, response });
-
-        // Instant 0ms offline cross-tab optimistic sync: echo local writes to sibling tabs!
-        if (msg.localOp && response.ok) {
-          const peerMsg: SharedHostMessage = {
-            type: "peerLocal",
-            originTabId: tabId,
-            clientEventId: msg.localOp.clientEventId,
-            op: msg.localOp.op,
-          };
-          const encoded = encodeWire(peerMsg);
-          for (const peer of this._tabs.values()) {
-            if (peer.id !== tabId) peer.port.postMessage(encoded);
-          }
-        }
+        this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result });
       } catch (err) {
-        this.sendToTab(tab, {
-          type: "engineResult",
-          rpcId: msg.rpcId,
-          response: {
-            id: msg.req.id,
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          },
-        });
+        this.sendRpcError(tab, msg.rpcId, err);
       }
       return;
     }
@@ -682,60 +579,10 @@ export class SharedSyncbaseHost {
 
     try {
       switch (msg.type) {
-        case "connect": {
-          tab.subscriptions = [...msg.params.subscriptions];
-          tab.connected = true;
-          const unionSubs = this.computeUnionSubscriptions();
-          this._lastUnionSubs = unionSubs;
-
-          if (this._upstream.status === "idle") {
-            const p = transport
-              .connect({ ...msg.params, subscriptions: unionSubs })
-              .then(() => {
-                this._upstream = { status: "connected" };
-                void this.sendLiveWrites();
-              })
-              .catch((err) => {
-                this._upstream = { status: "idle" };
-                throw err;
-              });
-            this._upstream = { status: "connecting", promise: p };
-            await p;
-          } else if (this._upstream.status === "connecting") {
-            await this._upstream.promise;
-            await this.syncUnionSubscriptions();
-          } else {
-            await this.syncUnionSubscriptions();
-          }
-          this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: null });
-          break;
-        }
-        case "mutate": {
-          await transport.sendMutations(msg.mutations);
-          this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: null });
-          break;
-        }
         case "subscribe": {
           tab.subscriptions = [...msg.subscriptions];
           await this.syncUnionSubscriptions();
           this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: null });
-          break;
-        }
-        case "fetchBootstrap": {
-          const boot = await transport.fetchBootstrap(msg.syncGroups, msg.schemaVersion);
-          this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: boot });
-          break;
-        }
-        case "fetchPartial": {
-          const partial = await transport.fetchPartial(msg.params);
-          this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: partial });
-          break;
-        }
-        case "fetchPartialBatch": {
-          const results = transport.fetchPartialBatch
-            ? await transport.fetchPartialBatch(msg.requests)
-            : await Promise.all(msg.requests.map((r) => transport.fetchPartial(r)));
-          this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: results });
           break;
         }
         case "remote": {
@@ -748,17 +595,27 @@ export class SharedSyncbaseHost {
           this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result });
           break;
         }
-        case "fetchDelta": {
-          if (!transport.fetchDelta) {
-            throw new Error("Upstream transport does not support fetchDelta");
-          }
-          const delta = await transport.fetchDelta(msg.lastSeq, msg.syncGroups, msg.options);
-          this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: delta });
-          break;
-        }
       }
     } catch (err) {
       this.sendRpcError(tab, msg.rpcId, err);
+    }
+  }
+
+  /** A tab's engine request (`HostEngineRequest`), run on the host's engine. */
+  private async engineRequest(host: OpfsWorkerHost, req: HostEngineRequest): Promise<unknown> {
+    switch (req.type) {
+      case "init":
+        return host.init(req.schemaJson, req.dbName);
+      case "syncState":
+        return host.syncState();
+      case "evictRows":
+        return host.evictRows(req.keys, req.atSeq);
+      case "flushL0":
+        return host.flushL0();
+      case "clearOpfs":
+        return host.clearOpfs();
+      case "explain":
+        return host.explain(req.specJson, req.analyze, req.overlay);
     }
   }
 
@@ -767,8 +624,7 @@ export class SharedSyncbaseHost {
     const host = await this.ensureOpfsHost();
     if (!host.engine) {
       if (!this._schema) throw new Error("SharedSyncbaseHost: no engine yet and no schema (pass models to serveSyncbaseHost)");
-      const res = await host.handle({ id: 0, type: "init", schemaJson: JSON.stringify(this._schema), dbName: this._dbName });
-      if (!res.ok) throw new Error(res.error);
+      await host.init(JSON.stringify(this._schema), this._dbName);
     }
     const engine = host.engine!;
     if (typeof engine.liveSubscribe !== "function") throw new Error("syncbase-wasm bundle has no live queries (rebuild it)");
@@ -848,7 +704,6 @@ export class SharedSyncbaseHost {
   private async handleSync(tab: TabSession, req: HostSyncRequest): Promise<HostSyncStatus | number | null> {
     switch (req.kind) {
       case "connect":
-        tab.connected = true;
         await this._sync.connect(tab.id, req.params);
         return this._sync.status(this._opfsHost);
       case "setSyncGroups":
@@ -927,18 +782,28 @@ export class SharedSyncbaseHost {
   }
 
   /**
+   * Run `op` on the host's engine (tests and tools: a server batch, a hydration, a flush), as a
+   * tab's engine request runs: behind live queries in the queue, unless it queues its own steps
+   * (`stepped`: ingest and jobs; one awaited inside a queued task would hold the queue). Tabs get
+   * their updates after it.
+   */
+  async withEngine<T>(op: (host: OpfsWorkerHost) => Promise<T> | T, opts: { stepped?: boolean } = {}): Promise<T> {
+    const host = await this.ensureOpfsHost();
+    const result = this._liveTabs > 0 && !opts.stepped ? await this._queue.run(1, async () => op(host)) : await op(host);
+    if (this._liveTabs > 0) this.scheduleLiveFlush();
+    return result;
+  }
+
+  /**
    * Run an engine job (`flush`, `compact`, `indexMerge`, `checkpoint`, `evict` with `keys`) in
    * steps through the queue, after the job running now; resolves with its outcome.
    */
   async runJob(kind: "flush" | "compact" | "indexMerge" | "checkpoint" | "evict", opts: { keys?: Array<{ model: string; id: string }>; tombstoneWatermark?: number } = {}): Promise<unknown> {
     const host = await this.ensureOpfsHost();
-    let res;
-    if (kind === "flush") res = await host.handle({ id: 0, type: "flushL0" });
-    else if (kind === "compact") res = await host.handle({ id: 0, type: "compactAll", tombstoneWatermark: opts.tombstoneWatermark ?? 0 });
-    else if (kind === "evict") res = await host.handle({ id: 0, type: "evictRows", keys: opts.keys ?? [] });
-    else res = await host.handle({ id: 0, type: kind === "checkpoint" ? "checkpoint" : "indexMerge" });
-    if (!res.ok) throw new Error(res.error);
-    return res.result;
+    if (kind === "flush") return host.flushL0();
+    if (kind === "compact") return host.compactAll(opts.tombstoneWatermark ?? 0);
+    if (kind === "evict") return host.evictRows(opts.keys ?? []);
+    return host.runMaintenance(kind);
   }
 
   /**
@@ -1049,6 +914,7 @@ export class SharedSyncbaseHost {
     return Array.from(union).sort((a, b) => a - b);
   }
 
+  /** A tab's watched collections changed (or it left): the upstream gets the host's whole set. */
   private async syncUnionSubscriptions(): Promise<void> {
     const next = this.computeUnionSubscriptions();
     if (
@@ -1058,9 +924,7 @@ export class SharedSyncbaseHost {
       return;
     }
     this._lastUnionSubs = next;
-    if (this._transport && this._upstream.status === "connected") {
-      await this._transport.updateSubscriptions(next);
-    }
+    await this._sync.syncSubscriptions();
   }
 
   private broadcast(msg: SharedHostMessage): void {

@@ -15,7 +15,7 @@
  */
 
 import type { RowState, ScalarValue } from "./types.ts";
-import { type RustRowStateJson, rustJsonToRowState } from "./wasm-engine.ts";
+import { type RustRowStateJson, rustJsonToRowState } from "./engine-binding.ts";
 
 // =============================================================================
 // Scalar values
@@ -268,63 +268,6 @@ export interface AggregateResult {
   hasNext: boolean;
 }
 
-export type PlannerOutcome = "saturated" | "iteration-limit" | "work-limit";
-
-export interface RewriteStep {
-  iteration: number;
-  rule: string;
-}
-
-export interface PlannerStats {
-  outcome: PlannerOutcome;
-  iterations: number;
-  workUnits: number;
-  rewrites: RewriteStep[];
-}
-
-export interface ExecutionStats {
-  segmentsConsulted: number;
-  overlaysConsulted: number;
-  bloomSkips: number;
-  postingBlocksRead: number;
-  postingBlocksPruned: number;
-  orderFirstFallback: boolean;
-  postingLookups: number;
-  stagesPlanned: number;
-  stagesEntered: number;
-  shortCircuited: boolean;
-  candidatesExamined: number;
-  rowsMatched: number;
-  rowsReturned: number;
-}
-
-export interface ExplainAlternative {
-  operator: string;
-  eligible: boolean;
-  reason: string | null;
-}
-
-export interface ExplainOperator {
-  id: number;
-  category: string;
-  operator: string;
-  detail: string;
-  alternatives?: ExplainAlternative[];
-}
-
-/** The TypeScript `MemoryLocalEngine` planner's own plan report. */
-export interface PlannerExplainReport {
-  analyzed: boolean;
-  model: string;
-  logicalPlan: string;
-  normalizedPlan: string;
-  selectedPlan: string;
-  planner: PlannerStats;
-  operators: ExplainOperator[];
-  actual?: ExecutionStats;
-  text?: string;
-}
-
 /** I/O an execution requested (Rust `IoStats`; zero for in-memory engines). */
 export interface ExplainIo {
   rounds: number;
@@ -356,8 +299,7 @@ export interface ExplainCounts {
 
 /**
  * Plan and cost of a query: the Rust index executor's `IndexExplain`
- * (RFC 0003 section 9). The TypeScript `MemoryLocalEngine` fills the same
- * shape from its own planner (no I/O, document counts from its rows).
+ * (RFC 0003 section 9).
  */
 export interface ExplainReport {
   model: string;
@@ -776,6 +718,11 @@ function serdeSortJson(s: WireSortField): string {
 
 const utf8 = new TextEncoder();
 
+/** A composite index's key value (`store.load(Model, index, key)`): its parts joined by `\x1f`, as the Rust schema writes them. */
+export function encodeCompositeIndexKey(parts: readonly (string | number | boolean)[]): string {
+  return parts.map((p) => String(p)).join("\x1f");
+}
+
 /**
  * Rust `query_binding_hash`: 64-bit FNV-1a over
  * `model | serde(filter) | serde(sort)` as 16 lowercase hex chars.
@@ -791,83 +738,4 @@ export function queryBindingHash(spec: WireQuerySpec): string {
     hash = (hash * 0x100000001b3n) & MASK;
   }
   return hash.toString(16).padStart(16, "0");
-}
-
-// =============================================================================
-// Explain text
-// =============================================================================
-
-const PLANNER_OUTCOME_DEBUG: Record<PlannerOutcome, string> = {
-  saturated: "Saturated",
-  "iteration-limit": "IterationLimit",
-  "work-limit": "WorkLimit",
-};
-
-/** Port of `IndexExplain::format_text`. */
-export function formatExplainText(report: ExplainReport): string {
-  const io = report.io;
-  const c = report.counts;
-  return [
-    `explain ${report.model} (${report.done ? "analyzed" : "dry"})`,
-    `  filter:     ${report.filter}`,
-    `  residuals:  ${report.residuals.length === 0 ? "none" : report.residuals.join("; ")}`,
-    `  universe:   ${report.needsUniverse}`,
-    `  scoring:    ${report.scoreTerms.length === 0 ? "none" : report.scoreTerms.join(" ")}`,
-    `  selection:  ${report.selection}`,
-    `  io:         rounds=${io.rounds} requests=${io.requests} objects=${io.objects} bytes=${io.bytes} index[footers=${io.indexFooters}/${io.indexFooterBytes}B blocks=${io.indexBlocks}/${io.indexBlockBytes}B] segments[footers=${io.segmentFooters}/${io.segmentFooterBytes}B data=${io.dataBlocks}/${io.dataBlockBytes}B] cache_hits=${io.footerCacheHits} block_cache_hits=${io.blockCacheHits}`,
-    `  docs:       sure=${c.sureDocs} maybe=${c.maybeDocs} resolved=${c.docsResolved} rows_fetched=${c.rowsFetched} tail=${c.tailRows} matched=${c.rowsMatched} returned=${c.rowsReturned}`,
-  ].join("\n");
-}
-
-/** Text of a {@link PlannerExplainReport} (the removed Rust planner's format). */
-export function formatPlannerExplainText(report: PlannerExplainReport): string {
-  const lines: string[] = [];
-  const mode = report.analyzed ? "analyzed" : "dry";
-  lines.push(`explain ${report.model} (${mode})`);
-  lines.push(`  logical:    ${report.logicalPlan}`);
-  lines.push(`  normalized: ${report.normalizedPlan}`);
-  lines.push(`  selected:   ${report.selectedPlan}`);
-  lines.push(
-    `  planner:    ${PLANNER_OUTCOME_DEBUG[report.planner.outcome]} iterations=${report.planner.iterations} work=${report.planner.workUnits} rewrites=${report.planner.rewrites.length}`,
-  );
-  lines.push("  operators:");
-  for (const op of report.operators) {
-    lines.push(`    #${op.id} ${op.operator} [${op.category}] ${op.detail}`);
-    for (const alt of op.alternatives ?? []) {
-      const status = alt.eligible
-        ? `not-selected(${alt.reason ?? "cost"})`
-        : `rejected(${alt.reason ?? "ineligible"})`;
-      lines.push(`      - ${alt.operator} ${status}`);
-    }
-  }
-  const act = report.actual;
-  if (act) {
-    lines.push(
-      `  actual:     candidates=${act.candidatesExamined} matched=${act.rowsMatched} returned=${act.rowsReturned} postings=${act.postingLookups} stages=${act.stagesEntered}/${act.stagesPlanned} short_circuit=${act.shortCircuited} segments=${act.segmentsConsulted} overlays=${act.overlaysConsulted}`,
-    );
-    lines.push(
-      `  io:         bloom_skips=${act.bloomSkips} posting_blocks_read=${act.postingBlocksRead} posting_blocks_pruned=${act.postingBlocksPruned} order_first_fallback=${act.orderFirstFallback}`,
-    );
-  }
-  return lines.join("\n");
-}
-
-/** Zero I/O, for executions over in-memory rows. */
-export function emptyExplainIo(): ExplainIo {
-  return {
-    rounds: 0,
-    requests: 0,
-    bytes: 0,
-    objects: 0,
-    indexFooters: 0,
-    indexFooterBytes: 0,
-    indexBlocks: 0,
-    indexBlockBytes: 0,
-    segmentFooters: 0,
-    segmentFooterBytes: 0,
-    dataBlocks: 0,
-    dataBlockBytes: 0,
-    footerCacheHits: 0,
-    blockCacheHits: 0,
-  };
 }

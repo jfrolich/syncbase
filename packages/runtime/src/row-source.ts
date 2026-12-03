@@ -14,8 +14,8 @@ import {
   type CommittedEvent,
   type RowKey,
   type RowState,
-  mergeRowStates,
 } from "@syncbase/client";
+import { mergeRowStates } from "./row-merge.ts";
 import type { FooterLoc, R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
 import type { ObjectStoreLike, SegmentBlockCache } from "./object-store.ts";
 import { type RangeReadableSegmentCodec, type SegmentRow, SegmentObjectMissingError } from "./wasm-codec.ts";

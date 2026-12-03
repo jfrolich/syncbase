@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { SyncedStore } from "@syncbase/client";
+import { type RustWasmModule, SyncedStore, createInProcessHost } from "@syncbase/client";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
   cmd,
   compileSchemaToIR,
@@ -126,11 +127,13 @@ describe("@syncbase/schema declarative IR & multi-target codegen", () => {
       writeFileSync(tsPath, files["ts/models.ts"]!, "utf8");
       const gen = await import(tsPath);
 
-      const store = new SyncedStore({
+      const host = createInProcessHost({
         models: gen.GENERATED_MODELS,
         commands: gen.GENERATED_COMMANDS,
-        syncGroups: ["team:eng"],
+        wasm: (await loadSyncbaseWasm()) as unknown as RustWasmModule,
+        opfsOptions: { getOpfsRoot: async () => null },
       });
+      const store = new SyncedStore({ models: gen.GENERATED_MODELS, host, syncGroups: ["team:eng"] });
 
       const team: any = store.create(gen.Team, { name: "Engineering", slug: "eng" }, { id: "eng" });
       await team.save();
@@ -142,6 +145,7 @@ describe("@syncbase/schema declarative IR & multi-target codegen", () => {
       const issue: any = store.create(gen.Issue, { title: "Ship cross-platform", teamId: "eng" }, { id: "i1" });
       await issue.save();
       expect(issue.syncGroups).toEqual(["team:eng"]);
+      await team.issues.load();
       expect(team.issues.items.map((x: any) => x.id)).toEqual(["i1"]);
 
       await store.runCommand(gen.upvoteIssue, issue, { delta: 5 });
@@ -158,6 +162,8 @@ describe("@syncbase/schema declarative IR & multi-target codegen", () => {
       issue.labels.doc.add("native");
       issue.labels.doc.remove("p0");
       expect(issue.labels.doc.values()).toEqual(["native"]);
+      store.dispose();
+      host.host.dispose();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

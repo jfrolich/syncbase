@@ -261,10 +261,10 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
   let tick = 0;
   const s2cQueue: QueuedFrame[] = [];
   const clientConfigs = [
-    { clientId: "c0", userId: "alice", syncGroups: ["team:eng"], useWasm: true },
-    { clientId: "c1", userId: "bob", syncGroups: ["team:eng", "team:design"], useWasm: false },
-    { clientId: "c2", userId: "carol", syncGroups: ["team:design"], useWasm: true },
-    { clientId: "c3", userId: "dave", syncGroups: ["team:secret"], useWasm: false },
+    { clientId: "c0", userId: "alice", syncGroups: ["team:eng"] },
+    { clientId: "c1", userId: "bob", syncGroups: ["team:eng", "team:design"] },
+    { clientId: "c2", userId: "carol", syncGroups: ["team:design"] },
+    { clientId: "c3", userId: "dave", syncGroups: ["team:secret"] },
   ];
 
   const nodes: SimClientNode[] = [];
@@ -364,9 +364,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       },
     };
 
-    // A host-backed store: the host's sync loop takes the frames (every client's engine is the
-    // Rust one in a host; `useWasm` no longer picks a TS engine for the moved suite).
-    void cfg.useWasm;
+    // A host-backed store: the host's sync loop takes the frames.
     const tab = hostStore({
       models: [SimIssue],
       commands: [upvoteCmd],

@@ -135,7 +135,7 @@ export function hostStore(opts: HostStoreOptions) {
     },
     /** Save the replica (a flush), so a host reopened on the same OPFS root restores it. */
     async flush(): Promise<void> {
-      await host.host.opfsHost!.handle({ id: 0, type: "flushL0" });
+      await host.host.opfsHost!.flushL0();
     },
     /** The host engine's confirmed row (what a store's `engine.getConfirmed` was). */
     confirmed(model: string, id: string): RowState | null {

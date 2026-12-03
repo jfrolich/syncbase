@@ -87,6 +87,10 @@ export interface SyncTransport {
   }): Promise<void>;
   disconnect(): void;
   sendMutations(mutations: PendingMutation[]): Promise<void>;
+  /**
+   * Replace the connection's subscription set (the complete set: RFC 0004 section 8.9). Resolves
+   * once the server filters by it, or once the connection is gone (the next `connect` carries it).
+   */
   updateSubscriptions(subscriptions: number[]): Promise<void>;
   fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult>;
   fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult>;
@@ -161,6 +165,9 @@ export class WebSocketSyncTransport implements SyncTransport {
   private _schemaVersion = 1;
   /** Set by `connect()`; reused for every reconnect. */
   private _lastConnectParams: ConnectParams | null = null;
+  /** `subscribe` frames the server has not answered yet (`ackId` -> resolve). */
+  private readonly _subAcks = new Map<number, () => void>();
+  private _nextSubAck = 1;
   /** Whether any socket ever opened, so later opens report a reconnect. */
   private _hasConnectedOnce = false;
   private _onlineHandler: (() => void) | null = null;
@@ -299,6 +306,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       ws.onclose = (ev) => {
         settle(new Error(`WebSocket closed (${ev.code})`));
         if (!isCurrent()) return;
+        this.settleSubAcks();
         if (ev.code === 4426) {
           this.blockForUpgrade();
           return;
@@ -320,6 +328,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       | { type: "crdtRelay"; frame: CrdtRelayFrame & { update: number[] | Uint8Array } }
       | { type: "revoke"; removedGroups: string[] }
       | { type: "evict"; keys: RowKey[]; seq?: number; headSeq?: number }
+      | { type: "subscribed"; ackId: number }
       | ({ type: "upgrade_required" } & UpgradeRequiredInfo);
     if (ev.data instanceof ArrayBuffer) {
       const u8 = new Uint8Array(ev.data);
@@ -334,6 +343,12 @@ export class WebSocketSyncTransport implements SyncTransport {
       msg = JSON.parse(String(ev.data), reviveBytes);
     }
 
+    if (msg.type === "subscribed") {
+      const done = this._subAcks.get(msg.ackId);
+      this._subAcks.delete(msg.ackId);
+      done?.();
+      return;
+    }
     if (msg.type === "delta") {
       const normalized: ServerBatch = {
         ...msg.batch,
@@ -416,7 +431,18 @@ export class WebSocketSyncTransport implements SyncTransport {
   }
 
   /** Drop the current socket or retry timer and return to `idle`. */
+  /**
+   * The socket went: unanswered `subscribe` frames resolve (the next connection's `hello`
+   * carries the set, and its catch-up is not filtered by it).
+   */
+  private settleSubAcks(): void {
+    const pending = [...this._subAcks.values()];
+    this._subAcks.clear();
+    for (const done of pending) done();
+  }
+
   private teardownSocket(): void {
+    this.settleSubAcks();
     const cur = this._socket;
     this._socket = { status: "idle" };
     if (cur.status === "backoff") clearTimeout(cur.timer);
@@ -463,7 +489,12 @@ export class WebSocketSyncTransport implements SyncTransport {
     }
     const ws = this.openWs();
     if (!ws) return;
-    this.sendFrame(ws, { type: "subscribe", subscriptions });
+    // Resolves once the server has the set: every event fanned out after that is filtered by it
+    // (a slice fetched after this misses none of its events).
+    const ackId = this._nextSubAck++;
+    const acked = new Promise<void>((resolve) => this._subAcks.set(ackId, resolve));
+    this.sendFrame(ws, { type: "subscribe", subscriptions, ackId });
+    await acked;
   }
 
   async fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult> {

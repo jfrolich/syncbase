@@ -4,8 +4,8 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   type FieldEntry,
   type RowState,
+  type RustWasmModule,
   type SchemaDescriptor,
-  WasmLocalEngine,
   decodeRow,
   decodeRows,
   encodeRow,
@@ -69,16 +69,16 @@ describe("row codec", () => {
     const wasm = await loadSyncbaseWasm();
     fc.assert(
       fc.property(fc.uniqueArray(fc.tuple(id, row), { maxLength: 5, selector: ([i]) => i }), (rows) => {
-        const engine = new WasmLocalEngine(wasm as never, schema);
+        const engine = new (wasm as unknown as RustWasmModule).WasmEngine(JSON.stringify(schema));
         const input = rows.map(([i, r]) => ({ key: { model: "M", id: i }, row: r }));
-        void engine.hydrateRows(input);
+        engine.hydrateRows(encodeRows(input));
         for (const { key, row: r } of input) {
-          const raw = engine.raw.getRawConfirmed!(key.model, key.id)!;
+          const raw = engine.getRawConfirmed!(key.model, key.id)!;
           expect(decodeRow(raw)).toEqual(r);
           // TypeScript writes fields and sync groups in Rust's (byte) order: the same bytes.
           expect(raw).toEqual(encodeRow(r));
         }
-        engine.raw.free?.();
+        engine.free?.();
       }),
       { numRuns: 200 },
     );
@@ -94,14 +94,14 @@ describe("row codec", () => {
       { fields: { "\u{1F600}": e(1), "\uFF61": e(2), b: e(3), "10": e(4), "9": e(5) }, deletedAt: null, recreatedSeq: 0, syncGroupsSeq: 1, syncGroups: ["\u{1F600}", "\uFF61", "a"], updatedSeq: 1 },
     ];
     expect(Object.keys(rows[0]!.fields)).toEqual(["0", ""]);
-    const engine = new WasmLocalEngine(wasm as never, schema);
-    void engine.hydrateRows(rows.map((row, i) => ({ key: { model: "M", id: `r${i}` }, row })));
+    const engine = new (wasm as unknown as RustWasmModule).WasmEngine(JSON.stringify(schema));
+    engine.hydrateRows(encodeRows(rows.map((row, i) => ({ key: { model: "M", id: `r${i}` }, row }))));
     rows.forEach((row, i) => {
-      const raw = engine.raw.getRawConfirmed!("M", `r${i}`)!;
+      const raw = engine.getRawConfirmed!("M", `r${i}`)!;
       expect(encodeRow(row)).toEqual(raw);
       // Groups come back in byte order ("\uFF61" before the astral "\u{1F600}"; UTF-16 sorts them the other way).
       expect(decodeRow(raw)).toEqual({ ...row, syncGroups: i === 0 ? [] : ["a", "\uFF61", "\u{1F600}"] });
     });
-    engine.raw.free?.();
+    engine.free?.();
   });
 });

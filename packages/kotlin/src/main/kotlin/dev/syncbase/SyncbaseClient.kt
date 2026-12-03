@@ -113,6 +113,19 @@ class SyncbaseClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSubscriptions = mutableSetOf<UInt>()
 
+    /**
+     * The model hash (`subscriptionHash(model, "*", "")`) of each instant model: the bootstrap
+     * carries them whole, so a subscription set names them, or the server filters their events
+     * out once the set is non-empty (RFC 0004 section 8.9).
+     */
+    private val instantModelHashes: Set<UInt> by lazy {
+        val models = JSONObject(config.schemaJson).optJSONObject("models") ?: return@lazy emptySet()
+        models.keys().asSequence()
+            .filter { models.optJSONObject(it)?.optString("loadStrategy") == "instant" }
+            .map { subscriptionHash(it, "*", "") }
+            .toSet()
+    }
+
     private val _connectionState = MutableStateFlow(SyncbaseConnectionState.DISCONNECTED)
     val connectionState: StateFlow<SyncbaseConnectionState> = _connectionState.asStateFlow()
 
@@ -358,7 +371,7 @@ class SyncbaseClient(
     private fun sendSubscriptions() {
         val ws = webSocket ?: return
         if (_connectionState.value != SyncbaseConnectionState.CONNECTED) return
-        val list = activeSubscriptions.sorted().joinToString(",")
+        val list = (activeSubscriptions + instantModelHashes).sorted().joinToString(",")
         val wire = encodeWireJson("{\"type\":\"subscribe\",\"subscriptions\":[$list]}")
         ws.send(wire.toByteString())
     }

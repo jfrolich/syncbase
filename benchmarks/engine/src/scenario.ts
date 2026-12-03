@@ -1,11 +1,11 @@
 /**
  * One engine benchmark scenario in its own process (so RSS is its own):
  *
- *   bun benchmarks/engine/src/scenario.ts --engine ts|wasm --load hydrate|batch [--rows 50000]
+ *   bun benchmarks/engine/src/scenario.ts --load hydrate|batch [--rows 50000]
  *
  * Loads `rows` synthetic issues (see `data.ts`) through `hydrateRows` or
  * `applyServerBatch` in batches of 5,000, then times reads, queries, an
- * optimistic patch and `evictRows`. The WASM engine is measured again after
+ * optimistic patch and `evictRows` on the Rust engine (WASM), then again after
  * `flushL0` ("flushed": rows read from row segments). Prints one JSON object.
  *
  * `SB_WASM_FILE=<path>` loads another build of the bundle (profiling builds,
@@ -14,8 +14,8 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { MemoryLocalEngine, WasmLocalEngine } from "../../../packages/client/src/index.ts";
-import type { LocalEngineAdapter, QuerySpec } from "../../../packages/client/src/index.ts";
+import type { QuerySpec, RustWasmModule } from "../../../packages/client/src/index.ts";
+import { RustEngine } from "../../../packages/runtime/src/rust-engine.ts";
 import * as glue from "../../../packages/wasm/pkg/syncbase_wasm.js";
 import { MODEL, STATUSES, WORDS, generateValues, idOf, putBatch, schema, snapshotRows } from "./data.ts";
 
@@ -24,7 +24,6 @@ function arg(name: string, fallback: string): string {
   return i >= 0 ? process.argv[i + 1]! : fallback;
 }
 
-const engineKind = arg("engine", "wasm") as "ts" | "wasm";
 const loadKind = arg("load", "hydrate") as "hydrate" | "batch";
 const ROWS = Number(arg("rows", "50000"));
 const BATCH = 5000;
@@ -82,12 +81,12 @@ function timedRaw<T extends object>(raw: T): T {
 }
 
 let wasmMemory = null as WebAssembly.Memory | null;
-function makeEngine(): LocalEngineAdapter & Record<string, any> {
-  if (engineKind === "ts") return new MemoryLocalEngine(schema) as any;
+function makeEngine(): RustEngine & Record<string, any> {
   const exports = glue.initSync({ module: readFileSync(wasmFile) }) as unknown as { memory: WebAssembly.Memory };
   wasmMemory = exports.memory;
-  const eng = new WasmLocalEngine(glue as any, schema) as any;
-  eng._wasm = timedRaw(eng._wasm);
+  const eng = new RustEngine(glue as unknown as RustWasmModule, schema) as RustEngine & Record<string, any>;
+  const inner = eng as unknown as { _wasm: object };
+  inner._wasm = timedRaw(inner._wasm);
   return eng;
 }
 
@@ -101,7 +100,7 @@ const inputs =
 const m0 = mem();
 const eng = makeEngine();
 const wasmBytes0 = wasmMemory?.buffer.byteLength ?? 0;
-const out: Record<string, unknown> = { engine: engineKind, load: loadKind, rows: ROWS, wasmFile: engineKind === "wasm" ? path.basename(wasmFile) : undefined };
+const out: Record<string, unknown> = { engine: "wasm", load: loadKind, rows: ROWS, wasmFile: path.basename(wasmFile) };
 
 let t = performance.now();
 for (const input of inputs) {
@@ -111,11 +110,9 @@ for (const input of inputs) {
 const loadMs = performance.now() - t;
 const wasmLoadMs = Array.from(wasmCallMs.values()).reduce((a, b) => a + b, 0);
 out.loadMs = Math.round(loadMs);
-if (engineKind === "wasm") {
-  out.loadWasmMs = Math.round(wasmLoadMs);
-  out.loadJsMs = Math.round(loadMs - wasmLoadMs);
-  out.loadWasmCalls = Object.fromEntries(Array.from(wasmCallMs, ([k, v]) => [k, Math.round(v)]));
-}
+out.loadWasmMs = Math.round(wasmLoadMs);
+out.loadJsMs = Math.round(loadMs - wasmLoadMs);
+out.loadWasmCalls = Object.fromEntries(Array.from(wasmCallMs, ([k, v]) => [k, Math.round(v)]));
 const m1 = mem();
 out.rssGrowthMB = mb(m1.rss - m0.rss);
 out.jsHeapGrowthMB = mb(m1.heap - m0.heap);
@@ -177,7 +174,7 @@ async function reads(tag: string) {
   out[`${tag}.scanIndex2500`] = await time(20, queries.scanIndex);
   // Of which inside WASM (engine work and encoding the rows), per call; the
   // rest is decoding the rows in JS.
-  if (engineKind === "wasm") out[`${tag}.scanIndex2500WasmUs`] = +((((wasmCallMs.get("scanIndex") ?? 0) - scanWasm0) / 40) * 1000).toFixed(1);
+  out[`${tag}.scanIndex2500WasmUs`] = +((((wasmCallMs.get("scanIndex") ?? 0) - scanWasm0) / 40) * 1000).toFixed(1);
 }
 
 await reads("loaded");
@@ -190,15 +187,13 @@ t = performance.now();
 eng.evictRows!(evictKeys(0));
 out["loaded.evict5000Ms"] = +(performance.now() - t).toFixed(1);
 
-if (engineKind === "wasm") {
-  t = performance.now();
-  eng.raw.flushL0();
-  out.flushL0Ms = Math.round(performance.now() - t);
-  await reads("flushed");
-  t = performance.now();
-  eng.evictRows!(evictKeys(1));
-  out["flushed.evict5000Ms"] = +(performance.now() - t).toFixed(1);
-}
+t = performance.now();
+eng.raw.flushL0();
+out.flushL0Ms = Math.round(performance.now() - t);
+await reads("flushed");
+t = performance.now();
+eng.evictRows!(evictKeys(1));
+out["flushed.evict5000Ms"] = +(performance.now() - t).toFixed(1);
 const m2 = mem();
 out.rssEndMB = mb(m2.rss - m0.rss);
 console.log(JSON.stringify(out));

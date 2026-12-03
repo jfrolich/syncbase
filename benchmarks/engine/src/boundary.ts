@@ -13,7 +13,7 @@
  * bound on the deserialize the main thread pays). Prints one JSON object.
  */
 
-import { queryResultFromFrame } from "../../../packages/client/src/wasm-engine.ts";
+import { queryResultFromFrame } from "../../../packages/client/src/engine-binding.ts";
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);

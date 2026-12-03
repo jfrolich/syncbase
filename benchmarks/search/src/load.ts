@@ -18,7 +18,8 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { loadSyncbaseWasm } from "../../../packages/wasm/src/index.ts";
-import { type MutationOp, type ScalarValue, WasmLocalEngine } from "../../../packages/client/src/index.ts";
+import { type MutationOp, type RustWasmModule, type ScalarValue } from "../../../packages/client/src/index.ts";
+import { RustEngine } from "../../../packages/runtime/src/rust-engine.ts";
 import {
   type SqlStorageLike,
   WorkspaceSequencer,
@@ -85,9 +86,9 @@ async function main() {
   // over the same SQLite WAL and store, as a Durable Object restart does.
   const restartEvery = process.env.SB_BENCH_RESTART_EVERY_ROWS ? Number(process.env.SB_BENCH_RESTART_EVERY_ROWS) : undefined;
   const sql = memorySql();
-  let engine: WasmLocalEngine | null = null;
+  let engine: RustEngine | null = null;
   const openSequencer = () => {
-    engine = new WasmLocalEngine(wasm, SCHEMA);
+    engine = new RustEngine(wasm as unknown as RustWasmModule, SCHEMA);
     return new WorkspaceSequencer({
       workspaceId: WORKSPACE_ID,
       schema: SCHEMA,
@@ -159,7 +160,7 @@ async function main() {
     const done = i + ops.length;
     if (restartEvery && done % restartEvery === 0 && done < rows) {
       await seq.waitForBackgroundWork();
-      (engine as WasmLocalEngine | null)?.raw.free?.();
+      (engine as RustEngine | null)?.raw.free?.();
       seq = openSequencer();
       restarts++;
     }

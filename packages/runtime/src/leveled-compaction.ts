@@ -42,9 +42,9 @@ import {
   type SchemaDescriptor,
   type SchemaMigration,
   isRowDeleted,
-  mergeRowStates,
   toMigrationRegistry,
 } from "@syncbase/client";
+import { mergeRowStates } from "./row-merge.ts";
 import type { R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
 import {
   CheckpointMissingError,

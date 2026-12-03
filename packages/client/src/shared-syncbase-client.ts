@@ -12,72 +12,44 @@
  * the port (engine requests, transport and sync requests; live queries share the port).
  */
 
-import type { CommandDefinition } from "./command.ts";
 import { type ModelClass, buildSchemaDescriptor } from "./decorators.ts";
-import type { DeclarativeMigration, MigrationRegistry, SchemaMigration } from "./migration.ts";
-import type { OpfsWorkerHostOptions } from "./opfs-worker.ts";
 import type { HostSyncStatus } from "./host-sync.ts";
-import {
-  type BroadcastChannelLike,
-  type HostSyncRequest,
-  type SharedHostMessage,
-  type SharedPortLike,
-  SharedSyncbaseHost,
-  type SharedTabMessage,
-  type WebLocksLike,
+import type {
+  BroadcastChannelLike,
+  HostEngineRequest,
+  HostSyncRequest,
+  RemoteMethod,
+  SharedHostMessage,
+  SharedPortLike,
+  SharedTabMessage,
+  WebLocksLike,
 } from "./shared-syncbase-host.ts";
-import type { OpfsWorkerRequest, OpfsWorkerResponse } from "./storage.ts";
 import { SyncedStore, type SyncedStoreOptions } from "./store.ts";
 import { ATTACH_PORT_MESSAGE } from "./host.ts";
-import {
-  type BootstrapResult,
-  type ConnectionState,
-  type PartialLoadResult,
-  type SyncTransport,
-  RemoteQueryError,
-  UpgradeRequiredError,
-  type UpgradeRequiredInfo,
-  WebSocketSyncTransport,
-} from "./transport.ts";
-import type {
-  AwarenessFrame,
-  CrdtRelayFrame,
-  MutationOp,
-  PartitionCursorMap,
-  PendingMutation,
-  RowKey,
-  SchemaDescriptor,
-  ServerBatch,
-} from "./types.ts";
-import type { RustWasmModule } from "./wasm-engine.ts";
+import { type ConnectionState, RemoteQueryError, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
+import type { AwarenessFrame, CrdtRelayFrame, QuerySpec, SchemaDescriptor } from "./types.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
-import { OpfsWorkerClient } from "./worker-engine.ts";
 
 export type MultiTabMode = "shared-worker" | "leader-tab" | "follower-tab" | "direct";
 
 export interface SharedPortClientOptions {
   port: SharedPortLike;
-  schema: SchemaDescriptor;
-  dbName: string;
+  /** The upstream the host opens when it has none yet (sent once, as `configure`). */
   baseUrl?: string;
   token?: string;
   userId?: string;
   binary?: boolean;
   autoReconnect?: boolean;
-  backendLabel?: string;
 }
 
 /**
- * Multiplexed tab-side client over ONE `SharedPortLike` exposing both:
- * - `engine`: `OpfsWorkerClient` (talking to the single shared Rust WASM + OPFS host)
- * - `transport`: `SyncTransport` (talking to the single shared WebSocket host)
+ * A tab's end of its port to the engine host, next to the live queries (`LiveHostClient`) on
+ * the same port: engine requests, requests to the host's sync loop, server queries over the
+ * host's upstream, presence, and what the host pushes (connection state, sync status, presence,
+ * CRDT relays, upgrade notices).
  */
 export class SharedPortClient {
-  private _engine: OpfsWorkerClient | null = null;
-  private readonly _engineOptions: { schema: SchemaDescriptor; dbName: string; backendLabel: string };
-  readonly transport: SyncTransport;
   private readonly _hostReplacedListeners = new Set<() => void>();
-
   private _port: SharedPortLike;
   private readonly _config?: {
     baseUrl: string;
@@ -88,22 +60,10 @@ export class SharedPortClient {
   };
   private _configured: Promise<void> | null = null;
   private _nextRpcId = 1;
-  private readonly _pendingTransport = new Map<
-    number,
-    { resolve: (v: any) => void; reject: (e: Error) => void }
-  >();
-  private readonly _pendingEngine = new Map<
-    number,
-    { resolve: (v: OpfsWorkerResponse) => void; reject: (e: Error) => void }
-  >();
-
-  private readonly _batchListeners = new Set<(b: ServerBatch) => void>();
+  private readonly _pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
   private readonly _awarenessListeners = new Set<(f: AwarenessFrame) => void>();
   private readonly _crdtRelayListeners = new Set<(f: CrdtRelayFrame) => void>();
   private readonly _connListeners = new Set<(s: ConnectionState) => void>();
-  private readonly _reconnectListeners = new Set<() => void>();
-  private readonly _revokeListeners = new Set<(g: string[]) => void>();
-  private readonly _evictListeners = new Set<(k: RowKey[]) => void>();
   private readonly _upgradeListeners = new Set<(i: UpgradeRequiredInfo) => void>();
   private readonly _syncStatusListeners = new Set<(s: HostSyncStatus) => void>();
   private readonly _onMessage: (ev: { data: unknown }) => void;
@@ -119,130 +79,12 @@ export class SharedPortClient {
         autoReconnect: options.autoReconnect,
       };
     }
-
-    this._engineOptions = {
-      schema: options.schema,
-      dbName: options.dbName,
-      backendLabel: options.backendLabel ?? "shared-worker:opfs",
-    };
-
-    this.transport = {
-      connect: async (params) => {
-        await this.ensureConfigured();
-        await this.sendTransportRpc<null>({ type: "connect", rpcId: 0, params });
-      },
-      disconnect: () => this.disconnect(),
-      sendMutations: async (mutations) => {
-        await this.ensureConfigured();
-        await this.sendTransportRpc<null>({ type: "mutate", rpcId: 0, mutations });
-      },
-      updateSubscriptions: async (subscriptions) => {
-        await this.ensureConfigured();
-        await this.sendTransportRpc<null>({ type: "subscribe", rpcId: 0, subscriptions });
-      },
-      fetchBootstrap: async (syncGroups, schemaVersion) => {
-        await this.ensureConfigured();
-        return this.sendTransportRpc<BootstrapResult>({
-          type: "fetchBootstrap",
-          rpcId: 0,
-          syncGroups,
-          schemaVersion,
-        });
-      },
-      fetchPartial: async (params) => {
-        await this.ensureConfigured();
-        return this.sendTransportRpc<PartialLoadResult>({ type: "fetchPartial", rpcId: 0, params });
-      },
-      fetchPartialBatch: async (requests) => {
-        await this.ensureConfigured();
-        return this.sendTransportRpc<PartialLoadResult[]>({ type: "fetchPartialBatch", rpcId: 0, requests });
-      },
-      fetchDelta: async (lastSeq, syncGroups, opts) => {
-        await this.ensureConfigured();
-        return this.sendTransportRpc<ServerBatch>({
-          type: "fetchDelta",
-          rpcId: 0,
-          lastSeq,
-          syncGroups,
-          options: opts,
-        });
-      },
-      // Server-side queries go over the host's upstream connection.
-      remoteQuery: async (spec, schemaVersion) => {
-        await this.ensureConfigured();
-        return this.sendTransportRpc({ type: "remote", rpcId: 0, method: "remoteQuery", spec, ...(schemaVersion !== undefined ? { schemaVersion } : {}) });
-      },
-      remoteAggregate: async (spec, schemaVersion) => {
-        await this.ensureConfigured();
-        return this.sendTransportRpc({ type: "remote", rpcId: 0, method: "remoteAggregate", spec, ...(schemaVersion !== undefined ? { schemaVersion } : {}) });
-      },
-      remoteExplain: async (spec, opts) => {
-        await this.ensureConfigured();
-        return this.sendTransportRpc({
-          type: "remote",
-          rpcId: 0,
-          method: "remoteExplain",
-          spec,
-          analyze: opts?.analyze ?? false,
-          ...(opts?.schemaVersion !== undefined ? { schemaVersion: opts.schemaVersion } : {}),
-        });
-      },
-      sendAwareness: (frame) => {
-        this._port.postMessage(encodeWire({ type: "awareness", frame } satisfies SharedTabMessage));
-      },
-      onServerBatch: (l) => {
-        this._batchListeners.add(l);
-        return () => this._batchListeners.delete(l);
-      },
-      onAwareness: (l) => {
-        this._awarenessListeners.add(l);
-        return () => this._awarenessListeners.delete(l);
-      },
-      onCrdtRelay: (l) => {
-        this._crdtRelayListeners.add(l);
-        return () => this._crdtRelayListeners.delete(l);
-      },
-      onConnectionState: (l) => {
-        this._connListeners.add(l);
-        return () => this._connListeners.delete(l);
-      },
-      onReconnect: (l) => {
-        this._reconnectListeners.add(l);
-        return () => this._reconnectListeners.delete(l);
-      },
-      onRevoke: (l) => {
-        this._revokeListeners.add(l);
-        return () => this._revokeListeners.delete(l);
-      },
-      onEvict: (l) => {
-        this._evictListeners.add(l);
-        return () => this._evictListeners.delete(l);
-      },
-      onUpgradeRequired: (l) => {
-        this._upgradeListeners.add(l);
-        return () => this._upgradeListeners.delete(l);
-      },
-    };
-
     this._onMessage = (ev) => {
       const msg = decodeHostMsg(ev.data);
       if (msg) this.handleHostMessage(msg);
     };
     this._port.addEventListener("message", this._onMessage);
     this._port.start?.();
-  }
-
-  /**
-   * The mirror engine of a tab on today's path (a `LocalEngineAdapter`), created on first
-   * use. A store built on the host's cache (RFC 0004) never creates it: it sends engine
-   * requests with `request` and reads live queries on the same port.
-   */
-  get engine(): OpfsWorkerClient {
-    this._engine ??= new OpfsWorkerClient({
-      ...this._engineOptions,
-      sendRpc: (req, localOp) => this.sendEngineRpc(req, localOp),
-    });
-    return this._engine;
   }
 
   /**
@@ -255,10 +97,7 @@ export class SharedPortClient {
     this._port = port;
     port.addEventListener("message", this._onMessage);
     port.start?.();
-    for (const p of this._pendingEngine.values()) p.reject(new Error("host replaced"));
-    this._pendingEngine.clear();
-    for (const p of this._pendingTransport.values()) p.reject(new Error("host replaced"));
-    this._pendingTransport.clear();
+    this.failPending("host replaced");
   }
 
   /** The port this client talks on (live messages share it). */
@@ -266,23 +105,62 @@ export class SharedPortClient {
     return this._port;
   }
 
-  /** One engine request to the host (`OpfsWorkerHost.handle`). */
-  request(req: OpfsWorkerRequest): Promise<OpfsWorkerResponse> {
-    return this.sendEngineRpc(req);
+  /** One engine request to the host: its result, or the host's error. */
+  request(req: HostEngineRequest): Promise<unknown> {
+    return this.rpc({ type: "engine", rpcId: 0, req });
   }
 
   /** A request to the host's sync loop (RFC 0004 section 8.1): its answer, or the host's error. */
   sync(req: HostSyncRequest): Promise<unknown> {
     // Posted at once when there is nothing to configure: it keeps its place among the tab's
     // messages (a `connect` before the live queries mounted right after it).
-    if (!this._config) return this.sendTransportRpc<unknown>({ type: "sync", rpcId: 0, req });
-    return this.ensureConfigured().then(() => this.sendTransportRpc<unknown>({ type: "sync", rpcId: 0, req }));
+    if (!this._config) return this.rpc({ type: "sync", rpcId: 0, req });
+    return this.ensureConfigured().then(() => this.rpc({ type: "sync", rpcId: 0, req }));
+  }
+
+  /** A server-side query over the host's upstream (`SyncedStore.remoteQuery` and friends). */
+  async remote(method: RemoteMethod, spec: QuerySpec, opts: { schemaVersion?: number; analyze?: boolean } = {}): Promise<unknown> {
+    await this.ensureConfigured();
+    return this.rpc({
+      type: "remote",
+      rpcId: 0,
+      method,
+      spec,
+      ...(opts.schemaVersion !== undefined ? { schemaVersion: opts.schemaVersion } : {}),
+      ...(opts.analyze !== undefined ? { analyze: opts.analyze } : {}),
+    });
+  }
+
+  /** The partial slices this tab watches (subscription hashes), for the host's upstream. */
+  async updateSubscriptions(subscriptions: number[]): Promise<void> {
+    await this.ensureConfigured();
+    await this.rpc({ type: "subscribe", rpcId: 0, subscriptions });
+  }
+
+  sendAwareness(frame: AwarenessFrame): void {
+    this._port.postMessage(encodeWire({ type: "awareness", frame } satisfies SharedTabMessage));
+  }
+
+  onAwareness(listener: (frame: AwarenessFrame) => void): () => void {
+    return listen(this._awarenessListeners, listener);
+  }
+
+  onCrdtRelay(listener: (frame: CrdtRelayFrame) => void): () => void {
+    return listen(this._crdtRelayListeners, listener);
+  }
+
+  /** The host's upstream connection state. */
+  onConnectionState(listener: (state: ConnectionState) => void): () => void {
+    return listen(this._connListeners, listener);
+  }
+
+  onUpgradeRequired(listener: (info: UpgradeRequiredInfo) => void): () => void {
+    return listen(this._upgradeListeners, listener);
   }
 
   /** The host's sync status, pushed on change. */
   onSyncStatus(listener: (status: HostSyncStatus) => void): () => void {
-    this._syncStatusListeners.add(listener);
-    return () => this._syncStatusListeners.delete(listener);
+    return listen(this._syncStatusListeners, listener);
   }
 
   /** This tab goes offline; the host closes its upstream once no tab is connected. */
@@ -292,8 +170,7 @@ export class SharedPortClient {
 
   /** The host behind the port was replaced (leader failover): live tabs rebind. */
   onHostReplaced(listener: () => void): () => void {
-    this._hostReplacedListeners.add(listener);
-    return () => this._hostReplacedListeners.delete(listener);
+    return listen(this._hostReplacedListeners, listener);
   }
 
   disconnect(): void {
@@ -304,21 +181,19 @@ export class SharedPortClient {
     try {
       this._port.close?.();
     } catch {}
-    for (const p of this._pendingTransport.values()) {
-      p.reject(new Error("SharedPortClient disconnected"));
-    }
-    this._pendingTransport.clear();
-    for (const p of this._pendingEngine.values()) {
-      p.reject(new Error("SharedPortClient disconnected"));
-    }
-    this._pendingEngine.clear();
+    this.failPending("SharedPortClient disconnected");
+  }
+
+  private failPending(reason: string): void {
+    for (const p of this._pending.values()) p.reject(new Error(reason));
+    this._pending.clear();
   }
 
   private async ensureConfigured(): Promise<void> {
     if (!this._config) return;
     if (!this._configured) {
       const cfg = this._config;
-      this._configured = this.sendTransportRpc<null>({
+      this._configured = this.rpc({
         type: "configure",
         rpcId: 0,
         baseUrl: cfg.baseUrl,
@@ -336,52 +211,26 @@ export class SharedPortClient {
     return this._configured;
   }
 
-  private sendEngineRpc(
-    req: OpfsWorkerRequest,
-    localOp?: { clientEventId: string; op: MutationOp },
-  ): Promise<OpfsWorkerResponse> {
+  private rpc(msg: Extract<SharedTabMessage, { rpcId: number }>): Promise<unknown> {
     const rpcId = this._nextRpcId++;
-    const msg: SharedTabMessage = { type: "engine", rpcId, req, localOp };
     return new Promise((resolve, reject) => {
-      this._pendingEngine.set(rpcId, { resolve, reject });
-      this._port.postMessage(encodeWire(msg));
-    });
-  }
-
-  private sendTransportRpc<T>(msg: Extract<SharedTabMessage, { rpcId: number }>): Promise<T> {
-    const rpcId = this._nextRpcId++;
-    const packet = { ...msg, rpcId };
-    return new Promise<T>((resolve, reject) => {
-      this._pendingTransport.set(rpcId, { resolve, reject });
-      this._port.postMessage(encodeWire(packet));
+      this._pending.set(rpcId, { resolve, reject });
+      this._port.postMessage(encodeWire({ ...msg, rpcId }));
     });
   }
 
   private handleHostMessage(msg: SharedHostMessage): void {
     switch (msg.type) {
-      case "engineResult": {
-        const pending = this._pendingEngine.get(msg.rpcId);
-        if (!pending) return;
-        this._pendingEngine.delete(msg.rpcId);
-        pending.resolve(msg.response);
-        break;
-      }
       case "rpcResult": {
-        const pending = this._pendingTransport.get(msg.rpcId);
+        const pending = this._pending.get(msg.rpcId);
         if (!pending) return;
-        this._pendingTransport.delete(msg.rpcId);
+        this._pending.delete(msg.rpcId);
         if (msg.ok) pending.resolve(msg.result);
         else if (msg.upgradeRequired) pending.reject(new UpgradeRequiredError(msg.upgradeRequired));
         else if (msg.remoteQueryStatus !== undefined) pending.reject(new RemoteQueryError(msg.error, msg.remoteQueryStatus));
         else pending.reject(new Error(msg.error));
         break;
       }
-      case "peerLocal":
-        if (this._engine) void this._engine.receivePeerLocal(msg.clientEventId, msg.op);
-        break;
-      case "delta":
-        for (const l of this._batchListeners) l(msg.batch);
-        break;
       case "awareness":
         for (const l of this._awarenessListeners) l(msg.frame);
         break;
@@ -395,18 +244,7 @@ export class SharedPortClient {
         for (const l of this._syncStatusListeners) l(msg.status);
         break;
       case "hostReplaced":
-        // The new host rebuilt its engine from OPFS, which may be behind this tab or empty.
-        if (this._engine) void this._engine.reseedHost();
         for (const l of this._hostReplacedListeners) l();
-        break;
-      case "reconnect":
-        for (const l of this._reconnectListeners) l();
-        break;
-      case "revoke":
-        for (const l of this._revokeListeners) l(msg.removedGroups);
-        break;
-      case "evict":
-        for (const l of this._evictListeners) l(msg.keys);
         break;
       case "upgradeRequired":
         for (const l of this._upgradeListeners) l(msg.info);
@@ -415,36 +253,17 @@ export class SharedPortClient {
   }
 }
 
+function listen<T>(set: Set<T>, listener: T): () => void {
+  set.add(listener);
+  return () => set.delete(listener);
+}
+
 // ──────────────────── Web-Locks Leader Election + BroadcastChannel Fallback ────────────────────
 
 type LeaderEnvelope =
   | { kind: "leader-up"; leaderId: string }
   | { kind: "tab-to-leader"; tabId: string; payload: Uint8Array }
   | { kind: "leader-to-tab"; targetTabId: string; payload: Uint8Array };
-
-class InProcessPortPair {
-  readonly a: SharedPortLike;
-  readonly b: SharedPortLike;
-  private readonly _aListeners = new Set<(ev: { data: unknown }) => void>();
-  private readonly _bListeners = new Set<(ev: { data: unknown }) => void>();
-
-  constructor() {
-    this.a = {
-      postMessage: (data) => {
-        for (const l of this._bListeners) l({ data });
-      },
-      addEventListener: (_t, l) => this._aListeners.add(l),
-      removeEventListener: (_t, l) => this._aListeners.delete(l),
-    };
-    this.b = {
-      postMessage: (data) => {
-        for (const l of this._aListeners) l({ data });
-      },
-      addEventListener: (_t, l) => this._bListeners.add(l),
-      removeEventListener: (_t, l) => this._bListeners.delete(l),
-    };
-  }
-}
 
 /** The leader tab's way to reach its host: a port per tab it serves. */
 export interface LeaderHostLink {
@@ -456,13 +275,9 @@ export interface LeaderElectedPortOptions {
   channelName: string;
   /**
    * The host the leader runs: the app's worker entry in a dedicated worker
-   * (`createBrowserSyncbase`). Without it the leader runs a `SharedSyncbaseHost` in the tab
-   * (`loadWasm`), the classic path kept until RFC 0004 Phase 4.
+   * (`createBrowserSyncbase`), or an in-process host in tests.
    */
-  openHost?: () => LeaderHostLink;
-  loadWasm?: () => Promise<RustWasmModule> | RustWasmModule;
-  opfsOptions?: OpfsWorkerHostOptions;
-  createUpstream?: () => SyncTransport;
+  openHost: () => LeaderHostLink;
   createChannel?: (name: string) => BroadcastChannelLike;
   locks?: WebLocksLike;
 }
@@ -471,17 +286,16 @@ export interface LeaderElectedPortOptions {
  * Virtual `SharedPortLike` backed by **Web Locks leader election + BroadcastChannel**
  * for browsers without `SharedWorker` (Android Chrome / mobile Safari).
  *
- * The elected leader tab runs ONE `SharedSyncbaseHost` (1 Rust WASM + OPFS + 1 WS);
- * follower tabs proxy every engine & transport message over `BroadcastChannel`.
- * When the leader tab closes, a waiting follower immediately acquires the Web Lock,
- * boots the single `SharedSyncbaseHost`, and triggers seamless reconnect!
+ * The elected leader tab runs the one engine host (the app's worker entry in a dedicated
+ * worker: one Rust WASM engine, the OPFS replica and one WebSocket); follower tabs relay their
+ * port's messages over `BroadcastChannel`. When the leader tab closes, a waiting follower
+ * acquires the Web Lock and opens a new host, which reopens the replica and `pending.sbw1`;
+ * every tab's store then opens it again and rebinds (`hostReplaced`).
  */
 export class LeaderElectedPort implements SharedPortLike {
   readonly tabId = `tab-${Math.random().toString(36).slice(2, 10)}`;
   private readonly _channelName: string;
   private readonly _openHost: () => LeaderHostLink;
-  private readonly _opfsOptions?: OpfsWorkerHostOptions;
-  private readonly _createUpstream?: () => SyncTransport;
   private readonly _channel: BroadcastChannelLike;
   private readonly _locks?: WebLocksLike;
   private readonly _listeners = new Set<(ev: { data: unknown }) => void>();
@@ -500,32 +314,11 @@ export class LeaderElectedPort implements SharedPortLike {
     | { status: "closed" } = { status: "electing" };
 
   private _lastConfigMsg: unknown = null;
-  private _lastInitMsg: unknown = null;
-  private _lastConnectMsg: unknown = null;
   private readonly _onChannelMsg: (ev: { data: unknown }) => void;
 
   constructor(options: LeaderElectedPortOptions) {
     this._channelName = options.channelName;
-    this._opfsOptions = options.opfsOptions;
-    this._createUpstream = options.createUpstream;
-    this._openHost =
-      options.openHost ??
-      (() => {
-        if (!options.loadWasm) throw new Error("LeaderElectedPort needs openHost or loadWasm");
-        const host = new SharedSyncbaseHost({
-          loadWasm: options.loadWasm,
-          opfsOptions: this._opfsOptions,
-          transport: this._createUpstream?.(),
-        });
-        return {
-          connect: () => {
-            const pair = new InProcessPortPair();
-            host.attachPort(pair.b);
-            return pair.a;
-          },
-          dispose: () => host.dispose(),
-        };
-      });
+    this._openHost = options.openHost;
     const createChannel = options.createChannel ?? ((n) => new BroadcastChannel(n));
     this._channel = createChannel(`syncbase-leader:${this._channelName}`);
     this._locks =
@@ -549,8 +342,6 @@ export class LeaderElectedPort implements SharedPortLike {
   postMessage(data: unknown): void {
     const decoded = decodeTabMsg(data);
     if (decoded?.type === "configure") this._lastConfigMsg = data;
-    if (decoded?.type === "engine" && decoded.req.type === "init") this._lastInitMsg = data;
-    if (decoded?.type === "connect") this._lastConnectMsg = data;
 
     if (this._role.status === "electing") {
       this._outboundQueue.push(data);
@@ -611,15 +402,12 @@ export class LeaderElectedPort implements SharedPortLike {
         this.dispatchOutbound(this._outboundQueue.shift()!);
       }
 
-      // If promoted after a previous leader closed, re-initialize & reconnect seamlessly!
+      // Promoted after the previous leader closed: the new host gets the upstream's
+      // configuration, and the tab's store opens the replica again and rebinds (`hostReplaced`).
       if (wasFollower) {
         if (this._lastConfigMsg) local.postMessage(this._lastConfigMsg);
-        if (this._lastInitMsg) local.postMessage(this._lastInitMsg);
-        if (this._lastConnectMsg) local.postMessage(this._lastConnectMsg);
         const replaced = encodeWire({ type: "hostReplaced" } satisfies SharedHostMessage);
         for (const l of this._listeners) l({ data: replaced });
-        const recon = encodeWire({ type: "reconnect" } satisfies SharedHostMessage);
-        for (const l of this._listeners) l({ data: recon });
       }
     };
 
@@ -670,12 +458,8 @@ export class LeaderElectedPort implements SharedPortLike {
       if (this._role.status === "follower") {
         this._role = { status: "follower", leaderId: env.leaderId };
         if (this._lastConfigMsg) this.dispatchOutbound(this._lastConfigMsg);
-        if (this._lastInitMsg) this.dispatchOutbound(this._lastInitMsg);
-        if (this._lastConnectMsg) this.dispatchOutbound(this._lastConnectMsg);
         const replaced = encodeWire({ type: "hostReplaced" } satisfies SharedHostMessage);
         for (const l of this._listeners) l({ data: replaced });
-        const recon = encodeWire({ type: "reconnect" } satisfies SharedHostMessage);
-        for (const l of this._listeners) l({ data: recon });
       }
       return;
     }
@@ -709,7 +493,10 @@ export class LeaderElectedPort implements SharedPortLike {
 
     if (env.kind === "leader-to-tab") {
       if (env.targetTabId !== this.tabId) return;
-      for (const l of this._listeners) l({ data: env.payload });
+      // The host's message as a port to it delivers it (the leader tab's): a structured value,
+      // not the bytes it crossed the channel as (a tab's live queries read only the former).
+      const data = decodeWire(env.payload);
+      for (const l of this._listeners) l({ data });
     }
   }
 }

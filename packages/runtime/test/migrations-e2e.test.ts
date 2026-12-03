@@ -474,14 +474,13 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
         updatedSeq: 10,
       },
     } as unknown as { key: RowKey; row: RowState };
-    const hydrated = await v1.host.opfsHost!.handle({ id: 0, type: "hydrateRows", rows: encodeRows([confirmed]), headSeq: 10 });
-    expect(hydrated.ok).toBe(true);
+    await v1.host.opfsHost!.hydrateRows(encodeRows([confirmed]), 10);
     tabV1.mutate(
       { op: "patch", model: "Todo", id: "t1", fields: { label: "Offline v1 edit", priority: "4", legacy: "drop" } } as MutationOp,
       { clientEventId: "offline-v1-1" },
     );
     await tabV1.sync();
-    await v1.host.opfsHost!.handle({ id: 0, type: "flushL0" });
+    await v1.host.opfsHost!.flushL0();
     v1.host.dispose();
 
     // v2: the host migrates the replica as it opens it.

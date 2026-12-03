@@ -13,7 +13,6 @@ import {
   type CrdtFieldController,
   type InMemoryServerBackend,
   InMemorySyncHub,
-  MemoryLocalEngine,
   Model,
   type ReactiveCollection,
   SimpleTextCrdtCodec,
@@ -28,6 +27,7 @@ import {
   model,
   subscriptionHash,
 } from "../src/index.ts";
+import { ServerEngine } from "./server-engine.ts";
 
 @model({ name: "Team", loadStrategy: "instant" })
 class Team extends Model {
@@ -90,7 +90,7 @@ async function settle(...stores: SyncedStore[]): Promise<void> {
 
 function createInMemoryBackend(): InMemoryServerBackend {
   const schema = buildSchemaDescriptor([Team, Todo]);
-  const serverEngine = new MemoryLocalEngine(schema);
+  const serverEngine = new ServerEngine(schema);
   serverEngine.registerCommand(incrementVotes);
   let seq = 0;
   const log: Array<{ seq: number; clientEventId: string | null; op: any }> = [];
@@ -115,10 +115,9 @@ function createInMemoryBackend(): InMemoryServerBackend {
           continue;
         }
         seq++;
-        const ev = { seq, clientEventId: m.clientEventId, op: m.op };
-        await serverEngine.applyServerBatch({ events: [ev], rejected: [], headSeq: seq });
-        log.push(ev);
-        events.push(ev);
+        const [ev] = await serverEngine.applyServerBatch({ events: [{ seq, clientEventId: m.clientEventId, op: m.op }], rejected: [], headSeq: seq });
+        log.push(ev!);
+        events.push(ev!);
       }
       return { events, rejected, headSeq: seq };
     },
