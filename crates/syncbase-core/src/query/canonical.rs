@@ -89,6 +89,67 @@ pub fn encode_ordered_index_key(val: &Value) -> Option<String> {
     }
 }
 
+/// Separator between the parts of an ordered compound key
+/// ([`encode_compound_ordered_key`]). A NUL inside a part is written as
+/// [`COMPOUND_ESCAPED_NUL`], which sorts after the separator, so the keys of
+/// `(a, b)` sort as the tuples do: a part that ends sorts before every
+/// continuation of it.
+pub const COMPOUND_SEPARATOR: &str = "\u{0}\u{1}";
+const COMPOUND_ESCAPED_NUL: &str = "\u{0}\u{2}";
+
+fn push_compound_part(out: &mut String, part: &str) {
+    if part.contains('\u{0}') {
+        out.push_str(&part.replace('\u{0}', COMPOUND_ESCAPED_NUL));
+    } else {
+        out.push_str(part);
+    }
+}
+
+/// The ordered key of a compound index for `values` (one per field, in the
+/// index's order): each value's [`encode_ordered_index_key`], joined by
+/// [`COMPOUND_SEPARATOR`]. Byte order of two keys is the order of the value
+/// tuples (field by field, [`compare_values`]), up to the truncation of long
+/// values. `None` when a value is null (the row has no entry).
+pub fn encode_compound_ordered_key(values: &[&Value]) -> Option<String> {
+    let mut out = String::new();
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push_str(COMPOUND_SEPARATOR);
+        }
+        push_compound_part(&mut out, &encode_ordered_index_key(v)?);
+    }
+    Some(out)
+}
+
+/// Bounds of every compound key whose first parts are `values`, as
+/// `[lo, hi)`: `lo` is the prefix with its separator, `hi` the smallest key
+/// after all of them. `None` when a value is null or its key is truncated
+/// (another value shares it, so the range would not be exact).
+pub fn compound_ordered_prefix(values: &[&Value]) -> Option<(String, String)> {
+    let mut lo = String::new();
+    for v in values {
+        let k = encode_ordered_index_key(v)?;
+        if k.starts_with("s:") || k.starts_with("z:") || k.starts_with("x:") {
+            // Truncated keys stand for several values.
+            let payload = &k[2..];
+            let lossy = if k.starts_with("x:") {
+                payload.len() >= 2 * ORDERED_KEY_MAX_BYTES
+            } else {
+                payload.chars().count() >= ORDERED_KEY_MAX_CHARS
+            };
+            if lossy {
+                return None;
+            }
+        }
+        push_compound_part(&mut lo, &k);
+        lo.push_str(COMPOUND_SEPARATOR);
+    }
+    // The separator's last char plus one: past every continuation of the prefix.
+    let mut hi = lo[..lo.len() - 1].to_string();
+    hi.push('\u{2}');
+    Some((lo, hi))
+}
+
 /// Ordered-index key range `[min, max)` matching every string that starts with
 /// `prefix`, as `(min, max, max_inclusive)`.
 pub fn ordered_prefix_range(prefix: &str) -> (String, String, bool) {
@@ -102,7 +163,7 @@ pub fn ordered_prefix_range(prefix: &str) -> (String, String, bool) {
 }
 
 /// Smallest string greater than every string starting with `s` (non-empty).
-fn prefix_successor(s: &str) -> String {
+pub(crate) fn prefix_successor(s: &str) -> String {
     let mut chars: Vec<char> = s.chars().collect();
     while let Some(last) = chars.pop() {
         let mut next = last as u32 + 1;

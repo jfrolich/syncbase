@@ -17,16 +17,18 @@ export function scopeStatuses(scope: ViewScope): readonly LinearStatus[] {
 
 /**
  * The search box's filter: every word must be a word of the title (full-text tokens, answered
- * from the title's postings), or text shaped like an identifier is the start of one (`syn-12`).
+ * from the title's postings) and the word being typed the start of one (`segment c` finds
+ * "segment cache"), or text shaped like an identifier is the start of one (`syn-12`).
  */
 export function searchFilter(search: string): FilterExpr | null {
-  const q = search.trim();
-  if (!q) return null;
-  const title: FilterExpr = { type: "text", field: "title", query: q };
+  const q = search.trimStart();
+  if (!q.trim()) return null;
+  const title: FilterExpr = { type: "text", field: "title", query: q, prefix: true };
   // Only text shaped like an identifier (`syn-12`, `SYN-`) is matched against identifiers: "s"
   // would otherwise match every issue of a team whose key starts with S.
-  if (!/^[a-z]+-\d*$/i.test(q)) return title;
-  return { type: "or", clauses: [title, { type: "prefix", field: "identifier", prefix: q.toUpperCase() }] };
+  const word = q.trim();
+  if (!/^[a-z]+-\d*$/i.test(word)) return title;
+  return { type: "or", clauses: [title, { type: "prefix", field: "identifier", prefix: word.toUpperCase() }] };
 }
 
 /** Issues of a view in one status (no paging): the base of its page and count queries. */
@@ -62,4 +64,12 @@ export function viewQueries(store: SyncedStore, scope: ViewScope, search = "") {
 /** Load a view's first screen (fire and forget): hover, touchstart, and before navigating. */
 export function preloadView(store: SyncedStore, scope: ViewScope, search = ""): Promise<void> {
   return Promise.all(viewQueries(store, scope, search).map((q) => store.preload(q))).then(() => undefined);
+}
+
+/**
+ * Whether every query of a view's first screen is cached (preloaded on hover, or shown
+ * before): the view can then render in the click's own frame, with nothing to wait for.
+ */
+export function viewCached(store: SyncedStore, scope: ViewScope, search = ""): boolean {
+  return viewQueries(store, scope, search).every((q) => store.isCached(q));
 }

@@ -122,6 +122,12 @@ out.jsHeapGrowthMB = mb(m1.heap - m0.heap);
 if (wasmMemory) out.wasmMemoryMB = mb(wasmMemory.buffer.byteLength - wasmBytes0);
 
 const teamFilter = (i: number) => ({ type: "eq", field: "teamId", value: "t" + ((i % 4) * 5) });
+/** A list group of examples/linear: a team's issues in one status, by `sortOrder`. */
+const linearGroup = (i: number, limit?: number) => ({
+  model: MODEL,
+  filter: { type: "and", clauses: [teamFilter(i), { type: "eq", field: "status", value: STATUSES[i % STATUSES.length] }] },
+  ...(limit !== undefined ? { sort: [{ field: "sortOrder", direction: "asc" }], limit } : {}),
+});
 const queries = {
   /** 2,500 matches (one team of 20). */
   count: (i: number) => eng.countQuery!({ model: MODEL, filter: teamFilter(i) } as unknown as QuerySpec),
@@ -136,6 +142,17 @@ const queries = {
       limit: 20,
     } as unknown as QuerySpec),
   scanIndex: (i: number) => eng.scanIndex(MODEL, "teamId", "t" + ((i % 4) * 5)),
+  // examples/linear's list: per status group a page in manual order and a count (500 matches).
+  linearGroupPage: (i: number) => eng.query!(linearGroup(i, 100) as unknown as QuerySpec),
+  linearGroupCount: (i: number) => eng.countQuery!(linearGroup(i) as unknown as QuerySpec),
+  // Its search box: a team's issues whose title has a word starting with what is typed.
+  linearSearchPrefix: (i: number) =>
+    eng.query!({
+      model: MODEL,
+      filter: { type: "and", clauses: [teamFilter(i), { type: "text", field: "title", query: WORDS[(i * 13) % 300]!.slice(0, 3), prefix: true }] },
+      sort: [{ field: "sortOrder", direction: "asc" }],
+      limit: 100,
+    } as unknown as QuerySpec),
 };
 
 async function reads(tag: string) {
@@ -153,6 +170,9 @@ async function reads(tag: string) {
   out[`${tag}.listUnsorted50of2500`] = await time(40, queries.listUnsorted);
   out[`${tag}.listSorted50of2500`] = await time(40, queries.listSorted);
   out[`${tag}.fullTextTop20`] = await time(100, queries.fullTextTop20);
+  out[`${tag}.linearGroupPage100of500`] = await time(100, queries.linearGroupPage);
+  out[`${tag}.linearGroupCount500`] = await time(100, queries.linearGroupCount);
+  out[`${tag}.linearSearchPrefix100`] = await time(100, queries.linearSearchPrefix);
   const scanWasm0 = wasmCallMs.get("scanIndex") ?? 0;
   out[`${tag}.scanIndex2500`] = await time(20, queries.scanIndex);
   // Of which inside WASM (engine work and encoding the rows), per call; the

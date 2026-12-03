@@ -29,7 +29,7 @@
  * is read, and decodes its row when a field is read.
  */
 
-import { type Signal, batch, isCapturingRender, runInTransition, signal } from "@syncbase/reactive";
+import { type Signal, batch, isCapturingRender, runInTransition, signal, suspendOn } from "@syncbase/reactive";
 import { getModelMeta, type ModelClass } from "./decorators.ts";
 import type { LiveHostClient, LiveHostStatus, LiveMode, LiveResult, LiveSubscribeRequest, LiveUpdateEvent } from "./host.ts";
 import { viewKey } from "./host.ts";
@@ -57,6 +57,8 @@ export interface CacheStats {
   modelsCreated: number;
   /** Model instances re-hydrated from a row (a decode each). */
   modelsHydrated: number;
+  /** Instances whose row changed while unobserved: marked to decode on their next read. */
+  modelsMarkedStale: number;
   /** Results that changed and were applied. */
   resultsApplied: number;
   /** Results the host sent again unchanged (kept their identity). */
@@ -120,6 +122,8 @@ interface PatchEntry {
   localSeq: number;
   view: string | undefined;
   op: MutationOp;
+  /** What the entry shows: the op itself, or a command's preview ops (field overwrites). */
+  shows: MutationOp[];
 }
 
 export class LiveEntry {
@@ -201,6 +205,7 @@ export class HostCache {
     rowsReceived: 0,
     modelsCreated: 0,
     modelsHydrated: 0,
+    modelsMarkedStale: 0,
     resultsApplied: 0,
     resultsUnchanged: 0,
     itemArrays: 0,
@@ -361,7 +366,8 @@ export class HostCache {
     e.version.get();
     this.touch(e);
     if (!e.result) {
-      if (suspend ?? isCapturingRender()) throw e.ready();
+      // In a render the read is deferred: the render's other reads subscribe in the same pass.
+      if (suspend ?? isCapturingRender()) suspendOn(e.ready());
       return null;
     }
     if (e.result.error) throw new Error(e.result.error);
@@ -437,7 +443,7 @@ export class HostCache {
     const ps = this._patchByKey.get(viewKey(view, model, id));
     if (!ps) return base;
     let r = base;
-    for (const p of ps) r = applyPatch(r, p.op);
+    for (const p of ps) for (const o of p.shows) if (o.model === model && o.id === id) r = applyPatch(r, o);
     return r;
   }
 
@@ -452,7 +458,7 @@ export class HostCache {
    * Send a write: it shows at once on the rows it overwrites (urgent), and the Promise
    * resolves once the host processed it (rejects when the host refused it).
    */
-  write(op: MutationOp, opts: { clientEventId: string; overlay?: string }): Promise<void> {
+  write(op: MutationOp, opts: { clientEventId: string; overlay?: string; preview?: MutationOp[] }): Promise<void> {
     const view = opts.overlay;
     const localSeq = this.client.mutate(op, opts);
     this._sent.set(localSeq, { op, ...(view !== undefined ? { overlay: view } : {}) });
@@ -461,21 +467,32 @@ export class HostCache {
     this._inFlightByKey.set(flightKey, (this._inFlightByKey.get(flightKey) ?? 0) + 1);
     this._inFlightVersion.bump();
     if (this._sent.size > SENT_WRITES_KEPT) this._sent.delete(this._sent.keys().next().value!);
-    if (previews(op)) {
-      const p: PatchEntry = { localSeq, view, op };
+    // A command shows its declared preview (`CommandDefinition.preview`), other ops themselves.
+    const shows = (opts.preview ?? [op]).filter(previews);
+    if (shows.length > 0) {
+      const p: PatchEntry = { localSeq, view, op, shows };
       this._patches.push(p);
-      const vk = viewKey(view, op.model, op.id);
-      let list = this._patchByKey.get(vk);
-      if (!list) {
-        list = [];
-        this._patchByKey.set(vk, list);
+      const keys = new Map(shows.map((o) => [viewKey(view, o.model, o.id), o] as const));
+      for (const [vk, o] of keys) {
+        let list = this._patchByKey.get(vk);
+        if (!list) {
+          list = [];
+          this._patchByKey.set(vk, list);
+        }
+        list.push(p);
       }
-      list.push(p);
-      this.markDeleted(vk, view, op.model, op.id);
-      this._lru.delete(vk);
-      batch(() => this.rehydrate(view, op.model, op.id));
-      // A row the tab creates and does not hold yet: the host sends it and keeps it current.
-      if (op.op === "put" && !this.client.has(op.model, op.id, view)) void this.client.read([{ model: op.model, id: op.id }], view);
+      // One urgent batch: the edit paints in the frame of the event that made it.
+      batch(() => {
+        for (const [vk, o] of keys) {
+          this.markDeleted(vk, view, o.model, o.id);
+          this._lru.delete(vk);
+          this.rehydrate(view, o.model, o.id, true);
+        }
+      });
+      for (const o of keys.values()) {
+        // A row the tab creates and does not hold yet: the host sends it and keeps it current.
+        if (o.op === "put" && !this.client.has(o.model, o.id, view)) void this.client.read([{ model: o.model, id: o.id }], view);
+      }
     }
     return new Promise<void>((resolve, reject) => {
       this._writeWaiters.push({ localSeq, resolve, reject });
@@ -510,10 +527,19 @@ export class HostCache {
     }
   }
 
-  /** Show the current row on an instance that already decoded one. */
-  private rehydrate(view: string | undefined, model: string, id: string): void {
+  /**
+   * Show the current row on an instance that already decoded one. An instance nothing
+   * observes (a row scrolled away, a result no view renders) is only marked stale: it decodes
+   * the row when read again, so an update costs the rows on screen, not the rows held.
+   */
+  private rehydrate(view: string | undefined, model: string, id: string, now = false): void {
     const m = this.pool(view, model).get(id);
     if (!m || m._isLazy) return;
+    if (!now && !m._isObserved() && !m._hasLocalEdits) {
+      m._setLazyRow(() => this.row(view, model, id), true);
+      this.stats.modelsMarkedStale++;
+      return;
+    }
     const r = this.row(view, model, id);
     this.stats.modelsHydrated++;
     if (r) m._hydrateFromRow(r, isRowDeleted(r), true);
@@ -545,11 +571,14 @@ export class HostCache {
         }
         this._patches.length = keep;
         for (const p of settled) {
-          const vk = viewKey(p.view, p.op.model, p.op.id);
-          const list = this._patchByKey.get(vk)!.filter((x) => x !== p);
-          if (list.length > 0) this._patchByKey.set(vk, list);
-          else this._patchByKey.delete(vk);
-          rehydrate.set(vk, { view: p.view, model: p.op.model, id: p.op.id });
+          for (const o of p.shows) {
+            const vk = viewKey(p.view, o.model, o.id);
+            const list = this._patchByKey.get(vk)?.filter((x) => x !== p);
+            if (list === undefined) continue;
+            if (list.length > 0) this._patchByKey.set(vk, list);
+            else this._patchByKey.delete(vk);
+            rehydrate.set(vk, { view: p.view, model: o.model, id: o.id });
+          }
         }
       }
       for (const r of ev.rows) {

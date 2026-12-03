@@ -523,6 +523,34 @@ export function tokenizeFullTextExact(input: string): string[] {
   return sorted.filter((t, i) => i === 0 || t !== sorted[i - 1]);
 }
 
+/**
+ * `full_text_query_terms` (`schema.rs`): a full-text query's whole words, and with `prefix` the
+ * word it ends in (no separator after it), which matches every word it starts.
+ */
+export function fullTextQueryTerms(query: string, prefix: boolean | undefined): { whole: string[]; last: string | null } {
+  const whole = tokenizeFullTextExact(query);
+  if (!prefix || !/[\p{Alphabetic}\p{N}]$/u.test(query)) return { whole, last: null };
+  const words = tokenizeText(query);
+  const last = words[words.length - 1];
+  if (last === undefined) return { whole, last: null };
+  if (words.filter((w) => w === last).length === 1) return { whole: whole.filter((t) => t !== last), last };
+  return { whole, last };
+}
+
+/** `full_text_matches` (`schema.rs`): the sorted words of a text match a query's terms. */
+function fullTextMatches(have: string[], whole: string[], last: string | null): boolean {
+  if (!whole.every((t) => binaryIncludes(have, t))) return false;
+  if (last === null) return true;
+  let lo = 0;
+  let hi = have.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (compareStrings(have[mid]!, last) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < have.length && have[lo]!.startsWith(last);
+}
+
 // =============================================================================
 // Validation (`ast.rs`)
 // =============================================================================
@@ -755,12 +783,11 @@ function evalFilter(expr: WireFilterExpr, doc: Doc, model: ModelSchema | undefin
     }
     case "text": {
       if (expr.field !== null && isFullTextField(model, expr.field)) {
-        const wanted = tokenizeFullTextExact(expr.query);
-        if (wanted.length === 0) return true;
+        const { whole, last } = fullTextQueryTerms(expr.query, expr.prefix);
+        if (whole.length === 0 && last === null) return true;
         const v = doc.scalar(expr.field);
         if (v?.t !== "String") return false;
-        const have = tokenizeFullTextExact(v.v);
-        return wanted.every((t) => binaryIncludes(have, t));
+        return fullTextMatches(tokenizeFullTextExact(v.v), whole, last);
       }
       const tokens = tokenizeText(expr.query);
       if (tokens.length === 0) return true;
@@ -1241,8 +1268,10 @@ function lowerFilter(expr: WireFilterExpr, model: ModelSchema | undefined): SetE
     }
     case "text":
       if (expr.field !== null && isFullTextField(model, expr.field)) {
-        const tokens = tokenizeFullTextExact(expr.query);
-        if (tokens.length === 0) return ALL;
+        const { whole: tokens, last } = fullTextQueryTerms(expr.query, expr.prefix);
+        if (tokens.length === 0 && last === null) return ALL;
+        // The word being typed is checked on the row.
+        if (last !== null) return { k: "residual", filter: expr };
         return { k: "ft", index: fullTextIndexName(expr.field), tokens, verify: expr };
       }
       return { k: "residual", filter: expr };
@@ -2111,7 +2140,8 @@ function collectScoreTerms(filter: WireFilterExpr | null, model: ModelSchema): A
     switch (f.type) {
       case "text":
         if (f.field !== null && isFullTextField(model, f.field)) {
-          for (const t of tokenizeFullTextExact(f.query)) {
+          // The word being typed adds no score.
+          for (const t of fullTextQueryTerms(f.query, f.prefix).whole) {
             const k = `${f.field}\u0000${t}`;
             if (!seen.has(k)) {
               seen.add(k);

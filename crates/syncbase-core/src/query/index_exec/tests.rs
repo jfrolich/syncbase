@@ -23,7 +23,7 @@ use crate::query::canonical::{compare_values, ORDERED_KEY_MAX_CHARS};
 use crate::query::exec::eval_filter_in;
 use super::view_exec::{self, ViewJob};
 use crate::schema::{
-    tokenize_full_text, tokenize_full_text_counts, FieldSchema, FieldType, IndexSchema,
+    tokenize_full_text_counts, FieldSchema, FieldType, IndexSchema,
     ModelSchema, SchemaDescriptor,
 };
 use crate::schema_ir::{MigrationIR, MigrationStepIR};
@@ -84,6 +84,16 @@ fn schema_variant(variant: bool) -> SchemaDescriptor {
             IndexSchema {
                 name: "by_team_kind".into(),
                 fields: vec!["team".into(), "kind".into()],
+            },
+            // Ordered compound lists: equality on the leading fields, order
+            // by the last (an indexed field and an unindexed one).
+            IndexSchema {
+                name: "by_team_status_rank".into(),
+                fields: vec!["team".into(), "status".into(), "rank".into()],
+            },
+            IndexSchema {
+                name: "by_kind_created".into(),
+                fields: vec!["kind".into(), "createdAt".into()],
             },
         ],
         allowed_sync_group_prefixes: vec![],
@@ -557,6 +567,49 @@ fn arb_leaf() -> impl Strategy<Value = FilterExpr> {
     ]
 }
 
+/// Sorted pages a compound index answers: equality on its leading fields
+/// (lossy and non-string values included), maybe another clause, ordered by
+/// its last field.
+fn arb_compound_spec() -> impl Strategy<Value = QuerySpec> {
+    let team_status = (prop::sample::select(vec!["eng", "design", "ops"]), arb_status()).prop_map(|(t, s)| {
+        vec![FilterExpr::eq("team", Value::String(t.into())), FilterExpr::eq("status", s)]
+    });
+    let kind = arb_scalar().prop_map(|k| vec![FilterExpr::eq("kind", k)]);
+    let pick = prop_oneof![
+        2 => team_status.prop_map(|c| (c, "rank")),
+        1 => kind.prop_map(|c| (c, "createdAt")),
+    ];
+    (
+        pick,
+        prop::option::of(arb_leaf()),
+        any::<bool>(),
+        prop::sample::select(vec![NullsOrder::Last, NullsOrder::Last, NullsOrder::First]),
+        prop::option::of(prop::sample::select(vec!["_id", "title", "rank"])),
+        prop::option::of(1..5usize),
+        prop::option::of(0..3usize),
+        prop::sample::select(vec![false, false, true]),
+    )
+        .prop_map(|((mut clauses, field), extra, desc, nulls, then, limit, offset, total)| {
+            clauses.extend(extra);
+            let dir = |d: bool| if d { SortDirection::Desc } else { SortDirection::Asc };
+            let mut sort = vec![SortField { field: field.into(), direction: dir(desc), nulls }];
+            if let Some(t) = then {
+                sort.push(SortField { field: t.into(), direction: dir(!desc), nulls: NullsOrder::Last });
+            }
+            QuerySpec {
+                model: MODEL.into(),
+                filter: Some(FilterExpr::and(clauses)),
+                sort,
+                limit,
+                offset,
+                after: None,
+                include_total: total,
+                select: None,
+                aggregate: None,
+            }
+        })
+}
+
 fn arb_filter() -> impl Strategy<Value = FilterExpr> {
     arb_leaf().prop_recursive(3, 12, 3, |inner| {
         prop_oneof![
@@ -635,9 +688,15 @@ fn arb_ranked_spec() -> impl Strategy<Value = QuerySpec> {
             "delta query",
             "planner",
             "zzz",
+            // Search as you type: the last word is a prefix with `prefix`.
+            "alp",
+            "delta q",
+            "pl",
+            "be ",
         ]),
+        prop::bool::weighted(0.3),
     )
-        .prop_map(|(f, q)| FilterExpr::text(f.map(str::to_string), q));
+        .prop_map(|(f, q, prefix)| FilterExpr::Text { field: f.map(str::to_string), query: q.to_string(), prefix });
     let clause = prop_oneof![
         4 => text.clone(),
         1 => text.clone().prop_map(FilterExpr::negate),
@@ -861,8 +920,10 @@ fn oracle_terms(
         FilterExpr::Text {
             field: Some(fl),
             query,
+            prefix,
         } if !negated && model.fields.iter().any(|x| x.name == *fl && x.full_text) => {
-            for t in tokenize_full_text(query) {
+            // The word being typed adds no score.
+            for t in crate::schema::full_text_query_terms(query, *prefix).0 {
                 out.insert((fl.clone(), t));
             }
         }
@@ -1102,6 +1163,8 @@ struct Tally {
     deleted_docs: u64,
     /// Pages served by an ordered walk.
     ordered: usize,
+    /// Pages served by an ordered walk of a compound index.
+    compound: usize,
 }
 
 fn check_query(
@@ -1227,6 +1290,7 @@ fn check_query(
             let (o, t, e) = drive(forced, engine.objects());
             prop_assert!(t.rounds.len() <= MAX_ROUNDS);
             tally.ordered += usize::from(e.strategy == Some(Selector::Ordered));
+            tally.compound += usize::from(e.active_compound().is_some());
             // Debug text: rows may hold NaN.
             prop_assert_eq!(
                 format!("{:?}", o.into_query().unwrap()),
@@ -1590,14 +1654,14 @@ proptest! {
     #[test]
     fn executor_matches_the_oracle(
         steps in prop::collection::vec(arb_wstep(), 1..40),
-        specs in prop::collection::vec(prop_oneof![2 => arb_spec(), 1 => arb_ranked_spec()], 1..6),
+        specs in prop::collection::vec(prop_oneof![2 => arb_spec(), 1 => arb_ranked_spec(), 1 => arb_compound_spec()], 1..6),
         aggs in prop::collection::vec(arb_aggregate(), 0..2),
     ) {
         let t = run_case(&steps, &specs, &aggs)?;
         if std::env::var_os("SB_TALLY").is_some() {
             eprintln!(
-                "tally: queries={} nonempty={} scored={} maybe={} tail={} pages={} ordered={} max_rounds={} deleted={}",
-                t.queries, t.nonempty, t.scored, t.with_maybe, t.with_tail, t.pages, t.ordered, t.max_rounds, t.deleted_docs
+                "tally: queries={} nonempty={} scored={} maybe={} tail={} pages={} ordered={} compound={} max_rounds={} deleted={}",
+                t.queries, t.nonempty, t.scored, t.with_maybe, t.with_tail, t.pages, t.ordered, t.compound, t.max_rounds, t.deleted_docs
             );
         }
     }
@@ -2647,4 +2711,78 @@ fn migration_renumbering_keeps_superseded_rows_masked() {
     let res = w.engine().confirmed_view().query(&spec, None).unwrap();
     assert_eq!(ids_of(&res), vec!["a1", "a2", "a3", "z0"]);
     assert_eq!(res.total, Some(4));
+}
+
+/// A page filtered by equality on a compound index's leading fields and
+/// ordered by its last field is a range read of the index's ordered list:
+/// flushed or in memory, it reads about one page of rows, not every match.
+#[test]
+fn compound_index_answers_filter_and_order_with_a_range_read() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    for i in 0..600i64 {
+        let team = ["eng", "design", "ops"][(i % 3) as usize];
+        let status = ["todo", "doing", "done"][((i / 3) % 3) as usize];
+        commit(
+            &mut engine,
+            &mut seq,
+            put(
+                &format!("r{i:04}"),
+                &[
+                    ("team", Value::String(team.into())),
+                    ("status", Value::String(status.into())),
+                    ("rank", Value::I64((i * 7919) % 1000)),
+                ],
+                &[],
+            ),
+        );
+    }
+    let spec = QuerySpec {
+        model: MODEL.into(),
+        filter: Some(FilterExpr::and(vec![
+            FilterExpr::eq("team", Value::String("eng".into())),
+            FilterExpr::eq("status", Value::String("doing".into())),
+        ])),
+        sort: vec![SortField::asc("rank")],
+        limit: Some(5),
+        offset: None,
+        after: None,
+        include_total: false,
+        select: None,
+        aggregate: None,
+    };
+    let expected = |engine: &Engine| {
+        let mut rows: Vec<(i64, String)> = engine
+            .view()
+            .scan_model(MODEL, None)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, r)| {
+                r.scalar_field("team") == Some(&Value::String("eng".into()))
+                    && r.scalar_field("status") == Some(&Value::String("doing".into()))
+            })
+            .map(|(k, r)| match r.scalar_field("rank") {
+                Some(Value::I64(n)) => (*n, k.id.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
+        rows.sort();
+        rows.into_iter().take(5).map(|(_, id)| id).collect::<Vec<_>>()
+    };
+    for flushed in [false, true] {
+        if flushed {
+            engine.flush_l0().unwrap();
+        }
+        let explain = engine.view().explain(&spec, None, true).unwrap().format_text();
+        assert!(explain.contains("OrderedWalk(__ordx:by_team_status_rank"), "{explain}");
+        let page = engine.view().query(&spec, None).unwrap();
+        assert_eq!(page.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), expected(&engine));
+        let rows_fetched: u64 = explain
+            .split("rows_fetched=")
+            .nth(1)
+            .and_then(|t| t.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        assert!(rows_fetched <= 6, "flushed={flushed}: {explain}");
+    }
 }

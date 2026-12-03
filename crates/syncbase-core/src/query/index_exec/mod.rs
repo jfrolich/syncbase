@@ -70,12 +70,16 @@ use crate::layer::MemLayer;
 use crate::manifest::{FieldStats, Manifest, SegmentMeta};
 use crate::protocol::SyncFilter;
 use crate::query::ast::{NullsOrder, QueryCursor, QueryLimits, QuerySpec, SortDirection};
-use crate::query::canonical::encode_ordered_index_key;
+use crate::query::ast::FilterExpr;
+use crate::query::canonical::{compound_ordered_prefix, encode_ordered_index_key};
 use crate::query::exec::{
     allows_sync_filter, compare_sort_tuples, eval_filter_in, extract_sort_values, fold_aggregate,
     materialize_hit, query_binding_hash, AggregateResult, QueryResult, ScoredRow,
 };
-use crate::schema::{full_text_index_name, ordered_index_name, ModelSchema, SchemaDescriptor};
+use crate::schema::{
+    compound_ordered_index_name, full_text_index_name, ordered_index_name, ModelSchema,
+    SchemaDescriptor,
+};
 use crate::segment::{
     DocRow, PostingKey, PostingRange, SegmentFooter, SegmentReader, TRAILER_LEN,
 };
@@ -734,8 +738,10 @@ struct KeyPostings {
 #[derive(Debug, Default)]
 struct Postings {
     keys: BTreeMap<PostingKey, KeyPostings>,
-    /// Per range request: `(key, ids)` in key order.
-    ranges: BTreeMap<ListReq, Vec<(String, DocSet64)>>,
+    /// Per range request: the list of each index file, `(key, ids)` in key
+    /// order (shared with the engine's list cache, never copied; a key may
+    /// appear in several files).
+    ranges: BTreeMap<ListReq, Vec<Arc<FileList>>>,
 }
 
 impl Postings {
@@ -746,9 +752,68 @@ impl Postings {
             .unwrap_or_default()
     }
 
-    fn range(&self, req: &ListReq) -> &[(String, DocSet64)] {
-        self.ranges.get(req).map(Vec::as_slice).unwrap_or(&[])
+    /// Every `(key, ids)` of a range request, file by file (unmerged).
+    fn range<'a>(&'a self, req: &ListReq) -> impl Iterator<Item = &'a (String, DocSet64)> + 'a {
+        self.ranges
+            .get(req)
+            .into_iter()
+            .flatten()
+            .flat_map(|l| match &**l {
+                FileList::Range(v) => v.as_slice(),
+                FileList::Key(_) => &[],
+            })
     }
+}
+
+/// An ordered walk over a compound index's ordered list
+/// (`__ordx:<index>`): equality on its leading fields picks the key range
+/// `[lo, hi)`, in which keys sort by the index's last field, the query's
+/// primary sort field. The walk sees each key without the prefix.
+#[derive(Debug, Clone)]
+struct CompoundWalk {
+    index: String,
+    lo: String,
+    hi: String,
+}
+
+/// The compound walk of a sorted query, if a compound index of `model` has
+/// the primary sort field last and the rest bound by top-level equalities.
+fn compound_walk(model: &ModelSchema, spec: &QuerySpec) -> Option<CompoundWalk> {
+    let primary = spec.sort.first()?;
+    if primary.field == "_score" || primary.field == "_id" {
+        return None;
+    }
+    let clauses: Vec<&FilterExpr> = match spec.filter.as_ref()? {
+        FilterExpr::And { clauses } => clauses.iter().collect(),
+        f => vec![f],
+    };
+    let eq = |field: &str| {
+        clauses.iter().find_map(|c| match c {
+            FilterExpr::Eq { field: f, value } if f == field && !matches!(value, Value::Null) => Some(value),
+            _ => None,
+        })
+    };
+    let mut best: Option<CompoundWalk> = None;
+    let mut best_len = 0;
+    for idx in &model.indexes {
+        let n = idx.fields.len();
+        if n < 2 || idx.fields[n - 1] != primary.field || n - 1 <= best_len {
+            continue;
+        }
+        let Some(values) = idx.fields[..n - 1].iter().map(|f| eq(f)).collect::<Option<Vec<&Value>>>() else {
+            continue;
+        };
+        let Some((lo, hi)) = compound_ordered_prefix(&values) else {
+            continue;
+        };
+        best_len = n - 1;
+        best = Some(CompoundWalk {
+            index: compound_ordered_index_name(&idx.name),
+            lo,
+            hi,
+        });
+    }
+    best
 }
 
 /// Result of filter evaluation.
@@ -977,8 +1042,10 @@ pub struct IndexExecution<'t> {
     /// Tests force the ordered walk or every candidate.
     forced: Option<bool>,
     /// Flushed documents per key of the list an ordered walk or a scan
-    /// walks, ascending by key.
-    flushed_groups: Option<Vec<(String, DocSet64)>>,
+    /// walks: each index file's list, ascending by key.
+    flushed_groups: Option<Vec<Arc<FileList>>>,
+    /// The compound index an ordered walk uses instead of `__ord:<field>`.
+    compound: Option<CompoundWalk>,
     selection: Option<Selection>,
     row_plan: Option<RowPlan>,
     doc_ids: DocMap<Arc<str>>,
@@ -1293,6 +1360,7 @@ impl<'t> IndexExecution<'t> {
             strategy: None,
             forced: None,
             flushed_groups: None,
+            compound: None,
             selection: None,
             row_plan: None,
             doc_ids: DocMap::default(),
@@ -1307,6 +1375,9 @@ impl<'t> IndexExecution<'t> {
             versions: None,
         };
         exec.counts.tail_rows = exec.tail_universe().len();
+        if matches!(exec.mode, Mode::Query) && exec.spec.limit.is_some() {
+            exec.compound = compound_walk(&exec.model, &exec.spec);
+        }
         Ok(exec)
     }
 
@@ -1482,7 +1553,7 @@ impl<'t> IndexExecution<'t> {
         match self.strategy {
             Some(Selector::Ordered) => format!(
                 "OrderedWalk({}, {window}) -> rows for window",
-                ordered_index_name(&self.spec.sort[0].field)
+                self.walk_list().0
             ),
             Some(Selector::ScoreWindow) => {
                 format!("ScoreWindow(prefix={}, {window}) -> {rest}", self.score_prefix_len())
@@ -2086,8 +2157,8 @@ impl<'t> IndexExecution<'t> {
                         };
                         kp.full_text.extend_from_slice(&file.full_text);
                     }
-                    (req, FileList::Range(per_key)) => {
-                        out.ranges.entry(req.clone()).or_default().extend(per_key.iter().cloned());
+                    (req, FileList::Range(_)) => {
+                        out.ranges.entry(req.clone()).or_default().push(list.clone());
                     }
                     _ => return Err(Error::Validation("index list cache kind mismatch".into())),
                 }
@@ -2099,18 +2170,6 @@ impl<'t> IndexExecution<'t> {
             if !kp.full_text.is_sorted_by_key(|p| p.0) {
                 kp.full_text.sort_unstable_by_key(|p| p.0);
             }
-        }
-        // A range's keys arrive file by file: merge equal keys.
-        for v in out.ranges.values_mut() {
-            v.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut merged: Vec<(String, DocSet64)> = Vec::with_capacity(v.len());
-            for (k, s) in v.drain(..) {
-                match merged.last_mut() {
-                    Some((lk, ls)) if *lk == k => *ls = ls.union(&s),
-                    _ => merged.push((k, s)),
-                }
-            }
-            *v = merged;
         }
         Ok(Some(out))
     }
@@ -2312,7 +2371,7 @@ impl<'t> IndexExecution<'t> {
                 let tail = self.tail_range(index, bound(lo), bound(hi));
                 let mut sure = DocSet64::new();
                 let mut maybe = DocSet64::new();
-                for (key, ids) in postings.range(&req).iter().chain(tail.iter()) {
+                for (key, ids) in postings.range(&req).chain(tail.iter()) {
                     match classify(key, lo.as_ref(), hi.as_ref()) {
                         Cls::No => {}
                         Cls::Maybe => maybe = maybe.union(ids),
@@ -2412,6 +2471,13 @@ impl<'t> IndexExecution<'t> {
         if self.score_prefix_len() > 0 {
             return Selector::ScoreWindow;
         }
+        if self.compound_eligible() {
+            // The walk reads the matching keys in order: about `k` documents.
+            return match self.forced {
+                Some(false) => Selector::All,
+                _ => Selector::Ordered,
+            };
+        }
         if !self.ordered_eligible() {
             return Selector::All;
         }
@@ -2426,6 +2492,22 @@ impl<'t> IndexExecution<'t> {
         } else {
             Selector::All
         }
+    }
+
+    /// Whether a compound index answers the order: a limit, no total, nulls
+    /// last (rows without the field have no compound key).
+    fn compound_eligible(&self) -> bool {
+        self.compound.is_some()
+            && self.spec.sort.first().is_some_and(|p| p.nulls == NullsOrder::Last)
+            && self.spec.limit.is_some()
+            && !self.spec.include_total
+    }
+
+    /// The compound walk in use (an ordered walk chose it).
+    fn active_compound(&self) -> Option<&CompoundWalk> {
+        (matches!(self.mode, Mode::Query) && self.strategy == Some(Selector::Ordered) && self.compound_eligible())
+            .then_some(self.compound.as_ref())
+            .flatten()
     }
 
     fn needs_groups(&self) -> bool {
@@ -2446,6 +2528,14 @@ impl<'t> IndexExecution<'t> {
             }
             _ => {
                 let p = &self.spec.sort[0];
+                if let Some(c) = self.active_compound() {
+                    return (
+                        c.index.clone(),
+                        Bound::Included(c.lo.clone()),
+                        Bound::Excluded(c.hi.clone()),
+                        p.direction == SortDirection::Desc,
+                    );
+                }
                 (
                     ordered_index_name(&p.field),
                     Bound::Unbounded,
@@ -2457,13 +2547,13 @@ impl<'t> IndexExecution<'t> {
     }
 
     /// Flushed documents per key of the walked list, ascending.
-    fn read_groups(&mut self, footers: &[Arc<IndexFooter>]) -> Result<Option<Vec<(String, DocSet64)>>> {
+    fn read_groups(&mut self, footers: &[Arc<IndexFooter>]) -> Result<Option<Vec<Arc<FileList>>>> {
         if let Mode::Scan(s) = &self.mode {
             if s.is_point() {
                 // The scan's one key was read as its filter.
                 let key = PostingKey::index(&s.model, &s.index, &s.lo.as_ref().expect("point").0);
                 let ids = self.postings.as_ref().map(|p| p.ids(&key)).unwrap_or_default();
-                return Ok(Some(vec![(key.key_value, ids)]));
+                return Ok(Some(vec![Arc::new(FileList::Range(vec![(key.key_value, ids)]))]));
             }
         }
         let (index, lo, hi, _) = self.walk_list();
@@ -2477,15 +2567,14 @@ impl<'t> IndexExecution<'t> {
             lo: key_of(&lo),
             hi: key_of(&hi),
         };
-        let mut groups = match self.postings.as_ref().and_then(|p| p.ranges.get(&req)) {
+        // The files' lists as cached: `walk` bounds them and merges equal keys.
+        let groups = match self.postings.as_ref().and_then(|p| p.ranges.get(&req)) {
             Some(v) => v.clone(),
             None => match self.read_postings(footers, std::slice::from_ref(&req))? {
                 Some(mut p) => p.ranges.remove(&req).unwrap_or_default(),
                 None => return Ok(None),
             },
         };
-        let (lo, hi) = (as_str_bound(&lo), as_str_bound(&hi));
-        groups.retain(|(k, _)| in_bounds(k, lo, hi));
         Ok(Some(groups))
     }
 
@@ -2495,15 +2584,33 @@ impl<'t> IndexExecution<'t> {
         let (index, lo, hi, desc) = self.walk_list();
         let (lo, hi) = (as_str_bound(&lo), as_str_bound(&hi));
         let name = self.spec.model.as_str();
+        // A compound walk's keys all start with its prefix: visits see the rest.
+        let strip = self.active_compound().map_or(0, |c| c.lo.len());
         type Src<'s> = Box<dyn Iterator<Item = (&'s str, DocSet64)> + 's>;
-        let flushed = self.flushed_groups.as_deref().unwrap_or(&[]);
         let mut sources: Vec<std::iter::Peekable<Src<'_>>> = Vec::new();
-        let f: Src<'_> = if desc {
-            Box::new(flushed.iter().rev().map(|(k, s)| (k.as_str(), s.clone())))
-        } else {
-            Box::new(flushed.iter().map(|(k, s)| (k.as_str(), s.clone())))
-        };
-        sources.push(f.peekable());
+        for list in self.flushed_groups.as_deref().unwrap_or(&[]) {
+            let FileList::Range(v) = &**list else {
+                continue;
+            };
+            // Only the bounded part of each file's list is visited, never copied.
+            let start = v.partition_point(|(k, _)| match lo {
+                Bound::Unbounded => false,
+                Bound::Included(l) => k.as_str() < l,
+                Bound::Excluded(l) => k.as_str() <= l,
+            });
+            let end = v.partition_point(|(k, _)| match hi {
+                Bound::Unbounded => true,
+                Bound::Included(h) => k.as_str() <= h,
+                Bound::Excluded(h) => k.as_str() < h,
+            });
+            let part = &v[start..end.max(start)];
+            let f: Src<'_> = if desc {
+                Box::new(part.iter().rev().map(|(k, s)| (k.as_str(), s.clone())))
+            } else {
+                Box::new(part.iter().map(|(k, s)| (k.as_str(), s.clone())))
+            };
+            sources.push(f.peekable());
+        }
         for i in 0..self.tail.layers.len() {
             let Some(m) = self.tail.layer(i).model(name) else {
                 continue;
@@ -2548,7 +2655,7 @@ impl<'t> IndexExecution<'t> {
             if docs.is_empty() {
                 continue;
             }
-            if !visit(&key, docs) {
+            if !visit(&key[strip.min(key.len())..], docs) {
                 return;
             }
         }
@@ -3332,19 +3439,6 @@ fn check_cursor(spec: &QuerySpec) -> Result<()> {
     Ok(())
 }
 
-fn in_bounds(k: &str, lo: Bound<&str>, hi: Bound<&str>) -> bool {
-    let above = match lo {
-        Bound::Unbounded => true,
-        Bound::Included(l) => k >= l,
-        Bound::Excluded(l) => k > l,
-    };
-    let below = match hi {
-        Bound::Unbounded => true,
-        Bound::Included(h) => k <= h,
-        Bound::Excluded(h) => k < h,
-    };
-    above && below
-}
 
 fn as_str_bound(b: &Bound<String>) -> Bound<&str> {
     match b {

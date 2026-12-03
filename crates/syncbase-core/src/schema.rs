@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::query::canonical::encode_ordered_index_key;
+use crate::query::canonical::{encode_compound_ordered_key, encode_ordered_index_key};
 use crate::value::{RowState, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -65,6 +65,22 @@ pub fn ordered_index_name(field_name: &str) -> String {
     format!("{ORDERED_INDEX_PREFIX}{field_name}")
 }
 
+/// Index-name prefix for the ordered list of a compound index.
+pub const COMPOUND_ORDERED_INDEX_PREFIX: &str = "__ordx:";
+
+/// Posting-list index name holding the ordered compound keys
+/// ([`encode_compound_ordered_key`]) of the compound index `index_name`: the
+/// keys sort as the field tuples do, so equality on leading fields and order
+/// by the next one is a range read (RFC 0004 Phase 3b).
+pub fn compound_ordered_index_name(index_name: &str) -> String {
+    format!("{COMPOUND_ORDERED_INDEX_PREFIX}{index_name}")
+}
+
+fn compound_ordered_key(idx: &IndexSchema, row: &RowState) -> Option<String> {
+    let values: Option<Vec<&Value>> = idx.fields.iter().map(|f| row.scalar_field(f)).collect();
+    encode_compound_ordered_key(&values?)
+}
+
 /// Split `text` on non-alphanumeric Unicode chars, lowercase each token, and
 /// return the sorted, deduplicated, non-empty tokens.
 pub fn tokenize_full_text(text: &str) -> Vec<String> {
@@ -76,6 +92,34 @@ pub fn tokenize_full_text(text: &str) -> Vec<String> {
     tokens.sort();
     tokens.dedup();
     tokens
+}
+
+/// The terms of a full-text query: its words ([`tokenize_full_text`]), and with `prefix` the
+/// word it ends in (when no separator follows it), which matches every word it starts. That
+/// word is not among the whole words unless the query has it twice.
+pub fn full_text_query_terms(query: &str, prefix: bool) -> (Vec<String>, Option<String>) {
+    let mut whole = tokenize_full_text(query);
+    if !prefix || !query.chars().last().is_some_and(char::is_alphanumeric) {
+        return (whole, None);
+    }
+    let words = || query.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty());
+    let Some(last) = words().next_back().map(str::to_lowercase) else {
+        return (whole, None);
+    };
+    if words().filter(|w| w.to_lowercase() == last).count() == 1 {
+        whole.retain(|t| *t != last);
+    }
+    (whole, Some(last))
+}
+
+/// Whether the words of a text (sorted, as [`tokenize_full_text`] returns them) match a
+/// full-text query's terms ([`full_text_query_terms`]).
+pub fn full_text_matches(have: &[String], whole: &[String], prefix: Option<&str>) -> bool {
+    whole.iter().all(|t| have.binary_search(t).is_ok())
+        && prefix.is_none_or(|p| {
+            let i = have.partition_point(|h| h.as_str() < p);
+            have.get(i).is_some_and(|h| h.starts_with(p))
+        })
 }
 
 /// [`tokenize_full_text`] with term frequencies: the distinct tokens in
@@ -151,6 +195,7 @@ impl SchemaDescriptor {
             return Vec::new();
         };
         let ordered = index_name.strip_prefix(ORDERED_INDEX_PREFIX);
+        let compound_ordered = index_name.strip_prefix(COMPOUND_ORDERED_INDEX_PREFIX);
         let full_text = index_name.strip_prefix(FULL_TEXT_INDEX_PREFIX);
         let mut keys = Vec::new();
         for f in &model.fields {
@@ -166,6 +211,9 @@ impl SchemaDescriptor {
             }
         }
         for idx in &model.indexes {
+            if idx.fields.len() >= 2 && compound_ordered == Some(idx.name.as_str()) {
+                keys.extend(compound_ordered_key(idx, row));
+            }
             if idx.fields.is_empty() || idx.name != index_name {
                 continue;
             }
@@ -194,7 +242,9 @@ impl SchemaDescriptor {
     /// - `indexed` field `f`: an equality posting under `f` (`Value::to_index_key`)
     ///   plus an ordered posting under `__ord:f` (`encode_ordered_index_key`,
     ///   every non-null value) for range, prefix, and ordered scans.
-    /// - compound index: one `\x1f`-joined equality posting.
+    /// - compound index: one `\x1f`-joined equality posting, and for two or
+    ///   more fields one ordered posting under `__ordx:<index>`
+    ///   ([`encode_compound_ordered_key`]).
     /// - `full_text` field `f`: one `__ft:f` posting per token.
     pub fn extract_index_keys(&self, model_name: &str, row: &RowState) -> Vec<(String, String)> {
         if row.is_deleted() {
@@ -237,6 +287,11 @@ impl SchemaDescriptor {
             if all_present {
                 keys.push((idx.name.clone(), parts.join("\x1f")));
             }
+            if idx.fields.len() >= 2 {
+                if let Some(k) = compound_ordered_key(idx, row) {
+                    keys.push((compound_ordered_index_name(&idx.name), k));
+                }
+            }
         }
 
         for f in &model.fields {
@@ -259,6 +314,23 @@ impl SchemaDescriptor {
 mod tests {
     use super::*;
     use crate::value::{FieldEntry, FieldValue};
+
+    #[test]
+    fn the_word_being_typed_matches_the_words_it_starts() {
+        let have = tokenize_full_text("Segment cache eviction");
+        let m = |q: &str, prefix| {
+            let (whole, last) = full_text_query_terms(q, prefix);
+            full_text_matches(&have, &whole, last.as_deref())
+        };
+        assert!(m("segment c", true));
+        assert!(m("seg", true));
+        assert!(!m("segment c", false), "without prefix every word is whole");
+        assert!(!m("segment c ", true), "a separator after the word makes it whole");
+        assert!(!m("segment x", true));
+        assert!(m("cache cache", true), "a word given twice is also whole");
+        assert_eq!(full_text_query_terms("Rust seg", true), (vec!["rust".to_string()], Some("seg".to_string())));
+        assert_eq!(full_text_query_terms("  ", true), (Vec::new(), None));
+    }
 
     #[test]
     fn keys_of_one_index_match_the_full_extraction() {

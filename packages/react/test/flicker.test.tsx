@@ -9,7 +9,7 @@
  * answer lands, and can land a server batch in the middle of a transition.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Profiler, Suspense, act, startTransition, useDeferredValue, useState } from "react";
+import { Profiler, Suspense, act, memo, startTransition, useDeferredValue, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   type InMemoryServerBackend,
@@ -29,6 +29,7 @@ import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
   QUERY_PENDING_DELAY_MS,
   SyncbaseProvider,
+  useModel,
   usePreload,
   useQuery,
   useQueryPending,
@@ -105,6 +106,12 @@ function gatedHost(conn: SyncbaseHostConnection) {
     open() {
       gate.closed = false;
       for (const deliver of gate.queue.splice(0)) deliver();
+    },
+    /** Deliver the oldest held message only (the gate stays closed); false when none is held. */
+    step() {
+      const deliver = gate.queue.shift();
+      deliver?.();
+      return deliver !== undefined;
     },
   };
   const connection: SyncbaseHostConnection = {
@@ -528,6 +535,212 @@ describe("useQueryPending and usePreload", () => {
     expect(store.queryStatus(openTickets(store, "B"))).toBe("ready");
     expect(store.queryStatus(openTickets(store, "C"))).toBe("ready");
     expect(openTickets(store, "C").all().map((t) => t.title)).toEqual(["C one"]);
+    await app.unmount();
+  });
+});
+
+/** Tickets of a team in one status, in manual order: a list group's page (as examples/linear). */
+const groupPage = (s: SyncedStore, teamId: string, status: string, limit: number) =>
+  s.query(Ticket).where("teamId", teamId).where("status", status).orderBy("sortOrder").limit(limit);
+const groupCount = (s: SyncedStore, teamId: string, status: string) => s.query(Ticket).where("teamId", teamId).where("status", status);
+const STATUSES = ["todo", "done"] as const;
+
+/** A grouped list as examples/linear renders it: per status a header with the count and the group's first rows. */
+function Groups({ teamId, limit = 50 }: { teamId: string; limit?: number }) {
+  const groups = useQuery((s) =>
+    STATUSES.map((status) => ({ status, total: groupCount(s, teamId, status).count(), items: groupPage(s, teamId, status, limit).all() })),
+  );
+  return (
+    <div>
+      {groups.map((g) => (
+        <section key={g.status}>{`${g.status}(${g.total}):${g.items.map((t) => `[${t.title}:${t.status}]`).join("")}|`}</section>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * A grouped screen is whole: every count matches the rows its group shows (all fit in a page
+ * here) and no row shows in two groups. A header without rows, or a count from one update
+ * with the rows of another, fails it.
+ */
+function expectWhole(screen: string) {
+  const ids: string[] = [];
+  for (const sec of screen.split("|").filter(Boolean)) {
+    const m = /^(\w+)\((\d+)\):(.*)$/.exec(sec);
+    expect(m, `"${screen}"`).not.toBeNull();
+    const rows = m![3]!.match(/\[[^\]]*\]/g) ?? [];
+    expect(rows.length, `count and rows of "${sec}" in "${screen}"`).toBe(Number(m![2]));
+    ids.push(...rows.map((r) => r.split(":")[0]!));
+  }
+  expect(new Set(ids).size, `a row in two groups: "${screen}"`).toBe(ids.length);
+}
+
+/**
+ * Deliver the host's held messages one at a time, each in its own act (a commit can follow
+ * each), until none is left after the host settled; then open the gate.
+ */
+async function stepThrough(gate: { step(): boolean; open(): void; queue: unknown[] }, hostAnswered: () => Promise<void>) {
+  for (let i = 0; i < 200; i++) {
+    if (gate.queue.length === 0) {
+      await act(hostAnswered);
+      if (gate.queue.length === 0) break;
+    }
+    await act(async () => {
+      gate.step();
+    });
+  }
+  gate.open();
+}
+
+describe("RFC 0004 Phase 3b: one paint per interaction", () => {
+  test("a cold switch to a grouped view keeps the previous view until every group's count and rows are in, and asks for them at once", async () => {
+    const { store, gate, hostAnswered } = await setup();
+    for (const st of STATUSES) {
+      await store.preload(groupPage(store, "A", st, 50));
+      await store.preload(groupCount(store, "A", st).limit(0));
+    }
+    let go!: (team: string) => void;
+    function App() {
+      const [team, setTeam] = useState("A");
+      go = setTeam;
+      return <Groups teamId={team} />;
+    }
+    const app = mount(store, <App />);
+    await app.render();
+    const before = app.screens.slice();
+    expect(before).toEqual(["todo(3):[A one:todo][A two:todo][A three:todo]|done(1):[A four:done]|"]);
+    gate.close();
+    await act(async () => {
+      startTransition(() => go("B"));
+    });
+    await hostAnswered();
+    // Every query of the view is subscribed in the first render attempt: the host's first
+    // answers (one round trip) complete the view, not one round trip per query.
+    for (let held = gate.queue.length; held > 0; held--) {
+      await act(async () => {
+        gate.step();
+      });
+    }
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(app.container.textContent).toBe("todo(2):[B one:todo][B two:todo]|done(0):|");
+    await stepThrough(gate, hostAnswered);
+    expect(app.since(before.length)).toEqual(["todo(2):[B one:todo][B two:todo]|done(0):|"]);
+    for (const x of app.screens) expectWhole(x);
+    await app.unmount();
+  });
+
+  test("a server batch moving rows between groups paints every group's count and rows in one commit", async () => {
+    const { store, server, gate, hostAnswered } = await setup();
+    const app = mount(store, <Groups teamId="A" />);
+    await app.render();
+    await act(async () => {
+      await store.settled();
+    });
+    const from = app.screens.length;
+    gate.close();
+    server.batch([
+      { id: "a1", fields: { status: "done" } },
+      { id: "a2", fields: { status: "done" } },
+    ]);
+    await hostAnswered();
+    await stepThrough(gate, hostAnswered);
+    expect(app.since(from)).toEqual(["todo(1):[A three:todo]|done(3):[A one:done][A two:done][A four:done]|"]);
+    for (const x of app.screens.filter((x) => x !== "FALLBACK")) expectWhole(x);
+    await app.unmount();
+  });
+
+  test("a status change shows the new status in the click's commit, then moves the row between groups in one commit", async () => {
+    const { store, gate, hostAnswered } = await setup();
+    const app = mount(store, <Groups teamId="A" />);
+    await app.render();
+    await act(async () => {
+      await store.settled();
+    });
+    const from = app.screens.length;
+    gate.close();
+    act(() => {
+      const t = store.get(Ticket, "a1")!;
+      t.status = "done";
+      void t.save();
+    });
+    // The patch layer: the new status at once; the row stays in its group until the host moves it.
+    expect(app.container.textContent).toBe("todo(3):[A one:done][A two:todo][A three:todo]|done(1):[A four:done]|");
+    await hostAnswered();
+    await stepThrough(gate, hostAnswered);
+    expect(app.since(from)).toEqual([
+      "todo(3):[A one:done][A two:todo][A three:todo]|done(1):[A four:done]|",
+      "todo(2):[A two:todo][A three:todo]|done(2):[A one:done][A four:done]|",
+    ]);
+    for (const x of app.screens.filter((x) => x !== "FALLBACK")) expectWhole(x.replace("[A one:done][A two", "[A one:todo][A two"));
+    await app.unmount();
+  });
+
+  test("a group's next page (scrolling) keeps the rows shown until the longer page is in", async () => {
+    const { store, server, gate, hostAnswered } = await setup();
+    server.batch([
+      { id: "a5", put: true, fields: { title: "A five", status: "todo", teamId: "A", sortOrder: 5 } },
+      { id: "a6", put: true, fields: { title: "A six", status: "todo", teamId: "A", sortOrder: 6 } },
+    ]);
+    await store.settled();
+    let grow!: (n: number) => void;
+    function Paged() {
+      const [limit, setLimit] = useState(2);
+      grow = setLimit;
+      const items = useQuery((s) => groupPage(s, "A", "todo", limit).all());
+      const total = useQuery((s) => groupCount(s, "A", "todo").count());
+      return <p>{`todo(${total}):${items.map((t) => `[${t.title}]`).join("")}`}</p>;
+    }
+    const app = mount(store, <Paged />);
+    await app.render();
+    await act(async () => {
+      await store.settled();
+    });
+    const from = app.screens.length;
+    gate.close();
+    await act(async () => {
+      startTransition(() => grow(4));
+    });
+    await hostAnswered();
+    await stepThrough(gate, hostAnswered);
+    expect(app.since(from)).toEqual(["todo(5):[A one][A two][A three][A five]"]);
+    expect(app.screens.some((x) => x.includes("FALLBACK") && app.screens.indexOf(x) > 0)).toBe(false);
+    await app.unmount();
+  });
+
+  test("a field edit renders the edited row only: the list and the other rows do not render again", async () => {
+    const { store, gate, hostAnswered } = await setup();
+    await store.preload(openTickets(store, "A"));
+    const renders: Record<string, number> = {};
+    const Row = memo(function Row({ ticket }: { ticket: Ticket }) {
+      const t = useModel(ticket);
+      renders[t.id] = (renders[t.id] ?? 0) + 1;
+      return <li>{`[${t.title}]`}</li>;
+    });
+    function Rows() {
+      const items = useQuery((s) => openTickets(s, "A").all());
+      renders.list = (renders.list ?? 0) + 1;
+      return <ul>{items.map((t) => <Row key={t.id} ticket={t} />)}</ul>;
+    }
+    const app = mount(store, <Rows />);
+    await app.render();
+    expect(renders).toEqual({ list: 1, a1: 1, a2: 1, a3: 1 });
+    gate.close();
+    act(() => {
+      const t = store.get(Ticket, "a2")!;
+      t.title = "A two edited";
+      void t.save();
+    });
+    expect(renders).toEqual({ list: 1, a1: 1, a2: 2, a3: 1 });
+    await hostAnswered();
+    await act(async () => {
+      gate.open();
+      await store.settled();
+    });
+    // The host's echo changes nothing on screen: no render at all.
+    expect(renders).toEqual({ list: 1, a1: 1, a2: 2, a3: 1 });
     await app.unmount();
   });
 });

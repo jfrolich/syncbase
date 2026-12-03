@@ -149,6 +149,10 @@ function useTrackedRender<T>(
       tracker.inRenderTurn = false;
     }
     if (isPromiseLike(err)) {
+      // A first mount keeps no state between attempts (the tracker is new each time), so there
+      // is nothing to replay: `use` would leave React expecting a call the next attempt does
+      // not make. It throws the promise.
+      if (!tracker.mounted && (err as { status?: string }).status !== "fulfilled") throw err;
       // Uses React 19 `use(promise)` when available; if already fulfilled, retries once.
       suspendWithPromise(tracker, err);
       tracker.activeSession = session;

@@ -3,6 +3,7 @@ import {
   type DependencySource,
   type UpdatePriority,
   batch,
+  deferringSuspensions,
   enterRenderCapture,
   exitRenderCapture,
   getCurrentTracker,
@@ -400,7 +401,7 @@ export class Reaction implements DependencyObserver {
     pushTracker(collector);
     enterRenderCapture();
     try {
-      const result = fn();
+      const result = deferringSuspensions(fn);
       return { result, deps };
     } finally {
       exitRenderCapture();

@@ -5,7 +5,8 @@ import { Select as BaseSelect } from "@base-ui/react/select";
 import { Tooltip as BaseTooltip } from "@base-ui/react/tooltip";
 import * as stylex from "@stylexjs/stylex";
 import { Check, ChevronDown } from "lucide-react";
-import type { ComponentProps, ReactElement, ReactNode } from "react";
+import { type ComponentProps, type ReactElement, type ReactNode, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Kbd } from "./controls.tsx";
 import { type SxStyle, isTransitioning, stateClass } from "./sx.ts";
 import { color, font, motion, radius, shadow, text } from "./tokens.stylex.ts";
@@ -213,22 +214,7 @@ export interface SelectOption<V extends string | number> {
   hint?: string;
 }
 
-/**
- * Property picker. `appearance="chip"` is the quiet, borderless trigger
- * used in property rows, `"pill"` an outlined chip, `"icon"` shows only the
- * value's icon, and `"field"` is a bordered form control.
- */
-export function Select<V extends string | number>({
-  value,
-  onValueChange,
-  options,
-  appearance = "chip",
-  placeholder,
-  label,
-  hideLabel = false,
-  width,
-  xstyle,
-}: {
+interface SelectProps<V extends string | number> {
   value: V;
   onValueChange: (value: V) => void;
   options: ReadonlyArray<SelectOption<V>>;
@@ -240,10 +226,82 @@ export function Select<V extends string | number>({
   hideLabel?: boolean;
   width?: number;
   xstyle?: SxStyle;
-}) {
+}
+
+/**
+ * Property picker. `appearance="chip"` is the quiet, borderless trigger
+ * used in property rows, `"pill"` an outlined chip, `"icon"` shows only the
+ * value's icon, and `"field"` is a bordered form control.
+ *
+ * Until the pointer reaches it (or it gets focus or a touch) it is a plain button that looks
+ * the same: a list of 50 rows with two pickers each renders and commits 100 buttons, not 100
+ * Base UI selects (about a third of a list's render; RFC 0004 Phase 3b). The picker mounts
+ * synchronously on pointer enter or focus, so the press that follows (mouse or touch) or the
+ * key reaches the real trigger; it keeps focus. A press or key that still reached the plain
+ * button opens it.
+ */
+export function Select<V extends string | number>(props: SelectProps<V>) {
+  const [armed, setArmed] = useState<null | "hover" | "focus" | "open">(null);
+  if (armed) return <SelectPicker {...props} armed={armed} />;
+  const { value, options, appearance = "chip", placeholder, label, hideLabel = false, xstyle } = props;
   const current = options.find((o) => o.value === value);
   return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-haspopup="listbox"
+      onPointerEnter={() => flushSync(() => setArmed("hover"))}
+      onFocus={() => flushSync(() => setArmed("focus"))}
+      onPointerDown={() => setArmed("open")}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          setArmed("open");
+        }
+      }}
+      onClick={(e) => e.stopPropagation()}
+      {...stylex.props(
+        styles.selectTrigger,
+        appearance === "field" && styles.selectField,
+        appearance === "pill" && styles.selectPill,
+        appearance === "icon" && styles.selectIconOnly,
+        xstyle,
+      )}
+    >
+      {current?.icon && <span {...stylex.props(styles.itemIcon)}>{current.icon}</span>}
+      {!hideLabel && (
+        <span {...stylex.props(styles.selectValue, !current && styles.placeholder)}>{current?.label ?? placeholder}</span>
+      )}
+      {appearance === "field" && (
+        <span {...stylex.props(styles.selectChevron)}>
+          <ChevronDown size={14} />
+        </span>
+      )}
+    </button>
+  );
+}
+
+function SelectPicker<V extends string | number>({
+  value,
+  onValueChange,
+  options,
+  appearance = "chip",
+  placeholder,
+  label,
+  hideLabel = false,
+  width,
+  xstyle,
+  armed,
+}: SelectProps<V> & { armed: "hover" | "focus" | "open" }) {
+  const current = options.find((o) => o.value === value);
+  const trigger = useRef<HTMLButtonElement>(null);
+  // The plain button had focus (or the press): the picker's trigger takes it over.
+  useEffect(() => {
+    if (armed !== "hover") trigger.current?.focus();
+  }, []);
+  return (
     <BaseSelect.Root
+      defaultOpen={armed === "open"}
       value={value}
       onValueChange={(v) => {
         if (v !== null) onValueChange(v as V);
@@ -251,6 +309,7 @@ export function Select<V extends string | number>({
       items={options.map((o) => ({ value: o.value, label: o.label }))}
     >
       <BaseSelect.Trigger
+        ref={trigger}
         aria-label={label}
         onClick={(e) => e.stopPropagation()}
         className={stateClass((s: { open: boolean }) => [

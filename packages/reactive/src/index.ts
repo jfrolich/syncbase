@@ -7,6 +7,7 @@ export {
   getCurrentUpdatePriority,
   isCapturingRender,
   runInTransition,
+  suspendOn,
   untrack,
 } from "./tracking.ts";
 export {

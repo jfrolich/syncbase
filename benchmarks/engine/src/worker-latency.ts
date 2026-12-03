@@ -27,7 +27,7 @@
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { LiveHostClient, type LiveSubscribeRequest, type QuerySpec, type SharedPortLike } from "../../../packages/client/src/index.ts";
-import { MODEL, WORDS, idOf } from "./data.ts";
+import { MODEL, STATUSES, WORDS, idOf } from "./data.ts";
 
 const arg = (n: string, d: string) => {
   const i = process.argv.indexOf(`--${n}`);
@@ -86,12 +86,31 @@ function roundTrip(req: Omit<LiveSubscribeRequest, "subId">): Promise<number> {
 }
 
 const team = (i: number) => ({ type: "eq", field: "teamId", value: "t" + ((i % 4) * 5) });
+/** A list group of examples/linear: team `t<5k>`'s issues in one status, by `sortOrder`. */
+const linearGroup = (k: number, status: string, limit?: number) =>
+  ({
+    model: MODEL,
+    filter: { type: "and", clauses: [team(k), { type: "eq", field: "status", value: status }] },
+    ...(limit !== undefined ? { sort: [{ field: "sortOrder", direction: "asc" }], limit } : {}),
+  }) as unknown as QuerySpec;
 const QUERIES: Record<string, (i: number) => Omit<LiveSubscribeRequest, "subId">> = {
   count2500: (i) => ({ spec: { model: MODEL, filter: team(i) } as unknown as QuerySpec, mode: "count" }),
   listUnsorted50of2500: (i) => ({ spec: { model: MODEL, filter: team(i), limit: 50 } as unknown as QuerySpec, mode: "rows" }),
   listSorted50of2500: (i) => ({ spec: { model: MODEL, filter: team(i), sort: [{ field: "priority", direction: "desc" }], limit: 50 } as unknown as QuerySpec, mode: "rows" }),
   fullTextTop20: (i) => ({ spec: { model: MODEL, filter: { type: "text", field: "title", query: WORDS[(i * 13) % 300]! }, sort: [{ field: "_score", direction: "desc" }], limit: 20 } as unknown as QuerySpec, mode: "rows" }),
   point: (i) => ({ spec: { model: MODEL } as QuerySpec, mode: "get", ids: [idOf((i * 7919) % ROWS)] }),
+  // examples/linear's list: per status group a page in manual order and a count.
+  linearGroupPage100of500: (i) => ({ spec: linearGroup(i % 4, STATUSES[i % 5]!, 100), mode: "rows" }),
+  linearGroupCount500: (i) => ({ spec: linearGroup(i % 4, STATUSES[i % 5]!), mode: "count" }),
+  linearSearchPrefix100: (i) => ({
+    spec: {
+      model: MODEL,
+      filter: { type: "and", clauses: [team(i), { type: "text", field: "title", query: WORDS[(i * 13) % 300]!.slice(0, 3), prefix: true }] },
+      sort: [{ field: "sortOrder", direction: "asc" }],
+      limit: 100,
+    } as unknown as QuerySpec,
+    mode: "rows",
+  }),
 };
 
 const out: Record<string, unknown> = { rows: ROWS, bun: Bun.version };
@@ -116,8 +135,16 @@ const screen: Array<Omit<LiveSubscribeRequest, "subId">> = [
   { spec: { model: MODEL, filter: { type: "and", clauses: [team(0), { type: "eq", field: "status", value: "todo" }] }, sort: [{ field: "priority" }], limit: 50 } as unknown as QuerySpec, mode: "rows" },
   { spec: { model: MODEL, filter: team(3), sort: [{ field: "priority", direction: "desc" }], limit: 25 } as unknown as QuerySpec, mode: "ids" },
 ];
-async function writes(tag: string, offset: number) {
-  const subs = screen.map((s) => client.subscribe(s));
+/**
+ * examples/linear's list of team t0: per status a page of 100 in manual order and a count. The
+ * writes below move a row of t0 between statuses: two pages and two counts change per write.
+ */
+const linearScreen: Array<Omit<LiveSubscribeRequest, "subId">> = STATUSES.flatMap((st) => [
+  { spec: linearGroup(0, st, 100), mode: "rows" as const },
+  { spec: linearGroup(0, st), mode: "count" as const },
+]);
+async function writes(tag: string, offset: number, subscriptions = screen) {
+  const subs = subscriptions.map((s) => client.subscribe(s));
   await new Promise((r) => setTimeout(r, 200));
   await bench({ bench: "stats", reset: true });
   const inWorker: number[] = [];
@@ -138,6 +165,7 @@ async function writes(tag: string, offset: number) {
   for (const s of subs) client.unsubscribe(s);
 }
 await writes("memtable", 0);
+await writes("memtable.linear", 2, linearScreen);
 
 /** Worst delay of a query issued every 2 ms, with a server write every 5 ms, while `job` runs. */
 async function queueDelay(job: Record<string, unknown>): Promise<{ jobMs: number; worstQueryMs: number; queries: number; writes: number }> {
@@ -176,6 +204,7 @@ async function queueDelay(job: Record<string, unknown>): Promise<{ jobMs: number
 out["delay.flushL0"] = await queueDelay({ job: "flushL0" });
 await queries("flushed");
 await writes("flushed", 1);
+await writes("flushed.linear", 3, linearScreen);
 await bench({ bench: "job", job: "memtable", rows: 20000 });
 out["delay.checkpoint"] = await queueDelay({ job: "checkpoint" });
 await bench({ bench: "job", job: "flushL0" });

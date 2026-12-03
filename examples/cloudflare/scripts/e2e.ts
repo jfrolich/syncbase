@@ -3,9 +3,11 @@
 //   bun run scripts/e2e.ts                         # http://127.0.0.1:8799
 //   bun run scripts/e2e.ts https://examples.syncbase.org
 //
-// It drives real `SyncedStore` clients over WebSockets, so it exercises the same path as the browsers:
+// It drives real `SyncedStore` clients as the browsers run them (each on an engine host, the host
+// holding the WebSocket; `host-store.ts`), so it exercises the same path as the browsers:
 // Worker -> Fan-out DO -> Sequencer DO -> R2, and back.
-import { type Model, type ModelClass, SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { type Model, type ModelClass, type SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { allOf, hostStore } from "./host-store.ts";
 import {
   AgentRun,
   ApprovalGate,
@@ -63,7 +65,7 @@ async function connect(
   models: ModelClass[],
   commands: any[],
 ): Promise<SyncedStore> {
-  const store = new SyncedStore({
+  const store = hostStore({
     models,
     commands,
     userId,
@@ -92,8 +94,10 @@ async function issuesSuite() {
 
   const alice = await connect(room, "alice", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
   const bob = await connect(room, "bob", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
-  check("bootstrap carries the instant model (3 teams)", alice.all(Team).length === 3, alice.all(Team).length);
-  check("bootstrap does not carry the partial model", alice.all(Issue).length === 0, alice.all(Issue).length);
+  const teams = await allOf(alice, Team);
+  check("bootstrap carries the instant model (3 teams)", teams.length === 3, teams.length);
+  const issues = await allOf(alice, Issue);
+  check("bootstrap does not carry the partial model", issues.length === 0, issues.length);
 
   const aEng = alice.where(Issue, "teamId", "eng");
   const bEng = bob.where(Issue, "teamId", "eng");
@@ -304,7 +308,8 @@ async function linearSuite() {
   const groups = ["team:eng", "team:des", "team:plt"];
   const a = await connect(room, "jaap", groups, LINEAR_MODELS, LINEAR_COMMANDS);
   const b = await connect(room, "elena", groups, LINEAR_MODELS, LINEAR_COMMANDS);
-  check("bootstrap carries users", a.all(LinearUser).length === 3, a.all(LinearUser).length);
+  const users = await allOf(a, LinearUser);
+  check("bootstrap carries users", users.length === 3, users.length);
   const aEng = a.where(LinearIssue, "teamId", "eng");
   const bEng = b.where(LinearIssue, "teamId", "eng");
   await Promise.all([aEng.load(), bEng.load()]);
@@ -322,7 +327,7 @@ async function orchestratorSuite() {
   const runs = store.where(AgentRun, "projectId", "syncbase");
   await runs.load();
   check("seeded runs load", runs.current.length === 3, runs.current.length);
-  check("seeded approval gate is pending", store.all(ApprovalGate).some((g) => g.status === "pending"));
+  check("seeded approval gate is pending", (await allOf(store, ApprovalGate)).some((g) => g.status === "pending"));
   const drivers = (await (await fetch(`${api}/drivers`)).json()) as { drivers: unknown[] };
   check("hosted driver list has the scripted agent", drivers.drivers.length === 1);
 
@@ -340,7 +345,7 @@ async function orchestratorSuite() {
   check("tool call recorded on the message", (reply?.toolCalls ?? []).some((t) => t.tool === "git" && t.status === "done"));
 
   // Approval gate: two people approve at the same instant; exactly one continuation runs.
-  const gate = store.all(ApprovalGate).find((g) => g.status === "pending")!;
+  const gate = (await allOf(store, ApprovalGate)).find((g) => g.status === "pending")!;
   const builderMessages = store.where(ChatMessage, "runId", gate.runId);
   await builderMessages.load();
   const resolve = () => fetch(`${api}/approvals/${gate.id}/resolve?user=jaap`, { method: "POST", body: JSON.stringify({ approved: true }) }).then((r) => r.json());

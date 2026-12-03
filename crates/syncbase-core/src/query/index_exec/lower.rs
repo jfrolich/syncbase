@@ -31,9 +31,9 @@ use std::collections::BTreeSet;
 
 use crate::query::ast::FilterExpr;
 use crate::query::canonical::{
-    encode_ordered_index_key, ordered_prefix_range, ORDERED_KEY_MAX_CHARS,
+    encode_ordered_index_key, ordered_prefix_range, prefix_successor, ORDERED_KEY_MAX_CHARS,
 };
-use crate::schema::{full_text_index_name, ordered_index_name, tokenize_full_text, ModelSchema};
+use crate::schema::{full_text_index_name, full_text_query_terms, ordered_index_name, ModelSchema};
 use crate::segment::PostingKey;
 use crate::value::Value;
 
@@ -348,22 +348,32 @@ impl Lowerer<'_> {
                     all_maybe: truncated,
                 })
             }
-            FilterExpr::Text { field, query } => {
+            FilterExpr::Text { field, query, prefix } => {
                 self.has_text = true;
                 match field {
                     Some(f) if is_full_text(self.model, f) => {
-                        let tokens = tokenize_full_text(query);
-                        if tokens.is_empty() {
+                        let (tokens, last) = full_text_query_terms(query, *prefix);
+                        if tokens.is_empty() && last.is_none() {
                             return Node::All;
                         }
                         let index = full_text_index_name(f);
-                        let mut clauses = Vec::with_capacity(tokens.len());
+                        let mut clauses = Vec::with_capacity(tokens.len() + 1);
                         for t in tokens {
                             if !negated {
                                 self.score_terms.insert((f.clone(), t.clone()));
                             }
                             let key = PostingKey::index(self.model_name, index.as_str(), t);
                             clauses.push(self.leaf(Leaf::Key { key, exact: true }));
+                        }
+                        // The word being typed: every word of the field's postings it starts.
+                        if let Some(p) = last {
+                            let hi = prefix_successor(&p);
+                            clauses.push(self.leaf(Leaf::OrdRange {
+                                index: index.clone(),
+                                lo: Some(OrdBound { key: p, inclusive: true, check_lossy: false }),
+                                hi: Some(OrdBound { key: hi, inclusive: false, check_lossy: false }),
+                                all_maybe: false,
+                            }));
                         }
                         if clauses.len() == 1 {
                             clauses.pop().expect("one clause")

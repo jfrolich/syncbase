@@ -1,7 +1,8 @@
 /**
  * Synthetic issues for the engine benchmark: about 1 KB per row (title of 8
  * words with full text, body of 60 words, indexed teamId / status / priority /
- * assigneeId, compound team_status index, one sync group per team).
+ * assigneeId, compound team_status index, one sync group per team), and a manual order
+ * (`sortOrder`) with the compound index examples/linear's list reads (team, status, sortOrder).
  *
  * Deterministic: the same `rows` always produce the same data.
  */
@@ -24,8 +25,12 @@ export const schema = {
         { name: "status", fieldType: "string", indexed: true, lazy: false },
         { name: "priority", fieldType: "number", indexed: true, lazy: false },
         { name: "assigneeId", fieldType: "string", indexed: true, lazy: false },
+        { name: "sortOrder", fieldType: "number", indexed: true, lazy: false },
       ],
-      indexes: [{ name: "team_status", fields: ["teamId", "status"] }],
+      indexes: [
+        { name: "team_status", fields: ["teamId", "status"] },
+        { name: "team_status_order", fields: ["teamId", "status", "sortOrder"] },
+      ],
       allowedSyncGroupPrefixes: ["team:"],
     },
   },
@@ -44,6 +49,7 @@ export interface IssueValues {
   status: string;
   priority: number;
   assigneeId: string;
+  sortOrder: number;
 }
 
 /** Field values of rows `0..rows`, generated in order from one seeded LCG. */
@@ -63,9 +69,13 @@ export function generateValues(rows: number): IssueValues[] {
       title: pick(8),
       body: pick(60),
       teamId: "t" + (i % TEAMS),
-      status: STATUSES[i % STATUSES.length]!,
+      // Every team has each status (about 500 of a team's 2,500 at 50k): the status does not
+      // follow the team (i % 20), as it did before RFC 0004 Phase 3b.
+      status: STATUSES[(i + Math.floor(i / TEAMS)) % STATUSES.length]!,
       priority: i % 5,
       assigneeId: "u" + (i % 200),
+      // A manual order unrelated to the id order.
+      sortOrder: ((i * 7919) % rows) + 0.5,
     });
   }
   return out;

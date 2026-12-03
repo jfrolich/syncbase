@@ -193,6 +193,11 @@ pub enum FilterExpr {
         #[serde(default)]
         field: Option<String>,
         query: String,
+        /// Search as you type, on a full-text field: the word the query ends in (no separator
+        /// after it) also matches every word it starts (`segment c` matches "segment cache").
+        /// That word adds no BM25 score.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefix: bool,
     },
     /// Logical conjunction (all clauses must match).
     And { clauses: Vec<FilterExpr> },
@@ -248,6 +253,7 @@ impl FilterExpr {
         FilterExpr::Text {
             field,
             query: query.into(),
+            prefix: false,
         }
     }
 

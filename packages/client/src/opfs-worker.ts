@@ -891,6 +891,16 @@ export class OpfsWorkerHost {
 
   private _pendingWrite: Promise<void> = Promise.resolve();
   private _pendingQueued = false;
+  /** Saves of `pending.sbw1` queued or running. */
+  private _pendingSaves = 0;
+
+  /**
+   * Whether every live write tracked so far is in `pending.sbw1` now (no save queued or
+   * running): an update may acknowledge them without waiting (RFC 0004 section 6.5).
+   */
+  get liveWritesDurable(): boolean {
+    return this._pendingSaves === 0;
+  }
 
   /**
    * Write `pending.sbw1`: the mirror's entries and the host's live writes (marked `host`).
@@ -900,19 +910,28 @@ export class OpfsWorkerHost {
   private savePendingFile(ready: ReadyHost): Promise<void> {
     if (this._pendingQueued) return this._pendingWrite;
     this._pendingQueued = true;
+    this._pendingSaves++;
     this._pendingWrite = this._pendingWrite.then(async () => {
       this._pendingQueued = false;
-      if (!ready.dirs) return;
-      const live = [...ready.livePending.values()].map((p) => ({ ...p, host: true }));
-      const bytes =
-        live.length === 0
-          ? (ready.pendingBytes ?? encodeWire([]))
-          : encodeWire([...(ready.pendingBytes && ready.pendingBytes.length > 0 ? decodeWire<unknown[]>(ready.pendingBytes) : []), ...live]);
       try {
-        await this.writeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
-      } catch {}
+        await this.writePendingNow(ready);
+      } finally {
+        this._pendingSaves--;
+      }
     });
     return this._pendingWrite;
+  }
+
+  private async writePendingNow(ready: ReadyHost): Promise<void> {
+    if (!ready.dirs) return;
+    const live = [...ready.livePending.values()].map((p) => ({ ...p, host: true }));
+    const bytes =
+      live.length === 0
+        ? (ready.pendingBytes ?? encodeWire([]))
+        : encodeWire([...(ready.pendingBytes && ready.pendingBytes.length > 0 ? decodeWire<unknown[]>(ready.pendingBytes) : []), ...live]);
+    try {
+      await this.writeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
+    } catch {}
   }
 
   /** An engine with the app's commands registered. */

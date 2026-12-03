@@ -1,4 +1,4 @@
-import { Signal, batch, isCapturingRender, runInTransition, signal } from "@syncbase/reactive";
+import { Signal, batch, isCapturingRender, runInTransition, signal, suspendOn } from "@syncbase/reactive";
 import { HostCache, type LiveEntry, type LiveEntryStatus, type LiveQueryKey } from "./cache.ts";
 import { type LiveHostStatus, LiveHostClient } from "./host.ts";
 import type { HostSyncStatus, SliceKey } from "./host-sync.ts";
@@ -1390,14 +1390,15 @@ export class SyncedStore {
   ): Promise<void> {
     const id = typeof target === "string" ? target : target.id;
     const syncGroups = typeof target === "string" ? undefined : target.syncGroups;
-    await this.commitLocalOp({
-      op: "command",
-      name: cmd.name,
-      model: cmd.model,
-      id,
-      payload,
-      syncGroups,
-    });
+    const op: MutationOp = { op: "command", name: cmd.name, model: cmd.model, id, payload, syncGroups };
+    if (this._cache && cmd.preview) {
+      // Shown at once (RFC 0004 section 6.5): the preview's field overwrites on the row this tab shows.
+      const current = this._cache.row(undefined, cmd.model, id) ?? null;
+      const preview = cmd.preview({ model: cmd.model, id, current, payload });
+      await this._cache.write(op, { clientEventId: `${this.clientId}:${generateId()}`, preview });
+      return;
+    }
+    await this.commitLocalOp(op);
   }
 
   /**
@@ -2252,7 +2253,7 @@ export class SyncedStore {
       this._queryLoads.set(key, entry);
       load = entry;
     }
-    if (suspend) throw load.promise;
+    if (suspend) suspendOn(load.promise);
     return load.promise;
   }
 
@@ -2299,7 +2300,8 @@ export class SyncedStore {
         this._pointLoads.set(key, p);
       }
       e.version.get();
-      throw p;
+      suspendOn(p);
+      return undefined;
     }
     const r = cache.read(e, true);
     if (!r?.ids?.includes(id)) return undefined;
@@ -2367,6 +2369,18 @@ export class SyncedStore {
     e.version.get();
     if (e.status === "pending") return true;
     return this._cache.writesInFlight(e.view, e.model);
+  }
+
+  /**
+   * Whether a read of `query` answers now, without waiting for the host: its result is cached
+   * and the partial slice it binds is loaded (a load starts if not). A view whose queries are
+   * all cached can render in the event's own frame instead of in a transition (RFC 0004
+   * section 10.4). Not reactive.
+   */
+  isCached(query: { _liveEntry(): LiveEntry | null; _ensureSlice(): Promise<void> | null }): boolean {
+    if (query._ensureSlice() !== null) return false;
+    const e = query._liveEntry();
+    return !e || e.status !== "pending";
   }
 
   /** Whether a query's result is cached: `"pending"` until the host answered it first. */

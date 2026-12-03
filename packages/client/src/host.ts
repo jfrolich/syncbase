@@ -144,9 +144,16 @@ export type LiveHostMessage =
    * `more`: a later part of the same update follows (a large update goes out in parts,
    * RFC 0004 section 10.3); `status`: the host's sync cursor and pending writes after it.
    */
-  | { type: "liveUpdate"; frame: Uint8Array; more?: boolean; status?: LiveHostStatus }
+  /**
+   * `ackCap`: the tab may treat writes up to this `localSeq` as acknowledged, not the frame's
+   * `appliedLocalSeq`: the host sends results of writes before its durable queue holds them,
+   * and acknowledges them with `liveAck` once it does (RFC 0004 section 6.5).
+   */
+  | { type: "liveUpdate"; frame: Uint8Array; more?: boolean; status?: LiveHostStatus; ackCap?: number }
   /** The last part of an update had nothing left to send: what the earlier parts held applies now. */
-  | { type: "liveUpdateEnd"; frame?: undefined; status?: LiveHostStatus }
+  | { type: "liveUpdateEnd"; frame?: undefined; status?: LiveHostStatus; ackCap?: number }
+  /** Writes up to `appliedLocalSeq` are in the host's durable queue now (after an `ackCap`). */
+  | { type: "liveAck"; appliedLocalSeq: number }
   | { type: "liveError"; subId?: number; error: string };
 
 /** The host's sync state, sent with every update. */
@@ -230,12 +237,14 @@ export class LiveHostClient {
    */
   private readonly _unanswered = new Set<number>();
   /** Waiters for the end of an update (`sync`). */
-  private _syncWaiters: Array<{ reqId: number; answered: boolean; resolve: () => void }> = [];
+  private _syncWaiters: Array<{ reqId: number; answered: boolean; upTo: number; resolve: () => void }> = [];
   private _nextSub = 1;
   private _nextRead = 1;
   private _localSeq = 0;
   private _epoch = 0;
   private _appliedLocalSeq = 0;
+  /** A `liveAck` that arrived while an update was mid-way: applied with its last part. */
+  private _heldAck = 0;
   /** Writes sent and not yet covered by `appliedLocalSeq`, in order (what a re-send replays). */
   private readonly _unacked: Array<{ localSeq: number; clientEventId: string; op: MutationOp; overlay?: string }> = [];
   /**
@@ -260,8 +269,13 @@ export class LiveHostClient {
       const msg = ev.data as LiveHostMessage | null;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "liveHost") this._durable = msg.durable;
-      else if (msg.type === "liveUpdate") this.apply(msg.frame, msg.more === true, msg.status);
-      else if (msg.type === "liveUpdateEnd") this.apply(null, false, msg.status);
+      else if (msg.type === "liveUpdate") this.apply(msg.frame, msg.more === true, msg.status, msg.ackCap);
+      else if (msg.type === "liveUpdateEnd") this.apply(null, false, msg.status, msg.ackCap);
+      else if (msg.type === "liveAck") {
+        this._heldAck = Math.max(this._heldAck, msg.appliedLocalSeq);
+        // Mid-update it waits for the update's last part (which applies acknowledgements).
+        if (!this.midUpdate && this._heldAck > this._appliedLocalSeq) this.apply(null, false);
+      }
       else if (msg.type === "liveError") this.errors.push(msg.error);
     };
     port.addEventListener("message", this._onMessage);
@@ -339,7 +353,8 @@ export class LiveHostClient {
   sync(): Promise<void> {
     const reqId = this._nextRead++;
     return new Promise((resolve) => {
-      const w = { reqId, answered: false, resolve };
+      // Also until the writes sent before the call are acknowledged (or refused).
+      const w = { reqId, answered: false, upTo: this._localSeq, resolve };
       this._syncWaiters.push(w);
       this._reads.set(reqId, () => {
         w.answered = true;
@@ -396,6 +411,7 @@ export class LiveHostClient {
     // The new host says again whether it is durable, and counts epochs from its own start.
     this._durable = false;
     this._appliedLocalSeq = 0;
+    this._heldAck = 0;
     this._epoch = 0;
     this._unanswered.clear();
     for (const req of this._requests.values()) {
@@ -470,7 +486,7 @@ export class LiveHostClient {
     this._port.removeEventListener?.("message", this._onMessage);
   }
 
-  private apply(bytes: Uint8Array | null, more: boolean, status?: LiveHostStatus): void {
+  private apply(bytes: Uint8Array | null, more: boolean, status?: LiveHostStatus, ackCap?: number): void {
     const frame = bytes ? decodeUpdateFrame<LiveUpdateHeader>(bytes) : EMPTY_FRAME;
     const h = bytes ? frame.header : { epoch: this._epoch, appliedLocalSeq: this._appliedLocalSeq };
     if (h.epoch < this._epoch) throw new Error(`live update epoch ${h.epoch} after ${this._epoch}`);
@@ -536,7 +552,8 @@ export class LiveHostClient {
         results.push(r);
       }
       this._heldResults.clear();
-      this._appliedLocalSeq = Math.max(this._appliedLocalSeq, h.appliedLocalSeq);
+      this._appliedLocalSeq = Math.max(this._appliedLocalSeq, Math.min(h.appliedLocalSeq, ackCap ?? Infinity), this._heldAck);
+      this._heldAck = 0;
       while (this._unacked.length > 0 && this._unacked[0]!.localSeq <= this._appliedLocalSeq) {
         const w = this._unacked.shift()!;
         if (w.overlay === undefined && !this._durable) this._forwarded.set(w.localSeq, w);
@@ -545,6 +562,9 @@ export class LiveHostClient {
         this.rejects.push(rej);
         rejects.push(rej);
         this._forwarded.delete(rej.localSeq);
+        // Refused (its acknowledgement may be capped): never sent again.
+        const i = this._unacked.findIndex((w) => w.localSeq === rej.localSeq);
+        if (i >= 0) this._unacked.splice(i, 1);
       }
       for (const seq of h.confirmed ?? []) this._forwarded.delete(seq);
       // After a rebind, the first full update re-sent every row a result references: the rest is gone.
@@ -560,8 +580,10 @@ export class LiveHostClient {
     const ev: LiveUpdateEvent = { header: h, more, rows, removed, results, rejects, ...(status ? { status } : {}) };
     for (const l of this._listeners) l(h, ev);
     if (!more && this._syncWaiters.length > 0) {
-      const done = this._syncWaiters.filter((w) => w.answered);
-      this._syncWaiters = this._syncWaiters.filter((w) => !w.answered);
+      const oldest = this._unacked[0]?.localSeq ?? Infinity;
+      const ready = (w: { answered: boolean; upTo: number }) => w.answered && oldest > w.upTo;
+      const done = this._syncWaiters.filter(ready);
+      this._syncWaiters = this._syncWaiters.filter((w) => !ready(w));
       for (const w of done) w.resolve();
     }
   }

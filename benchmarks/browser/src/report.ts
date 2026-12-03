@@ -38,6 +38,10 @@ export interface Metrics {
   fallbacksAfterFirstScreen: number;
   secondLoadFirstScreenMs: number;
   secondLoadLongTasksOver50: number;
+  /** Screens that broke a rule of RFC 0004 section 10.4 (see `checkScreens` in run.ts). */
+  flicker?: string[];
+  /** `--trace-breakdown`: per interaction, the attribution of its input-to-paint time. */
+  breakdown?: Record<string, string[]>;
   errors: string[];
 }
 
@@ -93,6 +97,12 @@ const ROWS: Row[] = [
   { label: "first load: time until interactive", target: "reported", value: (m) => m.interactiveMs },
   { label: "second load (OPFS): time to first screen", target: "reported", value: (m) => m.secondLoadFirstScreenMs },
   { label: "Suspense fallbacks rendered after the first screen", target: "0", value: (m) => m.fallbacksAfterFirstScreen, pass: (x) => x === 0 },
+  {
+    label: "flicker: screens with an empty state, fallback or header without rows before the result, or a view in parts",
+    target: "0",
+    value: (m) => m.flicker?.length ?? Number.NaN,
+    pass: (x) => x === 0,
+  },
   { label: "page JS heap, list mounted (MB)", target: "50k within 30 MB of 5k", value: (m) => m.pageHeapMB },
   { label: "worker JS heap (MB)", target: "reported", value: (m) => m.workerHeapMB ?? Number.NaN },
   { label: "worker ArrayBuffer backing store (MB)", target: "reported", value: (m) => m.workerBackingMB ?? Number.NaN },
@@ -158,6 +168,28 @@ export function renderMarkdown(label: string, results: RunResult[], meta: { root
   }
   lines.push("");
   lines.push("Rows per update view: " + keys.map((k) => `${k}: 50-row view ${groups.get(k)![0]!.metrics.update50?.rows ?? "n/a"} rows, 2,500-row view ${groups.get(k)![0]!.metrics.update2500?.rows ?? "n/a"} rows`).join("; "));
+  const flicker = results.flatMap((r) => (r.metrics.flicker ?? []).map((x) => `${r.rows.toLocaleString("en-US")} issues${r.throttle > 1 ? `, ${r.throttle}x CPU` : ""}, run ${r.run + 1}: ${x}`));
+  if (flicker.length) {
+    lines.push("");
+    lines.push("Flicker (screens painted between an interaction and its result that break RFC 0004 section 10.4):");
+    lines.push("");
+    for (const x of flicker.slice(0, 20)) lines.push(`- ${x.slice(0, 600)}`);
+  }
+  const traced = results.filter((r) => r.metrics.breakdown && Object.keys(r.metrics.breakdown).length > 0);
+  if (traced.length) {
+    lines.push("");
+    lines.push("## Attribution (`--trace-breakdown`: the first sample of each interaction, traced; tracing slows it)");
+    for (const r of traced) {
+      for (const [kind, text] of Object.entries(r.metrics.breakdown!)) {
+        lines.push("");
+        lines.push(`${kind}, ${r.rows.toLocaleString("en-US")} issues${r.throttle > 1 ? `, ${r.throttle}x CPU` : ""}, run ${r.run + 1}:`);
+        lines.push("");
+        lines.push("```text");
+        lines.push(...text);
+        lines.push("```");
+      }
+    }
+  }
   const errs = results.flatMap((r) => r.metrics.errors ?? []);
   if (errs.length) {
     lines.push("");

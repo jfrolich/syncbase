@@ -59,10 +59,10 @@ pub use query::index_exec::partitioned::{
     PartitionedExecution, PartitionedKind, PartitionedOutput,
 };
 pub use schema::{
-    full_text_index_name, ordered_index_name, tokenize_full_text, tokenize_full_text_counts,
+    compound_ordered_index_name, full_text_index_name, ordered_index_name, tokenize_full_text, tokenize_full_text_counts,
     FieldSchema, FieldType,
-    IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor, FULL_TEXT_INDEX_PREFIX,
-    ORDERED_INDEX_PREFIX,
+    IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor, COMPOUND_ORDERED_INDEX_PREFIX,
+    FULL_TEXT_INDEX_PREFIX, ORDERED_INDEX_PREFIX,
 };
 pub use schema_ir::{
     eval_declarative_command, eval_sync_groups, migrate_mutation_op, migrate_row, migrate_rows,

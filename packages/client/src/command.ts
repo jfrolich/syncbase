@@ -14,6 +14,21 @@ export interface CommandDefinition<TPayload = unknown> {
     current: RowState | null;
     payload: TPayload;
   }) => MutationOp[];
+  /**
+   * Optional preview on a host-backed store (RFC 0004 section 6.5): run on the main thread
+   * against the row this tab shows (`current`: the cached row with this tab's unacknowledged
+   * writes applied) when the command is written, its `put`, `patch` and `delete` ops shown
+   * at once by the patch layer, like a field edit, until the host acknowledges the command
+   * (whose effect is in the host's rows by then). It never changes which rows a query
+   * returns. Usually `apply` itself; it must be a function of the row and the payload.
+   * Without it a command shows nothing until the host's update.
+   */
+  readonly preview?: (ctx: {
+    model: string;
+    id: string;
+    current: RowState | null;
+    payload: TPayload;
+  }) => MutationOp[];
 }
 
 /**

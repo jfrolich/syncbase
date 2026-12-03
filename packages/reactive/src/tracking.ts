@@ -41,6 +41,44 @@ export function isCapturingRender(): boolean {
   return renderCaptureDepth > 0;
 }
 
+/** Promises of reads the current render capture deferred (`suspendOn`), or null outside one. */
+let deferredSuspensions: PromiseLike<unknown>[] | null = null;
+
+/**
+ * Suspend a read on `promise`. Inside a render capture the read is deferred: it returns (the
+ * caller reads as if nothing were there), the render goes on and starts every other read it
+ * makes, and the capture then suspends on the first deferred promise. A view of ten queries
+ * subscribes all ten in its first pass, one round trip to the host instead of ten (RFC 0004
+ * section 8.2). Elsewhere it throws `promise`.
+ */
+export function suspendOn(promise: PromiseLike<unknown>): void {
+  if (deferredSuspensions) {
+    deferredSuspensions.push(promise);
+    return;
+  }
+  throw promise;
+}
+
+/**
+ * Run `fn` deferring suspensions (`suspendOn`); if any read suspended, throw the first one's
+ * promise (also when `fn` threw on the empty reads), else return `fn`'s result.
+ */
+export function deferringSuspensions<T>(fn: () => T): T {
+  const outer = deferredSuspensions;
+  const mine: PromiseLike<unknown>[] = [];
+  deferredSuspensions = mine;
+  let result: T;
+  try {
+    result = fn();
+  } catch (err) {
+    deferredSuspensions = outer;
+    throw mine.length > 0 ? mine[0] : err;
+  }
+  deferredSuspensions = outer;
+  if (mine.length > 0) throw mine[0];
+  return result;
+}
+
 /** @internal `Reaction.capture` brackets a render with these. */
 export function enterRenderCapture(): void {
   renderCaptureDepth++;

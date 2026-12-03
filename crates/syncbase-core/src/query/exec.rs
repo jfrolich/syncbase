@@ -13,7 +13,7 @@ use crate::query::canonical::{
     compare_values, date_trunc_utc_ms, encode_canonical_value, format_iso8601_utc_ms,
     value_as_f64, value_as_timestamp_ms, values_equal,
 };
-use crate::schema::{tokenize_full_text, ModelSchema};
+use crate::schema::{full_text_matches, full_text_query_terms, tokenize_full_text, ModelSchema};
 use crate::value::{RowKey, RowState, Value};
 
 /// One matched hit returned by `execute_query`.
@@ -205,18 +205,18 @@ pub fn eval_filter_in(
         FilterExpr::Text {
             field: Some(f),
             query,
+            prefix,
         } if model.is_some_and(|m| m.fields.iter().any(|fs| fs.name == *f && fs.full_text)) => {
-            let wanted = tokenize_full_text(query);
-            if wanted.is_empty() {
+            let (whole, last) = full_text_query_terms(query, *prefix);
+            if whole.is_empty() && last.is_none() {
                 return true;
             }
             let Some(Value::String(text)) = row.scalar_field(f) else {
                 return false;
             };
-            let have = tokenize_full_text(text);
-            wanted.iter().all(|t| have.binary_search(t).is_ok())
+            full_text_matches(&tokenize_full_text(text), &whole, last.as_deref())
         }
-        FilterExpr::Text { field, query } => {
+        FilterExpr::Text { field, query, .. } => {
             let tokens = tokenize_text(query);
             if tokens.is_empty() {
                 return true;
@@ -292,7 +292,7 @@ fn eval_having(expr: &FilterExpr, columns: &BTreeMap<String, Value>) -> bool {
             Some(Value::String(s)) => s.starts_with(prefix),
             _ => false,
         },
-        FilterExpr::Text { field, query } => {
+        FilterExpr::Text { field, query, .. } => {
             let tokens = tokenize_text(query);
             if tokens.is_empty() {
                 return true;

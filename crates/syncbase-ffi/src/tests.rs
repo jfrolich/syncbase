@@ -734,18 +734,26 @@ fn explain_json_renders_text_and_costs_selection() {
     assert!(text.starts_with("explain Issue (dry)"), "{text}");
     assert!(text.contains("OrderedWalk or Candidates by cost"), "{text}");
 
-    // 3 `qa` candidates, k = 3: every candidate is cheaper than a walk.
+    // The `team_priority` index (team, then the sort field) answers the filter and the
+    // order with one key range of its ordered list (`__ordx:`), whatever the number of
+    // candidates: 3 `qa` ones here (RFC 0004 Phase 3b).
     let v: Json =
         serde_json::from_str(&e.explain_json(spec_json("qa", 2), None, true).unwrap()).unwrap();
     assert_eq!(v["done"], true);
-    assert!(v["selection"].as_str().unwrap().starts_with("Candidates(k=3)"), "{v}");
+    assert!(
+        v["selection"].as_str().unwrap().starts_with("OrderedWalk(__ordx:team_priority, k=3)"),
+        "{v}"
+    );
 
-    // ~50 `design` candidates, k = 2: walking `__ord:priority` wins.
+    // ~50 `design` candidates, k = 2: the same range walk.
     let v: Json = serde_json::from_str(
         &e.explain_json(spec_json("design", 1), None, true).unwrap(),
     )
     .unwrap();
-    assert!(v["selection"].as_str().unwrap().starts_with("OrderedWalk(__ord:priority"), "{v}");
+    assert!(
+        v["selection"].as_str().unwrap().starts_with("OrderedWalk(__ordx:team_priority"),
+        "{v}"
+    );
     let text = v["text"].as_str().unwrap();
     assert!(text.starts_with("explain Issue (analyzed)"), "{text}");
     // The rendered text is exactly the core `format_text` of the same report.

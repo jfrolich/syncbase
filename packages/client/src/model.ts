@@ -57,6 +57,8 @@ export abstract class Model {
    * first access to a field, the lifecycle or the row version.
    */
   private _lazyRow: (() => RowState | undefined) | null = null;
+  /** The lazy row is all there is (`_hydrateFromRow` with `exact`). */
+  private _lazyExact = false;
 
   constructor(store?: SyncedStore | null, initial?: Record<string, unknown>, opts?: ModelInitOptions) {
     this.id = opts?.id ?? (typeof initial?.id === "string" ? initial.id : generateId());
@@ -94,6 +96,11 @@ export abstract class Model {
     return this._lifecycle.peek() === "new";
   }
 
+  /** @internal Unsaved local edits or an unsaved create, without decoding a lazy row. */
+  get _hasLocalEdits(): boolean {
+    return this._dirtyFields.size > 0 || this._lifecycle.peek() === "new";
+  }
+
   get isDirty(): boolean {
     return this._dirtyFields.size > 0 || this.isNew;
   }
@@ -115,9 +122,14 @@ export abstract class Model {
     return this._lifecycle;
   }
 
-  /** @internal Show `row()` from the first read on, without decoding it now. */
-  _setLazyRow(row: () => RowState | undefined): void {
+  /**
+   * @internal Show `row()` from the next read on, without decoding it now: a new instance,
+   * or (`exact`) a cached one whose row changed while nothing observed it (RFC 0004 Phase 3b:
+   * an update decodes only rows a mounted view shows).
+   */
+  _setLazyRow(row: () => RowState | undefined, exact = false): void {
     this._lazyRow = row;
+    this._lazyExact = exact;
   }
 
   /** @internal Whether the row is still undecoded (`_setLazyRow`). */
@@ -129,8 +141,8 @@ export abstract class Model {
   _isObserved(): boolean {
     if (this._rowVersion.subscriberCount > 0 || this._lifecycle.subscriberCount > 0) return true;
     for (const sig of this._fieldSignals.values()) if (sig.subscriberCount > 0) return true;
-    for (const ctrl of this._crdtControllers.values()) if (ctrl._versionSignal.subscriberCount > 0) return true;
-    return false;
+    // A CRDT field's controller holds its document: updates apply to it as they arrive.
+    return this._crdtControllers.size > 0;
   }
 
   private _ensureHydrated(): void {
@@ -138,7 +150,7 @@ export abstract class Model {
     if (lazy === null) return;
     this._lazyRow = null;
     const row = lazy();
-    if (row) this._hydrateFromRow(row, isRowDeleted(row));
+    if (row) this._hydrateFromRow(row, isRowDeleted(row), this._lazyExact);
   }
 
   /** Underlying live `Model` instance (used to unwrap read-only snapshot proxies). */

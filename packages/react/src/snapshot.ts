@@ -526,6 +526,51 @@ export function wrapCollection<T extends Model>(
   });
 }
 
+function arrayIndex(prop: string | symbol): number {
+  if (typeof prop !== "string") return -1;
+  const n = prop.length > 0 && prop.length < 11 && prop.charCodeAt(0) >= 48 && prop.charCodeAt(0) <= 57 ? Number(prop) : NaN;
+  return Number.isInteger(n) && String(n) === prop ? n : -1;
+}
+
+/**
+ * An array of a selector's result, its items wrapped when read (RFC 0004 Phase 3b): a
+ * render that reads 50 rows of a 2,500-row result wraps and tracks those 50, so a render
+ * costs what it shows, not what the result holds. Reads by index, iteration and array
+ * methods all go through `get`, so every item a render uses is wrapped and tracked as
+ * before. The target is a copy: sorting or filling the array in place never touches the
+ * cache's own array.
+ */
+function lazyArray(
+  tracker: ReactiveTracker,
+  session: RenderSession,
+  value: unknown[],
+  seen: WeakSet<object>,
+): unknown[] {
+  const wrapped = new Map<number, unknown>();
+  return new Proxy(value.slice(), {
+    get(target, prop, receiver) {
+      const i = arrayIndex(prop);
+      if (i < 0 || i >= target.length) return Reflect.get(target, prop, receiver);
+      const hit = wrapped.get(i);
+      if (hit !== undefined) return hit;
+      const w = wrapResultForSession(tracker, session, target[i], seen);
+      wrapped.set(i, w);
+      return w;
+    },
+    set(target, prop, v, receiver) {
+      const i = arrayIndex(prop);
+      if (i >= 0) wrapped.delete(i);
+      else if (prop === "length") wrapped.clear();
+      return Reflect.set(target, prop, v, receiver);
+    },
+    deleteProperty(target, prop) {
+      const i = arrayIndex(prop);
+      if (i >= 0) wrapped.delete(i);
+      return Reflect.deleteProperty(target, prop);
+    },
+  });
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) return false;
   if ("$$typeof" in value) return false; // Never recurse into React elements
@@ -557,13 +602,7 @@ export function wrapResultForSession<T>(
   seen.add(value);
 
   if (Array.isArray(value)) {
-    let changed = false;
-    const out = value.map((item) => {
-      const wrapped = wrapResultForSession(tracker, session, item, seen);
-      if (wrapped !== item) changed = true;
-      return wrapped;
-    });
-    return (changed ? out : value) as unknown as T;
+    return lazyArray(tracker, session, value, seen) as unknown as T;
   }
 
   if (isPlainObject(value)) {

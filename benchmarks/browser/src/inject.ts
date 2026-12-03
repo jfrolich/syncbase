@@ -8,6 +8,12 @@
  *   mutations, the next frame's paint time (`requestAnimationFrame`, then a message task,
  *   which runs after that frame was produced). `settled(since)` waits until the panel stops
  *   changing and returns the paint of its last change.
+ * - Screens: on a frame after <main> changed, before its paint, what the list shows (the view's
+ *   title, the search it shows, per status group its count, the rows in the viewport and the
+ *   first one, an empty state, the Suspense fallback), and whether a group in the viewport shows
+ *   its header with no rows (placeholders only). `screens` keeps each distinct one with its
+ *   paint time: the harness times an interaction to the paint of its final screen and checks the
+ *   screens in between (flicker, RFC 0004 section 10.4).
  * - Host traffic and React work: message listeners added with `addEventListener` on a
  *   `MessagePort` (the engine host's port) are timed per message (the cache applying the
  *   host's update and the reactions it schedules); `onmessage` handlers of `MessageChannel`
@@ -16,19 +22,52 @@
 export const PAGE_INSTRUMENTATION = String.raw`(() => {
   if (window.__sbBench) return;
   const sb = (window.__sbBench = {
-    long: [], loaf: [], events: [], host: [], react: [], paints: [], lastMutation: 0, lastPaint: 0, mutations: 0,
+    long: [], loaf: [], events: [], host: [], react: [], paints: [], screens: [], lastMutation: 0, lastPaint: 0, mutations: 0,
     clear() { this.long = []; this.loaf = []; this.events = []; this.host = []; this.react = []; this.paints = []; },
   });
+  /** What the list shows now (see above): a string, equal for equal screens. */
+  sb.screen = () => {
+    const main = document.querySelector("main");
+    if (!main) return "no main";
+    const title = [...main.querySelectorAll("header span")].map((e) => e.textContent.trim()).filter(Boolean).slice(0, 3).join("/");
+    const search = main.querySelector("[data-search]")?.getAttribute("data-search") ?? "";
+    // The list's scroll viewport: the nearest scrolling ancestor of its groups.
+    let scroller = main.querySelector("section")?.parentElement ?? null;
+    while (scroller && scroller !== main && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+    const view = (scroller ?? main).getBoundingClientRect();
+    const top = Math.max(view.top, main.getBoundingClientRect().top), bottom = Math.min(view.bottom, innerHeight);
+    const inView = (r) => r.bottom > top && r.top < bottom;
+    const groups = [...main.querySelectorAll("section")].map((sec) => {
+      const header = sec.querySelector("header");
+      const label = header ? header.textContent.trim().replace(/\s+/g, " ") : "?";
+      const rows = [...sec.querySelectorAll("[role=button][data-issue-id]")].filter((r) => inView(r.getBoundingClientRect()));
+      const ph = [...sec.querySelectorAll("[aria-hidden]")].filter((r) => inView(r.getBoundingClientRect())).length;
+      const headerShown = header && inView(header.getBoundingClientRect());
+      // A header in view whose rows below it are placeholders only: a header without rows.
+      const bare = headerShown && rows.length === 0 && ph > 0 ? " HEADER-WITHOUT-ROWS" : "";
+      return label + " [" + rows.length + " " + (rows[0]?.getAttribute("data-issue-id") ?? "-") + (ph ? " +" + ph + "ph" : "") + bare + "]";
+    });
+    const empty = main.querySelector("[data-empty]") ? " EMPTY" : "";
+    const fallback = main.textContent.includes("Loading issues") ? " FALLBACK" : "";
+    return title + " q=" + JSON.stringify(search) + empty + fallback + " | " + groups.join(" ");
+  };
+  let lastScreen = "";
   const observe = (type, fn, opts) => { try { new PerformanceObserver((l) => l.getEntries().forEach(fn)).observe({ type, buffered: true, ...opts }); } catch {} };
   observe("longtask", (e) => sb.long.push({ start: e.startTime, dur: e.duration }));
   observe("long-animation-frame", (e) => sb.loaf.push({ start: e.startTime, dur: e.duration, blocking: e.blockingDuration, render: e.renderStart ? e.startTime + e.duration - e.renderStart : 0 }));
   observe("event", (e) => sb.events.push({ name: e.name, start: e.startTime, dur: e.duration, proc: e.processingEnd - e.processingStart, id: e.interactionId }), { durationThreshold: 16 });
 
   const harnessPorts = new WeakSet();
-  const nextPaint = (cb) => requestAnimationFrame(() => {
+  const nextPaint = (cb, shot) => requestAnimationFrame(() => {
+    // The frame's content, read before its paint (its style and layout are due now anyway).
+    const s = shot ? sb.screen() : null;
     const ch = new MessageChannel();
     harnessPorts.add(ch.port1);
-    ch.port1.onmessage = () => cb(performance.now());
+    ch.port1.onmessage = () => {
+      const t = performance.now();
+      if (s !== null && s !== lastScreen) { lastScreen = s; sb.screens.push({ t, s }); if (sb.screens.length > 2000) sb.screens.splice(0, 1000); }
+      cb(t);
+    };
     ch.port2.postMessage(0);
   });
   let pending = false;
@@ -37,7 +76,7 @@ export const PAGE_INSTRUMENTATION = String.raw`(() => {
     sb.lastMutation = performance.now();
     if (pending) return;
     pending = true;
-    nextPaint((t) => { pending = false; sb.lastPaint = t; sb.paints.push(t); });
+    nextPaint((t) => { pending = false; sb.lastPaint = t; sb.paints.push(t); }, true);
   });
   const attach = () => {
     const main = document.querySelector("main");
@@ -59,6 +98,13 @@ export const PAGE_INSTRUMENTATION = String.raw`(() => {
     };
     tick();
   });
+  /** Screens painted after since ({ t, s }), and the one shown at since. */
+  sb.screensSince = (since) => {
+    const i = sb.screens.findIndex((x) => x.t > since);
+    const after = i < 0 ? [] : sb.screens.slice(i);
+    const before = (i < 0 ? sb.screens[sb.screens.length - 1] : sb.screens[i - 1])?.s ?? null;
+    return { before, after };
+  };
   /** Resolves with the paint after the first change of <main> that makes test() true. */
   sb.paintWhen = (test, timeoutMs = 15000) => new Promise((resolve) => {
     const started = performance.now();

@@ -13,9 +13,26 @@ export interface SyncbaseDevToolsProps {
  * Inspects connection state, OPFS/IDB backend, `headSeq`, pending queue, active
  * subscriptions, sync groups, and hydrated model counts.
  */
+/** Under this width the closed pill is only its status dot: it would cover an app's controls. */
+const NARROW = "(max-width: 639px)";
+
+function useNarrow(): boolean {
+  const [narrow, setNarrow] = useState(() => typeof matchMedia === "function" && matchMedia(NARROW).matches);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const mq = matchMedia(NARROW);
+    const on = () => setNarrow(mq.matches);
+    on();
+    mq.addEventListener?.("change", on);
+    return () => mq.removeEventListener?.("change", on);
+  }, []);
+  return narrow;
+}
+
 export function SyncbaseDevTools({ defaultOpen = false }: SyncbaseDevToolsProps) {
   const store = useSyncbase();
   const [open, setOpen] = useState(defaultOpen);
+  const narrow = useNarrow();
   const [diag, setDiag] = useState<StoreDiagnostics>(() => store.getDiagnostics());
   const [flash, setFlash] = useState<string>("");
 
@@ -43,6 +60,35 @@ export function SyncbaseDevTools({ defaultOpen = false }: SyncbaseDevToolsProps)
       : diag.connectionState === "connecting"
         ? "#f59e0b"
         : "#ef4444";
+
+  if (!open && narrow) {
+    return (
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        aria-label={`Open Syncbase DevTools (sync ${diag.connectionState}, head ${diag.headSeq})`}
+        title="Open Syncbase DevTools"
+        style={{
+          position: "fixed",
+          right: 6,
+          bottom: "calc(6px + env(safe-area-inset-bottom, 0px))",
+          zIndex: 9999,
+          width: 18,
+          height: 18,
+          padding: 0,
+          borderRadius: 999,
+          border: "1px solid rgba(148,163,184,0.3)",
+          background: "rgba(15,23,42,0.7)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          cursor: "pointer",
+        }}
+      >
+        <span style={{ width: 7, height: 7, borderRadius: "50%", background: statusColor, display: "inline-block" }} />
+      </button>
+    );
+  }
 
   if (!open) {
     return (

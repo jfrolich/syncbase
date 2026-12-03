@@ -1,5 +1,6 @@
 import * as Y from "yjs";
 import {
+  type CommandDefinition,
   type CrdtFieldController,
   Model,
   type ReactiveCollection,
@@ -63,12 +64,13 @@ export class Project extends Model {
   name: "Issue",
   loadStrategy: "partial",
   syncGroups: (i: Issue) => (i.teamId ? [`team:${i.teamId}`] : []),
-  // The views ask for issues of a team / cycle / project in one status, in sortOrder: each
-  // pair has its index, so a view's queries and counts are answered from postings.
+  // The views ask for issues of a team / cycle / project in one status, in sortOrder. Each
+  // has a compound index ending in `sortOrder`: its ordered list answers a group's page with
+  // a range read (RFC 0004 Phase 3b), and counts come from the `teamId` and `status` postings.
   indexes: [
-    { name: "team_status", fields: ["teamId", "status"] },
-    { name: "cycle_status", fields: ["cycleId", "status"] },
-    { name: "project_status", fields: ["projectId", "status"] },
+    { name: "team_status_order", fields: ["teamId", "status", "sortOrder"] },
+    { name: "cycle_status_order", fields: ["cycleId", "status", "sortOrder"] },
+    { name: "project_status_order", fields: ["projectId", "status", "sortOrder"] },
   ],
 })
 export class Issue extends Model {
@@ -106,24 +108,28 @@ export class Comment extends Model {
   @belongsTo(() => User, { foreignKey: "authorId", load: "eager" }) accessor author!: User | undefined;
 }
 
+const moveStatus: CommandDefinition<{ status: LinearStatus; sortOrder?: number }>["apply"] = ({ model: modelName, id, current, payload }) => {
+  const prevOrder =
+    current?.fields.sortOrder?.kind === "scalar" ? Number(current.fields.sortOrder.value ?? 1000) : 1000;
+  return [
+    {
+      op: "patch",
+      model: modelName,
+      id,
+      fields: {
+        status: payload.status,
+        sortOrder: payload.sortOrder ?? prevOrder,
+      },
+    },
+  ];
+};
+
 export const moveIssueStatus = defineCommand<{ status: LinearStatus; sortOrder?: number }>({
   name: "moveIssueStatus",
   model: "Issue",
-  apply: ({ model: modelName, id, current, payload }) => {
-    const prevOrder =
-      current?.fields.sortOrder?.kind === "scalar" ? Number(current.fields.sortOrder.value ?? 1000) : 1000;
-    return [
-      {
-        op: "patch",
-        model: modelName,
-        id,
-        fields: {
-          status: payload.status,
-          sortOrder: payload.sortOrder ?? prevOrder,
-        },
-      },
-    ];
-  },
+  apply: moveStatus,
+  // The tab shows the new status in the click's frame; the host moves the row between groups.
+  preview: moveStatus,
 });
 
 export const bumpEstimate = defineCommand<{ delta: number }>({

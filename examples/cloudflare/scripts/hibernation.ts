@@ -4,7 +4,8 @@
 //
 // The fan-out object's counters live in memory. If they are back at zero after the idle
 // period while its sockets are still attached, the object was evicted and woken by the write.
-import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { WebSocketSyncTransport } from "@syncbase/client";
+import { hostStore } from "./host-store.ts";
 import { ISSUES_COMMANDS, ISSUES_MODELS, Issue } from "../../issues/src/shared/models.ts";
 
 const BASE = (process.argv[2] ?? "http://127.0.0.1:8799").replace(/\/+$/, "");
@@ -16,7 +17,7 @@ const redirect = await fetch(`${BASE}/issues/`, { redirect: "manual" });
 const room = new URL(redirect.headers.get("location")!, BASE).pathname.replace(/\/$/, "");
 const connect = async (userId: string) => {
   const transport = new WebSocketSyncTransport({ baseUrl: `${BASE}${room}`, userId });
-  const store = new SyncedStore({ models: ISSUES_MODELS, commands: ISSUES_COMMANDS, userId, syncGroups: GROUPS, transport });
+  const store = hostStore({ models: ISSUES_MODELS, commands: ISSUES_COMMANDS, userId, syncGroups: GROUPS, transport });
   let drops = 0;
   transport.onConnectionState((s) => {
     if (s === "disconnected") drops++;

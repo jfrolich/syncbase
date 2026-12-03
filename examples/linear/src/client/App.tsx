@@ -88,7 +88,6 @@ import {
   useState,
   useTransition,
 } from "react";
-import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
 import {
   Comment,
@@ -105,8 +104,8 @@ import {
 } from "../shared/models.ts";
 import { convertLegacyDescription } from "../shared/rich-text.ts";
 import { RichTextEditor, useEditingPeers } from "./RichText.tsx";
-import { PAGE, groupCountQuery, groupQuery, preloadView, scopeStatuses } from "./queries.ts";
-import { APP_BASE, type Layout, type ViewScope, useLinearRoute } from "./routes.ts";
+import { PAGE, groupCountQuery, groupQuery, preloadView, scopeStatuses, viewCached } from "./queries.ts";
+import { APP_BASE, type Layout, LinearRouter, type ViewScope, useLinearRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
 const ROOM_SUFFIX = (() => {
@@ -201,6 +200,7 @@ export function App() {
     [userHandle],
   );
   const waiting = useReactive(() => store.hostSyncStatus?.waitingForDatabase ?? false);
+  const cached = useCallback((scope: ViewScope) => viewCached(store, scope), [store]);
   // A handle for the console and the browser benchmark (`benchmarks/browser`).
   useEffect(() => {
     (window as unknown as { __syncbase?: unknown }).__syncbase = store;
@@ -227,9 +227,9 @@ export function App() {
 
   return (
     <SyncbaseProvider store={store}>
-      <BrowserRouter basename={APP_BASE}>
+      <LinearRouter cached={cached}>
         <LinearWorkspace currentHandle={userHandle} />
-      </BrowserRouter>
+      </LinearRouter>
       <SyncbaseDevTools />
     </SyncbaseProvider>
   );
@@ -255,8 +255,16 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
   const [createStatus, setCreateStatus] = useState<LinearStatus | null>(null);
   const [showPalette, setShowPalette] = useState(false);
 
-  /** Switch view: the target's queries start now, the route changes in a transition. */
+  /**
+   * Switch view. A view whose queries are all cached (preloaded on hover, or shown before)
+   * renders in the click's own frame; another starts its queries and changes in a transition,
+   * so the previous view stays until the new one is complete (RFC 0004 section 10.4).
+   */
   const goTo = (next: ViewScope) => {
+    if (viewCached(store, next)) {
+      void route.goTo(next);
+      return;
+    }
     void preloadView(store, next);
     startRoute(() => {
       void route.goTo(next);
@@ -445,7 +453,12 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
           icon={<Search size={13} />}
           placeholder="Filter"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            // Ask the host for the new text's view now: its answer is computed while the
+            // keystroke paints, not after the deferred render subscribes to it a frame later.
+            void preloadView(store, scope, e.target.value);
+            setSearch(e.target.value);
+          }}
           xstyle={s.filter}
         />
         <SegmentedControl
@@ -773,7 +786,10 @@ function VirtualIssueList({
   onNeedMore: (status: LinearStatus, loaded: number, wanted: number) => void;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
-  const [win, setWin] = useState({ top: 0, height: 900 });
+  const [scrolled, setWin] = useState({ key: viewKey, top: 0, height: 900 });
+  // Another view starts at its top, in the commit that shows it: its first rows, never the
+  // placeholders at the previous view's scroll offset (a header without rows).
+  const win = scrolled.key === viewKey ? scrolled : { key: viewKey, top: 0, height: scrolled.height };
   const shown = groups.filter((g) => g.total > 0);
 
   // Section offsets from the counts alone (fixed row heights).
@@ -788,9 +804,17 @@ function VirtualIssueList({
   // whose rows or counts changed (a render after a scroll keeps the position the user chose).
   const anchor = useRef<{ key: string; id: string; offset: number } | null>(null);
   const lastData = useRef<unknown[]>([]);
+  // It reads the scroll position from the last scroll event (`win`), not from the element: a
+  // read after this commit's DOM changes would force a layout before the paint.
   useLayoutEffect(() => {
     const el = viewport.current;
     if (!el) return;
+    let top = win.top;
+    if (scrolled.key !== viewKey) {
+      // A write forces a layout: only when the previous view was scrolled.
+      if (scrolled.top !== 0) el.scrollTop = 0;
+      setWin(win);
+    }
     // Unchanged results keep their arrays (the cache's identity rule).
     const data = shown.flatMap((g) => [g.items, g.total]);
     const changed = data.length !== lastData.current.length || data.some((d, i) => d !== lastData.current[i]);
@@ -802,17 +826,19 @@ function VirtualIssueList({
         if (i < 0) continue;
         const rowTop = sec.top + HEADER_H + i * ROW_H;
         const want = rowTop - prev.offset;
-        if (Math.abs(el.scrollTop - want) >= 1 && el.scrollTop > 0) el.scrollTop = want;
+        if (Math.abs(top - want) >= 1 && top > 0) {
+          el.scrollTop = want;
+          top = el.scrollTop;
+        }
         break;
       }
     }
     // The new anchor: the first row whose top is at or below the viewport's top.
-    const top = el.scrollTop;
     let next: { key: string; id: string; offset: number } | null = null;
     for (const sec of sections) {
       const first = Math.max(0, Math.ceil((top - sec.top - HEADER_H) / ROW_H));
       const item = sec.group.items[first];
-      if (item && sec.top + HEADER_H + first * ROW_H < top + el.clientHeight) {
+      if (item && sec.top + HEADER_H + first * ROW_H < top + win.height) {
         next = { key: viewKey, id: item.id, offset: sec.top + HEADER_H + first * ROW_H - top };
         break;
       }
@@ -822,7 +848,7 @@ function VirtualIssueList({
 
   const onScroll = () => {
     const el = viewport.current;
-    if (el) setWin({ top: el.scrollTop, height: el.clientHeight });
+    if (el) setWin({ key: viewKey, top: el.scrollTop, height: el.clientHeight });
   };
   useLayoutEffect(onScroll, []);
 
@@ -954,7 +980,7 @@ function opensIssue(e: ReactMouseEvent<HTMLElement>): boolean {
 }
 
 const IssueRow = memo(function IssueRow({
-  issue,
+  issue: row,
   selected,
   onSelect,
 }: {
@@ -962,6 +988,8 @@ const IssueRow = memo(function IssueRow({
   selected: boolean;
   onSelect: (id: string) => void;
 }) {
+  // The row tracks its own fields: a change to one issue re-renders its row, not the list.
+  const issue = useModel(row);
   const actions = useIssueActions(issue);
   const assignee = issue.assignee;
   return (
@@ -1014,7 +1042,7 @@ const IssueRow = memo(function IssueRow({
 });
 
 const BoardCard = memo(function BoardCard({
-  issue,
+  issue: card,
   selected,
   onSelect,
 }: {
@@ -1022,6 +1050,7 @@ const BoardCard = memo(function BoardCard({
   selected: boolean;
   onSelect: (id: string) => void;
 }) {
+  const issue = useModel(card);
   const actions = useIssueActions(issue);
   const assignee = issue.assignee;
   return (
@@ -1670,8 +1699,12 @@ const s = stylex.create({
     boxShadow: `inset 2px 0 0 ${color.accent}`,
   },
   identifier: {
-    width: 64,
+    // Wide enough for a team key and five digits (`ENG-16437`, 50,000 issues); a longer one is
+    // cut with an ellipsis instead of pushing the status out of its column.
+    width: "9.5ch",
     flexShrink: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
     color: color.textMuted,
     fontSize: text.sm,
     fontVariantNumeric: "tabular-nums",

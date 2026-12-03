@@ -155,8 +155,12 @@ export type FilterExpr =
     }
   | { type: "exists"; field: string }
   | { type: "prefix"; field: string; prefix: string }
-  /** Token search on a `fullText` field, substring search otherwise; `field` omitted searches every string / JSON field. */
-  | { type: "text"; field?: string | null; query: string }
+  /**
+   * Token search on a `fullText` field, substring search otherwise; `field` omitted searches every
+   * string / JSON field. `prefix` (search as you type, full-text fields): the word the query ends
+   * in also matches every word it starts, so `segment c` finds "segment cache".
+   */
+  | { type: "text"; field?: string | null; query: string; prefix?: boolean }
   | { type: "and"; clauses: readonly FilterExpr[] }
   | { type: "or"; clauses: readonly FilterExpr[] }
   | { type: "not"; clause: FilterExpr };
@@ -393,7 +397,7 @@ export type WireFilterExpr =
     }
   | { type: "exists"; field: string }
   | { type: "prefix"; field: string; prefix: string }
-  | { type: "text"; field: string | null; query: string }
+  | { type: "text"; field: string | null; query: string; prefix?: boolean }
   | { type: "and"; clauses: WireFilterExpr[] }
   | { type: "or"; clauses: WireFilterExpr[] }
   | { type: "not"; clause: WireFilterExpr };
@@ -497,7 +501,7 @@ export function toWireFilter(filter: FilterExpr): WireFilterExpr {
     case "prefix":
       return { type: "prefix", field: filter.field, prefix: filter.prefix };
     case "text":
-      return { type: "text", field: filter.field ?? null, query: filter.query };
+      return { type: "text", field: filter.field ?? null, query: filter.query, ...(filter.prefix ? { prefix: true } : {}) };
     case "and":
     case "or":
       return { type: filter.type, clauses: filter.clauses.map(toWireFilter) };
@@ -531,9 +535,12 @@ export function fromWireFilter(filter: WireFilterExpr): FilterExpr {
     case "prefix":
       return { type: "prefix", field: filter.field, prefix: filter.prefix };
     case "text":
-      return filter.field === null
-        ? { type: "text", query: filter.query }
-        : { type: "text", field: filter.field, query: filter.query };
+      return {
+        type: "text",
+        ...(filter.field === null ? {} : { field: filter.field }),
+        query: filter.query,
+        ...(filter.prefix ? { prefix: true } : {}),
+      };
     case "and":
     case "or":
       return { type: filter.type, clauses: filter.clauses.map(fromWireFilter) };
@@ -754,7 +761,7 @@ export function serdeFilterJson(f: WireFilterExpr): string {
     case "prefix":
       return `{"type":"prefix",${field(f.field)},"prefix":${JSON.stringify(f.prefix)}}`;
     case "text":
-      return `{"type":"text","field":${f.field === null ? "null" : JSON.stringify(f.field)},"query":${JSON.stringify(f.query)}}`;
+      return `{"type":"text","field":${f.field === null ? "null" : JSON.stringify(f.field)},"query":${JSON.stringify(f.query)}${f.prefix ? ',"prefix":true' : ""}}`;
     case "and":
     case "or":
       return `{"type":"${f.type}","clauses":[${f.clauses.map(serdeFilterJson).join(",")}]}`;

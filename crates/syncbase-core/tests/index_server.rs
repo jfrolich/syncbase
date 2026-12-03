@@ -984,7 +984,7 @@ fn a_term_lookup_reads_one_file_per_run() {
         store.put(&k, s.store.get(&k).unwrap()).unwrap();
     }
     let mut spec = QuerySpec::new("Issue");
-    spec.filter = Some(FilterExpr::Text { field: Some("title".into()), query: "gamma".into() });
+    spec.filter = Some(FilterExpr::text(Some("title".into()), "gamma"));
     spec.limit = Some(5);
     let mut exec = IndexExecution::query(&s.schema, &m, spec, None, Tail::empty(), &QueryLimits::default(), &FooterCache::default()).unwrap();
     exec.run(&store).unwrap();

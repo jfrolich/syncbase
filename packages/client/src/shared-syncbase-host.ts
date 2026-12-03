@@ -259,6 +259,10 @@ interface TabSession {
   liveTab?: number;
   /** The last update part sent said `more`: the tab waits for the end of that update. */
   liveMidUpdate?: boolean;
+  /** `localSeq` of the last write this tab sent that the engine processed. */
+  lastMutateSeq?: number;
+  /** The highest `localSeq` this tab was told it may treat as acknowledged (`ackCap`, `liveAck`). */
+  ackedSeq?: number;
   /** Live subscriptions the engine runs for this tab. */
   readonly liveSubs: Map<number, LiveSubscribeRequest>;
   /** Subscriptions and reads of models a first bootstrap is still loading (`HostSync.holdModels`). */
@@ -808,6 +812,7 @@ export class SharedSyncbaseHost {
         engine.liveRelease!(t, msg.view ?? null, JSON.stringify(msg.keys));
         return;
       case "mutate": {
+        tab.lastMutateSeq = Math.max(tab.lastMutateSeq ?? 0, msg.localSeq);
         const pendingJson = engine.liveMutate!(
           t,
           BigInt(msg.localSeq),
@@ -959,8 +964,9 @@ export class SharedSyncbaseHost {
           // microtasks, so without it a query that arrived meanwhile would wait for every part.
           if (split) await yieldMacrotask();
           split = false;
-          // Acknowledgements only for writes `pending.sbw1` holds (RFC 0004 section 6.5).
-          await this._opfsHost?.liveDurable();
+          // Writes the engine settled since leave `pending.sbw1` (not awaited: only
+          // acknowledgements wait for the file, below).
+          void this._opfsHost?.liveDurable();
           const engine = this._opfsHost?.engine;
           if (!engine?.liveTakeUpdate) return;
           // Writes that land while a round runs are picked up by the next one: the check and
@@ -981,15 +987,34 @@ export class SharedSyncbaseHost {
                 return;
               }
               if (!e?.liveTakeUpdate || tab.liveTab === undefined) return;
+              // Results go out as soon as they are computed; acknowledgements only cover writes
+              // `pending.sbw1` holds (RFC 0004 section 6.5): while a save of it runs, the update
+              // caps what the tab may treat as acknowledged (`ackCap`), and `liveAck` follows
+              // once the save is done. Waiting for the save before sending results held every
+              // tab's results of a write for an OPFS write (about 30 ms in Chrome).
+              const host = this._opfsHost;
+              const durable = host?.liveDurable() ?? Promise.resolve();
+              const durableNow = host?.liveWritesDurable ?? true;
               const frame = e.liveTakeUpdate(tab.liveTab, this._liveUpdateBudgetMs);
               // Nothing else runs between the take and this check: what is left belongs to this update.
               const more = e.liveHasUpdate?.(tab.liveTab) ?? false;
               if (more) split = true;
-              const status = { headSeq: Number(e.headSeq()), pending: this._opfsHost?.livePendingCount ?? 0 };
-              if (frame) tab.port.postMessage({ type: "liveUpdate", frame, ...(more ? { more } : {}), status }, [frame.buffer]);
+              const status = { headSeq: Number(e.headSeq()), pending: host?.livePendingCount ?? 0 };
+              const target = tab.lastMutateSeq ?? 0;
+              const capped = !durableNow && target > (tab.ackedSeq ?? 0);
+              const ack = capped ? { ackCap: tab.ackedSeq ?? 0 } : {};
+              if (frame) tab.port.postMessage({ type: "liveUpdate", frame, ...(more ? { more } : {}), status, ...ack }, [frame.buffer]);
               // A last part with nothing in it still ends the update the tab holds results for.
-              else if (tab.liveMidUpdate && !more) tab.port.postMessage({ type: "liveUpdateEnd", status });
+              else if (tab.liveMidUpdate && !more) tab.port.postMessage({ type: "liveUpdateEnd", status, ...ack });
               if (frame || !more) tab.liveMidUpdate = more;
+              if (!capped) tab.ackedSeq = Math.max(tab.ackedSeq ?? 0, target);
+              else {
+                void durable.then(() => {
+                  if (target <= (tab.ackedSeq ?? 0)) return;
+                  tab.ackedSeq = target;
+                  tab.port.postMessage({ type: "liveAck", appliedLocalSeq: target });
+                });
+              }
             });
           }
           if (held) return;
