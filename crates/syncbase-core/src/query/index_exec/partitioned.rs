@@ -43,6 +43,7 @@ use super::{
     BlockRequest, FooterCache, IndexExecution, IndexExplain, IndexOutput, IoStats, RawPage,
     ScoreStats, Step, Tail, TailRow,
 };
+use crate::block_transform::BlockTransformerRef;
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 use crate::protocol::SyncFilter;
@@ -114,6 +115,8 @@ pub struct PartitionedExecution<'t> {
     phase: Phase,
     /// I/O of executions replaced by a continuation (see `merge_pages`).
     io_before: IoStats,
+    /// What every partition's segments and index files were written with.
+    transformer: BlockTransformerRef,
     finished: bool,
     failed: bool,
 }
@@ -168,9 +171,19 @@ impl<'t> PartitionedExecution<'t> {
             matched_total: None,
             phase: Phase::Start,
             io_before: IoStats::default(),
+            transformer: BlockTransformerRef::default(),
             finished: false,
             failed: false,
         })
+    }
+
+    /// Read every partition through `transformer`
+    /// ([`IndexExecution::with_block_transformer`]). Set before the first
+    /// [`Self::add_partition`].
+    pub fn with_block_transformer(mut self, transformer: BlockTransformerRef) -> Self {
+        debug_assert!(self.parts.is_empty(), "set before adding partitions");
+        self.transformer = transformer;
+        self
     }
 
     /// Add partition `id` (unique) with its engine manifest and tail rows.
@@ -226,7 +239,8 @@ impl<'t> PartitionedExecution<'t> {
                 cache,
             )?,
         }
-        .raw();
+        .raw()
+        .with_block_transformer(self.transformer.clone());
         self.parts.push(Part {
             id: id.to_string(),
             exec,
@@ -352,7 +366,8 @@ impl<'t> PartitionedExecution<'t> {
                 tail,
                 &self.limits,
                 &cache,
-            )?;
+            )?
+            .with_block_transformer(self.transformer.clone());
             if self.kind == PartitionedKind::Count {
                 // The matched rows are the count.
                 p.exec = exec;
@@ -588,7 +603,8 @@ impl<'t> PartitionedExecution<'t> {
                 &self.limits,
                 &cache,
             )?
-            .raw();
+            .raw()
+            .with_block_transformer(self.transformer.clone());
             let p = &mut self.parts[i];
             p.exec = exec;
             p.out = None;

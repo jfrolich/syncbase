@@ -37,6 +37,7 @@ use super::file::{index_object_key, IndexBytes, IndexFileMeta};
 use super::runs::IndexRun;
 use super::frame::{Payload, Posting, DELETE_INDEX, DOC_INDEX, SYNC_GROUP_INDEX};
 use super::server::SYSTEM_MODEL_PREFIX;
+use crate::block_transform::BlockTransformerRef;
 use crate::manifest::{FieldStats, Manifest};
 use crate::schema::{SchemaDescriptor, FULL_TEXT_INDEX_PREFIX};
 use crate::segment::{PostingKey, SegmentReader};
@@ -156,6 +157,17 @@ pub fn check_index<O: ObjectStore + ?Sized>(
     schema: &SchemaDescriptor,
     exact: bool,
 ) -> Result<CheckReport, String> {
+    check_index_with(objects, manifest, schema, exact, &BlockTransformerRef::default())
+}
+
+/// [`check_index`] of a store written with `transformer`.
+pub fn check_index_with<O: ObjectStore + ?Sized>(
+    objects: &O,
+    manifest: &Manifest,
+    schema: &SchemaDescriptor,
+    exact: bool,
+    transformer: &BlockTransformerRef,
+) -> Result<CheckReport, String> {
     let mut report = CheckReport {
         segments: manifest.segments.len() as u64,
         index_runs: manifest.index.runs.len() as u64,
@@ -176,7 +188,7 @@ pub fn check_index<O: ObjectStore + ?Sized>(
                 seg.id, seg.byte_size
             ));
         }
-        let footer = SegmentReader::read_footer(objects, &seg.id)
+        let footer = SegmentReader::read_footer_with(objects, &seg.id, transformer)
             .map_err(|e| format!("segment {} footer: {e}", seg.id))?;
         for res in SegmentReader::iter_rows_with_doc_ids(objects, seg.id.clone(), footer) {
             let (k, v, id) = res.map_err(|e| format!("segment {}: {e}", seg.id))?;
@@ -197,8 +209,9 @@ pub fn check_index<O: ObjectStore + ?Sized>(
     let mut files: Vec<DecodedFile> = Vec::new();
     for (run_pos, run) in manifest.index.runs.iter().enumerate() {
         for f in &run.files {
+            let object = index_object_key(&f.id);
             let bytes = objects
-                .get(&index_object_key(&f.id))
+                .get(&object)
                 .map_err(|e| format!("index file {} missing: {e}", f.id))?;
             if bytes.len() as u64 != f.byte_size {
                 return Err(format!(
@@ -208,7 +221,7 @@ pub fn check_index<O: ObjectStore + ?Sized>(
                     f.byte_size
                 ));
             }
-            let lists = IndexBytes::open(&bytes)
+            let lists = IndexBytes::open_with(&bytes, object, transformer)
                 .and_then(|b| b.read_all())
                 .map_err(|e| format!("index file {} corrupt: {e}", f.id))?;
             check_file_meta(f, &lists)?;

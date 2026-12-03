@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::Arc;
 
+use crate::block_cache::{BlockCache, BlockCacheRef};
+use crate::block_transform::BlockTransformerRef;
 use crate::error::Result;
 use crate::index::maintain::DocEntries;
 use crate::manifest::{FieldStats, Manifest, SegmentMeta};
@@ -719,7 +722,7 @@ pub struct ReadView<'a, O: ObjectStore> {
     pub(crate) schema: &'a SchemaDescriptor,
     pub(crate) objects: &'a O,
     pub(crate) manifest: &'a Manifest,
-    pub(crate) footer_cache: &'a BTreeMap<String, SegmentFooter>,
+    pub(crate) footer_cache: &'a SegmentFooters,
     pub(crate) memtable: MemStack<'a>,
     /// Stacked overlay layers ordered bottom-to-top (last layer has highest precedence).
     pub(crate) overlays: Vec<&'a MemLayer>,
@@ -736,7 +739,7 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
         schema: &'a SchemaDescriptor,
         objects: &'a O,
         manifest: &'a Manifest,
-        footer_cache: &'a BTreeMap<String, SegmentFooter>,
+        footer_cache: &'a SegmentFooters,
         memtable: MemStack<'a>,
         overlays: Vec<&'a MemLayer>,
         masked: [Option<&'a TailMasks>; 2],
@@ -1001,7 +1004,7 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
     }
 
     pub(crate) fn load_footer(&self, seg_id: &str) -> Result<Cow<'a, SegmentFooter>> {
-        load_footer(self.footer_cache, self.objects, seg_id)
+        self.footer_cache.load(self.objects, seg_id)
     }
 }
 
@@ -1021,15 +1024,62 @@ pub(crate) fn ordered_segments(manifest: &Manifest) -> Vec<&SegmentMeta> {
     segs
 }
 
-/// Borrow a cached footer, or read it from the object store.
-fn load_footer<'f, O: ObjectStore>(
-    footer_cache: &'f BTreeMap<String, SegmentFooter>,
-    objects: &O,
-    seg_id: &str,
-) -> Result<Cow<'f, SegmentFooter>> {
-    match footer_cache.get(seg_id) {
-        Some(f) => Ok(Cow::Borrowed(f)),
-        None => SegmentReader::read_footer(objects, seg_id).map(Cow::Owned),
+/// The footers an engine keeps of its segments, keyed by segment id, and
+/// the [`crate::BlockTransformer`] its store is written with. Every kept
+/// footer reads its blocks through that transformer, and a footer that is
+/// not kept is read through it.
+#[derive(Debug, Default)]
+pub struct SegmentFooters {
+    footers: BTreeMap<String, SegmentFooter>,
+    transformer: BlockTransformerRef,
+}
+
+impl SegmentFooters {
+    pub fn new(transformer: BlockTransformerRef) -> Self {
+        Self {
+            footers: BTreeMap::new(),
+            transformer,
+        }
+    }
+
+    pub fn transformer(&self) -> &BlockTransformerRef {
+        &self.transformer
+    }
+
+    pub fn get(&self, seg_id: &str) -> Option<&SegmentFooter> {
+        self.footers.get(seg_id)
+    }
+
+    /// Keep `footer`, linked to `cache` for its decoded blocks.
+    pub fn insert(&mut self, seg_id: String, mut footer: SegmentFooter, cache: &Arc<BlockCache>) {
+        footer.cache = BlockCacheRef::new(cache.clone(), &seg_id);
+        footer.transformer = self.transformer.clone();
+        self.footers.insert(seg_id, footer);
+    }
+
+    pub fn remove(&mut self, seg_id: &str) -> Option<SegmentFooter> {
+        self.footers.remove(seg_id)
+    }
+
+    pub fn clear(&mut self) {
+        self.footers.clear();
+    }
+
+    /// The footer of segment `seg_id`, read from the object store.
+    pub fn read<O: ObjectStore + ?Sized>(&self, objects: &O, seg_id: &str) -> Result<SegmentFooter> {
+        SegmentReader::read_footer_with(objects, seg_id, &self.transformer)
+    }
+
+    /// Borrow a kept footer, or read it from the object store.
+    pub(crate) fn load<'f, O: ObjectStore + ?Sized>(
+        &'f self,
+        objects: &O,
+        seg_id: &str,
+    ) -> Result<Cow<'f, SegmentFooter>> {
+        match self.footers.get(seg_id) {
+            Some(f) => Ok(Cow::Borrowed(f)),
+            None => self.read(objects, seg_id).map(Cow::Owned),
+        }
     }
 }
 
@@ -1039,7 +1089,7 @@ fn load_footer<'f, O: ObjectStore>(
 pub fn get_flushed_row_with_doc_id<O: ObjectStore>(
     objects: &O,
     manifest: &Manifest,
-    footer_cache: &BTreeMap<String, SegmentFooter>,
+    footer_cache: &SegmentFooters,
     key: &RowKey,
 ) -> Result<Option<(RowState, Option<u64>)>> {
     let mut acc: Option<(RowState, Option<u64>)> = None;
@@ -1049,7 +1099,7 @@ pub fn get_flushed_row_with_doc_id<O: ObjectStore>(
                 continue;
             }
         }
-        let footer = load_footer(footer_cache, objects, &seg.id)?;
+        let footer = footer_cache.load(objects, &seg.id)?;
         if let Some((row, id)) = SegmentReader::get_with_doc_id(objects, &seg.id, &footer, key)? {
             match &mut acc {
                 None => acc = Some((row, id)),
@@ -1069,7 +1119,7 @@ pub(crate) fn get_confirmed_row<O: ObjectStore>(
     memtable: MemStack<'_>,
     objects: &O,
     manifest: &Manifest,
-    footer_cache: &BTreeMap<String, SegmentFooter>,
+    footer_cache: &SegmentFooters,
     key: &RowKey,
 ) -> Result<Option<RowState>> {
     let mut acc: Option<RowState> = None;
@@ -1079,7 +1129,7 @@ pub(crate) fn get_confirmed_row<O: ObjectStore>(
                 continue;
             }
         }
-        let footer = load_footer(footer_cache, objects, &seg.id)?;
+        let footer = footer_cache.load(objects, &seg.id)?;
         if footer
             .key_bloom
             .as_ref()

@@ -60,6 +60,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::block_cache::{BlockCache, CacheRole};
+use crate::block_transform::BlockTransformerRef;
 use crate::error::{Error, Result};
 use crate::index::{
     index_object_key, DocSet64, IndexBlock, IndexFileMeta, IndexFooter, IndexReader, ListCursor,
@@ -1024,6 +1025,8 @@ pub struct IndexExecution<'t> {
     lowered: Lowered,
     cache: FooterCache,
     shared: Option<&'t ReadCaches>,
+    /// What the store's segments and index files were written with.
+    transformer: BlockTransformerRef,
 
     supplied: HashMap<BlockRequest, Vec<u8>>,
     outstanding: BTreeSet<BlockRequest>,
@@ -1241,6 +1244,17 @@ impl<'t> IndexExecution<'t> {
         self
     }
 
+    /// Read the supplied footers and blocks through `transformer`, the one
+    /// the store's segments and index files were written with (default:
+    /// [`crate::IdentityBlockTransformer`]). Set before the first
+    /// [`Self::step`]. Footers and decoded blocks in the caches are used as
+    /// they are, so caches must not be shared between stores written with
+    /// different transformers.
+    pub fn with_block_transformer(mut self, transformer: BlockTransformerRef) -> Self {
+        self.transformer = transformer;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         mode: Mode,
@@ -1347,6 +1361,7 @@ impl<'t> IndexExecution<'t> {
             lowered,
             cache: cache.clone(),
             shared: None,
+            transformer: BlockTransformerRef::default(),
             supplied: HashMap::new(),
             outstanding: BTreeSet::new(),
             missing: BTreeMap::new(),
@@ -1805,7 +1820,12 @@ impl<'t> IndexExecution<'t> {
             };
             match self.supplied.remove(&freq) {
                 Some(bytes) => {
-                    let footer = Arc::new(IndexReader::decode_footer_checked(&bytes, &trailer)?);
+                    let footer = Arc::new(IndexReader::decode_footer_with(
+                        &bytes,
+                        &trailer,
+                        &key,
+                        &self.transformer,
+                    )?);
                     self.cache.index.insert(key, footer.clone());
                     out.push(footer);
                 }
@@ -1844,7 +1864,12 @@ impl<'t> IndexExecution<'t> {
         };
         match self.supplied.remove(&freq) {
             Some(bytes) => {
-                let footer = Arc::new(SegmentReader::decode_footer_checked(&bytes, loc.crc32)?);
+                let footer = Arc::new(SegmentReader::decode_footer_with(
+                    &bytes,
+                    loc,
+                    &id,
+                    &self.transformer,
+                )?);
                 self.cache.segments.insert(id, footer.clone());
                 Ok(Some(footer))
             }
@@ -1925,9 +1950,9 @@ impl<'t> IndexExecution<'t> {
                                     let mut out = Vec::with_capacity(entry.row_count as usize);
                                     SegmentReader::decode_data_block_sized(
                                         &bytes,
-                                        entry.crc32,
-                                        entry.compressed,
-                                        footer.version,
+                                        &self.segments[i].id,
+                                        &footer,
+                                        entry,
                                         &mut raw_len,
                                         |k, v, id| out.push((k, v, id)),
                                     )?;
@@ -2056,7 +2081,12 @@ impl<'t> IndexExecution<'t> {
         };
         match self.supplied.remove(&req) {
             Some(bytes) => {
-                let blk = Arc::new(IndexReader::decode_block(&bytes, entry)?);
+                let blk = Arc::new(IndexReader::decode_block_with(
+                    &bytes,
+                    entry,
+                    &key,
+                    &self.transformer,
+                )?);
                 if let Some(c) = self.shared {
                     c.keep_index_block(&key, entry.offset, blk.clone(), bytes.len());
                 }

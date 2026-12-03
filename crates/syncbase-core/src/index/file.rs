@@ -9,6 +9,7 @@ use super::codec::corrupt;
 use super::frame::{
     decode_frame, encode_frame, ListKind, Posting, ScoreBound, DELETE_INDEX, FRAME_CAPACITY,
 };
+use crate::block_transform::{BlockContext, BlockKind, BlockTransformerRef};
 use crate::codec::{BinReader, BinWriter};
 use crate::error::{Error, Result};
 use crate::segment::{PostingKey, PostingRange};
@@ -272,19 +273,34 @@ fn compress_block(raw: Vec<u8>) -> (Vec<u8>, bool) {
     }
 }
 
-/// Verify the CRC32 of stored block bytes and undo LZ4 if needed (the
-/// `SBSEG001` block convention).
-fn unpack_block(bytes: &[u8], expected_crc32: u32, compressed: bool) -> Result<Vec<u8>> {
+fn check_crc32(bytes: &[u8], expected: u32) -> Result<()> {
     let actual = crc32fast::hash(bytes);
-    if actual != expected_crc32 {
-        return Err(Error::ChecksumMismatch {
-            expected: expected_crc32,
-            actual,
-        });
+    if actual != expected {
+        return Err(Error::ChecksumMismatch { expected, actual });
     }
-    if !compressed {
-        return Ok(bytes.to_vec());
+    Ok(())
+}
+
+/// Verify the CRC32 of the stored bytes of the block `entry` names in the
+/// object `object`, undo `transformer` and then LZ4 if needed (the
+/// `SBSEG001` block convention).
+fn unpack_block(
+    bytes: &[u8],
+    entry: &BlockEntry,
+    object: &str,
+    transformer: &BlockTransformerRef,
+) -> Result<Vec<u8>> {
+    check_crc32(bytes, entry.crc32)?;
+    let ctx = BlockContext {
+        kind: BlockKind::IndexData,
+        object,
+        offset: entry.offset,
+    };
+    let packed = transformer.read(&ctx, bytes)?;
+    if !entry.compressed {
+        return Ok(packed.into_owned());
     }
+    let bytes = &*packed;
     if bytes.len() < 4 {
         return Err(corrupt("truncated compressed block"));
     }
@@ -339,26 +355,50 @@ impl IndexReader {
         Ok((trailer.footer_offset, trailer.footer_len as usize))
     }
 
-    /// Verify the CRC32 of footer bytes and decode them.
+    /// Verify the CRC32 of footer bytes and decode them (of a file written
+    /// without a transformer; see [`Self::decode_footer_with`]).
     pub fn decode_footer_checked(bytes: &[u8], trailer: &IndexTrailer) -> Result<IndexFooter> {
-        let actual = crc32fast::hash(bytes);
-        if actual != trailer.footer_crc32 {
-            return Err(Error::ChecksumMismatch {
-                expected: trailer.footer_crc32,
-                actual,
-            });
-        }
-        IndexFooter::decode(bytes, trailer.footer_offset)
+        Self::decode_footer_with(bytes, trailer, "", &BlockTransformerRef::default())
+    }
+
+    /// [`Self::decode_footer_checked`] for the file stored under the object
+    /// key `object` ([`index_object_key`]) and written with `transformer`.
+    pub fn decode_footer_with(
+        bytes: &[u8],
+        trailer: &IndexTrailer,
+        object: &str,
+        transformer: &BlockTransformerRef,
+    ) -> Result<IndexFooter> {
+        check_crc32(bytes, trailer.footer_crc32)?;
+        let ctx = BlockContext {
+            kind: BlockKind::IndexFooter,
+            object,
+            offset: trailer.footer_offset,
+        };
+        IndexFooter::decode(&transformer.read(&ctx, bytes)?, trailer.footer_offset)
     }
 
     /// Verify, decompress and parse the stored bytes of one block, and check
     /// that they match the footer entry (first and last `(key, docId)`,
-    /// posting count, score bound).
+    /// posting count, score bound). For a file written without a
+    /// transformer; see [`Self::decode_block_with`].
     pub fn decode_block(bytes: &[u8], entry: &BlockEntry) -> Result<IndexBlock> {
+        Self::decode_block_with(bytes, entry, "", &BlockTransformerRef::default())
+    }
+
+    /// [`Self::decode_block`] for a block of the file stored under the
+    /// object key `object` ([`index_object_key`]) and written with
+    /// `transformer`.
+    pub fn decode_block_with(
+        bytes: &[u8],
+        entry: &BlockEntry,
+        object: &str,
+        transformer: &BlockTransformerRef,
+    ) -> Result<IndexBlock> {
         if bytes.len() != entry.len as usize {
             return Err(corrupt("block length differs from its footer entry"));
         }
-        let raw = unpack_block(bytes, entry.crc32, entry.compressed)?;
+        let raw = unpack_block(bytes, entry, object, transformer)?;
         let block = IndexBlock::parse(raw)?;
         if block.first() != entry.first()
             || block.last() != entry.last()
@@ -371,14 +411,24 @@ impl IndexReader {
     }
 
     /// Footer of a whole file held in memory. Checks the leading magic.
+    /// For a file written without a transformer; [`IndexBytes::open_with`]
+    /// reads any.
     pub fn decode_footer_from_file(bytes: &[u8]) -> Result<IndexFooter> {
+        Self::footer_from_file(bytes, "", &BlockTransformerRef::default())
+    }
+
+    fn footer_from_file(
+        bytes: &[u8],
+        object: &str,
+        transformer: &BlockTransformerRef,
+    ) -> Result<IndexFooter> {
         if bytes.len() < INDEX_MAGIC.len() + INDEX_TRAILER_LEN || &bytes[..8] != INDEX_MAGIC {
             return Err(corrupt("missing SBIDX001 header"));
         }
         let trailer = Self::decode_trailer(&bytes[bytes.len() - INDEX_TRAILER_LEN..])?;
         let (offset, len) = Self::footer_range(&trailer, bytes.len() as u64)?;
         let offset = offset as usize;
-        Self::decode_footer_checked(&bytes[offset..offset + len], &trailer)
+        Self::decode_footer_with(&bytes[offset..offset + len], &trailer, object, transformer)
     }
 }
 
@@ -388,9 +438,17 @@ pub trait IndexSource {
     /// Stored bytes of block `i` of the footer.
     fn block_bytes(&self, i: usize) -> Result<Vec<u8>>;
 
+    /// The object key the file is stored under and the transformer it was
+    /// written with. The default is a file written without one.
+    fn stored_as(&self) -> (&str, &BlockTransformerRef) {
+        const IDENTITY: &BlockTransformerRef = &BlockTransformerRef::identity();
+        ("", IDENTITY)
+    }
+
     fn read_block(&self, i: usize) -> Result<IndexBlock> {
         let bytes = self.block_bytes(i)?;
-        IndexReader::decode_block(&bytes, &self.footer().blocks[i])
+        let (object, transformer) = self.stored_as();
+        IndexReader::decode_block_with(&bytes, &self.footer().blocks[i], object, transformer)
     }
 
     /// Every posting of `key` in this file.
@@ -435,12 +493,31 @@ pub trait IndexSource {
 pub struct IndexBytes<'a> {
     bytes: &'a [u8],
     footer: IndexFooter,
+    object: String,
+    transformer: BlockTransformerRef,
 }
 
 impl<'a> IndexBytes<'a> {
+    /// A file written without a transformer.
     pub fn open(bytes: &'a [u8]) -> Result<Self> {
-        let footer = IndexReader::decode_footer_from_file(bytes)?;
-        Ok(Self { bytes, footer })
+        Self::open_with(bytes, "", &BlockTransformerRef::default())
+    }
+
+    /// The file stored under the object key `object`
+    /// ([`index_object_key`]) and written with `transformer`.
+    pub fn open_with(
+        bytes: &'a [u8],
+        object: impl Into<String>,
+        transformer: &BlockTransformerRef,
+    ) -> Result<Self> {
+        let object = object.into();
+        let footer = IndexReader::footer_from_file(bytes, &object, transformer)?;
+        Ok(Self {
+            bytes,
+            footer,
+            object,
+            transformer: transformer.clone(),
+        })
     }
 
     /// Decode every block and frame, so any corruption anywhere in the file
@@ -496,6 +573,10 @@ impl IndexSource for IndexBytes<'_> {
         let start = b.offset as usize;
         Ok(self.bytes[start..start + b.len as usize].to_vec())
     }
+
+    fn stored_as(&self) -> (&str, &BlockTransformerRef) {
+        (&self.object, &self.transformer)
+    }
 }
 
 /// An index file in an [`ObjectStore`], read by range.
@@ -503,11 +584,22 @@ pub struct StoreIndex<'a, O: ObjectStore + ?Sized> {
     store: &'a O,
     key: String,
     footer: IndexFooter,
+    transformer: BlockTransformerRef,
 }
 
 impl<'a, O: ObjectStore + ?Sized> StoreIndex<'a, O> {
-    /// Read the trailer and the footer (two range reads) of object `key`.
+    /// Read the trailer and the footer (two range reads) of object `key`,
+    /// a file written without a transformer.
     pub fn open(store: &'a O, key: impl Into<String>) -> Result<Self> {
+        Self::open_with(store, key, &BlockTransformerRef::default())
+    }
+
+    /// [`Self::open`] for a file written with `transformer`.
+    pub fn open_with(
+        store: &'a O,
+        key: impl Into<String>,
+        transformer: &BlockTransformerRef,
+    ) -> Result<Self> {
         let key = key.into();
         let len = store.len(&key)?;
         if len < (INDEX_MAGIC.len() + INDEX_TRAILER_LEN) as u64 {
@@ -521,11 +613,18 @@ impl<'a, O: ObjectStore + ?Sized> StoreIndex<'a, O> {
             INDEX_TRAILER_LEN,
         )?)?;
         let (offset, footer_len) = IndexReader::footer_range(&trailer, len)?;
-        let footer = IndexReader::decode_footer_checked(
+        let footer = IndexReader::decode_footer_with(
             &store.get_range(&key, offset, footer_len)?,
             &trailer,
+            &key,
+            transformer,
         )?;
-        Ok(Self { store, key, footer })
+        Ok(Self {
+            store,
+            key,
+            footer,
+            transformer: transformer.clone(),
+        })
     }
 }
 
@@ -538,6 +637,10 @@ impl<O: ObjectStore + ?Sized> IndexSource for StoreIndex<'_, O> {
         let b = &self.footer.blocks[i];
         self.store.get_range(&self.key, b.offset, b.len as usize)
     }
+
+    fn stored_as(&self) -> (&str, &BlockTransformerRef) {
+        (&self.key, &self.transformer)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +651,11 @@ impl<O: ObjectStore + ?Sized> IndexSource for StoreIndex<'_, O> {
 /// ends, because its first block records its posting count.
 pub(crate) struct IndexWriter {
     block_size: usize,
+    id: String,
+    /// Object key of the file ([`index_object_key`] of `id`): where the
+    /// transformer is told its blocks lie.
+    object: String,
+    transformer: BlockTransformerRef,
     out: Vec<u8>,
     blocks: Vec<BlockEntry>,
     chunks: Vec<ListChunk>,
@@ -590,9 +698,15 @@ impl OpenList {
 }
 
 impl IndexWriter {
-    pub(crate) fn new(block_size: usize) -> Self {
+    /// A writer of the file `id`, of blocks of about `block_size` bytes
+    /// stored through `transformer`. The id comes first because every block
+    /// is transformed as it is written, under the file's object key.
+    pub(crate) fn new(block_size: usize, id: String, transformer: BlockTransformerRef) -> Self {
         Self {
             block_size: block_size.max(1),
+            object: index_object_key(&id),
+            id,
+            transformer,
             out: INDEX_MAGIC.to_vec(),
             blocks: Vec::new(),
             chunks: Vec::new(),
@@ -624,7 +738,7 @@ impl IndexWriter {
 
     /// Start a list. Keys must be strictly ascending across lists.
     pub(crate) fn begin_list(&mut self, key: &PostingKey) -> Result<()> {
-        self.end_list();
+        self.end_list()?;
         if self.max_key.as_ref().is_some_and(|m| m >= key) {
             return Err(Error::Validation(format!(
                 "index keys not strictly ascending at {key:?}"
@@ -689,13 +803,13 @@ impl IndexWriter {
 
     /// Close the open list and lay its frames out into blocks. A list that
     /// received no postings writes nothing.
-    pub(crate) fn end_list(&mut self) {
+    pub(crate) fn end_list(&mut self) -> Result<()> {
         let Some(mut list) = self.list.take() else {
-            return;
+            return Ok(());
         };
         list.flush_pending();
         if list.frames.is_empty() {
-            return;
+            return Ok(());
         }
         if list.key.index_name == DELETE_INDEX {
             self.deletes += list.count;
@@ -722,7 +836,7 @@ impl IndexWriter {
         for frame in list.frames {
             let size = frame.size_estimate();
             if self.chunk_bytes > 0 && self.chunk_bytes + size > self.block_size {
-                self.flush_block();
+                self.flush_block()?;
             }
             let same_list = self.chunks.last().is_some_and(|c| c.key == list.key);
             if !same_list {
@@ -741,16 +855,23 @@ impl IndexWriter {
                 .frames
                 .push(frame);
         }
+        Ok(())
     }
 
-    fn flush_block(&mut self) {
+    fn flush_block(&mut self) -> Result<()> {
         if self.chunks.is_empty() {
-            return;
+            return Ok(());
         }
         let chunks = std::mem::take(&mut self.chunks);
         self.chunk_bytes = 0;
         let raw = encode_block(&chunks);
-        let (stored, compressed) = compress_block(raw);
+        let (packed, compressed) = compress_block(raw);
+        let ctx = BlockContext {
+            kind: BlockKind::IndexData,
+            object: &self.object,
+            offset: self.out.len() as u64,
+        };
+        let stored = self.transformer.write(&ctx, packed)?;
         let first = &chunks[0];
         let last = &chunks[chunks.len() - 1];
         let entry = BlockEntry {
@@ -776,24 +897,30 @@ impl IndexWriter {
         };
         self.out.extend_from_slice(&stored);
         self.blocks.push(entry);
+        Ok(())
     }
 
     /// Write the last block, the footer and the trailer.
     pub(crate) fn finish(
         mut self,
-        id: String,
         analyzers: BTreeMap<String, String>,
     ) -> Result<(Vec<u8>, IndexFileMeta)> {
-        self.end_list();
-        self.flush_block();
+        self.end_list()?;
+        self.flush_block()?;
         let (Some(min_key), Some(max_key)) = (self.min_key, self.max_key) else {
             return Err(Error::Validation("index file without postings".into()));
+        };
+        let footer_offset = self.out.len() as u64;
+        let ctx = BlockContext {
+            kind: BlockKind::IndexFooter,
+            object: &self.object,
+            offset: footer_offset,
         };
         let footer = IndexFooter {
             blocks: self.blocks,
         }
         .encode();
-        let footer_offset = self.out.len() as u64;
+        let footer = self.transformer.write(&ctx, footer)?;
         let mut out = self.out;
         out.extend_from_slice(&footer);
         // Trailer: footer offset u64, footer length u32, footer CRC32 u32,
@@ -812,7 +939,7 @@ impl IndexWriter {
         w.write_raw(INDEX_MAGIC);
         out.extend_from_slice(&w.into_bytes());
         let meta = IndexFileMeta {
-            id,
+            id: self.id,
             min_key,
             max_key,
             doc_ranges: self.doc_ranges,
@@ -835,22 +962,35 @@ impl IndexWriter {
 /// equality and compound indexes).
 pub struct IndexFileBuilder {
     writer: IndexWriter,
-    id: String,
     analyzers: BTreeMap<String, String>,
 }
 
 impl IndexFileBuilder {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
-            writer: IndexWriter::new(DEFAULT_INDEX_BLOCK_SIZE),
-            id: id.into(),
+            writer: IndexWriter::new(
+                DEFAULT_INDEX_BLOCK_SIZE,
+                id.into(),
+                BlockTransformerRef::default(),
+            ),
             analyzers: BTreeMap::new(),
         }
     }
 
-    /// Target size of an uncompressed block (default 32 KB).
+    /// Target size of an uncompressed block (default 32 KB). Set before
+    /// adding postings.
     pub fn with_block_size(mut self, block_size: usize) -> Self {
-        self.writer = IndexWriter::new(block_size);
+        self.writer.block_size = block_size.max(1);
+        self
+    }
+
+    /// Store every block and the footer through `transformer` (default:
+    /// [`crate::IdentityBlockTransformer`]), under the object key
+    /// [`index_object_key`] of the file's id. Set before adding postings.
+    /// Readers need the same transformer and that key
+    /// ([`IndexBytes::open_with`], [`StoreIndex::open_with`]).
+    pub fn with_block_transformer(mut self, transformer: BlockTransformerRef) -> Self {
+        self.writer.transformer = transformer;
         self
     }
 
@@ -885,6 +1025,6 @@ impl IndexFileBuilder {
     }
 
     pub fn finish(self) -> Result<(Vec<u8>, IndexFileMeta)> {
-        self.writer.finish(self.id, self.analyzers)
+        self.writer.finish(self.analyzers)
     }
 }

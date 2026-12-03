@@ -14,6 +14,12 @@ pub enum Error {
     #[error("invalid wire tag {tag} for {context}")]
     InvalidTag { context: &'static str, tag: u8 },
 
+    /// A [`crate::BlockTransformer`] could not undo a stored block: a
+    /// wrong key, or bytes that fail authentication (tampered, or moved
+    /// from another offset or object).
+    #[error("block transform failed: {0}")]
+    BlockTransform(String),
+
     #[error("object not found: {0}")]
     NotFound(String),
 

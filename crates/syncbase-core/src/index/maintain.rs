@@ -15,6 +15,7 @@ use super::file::{index_object_key, IndexFileBuilder, IndexFileMeta, IndexSource
 use super::frame::{Posting, DELETE_INDEX, DOC_INDEX, SYNC_GROUP_INDEX};
 use super::merge::DeleteSets;
 use super::runs::{add_dead, run_files, IndexRun};
+use crate::block_transform::BlockTransformerRef;
 use crate::error::Result;
 use crate::manifest::{FieldStats, IndexManifest};
 use crate::schema::{
@@ -169,6 +170,7 @@ pub fn schema_analyzers(schema: &SchemaDescriptor) -> BTreeMap<String, String> {
 /// each; ids are allocated in application order.
 pub struct DocChanges<'s> {
     schema: std::borrow::Cow<'s, SchemaDescriptor>,
+    transformer: BlockTransformerRef,
     postings: BTreeMap<PostingKey, Vec<Posting>>,
     deleted: BTreeMap<String, BTreeSet<u64>>,
     pub next_doc_id: BTreeMap<String, u64>,
@@ -181,6 +183,7 @@ impl DocChanges<'static> {
     pub fn owned(schema: &SchemaDescriptor, index: &IndexManifest) -> Self {
         Self {
             schema: std::borrow::Cow::Owned(schema.clone()),
+            transformer: BlockTransformerRef::default(),
             postings: BTreeMap::new(),
             deleted: BTreeMap::new(),
             next_doc_id: index.next_doc_id.clone(),
@@ -193,11 +196,19 @@ impl<'s> DocChanges<'s> {
     pub fn new(schema: &'s SchemaDescriptor, index: &IndexManifest) -> Self {
         Self {
             schema: std::borrow::Cow::Borrowed(schema),
+            transformer: BlockTransformerRef::default(),
             postings: BTreeMap::new(),
             deleted: BTreeMap::new(),
             next_doc_id: index.next_doc_id.clone(),
             stats: index.stats.clone(),
         }
+    }
+
+    /// Store this write's file ([`Self::build_file`], [`Self::file_writer`])
+    /// through `transformer` (default: [`crate::IdentityBlockTransformer`]).
+    pub fn with_block_transformer(mut self, transformer: BlockTransformerRef) -> Self {
+        self.transformer = transformer;
+        self
     }
 
     /// The document id rule (RFC 0003 section 8.1) for one row: `old` is the
@@ -282,7 +293,9 @@ impl<'s> DocChanges<'s> {
             );
         }
         Some(DocFileWriter {
-            builder: IndexFileBuilder::new(id).with_analyzers(schema_analyzers(&self.schema)),
+            builder: IndexFileBuilder::new(id)
+                .with_analyzers(schema_analyzers(&self.schema))
+                .with_block_transformer(self.transformer.clone()),
             postings: std::mem::take(&mut self.postings).into_iter().peekable(),
             deletes: deletes.into_iter().peekable(),
         })
@@ -337,15 +350,17 @@ impl DocFileWriter {
     }
 }
 
-/// Union of the `__del` lists of every file in `runs`.
+/// Union of the `__del` lists of every file in `runs`, files written with
+/// `transformer`.
 pub fn load_delete_sets<O: ObjectStore + ?Sized>(
     objects: &O,
     runs: &[IndexRun],
     models: impl IntoIterator<Item = String> + Clone,
+    transformer: &BlockTransformerRef,
 ) -> Result<DeleteSets> {
     let mut out = DeleteSets::new();
     for f in run_files(runs).filter(|f| f.deletes > 0) {
-        let src = StoreIndex::open(objects, index_object_key(&f.id))?;
+        let src = StoreIndex::open_with(objects, index_object_key(&f.id), transformer)?;
         for model in models.clone() {
             let key = PostingKey::index(model.as_str(), DELETE_INDEX, "");
             if key < f.min_key || key > f.max_key {
@@ -411,11 +426,13 @@ pub fn publish_index_file<O: ObjectStore + ?Sized>(
 }
 
 /// Build one index file over `docs` (rows with their document ids, any
-/// order), for a reindex. Returns `None` when there is no live document.
+/// order), for a reindex, stored through `transformer`. Returns `None` when
+/// there is no live document.
 pub fn build_full_index(
     schema: &SchemaDescriptor,
     docs: impl IntoIterator<Item = (RowKey, u64, DocEntries)>,
     id: &str,
+    transformer: &BlockTransformerRef,
 ) -> Result<Option<(Vec<u8>, IndexFileMeta)>> {
     let mut lists: BTreeMap<PostingKey, Vec<Posting>> = BTreeMap::new();
     for (key, doc, e) in docs {
@@ -426,7 +443,9 @@ pub fn build_full_index(
     if lists.is_empty() {
         return Ok(None);
     }
-    let mut b = IndexFileBuilder::new(id).with_analyzers(schema_analyzers(schema));
+    let mut b = IndexFileBuilder::new(id)
+        .with_analyzers(schema_analyzers(schema))
+        .with_block_transformer(transformer.clone());
     for (k, mut ps) in lists {
         ps.sort_by_key(|p| p.doc_id);
         b.add_list(&k, ps)?;

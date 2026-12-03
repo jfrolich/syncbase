@@ -1,4 +1,5 @@
 pub mod block_cache;
+pub mod block_transform;
 pub mod codec;
 pub mod compaction;
 pub mod crdt;
@@ -22,6 +23,9 @@ pub mod wire;
 
 pub use block_cache::{
     BlockCache, BlockCacheStats, CachePolicy, CacheRole, CacheRoleStats, DEFAULT_BLOCK_CACHE_BYTES,
+};
+pub use block_transform::{
+    BlockContext, BlockKind, BlockTransformer, BlockTransformerRef, IdentityBlockTransformer,
 };
 pub use compaction::{
     compact_segment_rows, compact_segments, compact_segments_with_migrations, CompactedRows,

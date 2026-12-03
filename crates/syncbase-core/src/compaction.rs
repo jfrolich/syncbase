@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
+use crate::block_transform::BlockTransformerRef;
 use crate::error::Result;
 use crate::manifest::SegmentMeta;
 use crate::mutation::CrdtMerger;
@@ -121,15 +122,16 @@ pub fn compact_segments_with_migrations<O: ObjectStore + ?Sized, M: CrdtMerger +
         crdt_merger,
         target_schema_version,
         migrations,
+        &BlockTransformerRef::default(),
     )?;
     let builder = SegmentBuilder::new(DEFAULT_BLOCK_SIZE).with_schema_version(merged.schema_version);
-    Ok(builder.build_with_doc_ids(
+    builder.try_build_with_doc_ids(
         output_segment_id,
         target_level,
         &merged.rows,
         &merged.doc_ids,
         schema,
-    ))
+    )
 }
 
 /// Rows of a compaction, before they are encoded into a segment.
@@ -145,7 +147,8 @@ pub struct CompactedRows {
 }
 
 /// The merge step of [`compact_segments_with_migrations`]: every input row
-/// migrated, merged, CRDT-compacted and tombstone-pruned, with its document id.
+/// migrated, merged, CRDT-compacted and tombstone-pruned, with its document
+/// id. The inputs are read through `transformer`.
 ///
 /// The inputs are read outside any block cache: their footers come from
 /// `store`, so they carry no [`crate::block_cache::BlockCacheRef`] link.
@@ -156,11 +159,12 @@ pub fn compact_segment_rows<O: ObjectStore + ?Sized, M: CrdtMerger + ?Sized>(
     crdt_merger: &M,
     target_schema_version: Option<u32>,
     migrations: &[MigrationIR],
+    transformer: &BlockTransformerRef,
 ) -> Result<CompactedRows> {
     let mut iters: Vec<(u32, SegmentDocRowIter<'_, O>)> = Vec::with_capacity(segment_ids.len());
     let mut max_input_schema_ver = 1u32;
     for seg_id in segment_ids {
-        let footer = SegmentReader::read_footer(store, seg_id)?;
+        let footer = SegmentReader::read_footer_with(store, seg_id, transformer)?;
         let seg_ver = footer.schema_version.max(1);
         max_input_schema_ver = max_input_schema_ver.max(seg_ver);
         iters.push((seg_ver, SegmentReader::iter_rows_with_doc_ids(store, seg_id.clone(), footer)));

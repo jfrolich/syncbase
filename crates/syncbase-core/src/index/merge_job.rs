@@ -35,6 +35,7 @@ use super::file::{
 use super::frame::DELETE_INDEX;
 use super::runs::DeleteKeep;
 use super::merge::{merge_list, DeleteSets, ListFrames, MergeOptions, MergeStats, MergedFiles};
+use crate::block_transform::BlockTransformerRef;
 use crate::error::{Error, Result};
 use crate::query::index_exec::{BlockRequest, FooterCache};
 use crate::segment::PostingKey;
@@ -248,7 +249,31 @@ pub struct IndexMergeJob {
     step_limit: Option<usize>,
 }
 
+/// Id of the `n`th output file (from 1) of a job.
+fn output_id(spec: &IndexMergeSpec, n: usize) -> String {
+    format!("{}-{n}", spec.id_prefix)
+}
+
 impl IndexMergeJob {
+    /// Read the inputs and store the outputs through `transformer`
+    /// (default: [`crate::IdentityBlockTransformer`]). Set before the first
+    /// [`Self::step`].
+    pub fn with_block_transformer(mut self, transformer: BlockTransformerRef) -> Self {
+        debug_assert!(self.writer.is_empty() && self.out_n == 0, "set before the first step");
+        self.writer = self.next_writer(&transformer);
+        self.opts.block_transformer = transformer;
+        self
+    }
+
+    /// The writer of the output file after the `out_n` cut so far.
+    fn next_writer(&self, transformer: &BlockTransformerRef) -> IndexWriter {
+        IndexWriter::new(
+            DEFAULT_INDEX_BLOCK_SIZE,
+            output_id(&self.spec, self.out_n + 1),
+            transformer.clone(),
+        )
+    }
+
     /// Pause a step (an empty [`MergeStep::Need`]) once it wrote about
     /// `bytes` of output, so a host stepping the job between other work
     /// bounds each step even when every block it needs is loaded.
@@ -282,6 +307,7 @@ impl IndexMergeJob {
             analyzers: spec.analyzers.clone(),
             keep_deletes: spec.keep_deletes.clone(),
             interleave: spec.interleave,
+            block_transformer: BlockTransformerRef::default(),
         };
         let mut keep = FooterCache::default();
         for f in spec.inputs.iter().flatten().chain(&spec.delete_sources) {
@@ -290,7 +316,6 @@ impl IndexMergeJob {
             }
         }
         Ok(Self {
-            spec,
             opts,
             cache: keep,
             outstanding: BTreeMap::new(),
@@ -298,7 +323,11 @@ impl IndexMergeJob {
             del_blocks: BTreeMap::new(),
             deleted: DeleteSets::new(),
             chains: Vec::new(),
-            writer: IndexWriter::new(DEFAULT_INDEX_BLOCK_SIZE),
+            writer: IndexWriter::new(
+                DEFAULT_INDEX_BLOCK_SIZE,
+                output_id(&spec, 1),
+                BlockTransformerRef::default(),
+            ),
             out_n: 0,
             stats: MergeStats::default(),
             ready: VecDeque::new(),
@@ -306,6 +335,7 @@ impl IndexMergeJob {
             finished: false,
             failed: false,
             step_limit: None,
+            spec,
         })
     }
 
@@ -464,10 +494,10 @@ impl IndexMergeJob {
     }
 
     fn cut(&mut self) -> Result<()> {
-        let done = std::mem::replace(&mut self.writer, IndexWriter::new(DEFAULT_INDEX_BLOCK_SIZE));
         self.out_n += 1;
-        let id = format!("{}-{}", self.spec.id_prefix, self.out_n);
-        let (bytes, meta) = done.finish(id, self.opts.analyzers.clone())?;
+        let next = self.next_writer(&self.opts.block_transformer);
+        let done = std::mem::replace(&mut self.writer, next);
+        let (bytes, meta) = done.finish(self.opts.analyzers.clone())?;
         self.stats.files_written += 1;
         self.ready.push_back((bytes, meta));
         Ok(())
@@ -527,12 +557,14 @@ impl IndexMergeJob {
                     .find(|f| f.key == key)
                     .map(|f| f.trailer())
                     .ok_or_else(|| Error::Validation(format!("index merge: no input '{key}'")))?;
-                let footer = IndexReader::decode_footer_checked(&bytes, &t)?;
+                let footer =
+                    IndexReader::decode_footer_with(&bytes, &t, &key, &self.opts.block_transformer)?;
                 self.cache.index.insert(key, Arc::new(footer));
             }
             Pending::Delete { file, block } => {
                 let entry = &self.cache.index[&file].blocks[block];
-                let decoded = IndexReader::decode_block(&bytes, entry)?;
+                let decoded =
+                    IndexReader::decode_block_with(&bytes, entry, &file, &self.opts.block_transformer)?;
                 self.del_blocks.insert((file, block), decoded);
             }
             Pending::Data {
@@ -542,13 +574,18 @@ impl IndexMergeJob {
                 last,
             } => {
                 let c = &mut self.chains[chain];
-                let footer = c.files[file].1.clone();
+                let (key, footer) = c.files[file].clone();
                 for b in first..=last {
                     let e = &footer.blocks[b];
                     let start = (e.offset - req.offset) as usize;
                     let slice = &bytes[start..start + e.len as usize];
                     c.queue.push_back(Loaded {
-                        block: IndexReader::decode_block(slice, e)?,
+                        block: IndexReader::decode_block_with(
+                            slice,
+                            e,
+                            &key,
+                            &self.opts.block_transformer,
+                        )?,
                         bytes: u64::from(e.len),
                     });
                 }

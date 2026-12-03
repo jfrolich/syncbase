@@ -113,6 +113,12 @@ impl<'a> BinReader<'a> {
         Ok(slice)
     }
 
+    /// The next `n` bytes, borrowed (nothing is allocated, so `n` may come
+    /// from untrusted input).
+    pub fn read_raw(&mut self, n: usize, ctx: &'static str) -> Result<&'a [u8]> {
+        self.take(n, ctx)
+    }
+
     pub fn read_u8(&mut self) -> Result<u8> {
         Ok(self.take(1, "u8")?[0])
     }

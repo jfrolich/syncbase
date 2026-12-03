@@ -395,13 +395,13 @@ mod segment {
 
     #[test]
     fn trailer_schema_version_rules() {
-        let v7 = syncbase_core::SEGMENT_VERSION;
+        let current = syncbase_core::SEGMENT_VERSION;
         let sv = |v, s| SegmentReader::decode_trailer(&trailer(v, s)).unwrap().schema_version;
-        assert_eq!(sv(v7, 7), 7);
-        assert_eq!(sv(v7, 2), 2);
-        assert_eq!(sv(v7, 0), 1, "a zero schema version means 1");
-        // Trailers of segments older than v7 are rejected.
-        for old in 1..v7 {
+        assert_eq!(sv(current, 7), 7);
+        assert_eq!(sv(current, 2), 2);
+        assert_eq!(sv(current, 0), 1, "a zero schema version means 1");
+        // Trailers of older segment formats are rejected.
+        for old in 1..current {
             assert!(SegmentReader::decode_trailer(&trailer(old, 7)).is_err());
         }
         let (bytes, _) = SegmentBuilder::default()

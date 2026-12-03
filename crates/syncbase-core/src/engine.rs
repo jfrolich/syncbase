@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::block_cache::{BlockCache, BlockCacheRef};
+use crate::block_cache::BlockCache;
+use crate::block_transform::BlockTransformerRef;
 use crate::codec::{BinReader, BinWriter};
 use crate::compaction::compact_segment_rows;
 use crate::error::{Error, Result};
@@ -13,7 +14,9 @@ use crate::index::maintain::{
     DocChanges, DocEntries, IndexPublish,
 };
 use crate::index::{index_object_key, DeleteSets};
-use crate::layer::{get_confirmed_row, get_flushed_row_with_doc_id, MemLayer, MemStack, ReadView};
+use crate::layer::{
+    get_confirmed_row, get_flushed_row_with_doc_id, MemLayer, MemStack, ReadView, SegmentFooters,
+};
 use crate::manifest::{IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta};
 use crate::mutation::{
     apply_primitive_op, assign_sync_groups, BuiltInCrdtMerger, CommandHandler,
@@ -80,8 +83,9 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     /// Unflushed confirmed rows + live posting indexes since `manifest.flushed_seq`.
     memtable: MemLayer,
     /// Footer of every manifest segment keyed by segment id (each linked to
-    /// `block_cache`), so reads never re-read trailers.
-    footer_cache: BTreeMap<String, SegmentFooter>,
+    /// `block_cache`), so reads never re-read trailers, and the block
+    /// transformer of the store ([`Self::open_with_block_transformer`]).
+    footer_cache: SegmentFooters,
     /// Decoded data blocks of the segments in `footer_cache`.
     block_cache: Arc<BlockCache>,
     /// Default optimistic overlay sitting at the top of `self.view()`.
@@ -152,6 +156,25 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Open or initialize an engine, loading the manifest and replaying any
     /// unflushed hot WAL entries into the confirmed memtable.
     pub fn open(schema: SchemaDescriptor, objects: O, wal: W) -> Result<Self> {
+        Self::open_with_block_transformer(schema, objects, wal, BlockTransformerRef::default())
+    }
+
+    /// [`Self::open`] over a store whose segments and index files are
+    /// written and read through `transformer` (encryption at rest; see
+    /// [`crate::block_transform`]). A store must always be opened with the
+    /// transformer it was written with: nothing in it names one.
+    ///
+    /// The transformer covers the blocks and footers of segments and index
+    /// files. The manifest, the WAL and the row objects of replay records
+    /// (hydration, memtable checkpoints, evictions) are stored as they are,
+    /// and [`Self::import_segment`] takes a segment written without a
+    /// transformer.
+    pub fn open_with_block_transformer(
+        schema: SchemaDescriptor,
+        objects: O,
+        wal: W,
+        transformer: BlockTransformerRef,
+    ) -> Result<Self> {
         let manifest = wal.load_manifest()?;
         // Every object id the engine makes (`seg-l0`, `seg-hyd`, `seg-l1`,
         // `seg-ev`, `idx`) carries the generation of the manifest that first
@@ -165,6 +188,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &objects,
             &manifest.index.runs,
             manifest.index.next_doc_id.keys().cloned(),
+            &transformer,
         )?;
         let block_cache = Arc::new(BlockCache::default());
         let mut engine = Self {
@@ -173,7 +197,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             wal,
             manifest,
             memtable: MemLayer::new(),
-            footer_cache: BTreeMap::new(),
+            footer_cache: SegmentFooters::new(transformer),
             block_cache: block_cache.clone(),
             overlay: OptimisticOverlay::new(),
             named_overlays: BTreeMap::new(),
@@ -194,7 +218,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         // section 10.3): nothing names them.
         engine.sweep_orphans();
         for seg in engine.manifest.segments.clone() {
-            let footer = SegmentReader::read_footer(&engine.objects, &seg.id)?;
+            let footer = engine.footer_cache.read(&engine.objects, &seg.id)?;
             engine.cache_footer(seg.id, footer);
         }
         // Replay the WAL events newer than `flushed_seq` (or the
@@ -235,6 +259,19 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     pub fn schema(&self) -> &SchemaDescriptor {
         &self.schema
+    }
+
+    /// The transformer the store's segments and index files are written and
+    /// read through ([`Self::open_with_block_transformer`]).
+    pub fn block_transformer(&self) -> &BlockTransformerRef {
+        self.footer_cache.transformer()
+    }
+
+    /// A builder of this store's segments.
+    fn segment_builder(&self, schema_version: u32) -> SegmentBuilder {
+        SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
+            .with_schema_version(schema_version)
+            .with_block_transformer(self.block_transformer().clone())
     }
 
     /// Keep in-memory rows without postings (`true`), or with them again
@@ -832,6 +869,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// `segment_id` with local ids, applying the document id rule against the
     /// rows they merge into (a shadowed row's id goes to the delete set when
     /// its index entries change).
+    ///
+    /// `bytes` come from outside the store, so they are a segment written
+    /// without a block transformer whatever this engine's is (a transformed
+    /// segment is bound to its store's key and to its id there); the
+    /// segment the engine writes from them goes through its transformer.
     pub fn import_segment(
         &mut self,
         bytes: Vec<u8>,
@@ -890,7 +932,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         next_manifest: &mut Manifest,
         num: &mut u64,
     ) -> Result<StagedIncoming> {
-        let mut changes = DocChanges::new(&self.schema, &self.manifest.index);
+        let mut changes = DocChanges::new(&self.schema, &self.manifest.index)
+            .with_block_transformer(self.block_transformer().clone());
         let mut doc_ids = BTreeMap::new();
         let mut refresh = Vec::new();
         for (key, row) in rows {
@@ -914,11 +957,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 refresh.push((key.clone(), flushed, base));
             }
         }
-        let (bytes, meta) = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
-            .with_schema_version(schema_version)
-            .build_with_doc_ids(seg_id, level, rows, &doc_ids, &self.schema);
+        let (bytes, meta) = self
+            .segment_builder(schema_version)
+            .try_build_with_doc_ids(seg_id, level, rows, &doc_ids, &self.schema)?;
         self.objects.put(seg_id, bytes)?;
-        let footer = SegmentReader::read_footer(&self.objects, seg_id)?;
+        let footer = self.footer_cache.read(&self.objects, seg_id)?;
         let publish = publish_changes(&self.objects, &self.deleted, next_manifest, &mut changes, num)?;
         Ok(StagedIncoming {
             meta,
@@ -1053,6 +1096,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             merger,
             Some(target_ver),
             migrations,
+            self.block_transformer(),
         )?;
         // Renumber: live rows get ids 0.. per model in key order.
         let mut next_doc_id: BTreeMap<String, u64> = BTreeMap::new();
@@ -1066,11 +1110,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 *next += 1;
             }
         }
-        let (bytes, meta) = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
-            .with_schema_version(merged.schema_version)
-            .build_with_doc_ids(&out_id, 1, &merged.rows, &doc_ids, &self.schema);
+        let (bytes, meta) = self
+            .segment_builder(merged.schema_version)
+            .try_build_with_doc_ids(&out_id, 1, &merged.rows, &doc_ids, &self.schema)?;
         self.objects.put(&out_id, bytes)?;
-        let footer = SegmentReader::read_footer(&self.objects, &out_id)?;
+        let footer = self.footer_cache.read(&self.objects, &out_id)?;
 
         let mut next_manifest = self.manifest.clone();
         next_manifest.apply_compaction(
@@ -1082,7 +1126,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         next_manifest.schema_version = target_ver;
         let generation = next_manifest.generation;
         let file_id = index_file_ids(&mut num, generation)();
-        let file = build_full_index(&self.schema, docs, &file_id)?;
+        let file = build_full_index(&self.schema, docs, &file_id, self.block_transformer())?;
         let obsolete: Vec<String> =
             self.manifest.index.files().map(|f| index_object_key(&f.id)).collect();
         let tier = rebuild_tier(&self.manifest.index.runs);
@@ -1154,7 +1198,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         let generation = next_manifest.generation;
         let file_id = index_file_ids(num, generation)();
-        let file = build_full_index(&self.schema, docs, &file_id)?;
+        let file = build_full_index(&self.schema, docs, &file_id, self.block_transformer())?;
         let tier = rebuild_tier(&self.manifest.index.runs);
         next_manifest.index = IndexManifest {
             runs: Vec::new(),
@@ -1470,9 +1514,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     /// Keep `footer` for reads, linked to the engine's block cache.
-    fn cache_footer(&mut self, seg_id: String, mut footer: SegmentFooter) {
-        footer.cache = BlockCacheRef::new(self.block_cache.clone(), &seg_id);
-        self.footer_cache.insert(seg_id, footer);
+    fn cache_footer(&mut self, seg_id: String, footer: SegmentFooter) {
+        self.footer_cache.insert(seg_id, footer, &self.block_cache);
     }
 
     fn forget_footer(&mut self, seg_id: &str) {
@@ -1494,10 +1537,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     fn segment_footer(&self, seg_id: &str) -> Result<SegmentFooter> {
-        match self.footer_cache.get(seg_id) {
-            Some(f) => Ok(f.clone()),
-            None => SegmentReader::read_footer(&self.objects, seg_id),
-        }
+        self.footer_cache.load(&self.objects, seg_id).map(std::borrow::Cow::into_owned)
     }
 
     // -------------------------------------------------------------------------
@@ -1836,7 +1876,7 @@ fn stage_event<O: ObjectStore>(
     layer: MemStack<'_>,
     objects: &O,
     manifest: &Manifest,
-    footer_cache: &BTreeMap<String, SegmentFooter>,
+    footer_cache: &SegmentFooters,
     commands: &CommandRegistry,
     ev: &CommittedEvent,
 ) -> Result<()> {

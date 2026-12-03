@@ -37,6 +37,18 @@
 //!            u32 version (= 1), u32 reserved (= 0), "SBIDX001"        (32 bytes)
 //! ```
 //!
+//! Every block and the footer are stored through the store's
+//! [`crate::BlockTransformer`] (encryption at rest; by default they are
+//! stored as they are), after LZ4 for a block. Offsets, lengths and CRC32s
+//! in the footer and the trailer are those of the stored bytes, so a
+//! transformer may lengthen a block; the layouts below are what
+//! [`crate::BlockTransformer::transform_read`] returns. The magic and the
+//! trailer are never transformed. A block's [`crate::BlockContext`] names
+//! the file's object key ([`index_object_key`]) and the block's offset, so
+//! a writer knows the file's id before its first block
+//! ([`IndexFileBuilder::new`]) and a reader is told the key it read the bytes by
+//! ([`IndexSource::stored_as`]).
+//!
 //! **Footer** (`footer_crc32` is CRC32 of these bytes). Blocks tile
 //! `[8, footer_offset)` without gaps, in strictly ascending `(key, docId)`
 //! order:

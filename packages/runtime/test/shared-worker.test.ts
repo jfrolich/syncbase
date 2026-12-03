@@ -459,7 +459,7 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
     seeder.dispose();
   });
 
-  test("a replica holding pre-v7 segments is wiped and bootstrapped again, keeping unsent writes", async () => {
+  test("a replica holding pre-v8 segments is wiped and bootstrapped again, keeping unsent writes", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Card]);
     const hub = createTestHub();
@@ -476,11 +476,11 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
         opfsOptions: { getOpfsRoot: async () => opfs.root, idleFlushMs: 5 },
         transport: hub.createTransport(),
         schema,
-        dbName: "pre-v7",
+        dbName: "pre-v8",
       });
       const [port, hostPort] = createPortPair();
       host.attachPort(hostPort);
-      const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "pre-v7", upstream: true }, userId: "alice" });
+      const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "pre-v8", upstream: true }, userId: "alice" });
       const close = async () => {
         await Bun.sleep(40);
         store.dispose();
@@ -499,22 +499,22 @@ describe("SharedWorker leader + OpfsWorkerClient (1 Rust WASM + OPFS + 1 WS acro
       // Written by the host (its own queue, restored into its engine; section 6.5 of RFC 0004).
       { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: "offline-1", fields: { title: "Offline", boardId: "eng" }, syncGroups: [] }, host: true } as PendingMutation,
     ];
-    opfs.files.set("syncbase-pre-v7/pending.sbw1", encodeWire(unsent));
+    opfs.files.set("syncbase-pre-v8/pending.sbw1", encodeWire(unsent));
 
-    // An older build wrote the segments: the trailer names format v6.
+    // An older build wrote the segments: the trailer names format v7.
     for (const k of segs) {
       const bytes = opfs.files.get(k)!.slice();
-      new DataView(bytes.buffer).setUint32(bytes.byteLength - 32 + 16, 6, true);
+      new DataView(bytes.buffer).setUint32(bytes.byteLength - 32 + 16, 7, true);
       opfs.files.set(k, bytes);
     }
 
-    // Session 2 opens (no "segment format v6 is no longer read" failure), starts from an empty
+    // Session 2 opens (no "segment format v7 is no longer read" failure), starts from an empty
     // replica with the unsent write, bootstraps, and sends the write.
     const second = open();
     await second.store.restoreLocal();
     expect(second.store.headSeq).toBe(0);
     expect(Array.from(opfs.files.keys()).filter((k) => k.endsWith(".sbseg"))).toEqual([]);
-    expect(opfs.files.get("syncbase-pre-v7/pending.sbw1")).toEqual(encodeWire(unsent));
+    expect(opfs.files.get("syncbase-pre-v8/pending.sbw1")).toEqual(encodeWire(unsent));
     expect((await second.store.load(Card, "offline-1"))?.title).toBe("Offline");
     expect(second.store.pendingCount).toBe(1);
     await second.store.connect();

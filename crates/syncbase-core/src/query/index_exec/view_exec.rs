@@ -246,7 +246,9 @@ pub fn execution<'a, O: ObjectStore>(
             IndexExecution::scan(view.schema, view.manifest, s.clone(), count, sf, tail, &empty)?
         }
     };
-    Ok(exec.with_caches(view.caches))
+    Ok(exec
+        .with_caches(view.caches)
+        .with_block_transformer(view.footer_cache.transformer().clone()))
 }
 
 fn run<O: ObjectStore>(

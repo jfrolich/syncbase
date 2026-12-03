@@ -109,7 +109,7 @@ impl Value {
 
 /// Binary layout version of `RowState` / `CrdtFieldState` encodings, the
 /// only one read (with `recreated_seq`, `sync_groups_seq` and
-/// `checkpoint_covered_seq`; segment v7 rows).
+/// `checkpoint_covered_seq`; the rows of segments since v7).
 pub const ROW_ENCODING_VERSION: u32 = 4;
 
 /// Stored state of a CRDT field: an optional compacted checkpoint plus

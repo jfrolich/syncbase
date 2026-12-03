@@ -10,6 +10,7 @@ use super::file::{
 };
 use super::frame::{decode_frame, FrameHeader, ListKind, Posting, DELETE_INDEX};
 use super::runs::DeleteKeep;
+use crate::block_transform::BlockTransformerRef;
 use crate::error::{Error, Result};
 use crate::segment::PostingKey;
 
@@ -32,6 +33,9 @@ pub struct MergeOptions {
     /// inputs' lists. For inputs whose ids interleave, such as the sorted
     /// runs of a reindex that keeps document ids; frames are always decoded.
     pub interleave: bool,
+    /// The transformer the output files are stored through (the inputs
+    /// carry their own, [`IndexSource::stored_as`]).
+    pub block_transformer: BlockTransformerRef,
 }
 
 /// Delete set per model: document ids are allocated per model.
@@ -45,6 +49,7 @@ impl Default for MergeOptions {
             analyzers: BTreeMap::new(),
             keep_deletes: None,
             interleave: false,
+            block_transformer: BlockTransformerRef::default(),
         }
     }
 }
@@ -219,8 +224,7 @@ pub(crate) fn merge_list(
             }
         }
     }
-    writer.end_list();
-    Ok(())
+    writer.end_list()
 }
 
 /// One input of an interleaving merge: its remaining frames and the decoded
@@ -255,9 +259,11 @@ fn next_posting(
 /// unchanged.
 ///
 /// Each finished output file is passed to `sink` as soon as it is cut, with
-/// an id from `next_id`. Output files have disjoint key ranges. Memory is one
-/// block per input, the frames of the key being merged, and the output file
-/// being written.
+/// an id from `next_id`, which is asked when the file is started (its blocks
+/// are stored under that id): the id of a last file whose lists all turn
+/// out empty is skipped. Output files have disjoint key ranges. Memory is
+/// one block per input, the frames of the key being merged, and the output
+/// file being written.
 pub fn merge_index_files(
     inputs: &[&dyn IndexSource],
     deleted: &DeleteSets,
@@ -267,7 +273,7 @@ pub fn merge_index_files(
 ) -> Result<MergeStats> {
     let mut cursors: Vec<InputCursor<'_>> = inputs.iter().map(|s| InputCursor::new(*s)).collect();
     let mut stats = MergeStats::default();
-    let mut writer = IndexWriter::new(opts.block_size);
+    let mut open: Option<IndexWriter> = None;
     loop {
         let mut min: Option<PostingKey> = None;
         for c in &mut cursors {
@@ -286,17 +292,20 @@ pub fn merge_index_files(
             }
             frames.push(list);
         }
-        merge_list(&key, frames, deleted, opts, &mut writer, &mut stats)?;
+        let writer = open.get_or_insert_with(|| {
+            IndexWriter::new(opts.block_size, next_id(), opts.block_transformer.clone())
+        });
+        merge_list(&key, frames, deleted, opts, writer, &mut stats)?;
         // A list whose postings were all deleted writes nothing: never cut an empty file.
         if !writer.is_empty() && writer.size() >= opts.target_file_bytes {
-            let done = std::mem::replace(&mut writer, IndexWriter::new(opts.block_size));
-            let (bytes, meta) = done.finish(next_id(), opts.analyzers.clone())?;
+            let done = open.take().expect("set above");
+            let (bytes, meta) = done.finish(opts.analyzers.clone())?;
             stats.files_written += 1;
             sink(bytes, meta)?;
         }
     }
-    if !writer.is_empty() {
-        let (bytes, meta) = writer.finish(next_id(), opts.analyzers.clone())?;
+    if let Some(writer) = open.filter(|w| !w.is_empty()) {
+        let (bytes, meta) = writer.finish(opts.analyzers.clone())?;
         stats.files_written += 1;
         sink(bytes, meta)?;
     }

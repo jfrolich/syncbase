@@ -728,15 +728,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let gen = self.manifest.generation + 1;
         let num = self.reserve_numbers(2);
         let seg_id = format!("seg-l0-{num:06}-g{gen}-s{head}");
-        let writer = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
-            .with_schema_version(self.manifest.schema_version)
-            .writer(&seg_id, 0);
+        let writer = self.segment_builder(self.manifest.schema_version).writer(&seg_id, 0);
         Some(Job::Flush(FlushJob {
             seg_id,
             index_id: format!("idx-{:06}-g{gen}", num + 1),
             phase: FlushPhase::Rows,
             cursor: None,
-            changes: DocChanges::owned(&self.schema, &self.manifest.index),
+            changes: DocChanges::owned(&self.schema, &self.manifest.index)
+                .with_block_transformer(self.block_transformer().clone()),
             ids: HashMap::new(),
             writer: Some(writer),
             file: None,
@@ -778,7 +777,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     "memtable row {key:?} does not contain its flushed state"
                 );
                 let id = j.changes.apply(key, base.as_ref().map(|(r, id)| (r, *id)), row);
-                writer.push(key, row, id);
+                writer.push(key, row, id)?;
                 if let Some(id) = id {
                     j.ids.insert(key.clone(), id);
                 }
@@ -811,10 +810,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             }
         }
         if let FlushPhase::Seal = j.phase {
-            let (bytes, meta, footer) = j.writer.take().expect("segment writer").finish_with_footer();
+            let (bytes, meta, footer) = j.writer.take().expect("segment writer").finish_with_footer()?;
             debug_assert_eq!(
                 Ok(&footer),
-                SegmentReader::read_footer(&{
+                self.footer_cache.read(&{
                     let o = MemoryObjectStore::new();
                     o.put(&j.seg_id, bytes.clone())?;
                     o
@@ -1014,9 +1013,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let gen = self.manifest.generation + 1;
         let num = self.reserve_numbers(1);
         let out_id = format!("seg-l1-{num:06}-g{gen}");
-        let writer = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
-            .with_schema_version(newest)
-            .writer(&out_id, 1);
+        let writer = self.segment_builder(newest).writer(&out_id, 1);
         Ok(Some(Job::Compact(CompactJob {
             out_id,
             remove_ids,
@@ -1081,7 +1078,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 compact_crdt_fields(&key, &mut acc, merger)?;
                 let pruned = acc.is_deleted() && acc.deleted_at.is_some_and(|d| d <= j.watermark);
                 if !pruned {
-                    writer.push(&key, &acc, acc_id);
+                    writer.push(&key, &acc, acc_id)?;
                 }
                 if !budget.spend(1) {
                     return Ok(None);
@@ -1090,7 +1087,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             if !budget.check() {
                 return Ok(None);
             }
-            let (bytes, meta, footer) = j.writer.take().expect("writer").finish_with_footer();
+            let (bytes, meta, footer) = j.writer.take().expect("writer").finish_with_footer()?;
             j.written.push(j.out_id.clone());
             self.objects.put(&j.out_id, bytes)?;
             j.segment = Some((meta, footer));
@@ -1140,7 +1137,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             u64::MAX,
             Some(ENGINE_MERGE_READ_AHEAD),
         );
-        let merge = IndexMergeJob::new(spec, &FooterCache::default())?.with_step_limit(ENGINE_MERGE_STEP_BYTES);
+        let merge = IndexMergeJob::new(spec, &FooterCache::default())?
+            .with_step_limit(ENGINE_MERGE_STEP_BYTES)
+            .with_block_transformer(self.block_transformer().clone());
         Ok(Some(Job::IndexMerge(MergeJob {
             run_job,
             merge,
@@ -1190,6 +1189,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &self.objects,
                 &runs,
                 models.iter().cloned(),
+                self.block_transformer(),
             )?);
             if !budget.check() {
                 return Ok(None);
@@ -1250,7 +1250,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             rewritten: Vec::new(),
             evicted: BTreeMap::new(),
             removal_cursor: None,
-            changes: DocChanges::owned(&self.schema, &self.manifest.index),
+            changes: DocChanges::owned(&self.schema, &self.manifest.index)
+                .with_block_transformer(self.block_transformer().clone()),
             file: None,
             index_file: None,
             touched: BTreeMap::new(),
@@ -1275,9 +1276,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                         .map_or(0, |s| s.level);
                     let num = self.reserve_numbers(1);
                     let out_id = format!("seg-ev-{num:06}-g{}", j.gen);
-                    let writer = SegmentBuilder::new(DEFAULT_BLOCK_SIZE)
-                        .with_schema_version(footer.schema_version)
-                        .writer(&out_id, level);
+                    let writer = self.segment_builder(footer.schema_version).writer(&out_id, level);
                     j.cur = Some(EvictSeg {
                         id: id.clone(),
                         level,
@@ -1302,7 +1301,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                             }
                         }
                     } else {
-                        cur.writer.push(&k, &v, id);
+                        cur.writer.push(&k, &v, id)?;
                     }
                     if !budget.spend(1) {
                         stopped = true;
@@ -1320,7 +1319,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 let _ = cur.level;
                 if cur.hit {
                     if cur.writer.row_count() > 0 {
-                        let (bytes, meta, footer) = cur.writer.finish_with_footer();
+                        let (bytes, meta, footer) = cur.writer.finish_with_footer()?;
                         j.written.push(meta.id.clone());
                         self.objects.put(&meta.id, bytes)?;
                         j.rewritten.push((cur.id, Some((meta, footer))));
