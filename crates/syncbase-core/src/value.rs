@@ -107,9 +107,9 @@ impl Value {
     }
 }
 
-/// Latest binary layout version for `RowState` / `CrdtFieldState` encodings
-/// (matches `segment::SEGMENT_VERSION`). Version 4 adds `recreated_seq`,
-/// `sync_groups_seq`, and `checkpoint_covered_seq`.
+/// Binary layout version of `RowState` / `CrdtFieldState` encodings, the
+/// only one read (with `recreated_seq`, `sync_groups_seq` and
+/// `checkpoint_covered_seq`; segment v7 rows).
 pub const ROW_ENCODING_VERSION: u32 = 4;
 
 /// Stored state of a CRDT field: an optional compacted checkpoint plus
@@ -170,12 +170,7 @@ impl CrdtFieldState {
     }
 
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
-        Self::decode_versioned(r, ROW_ENCODING_VERSION)
-    }
-
-    /// Decode a CRDT field written by segment format `version` (1..=4).
-    pub fn decode_versioned(r: &mut BinReader<'_>, version: u32) -> Result<Self> {
-        let checkpoint_covered_seq = if version >= 4 { r.read_u64()? } else { 0 };
+        let checkpoint_covered_seq = r.read_u64()?;
         let checkpoint = r.read_bytes()?;
         // Each update is at least a u64 seq + u32 length prefix.
         let (count, cap) = r.read_count(12, "CrdtFieldState.updates")?;
@@ -222,13 +217,9 @@ impl FieldValue {
     }
 
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
-        Self::decode_versioned(r, ROW_ENCODING_VERSION)
-    }
-
-    pub fn decode_versioned(r: &mut BinReader<'_>, version: u32) -> Result<Self> {
         match r.read_u8()? {
             0 => Ok(FieldValue::Scalar(Value::decode(r)?)),
-            1 => Ok(FieldValue::Crdt(CrdtFieldState::decode_versioned(r, version)?)),
+            1 => Ok(FieldValue::Crdt(CrdtFieldState::decode(r)?)),
             tag => Err(Error::InvalidTag {
                 context: "FieldValue",
                 tag,
@@ -250,12 +241,8 @@ impl FieldEntry {
     }
 
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
-        Self::decode_versioned(r, ROW_ENCODING_VERSION)
-    }
-
-    pub fn decode_versioned(r: &mut BinReader<'_>, version: u32) -> Result<Self> {
         let seq = r.read_u64()?;
-        let value = FieldValue::decode_versioned(r, version)?;
+        let value = FieldValue::decode(r)?;
         Ok(Self { seq, value })
     }
 }
@@ -361,50 +348,7 @@ impl RowState {
         }
     }
 
-    /// Pre-v4 (segment v1..=v3) row layout, for legacy-compat tests.
-    #[cfg(test)]
-    pub(crate) fn encode_legacy_v3(&self, w: &mut BinWriter) {
-        w.write_u64(self.updated_seq);
-        match self.deleted_at {
-            None => w.write_bool(false),
-            Some(seq) => {
-                w.write_bool(true);
-                w.write_u64(seq);
-            }
-        }
-        w.write_u32(self.sync_groups.len() as u32);
-        for g in &self.sync_groups {
-            w.write_str(g);
-        }
-        w.write_u32(self.fields.len() as u32);
-        for (k, v) in &self.fields {
-            w.write_str(k);
-            w.write_u64(v.seq);
-            match &v.value {
-                FieldValue::Scalar(val) => {
-                    w.write_u8(0);
-                    val.encode(w);
-                }
-                FieldValue::Crdt(c) => {
-                    w.write_u8(1);
-                    w.write_bytes(&c.checkpoint);
-                    w.write_u32(c.updates.len() as u32);
-                    for (seq, bytes) in &c.updates {
-                        w.write_u64(*seq);
-                        w.write_bytes(bytes);
-                    }
-                }
-            }
-        }
-    }
-
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
-        Self::decode_versioned(r, ROW_ENCODING_VERSION)
-    }
-
-    /// Decode a row written by segment format `version` (1..=4). Pre-v4 rows
-    /// default `recreated_seq`/`sync_groups_seq`/`checkpoint_covered_seq` to 0.
-    pub fn decode_versioned(r: &mut BinReader<'_>, version: u32) -> Result<Self> {
         let updated_seq = r.read_u64()?;
         let has_deleted = r.read_bool()?;
         let deleted_at = if has_deleted {
@@ -412,11 +356,8 @@ impl RowState {
         } else {
             None
         };
-        let (recreated_seq, sync_groups_seq) = if version >= 4 {
-            (r.read_u64()?, r.read_u64()?)
-        } else {
-            (0, 0)
-        };
+        let recreated_seq = r.read_u64()?;
+        let sync_groups_seq = r.read_u64()?;
         // Each sync group is at least a u32 length prefix.
         let (sg_len, _) = r.read_count(4, "RowState.sync_groups")?;
         let mut sync_groups = BTreeSet::new();
@@ -428,7 +369,7 @@ impl RowState {
         let mut fields = BTreeMap::new();
         for _ in 0..f_len {
             let k = r.read_str()?;
-            let v = FieldEntry::decode_versioned(r, version)?;
+            let v = FieldEntry::decode(r)?;
             fields.insert(k, v);
         }
         Ok(Self {
@@ -646,14 +587,6 @@ mod tests {
         row.encode(&mut w);
         let bytes = w.into_bytes();
         assert_eq!(RowState::decode(&mut BinReader::new(&bytes)).unwrap(), row);
-
-        let mut legacy = BinWriter::new();
-        row.encode_legacy_v3(&mut legacy);
-        let legacy = legacy.into_bytes();
-        let decoded = RowState::decode_versioned(&mut BinReader::new(&legacy), 3).unwrap();
-        assert_eq!(decoded.recreated_seq, 0);
-        assert_eq!(decoded.sync_groups_seq, 0);
-        assert_eq!(decoded.fields.len(), row.fields.len());
 
         // Header claiming 4 billion sync groups must fail fast, not allocate.
         let mut w = BinWriter::new();

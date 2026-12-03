@@ -63,7 +63,8 @@ use crate::block_cache::BlockCache;
 use crate::error::{Error, Result};
 use crate::index::{
     index_object_key, DocSet64, IndexBlock, IndexFileMeta, IndexFooter, IndexReader, ListCursor,
-    Payload, DELETE_INDEX, DOC_INDEX, INDEX_TRAILER_LEN, SYNC_GROUP_INDEX,
+    IndexTrailer, Payload, DELETE_INDEX, DOC_INDEX, INDEX_TRAILER_LEN, INDEX_VERSION,
+    SYNC_GROUP_INDEX,
 };
 use crate::layer::MemLayer;
 use crate::manifest::{FieldStats, Manifest, SegmentMeta};
@@ -84,6 +85,31 @@ use crate::value::{RowKey, RowState, Value};
 use lower::{ordered_key_is_lossy, Leaf, Lowered, Node, OrdBound};
 pub use score::ScoreStats;
 use score::quantized_len;
+
+/// Hasher for document ids (internal integers, not attacker-chosen):
+/// one multiply, mixing high bits into low ones.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DocHasher(u64);
+
+impl std::hash::Hasher for DocHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b) ^ self.0.rotate_left(8));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        let h = (n ^ self.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 29);
+    }
+}
+
+/// A map keyed by document id.
+pub(crate) type DocMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<DocHasher>>;
 
 /// High 32 bits of tail document ids (`TAIL_HI | layer`).
 pub const TAIL_HI: u32 = 0x8000_0000;
@@ -176,8 +202,82 @@ impl FooterCache {
 pub struct ReadCaches {
     footers: Mutex<FooterCache>,
     index_blocks: Mutex<IndexBlockCache>,
+    doc_rows: Mutex<DocRowCache>,
+    flushed_versions: Mutex<FlushedVersions>,
+    lists: Mutex<ListCache>,
     data: Arc<BlockCache>,
 }
+
+/// Lists decoded from index files, per file and request, least recently
+/// used out first (immutable files, so never stale).
+#[derive(Debug, Default)]
+struct ListCache {
+    entries: HashMap<(String, ListReq), (Arc<FileList>, usize, u64)>,
+    order: BTreeMap<u64, (String, ListReq)>,
+    tick: u64,
+    weight: usize,
+}
+
+/// Budget of decoded lists per engine (approximate bytes).
+pub const LIST_CACHE_BYTES: usize = 8 << 20;
+
+/// The flushed document id and full-text lengths of rows an overlay holds
+/// over flushed rows the memtable does not hold (RFC 0003 section 9.4), so
+/// a query masks them without a point read per overlay row. Valid for one
+/// flushed state: the manifest's segments and index files (both immutable
+/// objects, so their ids name the state, the schema of the index included);
+/// any other state empties it.
+#[derive(Debug, Default)]
+pub(crate) struct FlushedVersions {
+    state: Vec<String>,
+    pub(crate) rows: FlushedVersionMap,
+    /// What a view's overlays add to its masks, per model and layer versions
+    /// (memtable first): the last few views queried.
+    pub(crate) views: Vec<(String, Vec<u64>, OverlayMasks)>,
+}
+
+/// Per row, its live flushed version: document id and full-text lengths
+/// (`None`: no live flushed version).
+pub(crate) type FlushedVersionMap = HashMap<RowKey, Option<(u64, BTreeMap<String, u32>)>>;
+
+/// A file's list: decoded (from the engine's cache) or its blocks.
+type ListSource = std::result::Result<Arc<FileList>, Vec<Arc<IndexBlock>>>;
+
+/// A page entry: row id, row (when fetched), score and sort values.
+type PageRow<'a> = (&'a str, Option<&'a RowState>, Option<f64>, Option<Vec<Value>>);
+
+/// Flushed documents (and their full-text statistics) a view's overlays
+/// supersede beyond the memtable's.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OverlayMasks {
+    pub(crate) ids: DocSet64,
+    pub(crate) stats: BTreeMap<String, FieldStats>,
+}
+
+/// Views whose [`OverlayMasks`] an engine keeps.
+pub(crate) const OVERLAY_MASK_VIEWS: usize = 8;
+
+/// Most overlay rows whose flushed versions an engine keeps.
+const FLUSHED_VERSIONS_ENTRIES: usize = 1 << 16;
+
+/// Row ids resolved through `__doc`, per index file (immutable, so never
+/// stale). Bounded by [`DOC_ROW_CACHE_ENTRIES`]: past it the files not
+/// touched most recently are dropped whole.
+#[derive(Debug, Default)]
+struct DocRowCache {
+    files: HashMap<String, (DocMap<Arc<str>>, u64)>,
+    entries: usize,
+    tick: u64,
+}
+
+/// Key of the resolved row ids of `model` in index file `id`: document ids
+/// are allocated per model, so one file maps each id once per model.
+fn doc_rows_key(id: &str, model: &str) -> String {
+    format!("{}\x1f{model}", index_object_key(id))
+}
+
+/// Most resolved row ids an engine keeps (about 5 MB of 16-byte ids).
+pub const DOC_ROW_CACHE_ENTRIES: usize = 1 << 17;
 
 /// Decoded index blocks, least recently used out first.
 #[derive(Debug, Default)]
@@ -196,6 +296,9 @@ impl ReadCaches {
         Self {
             footers: Mutex::new(FooterCache::default()),
             index_blocks: Mutex::new(IndexBlockCache::default()),
+            doc_rows: Mutex::new(DocRowCache::default()),
+            flushed_versions: Mutex::new(FlushedVersions::default()),
+            lists: Mutex::new(ListCache::default()),
             data,
         }
     }
@@ -220,6 +323,125 @@ impl ReadCaches {
                 .chain(manifest.index.files().map(|m| index_object_key(&m.id)))
                 .collect();
             f.retain(&names);
+        }
+    }
+
+    /// The flushed versions of overlay rows for the flushed state of
+    /// `manifest` (emptied when it changed or grew past its bound).
+    pub(crate) fn flushed_versions(&self, manifest: &Manifest) -> std::sync::MutexGuard<'_, FlushedVersions> {
+        let mut c = self.flushed_versions.lock().unwrap_or_else(|e| e.into_inner());
+        let state = || {
+            manifest
+                .segments
+                .iter()
+                .map(|s| s.id.as_str())
+                .chain(manifest.index.files().map(|f| f.id.as_str()))
+        };
+        if !state().eq(c.state.iter().map(String::as_str))
+            || c.rows.len() > FLUSHED_VERSIONS_ENTRIES
+        {
+            c.state = state().map(str::to_string).collect();
+            c.rows.clear();
+            c.views.clear();
+        }
+        c
+    }
+
+    /// Cached row ids of the documents of `docs`, looked up in the files
+    /// (object key and document range) that can hold them.
+    fn cached_doc_rows(&self, files: &[(String, [u64; 2])], docs: &DocSet64) -> Vec<(u64, Arc<str>)> {
+        let mut c = self.doc_rows.lock().unwrap_or_else(|e| e.into_inner());
+        c.tick += 1;
+        let tick = c.tick;
+        let mut out = Vec::new();
+        for (name, [lo, hi]) in files {
+            let Some((ids, used)) = c.files.get_mut(name) else {
+                continue;
+            };
+            *used = tick;
+            for d in docs.iter() {
+                if d < *lo || d > *hi {
+                    continue;
+                }
+                if let Some(id) = ids.get(&d) {
+                    out.push((d, id.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn keep_doc_rows(&self, file: &str, rows: &[(u64, Arc<str>)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut c = self.doc_rows.lock().unwrap_or_else(|e| e.into_inner());
+        c.tick += 1;
+        let tick = c.tick;
+        let entry = c.files.entry(file.to_string()).or_default();
+        entry.1 = tick;
+        let before = entry.0.len();
+        entry.0.extend(rows.iter().cloned());
+        let added = entry.0.len() - before;
+        c.entries += added;
+        while c.entries > DOC_ROW_CACHE_ENTRIES && c.files.len() > 1 {
+            let Some(oldest) = c
+                .files
+                .iter()
+                .filter(|(k, _)| k.as_str() != file)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((ids, _)) = c.files.remove(&oldest) {
+                c.entries -= ids.len();
+            }
+        }
+        if c.entries > DOC_ROW_CACHE_ENTRIES {
+            c.files.clear();
+            c.entries = 0;
+        }
+    }
+
+    fn list(&self, file: &str, req: &ListReq) -> Option<Arc<FileList>> {
+        let mut c = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        c.tick += 1;
+        let tick = c.tick;
+        let k = (file.to_string(), req.clone());
+        let (l, old) = {
+            let e = c.entries.get_mut(&k)?;
+            let old = e.2;
+            e.2 = tick;
+            (e.0.clone(), old)
+        };
+        c.order.remove(&old);
+        c.order.insert(tick, k);
+        Some(l)
+    }
+
+    fn keep_list(&self, file: &str, req: &ListReq, list: Arc<FileList>) {
+        let w = list.weight();
+        if w > LIST_CACHE_BYTES / 4 {
+            return;
+        }
+        let mut c = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        c.tick += 1;
+        let tick = c.tick;
+        let k = (file.to_string(), req.clone());
+        if let Some((_, old_w, t)) = c.entries.insert(k.clone(), (list, w, tick)) {
+            c.weight -= old_w;
+            c.order.remove(&t);
+        }
+        c.order.insert(tick, k);
+        c.weight += w;
+        while c.weight > LIST_CACHE_BYTES {
+            let Some((_, old)) = c.order.pop_first() else {
+                break;
+            };
+            if let Some((_, w, _)) = c.entries.remove(&old) {
+                c.weight -= w;
+            }
         }
     }
 
@@ -452,7 +674,7 @@ enum ReqKind {
 }
 
 /// A list the executor reads from every index file that can hold it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ListReq {
     Key(PostingKey),
     /// Every key of `(model, index)` with `lo <= key <= hi` (bounds inclusive;
@@ -486,6 +708,27 @@ impl ListReq {
             index: index.to_string(),
             lo: None,
             hi: None,
+        }
+    }
+}
+
+/// One list request decoded from one index file (cached per file).
+#[derive(Debug)]
+enum FileList {
+    Key(KeyPostings),
+    /// `(key, ids)` in key order.
+    Range(Vec<(String, DocSet64)>),
+}
+
+impl FileList {
+    /// Approximate decoded size, for the cache budget.
+    fn weight(&self) -> usize {
+        match self {
+            FileList::Key(k) => 64 + 2 * k.ids.len() as usize + 16 * k.full_text.len(),
+            FileList::Range(v) => v
+                .iter()
+                .map(|(k, s)| 64 + k.len() + 2 * s.len() as usize)
+                .sum(),
         }
     }
 }
@@ -526,7 +769,7 @@ struct Evaluated {
     /// Flushed documents that need a row check.
     maybe: DocSet64,
     /// Score per candidate (when the filter has text).
-    scores: HashMap<u64, f64>,
+    scores: DocMap<f64>,
     stats: ScoreStats,
 }
 
@@ -550,6 +793,29 @@ struct Selection {
     ids: DocSet64,
     /// A scan's window per key, in walk order.
     order: Vec<DocSet64>,
+    /// An ordered walk whose page needs no row values to be ordered: the
+    /// rank of each window document's group in walk order, and the rank of
+    /// the cursor's group if the window holds it (see `select_ordered`).
+    ranks: Option<(DocMap<u32>, Option<u32>)>,
+}
+
+/// A document ordered by what is known without its row.
+struct Known<'s> {
+    doc: u64,
+    id: &'s str,
+    /// Group rank of a ranked ordered walk, else 0.
+    rank: u32,
+    score: Option<f64>,
+}
+
+/// Rows to fetch, and the documents that can reach a hit query's page.
+struct RowPlan {
+    /// Flushed documents whose rows are fetched.
+    rows: Vec<u64>,
+    /// Surely matching window documents ranked within the first
+    /// `offset + limit + 1` (by values known without rows); `None` when every
+    /// window document is ranked with its row.
+    candidates: Option<DocSet64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,7 +827,44 @@ enum Mode {
     ScanCount(ScanSpec),
 }
 
-type FetchedRow = Option<(RowState, Option<u64>)>;
+/// The flushed state of a row: nothing stored, one version borrowed from
+/// its decoded data block (the common case: no copy), or several versions
+/// merged (the largest document id wins).
+#[derive(Debug, Clone, Default)]
+enum Fetched {
+    #[default]
+    Missing,
+    Block(Arc<Vec<DocRow>>, usize),
+    Merged(Box<RowState>, Option<u64>),
+}
+
+impl Fetched {
+    fn get(&self) -> Option<(&RowState, Option<u64>)> {
+        match self {
+            Fetched::Missing => None,
+            Fetched::Block(rows, i) => rows.get(*i).map(|(_, r, d)| (r, *d)),
+            Fetched::Merged(r, d) => Some((r, *d)),
+        }
+    }
+
+    /// Add version `i` of `rows`.
+    fn add(&mut self, rows: &Arc<Vec<DocRow>>, i: usize) {
+        let (_, row, id) = &rows[i];
+        match self {
+            Fetched::Missing => *self = Fetched::Block(rows.clone(), i),
+            Fetched::Block(prev, j) => {
+                let (_, first, first_id) = &prev[*j];
+                let mut merged = first.clone();
+                merged.merge_from(row);
+                *self = Fetched::Merged(Box::new(merged), (*first_id).max(*id));
+            }
+            Fetched::Merged(existing, eid) => {
+                existing.merge_from(row);
+                *eid = (*eid).max(*id);
+            }
+        }
+    }
+}
 
 /// A layer of a [`Tail`], borrowed from an engine or owned by the query.
 enum LayerRef<'t> {
@@ -687,14 +990,24 @@ pub struct IndexExecution<'t> {
     /// walks, ascending by key.
     flushed_groups: Option<Vec<(String, DocSet64)>>,
     selection: Option<Selection>,
-    doc_ids: BTreeMap<u64, String>,
-    rows: BTreeMap<RowKey, FetchedRow>,
+    row_plan: Option<RowPlan>,
+    doc_ids: DocMap<Arc<str>>,
+    /// Flushed rows of the model by row id.
+    rows: HashMap<Arc<str>, Fetched>,
+    /// Shared ids of `segments` for the engine's block cache.
+    segment_ids: Vec<Arc<str>>,
     finished: bool,
     failed: bool,
     /// Partition merges ([`partitioned`]) take the page before projection
     /// and an aggregate's matched rows before the fold.
     raw: bool,
     raw_page: Option<RawPage>,
+    /// A scan keeps its page as documents ([`Self::scan_rows`] borrows
+    /// them) instead of copying rows out.
+    borrow_rows: bool,
+    scan_docs: Vec<u64>,
+    /// Set by [`Self::begin_versions`]: the row ids whose versions to read.
+    versions: Option<Vec<Arc<str>>>,
 }
 
 /// A query page before projection, for merging across partitions.
@@ -761,6 +1074,34 @@ impl<'t> IndexExecution<'t> {
         Self::new(Mode::Aggregate, schema, manifest, spec, sync_filter, tail, limits, cache)
     }
 
+    /// Every row matching `spec.filter` (sort, page and cursor ignored),
+    /// as [`IndexOutput::Rows`] in key order: a partition merge
+    /// ([`partitioned`]) counts matches exactly with them.
+    pub(crate) fn matched_rows(
+        schema: &SchemaDescriptor,
+        manifest: &Manifest,
+        spec: &QuerySpec,
+        sync_filter: Option<SyncFilter>,
+        tail: Tail<'t>,
+        limits: &QueryLimits,
+        cache: &FooterCache,
+    ) -> Result<Self> {
+        let mut spec_only = QuerySpec::new(spec.model.clone());
+        spec_only.filter = spec.filter.clone();
+        Ok(Self::new(Mode::Aggregate, schema, manifest, spec_only, sync_filter, tail, limits, cache)?.raw())
+    }
+
+    /// Row ids whose flushed versions were looked up in segments.
+    #[cfg(test)]
+    pub(crate) fn looked_up_ids(&self) -> Vec<String> {
+        self.rows.keys().map(|k| k.to_string()).collect()
+    }
+
+    /// Whether the last `Need` asked for `req`.
+    pub(crate) fn wants(&self, req: &BlockRequest) -> bool {
+        self.outstanding.contains(req)
+    }
+
     /// The rows of a list scan ([`ScanSpec`]); `count_only` returns their
     /// number instead.
     pub fn scan(
@@ -781,6 +1122,20 @@ impl<'t> IndexExecution<'t> {
         Self::new(mode, schema, manifest, spec, sync_filter, tail, &QueryLimits::default(), cache)
     }
 
+    /// Continue a finished execution as a version lookup: the current
+    /// version (the tail row, else the merged flushed versions) of each of
+    /// `ids`, tombstones included, as [`IndexOutput::Rows`]. Nothing is
+    /// authorized or filtered (a partition merge only compares versions);
+    /// footers, blocks and fetched rows of the first execution are reused.
+    pub(crate) fn begin_versions(&mut self, ids: Vec<String>) {
+        self.versions = Some(ids.iter().map(|i| Arc::<str>::from(i.as_str())).collect());
+        self.finished = false;
+        self.failed = false;
+        self.supplied.clear();
+        self.outstanding.clear();
+        self.missing.clear();
+    }
+
     /// Force the ordered walk (`true`) or every candidate when the query is
     /// eligible for both (tests).
     #[cfg(test)]
@@ -798,6 +1153,27 @@ impl<'t> IndexExecution<'t> {
 
     pub(crate) fn take_raw_page(&mut self) -> Option<RawPage> {
         self.raw_page.take()
+    }
+
+    /// For a scan: keep the page's rows where they are (decoded data blocks,
+    /// tail layers) and return their number; [`Self::scan_rows`] lends them.
+    pub(crate) fn borrow_rows(mut self) -> Self {
+        self.borrow_rows = true;
+        self
+    }
+
+    /// The rows of a finished scan run with [`Self::borrow_rows`], in order.
+    pub(crate) fn scan_rows(&self) -> Vec<(&str, &RowState)> {
+        self.scan_docs
+            .iter()
+            .filter_map(|&d| {
+                let row = match self.checked_row(d, true) {
+                    Ok(Some(Some(row))) => row,
+                    _ => return None,
+                };
+                Some((self.id_of(d)?, row))
+            })
+            .collect()
     }
 
     /// Use the engine's caches for blocks (decoded index and data blocks
@@ -920,12 +1296,17 @@ impl<'t> IndexExecution<'t> {
             forced: None,
             flushed_groups: None,
             selection: None,
-            doc_ids: BTreeMap::new(),
-            rows: BTreeMap::new(),
+            row_plan: None,
+            doc_ids: DocMap::default(),
+            rows: HashMap::new(),
+            segment_ids: Vec::new(),
             finished: false,
             failed: false,
             raw: false,
             raw_page: None,
+            borrow_rows: false,
+            scan_docs: Vec::new(),
+            versions: None,
         };
         exec.counts.tail_rows = exec.tail_universe().len();
         Ok(exec)
@@ -1191,6 +1572,12 @@ impl<'t> IndexExecution<'t> {
         Some((key, l.get(key)?))
     }
 
+    /// Key of a tail document, without looking its row up.
+    fn tail_key(&self, doc: u64) -> Option<&RowKey> {
+        let layer = ((doc >> 32) as u32 & !TAIL_HI) as usize;
+        self.tail.layers.get(layer)?.get().model(&self.spec.model)?.key(doc as u32)
+    }
+
     /// Visible tail row of `_id` `id`, if live.
     fn tail_lookup(&self, id: &str) -> Option<u64> {
         let name = self.spec.model.as_str();
@@ -1208,9 +1595,9 @@ impl<'t> IndexExecution<'t> {
     /// Row id of a document (tail rows, or flushed ids resolved by `__doc`).
     fn id_of(&self, doc: u64) -> Option<&str> {
         if is_tail(doc) {
-            self.tail_entry(doc).map(|(k, _)| k.id.as_str())
+            self.tail_key(doc).map(|k| k.id.as_str())
         } else {
-            self.doc_ids.get(&doc).map(String::as_str)
+            self.doc_ids.get(&doc).map(|s| &**s)
         }
     }
 
@@ -1229,9 +1616,11 @@ impl<'t> IndexExecution<'t> {
     // ---------------------------------------------------------------------
 
     fn advance(&mut self) -> Result<Option<IndexOutput>> {
-        // Round 1 also asks for the trailers of the row segments, so their
-        // footers can be read as soon as row keys are known.
-        self.prefetch_segment_trailers()?;
+        if let Some(ids) = self.versions.clone() {
+            return self.advance_versions(&ids);
+        }
+        // Row segments are opened only for the keys fetched: their footers
+        // (located by the manifest) are read once row keys are known.
         // `_id` lookups need no index footer: start them at once.
         let id_keys = self.id_lookup_keys();
         let ids_ready = self.lookup_rows(&id_keys)?;
@@ -1279,35 +1668,45 @@ impl<'t> IndexExecution<'t> {
         if !self.resolve_doc_ids(&footers, &need_ids)? {
             return Ok(None);
         }
-        let row_docs = self.row_docs();
-        let keys: Vec<RowKey> = row_docs
+        if self.row_plan.is_none() {
+            self.row_plan = Some(self.row_docs());
+        }
+        let keys: Vec<Arc<str>> = self.row_plan.as_ref().expect("set above").rows
             .iter()
-            .map(|d| RowKey::new(self.spec.model.as_str(), self.doc_ids[d].as_str()))
+            .map(|d| self.doc_ids[d].clone())
             .collect();
         if !self.lookup_rows(&keys)? {
             return Ok(None);
         }
-        self.finish(&row_docs).map(Some)
+        self.finish().map(Some)
     }
 
-    fn prefetch_segment_trailers(&mut self) -> Result<()> {
-        for i in 0..self.segments.len() {
-            let seg = self.segments[i].clone();
-            if self.cache.segments.contains_key(&seg.id)
-                || self.cache.segment_trailers.contains_key(&seg.id)
-            {
-                continue;
-            }
-            let req = trailer_request(&seg.id, seg.byte_size, TRAILER_LEN)?;
-            match self.supplied.remove(&req) {
-                Some(bytes) => {
-                    let t = SegmentReader::decode_trailer(&bytes)?;
-                    self.cache.segment_trailers.insert(seg.id, t);
-                }
-                None => self.want(req, ReqKind::SegmentTrailer),
+    /// [`Self::begin_versions`]: tail rows as they are, other rows from segments.
+    fn advance_versions(&mut self, ids: &[Arc<str>]) -> Result<Option<IndexOutput>> {
+        let tail: Vec<Option<RowState>> = ids.iter().map(|id| self.tail_version(id).cloned()).collect();
+        let flushed: Vec<Arc<str>> = ids
+            .iter()
+            .zip(&tail)
+            .filter(|(_, t)| t.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !self.lookup_rows(&flushed)? {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for (id, t) in ids.iter().zip(tail) {
+            let row = t.or_else(|| self.rows.get(id).and_then(Fetched::get).map(|(r, _)| r.clone()));
+            if let Some(row) = row {
+                out.push((RowKey::new(self.spec.model.as_str(), &**id), row));
             }
         }
-        Ok(())
+        Ok(Some(IndexOutput::Rows(out)))
+    }
+
+    /// The topmost tail row of `id`, tombstones included.
+    fn tail_version(&self, id: &str) -> Option<&RowState> {
+        let key = RowKey::new(self.spec.model.as_str(), id);
+        (0..self.tail.layers.len()).rev().find_map(|i| self.tail.layer(i).get(&key))
     }
 
     fn index_footers(&mut self) -> Result<Option<Vec<Arc<IndexFooter>>>> {
@@ -1322,6 +1721,19 @@ impl<'t> IndexExecution<'t> {
                 }
                 out.push(f.clone());
                 continue;
+            }
+            if let (Some(loc), false) =
+                (self.files[i].footer, self.cache.index_trailers.contains_key(&key))
+            {
+                self.cache.index_trailers.insert(
+                    key.clone(),
+                    IndexTrailer {
+                        footer_offset: loc.offset,
+                        footer_len: loc.len,
+                        footer_crc32: loc.crc32,
+                        version: INDEX_VERSION,
+                    },
+                );
             }
             let treq = trailer_request(&key, size, INDEX_TRAILER_LEN)?;
             if !self.cache.index_trailers.contains_key(&key) {
@@ -1370,6 +1782,15 @@ impl<'t> IndexExecution<'t> {
         }
         let id = seg.id.clone();
         let size = seg.byte_size;
+        if let (Some(loc), false) = (seg.footer, self.cache.segment_trailers.contains_key(&id)) {
+            let t = SegmentTrailer {
+                footer_offset: loc.offset,
+                footer_len: loc.len,
+                footer_crc32: loc.crc32,
+                schema_version: seg.schema_version,
+            };
+            self.cache.segment_trailers.insert(id.clone(), t);
+        }
         if !self.cache.segment_trailers.contains_key(&id) {
             let treq = trailer_request(&id, size, TRAILER_LEN)?;
             match self.supplied.remove(&treq) {
@@ -1412,33 +1833,38 @@ impl<'t> IndexExecution<'t> {
         }
     }
 
-    /// Row keys of `_id` lookups in the filter.
-    fn id_lookup_keys(&self) -> Vec<RowKey> {
+    /// Row ids of `_id` lookups in the filter.
+    fn id_lookup_keys(&self) -> Vec<Arc<str>> {
         let mut keys = BTreeSet::new();
         for leaf in &self.lowered.leaves {
             if let Leaf::Ids(ids) = leaf {
                 for id in ids {
-                    keys.insert(RowKey::new(self.spec.model.as_str(), id.as_str()));
+                    keys.insert(Arc::<str>::from(id.as_str()));
                 }
             }
         }
         keys.into_iter().collect()
     }
 
-    /// Fetch and merge the flushed state of every key (all segment
-    /// versions, largest document id). Returns whether all are present.
-    fn lookup_rows(&mut self, keys: &[RowKey]) -> Result<bool> {
+    /// Fetch and merge the flushed state of every row id of the model (all
+    /// segment versions, largest document id). Returns whether all are
+    /// present.
+    fn lookup_rows(&mut self, ids: &[Arc<str>]) -> Result<bool> {
+        if self.segment_ids.len() != self.segments.len() {
+            self.segment_ids = self.segments.iter().map(|s| Arc::from(s.id.as_str())).collect();
+        }
         let mut complete = true;
-        for key in keys {
-            if self.rows.contains_key(key) {
+        for id in ids {
+            if self.rows.contains_key(id) {
                 continue;
             }
-            let mut acc: FetchedRow = None;
+            let key = RowKey::new(self.spec.model.as_str(), &**id);
+            let mut acc = Fetched::Missing;
             let mut ready = true;
             for i in 0..self.segments.len() {
                 if let (Some(lo), Some(hi)) = (&self.segments[i].min_key, &self.segments[i].max_key)
                 {
-                    if key < lo || key > hi {
+                    if key < *lo || key > *hi {
                         continue;
                     }
                 }
@@ -1446,74 +1872,66 @@ impl<'t> IndexExecution<'t> {
                     ready = false;
                     continue;
                 };
-                if !footer.may_contain_key(key) {
+                if !footer.may_contain_key(&key) {
                     continue;
                 }
-                let idx = footer.data_blocks.partition_point(|b| &b.max_key < key);
+                let idx = footer.data_blocks.partition_point(|b| b.max_key < key);
                 let Some(entry) = footer.data_blocks.get(idx) else {
                     continue;
                 };
-                if key < &entry.min_key {
+                if key < entry.min_key {
                     continue;
                 }
                 let dkey = (i, entry.offset);
                 let rows = match self.data.get(&dkey) {
                     Some(r) => r.clone(),
                     None => {
-                        let seg_id = self.segments[i].id.clone();
-                        let shared_id: Option<Arc<str>> =
-                            self.shared.map(|_| Arc::from(seg_id.as_str()));
-                        if let (Some(c), Some(sid)) = (self.shared, &shared_id) {
-                            if let Some(rows) = c.data.get(sid, entry.offset) {
-                                self.io.block_cache_hits += 1;
-                                self.data.insert(dkey, rows.clone());
-                                if let Ok(pos) = rows.binary_search_by(|(k, _, _)| k.cmp(key)) {
-                                    let (_, row, id) = &rows[pos];
-                                    merge_fetched(&mut acc, row, *id);
+                        let sid = &self.segment_ids[i];
+                        if let Some(rows) = self.shared.and_then(|c| c.data.get(sid, entry.offset)) {
+                            self.io.block_cache_hits += 1;
+                            self.data.insert(dkey, rows.clone());
+                            rows
+                        } else {
+                            let req = BlockRequest {
+                                key: self.segments[i].id.clone(),
+                                offset: entry.offset,
+                                len: u64::from(entry.len),
+                            };
+                            match self.supplied.remove(&req) {
+                                Some(bytes) => {
+                                    let mut raw_len = 0;
+                                    let mut out = Vec::with_capacity(entry.row_count as usize);
+                                    SegmentReader::decode_data_block_sized(
+                                        &bytes,
+                                        entry.crc32,
+                                        entry.compressed,
+                                        footer.version,
+                                        &mut raw_len,
+                                        |k, v, id| out.push((k, v, id)),
+                                    )?;
+                                    let rows = Arc::new(out);
+                                    if let Some(c) = self.shared {
+                                        c.data.insert(sid, entry.offset, rows.clone(), raw_len);
+                                    }
+                                    self.data.insert(dkey, rows.clone());
+                                    rows
                                 }
-                                continue;
-                            }
-                        }
-                        let req = BlockRequest {
-                            key: seg_id,
-                            offset: entry.offset,
-                            len: u64::from(entry.len),
-                        };
-                        match self.supplied.remove(&req) {
-                            Some(bytes) => {
-                                let mut raw_len = 0;
-                                let mut out = Vec::with_capacity(entry.row_count as usize);
-                                SegmentReader::decode_data_block_sized(
-                                    &bytes,
-                                    entry.crc32,
-                                    entry.compressed,
-                                    footer.version,
-                                    &mut raw_len,
-                                    |k, v, id| out.push((k, v, id)),
-                                )?;
-                                let rows = Arc::new(out);
-                                if let (Some(c), Some(sid)) = (self.shared, &shared_id) {
-                                    c.data.insert(sid, entry.offset, rows.clone(), raw_len);
+                                None => {
+                                    self.want(req, ReqKind::DataBlock);
+                                    ready = false;
+                                    continue;
                                 }
-                                self.data.insert(dkey, rows.clone());
-                                rows
-                            }
-                            None => {
-                                self.want(req, ReqKind::DataBlock);
-                                ready = false;
-                                continue;
                             }
                         }
                     }
                 };
-                if let Ok(pos) = rows.binary_search_by(|(k, _, _)| k.cmp(key)) {
-                    let (_, row, id) = &rows[pos];
-                    merge_fetched(&mut acc, row, *id);
+                if let Ok(pos) = rows.binary_search_by(|(k, _, _)| k.cmp(&key)) {
+                    acc.add(&rows, pos);
                 }
             }
             if ready {
                 self.counts.rows_fetched += 1;
-                self.rows.insert(key.clone(), acc);
+                self.rows.insert(id.clone(), acc);
             } else {
                 complete = false;
             }
@@ -1634,20 +2052,31 @@ impl<'t> IndexExecution<'t> {
         footers: &[Arc<IndexFooter>],
         reqs: &[ListReq],
     ) -> Result<Option<Postings>> {
-        // Ask for every block of every list first, so one round covers all.
-        let mut per_file: Vec<Vec<(usize, Vec<Arc<IndexBlock>>)>> = Vec::new();
+        // Decoded lists of immutable files come from the engine's cache; ask
+        // for every block of every other list first, so one round covers all.
+        let mut per_file: Vec<Vec<(usize, ListSource)>> = Vec::new();
         let mut complete = true;
         for (f, footer) in footers.iter().enumerate() {
+            let name = index_object_key(&self.files[f].id);
             let mut lists = Vec::new();
             for (r, req) in reqs.iter().enumerate() {
+                let blocks = self.blocks_of(f, footer, req);
+                if blocks.is_empty() {
+                    continue;
+                }
+                if let Some(l) = self.shared.and_then(|c| c.list(&name, req)) {
+                    self.io.block_cache_hits += 1;
+                    lists.push((r, Ok(l)));
+                    continue;
+                }
                 let mut got = Vec::new();
-                for b in self.blocks_of(f, footer, req) {
+                for b in blocks {
                     match self.block(f, footer, b)? {
                         Some(blk) => got.push(blk),
                         None => complete = false,
                     }
                 }
-                lists.push((r, got));
+                lists.push((r, Err(got)));
             }
             per_file.push(lists);
         }
@@ -1655,41 +2084,69 @@ impl<'t> IndexExecution<'t> {
             return Ok(None);
         }
         let mut out = Postings::default();
-        for lists in per_file {
-            for (r, blocks) in lists {
-                if blocks.is_empty() {
-                    continue;
-                }
-                match &reqs[r] {
-                    ListReq::Key(key) => {
-                        let kp = out.keys.entry(key.clone()).or_default();
-                        add_list(kp, key, &blocks)?;
-                    }
-                    req @ ListReq::Range { index, lo, hi } => {
-                        let range = ListReq::range(&self.spec.model, index, lo, hi);
-                        let mut per_key: BTreeMap<String, DocSet64> = BTreeMap::new();
-                        for blk in &blocks {
-                            for list in blk.lists() {
-                                if !range.contains(&list.key) {
-                                    continue;
-                                }
-                                let set = per_key.entry(list.key.key_value.clone()).or_default();
-                                for fr in blk.frames(list) {
-                                    for p in fr.decode(list.kind)? {
-                                        set.insert(p.doc_id);
+        for (f, lists) in per_file.into_iter().enumerate() {
+            for (r, list) in lists {
+                let list = match list {
+                    Ok(l) => l,
+                    Err(blocks) => {
+                        let l = Arc::new(match &reqs[r] {
+                            ListReq::Key(key) => {
+                                let mut kp = KeyPostings::default();
+                                add_list(&mut kp, key, &blocks)?;
+                                FileList::Key(kp)
+                            }
+                            ListReq::Range { index, lo, hi } => {
+                                let range = ListReq::range(&self.spec.model, index, lo, hi);
+                                let mut per_key: Vec<(String, DocSet64)> = Vec::new();
+                                for blk in &blocks {
+                                    for list in blk.lists() {
+                                        if !range.contains(&list.key) {
+                                            continue;
+                                        }
+                                        let mut ids = Vec::new();
+                                        for fr in blk.frames(list) {
+                                            ids.extend(fr.decode(list.kind)?.into_iter().map(|p| p.doc_id));
+                                        }
+                                        let set: DocSet64 = ids.into_iter().collect();
+                                        match per_key.last_mut() {
+                                            // A list continued from the previous block.
+                                            Some((k, s)) if *k == list.key.key_value => *s = s.union(&set),
+                                            _ => per_key.push((list.key.key_value.clone(), set)),
+                                        }
                                     }
                                 }
+                                FileList::Range(per_key)
                             }
+                        });
+                        if let Some(c) = self.shared {
+                            c.keep_list(&index_object_key(&self.files[f].id), &reqs[r], l.clone());
                         }
-                        let slot = out.ranges.entry(req.clone()).or_default();
-                        slot.extend(per_key);
+                        l
                     }
+                };
+                match (&reqs[r], &*list) {
+                    (ListReq::Key(key), FileList::Key(file)) => {
+                        let kp = out.keys.entry(key.clone()).or_default();
+                        kp.ids = if kp.ids.is_empty() {
+                            file.ids.clone()
+                        } else {
+                            kp.ids.union(&file.ids)
+                        };
+                        kp.full_text.extend_from_slice(&file.full_text);
+                    }
+                    (req, FileList::Range(per_key)) => {
+                        out.ranges.entry(req.clone()).or_default().extend(per_key.iter().cloned());
+                    }
+                    _ => return Err(Error::Validation("index list cache kind mismatch".into())),
                 }
             }
         }
-        // Lists of one key from several files arrive file by file.
+        // Lists of one key from several files arrive file by file (older
+        // runs first, so this is usually sorted already).
         for kp in out.keys.values_mut() {
-            kp.full_text.sort_unstable_by_key(|p| p.0);
+            if !kp.full_text.is_sorted_by_key(|p| p.0) {
+                kp.full_text.sort_unstable_by_key(|p| p.0);
+            }
         }
         // A range's keys arrive file by file: merge equal keys.
         for v in out.ranges.values_mut() {
@@ -1770,7 +2227,7 @@ impl<'t> IndexExecution<'t> {
         }
 
         let stats = self.score_stats(postings, &deleted);
-        let mut scores: HashMap<u64, f64> = HashMap::new();
+        let mut scores: DocMap<f64> = DocMap::default();
         if self.lowered.has_text {
             for d in sure.iter().chain(maybe.iter()) {
                 scores.insert(d, 0.0);
@@ -1918,18 +2375,18 @@ impl<'t> IndexExecution<'t> {
                     if let Some(d) = self.tail_lookup(id) {
                         sure.insert(d);
                     }
-                    let key = RowKey::new(self.spec.model.as_str(), id.as_str());
-                    if let Some(Some((row, doc))) = self.rows.get(&key) {
+                    if let Some((row, doc)) = self.rows.get(id.as_str()).and_then(Fetched::get) {
                         if row.is_deleted() {
                             continue;
                         }
                         match doc {
                             Some(d) => {
-                                sure.insert(*d);
+                                sure.insert(d);
                             }
                             None => {
                                 return Err(Error::CorruptSegment(format!(
-                                    "live row {key:?} has no document id"
+                                    "live row {}/{id} has no document id",
+                                    self.spec.model
                                 )))
                             }
                         }
@@ -2169,11 +2626,13 @@ impl<'t> IndexExecution<'t> {
                 ids: ev.maybe.clone(),
                 window: ev.maybe.clone(),
                 order: Vec::new(),
+                ranks: None,
             },
             Mode::Aggregate => Selection {
                 ids: flushed(&all),
                 window: all,
                 order: Vec::new(),
+                ranks: None,
             },
             Mode::Scan(s) => {
                 let mut window = DocSet64::new();
@@ -2195,6 +2654,7 @@ impl<'t> IndexExecution<'t> {
                     ids: flushed(&window),
                     window,
                     order,
+                    ranks: None,
                 }
             }
             Mode::Query => match self.strategy.expect("chosen") {
@@ -2208,6 +2668,12 @@ impl<'t> IndexExecution<'t> {
     /// the cursor on, until `k` surely matching documents strictly after the
     /// cursor's group are in; when the walk runs out, the documents without
     /// a key (null values, which sort last) too.
+    ///
+    /// Within a group the primary sort value is one value (unless its key
+    /// is lossy), so when the rest of the sort is only `_id` the group's
+    /// rank and the row id order the window without rows: rows are then
+    /// fetched for the page only. Lossy keys, a lossy cursor and the null
+    /// group keep row values for the whole window.
     fn select_ordered(&self, ev: &Evaluated, all: &DocSet64) -> Selection {
         let primary = &self.spec.sort[0];
         let desc = primary.direction == SortDirection::Desc;
@@ -2222,6 +2688,10 @@ impl<'t> IndexExecution<'t> {
         let mut keyed = DocSet64::new();
         let mut definite = 0u64;
         let mut reached = false;
+        let mut ranks: DocMap<u32> = DocMap::default();
+        let mut rank = 0u32;
+        let mut cursor_rank = None;
+        let mut lossy = matches!(&cursor_key, Some(Some(c)) if ordered_key_is_lossy(c));
         self.walk(|key, docs| {
             let d = docs.intersect(all);
             keyed = keyed.union(&d);
@@ -2243,6 +2713,16 @@ impl<'t> IndexExecution<'t> {
             if rel == Ordering::Greater {
                 definite += d.intersect(&ev.sure).len();
             }
+            if !d.is_empty() {
+                lossy |= ordered_key_is_lossy(key);
+                if rel == Ordering::Equal {
+                    cursor_rank = Some(rank);
+                }
+                for doc in d.iter() {
+                    ranks.insert(doc, rank);
+                }
+                rank += 1;
+            }
             window = window.union(&d);
             reached = definite >= k;
             !reached
@@ -2250,10 +2730,12 @@ impl<'t> IndexExecution<'t> {
         if !reached {
             window = window.union(&all.difference(&keyed));
         }
+        let by_rank = reached && !lossy && self.spec.sort[1..].iter().all(|s| s.field == "_id");
         Selection {
             ids: window.split_at_part(TAIL_HI).0,
             window,
             order: Vec::new(),
+            ranks: by_rank.then_some((ranks, cursor_rank)),
         }
     }
 
@@ -2313,24 +2795,55 @@ impl<'t> IndexExecution<'t> {
             ids: ids.split_at_part(TAIL_HI).0,
             window,
             order: Vec::new(),
+            ranks: None,
         }
     }
 
+    /// Row ids of the flushed documents `need` through the `__doc` lists:
+    /// from the engine's cache of resolved ids, else from the frames of the
+    /// lists that hold them (only the asked-for ids are copied out).
     fn resolve_doc_ids(&mut self, footers: &[Arc<IndexFooter>], need: &DocSet64) -> Result<bool> {
-        let missing: DocSet64 = need
+        let mut missing: DocSet64 = need
             .iter()
             .filter(|d| !self.doc_ids.contains_key(d))
             .collect();
         if missing.is_empty() {
             return Ok(true);
         }
-        let key = PostingKey::index(self.spec.model.as_str(), DOC_INDEX, "");
+        let model = self.spec.model.as_str();
+        let key = PostingKey::index(model, DOC_INDEX, "");
+        // Files holding the model's `__doc` list (one per run), with their
+        // document range.
+        let files: Vec<(usize, [u64; 2])> = (0..footers.len())
+            .filter(|&f| key >= self.files[f].min_key && key <= self.files[f].max_key)
+            .filter_map(|f| self.files[f].doc_ranges.get(model).map(|r| (f, *r)))
+            .collect();
+        if let Some(c) = self.shared {
+            let names: Vec<(String, [u64; 2])> = files
+                .iter()
+                .map(|&(f, r)| (doc_rows_key(&self.files[f].id, model), r))
+                .collect();
+            let found = c.cached_doc_rows(&names, &missing);
+            if !found.is_empty() {
+                let mut hit = DocSet64::new();
+                for (d, id) in found {
+                    hit.insert(d);
+                    self.doc_ids.insert(d, id);
+                }
+                missing = missing.difference(&hit);
+            }
+            if missing.is_empty() {
+                self.counts.docs_resolved = self.doc_ids.len() as u64;
+                return Ok(true);
+            }
+        }
         let mut complete = true;
         let mut per_file = Vec::new();
-        for (f, footer) in footers.iter().enumerate() {
-            if key < self.files[f].min_key || key > self.files[f].max_key {
+        for &(f, [lo, hi]) in &files {
+            if !missing.intersects_range(lo, hi) {
                 continue;
             }
+            let footer = &footers[f];
             let mut got = Vec::new();
             for b in footer.blocks_for_key(&key) {
                 let e = &footer.blocks[b.block];
@@ -2348,32 +2861,40 @@ impl<'t> IndexExecution<'t> {
                     None => complete = false,
                 }
             }
-            per_file.push(got);
+            per_file.push((f, got));
         }
         if !complete {
             return Ok(false);
         }
-        for blocks in per_file {
-            let mut cursor = ListCursor::from_blocks(blocks.iter().map(|b| &**b), &key);
-            for d in missing.iter() {
-                if self.doc_ids.contains_key(&d) {
+        for (f, blocks) in per_file {
+            let mut found: Vec<(u64, Arc<str>)> = Vec::new();
+            for blk in &blocks {
+                let Some(list) = blk.list(&key) else {
                     continue;
-                }
-                match cursor.seek(d)? {
-                    Some(p) if p.doc_id == d => {
-                        let Payload::Row(id) = p.payload else {
-                            return Err(Error::CorruptSegment(
-                                "__doc posting without row id".into(),
-                            ));
-                        };
-                        self.doc_ids.insert(d, id);
+                };
+                for fr in blk.frames(list) {
+                    if !missing.intersects_range(fr.header.first_doc, fr.header.last_doc) {
+                        continue;
                     }
-                    Some(_) => {}
-                    None => break,
+                    crate::index::doc_table_rows(
+                        &fr.header,
+                        fr.body,
+                        |d| missing.contains(d),
+                        |d, id| found.push((d, Arc::from(id))),
+                    )?;
                 }
             }
+            if let Some(c) = self.shared {
+                c.keep_doc_rows(&doc_rows_key(&self.files[f].id, &self.spec.model), &found);
+            }
+            let mut hit = DocSet64::new();
+            for (d, id) in found {
+                hit.insert(d);
+                self.doc_ids.insert(d, id);
+            }
+            missing = missing.difference(&hit);
         }
-        if let Some(d) = missing.iter().find(|d| !self.doc_ids.contains_key(d)) {
+        if let Some(d) = missing.first() {
             return Err(Error::CorruptSegment(format!(
                 "document {d} of {} has no __doc entry",
                 self.spec.model
@@ -2386,32 +2907,37 @@ impl<'t> IndexExecution<'t> {
     /// Flushed documents whose rows are fetched: every `maybe` document that
     /// can matter, the window when its order needs row values, else the
     /// documents that can reach the page by known sort values.
-    fn row_docs(&self) -> Vec<u64> {
+    fn row_docs(&self) -> RowPlan {
         let ev = self.evaluated.as_ref().expect("evaluated");
         let sel = self.selection.as_ref().expect("selected");
         let flushed_window = sel.window.split_at_part(TAIL_HI).0;
         let mut out: BTreeSet<u64> = sel.ids.intersect(&ev.maybe).iter().collect();
+        let plan = |out: BTreeSet<u64>, candidates| RowPlan {
+            rows: out.into_iter().collect(),
+            candidates,
+        };
         match &self.mode {
-            Mode::Count | Mode::ScanCount(_) => return out.into_iter().collect(),
+            Mode::Count | Mode::ScanCount(_) => return plan(out, None),
             Mode::Aggregate => {
                 out.extend(flushed_window.iter());
-                return out.into_iter().collect();
+                return plan(out, None);
             }
             Mode::Scan(_) => {
                 out.extend(self.scan_page().into_iter().filter(|d| !is_tail(*d)));
-                return out.into_iter().collect();
+                return plan(out, None);
             }
             Mode::Query => {}
         }
-        if self.strategy == Some(Selector::Ordered) || self.rest_needs_rows() {
+        if self.needs_window_rows() {
             out.extend(flushed_window.iter());
-            return out.into_iter().collect();
+            return plan(out, None);
         }
-        // Rank sure window documents by the full sort tuple (score and id are
-        // known). Each of the `m` maybe documents of the window that matches
-        // moves later documents down by one, so the page `[offset, offset +
-        // limit)` lies within ranks `[offset - m, offset + limit)` of this
-        // ranking.
+        // Rank sure window documents by the values known without rows
+        // (score, id, the ordered walk's group). Each of the `m` maybe
+        // documents of the window that matches moves later documents down
+        // by one, so the page `[offset, offset + limit)` lies within ranks
+        // `[offset - m, offset + limit)` of this ranking, and no document
+        // ranked past `offset + limit` can come before the page's end.
         let m = usize::try_from(sel.window.intersect(&ev.maybe).len()).unwrap_or(usize::MAX);
         let offset = self.spec.offset.unwrap_or(0);
         let start = offset.saturating_sub(m);
@@ -2419,37 +2945,149 @@ impl<'t> IndexExecution<'t> {
             .spec
             .limit
             .map_or(usize::MAX, |l| offset.saturating_add(l));
-        let mut ranked: Vec<(Vec<Value>, &str, u64)> = Vec::new();
+        let mut ranked: Vec<Known<'_>> = Vec::new();
         for d in sel.window.intersect(&ev.sure).iter() {
             let Some(id) = self.id_of(d) else {
                 continue;
             };
-            let score = self.doc_score_value(d);
-            ranked.push((self.known_sort_values(id, score), id, d));
+            let k = self.known(d, id);
+            if self.spec.after.is_none() || self.after_cursor(&k) {
+                ranked.push(k);
+            }
         }
-        if let Some(c) = &self.spec.after {
-            ranked.retain(|(v, id, _)| {
-                compare_sort_tuples(v, id, &c.sort_values, &c.last_id, &self.spec.sort)
-                    == Ordering::Greater
-            });
+        // One document past the page tells whether there is a next page.
+        let keep = end.saturating_add(1);
+        if keep < ranked.len() {
+            ranked.select_nth_unstable_by(keep, |a, b| self.cmp_known(a, b));
+            ranked.truncate(keep);
         }
-        let cmp = |a: &(Vec<Value>, &str, u64), b: &(Vec<Value>, &str, u64)| {
-            compare_sort_tuples(&a.0, a.1, &b.0, b.1, &self.spec.sort)
-        };
-        if end < ranked.len() {
-            ranked.select_nth_unstable_by(end, cmp);
-            ranked.truncate(end);
-        }
-        ranked.sort_by(cmp);
+        ranked.sort_by(|a, b| self.cmp_known(a, b));
+        let candidates: DocSet64 = ranked.iter().map(|k| k.doc).collect();
         out.extend(
             ranked
                 .into_iter()
                 .take(end)
                 .skip(start)
-                .map(|(_, _, d)| d)
+                .map(|k| k.doc)
                 .filter(|d| !is_tail(*d)),
         );
-        out.into_iter().collect()
+        plan(out, Some(candidates))
+    }
+
+    /// Whether a hit query orders its window by row values (so every window
+    /// row is fetched).
+    fn needs_window_rows(&self) -> bool {
+        let sel = self.selection.as_ref().expect("selected");
+        if self.strategy == Some(Selector::Ordered) {
+            sel.ranks.is_none()
+        } else {
+            self.rest_needs_rows()
+        }
+    }
+
+    /// What orders a document without its row.
+    fn known<'s>(&'s self, doc: u64, id: &'s str) -> Known<'s> {
+        let rank = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.ranks.as_ref())
+            .and_then(|(r, _)| r.get(&doc).copied())
+            .unwrap_or(0);
+        Known {
+            doc,
+            id,
+            rank,
+            score: self.doc_score_value(doc),
+        }
+    }
+
+    /// The sort fields a [`Known`] orders by: all, or those after the
+    /// primary field of a ranked ordered walk.
+    fn known_sort(&self) -> &[crate::query::ast::SortField] {
+        let ranked = self.selection.as_ref().is_some_and(|s| s.ranks.is_some());
+        &self.spec.sort[usize::from(ranked)..]
+    }
+
+    /// One sort field of a known document (`_score` or `_id`) against a
+    /// value, as `compare_sort_tuples` compares them.
+    fn cmp_known_field(k: &Known<'_>, field: &crate::query::ast::SortField, other: &Value) -> Ordering {
+        if field.field == "_score" {
+            let v = k.score.map(Value::F64).unwrap_or(Value::Null);
+            return compare_sort_tuples(
+                std::slice::from_ref(&v),
+                "",
+                std::slice::from_ref(other),
+                "",
+                std::slice::from_ref(field),
+            );
+        }
+        match other {
+            Value::String(o) => {
+                let raw = k.id.cmp(o.as_str());
+                match field.direction {
+                    SortDirection::Asc => raw,
+                    SortDirection::Desc => raw.reverse(),
+                }
+            }
+            _ => compare_sort_tuples(
+                &[Value::String(k.id.to_string())],
+                "",
+                std::slice::from_ref(other),
+                "",
+                std::slice::from_ref(field),
+            ),
+        }
+    }
+
+    /// Order of two documents by known values (`compare_sort_tuples` over
+    /// `_score` and `_id`, after the group rank of a ranked walk).
+    fn cmp_known(&self, a: &Known<'_>, b: &Known<'_>) -> Ordering {
+        let o = a.rank.cmp(&b.rank);
+        if o != Ordering::Equal {
+            return o;
+        }
+        for field in self.known_sort() {
+            let o = if field.field == "_score" {
+                let bv = b.score.map(Value::F64).unwrap_or(Value::Null);
+                Self::cmp_known_field(a, field, &bv)
+            } else {
+                let raw = a.id.cmp(b.id);
+                match field.direction {
+                    SortDirection::Asc => raw,
+                    SortDirection::Desc => raw.reverse(),
+                }
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        a.id.cmp(b.id)
+    }
+
+    /// Whether a known document sorts after the cursor.
+    fn after_cursor(&self, k: &Known<'_>) -> bool {
+        let Some(c) = &self.spec.after else {
+            return true;
+        };
+        let sel = self.selection.as_ref().expect("selected");
+        let skip = match &sel.ranks {
+            Some((_, cursor_rank)) => {
+                if *cursor_rank != Some(k.rank) {
+                    // The walk skipped groups before the cursor's.
+                    return true;
+                }
+                1
+            }
+            None => 0,
+        };
+        for (i, field) in self.known_sort().iter().enumerate() {
+            let cv = c.sort_values.get(skip + i).unwrap_or(&Value::Null);
+            let o = Self::cmp_known_field(k, field, cv);
+            if o != Ordering::Equal {
+                return o == Ordering::Greater;
+            }
+        }
+        k.id > c.last_id.as_str()
     }
 
     /// Documents of a scan's page, in order.
@@ -2478,18 +3116,6 @@ impl<'t> IndexExecution<'t> {
         out
     }
 
-    /// Sort values when every sort field is `_score` or `_id`.
-    fn known_sort_values(&self, id: &str, score: Option<f64>) -> Vec<Value> {
-        self.spec
-            .sort
-            .iter()
-            .map(|s| match s.field.as_str() {
-                "_score" => score.map(Value::F64).unwrap_or(Value::Null),
-                _ => Value::String(id.to_string()),
-            })
-            .collect()
-    }
-
     /// The row of a document if it is available and matches: tail rows are
     /// in memory, flushed rows must have been fetched (and are checked:
     /// live, with the document id that named them, authorized, and against
@@ -2502,15 +3128,16 @@ impl<'t> IndexExecution<'t> {
         let Some(id) = self.doc_ids.get(&d) else {
             return Ok(None);
         };
-        let key = RowKey::new(self.spec.model.as_str(), id.as_str());
-        let Some(fetched) = self.rows.get(&key) else {
+        let Some(fetched) = self.rows.get(id) else {
             return Ok(None);
         };
-        match fetched {
+        let id = &**id;
+        match fetched.get() {
             Some((row, doc)) => {
-                if *doc != Some(d) && !row.is_deleted() {
+                if doc != Some(d) && !row.is_deleted() {
                     return Err(Error::CorruptSegment(format!(
-                        "index document {d} names row {key:?}, whose document is {doc:?}"
+                        "index document {d} names row {}/{id}, whose document is {doc:?}",
+                        self.spec.model
                     )));
                 }
                 let ok = !row.is_deleted()
@@ -2524,22 +3151,17 @@ impl<'t> IndexExecution<'t> {
                 Ok(Some(ok.then_some(row)))
             }
             None if is_sure => Err(Error::CorruptSegment(format!(
-                "index document {d} names row {key:?}, which is not stored"
+                "index document {d} names row {}/{id}, which is not stored",
+                self.spec.model
             ))),
             None => Ok(Some(None)),
         }
     }
 
-    fn finish(&mut self, row_docs: &[u64]) -> Result<IndexOutput> {
-        let out = self.finish_inner(row_docs)?;
-        Ok(out)
-    }
-
-    fn finish_inner(&mut self, row_docs: &[u64]) -> Result<IndexOutput> {
+    fn finish(&mut self) -> Result<IndexOutput> {
         let ev = self.evaluated.as_ref().expect("evaluated");
         let sel = self.selection.as_ref().expect("selected");
         let model = self.spec.model.as_str();
-        let fetched: BTreeSet<u64> = row_docs.iter().copied().collect();
 
         match &self.mode {
             Mode::Count | Mode::ScanCount(_) => {
@@ -2550,6 +3172,18 @@ impl<'t> IndexExecution<'t> {
                     }
                 }
                 self.counts.rows_matched = n;
+                return Ok(IndexOutput::Count(n));
+            }
+            Mode::Scan(_) if self.borrow_rows => {
+                let mut docs = Vec::new();
+                for d in self.scan_page() {
+                    if let Some(Some(_)) = self.checked_row(d, true)? {
+                        docs.push(d);
+                    }
+                }
+                let n = docs.len() as u64;
+                self.counts.rows_returned = n;
+                self.scan_docs = docs;
                 return Ok(IndexOutput::Count(n));
             }
             Mode::Scan(_) => {
@@ -2590,12 +3224,20 @@ impl<'t> IndexExecution<'t> {
             Mode::Query => {}
         }
 
-        // Documents that match, with their rows when available.
+        // Documents that match, with their rows when available: every
+        // document whose row decides whether it matches, and those that can
+        // reach the page (ranked by known values unless the window's order
+        // needs rows).
         let mut matched_total: u64 = ev.sure.len();
-        let ordered = self.strategy == Some(Selector::Ordered);
-        let needs_rows = ordered || self.rest_needs_rows();
-        let mut entries: Vec<PageEntry<'_>> = Vec::new();
-        for d in sel.window.union(&sel.ids).iter() {
+        let needs_rows = self.needs_window_rows();
+        let candidates = self.row_plan.as_ref().and_then(|p| p.candidates.as_ref());
+        let docs = match candidates {
+            Some(c) => c.union(&sel.window.union(&sel.ids).intersect(&ev.maybe)),
+            None => sel.window.union(&sel.ids),
+        };
+        let mut by_rows: Vec<PageEntry<'_>> = Vec::new();
+        let mut by_known: Vec<(Known<'_>, Option<&RowState>)> = Vec::new();
+        for d in docs.iter() {
             let is_sure = ev.sure.contains(d);
             let row = match self.checked_row(d, is_sure)? {
                 Some(Some(r)) => Some(r),
@@ -2619,40 +3261,57 @@ impl<'t> IndexExecution<'t> {
             let Some(id) = self.id_of(d) else {
                 continue;
             };
+            if !needs_rows {
+                by_known.push((self.known(d, id), row));
+                continue;
+            }
             let score = self.doc_score_value(d);
-            let vals = match row {
-                Some(r) if needs_rows || fetched.contains(&d) || is_tail(d) => {
-                    extract_sort_values(&self.spec.sort, id, r, score)
-                }
-                None if needs_rows => {
-                    return Err(Error::Validation(format!(
-                        "index executor: window row {id} was not fetched"
-                    )))
-                }
-                _ => self.known_sort_values(id, score),
+            let Some(r) = row else {
+                return Err(Error::Validation(format!(
+                    "index executor: window row {id} was not fetched"
+                )));
             };
-            entries.push((vals, id.to_string(), row, score));
-        }
-        if let Some(c) = &self.spec.after {
-            entries.retain(|(v, id, _, _)| {
-                compare_sort_tuples(v, id, &c.sort_values, &c.last_id, &self.spec.sort)
-                    == Ordering::Greater
-            });
+            by_rows.push((extract_sort_values(&self.spec.sort, id, r, score), id.to_string(), row, score));
         }
         let offset = self.spec.offset.unwrap_or(0);
         let end = self.spec.limit.map_or(usize::MAX, |l| offset.saturating_add(l).saturating_add(1));
-        let cmp = |a: &(Vec<Value>, String, Option<&RowState>, Option<f64>),
-                   b: &(Vec<Value>, String, Option<&RowState>, Option<f64>)| {
-            compare_sort_tuples(&a.0, &a.1, &b.0, &b.1, &self.spec.sort)
+        // The page in order, each document with its row if fetched.
+        let ordered: Vec<PageRow<'_>> = if needs_rows {
+            if let Some(c) = &self.spec.after {
+                by_rows.retain(|(v, id, _, _)| {
+                    compare_sort_tuples(v, id, &c.sort_values, &c.last_id, &self.spec.sort)
+                        == Ordering::Greater
+                });
+            }
+            let cmp = |a: &PageEntry<'_>, b: &PageEntry<'_>| {
+                compare_sort_tuples(&a.0, &a.1, &b.0, &b.1, &self.spec.sort)
+            };
+            if end < by_rows.len() {
+                by_rows.select_nth_unstable_by(end, cmp);
+                by_rows.truncate(end);
+            }
+            by_rows.sort_by(cmp);
+            by_rows
+                .iter()
+                .map(|(v, id, row, score)| (id.as_str(), *row, *score, Some(v.clone())))
+                .collect()
+        } else {
+            if self.spec.after.is_some() {
+                by_known.retain(|(k, _)| self.after_cursor(k));
+            }
+            if end < by_known.len() {
+                by_known.select_nth_unstable_by(end, |a, b| self.cmp_known(&a.0, &b.0));
+                by_known.truncate(end);
+            }
+            by_known.sort_by(|a, b| self.cmp_known(&a.0, &b.0));
+            by_known
+                .iter()
+                .map(|(k, row)| (k.id, *row, k.score, None))
+                .collect()
         };
-        if end < entries.len() {
-            entries.select_nth_unstable_by(end, cmp);
-            entries.truncate(end);
-        }
-        entries.sort_by(cmp);
         let mut page: Vec<ScoredRow> = Vec::new();
         let mut has_next = false;
-        for (vals, id, row, score) in entries.into_iter().skip(offset) {
+        for (id, row, score, vals) in ordered.into_iter().skip(offset) {
             if self.spec.limit.is_some_and(|l| page.len() >= l) {
                 has_next = true;
                 break;
@@ -2660,11 +3319,13 @@ impl<'t> IndexExecution<'t> {
             let row = row.ok_or_else(|| {
                 Error::Validation(format!("index executor: page row {id} was not fetched"))
             })?;
+            let sort_values =
+                vals.unwrap_or_else(|| extract_sort_values(&self.spec.sort, id, row, score));
             page.push(ScoredRow {
-                id,
+                id: id.to_string(),
                 row: row.clone(),
                 score,
-                sort_values: vals,
+                sort_values,
             });
         }
         let next_cursor = if has_next {
@@ -2736,16 +3397,6 @@ fn as_str_bound(b: &Bound<String>) -> Bound<&str> {
         Bound::Unbounded => Bound::Unbounded,
         Bound::Included(s) => Bound::Included(s.as_str()),
         Bound::Excluded(s) => Bound::Excluded(s.as_str()),
-    }
-}
-
-fn merge_fetched(acc: &mut FetchedRow, row: &RowState, id: Option<u64>) {
-    match acc {
-        None => *acc = Some((row.clone(), id)),
-        Some((existing, eid)) => {
-            existing.merge_from(row);
-            *eid = (*eid).max(id);
-        }
     }
 }
 

@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    FooterCache, IndexExecution, IndexExplain, IndexOutput, ScanSpec, Tail,
+    FooterCache, IndexExecution, IndexExplain, IndexOutput, OverlayMasks, ScanSpec, Tail,
+    OVERLAY_MASK_VIEWS,
 };
 use crate::error::{Error, Result};
 use crate::index::DocSet64;
-use crate::layer::{get_flushed_row_with_doc_id, ReadView};
+use crate::layer::{get_flushed_row_with_doc_id, MemLayer, ReadView};
 use crate::manifest::FieldStats;
 use crate::protocol::SyncFilter;
 use crate::query::{AggregateResult, QueryLimits, QueryResult, QuerySpec};
@@ -85,31 +86,98 @@ pub fn full_text_lens(schema: &SchemaDescriptor, model: &str, row: &RowState) ->
 
 /// The in-memory rows of `view` for `model`.
 pub fn tail<'a, O: ObjectStore>(view: &ReadView<'a, O>, model: &str) -> Result<Tail<'a>> {
+    if std::iter::once(view.memtable)
+        .chain(view.overlays.iter().copied())
+        .any(MemLayer::rows_only)
+    {
+        return Err(Error::InvalidQuery(
+            "this engine keeps rows without postings (a server hot engine): \
+             query through the index reader"
+                .into(),
+        ));
+    }
     let mut masked = view.masked.ids.get(model).cloned().unwrap_or_default();
     let mut masked_stats = view.masked.stats.get(model).cloned().unwrap_or_default();
-    // Overlay rows over flushed rows the memtable does not hold.
+    // Overlay rows over flushed rows the memtable does not hold: their
+    // flushed versions come from the engine's cache (a point read on a
+    // miss), and what they add to the masks is kept per view.
+    if !view.overlays.is_empty() {
+        let mut cache = view.caches.flushed_versions(view.manifest);
+        let versions: Vec<u64> = std::iter::once(view.memtable)
+            .chain(view.overlays.iter().copied())
+            .map(MemLayer::version)
+            .collect();
+        let pos = cache
+            .views
+            .iter()
+            .position(|(m, v, _)| m == model && *v == versions);
+        let add = match pos {
+            Some(i) => cache.views[i].2.clone(),
+            None => {
+                let add = overlay_masks(view, model, &mut cache.rows)?;
+                if cache.views.len() >= OVERLAY_MASK_VIEWS {
+                    cache.views.remove(0);
+                }
+                cache.views.push((model.to_string(), versions, add.clone()));
+                add
+            }
+        };
+        // An overlay row's flushed id is never one of the memtable's masks
+        // (those rows are skipped), so the sets are disjoint.
+        masked = masked.union(&add.ids);
+        for (field, s) in add.stats {
+            let t = masked_stats.entry(field).or_default();
+            t.docs += s.docs;
+            t.tokens += s.tokens;
+        }
+    }
+    let mut layers = vec![view.memtable];
+    layers.extend(view.overlays.iter().copied());
+    Ok(Tail::layers(layers, masked, masked_stats))
+}
+
+/// The flushed documents (and their full-text statistics) that the
+/// overlays of `view` supersede beyond the memtable's masks: the live
+/// flushed version of every overlay row the memtable does not hold.
+/// `versions` caches each row's flushed version (`None`: none live).
+pub(crate) fn overlay_masks<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    model: &str,
+    versions: &mut super::FlushedVersionMap,
+) -> Result<OverlayMasks> {
+    let mut add = OverlayMasks::default();
     let mut seen: BTreeSet<&RowKey> = BTreeSet::new();
     for layer in &view.overlays {
         for (key, _) in layer.scan_model(model) {
             if view.memtable.contains_key(key) || !seen.insert(key) {
                 continue;
             }
-            if let Some((row, Some(id))) =
-                get_flushed_row_with_doc_id(view.objects, view.manifest, view.footer_cache, key)?
-            {
-                if !row.is_deleted() && masked.insert(id) {
-                    for (field, len) in full_text_lens(view.schema, model, &row) {
-                        let s = masked_stats.entry(field).or_default();
+            if !versions.contains_key(key) {
+                let version = match get_flushed_row_with_doc_id(
+                    view.objects,
+                    view.manifest,
+                    view.footer_cache,
+                    key,
+                )? {
+                    Some((row, Some(id))) if !row.is_deleted() => {
+                        Some((id, full_text_lens(view.schema, model, &row)))
+                    }
+                    _ => None,
+                };
+                versions.insert(key.clone(), version);
+            }
+            if let Some(Some((id, lens))) = versions.get(key) {
+                if add.ids.insert(*id) {
+                    for (field, len) in lens {
+                        let s = add.stats.entry(field.clone()).or_default();
                         s.docs += 1;
-                        s.tokens += u64::from(len);
+                        s.tokens += u64::from(*len);
                     }
                 }
             }
         }
     }
-    let mut layers = vec![view.memtable];
-    layers.extend(view.overlays.iter().copied());
-    Ok(Tail::layers(layers, masked, masked_stats))
+    Ok(add)
 }
 
 /// What to execute over a view.
@@ -208,6 +276,27 @@ pub fn scan<O: ObjectStore>(
     filter: Option<&SyncFilter>,
 ) -> Result<Vec<(RowKey, RowState)>> {
     run(view, ViewJob::Scan(spec, false), filter, &QueryLimits::default())?.into_rows()
+}
+
+/// [`scan`] encoded as a rows frame ([`crate::value::encode_rows`]) straight
+/// from where the rows are held, without copying them.
+pub fn scan_frame<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec: &ScanSpec,
+    filter: Option<&SyncFilter>,
+) -> Result<Vec<u8>> {
+    let mut exec = execution(view, ViewJob::Scan(spec, false), filter, &QueryLimits::default())?
+        .borrow_rows();
+    exec.run_cached(view.objects, view.manifest)?;
+    let rows = exec.scan_rows();
+    let mut w = crate::codec::BinWriter::new();
+    w.write_u32(rows.len() as u32);
+    for (id, row) in rows {
+        w.write_str(&spec.model);
+        w.write_str(id);
+        row.encode(&mut w);
+    }
+    Ok(w.into_bytes())
 }
 
 pub fn scan_count<O: ObjectStore>(

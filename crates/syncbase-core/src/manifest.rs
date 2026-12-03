@@ -10,6 +10,17 @@ fn default_schema_version() -> u32 {
     1
 }
 
+/// Where an immutable object's footer lies (what its trailer says), so a
+/// reader fetches the footer without a trailer round (RFC 0003 section 9.2).
+/// Checked like the trailer: the footer ends where the trailer starts, and
+/// its bytes have this CRC32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FooterLoc {
+    pub offset: u64,
+    pub len: u32,
+    pub crc32: u32,
+}
+
 /// Metadata for one immutable segment file in object storage (R2 / S3 / OPFS).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +37,10 @@ pub struct SegmentMeta {
     pub sync_groups: Vec<String>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    /// The footer's location; absent in manifests written before it was
+    /// recorded (the reader then reads the trailer first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<FooterLoc>,
 }
 
 /// Exact statistics of one full-text field over the live documents of a
@@ -271,6 +286,7 @@ mod tests {
             row_count: 2,
             sync_groups: vec![],
             schema_version: 3,
+            footer: None,
         }
     }
 

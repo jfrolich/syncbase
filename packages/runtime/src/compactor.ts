@@ -44,7 +44,7 @@ import {
   wrapR2Bucket,
 } from "./object-store.ts";
 import { DeltaFold, catchUpFromPacks, visibleSegmentBytes } from "./pack.ts";
-import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds, withFooter } from "./row-source.ts";
 import type { RangeReadStats, SyncbaseIndexWasm, TailSnapshot } from "./search-index.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
 import { DeclarativeQueryError, isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
@@ -323,6 +323,7 @@ export async function compactWorkspaceR2(params: {
     syncGroups: hasPublicRow ? [] : Array.from(syncGroups),
     schemaVersion: targetSchemaVersion,
     ...(keyBounds ?? {}),
+    ...withFooter(outBytes),
   };
 
   const removeIds = manifest.segments.map((s) => s.id);

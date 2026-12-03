@@ -34,6 +34,8 @@ import {
  */
 export interface RustWasmEngineInstance {
   headSeq(): bigint;
+  /** Keep confirmed rows without postings (`true`); queries then fail. */
+  setRowsOnly?(rowsOnly: boolean): void;
   manifestJson(): string;
   applyLocal(clientEventId: string, opJson: string): string;
   applyServerBatch(batchJson: string): string;
@@ -370,6 +372,17 @@ export class WasmLocalEngine implements LocalEngineAdapter {
 
   headSeq(): number {
     return Number(this._wasm.headSeq());
+  }
+
+  /**
+   * Keep confirmed rows without in-memory postings (`true`), or with them
+   * (`false`, the default). For an engine that answers no queries over
+   * confirmed rows: the server's hot engine serves point reads and key
+   * scans, and its queries run on the index reader. Saves the postings'
+   * upkeep on every write and their memory; queries over confirmed rows fail.
+   */
+  setRowsOnly(rowsOnly: boolean): void {
+    this._wasm.setRowsOnly?.(rowsOnly);
   }
 
   partitionSeqs(): PartitionCursorMap {

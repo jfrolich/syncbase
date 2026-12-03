@@ -199,6 +199,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         &self.schema
     }
 
+    /// Keep in-memory rows without postings (`true`), or with them again
+    /// (`false`), in the confirmed memtable. An engine that answers no
+    /// queries over confirmed rows (the server's hot engine: its reads are
+    /// point reads and key scans, its queries run on the index reader)
+    /// saves the postings' upkeep and memory; its queries fail.
+    pub fn set_rows_only(&mut self, rows_only: bool) {
+        self.memtable.set_rows_only(rows_only, &self.schema);
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }

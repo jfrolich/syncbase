@@ -52,6 +52,25 @@ export class IndexBuildingError extends Error {
 }
 
 /**
+ * The index changed under a query faster than it could settle: the manifest
+ * and the owner's tail never agreed on one `flushedSeq` within
+ * {@link MAX_SETTLE_ATTEMPTS} reloads, or objects of
+ * {@link MAX_MISSING_RESTARTS} manifests in a row were deleted by
+ * compactions before they were read. Retry later (HTTP 503).
+ */
+export class IndexReadRetryError extends Error {
+  constructor(detail: string) {
+    super(`index-changing: ${detail}`);
+    this.name = "IndexReadRetryError";
+  }
+}
+
+/** Reloads of manifests or tail until both name one `flushedSeq`. */
+export const MAX_SETTLE_ATTEMPTS = 8;
+/** Executions restarted on a fresh manifest because an object was gone. */
+export const MAX_MISSING_RESTARTS = 3;
+
+/**
  * Caches of immutable objects an edge isolate keeps across requests: decoded
  * footers per storage root, parsed index levels objects, levels manifests
  * and fetched byte ranges.
@@ -152,8 +171,11 @@ export async function runEdgeQuery(p: EdgeQueryParams): Promise<EdgeQueryOutcome
     try {
       return { ...(await execute(p, store, schemaJson, specJson, loaded, tails)), restarts };
     } catch (err) {
-      if (!(err instanceof IndexObjectMissingError) || restarts >= 1) throw err;
+      if (!(err instanceof IndexObjectMissingError)) throw err;
       // A compaction replaced the object after this manifest was read.
+      if (restarts >= MAX_MISSING_RESTARTS) {
+        throw new IndexReadRetryError(`${err.objectKey} was gone after ${restarts + 1} manifests; retry`);
+      }
       restarts++;
     }
   }
@@ -173,9 +195,9 @@ async function loadConsistent(
       return t !== undefined && t.flushedSeq !== l.flushedSeq;
     });
     if (stale.length === 0) return { loaded, tails };
-    if (attempt >= 8) {
+    if (attempt >= MAX_SETTLE_ATTEMPTS) {
       const detail = stale.map((l) => `${l.part.id || "(workspace)"}: manifest ${l.flushedSeq}, tail ${tails[l.part.id]!.flushedSeq}`);
-      throw new Error(`edge query: manifest and tail did not settle on one flushedSeq (${detail.join("; ")})`);
+      throw new IndexReadRetryError(`manifest and tail did not settle on one flushedSeq (${detail.join("; ")}); retry`);
     }
     // Read the older side again: the manifest when the tail is ahead, the
     // tail when a consolidation landed after it was read.

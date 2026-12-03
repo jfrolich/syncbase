@@ -16,7 +16,7 @@ import {
   type RowState,
   mergeRowStates,
 } from "@syncbase/client";
-import type { R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
+import type { FooterLoc, R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
 import type { ObjectStoreLike, SegmentBlockCache } from "./object-store.ts";
 import { type RangeReadableSegmentCodec, type SegmentRow, SegmentObjectMissingError } from "./wasm-codec.ts";
 
@@ -99,6 +99,26 @@ export function isDedupOnlySegment(seg: SegmentMeta): boolean {
  * between user models and `__sb_dedup` as live data. Pure system-row segments
  * (compacted L1+ dedup segments) store their bounds in both pairs.
  */
+/**
+ * The footer location a segment's 32-byte trailer names (`SBSEG001`:
+ * footer offset u64, length u32, CRC32 u32, little-endian), for its
+ * `SegmentMeta.footer`.
+ */
+export function segmentFooterLoc(bytes: Uint8Array): FooterLoc | undefined {
+  if (bytes.byteLength < 40) return undefined;
+  const t = new DataView(bytes.buffer, bytes.byteOffset + bytes.byteLength - 32, 32);
+  const magic = String.fromCharCode(...bytes.subarray(bytes.byteLength - 8));
+  if (magic !== "SBSEG001") return undefined;
+  const offset = Number(t.getBigUint64(0, true));
+  return { offset, len: t.getUint32(8, true), crc32: t.getUint32(12, true) };
+}
+
+/** `{ footer }` of a segment's bytes, or nothing. */
+export function withFooter(bytes: Uint8Array): { footer?: FooterLoc } {
+  const footer = segmentFooterLoc(bytes);
+  return footer ? { footer } : {};
+}
+
 export function rowKeyBounds(
   rows: ReadonlyArray<{ key: RowKey }>,
 ): { minKey: RowKey; maxKey: RowKey; dedupMinKey?: RowKey; dedupMaxKey?: RowKey } | null {

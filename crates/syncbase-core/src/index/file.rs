@@ -54,6 +54,10 @@ pub struct IndexFileMeta {
     /// Analyzer id per full-text field this file was built with.
     #[serde(default)]
     pub analyzers: BTreeMap<String, String>,
+    /// The footer's location; absent in manifests written before it was
+    /// recorded (the reader then reads the trailer first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<crate::manifest::FooterLoc>,
 }
 
 /// Footer entry of one block.
@@ -794,10 +798,15 @@ impl IndexWriter {
         out.extend_from_slice(&footer);
         // Trailer: footer offset u64, footer length u32, footer CRC32 u32,
         // version u32, reserved u32 (0), magic.
+        let loc = crate::manifest::FooterLoc {
+            offset: footer_offset,
+            len: footer.len() as u32,
+            crc32: crc32fast::hash(&footer),
+        };
         let mut w = BinWriter::with_capacity(INDEX_TRAILER_LEN);
-        w.write_u64(footer_offset);
-        w.write_u32(footer.len() as u32);
-        w.write_u32(crc32fast::hash(&footer));
+        w.write_u64(loc.offset);
+        w.write_u32(loc.len);
+        w.write_u32(loc.crc32);
         w.write_u32(INDEX_VERSION);
         w.write_u32(0);
         w.write_raw(INDEX_MAGIC);
@@ -811,6 +820,7 @@ impl IndexWriter {
             deletes: self.deletes,
             byte_size: out.len() as u64,
             analyzers,
+            footer: Some(loc),
         };
         Ok((out, meta))
     }

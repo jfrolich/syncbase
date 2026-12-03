@@ -141,8 +141,8 @@ pub use file::{
     DEFAULT_INDEX_FILE_BYTES, INDEX_MAGIC, INDEX_TRAILER_LEN, INDEX_VERSION,
 };
 pub use frame::{
-    decode_frame, FrameHeader, ListKind, Payload, Posting, ScoreBound, DELETE_INDEX, DOC_INDEX,
-    FRAME_CAPACITY, SYNC_GROUP_INDEX,
+    decode_frame, doc_table_rows, FrameHeader, ListKind, Payload, Posting, ScoreBound,
+    DELETE_INDEX, DOC_INDEX, FRAME_CAPACITY, SYNC_GROUP_INDEX,
 };
 pub use merge::{
     merge_index_files, merge_index_files_to_vec, DeleteSets, MergeOptions, MergeStats, MergedFiles,

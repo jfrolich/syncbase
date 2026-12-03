@@ -332,6 +332,23 @@ impl World {
         // Superseded flushed versions stay masked (a migration once lost
         // masks when renumbered ids collided).
         self.engine().assert_tail_masks();
+        // The engine's cached overlay masks equal a fresh computation (they
+        // are keyed on layer versions and the flushed state).
+        for tv in [TailView::Optimistic, TailView::Overlay("fork")] {
+            let v = self.engine().tail_view(tv).unwrap();
+            let tail = view_exec::tail(&v, MODEL).unwrap();
+            let mut masked = v.masked.ids.get(MODEL).cloned().unwrap_or_default();
+            let mut stats = v.masked.stats.get(MODEL).cloned().unwrap_or_default();
+            let fresh = view_exec::overlay_masks(&v, MODEL, &mut Default::default()).unwrap();
+            masked = masked.union(&fresh.ids);
+            for (f, s) in fresh.stats {
+                let t = stats.entry(f).or_default();
+                t.docs += s.docs;
+                t.tokens += s.tokens;
+            }
+            assert_eq!(tail.masked.to_vec(), masked.to_vec(), "{tv:?} masks");
+            assert_eq!(tail.masked_stats, stats, "{tv:?} mask statistics");
+        }
     }
 
     fn apply_inner(&mut self, n: usize, step: &WStep) {
@@ -1112,6 +1129,7 @@ fn check_query(
         "{ctx}: {} rounds",
         trace.rounds.len()
     );
+    check_segments_opened(engine, &trace, &exec, &ctx)?;
     let new_set: BTreeSet<String> = ids_of(&new).into_iter().collect();
     prop_assert_eq!(&new_set, &oracle_set, "{} match set (oracle)", ctx);
     prop_assert_eq!(new.total, Some(expect.len()), "{} total", ctx);
@@ -1236,6 +1254,7 @@ fn check_query(
             );
             check_data_blocks_hold_page(engine, &trace, &page)?;
         }
+        check_segments_opened(engine, &trace, &exec, &ctx)?;
         seen_new.extend(ids_of(&page));
         match page.next_cursor {
             Some(c) => {
@@ -1361,6 +1380,58 @@ fn check_scans(
             .collect();
         prop_assert_eq!(got, want, "{:?} sync group", tv);
     }
+    Ok(())
+}
+
+/// Row segments are opened only for the rows looked up (RFC 0003 section
+/// 9.2): every segment object read covers a looked-up key in its key range,
+/// and a key lies in the range of at most one segment per level besides L0
+/// (levels are key-disjoint, also after compactions), so a query opens at
+/// most `looked-up keys x (levels + L0 segments)` segments.
+fn check_segments_opened(
+    engine: &Engine,
+    trace: &Trace,
+    exec: &IndexExecution<'_>,
+    ctx: &str,
+) -> std::result::Result<(), TestCaseError> {
+    let segments = &engine.manifest().segments;
+    let keys: Vec<RowKey> = exec
+        .looked_up_ids()
+        .into_iter()
+        .map(|id| RowKey::new(MODEL, id))
+        .collect();
+    let covers = |s: &crate::manifest::SegmentMeta, k: &RowKey| match (&s.min_key, &s.max_key) {
+        (Some(lo), Some(hi)) => k >= lo && k <= hi,
+        _ => true,
+    };
+    let opened: BTreeSet<&str> = trace
+        .rounds
+        .iter()
+        .flatten()
+        .filter(|r| segments.iter().any(|s| s.id == r.key))
+        .map(|r| r.key.as_str())
+        .collect();
+    for id in &opened {
+        let seg = segments.iter().find(|s| s.id == *id).unwrap();
+        prop_assert!(
+            keys.iter().any(|k| covers(seg, k)),
+            "{ctx}: segment {id} opened for none of the looked-up keys {keys:?}"
+        );
+    }
+    let l0 = segments.iter().filter(|s| s.level == 0).count();
+    let levels: BTreeSet<u8> = segments.iter().filter(|s| s.level > 0).map(|s| s.level).collect();
+    for k in &keys {
+        for &level in &levels {
+            let n = segments.iter().filter(|s| s.level == level && covers(s, k)).count();
+            prop_assert!(n <= 1, "{ctx}: {n} segments of level {level} cover {k:?}");
+        }
+    }
+    prop_assert!(
+        opened.len() <= keys.len() * (levels.len() + l0),
+        "{ctx}: {} segments opened for {} keys",
+        opened.len(),
+        keys.len()
+    );
     Ok(())
 }
 
@@ -1614,6 +1685,83 @@ fn ranked_query_reads_only_its_lists_and_the_page() {
     );
 }
 
+/// Regression: the engine's cache of resolved row ids was keyed by index
+/// file only, but document ids are allocated per model, so a file holding
+/// documents of two models answered one model's id with the other's row
+/// ("index document 0 names row ..., which is not stored").
+#[test]
+fn regression_resolved_row_ids_are_cached_per_model() {
+    let mut engine = SyncbaseEngine::open(
+        schema_variant(false),
+        MemoryObjectStore::new(),
+        MemoryWalStore::new(),
+    )
+    .unwrap();
+    let mut seq = 0;
+    for i in 0..4 {
+        commit(
+            &mut engine,
+            &mut seq,
+            put(&format!("m{i}"), &[("team", Value::String("eng".into()))], &["g:eng"]),
+        );
+        let mut other = put(&format!("o{i}"), &[("team", Value::String("eng".into()))], &["g:eng"]);
+        if let MutationOp::Put { model, .. } = &mut other {
+            *model = OTHER.into();
+        }
+        commit(&mut engine, &mut seq, other);
+    }
+    engine.flush_l0().unwrap();
+    // One flush: one index file with documents 0..4 of both models.
+    for _ in 0..2 {
+        for (model, prefix) in [(MODEL, "m"), (OTHER, "o")] {
+            let rows = engine.scan_sync_group("g:eng", Some(model)).unwrap();
+            let ids: Vec<&str> = rows.iter().map(|(k, _)| k.id.as_str()).collect();
+            assert_eq!(ids.len(), 4, "{model}: {ids:?}");
+            assert!(ids.iter().all(|id| id.starts_with(prefix)), "{model}: {ids:?}");
+            let spec = QuerySpec::new(model)
+                .with_filter(FilterExpr::eq("team", Value::String("eng".into())));
+            let (out, _, _) = run_new(&engine, TailView::Confirmed, &spec, None);
+            let res = out.into_query().unwrap();
+            assert!(res.hits.iter().all(|h| h.id.starts_with(prefix)), "{model}");
+            assert_eq!(res.hits.len(), 4);
+        }
+    }
+}
+
+/// A rows-only engine (the server's hot engine) keeps rows for point reads
+/// and key scans, rejects queries, and answers them again once its
+/// postings are rebuilt.
+#[test]
+fn rows_only_engine_serves_reads_and_rejects_queries() {
+    let mut engine = SyncbaseEngine::open(
+        schema_variant(false),
+        MemoryObjectStore::new(),
+        MemoryWalStore::new(),
+    )
+    .unwrap();
+    engine.set_rows_only(true);
+    let mut seq = 0;
+    for i in 0..6 {
+        let team = if i % 2 == 0 { "eng" } else { "ops" };
+        commit(
+            &mut engine,
+            &mut seq,
+            put(&format!("r{i}"), &[("team", Value::String(team.into()))], &[&format!("g:{team}")]),
+        );
+        if i == 2 {
+            engine.flush_l0().unwrap();
+        }
+    }
+    assert!(engine.get(MODEL, "r4").unwrap().is_some());
+    assert_eq!(engine.scan_model(MODEL, None).unwrap().len(), 6);
+    let err = engine.scan_sync_group("g:eng", Some(MODEL)).unwrap_err().to_string();
+    assert!(err.contains("without postings"), "{err}");
+    engine.set_rows_only(false);
+    let rows = engine.scan_sync_group("g:eng", Some(MODEL)).unwrap();
+    let ids: Vec<&str> = rows.iter().map(|(k, _)| k.id.as_str()).collect();
+    assert_eq!(ids, ["r0", "r2", "r4"]);
+}
+
 #[test]
 fn unrequested_and_short_ranges_are_errors() {
     let mut engine = SyncbaseEngine::open(
@@ -1839,16 +1987,18 @@ fn selective_query_on_50k_rows_reads_little() {
             io.bytes, store_bytes, io
         );
         assert!(trace.rounds.len() <= MAX_ROUNDS);
-        // 4% of the store (3% before segment v7 dropped the posting blocks,
-        // which shrank the store by more than the footers shrank). Most of it
-        // is whole 32 KB index blocks fetched for short lists (`__sg`,
-        // `__del`, the term) in each of the 8 index files, and the footers of
-        // the segments holding the page.
-        assert!(
-            io.bytes * 100 < store_bytes * 4,
-            "{} of {store_bytes} bytes",
-            io.bytes
-        );
+        // Absolute bounds, whatever the store's size (430 KB of 12.7 MB
+        // here): no trailer reads (the manifest locates every footer), the
+        // footers of the 8 index files, the index blocks of the short lists
+        // (`__sg`, `__del`, the term; whole 32 KB blocks) in each, and one
+        // segment footer and data block per hit of the page (the segments
+        // holding it, nothing else).
+        assert_eq!(io.index_trailers + io.segment_trailers, 0, "{io:?}");
+        assert!(io.index_footers <= 8, "{io:?}");
+        assert!(io.index_blocks <= 32, "{io:?}");
+        assert!(io.segment_footers <= res.hits.len() as u64, "{io:?}");
+        assert!(io.data_blocks <= res.hits.len() as u64, "{io:?}");
+        assert!(io.bytes < 512 * 1024, "{} of {store_bytes} bytes", io.bytes);
     }
 }
 

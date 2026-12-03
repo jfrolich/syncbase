@@ -120,6 +120,16 @@ export interface DurableObjectStateLike {
 /**
  * Segment metadata mirrored from `syncbase-core::Manifest`.
  */
+/**
+ * Where an immutable object's footer lies (Rust `FooterLoc`): what its
+ * trailer says, so a reader fetches the footer without reading the trailer.
+ */
+export interface FooterLoc {
+  offset: number;
+  len: number;
+  crc32: number;
+}
+
 export interface SegmentMeta {
   id: string;
   level: number;
@@ -137,6 +147,8 @@ export interface SegmentMeta {
   /** Key bounds of `__sb_dedup` rows in this segment when mixed with user rows (L0). */
   dedupMinKey?: RowKey;
   dedupMaxKey?: RowKey;
+  /** The footer's location (absent in metas written before it was recorded). */
+  footer?: FooterLoc;
 }
 
 export interface WorkspaceManifest {

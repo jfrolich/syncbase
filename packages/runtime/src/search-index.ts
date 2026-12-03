@@ -18,7 +18,7 @@
  */
 
 import { type RowKey, type RowState, rowStateToRustJson } from "@syncbase/client";
-import type { SegmentMeta } from "./bindings.ts";
+import type { FooterLoc, SegmentMeta } from "./bindings.ts";
 import type { SegmentBlockCache } from "./object-store.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
 
@@ -47,6 +47,8 @@ export interface IndexFileMeta {
   byteSize: number;
   /** Analyzer id per `<model>.<field>`. */
   analyzers: Record<string, string>;
+  /** The footer's location (absent in metas written before it was recorded). */
+  footer?: FooterLoc;
 }
 
 /**

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::block_cache::{BlockCacheRef, CachedBlock};
 use crate::codec::{BinReader, BinWriter};
 use crate::error::{Error, Result};
-use crate::manifest::SegmentMeta;
+use crate::manifest::{FooterLoc, SegmentMeta};
 use crate::query::bloom::KeyBloomFilter;
 use crate::schema::SchemaDescriptor;
 use crate::storage::ObjectStore;
@@ -16,38 +16,36 @@ use crate::value::{RowKey, RowState};
 pub const SEGMENT_MAGIC: &[u8; 8] = b"SBSEG001";
 pub const TRAILER_LEN: usize = 32;
 pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
-/// Footer/trailer version written by `SegmentBuilder`.
-/// - Version 1: raw uncompressed blocks, implicit `schema_version = 1`.
-/// - Version 2: per-block `compressed` flag (LZ4 block, size-prepended).
-/// - Version 3: records `schema_version: u32` in both the footer and trailer.
-/// - Version 4: rows carry `recreated_seq` + `sync_groups_seq`, CRDT fields
-///   carry `checkpoint_covered_seq` (older versions decode them as 0).
-/// - Version 5: the footer carries a 256-bit split-block `KeyBloomFilter`
-///   over every `RowKey`, and `indexed` fields gain ordered `__ord:<field>`
-///   postings. Data and posting block layouts are unchanged from v4.
-/// - Version 6: each row in a data block is followed by its optional
-///   document id (RFC 0003 section 5): `u8 0` for none, or `u8 1` and a
-///   LEB128 varint. The id is not part of `RowState`. Older versions decode
-///   every row with no document id. Posting blocks, footer and Bloom filter
-///   are unchanged from v5.
-/// - Version 7: no posting blocks and no posting directory in the footer
-///   (RFC 0003 Phase 4b: queries read the search index). Readers skip the
-///   posting directory of older footers; their posting blocks are not read.
+/// Footer/trailer version written by `SegmentBuilder`, and the only one
+/// read (RFC 0003 Phase 4b). Version 7: LZ4 blocks with a per-block
+/// `compressed` flag; `schema_version` in footer and trailer; rows with
+/// `recreated_seq` + `sync_groups_seq` and CRDT fields with
+/// `checkpoint_covered_seq`; a 256-bit split-block `KeyBloomFilter` over
+/// every `RowKey` in the footer; each row in a data block followed by its
+/// optional document id (RFC 0003 section 5: `u8 0` for none, or `u8 1` and
+/// a LEB128 varint); no posting blocks and no posting directory (queries
+/// read the search index). Older segments are rejected
+/// ([`check_segment_version`]).
 pub const SEGMENT_VERSION: u32 = 7;
 
-/// First segment version whose data blocks carry a document id per row.
-pub const DOC_ID_VERSION: u32 = 6;
-
-/// First segment version whose footer carries `key_bloom`.
-pub const KEY_BLOOM_VERSION: u32 = 5;
-
-/// First segment version without posting blocks.
-pub const NO_POSTINGS_VERSION: u32 = 7;
+/// Reject a segment written in another format than [`SEGMENT_VERSION`].
+pub fn check_segment_version(version: u32) -> Result<()> {
+    if version == SEGMENT_VERSION {
+        return Ok(());
+    }
+    Err(Error::CorruptSegment(if version < SEGMENT_VERSION {
+        format!(
+            "segment format v{version} is no longer read: this build reads v{SEGMENT_VERSION} \
+             segments only; rewrite the store with a build that reads v{version} (a forced \
+             compaction writes v{SEGMENT_VERSION})"
+        )
+    } else {
+        format!("unsupported segment format v{version} (newest known v{SEGMENT_VERSION})")
+    }))
+}
 
 /// Minimum encoded size of a `RowKey` (two u32 length prefixes).
 const MIN_ROW_KEY_BYTES: usize = 8;
-/// Minimum encoded size of a `PostingKey` (three u32 length prefixes).
-const MIN_POSTING_KEY_BYTES: usize = 12;
 /// Minimum encoded size of a v1+ `RowState` (seq + bool + two counts).
 const MIN_ROW_STATE_BYTES: usize = 17;
 
@@ -222,14 +220,6 @@ impl PostingKey {
             key_value: group.into(),
         }
     }
-
-    fn decode(r: &mut BinReader<'_>) -> Result<Self> {
-        Ok(Self {
-            model: r.read_str()?,
-            index_name: r.read_str()?,
-            key_value: r.read_str()?,
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,26 +281,16 @@ impl SegmentFooter {
             w.write_u32(b.len);
             w.write_u32(b.crc32);
             w.write_u32(b.row_count);
-            if self.version >= 2 {
-                w.write_bool(b.compressed);
-            }
-        }
-        if self.version < NO_POSTINGS_VERSION {
-            // An older footer re-encoded without its (unread) posting blocks.
-            w.write_u32(0);
+            w.write_bool(b.compressed);
         }
         w.write_u32(self.sync_groups.len() as u32);
         for sg in &self.sync_groups {
             w.write_str(sg);
         }
-        if self.version >= 3 {
-            w.write_u32(self.schema_version);
-        }
-        if self.version >= KEY_BLOOM_VERSION {
-            w.write_bool(self.key_bloom.is_some());
-            if let Some(bloom) = &self.key_bloom {
-                bloom.encode(&mut w);
-            }
+        w.write_u32(self.schema_version);
+        w.write_bool(self.key_bloom.is_some());
+        if let Some(bloom) = &self.key_bloom {
+            bloom.encode(&mut w);
         }
         w.into_bytes()
     }
@@ -318,11 +298,7 @@ impl SegmentFooter {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = BinReader::new(bytes);
         let version = r.read_u32()?;
-        if !(1..=SEGMENT_VERSION).contains(&version) {
-            return Err(Error::CorruptSegment(format!(
-                "unsupported segment version {version}"
-            )));
-        }
+        check_segment_version(version)?;
         let min_seq = r.read_u64()?;
         let max_seq = r.read_u64()?;
         let row_count = r.read_u64()?;
@@ -337,7 +313,7 @@ impl SegmentFooter {
             let len = r.read_u32()?;
             let crc32 = r.read_u32()?;
             let row_count = r.read_u32()?;
-            let compressed = version >= 2 && r.read_bool()?;
+            let compressed = r.read_bool()?;
             data_blocks.push(DataBlockEntry {
                 min_key,
                 max_key,
@@ -348,28 +324,13 @@ impl SegmentFooter {
                 compressed,
             });
         }
-        if version < NO_POSTINGS_VERSION {
-            // Skip the posting directory: nothing reads segment postings.
-            let (pb_len, _) =
-                r.read_count(2 * MIN_POSTING_KEY_BYTES + 16, "SegmentFooter.posting_blocks")?;
-            for _ in 0..pb_len {
-                PostingKey::decode(&mut r)?;
-                PostingKey::decode(&mut r)?;
-                r.read_u64()?;
-                r.read_u32()?;
-                r.read_u32()?;
-                if version >= 2 {
-                    r.read_bool()?;
-                }
-            }
-        }
         let (sg_len, sg_cap) = r.read_count(4, "SegmentFooter.sync_groups")?;
         let mut sync_groups = Vec::with_capacity(sg_cap);
         for _ in 0..sg_len {
             sync_groups.push(r.read_str()?);
         }
-        let schema_version = if version >= 3 { r.read_u32()? } else { 1 };
-        let key_bloom = if version >= KEY_BLOOM_VERSION && r.read_bool()? {
+        let schema_version = r.read_u32()?;
+        let key_bloom = if r.read_bool()? {
             Some(KeyBloomFilter::decode(&mut r)?)
         } else {
             None
@@ -563,6 +524,11 @@ impl SegmentBuilder {
             row_count: rows.len() as u64,
             sync_groups,
             schema_version: self.schema_version,
+            footer: Some(FooterLoc {
+                offset: footer_offset,
+                len: footer_len,
+                crc32: footer_crc32,
+            }),
         };
         (bytes, meta)
     }
@@ -604,12 +570,8 @@ impl SegmentReader {
         let footer_len = tr.read_u32()?;
         let footer_crc32 = tr.read_u32()?;
         let version = tr.read_u32()?;
-        let raw_schema_version = tr.read_u32()?;
-        let schema_version = if version >= 3 && raw_schema_version >= 1 {
-            raw_schema_version
-        } else {
-            1
-        };
+        check_segment_version(version)?;
+        let schema_version = tr.read_u32()?.max(1);
         Ok(SegmentTrailer {
             footer_offset,
             footer_len,
@@ -643,9 +605,9 @@ impl SegmentReader {
         Self::decode_data_block_checked_versioned(bytes, expected_crc32, compressed, SEGMENT_VERSION)
     }
 
-    /// Like `decode_data_block_checked`, decoding rows written by segment
-    /// format `version` (the footer's `version`, 1..=6). Document ids (v6)
-    /// are dropped; see [`Self::decode_data_block_with_doc_ids`].
+    /// Like `decode_data_block_checked`, for a block of a segment whose
+    /// footer names format `version` (only [`SEGMENT_VERSION`] is read).
+    /// Document ids are dropped; see [`Self::decode_data_block_with_doc_ids`].
     pub fn decode_data_block_checked_versioned(
         bytes: &[u8],
         expected_crc32: u32,
@@ -659,8 +621,7 @@ impl SegmentReader {
         Ok(out)
     }
 
-    /// Decode one data block with the document id of each row (`None` for
-    /// every row of a segment older than v6).
+    /// Decode one data block with the document id of each row.
     pub fn decode_data_block_with_doc_ids(
         bytes: &[u8],
         expected_crc32: u32,
@@ -693,24 +654,16 @@ impl SegmentReader {
         raw_len: &mut usize,
         mut f: impl FnMut(RowKey, RowState, Option<u64>),
     ) -> Result<()> {
-        if !(1..=SEGMENT_VERSION).contains(&version) {
-            return Err(Error::CorruptSegment(format!(
-                "unsupported segment version {version}"
-            )));
-        }
+        check_segment_version(version)?;
         let raw = unpack_block(bytes, expected_crc32, compressed)?;
         *raw_len = raw.len();
         let mut r = BinReader::new(&raw);
-        let min_row = MIN_ROW_KEY_BYTES + MIN_ROW_STATE_BYTES + usize::from(version >= DOC_ID_VERSION);
+        let min_row = MIN_ROW_KEY_BYTES + MIN_ROW_STATE_BYTES + 1;
         let (count, _) = r.read_count(min_row, "data block rows")?;
         for _ in 0..count {
             let k = RowKey::decode(&mut r)?;
-            let v = RowState::decode_versioned(&mut r, version)?;
-            let id = if version >= DOC_ID_VERSION {
-                read_doc_id(&mut r)?
-            } else {
-                None
-            };
+            let v = RowState::decode(&mut r)?;
+            let id = read_doc_id(&mut r)?;
             f(k, v, id);
         }
         Ok(())
@@ -1034,57 +987,6 @@ mod tests {
             .collect()
     }
 
-    /// Rewrite a current segment as a legacy v1 segment (raw blocks, no flags).
-    fn to_v1(bytes: &[u8]) -> Vec<u8> {
-        let store = MemoryObjectStore::new();
-        store.put("s", bytes.to_vec()).unwrap();
-        let mut footer = SegmentReader::read_footer(&store, "s").unwrap();
-        let mut out = BinWriter::new();
-        out.write_raw(SEGMENT_MAGIC);
-        let mut relocate =
-            |offset: &mut u64, len: &mut u32, crc: &mut u32, compressed: &mut bool, data: bool| {
-                let stored = &bytes[*offset as usize..*offset as usize + *len as usize];
-                let mut raw = unpack_block(stored, *crc, *compressed)
-                    .unwrap()
-                    .into_owned();
-                if data {
-                    // Re-encode rows in the pre-v4 layout.
-                    let rows = SegmentReader::decode_data_block_checked(
-                        &raw,
-                        crc32fast::hash(&raw),
-                        false,
-                    )
-                    .unwrap();
-                    let mut w = BinWriter::new();
-                    w.write_u32(rows.len() as u32);
-                    for (k, v) in &rows {
-                        k.encode(&mut w);
-                        v.encode_legacy_v3(&mut w);
-                    }
-                    raw = w.into_bytes();
-                }
-                *offset = out.len() as u64;
-                *len = raw.len() as u32;
-                *crc = crc32fast::hash(&raw);
-                *compressed = false;
-                out.write_raw(&raw);
-            };
-        for b in &mut footer.data_blocks {
-            relocate(&mut b.offset, &mut b.len, &mut b.crc32, &mut b.compressed, true);
-        }
-        footer.version = 1;
-        let fb = footer.encode();
-        let off = out.len() as u64;
-        out.write_raw(&fb);
-        out.write_u64(off);
-        out.write_u32(fb.len() as u32);
-        out.write_u32(crc32fast::hash(&fb));
-        out.write_u32(1);
-        out.write_u32(0);
-        out.write_raw(SEGMENT_MAGIC);
-        out.into_bytes()
-    }
-
     fn read_everything(bytes: &[u8]) -> (SegmentFooter, Vec<(RowKey, RowState)>) {
         let store = MemoryObjectStore::new();
         store.put("s", bytes.to_vec()).unwrap();
@@ -1096,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn compresses_blocks_and_reads_legacy_v1_segments() {
+    fn compresses_blocks() {
         let rows = rows(400);
         let (bytes, _) = SegmentBuilder::new(4096).build("seg", 0, &rows, &schema());
         let (footer, all) = read_everything(&bytes);
@@ -1106,16 +1008,6 @@ mod tests {
         assert_eq!(all.len(), 400);
         assert_eq!(all, rows.clone().into_iter().collect::<Vec<_>>());
 
-        let legacy = to_v1(&bytes);
-        assert!(
-            legacy.len() > bytes.len(),
-            "compressed segment should be smaller"
-        );
-        let (v1_footer, v1_all) = read_everything(&legacy);
-        assert_eq!(v1_footer.version, 1);
-        assert!(v1_footer.data_blocks.iter().all(|b| !b.compressed));
-        assert_eq!(v1_all, all);
-
         // Stateless range-read helpers honour the per-block flag.
         let b = &footer.data_blocks[0];
         let block = &bytes[b.offset as usize..(b.offset + b.len as u64) as usize];
@@ -1124,71 +1016,34 @@ mod tests {
         assert!(SegmentReader::decode_data_block_checked(block, b.crc32 ^ 1, true).is_err());
     }
 
-    /// A v6 footer as v6 writers encoded it: the posting directory sits
-    /// between the data blocks and the sync groups.
-    fn encode_v6_footer(f: &SegmentFooter, postings: &[(PostingKey, PostingKey)]) -> Vec<u8> {
-        let mut w = BinWriter::new();
-        w.write_u32(6);
-        w.write_u64(f.min_seq);
-        w.write_u64(f.max_seq);
-        w.write_u64(f.row_count);
-        w.write_u32(f.data_blocks.len() as u32);
-        for b in &f.data_blocks {
-            b.min_key.encode(&mut w);
-            b.max_key.encode(&mut w);
-            w.write_u64(b.offset);
-            w.write_u32(b.len);
-            w.write_u32(b.crc32);
-            w.write_u32(b.row_count);
-            w.write_bool(b.compressed);
-        }
-        w.write_u32(postings.len() as u32);
-        for (i, (lo, hi)) in postings.iter().enumerate() {
-            for pk in [lo, hi] {
-                w.write_str(&pk.model);
-                w.write_str(&pk.index_name);
-                w.write_str(&pk.key_value);
-            }
-            w.write_u64(1000 + i as u64);
-            w.write_u32(64);
-            w.write_u32(0xdead_beef);
-            w.write_bool(true);
-        }
-        w.write_u32(f.sync_groups.len() as u32);
-        for g in &f.sync_groups {
-            w.write_str(g);
-        }
-        w.write_u32(f.schema_version);
-        w.write_bool(f.key_bloom.is_some());
-        if let Some(bloom) = &f.key_bloom {
-            bloom.encode(&mut w);
-        }
-        w.into_bytes()
-    }
-
     #[test]
-    fn v7_footers_have_no_posting_directory_and_v6_directories_are_skipped() {
-        let rows = rows(400);
-        let (bytes, _) = SegmentBuilder::new(4096).build("seg", 0, &rows, &schema());
+    fn segments_older_than_v7_are_rejected_with_a_clear_error() {
+        let (bytes, _) = SegmentBuilder::new(4096).build("seg", 0, &rows(40), &schema());
         let (footer, _) = read_everything(&bytes);
-        let v7 = footer.encode();
-        let postings = [
-            (PostingKey::index("Issue", "teamId", "team-0"), PostingKey::index("Issue", "teamId", "team-1")),
-            (PostingKey::sync_group("team:a"), PostingKey::sync_group("team:z")),
-        ];
-        let v6 = encode_v6_footer(&footer, &postings);
-        let empty_v6 = encode_v6_footer(&footer, &[]);
-        // The directory costs bytes in v6 and nothing in v7 (the count is gone too).
-        assert_eq!(v7.len() + 4, empty_v6.len());
-        assert!(v6.len() > empty_v6.len());
-        let decoded = SegmentFooter::decode(&v6).unwrap();
-        assert_eq!(decoded.version, 6);
-        assert_eq!(decoded.data_blocks, footer.data_blocks);
-        assert_eq!(decoded.sync_groups, footer.sync_groups);
-        assert_eq!(decoded.key_bloom, footer.key_bloom);
-        // Re-encoding an older footer writes an empty directory.
-        assert_eq!(decoded.encode(), empty_v6);
-        assert_eq!(SegmentFooter::decode(&v7).unwrap(), footer);
+        let no_longer = |e: Error| {
+            let msg = e.to_string();
+            assert!(msg.contains("is no longer read") && msg.contains("reads v7 segments only"), "{msg}");
+        };
+        for old in 1..SEGMENT_VERSION {
+            // The trailer names the version.
+            let mut t = bytes[bytes.len() - TRAILER_LEN..].to_vec();
+            t[16..20].copy_from_slice(&old.to_le_bytes());
+            no_longer(SegmentReader::decode_trailer(&t).unwrap_err());
+            // So does the footer.
+            let mut f = footer.encode();
+            f[..4].copy_from_slice(&old.to_le_bytes());
+            no_longer(SegmentFooter::decode(&f).unwrap_err());
+            // And blocks are decoded for the footer's version.
+            let b = &footer.data_blocks[0];
+            let block = &bytes[b.offset as usize..(b.offset + b.len as u64) as usize];
+            no_longer(
+                SegmentReader::decode_data_block_checked_versioned(block, b.crc32, b.compressed, old)
+                    .unwrap_err(),
+            );
+        }
+        let mut f = footer.encode();
+        f[..4].copy_from_slice(&(SEGMENT_VERSION + 1).to_le_bytes());
+        assert!(SegmentFooter::decode(&f).unwrap_err().to_string().contains("unsupported segment format v8"));
     }
 
     #[test]
@@ -1199,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_fields_round_trip_and_versioned_block_decoding() {
+    fn row_fields_and_document_ids_round_trip() {
         let mut rows = rows(3);
         let row = rows.values_mut().next().unwrap();
         row.recreated_seq = 2;
@@ -1224,32 +1079,12 @@ mod tests {
         let b = &footer.data_blocks[0];
         let block = &bytes[b.offset as usize..(b.offset + b.len as u64) as usize];
         let with_ids =
-            SegmentReader::decode_data_block_with_doc_ids(block, b.crc32, b.compressed, 6).unwrap();
+            SegmentReader::decode_data_block_with_doc_ids(block, b.crc32, b.compressed, SEGMENT_VERSION)
+                .unwrap();
         let got_ids: Vec<Option<u64>> = with_ids.iter().map(|(_, _, id)| *id).collect();
         assert_eq!(got_ids, vec![Some(7), Some(u64::MAX), None]);
         assert!(SegmentReader::decode_data_block_checked_versioned(block, b.crc32, b.compressed, 9).is_err());
 
-        // The same rows in the v4/v5 layout (no document id) decode as v4 and v5.
-        let mut w = BinWriter::new();
-        w.write_u32(rows.len() as u32);
-        for (k, v) in &rows {
-            k.encode(&mut w);
-            v.encode(&mut w);
-        }
-        let legacy = w.into_bytes();
-        let crc = crc32fast::hash(&legacy);
-        for v in [4, 5] {
-            let got = SegmentReader::decode_data_block_with_doc_ids(&legacy, crc, false, v).unwrap();
-            assert_eq!(
-                got,
-                rows.clone().into_iter().map(|(k, r)| (k, r, None)).collect::<Vec<_>>()
-            );
-        }
-        // Read as v6, the old layout is rejected or misparsed, never silently equal.
-        assert_ne!(
-            SegmentReader::decode_data_block_checked_versioned(&legacy, crc, false, 6).ok(),
-            Some(rows.clone().into_iter().collect::<Vec<_>>())
-        );
         // Point lookups and iteration return the stored ids.
         let store = MemoryObjectStore::new();
         store.put("s", bytes.clone()).unwrap();

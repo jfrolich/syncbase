@@ -1,6 +1,6 @@
 //! Round-trip and hostile-input tests for every binary codec: `SBSEG001`
-//! segments (multi-block, LZ4, posting lists, v4 row fields, v6 document
-//! ids, and v4/v5 data blocks read next to v6 ones), `SBW1` wire
+//! segments (multi-block, LZ4, v7 row fields and document ids; older
+//! versions rejected), `SBW1` wire
 //! frames, `RowState`, `CrdtFieldState`, and `Value`.
 //!
 //! Hostile inputs must never panic or allocate from untrusted length prefixes,
@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::segment::TRAILER_LEN;
+use syncbase_core::SEGMENT_VERSION;
 use syncbase_core::wire::{decode_wire, encode_wire, WireValue};
 use syncbase_core::{
     CrdtFieldState, FieldEntry, FieldSchema, FieldType, FieldValue,
@@ -280,21 +281,19 @@ proptest! {
     }
 }
 
-/// Raw (uncompressed) data block bytes in the v4/v5 layout, or in the v6
-/// layout with `ids`.
-fn raw_data_block(rows: &[(RowKey, RowState, Option<u64>)], v6: bool) -> Vec<u8> {
+/// Raw (uncompressed) data block bytes in the v7 layout, with the
+/// document ids.
+fn raw_data_block(rows: &[(RowKey, RowState, Option<u64>)]) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.write_u32(rows.len() as u32);
     for (k, r, id) in rows {
         k.encode(&mut w);
         r.encode(&mut w);
-        if v6 {
-            match id {
-                None => w.write_u8(0),
-                Some(id) => {
-                    w.write_u8(1);
-                    w.write_varint(*id);
-                }
+        match id {
+            None => w.write_u8(0),
+            Some(id) => {
+                w.write_u8(1);
+                w.write_varint(*id);
             }
         }
     }
@@ -347,41 +346,35 @@ proptest! {
         prop_assert_eq!(plain.len(), rows.len());
     }
 
-    /// Data blocks of older versions decode with no document id, and the v6
-    /// layout of the same rows decodes with them.
+    /// The raw v7 data block layout decodes with its document ids; read as
+    /// an older version it is rejected.
     #[test]
-    fn older_data_block_versions_decode_without_ids(
+    fn raw_v7_data_blocks_decode_with_ids_and_older_versions_are_rejected(
         (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
     ) {
         let triples: Vec<(RowKey, RowState, Option<u64>)> =
             rows.iter().map(|(k, r)| (k.clone(), r.clone(), ids.get(k).copied())).collect();
-        let legacy = raw_data_block(&triples, false);
-        let crc = crc32fast::hash(&legacy);
-        for v in [4, 5] {
-            let got = SegmentReader::decode_data_block_with_doc_ids(&legacy, crc, false, v).unwrap();
-            prop_assert_eq!(got.len(), rows.len());
-            prop_assert!(got.iter().all(|(_, _, id)| id.is_none()));
-            let rows_only = SegmentReader::decode_data_block_checked_versioned(&legacy, crc, false, v).unwrap();
-            prop_assert_eq!(rows_only.len(), rows.len());
-        }
-        let v6 = raw_data_block(&triples, true);
-        let crc6 = crc32fast::hash(&v6);
-        let got = SegmentReader::decode_data_block_with_doc_ids(&v6, crc6, false, 6).unwrap();
+        let v7 = raw_data_block(&triples);
+        let crc = crc32fast::hash(&v7);
+        let got = SegmentReader::decode_data_block_with_doc_ids(&v7, crc, false, SEGMENT_VERSION).unwrap();
         let got_ids: Vec<Option<u64>> = got.iter().map(|(_, _, id)| *id).collect();
         let want_ids: Vec<Option<u64>> = triples.iter().map(|(_, _, id)| *id).collect();
         prop_assert_eq!(got_ids, want_ids);
+        for v in 0..SEGMENT_VERSION {
+            prop_assert!(SegmentReader::decode_data_block_with_doc_ids(&v7, crc, false, v).is_err());
+        }
     }
 
-    /// Mutated v6 data blocks never panic, read with or without ids.
+    /// Mutated v7 data blocks never panic, read with or without ids.
     #[test]
-    fn mutated_v6_data_blocks_never_panic(
+    fn mutated_v7_data_blocks_never_panic(
         (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
         edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
         cut in any::<prop::sample::Index>(),
     ) {
         let triples: Vec<(RowKey, RowState, Option<u64>)> =
             rows.iter().map(|(k, r)| (k.clone(), r.clone(), ids.get(k).copied())).collect();
-        let mut bytes = raw_data_block(&triples, true);
+        let mut bytes = raw_data_block(&triples);
         for (idx, b) in &edits {
             let i = idx.index(bytes.len().max(1));
             if i < bytes.len() {
@@ -391,7 +384,7 @@ proptest! {
         decode_everything(&bytes);
         let truncated = &bytes[..cut.index(bytes.len() + 1)];
         let crc = crc32fast::hash(truncated);
-        let _ = SegmentReader::decode_data_block_with_doc_ids(truncated, crc, false, 6);
+        let _ = SegmentReader::decode_data_block_with_doc_ids(truncated, crc, false, SEGMENT_VERSION);
     }
 }
 
@@ -416,7 +409,7 @@ fn varint_doc_ids_reject_overlong_and_overflowing_encodings() {
     RowState::default().encode(&mut w);
     w.write_u8(2);
     let raw = w.into_bytes();
-    assert!(SegmentReader::decode_data_block_with_doc_ids(&raw, crc32fast::hash(&raw), false, 6).is_err());
+    assert!(SegmentReader::decode_data_block_with_doc_ids(&raw, crc32fast::hash(&raw), false, SEGMENT_VERSION).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -428,9 +421,6 @@ fn decode_everything(bytes: &[u8]) {
     let _ = Value::decode(&mut BinReader::new(bytes));
     let _ = CrdtFieldState::decode(&mut BinReader::new(bytes));
     let _ = RowState::decode(&mut BinReader::new(bytes));
-    for v in 1..=4 {
-        let _ = RowState::decode_versioned(&mut BinReader::new(bytes), v);
-    }
     let _ = RowKey::decode(&mut BinReader::new(bytes));
     let _ = BinReader::new(bytes).read_varint();
     let _ = SegmentFooter::decode(bytes);
@@ -563,15 +553,13 @@ fn crafted_huge_length_headers_fail_fast() {
     assert!(CrdtFieldState::decode(&mut BinReader::new(&bytes)).is_err());
     let bytes = [&0u64.to_le_bytes()[..], &0u32.to_le_bytes(), &max].concat();
     assert!(CrdtFieldState::decode(&mut BinReader::new(&bytes)).is_err());
-    // RowState: huge sync-group count, huge field count (v4 and v3 layouts).
+    // RowState: huge sync-group count, huge field count.
     let head_v4 = [&1u64.to_le_bytes()[..], &[0u8], &0u64.to_le_bytes(), &0u64.to_le_bytes()].concat();
     assert!(RowState::decode(&mut BinReader::new(&[&head_v4[..], &max].concat())).is_err());
     assert!(RowState::decode(&mut BinReader::new(&[&head_v4[..], &0u32.to_le_bytes(), &max].concat())).is_err());
-    let head_v3 = [&1u64.to_le_bytes()[..], &[0u8]].concat();
-    assert!(RowState::decode_versioned(&mut BinReader::new(&[&head_v3[..], &max].concat()), 3).is_err());
 
-    // Footer with u32::MAX data blocks / posting blocks / sync groups.
-    let fhead = [&4u32.to_le_bytes()[..], &[0u8; 24]].concat();
+    // Footer with u32::MAX data blocks / sync groups.
+    let fhead = [&SEGMENT_VERSION.to_le_bytes()[..], &[0u8; 24]].concat();
     for prefix in [
         fhead.clone(),
         [&fhead[..], &0u32.to_le_bytes()].concat(),

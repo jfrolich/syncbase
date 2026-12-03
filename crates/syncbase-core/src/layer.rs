@@ -269,15 +269,55 @@ fn bounds_empty(lo: Bound<&str>, hi: Bound<&str>) -> bool {
 pub struct MemLayer {
     rows: BTreeMap<RowKey, RowState>,
     models: BTreeMap<String, ModelPostings>,
+    /// Changes with every write; equal versions mean equal contents (a
+    /// clone keeps it), so caches can key derived data on it.
+    version: u64,
+    /// Keep rows only, without postings ([`Self::set_rows_only`]).
+    rows_only: bool,
 }
+
+/// Source of [`MemLayer::version`]s, unique across layers.
+static LAYER_VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl MemLayer {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Identifies the layer's contents: it changes on every write.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn touch(&mut self) {
+        self.version = LAYER_VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// Keep rows only (`true`: postings are dropped and no longer kept) or
+    /// rows with their postings (`false`: rebuilt from the rows). A layer
+    /// without postings serves point reads and key scans; queries over it
+    /// fail ([`Self::rows_only`]). The server's hot engine needs none: its
+    /// queries run on the edge reader over the tail rows (RFC 0003 9.7).
+    pub fn set_rows_only(&mut self, rows_only: bool, schema: &SchemaDescriptor) {
+        if self.rows_only == rows_only {
+            return;
+        }
+        self.rows_only = rows_only;
+        if rows_only {
+            self.touch();
+            self.models.clear();
+        } else {
+            self.reindex(schema);
+        }
+    }
+
+    /// Whether the layer keeps rows without postings.
+    pub fn rows_only(&self) -> bool {
+        self.rows_only
     }
 
     pub fn len(&self) -> usize {
@@ -285,6 +325,7 @@ impl MemLayer {
     }
 
     pub fn clear(&mut self) {
+        self.touch();
         self.rows.clear();
         self.models.clear();
     }
@@ -337,6 +378,11 @@ impl MemLayer {
 
     /// Insert or replace a row and update its postings.
     pub fn upsert(&mut self, key: RowKey, row: RowState, schema: &SchemaDescriptor) {
+        self.touch();
+        if self.rows_only {
+            self.rows.insert(key, row);
+            return;
+        }
         let old = self
             .rows
             .get(&key)
@@ -359,6 +405,14 @@ impl MemLayer {
         Init: FnOnce() -> Result<RowState>,
         F: FnOnce(&mut RowState) -> Result<R>,
     {
+        self.touch();
+        if self.rows_only {
+            if !self.rows.contains_key(&key) {
+                let base = init()?;
+                self.rows.insert(key.clone(), base);
+            }
+            return mutate(self.rows.get_mut(&key).expect("present"));
+        }
         let old = match self.rows.get(&key) {
             Some(prev) => DocEntries::of(schema, &key.model, prev),
             None => {
@@ -381,6 +435,7 @@ impl MemLayer {
     /// Rebuild every posting from the rows with `schema` (after a schema
     /// change: postings computed with the old schema would be stale).
     pub fn reindex(&mut self, schema: &SchemaDescriptor) {
+        self.touch();
         let rows = std::mem::take(&mut self.rows);
         self.models.clear();
         for (k, r) in rows {
@@ -391,6 +446,10 @@ impl MemLayer {
     /// Remove a row and all of its postings.
     pub fn remove(&mut self, key: &RowKey, schema: &SchemaDescriptor) -> Option<RowState> {
         let prev = self.rows.remove(key)?;
+        self.touch();
+        if self.rows_only {
+            return Some(prev);
+        }
         let old = DocEntries::of(schema, &key.model, &prev);
         if let Some(m) = self.models.get_mut(&key.model) {
             if let Some(slot) = m.slot(&key.id) {
@@ -595,6 +654,18 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
         filter: Option<&SyncFilter>,
     ) -> Result<Vec<(RowKey, RowState)>> {
         view_exec::scan(self, &ScanSpec::key(model, index_name, key_value), filter)
+    }
+
+    /// [`Self::scan_index`] as an encoded rows frame
+    /// ([`crate::value::encode_rows`]), without copying the rows first.
+    pub fn scan_index_frame(
+        &self,
+        model: &str,
+        index_name: &str,
+        key_value: &str,
+        filter: Option<&SyncFilter>,
+    ) -> Result<Vec<u8>> {
+        view_exec::scan_frame(self, &ScanSpec::key(model, index_name, key_value), filter)
     }
 
     /// Live rows whose `index_name` key lies between `min_key` and `max_key`,

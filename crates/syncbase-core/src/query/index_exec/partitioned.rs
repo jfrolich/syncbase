@@ -17,7 +17,19 @@
 //!   (`QueryCursor::partition_score_stats`, by partition id), so every page
 //!   of a walk scores each partition the same way. With one partition the
 //!   cursor carries them in `score_stats`, exactly as a single execution.
-//! - **Totals and counts** are sums (minus keys returned by two partitions).
+//! - **Rows live in two partitions.** A version of a row is superseded when
+//!   another partition holds a live version with a larger `updatedSeq`,
+//!   whether that version matches or not. With more than one partition,
+//!   every partition looks up its current versions of the rows the others
+//!   matched (one more lockstep phase, [`IndexExecution::begin_versions`]),
+//!   and superseded versions are dropped from pages, counts and aggregates.
+//!   When a partition had more hits than it returned and some of its hits
+//!   were dropped, the merged page ends at the last hit every such
+//!   partition reached: it may be shorter than the limit, with `hasNext`
+//!   and a cursor that continues exactly.
+//! - **Totals and counts** of more than one partition count the merged
+//!   matched rows (every partition reads its matched rows,
+//!   [`IndexExecution::matched_rows`]); with one partition they are its own.
 //! - **Aggregates** fold the matched rows of every partition together, in
 //!   row key order, with the same fold as one execution.
 //!
@@ -25,7 +37,7 @@
 //! `"<i>:<key>"`, where `<key>` is what [`IndexExecution`] names (a segment
 //! id or `index/<id>.sbidx`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
     BlockRequest, FooterCache, IndexExecution, IndexExplain, IndexOutput, IoStats, RawPage,
@@ -63,6 +75,25 @@ struct Part<'t> {
     exec: IndexExecution<'t>,
     out: Option<IndexOutput>,
     page: Option<RawPage>,
+    /// The engine manifest, tail rows and footers, kept until the first
+    /// step decides whether matched rows are read too.
+    spare: Option<(Manifest, Vec<TailRow>, FooterCache)>,
+    /// Reads every matched row (counts and totals over partitions).
+    matched: Option<IndexExecution<'t>>,
+    matched_rows: Option<Vec<(RowKey, RowState)>>,
+    /// The current live versions (`updatedSeq`) this partition holds of the
+    /// rows other partitions matched.
+    versions: Option<HashMap<String, u64>>,
+}
+
+/// Where a [`PartitionedExecution`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Start,
+    /// Pages, counts or rows (and matched rows), in lockstep.
+    Match,
+    /// Versions of the other partitions' matches (more than one partition).
+    Versions,
 }
 
 /// A query, count or aggregate over the partitions of one workspace.
@@ -75,6 +106,9 @@ pub struct PartitionedExecution<'t> {
     parts: Vec<Part<'t>>,
     /// Hits or groups of the merged result.
     returned: Option<u64>,
+    /// Merged matched rows (more than one partition, counts and totals).
+    matched_total: Option<u64>,
+    phase: Phase,
     finished: bool,
     failed: bool,
 }
@@ -114,6 +148,8 @@ impl<'t> PartitionedExecution<'t> {
             limits: limits.clone(),
             parts: Vec::new(),
             returned: None,
+            matched_total: None,
+            phase: Phase::Start,
             finished: false,
             failed: false,
         })
@@ -130,6 +166,15 @@ impl<'t> PartitionedExecution<'t> {
         if self.parts.iter().any(|p| p.id == id) {
             return Err(Error::Validation(format!("partition {id} added twice")));
         }
+        if self.phase != Phase::Start {
+            return Err(Error::Validation("partition added after the first step".into()));
+        }
+        let wants_matched = match self.kind {
+            PartitionedKind::Count => true,
+            PartitionedKind::Query => self.spec.include_total,
+            PartitionedKind::Aggregate => false,
+        };
+        let spare = wants_matched.then(|| (manifest.clone(), tail.clone(), cache.clone()));
         let tail = Tail::from_rows(&self.schema, &self.spec.model, tail);
         let sf = self.sync_filter.clone();
         let exec = match self.kind {
@@ -167,6 +212,10 @@ impl<'t> PartitionedExecution<'t> {
             exec,
             out: None,
             page: None,
+            spare,
+            matched: None,
+            matched_rows: None,
+            versions: None,
         });
         Ok(())
     }
@@ -218,6 +267,9 @@ impl<'t> PartitionedExecution<'t> {
                 "partitioned execution has no partitions".into(),
             ));
         }
+        if self.phase == Phase::Start {
+            self.start()?;
+        }
         let mut per_part: HashMap<usize, Vec<(BlockRequest, Vec<u8>)>> = HashMap::new();
         for (req, bytes) in supplied {
             let (i, key) = split_key(&req.key)?;
@@ -235,51 +287,234 @@ impl<'t> PartitionedExecution<'t> {
                 bytes,
             ));
         }
-        let mut need = Vec::new();
+        loop {
+            let need = self.step_parts(&mut per_part)?;
+            if !per_part.is_empty() {
+                let i = per_part.keys().next().copied().unwrap_or(0);
+                return Err(Error::Validation(format!(
+                    "supplied range for finished partition {i}"
+                )));
+            }
+            if !need.is_empty() {
+                return Ok(Step::Need(need));
+            }
+            match self.phase {
+                Phase::Match if self.parts.len() > 1 => {
+                    self.begin_versions()?;
+                    self.phase = Phase::Versions;
+                }
+                _ => return self.merge().map(Step::Done),
+            }
+        }
+    }
+
+    /// Decide the phases: with more than one partition, counts and totals
+    /// read every partition's matched rows.
+    fn start(&mut self) -> Result<()> {
+        let multi = self.parts.len() > 1;
+        for p in &mut self.parts {
+            let Some((manifest, tail, cache)) = p.spare.take() else {
+                continue;
+            };
+            if !multi {
+                continue;
+            }
+            let tail = Tail::from_rows(&self.schema, &self.spec.model, tail);
+            let exec = IndexExecution::matched_rows(
+                &self.schema,
+                &manifest,
+                &self.spec,
+                self.sync_filter.clone(),
+                tail,
+                &self.limits,
+                &cache,
+            )?;
+            if self.kind == PartitionedKind::Count {
+                // The matched rows are the count.
+                p.exec = exec;
+            } else {
+                p.matched = Some(exec);
+            }
+        }
+        self.phase = Phase::Match;
+        Ok(())
+    }
+
+    /// Step every unfinished execution with its supplied ranges (a range
+    /// both executions of a partition asked for goes to both); the merged
+    /// requests of this round.
+    fn step_parts(
+        &mut self,
+        per_part: &mut HashMap<usize, Vec<(BlockRequest, Vec<u8>)>>,
+    ) -> Result<Vec<BlockRequest>> {
+        let mut need: BTreeSet<BlockRequest> = BTreeSet::new();
+        let count_rows = self.kind == PartitionedKind::Count && self.parts.len() > 1;
         for (i, part) in self.parts.iter_mut().enumerate() {
-            if part.out.is_some() {
-                if per_part.contains_key(&i) {
-                    return Err(Error::Validation(format!(
-                        "supplied range for finished partition {i}"
-                    )));
+            let supplied = per_part.remove(&i).unwrap_or_default();
+            let main_open = match self.phase {
+                Phase::Versions => part.versions.is_none(),
+                _ => part.out.is_none(),
+            };
+            let matched_open = part.matched.is_some() && part.matched_rows.is_none();
+            if !main_open && !matched_open {
+                if !supplied.is_empty() {
+                    per_part.insert(i, supplied);
                 }
                 continue;
             }
-            match part.exec.step(per_part.remove(&i).unwrap_or_default())? {
-                Step::Done(out) => {
-                    part.page = part.exec.take_raw_page();
-                    part.out = Some(out);
+            let mut to_main = Vec::new();
+            let mut to_matched = Vec::new();
+            for (req, bytes) in supplied {
+                let m = main_open && part.exec.wants(&req);
+                let x = matched_open && part.matched.as_ref().is_some_and(|e| e.wants(&req));
+                if !m && !x {
+                    return Err(Error::Validation(format!(
+                        "supplied range {i}:{}@{}+{} was not requested",
+                        req.key, req.offset, req.len
+                    )));
                 }
-                Step::Need(reqs) => need.extend(reqs.into_iter().map(|r| BlockRequest {
-                    key: format!("{i}:{}", r.key),
-                    offset: r.offset,
-                    len: r.len,
-                })),
+                if m && x {
+                    to_matched.push((req.clone(), bytes.clone()));
+                } else if x {
+                    to_matched.push((req, bytes));
+                    continue;
+                }
+                to_main.push((req, bytes));
+            }
+            let mut ask = |reqs: Vec<BlockRequest>| {
+                for r in reqs {
+                    need.insert(BlockRequest {
+                        key: format!("{i}:{}", r.key),
+                        offset: r.offset,
+                        len: r.len,
+                    });
+                }
+            };
+            if main_open {
+                match part.exec.step(to_main)? {
+                    Step::Done(out) => match self.phase {
+                        Phase::Versions => {
+                            let mut v = HashMap::new();
+                            for (key, row) in out.into_rows()? {
+                                if !row.is_deleted() {
+                                    v.insert(key.id, row.updated_seq);
+                                }
+                            }
+                            part.versions = Some(v);
+                        }
+                        _ if count_rows => {
+                            part.matched_rows = Some(out.into_rows()?);
+                            part.out = Some(IndexOutput::Count(0));
+                        }
+                        _ => {
+                            part.page = part.exec.take_raw_page();
+                            part.out = Some(out);
+                        }
+                    },
+                    Step::Need(reqs) => ask(reqs),
+                }
+            }
+            if matched_open {
+                let exec = part.matched.as_mut().expect("open");
+                match exec.step(to_matched)? {
+                    Step::Done(out) => part.matched_rows = Some(out.into_rows()?),
+                    Step::Need(reqs) => ask(reqs),
+                }
             }
         }
-        if !need.is_empty() {
-            return Ok(Step::Need(need));
+        Ok(need.into_iter().collect())
+    }
+
+    /// Start the version lookups: every partition reads its versions of the
+    /// rows the other partitions matched.
+    fn begin_versions(&mut self) -> Result<()> {
+        let mut by_part: Vec<BTreeSet<String>> = Vec::with_capacity(self.parts.len());
+        for p in &self.parts {
+            let mut ids = BTreeSet::new();
+            if let Some(page) = &p.page {
+                ids.extend(page.rows.iter().map(|r| r.id.clone()));
+            }
+            if let Some(rows) = &p.matched_rows {
+                ids.extend(rows.iter().map(|(k, _)| k.id.clone()));
+            }
+            if let Some(IndexOutput::Rows(rows)) = &p.out {
+                ids.extend(rows.iter().map(|(k, _)| k.id.clone()));
+            }
+            by_part.push(ids);
         }
-        self.merge().map(Step::Done)
+        for (i, p) in self.parts.iter_mut().enumerate() {
+            let ids: BTreeSet<String> = by_part
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, ids)| ids.iter().cloned())
+                .collect();
+            if ids.is_empty() {
+                p.versions = Some(HashMap::new());
+            } else {
+                p.exec.begin_versions(ids.into_iter().collect());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether partition `i`'s version of `id` (`seq`) is superseded by a
+    /// live version in another partition (a larger `updatedSeq`, or an
+    /// equal one in an earlier partition).
+    fn superseded(&self, i: usize, id: &str, seq: u64) -> bool {
+        self.parts.iter().enumerate().any(|(j, p)| {
+            j != i
+                && p.versions
+                    .as_ref()
+                    .and_then(|v| v.get(id))
+                    .is_some_and(|&s| s > seq || (s == seq && j < i))
+        })
+    }
+
+    /// Drop superseded versions from `rows` of partition `i`.
+    fn keep_current(&self, i: usize, rows: Vec<(RowKey, RowState)>) -> Vec<(RowKey, RowState)> {
+        if self.parts.len() < 2 {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|(k, r)| !self.superseded(i, &k.id, r.updated_seq))
+            .collect()
     }
 
     fn merge(&mut self) -> Result<PartitionedOutput> {
+        let multi = self.parts.len() > 1;
+        if multi {
+            let mut n = 0u64;
+            let mut any = false;
+            for i in 0..self.parts.len() {
+                if let Some(rows) = self.parts[i].matched_rows.take() {
+                    any = true;
+                    n += self.keep_current(i, rows).len() as u64;
+                }
+            }
+            if any {
+                self.matched_total = Some(n);
+            }
+        }
         match self.kind {
             PartitionedKind::Count => {
-                let mut n = 0u64;
-                for p in &mut self.parts {
-                    n += p.out.take().expect("finished").into_count()?;
-                }
+                let n = match self.matched_total {
+                    Some(n) => n,
+                    None => self.parts[0].out.take().expect("finished").into_count()?,
+                };
+                self.matched_total = Some(n);
                 self.returned = Some(n);
                 Ok(PartitionedOutput::Count(n))
             }
             PartitionedKind::Aggregate => {
                 let mut rows: Vec<(RowKey, RowState)> = Vec::new();
-                for p in &mut self.parts {
-                    rows.extend(p.out.take().expect("finished").into_rows()?);
+                for i in 0..self.parts.len() {
+                    let part_rows = self.parts[i].out.take().expect("finished").into_rows()?;
+                    rows.extend(self.keep_current(i, part_rows));
                 }
                 rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.updated_seq.cmp(&a.1.updated_seq)));
                 rows.dedup_by(|later, earlier| later.0 == earlier.0);
+                self.matched_total = Some(rows.len() as u64);
                 let agg = self.spec.aggregate.as_ref().expect("checked in new");
                 let res = fold_aggregate(&rows, agg, &self.limits)?;
                 self.returned = Some(res.groups.len() as u64);
@@ -295,46 +530,57 @@ impl<'t> PartitionedExecution<'t> {
 
     fn merge_pages(&mut self) -> Result<QueryResult> {
         let sort = self.spec.sort.clone();
+        let multi = self.parts.len() > 1;
         let mut rows: Vec<ScoredRow> = Vec::new();
         let mut matched = 0u64;
         let mut more = false;
         let mut stats: BTreeMap<String, ScoreStats> = BTreeMap::new();
+        // The last hit of each partition that had more than it returned:
+        // past the first of them, hits of that partition may be missing.
+        let mut bound: Option<(Vec<crate::value::Value>, String)> = None;
+        let mut pages = Vec::with_capacity(self.parts.len());
         for p in &mut self.parts {
             let page = p.page.take().ok_or_else(|| {
                 Error::Validation("partition query finished without a page".into())
             })?;
+            pages.push(page);
+        }
+        for (i, page) in pages.into_iter().enumerate() {
             matched += page.matched;
             more |= page.has_next;
             if let Some(s) = page.stats {
-                stats.insert(p.id.clone(), s);
+                stats.insert(self.parts[i].id.clone(), s);
             }
-            rows.extend(page.rows);
-        }
-        // A key live in two partitions (a row moving between them): keep
-        // its newest version.
-        if self.parts.len() > 1 {
-            let mut newest: HashMap<String, u64> = HashMap::new();
-            for r in &rows {
-                let e = newest.entry(r.id.clone()).or_insert(0);
-                *e = (*e).max(r.row.updated_seq);
-            }
-            let mut kept: HashMap<String, bool> = HashMap::new();
-            let before = rows.len();
-            rows.retain(|r| {
-                let keep = newest[&r.id] == r.row.updated_seq && !kept.contains_key(&r.id);
-                if keep {
-                    kept.insert(r.id.clone(), true);
+            if page.has_next {
+                if let Some(last) = page.rows.last() {
+                    let earlier = bound.as_ref().is_none_or(|(v, id)| {
+                        compare_sort_tuples(&last.sort_values, &last.id, v, id, &sort).is_lt()
+                    });
+                    if earlier {
+                        bound = Some((last.sort_values.clone(), last.id.clone()));
+                    }
                 }
-                keep
-            });
-            matched = matched.saturating_sub((before - rows.len()) as u64);
+            }
+            let before = page.rows.len();
+            let kept: Vec<ScoredRow> = if multi {
+                page.rows
+                    .into_iter()
+                    .filter(|r| !self.superseded(i, &r.id, r.row.updated_seq))
+                    .collect()
+            } else {
+                page.rows
+            };
+            matched = matched.saturating_sub((before - kept.len()) as u64);
+            rows.extend(kept);
         }
         rows.sort_by(|a, b| {
             compare_sort_tuples(&a.sort_values, &a.id, &b.sort_values, &b.id, &sort)
         });
-        // Every partition returned its first `offset + limit` hits: more
-        // follow the merged page when the merged hits run past it, or when a
-        // partition had more than it returned.
+        // Every partition returned its first `offset + limit` hits; hits
+        // past the bound may be missing from a partition that had more.
+        if let Some((v, id)) = &bound {
+            rows.retain(|r| compare_sort_tuples(&r.sort_values, &r.id, v, id, &sort).is_le());
+        }
         let offset = self.spec.offset.unwrap_or(0);
         let mut page: Vec<ScoredRow> = rows.into_iter().skip(offset).collect();
         let mut has_next = more && self.spec.limit.is_some();
@@ -344,15 +590,32 @@ impl<'t> PartitionedExecution<'t> {
                 has_next = true;
             }
         }
-        let next_cursor = if has_next {
-            page.last().map(|last| {
+        // Every hit up to the bound was superseded: an empty page whose
+        // cursor continues after the bound.
+        let resume = match (has_next, page.last(), &bound) {
+            (false, _, _) => None,
+            (true, Some(last), _) => Some((last.sort_values.clone(), last.id.clone())),
+            (true, None, Some(b)) if offset == 0 => Some(b.clone()),
+            (true, None, _) => {
+                return Err(Error::Validation(
+                    "rows superseded across partitions emptied the page before its offset; \
+                     page with a cursor instead"
+                        .into(),
+                ))
+            }
+        };
+        if let Some(n) = self.matched_total {
+            matched = n;
+        }
+        let next_cursor = {
+            resume.map(|(sort_values, last_id)| {
                 let single = self.parts.len() == 1;
                 QueryCursor {
                     version: 1,
                     model: self.spec.model.clone(),
                     binding_hash: query_binding_hash(&self.spec),
-                    sort_values: last.sort_values.clone(),
-                    last_id: last.id.clone(),
+                    sort_values,
+                    last_id,
                     score_stats: if single {
                         stats.values().next().cloned()
                     } else {
@@ -361,8 +624,6 @@ impl<'t> PartitionedExecution<'t> {
                     partition_score_stats: if single { BTreeMap::new() } else { stats },
                 }
             })
-        } else {
-            None
         };
         let total = self.spec.include_total.then_some(matched as usize);
         let select = self.spec.select.clone();
@@ -395,6 +656,10 @@ impl<'t> PartitionedExecution<'t> {
                 counts: Default::default(),
             };
         };
+        let matched = self.parts.iter().filter_map(|p| p.matched.as_ref().map(|m| m.explain()));
+        for m in matched {
+            add_io(&mut e.io, &m.io);
+        }
         for o in parts {
             add_io(&mut e.io, &o.io);
             let (c, d) = (&mut e.counts, &o.counts);
@@ -409,6 +674,9 @@ impl<'t> PartitionedExecution<'t> {
             e.io.rounds = e.io.rounds.max(o.io.rounds);
         }
         e.done = self.finished;
+        if let Some(n) = self.matched_total {
+            e.counts.rows_matched = n;
+        }
         if let Some(n) = self.returned {
             e.counts.rows_returned = n;
         }

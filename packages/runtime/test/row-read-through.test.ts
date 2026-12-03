@@ -798,11 +798,14 @@ describe("RFC 0002 Phase 2: cold restarts and aggressive eviction match an in-me
           const b = await cold.seq.flushL0ToR2();
           expect(b === null, at).toBe(a === null);
           if (a && b) {
-            expect({ ...b, id: "", byteSize: 0 }, at).toEqual({
+            // The footer's location depends on the id written in it.
+            expect({ ...b, id: "", byteSize: 0, footer: undefined }, at).toEqual({
               ...a,
               id: "",
               byteSize: 0,
+              footer: undefined,
             });
+            expect(b.footer?.len, at).toBe(a.footer?.len);
           }
         } else if (step.kind === "restart") {
           await warm.open();

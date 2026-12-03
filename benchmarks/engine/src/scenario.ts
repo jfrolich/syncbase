@@ -153,7 +153,11 @@ async function reads(tag: string) {
   out[`${tag}.listUnsorted50of2500`] = await time(40, queries.listUnsorted);
   out[`${tag}.listSorted50of2500`] = await time(40, queries.listSorted);
   out[`${tag}.fullTextTop20`] = await time(100, queries.fullTextTop20);
+  const scanWasm0 = wasmCallMs.get("scanIndex") ?? 0;
   out[`${tag}.scanIndex2500`] = await time(20, queries.scanIndex);
+  // Of which inside WASM (engine work and encoding the rows), per call; the
+  // rest is decoding the rows in JS.
+  if (engineKind === "wasm") out[`${tag}.scanIndex2500WasmUs`] = +((((wasmCallMs.get("scanIndex") ?? 0) - scanWasm0) / 40) * 1000).toFixed(1);
 }
 
 await reads("loaded");

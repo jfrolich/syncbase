@@ -174,6 +174,14 @@ impl WasmEngine {
         self.inner.head_seq()
     }
 
+    /// Keep in-memory rows without postings (`true`) or with them
+    /// (`false`, the default); queries fail without them
+    /// (`SyncbaseEngine::set_rows_only`).
+    #[wasm_bindgen(js_name = setRowsOnly)]
+    pub fn set_rows_only(&mut self, rows_only: bool) {
+        self.inner.set_rows_only(rows_only);
+    }
+
     #[wasm_bindgen(js_name = schemaVersion)]
     pub fn schema_version(&self) -> u32 {
         self.inner.schema_version()
@@ -321,11 +329,10 @@ impl WasmEngine {
             Some(ref s) if !s.is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
             _ => None,
         };
-        let rows = self
-            .inner
-            .scan_index(model, index_name, key_value, filter.as_ref())
-            .map_err(to_js_err)?;
-        Ok(rows_frame(&rows))
+        self.inner
+            .view()
+            .scan_index_frame(model, index_name, key_value, filter.as_ref())
+            .map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = scanRange)]
@@ -580,10 +587,8 @@ impl WasmEngine {
             _ => None,
         };
         let view = self.inner.overlay_view(name).map_err(to_js_err)?;
-        let rows = view
-            .scan_index(model, index_name, key_value, filter.as_ref())
-            .map_err(to_js_err)?;
-        Ok(rows_frame(&rows))
+        view.scan_index_frame(model, index_name, key_value, filter.as_ref())
+            .map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = scanRangeInOverlay)]

@@ -77,7 +77,7 @@ import {
   packObjectKey,
   visibleSegmentBytes,
 } from "./pack.ts";
-import { RowSource, encodeDedupRow, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import { RowSource, encodeDedupRow, isSystemModel, rowKeyBounds, withFooter } from "./row-source.ts";
 import {
   type IndexCompactionResult,
   type IndexCompactionStepOptions,
@@ -647,6 +647,9 @@ export class WorkspaceSequencer {
 
   private useEngine(engine: LocalEngineAdapter): void {
     this._engine = engine;
+    // The hot engine serves point reads and key scans; queries run on the
+    // index reader over the tail, so it keeps no postings (RFC 0003 9.7).
+    if (engine instanceof WasmLocalEngine) engine.setRowsOnly(true);
     for (const cmd of this._commands) engine.registerCommand(cmd);
   }
 
@@ -1760,6 +1763,7 @@ export class WorkspaceSequencer {
       syncGroups: capSyncGroups(syncGroupSet, this._maxSyncGroupsPerSegment, hasPublicRow),
       schemaVersion: this.schemaVersion,
       ...(rowKeyBounds(rows) ?? {}),
+      ...withFooter(bytes),
     };
     const immutable = {
       contentType: "application/octet-stream",

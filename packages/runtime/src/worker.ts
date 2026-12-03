@@ -18,7 +18,7 @@ import {
 } from "@syncbase/client";
 import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bindings.ts";
 import { EdgeSegmentReader, type TailSource } from "./compactor.ts";
-import { EdgeIndexCaches, IndexBuildingError } from "./edge-query.ts";
+import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 import type {
   FanoutDeltaLookupResult,
   FanoutHotRowsLookupResult,
@@ -579,7 +579,8 @@ async function readDeclarativeBody(
 /**
  * Answer a query or partial load: a client error (bad spec, limit, cursor)
  * is HTTP 400, an index built for another schema version (a reindex in
- * progress) a retryable 503.
+ * progress) or an index that changed faster than a read could settle a
+ * retryable 503.
  */
 async function queryResponse(binary: boolean, run: () => Promise<unknown>): Promise<Response> {
   try {
@@ -588,7 +589,7 @@ async function queryResponse(binary: boolean, run: () => Promise<unknown>): Prom
     if (err instanceof DeclarativeQueryError && err.clientError) {
       return wireOrJsonResponse({ error: err.message }, binary, 400);
     }
-    if (err instanceof IndexBuildingError) {
+    if (err instanceof IndexBuildingError || err instanceof IndexReadRetryError) {
       return new Response(JSON.stringify({ error: err.message, retryable: true }), {
         status: 503,
         headers: { "content-type": "application/json", "retry-after": "1" },

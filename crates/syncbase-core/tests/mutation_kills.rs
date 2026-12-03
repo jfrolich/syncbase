@@ -395,12 +395,15 @@ mod segment {
 
     #[test]
     fn trailer_schema_version_rules() {
+        let v7 = syncbase_core::SEGMENT_VERSION;
         let sv = |v, s| SegmentReader::decode_trailer(&trailer(v, s)).unwrap().schema_version;
-        assert_eq!(sv(4, 7), 7);
-        assert_eq!(sv(3, 2), 2);
-        assert_eq!(sv(3, 0), 1, "v3+ with a zero schema version means 1");
-        assert_eq!(sv(2, 7), 1, "pre-v3 trailers carry no schema version");
-        assert_eq!(sv(1, 0), 1);
+        assert_eq!(sv(v7, 7), 7);
+        assert_eq!(sv(v7, 2), 2);
+        assert_eq!(sv(v7, 0), 1, "a zero schema version means 1");
+        // Trailers of segments older than v7 are rejected.
+        for old in 1..v7 {
+            assert!(SegmentReader::decode_trailer(&trailer(old, 7)).is_err());
+        }
         let (bytes, _) = SegmentBuilder::default()
             .with_schema_version(5)
             .build("s", 0, &BTreeMap::new(), &SchemaDescriptor::new());

@@ -117,6 +117,12 @@ export class WasmEngine {
      * off; default `syncbase_core::DEFAULT_BLOCK_CACHE_BYTES`).
      */
     setBlockCacheBytes(bytes: number): void;
+    /**
+     * Keep in-memory rows without postings (`true`) or with them
+     * (`false`, the default); queries fail without them
+     * (`SyncbaseEngine::set_rows_only`).
+     */
+    setRowsOnly(rows_only: boolean): void;
     setSchemaVersion(version: number): void;
 }
 
@@ -479,6 +485,7 @@ export interface InitOutput {
     readonly wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_schemaVersion: (a: number) => number;
     readonly wasmengine_setBlockCacheBytes: (a: number, b: number) => void;
+    readonly wasmengine_setRowsOnly: (a: number, b: number) => void;
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
     readonly wasmfootercache_clear: (a: number) => void;
     readonly wasmfootercache_new: () => number;

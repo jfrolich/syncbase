@@ -63,7 +63,7 @@ import {
 } from "./manifest-v2.ts";
 import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
 import { approxBytes } from "./pack.ts";
-import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds } from "./row-source.ts";
+import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds, withFooter } from "./row-source.ts";
 import { IndexLevelsMissingError, indexFilesOf, indexObjectKey, resolveIndexLevels } from "./search-index.ts";
 import {
   SegmentObjectMissingError,
@@ -586,6 +586,7 @@ export async function compactLeveledOnce(
         syncGroups: capSyncGroups(groups, maxGroups, hasPublicRow),
         schemaVersion: version,
         ...(rowKeyBounds(rows) ?? {}),
+        ...withFooter(bytes),
       });
     };
     const cut = async (): Promise<void> => {

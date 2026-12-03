@@ -963,6 +963,7 @@ fn segment_meta(id: &str, level: u8, min_seq: u64, max_seq: u64, rows: &Rows) ->
         row_count: rows.len() as u64,
         sync_groups: vec![],
         schema_version: 1,
+        footer: None,
     }
 }
 

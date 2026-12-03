@@ -357,9 +357,92 @@ pub fn decode_frame(kind: ListKind, header: &FrameHeader, body: &[u8]) -> Result
     Ok(out)
 }
 
+/// The row ids of the documents of a `__doc` frame that `want` accepts,
+/// borrowed from the body, in docId order. The frame is checked as
+/// [`decode_frame`] checks it (docId chain, lengths, no trailing bytes), but
+/// only the row ids passed to `found` are validated as UTF-8, and nothing is
+/// allocated per posting.
+pub fn doc_table_rows<'b>(
+    header: &FrameHeader,
+    body: &'b [u8],
+    mut want: impl FnMut(u64) -> bool,
+    mut found: impl FnMut(u64, &'b str),
+) -> Result<()> {
+    let n = header.count as usize;
+    if n == 0 || n > FRAME_CAPACITY {
+        return Err(corrupt(format!("frame count {n}")));
+    }
+    if body.len() != header.body_len as usize {
+        return Err(corrupt("frame body length mismatch"));
+    }
+    let mut r = ByteReader::new(body);
+    let mut docs = [0u64; FRAME_CAPACITY];
+    docs[0] = header.first_doc;
+    if n > 1 {
+        let width = r.u8()?;
+        if width > 64 {
+            return Err(corrupt(format!("docId bit width {width}")));
+        }
+        let mut gaps = Vec::with_capacity(n - 1);
+        unpack(r.take(packed_len(n - 1, width))?, n - 1, width, &mut gaps)?;
+        for (i, g) in gaps.into_iter().enumerate() {
+            docs[i + 1] = docs[i]
+                .checked_add(g)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| corrupt("docId overflows"))?;
+        }
+    }
+    if docs[n - 1] != header.last_doc {
+        return Err(corrupt("frame last docId mismatch"));
+    }
+    for &doc in &docs[..n] {
+        let len = r.varint_len(1)?;
+        let bytes = r.take(len)?;
+        if want(doc) {
+            let id = std::str::from_utf8(bytes).map_err(|_| corrupt("row id is not utf-8"))?;
+            found(doc, id);
+        }
+    }
+    if r.remaining() != 0 {
+        return Err(corrupt("trailing bytes in frame body"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_table_rows_borrows_only_the_wanted_ids() {
+        let postings: Vec<Posting> = (0..100u64)
+            .map(|i| Posting::row(i * 3 + 5, format!("row-{i}")))
+            .collect();
+        let (h, body) = encode_frame(ListKind::DocTable, &postings);
+        let mut got = Vec::new();
+        doc_table_rows(&h, &body, |d| d % 2 == 0, |d, id| got.push((d, id.to_string()))).unwrap();
+        let want: Vec<(u64, String)> = postings
+            .iter()
+            .filter(|p| p.doc_id % 2 == 0)
+            .map(|p| match &p.payload {
+                Payload::Row(id) => (p.doc_id, id.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(got, want);
+        // Damaged bodies fail like `decode_frame`, wanted or not.
+        for cut in [0, 1, body.len() - 1] {
+            let mut h2 = h;
+            h2.body_len = cut as u32;
+            assert!(doc_table_rows(&h2, &body[..cut], |_| false, |_, _| {}).is_err());
+            assert!(decode_frame(ListKind::DocTable, &h2, &body[..cut]).is_err());
+        }
+        let mut longer = body.clone();
+        longer.push(0);
+        let mut h3 = h;
+        h3.body_len += 1;
+        assert!(doc_table_rows(&h3, &longer, |_| false, |_, _| {}).is_err());
+    }
 
     fn round_trip(kind: ListKind, postings: Vec<Posting>) {
         let (h, body) = encode_frame(kind, &postings);

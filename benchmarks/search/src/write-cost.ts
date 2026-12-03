@@ -156,6 +156,10 @@ async function main() {
   await seq.flushL0ToR2();
   await seq.waitForBackgroundWork();
   const loadMs = performance.now() - started;
+  // Linear memory of the WASM instance (the hot engine and the codec): it
+  // only grows, so this is the load's high-water mark.
+  const wasmMemoryBytes = (wasm as unknown as { initSync(m: object): { memory: WebAssembly.Memory } }).initSync({})
+    .memory.buffer.byteLength;
 
   const sorted = [...flushMs].sort((a, b) => a - b);
   const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))] ?? 0;
@@ -176,6 +180,7 @@ async function main() {
       {
         rows,
         loadMs: Math.round(loadMs),
+        wasmMemoryBytes,
         flushes,
         compactionSteps: compactions,
         manifestSwaps,

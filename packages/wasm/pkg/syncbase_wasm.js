@@ -1248,6 +1248,15 @@ export class WasmEngine {
         wasm.wasmengine_setBlockCacheBytes(this.__wbg_ptr, bytes);
     }
     /**
+     * Keep in-memory rows without postings (`true`) or with them
+     * (`false`, the default); queries fail without them
+     * (`SyncbaseEngine::set_rows_only`).
+     * @param {boolean} rows_only
+     */
+    setRowsOnly(rows_only) {
+        wasm.wasmengine_setRowsOnly(this.__wbg_ptr, rows_only);
+    }
+    /**
      * @param {number} version
      */
     setSchemaVersion(version) {

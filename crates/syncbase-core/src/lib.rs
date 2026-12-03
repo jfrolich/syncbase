@@ -67,7 +67,7 @@ pub use schema_ir::{
 };
 pub use segment::{
     DocRow, PostingKey, PostingRange, SegmentBuilder, SegmentFooter, SegmentReader,
-    SegmentTrailer, DOC_ID_VERSION, KEY_BLOOM_VERSION, NO_POSTINGS_VERSION, SEGMENT_VERSION,
+    SegmentTrailer, check_segment_version, SEGMENT_VERSION,
 };
 pub use storage::{
     content_etag, ConditionalGetResult, FaultyObjectStore, MemoryObjectStore, MemoryWalStore,
