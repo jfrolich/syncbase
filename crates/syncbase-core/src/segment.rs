@@ -639,6 +639,28 @@ impl SegmentWriter {
     /// whose keys do not); fails otherwise, and when the block transformer
     /// fails on a block this row completes.
     pub fn push(&mut self, key: &RowKey, row: &RowState, doc_id: Option<u64>) -> Result<()> {
+        self.push_row(key, row, doc_id, |w| row.encode(w))
+    }
+
+    /// [`Self::push`] of a row whose row-codec bytes the caller holds (a memtable row's
+    /// `RowBytes`, equal to `row`'s encoding): written as they are, not encoded again.
+    pub fn push_bytes(
+        &mut self,
+        key: &RowKey,
+        row: &RowState,
+        bytes: &[u8],
+        doc_id: Option<u64>,
+    ) -> Result<()> {
+        self.push_row(key, row, doc_id, |w| w.write_raw(bytes))
+    }
+
+    fn push_row(
+        &mut self,
+        key: &RowKey,
+        row: &RowState,
+        doc_id: Option<u64>,
+        encode: impl FnOnce(&mut BinWriter),
+    ) -> Result<()> {
         if self.max_key.as_ref().is_some_and(|m| m >= key) {
             return Err(Error::Validation(format!(
                 "segment keys not strictly ascending at {}/{}",
@@ -663,7 +685,7 @@ impl SegmentWriter {
         let prev = if self.cur_rows > 0 { self.max_key.as_ref() } else { None };
         write_block_key(&mut self.cur, prev, key);
         let body = self.cur.len();
-        row.encode(&mut self.cur);
+        encode(&mut self.cur);
         write_doc_id(&mut self.cur, doc_id);
         if self.cur_rows > 0 && self.cur.len() > self.block_size {
             // The block is full without this row: close it, and this row

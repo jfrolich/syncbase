@@ -513,13 +513,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         let view = self.overlay_view(name)?;
         let mut affected = Vec::with_capacity(touched.len());
-        for (key, fields) in touched {
+        for key in touched {
             let deleted = view.get_raw(&key)?.is_none_or(|r| r.is_deleted());
-            affected.push(AffectedRow {
-                key,
-                changed_fields: fields.into_iter().collect(),
-                deleted,
-            });
+            affected.push(AffectedRow { key, deleted });
         }
         Ok((pending, affected))
     }
@@ -562,7 +558,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         // Stage onto a clone so a failing command leaves engine state untouched.
         let mut next_overlay = self.overlay.clone();
         let mut promoted = Vec::with_capacity(source_pending.len());
-        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+        let mut touched: BTreeSet<RowKey> = BTreeSet::new();
 
         for p in source_pending {
             let (new_pending, sub) = next_overlay.push_local(
@@ -574,9 +570,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
             )?;
             promoted.push(new_pending);
-            for (k, fields) in sub {
-                touched.entry(k).or_default().extend(fields);
-            }
+            touched.extend(sub);
         }
 
         self.overlay = next_overlay;
@@ -624,7 +618,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// 4. Rebuild the default overlay and named overlays on the new confirmed state.
     /// 5. Return exact list of affected rows and fields for the reactive UI layer.
     pub fn apply_server_batch(&mut self, batch: &ServerBatch) -> Result<Vec<AffectedRow>> {
-        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+        let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut done_client_ids: BTreeSet<String> = BTreeSet::new();
 
         for rej in &batch.rejected {
@@ -664,16 +658,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             self.replay_logged += new_events.len();
         }
         self.wal.save_manifest(&next_manifest)?;
-        for (k, fields) in self.commit_staged(staged) {
-            touched.entry(k).or_default().extend(fields);
-        }
+        touched.extend(self.commit_staged(staged));
         self.flushed_bases.commit(&self.schema, bases);
         self.manifest = next_manifest;
 
-        let overlay_touched = self.rebase_default_overlay(&done_client_ids)?;
-        for (k, fields) in overlay_touched {
-            touched.entry(k).or_default().extend(fields);
-        }
+        touched.extend(self.rebase_default_overlay(&done_client_ids)?);
         // A draft forked from the optimistic view holds copies of the default
         // view's writes: settled ones leave it too (the confirmed state now
         // contains them, or the server refused them).
@@ -725,15 +714,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         frame: Option<Vec<u8>>,
         head_seq: Option<u64>,
     ) -> Result<Vec<AffectedRow>> {
-        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
+        let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut max_seq = 0u64;
         for (key, row) in &rows {
             max_seq = max_seq.max(row.updated_seq);
-            let fset = touched.entry(key.clone()).or_default();
-            fset.extend(row.fields.keys().cloned());
-            if row.deleted_at.is_some() {
-                fset.insert("__deleted".to_string());
-            }
+            touched.insert(key.clone());
         }
         // Every fallible read and write happens before memory changes.
         let bases = self.read_hydration_bases(&rows)?;
@@ -766,16 +751,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.affected_rows(touched)
     }
 
-    /// Affected rows for the reactive layer: each touched key with its
-    /// changed fields and whether it is now absent or deleted in
-    /// [`Self::view`]. A memtable row contains its flushed state, so it
-    /// decides without reading segments or cloning the row.
-    fn affected_rows(
-        &self,
-        touched: BTreeMap<RowKey, BTreeSet<String>>,
-    ) -> Result<Vec<AffectedRow>> {
+    /// Affected rows for the reactive layer: each touched key and whether it
+    /// is now absent or deleted in [`Self::view`]. A memtable row contains
+    /// its flushed state, so it decides without reading segments or cloning
+    /// the row.
+    fn affected_rows(&self, touched: BTreeSet<RowKey>) -> Result<Vec<AffectedRow>> {
         let mut out = Vec::with_capacity(touched.len());
-        for (key, fields) in touched {
+        for key in touched {
             let deleted = match self
                 .overlay
                 .layer()
@@ -785,11 +767,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 Some(row) => row.is_deleted(),
                 None => self.view().get_raw(&key)?.is_none_or(|r| r.is_deleted()),
             };
-            out.push(AffectedRow {
-                key,
-                changed_fields: fields.into_iter().collect(),
-                deleted,
-            });
+            out.push(AffectedRow { key, deleted });
         }
         Ok(out)
     }
@@ -1532,12 +1510,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
     }
 
-    /// Write staged rows into the memtable and return the touched fields.
-    fn commit_staged(&mut self, staged: StagedRows) -> BTreeMap<RowKey, BTreeSet<String>> {
-        let mut touched = BTreeMap::new();
-        for (key, (row, changed)) in staged {
+    /// Write staged rows into the memtable and return their keys.
+    fn commit_staged(&mut self, staged: StagedRows) -> BTreeSet<RowKey> {
+        let mut touched = BTreeSet::new();
+        for (key, row) in staged {
             self.mem_upsert(key.clone(), row);
-            touched.insert(key, changed);
+            touched.insert(key);
         }
         touched
     }
@@ -1589,11 +1567,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         // is dropped with the memtable.
         self.abandon_job();
         self.followup = None;
-        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
-        for (k, r) in self.export_confirmed_rows(true)? {
-            let fset = touched.entry(k).or_default();
-            fset.extend(r.fields.keys().cloned());
-            fset.insert("__deleted".to_string());
+        let mut touched: BTreeSet<RowKey> = BTreeSet::new();
+        for (k, _) in self.export_confirmed_rows(true)? {
+            touched.insert(k);
         }
 
         // Crash-atomic in three durable steps:
@@ -1773,10 +1749,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     // Internal helpers
     // -------------------------------------------------------------------------
 
-    fn rebase_default_overlay(
-        &mut self,
-        done_ids: &BTreeSet<String>,
-    ) -> Result<BTreeMap<RowKey, BTreeSet<String>>> {
+    fn rebase_default_overlay(&mut self, done_ids: &BTreeSet<String>) -> Result<BTreeSet<RowKey>> {
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
         let memtable = mem_stack(&self.frozen, &self.memtable);
@@ -1821,10 +1794,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     /// Apply a confirmed event directly to the memtable (WAL replay on open).
-    fn apply_confirmed_event(
-        &mut self,
-        ev: &CommittedEvent,
-    ) -> Result<BTreeMap<RowKey, BTreeSet<String>>> {
+    fn apply_confirmed_event(&mut self, ev: &CommittedEvent) -> Result<BTreeSet<RowKey>> {
         let mut staged = StagedRows::new();
         let mut bases = StagedBases::new();
         stage_event(
@@ -1848,14 +1818,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     /// Rebase the default overlay (when it has pending work) and all named
     /// overlays, accumulating rows they touched into `touched`.
-    fn rebase_all_overlays(
-        &mut self,
-        touched: &mut BTreeMap<RowKey, BTreeSet<String>>,
-    ) -> Result<()> {
+    fn rebase_all_overlays(&mut self, touched: &mut BTreeSet<RowKey>) -> Result<()> {
         if self.overlay.pending_len() > 0 || !self.overlay.layer().is_empty() {
-            for (k, fields) in self.rebase_default_overlay(&BTreeSet::new())? {
-                touched.entry(k).or_default().extend(fields);
-            }
+            touched.extend(self.rebase_default_overlay(&BTreeSet::new())?);
         }
         self.rebase_named_overlays()
     }
@@ -1930,8 +1895,8 @@ fn merge_row_into(rows: &mut BTreeMap<RowKey, RowState>, key: RowKey, row: &RowS
     }
 }
 
-/// Rows produced by staged confirmed events, each with its changed fields.
-type StagedRows = BTreeMap<RowKey, (RowState, BTreeSet<String>)>;
+/// Rows produced by staged confirmed events.
+type StagedRows = BTreeMap<RowKey, RowState>;
 
 /// Flushed versions read while staging rows that enter the memtable.
 type StagedBases = BTreeMap<RowKey, FlushedBase>;
@@ -2014,7 +1979,7 @@ fn stage_event<O: ObjectStore>(
 ) -> Result<()> {
     let resolve = |staged: &StagedRows, key: &RowKey| -> Result<Option<RowState>> {
         match staged.get(key) {
-            Some((row, _)) => Ok(Some(row.clone())),
+            Some(row) => Ok(Some(row.clone())),
             None => get_confirmed_row(layer, objects, manifest, footer_cache, key),
         }
     };
@@ -2054,9 +2019,9 @@ fn stage_event<O: ObjectStore>(
             if reaches_seq(&base, ev.seq) {
                 tied.insert(key.clone(), base.clone());
             }
-            local.insert(key.clone(), (base, BTreeSet::new()));
+            local.insert(key.clone(), base);
         }
-        let (row, changed) = local.get_mut(&key).expect("staged row");
+        let row = local.get_mut(&key).expect("staged row");
         if let Some(pid) = &ev.partition_id {
             // A cross-partition move is a delete in the source partition and a
             // put in the destination, on independent streams: a delete from
@@ -2069,13 +2034,13 @@ fn stage_event<O: ObjectStore>(
                 continue;
             }
         }
-        changed.extend(apply_primitive_op(row, ev.seq, prim)?);
+        apply_primitive_op(row, ev.seq, prim)?;
         if let (MutationOp::Put { .. }, Some(pid)) = (prim, &ev.partition_id) {
             row.partition = Some(pid.clone());
         }
     }
     if let Some(groups) = &ev.sync_groups {
-        if let Some((row, _)) = local.get_mut(&primary) {
+        if let Some(row) = local.get_mut(&primary) {
             assign_sync_groups(row, ev.seq, groups);
         }
     }
@@ -2089,15 +2054,11 @@ fn stage_event<O: ObjectStore>(
     // nothing at or after `ev.seq` is dominated by the event's result, so the
     // join is skipped.
     for (key, base) in tied {
-        if let Some((row, _)) = local.get_mut(&key) {
+        if let Some(row) = local.get_mut(&key) {
             row.merge_from(&base);
         }
     }
-    for (key, (row, changed)) in local {
-        let entry = staged.entry(key).or_default();
-        entry.0 = row;
-        entry.1.extend(changed);
-    }
+    staged.extend(local);
     bases.extend(local_bases);
     Ok(())
 }

@@ -572,8 +572,8 @@ export class LiveHostClient {
   }
 
   /** Whether the held row is deleted, without decoding it; `undefined` when none is held. */
-  rowDeleted(model: string, id: string, view?: string): boolean | undefined {
-    const held = this._rows.get(viewKey(view, model, id)) ?? this._staleRows?.get(viewKey(view, model, id));
+  rowDeleted(model: string, id: string, view?: string, vk = viewKey(view, model, id)): boolean | undefined {
+    const held = this._rows.get(vk) ?? this._staleRows?.get(vk);
     if (!held) return undefined;
     return held.decoded ? isRowDeleted(held.decoded) : held.frame!.deletedAt(held.index);
   }
@@ -656,12 +656,13 @@ export class LiveHostClient {
       for (const [vk, id] of this._releasing) if (id === read.reqId) this._releasing.delete(vk);
     }
     let i = 0;
+    const releasing = this._releasing.size > 0;
     for (const rv of h.rowViews ?? []) {
       for (let n = 0; n < rv.count; n++, i++) {
         const key = frame.keyAt(i);
         const vk = viewKey(rv.view, key.model, key.id);
         // Taken before the host processed this tab's release of the row: the host forgets it.
-        if (this._releasing.has(vk)) continue;
+        if (releasing && this._releasing.has(vk)) continue;
         const delta = deltas?.get(vk);
         let held: HeldRow;
         if (delta) {
@@ -678,8 +679,8 @@ export class LiveHostClient {
           if (eager) this.rowsDecoded++;
         }
         this._rows.set(vk, held);
-        this._staleRows?.delete(vk);
-        this._heldRemovals.delete(vk);
+        if (this._staleRows?.size) this._staleRows.delete(vk);
+        if (this._heldRemovals.size > 0) this._heldRemovals.delete(vk);
         rows.push(rv.view !== undefined ? { view: rv.view, model: key.model, id: key.id, vk } : { model: key.model, id: key.id, vk });
       }
     }

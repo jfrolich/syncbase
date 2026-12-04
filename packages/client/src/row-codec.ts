@@ -120,8 +120,11 @@ class Reader {
   pos = 0;
   readonly view: DataView;
 
-  constructor(readonly buf: Uint8Array) {
-    this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  constructor(
+    readonly buf: Uint8Array,
+    view?: DataView,
+  ) {
+    this.view = view ?? new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   }
 
   u8(): number {
@@ -415,10 +418,12 @@ export function decodeUpdateFrame<H>(bytes: Uint8Array): {
   const count = r.u32();
   const table = r.pos;
   const data = table + count * 4;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const view = r.view;
+  // One reader for every row: each read below runs to its end before the next starts, and a
+  // reader (with its `DataView`) per row was most of a large update's cost in the tab.
+  const rr = new Reader(bytes, view);
   const at = (i: number): Reader => {
     if (i < 0 || i >= count) throw new RangeError(`row ${i} of ${count}`);
-    const rr = new Reader(bytes);
     rr.pos = data + view.getUint32(table + i * 4, true);
     return rr;
   };

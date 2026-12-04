@@ -208,9 +208,9 @@ export interface ServerBatch {
   durableSeq?: number;
 }
 
+/** A row a write, batch, hydration or job changed, and whether it is now absent or deleted. */
 export interface AffectedRow {
   key: RowKey;
-  changedFields: string[];
   deleted: boolean;
 }
 

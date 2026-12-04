@@ -147,6 +147,8 @@ export class LiveEntry {
   /** Ids this entry pins (rows and point reads). */
   pinned: readonly string[] = [];
   items: { result: LiveResult; deletes: number; items: Model[] } | null = null;
+  /** View keys of ids its items left out for lack of a row (`HostCache.items`). */
+  awaiting: string[] | null = null;
   private _ready: { promise: Promise<void>; resolve: () => void } | null = null;
 
   constructor(key: string, req: Omit<LiveSubscribeRequest, "subId">, onWatched: () => void, onUnwatched: () => void) {
@@ -233,6 +235,13 @@ export class HostCache {
   /** Rows the patch layer deleted, by view (`items` leaves them out); `_deletes` counts changes. */
   private readonly _deleted = new Set<string>();
   private _deletes = 0;
+  /**
+   * Entries whose items left out an id the tab held no row for, by the row's view key. A row
+   * can come after the result naming it (a row dropped while the tab's release of it was in
+   * flight is sent again when the host processes the release, with no change to the result),
+   * so its arrival rebuilds those entries' items.
+   */
+  private readonly _awaitingRows = new Map<string, Set<LiveEntry>>();
   private readonly _writeWaiters: Array<{ localSeq: number; resolve: () => void; reject: (e: Error) => void }> = [];
   /**
    * Writes of this tab the host has not processed, by `localSeq` (all ops, commands and CRDT
@@ -364,7 +373,18 @@ export class HostCache {
       e.subId = null;
     }
     this.repin(e, []);
+    this.stopAwaiting(e);
     e._settle();
+  }
+
+  private stopAwaiting(e: LiveEntry): void {
+    if (!e.awaiting) return;
+    for (const vk of e.awaiting) {
+      const set = this._awaitingRows.get(vk);
+      set?.delete(e);
+      if (set?.size === 0) this._awaitingRows.delete(vk);
+    }
+    e.awaiting = null;
   }
 
   // -- reads -------------------------------------------------------------------
@@ -389,12 +409,20 @@ export class HostCache {
     const ids = result.ids ?? [];
     const out: Model[] = [];
     const checkDeletes = this._deleted.size > 0;
+    this.stopAwaiting(e);
     for (const id of ids) {
       const vk = viewKey(e.view, e.model, id);
       if (checkDeletes && this._deleted.has(vk)) continue;
       // A server answer keeps its ids until the query runs locally (RFC 0004 section 6.8): a row
-      // deleted since is gone from the tab, and its old instance is not shown.
-      if (!this.client.has(e.model, id, e.view) && !this._patchByKey.has(vk)) continue;
+      // deleted since is gone from the tab, and its old instance is not shown. A row still to
+      // come shows when it arrives.
+      if (!this.client.has(e.model, id, e.view) && !this._patchByKey.has(vk)) {
+        (e.awaiting ??= []).push(vk);
+        let set = this._awaitingRows.get(vk);
+        if (!set) this._awaitingRows.set(vk, (set = new Set()));
+        set.add(e);
+        continue;
+      }
       const m = this.model(e.view, e.model, id);
       if (m) out.push(m);
     }
@@ -551,10 +579,10 @@ export class HostCache {
    * only a result list watches (its lifecycle: every item of a 2,500-row page) is marked stale
    * too unless the update deletes it or brings it back (RFC 0004 section 10.8).
    */
-  private rehydrate(view: string | undefined, model: string, id: string, now = false): void {
+  private rehydrate(view: string | undefined, model: string, id: string, now = false, vk?: string): void {
     const m = this.pool(view, model).get(id);
     if (!m || m._isLazy) return;
-    const stale = !m._isObserved() || (!m._readsRow() && this.client.rowDeleted(model, id, view) === m._shownDeleted);
+    const stale = !m._isObserved() || (!m._readsRow() && this.client.rowDeleted(model, id, view, vk) === m._shownDeleted);
     if (!now && !m._hasLocalEdits && stale) {
       m._setLazyRow(() => this.row(view, model, id), true);
       this.stats.modelsMarkedStale++;
@@ -608,14 +636,26 @@ export class HostCache {
       }
       for (const r of ev.rows) {
         touchedModels.add(r.model);
-        rehydrate.set(r.vk, r);
         if (!this._pins.has(r.vk)) this.lruTouch(r.vk, r);
+      }
+      if (this._awaitingRows.size > 0) {
+        for (const r of ev.rows) {
+          const waiting = this._awaitingRows.get(r.vk);
+          if (!waiting) continue;
+          for (const e of [...waiting]) {
+            this.stopAwaiting(e);
+            e.items = null;
+            e.version.bump();
+          }
+        }
       }
       // A result may name a row that went (a server answer's, RFC 0004 section 6.8): item
       // arrays are built again on their next read.
       if (ev.removed.length > 0) this._deletes++;
+      const removed = ev.removed.length > 0 ? new Set<string>() : null;
       for (const r of ev.removed) {
         const vk = viewKey(r.view, r.model, r.id);
+        removed!.add(vk);
         touchedModels.add(r.model);
         rehydrate.delete(vk);
         this._lru.delete(vk);
@@ -625,6 +665,14 @@ export class HostCache {
           pool.delete(r.id);
           m._hydrateFromRow(DELETED_ROW, true, true);
         }
+      }
+      // The rows of the update (unique per part), then rows of settled writes it did not bring.
+      const marks = this._patchByKey.size > 0 || this._deleted.size > 0;
+      for (const r of ev.rows) {
+        if (removed?.has(r.vk)) continue;
+        if (rehydrate.size > 0) rehydrate.delete(r.vk);
+        this.rehydrate(r.view, r.model, r.id, false, r.vk);
+        if (marks && (this._patchByKey.has(r.vk) || this._deleted.has(r.vk))) this.markDeleted(r.vk, r.view, r.model, r.id);
       }
       for (const [vk, { view, model, id }] of rehydrate) {
         this.rehydrate(view, model, id);

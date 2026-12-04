@@ -364,6 +364,35 @@ describe("main-thread cache: bounds and updates in parts", () => {
     t.dispose();
   });
 
+  test("a row dropped while its release was in flight shows once the host sends it again", async () => {
+    // Bug (sync seed 1373118761): a result naming a row came in an update the host took before
+    // it processed the tab's release of that row, so the tab dropped the row and the view's items
+    // left it out. The host sent the row again after the release with no change to the result,
+    // and the view kept showing the list without it.
+    const { host, store, server, settle, put } = setup();
+    await server([put("a", { status: "todo", prio: 0 })]);
+    const list = store.query(Issue).where("status", "todo").orderBy("prio");
+    const shown: string[][] = [];
+    const stop = autorun(() => void shown.push(list.all().map((i) => i.id)));
+    await settle();
+    expect(shown.at(-1)).toEqual(["a"]);
+    // The tab releases `x` (a row it held before); the host takes an update naming `x` (with
+    // its row) before the release reaches it: the release message is held back until then.
+    const client = store.cache.client as unknown as { send(m: unknown): void };
+    const send = client.send.bind(client);
+    const held: unknown[] = [];
+    client.send = (m) => void held.push(m);
+    store.cache.client.release([{ model: "Issue", id: "x" }]);
+    client.send = send;
+    await server([put("x", { status: "todo", prio: 1 })]);
+    expect(list.all().map((i) => i.id)).toEqual(["a"]);
+    for (const m of held) send(m);
+    await settle();
+    expect(list.all().map((i) => i.id)).toEqual(["a", "x"]);
+    expect(shown.at(-1)).toEqual(["a", "x"]);
+    stop();
+  });
+
   test("a tab that reaches a restarted host accepts its epochs from 0", async () => {
     // Bug: the client kept the old host's epoch, so every update of the new host threw.
     const a = setup();

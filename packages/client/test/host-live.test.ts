@@ -554,9 +554,14 @@ class World {
     return action;
   }
 
+  /** The host ran what is queued (`SyncWorld` does not wait for partial fetches it holds). */
+  hostSettled(): Promise<void> {
+    return this.host.settled();
+  }
+
   async check(ctx: string): Promise<void> {
     await Promise.all(this.inFlight.splice(0));
-    await this.host.settled();
+    await this.hostSettled();
     const e = this.wasmEngine;
     // Each pending write of the default view once, and only writes a tab sent there.
     const pend = defaultPending(e);
@@ -2022,13 +2027,15 @@ class SyncWorld extends CacheWorld {
         this.partialsHeld = true;
         const m = this.mountSlice(si);
         await this.hostTurns();
-        // The server's answer (or nothing yet), with its rows over what the host holds.
-        await this.check(`handover answered`);
+        // The server's answer (or nothing yet), with its rows over what the host holds. Not while
+        // a rebootstrap waits for the held fetches: it holds the tabs' updates until it is done.
+        const replacing = () => this.host.host.opfsHost?.replacing === true;
+        if (!replacing()) await this.check(`handover answered`);
         if (r.chance(0.7)) this.srv.commit([{ op: this.commentOp(r) }]);
         if (r.chance(0.5)) quiet(this.commentWrite(r.int(this.stores.length), this.commentOp(r)));
         await this.hostTurns();
         // Writes between the answer and going local: their fields over the answer's rows, membership the server's.
-        await this.check(`handover written`);
+        if (!replacing()) await this.check(`handover written`);
         if (action === "handoverFail") {
           this.srv.down = true;
           this.transport!.drop();
@@ -2058,8 +2065,23 @@ class SyncWorld extends CacheWorld {
   async hostTurns(): Promise<void> {
     for (let i = 0; i < 6; i++) {
       await new Promise((res) => setTimeout(res, 0));
-      await this.host.host.settled();
+      await this.hostSettled();
     }
+  }
+
+  /**
+   * While partial fetches are held, sync work that fetches slices (a rebootstrap's re-fetch of
+   * the slices tabs hold) waits for `releasePartials` on the host's sync chain, so the host
+   * never settles: wait for what runs without them, a bounded number of turns.
+   */
+  override async hostSettled(): Promise<void> {
+    if (!this.partialsHeld) return this.host.settled();
+    let settled = false;
+    const done = this.host.settled().then(() => {
+      settled = true;
+    });
+    for (let i = 0; i < 50 && !settled; i++) await new Promise((res) => setTimeout(res, 0));
+    void done;
   }
 
   /**
@@ -2330,6 +2352,8 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [269268543, "a restarted host whose tabs were offline rebootstrapped for no sync groups: every row cleared, the server's cursor kept"],
     [1745688979, "a batch behind a gap and its catch-up reached the tabs as two changes"],
     [835431251, "a transport that reconnected on its own kept the groups of its first connect: the server evicted rows of the host's new groups as it committed them"],
+    [680234232, "(harness) a rebootstrap's slice fetches waited for the partial fetches a handover held, and the step waited for the host to settle"],
+    [1373118761, "a row dropped while the tab's release of it was in flight came back with no result change, and the view whose items left it out never showed it"],
   ];
   for (const [seed, found] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {

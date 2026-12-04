@@ -82,7 +82,7 @@ impl OptimisticOverlay {
         schema: &SchemaDescriptor,
         commands: &CommandRegistry,
         base_lookup: F,
-    ) -> Result<(PendingMutation, BTreeMap<RowKey, BTreeSet<String>>)>
+    ) -> Result<(PendingMutation, BTreeSet<RowKey>)>
     where
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
@@ -115,23 +115,13 @@ impl OptimisticOverlay {
         schema: &SchemaDescriptor,
         commands: &CommandRegistry,
         base_lookup: F,
-    ) -> Result<BTreeMap<RowKey, BTreeSet<String>>>
+    ) -> Result<BTreeSet<RowKey>>
     where
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
         // Remember every key previously present in the overlay so callers know
         // to refresh rows whose optimistic changes were dropped or reverted.
-        let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
-        for (k, r) in self.layer.rows() {
-            let r = r.decode();
-            let entry = touched.entry(k.clone()).or_default();
-            for f in r.fields.keys() {
-                entry.insert(f.clone());
-            }
-            if r.deleted_at.is_some() {
-                entry.insert("__deleted".to_string());
-            }
-        }
+        let mut touched: BTreeSet<RowKey> = self.layer.rows().keys().cloned().collect();
 
         let remaining: Vec<PendingMutation> = self
             .pending
@@ -145,9 +135,7 @@ impl OptimisticOverlay {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
             // Inner `Err`: stale against the new confirmed state, skip it.
             if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, &base_lookup)? {
-                for (k, fields) in commit_staged(&mut layer, staged, schema) {
-                    touched.entry(k).or_default().extend(fields);
-                }
+                touched.extend(commit_staged(&mut layer, staged, schema));
             }
         }
 
@@ -185,8 +173,8 @@ impl OptimisticOverlay {
     }
 }
 
-/// Rows (with changed field names) produced by applying one pending mutation.
-type Staged = BTreeMap<RowKey, (RowState, BTreeSet<String>)>;
+/// Rows produced by applying one pending mutation.
+type Staged = BTreeMap<RowKey, RowState>;
 
 /// Expand and apply `op` against copies of the affected rows (resolved from
 /// `layer`, else `base_lookup`) without mutating `layer`. The outer `Result`
@@ -232,11 +220,11 @@ where
         let key = prim.row_key();
         if !staged.contains_key(&key) {
             let base = resolve(&key)?.unwrap_or_default();
-            staged.insert(key.clone(), (base, BTreeSet::new()));
+            staged.insert(key.clone(), base);
         }
-        let (row, changed) = staged.get_mut(&key).expect("staged row");
+        let row = staged.get_mut(&key).expect("staged row");
         match apply_primitive_op(row, eff_seq, prim) {
-            Ok(c) => changed.extend(c),
+            Ok(_) => {}
             Err(e) => return Ok(Err(e)),
         }
     }
@@ -247,11 +235,11 @@ fn commit_staged(
     layer: &mut MemLayer,
     staged: Staged,
     schema: &SchemaDescriptor,
-) -> BTreeMap<RowKey, BTreeSet<String>> {
-    let mut touched = BTreeMap::new();
-    for (key, (row, changed)) in staged {
+) -> BTreeSet<RowKey> {
+    let mut touched = BTreeSet::new();
+    for (key, row) in staged {
         layer.upsert(key.clone(), row, schema);
-        touched.insert(key, changed);
+        touched.insert(key);
     }
     touched
 }

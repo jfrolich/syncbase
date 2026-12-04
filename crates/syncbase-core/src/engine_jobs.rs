@@ -460,7 +460,7 @@ pub(super) struct EvictJob {
     changes: DocChanges<'static>,
     file: Option<DocFileWriter>,
     index_file: Option<IndexFileMeta>,
-    touched: BTreeMap<RowKey, BTreeSet<String>>,
+    touched: BTreeSet<RowKey>,
     gen: u64,
     written: Vec<String>,
     /// Rows to keep warm (sorted), then the blocks that hold them: (index in
@@ -471,12 +471,6 @@ pub(super) struct EvictJob {
 
 /// Evicted rows from the removal cursor on.
 type EvictedRows<'a> = Box<dyn Iterator<Item = (&'a RowKey, &'a (RowState, Option<u64>))> + 'a>;
-
-fn touch_all(touched: &mut BTreeMap<RowKey, BTreeSet<String>>, key: &RowKey, row: &RowState) {
-    let fset = touched.entry(key.clone()).or_default();
-    fset.extend(row.fields.keys().cloned());
-    fset.insert("__deleted".to_string());
-}
 
 impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Leave due jobs to the caller (`true`, an engine host that steps them
@@ -912,8 +906,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             };
             let writer = j.writer.as_mut().expect("segment writer");
             let mut stopped = false;
-            for (key, row) in iter {
-                let row = &row.decode();
+            for (key, bytes) in iter {
+                let row = &bytes.decode();
                 // Document id rule (RFC 0003 section 8.1). The frozen row
                 // contains its flushed state, so it is the `new` state.
                 let looked_up;
@@ -934,7 +928,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     "memtable row {key:?} does not contain its flushed state"
                 );
                 let id = j.changes.apply(key, base.as_ref().map(|(r, id)| (r, *id)), row);
-                writer.push(key, row, id)?;
+                // A memtable row's bytes are its encoding (`RowBytes`): the segment takes them.
+                debug_assert_eq!(bytes.as_bytes(), RowBytes::encode(row).as_bytes());
+                writer.push_bytes(key, row, bytes.as_bytes(), id)?;
                 if let Some(id) = id {
                     j.ids.insert(key.clone(), id);
                 }
@@ -1319,7 +1315,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.followup = Some(JobRequest::IndexMerge { force: true });
         // CRDT folding and dropped tombstones change base rows of pending
         // writes: rebuild the overlays (O(pending writes)).
-        self.rebase_all_overlays(&mut BTreeMap::new())?;
+        self.rebase_all_overlays(&mut BTreeSet::new())?;
         Ok(Some(JobDone {
             kind: JobKind::Compact,
             affected: Vec::new(),
@@ -1460,7 +1456,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 .with_block_transformer(self.block_transformer().clone()),
             file: None,
             index_file: None,
-            touched: BTreeMap::new(),
+            touched: BTreeSet::new(),
             gen: self.manifest.generation + 1,
             written: Vec::new(),
             warm: Vec::new(),
@@ -1498,7 +1494,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 while let Some((k, v, id)) = cur.cursor.next(&self.objects)? {
                     if j.keys.contains(&k) {
                         cur.hit = true;
-                        touch_all(&mut j.touched, &k, &v);
+                        j.touched.insert(k.clone());
                         match j.evicted.get_mut(&k) {
                             Some((row, rid)) => {
                                 row.merge_from(&v);
@@ -1662,11 +1658,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .cloned()
             .collect();
         let mut touched = std::mem::take(&mut j.touched);
-        for k in &in_memtable {
-            if let Some(row) = self.memtable.row(k) {
-                touch_all(&mut touched, k, &row);
-            }
-        }
+        touched.extend(in_memtable.iter().cloned());
         let remove_ids: Vec<String> = j.rewritten.iter().map(|(id, _)| id.clone()).collect();
         let mut new_footers = Vec::new();
         let mut publish_deleted = None;
@@ -1746,8 +1738,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let mut rebase = false;
         for ov in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()) {
             for k in evict {
-                if let Some(r) = ov.get(k) {
-                    touch_all(&mut touched, k, &r);
+                if ov.layer().contains_key(k) {
+                    touched.insert(k.clone());
                     rebase = true;
                 }
             }

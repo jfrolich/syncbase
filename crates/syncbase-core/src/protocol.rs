@@ -68,13 +68,13 @@ pub struct ServerBatch {
     pub head_seq: u64,
 }
 
-/// Change notification returned to the JS reactive layer after applying a local
-/// event or rebasing a server batch.
+/// A row a write, a server batch, a hydration or a job changed: whether it is
+/// now absent or deleted in the view. Live queries re-check the row by key
+/// (`live::LiveTable::observe`); which fields changed is not tracked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AffectedRow {
     pub key: RowKey,
-    pub changed_fields: Vec<String>,
     pub deleted: bool,
 }
 
