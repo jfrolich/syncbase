@@ -16,7 +16,7 @@ use crate::query::DocSet;
 use crate::schema::{SchemaDescriptor, FULL_TEXT_INDEX_PREFIX};
 use crate::segment::{SegmentFooter, SegmentReader};
 use crate::storage::ObjectStore;
-use crate::value::{RowKey, RowState};
+use crate::value::{RowBytes, RowKey, RowState};
 
 /// A full-text field of one in-memory row: its length in tokens and its
 /// distinct tokens (ascending) with their frequencies, as an index file
@@ -314,8 +314,8 @@ fn bounds_empty(lo: Bound<&str>, hi: Bound<&str>) -> bool {
 /// [`Self::release`].
 #[derive(Debug, Default)]
 pub struct LayerGarbage {
-    rows: BTreeMap<RowKey, RowState>,
-    removed: Vec<(RowKey, u32, RowState)>,
+    rows: BTreeMap<RowKey, RowBytes>,
+    removed: Vec<(RowKey, u32, RowBytes)>,
     models: Vec<ModelPostings>,
 }
 
@@ -388,9 +388,12 @@ impl LayerGarbage {
 /// Used for the confirmed memtable, the default optimistic overlay and named
 /// overlays. A query reads these postings instead of scanning the rows
 /// (RFC 0003 section 9.4).
+///
+/// Rows are kept encoded ([`RowBytes`], RFC 0004 section 10.11) and decoded
+/// on read: [`Self::get`] lends the bytes, [`Self::row`] decodes.
 #[derive(Debug, Default, Clone)]
 pub struct MemLayer {
-    rows: BTreeMap<RowKey, RowState>,
+    rows: BTreeMap<RowKey, RowBytes>,
     models: BTreeMap<String, ModelPostings>,
     /// Changes with every write; equal versions mean equal contents (a
     /// clone keeps it), so caches can key derived data on it.
@@ -399,7 +402,7 @@ pub struct MemLayer {
     rows_only: bool,
     /// Rows removed by [`Self::remove_deferred`] whose postings are still
     /// to clean up: key, slot and the row as it was.
-    removed: Vec<(RowKey, u32, RowState)>,
+    removed: Vec<(RowKey, u32, RowBytes)>,
 }
 
 /// Source of [`MemLayer::version`]s, unique across layers.
@@ -462,7 +465,7 @@ impl MemLayer {
     /// the live set and the statistics at once, while its postings stay
     /// behind a mask (queries hide the slot) until [`Self::reclaim_removed`]
     /// cleans them up. Reads are as after [`Self::remove`].
-    pub fn remove_deferred(&mut self, key: &RowKey) -> Option<RowState> {
+    pub fn remove_deferred(&mut self, key: &RowKey) -> Option<RowBytes> {
         let prev = self.rows.remove(key)?;
         self.touch();
         if self.rows_only {
@@ -490,7 +493,7 @@ impl MemLayer {
             let Some((key, slot, row)) = self.removed.pop() else {
                 return true;
             };
-            let old = DocEntries::of(schema, &key.model, &row);
+            let old = DocEntries::of(schema, &key.model, &row.decode());
             if let Some(m) = self.models.get_mut(&key.model) {
                 if m.dead.contains(slot) {
                     m.bury(slot, old.as_ref());
@@ -518,12 +521,18 @@ impl MemLayer {
         self.rows.contains_key(key)
     }
 
-    pub fn get(&self, key: &RowKey) -> Option<&RowState> {
+    /// The encoded row of `key` ([`Self::row`] decodes it).
+    pub fn get(&self, key: &RowKey) -> Option<&RowBytes> {
         self.rows.get(key)
     }
 
-    /// Primary rows in key order (for flushing to `SegmentBuilder::build`).
-    pub fn rows(&self) -> &BTreeMap<RowKey, RowState> {
+    /// The row of `key`, decoded.
+    pub fn row(&self, key: &RowKey) -> Option<RowState> {
+        self.rows.get(key).map(RowBytes::decode)
+    }
+
+    /// Primary rows in key order, encoded.
+    pub fn rows(&self) -> &BTreeMap<RowKey, RowBytes> {
         &self.rows
     }
 
@@ -538,7 +547,7 @@ impl MemLayer {
     }
 
     /// O(log N + K) range scan for all rows belonging to `model` in this layer.
-    pub fn scan_model(&self, model: &str) -> Vec<(&RowKey, &RowState)> {
+    pub fn scan_model(&self, model: &str) -> Vec<(&RowKey, &RowBytes)> {
         self.scan_range(model, None, None)
     }
 
@@ -548,7 +557,7 @@ impl MemLayer {
         model: &str,
         start_id: Option<&str>,
         end_id: Option<&str>,
-    ) -> Vec<(&RowKey, &RowState)> {
+    ) -> Vec<(&RowKey, &RowBytes)> {
         let lower = Bound::Included(RowKey::new(model, start_id.unwrap_or("")));
         let upper = match end_id {
             Some(e) => Bound::Excluded(RowKey::new(model, e)),
@@ -563,17 +572,18 @@ impl MemLayer {
     /// Insert or replace a row and update its postings.
     pub fn upsert(&mut self, key: RowKey, row: RowState, schema: &SchemaDescriptor) {
         self.touch();
+        let bytes = RowBytes::encode(&row);
         if self.rows_only {
-            self.rows.insert(key, row);
+            self.rows.insert(key, bytes);
             return;
         }
         let old = self
             .rows
             .get(&key)
-            .and_then(|prev| DocEntries::of(schema, &key.model, prev));
+            .and_then(|prev| DocEntries::of(schema, &key.model, &prev.decode()));
         let new = DocEntries::of(schema, &key.model, &row);
         self.index_row(&key, !row.is_deleted(), old.as_ref(), new.as_ref());
-        self.rows.insert(key, row);
+        self.rows.insert(key, bytes);
     }
 
     /// Mutate an existing row or initialize it via `init()`, updating its
@@ -590,29 +600,22 @@ impl MemLayer {
         F: FnOnce(&mut RowState) -> Result<R>,
     {
         self.touch();
-        if self.rows_only {
-            if !self.rows.contains_key(&key) {
-                let base = init()?;
-                self.rows.insert(key.clone(), base);
-            }
-            return mutate(self.rows.get_mut(&key).expect("present"));
-        }
-        let old = match self.rows.get(&key) {
-            Some(prev) => DocEntries::of(schema, &key.model, prev),
-            None => {
-                let base = init()?;
-                self.rows.insert(key.clone(), base);
-                None
-            }
+        let (mut row, held) = match self.rows.get(&key) {
+            Some(prev) => (prev.decode(), true),
+            None => (init()?, false),
         };
-        let row = self.rows.get_mut(&key).expect("present");
-        let res = mutate(row);
-        // Always synchronize postings with the post-mutation state so even partial
-        // mutations before an error cannot leave stale entries.
-        let row = &self.rows[&key];
-        let live = !row.is_deleted();
-        let new = DocEntries::of(schema, &key.model, row);
-        self.index_row(&key, live, old.as_ref(), new.as_ref());
+        let old = match held && !self.rows_only {
+            true => DocEntries::of(schema, &key.model, &row),
+            false => None,
+        };
+        // The row is stored and indexed after the mutation even when it
+        // fails part way, so a partial mutation leaves no stale entries.
+        let res = mutate(&mut row);
+        if !self.rows_only {
+            let new = DocEntries::of(schema, &key.model, &row);
+            self.index_row(&key, !row.is_deleted(), old.as_ref(), new.as_ref());
+        }
+        self.rows.insert(key, RowBytes::encode(&row));
         res
     }
 
@@ -624,7 +627,7 @@ impl MemLayer {
         self.models.clear();
         self.removed.clear();
         for (k, r) in rows {
-            self.upsert(k, r, schema);
+            self.upsert(k, r.decode(), schema);
         }
     }
 
@@ -632,6 +635,7 @@ impl MemLayer {
     pub fn remove(&mut self, key: &RowKey, schema: &SchemaDescriptor) -> Option<RowState> {
         let prev = self.rows.remove(key)?;
         self.touch();
+        let prev = prev.decode();
         if self.rows_only {
             return Some(prev);
         }
@@ -685,11 +689,16 @@ impl<'a> MemStack<'a> {
         Self { frozen, active }
     }
 
-    /// The memtable row of `key` (active, else frozen).
-    pub fn get(&self, key: &RowKey) -> Option<&'a RowState> {
+    /// The memtable row of `key` (active, else frozen), encoded.
+    pub fn get(&self, key: &RowKey) -> Option<&'a RowBytes> {
         self.active
             .get(key)
             .or_else(|| self.frozen.and_then(|f| f.get(key)))
+    }
+
+    /// The memtable row of `key`, decoded.
+    pub fn row(&self, key: &RowKey) -> Option<RowState> {
+        self.get(key).map(RowBytes::decode)
     }
 
     pub fn contains_key(&self, key: &RowKey) -> bool {
@@ -771,8 +780,8 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
     /// Highest overlay containing `key` wins immediately without touching lower layers.
     pub fn get_raw(&self, key: &RowKey) -> Result<Option<RowState>> {
         for layer in self.overlays.iter().rev() {
-            if let Some(row) = layer.get(key) {
-                return Ok(Some(row.clone()));
+            if let Some(row) = layer.row(key) {
+                return Ok(Some(row));
             }
         }
         get_confirmed_row(
@@ -845,17 +854,20 @@ impl<'a, O: ObjectStore> ReadView<'a, O> {
         // first.
         for layer in self.memtable.layers() {
             for (k, v) in layer.scan_range(model, start_id, end_id) {
-                merged
-                    .entry(k.clone())
-                    .and_modify(|existing| existing.merge_from(v))
-                    .or_insert_with(|| v.clone());
+                let v = v.decode();
+                match merged.get_mut(k) {
+                    Some(existing) => existing.merge_from(&v),
+                    None => {
+                        merged.insert(k.clone(), v);
+                    }
+                }
             }
         }
 
         // 3. Stacked overlays bottom-to-top (each overlay materializes full rows on top of base).
         for layer in &self.overlays {
             for (k, v) in layer.scan_range(model, start_id, end_id) {
-                merged.insert(k.clone(), v.clone());
+                merged.insert(k.clone(), v.decode());
             }
         }
 
@@ -1144,10 +1156,10 @@ pub(crate) fn get_confirmed_row<O: ObjectStore>(
             }
         }
     }
-    if let Some(mem) = memtable.get(key) {
+    if let Some(mem) = memtable.row(key) {
         match &mut acc {
-            None => acc = Some(mem.clone()),
-            Some(existing) => existing.merge_from(mem),
+            None => acc = Some(mem),
+            Some(existing) => existing.merge_from(&mem),
         }
     }
     Ok(acc)

@@ -83,6 +83,6 @@ pub use storage::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FsObjectStore, FsWalStore};
 pub use value::{
-    decode_rows, encode_row, encode_rows, RowsFrameCursor, CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value,
+    decode_rows, encode_row, encode_rows, RowsFrameCursor, CrdtFieldState, FieldEntry, FieldValue, RowBytes, RowKey, RowState, Value,
 };
 pub use wire::{decode_wire, encode_wire, is_syncbase_binary, WireValue, SBW1_MAGIC};

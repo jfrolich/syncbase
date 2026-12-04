@@ -17,15 +17,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use crate::segment::DocRow;
+use crate::segment::BlockRow;
 
-/// Default budget, in decompressed block bytes (decoded rows take about 1.5
-/// to 2 times that in memory). 32 MiB holds about 30,000 rows of 1 KB:
-/// a working set of that size reads in microseconds after its first read.
+/// Default budget, in decompressed block bytes (a cached row keeps its state
+/// in the row codec, so a block takes about its decompressed size plus its
+/// keys). 32 MiB holds about 30,000 rows of 1 KB: a working set of that
+/// size reads in microseconds after its first read.
 pub const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 << 20;
 
-/// Decoded rows of one data block, sorted by key.
-pub type CachedBlock = Arc<Vec<DocRow>>;
+/// Rows of one data block, sorted by key, each state in the row codec
+/// (decoded when read; RFC 0004 section 10.11).
+pub type CachedBlock = Arc<Vec<BlockRow>>;
 
 type Key = (Arc<str>, u64);
 

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeBounds;
 
 use super::{
-    FooterCache, IndexExecution, IndexExplain, IndexOutput, OverlayMasks, ScanSpec, Tail,
+    FooterCache, IndexExecution, IndexExplain, IndexOutput, OverlayMasks, RowRef, ScanSpec, Tail,
     OVERLAY_MASK_VIEWS,
 };
 use crate::error::{Error, Result};
@@ -500,13 +500,17 @@ fn derived_point_frame<O: ObjectStore>(
     }
     // Exactly the rows the old list held under `key` (a number's ordered key
     // also stands for numbers that print otherwise).
-    let holds = |row: &RowState| match row.scalar_field(field) {
+    let holds_value = |v: Option<&Value>| match v {
         Some(Value::String(s)) => s == key,
         Some(v) => v.to_index_key().as_deref() == Some(key),
         None => false,
     };
-    let mut rows: Vec<(&str, &RowState)> =
-        execs.iter().flat_map(|e| e.scan_rows()).filter(|(_, row)| holds(row)).collect();
+    let holds = |row: RowRef<'_>| match row {
+        RowRef::Decoded(r) => holds_value(r.scalar_field(field)),
+        RowRef::Encoded(b) => holds_value(b.scalar_field(field).as_ref()),
+    };
+    let mut rows: Vec<(&str, RowRef<'_>)> =
+        execs.iter().flat_map(|e| e.scan_rows()).filter(|(_, row)| holds(*row)).collect();
     if execs.len() > 1 {
         rows.sort_by(|a, b| a.0.cmp(b.0));
         rows.dedup_by(|a, b| a.0 == b.0);

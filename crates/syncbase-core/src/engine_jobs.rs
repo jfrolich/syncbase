@@ -39,6 +39,7 @@ use crate::index::runs::{add_dead, pick_run_job, runs_after_job, RunJob, INDEX_F
 use crate::index::server::job_merge_spec;
 use crate::index::IndexFileMeta;
 use crate::layer::LayerGarbage;
+use crate::value::RowBytes;
 use crate::query::index_exec::{BlockRequest, FooterCache};
 use crate::segment::{SegmentCursor, SegmentWriter};
 
@@ -362,7 +363,7 @@ impl CheckpointJob {
         let pre = memtable.get(key).map(|row| {
             let mut w = BinWriter::new();
             key.encode(&mut w);
-            row.encode(&mut w);
+            w.write_raw(row.as_bytes());
             w.into_bytes()
         });
         self.captured.insert(key.clone(), pre);
@@ -881,7 +882,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             return j.warm_at < j.warm.len();
         }
         // The block's rows as the writer wrote them: every frozen row in its key range.
-        let rows: Vec<crate::segment::DocRow> = frozen
+        let rows: Vec<crate::segment::BlockRow> = frozen
             .layer
             .rows()
             .range(entry.min_key.clone()..=entry.max_key.clone())
@@ -905,13 +906,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             let frozen = self.frozen.as_ref().expect("a flush job has a frozen memtable");
             let rows = frozen.layer.rows();
             let start = j.cursor.clone();
-            let iter: Box<dyn Iterator<Item = (&RowKey, &RowState)>> = match &start {
+            let iter: Box<dyn Iterator<Item = (&RowKey, &RowBytes)>> = match &start {
                 None => Box::new(rows.iter()),
                 Some(c) => Box::new(rows.range::<RowKey, _>((Bound::Excluded(c), Bound::Unbounded))),
             };
             let writer = j.writer.as_mut().expect("segment writer");
             let mut stopped = false;
             for (key, row) in iter {
+                let row = &row.decode();
                 // Document id rule (RFC 0003 section 8.1). The frozen row
                 // contains its flushed state, so it is the `new` state.
                 let looked_up;
@@ -1032,7 +1034,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 continue;
             }
             let base = match (frozen.layer.get(key), j.ids.get(key)) {
-                (Some(row), Some(id)) if !row.is_deleted() => Some((row.clone(), *id)),
+                (Some(row), Some(id)) if !row.is_deleted() => Some((row.decode(), *id)),
                 _ => None,
             };
             self.flushed_bases.insert(&self.schema, key.clone(), base);
@@ -1108,7 +1110,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 None => {
                     let row = rows.get(&key).expect("memtable row");
                     key.encode(&mut j.body);
-                    row.encode(&mut j.body);
+                    j.body.write_raw(row.as_bytes());
                     j.count += 1;
                 }
             }
@@ -1638,7 +1640,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         };
         if let (_, Some((meta, footer))) = &j.rewritten[si] {
             let entry = &footer.data_blocks[bi];
-            let rows = crate::segment::SegmentReader::read_block(&self.objects, &meta.id, footer, entry)?;
+            let rows = crate::segment::SegmentReader::read_block_bytes(&self.objects, &meta.id, footer, entry)?;
             let seg: std::sync::Arc<str> = std::sync::Arc::from(meta.id.as_str());
             self.block_cache.insert(
                 crate::block_cache::CacheRole::Main,
@@ -1661,8 +1663,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .collect();
         let mut touched = std::mem::take(&mut j.touched);
         for k in &in_memtable {
-            if let Some(row) = self.memtable.get(k) {
-                touch_all(&mut touched, k, row);
+            if let Some(row) = self.memtable.row(k) {
+                touch_all(&mut touched, k, &row);
             }
         }
         let remove_ids: Vec<String> = j.rewritten.iter().map(|(id, _)| id.clone()).collect();
@@ -1745,7 +1747,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         for ov in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()) {
             for k in evict {
                 if let Some(r) = ov.get(k) {
-                    touch_all(&mut touched, k, r);
+                    touch_all(&mut touched, k, &r);
                     rebase = true;
                 }
             }

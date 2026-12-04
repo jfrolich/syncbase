@@ -17,7 +17,7 @@ use syncbase_core::wire::{decode_wire, encode_wire, WireValue};
 use syncbase_core::{
     CrdtFieldState, FieldEntry, FieldSchema, FieldType, FieldValue,
     IndexSchema, LoadStrategy, MemoryObjectStore, ModelSchema, ObjectStore, Result,
-    RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentFooter, SegmentReader, Value,
+    RowBytes, RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentFooter, SegmentReader, Value,
 };
 
 #[path = "common/aead.rs"]
@@ -262,6 +262,26 @@ proptest! {
         let back = RowState::decode(&mut r).unwrap();
         prop_assert_eq!(r.remaining(), 0);
         prop_assert_eq!(enc(&back, RowState::encode), bytes);
+    }
+
+    /// A memtable row kept encoded (RFC 0004 section 10.11) answers
+    /// liveness and scalar field reads from its bytes exactly as the
+    /// decoded row does.
+    #[test]
+    fn row_bytes_read_like_the_decoded_row(row in arb_row(), probe in prop_oneof![Just("teamId".to_string()), Just("status".to_string()), "[a-z]{1,6}"], pick in any::<u8>()) {
+        let bytes = RowBytes::encode(&row);
+        prop_assert_eq!(&bytes.decode(), &row);
+        prop_assert_eq!(bytes.is_deleted(), row.is_deleted());
+        // A reader's sync filter (which rows a query may show): some of the row's groups, or none.
+        let filter = syncbase_core::protocol::SyncFilter {
+            sync_groups: row.sync_groups.iter().enumerate().filter(|(i, _)| pick >> (i % 8) & 1 == 1).map(|(_, g)| g.clone()).collect(),
+            subscriptions: Default::default(),
+        };
+        prop_assert_eq!(bytes.allows_sync_groups(&filter), filter.allows_sync_groups(&row.sync_groups));
+        prop_assert_eq!(bytes.scalar_field(&probe), row.scalar_field(&probe).cloned());
+        for name in row.fields.keys() {
+            prop_assert_eq!(bytes.scalar_field(name), row.scalar_field(name).cloned());
+        }
     }
 
     #[test]
@@ -833,6 +853,52 @@ proptest! {
                 }
             }
             decode_everything(&bytes);
+        }
+    }
+
+    /// The block cache keeps rows in the row codec (RFC 0004 section
+    /// 10.11): `RowBytes::read` must accept exactly the bytes
+    /// `RowState::decode` accepts, consume as many, and hold the canonical
+    /// encoding of the decoded row (a reordered or repeated field is
+    /// re-encoded), on valid rows, mutated ones and rows with fields or
+    /// sync groups out of order.
+    #[test]
+    fn row_bytes_read_accepts_what_row_state_decode_accepts(
+        row in arb_row(),
+        edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..6),
+        swap in any::<bool>(),
+    ) {
+        let mut bytes = enc(&row, RowState::encode);
+        if swap && row.fields.len() >= 2 {
+            // The same fields in reverse order: decodes to the same row.
+            let mut w = BinWriter::new();
+            let head = enc(&RowState { fields: Default::default(), ..row.clone() }, RowState::encode);
+            w.write_raw(&head[..head.len() - 4]);
+            w.write_u32(row.fields.len() as u32);
+            for (k, v) in row.fields.iter().rev() {
+                w.write_str(k);
+                v.encode(&mut w);
+            }
+            bytes = w.into_bytes();
+        }
+        for (idx, b) in &edits {
+            let i = idx.index(bytes.len().max(1));
+            if i < bytes.len() {
+                bytes[i] = *b;
+            }
+        }
+        bytes.extend_from_slice(b"tail");
+        let mut a = BinReader::new(&bytes);
+        let mut b = BinReader::new(&bytes);
+        match (RowState::decode(&mut a), RowBytes::read(&mut b)) {
+            (Ok(decoded), Ok(read)) => {
+                prop_assert_eq!(a.remaining(), b.remaining());
+                let canonical = enc(&decoded, RowState::encode);
+                prop_assert_eq!(read.as_bytes(), canonical.as_slice());
+                prop_assert_eq!(read.decode(), decoded);
+            }
+            (Err(_), Err(_)) => {}
+            (x, y) => prop_assert!(false, "decode {:?} but read {:?}", x.is_ok(), y.is_ok()),
         }
     }
 

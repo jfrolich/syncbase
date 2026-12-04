@@ -55,6 +55,8 @@ export interface Metrics {
    * the OPFS reopen), the page's and the engine host's phases in time order.
    */
   loadTimelines?: Record<string, string[]>;
+  /** Why the session stopped before its last step (its later cells read n/a); fails the run. */
+  stopped?: string;
   errors: string[];
 }
 
@@ -130,6 +132,7 @@ const ROWS: Row[] = [
   { label: "slice fetches during the cold switches", target: "0", value: (m) => m.coldSwitchFetches ?? Number.NaN },
   { label: "worker WebAssembly growth over the cold switches (MB)", target: "8 at most", value: (m) => m.coldSwitchWasmGrowthMB ?? Number.NaN },
   { label: "server-cold view switch (the team's issues not local yet)", target: "reported", value: (m) => pct(m.serverColdSwitchMs, 1) },
+  { label: "sessions stopped before the last step (the reason is under the table; the run fails)", target: "0", value: (m) => (m.stopped ? 1 : 0), pass: (x) => x === 0 },
 ];
 
 export function renderMarkdown(label: string, results: RunResult[], meta: { root: string; samples: number; chrome: string }): string {

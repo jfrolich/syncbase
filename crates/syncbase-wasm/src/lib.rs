@@ -18,6 +18,9 @@ use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
 
 mod index;
+mod objects;
+
+use objects::JsObjectStore;
 
 /// A row as JS passes it to segment builders: `[RowKey, RowState]` or
 /// `[RowKey, RowState, docId | null]` (segment v6 stores the document id).
@@ -180,7 +183,7 @@ pub fn subscription_hash(model: &str, index_name: &str, key_value: &str) -> u32 
 /// Cloudflare Durable Objects / Workers.
 #[wasm_bindgen]
 pub struct WasmEngine {
-    inner: SyncbaseEngine<MemoryObjectStore, MemoryWalStore>,
+    inner: SyncbaseEngine<JsObjectStore, MemoryWalStore>,
     /// Live queries of the tabs this engine hosts (RFC 0004 section 6);
     /// every write below goes through it.
     live: LiveTable,
@@ -250,7 +253,7 @@ impl WasmEngine {
     #[wasm_bindgen(constructor)]
     pub fn new(schema_json: &str) -> Result<WasmEngine, JsValue> {
         let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
-        let inner = SyncbaseEngine::open(schema, MemoryObjectStore::new(), MemoryWalStore::new())
+        let inner = SyncbaseEngine::open(schema, JsObjectStore::default(), MemoryWalStore::new())
             .map_err(to_js_err)?;
         Ok(Self {
             inner,
@@ -278,10 +281,9 @@ impl WasmEngine {
         if keys.len() != blobs.length() as usize {
             return Err(JsValue::from_str("openStored: one blob per key"));
         }
-        let objects = MemoryObjectStore::new();
+        let objects = JsObjectStore::default();
         for (i, key) in keys.iter().enumerate() {
-            let bytes = Uint8Array::new(&blobs.get(i as u32)).to_vec();
-            objects.put(key, bytes).map_err(to_js_err)?;
+            objects.put_js(key, Uint8Array::new(&blobs.get(i as u32)));
         }
         let wal = MemoryWalStore::new();
         syncbase_core::storage::WalStore::save_manifest(&wal, &manifest).map_err(to_js_err)?;
@@ -310,7 +312,7 @@ impl WasmEngine {
     /// The bytes of one stored object.
     #[wasm_bindgen(js_name = exportObject)]
     pub fn export_object(&self, key: &str) -> Result<Uint8Array, JsValue> {
-        self.inner.objects().with_bytes(key, |b| Uint8Array::from(b)).map_err(to_js_err)
+        self.inner.objects().get_js(key).map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = headSeq)]
@@ -653,8 +655,7 @@ impl WasmEngine {
 
     #[wasm_bindgen(js_name = exportSegment)]
     pub fn export_segment(&self, segment_id: &str) -> Result<Uint8Array, JsValue> {
-        let bytes = self.inner.objects().get(segment_id).map_err(to_js_err)?;
-        Ok(Uint8Array::from(bytes.as_slice()))
+        self.inner.objects().get_js(segment_id).map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = importSegment)]

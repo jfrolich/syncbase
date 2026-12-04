@@ -362,18 +362,35 @@ async function waitRows(page: Page, min = 10, timeoutMs = 120_000): Promise<numb
   return page.waitFor<number>(`document.querySelectorAll("main [role=button]").length >= ${min} && performance.now()`, timeoutMs, 10);
 }
 
+/** The phone's navigation sheet (a Base UI dialog) while it closes, and the items of an open, settled one. */
+const CLOSING_SHEET = "[role=dialog][data-ending-style], [role=dialog][data-closed]";
+const OPEN_SHEET_ITEMS = "[role=dialog][data-open]:not([data-starting-style]):not([data-ending-style]) button";
+
 async function navClick(page: Page, label: string, hoverFirstMs: number | null, kind = "view switch"): Promise<number | null> {
   if (VIEW.phone) {
-    // The navigation is a sheet: open it (not timed), then touch the item.
-    const toggle = await page.center("[aria-label='Open navigation']");
-    if (toggle && !(await findText(page, "[role=dialog] button, aside button", label))) {
+    // The navigation is a sheet: open it (not timed), then touch the item. Touching an item
+    // closes the sheet with a transition, and under load (slow frames at 50k) the next switch
+    // can come while it is still closing: its items are found, the sheet is not opened, and
+    // they are gone by the touch (`no nav item`, RFC 0004 section 10.11). So wait for a closing
+    // sheet to leave, and use only an open, settled one.
+    const closing = await page.eval<boolean>(`document.querySelector(${JSON.stringify(CLOSING_SHEET)}) !== null`);
+    if (closing) {
+      const t0 = performance.now();
+      await page.waitFor(`document.querySelector(${JSON.stringify(CLOSING_SHEET)}) === null`, 15_000);
+      log(`    waited ${(performance.now() - t0).toFixed(0)} ms for the navigation sheet to close before ${label}`);
+    }
+    const toggle = await page.waitFor<{ x: number; y: number }>(
+      `(() => { const el = document.querySelector("[aria-label='Open navigation']"); if (!el) return null; const r = el.getBoundingClientRect(); return r.width ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null; })()`,
+      15_000,
+    );
+    if (!(await findText(page, OPEN_SHEET_ITEMS, label))) {
       await press(page, toggle.x, toggle.y);
-      await page.waitFor(`(() => { for (const el of document.querySelectorAll("[role=dialog] button")) if (el.textContent.includes(${JSON.stringify(label)})) return true; return false; })()`, 5000);
+      await page.waitFor(`(() => { for (const el of document.querySelectorAll(${JSON.stringify(OPEN_SHEET_ITEMS)})) if (el.textContent.includes(${JSON.stringify(label)})) return true; return false; })()`, 15_000);
       await Bun.sleep(350);
     }
   }
-  const at = await findText(page, VIEW.phone ? "[role=dialog] button, aside button" : "aside button", label);
-  if (!at) throw new Error(`no nav item ${label}`);
+  const at = await findText(page, VIEW.phone ? OPEN_SHEET_ITEMS : "aside button", label);
+  if (!at) throw new Error(`no nav item ${label}${VIEW.phone ? " in the open navigation sheet" : ""}`);
   if (VIEW.phone && hoverFirstMs !== null) {
     // A touch preloads on touchstart: hold the finger down, then lift it (the click).
     await page.eval(`window.__sbInput = 0; addEventListener("click", (e) => { window.__sbInput = e.timeStamp; }, { capture: true, once: true })`);
@@ -860,8 +877,11 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     // The rest of the session is not measured: its cells read n/a, and the reason is reported.
     await Promise.race([page?.screenshot(path.join(OUT, `failure-${rows}-${throttle}.png`)), Bun.sleep(10_000)]).catch(() => {});
     if (errorsSeen.length) log(`  page errors: ${errorsSeen.slice(0, 3).join(" | ").slice(0, 1500)}`);
-    log(`  session stopped: ${String(err).split("\n")[0]}`);
-    m.errors = [...errorsSeen.slice(0, 10), `session stopped: ${String(err).split("\n")[0]}`];
+    const reason = String(err).split("\n")[0]!;
+    log(`  session stopped: ${reason}`);
+    m.stopped = reason;
+    m.errors = [...errorsSeen.slice(0, 10), `session stopped: ${reason}`];
+    harnessFailures.push(`${rows} rows${throttle > 1 ? " (phone)" : ""}: session stopped: ${reason}`);
     m.flicker = flicker.slice();
   } finally {
     await chrome.close();

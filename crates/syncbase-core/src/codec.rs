@@ -100,6 +100,7 @@ impl Default for BinWriter {
 }
 
 /// Minimal deterministic binary reader matching `BinWriter`.
+#[derive(Clone)]
 pub struct BinReader<'a> {
     buf: &'a [u8],
     pos: usize,

@@ -35,8 +35,50 @@ const baseUrl = process.argv[2] ?? "http://127.0.0.1:8888";
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 const glue = (await import("@syncbase/wasm")) as unknown as {
   initSync: () => { memory: WebAssembly.Memory };
+  /** Only in a measurement build with a counting allocator (never committed): live bytes, peak
+   * live bytes and the largest single allocation since the last reset. */
+  allocStats?: () => Float64Array;
+  allocResetPeak?: () => void;
+  allocGrows?: () => Float64Array;
 };
+/** `ALLOC_TRACE=1`: every growth of the memory, with the request that caused it and the engine call. */
+const grows: Array<{ call: string; requestKB: string; grewMB: string; liveMB: string; at: string }> = [];
+let currentPhase = "start";
 const memory = glue.initSync().memory;
+
+/** With a counting allocator and `ALLOC_TRACE=1`: per engine method, the largest rise of live bytes
+ * within one call over the live bytes before it, and the live bytes at that call's start. */
+const callPeaks = new Map<string, { rise: number; base: number; calls: number }>();
+let phasePeak = 0;
+if (glue.allocStats && process.env.ALLOC_TRACE) {
+  const proto = (glue as unknown as { WasmEngine: { prototype: Record<string, unknown> } }).WasmEngine
+    .prototype;
+  for (const name of Object.getOwnPropertyNames(proto)) {
+    const fn = proto[name];
+    if (name === "constructor" || typeof fn !== "function") continue;
+    proto[name] = function (this: unknown, ...args: unknown[]) {
+      const before = glue.allocStats!();
+      phasePeak = Math.max(phasePeak, before[1]!);
+      glue.allocResetPeak!();
+      try {
+        return (fn as (...a: unknown[]) => unknown).apply(this, args);
+      } finally {
+        const after = glue.allocStats!();
+        phasePeak = Math.max(phasePeak, after[1]!);
+        const g = glue.allocGrows?.() ?? [];
+        for (let i = 0; i + 2 < g.length; i += 3)
+          grows.push({ call: name, requestKB: (g[i]! / 1024).toFixed(0), grewMB: mb(g[i + 1]!), liveMB: mb(g[i + 2]!), at: currentPhase });
+        const e = callPeaks.get(name) ?? { rise: 0, base: 0, calls: 0 };
+        e.calls++;
+        if (after[1]! - before[0]! > e.rise) {
+          e.rise = after[1]! - before[0]!;
+          e.base = before[0]!;
+        }
+        callPeaks.set(name, e);
+      }
+    };
+  }
+}
 const mb = (n: number) => (n / 1e6).toFixed(1);
 
 const opfs = memoryOpfs();
@@ -62,13 +104,23 @@ const sync = (
   }
 ).sync;
 
-const rows: Array<{ phase: string; ms: string; memoryMB: string }> = [];
+const rows: Array<Record<string, string>> = [];
 function mark(phase: string, started: number): void {
-  rows.push({
+  const row: Record<string, string> = {
     phase,
     ms: (performance.now() - started).toFixed(0),
     memoryMB: mb(memory.buffer.byteLength),
-  });
+  };
+  const stats = glue.allocStats?.();
+  if (stats) {
+    row.liveMB = mb(stats[0]!);
+    row.peakLiveMB = mb(Math.max(stats[1]!, phasePeak));
+    phasePeak = 0;
+    row.largestMB = mb(stats[2]!);
+    glue.allocResetPeak?.();
+  }
+  rows.push(row);
+  currentPhase = `after ${phase}`;
 }
 async function settle(): Promise<void> {
   for (let i = 0; i < 3; i++) {
@@ -164,6 +216,26 @@ await idle(3000);
 mark("batches: jobs idle", t);
 off();
 console.table(rows);
+{
+  // What the engine stores (its segment and index files, also held in its memory) at the end.
+  const o = opfs as unknown as { keys(): string[]; get(k: string): Uint8Array | undefined };
+  let seg = 0;
+  let idx = 0;
+  for (const k of o.keys()) {
+    const n = o.get(k)?.length ?? 0;
+    if (k.endsWith(".sbseg")) seg += n;
+    else if (k.endsWith(".sbidx")) idx += n;
+  }
+  console.log(`OPFS objects at the end: segments ${mb(seg)} MB, index files ${mb(idx)} MB (every file written, deleted ones included until swept)`);
+}
+if (grows.length > 0) console.table(grows);
+if (callPeaks.size > 0)
+  console.table(
+    [...callPeaks]
+      .sort((a, b) => b[1].rise - a[1].rise)
+      .slice(0, 15)
+      .map(([name, e]) => ({ name, calls: e.calls, riseMB: mb(e.rise), liveBeforeMB: mb(e.base) })),
+  );
 store.dispose();
 host.host.dispose();
 process.exit(0);

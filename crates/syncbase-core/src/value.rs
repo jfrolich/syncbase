@@ -512,6 +512,248 @@ impl RowsFrameCursor {
     }
 }
 
+/// A row state kept in the row codec ([`RowState::encode`]): what an
+/// in-memory layer holds per row (about 1.2 KB for a linear issue against
+/// about 2.5 KB decoded, RFC 0004 section 10.11). Reads decode it; the
+/// liveness flags are read from its header without decoding.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RowBytes(Box<[u8]>);
+
+impl RowBytes {
+    pub fn encode(row: &RowState) -> Self {
+        let mut w = BinWriter::new();
+        row.encode(&mut w);
+        Self(w.into_bytes().into_boxed_slice())
+    }
+
+    /// One row in the row codec read from `r` (a segment's data block):
+    /// checked as [`RowState::decode`] checks it, without building the row.
+    /// Bytes that decode but are not in the encoder's canonical form
+    /// (fields or sync groups out of order or repeated) are re-encoded, so a
+    /// [`RowBytes`] always equals `encode(decode(..))`.
+    pub fn read(r: &mut BinReader<'_>) -> Result<Self> {
+        fn text<'b>(r: &mut BinReader<'b>) -> Result<&'b [u8]> {
+            let b = raw(r)?;
+            std::str::from_utf8(b)
+                .map_err(|e| Error::CorruptSegment(format!("invalid utf-8 string: {e}")))?;
+            Ok(b)
+        }
+        fn raw<'b>(r: &mut BinReader<'b>) -> Result<&'b [u8]> {
+            let len = r.read_u32()? as usize;
+            if len > crate::codec::MAX_BYTES_LEN {
+                return Err(Error::CorruptSegment(format!(
+                    "byte string length {len} exceeds {}",
+                    crate::codec::MAX_BYTES_LEN
+                )));
+            }
+            r.read_raw(len, "bytes")
+        }
+        let start = r.remaining();
+        let all = r.clone();
+        let mut canonical = true;
+        r.read_u64()?;
+        let flags = r.read_u8()?;
+        if flags > 7 {
+            return Err(Error::InvalidTag {
+                context: "RowState.flags",
+                tag: flags,
+            });
+        }
+        if flags & 1 != 0 {
+            r.read_u64()?;
+        }
+        if flags & 4 != 0 {
+            text(r)?;
+        }
+        r.read_u64()?;
+        r.read_u64()?;
+        let (groups, _) = r.read_count(4, "RowState.sync_groups")?;
+        let mut prev: Option<&[u8]> = None;
+        for _ in 0..groups {
+            let g = text(r)?;
+            canonical &= prev.is_none_or(|p| p < g);
+            prev = Some(g);
+        }
+        let (fields, _) = r.read_count(14, "RowState.fields")?;
+        let mut prev: Option<&[u8]> = None;
+        for _ in 0..fields {
+            let name = text(r)?;
+            canonical &= prev.is_none_or(|p| p < name);
+            prev = Some(name);
+            r.read_u64()?;
+            match r.read_u8()? {
+                0 => match r.read_u8()? {
+                    0 => {}
+                    1 => {
+                        r.read_bool()?;
+                    }
+                    2 | 3 => {
+                        r.read_u64()?;
+                    }
+                    5 => {
+                        raw(r)?;
+                    }
+                    4 | 6 => {
+                        text(r)?;
+                    }
+                    tag => {
+                        return Err(Error::InvalidTag {
+                            context: "Value",
+                            tag,
+                        })
+                    }
+                },
+                1 => {
+                    r.read_u64()?;
+                    raw(r)?;
+                    let (n, _) = r.read_count(12, "CrdtFieldState.updates")?;
+                    for _ in 0..n {
+                        r.read_u64()?;
+                        raw(r)?;
+                    }
+                }
+                tag => {
+                    return Err(Error::InvalidTag {
+                        context: "FieldValue",
+                        tag,
+                    })
+                }
+            }
+        }
+        let len = start - r.remaining();
+        let bytes = all.clone().read_raw(len, "row")?;
+        if canonical {
+            Ok(Self(bytes.into()))
+        } else {
+            Ok(Self::encode(&RowState::decode(&mut all.clone())?))
+        }
+    }
+
+    /// Whether `filter` lets a reader see the row
+    /// ([`crate::protocol::SyncFilter::allows_sync_groups`]), read from the
+    /// bytes.
+    pub fn allows_sync_groups(&self, filter: &crate::protocol::SyncFilter) -> bool {
+        let mut r = BinReader::new(&self.0);
+        (|| -> Result<bool> {
+            r.read_u64()?;
+            let flags = r.read_u8()?;
+            if flags & 1 != 0 {
+                r.read_u64()?;
+            }
+            if flags & 4 != 0 {
+                let len = r.read_u32()? as usize;
+                r.read_raw(len, "partition")?;
+            }
+            r.read_u64()?;
+            r.read_u64()?;
+            let n = r.read_u32()?;
+            let mut any = n == 0;
+            for _ in 0..n {
+                let len = r.read_u32()? as usize;
+                let g = std::str::from_utf8(r.read_raw(len, "sync group")?).unwrap_or_default();
+                any |= filter.sync_groups.contains(g);
+            }
+            Ok(any)
+        })()
+        .expect("a row this engine encoded decodes")
+    }
+
+    /// The row. Bytes come only from [`Self::encode`] and [`Self::read`],
+    /// so this cannot fail.
+    pub fn decode(&self) -> RowState {
+        RowState::decode(&mut BinReader::new(&self.0)).expect("a row this engine encoded decodes")
+    }
+
+    /// The row in the row codec.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// [`RowState::is_deleted`] from the header.
+    pub fn is_deleted(&self) -> bool {
+        let b = &self.0;
+        let flags = b[8];
+        if flags & 2 != 0 {
+            return true;
+        }
+        if flags & 1 == 0 {
+            return false;
+        }
+        let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
+        let deleted_at = u64_at(9);
+        let mut at = 17;
+        if flags & 4 != 0 {
+            let len = u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes")) as usize;
+            at += 4 + len;
+        }
+        deleted_at >= u64_at(at)
+    }
+
+    /// [`RowState::scalar_field`] read from the bytes: the fields before
+    /// `name` are skipped, nothing else is decoded.
+    pub fn scalar_field(&self, name: &str) -> Option<Value> {
+        fn find(bytes: &[u8], name: &str) -> Result<Option<Value>> {
+            let mut r = BinReader::new(bytes);
+            r.read_u64()?;
+            let flags = r.read_u8()?;
+            if flags & 1 != 0 {
+                r.read_u64()?;
+            }
+            if flags & 4 != 0 {
+                skip_bytes(&mut r)?;
+            }
+            r.read_u64()?;
+            r.read_u64()?;
+            for _ in 0..r.read_u32()? {
+                skip_bytes(&mut r)?;
+            }
+            for _ in 0..r.read_u32()? {
+                let len = r.read_u32()? as usize;
+                let field = r.read_raw(len, "field name")?;
+                let order = field.cmp(name.as_bytes());
+                if order == std::cmp::Ordering::Greater {
+                    return Ok(None);
+                }
+                r.read_u64()?;
+                match r.read_u8()? {
+                    0 if order == std::cmp::Ordering::Equal => return Value::decode(&mut r).map(Some),
+                    0 => match r.read_u8()? {
+                        0 => {}
+                        1 => {
+                            r.read_u8()?;
+                        }
+                        2 | 3 => {
+                            r.read_u64()?;
+                        }
+                        _ => skip_bytes(&mut r)?,
+                    },
+                    _ if order == std::cmp::Ordering::Equal => return Ok(None),
+                    _ => {
+                        r.read_u64()?;
+                        skip_bytes(&mut r)?;
+                        for _ in 0..r.read_u32()? {
+                            r.read_u64()?;
+                            skip_bytes(&mut r)?;
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+        fn skip_bytes(r: &mut BinReader<'_>) -> Result<()> {
+            let len = r.read_u32()? as usize;
+            r.read_raw(len, "bytes").map(|_| ())
+        }
+        find(&self.0, name).expect("a row this engine encoded decodes")
+    }
+}
+
+impl std::fmt::Debug for RowBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.decode().fmt(f)
+    }
+}
+
 /// One row state in the row codec ([`RowState::encode`]).
 pub fn encode_row(row: &RowState) -> Vec<u8> {
     let mut w = BinWriter::new();

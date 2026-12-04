@@ -825,9 +825,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         bases: Vec<Option<(Option<RowState>, FlushedBase)>>,
     ) {
         for ((key, row), base) in rows.into_iter().zip(bases) {
-            let merged = match (mem_stack(&self.frozen, &self.memtable).get(&key), base) {
-                (Some(mem), _) => {
-                    let mut m = mem.clone();
+            let merged = match (mem_stack(&self.frozen, &self.memtable).row(&key), base) {
+                (Some(mut m), _) => {
                     m.merge_from(&row);
                     m
                 }
@@ -1050,9 +1049,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     fn refresh_memtable(&mut self, refresh: Vec<(RowKey, RowState, FlushedBase)>) {
         for (key, flushed, base) in refresh {
-            if let Some(mem) = self.memtable.get(&key) {
+            if let Some(mem) = self.memtable.row(&key) {
                 let mut row = flushed;
-                row.merge_from(mem);
+                row.merge_from(&mem);
                 self.mem_upsert(key.clone(), row);
             }
             self.flushed_bases.insert(&self.schema, key, base);
@@ -1467,7 +1466,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         for layer in mem_stack(&self.frozen, &self.memtable).layers() {
             for (k, v) in layer.rows() {
-                merge_row_into(&mut merged, k.clone(), v);
+                merge_row_into(&mut merged, k.clone(), &v.decode());
             }
         }
         Ok(merged
@@ -1498,7 +1497,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .collect();
         for ov in std::iter::once(&self.overlay).chain(self.named_overlays.values()) {
             for (k, r) in ov.overlay_rows() {
-                if unauthorized(&r.sync_groups) {
+                if unauthorized(&r.decode().sync_groups) {
                     keys.insert(k.clone());
                 }
             }

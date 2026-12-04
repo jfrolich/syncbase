@@ -82,10 +82,10 @@ use crate::schema::{
     SchemaDescriptor,
 };
 use crate::segment::{
-    DocRow, PostingKey, PostingRange, SegmentFooter, SegmentReader, TRAILER_LEN,
+    BlockRow, PostingKey, PostingRange, SegmentFooter, SegmentReader, TRAILER_LEN,
 };
 use crate::storage::ObjectStore;
-use crate::value::{RowKey, RowState, Value};
+use crate::value::{RowBytes, RowKey, RowState, Value};
 
 use lower::{ordered_key_is_lossy, Leaf, Lowered, Node, OrdBound};
 pub use score::ScoreStats;
@@ -239,7 +239,55 @@ pub(crate) type FlushedVersionMap = HashMap<RowKey, Option<(u64, BTreeMap<String
 type ListSource = std::result::Result<Arc<FileList>, Vec<Arc<IndexBlock>>>;
 
 /// A page entry: row id, row (when fetched), score and sort values.
-type PageRow<'a> = (&'a str, Option<&'a RowState>, Option<f64>, Option<Vec<Value>>);
+type PageRow<'a> = (&'a str, Option<RowRef<'a>>, Option<f64>, Option<Vec<Value>>);
+
+/// A row where a query finds it: borrowed from a decoded data block, or a
+/// tail layer's encoded row ([`RowBytes`]), decoded only when read (RFC 0004
+/// section 10.11: a query decodes the in-memory rows of its page, not every
+/// row it ranks).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RowRef<'a> {
+    Decoded(&'a RowState),
+    Encoded(&'a RowBytes),
+}
+
+impl<'a> RowRef<'a> {
+    /// The row, borrowed when it is decoded already.
+    pub(crate) fn row(self) -> std::borrow::Cow<'a, RowState> {
+        match self {
+            RowRef::Decoded(r) => std::borrow::Cow::Borrowed(r),
+            RowRef::Encoded(b) => std::borrow::Cow::Owned(b.decode()),
+        }
+    }
+
+    pub(crate) fn to_row(self) -> RowState {
+        self.row().into_owned()
+    }
+
+    pub(crate) fn is_deleted(self) -> bool {
+        match self {
+            RowRef::Decoded(r) => r.is_deleted(),
+            RowRef::Encoded(b) => b.is_deleted(),
+        }
+    }
+
+    /// [`allows_sync_filter`] without decoding the row.
+    fn allows(self, filter: Option<&SyncFilter>) -> bool {
+        match (self, filter) {
+            (_, None) => true,
+            (RowRef::Decoded(r), f) => allows_sync_filter(r, f),
+            (RowRef::Encoded(b), Some(f)) => b.allows_sync_groups(f),
+        }
+    }
+
+    /// The row in the row codec ([`RowState::encode`]).
+    pub(crate) fn encode(self, w: &mut crate::codec::BinWriter) {
+        match self {
+            RowRef::Decoded(r) => r.encode(w),
+            RowRef::Encoded(b) => w.write_raw(b.as_bytes()),
+        }
+    }
+}
 
 /// Flushed documents (and their full-text statistics) a view's overlays
 /// supersede beyond the memtable's.
@@ -572,7 +620,7 @@ impl IndexExplain {
 
 /// A matched document while the page is selected: sort values, id, row
 /// (when fetched) and score.
-type PageEntry<'r> = (Vec<Value>, String, Option<&'r RowState>, Option<f64>);
+type PageEntry<'r> = (Vec<Value>, String, Option<RowRef<'r>>, Option<f64>);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IndexOutput {
@@ -884,38 +932,38 @@ enum Mode {
 }
 
 /// The flushed state of a row: nothing stored, one version borrowed from
-/// its decoded data block (the common case: no copy), or several versions
-/// merged (the largest document id wins).
+/// its cached data block (the common case: no copy, decoded when read), or
+/// several versions merged (the largest document id wins).
 #[derive(Debug, Clone, Default)]
 enum Fetched {
     #[default]
     Missing,
-    Block(Arc<Vec<DocRow>>, usize),
+    Block(Arc<Vec<BlockRow>>, usize),
     Merged(Box<RowState>, Option<u64>),
 }
 
 impl Fetched {
-    fn get(&self) -> Option<(&RowState, Option<u64>)> {
+    fn get(&self) -> Option<(RowRef<'_>, Option<u64>)> {
         match self {
             Fetched::Missing => None,
-            Fetched::Block(rows, i) => rows.get(*i).map(|(_, r, d)| (r, *d)),
-            Fetched::Merged(r, d) => Some((r, *d)),
+            Fetched::Block(rows, i) => rows.get(*i).map(|(_, r, d)| (RowRef::Encoded(r), *d)),
+            Fetched::Merged(r, d) => Some((RowRef::Decoded(r), *d)),
         }
     }
 
     /// Add version `i` of `rows`.
-    fn add(&mut self, rows: &Arc<Vec<DocRow>>, i: usize) {
+    fn add(&mut self, rows: &Arc<Vec<BlockRow>>, i: usize) {
         let (_, row, id) = &rows[i];
         match self {
             Fetched::Missing => *self = Fetched::Block(rows.clone(), i),
             Fetched::Block(prev, j) => {
                 let (_, first, first_id) = &prev[*j];
-                let mut merged = first.clone();
-                merged.merge_from(row);
+                let mut merged = first.decode();
+                merged.merge_from(&row.decode());
                 *self = Fetched::Merged(Box::new(merged), (*first_id).max(*id));
             }
             Fetched::Merged(existing, eid) => {
-                existing.merge_from(row);
+                existing.merge_from(&row.decode());
                 *eid = (*eid).max(*id);
             }
         }
@@ -1033,7 +1081,7 @@ pub struct IndexExecution<'t> {
     missing: BTreeMap<BlockRequest, ReqKind>,
     blocks: HashMap<(String, u64), Arc<IndexBlock>>,
     /// Decoded data blocks by `(segment index, offset)`.
-    data: HashMap<(usize, u64), Arc<Vec<DocRow>>>,
+    data: HashMap<(usize, u64), Arc<Vec<BlockRow>>>,
     objects_seen: BTreeSet<String>,
     cache_hits: BTreeSet<String>,
     io: IoStats,
@@ -1223,7 +1271,7 @@ impl<'t> IndexExecution<'t> {
     }
 
     /// The rows of a finished scan run with [`Self::borrow_rows`], in order.
-    pub(crate) fn scan_rows(&self) -> Vec<(&str, &RowState)> {
+    pub(crate) fn scan_rows(&self) -> Vec<(&str, RowRef<'_>)> {
         self.scan_docs
             .iter()
             .filter_map(|&d| {
@@ -1647,7 +1695,7 @@ impl<'t> IndexExecution<'t> {
             .collect()
     }
 
-    fn tail_entry(&self, doc: u64) -> Option<(&RowKey, &RowState)> {
+    fn tail_entry(&self, doc: u64) -> Option<(&RowKey, &RowBytes)> {
         let layer = ((doc >> 32) as u32 & !TAIL_HI) as usize;
         let l = self.tail.layers.get(layer)?.get();
         let key = l.model(&self.spec.model)?.key(doc as u32)?;
@@ -1765,7 +1813,7 @@ impl<'t> IndexExecution<'t> {
 
     /// [`Self::begin_versions`]: tail rows as they are, other rows from segments.
     fn advance_versions(&mut self, ids: &[Arc<str>]) -> Result<Option<IndexOutput>> {
-        let tail: Vec<Option<RowState>> = ids.iter().map(|id| self.tail_version(id).cloned()).collect();
+        let tail: Vec<Option<RowState>> = ids.iter().map(|id| self.tail_version(id).map(RowBytes::decode)).collect();
         let flushed: Vec<Arc<str>> = ids
             .iter()
             .zip(&tail)
@@ -1777,7 +1825,7 @@ impl<'t> IndexExecution<'t> {
         }
         let mut out = Vec::new();
         for (id, t) in ids.iter().zip(tail) {
-            let row = t.or_else(|| self.rows.get(id).and_then(Fetched::get).map(|(r, _)| r.clone()));
+            let row = t.or_else(|| self.rows.get(id).and_then(Fetched::get).map(|(r, _)| r.to_row()));
             if let Some(row) = row {
                 out.push((RowKey::new(self.spec.model.as_str(), &**id), row));
             }
@@ -1786,7 +1834,7 @@ impl<'t> IndexExecution<'t> {
     }
 
     /// The topmost tail row of `id`, tombstones included.
-    fn tail_version(&self, id: &str) -> Option<&RowState> {
+    fn tail_version(&self, id: &str) -> Option<&RowBytes> {
         let key = RowKey::new(self.spec.model.as_str(), id);
         (0..self.tail.layers.len()).rev().find_map(|i| self.tail.layer(i).get(&key))
     }
@@ -1947,16 +1995,13 @@ impl<'t> IndexExecution<'t> {
                             match self.supplied.remove(&req) {
                                 Some(bytes) => {
                                     let mut raw_len = 0;
-                                    let mut out = Vec::with_capacity(entry.row_count as usize);
-                                    SegmentReader::decode_data_block_sized(
+                                    let rows = Arc::new(SegmentReader::decode_data_block_bytes(
                                         &bytes,
                                         &self.segments[i].id,
                                         &footer,
                                         entry,
                                         &mut raw_len,
-                                        |k, v, id| out.push((k, v, id)),
-                                    )?;
-                                    let rows = Arc::new(out);
+                                    )?);
                                     if let Some(c) = self.shared {
                                         c.data.insert(CacheRole::Main, sid, entry.offset, rows.clone(), raw_len);
                                     }
@@ -2259,7 +2304,7 @@ impl<'t> IndexExecution<'t> {
                     .spec
                     .filter
                     .as_ref()
-                    .is_none_or(|f| eval_filter_in(f, &key.id, row, Some(&self.model)));
+                    .is_none_or(|f| eval_filter_in(f, &key.id, &row.decode(), Some(&self.model)));
                 if ok {
                     add.insert(d);
                 }
@@ -3212,9 +3257,9 @@ impl<'t> IndexExecution<'t> {
     /// live, with the document id that named them, authorized, and against
     /// the whole filter when not surely matching). `Ok(None)`: not
     /// available; `Err` on corruption.
-    fn checked_row(&self, d: u64, is_sure: bool) -> Result<Option<Option<&RowState>>> {
+    fn checked_row(&self, d: u64, is_sure: bool) -> Result<Option<Option<RowRef<'_>>>> {
         if is_tail(d) {
-            return Ok(Some(self.tail_entry(d).map(|(_, r)| r)));
+            return Ok(Some(self.tail_entry(d).map(|(_, r)| RowRef::Encoded(r))));
         }
         let Some(id) = self.doc_ids.get(&d) else {
             return Ok(None);
@@ -3232,13 +3277,13 @@ impl<'t> IndexExecution<'t> {
                     )));
                 }
                 let ok = !row.is_deleted()
-                    && allows_sync_filter(row, self.sync_filter.as_ref())
+                    && row.allows(self.sync_filter.as_ref())
                     && (is_sure
                         || self
                             .spec
                             .filter
                             .as_ref()
-                            .is_none_or(|f| eval_filter_in(f, id, row, Some(&self.model))));
+                            .is_none_or(|f| eval_filter_in(f, id, &row.row(), Some(&self.model))));
                 Ok(Some(ok.then_some(row)))
             }
             None if is_sure => Err(Error::CorruptSegment(format!(
@@ -3282,7 +3327,7 @@ impl<'t> IndexExecution<'t> {
                 for d in self.scan_page() {
                     if let Some(Some(row)) = self.checked_row(d, true)? {
                         let id = self.id_of(d).expect("resolved").to_string();
-                        out.push((RowKey::new(model, id), row.clone()));
+                        out.push((RowKey::new(model, id), row.to_row()));
                     }
                 }
                 self.counts.rows_returned = out.len() as u64;
@@ -3294,7 +3339,7 @@ impl<'t> IndexExecution<'t> {
                     let is_sure = ev.sure.contains(d);
                     if let Some(Some(row)) = self.checked_row(d, is_sure)? {
                         let id = self.id_of(d).expect("resolved").to_string();
-                        rows.push((RowKey::new(model, id), row.clone()));
+                        rows.push((RowKey::new(model, id), row.to_row()));
                     } else if is_sure && !is_tail(d) {
                         return Err(Error::CorruptSegment(format!(
                             "index document {d} has no matching row"
@@ -3327,7 +3372,7 @@ impl<'t> IndexExecution<'t> {
             None => sel.window.union(&sel.ids),
         };
         let mut by_rows: Vec<PageEntry<'_>> = Vec::new();
-        let mut by_known: Vec<(Known<'_>, Option<&RowState>)> = Vec::new();
+        let mut by_known: Vec<(Known<'_>, Option<RowRef<'_>>)> = Vec::new();
         for d in docs.iter() {
             let is_sure = ev.sure.contains(d);
             let row = match self.checked_row(d, is_sure)? {
@@ -3362,7 +3407,7 @@ impl<'t> IndexExecution<'t> {
                     "index executor: window row {id} was not fetched"
                 )));
             };
-            by_rows.push((extract_sort_values(&self.spec.sort, id, r, score), id.to_string(), row, score));
+            by_rows.push((extract_sort_values(&self.spec.sort, id, &r.row(), score), id.to_string(), row, score));
         }
         let offset = self.spec.offset.unwrap_or(0);
         let end = self.spec.limit.map_or(usize::MAX, |l| offset.saturating_add(l).saturating_add(1));
@@ -3410,11 +3455,12 @@ impl<'t> IndexExecution<'t> {
             let row = row.ok_or_else(|| {
                 Error::Validation(format!("index executor: page row {id} was not fetched"))
             })?;
+            let row = row.to_row();
             let sort_values =
-                vals.unwrap_or_else(|| extract_sort_values(&self.spec.sort, id, row, score));
+                vals.unwrap_or_else(|| extract_sort_values(&self.spec.sort, id, &row, score));
             page.push(ScoredRow {
                 id: id.to_string(),
-                row: row.clone(),
+                row,
                 score,
                 sort_values,
             });

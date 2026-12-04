@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::layer::MemLayer;
 use crate::mutation::{apply_primitive_op, CommandRegistry, MutationOp, PendingMutation};
 use crate::schema::SchemaDescriptor;
-use crate::value::{RowKey, RowState};
+use crate::value::{RowBytes, RowKey, RowState};
 
 /// Optimistic local overlay sitting as the top `MemLayer` of the engine's merged
 /// LSM read path.
@@ -45,12 +45,12 @@ impl OptimisticOverlay {
         &self.layer
     }
 
-    pub fn overlay_rows(&self) -> &BTreeMap<RowKey, RowState> {
+    pub fn overlay_rows(&self) -> &BTreeMap<RowKey, RowBytes> {
         self.layer.rows()
     }
 
-    pub fn get(&self, key: &RowKey) -> Option<&RowState> {
-        self.layer.get(key)
+    pub fn get(&self, key: &RowKey) -> Option<RowState> {
+        self.layer.row(key)
     }
 
     /// Drop pending mutations matching `pred` (the layer is rebuilt on the next
@@ -123,6 +123,7 @@ impl OptimisticOverlay {
         // to refresh rows whose optimistic changes were dropped or reverted.
         let mut touched: BTreeMap<RowKey, BTreeSet<String>> = BTreeMap::new();
         for (k, r) in self.layer.rows() {
+            let r = r.decode();
             let entry = touched.entry(k.clone()).or_default();
             for f in r.fields.keys() {
                 entry.insert(f.clone());
@@ -177,8 +178,8 @@ impl OptimisticOverlay {
                 commit_staged(&mut layer, staged, schema);
             }
         }
-        match layer.get(key) {
-            Some(r) => Ok(Some(r.clone())),
+        match layer.row(key) {
+            Some(r) => Ok(Some(r)),
             None => base_lookup(key),
         }
     }
@@ -201,8 +202,8 @@ where
     F: Fn(&RowKey) -> Result<Option<RowState>>,
 {
     let resolve = |key: &RowKey| -> Result<Option<RowState>> {
-        match layer.get(key) {
-            Some(r) => Ok(Some(r.clone())),
+        match layer.row(key) {
+            Some(r) => Ok(Some(r)),
             None => base_lookup(key),
         }
     };

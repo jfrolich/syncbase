@@ -12,7 +12,7 @@ use crate::manifest::{FooterLoc, SegmentMeta};
 use crate::query::bloom::KeyBloomFilter;
 use crate::schema::SchemaDescriptor;
 use crate::storage::ObjectStore;
-use crate::value::{RowKey, RowState};
+use crate::value::{RowBytes, RowKey, RowState};
 
 pub const SEGMENT_MAGIC: &[u8; 8] = b"SBSEG001";
 pub const TRAILER_LEN: usize = 32;
@@ -80,6 +80,10 @@ const MIN_ROW_STATE_BYTES: usize = 17;
 
 /// A decoded row with the document id stored next to it (segment v6+).
 pub type DocRow = (RowKey, RowState, Option<u64>);
+
+/// A row of a cached data block: its key, its state still in the row codec
+/// (decoded when read), its document id (RFC 0004 section 10.11).
+pub type BlockRow = (RowKey, RowBytes, Option<u64>);
 
 fn write_doc_id(w: &mut BinWriter, doc_id: Option<u64>) {
     match doc_id {
@@ -959,7 +963,32 @@ impl SegmentReader {
         bytes: &[u8],
         block: &StoredBlock<'_>,
         raw_len: &mut usize,
-        mut f: impl FnMut(RowKey, RowState, Option<u64>),
+        f: impl FnMut(RowKey, RowState, Option<u64>),
+    ) -> Result<()> {
+        Self::read_stored_block(bytes, block, raw_len, RowState::decode, f)
+    }
+
+    /// [`Self::decode_data_block_sized`] with each row's state kept in the
+    /// row codec ([`RowBytes::read`]): the form the block cache holds.
+    pub(crate) fn decode_data_block_bytes(
+        bytes: &[u8],
+        segment_id: &str,
+        footer: &SegmentFooter,
+        entry: &DataBlockEntry,
+        raw_len: &mut usize,
+    ) -> Result<Vec<BlockRow>> {
+        let mut out = Vec::with_capacity(entry.row_count as usize);
+        let block = StoredBlock::of(segment_id, footer, entry);
+        Self::read_stored_block(bytes, &block, raw_len, RowBytes::read, |k, v, id| out.push((k, v, id)))?;
+        Ok(out)
+    }
+
+    fn read_stored_block<R>(
+        bytes: &[u8],
+        block: &StoredBlock<'_>,
+        raw_len: &mut usize,
+        read: impl Fn(&mut BinReader<'_>) -> Result<R>,
+        mut f: impl FnMut(RowKey, R, Option<u64>),
     ) -> Result<()> {
         check_segment_version(block.version)?;
         let raw = block.unpack(bytes)?;
@@ -970,7 +999,7 @@ impl SegmentReader {
         let mut keys = BlockKeyReader::default();
         for _ in 0..count {
             let k = keys.next(&mut r)?;
-            let v = RowState::decode(&mut r)?;
+            let v = read(&mut r)?;
             let id = read_doc_id(&mut r)?;
             f(k, v, id);
         }
@@ -1090,7 +1119,7 @@ impl SegmentReader {
         Ok(match rows.binary_search_by(|(k, _, _)| k.cmp(key)) {
             Ok(pos) => {
                 let (_, row, id) = &rows[pos];
-                Some((row.clone(), *id))
+                Some((row.decode(), *id))
             }
             Err(_) => None,
         })
@@ -1110,29 +1139,38 @@ impl SegmentReader {
             return Ok(rows);
         }
         if !footer.cache.admits() {
-            return Ok(Arc::new(Self::read_block(store, segment_id, footer, entry)?));
+            return Ok(Arc::new(Self::read_block_bytes(store, segment_id, footer, entry)?));
         }
+        Self::read_and_cache(store, segment_id, footer, entry)
+    }
+
+    /// A block the cache missed, read and put in the cache.
+    fn read_and_cache<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        entry: &DataBlockEntry,
+    ) -> Result<CachedBlock> {
         let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
         let mut raw_len = 0;
-        let mut out = Vec::with_capacity(entry.row_count as usize);
-        Self::decode_data_block_sized(&bytes, segment_id, footer, entry, &mut raw_len, |k, v, id| {
-            out.push((k, v, id))
-        })?;
-        let rows = Arc::new(out);
+        let rows = Arc::new(Self::decode_data_block_bytes(&bytes, segment_id, footer, entry, &mut raw_len)?);
         footer.cache.insert(entry.offset, rows.clone(), raw_len);
         Ok(rows)
     }
 
-    /// [`Self::block_rows`] for a reader that consumes the rows (a block
-    /// the cache also holds is copied).
+    /// [`Self::block_rows`] decoded, for a reader that consumes the rows.
     fn block_rows_owned<O: ObjectStore + ?Sized>(
         store: &O,
         segment_id: &str,
         footer: &SegmentFooter,
         entry: &DataBlockEntry,
     ) -> Result<Vec<DocRow>> {
-        let rows = Self::block_rows(store, segment_id, footer, entry)?;
-        Ok(Arc::try_unwrap(rows).unwrap_or_else(|shared| shared.as_ref().clone()))
+        let rows = match footer.cache.get(entry.offset) {
+            Some(rows) => rows,
+            None if !footer.cache.admits() => return Self::read_block(store, segment_id, footer, entry),
+            None => Self::read_and_cache(store, segment_id, footer, entry)?,
+        };
+        Ok(rows.iter().map(|(k, r, id)| (k.clone(), r.decode(), *id)).collect())
     }
 
     /// One range read of data block `entry` of `footer`, decoded through
@@ -1145,6 +1183,17 @@ impl SegmentReader {
     ) -> Result<Vec<DocRow>> {
         let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
         Self::decode_data_block_of(&bytes, segment_id, footer, entry)
+    }
+
+    /// [`Self::read_block`] in the block cache's form ([`BlockRow`]).
+    pub(crate) fn read_block_bytes<O: ObjectStore + ?Sized>(
+        store: &O,
+        segment_id: &str,
+        footer: &SegmentFooter,
+        entry: &DataBlockEntry,
+    ) -> Result<Vec<BlockRow>> {
+        let bytes = store.get_range(segment_id, entry.offset, entry.len as usize)?;
+        Self::decode_data_block_bytes(&bytes, segment_id, footer, entry, &mut 0)
     }
 
     /// Scan rows belonging to a model within optional `[start_id, end_id)` bounds
@@ -1190,7 +1239,7 @@ impl SegmentReader {
                         continue;
                     }
                 }
-                out.push((k.clone(), v.clone()));
+                out.push((k.clone(), v.decode()));
             }
         }
         Ok(out)
