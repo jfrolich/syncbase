@@ -27,6 +27,8 @@ export class WasmEngine {
     applyServerBatch(batch_json: string): string;
     /**
      * Start merging snapshot rows (a rows frame) in slices (`ingestStep`).
+     * The frame is taken by value: one copy in WebAssembly memory, not two
+     * (RFC 0004 section 10.8).
      */
     beginHydrate(rows: Uint8Array | number[], head_seq?: bigint | null): void;
     /**
@@ -279,7 +281,8 @@ export class WasmEngine {
     /**
      * One step of the running job, of about `budgetMs` milliseconds
      * (`performance.now`). Returns JSON `{ state: "idle" | "running" |
-     * "done", kind?, segment?, affected? }`; an eviction's publishing step
+     * "done", kind?, phase?, segment?, affected? }` (`phase`: where the step
+     * started, for step-length diagnostics); an eviction's publishing step
      * re-runs affected live subscriptions like `evictRows`.
      */
     stepJob(budget_ms: number): string;

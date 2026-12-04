@@ -1137,7 +1137,7 @@ impl SegmentReader {
 
     /// One range read of data block `entry` of `footer`, decoded through
     /// the footer's transformer, outside the block cache.
-    fn read_block<O: ObjectStore + ?Sized>(
+    pub(crate) fn read_block<O: ObjectStore + ?Sized>(
         store: &O,
         segment_id: &str,
         footer: &SegmentFooter,

@@ -170,7 +170,7 @@ pub struct DocChanges<'s> {
     /// Hashed while rows are applied (one probe per posting, no ordered
     /// search over long shared key prefixes); sorted once when the file is
     /// written.
-    postings: HashMap<PostingKey, Vec<Posting>>,
+    postings: ShardedPostings,
     deleted: BTreeMap<String, BTreeSet<u64>>,
     pub next_doc_id: BTreeMap<String, u64>,
     pub stats: BTreeMap<String, BTreeMap<String, FieldStats>>,
@@ -183,7 +183,7 @@ impl DocChanges<'static> {
         Self {
             schema: std::borrow::Cow::Owned(schema.clone()),
             transformer: BlockTransformerRef::default(),
-            postings: HashMap::new(),
+            postings: ShardedPostings::new(),
             deleted: BTreeMap::new(),
             next_doc_id: index.next_doc_id.clone(),
             stats: index.stats.clone(),
@@ -196,7 +196,7 @@ impl<'s> DocChanges<'s> {
         Self {
             schema: std::borrow::Cow::Borrowed(schema),
             transformer: BlockTransformerRef::default(),
-            postings: HashMap::new(),
+            postings: ShardedPostings::new(),
             deleted: BTreeMap::new(),
             next_doc_id: index.next_doc_id.clone(),
             stats: index.stats.clone(),
@@ -242,7 +242,7 @@ impl<'s> DocChanges<'s> {
         let id = *next;
         *next += 1;
         for (pk, p) in e.postings(&key.model, id, &key.id) {
-            self.postings.entry(pk).or_default().push(p);
+            self.postings.push(pk, p);
         }
         add_stats(&mut self.stats, &key.model, &e, 1);
         Some(id)
@@ -302,7 +302,7 @@ impl<'s> DocChanges<'s> {
             builder: IndexFileBuilder::new(id)
                 .with_analyzers(schema_analyzers(&self.schema))
                 .with_block_transformer(self.transformer.clone()),
-            unsorted: std::mem::take(&mut self.postings).into_iter(),
+            unsorted: std::mem::take(&mut self.postings).into_lists(),
             runs: Vec::new(),
             heap: None,
             deletes: deletes.into_iter().peekable(),
@@ -315,9 +315,85 @@ impl<'s> DocChanges<'s> {
     }
 }
 
+/// Shards of [`ShardedPostings`]: a shard that grows rehashes only its own
+/// lists, so no single posting of a stepped flush pays for rehashing them
+/// all (a 50k-row flush has about 250,000 lists: one map rehashed them in
+/// one unit of 18 ms natively, RFC 0004 section 10.8).
+const POSTING_SHARDS: usize = 64;
+
+/// The lists of a write by key, in [`POSTING_SHARDS`] hash maps.
+struct ShardedPostings {
+    shards: Vec<HashMap<PostingKey, Vec<Posting>>>,
+    len: usize,
+}
+
+impl Default for ShardedPostings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+type PostingLists = std::iter::Flatten<std::vec::IntoIter<HashMap<PostingKey, Vec<Posting>>>>;
+
+impl ShardedPostings {
+    fn new() -> Self {
+        Self {
+            shards: (0..POSTING_SHARDS).map(|_| HashMap::new()).collect(),
+            len: 0,
+        }
+    }
+
+    /// The shard of `key`: a cheap mix of its bytes (the shard's map hashes
+    /// the key again for its own buckets).
+    fn shard(key: &PostingKey) -> usize {
+        let mut h = (key.index_name.len() as u64) << 32 ^ key.key_value.len() as u64;
+        for bytes in [key.index_name.as_bytes(), key.key_value.as_bytes()] {
+            let mut words = bytes.chunks_exact(8);
+            for w in &mut words {
+                let x = u64::from_le_bytes(w.try_into().expect("eight bytes"));
+                h = (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+            }
+            for b in words.remainder() {
+                h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        ((h ^ (h >> 33)) % POSTING_SHARDS as u64) as usize
+    }
+
+    fn reserve(&mut self, lists: usize) {
+        let each = lists / POSTING_SHARDS + 1;
+        for m in &mut self.shards {
+            m.reserve(each);
+        }
+    }
+
+    fn push(&mut self, key: PostingKey, p: Posting) {
+        let shard = &mut self.shards[Self::shard(&key)];
+        match shard.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(p),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(vec![p]);
+                self.len += 1;
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn into_lists(self) -> PostingLists {
+        self.shards.into_iter().flatten()
+    }
+}
+
 /// Lists sorted per step: a step sorts at most this many (a bounded step,
 /// RFC 0004 section 10.3), and the file merges the sorted runs.
-const SORT_RUN: usize = 2048;
+const SORT_RUN: usize = 512;
 /// Budget units of sorting one run: enough that a timed budget looks at the
 /// clock after each ([`crate::StepBudget::spend`] does every few units).
 pub const SORT_RUN_UNITS: u64 = 8;
@@ -329,7 +405,7 @@ type SortedRun = Vec<(PostingKey, Vec<Posting>)>;
 pub struct DocFileWriter {
     builder: IndexFileBuilder,
     /// Lists not sorted yet, taken [`SORT_RUN`] at a time into `runs`.
-    unsorted: std::collections::hash_map::IntoIter<PostingKey, Vec<Posting>>,
+    unsorted: PostingLists,
     runs: Vec<SortedRun>,
     /// Min-heap of the indexes of `runs` with lists left, by their least
     /// list's key; built once every run is sorted.
@@ -337,20 +413,40 @@ pub struct DocFileWriter {
     deletes: std::iter::Peekable<std::collections::btree_map::IntoIter<PostingKey, Vec<Posting>>>,
 }
 
+/// What [`DocFileWriter::add_lists_while`] asks its pacing closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListPace {
+    /// Work done: this many units (a list is one per [`LIST_UNIT_POSTINGS`]
+    /// postings, at least one; a sorted run is [`SORT_RUN_UNITS`]).
+    Spent(u64),
+    /// A list of [`LARGE_LIST`] postings or more is next: go on only when it
+    /// can be the first work of a step (one of 16,000 postings took 3 ms in
+    /// WASM, past a step's budget when it came last: RFC 0004 section 10.8).
+    Large,
+}
+
+/// Postings of a list that make it [`ListPace::Large`].
+pub const LARGE_LIST: usize = 2048;
+/// Postings per unit a list spends.
+pub const LIST_UNIT_POSTINGS: usize = 256;
+
 impl DocFileWriter {
     /// Add up to `max` lists in key order; `true` once every list is in.
     pub fn add_lists(&mut self, max: usize) -> Result<bool> {
         let mut left = max;
-        self.add_lists_while(|n| {
-            left = left.saturating_sub(n as usize);
-            left > 0
+        self.add_lists_while(|p| match p {
+            ListPace::Spent(n) => {
+                left = left.saturating_sub(n as usize);
+                left > 0
+            }
+            ListPace::Large => true,
         })
     }
 
-    /// Add lists in key order while `more(units)` (asked after each list,
-    /// one unit, and after sorting each run of [`SORT_RUN`] lists,
-    /// [`SORT_RUN_UNITS`]) says so; `true` once every list is in.
-    pub fn add_lists_while(&mut self, mut more: impl FnMut(u64) -> bool) -> Result<bool> {
+    /// Add lists in key order while `more` says so ([`ListPace`]: asked after
+    /// each list and each sorted run, and before a large list); `true` once
+    /// every list is in.
+    pub fn add_lists_while(&mut self, mut more: impl FnMut(ListPace) -> bool) -> Result<bool> {
         // Sort the lists a run at a time.
         loop {
             let mut run: SortedRun = self.unsorted.by_ref().take(SORT_RUN).collect();
@@ -359,7 +455,7 @@ impl DocFileWriter {
             }
             run.sort_unstable_by(|a, b| b.0.cmp(&a.0));
             self.runs.push(run);
-            if !more(SORT_RUN_UNITS) {
+            if !more(ListPace::Spent(SORT_RUN_UNITS)) {
                 return Ok(false);
             }
         }
@@ -382,6 +478,13 @@ impl DocFileWriter {
                 (None, Some(_)) => true,
                 (Some((_, k)), Some((kd, _))) => kd < k,
             };
+            let next_len = match least {
+                Some((i, _)) if !take_delete => self.runs[i].last().map_or(0, |l| l.1.len()),
+                _ => self.deletes.peek().map_or(0, |l| l.1.len()),
+            };
+            if next_len >= LARGE_LIST && !more(ListPace::Large) {
+                return Ok(false);
+            }
             let (k, ps) = match least {
                 Some((i, _)) if !take_delete => {
                     let list = self.runs[i].pop().expect("a list");
@@ -399,7 +502,7 @@ impl DocFileWriter {
                 _ => self.deletes.next().expect("a list"),
             };
             self.builder.add_list(&k, ps)?;
-            if !more(1) {
+            if !more(ListPace::Spent(1 + (next_len / LIST_UNIT_POSTINGS) as u64)) {
                 let heap = self.heap.as_ref().expect("heap");
                 return Ok(self.deletes.peek().is_none() && heap.is_empty());
             }
@@ -533,4 +636,78 @@ pub fn build_full_index(
         b.add_list(&k, ps)?;
     }
     b.finish().map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 50k-row flush wrote about 250,000 lists into one map, which rehashed them
+    /// all in one unit of a stepped flush (18 ms natively, RFC 0004 section 10.8).
+    /// Spread over the shards, the largest shard holds about its share, so the
+    /// largest rehash is about 1/64 of that.
+    #[test]
+    fn posting_shards_split_a_flush_evenly() {
+        let mut m = ShardedPostings::new();
+        for i in 0..50_000u64 {
+            let team = ["eng", "des", "plt"][(i % 3) as usize];
+            let sort = (i * 7919) % 1_000_003;
+            for (index, value) in [
+                ("identifier", format!("s:{}-{}", team.to_uppercase(), 1000 + i / 3)),
+                ("__ord:sortOrder", format!("n:{sort:020}")),
+                ("__ordx:team_status_order", format!("s:{team}\u{0}s:todo\u{0}n:{sort:020}")),
+                ("__ordx:cycle_status_order", format!("s:c{}\u{0}s:todo\u{0}n:{sort:020}", i % 5)),
+                ("title", format!("token{}", i % 97)),
+            ] {
+                m.push(PostingKey::index("Issue", index, value), Posting::plain(i));
+            }
+        }
+        let largest = m.shards.iter().map(HashMap::len).max().unwrap();
+        let share = m.len() / POSTING_SHARDS;
+        assert!(m.len() > 200_000, "{}", m.len());
+        assert!(largest < share * 3 / 2, "largest shard {largest}, share {share}");
+        assert_eq!(m.into_lists().count(), 200_097);
+    }
+
+    /// A list of 16,000 postings went in as one unit wherever it fell in a
+    /// step, and a step that met it last ran 3 ms past its budget in WASM.
+    #[test]
+    fn a_large_list_waits_for_the_start_of_a_step() {
+        let mut m = ShardedPostings::new();
+        for i in 0..100u64 {
+            m.push(PostingKey::index("Issue", "identifier", format!("s:a{i:03}")), Posting::plain(i));
+        }
+        for i in 0..(LARGE_LIST as u64 * 4) {
+            m.push(PostingKey::index("Issue", "teamId", "s:eng"), Posting::plain(i));
+        }
+        let mut w = DocFileWriter {
+            builder: IndexFileBuilder::new("idx-test"),
+            unsorted: m.into_lists(),
+            runs: Vec::new(),
+            heap: None,
+            deletes: BTreeMap::new().into_iter().peekable(),
+        };
+        // A step that already did work: the large list is left for the next one.
+        let mut spent = 0;
+        let done = w
+            .add_lists_while(|p| match p {
+                ListPace::Spent(n) => {
+                    spent += n;
+                    true
+                }
+                ListPace::Large => false,
+            })
+            .unwrap();
+        assert!(!done);
+        assert_eq!(spent, SORT_RUN_UNITS + 100, "the small lists went in, the large one did not");
+        // The next step starts with it, and it spends by its size.
+        let mut paces = Vec::new();
+        assert!(w
+            .add_lists_while(|p| {
+                paces.push(p);
+                true
+            })
+            .unwrap());
+        assert_eq!(paces, vec![ListPace::Large, ListPace::Spent(1 + 4 * LARGE_LIST as u64 / LIST_UNIT_POSTINGS as u64)]);
+    }
 }

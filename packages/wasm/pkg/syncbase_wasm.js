@@ -201,6 +201,8 @@ export class WasmEngine {
     }
     /**
      * Start merging snapshot rows (a rows frame) in slices (`ingestStep`).
+     * The frame is taken by value: one copy in WebAssembly memory, not two
+     * (RFC 0004 section 10.8).
      * @param {Uint8Array | number[]} rows
      * @param {bigint | null} [head_seq]
      */
@@ -1788,7 +1790,8 @@ export class WasmEngine {
     /**
      * One step of the running job, of about `budgetMs` milliseconds
      * (`performance.now`). Returns JSON `{ state: "idle" | "running" |
-     * "done", kind?, segment?, affected? }`; an eviction's publishing step
+     * "done", kind?, phase?, segment?, affected? }` (`phase`: where the step
+     * started, for step-length diagnostics); an eviction's publishing step
      * re-runs affected live subscriptions like `evictRows`.
      * @param {number} budget_ms
      * @returns {string}

@@ -200,8 +200,10 @@ export class SyncedStore {
     this._hostDbName = options.host.dbName ?? "syncbase";
     this._port = new SharedPortClient({ port: options.host.connect(), ...(options.host.transport ?? {}) });
     this._upstream = Boolean(options.host.upstream);
+    const live = new LiveHostClient(this._port.port);
+    this._port.beforePost = () => live.flush();
     this._cache = new HostCache({
-      client: new LiveHostClient(this._port.port),
+      client: live,
       defaultPool: this._pool,
       ctorOf: (name) => this._modelCtors.get(name),
       construct: (ctor, id) => new ctor(this, undefined, { id, isNew: false }),

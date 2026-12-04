@@ -1203,8 +1203,10 @@ export class HostSync {
             await this.catchUp(host);
           }
           let t = trace?.now() ?? 0;
-          const bytes = encodeRows(r.rows);
-          trace?.add("slice.encode", t, { n: r.rows.length, bytes: bytes.byteLength });
+          // In parts of a bootstrap chunk: the host's engine holds one at a time (one ingest).
+          const bytes: Uint8Array[] = [];
+          for (let i = 0; i < r.rows.length; i += this._chunk) bytes.push(encodeRows(r.rows.slice(i, i + this._chunk)));
+          trace?.add("slice.encode", t, { n: r.rows.length, bytes: bytes.reduce((n, b) => n + b.byteLength, 0) });
           t = trace?.now() ?? 0;
           await this.write(() => host.hydrateRows(bytes));
           trace?.add("slice.hydrate", t, { n: r.rows.length });

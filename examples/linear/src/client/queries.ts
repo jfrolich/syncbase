@@ -5,8 +5,13 @@ import type { ViewScope } from "./routes.ts";
 /** Statuses the list and the board show, in their order (canceled issues are not shown). */
 export const VIEW_STATUSES: readonly LinearStatus[] = ["in_progress", "in_review", "todo", "backlog", "done"];
 
-/** Rows a list group or board column asks the host for at first; it grows by this much as you scroll. */
-export const PAGE = 100;
+/**
+ * Rows a list group or board column asks the host for at first; it grows by this much as you
+ * scroll. A phone or desktop list shows about 21 rows: 60 covers the screen, its overscan and
+ * the prefetch distance (`PREFETCH_ROWS`) without a second request, and every view's first
+ * answer reads 40% fewer rows in the engine than 100 did (RFC 0004 section 10.8).
+ */
+export const PAGE = 60;
 
 /** The statuses a view shows. */
 export function scopeStatuses(scope: ViewScope): readonly LinearStatus[] {

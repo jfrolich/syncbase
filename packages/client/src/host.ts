@@ -21,7 +21,7 @@
 import { decodeUpdateFrame } from "./row-codec.ts";
 import { buildSchemaDescriptor, type ModelClass } from "./decorators.ts";
 import { SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
-import type { CrdtFieldState, MutationOp, RowKey, RowState, SchemaDescriptor } from "./types.ts";
+import { isRowDeleted, type CrdtFieldState, type MutationOp, type RowKey, type RowState, type SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
 import type { RustWasmModule } from "./engine-binding.ts";
 import type { CommandDefinition } from "./command.ts";
@@ -176,12 +176,32 @@ export interface LiveHostStatus {
   pending: number;
 }
 
-/** A row of the tab: the frame it came in and its index, decoded on first read. */
+/**
+ * A row of the tab: the frame it came in and its index, decoded on first read. A row that came
+ * as a CRDT delta keeps the row it applies to (`base`) until then; `depth` counts the undecoded
+ * deltas in that chain (`MAX_DELTA_CHAIN`).
+ */
 interface HeldRow {
   frame: ReturnType<typeof decodeUpdateFrame<LiveUpdateHeader>> | null;
   index: number;
   decoded?: RowState;
+  delta?: { base: HeldRow; fields: LiveCrdtDelta["fields"] };
+  depth?: number;
 }
+
+/**
+ * Undecoded CRDT deltas a held row may chain before the next one decodes it: each keeps its
+ * frame, so a row updated often and never read holds at most this many frames. Chains of two
+ * or more are decoded in idle time (`collapseDeltas`), so this bound is the fallback for a tab
+ * that is never idle.
+ */
+const MAX_DELTA_CHAIN = 8;
+
+/** Main-thread time one idle slice of `collapseDeltas` takes at most (ms). */
+const COLLAPSE_SLICE_MS = 2;
+
+const onIdle: (fn: () => void) => void =
+  typeof requestIdleCallback === "function" ? (fn) => void requestIdleCallback(fn, { timeout: 500 }) : (fn) => void setTimeout(fn, 20);
 
 /** What one applied update changed in the tab (`onUpdate`), in one synchronous step. */
 export interface LiveUpdateEvent {
@@ -208,11 +228,18 @@ const EMPTY_FRAME: ReturnType<typeof decodeUpdateFrame<LiveUpdateHeader>> = {
   rowAt: () => {
     throw new RangeError("empty update");
   },
+  deletedAt: () => {
+    throw new RangeError("empty update");
+  },
 };
 
 export const viewKey = (view: string | undefined, model: string, id: string) => `${view ?? ""}\u0000${model}\u0000${id}`;
 
-/** Rows of a frame up to this many are decoded as the frame arrives (RFC 0004 section 7.3); larger frames lazily. */
+/**
+ * An update of up to this many rows is decoded as it arrives (RFC 0004 section 7.3); larger
+ * updates lazily. Counted over the whole update: a 2,500-row update came in parts of fewer
+ * rows, each decoded in full (4.7 ms of the update's 11 ms on the main thread, section 10.8).
+ */
 export const EAGER_DECODE_ROWS = 200;
 
 /**
@@ -262,6 +289,8 @@ export class LiveHostClient {
   private _appliedLocalSeq = 0;
   /** A `liveAck` that arrived while an update was mid-way: applied with its last part. */
   private _heldAck = 0;
+  /** Rows of the earlier parts of the update in flight (`EAGER_DECODE_ROWS`). */
+  private _updateRows = 0;
   /** Writes sent and not yet covered by `appliedLocalSeq`, in order (what a re-send replays). */
   private readonly _unacked: Array<{ localSeq: number; clientEventId: string; op: MutationOp; overlay?: string }> = [];
   /**
@@ -328,8 +357,26 @@ export class LiveHostClient {
     return this._heldResults.size > 0 || this._heldRemovals.size > 0;
   }
 
+  /** Live messages of this turn, posted together (`flush`). */
+  private _outbox: LiveTabMessage[] = [];
+
+  /**
+   * Queue a live message: the messages of one turn go to the host as one (a screen subscribes
+   * its ten queries in one render, and the host runs them in one pass and answers in one
+   * update, RFC 0004 section 10.8). Posted at the end of the turn, or before any other message
+   * on the port (`SharedPortClient.beforePost`), so the order of a tab's messages is kept.
+   */
   private send(msg: LiveTabMessage): void {
-    this._port.postMessage({ type: "live", msg });
+    this._outbox.push(msg);
+    if (this._outbox.length === 1) queueMicrotask(() => this.flush());
+  }
+
+  /** Post the live messages queued so far (see `send`). */
+  flush(): void {
+    if (this._outbox.length === 0) return;
+    const msgs = this._outbox;
+    this._outbox = [];
+    this._port.postMessage({ type: "live", msgs });
   }
 
   subscribe(req: Omit<LiveSubscribeRequest, "subId">): number {
@@ -437,6 +484,8 @@ export class LiveHostClient {
    * are dropped then. Results stay until their new answer arrives.
    */
   rebind(port?: SharedPortLike): void {
+    // Messages queued for the old host: the resubscribes and re-sends below replace them.
+    this._outbox = [];
     if (port && port !== this._port) {
       this._port.removeEventListener?.("message", this._onMessage);
       this._port = port;
@@ -456,6 +505,7 @@ export class LiveHostClient {
     this._durable = false;
     this._appliedLocalSeq = 0;
     this._heldAck = 0;
+    this._updateRows = 0;
     this._epoch = 0;
     this._unanswered.clear();
     for (const req of this._requests.values()) {
@@ -500,12 +550,25 @@ export class LiveHostClient {
     const k = viewKey(view, model, id);
     const held = this._rows.get(k) ?? this._staleRows?.get(k);
     if (!held) return undefined;
+    return this.decodeHeld(held);
+  }
+
+  private decodeHeld(held: HeldRow): RowState {
     if (!held.decoded) {
-      held.decoded = held.frame!.rowAt(held.index).row;
+      const row = held.frame!.rowAt(held.index).row;
+      held.decoded = held.delta ? applyCrdtDelta(this.decodeHeld(held.delta.base), row, held.delta.fields) : row;
       held.frame = null;
+      held.delta = undefined;
       this.rowsDecoded++;
     }
     return held.decoded;
+  }
+
+  /** Whether the held row is deleted, without decoding it; `undefined` when none is held. */
+  rowDeleted(model: string, id: string, view?: string): boolean | undefined {
+    const held = this._rows.get(viewKey(view, model, id)) ?? this._staleRows?.get(viewKey(view, model, id));
+    if (!held) return undefined;
+    return held.decoded ? isRowDeleted(held.decoded) : held.frame!.deletedAt(held.index);
   }
 
   heldRows(): Array<{ view?: string; key: RowKey }> {
@@ -528,7 +591,30 @@ export class LiveHostClient {
 
   dispose(): void {
     this._port.removeEventListener?.("message", this._onMessage);
+    this._collapse.length = 0;
   }
+
+  /** Held rows with a chain of undecoded deltas, decoded in idle time (`MAX_DELTA_CHAIN`). */
+  private readonly _collapse: Array<[string, HeldRow]> = [];
+
+  private collapseLater(vk: string, held: HeldRow): void {
+    if (this._collapse.push([vk, held]) === 1) onIdle(this.collapseDeltas);
+  }
+
+  private readonly collapseDeltas = (): void => {
+    const until = performance.now() + COLLAPSE_SLICE_MS;
+    let n = 0;
+    while (n < this._collapse.length && performance.now() < until) {
+      const end = Math.min(this._collapse.length, n + 32);
+      for (; n < end; n++) {
+        // Skipped when released or replaced since (a newer delta is queued itself).
+        const [vk, held] = this._collapse[n]!;
+        if (this._rows.get(vk) === held) this.decodeHeld(held);
+      }
+    }
+    this._collapse.splice(0, n);
+    if (this._collapse.length > 0) onIdle(this.collapseDeltas);
+  };
 
   /**
    * The host could not run a subscription (its engine refused the request, e.g. an unknown
@@ -551,7 +637,8 @@ export class LiveHostClient {
     if (h.epoch < this._epoch) throw new Error(`live update epoch ${h.epoch} after ${this._epoch}`);
     this._epoch = h.epoch;
     this.updates++;
-    const eager = frame.rowCount <= EAGER_DECODE_ROWS;
+    const eager = !more && this._updateRows + frame.rowCount <= EAGER_DECODE_ROWS;
+    this._updateRows = more ? this._updateRows + frame.rowCount : 0;
     const rows: LiveUpdateEvent["rows"] = [];
     let deltas: Map<string, LiveCrdtDelta["fields"]> | null = null;
     for (const d of h.crdtDeltas ?? []) (deltas ??= new Map()).set(viewKey(d.view, d.model, d.id), d.fields);
@@ -571,12 +658,14 @@ export class LiveHostClient {
         const delta = deltas?.get(vk);
         let held: HeldRow;
         if (delta) {
-          // A CRDT delta: applied to the held row. None held: the tab released it and the host
-          // has not seen that yet (it forgets the row when it does), so the delta is dropped.
-          const base = this._rows.has(vk) ? this.row(key.model, key.id, rv.view) : undefined;
+          // A CRDT delta: applied to the held row when the row is read (most rows of a large
+          // update are never read: RFC 0004 section 10.8). None held: the tab released it and the
+          // host has not seen that yet (it forgets the row when it does), so the delta is dropped.
+          const base = this._rows.get(vk);
           if (!base) continue;
-          held = { frame: null, index: i, decoded: applyCrdtDelta(base, frame.rowAt(i).row, delta) };
-          this.rowsDecoded++;
+          held = { frame, index: i, delta: { base, fields: delta }, depth: (base.decoded ? 0 : (base.depth ?? 0)) + 1 };
+          if (eager || held.depth! > MAX_DELTA_CHAIN) this.decodeHeld(held);
+          else if (held.depth! >= 2) this.collapseLater(vk, held);
         } else {
           held = eager ? { frame: null, index: i, decoded: frame.rowAt(i).row } : { frame, index: i };
           if (eager) this.rowsDecoded++;
@@ -746,7 +835,13 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
     host,
     connect,
     connectClient: () => new LiveHostClient(connect()),
-    settled: () => host.settled(),
+    // Tabs post their live messages at the end of a turn (`LiveHostClient.send`), and the port
+    // delivers them a microtask later: those reach the host before it is asked whether it settled.
+    settled: async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      return host.settled();
+    },
     upstream: Boolean(opts.transport || opts.createTransport),
     dbName: opts.dbName ?? "syncbase",
   };

@@ -163,6 +163,13 @@ class Reader {
     return out;
   }
 
+  /** Past a string, without decoding it. */
+  skipStr(): void {
+    const n = this.u32();
+    if (this.pos + n > this.buf.length) throw new Error("row codec: unexpected end of input");
+    this.pos += n;
+  }
+
   str(): string {
     const n = this.u32();
     const end = this.pos + n;
@@ -390,6 +397,8 @@ export function decodeUpdateFrame<H>(bytes: Uint8Array): {
   rowCount: number;
   keyAt(i: number): RowKey;
   rowAt(i: number): { key: RowKey; row: RowState };
+  /** Whether row `i` is deleted (`isRowDeleted`), from its first fields: the row is not decoded. */
+  deletedAt(i: number): boolean;
 } {
   const r = new Reader(bytes);
   const n = r.u32();
@@ -417,6 +426,14 @@ export function decodeUpdateFrame<H>(bytes: Uint8Array): {
       const model = rr.str();
       const id = rr.str();
       return { key: { model, id }, row: readRow(rr) };
+    },
+    deletedAt(i) {
+      const rr = at(i);
+      rr.skipStr();
+      rr.skipStr();
+      rr.u64();
+      const deletedAt = rr.u8() !== 0 ? rr.u64() : null;
+      return deletedAt !== null && deletedAt >= rr.u64();
     },
   };
 }

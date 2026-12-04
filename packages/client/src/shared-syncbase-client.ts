@@ -68,6 +68,17 @@ export class SharedPortClient {
   private readonly _syncStatusListeners = new Set<(s: HostSyncStatus) => void>();
   private readonly _onMessage: (ev: { data: unknown }) => void;
 
+  /**
+   * Called before this client posts a message: the tab's live client sends what it queued
+   * first (`LiveHostClient.flush`), so messages reach the host in the order they were made.
+   */
+  beforePost: (() => void) | null = null;
+
+  private post(data: unknown): void {
+    this.beforePost?.();
+    this._port.postMessage(data);
+  }
+
   constructor(options: SharedPortClientOptions) {
     this._port = options.port;
     if (options.baseUrl) {
@@ -138,7 +149,7 @@ export class SharedPortClient {
   }
 
   sendAwareness(frame: AwarenessFrame): void {
-    this._port.postMessage(encodeWire({ type: "awareness", frame } satisfies SharedTabMessage));
+    this.post(encodeWire({ type: "awareness", frame } satisfies SharedTabMessage));
   }
 
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void {
@@ -165,7 +176,7 @@ export class SharedPortClient {
 
   /** This tab goes offline; the host closes its upstream once no tab is connected. */
   goOffline(): void {
-    this._port.postMessage(encodeWire({ type: "offline" } satisfies SharedTabMessage));
+    this.post(encodeWire({ type: "offline" } satisfies SharedTabMessage));
   }
 
   /** The host behind the port was replaced (leader failover): live tabs rebind. */
@@ -175,7 +186,7 @@ export class SharedPortClient {
 
   disconnect(): void {
     try {
-      this._port.postMessage(encodeWire({ type: "bye" } satisfies SharedTabMessage));
+      this.post(encodeWire({ type: "bye" } satisfies SharedTabMessage));
     } catch {}
     this._port.removeEventListener?.("message", this._onMessage);
     try {
@@ -215,7 +226,7 @@ export class SharedPortClient {
     const rpcId = this._nextRpcId++;
     return new Promise((resolve, reject) => {
       this._pending.set(rpcId, { resolve, reject });
-      this._port.postMessage(encodeWire({ ...msg, rpcId }));
+      this.post(encodeWire({ ...msg, rpcId }));
     });
   }
 

@@ -33,7 +33,7 @@ use std::ops::Bound;
 
 use super::*;
 use crate::compaction::compact_crdt_fields;
-use crate::index::maintain::{extend_delete_sets, DocFileWriter};
+use crate::index::maintain::{extend_delete_sets, DocFileWriter, ListPace};
 use crate::index::{IndexMergeJob, MergeStep};
 use crate::index::runs::{add_dead, pick_run_job, runs_after_job, RunJob, INDEX_FAN_IN};
 use crate::index::server::job_merge_spec;
@@ -122,6 +122,25 @@ impl<'c> StepBudget<'c> {
         }
         self.since_check = 0;
         self.expired.is_none_or(|expired| !expired())
+    }
+
+    /// Before a fixed unit that may take about a whole budget (finishing an
+    /// index file, sealing a segment, publishing): with a timed budget it
+    /// runs only at the start of a step, never after other work of the same
+    /// step, so a step is one such unit or a budget of small ones, not both
+    /// (RFC 0004 section 10.8: a flush's last step sealed and published after
+    /// a budget of lists, 6 ms in WASM). Without a clock it is
+    /// [`Self::check`].
+    pub fn alone(&mut self) -> bool {
+        if self.expired.is_none() {
+            return self.check();
+        }
+        if std::mem::replace(&mut self.used, true) {
+            return false;
+        }
+        self.units = self.units.saturating_sub(1);
+        self.since_check = 0;
+        true
     }
 
     /// Whether the budget is used up (without spending).
@@ -254,6 +273,9 @@ pub(super) enum Garbage {
     Footer(Vec<crate::segment::DataBlockEntry>),
     /// Decoded blocks of a dropped segment in the block cache.
     CachedBlocks(String),
+    /// Document ids of a published flush's rows (50,000 of them, freed with
+    /// the job, made the publishing step 4 ms in WASM: RFC 0004 section 10.8).
+    Ids(std::collections::hash_map::IntoIter<RowKey, u64>),
 }
 
 impl Garbage {
@@ -265,6 +287,7 @@ impl Garbage {
                 blocks.is_empty()
             }
             Garbage::Segments(_) | Garbage::CachedBlocks(_) => unreachable!("released by the engine"),
+            Garbage::Ids(it) => it.by_ref().take(max.max(1)).count() == 0 || it.len() == 0,
             Garbage::Bases(m) => {
                 for _ in 0..max {
                     if m.pop_first().is_none() {
@@ -281,6 +304,9 @@ pub(super) enum FlushPhase {
     Rows,
     File,
     Seal,
+    /// Decoded blocks of the new segment for the rows tabs show
+    /// ([`SyncbaseEngine::warm_job_keys`]) go into the block cache.
+    Warm,
     Publish,
 }
 
@@ -298,6 +324,9 @@ pub(super) struct FlushJob {
     written: Vec<String>,
     segment: Option<(SegmentMeta, SegmentFooter)>,
     index_file: Option<IndexFileMeta>,
+    /// Rows to keep warm (sorted), and how far the warm phase got.
+    warm: Vec<RowKey>,
+    warm_at: usize,
 }
 
 pub(super) struct CheckpointJob {
@@ -401,6 +430,9 @@ pub(super) enum EvictPhase {
     Removals,
     /// Writing the delete-only index file.
     File,
+    /// Blocks of the rewritten segments that hold rows tabs show
+    /// ([`SyncbaseEngine::warm_job_keys`]) go into the block cache.
+    Warm,
     Publish,
 }
 
@@ -422,6 +454,10 @@ pub(super) struct EvictJob {
     touched: BTreeMap<RowKey, BTreeSet<String>>,
     gen: u64,
     written: Vec<String>,
+    /// Rows to keep warm (sorted), then the blocks that hold them: (index in
+    /// `rewritten`, block index), loaded one per unit.
+    warm: Vec<RowKey>,
+    warm_blocks: Option<Vec<(usize, usize)>>,
 }
 
 /// Evicted rows from the removal cursor on.
@@ -440,6 +476,30 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// server's sequencer, FFI). Either way the same jobs run.
     pub fn set_defer_jobs(&mut self, defer: bool) {
         self.defer_jobs = defer;
+    }
+
+    /// The running job's phase (`flush.rows`, `evict.publish`, ...): diagnostics of step
+    /// lengths (`examples/job_steps.rs`, the host's trace).
+    pub fn job_phase(&self) -> Option<&'static str> {
+        Some(match self.job.as_ref()? {
+            Job::Flush(j) => match j.phase {
+                FlushPhase::Rows => "flush.rows",
+                FlushPhase::File => "flush.file",
+                FlushPhase::Seal => "flush.seal",
+                FlushPhase::Warm => "flush.warm",
+                FlushPhase::Publish => "flush.publish",
+            },
+            Job::Checkpoint(_) => "checkpoint",
+            Job::Compact(_) => "compact",
+            Job::IndexMerge(_) => "index_merge",
+            Job::Evict(j) => match j.phase {
+                EvictPhase::Scan => "evict.scan",
+                EvictPhase::Removals => "evict.removals",
+                EvictPhase::File => "evict.file",
+                EvictPhase::Warm => "evict.warm",
+                EvictPhase::Publish => "evict.publish",
+            },
+        })
     }
 
     /// The running job.
@@ -745,7 +805,91 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             written: Vec::new(),
             segment: None,
             index_file: None,
+            warm: Vec::new(),
+            warm_at: 0,
         }))
+    }
+
+    /// Rows a running flush keeps warm when it publishes: the decoded
+    /// blocks of its segment that hold them go into the block cache, built
+    /// from the frozen memtable (no decode), so the first reads of the rows
+    /// tabs show after the publish are not cold (RFC 0004 sections 10.3 and
+    /// 10.8: a re-run right after a flush published read its page from cold
+    /// blocks, 5 to 6 ms in WASM). Keys the flush does not write are skipped.
+    /// Takes effect when given before the flush seals its segment.
+    ///
+    /// An eviction does the same for the segments it rewrites (the rows it
+    /// keeps), reading their blocks back before it publishes (a read right
+    /// after an eviction published took up to 6 ms in WASM); given before its
+    /// warm phase.
+    pub fn warm_job_keys(&mut self, keys: impl IntoIterator<Item = RowKey>) {
+        if let Some(Job::Evict(j)) = &mut self.job {
+            if matches!(j.phase, EvictPhase::Warm | EvictPhase::Publish) {
+                return;
+            }
+            let mut warm: Vec<RowKey> = keys.into_iter().filter(|k| !j.keys.contains(k)).collect();
+            warm.sort();
+            warm.dedup();
+            j.warm = warm;
+            return;
+        }
+        let Some(Job::Flush(j)) = &mut self.job else {
+            return;
+        };
+        if !matches!(j.phase, FlushPhase::Rows | FlushPhase::File | FlushPhase::Seal) {
+            return;
+        }
+        let Some(frozen) = self.frozen.as_ref() else {
+            return;
+        };
+        let mut warm: Vec<RowKey> = keys.into_iter().filter(|k| frozen.layer.rows().contains_key(k)).collect();
+        warm.sort();
+        warm.dedup();
+        j.warm = warm;
+        j.warm_at = 0;
+    }
+
+    /// One block per call of the warm phase; `false` once every block is in.
+    fn warm_flush_block(&mut self, j: &mut FlushJob) -> bool {
+        let Some((_, footer)) = &j.segment else {
+            return false;
+        };
+        let Some(frozen) = self.frozen.as_ref() else {
+            return false;
+        };
+        let Some(key) = j.warm.get(j.warm_at) else {
+            return false;
+        };
+        let idx = footer.data_blocks.partition_point(|b| &b.max_key < key);
+        let Some(entry) = footer.data_blocks.get(idx) else {
+            j.warm_at = j.warm.len();
+            return false;
+        };
+        // Every key of this block is done with it.
+        while j.warm.get(j.warm_at).is_some_and(|k| k <= &entry.max_key) {
+            j.warm_at += 1;
+        }
+        if key < &entry.min_key {
+            return j.warm_at < j.warm.len();
+        }
+        // The block's rows as the writer wrote them: every frozen row in its key range.
+        let rows: Vec<crate::segment::DocRow> = frozen
+            .layer
+            .rows()
+            .range(entry.min_key.clone()..=entry.max_key.clone())
+            .map(|(k, r)| (k.clone(), r.clone(), j.ids.get(k).copied()))
+            .collect();
+        if rows.len() == entry.row_count as usize {
+            let seg: std::sync::Arc<str> = std::sync::Arc::from(j.seg_id.as_str());
+            self.block_cache.insert(
+                crate::block_cache::CacheRole::Main,
+                &seg,
+                entry.offset,
+                std::sync::Arc::new(rows),
+                crate::segment::DEFAULT_BLOCK_SIZE,
+            );
+        }
+        j.warm_at < j.warm.len()
     }
 
     fn step_flush(&mut self, j: &mut FlushJob, budget: &mut StepBudget<'_>) -> Result<Option<JobDone>> {
@@ -798,7 +942,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         if let FlushPhase::File = j.phase {
             if let Some(f) = &mut j.file {
-                if !f.add_lists_while(|n| budget.spend(n))? {
+                if !f.add_lists_while(|p| match p {
+                    ListPace::Spent(n) => budget.spend(n),
+                    ListPace::Large => budget.alone(),
+                })? || !budget.alone() {
                     return Ok(None);
                 }
                 let (bytes, meta) = j.file.take().expect("file").finish()?;
@@ -808,11 +955,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 j.index_file = Some(meta);
             }
             j.phase = FlushPhase::Seal;
-            if !budget.check() {
-                return Ok(None);
-            }
         }
         if let FlushPhase::Seal = j.phase {
+            if !budget.alone() {
+                return Ok(None);
+            }
             let (bytes, meta, footer) = j.writer.take().expect("segment writer").finish_with_footer()?;
             debug_assert_eq!(
                 Ok(&footer),
@@ -827,10 +974,18 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             j.written.push(j.seg_id.clone());
             self.objects.put(&j.seg_id, bytes)?;
             j.segment = Some((meta, footer));
-            j.phase = FlushPhase::Publish;
-            if !budget.check() {
-                return Ok(None);
+            j.phase = FlushPhase::Warm;
+        }
+        if let FlushPhase::Warm = j.phase {
+            while self.warm_flush_block(j) {
+                if !budget.spend(1) {
+                    return Ok(None);
+                }
             }
+            j.phase = FlushPhase::Publish;
+        }
+        if !budget.alone() {
+            return Ok(None);
         }
         self.publish_flush(j).map(Some)
     }
@@ -876,6 +1031,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         self.replay_logged = self.replay_logged.saturating_sub(frozen.logged);
         self.garbage.push(Garbage::Layer(frozen.layer.into_garbage()));
+        self.garbage.push(Garbage::Ids(std::mem::take(&mut j.ids).into_iter()));
         self.garbage.push(Garbage::Bases(frozen.bases.map));
         delete_objects(&self.objects, &dropped);
         self.wal.trim_up_to(head)?;
@@ -1260,6 +1416,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             touched: BTreeMap::new(),
             gen: self.manifest.generation + 1,
             written: Vec::new(),
+            warm: Vec::new(),
+            warm_blocks: None,
         })))
     }
 
@@ -1314,8 +1472,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 if stopped {
                     return Ok(None);
                 }
-                if cur.hit && cur.writer.row_count() > 0 && !budget.check() {
-                    // Seal the rewrite in a step of its own (the cursor stays at its end).
+                if cur.hit && cur.writer.row_count() > 0 && !budget.alone() {
+                    // Seal the rewrite in a step of its own (the cursor stays at its end): after
+                    // a step's worth of rows it ran past the budget (RFC 0004 section 10.8).
                     return Ok(None);
                 }
                 let cur = j.cur.take().expect("segment");
@@ -1373,8 +1532,18 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             }
         }
         if let EvictPhase::File = j.phase {
+            // The evicted rows' states are done with: freed here in budgeted units, not with
+            // the job at the publish (5,000 rows took 1.4 ms natively, RFC 0004 section 10.8).
+            while j.evicted.pop_first().is_some() {
+                if !budget.spend(1) {
+                    return Ok(None);
+                }
+            }
             if let Some(f) = &mut j.file {
-                if !f.add_lists_while(|n| budget.spend(n))? {
+                if !f.add_lists_while(|p| match p {
+                    ListPace::Spent(n) => budget.spend(n),
+                    ListPace::Large => budget.alone(),
+                })? || !budget.alone() {
                     return Ok(None);
                 }
                 let (bytes, meta) = j.file.take().expect("file").finish()?;
@@ -1383,12 +1552,58 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 self.objects.put(&key, bytes)?;
                 j.index_file = Some(meta);
             }
+            j.phase = EvictPhase::Warm;
+        }
+        if let EvictPhase::Warm = j.phase {
+            while self.warm_evict_block(j)? {
+                if !budget.spend(1) {
+                    return Ok(None);
+                }
+            }
             j.phase = EvictPhase::Publish;
             // The publishing step is a step of its own, so a live table can
             // read the rows it changes first (`job_publish_keys`).
             return Ok(None);
         }
         self.publish_evict(j).map(Some)
+    }
+
+    /// One block of the warm phase of an eviction; `false` once every block is in.
+    fn warm_evict_block(&mut self, j: &mut EvictJob) -> Result<bool> {
+        let blocks = j.warm_blocks.get_or_insert_with(|| {
+            let mut out = Vec::new();
+            for (si, (_, seg)) in j.rewritten.iter().enumerate() {
+                let Some((_, footer)) = seg else {
+                    continue;
+                };
+                for k in &j.warm {
+                    let bi = footer.data_blocks.partition_point(|b| &b.max_key < k);
+                    if footer.data_blocks.get(bi).is_some_and(|b| &b.min_key <= k) {
+                        out.push((si, bi));
+                    }
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            out.reverse();
+            out
+        });
+        let Some((si, bi)) = blocks.pop() else {
+            return Ok(false);
+        };
+        if let (_, Some((meta, footer))) = &j.rewritten[si] {
+            let entry = &footer.data_blocks[bi];
+            let rows = crate::segment::SegmentReader::read_block(&self.objects, &meta.id, footer, entry)?;
+            let seg: std::sync::Arc<str> = std::sync::Arc::from(meta.id.as_str());
+            self.block_cache.insert(
+                crate::block_cache::CacheRole::Main,
+                &seg,
+                entry.offset,
+                std::sync::Arc::new(rows),
+                crate::segment::DEFAULT_BLOCK_SIZE,
+            );
+        }
+        Ok(true)
     }
 
     fn publish_evict(&mut self, j: &mut EvictJob) -> Result<JobDone> {

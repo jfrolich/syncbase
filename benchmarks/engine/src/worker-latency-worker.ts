@@ -51,6 +51,10 @@ engine.stepJob = (budgetMs: number) => {
   const out = stepJob(budgetMs);
   const ms = performance.now() - t;
   longest[`step.${kind}`] = Math.max(longest[`step.${kind}`] ?? 0, ms);
+  // Per phase the step started in (`flush.rows`, `evict.publish`, ...), and where it ended.
+  const phase = (JSON.parse(out) as { phase?: string }).phase;
+  const key = `phase.${phase}${engine.jobKind() ? "" : "->done"}`;
+  if (phase) longest[key] = Math.max(longest[key] ?? 0, ms);
   steps[kind] = (steps[kind] ?? 0) + 1;
   return out;
 };

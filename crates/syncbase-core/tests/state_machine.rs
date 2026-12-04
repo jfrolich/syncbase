@@ -1121,6 +1121,28 @@ proptest! {
     }
 }
 
+/// Found by this suite (RFC 0004 section 10.8): a flush that freed the document ids of its
+/// rows before publishing lost the id of a row deleted after that, so the row's postings
+/// stayed with no live row and no delete.
+#[test]
+fn regression_a_row_deleted_late_in_a_flush_keeps_its_document_id() {
+    let mut h = Harness::new();
+    let key = RowKey::new("Todo", "d");
+    for step in [
+        Action::Op(OpSpec::Patch {
+            key: key.clone(),
+            fields: vec![("teamId".into(), Value::String("eng".into())), ("status".into(), Value::String("todo".into()))],
+            groups: None,
+        }),
+        Action::StartJob(JobSpec::Flush),
+        Action::StepJob(4, 3),
+        Action::Op(OpSpec::Delete { key, groups: None }),
+        Action::Flush,
+    ] {
+        h.step(&step).unwrap();
+    }
+}
+
 /// Found by this suite: `import_segment` advanced `flushed_seq`, so reopen
 /// skipped the unflushed WAL event that created `Note/a`.
 #[test]

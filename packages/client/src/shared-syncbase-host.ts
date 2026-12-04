@@ -106,7 +106,7 @@ export type SharedTabMessage =
   | { type: "remote"; rpcId: number; method: RemoteMethod; spec: QuerySpec; schemaVersion?: number; analyze?: boolean }
   | { type: "awareness"; frame: AwarenessFrame }
   /** Live queries (RFC 0004 section 6.1, `host.ts`). */
-  | { type: "live"; msg: LiveTabMessage }
+  | { type: "live"; msgs: LiveTabMessage[] }
   /** The host's sync loop (`HostSyncRequest`); answered with `rpcResult`. */
   | { type: "sync"; rpcId: number; req: HostSyncRequest }
   /** The tab goes offline (`SyncedStore.disconnect`): the upstream closes once no tab is connected. */
@@ -228,6 +228,8 @@ interface TabSession {
   liveTab?: number;
   /** The last update part sent said `more`: the tab waits for the end of that update. */
   liveMidUpdate?: boolean;
+  /** The tab asked for something (a query, a read, a write) its next update answers: it goes first. */
+  liveAsked?: boolean;
   /** `localSeq` of the last write this tab sent that the engine processed. */
   lastMutateSeq?: number;
   /** The highest `localSeq` this tab was told it may treat as acknowledged (`ackCap`, `liveAck`). */
@@ -385,7 +387,11 @@ export class SharedSyncbaseHost {
           },
           scheduleStep: async (step, priority) => {
             await yieldMacrotask();
-            await this._queue.run(priority, async () => step());
+            await this._queue.run(priority, async () => {
+              const t0 = this.trace.now();
+              step();
+              this.trace.add(`step.p${priority}`, t0);
+            });
             this.scheduleLiveFlush();
           },
         });
@@ -555,14 +561,28 @@ export class SharedSyncbaseHost {
     }
 
     if (msg.type === "live") {
-      // Overlay actions keep their order with the writes and subscriptions around them.
-      const urgent = msg.msg.kind !== "release";
-      await this._queue
-        .run(urgent ? 0 : 1, () => this.handleLive(tab, msg.msg))
-        .catch((err: unknown) => {
-          const subId = msg.msg.kind === "subscribe" ? msg.msg.req.subId : undefined;
-          tab.port.postMessage({ type: "liveError", ...(subId !== undefined ? { subId } : {}), error: err instanceof Error ? err.message : String(err) });
-        });
+      // A turn's messages (`LiveHostClient.send`): the urgent ones (subscriptions, reads, writes,
+      // overlay actions, in their order) in one queue task, then one live update for them all.
+      // Releases wait behind queries and writes, as they always did (priority 1).
+      const urgent = msg.msgs.filter((m) => m.kind !== "release");
+      if (urgent.length > 0) tab.liveAsked = true;
+      const releases = msg.msgs.filter((m) => m.kind === "release");
+      const run = (priority: 0 | 1, msgs: LiveTabMessage[]) =>
+        msgs.length === 0
+          ? Promise.resolve()
+          : this._queue.run(priority, async () => {
+              for (const m of msgs) {
+                const arrived = this.trace.now();
+                try {
+                  await this.handleLive(tab, m);
+                } catch (err) {
+                  const subId = m.kind === "subscribe" ? m.req.subId : undefined;
+                  tab.port.postMessage({ type: "liveError", ...(subId !== undefined ? { subId } : {}), error: err instanceof Error ? err.message : String(err) });
+                }
+                this.trace.add(`live.${m.kind}`, arrived);
+              }
+            });
+      await Promise.all([run(0, urgent), run(1, releases)]);
       this.scheduleLiveFlush();
       return;
     }
@@ -1042,6 +1062,9 @@ export class SharedSyncbaseHost {
             (t) => t.liveTab !== undefined && (engine.liveHasUpdate ? engine.liveHasUpdate(t.liveTab) : round === 0),
           );
           if (due.length === 0) return;
+          // A tab waiting for an answer to its own request first (a view it opens, its write's
+          // effect); the others' re-runs after it (RFC 0004 section 10.8).
+          if (due.length > 1) due.sort((a, b) => Number(b.liveAsked ?? false) - Number(a.liveAsked ?? false));
           let held = false;
           for (const tab of due) {
             if (held) break;
@@ -1079,6 +1102,7 @@ export class SharedSyncbaseHost {
               // A last part with nothing in it still ends the update the tab holds results for.
               else if (tab.liveMidUpdate && !more) tab.port.postMessage({ type: "liveUpdateEnd", status, ...ack });
               if (frame || !more) tab.liveMidUpdate = more;
+              if (!more) tab.liveAsked = false;
               if (!capped) tab.ackedSeq = Math.max(tab.ackedSeq ?? 0, target);
               else {
                 void durable.then(() => {

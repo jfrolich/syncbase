@@ -579,17 +579,23 @@ fn text_changed(
         .any(|f| o.scalar_field(&f.name) != n.scalar_field(&f.name))
 }
 
-/// Version of a row as a tab holds it: a hash of its encoding.
+/// Version of a row as a tab holds it: a hash of its encoding. `scratch`
+/// keeps its allocation between rows; the hash takes eight bytes a step
+/// (only equality matters: versions are compared within one host's run).
 fn row_version(row: &RowState, scratch: &mut BinWriter) -> u64 {
-    *scratch = BinWriter::new();
+    scratch.clear();
     row.encode(scratch);
-    let bytes = std::mem::take(scratch).into_bytes();
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in &bytes {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x100000001b3);
+    let bytes = scratch.as_slice();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ bytes.len() as u64;
+    let mut words = bytes.chunks_exact(8);
+    for w in &mut words {
+        let x = u64::from_le_bytes(w.try_into().expect("eight bytes"));
+        h = (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
     }
-    h ^ (bytes.len() as u64).rotate_left(32)
+    for b in words.remainder() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ (h >> 31)
 }
 
 #[derive(Default)]
@@ -1480,6 +1486,19 @@ impl LiveTable {
         if self.tabs.is_empty() {
             return e.step_job(budget);
         }
+        // A flush about to seal, or an eviction before its warm phase, keeps the blocks of the
+        // rows tabs show warm (RFC 0004 section 10.8).
+        if matches!(e.job_phase(), Some("flush.seal" | "evict.removals" | "evict.file")) {
+            let mut keys = Vec::new();
+            for t in self.tabs.values() {
+                for s in t.subs.values() {
+                    if matches!(s.req.mode, SubMode::Rows | SubMode::Get) {
+                        keys.extend(s.members.iter().map(|id| RowKey::new(s.model(), id.as_str())));
+                    }
+                }
+            }
+            e.warm_job_keys(keys);
+        }
         let probe = e.job_publish_keys().cloned().map(|keys| {
             let keys = Self::with_pending(e, keys);
             self.probe(e, keys)
@@ -1624,12 +1643,15 @@ impl LiveTable {
         // Rows the tab did not hold before this update (no delta base).
         let mut fresh: HashSet<(LiveView, RowKey)> = HashSet::new();
         let resume = t.resume_after.take();
-        let (head, tail): (Vec<_>, Vec<_>) = t
-            .subs
-            .iter_mut()
+        // Subscriptions never answered first: a query a tab just asked for (a view
+        // it opens) does not wait behind re-runs of the ones it shows (RFC 0004
+        // section 10.8); then the rest from where the last part stopped.
+        let (unanswered, known): (Vec<_>, Vec<_>) = t.subs.iter_mut().partition(|(_, s)| s.last.is_none());
+        let (head, tail): (Vec<_>, Vec<_>) = known
+            .into_iter()
             .partition(|(id, _)| resume.is_none_or(|r| **id > r));
         let remote_rows = &t.remote_rows;
-        for (&sub_id, sub) in head.into_iter().chain(tail) {
+        for (&sub_id, sub) in unanswered.into_iter().chain(head).chain(tail) {
             if !sub.dirty || sub.remote == Remote::Waiting {
                 continue;
             }

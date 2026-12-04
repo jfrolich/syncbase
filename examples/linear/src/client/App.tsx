@@ -280,7 +280,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
   }, []);
 
   const currentUser = users.find((u) => u.handle === currentHandle) ?? users[0];
-  const openCreate = (status: LinearStatus = "todo") => setCreateStatus(status);
+  const openCreate = useCallback((status: LinearStatus = "todo") => setCreateStatus(status), []);
 
   // Linear-style shortcuts: ⌘K palette, C create, B toggle board, Esc close.
   const onShortcut = useEffectEvent((e: KeyboardEvent) => {
@@ -660,7 +660,7 @@ const HEADER_H = 36;
 /** Rows rendered above and below the viewport. */
 const OVERSCAN = 12;
 /** Grow a group's page once the viewport is this many rows from its end. */
-const PREFETCH_ROWS = 40;
+const PREFETCH_ROWS = 20;
 
 interface GroupData {
   status: LinearStatus;
@@ -683,7 +683,22 @@ function useViewGroups(scope: ViewScope, search: string, limits: Partial<Record<
   );
 }
 
-function IssuesView({
+/**
+ * The list or board of a view. Memoized: a keystroke in the filter re-renders the workspace
+ * urgently (the input's value), while the list renders the deferred search as a transition;
+ * without the memo the keystroke's own render went through every row (RFC 0004 section 10.8).
+ * `scope` is a new object per render of the route hook: compared by value.
+ */
+const IssuesView = memo(IssuesViewImpl, (a, b) =>
+  a.layout === b.layout &&
+  a.search === b.search &&
+  a.selectedIssueId === b.selectedIssueId &&
+  a.onSelectIssue === b.onSelectIssue &&
+  a.onCreate === b.onCreate &&
+  JSON.stringify(a.scope) === JSON.stringify(b.scope),
+);
+
+function IssuesViewImpl({
   scope,
   layout,
   search,
@@ -852,8 +867,25 @@ function VirtualIssueList({
   };
   useLayoutEffect(onScroll, []);
 
-  const from = win.top - OVERSCAN * ROW_H;
-  const to = win.top + win.height + OVERSCAN * ROW_H;
+  // A view's first commit renders the rows in the viewport only; the rows above and below it
+  // follow after that frame is painted (a third fewer rows in the click's or the update's render).
+  const [overscanKey, setOverscanKey] = useState<string | null>(null);
+  const overscan = overscanKey === viewKey ? OVERSCAN : 0;
+  useEffect(() => {
+    if (overscanKey === viewKey) return;
+    let cancelled = false;
+    const id = requestAnimationFrame(() =>
+      setTimeout(() => {
+        if (!cancelled) startTransition(() => setOverscanKey(viewKey));
+      }, 0),
+    );
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(id);
+    };
+  }, [overscanKey, viewKey]);
+  const from = win.top - overscan * ROW_H;
+  const to = win.top + win.height + overscan * ROW_H;
   // Ask for more rows of every group whose loaded end is near the window.
   useEffect(() => {
     for (const { group, top } of sections) {

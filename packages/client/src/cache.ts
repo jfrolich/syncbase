@@ -25,7 +25,7 @@
  *
  * Cost of applying an update: proportional to the rows it carries and the
  * results that changed (their ids). Rows are decoded lazily above
- * `EAGER_DECODE_ROWS` per frame; a model instance is created when a result
+ * `EAGER_DECODE_ROWS` per update; a model instance is created when a result
  * is read, and decodes its row when a field is read.
  */
 
@@ -538,14 +538,17 @@ export class HostCache {
   }
 
   /**
-   * Show the current row on an instance that already decoded one. An instance nothing
-   * observes (a row scrolled away, a result no view renders) is only marked stale: it decodes
-   * the row when read again, so an update costs the rows on screen, not the rows held.
+   * Show the current row on an instance that already decoded one. An instance no one reads
+   * (a row scrolled away, a result no view renders) is only marked stale: it decodes the row
+   * when read again, so an update costs the rows on screen, not the rows held. An instance
+   * only a result list watches (its lifecycle: every item of a 2,500-row page) is marked stale
+   * too unless the update deletes it or brings it back (RFC 0004 section 10.8).
    */
   private rehydrate(view: string | undefined, model: string, id: string, now = false): void {
     const m = this.pool(view, model).get(id);
     if (!m || m._isLazy) return;
-    if (!now && !m._isObserved() && !m._hasLocalEdits) {
+    const stale = !m._isObserved() || (!m._readsRow() && this.client.rowDeleted(model, id, view) === m._shownDeleted);
+    if (!now && !m._hasLocalEdits && stale) {
       m._setLazyRow(() => this.row(view, model, id), true);
       this.stats.modelsMarkedStale++;
       return;

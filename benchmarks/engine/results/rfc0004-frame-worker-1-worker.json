@@ -1,0 +1,253 @@
+{
+  "rows": 50000,
+  "bun": "1.4.0",
+  "loadMs": 460,
+  "memtable.count2500": {
+    "p50": 0.05,
+    "p95": 0.28,
+    "max": 0.31
+  },
+  "memtable.listUnsorted50of2500": {
+    "p50": 0.22,
+    "p95": 0.42,
+    "max": 0.8
+  },
+  "memtable.listSorted50of2500": {
+    "p50": 0.26,
+    "p95": 0.31,
+    "max": 0.34
+  },
+  "memtable.fullTextTop20": {
+    "p50": 0.37,
+    "p95": 0.52,
+    "max": 0.83
+  },
+  "memtable.point": {
+    "p50": 0.04,
+    "p95": 0.08,
+    "max": 0.12
+  },
+  "memtable.linearGroupPage100of500": {
+    "p50": 0.47,
+    "p95": 0.79,
+    "max": 1.38
+  },
+  "memtable.linearGroupCount500": {
+    "p50": 0.05,
+    "p95": 0.08,
+    "max": 0.19
+  },
+  "memtable.linearSearchPrefix100": {
+    "p50": 0.14,
+    "p95": 0.72,
+    "max": 1.28
+  },
+  "memtable.writeAndRerun10Subs": {
+    "p50": 0.19,
+    "p95": 0.63,
+    "max": 1.19
+  },
+  "memtable.writeAndRerun10SubsEndToEnd": {
+    "p50": 0.21,
+    "p95": 0.68,
+    "max": 1.23
+  },
+  "memtable.rerunShare": 0.09,
+  "memtable.footprintStats": {
+    "changes": 220,
+    "subsAtChanges": 2200,
+    "marked": 198,
+    "reruns": 198,
+    "changedResults": 125,
+    "fallbacks": 0
+  },
+  "memtable.linear.writeAndRerun10Subs": {
+    "p50": 0.63,
+    "p95": 0.99,
+    "max": 1.25
+  },
+  "memtable.linear.writeAndRerun10SubsEndToEnd": {
+    "p50": 0.64,
+    "p95": 1.01,
+    "max": 1.27
+  },
+  "memtable.linear.rerunShare": 0.4,
+  "memtable.linear.footprintStats": {
+    "changes": 220,
+    "subsAtChanges": 2200,
+    "marked": 880,
+    "reruns": 880,
+    "changedResults": 538,
+    "fallbacks": 0
+  },
+  "delay.flushL0": {
+    "jobMs": 587.5,
+    "worstQueryMs": 8.21,
+    "queries": 166,
+    "writes": 88
+  },
+  "flushed.count2500": {
+    "p50": 0.05,
+    "p95": 0.06,
+    "max": 0.06
+  },
+  "flushed.listUnsorted50of2500": {
+    "p50": 0.35,
+    "p95": 0.41,
+    "max": 0.5
+  },
+  "flushed.listSorted50of2500": {
+    "p50": 0.4,
+    "p95": 0.43,
+    "max": 0.44
+  },
+  "flushed.fullTextTop20": {
+    "p50": 0.44,
+    "p95": 0.62,
+    "max": 0.73
+  },
+  "flushed.point": {
+    "p50": 0.05,
+    "p95": 0.07,
+    "max": 0.07
+  },
+  "flushed.linearGroupPage100of500": {
+    "p50": 0.46,
+    "p95": 2.3,
+    "max": 2.38
+  },
+  "flushed.linearGroupCount500": {
+    "p50": 0.06,
+    "p95": 0.07,
+    "max": 0.07
+  },
+  "flushed.linearSearchPrefix100": {
+    "p50": 0.17,
+    "p95": 1.13,
+    "max": 1.34
+  },
+  "flushed.writeAndRerun10Subs": {
+    "p50": 0.33,
+    "p95": 1.08,
+    "max": 1.69
+  },
+  "flushed.writeAndRerun10SubsEndToEnd": {
+    "p50": 0.35,
+    "p95": 1.1,
+    "max": 1.73
+  },
+  "flushed.rerunShare": 0.14,
+  "flushed.footprintStats": {
+    "changes": 220,
+    "subsAtChanges": 2200,
+    "marked": 307,
+    "reruns": 307,
+    "changedResults": 122,
+    "fallbacks": 0
+  },
+  "flushed.linear.writeAndRerun10Subs": {
+    "p50": 0.77,
+    "p95": 1.12,
+    "max": 1.45
+  },
+  "flushed.linear.writeAndRerun10SubsEndToEnd": {
+    "p50": 0.79,
+    "p95": 1.14,
+    "max": 1.49
+  },
+  "flushed.linear.rerunShare": 0.4,
+  "flushed.linear.footprintStats": {
+    "changes": 220,
+    "subsAtChanges": 2200,
+    "marked": 880,
+    "reruns": 880,
+    "changedResults": 538,
+    "fallbacks": 0
+  },
+  "delay.checkpoint": {
+    "jobMs": 16.3,
+    "worstQueryMs": 2.9,
+    "queries": 8,
+    "writes": 5
+  },
+  "delay.evict5000Flushed": {
+    "jobMs": 325.2,
+    "worstQueryMs": 8.7,
+    "queries": 85,
+    "writes": 51
+  },
+  "delay.indexMerge": {
+    "jobMs": 140.6,
+    "worstQueryMs": 2.08,
+    "queries": 43,
+    "writes": 22
+  },
+  "delay.compaction": {
+    "jobMs": 441,
+    "worstQueryMs": 3.39,
+    "queries": 124,
+    "writes": 63
+  },
+  "coldAfterPublish.flushL0": {
+    "cold": {
+      "p50": 0.77,
+      "p95": 3.09,
+      "max": 3.09
+    },
+    "warm": {
+      "p50": 0.41,
+      "p95": 0.51,
+      "max": 0.51
+    }
+  },
+  "coldAfterPublish.evict5000Flushed": {
+    "cold": {
+      "p50": 0.49,
+      "p95": 7.34,
+      "max": 7.34
+    },
+    "warm": {
+      "p50": 0.36,
+      "p95": 4.55,
+      "max": 4.55
+    }
+  },
+  "delay.hydrate50k": {
+    "jobMs": 948.3,
+    "worstQueryMs": 7.8,
+    "queries": 161,
+    "writes": 125
+  },
+  "longestEngineCallMs": {
+    "hydrate5000": 57.1,
+    "applyServerBatch": 2,
+    "liveTakeUpdate": 6.2,
+    "step.flush": 3.7,
+    "phase.flush.rows": 3.7,
+    "phase.flush.file": 3.2,
+    "phase.flush.seal": 1.1,
+    "phase.flush.publish->done": 0.7,
+    "reclaimStep": 2.6,
+    "step.checkpoint": 3,
+    "phase.checkpoint": 3,
+    "phase.checkpoint->done": 0.6,
+    "step.evict": 4.4,
+    "phase.evict.scan": 3.1,
+    "phase.evict.removals": 3,
+    "phase.evict.file": 1.8,
+    "phase.evict.publish->done": 4.4,
+    "step.indexMerge": 5.4,
+    "phase.index_merge": 5.4,
+    "phase.index_merge->done": 3,
+    "step.compact": 3.1,
+    "phase.compact": 3.1,
+    "phase.compact->done": 1.7
+  },
+  "jobSteps": {
+    "flush": 485,
+    "checkpoint": 5,
+    "evict": 137,
+    "indexMerge": 121,
+    "compact": 57
+  }
+}

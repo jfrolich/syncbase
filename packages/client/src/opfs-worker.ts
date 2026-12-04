@@ -324,7 +324,7 @@ export class OpfsWorkerHost {
       ready,
       batchJson.length,
       () => ready.engine.applyServerBatch(batchJson),
-      () => ready.engine.beginServerBatch(batchJson),
+      [() => ready.engine.beginServerBatch(batchJson)],
     );
     this.afterSettle(ready);
     return affected;
@@ -335,15 +335,22 @@ export class OpfsWorkerHost {
     return this._ingesting > 0 || bytes > this._ingestDirectBytes;
   }
 
-  /** Merge a rows frame (`encodeRows`) into the confirmed state, in slices when large. */
-  async hydrateRows(rows: Uint8Array, headSeq?: number): Promise<unknown> {
+  /**
+   * Merge a rows frame (`encodeRows`) into the confirmed state, in slices when large. Several
+   * frames (a large slice encoded in parts) are one ingest: tabs see none of it before all of it,
+   * and the engine holds one part at a time (a 16,700-row slice as one frame was 20 MB copied
+   * into WebAssembly memory, which never shrinks: RFC 0004 section 10.8).
+   */
+  async hydrateRows(rows: Uint8Array | readonly Uint8Array[], headSeq?: number): Promise<unknown> {
     const ready = this.requireReady();
     const head = headSeq !== undefined ? BigInt(headSeq) : undefined;
+    const parts = rows instanceof Uint8Array ? [rows] : rows;
+    const bytes = parts.reduce((n, p) => n + p.byteLength, 0);
     return this.ingest(
       ready,
-      rows.byteLength,
-      () => ready.engine.hydrateRows(rows, head),
-      () => ready.engine.beginHydrate(rows, head),
+      parts.length === 1 ? bytes : Infinity,
+      () => ready.engine.hydrateRows(parts[0]!, head),
+      parts.map((p, i) => () => ready.engine.beginHydrate(p, i === parts.length - 1 ? head : undefined)),
     );
   }
 
@@ -709,7 +716,7 @@ export class OpfsWorkerHost {
    * call) or their number (slices; nobody reads the rows of a host request: tabs get live
    * updates).
    */
-  private async ingest(ready: ReadyHost, bytes: number, direct: () => string, begin: () => void): Promise<unknown> {
+  private async ingest(ready: ReadyHost, bytes: number, direct: () => string, begins: ReadonlyArray<() => void>): Promise<unknown> {
     const engine = ready.engine;
     if (this._ingesting === 0 && bytes <= this._ingestDirectBytes) {
       const affected = JSON.parse(direct());
@@ -722,28 +729,32 @@ export class OpfsWorkerHost {
         const t0 = this._trace?.now() ?? 0;
         let busy = 0;
         let steps = 0;
-        // Decoding the request (a copy of a large rows frame) is a step of its own.
-        await this._scheduleStep(() => {
-          const s = performance.now();
-          begin();
-          busy += performance.now() - s;
-        }, 1);
-        let out: number | undefined;
-        while (out === undefined) {
-          // Memory bound: past twice the threshold, wait for the running flush to publish.
-          while (engine.jobKind() === "flush" && engine.memtableRows() > 2 * this._maxMemtableRows) {
-            await this.jobsIdle();
-          }
+        let total = 0;
+        for (const begin of begins) {
+          // Decoding the request (a copy of a large rows frame) is a step of its own.
           await this._scheduleStep(() => {
             const s = performance.now();
-            out = engine.ingestStep(this._stepBudgetMs, this._ingestSlice);
+            begin();
             busy += performance.now() - s;
-            steps++;
           }, 1);
-          this.afterWrite(ready);
+          let out: number | undefined;
+          while (out === undefined) {
+            // Memory bound: past twice the threshold, wait for the running flush to publish.
+            while (engine.jobKind() === "flush" && engine.memtableRows() > 2 * this._maxMemtableRows) {
+              await this.jobsIdle();
+            }
+            await this._scheduleStep(() => {
+              const s = performance.now();
+              out = engine.ingestStep(this._stepBudgetMs, this._ingestSlice);
+              busy += performance.now() - s;
+              steps++;
+            }, 1);
+            this.afterWrite(ready);
+          }
+          total += out;
         }
         this._trace?.add("ingest", t0, { n: steps, bytes, busyMs: busy });
-        return out;
+        return total;
       } finally {
         this._ingesting--;
       }

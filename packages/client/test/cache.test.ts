@@ -13,9 +13,14 @@ import {
   type RustWasmModule,
   type ServerBatch,
   InMemorySyncHub,
+  type CrdtFieldController,
+  type SimpleTextDoc,
   Model,
+  SimpleTextCrdtCodec,
+  SimpleTextDoc as SimpleTextDocImpl,
   SyncedStore,
   createInProcessHost,
+  crdtField,
   field,
   model,
   opToRustJson,
@@ -29,17 +34,28 @@ class Issue extends Model {
   @field() accessor note = "";
 }
 
+/**
+ * A model with a CRDT field: the host sends its rows to a tab that holds them as deltas. Its
+ * field names differ from `Issue`'s: Bun shares the decorator state of two classes in one file.
+ */
+@model({ name: "Doc", loadStrategy: "instant" })
+class Doc extends Model {
+  @field({ indexed: true }) accessor rank = 0;
+  @field() accessor memo = "";
+  @crdtField(SimpleTextCrdtCodec) accessor body!: CrdtFieldController<SimpleTextDoc>;
+}
+
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
 function setup(opts: { maxCachedModels?: number; liveUpdateBudgetMs?: number } = {}) {
   const host = createInProcessHost({
-    models: [Issue],
+    models: [Issue, Doc],
     wasm,
     opfsOptions: { getOpfsRoot: async () => null },
     ...(opts.liveUpdateBudgetMs !== undefined ? { liveUpdateBudgetMs: opts.liveUpdateBudgetMs } : {}),
   });
   const store = new SyncedStore({
-    models: [Issue],
+    models: [Issue, Doc],
     host,
     ...(opts.maxCachedModels !== undefined ? { maxCachedModels: opts.maxCachedModels } : {}),
   });
@@ -136,6 +152,35 @@ describe("main-thread cache: identity (RFC 0004 section 10.1)", () => {
     await server([put("r7", { title: "edited", status: "todo", prio: 7 })]);
     expect(listRuns).toBe(listBefore);
     expect([...rowRuns].filter(([, n]) => n > 1).map(([id]) => id)).toEqual(["r7"]);
+    stopList();
+    for (const s of stops) s();
+  });
+});
+
+describe("main-thread cache: update cost (RFC 0004 section 10.8)", () => {
+  test("an update decodes the rows views read, not every row a result list watches", async () => {
+    const { store, server, settle, put } = setup();
+    await server(Array.from({ length: 300 }, (_, i) => put(`r${i}`, { title: `t${i}`, status: "todo", prio: i })));
+    const list = store.query(Issue).where("status", "todo").orderBy("prio");
+    const stopList = autorun(() => void list.all());
+    await settle();
+    // A result list wraps every item and watches its lifecycle (the React snapshot proxy);
+    // three rows are on screen and read their fields.
+    const deletedSeen = new Map<string, boolean>();
+    const stops = list.all().map((it) => autorun(() => void deletedSeen.set(it.id, it.isDeleted)));
+    const shown = list.all().slice(0, 3);
+    stops.push(...shown.map((it) => autorun(() => void it.title)));
+    const before = store.cache.stats.modelsHydrated;
+    // A server batch changes every row; membership stays.
+    await server(Array.from({ length: 300 }, (_, i) => put(`r${i}`, { title: `t${i}`, status: "todo", prio: i, note: "n" })));
+    // It decoded every watched row (300) before: an update of a 2,500-row page cost 13 to 17 ms.
+    expect(store.cache.stats.modelsHydrated - before).toBe(3);
+    // A stale row shows the update when read.
+    expect(list.all()[200]!.note).toBe("n");
+    // A delete still reaches a row only its lifecycle is watched on.
+    await server([{ op: "delete", model: "Issue", id: "r150" } as MutationOp]);
+    expect(deletedSeen.get("r150")).toBe(true);
+    expect(deletedSeen.get("r151")).toBe(false);
     stopList();
     for (const s of stops) s();
   });
@@ -243,6 +288,59 @@ describe("main-thread cache: bounds and updates in parts", () => {
     expect(todo.all().map((i) => i.id)).toEqual([]);
     expect(done.all().map((i) => i.id).sort()).toEqual(["a", "b", "c"]);
     expect(byPrio.all().map((i) => i.id)).toEqual(["c"]);
+    stop();
+  });
+
+  test("an update in parts of a few rows each decodes no row nothing reads", async () => {
+    // Each part of a 2,500-row update had fewer than `EAGER_DECODE_ROWS` rows and was decoded in
+    // full as it arrived (RFC 0004 section 10.8).
+    const { store, server, settle, put } = setup({ liveUpdateBudgetMs: 0 });
+    await server(Array.from({ length: 300 }, (_, i) => put(`r${i}`, { title: `t${i}`, status: "todo", prio: i })));
+    const list = store.query(Issue).where("status", "todo").orderBy("prio");
+    const stop = autorun(() => void list.all());
+    await settle();
+    const client = store.cache.client;
+    const updates = client.updates;
+    const decoded = client.rowsDecoded;
+    await server(Array.from({ length: 300 }, (_, i) => put(`r${i}`, { title: `t${i}`, status: "todo", prio: i, note: "n" })));
+    expect(client.updates - updates).toBeGreaterThan(1);
+    expect(client.rowsDecoded - decoded).toBe(0);
+    expect(list.all()[250]!.note).toBe("n");
+    stop();
+  });
+
+  test("rows that come as CRDT deltas are decoded when read, with the delta applied", async () => {
+    // A row with a CRDT field comes as a delta against the held row; every such row of a
+    // 2,500-row update was decoded as it arrived (RFC 0004 section 10.8).
+    const { store, server, settle } = setup({ liveUpdateBudgetMs: 0 });
+    const doc = (id: string, fields: Record<string, unknown>): MutationOp => ({ op: "put", model: "Doc", id, fields, syncGroups: [] }) as MutationOp;
+    await server(Array.from({ length: 300 }, (_, i) => doc(`d${i}`, { rank: i })));
+    // Ops of one writer are told apart by their time.
+    const body = (id: string, text: string, ts = 1): MutationOp =>
+      ({ op: "crdtUpdate", model: "Doc", id, field: "body", update: new SimpleTextDocImpl().append("srv", text, ts) }) as unknown as MutationOp;
+    await server(Array.from({ length: 300 }, (_, i) => body(`d${i}`, `hello ${i}`)));
+    const list = store.query(Doc).orderBy("rank");
+    const stop = autorun(() => void list.all());
+    await settle();
+    const client = store.cache.client;
+    await new Promise((r) => setTimeout(r, 100));
+    // One update: nothing reads the rows, nothing is decoded.
+    let decoded = client.rowsDecoded;
+    await server(Array.from({ length: 300 }, (_, i) => doc(`d${i}`, { rank: i, memo: "n1" })));
+    expect(client.rowsDecoded - decoded).toBe(0);
+    // A second one chains a delta on each: the chains are decoded in idle time, not in the update.
+    decoded = client.rowsDecoded;
+    await server(Array.from({ length: 300 }, (_, i) => doc(`d${i}`, { rank: i, memo: "n2" })));
+    const inUpdate = client.rowsDecoded - decoded;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(inUpdate).toBeLessThan(300);
+    // Each chain held three undecoded rows: the body's update and the two updates.
+    expect(client.rowsDecoded - decoded).toBe(900);
+    await server(Array.from({ length: 300 }, (_, i) => doc(`d${i}`, { rank: i, memo: "n3" })));
+    await server([body("d250", " world", 2)]);
+    expect(list.all()[250]!.memo).toBe("n3");
+    expect(list.all()[250]!.body.doc.toString()).toBe("hello 250 world");
+    expect(list.all()[7]!.body.doc.toString()).toBe("hello 7");
     stop();
   });
 

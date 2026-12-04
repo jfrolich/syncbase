@@ -137,6 +137,22 @@ export abstract class Model {
     return this._lazyRow !== null;
   }
 
+  /**
+   * @internal Whether something reads this instance's row: its fields, its version, or a CRDT
+   * document. A query result's list wraps every item and watches only its lifecycle (RFC 0004
+   * section 10.8): such an instance needs the row again only when it is deleted or comes back.
+   */
+  _readsRow(): boolean {
+    if (this._rowVersion.subscriberCount > 0) return true;
+    for (const sig of this._fieldSignals.values()) if (sig.subscriberCount > 0) return true;
+    return this._crdtControllers.size > 0;
+  }
+
+  /** @internal Whether the instance shows as deleted now, without decoding a lazy row. */
+  get _shownDeleted(): boolean {
+    return this._lifecycle.peek() === "deleted";
+  }
+
   /** @internal Whether anything observes this instance (a mounted view): its row stays cached. */
   _isObserved(): boolean {
     if (this._rowVersion.subscriberCount > 0 || this._lifecycle.subscriberCount > 0) return true;

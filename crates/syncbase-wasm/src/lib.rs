@@ -394,12 +394,14 @@ impl WasmEngine {
     }
 
     /// Start merging snapshot rows (a rows frame) in slices (`ingestStep`).
+    /// The frame is taken by value: one copy in WebAssembly memory, not two
+    /// (RFC 0004 section 10.8).
     #[wasm_bindgen(js_name = beginHydrate)]
-    pub fn begin_hydrate(&mut self, rows: &[u8], head_seq: Option<u64>) -> Result<(), JsValue> {
+    pub fn begin_hydrate(&mut self, rows: Vec<u8>, head_seq: Option<u64>) -> Result<(), JsValue> {
         if self.ingest.is_some() {
             return Err(JsValue::from_str("an ingest is in progress"));
         }
-        let rows = syncbase_core::RowsFrameCursor::new(rows.to_vec()).map_err(to_js_err)?;
+        let rows = syncbase_core::RowsFrameCursor::new(rows).map_err(to_js_err)?;
         self.ingest = Some(Ingest::Rows { rows, head_seq });
         self.ingest_affected = 0;
         Ok(())
@@ -554,10 +556,12 @@ impl WasmEngine {
 
     /// One step of the running job, of about `budgetMs` milliseconds
     /// (`performance.now`). Returns JSON `{ state: "idle" | "running" |
-    /// "done", kind?, segment?, affected? }`; an eviction's publishing step
+    /// "done", kind?, phase?, segment?, affected? }` (`phase`: where the step
+    /// started, for step-length diagnostics); an eviction's publishing step
     /// re-runs affected live subscriptions like `evictRows`.
     #[wasm_bindgen(js_name = stepJob)]
     pub fn step_job(&mut self, budget_ms: f64) -> Result<String, JsValue> {
+        let phase = self.inner.job_phase();
         let deadline = now_ms() + budget_ms;
         let expired = move || now_ms() >= deadline;
         let mut budget = StepBudget::timed(&expired);
@@ -567,7 +571,7 @@ impl WasmEngine {
             .map_err(to_js_err)?;
         let json = match step {
             JobStep::Idle => serde_json::json!({ "state": "idle" }),
-            JobStep::Running(kind) => serde_json::json!({ "state": "running", "kind": kind.name() }),
+            JobStep::Running(kind) => serde_json::json!({ "state": "running", "kind": kind.name(), "phase": phase }),
             JobStep::Done(d) => {
                 // An eviction can change thousands of rows: their JSON is
                 // made only when asked for (`takeJobAffected`), not in the step.
@@ -576,6 +580,7 @@ impl WasmEngine {
                 serde_json::json!({
                     "state": "done",
                     "kind": d.kind.name(),
+                    "phase": phase,
                     "segment": d.segment,
                     "affectedCount": count,
                 })

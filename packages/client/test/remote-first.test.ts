@@ -123,6 +123,35 @@ describe("remote-first views (RFC 0004 section 6.8)", () => {
     host.host.dispose();
   }, 60_000);
 
+  test("a large slice reaches the engine in parts of a bootstrap chunk, and the view does not change", async () => {
+    // A 16,700-row slice went to the engine as one 20 MB frame, copied into WebAssembly memory
+    // (which never shrinks) twice (RFC 0004 section 10.8).
+    const { host, store, releasePartials } = setup(1500);
+    await store.connect();
+    const view = watch(engView(store));
+    await host.settled();
+    await store.settled();
+    const engine = host.host.opfsHost!.engine!;
+    const parts: number[] = [];
+    const begin = engine.beginHydrate!.bind(engine);
+    engine.beginHydrate = (rows: Uint8Array, head?: bigint) => {
+      parts.push(new DataView(rows.buffer, rows.byteOffset).getUint32(0, true));
+      return begin(rows, head);
+    };
+    const remote = view.values.at(-1);
+    releasePartials();
+    await host.settled();
+    await store.settled();
+    // 1,000 rows of team eng: two parts.
+    expect(parts).toEqual([512, 488]);
+    const ids = Array.from({ length: 1500 }, (_, i) => i).filter((i) => i % 3 !== 0);
+    expect(ids.filter((i) => engine.getRawConfirmed!("Issue", `i${String(i).padStart(3, "0")}`) !== undefined).length).toBe(1000);
+    for (const v of view.values.slice(view.values.indexOf(remote))) expect(v).toEqual(remote);
+    view.stop();
+    store.dispose?.();
+    host.host.dispose();
+  }, 60_000);
+
   test("a count of a slice not loaded is the server's count, then the replica's", async () => {
     const { host, store, releasePartials } = setup();
     await store.connect();

@@ -3,7 +3,8 @@
  * phases of a first load, an OPFS reopen and a slice load, with their start
  * (`performance.now()` of the host's thread, plus `timeOrigin` for a page to
  * line them up with its own clock), length and size. Benchmarks read it from
- * the worker (`SharedSyncbaseHost.trace`); it keeps the first 4,000 entries.
+ * the worker (`SharedSyncbaseHost.trace`). It keeps the first 4,000 entries (a load) and the
+ * last 4,000 after them (`recent`: the live messages, updates and job steps of an interaction).
  */
 export interface HostTraceEntry {
   name: string;
@@ -21,6 +22,15 @@ const MAX_ENTRIES = 4_000;
 
 export class HostTrace {
   readonly entries: HostTraceEntry[] = [];
+  /** Entries after the first `MAX_ENTRIES`, the last `MAX_ENTRIES` of them (a ring). */
+  private readonly _ring: HostTraceEntry[] = [];
+  private _ringAt = 0;
+
+  /** The last entries recorded, oldest first (interactions after a load). */
+  get recent(): HostTraceEntry[] {
+    if (this._ring.length < MAX_ENTRIES) return [...this.entries.slice(-MAX_ENTRIES + this._ring.length), ...this._ring];
+    return [...this._ring.slice(this._ringAt), ...this._ring.slice(0, this._ringAt)];
+  }
 
   /** Now, on the clock entries use. */
   now(): number {
@@ -28,8 +38,13 @@ export class HostTrace {
   }
 
   add(name: string, start: number, extra?: { n?: number; bytes?: number; busyMs?: number }): void {
-    if (this.entries.length >= MAX_ENTRIES) return;
-    this.entries.push({ name, at: start, ms: this.now() - start, ...extra });
+    const e = { name, at: start, ms: this.now() - start, ...extra };
+    if (this.entries.length < MAX_ENTRIES) this.entries.push(e);
+    else if (this._ring.length < MAX_ENTRIES) this._ring.push(e);
+    else {
+      this._ring[this._ringAt] = e;
+      this._ringAt = (this._ringAt + 1) % MAX_ENTRIES;
+    }
   }
 
   /** Time `fn` as phase `name`. */

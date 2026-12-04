@@ -128,13 +128,15 @@ let lastTiming: { input: number; paint: number } | null = null;
 /** `--trace-breakdown`: per interaction kind, its attribution lines (the first sample only). */
 let breakdowns: Record<string, string[]> = {};
 let filmstripDir = "";
+/** The Chrome of the session running (`hostWork`). */
+let sessionChrome: Chrome | null = null;
 
 /**
  * `--trace-breakdown`: run `fn` (one timed interaction) under a trace of every thread with
  * screenshots, once per `kind`; then attribute its input-to-paint time (from the trace and the
  * page's per-message timings) and write its frames as a filmstrip.
  */
-async function breakdown<T>(page: Page, kind: string, fn: () => Promise<T>): Promise<T> {
+async function breakdown<T>(page: Page, kind: string, fn: () => Promise<T>, filmTailMs = 120): Promise<T> {
   if (!BREAKDOWN || breakdowns[kind]) return fn();
   breakdowns[kind] = [];
   const events: any[] = [];
@@ -163,7 +165,7 @@ async function breakdown<T>(page: Page, kind: string, fn: () => Promise<T>): Pro
   const sync = await page.eval<number>(`(performance.mark("sb-sync"), performance.now())`);
   lastTiming = null;
   const value = await fn();
-  await Bun.sleep(150);
+  await Bun.sleep(Math.max(150, filmTailMs + 30));
   if (filmstripDir) await page.send("Page.stopScreencast").catch(() => {});
   offShots();
   await page.cdp.send("Tracing.end");
@@ -175,9 +177,30 @@ async function breakdown<T>(page: Page, kind: string, fn: () => Promise<T>): Pro
     return value;
   }
   const work = await page.eval<{ host: Array<{ start: number; dur: number }>; react: Array<{ start: number; dur: number }> }>("({ host: __sbBench.host, react: __sbBench.react })");
-  breakdowns[kind] = attribute(events, sync, timing, work);
-  if (filmstripDir) await filmstrip(shots, timing, path.join(filmstripDir, kind.replace(/[^a-z0-9]+/gi, "-")));
+  breakdowns[kind] = [...attribute(events, sync, timing, work), ...(await hostWork(page, timing))];
+  if (filmstripDir) await filmstrip(shots, timing, path.join(filmstripDir, kind.replace(/[^a-z0-9]+/gi, "-")), filmTailMs);
   return value;
+}
+
+/**
+ * What the engine host did from 5 ms before the input to its paint (`HostTrace.recent`: live
+ * messages from arrival, with the time spent in them, update parts, job and ingest steps).
+ */
+async function hostWork(page: Page, t: { input: number; paint: number }): Promise<string[]> {
+  const wt = (await sessionChrome!.targets()).find((x) => x.type === "shared_worker");
+  if (!wt) return [];
+  const w = await sessionChrome!.attach(wt.targetId);
+  const r = await w.send("Runtime.evaluate", { expression: `JSON.stringify(self.__syncbaseHost ? self.__syncbaseHost.trace.recent : [])`, returnByValue: true }).catch(() => null);
+  if (!r?.result?.value) return [];
+  const origin = await page.eval<number>("performance.timeOrigin");
+  const entries = (JSON.parse(r.result.value) as Array<{ name: string; at: number; ms: number; n?: number; bytes?: number; busyMs?: number }>)
+    .map((e) => ({ ...e, t: e.at - origin - t.input }))
+    .filter((e) => e.t >= -5 && e.t <= t.paint - t.input);
+  if (entries.length === 0) return [];
+  return [
+    "  engine host (ms from the input; live messages from their arrival, `busy` their handling):",
+    ...entries.map((e) => `    ${e.t.toFixed(1).padStart(6)} ms  ${e.name} ${e.ms.toFixed(1)} ms${e.busyMs !== undefined ? ` busy ${e.busyMs.toFixed(1)}` : ""}${e.n !== undefined ? ` n=${e.n}` : ""}${e.bytes ? ` ${(e.bytes / 1e3).toFixed(1)} KB` : ""}`),
+  ];
 }
 
 /** Input-to-paint attribution of one traced interaction: totals per kind of work, and the tasks in order. */
@@ -216,6 +239,12 @@ function attribute(events: any[], sync: number, t: { input: number; paint: numbe
     if (d >= 0.3) lines.push(`    ${(s - from).toFixed(1).padStart(6)} ms  ${(isWorker(task) ? "worker" : "main").padEnd(6)} ${d.toFixed(1).padStart(5)} ms${dispatch.length ? `  events: ${[...new Set(dispatch)].slice(0, 4).join(", ")}` : ""}${layout >= 0.1 ? `  style/layout/paint ${layout.toFixed(1)}` : ""}`);
   }
   const within = (xs: Array<{ start: number; dur: number }>) => xs.reduce((a, x) => a + overlap(x.start, x.dur), 0);
+  // The host's messages and React's scheduler tasks on the main thread, as they ran.
+  const marks = [
+    ...work.host.filter((x) => overlap(x.start, Math.max(x.dur, 0.01)) > 0).map((x) => ({ ...x, what: "host message" })),
+    ...work.react.filter((x) => overlap(x.start, Math.max(x.dur, 0.01)) > 0 && x.dur >= 0.05).map((x) => ({ ...x, what: "React task" })),
+  ].sort((a, b) => a.start - b.start);
+  if (marks.length > 0) lines.push("  main thread, host messages and React scheduler tasks (ms from the input):", ...marks.map((x) => `    ${(x.start - from).toFixed(1).padStart(6)} ms  ${x.what} ${x.dur.toFixed(2)} ms`));
   const host = within(work.host);
   const react = within(work.react);
   const total = to - from;
@@ -230,8 +259,8 @@ function attribute(events: any[], sync: number, t: { input: number; paint: numbe
  * Every frame of a traced interaction (from 40 ms before the input to 120 ms after its paint),
  * as files named by their time from the input, and one strip of them all (ffmpeg).
  */
-async function filmstrip(frames: Array<{ t: number; img: string }>, t: { input: number; paint: number }, dir: string): Promise<void> {
-  const shots = frames.map((x) => ({ t: x.t - t.input, img: x.img })).filter((x) => x.t > -40 && x.t < t.paint - t.input + 120);
+async function filmstrip(frames: Array<{ t: number; img: string }>, t: { input: number; paint: number }, dir: string, tailMs = 120): Promise<void> {
+  const shots = frames.map((x) => ({ t: x.t - t.input, img: x.img })).filter((x) => x.t > -40 && x.t < t.paint - t.input + tailMs);
   if (shots.length === 0) return;
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
@@ -271,12 +300,12 @@ async function filmLoad(page: Page, name: string): Promise<(paintMs: number) => 
   });
   await page.send("Page.startScreencast", { format: "jpeg", quality: 70, everyNthFrame: 1 });
   return async (paintMs: number) => {
-    await Bun.sleep(1000);
     await page.send("Page.stopScreencast").catch(() => {});
     off();
     const origin = await page.eval<number>("performance.timeOrigin");
     const frames = shots.map((x) => ({ t: x.wall - origin, img: x.img }));
-    await filmstrip(frames, { input: 0, paint: paintMs + 880 }, path.join(filmstripDir, name));
+    // Through the hand-over to local results (HANDOVER_MS after the paint).
+    await filmstrip(frames, { input: 0, paint: paintMs }, path.join(filmstripDir, name), HANDOVER_MS);
   };
 }
 
@@ -469,6 +498,28 @@ async function workerProbe(chrome: Chrome, since: number): Promise<{ fetches: nu
 /** Harness checks a run must pass besides flicker (exit 1 otherwise). */
 const harnessFailures: string[] = [];
 
+/** How long after a load's paint the harness watches the screen: through the slice's load and go-local. */
+const HANDOVER_MS = 2500;
+
+/**
+ * The hand-over of a load (first load, server-cold switch) from the server's answer to the
+ * replica's (RFC 0004 section 6.8): the screen painted at `paint` must not change afterwards
+ * (nothing on the server changes in that window, so any change is the hand-over showing).
+ * Each change is listed, and fails the run.
+ */
+async function checkHandOver(page: Page, m: Metrics, what: string, paint: number): Promise<void> {
+  const { before, after } = await page.eval<{ before: string | null; after: Array<{ t: number; s: string }> }>(`__sbBench.screensSince(${paint - 1})`);
+  const shown = after.length > 0 ? after[0]! : before !== null ? { t: paint, s: before } : null;
+  if (!shown) return;
+  const changes = after.filter((x) => x.t > shown.t + 0.5 && x.t <= paint + HANDOVER_MS && x.s !== shown.s);
+  (m.handOverChanges ??= {})[what] = changes.length;
+  for (const c of changes) {
+    const msg = `${m.rows} rows${VIEW.phone ? " (phone)" : ""}: ${what}: the screen changed ${(c.t - paint).toFixed(0)} ms after the paint: ${shown.s.slice(0, 200)}  =>  ${c.s.slice(0, 200)}`;
+    harnessFailures.push(msg);
+    log(`  HAND-OVER ${msg}`);
+  }
+}
+
 const p = (xs: number[], q: number) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.ceil(xs.length * q) - 1)]! : NaN);
 const r2 = (x: number) => Math.round(x * 100) / 100;
 
@@ -477,6 +528,7 @@ const r2 = (x: number) => Math.round(x * 100) / 100;
 async function session(rows: number, throttle: number): Promise<Metrics> {
   const profile = mkdtempSync(path.join(os.tmpdir(), "syncbase-bench-"));
   const chrome = await Chrome.launch({ headless: !HEADFUL, userDataDir: profile });
+  sessionChrome = chrome;
   const m: Metrics = { rows, throttle } as Metrics;
   flicker = [];
   breakdowns = {};
@@ -508,10 +560,12 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
       void throttleWorkers();
       const firstRows = await waitRows(page, 10, 300_000);
       const paint = await page.eval<number>(`new Promise((r) => requestAnimationFrame(() => { const c = new MessageChannel(); c.port1.onmessage = () => r(performance.now()); c.port2.postMessage(0); }))`);
-      await Bun.sleep(1500);
+      // The hand-over: the slice loads and the view goes local about 2 s after the paint at 50k.
+      await Bun.sleep(HANDOVER_MS);
       return { firstRows, paint };
     });
     await filmed(first.value.paint);
+    await checkHandOver(page, m, "first load", first.value.paint);
     const nav0 = await page.eval<number>("performance.timeOrigin");
     m.firstScreenMs = r2(first.value.paint);
     m.loadTimelines = { "first load (empty replica)": await loadTimeline(chrome, page, nav0, first.value.paint + 3000, nav0 + first.value.paint) };
@@ -529,13 +583,15 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     // 2. The other teams' issues reach the host (every issue local): visit each team once.
     log(`  step 2: The other teams' issues reach the host (every issue local): `);
     for (const team of ["Product Design", "Cloud Platform"]) {
-      const t = await breakdown(page, "view switch, server-cold", () => navClick(page, team, 0, "server-cold switch"));
+      const t = await breakdown(page, "view switch, server-cold", () => navClick(page, team, 0, "server-cold switch"), HANDOVER_MS);
       log(`  server-cold switch to ${team}: ${t?.toFixed(0)} ms`);
       (m.serverColdSwitchMs ??= []).push(r2(t ?? NaN));
       await waitRows(page, 10);
       if (lastTiming) {
         // The slice keeps loading after the screen: its phases too.
+        const paintAt = lastTiming.paint;
         await Bun.sleep(3000);
+        await checkHandOver(page, m, `server-cold switch to ${team}`, paintAt);
         m.loadTimelines![`server-cold switch to ${team}`] = await loadTimeline(chrome, page, nav0 + lastTiming.input, 3500, nav0 + lastTiming.paint);
       }
     }
@@ -560,7 +616,9 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     for (let i = 0; i < SAMPLES; i++) {
       await Bun.sleep(100);
       await dropIdleEntries(page);
-      const t = await breakdown(page, "view switch, cold", () => navClick(page, teams[i % 3]!, null, "cold switch"));
+      // From the team the preloaded switches ended on to another one: a switch to the view on
+      // screen changes nothing (the first cold sample used to be one).
+      const t = await breakdown(page, "view switch, cold", () => navClick(page, teams[(i + SAMPLES) % 3]!, null, "cold switch"));
       if (t !== null) m.switchColdMs.push(r2(t));
     }
     await Bun.sleep(500);
@@ -592,9 +650,17 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
       );
       await Bun.sleep(200);
       const gone = `![...document.querySelectorAll("main [role=button]")].some((e) => (e.textContent.match(/[A-Z]+-\\d+/) ?? [])[0] === ${JSON.stringify(ident)})`;
+      // The optimistic frame: the first paint showing the row's new status (Backlog's dashed
+      // ring, the command's preview from the patch layer), or the row gone if that came first.
+      await page.eval(
+        `window.__sbOptimistic = new Promise((resolve) => { const test = () => { const el = [...document.querySelectorAll("main [role=button]")].find((e) => (e.textContent.match(/[A-Z]+-\\d+/) ?? [])[0] === ${JSON.stringify(ident)}); return !el || el.querySelector("[aria-label=Status] [stroke-dasharray='1.4 1.75']") !== null; }; let done = false; const mo = new MutationObserver(() => { if (done || !test()) return; done = true; mo.disconnect(); requestAnimationFrame(() => { const c = new MessageChannel(); c.port1.onmessage = () => resolve(performance.now()); c.port2.postMessage(0); }); }); mo.observe(document.querySelector("main"), { subtree: true, childList: true, attributes: true, characterData: true }); setTimeout(() => { if (!done) { done = true; mo.disconnect(); resolve(null); } }, 10000); }); 0`,
+      );
       // The new status in the click's frame (not a screen change here), then the row leaves.
       const t = await breakdown(page, "status change", () => clickToPaint(page, option.x, option.y, 150, gone, { name: "status change", maxScreens: 2 }));
       if (t !== null) m.statusChangeMs.push(r2(t));
+      const optimistic = await page.eval<number | null>("window.__sbOptimistic");
+      const input = await page.eval<number>("window.__sbInput || 0");
+      if (optimistic !== null && input) (m.statusOptimisticMs ??= []).push(r2(optimistic - input));
       await Bun.sleep(300);
     }
 

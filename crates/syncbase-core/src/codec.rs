@@ -24,6 +24,16 @@ impl BinWriter {
         self.buf
     }
 
+    /// The bytes written so far.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Forget what was written, keeping the allocation (a scratch writer).
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
     pub fn len(&self) -> usize {
         self.buf.len()
     }

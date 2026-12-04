@@ -322,6 +322,10 @@ fn main() {
     let t = Instant::now();
     engine.flush_l0().unwrap();
     println!("flushL0 {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    // BLOCK_CACHE=bytes: the decoded-block cache's budget for the flushed reads (0: every read cold).
+    if let Some(b) = std::env::var("BLOCK_CACHE").ok().and_then(|v| v.parse().ok()) {
+        engine.set_block_cache_bytes(b);
+    }
     report("flushed", &mut engine, reps);
     live_report("flushed", &mut engine, reps);
 }

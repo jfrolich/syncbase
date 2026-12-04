@@ -19,6 +19,10 @@ export interface Metrics {
   switchPreloadedMs: number[];
   switchColdMs: number[];
   statusChangeMs: number[];
+  /** Status change: click to the paint of the row's new status (the command's preview), per sample. */
+  statusOptimisticMs?: number[];
+  /** Screen changes after a load's paint through the hand-over to local results (0 required), per load. */
+  handOverChanges?: Record<string, number>;
   searchKeystrokeMs: number[];
   titleEditPaintMs: number[];
   titleEditEventTimingMax: number;
@@ -87,6 +91,7 @@ interface Row {
 
 const ROWS: Row[] = [
   { label: "status change, row leaves a filtered list: click to paint p95", target: "< 33 ms", value: (m) => pct(m.statusChangeMs, 0.95), pass: (x) => x < 33 },
+  { label: "status change: optimistic paint (the new status in the click's frame) p95", target: "< 16 ms", value: (m) => pct(m.statusOptimisticMs, 0.95), pass: (x) => x < 16 },
   { label: "team view switch, preloaded on hover: click to paint p95", target: "< 33 ms", value: (m) => pct(m.switchPreloadedMs, 0.95), pass: (x) => x < 33 },
   { label: "team view switch, cold (tab cache dropped, rows in the host): click to paint p95", target: "< 33 ms", value: (m) => pct(m.switchColdMs, 0.95), pass: (x) => x < 33 },
   { label: "search keystroke: key to paint p95", target: "< 33 ms", value: (m) => pct(m.searchKeystrokeMs, 0.95), pass: (x) => x < 33 },
@@ -115,7 +120,13 @@ const ROWS: Row[] = [
   { label: "page JS heap, list mounted (MB)", target: "50k within 30 MB of 5k", value: (m) => m.pageHeapMB },
   { label: "worker JS heap (MB)", target: "reported", value: (m) => m.workerHeapMB ?? Number.NaN },
   { label: "worker ArrayBuffer backing store (MB)", target: "reported", value: (m) => m.workerBackingMB ?? Number.NaN },
-  { label: "worker WebAssembly memory, the engine (MB)", target: "reported", value: (m) => m.workerWasmMB ?? Number.NaN },
+  { label: "worker WebAssembly memory, the engine (MB)", target: "< 150 MB", value: (m) => m.workerWasmMB ?? Number.NaN, pass: (x) => x < 150 },
+  {
+    label: "screen changes during the hand-over to local results (first load and server-cold switches)",
+    target: "0",
+    value: (m) => (m.handOverChanges ? Object.values(m.handOverChanges).reduce((a, b) => a + b, 0) : Number.NaN),
+    pass: (x) => x === 0,
+  },
   { label: "slice fetches during the cold switches", target: "0", value: (m) => m.coldSwitchFetches ?? Number.NaN },
   { label: "worker WebAssembly growth over the cold switches (MB)", target: "8 at most", value: (m) => m.coldSwitchWasmGrowthMB ?? Number.NaN },
   { label: "server-cold view switch (the team's issues not local yet)", target: "reported", value: (m) => pct(m.serverColdSwitchMs, 1) },
