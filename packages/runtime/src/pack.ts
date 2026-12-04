@@ -100,6 +100,28 @@ export function eventSyncGroups(ev: CommittedEvent): string[] {
   return ev.syncGroups && ev.syncGroups.length > 0 ? ev.syncGroups : extractOpSyncGroups(ev.op);
 }
 
+/**
+ * The event as a connection allowed `allowed` sees it (`null`: not at all). An expanded command's
+ * ops on other rows than its own carry those rows' groups (the commit pipeline stamps them), and
+ * each goes only where its row is visible: a connection that sees the command's row gets the
+ * event without the ops on rows it may not see, and one that sees only some other row gets those
+ * ops alone (RFC 0004 section 10.9). An op without groups is on a public row.
+ */
+export function eventForGroups(ev: CommittedEvent, allowed: ReadonlySet<string>): CommittedEvent | null {
+  const sees = (groups: string[]) => groups.length === 0 || groups.some((g) => allowed.has(g));
+  const own = sees(eventSyncGroups(ev));
+  if (ev.op.op !== "batch") return own ? ev : null;
+  const primary = ev.op;
+  const ops = primary.ops.filter((o) => (o.model === primary.model && o.id === primary.id ? own : sees(extractOpSyncGroups(o))));
+  if (ops.length === primary.ops.length && own) return ev;
+  if (!own && ops.length === 0) return null;
+  if (own) return { ...ev, op: { ...primary, ops } };
+  // The command's own row is not visible here: neither are its groups.
+  const { syncGroups: _own, removedSyncGroups: _removed, ...rest } = ev;
+  const { syncGroups: _ownOp, ...batch } = primary;
+  return { ...rest, op: { ...batch, ops } };
+}
+
 /** Rough serialized size of a value, cheap enough to run per committed event. */
 export function approxBytes(value: unknown): number {
   if (value === null || value === undefined) return 4;
@@ -168,9 +190,13 @@ export function encodeDeltaPack(
     const groups = new Set<string>();
     let unskippable = false;
     for (const ev of current) {
-      const visible = eventSyncGroups(ev);
-      if (visible.length === 0) unskippable = true;
-      for (const g of visible) groups.add(g);
+      // A command's ops on other rows are visible by those rows' groups (`eventForGroups`).
+      const op = ev.op;
+      const others = op.op === "batch" ? op.ops.filter((o) => o.model !== op.model || o.id !== op.id).map(extractOpSyncGroups) : [];
+      for (const visible of [eventSyncGroups(ev), ...others]) {
+        if (visible.length === 0) unskippable = true;
+        for (const g of visible) groups.add(g);
+      }
       // A client that lost access must still see the event to evict the row.
       for (const g of ev.removedSyncGroups ?? []) groups.add(g);
     }
@@ -273,8 +299,9 @@ export class DeltaFold {
     this._lastSeq = ev.seq;
     const groups = eventSyncGroups(ev);
     const k = `${ev.op.model}\x1f${ev.op.id}`;
+    const shown = eventForGroups(ev, this._allowed);
+    if (shown) this.events.push(shown);
     if (groups.length === 0 || groups.some((g) => this._allowed.has(g))) {
-      this.events.push(ev);
       this._evicted.delete(k);
     } else if (ev.removedSyncGroups?.some((g) => this._allowed.has(g))) {
       this._evicted.set(k, { model: ev.op.model, id: ev.op.id });

@@ -123,8 +123,10 @@ fn arb_row() -> impl Strategy<Value = RowState> {
             ),
             0..5,
         ),
+        any::<bool>(),
+        prop::option::of(prop_oneof![Just("p1".to_string()), "[a-z]{0,4}"]),
     )
-        .prop_map(|(updated_seq, recreated_seq, deleted_at, sync_groups_seq, sync_groups, fields)| {
+        .prop_map(|(updated_seq, recreated_seq, deleted_at, sync_groups_seq, sync_groups, fields, incomplete, partition)| {
             RowState {
                 fields: fields
                     .into_iter()
@@ -135,6 +137,8 @@ fn arb_row() -> impl Strategy<Value = RowState> {
                 updated_seq,
                 recreated_seq,
                 sync_groups_seq,
+                incomplete,
+                partition,
             }
         })
 }

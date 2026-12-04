@@ -478,6 +478,12 @@ async function loadTimeline(chrome: Chrome, page: Page, from: number, windowMs: 
  * The SharedWorker's slice fetches (`/sync/partial` requests and the host's `slice.fetch` trace
  * entries) since `since` (absolute ms), and its WebAssembly memory now.
  */
+/** The worker's WebAssembly memory at a step boundary, in the log (where the session's peak comes from). */
+async function logWasm(chrome: Chrome, at: string): Promise<void> {
+  const { wasmBytes } = await workerProbe(chrome, 0);
+  if (wasmBytes !== null) log(`  worker WASM ${at}: ${(wasmBytes / 1e6).toFixed(1)} MB`);
+}
+
 async function workerProbe(chrome: Chrome, since: number): Promise<{ fetches: number; wasmBytes: number | null }> {
   const wt = (await chrome.targets()).find((t) => t.type === "shared_worker");
   if (!wt) return { fetches: 0, wasmBytes: null };
@@ -552,6 +558,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     if (throttle > 1) await page.send("Emulation.setCPUThrottlingRate", { rate: throttle });
 
     // 1. First load from an empty replica: the default view (team eng, all issues).
+    await logWasm(chrome, "before step 1");
     log(`  step 1: First load from an empty replica: the default view (team eng`);
     log(`rows=${rows} throttle=${throttle}: first load`);
     const filmed = await filmLoad(page, "first-load");
@@ -581,6 +588,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     void nav0;
 
     // 2. The other teams' issues reach the host (every issue local): visit each team once.
+    await logWasm(chrome, "before step 2");
     log(`  step 2: The other teams' issues reach the host (every issue local): `);
     for (const team of ["Product Design", "Cloud Platform"]) {
       const t = await breakdown(page, "view switch, server-cold", () => navClick(page, team, 0, "server-cold switch"), HANDOVER_MS);
@@ -601,6 +609,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     await page.eval("__sbBench.clear()");
 
     // 3. View switches between teams: hover-preloaded, then cold (the tab's cache dropped).
+    await logWasm(chrome, "before step 3");
     log(`  step 3: View switches between teams: hover-preloaded, then cold (the`);
     const teams = ["Product Design", "Cloud Platform", "Sync Engine"];
     m.switchPreloadedMs = [];
@@ -630,6 +639,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     if ((m.coldSwitchWasmGrowthMB ?? 0) > 8) harnessFailures.push(`${rows} rows${VIEW.phone ? " (phone)" : ""}: worker WASM memory grew ${m.coldSwitchWasmGrowthMB} MB over the cold switches`);
 
     // 4. Status change in a filtered view: the row leaves "Active" when set to Backlog.
+    await logWasm(chrome, "before step 4");
     log(`  step 4: Status change in a filtered view: the row leaves "Active" wh`);
     await navClick(page, "Sync Engine", 0);
     await navClick(page, "Active", 0);
@@ -665,6 +675,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     }
 
     // 5. Search keystrokes in the team view: each keystroke a new query.
+    await logWasm(chrome, "before step 5");
     log(`  step 5: Search keystrokes in the team view: each keystroke a new que`);
     await navClick(page, "Issues", 0);
     await Bun.sleep(500);
@@ -705,6 +716,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     }
 
     // 6. Field edit: type into an open issue's title; Event Timing gives input to next paint.
+    await logWasm(chrome, "before step 6");
     log(`  step 6: Field edit: type into an open issue's title; Event Timing gi`);
     const firstRow = (await visibleRows(page))[1];
     if (firstRow) {
@@ -747,6 +759,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     }
 
     // 7. A server batch of 1,000 changed rows, and the host's flush after it, while the list scrolls.
+    await logWasm(chrome, "before step 7");
     log(`  step 7: A server batch of 1,000 changed rows, and the host's flush a`);
     await navClick(page, "Issues", 0);
     await Bun.sleep(800);
@@ -773,11 +786,13 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     m.batchScrollHostMsgMaxMs = r2(Math.max(0, ...sw.host.map((h) => h.dur)));
 
     // 8. Main-thread work per host update: a 50-row view and a 2,500-row virtualized view.
+    await logWasm(chrome, "before step 8");
     log(`  step 8: Main-thread work per host update: a 50-row view and a 2,500-`);
     m.update50 = await perUpdate(page, "50");
     m.update2500 = await perUpdate(page, "2500");
 
     // 9. Heap of the page at this many loaded rows with the list mounted, and the worker's.
+    await logWasm(chrome, "before step 9");
     log(`  step 9: Heap of the page at this many loaded rows with the list moun`);
     await navClick(page, "Issues", 0);
     await Bun.sleep(1000);
@@ -800,10 +815,12 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     if (mem) m.domNodes = mem.nodes;
 
     // 10. No Suspense fallback after the first screen.
+    await logWasm(chrome, "before step 10");
     log(`  step 10: No Suspense fallback after the first screen.`);
     m.fallbacksAfterFirstScreen = (await page.eval<number>("window.__syncbaseFallbacks ?? 0")) - m.fallbacksAtFirstScreen;
 
     // 11. Second load from OPFS: close the tab, wait for the host to go, open a new one.
+    await logWasm(chrome, "before step 11");
     log(`  step 11: Second load from OPFS: close the tab, wait for the host to g`);
     await page.close();
     for (let i = 0; i < 100; i++) {

@@ -1297,7 +1297,9 @@ class CacheWorld extends World {
     const e = this.wasmEngine;
     for (const [si, store] of this.stores.entries()) {
       const cache = store.cache!;
-      expect(cache.pendingPatches, `${ctx} store ${si} patch layer after settle`).toBe(0);
+      // A processed write over a row kept from the previous host shows until the new host sends
+      // the row (RFC 0004 10.9): the only patches left once settled.
+      expect(cache.pendingPatches - cache.keptPatches, `${ctx} store ${si} patch layer after settle`).toBe(0);
       for (const entry of cache.entries()) {
         const r = entry.result;
         if (!r || r.error || (entry.req.mode !== "rows" && entry.req.mode !== "get")) continue;
@@ -2159,13 +2161,18 @@ class SyncWorld extends CacheWorld {
     const slices = new Set(sync.slices().filter((sl) => sl.model === "Comment" && sl.indexName === "issueId").map((sl) => sl.keyValue));
     const server = new Map(this.srv.rows(groups).map((x) => [rowKey(x.key.model, x.key.id), x.row]));
     const issueId = (row: RowState) => String((row.fields.issueId as { value?: unknown } | undefined)?.value ?? "");
-    const compared = (k: string, row: RowState) => !this.locallyEvicted.has(k) && (k.startsWith("Issue\u0000") || slices.has(issueId(row)));
+    const compared = (k: string, row: RowState) => k.startsWith("Issue\u0000") || slices.has(issueId(row));
     for (const [k, row] of server) {
       if (!compared(k, row)) continue;
-      expect(visible(host.get(k) ?? null), `${ctx}: host differs from the server on ${k.replace("\u0000", "/")} (groups ${groups})`).toEqual(visible(row));
+      const got = host.get(k) ?? null;
+      // A row this host evicted on its own is gone until a put or a hydration brings all of it
+      // back: a server patch of it makes an incomplete row, which no read shows (RFC 0004 10.9).
+      // So the host shows nothing or exactly the server's row, never what is left of it.
+      if (got === null && this.locallyEvicted.has(k)) continue;
+      expect(visible(got), `${ctx}: host differs from the server on ${k.replace("\u0000", "/")} (groups ${groups})`).toEqual(visible(row));
     }
     for (const [k, row] of host) {
-      if (!k.startsWith("Issue\u0000") || this.locallyEvicted.has(k)) continue;
+      if (!k.startsWith("Issue\u0000")) continue;
       expect(server.has(k), `${ctx}: host has ${k.replace("\u0000", "/")}, the server does not show it (groups ${groups})`).toBe(true);
       void row;
     }
@@ -2223,11 +2230,7 @@ async function runSyncSeed(seed: number, tabs: number, steps: number, opts: { re
     else syncCovered.set(action as SyncAction, (syncCovered.get(action as SyncAction) ?? 0) + 1);
     if ((CACHE_ACTIONS as readonly string[]).includes(action)) cacheCovered.set(action as CacheAction, (cacheCovered.get(action as CacheAction) ?? 0) + 1);
     w.log.push(action);
-    // A change to a row a step evicted from the host on its own (the server still counts it as
-    // the host's) lands on what the host has left of it, a state the server never had: such a
-    // step is not checked for one change.
-    const onEvicted = w.srv.log.slice(before).some((e) => w.locallyEvicted.has(rowKey(e.key.model, e.key.id)));
-    await w.checkCache(`seed ${seed} step ${i} (${w.log.slice(-6).join(",")})`, onEvicted ? null : action);
+    await w.checkCache(`seed ${seed} step ${i} (${w.log.slice(-6).join(",")})`, action);
   }
   await w.quiesce(`seed ${seed}`);
   for (const m of w.mounts) m.stop?.();
@@ -2319,6 +2322,11 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [72278942, "a row kept across a rebind that the tab deleted showed again once its delete settled"],
     [639910363, "a server batch ingested in steps reached the tabs in two updates"],
     [2131283072, "(oracle) another tab's offline write, shown and then rejected, is two real changes"],
+    [1651359326, "a server patch of a row the host had evicted showed what was left of it: the engine keeps such a row incomplete and hidden"],
+    [920221327, "a comment moved into a loaded slice by a server patch stayed hidden (incomplete): the host fetches it whole"],
+    [1292755544, "the confirm of a tab's own move into a loaded slice hid the row for one update before its fetch completed it"],
+    [784562236, "a patch kept over a kept row was lost on a second host change (the new host's acknowledgements count from 0)"],
+    [1246944939, "(scripted server) a command on a row the server holds deleted dropped its ops on other rows"],
   ];
   for (const [seed, found] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {

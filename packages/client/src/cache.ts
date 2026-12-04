@@ -126,6 +126,8 @@ interface PatchEntry {
   op: MutationOp;
   /** What the entry shows: the op itself, or a command's preview ops (field overwrites). */
   shows: MutationOp[];
+  /** A host processed it (its update covered it); it still shows over a kept row (RFC 0004 10.9). */
+  processed?: boolean;
 }
 
 export class LiveEntry {
@@ -514,6 +516,11 @@ export class HostCache {
     return this._patches.length;
   }
 
+  /** Patches the host processed that still show over rows kept from a previous host (RFC 0004 10.9). */
+  get keptPatches(): number {
+    return this._patches.filter((p) => p.processed && p.shows.some((o) => this.client.kept(o.model, o.id, p.view))).length;
+  }
+
   /**
    * Whether writes of this tab to `model` in `view` wait for the host (reactive): results of
    * that model may still change when it answers them.
@@ -569,7 +576,7 @@ export class HostCache {
     this.stats.updates++;
     this.stats.rowsReceived += ev.rows.length;
     const touchedModels = new Set<string>();
-    const rehydrate = new Map<string, { view: string | undefined; model: string; id: string }>();
+    const rehydrate = new Map<string, { view?: string | undefined; model: string; id: string }>();
     const settled: PatchEntry[] = [];
     // Host changes render as a transition (RFC 0004 section 10.4).
     runInTransition(() => {
@@ -579,7 +586,12 @@ export class HostCache {
         const rejected = new Set(ev.rejects.map((r) => r.localSeq));
         let keep = 0;
         for (const p of this._patches) {
-          if (p.localSeq <= applied || rejected.has(p.localSeq)) settled.push(p);
+          // A processed write over a row kept from the previous host (one the new host has not
+          // sent again) keeps showing until the host sends the row or it goes: settled, the tab
+          // showed the kept row without the edit (RFC 0004 10.9).
+          if (p.localSeq <= applied) p.processed = true;
+          const settles = rejected.has(p.localSeq) || (p.processed === true && !p.shows.some((o) => this.client.kept(o.model, o.id, p.view)));
+          if (settles) settled.push(p);
           else this._patches[keep++] = p;
         }
         this._patches.length = keep;
@@ -595,10 +607,9 @@ export class HostCache {
         }
       }
       for (const r of ev.rows) {
-        const vk = viewKey(r.view, r.model, r.id);
         touchedModels.add(r.model);
-        rehydrate.set(vk, { view: r.view, model: r.model, id: r.id });
-        if (!this._pins.has(vk)) this.lruTouch(vk, r);
+        rehydrate.set(r.vk, r);
+        if (!this._pins.has(r.vk)) this.lruTouch(r.vk, r);
       }
       // A result may name a row that went (a server answer's, RFC 0004 section 6.8): item
       // arrays are built again on their next read.
@@ -673,12 +684,18 @@ export class HostCache {
   private repin(e: LiveEntry, ids: readonly string[]): void {
     const old = e.pinned;
     e.pinned = ids;
+    // Only the ids that joined or left the result change a pin: a result reordered by a write
+    // (2,500 rows sorted by a field the batch changed) keeps its pins.
+    const before = new Set(old);
+    const after = new Set(ids);
     for (const id of ids) {
+      if (before.has(id)) continue;
       const vk = viewKey(e.view, e.model, id);
       this._pins.set(vk, (this._pins.get(vk) ?? 0) + 1);
       this._lru.delete(vk);
     }
     for (const id of old) {
+      if (after.has(id)) continue;
       const vk = viewKey(e.view, e.model, id);
       const n = (this._pins.get(vk) ?? 1) - 1;
       if (n > 0) this._pins.set(vk, n);

@@ -300,6 +300,25 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.unlogged = unlogged;
     }
 
+    /// This engine holds a partial copy of the server's rows (a client host's
+    /// replica, RFC 0004 section 10.9): a confirmed op other than a `Put` on a
+    /// row it does not hold (one it evicted, one of a slice not loaded) makes
+    /// an incomplete row, hidden from reads until a `Put` or a complete row's
+    /// merge (a hydration) completes it. A server engine (`false`) holds every
+    /// row, so a patch there makes a row as it always did.
+    /// Saved in the manifest, so a reopen replays by the same rule.
+    pub fn set_replica(&mut self, replica: bool) -> Result<()> {
+        if self.manifest.replica == replica {
+            return Ok(());
+        }
+        self.manifest.replica = replica;
+        self.wal.save_manifest(&self.manifest)
+    }
+
+    pub fn is_replica(&self) -> bool {
+        self.manifest.replica
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -632,6 +651,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &self.footer_cache,
                 &self.commands,
                 ev,
+                self.manifest.replica,
             )?;
             head = ev.seq;
             new_events.push(ev.clone());
@@ -871,6 +891,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.commands,
             &ev,
+            self.manifest.replica,
         )?;
         let mut next_manifest = self.manifest.clone();
         next_manifest.head_seq = seq;
@@ -1589,6 +1610,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             head_seq: old_head,
             flushed_seq: old_head,
             schema_version: self.manifest.schema_version,
+            replica: self.manifest.replica,
             ..Manifest::default()
         };
         self.wal.save_manifest(&hidden)?;
@@ -1596,6 +1618,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let next_manifest = Manifest {
             generation: hidden.generation + 1,
             schema_version: self.manifest.schema_version,
+            replica: self.manifest.replica,
             ..Manifest::default()
         };
         self.wal.save_manifest(&next_manifest)?;
@@ -1814,6 +1837,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.commands,
             ev,
+            self.manifest.replica,
         )?;
         let touched = self.commit_staged(staged);
         self.flushed_bases.commit(&self.schema, bases);
@@ -1987,6 +2011,7 @@ fn stage_event<O: ObjectStore>(
     footer_cache: &SegmentFooters,
     commands: &CommandRegistry,
     ev: &CommittedEvent,
+    replica: bool,
 ) -> Result<()> {
     let resolve = |staged: &StagedRows, key: &RowKey| -> Result<Option<RowState>> {
         match staged.get(key) {
@@ -2024,14 +2049,31 @@ fn stage_event<O: ObjectStore>(
                     }
                 }
             }
-            .unwrap_or_default();
+            // A replica lacks rows the server has (evicted, a slice not loaded):
+            // what an op other than a put makes of one is incomplete (RFC 0004 10.9).
+            .unwrap_or_else(|| if replica { RowState::absent() } else { RowState::default() });
             if reaches_seq(&base, ev.seq) {
                 tied.insert(key.clone(), base.clone());
             }
             local.insert(key.clone(), (base, BTreeSet::new()));
         }
         let (row, changed) = local.get_mut(&key).expect("staged row");
+        if let Some(pid) = &ev.partition_id {
+            // A cross-partition move is a delete in the source partition and a
+            // put in the destination, on independent streams: a delete from
+            // another partition than the one whose put made the live row is
+            // the move's, and never removes the row the destination made.
+            if matches!(prim, MutationOp::Delete { .. })
+                && !row.is_deleted()
+                && row.partition.as_ref().is_some_and(|own| own != pid)
+            {
+                continue;
+            }
+        }
         changed.extend(apply_primitive_op(row, ev.seq, prim)?);
+        if let (MutationOp::Put { .. }, Some(pid)) = (prim, &ev.partition_id) {
+            row.partition = Some(pid.clone());
+        }
     }
     if let Some(groups) = &ev.sync_groups {
         if let Some((row, _)) = local.get_mut(&primary) {
@@ -2100,7 +2142,7 @@ mod tests {
     use crate::protocol::RejectedEvent;
     use crate::schema::{FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema};
     use crate::storage::{MemoryObjectStore, MemoryWalStore};
-    use crate::value::{CrdtFieldState, FieldValue, Value};
+    use crate::value::{CrdtFieldState, FieldEntry, FieldValue, Value};
 
     fn test_schema() -> SchemaDescriptor {
         let mut s = SchemaDescriptor::new();
@@ -2980,6 +3022,13 @@ mod tests {
         SyncbaseEngine::open(test_schema(), o, w).unwrap()
     }
 
+    /// A client host's engine (RFC 0004 section 10.9).
+    fn replica_engine() -> MemEngine {
+        let mut e = new_engine();
+        e.set_replica(true).unwrap();
+        e
+    }
+
     fn put(id: &str, title: &str, groups: &[&str]) -> MutationOp {
         let mut f = BTreeMap::new();
         f.insert("title".into(), Value::String(title.into()));
@@ -3377,6 +3426,57 @@ mod tests {
         assert_eq!(w1.recreated_seq, 0, "the evicted put is not replayed");
         e.flush_l0().unwrap();
         assert!(e.manifest().replay.is_empty());
+    }
+
+    #[test]
+    fn a_replicas_patch_of_an_evicted_row_is_hidden_until_a_put() {
+        // RFC 0004 10.9: what a replica has left of a row it evicted is not the server's row.
+        let mut e = replica_engine();
+        e.commit_authoritative(None, put("w1", "wal", &[])).unwrap();
+        e.commit_authoritative(None, put("w2", "wal", &[])).unwrap();
+        e.evict_rows(&[RowKey::new("Todo", "w1")]).unwrap();
+        e.commit_authoritative(None, patch("w1", "again")).unwrap();
+        let mut e = reopen(e);
+        assert!(e.get("Todo", "w1").unwrap().is_none(), "a patch of an evicted row is hidden");
+        let w1 = e.get_raw_confirmed("Todo", "w1").unwrap().unwrap();
+        assert!(w1.incomplete);
+        assert_eq!(w1.scalar_field("title"), Some(&Value::String("again".into())));
+        assert_eq!(e.scan_model("Todo", None).unwrap().len(), 1, "only w2 is visible");
+        e.commit_authoritative(None, put("w1", "back", &[])).unwrap();
+        let w1 = e.get("Todo", "w1").unwrap().unwrap();
+        assert!(!w1.incomplete);
+        assert_eq!(w1.scalar_field("title"), Some(&Value::String("back".into())));
+    }
+
+    #[test]
+    fn an_incomplete_row_stays_hidden_through_a_flush_until_a_hydration_completes_it() {
+        let mut e = replica_engine();
+        // A server patch of a row this engine never held (its slice is not in).
+        e.commit_authoritative(None, patch("p1", "live")).unwrap();
+        assert!(e.get("Todo", "p1").unwrap().is_none());
+        assert!(e.scan_model("Todo", None).unwrap().is_empty());
+        assert!(e.export_confirmed_rows(false).unwrap().is_empty());
+        e.flush_l0().unwrap();
+        let mut e = reopen(e);
+        assert!(e.get("Todo", "p1").unwrap().is_none(), "hidden after a flush and a reopen");
+        assert!(e.get_raw_confirmed("Todo", "p1").unwrap().unwrap().incomplete);
+        // The slice's (older) row hydrates into it: complete, the newer patch kept.
+        let mut row = RowState::default();
+        apply_primitive_op(&mut row, 0, &put("p1", "snapshot", &[])).unwrap();
+        row.fields.insert(
+            "done".into(),
+            FieldEntry { seq: 0, value: FieldValue::Scalar(Value::Bool(false)) },
+        );
+        e.hydrate_rows(&[(RowKey::new("Todo", "p1"), row)], Some(1)).unwrap();
+        let p1 = e.get("Todo", "p1").unwrap().unwrap();
+        assert!(!p1.incomplete);
+        assert_eq!(p1.scalar_field("title"), Some(&Value::String("live".into())));
+        assert_eq!(p1.scalar_field("done"), Some(&Value::Bool(false)));
+        // An incomplete hydrated row (the server's own patch-only row) stays hidden.
+        let mut partial = RowState::absent();
+        apply_primitive_op(&mut partial, 1, &patch("p2", "x")).unwrap();
+        e.hydrate_rows(&[(RowKey::new("Todo", "p2"), partial)], Some(1)).unwrap();
+        assert!(e.get("Todo", "p2").unwrap().is_none());
     }
 
     #[test]

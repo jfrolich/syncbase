@@ -169,7 +169,7 @@ export class ScriptedServer {
       const ev: LogEvent = {
         seq,
         clientEventId: clientEventId ?? null,
-        op,
+        op: this.stamp(op),
         groups: after?.syncGroups ?? [],
         before,
         key,
@@ -190,6 +190,20 @@ export class ScriptedServer {
 
   /** The engine's own cursor (partition seqs map onto it in commit order). */
   private engineSeq = 0;
+
+  /**
+   * An expanded command's ops on other rows carry those rows' groups after the event, as the
+   * runtime's commit pipeline stamps them, so each goes only where its row is visible.
+   */
+  private stamp(op: MutationOp): MutationOp {
+    if (op.op !== "batch") return op;
+    const ops = op.ops.map((o) => {
+      if ((o.model === op.model && o.id === op.id) || o.op === "crdtCheckpoint" || ((o as { syncGroups?: string[] }).syncGroups?.length ?? 0) > 0) return o;
+      const groups = this.row({ model: o.model, id: o.id })?.syncGroups ?? [];
+      return groups.length > 0 ? ({ ...o, syncGroups: [...groups] } as MutationOp) : o;
+    });
+    return { ...op, ops };
+  }
 
   /**
    * Move a row to another partition (partitioned workspaces): a delete in the source partition
@@ -292,8 +306,9 @@ export class ScriptedServer {
         if (!ev.partitionId || ev.seq <= (cursors[ev.partitionId] ?? 0)) continue;
         if (events.length >= limit) break;
         next[ev.partitionId] = ev.seq;
-        if (visibleTo(ev.groups, allowed)) events.push(entering(ev, visibleTo(ev.before, allowed)));
-        else if (visibleTo(ev.before, allowed)) evicted.push(ev.key);
+        const shown = shownTo(ev, allowed);
+        if (shown) events.push(shown);
+        if (!visibleTo(ev.groups, allowed) && visibleTo(ev.before, allowed)) evicted.push(ev.key);
       }
       const more = this.log.some((ev) => ev.partitionId && ev.seq > (next[ev.partitionId] ?? 0));
       for (const p of this.partitions) if (!more) next[p] = this.partitionSeqs[p]!;
@@ -302,7 +317,7 @@ export class ScriptedServer {
     if (lastSeq < this.trimmedBelow) return { events: [], rejected: [], headSeq: this.seq, rebootstrapRequired: true };
     const after = this.log.filter((ev) => ev.seq > lastSeq);
     const page = after.slice(0, limit);
-    const events = page.filter((ev) => visibleTo(ev.groups, allowed)).map((ev) => entering(ev, visibleTo(ev.before, allowed)));
+    const events = page.map((ev) => shownTo(ev, allowed)).filter((ev): ev is CommittedEvent => ev !== null);
     const evicted = page.filter((ev) => !visibleTo(ev.groups, allowed) && visibleTo(ev.before, allowed)).map((ev) => ev.key);
     const hasMore = after.length > page.length;
     const head = hasMore ? page[page.length - 1]!.seq : this.seq;
@@ -335,7 +350,12 @@ export class ScriptedServer {
  */
 function entering(ev: LogEvent, wasVisible: boolean): CommittedEvent {
   if (ev.op.op === "put" || ev.op.op === "delete") return strip(ev);
-  if (!ev.whole) return { ...strip(ev), op: { op: "delete", model: ev.key.model, id: ev.key.id } as MutationOp };
+  const del = { op: "delete", model: ev.key.model, id: ev.key.id } as MutationOp;
+  if (!ev.whole) {
+    // A command on a row the server holds deleted still changed other rows: those ops stay.
+    const rest = ev.op.op === "batch" ? ev.op.ops.filter((o) => o.model !== ev.key.model || o.id !== ev.key.id) : [];
+    return { ...strip(ev), op: rest.length > 0 ? ({ op: "batch", model: ev.key.model, id: ev.key.id, ops: [del, ...rest] } as MutationOp) : del };
+  }
   if (wasVisible) return strip(ev);
   // A batch (an expanded command): the target row whole, then its changes to other rows.
   if (ev.op.op === "batch") {
@@ -343,6 +363,26 @@ function entering(ev: LogEvent, wasVisible: boolean): CommittedEvent {
     return { ...strip(ev), op: { ...ev.op, ops: [ev.whole, ...rest] } as MutationOp };
   }
   return { ...strip(ev), op: ev.whole };
+}
+
+/**
+ * The event as a client allowed `allowed` gets it (`null`: not at all), as the runtime's
+ * `eventForGroups` sends it: a command's ops on other rows go only where those rows are visible
+ * (a client that sees only such a row gets those ops alone), and the command's own row as
+ * `entering` says.
+ */
+function shownTo(ev: LogEvent, allowed: ReadonlySet<string>): CommittedEvent | null {
+  const own = visibleTo(ev.groups, allowed);
+  if (ev.op.op !== "batch") return own ? entering(ev, visibleTo(ev.before, allowed)) : null;
+  const primary = ev.op;
+  const mine = (o: MutationOp) => o.model === primary.model && o.id === primary.id;
+  const others = primary.ops.filter((o) => !mine(o) && visibleTo((o as { syncGroups?: string[] }).syncGroups ?? [], allowed));
+  if (own) {
+    const restricted: LogEvent = { ...ev, op: { ...primary, ops: primary.ops.filter((o) => mine(o) || others.includes(o)) } };
+    return entering(restricted, visibleTo(ev.before, allowed));
+  }
+  if (others.length === 0) return null;
+  return { seq: ev.seq, clientEventId: ev.clientEventId, op: { ...primary, ops: others }, ...(ev.partitionId ? { partitionId: ev.partitionId } : {}) };
 }
 
 /** The event as a fanout sends it: with the row's effective groups after it (`CommittedEvent.syncGroups`). */
@@ -532,12 +572,13 @@ export class ScriptedTransport implements SyncTransport {
     for (const ev of evs) {
       const visible = visibleTo(ev.groups, allowed);
       const wasVisible = visibleTo(ev.before, allowed);
+      const shown = shownTo(ev, allowed);
       // Not this client's: nothing is sent (`prevSeq` names the last batch this connection got).
-      if (!visible && !wasVisible) continue;
+      if (!shown && !wasVisible) continue;
       if (ev.partitionId) touched.add(ev.partitionId);
       last = Math.max(last, ev.seq);
-      if (!visible) evicted.push(ev.key);
-      else events.push(entering(ev, wasVisible));
+      if (!visible && wasVisible) evicted.push(ev.key);
+      if (shown) events.push(shown);
     }
     if (events.length === 0 && evicted.length === 0) return null;
     const extra = evicted.length > 0 ? { evictedKeys: evicted } : {};

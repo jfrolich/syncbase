@@ -598,7 +598,7 @@ pub fn migrate_row(
                     }
                 }
                 MigrationStepIR::RecomputeSyncGroups { model, templates } => {
-                    if key.model == *model && !row.is_deleted() {
+                    if key.model == *model && !row.is_tombstone() {
                         let json_row = row_scalar_json(&key, &row);
                         let groups: BTreeSet<String> = eval_sync_groups(templates, &json_row)
                             .into_iter()

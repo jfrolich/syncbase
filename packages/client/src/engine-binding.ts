@@ -110,6 +110,7 @@ export interface RustWasmEngineInstance {
   liveDisconnect?(tab: number): void;
   /** Keep no WAL and no replay log: the store is reopened from its flushed state only. */
   setUnlogged?(unlogged: boolean): void;
+  setReplica?(replica: boolean): void;
   /** The flushed state a saved store reopens with, the objects it names, and their bytes. */
   storedManifestJson?(): string;
   storedObjectKeys?(): string;

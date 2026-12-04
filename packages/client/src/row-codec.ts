@@ -273,11 +273,13 @@ function inByteOrder(xs: string[]): string[] {
 
 function writeRow(w: Writer, row: RowState): void {
   w.u64(row.updatedSeq);
-  if (row.deletedAt === null || row.deletedAt === undefined) w.u8(0);
-  else {
-    w.u8(1);
-    w.u64(row.deletedAt);
-  }
+  // Flags: bit 0 a tombstone sequence follows, bit 1 incomplete, bit 2 a partition name follows
+  // (Rust `RowState::encode`).
+  const hasDeleted = row.deletedAt !== null && row.deletedAt !== undefined;
+  const hasPartition = row.partition !== undefined;
+  w.u8((hasDeleted ? 1 : 0) | (row.incomplete ? 2 : 0) | (hasPartition ? 4 : 0));
+  if (hasDeleted) w.u64(row.deletedAt!);
+  if (hasPartition) w.str(row.partition!);
   w.u64(row.recreatedSeq ?? 0);
   w.u64(row.syncGroupsSeq ?? 0);
   // Sync groups and fields in UTF-8 byte order, as Rust's sorted maps write them: equal rows
@@ -311,7 +313,10 @@ function writeRow(w: Writer, row: RowState): void {
 
 function readRow(r: Reader): RowState {
   const updatedSeq = r.u64();
-  const deletedAt = r.u8() !== 0 ? r.u64() : null;
+  const flags = r.u8();
+  if (flags > 7) throw new Error(`row codec: invalid RowState flags ${flags}`);
+  const deletedAt = flags & 1 ? r.u64() : null;
+  const partition = flags & 4 ? r.str() : undefined;
   const recreatedSeq = r.u64();
   const syncGroupsSeq = r.u64();
   const nGroups = r.u32();
@@ -336,7 +341,10 @@ function readRow(r: Reader): RowState {
       throw new Error(`row codec: invalid FieldValue tag ${kind}`);
     }
   }
-  return { fields, deletedAt, recreatedSeq, syncGroupsSeq, syncGroups, updatedSeq };
+  const row: RowState = { fields, deletedAt, recreatedSeq, syncGroupsSeq, syncGroups, updatedSeq };
+  if (flags & 2) row.incomplete = true;
+  if (partition !== undefined) row.partition = partition;
+  return row;
 }
 
 /** Rows frame of `rows` (input of `hydrateRows`). */
@@ -432,7 +440,10 @@ export function decodeUpdateFrame<H>(bytes: Uint8Array): {
       rr.skipStr();
       rr.skipStr();
       rr.u64();
-      const deletedAt = rr.u8() !== 0 ? rr.u64() : null;
+      const flags = rr.u8();
+      if (flags & 2) return true;
+      const deletedAt = flags & 1 ? rr.u64() : null;
+      if (flags & 4) rr.skipStr();
       return deletedAt !== null && deletedAt >= rr.u64();
     },
   };

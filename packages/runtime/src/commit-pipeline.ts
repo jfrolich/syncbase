@@ -427,6 +427,25 @@ export async function planCommit(
 
       await view.applyEvent(ev);
 
+      // An expanded command's ops on other rows carry those rows' groups after the event, so the
+      // fan-out and the catch-up send each connection the ops on rows it may see and no others
+      // (RFC 0004 section 10.9; `eventForGroups`). The rows' groups do not change by it.
+      if (opToApply.op === "batch") {
+        const primary = opToApply;
+        let stamped = false;
+        const ops = primary.ops.map((o) => {
+          if ((o.model === primary.model && o.id === primary.id) || extractOpSyncGroups(o).length > 0) return o;
+          const groups = view.getRawRow(o.model, o.id)?.syncGroups ?? [];
+          if (groups.length === 0) return o;
+          stamped = true;
+          return withOpSyncGroups(o, groups);
+        });
+        if (stamped) {
+          opToApply = { ...primary, ops };
+          ev.op = opToApply;
+        }
+      }
+
       // Attach the row's effective syncGroups onto the committed event so Fan-out and
       // /sync/delta never leak Patch/Delete/CrdtUpdate ops that omitted syncGroups.
       const updatedRaw = view.getRawRow(opToApply.model, opToApply.id);

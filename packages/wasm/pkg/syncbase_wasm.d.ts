@@ -259,6 +259,12 @@ export class WasmEngine {
      */
     setDeferJobs(defer: boolean): void;
     /**
+     * A client host's partial copy of the server's rows
+     * (`SyncbaseEngine::set_replica`): a patch of a row it does not hold
+     * makes an incomplete row no read shows until a put or a hydration.
+     */
+    setReplica(replica: boolean): void;
+    /**
      * Keep in-memory rows without postings (`true`) or with them
      * (`false`, the default); queries fail without them
      * (`SyncbaseEngine::set_rows_only`).
@@ -704,6 +710,7 @@ export interface InitOutput {
     readonly wasmengine_schemaVersion: (a: number) => number;
     readonly wasmengine_setBlockCacheBytes: (a: number, b: number) => void;
     readonly wasmengine_setDeferJobs: (a: number, b: number) => void;
+    readonly wasmengine_setReplica: (a: number, b: number) => [number, number];
     readonly wasmengine_setRowsOnly: (a: number, b: number) => void;
     readonly wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
     readonly wasmengine_setUnlogged: (a: number, b: number) => void;

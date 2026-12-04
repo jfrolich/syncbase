@@ -100,6 +100,11 @@ pub struct Manifest {
     /// and before the next one. Emptied by every flush.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replay: Vec<ReplayRecord>,
+    /// A client host's partial copy of the server's rows
+    /// (`SyncbaseEngine::set_replica`, RFC 0004 section 10.9); saved so a
+    /// reopen replays the WAL by the same rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replica: bool,
 }
 
 /// What a [`ReplayRecord`] does to the memtable.
@@ -149,6 +154,7 @@ impl Default for Manifest {
             segments: Vec::new(),
             index: IndexManifest::default(),
             replay: Vec::new(),
+            replica: false,
         }
     }
 }

@@ -109,8 +109,11 @@ impl Value {
 
 /// Binary layout version of `RowState` / `CrdtFieldState` encodings, the
 /// only one read (with `recreated_seq`, `sync_groups_seq` and
-/// `checkpoint_covered_seq`; the rows of segments since v7).
-pub const ROW_ENCODING_VERSION: u32 = 4;
+/// `checkpoint_covered_seq`; the rows of segments since v7). Version 5 turns
+/// the tombstone byte into flags (bit 1: incomplete, bit 2: the partition of
+/// the last put follows the tombstone sequence); every version-4 row decodes
+/// unchanged, so segment v8 stores need no rebuild.
+pub const ROW_ENCODING_VERSION: u32 = 5;
 
 /// Stored state of a CRDT field: an optional compacted checkpoint plus
 /// ordered, commutative binary update deltas `(seq, bytes)`.
@@ -253,6 +256,13 @@ impl FieldEntry {
 /// Liveness: a row is deleted iff `deleted_at >= recreated_seq`. Only a `Put`
 /// newer than the tombstone advances `recreated_seq` and revives the row;
 /// `Patch`/`CrdtUpdate` after a delete never resurrect it.
+///
+/// Completeness: a confirmed row that committed ops other than a `Put` made
+/// out of nothing (a patch of a row this engine does not hold: one it
+/// evicted, or one whose slice has not arrived yet) is `incomplete` and
+/// hidden from reads like a tombstone until a `Put` or a merge with a
+/// complete row (a hydration) completes it (RFC 0004 section 10.9). An
+/// optimistic overlay starts a row it lacks as a complete one, as before.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RowState {
     pub fields: BTreeMap<String, FieldEntry>,
@@ -265,10 +275,33 @@ pub struct RowState {
     /// Sequence at which `sync_groups` was last assigned.
     #[serde(default)]
     pub sync_groups_seq: u64,
+    /// No `Put` and no complete row reached this row yet (see above).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// Partitioned workspaces: the partition whose `Put` made the row last
+    /// (its `recreated_seq`). A delete from another partition is a move's
+    /// and leaves the live row (RFC 0004 sections 6.8 and 10.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
 }
 
 impl RowState {
+    /// The state ops start from for a row the engine does not hold:
+    /// incomplete until a `Put` or a complete row's merge.
+    pub fn absent() -> Self {
+        Self {
+            incomplete: true,
+            ..Self::default()
+        }
+    }
+
+    /// Not visible to reads: a tombstone, or an incomplete row.
     pub fn is_deleted(&self) -> bool {
+        self.incomplete || self.is_tombstone()
+    }
+
+    /// `deleted_at >= recreated_seq`: deleted by a `Delete` no `Put` revived.
+    pub fn is_tombstone(&self) -> bool {
         self.deleted_at
             .is_some_and(|del_seq| del_seq >= self.recreated_seq)
     }
@@ -292,7 +325,12 @@ impl RowState {
     /// CRDT fields, max for sequence watermarks and tombstones.
     pub fn merge_from(&mut self, other: &RowState) {
         self.updated_seq = self.updated_seq.max(other.updated_seq);
+        // The partition follows the newest put (ties: the larger name, so the merge commutes).
+        if (other.recreated_seq, &other.partition) > (self.recreated_seq, &self.partition) {
+            self.partition = other.partition.clone();
+        }
         self.recreated_seq = self.recreated_seq.max(other.recreated_seq);
+        self.incomplete &= other.incomplete;
         let recreated = self.recreated_seq;
         self.deleted_at = self
             .deleted_at
@@ -328,12 +366,17 @@ impl RowState {
 
     pub fn encode(&self, w: &mut BinWriter) {
         w.write_u64(self.updated_seq);
-        match self.deleted_at {
-            None => w.write_bool(false),
-            Some(seq) => {
-                w.write_bool(true);
-                w.write_u64(seq);
-            }
+        // Flags: bit 0 a tombstone sequence follows, bit 1 incomplete, bit 2
+        // a partition name follows.
+        let flags = u8::from(self.deleted_at.is_some())
+            | (u8::from(self.incomplete) << 1)
+            | (u8::from(self.partition.is_some()) << 2);
+        w.write_u8(flags);
+        if let Some(seq) = self.deleted_at {
+            w.write_u64(seq);
+        }
+        if let Some(p) = &self.partition {
+            w.write_str(p);
         }
         w.write_u64(self.recreated_seq);
         w.write_u64(self.sync_groups_seq);
@@ -350,9 +393,21 @@ impl RowState {
 
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
         let updated_seq = r.read_u64()?;
-        let has_deleted = r.read_bool()?;
-        let deleted_at = if has_deleted {
+        let flags = r.read_u8()?;
+        if flags > 7 {
+            return Err(Error::InvalidTag {
+                context: "RowState.flags",
+                tag: flags,
+            });
+        }
+        let deleted_at = if flags & 1 != 0 {
             Some(r.read_u64()?)
+        } else {
+            None
+        };
+        let incomplete = flags & 2 != 0;
+        let partition = if flags & 4 != 0 {
+            Some(r.read_str()?)
         } else {
             None
         };
@@ -379,6 +434,8 @@ impl RowState {
             updated_seq,
             recreated_seq,
             sync_groups_seq,
+            incomplete,
+            partition,
         })
     }
 }

@@ -208,8 +208,8 @@ export interface LiveUpdateEvent {
   header: LiveUpdateHeader;
   /** Another part of this update follows: results of subscriptions already answered wait for the last one. */
   more: boolean;
-  /** Rows that arrived (new or a new version), by view. */
-  rows: Array<{ view?: string; model: string; id: string }>;
+  /** Rows that arrived (new or a new version), by view; `vk` is the row's `viewKey`. */
+  rows: Array<{ view?: string; model: string; id: string; vk: string }>;
   /** Rows the tab dropped: removed by the host, or not sent again after a rebind. */
   removed: Array<{ view?: string; model: string; id: string }>;
   /** Results applied in this step (first results of new subscriptions arrive at once; changes with the last part). */
@@ -546,6 +546,13 @@ export class LiveHostClient {
     return this._rows.has(k) || (this._staleRows?.has(k) ?? false);
   }
 
+  /** Whether the row is one kept from the host before a rebind that the new host has not sent again. */
+  kept(model: string, id: string, view?: string): boolean {
+    if (!this._staleRows) return false;
+    const k = viewKey(view, model, id);
+    return !this._rows.has(k) && this._staleRows.has(k);
+  }
+
   row(model: string, id: string, view?: string): RowState | undefined {
     const k = viewKey(view, model, id);
     const held = this._rows.get(k) ?? this._staleRows?.get(k);
@@ -673,7 +680,7 @@ export class LiveHostClient {
         this._rows.set(vk, held);
         this._staleRows?.delete(vk);
         this._heldRemovals.delete(vk);
-        rows.push({ ...(rv.view !== undefined ? { view: rv.view } : {}), model: key.model, id: key.id });
+        rows.push(rv.view !== undefined ? { view: rv.view, model: key.model, id: key.id, vk } : { model: key.model, id: key.id, vk });
       }
     }
     for (const r of h.removed ?? []) this._heldRemovals.set(viewKey(r.view, r.model, r.id), r);

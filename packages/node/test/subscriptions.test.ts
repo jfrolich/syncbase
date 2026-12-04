@@ -8,7 +8,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Model, type ServerBatch, WebSocketSyncTransport, field, model } from "@syncbase/client";
+import { Model, type ServerBatch, WebSocketSyncTransport, defineCommand, field, model } from "@syncbase/client";
 import { transportStore } from "../../client/test/transport-store.ts";
 import { hostStore, memoryOpfs } from "../../runtime/test/host-helpers.ts";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
@@ -183,5 +183,75 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
       a.dispose();
       bob.store.dispose();
     });
+  }, 30_000);
+});
+
+describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)", () => {
+  const touchBoth = defineCommand<string>({
+    name: "touchBoth",
+    model: "Team",
+    apply: ({ id, payload }) => [
+      { op: "patch", model: "Team", id, fields: { name: `${payload} (own)` } },
+      { op: "patch", model: "Team", id: "t-g2", fields: { name: `${payload} (other)` } },
+    ],
+  });
+  const groupsOf: Record<string, string[]> = { alice: ["g1"], carol: ["g2"], bob: ["g1", "g2"] };
+
+  test("each connection gets the ops on rows of its own groups only, also when the command's own row is not one of them", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-subops-"));
+    const srv = await createStandaloneSyncbaseServer({
+      workspaceId: WS,
+      models: [Team, Issue],
+      commands: [touchBoth],
+      dataDir: dir,
+      port: 0,
+      authenticate: (req) => {
+        const user = new URL(req.url).searchParams.get("token") ?? req.headers.get("authorization")?.slice(7);
+        return user ? { workspaceId: WS, userId: user, syncGroups: groupsOf[user] ?? [] } : null;
+      },
+    });
+    try {
+      const bob = transportStore({
+        models: [Team, Issue],
+        commands: [touchBoth],
+        transport: new WebSocketSyncTransport({ baseUrl: srv.url, token: "bob", userId: "bob" }),
+        userId: "bob",
+        syncGroups: groupsOf.bob,
+      });
+      await bob.connect();
+      await bob.create(Team, { name: "one" }, { id: "t-g1", syncGroups: ["g1"] }).save();
+      await bob.create(Team, { name: "two" }, { id: "t-g2", syncGroups: ["g2"] }).save();
+      // What each connection is sent: the rows each event's ops touch.
+      const listen = (user: string) => {
+        const transport = new WebSocketSyncTransport({ baseUrl: srv.url, token: user, userId: user });
+        const seen: string[][] = [];
+        const wire: string[] = [];
+        transport.onServerBatch((b: ServerBatch) => {
+          for (const ev of b.events) {
+            seen.push(ev.op.op === "batch" ? ev.op.ops.map((o) => o.id) : [ev.op.id]);
+            wire.push(JSON.stringify(ev));
+          }
+        });
+        return { transport, seen, wire };
+      };
+      const alice = listen("alice");
+      const carol = listen("carol");
+      for (const [user, c] of [["alice", alice], ["carol", carol]] as const) {
+        await c.transport.connect({ clientId: `${user}-c`, userId: user, syncGroups: groupsOf[user]!, lastSeq: 2, subscriptions: [] });
+      }
+      await bob.runCommand(touchBoth, "t-g1", "x");
+      await until(() => alice.seen.length > 0 && carol.seen.length > 0, "the command's event at both connections");
+      // alice (g1) gets the command's own row, not the g2 row's patch; carol (g2) gets that patch.
+      expect(alice.seen).toEqual([["t-g1"]]);
+      expect(carol.seen).toEqual([["t-g2"]]);
+      // carol does not see the command's own row: its event names none of that row's groups.
+      expect(carol.wire.join("")).not.toContain('"g1"');
+      alice.transport.disconnect();
+      carol.transport.disconnect();
+      bob.dispose();
+    } finally {
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 30_000);
 });

@@ -23,6 +23,7 @@ import {
   DocumentCrdtCoalescer,
 } from "./crdt-coalescer.ts";
 import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
+import { eventForGroups } from "./pack.ts";
 
 export interface SocketAttachment {
   clientId: string;
@@ -468,19 +469,18 @@ export class WorkspaceFanout implements FanoutTarget {
       const allowedGroups = new Set(att.syncGroups);
       const subSet = new Set(att.subscriptions);
 
-      const matching = batch.events.filter((ev) => {
-        const opGroups = eventEffectiveGroups(ev);
-        if (opGroups.length > 0 && !opGroups.some((g) => allowedGroups.has(g))) {
-          return false;
-        }
+      // Each event as this connection may see it: a command's ops on rows of other groups
+      // go only where those rows are visible (`eventForGroups`, RFC 0004 section 10.9).
+      const matching: CommittedEvent[] = [];
+      for (const ev of batch.events) {
+        const shown = eventForGroups(ev, allowedGroups);
+        if (!shown) continue;
         if (subSet.size > 0) {
           const hashes = eventSubHashes[ev.seq];
-          if (hashes && hashes.length > 0 && !hashes.some((h) => subSet.has(h))) {
-            return false;
-          }
+          if (hashes && hashes.length > 0 && !hashes.some((h) => subSet.has(h))) continue;
         }
-        return true;
-      });
+        matching.push(shown);
+      }
 
       if (matching.length > 0) {
         const isPartitioned = Boolean(batch.partitionId || batch.partitionSeqs);
@@ -699,10 +699,8 @@ export class WorkspaceFanout implements FanoutTarget {
         if (stream.headSeq > maxHead) maxHead = stream.headSeq;
         for (const ev of stream.events) {
           if (ev.seq <= cursor) continue;
-          const groups = eventEffectiveGroups(ev);
-          if (groups.length === 0 || groups.some((g) => allowed.has(g))) {
-            mergedEvents.push(ev);
-          }
+          const shown = eventForGroups(ev, allowed);
+          if (shown) mergedEvents.push(shown);
         }
       }
 
@@ -732,8 +730,9 @@ export class WorkspaceFanout implements FanoutTarget {
       if (ev.seq <= afterSeq) continue;
       const groups = eventEffectiveGroups(ev);
       const k = `${ev.op.model}\x1f${ev.op.id}`;
+      const shown = eventForGroups(ev, allowed);
+      if (shown) matching.push(shown);
       if (groups.length === 0 || groups.some((g) => allowed.has(g))) {
-        matching.push(ev);
         evictedMap.delete(k);
       } else if (ev.removedSyncGroups?.some((g) => allowed.has(g))) {
         evictedMap.set(k, { model: ev.op.model, id: ev.op.id });

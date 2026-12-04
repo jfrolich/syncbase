@@ -42,14 +42,19 @@ const entry: fc.Arbitrary<FieldEntry> = fc.oneof(
   fc.record({ seq, kind: fc.constant("scalar" as const), value: scalar }),
   fc.record({ seq, kind: fc.constant("crdt" as const), value: crdt }),
 );
-const row: fc.Arbitrary<RowState> = fc.record({
-  fields: fc.dictionary(fc.string({ unit: "grapheme", maxLength: 6 }), entry, { maxKeys: 4 }),
-  deletedAt: fc.option(seq, { nil: null }),
-  recreatedSeq: seq,
-  syncGroupsSeq: seq,
-  syncGroups: fc.uniqueArray(fc.string({ maxLength: 6 }), { maxLength: 3 }).map((g) => [...g].sort()),
-  updatedSeq: seq,
-});
+const row: fc.Arbitrary<RowState> = fc
+  .record({
+    fields: fc.dictionary(fc.string({ unit: "grapheme", maxLength: 6 }), entry, { maxKeys: 4 }),
+    deletedAt: fc.option(seq, { nil: null }),
+    recreatedSeq: seq,
+    syncGroupsSeq: seq,
+    syncGroups: fc.uniqueArray(fc.string({ maxLength: 6 }), { maxLength: 3 }).map((g) => [...g].sort()),
+    updatedSeq: seq,
+    incomplete: fc.boolean(),
+    partition: fc.option(fc.string({ unit: "grapheme", maxLength: 4 }), { nil: undefined }),
+  })
+  // The flag and the partition are only present when set (as the decoder reads them).
+  .map(({ incomplete, partition, ...r }): RowState => ({ ...r, ...(incomplete ? { incomplete: true } : {}), ...(partition !== undefined ? { partition } : {}) }));
 const id = fc.string({ unit: "grapheme", minLength: 1, maxLength: 8 });
 
 

@@ -401,6 +401,7 @@ pub fn executor_manifest(
             stats: index.stats.clone(),
         },
         replay: Vec::new(),
+        replica: false,
     })
 }
 

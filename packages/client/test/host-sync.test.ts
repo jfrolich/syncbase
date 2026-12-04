@@ -393,6 +393,95 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h.host.dispose();
   });
 
+  test("a moved row's source delete that arrives after a restart leaves the row (the row records its partition)", async () => {
+    // RFC 0004 10.9: a cross-partition move is the destination's put and the source's delete on
+    // independent streams. The host's in-memory map of a row's partition was gone after a
+    // restart, so a source delete arriving then removed the row the destination made.
+    const srv = new ScriptedServer(wasm, schema, [], { partitions: ["p0", "p1"] });
+    srv.commit([put("x", "g:1")]);
+    const opfs = memoryOpfs();
+    const h1 = open(srv, opfs);
+    const s1 = tab(h1, ["g:1"]);
+    await s1.connect();
+    await settle(h1, [s1]);
+    const [t] = [...srv.transports];
+    t!.holding = true;
+    srv.move({ model: "Issue", id: "x" }, true);
+    const [destPut, sourceDelete] = t!.held.splice(0);
+    expect(destPut!.events[0]!.op.op).toBe("put");
+    expect(sourceDelete!.events[0]!.op.op).toBe("delete");
+    t!.holding = false;
+    for (const l of t!.batches) l(structuredClone(destPut!));
+    await settle(h1, [s1]);
+    await h1.host.opfsHost!.flushL0();
+    s1.dispose();
+    h1.host.dispose();
+
+    // Restarted from the flushed replica: the catch-up brings the source partition's delete.
+    const h2 = open(srv, opfs);
+    const s2 = tab(h2, ["g:1"]);
+    await s2.connect();
+    await settle(h2, [s2]);
+    expect(h2.host.opfsHost!.partitionSeqs).toEqual(srv.partitionSeqs);
+    const x = await s2.load(Issue, "x");
+    expect(x?.title).toBe("x");
+    s2.dispose();
+    h2.host.dispose();
+  });
+
+  test("a tab's edit of a row it kept from its previous host shows until the new host sends the row", async () => {
+    // RFC 0004 10.9: after a host change the tab keeps the rows it shows until the new host sends
+    // them again. An edit made meanwhile settled (the new host acknowledged it) before the new
+    // host had the row to send, so the tab dropped its patch and showed the kept row without it.
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("x", "g:1")]);
+    const h1 = open(srv, memoryOpfs());
+    const s1 = tab(h1, ["g:1"]);
+    await s1.connect();
+    await settle(h1, [s1]);
+    const titles: string[] = [];
+    const stop = autorun(() => {
+      try {
+        const t = s1.query(Issue).all().map((i) => i.title).join(",");
+        if (titles.at(-1) !== t) titles.push(t);
+      } catch {
+        // pending
+      }
+    });
+    await settle(h1, [s1]);
+    expect(titles.at(-1)).toBe("x");
+    titles.splice(0, titles.length - 1);
+    // The host goes; a new one opens on an empty replica and its bootstrap is slow.
+    h1.host.dispose();
+    const h2 = open(srv, memoryOpfs());
+    const t2 = [...srv.transports].at(-1)!;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const fetchBootstrap = t2.fetchBootstrap.bind(t2);
+    t2.fetchBootstrap = async (...args: Parameters<typeof fetchBootstrap>) => {
+      await gate;
+      return fetchBootstrap(...args);
+    };
+    s1._rebindHost(h2.connect());
+    // (The host is not settled while its bootstrap waits: give it time instead.)
+    const pause = () => new Promise((r) => setTimeout(r, 50));
+    await pause();
+    const x = s1.get(Issue, "x")!;
+    x.title = "edited";
+    await x.save();
+    expect(s1.pendingCount).toBe(1);
+    await pause();
+    expect(titles.at(-1)).toBe("edited");
+    release();
+    await settle(h2, [s1]);
+    srv.process();
+    await settle(h2, [s1]);
+    expect(titles).toEqual(["x", "edited"]);
+    stop();
+    s1.dispose();
+    h2.host.dispose();
+  });
+
   test("a catch-up that fails after a reconnect is retried", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put("x", "g:1")]);

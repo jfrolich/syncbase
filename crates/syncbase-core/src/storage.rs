@@ -220,6 +220,20 @@ impl MemoryObjectStore {
     }
 }
 
+impl MemoryObjectStore {
+    /// Call `f` with the bytes of `key` in place, without the copy
+    /// [`ObjectStore::get`] makes (an export of a large segment then needs no
+    /// second buffer of its size).
+    pub fn with_bytes<R>(&self, key: &str, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let guard = self.read()?;
+        let (data, _) = guard
+            .map
+            .get(key)
+            .ok_or_else(|| Error::NotFound(key.to_string()))?;
+        Ok(f(data))
+    }
+}
+
 impl ObjectStore for MemoryObjectStore {
     fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
         self.write()?.insert(key, data);

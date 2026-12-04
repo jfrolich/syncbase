@@ -460,6 +460,67 @@ fn derived_scan<O: ObjectStore>(
     Ok(rows.into_iter().map(|(_, k, r)| (k, r)).collect())
 }
 
+/// [`scan_frame`] of one equality key of an `indexed` field: its ordered
+/// list read at the key of each value that prints as `key` (the old list's
+/// rows, RFC 0004 section 10.6), the rows lent where they are and encoded
+/// in row id order (a point's order), without the query, row copies and
+/// sort of [`derived_scan`] (RFC 0004 section 10.9). `None` for a compound
+/// index, a range, a limit or a key whose ordered form is lossy.
+fn derived_point_frame<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    spec: &ScanSpec,
+    sources: &[Vec<String>],
+    filter: Option<&SyncFilter>,
+) -> Result<Option<Vec<u8>>> {
+    let ([fields], true, None) = (sources, spec.is_point(), spec.limit) else {
+        return Ok(None);
+    };
+    let [field] = fields.as_slice() else {
+        return Ok(None);
+    };
+    let key = spec.lo.as_ref().expect("point").0.as_str();
+    let index = format!("{}{field}", crate::schema::ORDERED_INDEX_PREFIX);
+    let mut specs: Vec<ScanSpec> = Vec::new();
+    for value in equality_candidates(key) {
+        let Some(ord) = crate::query::canonical::encode_ordered_index_key(&value) else {
+            continue;
+        };
+        if super::lower::ordered_key_is_lossy(&ord) {
+            return Ok(None);
+        }
+        if !specs.iter().any(|s| s.lo.as_ref().is_some_and(|(k, _)| *k == ord)) {
+            specs.push(ScanSpec::key(&spec.model, &index, &ord));
+        }
+    }
+    let mut execs = Vec::with_capacity(specs.len());
+    for s in &specs {
+        let mut exec = execution(view, ViewJob::Scan(s, false), filter, &QueryLimits::default())?.borrow_rows();
+        exec.run_cached(view.objects, view.manifest)?;
+        execs.push(exec);
+    }
+    // Exactly the rows the old list held under `key` (a number's ordered key
+    // also stands for numbers that print otherwise).
+    let holds = |row: &RowState| match row.scalar_field(field) {
+        Some(Value::String(s)) => s == key,
+        Some(v) => v.to_index_key().as_deref() == Some(key),
+        None => false,
+    };
+    let mut rows: Vec<(&str, &RowState)> =
+        execs.iter().flat_map(|e| e.scan_rows()).filter(|(_, row)| holds(row)).collect();
+    if execs.len() > 1 {
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        rows.dedup_by(|a, b| a.0 == b.0);
+    }
+    let mut w = crate::codec::BinWriter::new();
+    w.write_u32(rows.len() as u32);
+    for (id, row) in rows {
+        w.write_str(&spec.model);
+        w.write_str(id);
+        row.encode(&mut w);
+    }
+    Ok(Some(w.into_bytes()))
+}
+
 /// Every hit of `spec` (unlimited), page by page.
 fn query_all<O: ObjectStore>(
     view: &ReadView<'_, O>,
@@ -477,7 +538,10 @@ pub fn scan_frame<O: ObjectStore>(
     spec: &ScanSpec,
     filter: Option<&SyncFilter>,
 ) -> Result<Vec<u8>> {
-    if derived_equality(view.schema, spec).is_some() {
+    if let Some(sources) = derived_equality(view.schema, spec) {
+        if let Some(frame) = derived_point_frame(view, spec, &sources, filter)? {
+            return Ok(frame);
+        }
         let rows = scan(view, spec, filter)?;
         let mut w = crate::codec::BinWriter::new();
         w.write_u32(rows.len() as u32);

@@ -89,14 +89,20 @@ fn arb_row() -> impl Strategy<Value = RowState> {
         prop::option::of((0u64..8, arb_value())),
         prop::option::of((0u64..8, arb_crdt())),
         prop::option::of((0u64..8, arb_crdt())),
+        any::<bool>(),
+        prop::option::of(prop_oneof![Just("p1"), Just("p2")]),
     )
-        .prop_map(|(updated, recreated, deleted, sg_seq, groups, a, b, c, d)| {
+        .prop_map(|(updated, recreated, deleted, sg_seq, groups, a, b, c, d, incomplete, partition)| {
             let mut row = RowState {
                 updated_seq: updated,
                 recreated_seq: recreated,
                 deleted_at: deleted.filter(|&del| del >= recreated),
                 sync_groups_seq: sg_seq,
                 sync_groups: groups,
+                // An incomplete row never saw a `Put`.
+                incomplete: incomplete && recreated == 0,
+                // Only a put names a partition.
+                partition: partition.filter(|_| recreated > 0).map(String::from),
                 ..Default::default()
             };
             for (name, entry) in [("a", a), ("b", b)] {

@@ -76,13 +76,18 @@ export interface RowState {
   syncGroupsSeq?: number;
   syncGroups: string[];
   updatedSeq: number;
+  /** Made by ops other than a `Put` with no row to apply them to: hidden until a put or a complete row's merge completes it. */
+  incomplete?: boolean;
+  /** Partitioned workspaces: the partition whose put made the row last (a delete from another one is a move's). */
+  partition?: string;
 }
 
 /**
- * Put-only resurrection tombstone predicate matching Rust `syncbase_core::RowState::is_deleted`.
- * A row is deleted iff `deletedAt !== null && deletedAt >= (recreatedSeq ?? 0)`.
+ * Hidden-row predicate matching Rust `syncbase_core::RowState::is_deleted`: an incomplete row,
+ * or a tombstone (`deletedAt !== null && deletedAt >= (recreatedSeq ?? 0)`; only a newer `Put` resurrects).
  */
 export function isRowDeleted(row: RowState): boolean {
+  if (row.incomplete) return true;
   if (row.deletedAt === null) return false;
   return row.deletedAt >= (row.recreatedSeq ?? 0);
 }

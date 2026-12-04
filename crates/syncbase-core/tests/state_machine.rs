@@ -27,7 +27,8 @@ mod inv;
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
-use syncbase_core::mutation::apply_primitive_op;
+use syncbase_core::mutation::{apply_primitive_op, CommittedEvent};
+use syncbase_core::protocol::ServerBatch;
 use syncbase_core::{
     FieldSchema, FieldType, FieldValue, IndexSchema, LoadStrategy,
     MemoryObjectStore, MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp,
@@ -132,21 +133,37 @@ struct ORow {
     fields: BTreeMap<String, OVal>,
     deleted_at: Option<u64>,
     groups: BTreeSet<String>,
-}
-
-impl ORow {
-    fn live(&self) -> bool {
-        self.deleted_at.is_none()
-    }
+    /// A `Put` reached the row: one only other ops made is incomplete and
+    /// hidden from reads (RFC 0004 section 10.9).
+    complete: bool,
+    /// The partition of the last put (partitioned server events).
+    partition: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Oracle {
     rows: BTreeMap<RowKey, ORow>,
+    /// Replica mode: rows no put reached are hidden.
+    replica: bool,
 }
 
 impl Oracle {
     fn apply(&mut self, seq: u64, op: &OpSpec) {
+        self.apply_in(seq, op, None);
+    }
+
+    /// `op` committed by partition `part` (a partitioned workspace's event):
+    /// a put records the partition, and a delete from another partition than
+    /// the live row's last put is a move's source half and changes nothing.
+    fn apply_in(&mut self, seq: u64, op: &OpSpec, part: Option<&str>) {
+        if let (OpSpec::Delete { key, .. }, Some(p)) = (op, part) {
+            if self.rows.get(key).is_some_and(|r| self.shows(r) && r.partition.as_deref().is_some_and(|own| own != p)) {
+                return;
+            }
+        }
+        if let (OpSpec::Put { key, .. }, Some(p)) = (op, part) {
+            self.rows.entry(key.clone()).or_default().partition = Some(p.to_string());
+        }
         match op {
             OpSpec::Batch {
                 primary,
@@ -173,6 +190,7 @@ impl Oracle {
                 let row = self.rows.entry(op.key()).or_default();
                 match op {
                     OpSpec::Put { fields, groups, .. } => {
+                        row.complete = true;
                         if row.deleted_at.is_some_and(|d| seq > d) {
                             row.deleted_at = None;
                         }
@@ -246,12 +264,16 @@ impl Oracle {
         }
     }
 
+    fn shows(&self, r: &ORow) -> bool {
+        r.deleted_at.is_none() && (r.complete || !self.replica)
+    }
+
     fn live(&self) -> impl Iterator<Item = (&RowKey, &ORow)> {
-        self.rows.iter().filter(|(_, r)| r.live())
+        self.rows.iter().filter(|(_, r)| self.shows(r))
     }
 
     fn get(&self, key: &RowKey) -> Option<Proj> {
-        self.rows.get(key).filter(|r| r.live()).map(oracle_proj)
+        self.rows.get(key).filter(|r| self.shows(r)).map(oracle_proj)
     }
 
     fn scan(&self, model: &str, lo: Option<&str>, hi: Option<&str>, filter: Option<&BTreeSet<String>>) -> Vec<(RowKey, Proj)> {
@@ -265,7 +287,8 @@ impl Oracle {
     }
 
     fn index_keys(key: &RowKey, row: &ORow) -> Vec<(String, String)> {
-        if key.model != "Todo" || !row.live() {
+        // (Called on rows the oracle shows.)
+        if key.model != "Todo" || row.deleted_at.is_some() {
             return Vec::new();
         }
         let idx = |name: &str| match row.fields.get(name) {
@@ -489,6 +512,10 @@ type SeedRow = (RowKey, Fields, Vec<String>);
 #[derive(Debug, Clone)]
 enum Action {
     Op(OpSpec),
+    /// A server event of partition `p{n}` (`apply_server_batch` with a
+    /// `partition_id`): puts record their partition, deletes from another
+    /// partition than the live row's are a move's and skipped.
+    PartOp(OpSpec, u8),
     Flush,
     Compact,
     CompactMigrate,
@@ -596,6 +623,7 @@ fn arb_seed_rows() -> impl Strategy<Value = Vec<SeedRow>> {
 fn arb_action() -> impl Strategy<Value = Action> {
     prop_oneof![
         12 => arb_op().prop_map(Action::Op),
+        3 => (arb_simple_op(), 1u8..3).prop_map(|(op, p)| Action::PartOp(op, p)),
         2 => Just(Action::Flush),
         1 => Just(Action::Compact),
         1 => Just(Action::CompactMigrate),
@@ -724,7 +752,12 @@ fn engine_reads(e: &Engine) -> Reads {
     for f in filters() {
         let sf = sync_filter(&f);
         for (idx, val) in index_queries() {
-            r.indexes.push(proj_all(e.scan_index("Todo", idx, &val, sf.as_ref()).unwrap()));
+            let rows = e.scan_index("Todo", idx, &val, sf.as_ref()).unwrap();
+            // The encoded scan (`scanIndex` of a host) reads a point of an
+            // `indexed` field from its ordered list: the same rows.
+            let frame = e.view().scan_index_frame("Todo", idx, &val, sf.as_ref()).unwrap();
+            assert_eq!(syncbase_core::decode_rows(&frame).unwrap(), rows, "scan_index_frame {idx} = {val:?}");
+            r.indexes.push(proj_all(rows));
             r.counts.push(e.count_index("Todo", idx, &val, sf.as_ref()).unwrap());
         }
     }
@@ -796,15 +829,24 @@ fn seed_row(seq: u64, fields: &[(String, Value)], groups: &[String]) -> RowState
 
 impl Harness {
     fn new() -> Self {
-        Self {
+        Self::with_mode(false)
+    }
+
+    fn with_mode(replica: bool) -> Self {
+        let mut h = Self {
             engine: new_engine(),
             diff: new_engine(),
-            oracle: Oracle::default(),
+            oracle: Oracle { replica, ..Oracle::default() },
             migrations: Vec::new(),
             imports: 0,
             variant: false,
             pending_evict: None,
-        }
+        };
+        // Both engines replicas (`set_replica`) or not: in a replica a row only
+        // non-put ops made is incomplete and hidden (RFC 0004 section 10.9).
+        h.engine.set_replica(replica).unwrap();
+        h.diff.set_replica(replica).unwrap();
+        h
     }
 
     /// The running eviction published (a step, or a synchronous call that
@@ -855,6 +897,17 @@ impl Harness {
                 let dev = self.diff.commit_authoritative(None, mop).unwrap();
                 prop_assert_eq!(dev.seq, seq);
                 self.oracle.apply(seq, op);
+            }
+            Action::PartOp(op, p) => {
+                let seq = self.engine.head_seq() + 1;
+                let part = format!("p{p}");
+                let mut ev = CommittedEvent::new(seq, None, op.to_op_at(seq));
+                ev.partition_id = Some(part.clone());
+                let batch = ServerBatch { events: vec![ev], rejected: vec![], head_seq: seq };
+                self.engine.apply_server_batch(&batch).unwrap();
+                self.diff.apply_server_batch(&batch).unwrap();
+                prop_assert_eq!(self.engine.head_seq(), seq);
+                self.oracle.apply_in(seq, op, Some(&part));
             }
             Action::Flush => {
                 self.finish_jobs();
@@ -1055,9 +1108,11 @@ impl Harness {
 
         // Raw confirmed state (tombstones included) matches the oracle.
         let exported = self.engine.export_confirmed_rows(true).unwrap();
-        let raw: Vec<(RowKey, bool)> = exported.iter().map(|(k, r)| (k.clone(), r.is_deleted())).collect();
-        let oracle_raw: Vec<(RowKey, bool)> =
-            self.oracle.rows.iter().map(|(k, r)| (k.clone(), !r.live())).collect();
+        // With the partition of each row's last put (RFC 0004 section 10.9).
+        type Raw = Vec<(RowKey, bool, Option<String>)>;
+        let raw: Raw = exported.iter().map(|(k, r)| (k.clone(), r.is_deleted(), r.partition.clone())).collect();
+        let oracle_raw: Raw =
+            self.oracle.rows.iter().map(|(k, r)| (k.clone(), !self.oracle.shows(r), r.partition.clone())).collect();
         prop_assert_eq!(&raw, &oracle_raw);
         for (k, r) in &exported {
             let got = self.engine.get_raw_confirmed(&k.model, &k.id).unwrap().unwrap();
@@ -1108,8 +1163,8 @@ proptest! {
     #![proptest_config(cfg(64))]
 
     #[test]
-    fn engine_matches_oracle_and_differential_engine(actions in prop::collection::vec(arb_action(), 1..40)) {
-        let mut h = Harness::new();
+    fn engine_matches_oracle_and_differential_engine(actions in prop::collection::vec(arb_action(), 1..40), replica in any::<bool>()) {
+        let mut h = Harness::with_mode(replica);
         for action in &actions {
             h.step(action)?;
         }
@@ -1141,6 +1196,28 @@ fn regression_a_row_deleted_late_in_a_flush_keeps_its_document_id() {
     ] {
         h.step(&step).unwrap();
     }
+}
+
+/// RFC 0004 section 10.9: a row records the partition of its last put, so a
+/// cross-partition move's source delete arriving after the destination's put
+/// leaves the row, also once the row was flushed and the engine reopened
+/// (the host's in-memory map forgot it on a restart). A delete from the
+/// row's own partition still removes it.
+#[test]
+fn a_moved_rows_source_delete_leaves_it_after_a_flush_and_a_reopen() {
+    let mut h = Harness::new();
+    let key = RowKey::new("Todo", "a");
+    let put = |p: u8, t: &str| {
+        Action::PartOp(OpSpec::Put { key: key.clone(), fields: vec![("title".into(), Value::String(t.into()))], groups: vec![] }, p)
+    };
+    for step in [put(1, "in p1"), put(2, "moved to p2"), Action::Flush, Action::Compact, Action::Reopen] {
+        h.step(&step).unwrap();
+    }
+    h.step(&Action::PartOp(OpSpec::Delete { key: key.clone(), groups: None }, 1)).unwrap();
+    let row = h.engine.get("Todo", "a").unwrap().expect("the move's source delete left the row");
+    assert_eq!(row.partition.as_deref(), Some("p2"));
+    h.step(&Action::PartOp(OpSpec::Delete { key: key.clone(), groups: None }, 2)).unwrap();
+    assert!(h.engine.get("Todo", "a").unwrap().is_none());
 }
 
 /// Found by this suite: `import_segment` advanced `flushed_seq`, so reopen

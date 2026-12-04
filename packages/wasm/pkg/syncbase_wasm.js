@@ -1732,6 +1732,18 @@ export class WasmEngine {
         wasm.wasmengine_setDeferJobs(this.__wbg_ptr, defer);
     }
     /**
+     * A client host's partial copy of the server's rows
+     * (`SyncbaseEngine::set_replica`): a patch of a row it does not hold
+     * makes an incomplete row no read shows until a put or a hydration.
+     * @param {boolean} replica
+     */
+    setReplica(replica) {
+        const ret = wasm.wasmengine_setReplica(this.__wbg_ptr, replica);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Keep in-memory rows without postings (`true`) or with them
      * (`false`, the default); queries fail without them
      * (`SyncbaseEngine::set_rows_only`).

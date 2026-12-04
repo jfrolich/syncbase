@@ -465,6 +465,7 @@ fn apply_primitive_into(
             ..
         } => {
             row.recreated_seq = row.recreated_seq.max(seq);
+            row.incomplete = false;
             if row.deleted_at.is_some_and(|d| seq > d) {
                 row.deleted_at = None;
                 changed.push("__deleted".to_string());

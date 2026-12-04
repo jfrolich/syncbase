@@ -310,8 +310,7 @@ impl WasmEngine {
     /// The bytes of one stored object.
     #[wasm_bindgen(js_name = exportObject)]
     pub fn export_object(&self, key: &str) -> Result<Uint8Array, JsValue> {
-        let bytes = self.inner.objects().get(key).map_err(to_js_err)?;
-        Ok(Uint8Array::from(bytes.as_slice()))
+        self.inner.objects().with_bytes(key, |b| Uint8Array::from(b)).map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = headSeq)]
@@ -332,6 +331,14 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = setUnlogged)]
     pub fn set_unlogged(&mut self, unlogged: bool) {
         self.inner.set_unlogged(unlogged);
+    }
+
+    /// A client host's partial copy of the server's rows
+    /// (`SyncbaseEngine::set_replica`): a patch of a row it does not hold
+    /// makes an incomplete row no read shows until a put or a hydration.
+    #[wasm_bindgen(js_name = setReplica)]
+    pub fn set_replica(&mut self, replica: bool) -> Result<(), JsValue> {
+        self.inner.set_replica(replica).map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = schemaVersion)]

@@ -114,6 +114,7 @@ export const wasmengine_scanSyncGroupInOverlay: (a: number, b: number, c: number
 export const wasmengine_schemaVersion: (a: number) => number;
 export const wasmengine_setBlockCacheBytes: (a: number, b: number) => void;
 export const wasmengine_setDeferJobs: (a: number, b: number) => void;
+export const wasmengine_setReplica: (a: number, b: number) => [number, number];
 export const wasmengine_setRowsOnly: (a: number, b: number) => void;
 export const wasmengine_setSchemaVersion: (a: number, b: number) => [number, number];
 export const wasmengine_setUnlogged: (a: number, b: number) => void;

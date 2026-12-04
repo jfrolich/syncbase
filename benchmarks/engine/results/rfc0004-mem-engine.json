@@ -1,0 +1,263 @@
+{
+  "label": "rfc0004-mem-engine",
+  "rows": 50000,
+  "runs": 3,
+  "bun": "1.4.0",
+  "results": {
+    "wasm/hydrate": {
+      "engine": "wasm",
+      "load": "hydrate",
+      "rows": 50000,
+      "wasmFile": "syncbase_wasm_bg.wasm",
+      "loadMs": 458,
+      "loadWasmMs": 414,
+      "loadJsMs": 44,
+      "loadWasmCalls": {
+        "hydrateRows": 416
+      },
+      "rssGrowthMB": 303.6,
+      "jsHeapGrowthMB": 394.8,
+      "wasmMemoryMB": 195.4,
+      "loaded.getCold": {
+        "p50Us": 2.7,
+        "p95Us": 4.3,
+        "n": 5000
+      },
+      "loaded.getRepeated": {
+        "p50Us": 2,
+        "p95Us": 3.2,
+        "n": 20000
+      },
+      "loaded.count2500": {
+        "p50Us": 8.2,
+        "p95Us": 22.9,
+        "n": 40
+      },
+      "loaded.listUnsorted50of2500": {
+        "p50Us": 270.6,
+        "p95Us": 321.9,
+        "n": 40
+      },
+      "loaded.listSorted50of2500": {
+        "p50Us": 310.9,
+        "p95Us": 340.9,
+        "n": 40
+      },
+      "loaded.fullTextTop20": {
+        "p50Us": 253.6,
+        "p95Us": 358.2,
+        "n": 100
+      },
+      "loaded.linearGroupPage100of500": {
+        "p50Us": 496.7,
+        "p95Us": 564.3,
+        "n": 100
+      },
+      "loaded.linearGroupCount500": {
+        "p50Us": 16.5,
+        "p95Us": 23.2,
+        "n": 100
+      },
+      "loaded.linearSearchPrefix100": {
+        "p50Us": 90,
+        "p95Us": 590,
+        "n": 100
+      },
+      "loaded.scanIndex2500": {
+        "p50Us": 4442.8,
+        "p95Us": 4614.2,
+        "n": 20
+      },
+      "loaded.scanIndex2500WasmUs": 2745.1,
+      "loaded.optimisticPatch": {
+        "p50Us": 11.3,
+        "p95Us": 16.6,
+        "n": 2000
+      },
+      "loaded.evict5000Ms": 75,
+      "flushL0Ms": 435,
+      "flushed.getCold": {
+        "p50Us": 3.8,
+        "p95Us": 23.3,
+        "n": 5000
+      },
+      "flushed.getRepeated": {
+        "p50Us": 2.5,
+        "p95Us": 3.5,
+        "n": 20000
+      },
+      "flushed.count2500": {
+        "p50Us": 48.3,
+        "p95Us": 52.1,
+        "n": 40
+      },
+      "flushed.listUnsorted50of2500": {
+        "p50Us": 403.3,
+        "p95Us": 496,
+        "n": 40
+      },
+      "flushed.listSorted50of2500": {
+        "p50Us": 452.4,
+        "p95Us": 519.2,
+        "n": 40
+      },
+      "flushed.fullTextTop20": {
+        "p50Us": 349.8,
+        "p95Us": 525.6,
+        "n": 100
+      },
+      "flushed.linearGroupPage100of500": {
+        "p50Us": 494.6,
+        "p95Us": 565.9,
+        "n": 100
+      },
+      "flushed.linearGroupCount500": {
+        "p50Us": 35.8,
+        "p95Us": 52.5,
+        "n": 100
+      },
+      "flushed.linearSearchPrefix100": {
+        "p50Us": 104.3,
+        "p95Us": 685.9,
+        "n": 100
+      },
+      "flushed.scanIndex2500": {
+        "p50Us": 4202.6,
+        "p95Us": 4815.7,
+        "n": 20
+      },
+      "flushed.scanIndex2500WasmUs": 1449.2,
+      "flushed.evict5000Ms": 177.1,
+      "rssEndMB": 1192.6,
+      "runs": 3
+    },
+    "wasm/batch": {
+      "engine": "wasm",
+      "load": "batch",
+      "rows": 50000,
+      "wasmFile": "syncbase_wasm_bg.wasm",
+      "loadMs": 804,
+      "loadWasmMs": 752,
+      "loadJsMs": 51,
+      "loadWasmCalls": {
+        "headSeq": 0,
+        "applyServerBatch": 753
+      },
+      "rssGrowthMB": 359.7,
+      "jsHeapGrowthMB": 472.5,
+      "wasmMemoryMB": 234.3,
+      "loaded.getCold": {
+        "p50Us": 2.9,
+        "p95Us": 4.4,
+        "n": 5000
+      },
+      "loaded.getRepeated": {
+        "p50Us": 2.3,
+        "p95Us": 3.6,
+        "n": 20000
+      },
+      "loaded.count2500": {
+        "p50Us": 6.9,
+        "p95Us": 18.2,
+        "n": 40
+      },
+      "loaded.listUnsorted50of2500": {
+        "p50Us": 281.9,
+        "p95Us": 333.2,
+        "n": 40
+      },
+      "loaded.listSorted50of2500": {
+        "p50Us": 319.4,
+        "p95Us": 341,
+        "n": 40
+      },
+      "loaded.fullTextTop20": {
+        "p50Us": 262.9,
+        "p95Us": 370.7,
+        "n": 100
+      },
+      "loaded.linearGroupPage100of500": {
+        "p50Us": 538.9,
+        "p95Us": 624,
+        "n": 100
+      },
+      "loaded.linearGroupCount500": {
+        "p50Us": 16,
+        "p95Us": 22.5,
+        "n": 100
+      },
+      "loaded.linearSearchPrefix100": {
+        "p50Us": 96,
+        "p95Us": 624.6,
+        "n": 100
+      },
+      "loaded.scanIndex2500": {
+        "p50Us": 4723.9,
+        "p95Us": 4911.2,
+        "n": 20
+      },
+      "loaded.scanIndex2500WasmUs": 3008.2,
+      "loaded.optimisticPatch": {
+        "p50Us": 11.9,
+        "p95Us": 15.7,
+        "n": 2000
+      },
+      "loaded.evict5000Ms": 84.5,
+      "flushL0Ms": 474,
+      "flushed.getCold": {
+        "p50Us": 3.8,
+        "p95Us": 25.4,
+        "n": 5000
+      },
+      "flushed.getRepeated": {
+        "p50Us": 2.5,
+        "p95Us": 3.5,
+        "n": 20000
+      },
+      "flushed.count2500": {
+        "p50Us": 47.8,
+        "p95Us": 52,
+        "n": 40
+      },
+      "flushed.listUnsorted50of2500": {
+        "p50Us": 410.7,
+        "p95Us": 488.6,
+        "n": 40
+      },
+      "flushed.listSorted50of2500": {
+        "p50Us": 461.2,
+        "p95Us": 516.3,
+        "n": 40
+      },
+      "flushed.fullTextTop20": {
+        "p50Us": 361.2,
+        "p95Us": 529.4,
+        "n": 100
+      },
+      "flushed.linearGroupPage100of500": {
+        "p50Us": 512.8,
+        "p95Us": 589.8,
+        "n": 100
+      },
+      "flushed.linearGroupCount500": {
+        "p50Us": 35.8,
+        "p95Us": 42.8,
+        "n": 100
+      },
+      "flushed.linearSearchPrefix100": {
+        "p50Us": 103.5,
+        "p95Us": 712.5,
+        "n": 100
+      },
+      "flushed.scanIndex2500": {
+        "p50Us": 4302.1,
+        "p95Us": 4768.1,
+        "n": 20
+      },
+      "flushed.scanIndex2500WasmUs": 1491.9,
+      "flushed.evict5000Ms": 189.4,
+      "rssEndMB": 1241.8,
+      "runs": 3
+    }
+  }
+}

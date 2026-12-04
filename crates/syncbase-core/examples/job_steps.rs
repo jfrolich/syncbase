@@ -148,6 +148,8 @@ fn row(i: usize, rnd: &mut impl FnMut() -> f64) -> (RowKey, RowState) {
         updated_seq: 1,
         recreated_seq: 1,
         sync_groups_seq: 1,
+        incomplete: false,
+        partition: None,
     };
     (RowKey::new("Issue", format!("bulk-{team}-{i}")), row)
 }

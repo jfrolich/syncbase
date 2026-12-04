@@ -116,6 +116,8 @@ fn snapshot_row(i: usize, v: &[(&'static str, Value)]) -> (RowKey, RowState) {
         updated_seq: 1,
         recreated_seq: 1,
         sync_groups_seq: 1,
+        incomplete: false,
+        partition: None,
     };
     (RowKey::new("Issue", id_of(i)), row)
 }

@@ -33,12 +33,12 @@ import {
 } from "./transport.ts";
 import {
   type CommittedEvent,
+  type MutationOp,
   type PartitionCursorMap,
   type PendingMutation,
   type RowKey,
   type RowState,
   type ServerBatch,
-  isRowDeleted,
   modelSubscriptionHash,
   subscriptionHash,
 } from "./types.ts";
@@ -185,12 +185,6 @@ export class HostSync {
   private _provisionalHead = 0;
   private readonly _provisional = new Map<string, { seq: number; mutation: PendingMutation }>();
   private _rollback: Promise<void> | null = null;
-  /**
-   * Partitioned workspaces: the partition whose put each row last got, for the rows put this
-   * session (a move's delete from the source partition is told apart by it). Not saved: a move
-   * whose delete arrives after a restart that followed its put is applied (left open).
-   */
-  private readonly _rowPartition = new Map<string, string>();
   private _retry: ReturnType<typeof setTimeout> | null = null;
   private _resyncRetry: ReturnType<typeof setTimeout> | null = null;
   private _resyncAttempt = 0;
@@ -982,25 +976,24 @@ export class HostSync {
     const evicts = b.evictedKeys && b.evictedKeys.length > 0;
     // A batch the engine ingests in steps (a large one, or one behind another ingest) is one
     // change too: tabs get no update between its steps (`sync loop, regression seed 639910363`).
-    const held = Boolean(batchJson) && (evicts || host.ingestsInSteps(batchJson!.length));
+    // Patches of partial-model rows the replica lacks may need a fetch to complete them
+    // (`completeEnteredRows`): the batch and the fetched rows reach the tabs as one change.
+    const completing = batchJson ? this.completionCandidates(host, b) : [];
+    const held = Boolean(batchJson) && (evicts || completing.length > 0 || host.ingestsInSteps(batchJson!.length));
     if (held) host.beginReplace();
     try {
       if (batchJson) await this.write(() => host.applyServerBatch(batchJson));
+      if (completing.length > 0) await this.completeEnteredRows(host, completing);
       if (evicts) {
         // A partitioned batch's seqs are its partition's, not the engine's one cursor (to which
         // they were mapped in arrival order), so they cannot bound the eviction by the row's seq:
         // within a partition, events arrive in order (none after the eviction applied yet); a row
-        // whose last put came from another partition (a move) is that partition's to remove.
-        // (Comparing the partition seq with the row's mapped seq kept rows that left the groups:
-        // `sync loop, regression seed 637379022`.)
+        // whose last put came from another partition (a move; the row records it) is that
+        // partition's to remove. (Comparing the partition seq with the row's mapped seq kept rows
+        // that left the groups: `sync loop, regression seed 637379022`.)
         const partitioned = b.partitionId !== undefined || b.partitionSeqs !== undefined;
-        const keys = partitioned && b.partitionId !== undefined
-          ? b.evictedKeys!.filter((k) => {
-              const owner = this._rowPartition.get(`${k.model}\u0000${k.id}`);
-              return owner === undefined || owner === b.partitionId;
-            })
-          : b.evictedKeys!;
-        await this.evict(host, keys, partitioned ? undefined : b.headSeq > 0 ? b.headSeq : undefined);
+        if (partitioned) await this.write(() => host.evictRows(b.evictedKeys!, undefined, b.partitionId));
+        else await this.evict(host, b.evictedKeys!, b.headSeq > 0 ? b.headSeq : undefined);
       }
     } finally {
       if (held) {
@@ -1011,6 +1004,71 @@ export class HostSync {
     if (tracks) this.advanceDurable(b.durableSeq!);
     else if (this._durableSeq !== null && !b.partitionId && !b.partitionSeqs && b.headSeq > 0) this.advanceDurable(b.headSeq);
     this.pushStatus();
+  }
+
+  /**
+   * Rows of partial models `b` patches into a loaded slice (the patch sets the slice's field)
+   * that the replica lacks or holds incomplete (before it applies `b`). Any other patch of a
+   * missing row cannot place it in a loaded slice, so it needs no read: a batch of 2,500
+   * priority changes reads no row here.
+   */
+  private completionCandidates(host: OpfsWorkerHost, b: ServerBatch): RowKey[] {
+    if (!this._deps.transport() || this._slices.size === 0) return [];
+    const sliceFields = new Map<string, string[]>();
+    for (const { slice } of this._slices.values()) {
+      const fields = sliceFields.get(slice.model) ?? [];
+      if (!fields.includes(slice.indexName)) fields.push(slice.indexName);
+      sliceFields.set(slice.model, fields);
+    }
+    const instant = new Set(this.instantModels(host));
+    const engine = host.engine!;
+    const keys = new Map<string, RowKey>();
+    const visit = (op: MutationOp) => {
+      if (op.op === "batch") for (const o of op.ops) visit(o);
+      else if (op.op === "patch" && !instant.has(op.model) && sliceFields.get(op.model)?.some((f) => f in op.fields)) {
+        const raw = engine.getRawConfirmed?.(op.model, op.id);
+        if (!raw || decodeRow(raw).incomplete) keys.set(`${op.model}\u0000${op.id}`, { model: op.model, id: op.id });
+      }
+    };
+    for (const ev of b.events) visit(ev.op);
+    return [...keys.values()];
+  }
+
+  /**
+   * A patch that moves a row into a slice this host holds (a comment moved to a loaded issue)
+   * reaches it as a patch of a row it lacks: the engine keeps such a row incomplete and shows it
+   * to no read (RFC 0004 10.9). The host fetches it whole (a point load by id) and hydrates it,
+   * which completes it. Offline, or when the fetch fails, it stays hidden until its slice loads
+   * again.
+   */
+  private async completeEnteredRows(host: OpfsWorkerHost, keys: RowKey[]): Promise<void> {
+    const transport = this._deps.transport();
+    if (!transport) return;
+    const engine = host.engine!;
+    const slices = [...this._slices.values()].map((e) => e.slice);
+    const reqs: PartialLoadRequest[] = [];
+    const p = this.defaultParams();
+    for (const k of keys) {
+      const raw = engine.getRawConfirmed?.(k.model, k.id);
+      if (!raw) continue;
+      const row = decodeRow(raw);
+      if (!row.incomplete) continue;
+      const inSlice = slices.some((sl) => {
+        if (sl.model !== k.model) return false;
+        const f = row.fields[sl.indexName];
+        return f?.kind === "scalar" && String(f.value) === sl.keyValue;
+      });
+      if (inSlice) reqs.push({ model: k.model, indexName: "id", keyValue: k.id, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion });
+    }
+    if (reqs.length === 0) return;
+    let results: PartialLoadResult[];
+    try {
+      results = reqs.length === 1 || !transport.fetchPartialBatch ? await Promise.all(reqs.map((r) => transport.fetchPartial(r))) : await transport.fetchPartialBatch(reqs);
+    } catch {
+      return;
+    }
+    const rows = results.flatMap((r) => r.rows);
+    if (rows.length > 0) await this.write(() => host.hydrateRows([encodeRows(rows)]));
   }
 
   /** The engine's batch JSON for `b` (null: nothing for the engine). */
@@ -1026,8 +1084,6 @@ export class HostSync {
     const pSeqs = { ...host.partitionSeqs };
     let pChanged = false;
     const events: Array<Record<string, unknown>> = [];
-    // Rows a put of this batch makes (before the engine has them).
-    const putHere = new Set<string>();
     // An event the replica already holds (a snapshot taken after the commit, a catch-up that
     // overlapped the live stream) still settles this host's write it carries: the engine drops a
     // pending write only for an id it is told about.
@@ -1048,24 +1104,11 @@ export class HostSync {
         }
         pSeqs[pid] = ev.seq;
         pChanged = true;
-        const rk = `${ev.op.model}\u0000${ev.op.id}`;
         // A cross-partition move is a delete in the source partition and a put in the
-        // destination, on independent streams: a delete from another partition than the one whose
-        // put the row last got is the move's, and never removes the row the destination made.
-        // (Partition seqs are not comparable across partitions, so the row's seqs cannot tell.)
-        if (ev.op.op === "delete") {
-          const owner = this._rowPartition.get(rk);
-          const raw = owner !== undefined && owner !== pid ? engine.getRawConfirmed?.(ev.op.model, ev.op.id) : undefined;
-          const cur = raw ? decodeRow(raw) : null;
-          if (cur && !isRowDeleted(cur)) {
-            // The server committed it: a write of this host it carries is settled.
-            held(ev);
-            continue;
-          }
-        } else if (ev.op.op === "put") {
-          this._rowPartition.set(rk, pid);
-        }
-        // Partition seqs map onto the engine's one cursor, in arrival order.
+        // destination, on independent streams. The engine records the partition of a row's last
+        // put and skips a delete from another partition while the row is live (RFC 0004 10.9),
+        // so the event goes to it with its partition. Partition seqs map onto the engine's one
+        // cursor, in arrival order.
         seq = Math.max(next, ev.seq);
         next = seq + 1;
       } else if (ev.seq <= head) {
@@ -1075,34 +1118,19 @@ export class HostSync {
       if (seq > max) max = seq;
       // A put without groups keeps the row's (the engine's rule), so on a replica without the
       // row it would make an ungrouped one: the event's effective groups say what the row has.
-      let op =
+      const op =
         ev.op.op === "put" && (ev.op.syncGroups?.length ?? 0) === 0 && (ev.syncGroups?.length ?? 0) > 0
           ? { ...ev.op, syncGroups: [...ev.syncGroups!] }
           : ev.op;
       // An expanded command (one `batch` event, delivered by its own row's groups) can change
-      // other rows. A row of a model this replica holds whole that it lacks is outside its
-      // groups: a patch of it would make a partial row the server never shows this host
-      // (`sync loop, regression seed 1300514237`), so such parts are dropped. (A partial model's
-      // row may be a slice's not hydrated yet, which a patch must reach.)
-      if (op.op === "batch") {
-        const instant = new Set(this.instantModels(host));
-        const primary = op;
-        const ops = op.ops.filter(
-          (o) =>
-            (o.model === primary.model && o.id === primary.id) ||
-            o.op === "put" ||
-            !instant.has(o.model) ||
-            putHere.has(`${o.model}\u0000${o.id}`) ||
-            engine.getRawConfirmed?.(o.model, o.id) !== undefined,
-        );
-        if (ops.length !== op.ops.length) op = { ...op, ops };
-      }
-      if (op.op === "put") putHere.add(`${op.model}\u0000${op.id}`);
-      else if (op.op === "batch") for (const o of op.ops) if (o.op === "put") putHere.add(`${o.model}\u0000${o.id}`);
+      // other rows, some outside this host's groups: a patch of a row the replica lacks makes an
+      // incomplete row the engine shows no read (`sync loop, regression seed 1300514237`; RFC
+      // 0004 10.9), so the event goes to the engine whole.
       events.push({
         seq,
         clientEventId: ev.clientEventId,
         op: opToRustJson(op),
+        ...(pid ? { partitionId: pid } : {}),
         ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
       });
     }

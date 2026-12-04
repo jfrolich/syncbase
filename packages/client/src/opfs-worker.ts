@@ -384,16 +384,20 @@ export class OpfsWorkerHost {
 
   /**
    * Evict rows as a stepped job (RFC 0004 section 10.3); returns how many rows it changed. With
-   * `atSeq`, a row the server wrote again after the eviction was decided stays.
+   * `atSeq`, a row the server wrote again after the eviction was decided stays; with `partition`
+   * (a partitioned batch's eviction), a row whose last put came from another partition (a move)
+   * stays: it is that partition's to remove.
    */
-  async evictRows(keys: Array<{ model: string; id: string }>, atSeq?: number): Promise<number> {
+  async evictRows(keys: Array<{ model: string; id: string }>, atSeq?: number, partition?: string): Promise<number> {
     const ready = this.requireReady();
     const kept =
-      atSeq === undefined
+      atSeq === undefined && partition === undefined
         ? keys
         : keys.filter((k) => {
             const bytes = ready.engine.getRawConfirmed?.(k.model, k.id);
-            return !bytes || decodeRow(bytes).updatedSeq <= atSeq;
+            if (!bytes) return true;
+            const row = decodeRow(bytes);
+            return (atSeq === undefined || row.updatedSeq <= atSeq) && (partition === undefined || row.partition === undefined || row.partition === partition);
           });
     if (kept.length === 0) return 0;
     return this.serialized(async () => {
@@ -965,6 +969,9 @@ export class OpfsWorkerHost {
     // A replica is saved and reopened from its flushed state only (`persistManifest`): the
     // engine's WAL and replay log would hold every unflushed row a second time.
     engine.setUnlogged?.(true);
+    // A partial copy of the server's rows: a patch of a row it lacks is kept incomplete and
+    // hidden until a put or a hydration completes it (RFC 0004 10.9).
+    engine.setReplica?.(true);
     for (const def of this._commands) {
       if (!engine.registerCommand) throw new Error("syncbase-wasm bundle cannot run commands (rebuild it)");
       engine.registerCommand(def.name, commandApply(def));
