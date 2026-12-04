@@ -198,7 +198,7 @@ export class ScriptedServer {
   private stamp(op: MutationOp): MutationOp {
     if (op.op !== "batch") return op;
     const ops = op.ops.map((o) => {
-      if ((o.model === op.model && o.id === op.id) || o.op === "crdtCheckpoint" || ((o as { syncGroups?: string[] }).syncGroups?.length ?? 0) > 0) return o;
+      if ((o.model === op.model && o.id === op.id) || ((o as { syncGroups?: string[] }).syncGroups?.length ?? 0) > 0) return o;
       const groups = this.row({ model: o.model, id: o.id })?.syncGroups ?? [];
       return groups.length > 0 ? ({ ...o, syncGroups: [...groups] } as MutationOp) : o;
     });

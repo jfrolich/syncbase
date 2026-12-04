@@ -8,7 +8,19 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Model, type ServerBatch, WebSocketSyncTransport, defineCommand, field, model } from "@syncbase/client";
+import {
+  type CommittedEvent,
+  type CrdtFieldController,
+  Model,
+  type ServerBatch,
+  SimpleTextCrdtCodec,
+  SimpleTextDoc,
+  WebSocketSyncTransport,
+  crdtField,
+  defineCommand,
+  field,
+  model,
+} from "@syncbase/client";
 import { transportStore } from "../../client/test/transport-store.ts";
 import { hostStore, memoryOpfs } from "../../runtime/test/host-helpers.ts";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
@@ -22,6 +34,12 @@ class Team extends Model {
 class Issue extends Model {
   @field() accessor title = "";
   @field({ indexed: true }) accessor teamId = "";
+}
+
+@model({ name: "Note", loadStrategy: "instant" })
+class Note extends Model {
+  @field() accessor title = "";
+  @crdtField(SimpleTextCrdtCodec) accessor body!: CrdtFieldController<SimpleTextDoc>;
 }
 
 const GROUPS = ["g"];
@@ -195,14 +213,46 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
       { op: "patch", model: "Team", id: "t-g2", fields: { name: `${payload} (other)` } },
     ],
   });
+  // A command that folds the CRDT field of a row in another group into a checkpoint.
+  const foldOther = defineCommand<string>({
+    name: "foldOther",
+    model: "Team",
+    apply: ({ id, payload }) => {
+      const doc = new SimpleTextDoc();
+      doc.append("bob", `${payload} folded`, 1, "bob-1");
+      return [
+        { op: "patch", model: "Team", id, fields: { name: `${payload} (own)` } },
+        { op: "crdtCheckpoint", model: "Note", id: "n-g2", field: "body", checkpoint: SimpleTextCrdtCodec.encodeState(doc), coveredSeq: 0 },
+      ];
+    },
+  });
+  // A command that moves its own row from g1 to g2 and patches a row of g2.
+  const moveAndTouch = defineCommand<string>({
+    name: "moveAndTouch",
+    model: "Team",
+    apply: ({ id, payload }) => [
+      { op: "put", model: "Team", id, fields: { name: `${payload} (moved)` }, syncGroups: ["g2"] },
+      { op: "patch", model: "Team", id: "t-g2", fields: { name: `${payload} (other)` } },
+    ],
+  });
+  const commands = [touchBoth, foldOther, moveAndTouch];
+  const models = [Team, Issue, Note];
   const groupsOf: Record<string, string[]> = { alice: ["g1"], carol: ["g2"], bob: ["g1", "g2"] };
 
-  test("each connection gets the ops on rows of its own groups only, also when the command's own row is not one of them", async () => {
+  type Listener = { transport: WebSocketSyncTransport; seen: string[][]; events: CommittedEvent[]; wire: string[]; evicted: string[] };
+
+  /** A server with rows t-g1 (g1), t-g2 and n-g2 (g2), written by bob, and what alice (g1) and carol (g2) are sent after. */
+  async function world(run: (w: {
+    url: string;
+    bob: ReturnType<typeof transportStore>;
+    alice: Listener;
+    carol: Listener;
+  }) => Promise<void>): Promise<void> {
     const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-subops-"));
     const srv = await createStandaloneSyncbaseServer({
       workspaceId: WS,
-      models: [Team, Issue],
-      commands: [touchBoth],
+      models,
+      commands,
       dataDir: dir,
       port: 0,
       authenticate: (req) => {
@@ -210,10 +260,11 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
         return user ? { workspaceId: WS, userId: user, syncGroups: groupsOf[user] ?? [] } : null;
       },
     });
+    const transports: WebSocketSyncTransport[] = [];
     try {
       const bob = transportStore({
-        models: [Team, Issue],
-        commands: [touchBoth],
+        models,
+        commands,
         transport: new WebSocketSyncTransport({ baseUrl: srv.url, token: "bob", userId: "bob" }),
         userId: "bob",
         syncGroups: groupsOf.bob,
@@ -221,37 +272,112 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
       await bob.connect();
       await bob.create(Team, { name: "one" }, { id: "t-g1", syncGroups: ["g1"] }).save();
       await bob.create(Team, { name: "two" }, { id: "t-g2", syncGroups: ["g2"] }).save();
+      await bob.create(Note, { title: "note" }, { id: "n-g2", syncGroups: ["g2"] }).save();
       // What each connection is sent: the rows each event's ops touch.
       const listen = (user: string) => {
         const transport = new WebSocketSyncTransport({ baseUrl: srv.url, token: user, userId: user });
+        transports.push(transport);
         const seen: string[][] = [];
+        const events: CommittedEvent[] = [];
         const wire: string[] = [];
+        const evicted: string[] = [];
+        transport.onEvict((keys) => {
+          for (const k of keys) evicted.push(`${k.model}/${k.id}`);
+        });
         transport.onServerBatch((b: ServerBatch) => {
           for (const ev of b.events) {
-            seen.push(ev.op.op === "batch" ? ev.op.ops.map((o) => o.id) : [ev.op.id]);
-            wire.push(JSON.stringify(ev));
+            seen.push(ev.op.op === "batch" ? ev.op.ops.map((o) => `${o.op}:${o.id}`) : [`${ev.op.op}:${ev.op.id}`]);
+            events.push(ev);
+            wire.push(JSON.stringify(ev, (_k, v) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : v)));
           }
         });
-        return { transport, seen, wire };
+        return { transport, seen, events, wire, evicted };
       };
       const alice = listen("alice");
       const carol = listen("carol");
       for (const [user, c] of [["alice", alice], ["carol", carol]] as const) {
-        await c.transport.connect({ clientId: `${user}-c`, userId: user, syncGroups: groupsOf[user]!, lastSeq: 2, subscriptions: [] });
+        await c.transport.connect({ clientId: `${user}-c`, userId: user, syncGroups: groupsOf[user]!, lastSeq: 3, subscriptions: [] });
       }
-      await bob.runCommand(touchBoth, "t-g1", "x");
-      await until(() => alice.seen.length > 0 && carol.seen.length > 0, "the command's event at both connections");
-      // alice (g1) gets the command's own row, not the g2 row's patch; carol (g2) gets that patch.
-      expect(alice.seen).toEqual([["t-g1"]]);
-      expect(carol.seen).toEqual([["t-g2"]]);
-      // carol does not see the command's own row: its event names none of that row's groups.
-      expect(carol.wire.join("")).not.toContain('"g1"');
-      alice.transport.disconnect();
-      carol.transport.disconnect();
+      await run({ url: srv.url, bob, alice, carol });
       bob.dispose();
     } finally {
+      for (const t of transports) t.disconnect();
       srv.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+
+  test("each connection gets the ops on rows of its own groups only, also when the command's own row is not one of them", async () => {
+    await world(async ({ bob, alice, carol }) => {
+      await bob.runCommand(touchBoth, "t-g1", "x");
+      await until(() => alice.seen.length > 0 && carol.seen.length > 0, "the command's event at both connections");
+      // alice (g1) gets the command's own row, not the g2 row's patch; carol (g2) gets that patch.
+      expect(alice.seen).toEqual([["patch:t-g1"]]);
+      expect(carol.seen).toEqual([["patch:t-g2"]]);
+      // carol does not see the command's own row: nothing of it reaches her (its fields, its
+      // groups, removed groups) but its model and id, which name the batch.
+      const ev = carol.events[0]!;
+      expect(ev.syncGroups).toBeUndefined();
+      expect(ev.removedSyncGroups).toBeUndefined();
+      expect(ev.op).toMatchObject({ op: "batch", model: "Team", id: "t-g1" });
+      expect((ev.op as { syncGroups?: string[] }).syncGroups).toBeUndefined();
+      expect(carol.wire.join("")).not.toContain('"g1"');
+      expect(carol.wire.join("")).not.toContain("x (own)");
+    });
+  }, 30_000);
+
+  test("a CRDT checkpoint a command writes on a row of another group goes only to that row's groups", async () => {
+    await world(async ({ bob, alice, carol }) => {
+      await bob.runCommand(foldOther, "t-g1", "y");
+      await until(() => alice.seen.length > 0 && carol.seen.length > 0, "the command's event at both connections");
+      // The checkpoint carries its row's groups (a checkpoint had none, so every connection got it).
+      expect(alice.seen).toEqual([["patch:t-g1"]]);
+      expect(alice.wire.join("")).not.toContain("y folded");
+      expect(carol.seen).toEqual([["crdtCheckpoint:n-g2"]]);
+      expect(carol.wire.join("")).toContain("y folded");
+      expect(carol.wire.join("")).not.toContain("y (own)");
+    });
+  }, 30_000);
+
+  test("a command that moves its own row to other groups keeps its ops on other rows", async () => {
+    await world(async ({ bob, alice, carol }) => {
+      await bob.runCommand(moveAndTouch, "t-g1", "z");
+      await until(() => alice.evicted.length > 0 && carol.events.length > 0, "the command's event at both connections");
+      // alice (g1) loses the row and sees nothing of g2.
+      expect(alice.evicted).toEqual(["Team/t-g1"]);
+      expect(alice.wire.join("")).not.toContain("z (");
+      // carol (g2) gets the moved row whole and the patch of t-g2 (which the event dropped).
+      expect(carol.seen).toEqual([["put:t-g1", "patch:t-g2"]]);
+      expect(carol.wire.join("")).toContain("z (moved)");
+      expect(carol.wire.join("")).toContain("z (other)");
+      // The log keeps the patch too: a connection catching up from before the command gets it.
+      const delta = await carol.transport.fetchDelta!(3, groupsOf.carol!, { limit: 100 });
+      const op = delta.events.find((e) => e.seq === carol.events[0]!.seq)!.op;
+      expect(op.op === "batch" ? op.ops.map((o) => `${o.op}:${o.id}`) : [op.op]).toEqual(["put:t-g1", "patch:t-g2"]);
+    });
+  }, 30_000);
+
+  test("a row a command moves into a host's groups shows on that host (a patch of a row it lacks stays hidden)", async () => {
+    await world(async ({ bob, url }) => {
+      const carol = hostStore({
+        models,
+        commands,
+        transport: new WebSocketSyncTransport({ baseUrl: url, token: "carol", userId: "carol" }),
+        opfs: memoryOpfs(),
+        userId: "carol",
+        syncGroups: groupsOf.carol,
+        clientId: "carol-host",
+      });
+      await carol.store.connect();
+      await carol.settled();
+      expect(carol.confirmed("Team", "t-g1")).toBeNull();
+      await bob.runCommand(moveAndTouch, "t-g1", "z");
+      await until(() => carol.confirmed("Team", "t-g1") !== null, "the moved row at carol's host");
+      await carol.settled();
+      expect((await carol.store.load(Team, "t-g1"))?.name).toBe("z (moved)");
+      expect((await carol.store.load(Team, "t-g2"))?.name).toBe("z (other)");
+      carol.store.dispose();
+      carol.host.host.dispose();
+    });
   }, 30_000);
 });

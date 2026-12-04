@@ -215,7 +215,9 @@ impl DocSet64 {
 
 fn docset_intersects(set: &DocSet, from: u32, to: u32) -> bool {
     let (from_key, to_key) = ((from >> 16) as u16, (to >> 16) as u16);
-    set.containers().range(from_key..=to_key).any(|(&key, c)| {
+    let cs = set.containers();
+    let start = cs.partition_point(|(k, _)| *k < from_key);
+    cs[start..].iter().take_while(|(k, _)| *k <= to_key).any(|&(key, ref c)| {
         let lo = if key == from_key { from as u16 } else { 0 };
         let hi = if key == to_key { to as u16 } else { u16::MAX };
         container_intersects(c, lo, hi)

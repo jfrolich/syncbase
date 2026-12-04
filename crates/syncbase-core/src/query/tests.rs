@@ -315,7 +315,7 @@ fn docset_array_bitmap_run_transitions_and_set_algebra() {
         oracle_a.insert(i);
     }
     assert!(matches!(
-        a.containers().get(&0),
+        a.container(0),
         Some(Container::Bitmap { .. })
     ));
     assert_eq!(a.len(), oracle_a.len());
@@ -332,7 +332,7 @@ fn docset_array_bitmap_run_transitions_and_set_algebra() {
         oracle_b.insert(i);
     }
     b.optimize_runs();
-    assert!(matches!(b.containers().get(&0), Some(Container::Run(_))));
+    assert!(matches!(b.container(0), Some(Container::Run(_))));
 
     // Verify intersect, union, difference against BTreeSet oracle.
     let inter = a.intersect(&b);
@@ -353,7 +353,7 @@ fn docset_array_bitmap_run_transitions_and_set_algebra() {
         assert!(demote.remove(i));
     }
     assert!(matches!(
-        demote.containers().get(&0),
+        demote.container(0),
         Some(Container::Array(_))
     ));
     assert_eq!(demote.len(), ARRAY_CONTAINER_LIMIT - 10);

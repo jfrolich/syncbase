@@ -3341,6 +3341,44 @@ mod tests {
     }
 
     #[test]
+    fn a_compaction_writes_its_rows_in_segments_of_bounded_size() {
+        use super::jobs::COMPACT_SEGMENT_ROWS;
+        let rows = 2 * COMPACT_SEGMENT_ROWS + 100;
+        let id = |i: usize| format!("t{i:06}");
+        let mut e = new_engine();
+        // Two flushed segments that overlap in keys, and a tombstone the watermark drops.
+        for i in 0..rows {
+            if i % 2 == 0 {
+                e.commit_authoritative(None, put(&id(i), "even", &[])).unwrap();
+            }
+        }
+        e.flush_l0().unwrap().unwrap();
+        for i in 0..rows {
+            if i % 2 == 1 {
+                e.commit_authoritative(None, put(&id(i), "odd", &[])).unwrap();
+            }
+        }
+        let del = MutationOp::Delete { model: "Todo".into(), id: id(0), sync_groups: None };
+        e.commit_authoritative(None, del).unwrap();
+        e.flush_l0().unwrap().unwrap();
+        let head = e.head_seq();
+        e.compact_all(head, None).unwrap().unwrap();
+        // Three outputs of at most `COMPACT_SEGMENT_ROWS` rows, ascending, disjoint, every row once.
+        let segs = &e.manifest().segments;
+        assert_eq!(segs.len(), 3, "{segs:?}");
+        assert!(segs.iter().all(|s| s.level == 1 && s.row_count as usize <= COMPACT_SEGMENT_ROWS));
+        assert_eq!(segs.iter().map(|s| s.row_count as usize).sum::<usize>(), rows - 1);
+        for w in segs.windows(2) {
+            assert!(w[0].max_key < w[1].min_key, "{:?} {:?}", w[0].max_key, w[1].min_key);
+        }
+        assert!(e.get("Todo", &id(0)).unwrap().is_none());
+        for i in [1, COMPACT_SEGMENT_ROWS - 1, COMPACT_SEGMENT_ROWS, COMPACT_SEGMENT_ROWS + 1, rows - 1] {
+            assert!(e.get("Todo", &id(i)).unwrap().is_some(), "{i}");
+        }
+        assert_eq!(e.view().scan_model("Todo", None).unwrap().len(), rows - 1);
+    }
+
+    #[test]
     fn whole_segment_scans_leave_the_block_cache_to_foreground_reads() {
         use crate::block_cache::CacheRole;
 
@@ -3569,6 +3607,7 @@ mod tests {
             field: "body".into(),
             checkpoint: bytes.to_vec(),
             covered_seq: covered,
+            sync_groups: None,
         };
         e.commit_authoritative(None, cp(b"new", 10)).unwrap();
         e.commit_authoritative(None, cp(b"old", 5)).unwrap();

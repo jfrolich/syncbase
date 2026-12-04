@@ -166,6 +166,9 @@ export interface RustWasmModule {
     openStored?(schemaJson: string, manifestJson: string, keysJson: string, blobs: Uint8Array[]): RustWasmEngineInstance;
   };
   subscription_hash(model: string, indexName: string, keyValue: string): number;
+  /** Declarative migrations (`setMigrationWasm`, RFC 0004 section 10.10). */
+  migrateRowsFrame(rows: Uint8Array, fromVersion: number, toVersion: number, migrationsJson: string): Uint8Array;
+  migratePendingOpJson(opJson: string, fromVersion: number, toVersion: number, migrationsJson: string): string;
 }
 
 export type RustValueJson =
@@ -306,7 +309,7 @@ export function rustJsonToOp(raw: Record<string, any>): MutationOp {
     case "crdtUpdate":
       return { op: "crdtUpdate", model: raw.model, id: raw.id, field: raw.field, update: new Uint8Array(raw.update), ...groups(raw.sync_groups) };
     case "crdtCheckpoint":
-      return { op: "crdtCheckpoint", model: raw.model, id: raw.id, field: raw.field, checkpoint: new Uint8Array(raw.checkpoint), coveredSeq: raw.covered_seq };
+      return { op: "crdtCheckpoint", model: raw.model, id: raw.id, field: raw.field, checkpoint: new Uint8Array(raw.checkpoint), coveredSeq: raw.covered_seq, ...groups(raw.sync_groups) };
     case "command":
       return { op: "command", name: raw.name, model: raw.model, id: raw.id, payload: rustValueToScalar(raw.payload), ...groups(raw.sync_groups) };
     case "batch":
@@ -376,6 +379,7 @@ export function opToRustJson(op: MutationOp): Record<string, unknown> {
         field: op.field,
         checkpoint: Array.from(op.checkpoint),
         covered_seq: op.coveredSeq,
+        sync_groups: op.syncGroups ?? null,
       };
     case "command":
       return {

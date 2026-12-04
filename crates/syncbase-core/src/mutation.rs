@@ -49,6 +49,8 @@ pub enum MutationOp {
         field: String,
         checkpoint: Vec<u8>,
         covered_seq: u64,
+        #[serde(default)]
+        sync_groups: Option<Vec<String>>,
     },
     /// Named semantic command re-executed deterministically during optimistic replay
     /// and authoritatively on the Sequencer.
@@ -90,9 +92,9 @@ impl MutationOp {
             MutationOp::Patch { sync_groups, .. }
             | MutationOp::Delete { sync_groups, .. }
             | MutationOp::CrdtUpdate { sync_groups, .. }
+            | MutationOp::CrdtCheckpoint { sync_groups, .. }
             | MutationOp::Command { sync_groups, .. }
             | MutationOp::Batch { sync_groups, .. } => sync_groups.as_deref(),
-            MutationOp::CrdtCheckpoint { .. } => None,
         }
     }
 }

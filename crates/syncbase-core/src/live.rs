@@ -689,7 +689,15 @@ pub struct LiveTable {
     applied_ids: HashSet<String>,
     applied_order: VecDeque<String>,
     stats: LiveStats,
+    /// Rows of subscriptions released lately, newest last (at most
+    /// [`RECENT_ROWS`]): a job keeps their blocks warm too, so a view a tab
+    /// opens again, or a query it repeats, does not read them cold right after
+    /// a flush or an eviction publishes (RFC 0004 section 10.10).
+    recent: VecDeque<RowKey>,
 }
+
+/// Rows of released subscriptions a job keeps warm ([`LiveTable::recent`]).
+const RECENT_ROWS: usize = 1024;
 
 impl Default for LiveTable {
     fn default() -> Self {
@@ -708,6 +716,7 @@ impl LiveTable {
             applied_ids: HashSet::new(),
             applied_order: VecDeque::new(),
             stats: LiveStats::default(),
+            recent: VecDeque::new(),
         }
     }
 
@@ -800,6 +809,14 @@ impl LiveTable {
     pub fn unsubscribe(&mut self, tab: TabId, sub: SubId) {
         if let Some(t) = self.tabs.get_mut(&tab) {
             if let Some(s) = t.subs.remove(&sub) {
+                if matches!(s.req.mode, SubMode::Rows | SubMode::Get) {
+                    for id in &s.members {
+                        if self.recent.len() == RECENT_ROWS {
+                            self.recent.pop_front();
+                        }
+                        self.recent.push_back(RowKey::new(s.model(), id.as_str()));
+                    }
+                }
                 if s.remote == Remote::Waiting {
                     t.recheck_members(&s);
                 }
@@ -1487,9 +1504,9 @@ impl LiveTable {
             return e.step_job(budget);
         }
         // A flush about to seal, or an eviction before its warm phase, keeps the blocks of the
-        // rows tabs show warm (RFC 0004 section 10.8).
+        // rows tabs show warm (RFC 0004 section 10.8), and of rows released lately (10.10).
         if matches!(e.job_phase(), Some("flush.seal" | "evict.removals" | "evict.file")) {
-            let mut keys = Vec::new();
+            let mut keys: Vec<RowKey> = self.recent.iter().cloned().collect();
             for t in self.tabs.values() {
                 for s in t.subs.values() {
                     if matches!(s.req.mode, SubMode::Rows | SubMode::Get) {

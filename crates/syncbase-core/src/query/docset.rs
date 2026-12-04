@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use crate::codec::{BinReader, BinWriter};
 use crate::error::{Error, Result};
 
@@ -443,9 +441,14 @@ impl Container {
 
 /// Roaring-style hybrid compressed 32-bit document ID set (`Array` / `Bitmap` / `Run`),
 /// inspired by Postindex's `crates/postindex-core/src/docset`.
+///
+/// The containers are a vector sorted by key, not a map: most sets of an
+/// in-memory layer's postings hold one row (a unique key such as an id or a
+/// sort order), and a map's node took about 400 bytes for it (RFC 0004
+/// section 10.10).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DocSet {
-    containers: BTreeMap<u16, Container>,
+    containers: Vec<(u16, Container)>,
 }
 
 impl DocSet {
@@ -458,31 +461,40 @@ impl DocSet {
     }
 
     pub fn len(&self) -> usize {
-        self.containers.values().map(Container::len).sum()
+        self.containers.iter().map(|(_, c)| c.len()).sum()
     }
 
     pub fn container_count(&self) -> usize {
         self.containers.len()
     }
 
+    fn find(&self, hi: u16) -> std::result::Result<usize, usize> {
+        self.containers.binary_search_by_key(&hi, |(k, _)| *k)
+    }
+
     pub fn insert(&mut self, doc_id: u32) -> bool {
         let hi = (doc_id >> CONTAINER_BITS) as u16;
         let lo = doc_id as u16;
-        self.containers
-            .entry(hi)
-            .or_insert_with(Container::empty)
-            .insert(lo)
+        match self.find(hi) {
+            Ok(i) => self.containers[i].1.insert(lo),
+            Err(i) => {
+                let mut c = Container::empty();
+                c.insert(lo);
+                self.containers.insert(i, (hi, c));
+                true
+            }
+        }
     }
 
     pub fn remove(&mut self, doc_id: u32) -> bool {
         let hi = (doc_id >> CONTAINER_BITS) as u16;
         let lo = doc_id as u16;
-        let Some(c) = self.containers.get_mut(&hi) else {
+        let Ok(i) = self.find(hi) else {
             return false;
         };
-        let removed = c.remove(lo);
-        if c.is_empty() {
-            self.containers.remove(&hi);
+        let removed = self.containers[i].1.remove(lo);
+        if self.containers[i].1.is_empty() {
+            self.containers.remove(i);
         }
         removed
     }
@@ -490,27 +502,27 @@ impl DocSet {
     pub fn contains(&self, doc_id: u32) -> bool {
         let hi = (doc_id >> CONTAINER_BITS) as u16;
         let lo = doc_id as u16;
-        self.containers.get(&hi).is_some_and(|c| c.contains(lo))
+        self.find(hi).is_ok_and(|i| self.containers[i].1.contains(lo))
     }
 
     pub fn optimize_runs(&mut self) {
-        for c in self.containers.values_mut() {
+        for (_, c) in &mut self.containers {
             c.optimize_runs();
         }
     }
 
     pub fn intersect(&self, other: &Self) -> Self {
-        let mut out = BTreeMap::new();
         let (small, large) = if self.containers.len() <= other.containers.len() {
             (self, other)
         } else {
             (other, self)
         };
-        for (&hi, c_a) in &small.containers {
-            if let Some(c_b) = large.containers.get(&hi) {
+        let mut out = Vec::new();
+        for (hi, c_a) in &small.containers {
+            if let Some(c_b) = large.container(*hi) {
                 let merged = c_a.intersect(c_b);
                 if !merged.is_empty() {
-                    out.insert(hi, merged);
+                    out.push((*hi, merged));
                 }
             }
         }
@@ -518,26 +530,40 @@ impl DocSet {
     }
 
     pub fn union(&self, other: &Self) -> Self {
-        let mut out = self.containers.clone();
-        for (&hi, c_b) in &other.containers {
-            out.entry(hi)
-                .and_modify(|c_a| *c_a = c_a.union(c_b))
-                .or_insert_with(|| c_b.clone());
+        let (a, b) = (&self.containers, &other.containers);
+        let mut out = Vec::with_capacity(a.len().max(b.len()));
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            match a[i].0.cmp(&b[j].0) {
+                std::cmp::Ordering::Less => {
+                    out.push(a[i].clone());
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push(b[j].clone());
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    out.push((a[i].0, a[i].1.union(&b[j].1)));
+                    i += 1;
+                    j += 1;
+                }
+            }
         }
+        out.extend_from_slice(&a[i..]);
+        out.extend_from_slice(&b[j..]);
         Self { containers: out }
     }
 
     pub fn difference(&self, other: &Self) -> Self {
-        let mut out = BTreeMap::new();
-        for (&hi, c_a) in &self.containers {
-            match other.containers.get(&hi) {
-                None => {
-                    out.insert(hi, c_a.clone());
-                }
+        let mut out = Vec::with_capacity(self.containers.len());
+        for (hi, c_a) in &self.containers {
+            match other.container(*hi) {
+                None => out.push((*hi, c_a.clone())),
                 Some(c_b) => {
                     let diff = c_a.difference(c_b);
                     if !diff.is_empty() {
-                        out.insert(hi, diff);
+                        out.push((*hi, diff));
                     }
                 }
             }
@@ -547,8 +573,8 @@ impl DocSet {
 
     pub fn to_vec(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.len());
-        for (&hi, c) in &self.containers {
-            let base = (hi as u32) << CONTAINER_BITS;
+        for (hi, c) in &self.containers {
+            let base = (*hi as u32) << CONTAINER_BITS;
             for lo in c.iter_low() {
                 out.push(base | (lo as u32));
             }
@@ -556,9 +582,14 @@ impl DocSet {
         out
     }
 
-    /// Expose containers for inspection/tests.
-    pub fn containers(&self) -> &BTreeMap<u16, Container> {
+    /// The containers, ascending by key (inspection and tests).
+    pub fn containers(&self) -> &[(u16, Container)] {
         &self.containers
+    }
+
+    /// The container of key `hi`.
+    pub fn container(&self, hi: u16) -> Option<&Container> {
+        self.find(hi).ok().map(|i| &self.containers[i].1)
     }
 
     /// Compact little-endian binary encoding:
@@ -572,7 +603,8 @@ impl DocSet {
     /// ```
     pub fn encode(&self, w: &mut BinWriter) {
         w.write_u32(self.containers.len() as u32);
-        for (&key, container) in &self.containers {
+        for (key, container) in &self.containers {
+            let key = *key;
             w.write_u16(key);
             match container {
                 Container::Array(values) => {
@@ -612,8 +644,8 @@ impl DocSet {
     /// truncated payloads, unknown kinds).
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
         // Smallest container: key + kind + count + one u16.
-        let (count, _) = r.read_count(9, "docset containers")?;
-        let mut containers = BTreeMap::new();
+        let (count, cap) = r.read_count(9, "docset containers")?;
+        let mut containers = Vec::with_capacity(cap);
         let mut prev_key: Option<u16> = None;
         for _ in 0..count {
             let key = r.read_u16()?;
@@ -674,7 +706,7 @@ impl DocSet {
                     })
                 }
             };
-            containers.insert(key, container);
+            containers.push((key, container));
         }
         Ok(Self { containers })
     }

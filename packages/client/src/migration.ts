@@ -1,11 +1,6 @@
-import {
-  type MutationOp,
-  type PendingMutation,
-  type RowKey,
-  type RowState,
-  type ScalarValue,
-  isRowDeleted,
-} from "./types.ts";
+import { opToRustJson, rustJsonToOp } from "./engine-binding.ts";
+import { decodeRows, encodeRows } from "./row-codec.ts";
+import type { MutationOp, PendingMutation, RowKey, RowState } from "./types.ts";
 
 export type DeclarativeCastKind = "string" | "int" | "float" | "bool";
 
@@ -41,10 +36,10 @@ export interface SchemaMigration {
   readonly toVersion: number;
   /** Optional model filter; if omitted, runs for all models. */
   readonly model?: string;
-  /** Optional declarative IR backing this migration (enables Rust/WASM execution). */
+  /** Declarative IR: the Rust engine runs it (`setMigrationWasm`); `up` and `upOp` are not used. */
   readonly declarative?: DeclarativeMigration;
-  /** Pure transform returning the migrated `RowState`, `{ key, row }`, or `null` to drop. */
-  up(row: RowState, key: RowKey): MigratedRowResult;
+  /** Pure transform returning the migrated `RowState`, `{ key, row }`, or `null` to drop (a migration without `declarative`). */
+  up?(row: RowState, key: RowKey): MigratedRowResult;
   /** Optional transform for queued offline / older-client `MutationOp`s. */
   upOp?(op: MutationOp): MutationOp | null;
 }
@@ -55,245 +50,48 @@ export function defineMigration(migration: SchemaMigration): SchemaMigration {
       `SchemaMigration toVersion (${migration.toVersion}) must be > fromVersion (${migration.fromVersion})`,
     );
   }
+  if (!migration.declarative && !migration.up) {
+    throw new Error(`SchemaMigration ${migration.fromVersion} -> ${migration.toVersion} needs \`up\` or \`declarative\``);
+  }
   return migration;
 }
 
-
-
-function castScalarValue(v: ScalarValue, toKind: DeclarativeCastKind): ScalarValue {
-  if (v === null || v === undefined) return null;
-  switch (toKind) {
-    case "string":
-      if (typeof v === "string") return v;
-      if (v instanceof Uint8Array) {
-        let hex = "";
-        for (let i = 0; i < v.length; i++) hex += v[i]!.toString(16).padStart(2, "0");
-        return hex;
-      }
-      return String(v);
-    case "int": {
-      if (typeof v === "number") return Math.trunc(v);
-      if (typeof v === "boolean") return v ? 1 : 0;
-      if (typeof v === "string") {
-        const parsed = Number(v.trim());
-        return Number.isFinite(parsed) ? Math.trunc(parsed) : 0;
-      }
-      return 0;
-    }
-    case "float": {
-      if (typeof v === "number") return v;
-      if (typeof v === "boolean") return v ? 1 : 0;
-      if (typeof v === "string") {
-        const parsed = Number(v.trim());
-        return Number.isFinite(parsed) ? parsed : 0;
-      }
-      return 0;
-    }
-    case "bool": {
-      if (typeof v === "boolean") return v;
-      if (typeof v === "number") return v !== 0 && !Number.isNaN(v);
-      if (typeof v === "string") {
-        const t = v.trim().toLowerCase();
-        return !(t === "" || t === "false" || t === "0");
-      }
-      return true;
-    }
-  }
+/**
+ * The Rust engine's migration exports (`@syncbase/wasm`): the only interpreter of declarative
+ * migrations (RFC 0004 section 10.10). Hosts and the server register the module they load
+ * (`setMigrationWasm`) before any declarative step runs.
+ */
+export interface MigrationWasm {
+  migrateRowsFrame(rows: Uint8Array, fromVersion: number, toVersion: number, migrationsJson: string): Uint8Array;
+  migratePendingOpJson(opJson: string, fromVersion: number, toVersion: number, migrationsJson: string): string;
 }
 
-function evalSyncGroupTemplates(
-  templates: readonly string[],
-  key: RowKey,
-  row: RowState,
-): string[] {
-  const scalars: Record<string, unknown> = { id: key.id };
-  for (const [k, entry] of Object.entries(row.fields)) {
-    if (entry.kind === "scalar") scalars[k] = entry.value;
-  }
-  const out = new Set<string>();
-  for (const tpl of templates) {
-    const rendered = tpl.replace(/\{([A-Za-z0-9_]+)\}/g, (_m, fieldName: string) =>
-      String(scalars[fieldName]),
-    );
-    if (rendered && !rendered.includes("undefined")) {
-      out.add(rendered);
-    }
-  }
-  return Array.from(out).sort();
+let migrationWasm: MigrationWasm | null = null;
+
+/** Register the WASM module that runs declarative migrations (once per runtime). */
+export function setMigrationWasm(wasm: MigrationWasm): void {
+  migrationWasm = wasm;
 }
 
-function applyDeclarativeStepsToRow(
-  steps: readonly DeclarativeMigrationStep[],
-  initialRow: RowState,
-  initialKey: RowKey,
-): { key: RowKey; row: RowState } | null {
-  let key: RowKey = { ...initialKey };
-  const row: RowState = {
-    fields: { ...initialRow.fields },
-    deletedAt: initialRow.deletedAt,
-    recreatedSeq: initialRow.recreatedSeq ?? 0,
-    syncGroupsSeq: initialRow.syncGroupsSeq ?? 0,
-    syncGroups: [...initialRow.syncGroups],
-    updatedSeq: initialRow.updatedSeq,
-  };
-
-  for (const step of steps) {
-    switch (step.kind) {
-      case "addField": {
-        if (key.model === step.model && !(step.field in row.fields)) {
-          row.fields[step.field] = {
-            seq: row.updatedSeq,
-            kind: "scalar",
-            value: step.defaultValue,
-          };
-        }
-        break;
-      }
-      case "renameField": {
-        if (key.model === step.model && step.from !== step.to && step.from in row.fields) {
-          const oldEntry = row.fields[step.from]!;
-          delete row.fields[step.from];
-          const existing = row.fields[step.to];
-          if (!existing || oldEntry.seq > existing.seq) {
-            row.fields[step.to] = oldEntry;
-          }
-        }
-        break;
-      }
-      case "dropField": {
-        if (key.model === step.model) {
-          delete row.fields[step.field];
-        }
-        break;
-      }
-      case "castField": {
-        if (key.model === step.model) {
-          const entry = row.fields[step.field];
-          if (entry && entry.kind === "scalar") {
-            row.fields[step.field] = {
-              ...entry,
-              value: castScalarValue(entry.value, step.toKind),
-            };
-          }
-        }
-        break;
-      }
-      case "renameModel": {
-        if (key.model === step.from) {
-          key = { ...key, model: step.to };
-        }
-        break;
-      }
-      case "dropModel": {
-        if (key.model === step.model) {
-          return null;
-        }
-        break;
-      }
-      case "recomputeSyncGroups": {
-        if (key.model === step.model && !isRowDeleted(row)) {
-          row.syncGroups = evalSyncGroupTemplates(step.templates, key, row);
-        }
-        break;
-      }
-      case "reindex": {
-        // Re-indexing happens when segment/memtable postings are rebuilt.
-        break;
-      }
-    }
-  }
-  return { key, row };
+function requireMigrationWasm(): MigrationWasm {
+  if (!migrationWasm) throw new Error("syncbase: declarative migrations run in the WASM engine; call setMigrationWasm first");
+  return migrationWasm;
 }
 
-function applyDeclarativeStepsToOp(
-  steps: readonly DeclarativeMigrationStep[],
-  initialOp: MutationOp,
-): MutationOp | null {
-  if (initialOp.op === "batch") {
-    let model = initialOp.model;
-    for (const step of steps) {
-      if (step.kind === "renameModel" && model === step.from) model = step.to;
-      else if (step.kind === "dropModel" && model === step.model) return null;
-    }
-    const migratedOps: MutationOp[] = [];
-    for (const inner of initialOp.ops) {
-      const m = applyDeclarativeStepsToOp(steps, inner);
-      if (m) migratedOps.push(m);
-    }
-    if (migratedOps.length === 0) return null;
-    return { ...initialOp, model, ops: migratedOps };
-  }
-  let op: MutationOp =
-    initialOp.op === "put" || initialOp.op === "patch"
-      ? { ...initialOp, fields: { ...initialOp.fields } }
-      : { ...initialOp };
-
-  for (const step of steps) {
-    switch (step.kind) {
-      case "renameModel": {
-        if (op.model === step.from) {
-          op = { ...op, model: step.to };
-        }
-        break;
-      }
-      case "dropModel": {
-        if (op.model === step.model) return null;
-        break;
-      }
-      case "addField": {
-        if (op.op === "put" && op.model === step.model && !(step.field in op.fields)) {
-          op.fields[step.field] = step.defaultValue;
-        }
-        break;
-      }
-      case "renameField": {
-        if (op.model !== step.model || step.from === step.to) break;
-        if (op.op === "put" || op.op === "patch") {
-          if (step.from in op.fields) {
-            const val = op.fields[step.from]!;
-            delete op.fields[step.from];
-            if (!(step.to in op.fields)) {
-              op.fields[step.to] = val;
-            }
-          }
-        } else if (
-          (op.op === "crdtUpdate" || op.op === "crdtCheckpoint") &&
-          op.field === step.from
-        ) {
-          op = { ...op, field: step.to };
-        }
-        break;
-      }
-      case "dropField": {
-        if (op.model !== step.model) break;
-        if (op.op === "put") {
-          delete op.fields[step.field];
-        } else if (op.op === "patch") {
-          delete op.fields[step.field];
-          if (Object.keys(op.fields).length === 0) return null;
-        } else if (
-          (op.op === "crdtUpdate" || op.op === "crdtCheckpoint") &&
-          op.field === step.field
-        ) {
-          return null;
-        }
-        break;
-      }
-      case "castField": {
-        if ((op.op === "put" || op.op === "patch") && op.model === step.model) {
-          if (step.field in op.fields) {
-            op.fields[step.field] = castScalarValue(op.fields[step.field]!, step.toKind);
-          }
-        }
-        break;
-      }
-      case "recomputeSyncGroups":
-      case "reindex":
-        break;
-    }
-  }
-  return op;
+/** One declarative migration over a batch of rows, in one WASM call with a rows frame. */
+function runDeclarativeRows(m: DeclarativeMigration, rows: Array<{ key: RowKey; row: RowState }>): Array<{ key: RowKey; row: RowState }> {
+  if (rows.length === 0) return rows;
+  const out = requireMigrationWasm().migrateRowsFrame(encodeRows(rows), m.fromVersion, m.toVersion, JSON.stringify([m]));
+  return decodeRows(out);
 }
+
+function runDeclarativeOp(m: DeclarativeMigration, op: MutationOp): MutationOp | null {
+  const out = requireMigrationWasm().migratePendingOpJson(JSON.stringify(opToRustJson(op)), m.fromVersion, m.toVersion, JSON.stringify([m]));
+  const raw = JSON.parse(out) as Record<string, unknown> | null;
+  return raw ? rustJsonToOp(raw) : null;
+}
+
+
 
 /**
  * Compile language-neutral `DeclarativeMigration[]` (from `@syncbase/schema` IR)
@@ -303,19 +101,7 @@ function applyDeclarativeStepsToOp(
 export function compileDeclarativeMigrations(
   migrations: readonly DeclarativeMigration[],
 ): SchemaMigration[] {
-  return migrations.map((m) =>
-    defineMigration({
-      fromVersion: m.fromVersion,
-      toVersion: m.toVersion,
-      declarative: m,
-      up(row, key) {
-        return applyDeclarativeStepsToRow(m.steps, row, key);
-      },
-      upOp(op) {
-        return applyDeclarativeStepsToOp(m.steps, op);
-      },
-    }),
-  );
+  return migrations.map((m) => defineMigration({ fromVersion: m.fromVersion, toVersion: m.toVersion, declarative: m }));
 }
 
 /**
@@ -436,28 +222,27 @@ export class MigrationRegistry {
       const nextVer = Math.max(...matching.map((m) => m.toVersion));
       const stepMigrations = matching.filter((m) => m.toVersion === nextVer);
 
-      const nextRows: Array<{ key: RowKey; row: RowState }> = [];
-      for (const item of current) {
-        if (item.key.model.startsWith("__sb_")) {
-          nextRows.push(item);
+      // Each migration of the step over the whole batch, in order: a declarative one in one
+      // WASM call, a hand-written one row by row. Internal models (`__sb_*`) never migrate.
+      let nextRows = current;
+      for (const mig of stepMigrations) {
+        if (mig.declarative) {
+          nextRows = runDeclarativeRows(mig.declarative, nextRows);
           continue;
         }
-        let key: RowKey = item.key;
-        let row: RowState | null = item.row;
-        for (const mig of stepMigrations) {
-          if (mig.model && mig.model !== key.model) continue;
-          if (!row) break;
-          const res = mig.up(row, key);
-          if (res === null) {
-            row = null;
-          } else if ("key" in res && "row" in res) {
-            key = res.key;
-            row = res.row;
-          } else {
-            row = res;
+        const up = mig.up!;
+        const out: Array<{ key: RowKey; row: RowState }> = [];
+        for (const item of nextRows) {
+          if (item.key.model.startsWith("__sb_") || (mig.model && mig.model !== item.key.model)) {
+            out.push(item);
+            continue;
           }
+          const res = up(item.row, item.key);
+          if (res === null) continue;
+          if ("key" in res && "row" in res) out.push({ key: res.key, row: res.row });
+          else out.push({ key: item.key, row: res });
         }
-        if (row) nextRows.push({ key, row });
+        nextRows = out;
       }
       current = nextRows;
       ver = nextVer;
@@ -491,6 +276,10 @@ export class MigrationRegistry {
 
       for (const mig of stepMigrations) {
         if (!current) break;
+        if (mig.declarative) {
+          current = runDeclarativeOp(mig.declarative, current);
+          continue;
+        }
         if (mig.model && mig.model !== current.model) continue;
         if (mig.upOp) {
           current = mig.upOp(current);

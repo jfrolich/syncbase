@@ -3227,43 +3227,37 @@ export function migratePendingOpJson(op_json, from_version, to_version, migratio
 }
 
 /**
- * Stateless helper: run declarative `MigrationIR[]` steps across `[RowKey, RowState]` pairs.
- * @param {string} rows_json
+ * Stateless helper: run declarative `MigrationIR[]` steps over a rows frame
+ * (`encode_rows`), returning the frame of the rows they keep, in order. The
+ * only interpreter of declarative migrations (`MigrationRegistry` in
+ * TypeScript calls it, RFC 0004 section 10.10).
+ * @param {Uint8Array | number[]} rows
  * @param {number} from_version
  * @param {number} to_version
  * @param {string} migrations_json
- * @returns {string}
+ * @returns {Uint8Array}
  */
-export function migrateRowsJson(rows_json, from_version, to_version, migrations_json) {
-    let deferred6_0;
-    let deferred6_1;
+export function migrateRowsFrame(rows, from_version, to_version, migrations_json) {
+    const val3 = +from_version;
+    const val4 = +to_version;
+    let ptr0, len0, ptr1, len1;
     try {
-        const val3 = +from_version;
-        const val4 = +to_version;
-        let ptr0, len0, ptr1, len1;
-        try {
-            ptr0 = passStringToWasm0(rows_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(migrations_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.migrateRowsJson(ptr0, len0, val3, val4, ptr1, len1);
-        var ptr5 = ret[0];
-        var len5 = ret[1];
-        if (ret[3]) {
-            ptr5 = 0; len5 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred6_0 = ptr5;
-        deferred6_1 = len5;
-        return getStringFromWasm0(ptr5, len5);
-    } finally {
-        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+        ptr0 = passArray8ToWasm0(rows, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(migrations_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
     }
+    const ret = wasm.migrateRowsFrame(ptr0, len0, val3, val4, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v5 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v5;
 }
 
 /**

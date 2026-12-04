@@ -2327,6 +2327,9 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [1292755544, "the confirm of a tab's own move into a loaded slice hid the row for one update before its fetch completed it"],
     [784562236, "a patch kept over a kept row was lost on a second host change (the new host's acknowledgements count from 0)"],
     [1246944939, "(scripted server) a command on a row the server holds deleted dropped its ops on other rows"],
+    [269268543, "a restarted host whose tabs were offline rebootstrapped for no sync groups: every row cleared, the server's cursor kept"],
+    [1745688979, "a batch behind a gap and its catch-up reached the tabs as two changes"],
+    [835431251, "a transport that reconnected on its own kept the groups of its first connect: the server evicted rows of the host's new groups as it committed them"],
   ];
   for (const [seed, found] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {

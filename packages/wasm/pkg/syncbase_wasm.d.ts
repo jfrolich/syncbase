@@ -572,9 +572,12 @@ export function mergeRowStates(a: Uint8Array | number[], b: Uint8Array | number[
 export function migratePendingOpJson(op_json: string, from_version: number, to_version: number, migrations_json: string): string;
 
 /**
- * Stateless helper: run declarative `MigrationIR[]` steps across `[RowKey, RowState]` pairs.
+ * Stateless helper: run declarative `MigrationIR[]` steps over a rows frame
+ * (`encode_rows`), returning the frame of the rows they keep, in order. The
+ * only interpreter of declarative migrations (`MigrationRegistry` in
+ * TypeScript calls it, RFC 0004 section 10.10).
  */
-export function migrateRowsJson(rows_json: string, from_version: number, to_version: number, migrations_json: string): string;
+export function migrateRowsFrame(rows: Uint8Array | number[], from_version: number, to_version: number, migrations_json: string): Uint8Array;
 
 /**
  * Stateless helper: decode all rows from a complete segment blob as
@@ -629,7 +632,7 @@ export interface InitOutput {
     readonly mergeBuiltinCrdt: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly mergeRowStates: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly migratePendingOpJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
-    readonly migrateRowsJson: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly migrateRowsFrame: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly readAllSegmentRows: (a: number, b: number) => [number, number, number, number];
     readonly subscription_hash: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly tokenizeFullText: (a: number, b: number) => [number, number, number, number];

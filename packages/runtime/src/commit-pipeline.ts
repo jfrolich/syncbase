@@ -493,11 +493,26 @@ export async function planCommit(
           opToApply.id,
           updatedRaw,
           effectiveGroups,
-          opToApply.op === "put" ? "put" : "patch",
+          // A put: a replica that never held the row keeps a patch of it incomplete and hidden
+          // (RFC 0004 section 10.9), so a row a command or patch moved into its groups never showed.
+          "put",
         );
         if (materialized) {
-          opToApply = materialized;
-          ev.op = materialized;
+          // A command's ops on other rows stay in the event next to the row's full state
+          // (they were dropped from the event and the log when the command moved its own row).
+          const own = opToApply;
+          const others = own.op === "batch" ? own.ops.filter((o) => !(o.model === own.model && o.id === own.id)) : [];
+          opToApply =
+            others.length === 0
+              ? materialized
+              : {
+                  op: "batch",
+                  model: own.model,
+                  id: own.id,
+                  ops: [...(materialized.op === "batch" ? materialized.ops : [materialized]), ...others],
+                  ...(effectiveGroups.length > 0 ? { syncGroups: [...effectiveGroups] } : {}),
+                };
+          ev.op = opToApply;
         }
       }
 
@@ -614,7 +629,6 @@ export function extractOpSyncGroups(op: MutationOp): string[] {
 }
 
 export function withOpSyncGroups(op: MutationOp, groups: string[]): MutationOp {
-  if (op.op === "crdtCheckpoint") return op;
   return { ...op, syncGroups: [...groups] };
 }
 

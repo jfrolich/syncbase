@@ -363,7 +363,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     rateLimitPerSec: options.rateLimitPerSec,
     onMetric: options.onMetric,
     fanoutTargets: [
-      { broadcastDelta: (batch, hashes) => fanout.broadcastDelta(batch, hashes) },
+      { broadcastDelta: (batch, hashes, evictions) => fanout.broadcastDelta(batch, hashes, evictions) },
     ],
   });
   fanout = new WorkspaceFanout(doState, sequencer);

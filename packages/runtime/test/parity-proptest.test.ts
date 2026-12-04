@@ -11,8 +11,9 @@ import {
   type RowKey,
   type RowState,
   compileDeclarativeMigrations,
-  rowStateToRustJson,
-  rustJsonToRowState,
+  decodeRows,
+  encodeRows,
+  setMigrationWasm,
 } from "@syncbase/client";
 import { cmd, compileSchemaToIR, defineSchema, f, m } from "@syncbase/schema";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
@@ -138,6 +139,7 @@ describe("Layer 6: Rust/WASM vs TypeScript CRDT codecs and migrations, different
         ],
       },
     ];
+    setMigrationWasm(wasm);
     const tsReg = new MigrationRegistry(compileDeclarativeMigrations(declMigs));
 
     fc.assert(
@@ -177,11 +179,7 @@ describe("Layer 6: Rust/WASM vs TypeScript CRDT codecs and migrations, different
             },
           ];
           const tsOut = tsReg.migrateRows(inputRows, 1, 2);
-          const rustPairs = inputRows.map(({ key, row }) => [key, rowStateToRustJson(row)]);
-          const rustRaw = JSON.parse(
-            wasm.migrateRowsJson(JSON.stringify(rustPairs), 1, 2, JSON.stringify(declMigs)),
-          ) as Array<[RowKey, any]>;
-          const rustOut = rustRaw.map(([key, r]) => ({ key, row: rustJsonToRowState(r) }));
+          const rustOut = decodeRows(wasm.migrateRowsFrame(encodeRows(inputRows), 1, 2, JSON.stringify(declMigs)));
 
           expect(rustOut[0]!.key).toEqual(tsOut[0]!.key);
           expect(rustOut[0]!.row.syncGroups).toEqual(tsOut[0]!.row.syncGroups);

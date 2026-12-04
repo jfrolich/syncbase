@@ -224,7 +224,7 @@ class EventRows {
   }
   /** Apply a migration to every row, as a forced compaction does. */
   async migrate(m: SchemaMigration): Promise<void> {
-    const rows = this.engine.exportConfirmedRows().map(({ key, row }) => ({ key, row: m.up(row, key) as RowState }));
+    const rows = this.engine.exportConfirmedRows().map(({ key, row }) => ({ key, row: m.up!(row, key) as RowState }));
     const next = rowsEngine(this.schema);
     if (rows.length > 0) await next.hydrateRows(rows);
     this.engine = next;

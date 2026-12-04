@@ -128,6 +128,7 @@ export type MutationOp =
       field: string;
       checkpoint: Uint8Array;
       coveredSeq: number;
+      syncGroups?: string[];
     }
   | {
       op: "command";

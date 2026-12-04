@@ -205,6 +205,7 @@ fn held_crdt_fields_go_as_deltas_and_rebuild_the_engine_row() {
                 field: "body".into(),
                 checkpoint: big.clone(),
                 covered_seq: 0,
+                sync_groups: None,
             },
             None,
         ),
@@ -240,6 +241,7 @@ fn held_crdt_fields_go_as_deltas_and_rebuild_the_engine_row() {
             field: "body".into(),
             checkpoint: vec![5u8; 10],
             covered_seq: w.seq,
+            sync_groups: None,
         },
         None,
     )]);

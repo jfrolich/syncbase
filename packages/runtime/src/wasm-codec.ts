@@ -1,5 +1,6 @@
 import {
   type DeclarativeMigration,
+  type MigrationWasm,
   type RowKey,
   type RowState,
   type RustRowStateJson,
@@ -7,6 +8,7 @@ import {
   type SchemaDescriptor,
   rowStateToRustJson,
   rustJsonToRowState,
+  setMigrationWasm,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import type { R2BucketLike, SegmentCodec } from "./bindings.ts";
@@ -304,6 +306,8 @@ export function createWasmSegmentCodec(
   wasm: SyncbaseWasmCodecModule,
   options?: { blockSize?: number; blockCache?: SegmentBlockCache; maxCachedFooters?: number },
 ): RangeReadableSegmentCodec {
+  // Declarative migrations run in this module (`MigrationRegistry`, RFC 0004 section 10.10).
+  setMigrationWasm(wasm as unknown as MigrationWasm);
   // Scope parsed footers to the bucket instance so two buckets sharing a codec
   // never collide on identical segment keys (e.g. multi-tenant or tests).
   const footerCaches = new WeakMap<R2BucketLike, Map<string, RustSegmentFooter>>();

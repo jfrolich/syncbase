@@ -1508,18 +1508,21 @@ pub fn build_segment_from_rows_with_version(
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
-/// Stateless helper: run declarative `MigrationIR[]` steps across `[RowKey, RowState]` pairs.
-#[wasm_bindgen(js_name = migrateRowsJson)]
-pub fn migrate_rows_json(
-    rows_json: &str,
+/// Stateless helper: run declarative `MigrationIR[]` steps over a rows frame
+/// (`encode_rows`), returning the frame of the rows they keep, in order. The
+/// only interpreter of declarative migrations (`MigrationRegistry` in
+/// TypeScript calls it, RFC 0004 section 10.10).
+#[wasm_bindgen(js_name = migrateRowsFrame)]
+pub fn migrate_rows_frame(
+    rows: &[u8],
     from_version: u32,
     to_version: u32,
     migrations_json: &str,
-) -> Result<String, JsValue> {
-    let rows: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).map_err(to_js_err)?;
+) -> Result<Vec<u8>, JsValue> {
+    let rows = syncbase_core::decode_rows(rows).map_err(to_js_err)?;
     let migrations: Vec<MigrationIR> = serde_json::from_str(migrations_json).map_err(to_js_err)?;
     let out = core_migrate_rows(rows, from_version, to_version, &migrations).map_err(to_js_err)?;
-    serde_json::to_string(&out).map_err(to_js_err)
+    Ok(encode_rows(out.iter().map(|(k, r)| (k, r))))
 }
 
 /// Stateless helper: upgrade a single offline `MutationOp` via declarative `MigrationIR[]`.

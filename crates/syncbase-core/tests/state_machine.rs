@@ -493,6 +493,7 @@ impl OpSpec {
                 field: "body".into(),
                 checkpoint: checkpoint.clone(),
                 covered_seq: seq.saturating_sub(*back),
+                sync_groups: None,
             },
             OpSpec::Batch { primary, ops, groups } => MutationOp::Batch {
                 model: primary.model.clone(),

@@ -628,6 +628,11 @@ pub fn migrate_rows(
     }
     let mut out = Vec::with_capacity(rows.len());
     for (k, r) in rows {
+        // The engine's internal models (`__sb_*`) are not the app's: they never migrate.
+        if k.model.starts_with("__sb_") {
+            out.push((k, r));
+            continue;
+        }
         if let Some(migrated) = migrate_row(k, r, from_version, to_version, migrations)? {
             out.push(migrated);
         }

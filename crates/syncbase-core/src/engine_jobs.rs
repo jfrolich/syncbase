@@ -50,6 +50,10 @@ const ENGINE_MERGE_READ_AHEAD: u64 = 32 * 1024;
 const SEGMENT_RELEASE_UNITS: usize = 1 << 16;
 /// Output bytes after which one index merge round pauses.
 const ENGINE_MERGE_STEP_BYTES: usize = 16 * 1024;
+/// Rows per output segment of a compaction (about 3 MB of linear issues): the
+/// outputs cover disjoint key ranges, and no output buffer grows past a few
+/// megabytes (RFC 0004 section 10.10).
+pub(crate) const COMPACT_SEGMENT_ROWS: usize = 8_192;
 
 /// How much a job step may do: a number of work units (about one row, one
 /// posting list or one merge round each) and, for a host, a clock that says
@@ -396,6 +400,10 @@ impl Ord for HeapItem {
 
 pub(super) struct CompactJob {
     out_id: String,
+    /// Schema version of the outputs.
+    schema_version: u32,
+    /// Finished outputs, in key order (disjoint ranges).
+    outputs: Vec<(SegmentMeta, SegmentFooter)>,
     remove_ids: Vec<String>,
     watermark: u64,
     cursors: Vec<SegmentCursor>,
@@ -1169,12 +1177,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         for id in &remove_ids {
             cursors.push(SegmentCursor::new(id.clone(), self.segment_footer(id)?));
         }
-        let gen = self.manifest.generation + 1;
-        let num = self.reserve_numbers(1);
-        let out_id = format!("seg-l1-{num:06}-g{gen}");
+        let out_id = self.compact_output_id();
         let writer = self.segment_builder(newest).writer(&out_id, 1);
         Ok(Some(Job::Compact(CompactJob {
             out_id,
+            schema_version: newest,
+            outputs: Vec::new(),
             remove_ids,
             watermark,
             cursors,
@@ -1184,6 +1192,22 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             segment: None,
             written: Vec::new(),
         })))
+    }
+
+    /// A new id for a compaction output segment.
+    fn compact_output_id(&mut self) -> String {
+        let gen = self.manifest.generation + 1;
+        let num = self.reserve_numbers(1);
+        format!("seg-l1-{num:06}-g{gen}")
+    }
+
+    /// Finish one output of a compaction and store it.
+    fn seal_compact_output(&mut self, j: &mut CompactJob, writer: SegmentWriter) -> Result<()> {
+        let (bytes, meta, footer) = writer.finish_with_footer()?;
+        j.written.push(meta.id.clone());
+        self.objects.put(&meta.id, bytes)?;
+        j.outputs.push((meta, footer));
+        Ok(())
     }
 
     fn step_compact(
@@ -1208,7 +1232,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 }
                 j.primed = true;
             }
-            let writer = j.writer.as_mut().expect("compaction writer");
+            let mut full = false;
             while let Some(first) = j.heap.pop() {
                 let key = first.key;
                 let mut acc = first.row;
@@ -1237,35 +1261,56 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 compact_crdt_fields(&key, &mut acc, merger)?;
                 let pruned = acc.is_deleted() && acc.deleted_at.is_some_and(|d| d <= j.watermark);
                 if !pruned {
-                    writer.push(&key, &acc, acc_id)?;
+                    j.writer.as_mut().expect("compaction writer").push(&key, &acc, acc_id)?;
+                }
+                // The output goes in segments of at most `COMPACT_SEGMENT_ROWS` rows: one
+                // segment of every row grew its buffer by doubling to about 20 MB at 50k rows,
+                // a contiguous request that raised the browser's WebAssembly memory by as much
+                // (RFC 0004 section 10.10).
+                if j.writer.as_ref().is_some_and(|w| w.row_count() >= COMPACT_SEGMENT_ROWS) {
+                    full = true;
+                    break;
                 }
                 if !budget.spend(1) {
                     return Ok(None);
                 }
             }
+            if full {
+                let w = j.writer.take().expect("writer");
+                self.seal_compact_output(j, w)?;
+                let out_id = self.compact_output_id();
+                j.writer = Some(self.segment_builder(j.schema_version).writer(&out_id, 1));
+                j.out_id = out_id;
+                return Ok(None);
+            }
             if !budget.check() {
                 return Ok(None);
             }
-            let (bytes, meta, footer) = j.writer.take().expect("writer").finish_with_footer()?;
-            j.written.push(j.out_id.clone());
-            self.objects.put(&j.out_id, bytes)?;
-            j.segment = Some((meta, footer));
+            let last = j.writer.take().expect("writer");
+            if last.row_count() > 0 || j.outputs.is_empty() {
+                self.seal_compact_output(j, last)?;
+            }
+            j.segment = j.outputs.last().cloned();
             if !budget.check() {
                 return Ok(None);
             }
         }
-        let (meta, footer) = j.segment.take().expect("compacted segment");
+        j.segment.take().expect("compacted segment");
+        let outputs = std::mem::take(&mut j.outputs);
         let mut next = self.manifest.clone();
         next.apply_compaction(
             next.generation,
             &j.remove_ids,
-            vec![meta.clone()],
+            outputs.iter().map(|(m, _)| m.clone()).collect(),
             Some(j.watermark),
         )?;
         self.wal.save_manifest(&next)?;
         j.written.clear();
         self.manifest = next;
-        self.cache_footer(j.out_id.clone(), footer);
+        let meta = outputs.last().map(|(m, _)| m.clone()).expect("an output");
+        for (m, footer) in outputs {
+            self.cache_footer(m.id.clone(), footer);
+        }
         self.garbage.push(Garbage::Segments(j.remove_ids.clone()));
         // Row compaction keeps document ids; the index is merged whole by
         // the follow-up job (deleted postings and `__del` lists dropped).

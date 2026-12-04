@@ -1,6 +1,6 @@
 import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
 import type { CommandDefinition } from "./command.ts";
-import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration, toMigrationRegistry } from "./migration.ts";
+import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration, setMigrationWasm, toMigrationRegistry } from "./migration.ts";
 import type { PartitionCursorMap, PendingMutation } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 import type { HostTrace } from "./host-trace.ts";
@@ -232,6 +232,7 @@ export class OpfsWorkerHost {
 
   constructor(wasm: RustWasmModule, options: OpfsWorkerHostOptions = {}) {
     this._wasm = wasm;
+    setMigrationWasm(wasm);
     const defs = options.commands;
     this._commands = Array.isArray(defs) ? defs : Object.values(defs ?? {});
     this._autoFlushThreshold = options.autoFlushThreshold ?? 40;
@@ -1011,7 +1012,7 @@ export class OpfsWorkerHost {
 
   /** Idle flushes and partial loads leave many small segments: merge them and delete the replaced files. */
   private async compactIfNeeded(ready: ReadyHost): Promise<void> {
-    if (!ready.dirs || this.segmentIds(ready).length < this._compactAtSegments) return;
+    if (!ready.dirs || this.segmentRuns(ready) < this._compactAtSegments) return;
     const done = await this.runJob(ready, "compact", 0);
     await this.runDueJobs(ready);
     if (!done) return;
@@ -1059,9 +1060,15 @@ export class OpfsWorkerHost {
     return this._orphanSweep;
   }
 
-  private segmentIds(ready: ReadyHost): string[] {
-    const manifest = JSON.parse(ready.engine.manifestJson()) as { segments?: Array<{ id: string }> };
-    return (manifest.segments ?? []).map((seg) => seg.id);
+  /**
+   * Segments a read may have to merge: each flushed (level 0) segment, and the outputs of the
+   * last compaction as one (they cover disjoint key ranges, RFC 0004 section 10.10).
+   */
+  private segmentRuns(ready: ReadyHost): number {
+    const manifest = JSON.parse(ready.engine.manifestJson()) as { segments?: Array<{ level?: number }> };
+    const segs = manifest.segments ?? [];
+    const l0 = segs.filter((seg) => !seg.level).length;
+    return l0 + (l0 < segs.length ? 1 : 0);
   }
 
   private storedKeys(ready: ReadyHost): string[] {

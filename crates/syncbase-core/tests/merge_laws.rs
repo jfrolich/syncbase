@@ -250,6 +250,7 @@ fn to_mutation(op: &LogOp, seq: u64) -> MutationOp {
             field: "c".into(),
             checkpoint: c.clone(),
             covered_seq: seq.saturating_sub(*back),
+            sync_groups: None,
         },
     }
 }

@@ -16,9 +16,9 @@ import {
   compileDeclarativeMigrations,
   field,
   model,
+  decodeRows,
   opToRustJson,
-  rowStateToRustJson,
-  rustJsonToRowState,
+  setMigrationWasm,
 } from "@syncbase/client";
 import { FileSystemObjectStore, openDiskSqlite } from "@syncbase/node";
 import {
@@ -141,8 +141,10 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     expect(tsOut).toContain("export const MIN_CLIENT_SCHEMA_VERSION = 1 as const;");
     expect(tsOut).toContain("export const SCHEMA_MIGRATIONS = compileDeclarativeMigrations(");
 
-    // Parity check: TS MigrationRegistry vs Rust WASM migrateRowsJson + migratePendingOpJson
+    // The registry runs declarative steps in the Rust engine (RFC 0004 section 10.10): through
+    // it and through the WASM exports directly, the fixture migrates the same way.
     const wasm = await loadSyncbaseWasm();
+    setMigrationWasm(wasm);
     const rowV1 = {
       key: { model: "Todo", id: "t1" },
       row: {
@@ -161,14 +163,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     const tsReg = new MigrationRegistry(ir.migrations as DeclarativeMigration[]);
     const tsMigrated = tsReg.migrateRows([rowV1], 1, 2);
 
-    const rustJson = wasm.migrateRowsJson(
-      JSON.stringify([[rowV1.key, rowStateToRustJson(rowV1.row)]]),
-      1,
-      2,
-      JSON.stringify(ir.migrations),
-    );
-    const rustParsed = JSON.parse(rustJson) as Array<[{ model: string; id: string }, any]>;
-    const rustMigrated = rustParsed.map(([k, r]) => ({ key: k, row: rustJsonToRowState(r) }));
+    const rustMigrated = decodeRows(wasm.migrateRowsFrame(encodeRows([rowV1]), 1, 2, JSON.stringify(ir.migrations)));
 
     expect(rustMigrated).toEqual(tsMigrated);
     expect(tsMigrated[0]!.row.fields.title?.value).toBe("Ship migrations");

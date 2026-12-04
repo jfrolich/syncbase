@@ -399,7 +399,21 @@ export class HostSync {
 
   /** The groups a slice is fetched for (a server answer of a held query covers the same rows). */
   sliceGroups(): string[] {
-    return this._groups ?? this.unionGroups();
+    return this.groups();
+  }
+
+  /**
+   * The groups the replica syncs: the tabs' union once one connected (`applyGroups`). Before
+   * that, a restored replica's are the groups it was saved with plus the tabs': a restarted host
+   * whose tabs are all offline still loads slices, and its catch-up may turn into a rebootstrap;
+   * fetched for no groups, that cleared every row and kept the server's cursor
+   * (`sync loop, regression seed 269268543`).
+   */
+  private groups(host?: OpfsWorkerHost): string[] {
+    if (this._groups) return this._groups;
+    if (host?.engine) this.replicaRestored(host);
+    const saved = this._replicaRestored ? this._replicaGroups : null;
+    return saved ? [...new Set([...saved, ...this.unionGroups()])].sort() : this.unionGroups();
   }
 
   /** Slices loaded (any tab's, and restored ones). */
@@ -417,8 +431,19 @@ export class HostSync {
   onServerBatch(batch: ServerBatch): void {
     void this.enqueue(async () => {
       const host = await this._deps.ready();
-      if (this.hasGap(host, batch) && this._deps.transport()?.fetchDelta) await this.catchUp(host);
-      await this.applyBatch(host, batch);
+      // A batch behind a gap and the catch-up that fills it reach the tabs as one change: the
+      // catch-up applied the missed events and then the batch its own, and a view showed both
+      // steps (`sync loop, regression seed 1745688979`).
+      const gap = this.hasGap(host, batch) && Boolean(this._deps.transport()?.fetchDelta);
+      if (!gap) return this.applyBatch(host, batch);
+      host.beginReplace();
+      try {
+        await this.catchUp(host);
+        await this.applyBatch(host, batch);
+      } finally {
+        host.endReplace();
+        this._deps.flushLive();
+      }
     }).catch((err: unknown) => this.fail(err));
   }
 
@@ -480,7 +505,7 @@ export class HostSync {
       durableSeq: this._durableSeq === null ? null : Math.min(this._durableSeq, head),
       provisional: this._provisional.size,
       pending: host?.livePendingCount ?? 0,
-      syncGroups: [...(this._groups ?? this.unionGroups())],
+      syncGroups: [...this.groups(host ?? undefined)],
       error: this._error,
       upgradeRequired: this._upgradeRequired,
     };
@@ -560,10 +585,17 @@ export class HostSync {
   }
 
   private _replicaRestored: boolean | null = null;
+  /** The groups the upstream connection was last opened with. */
+  private _connectedGroups = "";
+  /** The groups a restored replica was saved with. */
+  private _replicaGroups: string[] | null = null;
 
   /** The host opened a replica with a cursor (decided once, before any slice of this session moves the head). */
   private replicaRestored(host: OpfsWorkerHost): boolean {
-    this._replicaRestored ??= host.synced && (Number(host.engine!.headSeq()) > 0 || Object.keys(host.partitionSeqs).length > 0);
+    if (this._replicaRestored === null) {
+      this._replicaRestored = host.synced && (Number(host.engine!.headSeq()) > 0 || Object.keys(host.partitionSeqs).length > 0);
+      this._replicaGroups = host.syncGroups;
+    }
     return this._replicaRestored;
   }
 
@@ -718,10 +750,12 @@ export class HostSync {
   private async openConnection(host: OpfsWorkerHost, transport: SyncTransport): Promise<void> {
     const p = this.defaultParams();
     const pSeqs = host.partitionSeqs;
+    const groups = this.groups(host);
+    this._connectedGroups = groups.join(",");
     await transport.connect({
       clientId: p.clientId,
       userId: p.userId,
-      syncGroups: this._groups ?? this.unionGroups(),
+      syncGroups: groups,
       lastSeq: Number(host.engine!.headSeq()),
       ...(Object.keys(pSeqs).length > 0 ? { partitionSeqs: { ...pSeqs } } : {}),
       subscriptions: this.subscriptionsForConnect(host),
@@ -788,7 +822,7 @@ export class HostSync {
     try {
       const trace = this._deps.trace;
       const t0 = trace?.now() ?? 0;
-      const boot = await transport.fetchBootstrap(this._groups ?? this.unionGroups(), p.schemaVersion);
+      const boot = await transport.fetchBootstrap(this.groups(host), p.schemaVersion);
       trace?.add("bootstrap.fetch", t0, { n: boot.rows.length });
       const t1 = trace?.now() ?? 0;
       await this.ingestBootstrap(host, boot, true);
@@ -869,7 +903,7 @@ export class HostSync {
         const cursor = Number(host.engine!.headSeq());
         const pSeqs = { ...host.partitionSeqs };
         const hasPartitions = Object.keys(pSeqs).length > 0;
-        const delta = await transport.fetchDelta(cursor, this._groups ?? this.unionGroups(), {
+        const delta = await transport.fetchDelta(cursor, this.groups(host), {
           limit: DELTA_PAGE,
           ...(hasPartitions ? { partitionSeqs: pSeqs } : {}),
           schemaVersion: p.schemaVersion,
@@ -907,7 +941,7 @@ export class HostSync {
     this._syncing = { phase: "rebootstrap", rows: 0 };
     this.pushStatus();
     try {
-      const groups = this._groups ?? this.unionGroups();
+      const groups = this.groups(host);
       const boot = await transport.fetchBootstrap(groups, p.schemaVersion);
       const slices = [...this._slices.values()];
       // Slices loaded before, fetched again for the tabs that keep them (the others' rows went
@@ -1163,6 +1197,11 @@ export class HostSync {
     if (this.hasProvisionalState()) await this.rollbackProvisional();
     else if (this._groupsBehind && this._bootstrapped) await this.enqueue(() => this.rebootstrap());
     else await this.enqueue(() => this.catchUp(host));
+    // A transport that reconnected on its own did so with the groups of the last connect: when
+    // they grew since (a rebootstrap for them failed, the server being down), the connection is
+    // opened again with the current ones, or the server evicts rows of the new groups from this
+    // host as it commits them (`sync loop, regression seed 835431251`).
+    if (this.groups(host).join(",") !== this._connectedGroups) await this.reconnectUpstream();
     // The pending writes again, on the new connection (the server acknowledges committed ones).
     await this._deps.sendLiveWrites();
   }
