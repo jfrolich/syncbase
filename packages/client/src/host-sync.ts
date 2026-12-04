@@ -19,7 +19,7 @@
  * host's queue when large), so queries are answered between slices.
  */
 
-import { encodeRows, decodeRow } from "./row-codec.ts";
+import { encodeRows, decodeRow, decodeRows } from "./row-codec.ts";
 import type { OpfsWorkerHost } from "./opfs-worker.ts";
 import { yieldMacrotask } from "./opfs-worker.ts";
 import {
@@ -111,6 +111,22 @@ export interface HostSyncDeps {
    * ones on the server.
    */
   beforeSliceFetch?(slices: SliceKey[]): Promise<void>;
+  /** Whether a tab's live query binds the slice (it stays loaded while one does). */
+  sliceBound?(slice: SliceKey): boolean;
+  /**
+   * Slices left the replica (a rebootstrap cleared it): live queries that bind one are held
+   * with the result they show until it is back (RFC 0004 section 6.8); `reload` slices are
+   * loaded again for them, the others the caller loads itself (then `slicesReady`).
+   */
+  slicesDropped?(slices: SliceKey[], reload: ReadonlySet<string>): void;
+  /** Slices are in again: the queries held for them run on the replica. */
+  slicesReady?(slices: SliceKey[]): void;
+  /**
+   * The replica holds the server's state as of a head the server gave this host (the bootstrap
+   * or catch-up that precedes every connect answers with it) and what the connection delivered
+   * since: views kept from a previous host may run on it (RFC 0004 section 6.8).
+   */
+  caughtUp?(): void;
   /** Phases of loads, for benchmarks (`host-trace.ts`). */
   trace?: HostTrace;
   releaseModel(model: string): void;
@@ -353,22 +369,29 @@ export class HostSync {
     const host = await this._deps.ready();
     this.restoreSlices(host);
     let changed = false;
+    const evict = new Map<string, RowKey>(keys.map((k) => [`${k.model}\u0000${k.id}`, k]));
     for (const s of slices) {
       const e = this._slices.get(sliceKey(s));
       if (!e) continue;
       e.tabs.delete(tabId);
-      if (e.tabs.size === 0) {
+      // A slice a tab's live query binds stays: no mounted view loses its rows (section 6.8).
+      if (e.tabs.size === 0 && !this._deps.sliceBound?.(s)) {
         this._slices.delete(sliceKey(s));
         changed = true;
+        // Its rows as the replica holds them, not only the ones the tab knows of (its cache
+        // entry may have gone, or never named them all).
+        try {
+          for (const r of decodeRows(host.engine!.scanIndex(s.model, s.indexName, s.keyValue))) evict.set(`${r.key.model}\u0000${r.key.id}`, r.key);
+        } catch {}
       }
     }
     if (changed) {
       this.saveSlices(host);
       void this.syncSubscriptions();
     }
-    if (keys.length === 0 || !changed) return 0;
+    if (evict.size === 0 || !changed) return 0;
     return this.enqueue(async () => {
-      const n = await host.evictRows(keys);
+      const n = await host.evictRows([...evict.values()]);
       this._deps.flushLive();
       return n;
     });
@@ -546,7 +569,7 @@ export class HostSync {
 
   /** The host opened a replica with a cursor (decided once, before any slice of this session moves the head). */
   private replicaRestored(host: OpfsWorkerHost): boolean {
-    this._replicaRestored ??= Number(host.engine!.headSeq()) > 0 || Object.keys(host.partitionSeqs).length > 0;
+    this._replicaRestored ??= host.synced && (Number(host.engine!.headSeq()) > 0 || Object.keys(host.partitionSeqs).length > 0);
     return this._replicaRestored;
   }
 
@@ -675,6 +698,10 @@ export class HostSync {
         this.releaseAll();
       }
       await this.openConnection(host, transport);
+      // Caught up: the bootstrap or catch-up gave the server's head, and what the connection
+      // delivered from there on (its backlog) is applied.
+      await this.idle();
+      this._deps.caughtUp?.();
     })().then(
       () => {
         this._upstream = { status: "online" };
@@ -742,8 +769,13 @@ export class HostSync {
     const hasCursor = this.replicaRestored(host) || this._bootstrapped;
     if (hasCursor && this._groupsBehind) await this.rebootstrap();
     else if (hasCursor && transport.fetchDelta) await this.catchUp(host);
+    // Slices loaded before the first bootstrap (offline, or while it failed) hold their rows as
+    // of their fetch: the snapshot's cursor would skip every event of them in between, so their
+    // rows are fetched again with it (`sync loop, regression seed 1981513777`).
+    else if (!hasCursor && (this._slices.size > 0 || Number(host.engine!.headSeq()) > 0)) await this.rebootstrap();
     else if (!hasCursor) await this.bootstrap(host);
     this._bootstrapped = true;
+    host.markSynced();
     this.pushStatus();
   }
 
@@ -884,18 +916,25 @@ export class HostSync {
       const groups = this._groups ?? this.unionGroups();
       const boot = await transport.fetchBootstrap(groups, p.schemaVersion);
       const slices = [...this._slices.values()];
+      // Slices loaded before, fetched again for the tabs that keep them (the others' rows went
+      // with the clear: they are not loaded any more). Live queries of every cleared slice are
+      // held with what they show until their slice is back, so the update that ends the
+      // replace does not show them without it.
+      const keep = slices.filter((s) => s.tabs.size > 0);
       host.beginReplace();
       try {
         await this.write(() => host.clearOpfs(true));
         this._slices.clear();
+        const kept = new Set(keep.map((s) => sliceKey(s.slice)));
+        this._deps.slicesDropped?.(
+          slices.map((s) => s.slice),
+          new Set(slices.map((s) => sliceKey(s.slice)).filter((k) => !kept.has(k))),
+        );
         await this.ingestBootstrap(host, boot, false);
       } finally {
         host.endReplace();
         this._deps.flushLive();
       }
-      // Slices loaded before, fetched again for the tabs that keep them (the others' rows went
-      // with the clear: they are not loaded any more).
-      const keep = slices.filter((s) => s.tabs.size > 0);
       if (keep.length > 0) {
         const byTabs = new Map<string, { tabs: Set<string>; slices: SliceKey[] }>();
         for (const s of keep) {
@@ -905,6 +944,7 @@ export class HostSync {
           g.slices.push(s.slice);
         }
         for (const g of byTabs.values()) await this.fetchSlicesNow(host, g.slices, g.tabs, true);
+        this._deps.slicesReady?.(keep.map((s) => s.slice));
       }
       this.saveSlices(host);
       // Restored slices no tab keeps went with the clear.
@@ -940,12 +980,30 @@ export class HostSync {
     // A batch is one change for the tabs: its evictions (rows it moved out of the groups) land
     // in the same live update as its events.
     const evicts = b.evictedKeys && b.evictedKeys.length > 0;
-    if (evicts && batchJson) host.beginReplace();
+    // A batch the engine ingests in steps (a large one, or one behind another ingest) is one
+    // change too: tabs get no update between its steps (`sync loop, regression seed 639910363`).
+    const held = Boolean(batchJson) && (evicts || host.ingestsInSteps(batchJson!.length));
+    if (held) host.beginReplace();
     try {
       if (batchJson) await this.write(() => host.applyServerBatch(batchJson));
-      if (evicts) await this.evict(host, b.evictedKeys!, b.headSeq > 0 ? b.headSeq : undefined);
+      if (evicts) {
+        // A partitioned batch's seqs are its partition's, not the engine's one cursor (to which
+        // they were mapped in arrival order), so they cannot bound the eviction by the row's seq:
+        // within a partition, events arrive in order (none after the eviction applied yet); a row
+        // whose last put came from another partition (a move) is that partition's to remove.
+        // (Comparing the partition seq with the row's mapped seq kept rows that left the groups:
+        // `sync loop, regression seed 637379022`.)
+        const partitioned = b.partitionId !== undefined || b.partitionSeqs !== undefined;
+        const keys = partitioned && b.partitionId !== undefined
+          ? b.evictedKeys!.filter((k) => {
+              const owner = this._rowPartition.get(`${k.model}\u0000${k.id}`);
+              return owner === undefined || owner === b.partitionId;
+            })
+          : b.evictedKeys!;
+        await this.evict(host, keys, partitioned ? undefined : b.headSeq > 0 ? b.headSeq : undefined);
+      }
     } finally {
-      if (evicts && batchJson) {
+      if (held) {
         host.endReplace();
         this._deps.flushLive();
       }
@@ -968,6 +1026,8 @@ export class HostSync {
     const pSeqs = { ...host.partitionSeqs };
     let pChanged = false;
     const events: Array<Record<string, unknown>> = [];
+    // Rows a put of this batch makes (before the engine has them).
+    const putHere = new Set<string>();
     // An event the replica already holds (a snapshot taken after the commit, a catch-up that
     // overlapped the live stream) still settles this host's write it carries: the engine drops a
     // pending write only for an id it is told about.
@@ -1015,10 +1075,30 @@ export class HostSync {
       if (seq > max) max = seq;
       // A put without groups keeps the row's (the engine's rule), so on a replica without the
       // row it would make an ungrouped one: the event's effective groups say what the row has.
-      const op =
+      let op =
         ev.op.op === "put" && (ev.op.syncGroups?.length ?? 0) === 0 && (ev.syncGroups?.length ?? 0) > 0
           ? { ...ev.op, syncGroups: [...ev.syncGroups!] }
           : ev.op;
+      // An expanded command (one `batch` event, delivered by its own row's groups) can change
+      // other rows. A row of a model this replica holds whole that it lacks is outside its
+      // groups: a patch of it would make a partial row the server never shows this host
+      // (`sync loop, regression seed 1300514237`), so such parts are dropped. (A partial model's
+      // row may be a slice's not hydrated yet, which a patch must reach.)
+      if (op.op === "batch") {
+        const instant = new Set(this.instantModels(host));
+        const primary = op;
+        const ops = op.ops.filter(
+          (o) =>
+            (o.model === primary.model && o.id === primary.id) ||
+            o.op === "put" ||
+            !instant.has(o.model) ||
+            putHere.has(`${o.model}\u0000${o.id}`) ||
+            engine.getRawConfirmed?.(o.model, o.id) !== undefined,
+        );
+        if (ops.length !== op.ops.length) op = { ...op, ops };
+      }
+      if (op.op === "put") putHere.add(`${op.model}\u0000${op.id}`);
+      else if (op.op === "batch") for (const o of op.ops) if (o.op === "put") putHere.add(`${o.model}\u0000${o.id}`);
       events.push({
         seq,
         clientEventId: ev.clientEventId,

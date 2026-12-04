@@ -317,6 +317,18 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.wal.save_manifest(&self.manifest)
     }
 
+    /// Whether the optimistic view has a pending write on a row of `model`
+    /// (a remote answer for one of its queries would miss it, RFC 0004
+    /// section 6.8).
+    pub fn has_pending_on_model(&self, model: &str) -> bool {
+        self.overlay
+            .layer()
+            .rows()
+            .range(RowKey::new(model, "")..)
+            .next()
+            .is_some_and(|(k, _)| k.model == model)
+    }
+
     pub fn pending_mutations(&self) -> &[PendingMutation] {
         self.overlay.pending()
     }

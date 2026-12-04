@@ -623,6 +623,17 @@ struct Tab {
 }
 
 impl Tab {
+    /// The rows a held subscription kept in the tab (its last result's) are
+    /// checked again with the next update: it no longer waits.
+    fn recheck_members(&mut self, s: &Sub) {
+        for id in &s.members {
+            let k = (s.view.clone(), RowKey::new(s.model(), id.as_str()));
+            if self.held.contains_key(&k) {
+                self.touched.insert(k);
+            }
+        }
+    }
+
     /// Drop remote bases no remote answer names any more; their held rows
     /// are checked again against the engine with the next update.
     fn prune_remote(&mut self) {
@@ -783,6 +794,9 @@ impl LiveTable {
     pub fn unsubscribe(&mut self, tab: TabId, sub: SubId) {
         if let Some(t) = self.tabs.get_mut(&tab) {
             if let Some(s) = t.subs.remove(&sub) {
+                if s.remote == Remote::Waiting {
+                    t.recheck_members(&s);
+                }
                 if s.remote != Remote::Local {
                     t.prune_remote();
                 }
@@ -793,9 +807,11 @@ impl LiveTable {
     // -- remote answers (RFC 0004 section 6.8) ------------------------------------
 
     /// The rows a subscription reads are not local yet (a slice still
-    /// loading): it gets no answer until [`Self::remote_answer`] gives it the
-    /// server's or [`Self::go_local`] lets the engine run it. Only queries of
-    /// the default or the confirmed view (no point reads) wait this way;
+    /// loading, or gone): it gets no answer until [`Self::remote_answer`]
+    /// gives it the server's or [`Self::go_local`] lets the engine run it.
+    /// Meanwhile the tab keeps the result it shows, if any, and the rows it
+    /// names stay in the tab (an update never removes them). Only queries
+    /// of the default or the confirmed view (no point reads) wait this way;
     /// returns whether this one does.
     pub fn hold_remote(&mut self, tab: TabId, sub: SubId) -> bool {
         let Some(s) = self.tabs.get_mut(&tab).and_then(|t| t.subs.get_mut(&sub)) else {
@@ -815,9 +831,12 @@ impl LiveTable {
     /// would answer) and the rows it names, as the server holds them. The
     /// next update sends it, with each row merged with what the engine holds
     /// of it and under the view's pending writes. Returns `false` when the
-    /// subscription is gone or runs locally (the answer is dropped).
-    pub fn remote_answer(
+    /// subscription is gone or runs locally, or when the optimistic view has
+    /// a pending write on the model (the answer is dropped: the query waits
+    /// for the replica, whose result has the write).
+    pub fn remote_answer<O: ObjectStore, W: WalStore>(
         &mut self,
+        e: &SyncbaseEngine<O, W>,
         tab: TabId,
         sub: SubId,
         mut result: SubResult,
@@ -832,6 +851,13 @@ impl LiveTable {
         if s.remote == Remote::Local {
             return false;
         }
+        // The server has not seen the view's pending writes on this model: its
+        // membership would miss them (a comment the tab wrote, absent until the
+        // query runs locally). The query waits for the replica instead.
+        if s.view == LiveView::Optimistic && e.has_pending_on_model(s.model()) {
+            return false;
+        }
+        let was_waiting = s.remote == Remote::Waiting;
         result.sub_id = sub;
         let view = s.view.clone();
         let model = s.model().to_string();
@@ -844,6 +870,11 @@ impl LiveTable {
         s.remote = Remote::Answered(Box::new(result));
         s.dirty = true;
         self.epoch += 1;
+        if was_waiting {
+            let s = t.subs.remove(&sub).expect("sub");
+            t.recheck_members(&s);
+            t.subs.insert(sub, s);
+        }
         t.prune_remote();
         true
     }
@@ -861,8 +892,14 @@ impl LiveTable {
         if s.remote == Remote::Local {
             return;
         }
+        let was_waiting = s.remote == Remote::Waiting;
         s.remote = Remote::Local;
         s.dirty = true;
+        if was_waiting {
+            let s = t.subs.remove(&sub).expect("sub");
+            t.recheck_members(&s);
+            t.subs.insert(sub, s);
+        }
         t.prune_remote();
     }
 
@@ -1095,8 +1132,15 @@ impl LiveTable {
             for k in &keys {
                 let new = rv.get_raw(k).ok().flatten();
                 let old = probe.old.get(&(view.clone(), k.clone()));
+                // A row a tab shows over a server answer's base: the engine's own row may not
+                // change (it has none) while what the tab shows does (a pending write over the
+                // base applied, or dropped), so it is checked again.
+                let over_base = self
+                    .tabs
+                    .values()
+                    .any(|t| t.remote_rows.contains_key(&(view.clone(), k.clone())));
                 if let Some(o) = old {
-                    if same_row(o.as_ref(), new.as_ref()) {
+                    if !over_base && same_row(o.as_ref(), new.as_ref()) {
                         continue;
                     }
                 }
@@ -1673,6 +1717,14 @@ impl LiveTable {
                         rows.entry(view).or_default().insert(key, r);
                     }
                 }
+                // A held subscription (its slice went, RFC 0004 section 6.8) keeps showing
+                // its last result until it runs again: the rows it names stay in the tab.
+                None if t.subs.values().any(|s| {
+                    s.remote == Remote::Waiting
+                        && s.view == view
+                        && s.model() == key.model
+                        && s.members.contains(&key.id)
+                }) => {}
                 None => {
                     t.held.remove(&(view.clone(), key.clone()));
                     header.removed.push(RemovedRow {

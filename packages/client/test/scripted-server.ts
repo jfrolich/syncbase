@@ -60,6 +60,8 @@ export class ScriptedServer {
   /** Committed client event ids -> seq (dedup of re-sent writes). */
   readonly committed = new Map<string, number>();
   readonly rejected = new Set<string>();
+  /** The model of every write rejected so far, in order (tests compare its length across a step). */
+  readonly rejectedModels: string[] = [];
   /** Writes received and not processed, in arrival order (with the groups of the connection that sent them). */
   readonly inbox: Array<PendingMutation & { senderGroups?: string[] }> = [];
   /** Every write received, with its submission count. */
@@ -238,6 +240,7 @@ export class ScriptedServer {
         continue;
       }
       if (this.rejected.has(m.clientEventId)) {
+        this.rejectedModels.push(m.op.model);
         for (const t of this.transports) t.reject(m.clientEventId, "denied");
         continue;
       }
@@ -248,6 +251,7 @@ export class ScriptedServer {
       }
       if (d === "reject") {
         this.rejected.add(m.clientEventId);
+        this.rejectedModels.push(m.op.model);
         for (const t of this.transports) t.reject(m.clientEventId, "denied");
         continue;
       }
@@ -614,6 +618,11 @@ export function memoryOpfs(): OpfsDirectoryHandleLike {
     async removeEntry(name) {
       const t = `${prefix}${name}`;
       for (const k of [...files.keys()]) if (k === t || k.startsWith(`${t}/`)) files.delete(k);
+    },
+    async *keys() {
+      const names = new Set<string>();
+      for (const k of files.keys()) if (k.startsWith(prefix)) names.add(k.slice(prefix.length).split("/")[0]!);
+      yield* names;
     },
   });
   return Object.assign(dir(""), { keys: () => [...files.keys()], del: (k: string) => void files.delete(k), get: (k: string) => files.get(k) });

@@ -209,7 +209,6 @@ export class SyncedStore {
       retainMs: this._dehydrateAfterMs,
       onModelRows: (model) => this._modelVersions.get(model)?.bump(),
       onStatus: (st) => this.applyHostStatus(st),
-      onEntryDropped: (e) => this.onHostEntryDropped(e),
       ...(options.onReject
         ? {
             onReject: (rej) =>
@@ -713,12 +712,19 @@ export class SyncedStore {
   dehydrateSlice(col: ReactiveCollection<any>): number {
     if (col.isWatched) return 0;
     const cache = this._cache;
-    const e = cache.entries().find((x) => {
-      const f = x.req.spec.filter;
-      return x.model === col.modelName && x.view === undefined && x.req.mode === "rows" && f?.type === "eq" && f.field === col.indexName && f.value === col.keyValue;
-    });
-    const ids = e?.result?.ids ?? [];
-    if (e) cache.drop(e);
+    // The collection's own entry (`hostCollection`), not another query of the slice.
+    const own = JSON.stringify({ spec: { model: col.modelName, filter: { type: "eq", field: col.indexName, value: col.keyValue } }, mode: "rows" });
+    const e = cache.entries().find((x) => x.key === own);
+    // Its entry may have gone already (retention): the slice's rows this tab still pools.
+    const ids = e?.result?.ids ?? [...(this._pool.get(col.modelName)?.values() ?? [])].filter((m) => (m as unknown as Record<string, unknown>)[col.indexName] === col.keyValue).map((m) => m.id);
+    if (e && e.watchers === 0 && e.holds === 0) cache.drop(e);
+    // A view still mounted on the slice keeps it, and its rows: the request is refused (RFC 0004
+    // section 6.8: an unloaded slice never empties a mounted view). A cache entry going away
+    // never unloads a slice (section 9): only a request like this one does.
+    if (this.sliceInUse(col.modelName, col.indexName, col.keyValue)) {
+      col.notifyChanged();
+      return 0;
+    }
     // Protected: rows a watched collection of the model shows.
     const watched = new Set<string>();
     for (const other of this._collections.values()) {
@@ -1203,7 +1209,10 @@ export class SyncedStore {
     const cache = this._cache;
     const meta = getModelMeta(ModelCtor);
     const spec: QuerySpec = { model: meta.name, filter: { type: "eq", field: indexName, value: keyValue } };
-    const entry = () => cache.entry({ spec, mode: "rows" });
+    // Bound to its slice like a query of it: the host holds it until the server's answer or the
+    // whole slice is in, never the replica's part of the slice (RFC 0004 section 6.8).
+    const slice = this._sliceOf(ModelCtor, indexName, keyValue);
+    const entry = () => cache.entry({ spec, mode: "rows", ...(slice ? { slice } : {}) });
     const needsSlice = () =>
       this._upstream && (meta.loadStrategy === "partial" || meta.loadStrategy === "lazy");
     let release: (() => void) | null = null;
@@ -1270,19 +1279,14 @@ export class SyncedStore {
     });
   }
 
-  /**
-   * A live entry is going (retention ran out, or memory pressure): when it is a partial slice's
-   * collection, the slice goes too, from the host as well, so a later read fetches it again.
-   */
-  private onHostEntryDropped(e: LiveEntry): void {
-    const f = e.req.spec.filter;
-    if (e.req.mode !== "rows" || e.view !== undefined || !f || f.type !== "eq" || typeof f.value !== "string") return;
-    const meta = this._modelCtors.get(e.model) ? getModelMeta(this._modelCtors.get(e.model)!) : null;
-    if (!meta || !this._upstream || (meta.loadStrategy !== "partial" && meta.loadStrategy !== "lazy")) return;
-    const col = this._collections.get(`${e.model}\x1f${f.field}\x1f${f.value}`);
-    if (!col || col.isWatched || !this.isSliceLoaded(e.model, f.field, f.value)) return;
-    this.evictSlice(e.model, f.field, f.value, e.result?.ids ?? []);
-    col.notifyChanged();
+  /** Whether a live entry that a view watches or a load holds binds this slice. */
+  private sliceInUse(model: string, indexName: string, keyValue: string): boolean {
+    for (const x of this._cache.entries()) {
+      if (x.watchers === 0 && x.holds === 0) continue;
+      const s = x.slice;
+      if (s && s.model === model && s.indexName === indexName && s.keyValue === keyValue) return true;
+    }
+    return false;
   }
 
   /** This tab drops a slice: the host evicts its rows once no tab keeps it. */

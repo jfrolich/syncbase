@@ -47,6 +47,13 @@ export interface LiveSubscribeRequest {
    * them, it answers the query from the server (remote-first), or holds it.
    */
   slice?: { model: string; indexName: string; keyValue: string };
+  /**
+   * The tab shows a result for this query already (a resubscribe after its host changed): if
+   * the new host holds it for its slice, the view keeps that result until the replica answers;
+   * the server is not asked (its answer would be a second change, and one without the writes
+   * the new host restored).
+   */
+  shown?: boolean;
 }
 
 /** A subscription's result (Rust `SubResult`). */
@@ -138,7 +145,8 @@ export type LiveTabMessage =
   | { kind: "unsubscribe"; subId: number }
   | { kind: "read"; reqId: number; keys: RowKey[]; view?: string }
   | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string }
-  | { kind: "release"; keys: RowKey[]; view?: string }
+  /** `reqId`: answered as a `read` once the host processed the release (rows of updates taken before it are dropped). */
+  | { kind: "release"; keys: RowKey[]; view?: string; reqId?: number }
   | { kind: "overlay"; action: "create" | "discard" | "promote"; name: string; fromOptimistic?: boolean };
 
 /** Host to tab: one per host turn per tab with something new. */
@@ -245,6 +253,10 @@ export class LiveHostClient {
   private _syncWaiters: Array<{ reqId: number; answered: boolean; upTo: number; resolve: () => void }> = [];
   private _nextSub = 1;
   private _nextRead = 1;
+  /** Rows released and the release not processed by the host yet: view key -> its `reqId`. */
+  private readonly _releasing = new Map<string, number>();
+  /** `reqId`s of releases the host has not answered. */
+  private readonly _releaseAcks = new Set<number>();
   private _localSeq = 0;
   private _epoch = 0;
   private _appliedLocalSeq = 0;
@@ -334,6 +346,18 @@ export class LiveHostClient {
     this._heldResults.delete(subId);
     this._unanswered.delete(subId);
     this.send({ kind: "unsubscribe", subId });
+    // The last query a new host had not answered went: rows of the old host no result names go now.
+    if (this._staleRows && this._rebindRead?.answered && this._unanswered.size === 0) {
+      queueMicrotask(() => {
+        if (this._staleRows && this._rebindRead?.answered && this._unanswered.size === 0 && !this.midUpdate) this.apply(null, false);
+      });
+    }
+  }
+
+  /** Whether the tab keeps this row from a host it was bound to before (until the new host answered every query). @internal */
+  isStale(model: string, id: string, view?: string): boolean {
+    const k = viewKey(view, model, id);
+    return !this._rows.has(k) && (this._staleRows?.has(k) ?? false);
   }
 
   /** Optimistic write; returns its `localSeq`. */
@@ -378,14 +402,23 @@ export class LiveHostClient {
     this._staleRows?.delete(vk);
   }
 
-  /** Drop rows from the cache and tell the host. */
+  /**
+   * Drop rows from the cache and tell the host. Until the host answers the release (a `read`
+   * of no keys, answered in the first update it takes after processing it), a row of those
+   * keys that arrives was sent before the host forgot it: it is dropped too, or the tab would
+   * hold a row the host no longer tracks (never updated or removed again). A result that
+   * names it is re-run by the release, which sends the row again.
+   */
   release(keys: RowKey[], view?: string): void {
+    const reqId = this._nextRead++;
     for (const k of keys) {
       const vk = viewKey(view, k.model, k.id);
       this._rows.delete(vk);
       this._staleRows?.delete(vk);
+      this._releasing.set(vk, reqId);
     }
-    this.send({ kind: "release", keys, ...(view !== undefined ? { view } : {}) });
+    this._releaseAcks.add(reqId);
+    this.send({ kind: "release", keys, ...(view !== undefined ? { view } : {}), reqId });
   }
 
   overlay(action: "create" | "discard" | "promote", name: string, fromOptimistic = false): void {
@@ -414,6 +447,9 @@ export class LiveHostClient {
     for (const [k, v] of this._rows) stale.set(k, v);
     this._rows.clear();
     this._staleRows = stale;
+    // The new host holds nothing for this tab: no release is outstanding there.
+    this._releasing.clear();
+    this._releaseAcks.clear();
     this._heldResults.clear();
     this._heldRemovals.clear();
     // The new host says again whether it is durable, and counts epochs from its own start.
@@ -424,7 +460,7 @@ export class LiveHostClient {
     this._unanswered.clear();
     for (const req of this._requests.values()) {
       this._unanswered.add(req.subId);
-      this.send({ kind: "subscribe", req });
+      this.send({ kind: "subscribe", req: this._results.has(req.subId) ? { ...req, shown: true } : req });
     }
     const resend = [...this._forwarded.values(), ...this._unacked].sort((a, b) => a.localSeq - b.localSeq);
     for (const w of resend) this.send({ kind: "mutate", ...w });
@@ -519,11 +555,19 @@ export class LiveHostClient {
     const rows: LiveUpdateEvent["rows"] = [];
     let deltas: Map<string, LiveCrdtDelta["fields"]> | null = null;
     for (const d of h.crdtDeltas ?? []) (deltas ??= new Map()).set(viewKey(d.view, d.model, d.id), d.fields);
+    // Releases this part's host turn already processed: their rows in it are the host's again.
+    const reads = h.reads ?? [];
+    for (const read of reads) {
+      if (!this._releaseAcks.delete(read.reqId)) continue;
+      for (const [vk, id] of this._releasing) if (id === read.reqId) this._releasing.delete(vk);
+    }
     let i = 0;
     for (const rv of h.rowViews ?? []) {
       for (let n = 0; n < rv.count; n++, i++) {
         const key = frame.keyAt(i);
         const vk = viewKey(rv.view, key.model, key.id);
+        // Taken before the host processed this tab's release of the row: the host forgets it.
+        if (this._releasing.has(vk)) continue;
         const delta = deltas?.get(vk);
         let held: HeldRow;
         if (delta) {
@@ -556,7 +600,7 @@ export class LiveHostClient {
         this._heldResults.set(r.subId, r);
       }
     }
-    for (const read of h.reads ?? []) {
+    for (const read of reads) {
       this._reads.get(read.reqId)?.(read.found);
       this._reads.delete(read.reqId);
     }
@@ -580,6 +624,13 @@ export class LiveHostClient {
       while (this._unacked.length > 0 && this._unacked[0]!.localSeq <= this._appliedLocalSeq) {
         const w = this._unacked.shift()!;
         if (w.overlay === undefined && !this._durable) this._forwarded.set(w.localSeq, w);
+        // A row kept from the host before a rebind that this write deleted, and that the new
+        // host did not send: it is gone. Kept, it showed again once the delete's patch settled
+        // (`sync loop, regression seed 72278942`).
+        if (w.op.op === "delete" && w.overlay === undefined) {
+          const vk = viewKey(undefined, w.op.model, w.op.id);
+          if (!this._rows.has(vk) && this._staleRows?.delete(vk)) removed.push({ model: w.op.model, id: w.op.id });
+        }
       }
       for (const rej of h.rejects ?? []) {
         this.rejects.push(rej);

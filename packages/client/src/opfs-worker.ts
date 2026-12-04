@@ -30,6 +30,8 @@ export interface OpfsDirectoryHandleLike {
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<OpfsDirectoryHandleLike>;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<OpfsFileHandleLike>;
   removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
+  /** The entry names (`FileSystemDirectoryHandle.keys()`); without it nothing is swept. */
+  keys?(): AsyncIterable<string>;
 }
 
 interface OpfsDirs {
@@ -73,6 +75,12 @@ type OpfsWorkerHostState =
       persistedPartitionSeqs: PartitionCursorMap;
       /** The sync groups the replica holds rows of (the host's sync loop sets them; `null`: unknown). */
       syncGroups: string[] | null;
+      /**
+       * The replica holds the server's state once (a bootstrap finished), saved with the next
+       * flush. A slice loaded before that moves the head too: without it a reopen took such a
+       * replica for a synced one and only caught up (`sync loop, regression seed 2002653464`).
+       */
+      synced: boolean;
     };
 
 type ReadyHost = Extract<OpfsWorkerHostState, { status: "ready" }>;
@@ -199,6 +207,8 @@ export class OpfsWorkerHost {
   private readonly _ingestDirectBytes: number;
   private readonly _ingestSlice: number;
   private _idleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Object files the sweep at open removed (none named by the manifest it opened). */
+  private _orphanSweep: Promise<number> = Promise.resolve(0);
   /** Serializes flushes and compactions, so two never write the manifest at once. */
   private _io: Promise<unknown> = Promise.resolve();
   /**
@@ -318,6 +328,11 @@ export class OpfsWorkerHost {
     );
     this.afterSettle(ready);
     return affected;
+  }
+
+  /** Whether an ingest of `bytes` now runs in steps (over `ingestDirectBytes`, or behind another one). */
+  ingestsInSteps(bytes: number): boolean {
+    return this._ingesting > 0 || bytes > this._ingestDirectBytes;
   }
 
   /** Merge a rows frame (`encodeRows`) into the confirmed state, in slices when large. */
@@ -476,6 +491,7 @@ export class OpfsWorkerHost {
       let slicesJson = "[]";
       let partitionSeqs: PartitionCursorMap = {};
       let syncGroups: string[] | null = null;
+      let synced = false;
       const objectsOnDisk = new Map<string, string>();
       let savedVersion = this._schemaVersion;
       let migrated = false;
@@ -493,8 +509,14 @@ export class OpfsWorkerHost {
           slicesJson = restored.slicesJson;
           partitionSeqs = restored.partitionSeqs;
           syncGroups = restored.syncGroups;
+          synced = restored.synced;
           if (restored.schemaVersion !== null) savedVersion = restored.schemaVersion;
         }
+        // Files a session wrote without a manifest naming them (it crashed between an object
+        // and its manifest, or before deleting what a compaction replaced) are never read again:
+        // removed in the background. This session's files have their own prefix (`_fileNonce`),
+        // so none of them is a candidate.
+        this._orphanSweep = this.sweepOrphans(dirs.objDir, new Set(objectsOnDisk.values()));
         pendingBytes = await this.readOpfsFile(dirs.dbDir, "pending.sbw1");
         if (restored?.schemaVersion === null && pendingBytes && pendingBytes.length > 0) {
           // No replica, but unsent writes: `schema.json` names the version that wrote them
@@ -524,6 +546,7 @@ export class OpfsWorkerHost {
             slicesJson = "[]";
             partitionSeqs = {};
             syncGroups = null;
+            synced = false;
           }
           if (pendingBytes && pendingBytes.length > 0) {
             const all = decodeWire<PendingMutation[]>(pendingBytes);
@@ -535,9 +558,16 @@ export class OpfsWorkerHost {
         } else {
           this._openedReplica = { savedVersion, outcome: "same" };
         }
-        // Everything on disk is now at this version (a replica without a manifest yet still
-        // has its pending writes' version).
-        if (migrated || this._openedReplica.outcome !== "same" || !(await this.readOpfsFile(dirs.dbDir, "schema.json"))) {
+        // Everything on disk is now at this version, and so is every pending write it saves from
+        // now on: `schema.json` names it whenever it named another (an empty replica opened by a
+        // newer build kept the old version there, so its later pending writes were migrated
+        // again on the next open: `sync loop, regression seed 173854067`).
+        const schemaFile = await this.readOpfsFile(dirs.dbDir, "schema.json");
+        let fileVersion: number | null = null;
+        try {
+          if (schemaFile) fileVersion = Number((JSON.parse(new TextDecoder().decode(schemaFile)) as { schemaVersion?: number }).schemaVersion ?? 1);
+        } catch {}
+        if (fileVersion !== this._schemaVersion) {
           await this.writeOpfsFile(dirs.dbDir, "schema.json", new TextEncoder().encode(JSON.stringify({ schemaVersion: this._schemaVersion })));
         }
       }
@@ -570,6 +600,7 @@ export class OpfsWorkerHost {
         partitionSeqs,
         persistedPartitionSeqs: migrated ? {} : { ...partitionSeqs },
         syncGroups,
+        synced,
       };
       // A migrated replica is saved again at once (segments of the new version, then the manifest).
       if (migrated) void this.flushL0().catch(() => {});
@@ -768,6 +799,18 @@ export class OpfsWorkerHost {
     return this._state.status === "ready" ? this._state.syncGroups : null;
   }
 
+  /** Whether the replica holds the server's state once (see `ReadyHost.synced`). */
+  get synced(): boolean {
+    return this._state.status === "ready" && this._state.synced;
+  }
+
+  markSynced(): void {
+    const ready = this.requireReady();
+    if (ready.synced) return;
+    ready.synced = true;
+    this.scheduleIdleFlush(ready);
+  }
+
   setSyncGroups(groups: string[]): void {
     const ready = this.requireReady();
     ready.syncGroups = [...groups];
@@ -834,7 +877,9 @@ export class OpfsWorkerHost {
   /** Live writes still pending in the engine (what the host sends upstream), in order. */
   liveWrites(): PendingMutation[] {
     if (this._state.status !== "ready") return [];
-    this.settleLiveWrites(this._state);
+    // Writes settled here leave the file too: forgotten without a save, a restart brought a
+    // rejected write back (`sync loop, regression seed 1286499365`).
+    if (this.settleLiveWrites(this._state)) void this.savePendingFile(this._state);
     return [...this._state.livePending.values()].sort((a, b) => a.localSeq - b.localSeq);
   }
 
@@ -969,6 +1014,33 @@ export class OpfsWorkerHost {
     }
   }
 
+  private async sweepOrphans(objDir: OpfsDirectoryHandleLike, named: Set<string>): Promise<number> {
+    if (!objDir.keys) return 0;
+    const t0 = this._trace?.now() ?? 0;
+    const orphans: string[] = [];
+    try {
+      for await (const name of objDir.keys()) {
+        if (!named.has(name) && !name.startsWith(`${this._fileNonce}-`)) orphans.push(name);
+      }
+    } catch {
+      return 0;
+    }
+    let n = 0;
+    for (const name of orphans) {
+      try {
+        await objDir.removeEntry(name);
+        n++;
+      } catch {}
+    }
+    if (n > 0) this._trace?.add("open.sweep", t0, { n });
+    return n;
+  }
+
+  /** The object files the sweep at open removed (tests). */
+  orphansSwept(): Promise<number> {
+    return this._orphanSweep;
+  }
+
   private segmentIds(ready: ReadyHost): string[] {
     const manifest = JSON.parse(ready.engine.manifestJson()) as { segments?: Array<{ id: string }> };
     return (manifest.segments ?? []).map((seg) => seg.id);
@@ -1012,10 +1084,11 @@ export class OpfsWorkerHost {
     slicesJson: string;
     partitionSeqs: PartitionCursorMap;
     syncGroups: string[] | null;
+    synced: boolean;
     schemaVersion: number | null;
   } | null> {
     const manifestBytes = await this.readOpfsFile(dbDir, "manifest.json");
-    if (!manifestBytes) return { engine: null, slicesJson: "[]", partitionSeqs: {}, syncGroups: null, schemaVersion: null };
+    if (!manifestBytes) return { engine: null, slicesJson: "[]", partitionSeqs: {}, syncGroups: null, synced: false, schemaVersion: null };
     let manifest: {
       format?: number;
       engine?: unknown;
@@ -1023,6 +1096,7 @@ export class OpfsWorkerHost {
       loadedSlices?: unknown[];
       partitionSeqs?: PartitionCursorMap;
       syncGroups?: string[];
+      synced?: boolean;
       schemaVersion?: number;
     };
     try {
@@ -1053,6 +1127,7 @@ export class OpfsWorkerHost {
       slicesJson: Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]",
       partitionSeqs: manifest.partitionSeqs && typeof manifest.partitionSeqs === "object" ? { ...manifest.partitionSeqs } : {},
       syncGroups: Array.isArray(manifest.syncGroups) ? [...manifest.syncGroups] : null,
+      synced: manifest.synced === true,
       // A replica saved before versions were recorded is version 1.
       schemaVersion: typeof manifest.schemaVersion === "number" ? manifest.schemaVersion : 1,
     };
@@ -1117,6 +1192,7 @@ export class OpfsWorkerHost {
     };
     if (Object.keys(persistedPartitionSeqs).length > 0) manifest.partitionSeqs = persistedPartitionSeqs;
     if (syncGroups) manifest.syncGroups = syncGroups;
+    manifest.synced = ready.synced;
     await this.writeOpfsFile(dirs.dbDir, "manifest.json", new TextEncoder().encode(JSON.stringify(manifest)));
     return true;
   }

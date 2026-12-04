@@ -134,6 +134,8 @@ export class LiveEntry {
   readonly model: string;
   readonly view: string | undefined;
   subId: number | null = null;
+  /** The partial slice the query binds (RFC 0004 section 6.8), if any. */
+  slice: LiveSubscribeRequest["slice"] | undefined;
   result: LiveResult | null = null;
   /** Bumped when the result changes; watched by views that read it. */
   readonly version: Signal<number>;
@@ -292,6 +294,7 @@ export class HostCache {
         },
       );
       e = created;
+      if (q.slice) e.slice = q.slice;
       this._entries.set(key, e);
       e.subId = this.client.subscribe(sent);
       this._bySub.set(e.subId, e);
@@ -385,7 +388,11 @@ export class HostCache {
     const out: Model[] = [];
     const checkDeletes = this._deleted.size > 0;
     for (const id of ids) {
-      if (checkDeletes && this._deleted.has(viewKey(e.view, e.model, id))) continue;
+      const vk = viewKey(e.view, e.model, id);
+      if (checkDeletes && this._deleted.has(vk)) continue;
+      // A server answer keeps its ids until the query runs locally (RFC 0004 section 6.8): a row
+      // deleted since is gone from the tab, and its old instance is not shown.
+      if (!this.client.has(e.model, id, e.view) && !this._patchByKey.has(vk)) continue;
       const m = this.model(e.view, e.model, id);
       if (m) out.push(m);
     }
@@ -590,6 +597,9 @@ export class HostCache {
         rehydrate.set(vk, { view: r.view, model: r.model, id: r.id });
         if (!this._pins.has(vk)) this.lruTouch(vk, r);
       }
+      // A result may name a row that went (a server answer's, RFC 0004 section 6.8): item
+      // arrays are built again on their next read.
+      if (ev.removed.length > 0) this._deletes++;
       for (const r of ev.removed) {
         const vk = viewKey(r.view, r.model, r.id);
         touchedModels.add(r.model);

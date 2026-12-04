@@ -1166,7 +1166,7 @@ impl WasmEngine {
     pub fn live_remote_answer(&mut self, tab: u32, sub_id: u32, result_json: &str, rows: &[u8]) -> Result<bool, JsValue> {
         let result: SubResult = serde_json::from_str(result_json).map_err(to_js_err)?;
         let rows = syncbase_core::decode_rows(rows).map_err(to_js_err)?;
-        Ok(self.live.remote_answer(tab, sub_id, result, rows))
+        Ok(self.live.remote_answer(&self.inner, tab, sub_id, result, rows))
     }
 
     /// The subscription's rows are local: the engine answers it from now on.

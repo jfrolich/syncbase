@@ -34,6 +34,10 @@ export interface Metrics {
   workerHeapMB?: number;
   workerBackingMB?: number;
   workerWasmMB?: number;
+  /** Slice fetches during the ten cold switches (0 required). */
+  coldSwitchFetches?: number;
+  /** Worker WebAssembly memory growth over the cold switches (8 MB at most). */
+  coldSwitchWasmGrowthMB?: number;
   domNodes?: number;
   fallbacksAfterFirstScreen: number;
   secondLoadFirstScreenMs: number;
@@ -112,6 +116,8 @@ const ROWS: Row[] = [
   { label: "worker JS heap (MB)", target: "reported", value: (m) => m.workerHeapMB ?? Number.NaN },
   { label: "worker ArrayBuffer backing store (MB)", target: "reported", value: (m) => m.workerBackingMB ?? Number.NaN },
   { label: "worker WebAssembly memory, the engine (MB)", target: "reported", value: (m) => m.workerWasmMB ?? Number.NaN },
+  { label: "slice fetches during the cold switches", target: "0", value: (m) => m.coldSwitchFetches ?? Number.NaN },
+  { label: "worker WebAssembly growth over the cold switches (MB)", target: "8 at most", value: (m) => m.coldSwitchWasmGrowthMB ?? Number.NaN },
   { label: "server-cold view switch (the team's issues not local yet)", target: "reported", value: (m) => pct(m.serverColdSwitchMs, 1) },
 ];
 

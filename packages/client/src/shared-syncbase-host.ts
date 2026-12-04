@@ -214,6 +214,12 @@ interface WaitingSub {
   answered: boolean;
   /** The server's answer is being fetched. */
   asking: Promise<void> | null;
+  /**
+   * A view a tab showed before this host started (a rebind): it keeps that result until this
+   * host caught up with the server once, not only until its slice is in (a restored replica is
+   * behind the server: going local on it would show an older state, then the newer one).
+   */
+  catchUp?: boolean;
 }
 
 interface TabSession {
@@ -313,9 +319,15 @@ export class SharedSyncbaseHost {
       subscriptions: () => this.computeUnionSubscriptions(),
       holdModels: (models) => this.holdModels(models),
       beforeSliceFetch: (slices) => this.remoteAnswersFor(slices),
+      sliceBound: (slice) => this.sliceBound(slice),
+      slicesDropped: (slices, reload) => this.slicesDropped(slices, reload),
+      slicesReady: (slices) => this.slicesReady(slices),
       trace: this.trace,
       releaseModel: (model) => this.releaseModel(model),
-      status: (status) => this.broadcast({ type: "syncStatus", status: this._waitingForDb ? { ...status, waitingForDatabase: true } : status }),
+      caughtUp: () => this.markCaughtUp(),
+      status: (status) => {
+        this.broadcast({ type: "syncStatus", status: this._waitingForDb ? { ...status, waitingForDatabase: true } : status });
+      },
       opened: (transport) => {
         if (!transport.onConnectionState) this.upstreamState("connected");
       },
@@ -702,6 +714,8 @@ export class SharedSyncbaseHost {
         return;
       case "release":
         engine.liveRelease!(t, msg.view ?? null, JSON.stringify(msg.keys));
+        // Answered with the next update the engine takes for this tab (`LiveHostClient.release`).
+        if (msg.reqId !== undefined) engine.liveRead!(t, msg.reqId, msg.view ?? null, "[]");
         return;
       case "mutate": {
         tab.lastMutateSeq = Math.max(tab.lastMutateSeq ?? 0, msg.localSeq);
@@ -744,14 +758,19 @@ export class SharedSyncbaseHost {
    * tab asking for it.
    */
   private subscribeLive(tab: TabSession, engine: RustWasmEngineInstance, req: LiveSubscribeRequest): void {
-    const { slice, ...rest } = req;
+    const { slice, shown, ...rest } = req;
     tab.liveSubs.set(req.subId, req);
     engine.liveSubscribe!(tab.liveTab!, JSON.stringify({ ...rest, spec: toWireQuerySpec(req.spec) }));
-    if (!slice || !this._transport || !this._opfsHost || this._sync.sliceLoaded(this._opfsHost, slice)) return;
+    if (!slice || !this._transport || !this._opfsHost) return;
+    const loaded = this._sync.sliceLoaded(this._opfsHost, slice);
+    // A view that shows a result already (a resubscribe after its host changed) keeps it, until
+    // its slice is in and, while online, this host caught up once.
+    const catchUp = shown === true && !this._caughtUp && this.wantsOnline();
+    if (loaded && !catchUp) return;
     if (!engine.liveHoldRemote?.(tab.liveTab!, req.subId)) return;
-    const w: WaitingSub = { req, slice, answered: false, asking: null };
+    const w: WaitingSub = { req, slice, answered: shown === true, asking: null, catchUp };
     tab.remoteSubs.set(req.subId, w);
-    this.fetchForWaiting(tab, w);
+    if (!loaded) this.fetchForWaiting(tab, w);
   }
 
   /** Load a waiting query's slice (released once in) and ask the server for its answer meanwhile. */
@@ -770,6 +789,57 @@ export class SharedSyncbaseHost {
     return false;
   }
 
+  /** This host caught up with the server once: views kept from a previous host run here now. */
+  private _caughtUp = false;
+
+  /** Whether this host caught up with the server once since it started (tests). */
+  get caughtUp(): boolean {
+    return this._caughtUp;
+  }
+
+  private markCaughtUp(): void {
+    if (this._caughtUp) return;
+    this._caughtUp = true;
+    const ready: SliceKey[] = [];
+    for (const tab of this._tabs.values()) {
+      for (const w of tab.remoteSubs.values()) {
+        if (!w.catchUp) continue;
+        w.catchUp = false;
+        if (this._opfsHost && this._sync.sliceLoaded(this._opfsHost, w.slice)) ready.push(w.slice);
+      }
+    }
+    if (ready.length > 0) this.slicesReady(ready);
+  }
+
+  /** Whether a tab's live query binds `slice`. */
+  private sliceBound(slice: SliceKey): boolean {
+    const k = sliceKey(slice);
+    for (const tab of this._tabs.values()) for (const req of tab.liveSubs.values()) if (req.slice && sliceKey(req.slice) === k) return true;
+    return false;
+  }
+
+  /**
+   * Slices left the replica: each live query that binds one is held with the result it shows
+   * (the engine keeps the rows that result names in the tab) until its slice is back, then
+   * runs on the replica and sends only what changed (RFC 0004 section 6.8). The server is not
+   * asked meanwhile: its answer would be a second change. `reload` slices are loaded again.
+   */
+  private slicesDropped(slices: SliceKey[], reload: ReadonlySet<string>): void {
+    const engine = this._opfsHost?.engine;
+    if (!engine?.liveHoldRemote) return;
+    const keys = new Set(slices.map(sliceKey));
+    for (const tab of this._tabs.values()) {
+      if (tab.liveTab === undefined) continue;
+      for (const [subId, req] of tab.liveSubs) {
+        if (!req.slice || !keys.has(sliceKey(req.slice)) || tab.remoteSubs.has(subId)) continue;
+        if (!engine.liveHoldRemote(tab.liveTab, subId)) continue;
+        const w: WaitingSub = { req, slice: req.slice, answered: true, asking: null };
+        tab.remoteSubs.set(subId, w);
+        if (reload.has(sliceKey(req.slice))) this.fetchForWaiting(tab, w);
+      }
+    }
+  }
+
   /** Slices are loaded: the queries that waited for them run in the engine from now on. */
   private slicesReady(slices: SliceKey[]): void {
     const keys = new Set(slices.map(sliceKey));
@@ -777,7 +847,10 @@ export class SharedSyncbaseHost {
       const engine = this._opfsHost?.engine;
       for (const tab of this._tabs.values()) {
         for (const [subId, w] of tab.remoteSubs) {
-          if (!keys.has(sliceKey(w.slice))) continue;
+          if (!keys.has(sliceKey(w.slice)) || (w.catchUp && !this._caughtUp)) continue;
+          // A slice that left again before this ran (a rebootstrap cleared it): the query keeps
+          // waiting for it (`sync loop, regression seed 2065216702`).
+          if (!this._opfsHost || !this._sync.sliceLoaded(this._opfsHost, w.slice)) continue;
           tab.remoteSubs.delete(subId);
           if (tab.liveTab !== undefined) engine?.liveGoLocal?.(tab.liveTab, subId);
         }
@@ -996,7 +1069,10 @@ export class SharedSyncbaseHost {
               const more = e.liveHasUpdate?.(tab.liveTab) ?? false;
               if (more) split = true;
               const status = { headSeq: Number(e.headSeq()), pending: host?.livePendingCount ?? 0 };
-              const target = tab.lastMutateSeq ?? 0;
+              // Only a last part carries the acknowledgement (`appliedLocalSeq`): a write is never
+              // acknowledged (`liveAck`) before the update that shows its effect is complete, or the
+              // tab drops its patch and shows the row without the write in between.
+              const target = more ? (tab.ackedSeq ?? 0) : (tab.lastMutateSeq ?? 0);
               const capped = !durableNow && target > (tab.ackedSeq ?? 0);
               const ack = capped ? { ackCap: tab.ackedSeq ?? 0 } : {};
               if (frame) tab.port.postMessage({ type: "liveUpdate", frame, ...(more ? { more } : {}), status, ...ack }, [frame.buffer]);

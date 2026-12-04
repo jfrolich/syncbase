@@ -336,6 +336,43 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h2.host.dispose();
   });
 
+  test("object files no saved manifest names (a crash between an object and its manifest) are removed on open", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("x", "g:1"), put("y", "g:1")]);
+    const opfs = memoryOpfs();
+    const h1 = open(srv, opfs);
+    const a = tab(h1, ["g:1"]);
+    await a.connect();
+    await settle(h1, [a]);
+    await h1.host.opfsHost!.flushL0();
+    a.dispose();
+    h1.host.dispose();
+    const objects = () => (opfs as unknown as { keys(): string[] }).keys().filter((k) => k.startsWith("syncbase-reopen/objects/"));
+    const named = objects();
+    expect(named.length).toBeGreaterThan(0);
+    // What a session that crashed leaves: a segment and an index file written, no manifest naming them.
+    const orphans = ["syncbase-reopen/objects/crashed-seg-000009.sbseg", "syncbase-reopen/objects/crashed-idx-000009-g3.sbidx"];
+    const dir = await (await opfs.getDirectoryHandle("syncbase-reopen")).getDirectoryHandle("objects");
+    for (const o of orphans) {
+      const w = await (await dir.getFileHandle(o.split("/").at(-1)!, { create: true })).createWritable!();
+      await w.write(new Uint8Array([1, 2, 3]));
+      await w.close();
+    }
+    expect(objects().sort()).toEqual([...named, ...orphans].sort());
+
+    const h2 = open(srv, opfs);
+    const a2 = tab(h2, ["g:1"]);
+    await a2.connect();
+    await settle(h2, [a2]);
+    expect(await h2.host.opfsHost!.orphansSwept()).toBe(2);
+    // The manifest's files stay (and what this session wrote since); the replica reads as before.
+    for (const k of named) expect(objects()).toContain(k);
+    for (const o of orphans) expect(objects()).not.toContain(o);
+    expect(h2.host.opfsHost!.engine!.get("Issue", "y")).toBeDefined();
+    a2.dispose();
+    h2.host.dispose();
+  });
+
   test("groups added while the server is down are bootstrapped when it is back", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put("x", "g:1"), put("y", "g:2")]);

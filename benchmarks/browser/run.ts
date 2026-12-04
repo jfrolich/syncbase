@@ -445,6 +445,30 @@ async function loadTimeline(chrome: Chrome, page: Page, from: number, windowMs: 
   return lines.sort((a, b) => a[0] - b[0]).slice(0, 200).map(([t, x]) => `  ${t.toFixed(0).padStart(6)}  ${x}`);
 }
 
+/**
+ * The SharedWorker's slice fetches (`/sync/partial` requests and the host's `slice.fetch` trace
+ * entries) since `since` (absolute ms), and its WebAssembly memory now.
+ */
+async function workerProbe(chrome: Chrome, since: number): Promise<{ fetches: number; wasmBytes: number | null }> {
+  const wt = (await chrome.targets()).find((t) => t.type === "shared_worker");
+  if (!wt) return { fetches: 0, wasmBytes: null };
+  const w = await chrome.attach(wt.targetId);
+  const r = await w
+    .send("Runtime.evaluate", {
+      expression: `(async () => JSON.stringify({ origin: performance.timeOrigin, res: performance.getEntriesByType("resource").filter((e) => e.name.includes("/sync/partial")).map((e) => e.startTime), trace: (self.__syncbaseHost ? self.__syncbaseHost.trace.entries : []).filter((e) => e.name === "slice.fetch").map((e) => e.at), wasm: self.__syncbaseWasmBytes ? await self.__syncbaseWasmBytes() : null }))()`,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    .catch(() => null);
+  if (!r?.result?.value) return { fetches: 0, wasmBytes: null };
+  const v = JSON.parse(r.result.value) as { origin: number; res: number[]; trace: number[]; wasm: number | null };
+  const fetches = v.res.filter((t) => v.origin + t >= since).length + v.trace.filter((t) => t >= since).length;
+  return { fetches, wasmBytes: v.wasm };
+}
+
+/** Harness checks a run must pass besides flicker (exit 1 otherwise). */
+const harnessFailures: string[] = [];
+
 const p = (xs: number[], q: number) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.ceil(xs.length * q) - 1)]! : NaN);
 const r2 = (x: number) => Math.round(x * 100) / 100;
 
@@ -529,12 +553,23 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
       const t = await breakdown(page, "view switch, preloaded", () => navClick(page, teams[i % 3]!, 250, "preloaded switch"));
       if (t !== null) m.switchPreloadedMs.push(r2(t));
     }
+    // A tab's cache entries going away never unload a slice from the host's replica (RFC 0004
+    // section 9): the cold switches fetch nothing and the worker's memory stays where it was.
+    const coldFrom = (await page.eval<number>("performance.timeOrigin + performance.now()")) ?? Date.now();
+    const coldBefore = await workerProbe(chrome, coldFrom);
     for (let i = 0; i < SAMPLES; i++) {
       await Bun.sleep(100);
       await dropIdleEntries(page);
       const t = await breakdown(page, "view switch, cold", () => navClick(page, teams[i % 3]!, null, "cold switch"));
       if (t !== null) m.switchColdMs.push(r2(t));
     }
+    await Bun.sleep(500);
+    const coldAfter = await workerProbe(chrome, coldFrom);
+    m.coldSwitchFetches = coldAfter.fetches;
+    if (coldBefore.wasmBytes !== null && coldAfter.wasmBytes !== null) m.coldSwitchWasmGrowthMB = r2((coldAfter.wasmBytes - coldBefore.wasmBytes) / 1e6);
+    log(`  cold switches: ${coldAfter.fetches} slice fetches, worker WASM ${m.coldSwitchWasmGrowthMB ?? "?"} MB growth`);
+    if (coldAfter.fetches > 0) harnessFailures.push(`${rows} rows${VIEW.phone ? " (phone)" : ""}: the cold switches fetched ${coldAfter.fetches} slices (a dropped cache entry unloaded a slice)`);
+    if ((m.coldSwitchWasmGrowthMB ?? 0) > 8) harnessFailures.push(`${rows} rows${VIEW.phone ? " (phone)" : ""}: worker WASM memory grew ${m.coldSwitchWasmGrowthMB} MB over the cold switches`);
 
     // 4. Status change in a filtered view: the row leaves "Active" when set to Backlog.
     log(`  step 4: Status change in a filtered view: the row leaves "Active" wh`);
@@ -634,7 +669,12 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
       m.titleEditEventTimingMax = r2(Math.max(0, ...ev.filter((e) => ["keydown", "keypress", "input", "keyup", "beforeinput"].includes(e.name)).map((e) => e.dur)));
       const over = ev.filter((e) => ["keydown", "keypress", "input", "beforeinput"].includes(e.name) && e.dur > 16);
       m.titleEditEventsOver16 = over.length;
-      if (over.length) log(`  title edit: Event Timing over 16 ms: ${over.map((e) => `${e.name} ${e.dur} ms (handlers ${e.proc.toFixed(1)})`).join(", ")}`);
+      if (over.length) {
+        log(`  title edit: Event Timing over 16 ms: ${over.map((e) => `${e.name} ${e.dur} ms (handlers ${e.proc.toFixed(1)}) at ${(e.start - editStart).toFixed(0)}`).join(", ")}`);
+        // What the engine host did around them (its trace, ms from the first key).
+        const origin = await page.eval<number>("performance.timeOrigin");
+        for (const l of await loadTimeline(chrome, page, origin + editStart, 3000)) log(`    ${l}`);
+      }
       await page.key("Escape", "Escape", 27);
       await press(page, VIEW.width / 2, VIEW.height - 40);
       await Bun.sleep(500);
@@ -838,6 +878,10 @@ for (const rows of ROWS) {
 writeFileSync(path.join(OUT, `${LABEL}.md`), renderMarkdown(LABEL, results, { root: ROOT, samples: SAMPLES, chrome: "headless Chrome (installed), desktop 1440x900; the 4x CPU column is a phone (390x844, touch, mobile emulation)" }));
 log(`wrote ${path.join(OUT, `${LABEL}.md`)}`);
 const flickered = results.flatMap((r) => r.metrics.flicker ?? []);
+if (harnessFailures.length > 0) {
+  for (const f of harnessFailures) log(`FAIL: ${f}`);
+  process.exitCode = 1;
+}
 if (flickered.length > 0) {
   log(`FAIL: ${flickered.length} screens broke RFC 0004 section 10.4 (see the report)`);
   process.exitCode = 1;

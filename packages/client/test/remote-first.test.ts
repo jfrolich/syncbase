@@ -221,4 +221,45 @@ describe("remote-first views (RFC 0004 section 6.8)", () => {
     store.dispose?.();
     host.host.dispose();
   }, 60_000);
+
+  test("a tab's cache entries of a loaded slice going away leave the slice in the replica: the next visit is local, with no fetch", async () => {
+    const { transport, host, store, releasePartials } = setup();
+    releasePartials();
+    await store.connect();
+    // The app loads the team's slice (a `where` collection, as `trackSlice` / `preload` do).
+    await store.where(Issue, "teamId", "eng").load();
+    const first = watch(engView(store));
+    await host.settled();
+    await store.settled();
+    expect(host.host.sync.slices().map((s) => s.keyValue)).toEqual(["eng"]);
+    const shown = first.values.at(-1);
+    first.stop();
+    // Retention ran out (or memory pressure): every unwatched entry of the tab goes.
+    const cache = (store as unknown as { _cache: { entries(): unknown[]; drop(e: unknown): void } })._cache;
+    // One at a time, as their timers run out, the view's own entry first.
+    for (const e of cache.entries().reverse()) {
+      cache.drop(e);
+      await host.settled();
+      await store.settled();
+    }
+    expect(cache.entries()).toHaveLength(0);
+    await host.settled();
+    await store.settled();
+    // The replica keeps the slice and its rows (RFC 0004 section 9): only an explicit request
+    // (dehydrateSlice, a collection's dehydrateAfterMs, a group shrink) unloads it.
+    expect(host.host.sync.slices().map((s) => s.keyValue)).toEqual(["eng"]);
+    const engine = host.host.opfsHost!.engine!;
+    for (const v of shown as string[]) expect(engine.getRawConfirmed!("Issue", v.split(":")[0]!)).toBeDefined();
+    const partials = transport.calls.partial;
+    const queries = transport.calls.query;
+    const again = watch(engView(store));
+    await host.settled();
+    await store.settled();
+    expect(again.values.at(-1)).toEqual(shown);
+    expect(transport.calls.partial).toBe(partials);
+    expect(transport.calls.query).toBe(queries);
+    again.stop();
+    store.dispose?.();
+    host.host.dispose();
+  }, 60_000);
 });

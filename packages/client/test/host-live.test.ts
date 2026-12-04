@@ -43,7 +43,9 @@ import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import { ScriptedServer, memoryOpfs, type ScriptedTransport } from "./scripted-server.ts";
 import {
   type LiveHostClient,
+  type LiveResult,
   type LiveSubscribeRequest,
+  type RowKey,
   type MutationOp,
   type PendingMutation,
   type QuerySpec,
@@ -565,26 +567,28 @@ class World {
       expect(t.errors.filter((m) => !/overlay/i.test(m)), `${ctx} tab ${ti} errors`).toEqual([]);
       for (const subId of t.subscriptions()) {
         const req = t.request(subId)!;
-        const fresh = JSON.parse(e.liveRunFresh!(JSON.stringify({ ...req, spec: toWireQuerySpec(req.spec) })));
-        expect(t.result(subId), `${ctx} tab ${ti} sub ${subId} ${JSON.stringify(req)}`).toEqual(fresh);
+        const { slice: _slice, ...asked } = req;
+        const fresh = JSON.parse(e.liveRunFresh!(JSON.stringify({ ...asked, spec: toWireQuerySpec(req.spec) })));
+        const expected = this.expectedResult(ti, subId, req, fresh);
+        expect(t.result(subId), `${ctx} tab ${ti} sub ${subId} ${JSON.stringify(req)}`).toEqual(expected);
         if (process.env.LIVE_DEBUG) stat(fresh);
-        if ((req.mode === "rows" || req.mode === "get") && !fresh.error) {
-          for (const id of fresh.ids ?? []) {
-            const held = t.row(req.spec.model, id, req.overlay ?? (req.confirmed ? "__confirmed" : undefined));
+        if ((req.mode === "rows" || req.mode === "get") && expected && !expected.error) {
+          for (const id of expected.ids ?? []) {
+            const view = req.overlay ?? (req.confirmed ? "__confirmed" : undefined);
+            // A server answer keeps the ids it gave until the query runs locally; a row deleted
+            // since (or with a pending write over it) is checked by the held-row oracle.
+            if (expected !== fresh && this.mayLackRow(ti, req, view, { model: req.spec.model, id })) continue;
+            const held = t.row(req.spec.model, id, view);
             expect(held, `${ctx} tab ${ti} sub ${subId} row ${id}`).toBeDefined();
           }
         }
       }
       // Every held row is current in its view.
       for (const { view, key } of t.heldRows()) {
-        const bytes =
-          view === undefined
-            ? e.get(key.model, key.id)
-            : view === "__confirmed"
-              ? e.getConfirmed!(key.model, key.id)
-              : e.getInOverlay!(view, key.model, key.id);
-        expect(bytes, `${ctx} tab ${ti} holds ${view ?? ""}/${key.id}, gone`).toBeDefined();
-        expect(encodeRow(t.row(key.model, key.id, view)!), `${ctx} tab ${ti} holds a stale ${view ?? ""}/${key.id}`).toEqual(bytes!);
+        const bytes = this.expectedHeldRow(ti, view, key);
+        if (bytes === "unchecked") continue;
+        expect(bytes, `${ctx} tab ${ti} holds ${view ?? ""}/${key.model}/${key.id}, gone`).toBeDefined();
+        expect(encodeRow(t.row(key.model, key.id, view)!), `${ctx} tab ${ti} holds a stale ${view ?? ""}/${key.model}/${key.id}`).toEqual(bytes!);
       }
       expect(t.pendingWrites, `${ctx} tab ${ti} unacknowledged writes`).toBe(0);
       // A durable host keeps no re-send list in the tab.
@@ -593,6 +597,28 @@ class World {
     }
   }
 
+  /** Whether a result may name a row the tab lacks (`SyncWorld`: a server answer's row deleted since). */
+  mayLackRow(_ti: number, _req: Omit<LiveSubscribeRequest, "subId">, _view: string | undefined, _key: RowKey): boolean {
+    return false;
+  }
+
+  /** What a tab's subscription must show once settled: a fresh run on the host (`SyncWorld`: or the server's answer). */
+  expectedResult(_ti: number, _subId: number, _req: LiveSubscribeRequest, fresh: LiveResult): LiveResult | undefined {
+    return fresh;
+  }
+
+  /** The row a tab must hold, as the host's engine has it in that view (`SyncWorld`: or over a server answer's row). */
+  expectedHeldRow(ti: number, view: string | undefined, key: RowKey): Uint8Array | undefined | "unchecked" {
+    // A row kept from the tab's previous host while the new one has not answered every query
+    // (a view keeps its old result, and its rows, until then).
+    if (this.tabs[ti]?.isStale(key.model, key.id, view)) return "unchecked";
+    const e = this.wasmEngine;
+    return view === undefined
+      ? e.get(key.model, key.id)
+      : view === "__confirmed"
+        ? e.getConfirmed!(key.model, key.id)
+        : e.getInOverlay!(view, key.model, key.id);
+  }
 }
 
 /** `clientEventId`s of the engine's default-view pending writes, sorted. */
@@ -854,6 +880,19 @@ function gatedPort(port: SharedPortLike) {
   };
 }
 
+/** A decoded instance's scalar fields (what the suite's models declare). */
+function modelFields(m: Model): Record<string, unknown> {
+  if (m instanceof Comment) return { issueId: m.issueId, text: m.text };
+  const it = m as Issue;
+  return { title: it.title, status: it.status, prio: it.prio, note: it.note };
+}
+
+/** A row's scalar fields with the model's initializers for the ones it lacks (what an instance shows). */
+function withDefaults(model: string, f: Record<string, unknown>): Record<string, unknown> {
+  if (model === "Comment") return { issueId: f.issueId ?? "", text: f.text ?? "" };
+  return { title: f.title ?? "", status: f.status ?? "todo", prio: f.prio ?? 0, note: f.note ?? "" };
+}
+
 /** What a view shows of a row: liveness, sync groups and scalar fields. */
 function visible(row: RowState | undefined | null): unknown {
   if (!row || isRowDeleted(row)) return null;
@@ -868,6 +907,19 @@ interface Mount {
   read: () => unknown;
   values: unknown[];
   stop: (() => void) | null;
+  /** The issue whose comment slice the view reads (partial-slice views). */
+  slice?: string;
+  /** Index of the first value of the current mount, and of the first value not checked yet. */
+  since?: number;
+  checked?: number;
+  /** Mounted by this step (a view of a slice may go pending, the server's answer, the replica's). */
+  fresh?: boolean;
+  /**
+   * What the one-change check compares (a slice view's ids): a write's fields show at once
+   * from the patch layer, or through a server answer's row, and its membership one round trip
+   * later, or at going local (RFC 0004 sections 6.5 and 6.8).
+   */
+  project?: (v: unknown) => unknown;
 }
 
 class CacheWorld extends World {
@@ -970,6 +1022,7 @@ class CacheWorld extends World {
     }
     const mm = m;
     mm.stop?.();
+    mm.since = mm.values.length;
     mm.stop = autorun(() => {
       let v: unknown;
       try {
@@ -1224,18 +1277,15 @@ class CacheWorld extends World {
     expect(cache.pendingPatches, "held writes are in the patch layer").toBeGreaterThanOrEqual(0);
     for (const { view, key } of cache.client.heldRows()) {
       if (view !== undefined) continue;
-      const bytes = e.get(key.model, key.id);
+      // The host's row in the tab's view (over a server answer's row, for a remotely answered view).
+      const bytes = this.expectedHeldRow(si, view, key);
+      if (bytes === "unchecked") continue;
       const host = bytes ? decodeRow(bytes) : null;
-      expect(visible(cache.row(view, key.model, key.id)), `held write: ${key.id} as the tab shows it`).toEqual(visible(host));
-      const m = cache.pool(undefined, key.model).get(key.id) as Issue | undefined;
+      expect(visible(cache.row(view, key.model, key.id)), `held write: ${key.model}/${key.id} as the tab shows it`).toEqual(visible(host));
+      const m = cache.pool(undefined, key.model).get(key.id);
       if (m && !m._isLazy && visible(host)) {
         const f = (visible(host) as { fields: Record<string, string | number> }).fields;
-        expect({ title: m.title, status: m.status, prio: m.prio, note: m.note } as unknown, `held write: model ${key.id}`).toEqual({
-          title: f.title ?? "",
-          status: f.status ?? "todo",
-          prio: f.prio ?? 0,
-          note: f.note ?? "",
-        });
+        expect(modelFields(m), `held write: model ${key.model}/${key.id}`).toEqual(withDefaults(key.model, f));
       }
     }
   }
@@ -1251,30 +1301,31 @@ class CacheWorld extends World {
       for (const entry of cache.entries()) {
         const r = entry.result;
         if (!r || r.error || (entry.req.mode !== "rows" && entry.req.mode !== "get")) continue;
+        const shown: string[] = [];
         for (const id of r.ids ?? []) {
+          const bound = entry.slice ? { ...entry.req, slice: entry.slice } : entry.req;
+          if (this.mayLackRow(si, bound, entry.view, { model: entry.model, id }) && !cache.client.has(entry.model, id, entry.view)) continue;
           expect(cache.client.has(entry.model, id, entry.view), `${ctx} store ${si} result ${entry.key} references ${id} it cannot produce`).toBe(true);
+          shown.push(id);
         }
-        expect(cache.items(entry, r).map((m) => m.id), `${ctx} store ${si} items of ${entry.key}`).toEqual(r.ids ?? []);
+        expect(cache.items(entry, r).map((m) => m.id), `${ctx} store ${si} items of ${entry.key}`).toEqual(shown);
       }
       // Decoded instances show their row.
       for (const view of [undefined, OVERLAY, "__confirmed"]) {
-        for (const [id, m] of cache.pool(view, "Issue")) {
-          if (m._isLazy) continue;
-          const row = cache.row(view, "Issue", id);
-          const v = visible(row) as { fields: Record<string, string | number> } | null;
-          if (!cache.client.has("Issue", id, view)) continue;
-          expect(m.isDeleted, `${ctx} store ${si} ${view ?? ""}/${id} lifecycle`).toBe(v === null);
-          if (!v) continue;
-          const it = m as Issue;
-          expect({ title: it.title, status: it.status, prio: it.prio, note: it.note } as unknown, `${ctx} store ${si} ${view ?? ""}/${id} fields`).toEqual({
-            title: v.fields.title ?? "",
-            status: v.fields.status ?? "todo",
-            prio: v.fields.prio ?? 0,
-            note: v.fields.note ?? "",
-          });
-          if (view === undefined) {
-            const bytes = e.get("Issue", id);
-            expect(visible(bytes ? decodeRow(bytes) : null), `${ctx} store ${si} ${id} equals the host's`).toEqual(v);
+        for (const model of ["Issue", "Comment"]) {
+          for (const [id, m] of cache.pool(view, model)) {
+            if (m._isLazy) continue;
+            const row = cache.row(view, model, id);
+            const v = visible(row) as { fields: Record<string, string | number> } | null;
+            if (!cache.client.has(model, id, view)) continue;
+            expect(m.isDeleted, `${ctx} store ${si} ${view ?? ""}/${model}/${id} lifecycle`).toBe(v === null);
+            if (!v) continue;
+            expect(modelFields(m), `${ctx} store ${si} ${view ?? ""}/${model}/${id} fields`).toEqual(withDefaults(model, v.fields));
+            if (view === undefined) {
+              const bytes = this.expectedHeldRow(si, undefined, { model, id });
+              if (bytes === "unchecked") continue;
+              expect(visible(bytes ? decodeRow(bytes) : null), `${ctx} store ${si} ${model}/${id} equals the host's`).toEqual(v);
+            }
           }
         }
       }
@@ -1289,9 +1340,14 @@ class CacheWorld extends World {
         now = `error: ${err instanceof Error ? err.message : String(err)}`;
       }
       expect(m.values.at(-1), `${ctx} mount ${m.label} shows the cached value`).toEqual(now);
-      if (action && (ONE_CHANGE.has(action as CacheAction) || ONE_CHANGE_SYNC.has(action as SyncAction))) {
+      // A view of a slice mounted by this step shows pending, then the server's answer, then the
+      // replica's (which differs when a write landed in between): checked by `checkSliceViews` and
+      // the result oracle, not as one change.
+      const remoteFirst = m.fresh === true && m.slice !== undefined;
+      m.fresh = false;
+      if (action && !remoteFirst && (ONE_CHANGE.has(action as CacheAction) || ONE_CHANGE_SYNC.has(action as SyncAction) || ONE_CHANGE_SLICE.has(action as SliceAction))) {
         cacheStats.flickerChecks++;
-        const seen = m.values.slice(Math.max(0, before[mi]! - 1));
+        const seen = m.values.slice(Math.max(0, before[mi]! - 1)).map((v) => (m.project ? m.project(v) : v));
         const prev = seen[0];
         const last = seen.at(-1);
         for (const v of seen.slice(1, -1)) {
@@ -1337,9 +1393,46 @@ const SYNC_ACTIONS = [
 type SyncAction = (typeof SYNC_ACTIONS)[number];
 const ONE_CHANGE_SYNC = new Set<SyncAction>(["partial", "crdtRemote", "revoke", "walTrim", "freshBootstrap"]);
 const syncCovered = new Map<SyncAction, number>();
-const syncStats = { migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, movesDestFirst: 0, exactlyOnce: 0, finalConverged: 0 };
+const syncStats = { remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, movesDestFirst: 0, exactlyOnce: 0, finalConverged: 0 };
 
 const rowKey = (model: string, id: string) => `${model}\u0000${id}`;
+
+/**
+ * Partial-slice actions (RFC 0004 section 6.8), drawn from their own stream: views of comment
+ * slices (pages, counts, collections), their loads, unloads and expiry, comment writes by the
+ * server and by tabs, and hand-overs from the server's answer to the replica's with writes in
+ * between (the slice's fetch completing, failing as the server goes down, or completing after
+ * every tab went offline), and a view mounted while every tab is offline.
+ */
+const SLICE_ACTIONS = [
+  "sliceMount", "sliceUnmount", "sliceLoad", "sliceUnload", "sliceExpire", "commentServer", "commentLocal",
+  "handover", "handoverFail", "handoverOffline", "offlineMount",
+] as const;
+type SliceAction = (typeof SLICE_ACTIONS)[number];
+/** Slice actions that make one change: a mounted view may only go from its old value to its new one. */
+const ONE_CHANGE_SLICE = new Set<SliceAction>(["sliceMount", "sliceLoad", "sliceUnload", "sliceExpire", "commentServer", "commentLocal"]);
+const sliceCovered = new Map<SliceAction, number>();
+const SLICE_IDS = IDS.slice(0, 4);
+const COMMENT_IDS = ["c0", "c1", "c2", "c3", "c4", "c5"];
+
+/** A server answer to `POST /sync/query` as the scripted server gave it. */
+interface Answer {
+  n: number;
+  key: string;
+  ids: string[];
+  total?: number;
+  rows: Map<string, RowState>;
+  headSeq: number;
+}
+
+/** The query the host asks the server for a held subscription (`remoteAnswer` in the host). */
+function remoteSpec(req: LiveSubscribeRequest): QuerySpec {
+  const { select: _select, ...spec } = req.spec;
+  return req.mode === "count" ? { ...spec, limit: 1, includeTotal: true } : spec;
+}
+const answerKey = (spec: QuerySpec) => JSON.stringify(spec);
+const isPending = (json: string) => json === '"error: [object Promise]"';
+const mergeRowStates = (a: Uint8Array, b: Uint8Array): Uint8Array => (wasm as unknown as { mergeRowStates(a: Uint8Array, b: Uint8Array): Uint8Array }).mergeRowStates(a, b);
 
 class SyncWorld extends CacheWorld {
   readonly srv: ScriptedServer;
@@ -1354,8 +1447,28 @@ class SyncWorld extends CacheWorld {
   private lastPending = new Map<string, { model: string; id: string }>();
   private testEvicting = false;
 
+  /**
+   * Partial-slice views (RFC 0004 section 6.8) and their actions draw from their own stream, so
+   * a seed replays its main stream as it did before they existed (`slices: false` turns them off).
+   */
+  readonly r3: Rng;
+  slicesOn = true;
+  /** The server's answers to `remoteQuery`, in order: what a remotely answered view may show. */
+  readonly answers: Answer[] = [];
+  /** Per store tab and subscription: the answers recorded before it subscribed (`answers.length`). */
+  readonly subFloor = new Map<string, number>();
+  /** Per store tab and subscription: the result it had when its host went (a rebind keeps it until the new host answers). */
+  readonly beforeRebind = new Map<string, string>();
+  /** Per store tab and subscription of a slice: its last result while the slice was in (a held view keeps it once the slice goes). */
+  readonly lastLocal = new Map<string, string>();
+  /** Partial fetches wait (a slow `/sync/partial`) until `releasePartials`; `failPartials` makes them fail. */
+  partialsHeld = false;
+  failPartials = false;
+  private heldPartials: Array<() => void> = [];
+
   constructor(seed: number, tabCount: number) {
     super(seed, tabCount);
+    this.r3 = rng(seed ^ 0x2545f491);
     this.r2 = rng(seed ^ 0x5bd1e995);
     this.partitioned = seed % 3 === 0;
     if (this.partitioned) syncStats.partitionedSeeds++;
@@ -1368,6 +1481,7 @@ class SyncWorld extends CacheWorld {
       this.srv.transports.delete(this.transport);
     }
     this.transport = this.srv.transport();
+    this.instrumentTransport(this.transport);
     return {
       transport: this.transport,
       bootstrapChunkRows: 1 + this.r.int(3),
@@ -1389,7 +1503,11 @@ class SyncWorld extends CacheWorld {
     };
   }
 
+  /** `answers.length` when the current host opened: answers before it went to another host. */
+  hostFloor = 0;
+
   override async open(): Promise<void> {
+    this.hostFloor = this.answers.length;
     await super.open();
     // Rows a step evicts on its own (Phase 1's `evict` and `jobStart`): no longer the server's state here.
     const e = this.wasmEngine;
@@ -1467,6 +1585,8 @@ class SyncWorld extends CacheWorld {
     for (let i = 0; i < this.tabCount; i++) this.makeStore(i);
     await Promise.all(this.stores.map((st) => st.connect().catch(() => {})));
     for (let i = 0; i < 2; i++) this.mount(this.r2.int(this.stores.length));
+    // Views of comment slices on the reopened replica: restored slices answer locally, the rest remote-first.
+    if (this.slicesOn) for (let i = 0; i < 2; i++) this.mountSlice(this.r3.int(this.stores.length));
     await this.settleAll();
   }
 
@@ -1474,12 +1594,13 @@ class SyncWorld extends CacheWorld {
   readonly r2: ReturnType<typeof rng>;
   reopens = true;
 
-  async syncStep(): Promise<SyncAction> {
+  async syncStep(): Promise<SyncAction | SliceAction> {
     const r = this.r;
     if (this.reopens && this.r2.chance(1 / 30)) {
       await this.reopen();
       return "reopen";
     }
+    if (this.slicesOn && this.r3.chance(0.3)) return this.sliceStep();
     const pool = SYNC_ACTIONS.filter((a) => (a !== "move" || this.partitioned) && a !== "reopen");
     const action = r.pick(pool.flatMap((a) => (["server", "local", "mount"].includes(a) ? [a, a] : [a])));
     const si = r.int(this.stores.length);
@@ -1516,7 +1637,8 @@ class SyncWorld extends CacheWorld {
       case "partial": {
         const id = r.pick(IDS);
         if (r.chance(0.5)) this.srv.commit([{ op: { op: "put", model: "Comment", id: `c${r.int(8)}`, fields: { issueId: id, text: r.pick(WORDS) }, syncGroups: [] } as MutationOp }]);
-        quiet(store.where(Comment, "issueId", id).load());
+        // Not awaited: offline, a slice the replica lacks stays pending (RFC 0004 section 6.8).
+        void store.where(Comment, "issueId", id).load().catch(() => {});
         break;
       }
       case "partialUnload": {
@@ -1584,8 +1706,10 @@ class SyncWorld extends CacheWorld {
         // The host goes and a new one opens without a replica (its pending writes stay): it
         // bootstraps from scratch while every store's views stay mounted and new ones mount.
         await this.settleAll();
+        this.noteRebind(this.stores.map((_, i) => i));
         this.host.host.dispose();
-        for (const k of [...this.opfsKeys()]) if (!k.endsWith("pending.sbw1")) this.opfsDelete(k);
+        // A replica cleared as `clearOpfs(keepPending)` does: `schema.json` names the version of the writes kept.
+        for (const k of [...this.opfsKeys()]) if (!k.endsWith("pending.sbw1") && !k.endsWith("schema.json")) this.opfsDelete(k);
         this.locallyEvicted.clear();
         await this.open();
         for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
@@ -1603,6 +1727,7 @@ class SyncWorld extends CacheWorld {
       }
       default: {
         const evicting = action === "evict" || action === "jobStart" || action === "jobStep";
+        if (action === "reconnect" || action === "leaderChange" || action === "hostKill") this.noteRebind(this.stores.map((_, i) => i));
         this.testEvicting = evicting;
         try {
           await this.cacheStep(action as CacheAction);
@@ -1612,6 +1737,361 @@ class SyncWorld extends CacheWorld {
       }
     }
     return action;
+  }
+
+  // -- partial-slice views (RFC 0004 section 6.8) -----------------------------------------
+
+  /** Record every server answer; hold or fail partial fetches when a step says so. */
+  instrumentTransport(t: ScriptedTransport): void {
+    const remoteQuery = t.remoteQuery.bind(t);
+    t.remoteQuery = async (spec, version, opts) => {
+      const r = await remoteQuery(spec, version, opts);
+      const rows = new Map<string, RowState>();
+      for (const h of r.hits) if (h.row) rows.set(h.id, h.row);
+      this.answers.push({ n: this.answers.length, key: answerKey(spec), ids: r.hits.map((h) => h.id), total: r.total, rows, headSeq: r.headSeq });
+      syncStats.remoteAnswers++;
+      return r;
+    };
+    const gate = async () => {
+      if (this.partialsHeld) await new Promise<void>((res) => this.heldPartials.push(res));
+      if (this.failPartials) throw new Error("partial fetch failed");
+    };
+    const fetchPartial = t.fetchPartial.bind(t);
+    t.fetchPartial = async (req) => {
+      await gate();
+      return fetchPartial(req);
+    };
+    const fetchPartialBatch = t.fetchPartialBatch.bind(t);
+    t.fetchPartialBatch = async (reqs) => {
+      await gate();
+      return fetchPartialBatch(reqs);
+    };
+  }
+
+  releasePartials(): void {
+    this.partialsHeld = false;
+    for (const r of this.heldPartials.splice(0)) r();
+  }
+
+  override makeStore(i: number): SyncedStore {
+    // A new store numbers its subscriptions from 1 again.
+    for (const m of [this.subFloor, this.beforeRebind, this.lastLocal]) for (const k of [...m.keys()]) if (k.startsWith(`${i}:`)) m.delete(k);
+    const store = super.makeStore(i);
+    const client = store.cache!.client;
+    const subscribe = client.subscribe.bind(client);
+    client.subscribe = (req) => {
+      const subId = subscribe(req);
+      this.subFloor.set(`${i}:${subId}`, this.answers.length);
+      return subId;
+    };
+    return store;
+  }
+
+  /** Each store's results as they are before its host goes (`reconnect`, `leaderChange`, `hostKill`). */
+  noteRebind(stores: number[]): void {
+    for (const i of stores) {
+      const t = this.tabs[i]!;
+      for (const subId of t.subscriptions()) {
+        const r = t.result(subId);
+        if (r) this.beforeRebind.set(`${i}:${subId}`, JSON.stringify(r));
+      }
+    }
+  }
+
+  /** Whether the host has the slice a request binds (loaded this session or restored). */
+  sliceIn(slice: NonNullable<LiveSubscribeRequest["slice"]>): boolean {
+    const h = this.host.host;
+    return h.opfsHost !== null && h.sync.sliceLoaded(h.opfsHost, slice);
+  }
+
+  /**
+   * A subscription of a partial slice the host has not loaded shows nothing (held), the
+   * server's answer to its query (one the server gave since it subscribed: over the replica's
+   * groups, at the head the server had), or, after its host went, what it showed before. Once
+   * the slice is in, it shows the replica's (a fresh run).
+   */
+  override expectedResult(ti: number, subId: number, req: LiveSubscribeRequest, fresh: LiveResult): LiveResult | undefined {
+    if (!req.slice) return fresh;
+    const shown = this.tabs[ti]!.result(subId);
+    if (this.sliceIn(req.slice)) {
+      // A view kept across a host change stays as it was until the new host caught up once (RFC
+      // 0004 section 6.8); one subscribed since runs locally.
+      if (this.host.host.caughtUp || shown === undefined) return fresh;
+      const pickKept = (r: LiveResult) => JSON.stringify(req.mode === "count" ? r.count ?? 0 : [r.ids ?? [], r.total]);
+      const k = this.beforeRebind.get(`${ti}:${subId}`);
+      return k !== undefined && pickKept(JSON.parse(k)) === pickKept(shown) ? shown : fresh;
+    }
+    if (shown === undefined) return undefined;
+    const allowed: LiveResult[] = [];
+    const floor = Math.max(this.hostFloor, this.subFloor.get(`${ti}:${subId}`) ?? 0);
+    const key = answerKey(remoteSpec(req));
+    for (const a of this.answers) {
+      if (a.n < floor || a.key !== key) continue;
+      allowed.push(req.mode === "count" ? { subId, count: a.total ?? 0 } : { subId, ids: a.ids, ...(a.total !== undefined ? { total: a.total } : {}) });
+    }
+    const pick = (r: LiveResult) => (req.mode === "count" ? { subId, count: r.count ?? 0 } : { subId, ids: r.ids ?? [], ...(r.total !== undefined ? { total: r.total } : {}) });
+    const now = JSON.stringify(pick(shown));
+    const kept = [this.beforeRebind.get(`${ti}:${subId}`), this.lastLocal.get(`${ti}:${subId}`)];
+    if (allowed.some((a) => JSON.stringify(pick(a)) === now) || kept.some((k) => k !== undefined && JSON.stringify(pick(JSON.parse(k))) === now)) return shown;
+    return allowed.at(-1) ?? fresh;
+  }
+
+  /**
+   * Rows a remotely answered view names (by the tab's default view): the server's row of the
+   * last answer naming it, merged with what the host holds of it (the engine's
+   * `row_over_base`). Its pending writes go on top; such rows are only checked when the view
+   * has none on them.
+   */
+  remoteBases(ti: number): Map<string, RowState> {
+    const out = new Map<string, { n: number; row: RowState }>();
+    const t = this.tabs[ti]!;
+    for (const subId of t.subscriptions()) {
+      const req = t.request(subId)!;
+      if (!req.slice || this.sliceIn(req.slice) || req.mode !== "rows") continue;
+      const shown = t.result(subId);
+      if (!shown?.ids) continue;
+      const key = answerKey(remoteSpec(req));
+      const floor = Math.max(this.hostFloor, this.subFloor.get(`${ti}:${subId}`) ?? 0);
+      const a = [...this.answers].reverse().find((x) => x.n >= floor && x.key === key && JSON.stringify(x.ids) === JSON.stringify(shown.ids));
+      if (!a) continue;
+      for (const id of a.ids) {
+        const row = a.rows.get(id);
+        const k = rowKey(req.spec.model, id);
+        if (row && (out.get(k)?.n ?? -1) < a.n) out.set(k, { n: a.n, row });
+      }
+    }
+    return new Map([...out].map(([k, v]) => [k, v.row]));
+  }
+
+  override expectedHeldRow(ti: number, view: string | undefined, key: RowKey): Uint8Array | undefined | "unchecked" {
+    if (view !== undefined || ti >= this.stores.length) return super.expectedHeldRow(ti, view, key);
+    const base = this.remoteBases(ti).get(rowKey(key.model, key.id));
+    if (!base) {
+      const out = super.expectedHeldRow(ti, view, key);
+      // A view held while its slice is out keeps its last result, and the rows it names.
+      if (out === undefined && this.heldNames(ti, key)) return "unchecked";
+      return out;
+    }
+    const pending = JSON.parse(this.wasmEngine.pendingMutations!()) as Array<{ op: { model: string; id: string } }>;
+    if (pending.some((p) => p.op.model === key.model && p.op.id === key.id)) return "unchecked";
+    const held = this.wasmEngine.getRawConfirmed!(key.model, key.id);
+    const merged = held ? mergeRowStates(encodeRow(base), held) : encodeRow(base);
+    return isRowDeleted(decodeRow(merged)) ? undefined : merged;
+  }
+
+  /** A server answer keeps the ids it gave until the query runs locally: a row deleted since (or under a pending write) may be gone. */
+  override mayLackRow(ti: number, req: Omit<LiveSubscribeRequest, "subId">, view: string | undefined, key: RowKey): boolean {
+    if (!req.slice || this.sliceIn(req.slice)) return false;
+    const want = this.expectedHeldRow(ti, view, key);
+    return want === undefined || want === "unchecked";
+  }
+
+  /** Whether a subscription of the tab whose slice is out names the row in the result it shows. */
+  heldNames(ti: number, key: RowKey): boolean {
+    const t = this.tabs[ti]!;
+    return t.subscriptions().some((subId) => {
+      const req = t.request(subId)!;
+      return req.slice !== undefined && req.spec.model === key.model && !this.sliceIn(req.slice) && (t.result(subId)?.ids ?? []).includes(key.id);
+    });
+  }
+
+  /** Each slice view's result while its slice is in (what it keeps if the slice goes). */
+  noteLocal(): void {
+    for (const [ti, t] of this.tabs.entries()) {
+      for (const subId of t.subscriptions()) {
+        const req = t.request(subId)!;
+        const r = t.result(subId);
+        if (req.slice && r && this.sliceIn(req.slice)) this.lastLocal.set(`${ti}:${subId}`, JSON.stringify(r));
+      }
+    }
+  }
+
+  /** A comment view of one issue's slice: a page (sorted, maybe limited, maybe with its total), a count or the slice's collection. */
+  mountSlice(si: number): Mount {
+    const r = this.r3;
+    const store = this.stores[si]!;
+    const issue = r.pick(SLICE_IDS);
+    const kind = r.pick(["page", "page", "count", "where"] as const);
+    const limit = r.chance(0.5) ? 1 + r.int(2) : null;
+    const total = r.chance(0.4);
+    const read =
+      kind === "page"
+        ? () => {
+            let q = store.query(Comment).where("issueId", issue).orderBy("text" as never).orderBy("id" as never);
+            if (limit !== null) q = q.limit(limit);
+            if (total) q = q.withTotal();
+            const p = q.page({ suspend: true });
+            return { rows: p.items.map((c) => [c.id, c.text]), total: p.total };
+          }
+        : kind === "count"
+          ? () => store.query(Comment).where("issueId", issue).count({ suspend: true })
+          : () => store.where(Comment, "issueId", issue).current.map((c) => [c.id, c.text]);
+    const ids = (v: unknown): unknown => {
+      if (Array.isArray(v)) return v.map((x) => (x as [string, string])[0]);
+      if (v && typeof v === "object" && "rows" in v) return { ids: (v as { rows: Array<[string, string]> }).rows.map((x) => x[0]), total: (v as { total?: number }).total };
+      return v;
+    };
+    const m: Mount = { store: si, label: `comments-${kind}:${issue}`, read, values: [], stop: null, slice: issue, fresh: true, project: ids };
+    this.mounts.push(m);
+    return this.mount(si, m);
+  }
+
+  /** A comment write: a put (maybe moving it to another issue's slice), a patch of its text, or a delete. */
+  commentOp(r: Rng): MutationOp {
+    const id = r.pick(COMMENT_IDS);
+    const k = r.int(4);
+    if (k < 2) return { op: "put", model: "Comment", id, fields: { issueId: r.pick(SLICE_IDS), text: r.pick(WORDS) }, syncGroups: [] } as MutationOp;
+    if (k < 3) return { op: "patch", model: "Comment", id, fields: { text: r.pick(WORDS) } } as MutationOp;
+    return { op: "delete", model: "Comment", id } as MutationOp;
+  }
+
+  /** A store writes a comment through the API (an instance it holds, or a new one). */
+  commentWrite(si: number, op: MutationOp): Promise<unknown> {
+    const store = this.stores[si]!;
+    const pooled = store.cache!.pool(undefined, "Comment").get(op.id) as Comment | undefined;
+    if (op.op === "put") {
+      if (pooled && !pooled.isDeleted) {
+        Object.assign(pooled, op.fields);
+        return pooled.save();
+      }
+      return store.create(Comment, op.fields as never, { id: op.id }).save();
+    }
+    if (!pooled || pooled.isDeleted) return Promise.resolve();
+    if (op.op === "patch") {
+      Object.assign(pooled, op.fields);
+      return pooled.save();
+    }
+    return pooled.delete();
+  }
+
+  /** A slice step (its own stream): views of partial slices, their loads and unloads, comment writes, hand-overs. */
+  async sliceStep(): Promise<SliceAction> {
+    const r = this.r3;
+    const action = r.pick(SLICE_ACTIONS.flatMap((a) => (a === "sliceMount" || a === "commentServer" ? [a, a] : [a])));
+    const si = r.int(this.stores.length);
+    const store = this.stores[si]!;
+    const quiet = (p: Promise<unknown>) => {
+      this.inFlight.push(p.then(() => undefined, () => undefined));
+    };
+    const sliceMounts = () => this.mounts.filter((m) => m.slice !== undefined);
+    switch (action) {
+      case "sliceMount":
+        this.mountSlice(si);
+        break;
+      case "sliceUnmount": {
+        const live = sliceMounts().filter((m) => m.stop);
+        if (live.length === 0) break;
+        const m = live[r.int(live.length)]!;
+        m.stop!();
+        m.stop = null;
+        break;
+      }
+      case "sliceLoad":
+        void store.where(Comment, "issueId", r.pick(SLICE_IDS)).load().catch(() => {});
+        break;
+      case "sliceUnload":
+        // The tab drops a slice's collection; views still mounted on it keep their rows.
+        store.dehydrateSlice(store.where(Comment, "issueId", r.pick(SLICE_IDS)));
+        break;
+      case "sliceExpire":
+        // Retention ran out for every unmounted entry (slice collections and queries).
+        store.cache!.sweep(Date.now() + 2 * this.retainMs);
+        break;
+      case "commentServer":
+        this.srv.commit([{ op: this.commentOp(r) }]);
+        break;
+      case "commentLocal":
+        quiet(this.commentWrite(si, this.commentOp(r)));
+        break;
+      case "handover":
+      case "handoverFail":
+      case "handoverOffline": {
+        // A view of a slice no tab loaded: the server answers it while the slice's fetch waits;
+        // then a server write and a tab's write land between the answer and going local, and the
+        // fetch completes (`handover`), fails with the server going down (`handoverFail`), or
+        // completes after every store went offline (`handoverOffline`).
+        await this.settleAll();
+        const free = SLICE_IDS.filter((id) => !this.sliceIn({ model: "Comment", indexName: "issueId", keyValue: id }));
+        if (free.length === 0) {
+          const id = r.pick(SLICE_IDS);
+          for (const st of this.stores) st.dehydrateSlice(st.where(Comment, "issueId", id));
+          break;
+        }
+        this.partialsHeld = true;
+        const m = this.mountSlice(si);
+        await this.hostTurns();
+        // The server's answer (or nothing yet), with its rows over what the host holds.
+        await this.check(`handover answered`);
+        if (r.chance(0.7)) this.srv.commit([{ op: this.commentOp(r) }]);
+        if (r.chance(0.5)) quiet(this.commentWrite(r.int(this.stores.length), this.commentOp(r)));
+        await this.hostTurns();
+        // Writes between the answer and going local: their fields over the answer's rows, membership the server's.
+        await this.check(`handover written`);
+        if (action === "handoverFail") {
+          this.srv.down = true;
+          this.transport!.drop();
+          this.failPartials = true;
+        } else if (action === "handoverOffline") {
+          for (const st of this.stores) st.disconnect();
+        }
+        this.releasePartials();
+        await this.hostTurns();
+        this.failPartials = false;
+        syncStats.handovers++;
+        void m;
+        break;
+      }
+      case "offlineMount":
+        // Every store offline, a view of a slice the host may not have: it waits (no answer), then a store comes back.
+        for (const st of this.stores) st.disconnect();
+        this.mountSlice(si);
+        await this.settleAll();
+        quiet(store.connect());
+        break;
+    }
+    return action;
+  }
+
+  /** Let the host run what is queued without waiting for fetches that are held. */
+  async hostTurns(): Promise<void> {
+    for (let i = 0; i < 6; i++) {
+      await new Promise((res) => setTimeout(res, 0));
+      await this.host.host.settled();
+    }
+  }
+
+  /**
+   * Views of partial slices: once one showed a value it never goes back to pending, and a
+   * view that showed rows never shows an empty list (or a zero count) between two equal
+   * values (what `partialUnload` of a slice a mounted view used did).
+   */
+  /** `srv.rejectedModels.length` at the last `checkSliceViews`. */
+  rejectsChecked = 0;
+
+  checkSliceViews(ctx: string): void {
+    // A write of the model the server rejected since the last check: another tab's write (sent
+    // when its store came online) showed, then went, two changes of the view that are both real.
+    const rejected = new Set(this.srv.rejectedModels.slice(this.rejectsChecked));
+    this.rejectsChecked = this.srv.rejectedModels.length;
+    for (const m of this.mounts) {
+      if (m.slice === undefined) continue;
+      syncStats.sliceViewChecks++;
+      const vs = m.values.map((v) => JSON.stringify(v));
+      // Since it was (re)mounted: once it showed a value, never pending again.
+      const mounted = vs.slice(m.since ?? 0);
+      const shown = mounted.findIndex((v) => !isPending(v));
+      if (shown >= 0) for (const v of mounted.slice(shown)) expect(isPending(v), `${ctx}: view ${m.label} went back to pending: ${mounted.join(" ")}`).toBe(false);
+      // Within this step (from the last value checked before it).
+      // (the first value of a new mount is no change of the old one).
+      const from = Math.max((m.checked ?? 0) + 1, (m.since ?? 0) + 1);
+      m.checked = vs.length - 1;
+      for (let i = from; i + 1 < vs.length; i++) {
+        const empty = vs[i] === "[]" || vs[i] === "0" || vs[i] === '{"rows":[],"total":0}' || vs[i] === '{"rows":[]}';
+        if (empty && vs[i - 1] === vs[i + 1] && vs[i - 1] !== vs[i] && !rejected.has("Comment")) {
+          expect(false, `${ctx}: view ${m.label} flickered empty: ${vs.slice(i - 1, i + 2).join(" ")}`).toBe(true);
+        }
+      }
+    }
   }
 
   opfsKeys(): string[] {
@@ -1624,6 +2104,8 @@ class SyncWorld extends CacheWorld {
 
   override async checkCache(ctx: string, action: string | null): Promise<void> {
     await super.checkCache(ctx, action);
+    this.checkSliceViews(ctx);
+    this.noteLocal();
     await this.checkSync(ctx);
   }
 
@@ -1652,12 +2134,22 @@ class SyncWorld extends CacheWorld {
     if (this.isQuiet(pending.size)) {
       syncStats.quietChecks++;
       this.checkConverged(ctx, host);
+      // Online and quiet: every view of a slice runs on the replica (the slice is in), so a
+      // remote answer lasts no longer than its slice's fetch.
+      if (this.stores.some((st) => (st as unknown as { _hostOnline: boolean })._hostOnline)) {
+        for (const [ti, t] of this.tabs.entries()) {
+          for (const subId of t.subscriptions()) {
+            const slice = t.request(subId)!.slice;
+            if (slice) expect(this.sliceIn(slice), `${ctx}: tab ${ti} sub ${subId} still waits for slice ${slice.keyValue} while online and quiet`).toBe(true);
+          }
+        }
+      }
     }
   }
 
   isQuiet(pending: number): boolean {
     const t = this.transport!;
-    return t.connected && !this.srv.down && this.srv.inbox.length === 0 && t.held.length === 0 && !t.holding && t.dropNext === 0 && !t.gapOpen && pending === 0;
+    return t.connected && !this.partialsHeld && !this.srv.down && this.srv.inbox.length === 0 && t.held.length === 0 && !t.holding && t.dropNext === 0 && !t.gapOpen && pending === 0;
   }
 
   /** The host's confirmed state is the server's for the host's sync groups (instant rows; loaded slices of partial ones). */
@@ -1714,9 +2206,10 @@ class SyncWorld extends CacheWorld {
   }
 }
 
-async function runSyncSeed(seed: number, tabs: number, steps: number, opts: { reopens?: boolean } = {}): Promise<void> {
+async function runSyncSeed(seed: number, tabs: number, steps: number, opts: { reopens?: boolean; slices?: boolean } = {}): Promise<void> {
   const w = new SyncWorld(seed, tabs);
   w.reopens = opts.reopens ?? true;
+  w.slicesOn = opts.slices ?? true;
   await w.start();
   for (let i = 0; i < steps; i++) {
     const before = w.srv.log.length;
@@ -1726,7 +2219,8 @@ async function runSyncSeed(seed: number, tabs: number, steps: number, opts: { re
       await w.settleAll();
       console.log(`step ${i} ${action}`, JSON.stringify(w.srv.log.slice(before).map((e) => [e.seq, e.partitionId, e.clientEventId, e.op.op, e.op.id, (e.op as { fields?: unknown }).fields])), "host:", [...w.hostRows().keys()].map((k) => k.split("\u0000")[1]).join(","), "head", Number(w.wasmEngine.headSeq()), JSON.stringify(w.host.host.sync.status(w.host.host.opfsHost).connection), "pend", JSON.stringify((JSON.parse(w.wasmEngine.pendingMutations!()) as Array<{ clientEventId: string; op: unknown }>).map((p) => p.op)), "inbox", w.srv.inbox.length, "slices", w.host.host.sync.slices().map((x) => x.keyValue).join(""));
     }
-    syncCovered.set(action, (syncCovered.get(action) ?? 0) + 1);
+    if ((SLICE_ACTIONS as readonly string[]).includes(action)) sliceCovered.set(action as SliceAction, (sliceCovered.get(action as SliceAction) ?? 0) + 1);
+    else syncCovered.set(action as SyncAction, (syncCovered.get(action as SyncAction) ?? 0) + 1);
     if ((CACHE_ACTIONS as readonly string[]).includes(action)) cacheCovered.set(action as CacheAction, (cacheCovered.get(action as CacheAction) ?? 0) + 1);
     w.log.push(action);
     // A change to a row a step evicted from the host on its own (the server still counts it as
@@ -1796,15 +2290,37 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
   ];
   for (const [seed, found] of syncRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {
-      await runSyncSeed(seed, 3, 90, { reopens: false });
+      await runSyncSeed(seed, 3, 90, { reopens: false, slices: false });
     }, 180_000);
   }
 
   // Randomized sync seeds with `reopen` that found a bug, kept as they ran.
   const reopenRegressions: Array<[number, string]> = [
     [331756567, "groups that grew while offline were saved before their rows came, so a host restart never rebootstrapped them"],
+    [173854067, "schema.json kept an older version, so pending writes were migrated twice"],
+    [637379022, "a partitioned batch's eviction compared the partition seq with the engine's"],
+    [1300514237, "an expanded command patched instant-model rows outside the host's groups (partial rows)"],
   ];
   for (const [seed, found] of reopenRegressions) {
+    test(`sync loop, regression seed ${seed}: ${found}`, async () => {
+      await runSyncSeed(seed, 3, 90, { slices: false });
+    }, 180_000);
+  }
+
+  // Randomized sync seeds with partial-slice views (RFC 0004 section 6.8) that found a bug.
+  const sliceRegressions: Array<[number, string]> = [
+    [1708435346, "a write was acknowledged with the first part of a split update, so its patch went before its effect"],
+    [673306703, "a server answer's items kept a row the host removed since"],
+    [2065216702, "a view kept across a host change went local before its catch-up, or on a slice a rebootstrap had just cleared"],
+    [2002653464, "a slice loaded before the first bootstrap made a reopened replica look synced"],
+    [1286499365, "a write settled while the host listed its writes stayed in pending.sbw1, so a reopen brought it back"],
+    [1981513777, "slices loaded before the first bootstrap kept their old rows: the snapshot's cursor skipped their events"],
+    [1910074082, "the same, a comment moved into the slice"],
+    [72278942, "a row kept across a rebind that the tab deleted showed again once its delete settled"],
+    [639910363, "a server batch ingested in steps reached the tabs in two updates"],
+    [2131283072, "(oracle) another tab's offline write, shown and then rejected, is two real changes"],
+  ];
+  for (const [seed, found] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {
       await runSyncSeed(seed, 3, 90);
     }, 180_000);
@@ -1813,12 +2329,15 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
   test("sync loop, randomized seed", async () => {
     const seed = Number(process.env.SYNC_SEED) || (Date.now() ^ (Math.random() * 0x7fffffff)) >>> 0;
     console.log(`sync randomized seed ${seed}`);
-    await runSyncSeed(seed, 3, 90);
+    await runSyncSeed(seed, 3, 90, { slices: process.env.SYNC_SLICES !== "0" });
   }, 180_000);
 
   test("every cache and sync action ran", () => {
     if (process.env.LIVE_DEBUG) console.log(JSON.stringify(cacheStats), JSON.stringify(syncStats), JSON.stringify([...syncCovered]));
     expect(SYNC_ACTIONS.filter((a) => !syncCovered.get(a))).toEqual([]);
+    expect(SLICE_ACTIONS.filter((a) => !sliceCovered.get(a))).toEqual([]);
+    expect(syncStats.remoteAnswers, "views answered by the server").toBeGreaterThan(0);
+    expect(syncStats.handovers, "hand-overs from the server's answer to the replica's").toBeGreaterThan(0);
     expect(syncStats.quietChecks, "convergence checked while quiet").toBeGreaterThan(0);
     expect(syncStats.heldDuringBootstrap, "views mounted during a first bootstrap").toBeGreaterThan(0);
     expect(syncStats.partitionedSeeds).toBeGreaterThan(0);

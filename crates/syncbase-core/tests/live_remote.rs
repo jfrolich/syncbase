@@ -175,7 +175,7 @@ impl World {
     /// The server's answer, as `POST /sync/query` gives it.
     fn answer(&mut self) {
         let (result, rows) = run_subscription(&self.server, &request(self.mode));
-        assert!(self.live.remote_answer(0, 1, result, rows));
+        assert!(self.live.remote_answer(&self.host, 0, 1, result, rows));
     }
 
     /// The slice comes: the host hydrates the server's rows of it, then runs the query.
@@ -361,8 +361,84 @@ fn an_answer_for_a_query_that_runs_locally_is_dropped() {
     let mut w = World::new(&seed, SubMode::Rows);
     w.go_local();
     let (result, rows) = run_subscription(&w.server, &request(SubMode::Rows));
-    assert!(!w.live.remote_answer(0, 1, result, rows));
+    assert!(!w.live.remote_answer(&w.host, 0, 1, result, rows));
     w.take();
     let (fresh, _) = run_subscription(&w.host, &request(SubMode::Rows));
     assert_eq!(w.result.as_ref(), Some(&fresh));
+}
+
+#[test]
+fn an_answer_that_misses_a_pending_write_on_the_model_is_not_taken() {
+    // The tab wrote a row of the model before the server answered: the server's
+    // membership does not have the write, so the query waits for the replica,
+    // and its first result (local) has it.
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (i % 2 == 0, 1)).collect();
+    let mut w = World::new(&seed, SubMode::Rows);
+    w.local += 1;
+    w.live
+        .apply_local(&mut w.host, "c-new", put(IDS, "eng", 0, "mine"))
+        .unwrap();
+    let (result, rows) = run_subscription(&w.server, &request(SubMode::Rows));
+    assert!(!w.live.remote_answer(&w.host, 0, 1, result, rows));
+    assert!(w.live.is_waiting(0, 1));
+    w.take();
+    assert!(w.result.is_none(), "still waiting for the replica");
+    w.go_local();
+    w.take();
+    let shown = w.result.as_ref().expect("the replica's result");
+    assert!(shown.ids.contains(&id(IDS)), "the pending write is in the first result");
+}
+
+#[test]
+fn a_query_held_again_keeps_its_result_and_rows_until_its_slice_is_back() {
+    // The slice is local, then leaves the replica (unloaded, or cleared by a
+    // rebootstrap) while the view is mounted: the host holds the query again.
+    // The tab keeps the result and every row it names (an empty list between
+    // two full ones would be a flicker); once the slice is back, only what
+    // changed reaches it.
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (i % 2 == 0, (i % 3) as i64)).collect();
+    let mut w = World::new(&seed, SubMode::Rows);
+    w.go_local();
+    w.take();
+    let shown = w.shown();
+    assert!(!shown.is_empty() && shown.iter().all(|(_, r)| r.is_some()));
+    let keys: Vec<RowKey> = (0..IDS).map(|i| RowKey::new("Issue", id(i))).collect();
+    w.live.evict_rows(&mut w.host, &keys).unwrap();
+    assert!(w.live.hold_remote(0, 1));
+    w.take();
+    assert_eq!(w.shown(), shown, "held: the result and its rows stay");
+    w.commit(put(0, "eng", 0, "moved in"), false);
+    w.go_local();
+    w.take();
+    let (fresh, rows) = run_subscription(&w.host, &request(SubMode::Rows));
+    assert_eq!(w.result.as_ref(), Some(&fresh));
+    for (k, r) in rows {
+        assert_eq!(w.rows.get(&k).map(visible), Some(visible(&r)));
+    }
+}
+
+#[test]
+fn a_tabs_delete_of_a_row_the_answer_shows_removes_it_while_answered() {
+    // The host does not hold the row (only the server's answer names it): the
+    // tab's delete still reaches the row the view shows, so the patch layer's
+    // optimistic removal is not undone by the host's next update.
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (i % 2 == 0, 1)).collect();
+    let mut w = World::new(&seed, SubMode::Rows);
+    w.answer();
+    w.take();
+    let shown = w.shown();
+    let (gone, row) = shown.first().cloned().expect("the answer shows rows");
+    assert!(row.is_some());
+    w.local += 1;
+    let delete = MutationOp::Delete {
+        model: "Issue".into(),
+        id: gone.clone(),
+        sync_groups: None,
+    };
+    w.live.apply_local(&mut w.host, "c-del", delete).unwrap();
+    w.take();
+    assert!(
+        !w.rows.contains_key(&RowKey::new("Issue", gone.as_str())),
+        "the deleted row left the tab"
+    );
 }
