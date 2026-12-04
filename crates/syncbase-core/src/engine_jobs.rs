@@ -37,10 +37,11 @@ use crate::index::maintain::{extend_delete_sets, DocFileWriter, ListPace};
 use crate::index::{IndexMergeJob, MergeStep};
 use crate::index::runs::{add_dead, pick_run_job, runs_after_job, RunJob, INDEX_FAN_IN};
 use crate::index::server::job_merge_spec;
-use crate::index::IndexFileMeta;
+use crate::index::{IndexFileMeta, IndexFooter};
+use crate::query::ast::QuerySpec;
 use crate::layer::LayerGarbage;
 use crate::value::RowBytes;
-use crate::query::index_exec::{BlockRequest, FooterCache};
+use crate::query::index_exec::{BlockRequest, FooterCache, ListWarm};
 use crate::segment::{SegmentCursor, SegmentWriter};
 
 /// Read-ahead window of the engine's index merges: small enough that one
@@ -312,6 +313,9 @@ pub(super) enum FlushPhase {
     /// Decoded blocks of the new segment for the rows tabs show
     /// ([`SyncbaseEngine::warm_job_keys`]) go into the block cache.
     Warm,
+    /// Lists of the new index file that queries tabs run read
+    /// ([`SyncbaseEngine::warm_job_specs`]) go into the list cache.
+    Lists,
     Publish,
 }
 
@@ -332,6 +336,11 @@ pub(super) struct FlushJob {
     /// Rows to keep warm (sorted), and how far the warm phase got.
     warm: Vec<RowKey>,
     warm_at: usize,
+    /// Queries whose lists of the new index file to decode before the publish, the file's
+    /// footer, and the lists left (planned when the lists phase starts).
+    warm_specs: Vec<(QuerySpec, Option<SyncFilter>)>,
+    index_footer: Option<Arc<IndexFooter>>,
+    lists: Option<Vec<ListWarm>>,
 }
 
 pub(super) struct CheckpointJob {
@@ -490,6 +499,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 FlushPhase::File => "flush.file",
                 FlushPhase::Seal => "flush.seal",
                 FlushPhase::Warm => "flush.warm",
+                FlushPhase::Lists => "flush.lists",
                 FlushPhase::Publish => "flush.publish",
             },
             Job::Checkpoint(_) => "checkpoint",
@@ -810,7 +820,22 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             index_file: None,
             warm: Vec::new(),
             warm_at: 0,
+            warm_specs: Vec::new(),
+            index_footer: None,
+            lists: None,
         }))
+    }
+
+    /// Queries a running flush keeps warm when it publishes: the lists they read from the
+    /// flush's new index file are decoded, a block per unit of its steps, into the list cache
+    /// (RFC 0004 section 10.13: the first query after a 50k-row flush published decoded them
+    /// in one call, 7 ms in WebAssembly). Takes effect when given before the lists phase.
+    pub fn warm_job_specs(&mut self, specs: Vec<(QuerySpec, Option<SyncFilter>)>) {
+        if let Some(Job::Flush(j)) = &mut self.job {
+            if j.lists.is_none() {
+                j.warm_specs = specs;
+            }
+        }
     }
 
     /// Rows a running flush keeps warm when it publishes: the decoded
@@ -956,6 +981,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 }
                 let (bytes, meta) = j.file.take().expect("file").finish()?;
                 let key = index_object_key(&meta.id);
+                // The footer, for the lists phase and the first query after the publish.
+                let footer = Arc::new(crate::index::IndexSource::footer(&crate::index::IndexBytes::open_with(
+                    &bytes,
+                    key.clone(),
+                    self.block_transformer(),
+                )?)
+                .clone());
+                self.read_caches.keep_index_footer(&key, footer.clone());
+                j.index_footer = Some(footer);
                 j.written.push(key.clone());
                 self.objects.put(&key, bytes)?;
                 j.index_file = Some(meta);
@@ -986,6 +1020,33 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             while self.warm_flush_block(j) {
                 if !budget.spend(1) {
                     return Ok(None);
+                }
+            }
+            j.phase = FlushPhase::Lists;
+        }
+        if let FlushPhase::Lists = j.phase {
+            if let (Some(meta), Some(footer)) = (&j.index_file, &j.index_footer) {
+                if j.lists.is_none() {
+                    let lists = if j.warm_specs.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut planned = self.manifest.clone();
+                        planned.index.runs.extend(IndexRun::new(0, vec![meta.clone()]));
+                        ListWarm::plan(&self.schema, &planned, meta, footer, &j.warm_specs, &self.read_caches)
+                    };
+                    j.lists = Some(lists);
+                    if !budget.check() {
+                        return Ok(None);
+                    }
+                }
+                let lists = j.lists.as_mut().expect("planned above");
+                while let Some(w) = lists.last_mut() {
+                    if !w.step(&self.objects, meta, footer, self.block_transformer(), &self.read_caches)? {
+                        lists.pop();
+                    }
+                    if !budget.check() {
+                        return Ok(None);
+                    }
                 }
             }
             j.phase = FlushPhase::Publish;

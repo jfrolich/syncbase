@@ -10,20 +10,37 @@ import { MODEL, STATUSES, generateValues, idOf, schema, snapshotRows } from "./d
 const wasm = await loadSyncbaseWasm();
 const host = serveSyncbaseHost({ schema, dbName: "bench", loadWasm: () => wasm as never, opfsOptions: { getOpfsRoot: async () => null } });
 const engine = (await (host as unknown as { liveEngine(): Promise<any> }).liveEngine()) as any;
-// DIAG=1: log engine calls over 6 ms with the running job.
+// DIAG=1: log engine calls over 6 ms with the running job, and keep the last engine calls
+// (wall clock start, length, job, the phase a job step started in) for `trace` (a slow query's
+// window, printed by worker-latency.ts).
+type Call = { name: string; at: number; ms: number; job: string; phase?: string };
+const calls: Call[] = [];
 if (process.env.DIAG) {
   const proto = Object.getPrototypeOf(engine);
   for (const name of Object.getOwnPropertyNames(proto)) {
     const f = proto[name];
-    if (typeof f !== "function" || name === "constructor") continue;
+    if (typeof f !== "function" || name === "constructor" || name === "jobKind") continue;
     engine[name] = function (...args: unknown[]) {
+      const job = proto.jobKind.call(engine) ?? "";
       const t = performance.now();
       const out = f.apply(engine, args);
       const ms = performance.now() - t;
-      if (ms > 6) console.error(`DIAG ${name} ${ms.toFixed(1)} ms job=${f === proto.jobKind ? "" : proto.jobKind.call(engine)}`);
+      const call: Call = { name, at: performance.timeOrigin + t, ms, job };
+      if (name === "stepJob" && typeof out === "string") call.phase = (JSON.parse(out) as { phase?: string }).phase;
+      calls.push(call);
+      if (calls.length > 40000) calls.splice(0, 20000);
+      if (ms > 6) console.error(`DIAG ${name} ${ms.toFixed(1)} ms job=${job}`);
       return out;
     };
   }
+}
+const scope0 = globalThis as unknown as { addEventListener(t: string, l: (ev: { data: any }) => void): void };
+// DIAG=1: when each tab message reached the worker (before the host's listener runs).
+if (process.env.DIAG) {
+  scope0.addEventListener("message", (ev) => {
+    const d = ev.data;
+    if (d && typeof d === "object" && !("bench" in d)) calls.push({ name: `msg.${d.type ?? "?"}`, at: performance.timeOrigin + performance.now(), ms: 0, job: "" });
+  });
 }
 const scope = globalThis as unknown as { postMessage(d: unknown): void; addEventListener(t: string, l: (ev: { data: any }) => void): void };
 
@@ -148,6 +165,10 @@ scope.addEventListener("message", async (ev) => {
       reply({});
       break;
     }
+    case "trace":
+      // Engine calls that ran in [from, to] (wall clock ms), for a slow query of DIAG=1.
+      reply({ calls: calls.filter((c) => c.at + c.ms >= m.from && c.at <= m.to) });
+      break;
     case "stats":
       reply({ stats: JSON.parse(engine.liveStats(Boolean(m.reset))), longest, steps });
       break;

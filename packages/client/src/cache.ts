@@ -33,7 +33,7 @@ import { type Signal, batch, isCapturingRender, runInTransition, signal, suspend
 import { getModelMeta, type ModelClass } from "./decorators.ts";
 import type { LiveHostClient, LiveHostStatus, LiveMode, LiveResult, LiveSubscribeRequest, LiveUpdateEvent } from "./host.ts";
 import { viewKey } from "./host.ts";
-import type { Model } from "./model.ts";
+import type { Model, RowSource } from "./model.ts";
 import type { QuerySpec } from "./query-types.ts";
 import { type MutationOp, type RowKey, type RowState, isRowDeleted } from "./types.ts";
 
@@ -59,7 +59,7 @@ export interface CacheStats {
   modelsCreated: number;
   /** Model instances re-hydrated from a row (a decode each). */
   modelsHydrated: number;
-  /** Instances whose row changed while unobserved: marked to decode on their next read. */
+  /** Instances whose row changed while unobserved: they decode it on their next read (counted then, RFC 0004 10.13). */
   modelsMarkedStale: number;
   /** Results that changed and were applied. */
   resultsApplied: number;
@@ -206,8 +206,27 @@ export interface HostCacheOptions {
   onEntryDropped?(entry: LiveEntry): void;
 }
 
-export class HostCache {
+/** What the cache keeps about an instance it made (`Model._rowSlot`). */
+interface RowSlot {
+  view: string | undefined;
+  model: string;
+  id: string;
+  vk: string;
+  /** The held row (`LiveHostClient.heldRef`) the instance last decoded. */
+  held: object | undefined;
+  /** The instance's lazy row: the tab's row, noting which held row it was. */
+  read: () => RowState | undefined;
+}
+
+export class HostCache implements RowSource {
   readonly client: LiveHostClient;
+  /**
+   * Moves once per update part that brought rows (`RowSource`): an instance compares its held row
+   * when read next, instead of the update marking each changed instance (RFC 0004 10.13).
+   */
+  gen = 0;
+  /** Instances whose row is read now, edited or shown deleted (`RowSource.watch`): updates decode these at once. */
+  private readonly _watching = new Set<Model>();
   readonly stats: CacheStats = {
     updates: 0,
     rowsReceived: 0,
@@ -275,6 +294,7 @@ export class HostCache {
 
   dispose(): void {
     this._disposed = true;
+    for (const m of [...this._watching]) this.release(m);
     this._offUpdate();
     if (this._sweep) clearTimeout(this._sweep);
   }
@@ -446,10 +466,66 @@ export class HostCache {
     const ctor = this._opts.ctorOf(model);
     if (!ctor) return undefined;
     const m = this._opts.construct(ctor, id);
-    m._setLazyRow(() => this.row(view, model, id));
+    const slot: RowSlot = {
+      view,
+      model,
+      id,
+      vk,
+      held: undefined,
+      read: () => {
+        slot.held = this.client.heldRef(vk);
+        return this.row(view, model, id);
+      },
+    };
+    m._setLazyRow(slot.read);
+    m._setRowSource(this, slot);
     pool.set(id, m);
     this.stats.modelsCreated++;
     return m;
+  }
+
+  /** `RowSource`: on a read after an update, an instance whose held row changed reads it again. */
+  check(m: Model): void {
+    const s = m._rowSlot as RowSlot | undefined;
+    if (!s || m._isLazy || this.client.heldRef(s.vk) === s.held) return;
+    m._setLazyRow(s.read, true);
+    this.stats.modelsMarkedStale++;
+  }
+
+  /**
+   * `RowSource`: `m` is read now, edited, or shown deleted to a list (`on`), or no longer. The set
+   * holds only such instances of the pools: one dropped from its pool is detached (`release`).
+   */
+  watch(m: Model, on: boolean): void {
+    if (on) this._watching.add(m);
+    else this._watching.delete(m);
+  }
+
+  /** An instance leaves its pool: it is neither watched nor checked any more. */
+  release(m: Model): void {
+    m._detachRowSource();
+  }
+
+  /** @internal Instances updates decode at once (`watch`). */
+  get watchedCount(): number {
+    return this._watching.size;
+  }
+
+  /** An instance a new store made (`_saveNewModel`): it reads the tab's row from now on. */
+  adopt(m: Model, model: string): void {
+    const vk = viewKey(undefined, model, m.id);
+    const slot: RowSlot = {
+      view: undefined,
+      model,
+      id: m.id,
+      vk,
+      held: this.client.heldRef(vk),
+      read: () => {
+        slot.held = this.client.heldRef(vk);
+        return this.row(undefined, model, m.id);
+      },
+    };
+    m._setRowSource(this, slot);
   }
 
   /** Whether the tab holds a live (not deleted) row of `(view, model, id)`. */
@@ -582,12 +658,16 @@ export class HostCache {
   private rehydrate(view: string | undefined, model: string, id: string, now = false, vk?: string): void {
     const m = this.pool(view, model).get(id);
     if (!m || m._isLazy) return;
+    // Decided here, against the current row: the instance's check of this generation is done.
+    m._rowGen = this.gen;
+    const slot = m._rowSlot as RowSlot | undefined;
     const stale = !m._isObserved() || (!m._readsRow() && this.client.rowDeleted(model, id, view, vk) === m._shownDeleted);
     if (!now && !m._hasLocalEdits && stale) {
-      m._setLazyRow(() => this.row(view, model, id), true);
+      m._setLazyRow(slot?.read ?? (() => this.row(view, model, id)), true);
       this.stats.modelsMarkedStale++;
       return;
     }
+    if (slot) slot.held = this.client.heldRef(slot.vk);
     const r = this.row(view, model, id);
     this.stats.modelsHydrated++;
     if (r) m._hydrateFromRow(r, isRowDeleted(r), true);
@@ -606,6 +686,8 @@ export class HostCache {
     const touchedModels = new Set<string>();
     const rehydrate = new Map<string, { view?: string | undefined; model: string; id: string }>();
     const settled: PatchEntry[] = [];
+    // Instances check their row against this generation when read next (`RowSource`).
+    if (ev.rows.length > 0) this.gen++;
     // Host changes render as a transition (RFC 0004 section 10.4).
     runInTransition(() => {
       // Writes the host processed or refused: their effect is in the host's rows now (or gone).
@@ -664,15 +746,32 @@ export class HostCache {
         if (m && !this._patchByKey.has(vk)) {
           pool.delete(r.id);
           m._hydrateFromRow(DELETED_ROW, true, true);
+          this.release(m);
         }
       }
       // The rows of the update (unique per part), then rows of settled writes it did not bring.
       const marks = this._patchByKey.size > 0 || this._deleted.size > 0;
-      for (const r of ev.rows) {
-        if (removed?.has(r.vk)) continue;
-        if (rehydrate.size > 0) rehydrate.delete(r.vk);
-        this.rehydrate(r.view, r.model, r.id, false, r.vk);
-        if (marks && (this._patchByKey.has(r.vk) || this._deleted.has(r.vk))) this.markDeleted(r.vk, r.view, r.model, r.id);
+      // The update's rows are not visited one by one: an instance nobody reads finds its row
+      // changed when read next (`check`). Instances read now (or edited, or shown deleted), and
+      // rows that arrived deleted (a list watching the instance's lifecycle), decode now.
+      if (ev.rows.length > 0) {
+        for (const m of this._watching) {
+          const s = m._rowSlot as RowSlot;
+          if (this.client.heldRef(s.vk) === s.held || removed?.has(s.vk)) continue;
+          if (rehydrate.size > 0) rehydrate.delete(s.vk);
+          this.rehydrate(s.view, s.model, s.id, false, s.vk);
+        }
+        for (const r of ev.deleted) {
+          if (removed?.has(r.vk)) continue;
+          if (rehydrate.size > 0) rehydrate.delete(r.vk);
+          this.rehydrate(r.view, r.model, r.id, false, r.vk);
+        }
+      }
+      if (marks) {
+        for (const r of ev.rows) {
+          if (removed?.has(r.vk)) continue;
+          if (this._patchByKey.has(r.vk) || this._deleted.has(r.vk)) this.markDeleted(r.vk, r.view, r.model, r.id);
+        }
       }
       for (const [vk, { view, model, id }] of rehydrate) {
         this.rehydrate(view, model, id);
@@ -806,6 +905,7 @@ export class HostCache {
         continue;
       }
       this._lru.delete(vk);
+      if (m) this.release(m);
       pool.delete(r.id);
       this.client.forget(r.model, r.id, r.view);
       this.queueRelease(r.view, { model: r.model, id: r.id });
@@ -841,7 +941,11 @@ export class HostCache {
     const p = this._viewPools.get(view);
     if (!p) return;
     batch(() => {
-      for (const pool of p.values()) for (const m of pool.values()) m._hydrateFromRow(DELETED_ROW, true, true);
+      for (const pool of p.values())
+        for (const m of pool.values()) {
+          m._hydrateFromRow(DELETED_ROW, true, true);
+          this.release(m);
+        }
     });
     this._viewPools.delete(view);
   }

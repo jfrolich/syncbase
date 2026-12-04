@@ -62,9 +62,10 @@ function setup(opts: { maxCachedModels?: number; liveUpdateBudgetMs?: number } =
   let seq = 0;
   const engine = () => host.host.opfsHost!.engine!;
   /** A server batch, applied on the host (as its upstream would), and its live update delivered. */
-  const server = async (ops: MutationOp[], rejected: Array<{ clientEventId: string; reason: string }> = []) => {
+  const server = async (ops: MutationOp[], rejected: Array<{ clientEventId: string; reason: string }> = [], confirms: string[] = []) => {
     if (!host.host.opfsHost) await store.settled();
-    const events = ops.map((op) => ({ seq: ++seq, clientEventId: null, op: opToRustJson(op) }));
+    // `confirms[i]`: the server commits op i as that pending write of the host.
+    const events = ops.map((op, i) => ({ seq: ++seq, clientEventId: confirms[i] ?? null, op: opToRustJson(op) }));
     await host.host.opfsHost!.applyServerBatch(JSON.stringify({ events, rejected, headSeq: seq }));
     await settle();
   };
@@ -183,6 +184,77 @@ describe("main-thread cache: update cost (RFC 0004 section 10.8)", () => {
     expect(deletedSeen.get("r151")).toBe(false);
     stopList();
     for (const s of stops) s();
+  });
+
+  test("an update visits only instances read now: one watched by its lifecycle decodes its change when read, one the store created too", async () => {
+    const { store, server, settle, put, engine } = setup();
+    await server(Array.from({ length: 20 }, (_, i) => put(`r${i}`, { title: `t${i}`, status: "todo", prio: i })));
+    await store.load(Issue, "r3");
+    const r3 = store.get(Issue, "r3")!;
+    expect(r3.title).toBe("t3");
+    // Only the lifecycle is watched (a list's wrapper): no field reader.
+    const seen: boolean[] = [];
+    const stop = autorun(() => void seen.push(r3.isDeleted));
+    const stats = store.cache.stats;
+    const [hydrated, stale] = [stats.modelsHydrated, stats.modelsMarkedStale];
+    await server([put("r3", { title: "t3b", status: "todo", prio: 3 })]);
+    // The update did not visit the instance (it used to mark it stale there, RFC 0004 10.12).
+    expect([stats.modelsHydrated - hydrated, stats.modelsMarkedStale - stale]).toEqual([0, 0]);
+    expect(r3.title).toBe("t3b");
+    expect(stats.modelsMarkedStale - stale).toBe(1);
+    expect(seen).toEqual([false]);
+    // An instance this store created (not made by the cache) reads the host's row after a change.
+    const mine = new Issue(store, { title: "mine", status: "todo", prio: 99 });
+    await mine.save();
+    await settle();
+    const stopMine = autorun(() => void mine.isDeleted);
+    // The server commits the create, then changes the row.
+    const [created] = JSON.parse(engine().pendingMutations!()) as Array<{ clientEventId: string }>;
+    await server([put(mine.id, { title: "mine", status: "todo", prio: 99, note: "" })], [], [created!.clientEventId]);
+    await server([{ op: "patch", model: "Issue", id: mine.id, fields: { title: "server" } } as MutationOp]);
+    expect(mine.title).toBe("server");
+    stop();
+    stopMine();
+  });
+
+  test("the cache watches only instances something reads now: none after rows leave a list and its view unmounts; a row back after a deleted look shows again", async () => {
+    const { store, server, settle, put, rejectAll } = setup();
+    await server(Array.from({ length: 6 }, (_, i) => put(`w${i}`, { title: `t${i}`, status: "todo", prio: i })));
+    const list = store.query(Issue).where("status", "todo").orderBy("prio");
+    const shown: string[][] = [];
+    const stop = autorun(() => void shown.push(list.all().map((i) => i.title + (i.isDeleted ? "!" : ""))));
+    await settle();
+    expect(store.cache.watchedCount).toBe(6);
+    // A local delete (shown deleted until the server answers), two server deletes, two rows that
+    // leave by a change; one row stays.
+    const w0 = list.all().find((i) => i.id === "w0")!;
+    await w0.delete();
+    await server([
+      { op: "delete", model: "Issue", id: "w1" } as MutationOp,
+      { op: "delete", model: "Issue", id: "w2" } as MutationOp,
+      { op: "patch", model: "Issue", id: "w3", fields: { status: "done" } } as MutationOp,
+      { op: "patch", model: "Issue", id: "w4", fields: { status: "done" } } as MutationOp,
+    ]);
+    expect(shown.at(-1)).toEqual(["t5"]);
+    stop();
+    await settle();
+    expect(store.cache.watchedCount).toBe(0);
+    // The server refuses the delete: the row shows again in a mounted view and on a plain read.
+    const again: string[][] = [];
+    const stopAgain = autorun(() => void again.push(list.all().map((i) => i.title + (i.isDeleted ? "!" : ""))));
+    await rejectAll();
+    expect(again.at(-1)).toEqual(["t0", "t5"]);
+    const w0back = store.get(Issue, "w0")!;
+    expect([w0back.isDeleted, w0back.title]).toEqual([false, "t0"]);
+    // And a server delete of a row a mounted list shows, then the row back.
+    await server([{ op: "delete", model: "Issue", id: "w5" } as MutationOp]);
+    expect(again.at(-1)).toEqual(["t0"]);
+    await server([put("w5", { title: "t5b", status: "todo", prio: 5 })]);
+    expect(again.at(-1)).toEqual(["t0", "t5b"]);
+    expect(store.get(Issue, "w5")?.title).toBe("t5b");
+    stopAgain();
+    await settle();
+    expect(store.cache.watchedCount).toBe(0);
   });
 });
 

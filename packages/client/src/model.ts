@@ -1,4 +1,4 @@
-import { Signal, batch, signal, untrack } from "@syncbase/reactive";
+import { Signal, type SignalOptions, batch, signal, untrack } from "@syncbase/reactive";
 import { CrdtFieldController } from "./crdt.ts";
 import { type ModelMeta, getModelMeta } from "./decorators.ts";
 import { type ReactiveCollection } from "./collection.ts";
@@ -29,6 +29,19 @@ export interface ModelInitOptions {
 export type ModelLifecycle = "new" | "persisted" | "deleted";
 
 /**
+ * @internal Where an instance of the host's cache reads its row (RFC 0004 section 10.13). An
+ * update moves `gen` once instead of marking every instance whose row changed: an instance
+ * checks on its next read whether its row changed since it read it (`check`). Instances whose
+ * row something reads now (`watch`: a field or version with observers, a CRDT document, a
+ * local edit, a deleted look) are few, and the update decodes those at once.
+ */
+export interface RowSource {
+  readonly gen: number;
+  check(m: Model): void;
+  watch(m: Model, on: boolean): void;
+}
+
+/**
  * Unwrap a tracking snapshot Proxy back to its underlying live `Model`
  * instance (or return the model as-is if already live).
  */
@@ -42,8 +55,17 @@ export abstract class Model {
   private _store: SyncedStore | null;
   /** Reactive so `isDeleted` readers re-render when a tombstone arrives. */
   private readonly _lifecycle: Signal<ModelLifecycle>;
+  /** The host cache's row source (`RowSource`), the generation last checked, and its data. */
+  private _rowSrc: RowSource | null = null;
+  /** @internal */
+  _rowGen = 0;
+  /** @internal The row source's own data about this instance. */
+  _rowSlot: unknown = undefined;
+  /** Whether the row source has this instance in its watched set (`_syncWatch`). */
+  private _watched = false;
+  private _watchOpts: SignalOptions<unknown> | undefined = undefined;
   /** Monotonic per-row version signal driving structural-sharing snapshots & `useModel`. */
-  private readonly _rowVersion = signal(0);
+  private readonly _rowVersion = this._sig(0);
   private readonly _fieldSignals = new Map<string, Signal<unknown>>();
   /** Each field's initializer value (or `default`), for a row that lacks the field. */
   private _fieldInits: Map<string, unknown> | undefined;
@@ -63,7 +85,7 @@ export abstract class Model {
   constructor(store?: SyncedStore | null, initial?: Record<string, unknown>, opts?: ModelInitOptions) {
     this.id = opts?.id ?? (typeof initial?.id === "string" ? initial.id : generateId());
     this._store = store ?? null;
-    this._lifecycle = signal<ModelLifecycle>((opts?.isNew ?? true) ? "new" : "persisted");
+    this._lifecycle = this._sig<ModelLifecycle>((opts?.isNew ?? true) ? "new" : "persisted");
     this._explicitSyncGroups = opts?.syncGroups;
 
     if (initial) {
@@ -72,7 +94,7 @@ export abstract class Model {
         // A created value is not the field's initializer: a row that later lacks the field
         // shows the class's initializer or default, not what the instance was created with.
         const existing = this._fieldSignals.get(k);
-        if (!existing) this._fieldSignals.set(k, signal(v));
+        if (!existing) this._fieldSignals.set(k, this._sig(v));
         else if (existing.peek() === undefined) existing.set(v);
       }
     }
@@ -161,7 +183,55 @@ export abstract class Model {
     return this._crdtControllers.size > 0;
   }
 
+  /** A signal of the row or the lifecycle: when its observers come or go, `_watchesRow` may change. */
+  private _sig<T>(value: T): Signal<T> {
+    return signal(value, (this._watchOpts ??= { onWatched: () => this._syncWatch(), onUnwatched: () => this._syncWatch() }) as SignalOptions<T>);
+  }
+
+  /** Tell the row source when `_watchesRow` changes: its watched set holds exactly these instances. */
+  private _syncWatch(): void {
+    const want = this._watchesRow;
+    if (want === this._watched) return;
+    this._watched = want;
+    this._rowSrc?.watch(this, want);
+  }
+
+  /** @internal Read the row from `src` (the host's cache), checked against `src.gen` on every read. */
+  _setRowSource(src: RowSource, slot: unknown): void {
+    if (this._rowSrc !== src) this._detachRowSource();
+    this._rowSrc = src;
+    this._rowGen = src.gen;
+    this._rowSlot = slot;
+    this._syncWatch();
+  }
+
+  /**
+   * @internal The row source dropped this instance from its pool: it is no longer watched or
+   * checked, and keeps what it shows (a later instance of the row is a new one).
+   */
+  _detachRowSource(): void {
+    if (this._watched) this._rowSrc?.watch(this, false);
+    this._watched = false;
+    this._rowSrc = null;
+    this._rowSlot = undefined;
+  }
+
+  /**
+   * @internal Whether the row source decodes this instance's changes at once: something reads
+   * its row now, it has a local edit, or it shows deleted while something watches its lifecycle
+   * (a result list that shows it again when the row comes back). Others check when read.
+   */
+  get _watchesRow(): boolean {
+    if (this._rowSrc === null) return false;
+    return this._hasLocalEdits || this._readsRow() || (this._lifecycle.subscriberCount > 0 && this._lifecycle.peek() === "deleted");
+  }
+
   private _ensureHydrated(): void {
+    const src = this._rowSrc;
+    if (src !== null && src.gen !== this._rowGen) {
+      this._rowGen = src.gen;
+      src.check(this);
+    }
     const lazy = this._lazyRow;
     if (lazy === null) return;
     this._lazyRow = null;
@@ -180,7 +250,7 @@ export abstract class Model {
     let sig = this._fieldSignals.get(name);
     if (!sig) {
       const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
-      sig = signal(defaultVal);
+      sig = this._sig(defaultVal);
       this._fieldSignals.set(name, sig);
     }
     return sig;
@@ -239,6 +309,7 @@ export abstract class Model {
       if (this._lifecycle.set("persisted")) {
         this._rowVersion.bump();
       }
+      this._syncWatch();
       await store._saveNewModel(this, fields);
       return this;
     }
@@ -251,6 +322,7 @@ export abstract class Model {
       patch[name] = val;
     }
     this._dirtyFields.clear();
+    this._syncWatch();
     await store._patchModel(this, patch);
     return this;
   }
@@ -264,6 +336,7 @@ export abstract class Model {
       }
       this._dirtyFields.clear();
     });
+    this._syncWatch();
     await store._deleteModel(this);
   }
 
@@ -283,7 +356,7 @@ export abstract class Model {
     this._noteFieldInit(name, value);
     const existing = this._fieldSignals.get(name);
     if (!existing) {
-      this._fieldSignals.set(name, signal(value));
+      this._fieldSignals.set(name, this._sig(value));
     } else if (existing.peek() === undefined) {
       existing.set(value);
     }
@@ -295,7 +368,7 @@ export abstract class Model {
     let sig = this._fieldSignals.get(name);
     if (!sig) {
       const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
-      sig = signal(defaultVal);
+      sig = this._sig(defaultVal);
       this._fieldSignals.set(name, sig);
     }
     return sig.get();
@@ -307,7 +380,7 @@ export abstract class Model {
     let sig = this._fieldSignals.get(name);
     if (!sig) {
       const defaultVal = this.modelMeta.fields.get(name)?.defaultValue?.();
-      sig = signal(defaultVal);
+      sig = this._sig(defaultVal);
       this._fieldSignals.set(name, sig);
     }
     return sig.peek();
@@ -319,7 +392,7 @@ export abstract class Model {
     batch(() => {
       let sig = this._fieldSignals.get(name);
       if (!sig) {
-        sig = signal(value);
+        sig = this._sig(value);
         this._fieldSignals.set(name, sig);
         this._rowVersion.bump();
       } else if (sig.set(value)) {
@@ -327,6 +400,7 @@ export abstract class Model {
       }
       this._dirtyFields.set(name, value as ScalarValue);
     });
+    this._syncWatch();
   }
 
   /** Internal helper called by `@belongsTo` getter (supports Suspense hydration). */
@@ -392,6 +466,7 @@ export abstract class Model {
         }
       });
       this._crdtControllers.set(propName, ctrl);
+      this._syncWatch();
       // Hydrate from engine if already present.
       const store = this._store;
       if (store) {
@@ -438,7 +513,7 @@ export abstract class Model {
           }
           let sig = this._fieldSignals.get(fieldName);
           if (!sig) {
-            sig = signal<unknown>(entry.value);
+            sig = this._sig<unknown>(entry.value);
             this._fieldSignals.set(fieldName, sig);
             changed = true;
           } else if (sig.set(entry.value)) {
@@ -459,6 +534,8 @@ export abstract class Model {
         this._rowVersion.bump();
       }
     });
+    // A deleted look a list watches is decoded at once when the row comes back (`_watchesRow`).
+    this._syncWatch();
   }
 
   /** Internal helper called by `SyncedStore` when a peer CRDT relay frame arrives. */
@@ -474,6 +551,7 @@ export abstract class Model {
       ctrl.dispose();
     }
     this._crdtControllers.clear();
+    this._detachRowSource();
   }
 
   private requireStore(): SyncedStore {

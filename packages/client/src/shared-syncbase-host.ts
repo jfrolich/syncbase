@@ -392,7 +392,9 @@ export class SharedSyncbaseHost {
               step();
               this.trace.add(`step.p${priority}`, t0);
             });
-            this.scheduleLiveFlush();
+            // A query that arrived during the step is read before the step's live update (an
+            // eviction's held-row backlog, 3 ms), so its answer goes first (RFC 0004 10.13).
+            this.scheduleLiveFlush(true);
           },
         });
         this._opfsHost = host;
@@ -1034,7 +1036,7 @@ export class SharedSyncbaseHost {
    * with subscriptions left to re-run gets its next part in a later task, so queries and
    * other tabs' updates run in between.
    */
-  private scheduleLiveFlush(): void {
+  private scheduleLiveFlush(afterStep = false): void {
     // While a rebootstrap replaces the rows, tabs keep the screen they have (RFC 0004 section 6.8);
     // the request schedules the flush when it is done.
     if (this._liveTabs === 0 || this._opfsHost?.replacing) return;
@@ -1046,9 +1048,10 @@ export class SharedSyncbaseHost {
     this._liveFlushAgain = false;
     this._liveFlush = Promise.resolve().then(async () => {
       try {
-        for (let round = 0, split = false; ; round++) {
-          // The next part of a split update after a macrotask: the queue drains in
-          // microtasks, so without it a query that arrived meanwhile would wait for every part.
+        for (let round = 0, split = afterStep; ; round++) {
+          // The next part of a split update (or the update after a job step) after a macrotask:
+          // the queue drains in microtasks, so without it a query that arrived meanwhile would
+          // wait for every part.
           if (split) await yieldMacrotask();
           split = false;
           // Writes the engine settled since leave `pending.sbw1` (not awaited: only

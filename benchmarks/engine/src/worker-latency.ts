@@ -174,6 +174,7 @@ async function queueDelay(job: Record<string, unknown>): Promise<{ jobMs: number
   // inside the window are cold and are counted.
   for (let i = 0; i < 8; i++) await roundTrip(QUERIES.listSorted50of2500!(i));
   const delays: number[] = [];
+  const slow: Array<{ t0: number; ms: number }> = [];
   const started = performance.now();
   let running = true;
   let writes = 0;
@@ -189,7 +190,7 @@ async function queueDelay(job: Record<string, unknown>): Promise<{ jobMs: number
       const t0 = performance.now();
       const ms = await roundTrip(QUERIES.listSorted50of2500!(i++));
       delays.push(ms);
-      if (process.env.DIAG && ms > 8) console.error(`DIAG slow query ${ms.toFixed(1)} ms at +${(t0 - started).toFixed(0)} ms (${JSON.stringify(job)})`);
+      if (process.env.DIAG && ms > Number(process.env.DIAG_MS ?? 8)) slow.push({ t0, ms });
       await new Promise((r) => setTimeout(r, 2));
     }
   })();
@@ -198,6 +199,24 @@ async function queueDelay(job: Record<string, unknown>): Promise<{ jobMs: number
   running = false;
   await pump;
   await writer;
+  // DIAG=1: each query slower than DIAG_MS (default 8) with the engine calls it waited behind (its
+  // own included), relative to its send; fetched after the window so the trace does not move it.
+  if (process.env.DIAG) {
+    // Where the window went: engine time per call kind, and what is left (host JavaScript, idle).
+    const at = performance.timeOrigin + started;
+    const { calls } = await bench({ bench: "trace", from: at, to: at + r.ms + 10 });
+    const by: Record<string, number> = {};
+    for (const c of calls) by[c.name] = (by[c.name] ?? 0) + c.ms;
+    const busy = Object.values(by).reduce((a, b) => a + b, 0);
+    const top = Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k} ${v.toFixed(0)}`);
+    console.error(`DIAG window ${JSON.stringify(job)}: ${(r.ms + 10).toFixed(0)} ms, engine ${busy.toFixed(0)} ms (${top.join(", ")}), ${calls.length} calls`);
+  }
+  for (const { t0, ms } of slow) {
+    console.error(`DIAG slow query ${ms.toFixed(1)} ms at +${(t0 - started).toFixed(0)} ms (${JSON.stringify(job)})`);
+    const at = performance.timeOrigin + t0;
+    const { calls } = await bench({ bench: "trace", from: at, to: at + ms });
+    for (const c of calls) console.error(`  +${(c.at - at).toFixed(2)} ${c.name} ${c.ms.toFixed(2)} ms${c.job ? ` job=${c.job}` : ""}${c.phase ? ` phase=${c.phase}` : ""}`);
+  }
   return { jobMs: +r.ms.toFixed(1), worstQueryMs: pct(delays, 1), queries: delays.length, writes };
 }
 

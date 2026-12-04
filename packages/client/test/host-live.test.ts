@@ -1886,9 +1886,18 @@ class SyncWorld extends CacheWorld {
     return isRowDeleted(decodeRow(merged)) ? undefined : merged;
   }
 
-  /** A server answer keeps the ids it gave until the query runs locally: a row deleted since (or under a pending write) may be gone. */
+  /**
+   * A server answer keeps the ids it gave until the query runs locally: a row deleted since (or
+   * under a pending write) may be gone. So does a view a new host keeps as it was until it caught
+   * up once (RFC 0004 6.8), though its slice is in: the engine holds it as answered and shows its
+   * rows through the same held-row re-check, and a row this tab (or another) deleted leaves the
+   * screen at once (6.5: results are filtered when their items are built), so the page shows one
+   * row fewer until the view goes local. A view that runs locally never names a row its view
+   * lacks, so this only matters while the host has not caught up.
+   */
   override mayLackRow(ti: number, req: Omit<LiveSubscribeRequest, "subId">, view: string | undefined, key: RowKey): boolean {
-    if (!req.slice || this.sliceIn(req.slice)) return false;
+    if (!req.slice) return false;
+    if (this.sliceIn(req.slice)) return !this.host.host.caughtUp && this.expectedHeldRow(ti, view, key) === undefined;
     const want = this.expectedHeldRow(ti, view, key);
     return want === undefined || want === "unchecked";
   }
@@ -2354,6 +2363,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [835431251, "a transport that reconnected on its own kept the groups of its first connect: the server evicted rows of the host's new groups as it committed them"],
     [680234232, "(harness) a rebootstrap's slice fetches waited for the partial fetches a handover held, and the step waited for the host to settle"],
     [1373118761, "a row dropped while the tab's release of it was in flight came back with no result change, and the view whose items left it out never showed it"],
+    [292777113, "(oracle) a page a new host keeps until it caught up names a row a pending delete removed: the row leaves the screen as on a server answer"],
   ];
   for (const [seed, found] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {

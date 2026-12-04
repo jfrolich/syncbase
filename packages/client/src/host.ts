@@ -210,6 +210,8 @@ export interface LiveUpdateEvent {
   more: boolean;
   /** Rows that arrived (new or a new version), by view; `vk` is the row's `viewKey`. */
   rows: Array<{ view?: string; model: string; id: string; vk: string }>;
+  /** Rows of `rows` that arrived deleted (the same objects). */
+  deleted: Array<{ view?: string; model: string; id: string; vk: string }>;
   /** Rows the tab dropped: removed by the host, or not sent again after a rebind. */
   removed: Array<{ view?: string; model: string; id: string }>;
   /** Results applied in this step (first results of new subscriptions arrive at once; changes with the last part). */
@@ -571,6 +573,11 @@ export class LiveHostClient {
     return held.decoded;
   }
 
+  /** The held row of `vk` as an identity: a new one each time the host sends the row (`RowSource`). */
+  heldRef(vk: string): object | undefined {
+    return this._rows.get(vk) ?? this._staleRows?.get(vk);
+  }
+
   /** Whether the held row is deleted, without decoding it; `undefined` when none is held. */
   rowDeleted(model: string, id: string, view?: string, vk = viewKey(view, model, id)): boolean | undefined {
     const held = this._rows.get(vk) ?? this._staleRows?.get(vk);
@@ -634,7 +641,7 @@ export class LiveHostClient {
     this._results.set(subId, r);
     this._heldResults.delete(subId);
     const header: LiveUpdateHeader = { epoch: this._epoch, appliedLocalSeq: this._appliedLocalSeq };
-    const ev: LiveUpdateEvent = { header, more: this.midUpdate, rows: [], removed: [], results: [r], rejects: [] };
+    const ev: LiveUpdateEvent = { header, more: this.midUpdate, rows: [], deleted: [], removed: [], results: [r], rejects: [] };
     for (const l of this._listeners) l(header, ev);
   }
 
@@ -647,6 +654,7 @@ export class LiveHostClient {
     const eager = !more && this._updateRows + frame.rowCount <= EAGER_DECODE_ROWS;
     this._updateRows = more ? this._updateRows + frame.rowCount : 0;
     const rows: LiveUpdateEvent["rows"] = [];
+    const deleted: LiveUpdateEvent["deleted"] = [];
     let deltas: Map<string, LiveCrdtDelta["fields"]> | null = null;
     for (const d of h.crdtDeltas ?? []) (deltas ??= new Map()).set(viewKey(d.view, d.model, d.id), d.fields);
     // Releases this part's host turn already processed: their rows in it are the host's again.
@@ -665,6 +673,7 @@ export class LiveHostClient {
         if (releasing && this._releasing.has(vk)) continue;
         const delta = deltas?.get(vk);
         let held: HeldRow;
+        let gone = false;
         if (delta) {
           // A CRDT delta: applied to the held row when the row is read (most rows of a large
           // update are never read: RFC 0004 section 10.8). None held: the tab released it and the
@@ -677,11 +686,14 @@ export class LiveHostClient {
         } else {
           held = eager ? { frame: null, index: i, decoded: frame.rowAt(i).row } : { frame, index: i };
           if (eager) this.rowsDecoded++;
+          gone = held.decoded ? isRowDeleted(held.decoded) : frame.deletedAt(i);
         }
         this._rows.set(vk, held);
         if (this._staleRows?.size) this._staleRows.delete(vk);
         if (this._heldRemovals.size > 0) this._heldRemovals.delete(vk);
-        rows.push(rv.view !== undefined ? { view: rv.view, model: key.model, id: key.id, vk } : { model: key.model, id: key.id, vk });
+        const r = rv.view !== undefined ? { view: rv.view, model: key.model, id: key.id, vk } : { model: key.model, id: key.id, vk };
+        rows.push(r);
+        if (gone) deleted.push(r);
       }
     }
     for (const r of h.removed ?? []) this._heldRemovals.set(viewKey(r.view, r.model, r.id), r);
@@ -748,7 +760,7 @@ export class LiveHostClient {
         this._staleRows = null;
       }
     }
-    const ev: LiveUpdateEvent = { header: h, more, rows, removed, results, rejects, ...(status ? { status } : {}) };
+    const ev: LiveUpdateEvent = { header: h, more, rows, deleted, removed, results, rejects, ...(status ? { status } : {}) };
     for (const l of this._listeners) l(h, ev);
     if (!more && this._syncWaiters.length > 0) {
       const oldest = this._unacked[0]?.localSeq ?? Infinity;

@@ -369,6 +369,13 @@ impl ReadCaches {
         }
     }
 
+    /// The footer of an index file a job just wrote (RFC 0004 section 10.13), so the first
+    /// query after it publishes does not read it.
+    pub(crate) fn keep_index_footer(&self, key: &str, footer: Arc<IndexFooter>) {
+        let mut f = self.footers.lock().unwrap_or_else(|e| e.into_inner());
+        f.index.insert(key.to_string(), footer);
+    }
+
     /// The flushed versions of overlay rows for the flushed state of
     /// `manifest` (emptied when it changed or grew past its bound).
     pub(crate) fn flushed_versions(&self, manifest: &Manifest) -> std::sync::MutexGuard<'_, FlushedVersions> {
@@ -2076,30 +2083,7 @@ impl<'t> IndexExecution<'t> {
 
     /// Blocks of `req` in file `f` (footer positions).
     fn blocks_of(&self, f: usize, footer: &IndexFooter, req: &ListReq) -> Vec<usize> {
-        let meta = &self.files[f];
-        match req {
-            ListReq::Key(k) => {
-                if *k < meta.min_key || *k > meta.max_key {
-                    return Vec::new();
-                }
-                footer
-                    .blocks_for_key(k)
-                    .into_iter()
-                    .map(|b| b.block)
-                    .collect()
-            }
-            ListReq::Range { index, lo, hi, .. } => {
-                let r = ListReq::range(&self.spec.model, index, lo, hi);
-                if !r.overlaps_block(&meta.min_key, &meta.max_key) {
-                    return Vec::new();
-                }
-                footer
-                    .blocks_for_range(&r)
-                    .into_iter()
-                    .map(|b| b.block)
-                    .collect()
-            }
-        }
+        file_blocks(&self.files[f], footer, &self.spec.model, req)
     }
 
     /// Decoded block `b` of file `f`, or `None` after requesting it.
@@ -2197,21 +2181,7 @@ impl<'t> IndexExecution<'t> {
                                 let range = ListReq::range(&self.spec.model, index, lo, hi);
                                 let mut per_key: Vec<(String, DocSet64)> = Vec::new();
                                 for blk in &blocks {
-                                    for list in blk.lists() {
-                                        if !range.contains(&list.key) {
-                                            continue;
-                                        }
-                                        let mut ids = Vec::new();
-                                        for fr in blk.frames(list) {
-                                            ids.extend(fr.decode(list.kind)?.into_iter().map(|p| p.doc_id));
-                                        }
-                                        let set: DocSet64 = ids.into_iter().collect();
-                                        match per_key.last_mut() {
-                                            // A list continued from the previous block.
-                                            Some((k, s)) if *k == list.key.key_value => *s = s.union(&set),
-                                            _ => per_key.push((list.key.key_value.clone(), set)),
-                                        }
-                                    }
+                                    add_range_block(&mut per_key, &range, blk)?;
                                 }
                                 FileList::Range(per_key)
                             }
@@ -3538,6 +3508,171 @@ pub fn order_first_is_cheaper(c: u64, m: u64, k: u64) -> bool {
     !(c <= k * 2 || c * c < k * m)
 }
 
+
+/// Blocks of `req` in the index file `meta` (footer positions).
+fn file_blocks(meta: &IndexFileMeta, footer: &IndexFooter, model: &str, req: &ListReq) -> Vec<usize> {
+    match req {
+        ListReq::Key(k) => {
+            if *k < meta.min_key || *k > meta.max_key {
+                return Vec::new();
+            }
+            footer.blocks_for_key(k).into_iter().map(|b| b.block).collect()
+        }
+        ListReq::Range { index, lo, hi, .. } => {
+            let r = ListReq::range(model, index, lo, hi);
+            if !r.overlaps_block(&meta.min_key, &meta.max_key) {
+                return Vec::new();
+            }
+            footer.blocks_for_range(&r).into_iter().map(|b| b.block).collect()
+        }
+    }
+}
+
+/// The keys of `range` in one block of a range list, appended to `per_key` in key order (a key
+/// continued from the previous block is merged).
+fn add_range_block(per_key: &mut Vec<(String, DocSet64)>, range: &PostingRange<'_>, blk: &IndexBlock) -> Result<()> {
+    for list in blk.lists() {
+        if !range.contains(&list.key) {
+            continue;
+        }
+        let mut ids = Vec::new();
+        for fr in blk.frames(list) {
+            ids.extend(fr.decode(list.kind)?.into_iter().map(|p| p.doc_id));
+        }
+        let set: DocSet64 = ids.into_iter().collect();
+        match per_key.last_mut() {
+            // A list continued from the previous block.
+            Some((k, s)) if *k == list.key.key_value => *s = s.union(&set),
+            _ => per_key.push((list.key.key_value.clone(), set)),
+        }
+    }
+    Ok(())
+}
+
+impl IndexExecution<'_> {
+    /// The lists a run of this query reads from index files, the walk of an ordered or compound
+    /// sort included whenever the query may choose it (the choice needs the lists' sizes).
+    fn warm_requests(mut self) -> Vec<ListReq> {
+        let mut reqs = self.list_requests();
+        let walks = matches!(self.mode, Mode::Query)
+            && self.score_prefix_len() == 0
+            && (self.compound_eligible() || self.ordered_eligible());
+        if walks {
+            self.strategy = Some(Selector::Ordered);
+            let (index, lo, hi, _) = self.walk_list();
+            let key_of = |b: Bound<String>| match b {
+                Bound::Unbounded => None,
+                Bound::Included(k) | Bound::Excluded(k) => Some(k),
+            };
+            reqs.push(ListReq::Range {
+                model: self.spec.model.clone(),
+                index,
+                lo: key_of(lo),
+                hi: key_of(hi),
+            });
+        }
+        reqs
+    }
+}
+
+/// One list of a new index file, decoded block by block into the engine's list cache before the
+/// first query that reads it (RFC 0004 section 10.13: the first query after a flush published
+/// decoded the new file's lists in one call, up to 7.5 ms in WebAssembly).
+#[derive(Debug)]
+pub(crate) struct ListWarm {
+    req: ListReq,
+    /// Footer positions of the list's blocks, and how many are decoded.
+    blocks: Vec<usize>,
+    at: usize,
+    keys: Vec<Arc<IndexBlock>>,
+    ranges: Vec<(String, DocSet64)>,
+}
+
+impl ListWarm {
+    /// The lists queries of `specs` read from the index file `meta` (with its `footer`), as
+    /// the executor plans them over `manifest` (which holds the file). Lists `caches` holds and
+    /// specs the executor refuses are skipped.
+    pub(crate) fn plan(
+        schema: &SchemaDescriptor,
+        manifest: &Manifest,
+        meta: &IndexFileMeta,
+        footer: &IndexFooter,
+        specs: &[(QuerySpec, Option<SyncFilter>)],
+        caches: &ReadCaches,
+    ) -> Vec<ListWarm> {
+        let object = index_object_key(&meta.id);
+        let limits = QueryLimits::default();
+        let footers = FooterCache::default();
+        let mut seen: BTreeSet<ListReq> = BTreeSet::new();
+        let mut out = Vec::new();
+        for (spec, sync_filter) in specs {
+            let model = spec.model.clone();
+            let exec = if spec.aggregate.is_some() {
+                continue;
+            } else {
+                IndexExecution::query(schema, manifest, spec.clone(), sync_filter.clone(), Tail::empty(), &limits, &footers)
+            };
+            let Ok(exec) = exec else {
+                continue;
+            };
+            for req in exec.warm_requests() {
+                if !seen.insert(req.clone()) || caches.list(&object, &req).is_some() {
+                    continue;
+                }
+                let blocks = file_blocks(meta, footer, &model, &req);
+                if blocks.is_empty() {
+                    continue;
+                }
+                out.push(ListWarm { req, blocks, at: 0, keys: Vec::new(), ranges: Vec::new() });
+            }
+        }
+        out
+    }
+
+    /// Decode the next block of the list (read from `objects`), and keep the list in `caches`
+    /// once its last block is in. Returns whether blocks are left.
+    pub(crate) fn step<O: ObjectStore + ?Sized>(
+        &mut self,
+        objects: &O,
+        meta: &IndexFileMeta,
+        footer: &IndexFooter,
+        transformer: &BlockTransformerRef,
+        caches: &ReadCaches,
+    ) -> Result<bool> {
+        let object = index_object_key(&meta.id);
+        let Some(&b) = self.blocks.get(self.at) else {
+            return Ok(false);
+        };
+        let entry = &footer.blocks[b];
+        let blk = match caches.index_block(&object, entry.offset) {
+            Some(blk) => blk,
+            None => {
+                let bytes = objects.get_range(&object, entry.offset, entry.len as usize)?;
+                Arc::new(IndexReader::decode_block_with(&bytes, entry, &object, transformer)?)
+            }
+        };
+        match &self.req {
+            ListReq::Key(_) => self.keys.push(blk),
+            ListReq::Range { model, index, lo, hi } => {
+                add_range_block(&mut self.ranges, &ListReq::range(model, index, lo, hi), &blk)?;
+            }
+        }
+        self.at += 1;
+        if self.at < self.blocks.len() {
+            return Ok(true);
+        }
+        let list = match &self.req {
+            ListReq::Key(key) => {
+                let mut kp = KeyPostings::default();
+                add_list(&mut kp, key, &std::mem::take(&mut self.keys))?;
+                FileList::Key(kp)
+            }
+            ListReq::Range { .. } => FileList::Range(std::mem::take(&mut self.ranges)),
+        };
+        caches.keep_list(&object, &self.req, Arc::new(list));
+        Ok(false)
+    }
+}
 
 fn add_list(kp: &mut KeyPostings, key: &PostingKey, blocks: &[Arc<IndexBlock>]) -> Result<()> {
     let mut cursor = ListCursor::from_blocks(blocks.iter().map(|b| &**b), key);

@@ -754,6 +754,7 @@ export class SyncedStore {
     const live = unwrapModel(instance);
     const modelName = getModelMeta(live.constructor).name;
     this._pool.get(modelName)?.set(live.id, live);
+    this._cache.adopt(live, modelName);
     await this.commitLocalOp({
       op: "put",
       model: modelName,
@@ -1297,7 +1298,10 @@ export class SyncedStore {
     const keys = ids.map((id) => ({ model, id }));
     for (const id of ids) {
       const m = this._pool.get(model)?.get(id);
-      if (m && !m.isDirty && !m._isObserved()) this._pool.get(model)!.delete(id);
+      if (m && !m.isDirty && !m._isObserved()) {
+        this._pool.get(model)!.delete(id);
+        this._cache.release(m);
+      }
     }
     void this.hostSync({ kind: "unloadSlices", slices: [{ model, indexName, keyValue }], keys }).catch(() => {});
   }

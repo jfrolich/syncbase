@@ -694,10 +694,16 @@ pub struct LiveTable {
     /// opens again, or a query it repeats, does not read them cold right after
     /// a flush or an eviction publishes (RFC 0004 section 10.10).
     recent: VecDeque<RowKey>,
+    /// Queries of subscriptions released lately, newest last (at most [`RECENT_SPECS`]): a
+    /// flush decodes the lists they read from its new index file too (RFC 0004 section 10.13).
+    recent_specs: VecDeque<(QuerySpec, Option<SyncFilter>)>,
 }
 
 /// Rows of released subscriptions a job keeps warm ([`LiveTable::recent`]).
 const RECENT_ROWS: usize = 1024;
+
+/// Queries of released subscriptions a flush keeps warm ([`LiveTable::recent_specs`]).
+const RECENT_SPECS: usize = 16;
 
 impl Default for LiveTable {
     fn default() -> Self {
@@ -717,6 +723,7 @@ impl LiveTable {
             applied_order: VecDeque::new(),
             stats: LiveStats::default(),
             recent: VecDeque::new(),
+            recent_specs: VecDeque::new(),
         }
     }
 
@@ -816,6 +823,12 @@ impl LiveTable {
                         }
                         self.recent.push_back(RowKey::new(s.model(), id.as_str()));
                     }
+                }
+                if !matches!(s.req.mode, SubMode::Get | SubMode::Aggregate) && !self.recent_specs.iter().any(|(q, _)| *q == s.req.spec) {
+                    if self.recent_specs.len() == RECENT_SPECS {
+                        self.recent_specs.pop_front();
+                    }
+                    self.recent_specs.push_back((s.req.spec.clone(), s.req.sync_filter.clone()));
                 }
                 if s.remote == Remote::Waiting {
                     t.recheck_members(&s);
@@ -1515,6 +1528,16 @@ impl LiveTable {
                 }
             }
             e.warm_job_keys(keys);
+            // And the lists its new index file has for the queries tabs run (10.13).
+            let mut specs: Vec<(QuerySpec, Option<SyncFilter>)> = self.recent_specs.iter().cloned().collect();
+            for t in self.tabs.values() {
+                for s in t.subs.values() {
+                    if !matches!(s.req.mode, SubMode::Get | SubMode::Aggregate) {
+                        specs.push((s.req.spec.clone(), s.req.sync_filter.clone()));
+                    }
+                }
+            }
+            e.warm_job_specs(specs);
         }
         let probe = e.job_publish_keys().cloned().map(|keys| {
             let keys = Self::with_pending(e, keys);
