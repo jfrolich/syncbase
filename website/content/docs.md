@@ -124,13 +124,14 @@ await store.connect();                   // bootstrap / catch up, then live
 
 ```tsx
 import { Suspense } from "react";
-import { SyncbaseProvider, useCollection } from "@syncbase/react";
+import { SyncbaseProvider, useModel } from "@syncbase/react";
 
-function IssueList({ team }: { team: Team }) {
-  const issues = useCollection(team.issues); // suspends until the slice is hydrated
+function IssueList({ team: initialTeam }: { team: Team }) {
+  const team = useModel(initialTeam); // tracks what this render reads
   return (
     <ul>
-      {issues.map((issue) => (
+      {/* `team.issues` is an array; a slice still loading suspends briefly, then renders [] until it arrives */}
+      {team.issues.map((issue) => (
         <li key={issue.id} onClick={() => { issue.status = "done"; void issue.save(); }}>
           {issue.title} — {issue.status}
         </li>
@@ -166,7 +167,7 @@ A model is a class that extends `Model` and is registered with `@model`. Schema 
 **Load strategies**
 
 - `instant` — loaded with the bootstrap. Use for small, always-needed tables (teams, users, labels).
-- `partial` — loaded per indexed slice on first read, e.g. `team.issues` or `store.where(Issue, "teamId", id)`. Reading an unhydrated slice suspends.
+- `partial` — loaded per indexed slice on first read, e.g. `team.issues` or `store.where(Issue, "teamId", id)`. Reading an unhydrated slice in a React render suspends for up to 150 ms, then renders the rows loaded so far.
 - `lazy` — loaded by primary key on first access (`store.getSuspense`).
 - `placeholder`, `explicit` — loaded only when your code asks.
 - `local` — never synced; lives only in this client.
@@ -294,12 +295,17 @@ Queries are reactive: evaluated inside `useQuery` or `useReactive`, they re-run 
 
 ### `ReactiveCollection<T>`
 
+A `ReadonlyArray<T>` of its rows: `length`, indexes, `map`, `filter`, iteration and the other array reads behave like `items`.
+
 | Member | Description |
 | --- | --- |
 | `items` | Rows; suspends if the slice is not hydrated. |
 | `current` | Rows loaded so far; never suspends. |
+| `isHydrated` | Whether the slice is loaded. |
 | `load(): Promise<T[]>` | Hydrate explicitly (outside React). |
-| `filter(fn)`, `sort(fn)` | Convenience, reactive. |
+| `sort(fn)` | A sorted copy of the rows. |
+
+In a React render, a slice that is still loading suspends for up to `COLLECTION_SUSPEND_MS` (150 ms), then renders the rows in memory (`[]` on a first load) and renders again when the load ends: a fast load never paints an empty list, and a slow one never holds the screen.
 
 A watched collection holds a server subscription (an FNV-1a hash of `(model, index, key)`). When nothing watches it for `dehydrateAfterMs`, it unsubscribes and may be evicted from memory.
 
@@ -493,7 +499,7 @@ import {
 | `<SyncbaseProvider store>` | Provides the store. |
 | `useSyncbase()` | Returns the store. |
 | `useModel(Model, id, { suspense = true })` | One row by id (or `useModel(instance)` to isolate a heavy child component's subscriptions). Returns a tracking snapshot proxy. |
-| `useCollection(collection, { suspense = true })` | Rows of a `ReactiveCollection` as tracking snapshot proxies with `React.memo` structural sharing. |
+| `useCollection(collection, { suspense = true })` | Rows of a `ReactiveCollection` you hold without a tracked model, e.g. `store.where(...)`, as tracking snapshot proxies with `React.memo` structural sharing. A relation of a tracked model (`run.steps`) needs no hook. |
 | `useQuery(store => expr)` | Any reactive expression, e.g. a `store.query(…).all()`, wrapping returned models in tracking proxies. |
 | `useReactive(() => expr)` | Subscribe to standalone `@syncbase/reactive` signals/computeds without `<SyncbaseProvider>`. |
 | `useCrdt(model, field)` | `{ doc, controller, version }`; re-renders on local and remote updates. |

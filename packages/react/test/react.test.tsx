@@ -27,6 +27,7 @@ import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import { ServerEngine } from "../../client/test/server-engine.ts";
 import { installMinimalDom } from "./minimal-dom.ts";
 import {
+  COLLECTION_SUSPEND_MS,
   SyncbaseProvider,
   useCollection,
   useCrdt,
@@ -189,6 +190,84 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     expect(html).toContain("Ship Suspense");
     expect(html).toContain("Engineering");
     expect(html).toContain("1");
+  });
+
+  test("a slice that loads slowly suspends briefly, then renders an empty list until its rows arrive", async () => {
+    const dom = installMinimalDom();
+    try {
+      const schema = buildSchemaDescriptor([User, Team, Todo]);
+      const serverEngine = new ServerEngine(schema);
+      await serverEngine.applyServerBatch({
+        headSeq: 3,
+        rejected: [],
+        events: [
+          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: "eng", fields: { name: "Engineering" }, syncGroups: [] } },
+          { seq: 2, clientEventId: null, op: { op: "put", model: "Todo", id: "t1", fields: { title: "Alpha", teamId: "eng" }, syncGroups: [] } },
+          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: "t2", fields: { title: "Beta", teamId: "eng" }, syncGroups: [] } },
+        ],
+      });
+      let releaseFetch!: () => void;
+      const fetched = new Promise<void>((r) => (releaseFetch = r));
+      const backend: InMemoryServerBackend = {
+        async submitMutations() {
+          return { events: [], rejected: [], headSeq: 3 };
+        },
+        async fetchBootstrap() {
+          return { rows: serverEngine.scanModel("Team"), headSeq: 3 };
+        },
+        async fetchPartial({ model: m, indexName, keyValue }) {
+          await fetched;
+          return { rows: serverEngine.scanIndex(m, indexName, keyValue), firstSeq: 3 };
+        },
+        async fetchDelta() {
+          return { events: [], rejected: [], headSeq: 3 };
+        },
+      };
+      const store = hostStore(new InMemorySyncHub(backend).createTransport());
+      await store.connect();
+      const team = (await store.load(Team, "eng"))!;
+
+      // Reads the relation through a tracked model, no collection hook.
+      function ProxyList() {
+        const t = useModel(team);
+        return <b>proxy:{t.todos.map((x) => x.title).join(",")}</b>;
+      }
+      function HookList() {
+        const items = useCollection(team.todos);
+        return <i>hook:{items.map((x) => x.title).join(",")}</i>;
+      }
+
+      const container = dom.document.createElement("div");
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <SyncbaseProvider store={store}>
+            <Suspense fallback={<span>Loading...</span>}>
+              <ProxyList />
+              <HookList />
+            </Suspense>
+          </SyncbaseProvider>,
+        );
+      });
+      expect(container.textContent).toBe("Loading...");
+
+      // Past the limit with the slice still loading: empty lists, not the fallback.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, COLLECTION_SUSPEND_MS + 100));
+      });
+      expect(container.textContent).toBe("proxy:hook:");
+
+      await act(async () => {
+        releaseFetch();
+        await new Promise((r) => setTimeout(r, 30));
+        await store.settled();
+      });
+      expect(container.textContent).toBe("proxy:Alpha,Betahook:Alpha,Beta");
+
+      await act(async () => root.unmount());
+    } finally {
+      dom.cleanup();
+    }
   });
 
   test("useCrdt() renders live CRDT document text", async () => {

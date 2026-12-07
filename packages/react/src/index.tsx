@@ -29,12 +29,15 @@ import {
 import {
   type ReactiveTracker,
   type RenderSession,
+  readItemsBriefly,
   replaySuspensions,
   suspendWithPromise,
   unwrapCollection,
   wrapModelForSession,
   wrapResultForSession,
 } from "./snapshot.ts";
+
+export { COLLECTION_SUSPEND_MS } from "./snapshot.ts";
 
 const SyncbaseContext = createContext<SyncedStore | null>(null);
 
@@ -286,7 +289,12 @@ export function useModel<T extends Model>(
 
 /**
  * Subscribe to a `ReactiveCollection<T>` (e.g. `team.todos` or `store.where(...)`).
- * With `suspense: true` (default), suspends until the partial slice is hydrated.
+ * With `suspense: true` (default), a slice that is still loading suspends for up to
+ * `COLLECTION_SUSPEND_MS`, then renders the rows in memory (`[]` on a first load) and renders
+ * again when the load ends. With `suspense: false` it never suspends.
+ *
+ * A component that already holds a tracked model (from `useModel`, `useQuery`, or a parent's
+ * render) does not need this hook: `run.steps.map(...)` reads the relation the same way.
  *
  * Returns read-only tracking snapshot proxies with per-row `===` structural
  * sharing so `React.memo` child rows skip re-rendering when unchanged.
@@ -298,7 +306,11 @@ export function useCollection<T extends Model>(
   const suspense = options?.suspense ?? true;
   const liveCollection = unwrapCollection(collection);
   return useTrackedRender((tracker, session) => {
-    const items = suspense ? liveCollection.items : liveCollection.current;
+    const items = suspense
+      ? readItemsBriefly(liveCollection, (wait) => {
+          throw wait;
+        })
+      : liveCollection.current;
     return items.map((m) => wrapModelForSession(tracker, session, m));
   }, false);
 }

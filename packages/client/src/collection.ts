@@ -9,9 +9,32 @@ export interface CollectionHydrator {
 }
 
 /**
+ * Reads of a collection's array surface (`length`, indexes, `map`, `some`, ...) that the class
+ * does not define go to `items`, so the collection reads as the array of its rows.
+ */
+const arraySurface: ProxyHandler<ReactiveCollection<Model>> = {
+  get(target, prop, receiver) {
+    if (prop in target) return Reflect.get(target, prop, receiver);
+    if (prop === "constructor" || !(prop in Array.prototype || isIndex(prop))) return undefined;
+    const items = (receiver as ReactiveCollection<Model>).items;
+    const value = Reflect.get(items, prop);
+    return typeof value === "function" ? value.bind(items) : value;
+  },
+};
+
+function isIndex(prop: string | symbol): boolean {
+  return typeof prop === "string" && Number.isInteger(Number(prop)) && String(Number(prop)) === prop;
+}
+
+// The array surface `arraySurface` adds at runtime.
+export interface ReactiveCollection<T extends Model> extends ReadonlyArray<T> {}
+
+/**
  * Reactive, Suspense-aware model collection (backing `@hasMany` relations and
  * indexed queries such as `store.where(Todo, "teamId", teamId)`).
  *
+ * - A `ReadonlyArray` of its rows: `length`, indexes, `map`, iteration and the other
+ *   array reads go to `.items`.
  * - Reading `.items` throws the hydration `Promise` for React `<Suspense>` if
  *   this partial slice is not yet loaded.
  * - Tracks `onWatched` / `onUnwatched` transitions to drive FNV-1a sync
@@ -62,6 +85,7 @@ export class ReactiveCollection<T extends Model> {
         this._hydrator.onUnwatched();
       },
     });
+    return new Proxy(this, arraySurface as ProxyHandler<this>);
   }
 
   get isWatched(): boolean {
@@ -149,10 +173,6 @@ export class ReactiveCollection<T extends Model> {
     return this.items.length;
   }
 
-  filter(predicate: (item: T) => boolean): T[] {
-    return this.items.filter(predicate);
-  }
-
   sort(compareFn: (a: T, b: T) => number): T[] {
     return [...this.items].sort(compareFn);
   }
@@ -182,9 +202,5 @@ export class ReactiveCollection<T extends Model> {
     }
     this._lastHydrated = hydrated;
     this._version.bump();
-  }
-
-  [Symbol.iterator](): Iterator<T> {
-    return this.items[Symbol.iterator]();
   }
 }

@@ -107,6 +107,71 @@ export function unwrapCollection<T extends Model>(
   return live ?? collection;
 }
 
+/**
+ * How long a render suspends on a collection that is still loading. After that it renders the
+ * rows in memory (none on a first load) and renders again when the load ends, so a slow slice
+ * never holds a screen or a `<Suspense>` fallback, and a fast one never paints an empty list.
+ */
+export const COLLECTION_SUSPEND_MS = 150;
+
+type Wait = Promise<void> & { status?: string; reason?: unknown };
+
+/** One wait per load, so every render (and replay) of it passes `use` the same thenable. */
+const waits = new WeakMap<PromiseLike<unknown>, Wait>();
+
+/**
+ * A promise that settles when `load` does or after `COLLECTION_SUSPEND_MS`, whichever is first.
+ * It carries React's `status` fields, so a render that sees it fulfilled reads on without
+ * suspending.
+ */
+function waitBriefly(load: PromiseLike<unknown>): Wait {
+  const known = waits.get(load);
+  if (known) return known;
+  const wait: Wait = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, COLLECTION_SUSPEND_MS);
+    load.then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+  wait.status = "pending";
+  wait.then(
+    () => {
+      wait.status = "fulfilled";
+    },
+    (err) => {
+      wait.status = "rejected";
+      wait.reason = err;
+    },
+  );
+  waits.set(load, wait);
+  return wait;
+}
+
+/**
+ * The rows of `live` for a render: when the slice is still loading, `suspend` on a short wait
+ * (`waitBriefly`); once that wait is over, the rows in memory, also when the load is not.
+ */
+export function readItemsBriefly<T extends Model>(
+  live: ReactiveCollection<T>,
+  suspend: (wait: PromiseLike<void>) => void,
+): T[] {
+  try {
+    return live.items;
+  } catch (err) {
+    if (!isPromiseLike(err)) throw err;
+    const wait = waitBriefly(err);
+    if (wait.status !== "fulfilled") suspend(wait);
+    return live.current;
+  }
+}
+
 function recordDep(
   source: DependencySource,
   version: number,
@@ -434,17 +499,10 @@ export function wrapCollection<T extends Model>(
     if (session) {
       recordDep(verSig, verSig.version, ownerEntry, session);
     }
-    let raw: T[];
-    try {
-      raw = captureReadsInto(tracker, ownerEntry, session, () => live.items);
-    } catch (err) {
-      if (session && isPromiseLike(err)) {
-        suspendWithPromise(tracker, err);
-        raw = captureReadsInto(tracker, ownerEntry, session, () => live.items);
-      } else {
-        throw err;
-      }
-    }
+    // Outside render (handlers, effects) there is nothing to suspend: `.items` keeps throwing.
+    const raw = captureReadsInto(tracker, ownerEntry, session, () =>
+      session ? readItemsBriefly(live, (wait) => suspendWithPromise(tracker, wait)) : live.items,
+    );
     if (
       session &&
       cachedItems &&
@@ -507,17 +565,16 @@ export function wrapCollection<T extends Model>(
         }
         return live.isHydrated;
       }
-      if (prop === Symbol.iterator) {
-        return () => readItems()[Symbol.iterator]();
+      // The collection's array surface reads the tracked, wrapped rows. `sort` and `count` are
+      // the collection's own (a sorted copy, the row count).
+      if (prop === "sort") {
+        return (fn: (a: T, b: T) => number) => [...readItems()].sort(fn);
       }
-      if (prop === "map") {
-        return <U>(fn: (item: T, index: number) => U) => readItems().map(fn);
-      }
-      if (prop === "filter") {
-        return (fn: (item: T, index: number) => boolean) => readItems().filter(fn);
-      }
-      if (prop === "find") {
-        return (fn: (item: T, index: number) => boolean) => readItems().find(fn);
+      if (prop === "count") return readItems().length;
+      if (prop !== "constructor" && (prop in Array.prototype || arrayIndex(prop) >= 0)) {
+        const items = readItems();
+        const value = Reflect.get(items, prop);
+        return typeof value === "function" ? value.bind(items) : value;
       }
 
       const value = Reflect.get(live, prop, live);
