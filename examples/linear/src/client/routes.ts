@@ -92,10 +92,10 @@ export function useLinearRoute() {
     layout,
     issueId: params.get("issue"),
     /** Switch view; this closes the open issue. */
-    goTo: (next: ViewScope) => {
+    goTo: (next: ViewScope, options?: { replace?: boolean }) => {
       const search = new URLSearchParams(params);
       search.delete("issue");
-      return navigate({ pathname: scopePath(next), search: search.toString() });
+      return navigate({ pathname: scopePath(next), search: search.toString() }, options);
     },
     /** Open an issue beside the current view (Back closes it); `null` closes it. */
     openIssue: (id: string | null) =>

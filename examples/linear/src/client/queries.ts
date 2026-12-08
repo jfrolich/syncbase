@@ -58,6 +58,11 @@ export function groupCountQuery(store: SyncedStore, scope: ViewScope, status: Li
   return scopedIssues(store, scope, status, search);
 }
 
+/** How many issues a team has (`.count()`): the server's number, kept current by the client. */
+export function teamCountQuery(store: SyncedStore, teamId: string) {
+  return store.query(Issue).where("teamId", teamId).limit(0);
+}
+
 /** Every query a view's first screen reads: route loaders and hover preload these. */
 export function viewQueries(store: SyncedStore, scope: ViewScope, search = "") {
   return scopeStatuses(scope).flatMap((status) => [

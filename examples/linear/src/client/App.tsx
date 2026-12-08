@@ -106,7 +106,7 @@ import {
 import lockfile from "../../syncbase.lock.json";
 import { convertLegacyDescription } from "../shared/rich-text.ts";
 import { RichTextEditor, useEditingPeers } from "./RichText.tsx";
-import { PAGE, groupCountQuery, groupQuery, preloadView, scopeStatuses, viewCached } from "./queries.ts";
+import { PAGE, groupCountQuery, groupQuery, preloadView, scopeStatuses, teamCountQuery, viewCached } from "./queries.ts";
 import { APP_BASE, type Layout, LinearRouter, type ViewScope, useLinearRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
@@ -114,6 +114,22 @@ const ROOM_SUFFIX = (() => {
   const room = /\/r\/([^/]+)/.exec(window.location.pathname)?.[1];
   return room ? `-${room}` : "";
 })();
+
+/**
+ * Everyone sees every team: the sync groups are the workspace's teams. The last list seen is kept,
+ * so a reload asks for the same groups at once. A first visit asks the server (`/api/sync-groups`,
+ * the dev server's; the seed's teams where there is none), so the first queries already carry them.
+ */
+const syncGroupsKey = (dbName: string) => `${dbName}:sync-groups`;
+
+async function workspaceSyncGroups(dbName: string): Promise<string[]> {
+  const saved = localStorage.getItem(syncGroupsKey(dbName));
+  if (saved) return JSON.parse(saved) as string[];
+  const res = await fetch(`${SERVER_URL}/api/sync-groups`).catch(() => null);
+  const groups = res?.ok ? ((await res.json()) as string[]) : ["team:eng", "team:des", "team:plt"];
+  localStorage.setItem(syncGroupsKey(dbName), JSON.stringify(groups));
+  return groups;
+}
 
 const SERVER_URL =
   (import.meta as { env?: Record<string, string> }).env?.VITE_LINEAR_URL ??
@@ -183,8 +199,17 @@ type PaletteAction =
 
 export function App() {
   const [userHandle] = useState(() => new URLSearchParams(window.location.search).get("user") ?? "jaap");
-  const [ready, setReady] = useState(false);
+  const dbName = `linear-${userHandle}${ROOM_SUFFIX}`;
+  const [syncGroups, setSyncGroups] = useState<string[] | null>(null);
+  useEffect(() => {
+    void workspaceSyncGroups(dbName).then(setSyncGroups);
+  }, [dbName]);
+  if (!syncGroups) return <BootScreen label="Syncing workspace" />;
+  return <LinearApp userHandle={userHandle} dbName={dbName} syncGroups={syncGroups} />;
+}
 
+function LinearApp({ userHandle, dbName, syncGroups }: { userHandle: string; dbName: string; syncGroups: string[] }) {
+  const [ready, setReady] = useState(false);
   const { store, dispose } = useMemo(
     () =>
       createBrowserSyncbase({
@@ -197,10 +222,13 @@ export function App() {
             : new Worker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name }),
         baseUrl: SERVER_URL,
         userId: userHandle,
-        syncGroups: ["team:eng", "team:des", "team:plt"],
-        dbName: `linear-${userHandle}${ROOM_SUFFIX}`,
+        syncGroups,
+        dbName,
+        // The tab keeps every user, team, cycle and project: the Jira workspace (`LINEAR_WORKSPACE`)
+        // has 5,000 users. With the default bound of 5,000 rows the first update never ends.
+        maxCachedModels: 20_000,
       }),
-    [userHandle],
+    [dbName, userHandle, syncGroups],
   );
   const waiting = useReactive(() => store.hostSyncStatus?.waitingForDatabase ?? false);
   const cached = useCallback((scope: ViewScope) => viewCached(store, scope), [store]);
@@ -231,15 +259,32 @@ export function App() {
   return (
     <SyncbaseProvider store={store}>
       <LinearRouter cached={cached}>
-        <LinearWorkspace currentHandle={userHandle} />
+        <LinearWorkspace currentHandle={userHandle} dbName={dbName} />
       </LinearRouter>
       <SyncbaseDevTools />
     </SyncbaseProvider>
   );
 }
 
-function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
-  const teams = useQuery((s) => s.all(Team));
+function LinearWorkspace({ currentHandle, dbName }: { currentHandle: string; dbName: string }) {
+  const allTeams = useQuery((s) => s.all(Team));
+  // How many issues each team has: a count the server answers per team (no issue is loaded for
+  // it), `null` until every team's is in. The largest team comes first then.
+  const teamSizes = useQuery((s) => {
+    const sizes = new Map<string, number>();
+    let known = true;
+    for (const t of allTeams) {
+      const q = teamCountQuery(s, t.id);
+      sizes.set(t.id, q.count({ suspend: false }));
+      if (s.queryStatus(q) !== "ready") known = false;
+    }
+    return known ? sizes : null;
+  });
+  const teams = useMemo(
+    () => (teamSizes ? [...allTeams].sort((a, b) => teamSizes.get(b.id)! - teamSizes.get(a.id)! || a.name.localeCompare(b.name)) : allTeams),
+    [allTeams, teamSizes],
+  );
+  const totalIssues = teamSizes ? [...teamSizes.values()].reduce((a, b) => a + b, 0) : null;
   const cycles = useQuery((s) => s.all(Cycle));
   const projects = useQuery((s) => s.all(Project));
   const users = useQuery((s) => s.all(User));
@@ -248,6 +293,19 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
   const store = useSyncbase();
   const route = useLinearRoute();
   const { scope, layout, issueId: selectedIssueId, setLayout } = route;
+
+  // A workspace with other teams than the seed's (`LINEAR_WORKSPACE`): sync their groups, and
+  // open the first team when the URL names none of them.
+  useEffect(() => {
+    if (teams.length === 0) return;
+    const groups = teams.map((t) => `team:${t.id}`);
+    localStorage.setItem(syncGroupsKey(dbName), JSON.stringify(groups));
+    if (groups.length !== store.syncGroups.length || groups.some((g) => !store.syncGroups.includes(g))) void store.setSyncGroups(groups);
+  }, [teams, store, dbName]);
+  const unknownTeam = scope.kind === "team" && teams.length > 0 && !teams.some((t) => t.id === scope.teamId);
+  useEffect(() => {
+    if (unknownTeam) void route.goTo({ kind: "team", teamId: teams[0]!.id, filter: "all" }, { replace: true });
+  }, [unknownTeam]);
   const [search, setSearch] = useState("");
   // Each keystroke is a new query; the list renders it as a transition, so the previous
   // results stay until the host answers the new one (RFC 0004 section 10.4).
@@ -360,7 +418,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
       </SidebarHeader>
 
       <SidebarBody>
-        <SidebarSection title="Your teams">
+        <SidebarSection title="Your teams" action={totalIssues !== null && <span {...stylex.props(s.teamSize)}>{totalIssues.toLocaleString("en-US")} issues</span>}>
           {teams.map((team) => {
             const isTeam = scope.kind === "team" && scope.teamId === team.id;
             return (
@@ -368,7 +426,12 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
                 <NavItem
                   icon={<TeamBadge team={team} />}
                   label={team.name}
-                  trailing={isTeam ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  trailing={
+                    <>
+                      {teamSizes && <span {...stylex.props(s.teamSize)}>{teamSizes.get(team.id)!.toLocaleString("en-US")}</span>}
+                      {isTeam ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    </>
+                  }
                   onPreload={preload({ kind: "team", teamId: team.id, filter: "all" })}
                   onClick={() => goTo({ kind: "team", teamId: team.id, filter: "all" })}
                 />
@@ -502,7 +565,7 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
       <Dialog open={createStatus !== null} onOpenChange={(open) => !open && setCreateStatus(null)}>
         {createStatus !== null && (
           <CreateIssueDialog
-            defaultTeamId={scope.kind === "team" ? scope.teamId : "eng"}
+            defaultTeamId={scope.kind === "team" ? scope.teamId : (teams[0]?.id ?? "eng")}
             defaultStatus={createStatus}
             teams={teams}
             users={users}
@@ -1624,6 +1687,7 @@ const s = stylex.create({
   workspaceName: { fontSize: text.md, fontWeight: 600, letterSpacing: "-0.01em" },
   headerActions: { display: "flex", alignItems: "center", gap: 4, marginLeft: "auto" },
   teamGroup: { display: "flex", flexDirection: "column", gap: 1 },
+  teamSize: { fontVariantNumeric: "tabular-nums", fontWeight: 400 },
   teamBadge: {
     display: "inline-flex",
     alignItems: "center",
@@ -1743,9 +1807,9 @@ const s = stylex.create({
     boxShadow: `inset 2px 0 0 ${color.accent}`,
   },
   identifier: {
-    // Wide enough for a team key and five digits (`ENG-16437`, 50,000 issues); a longer one is
-    // cut with an ellipsis instead of pushing the status out of its column.
-    width: "9.5ch",
+    // Wide enough for a Jira key of the imported workspace (`HADOOP-12345`, `MCPE-147632`); a
+    // longer one is cut with an ellipsis instead of pushing the status out of its column.
+    width: "12ch",
     flexShrink: 0,
     overflow: "hidden",
     textOverflow: "ellipsis",

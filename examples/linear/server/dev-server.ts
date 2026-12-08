@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import {
   type PendingMutation,
@@ -23,9 +23,11 @@ import {
   readInstantBootstrap,
   wrapR2Bucket,
 } from "@syncbase/cf";
+import { FileSystemObjectStore } from "@syncbase/node";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import lockfile from "../syncbase.lock.json";
 import { LINEAR_COMMANDS, LINEAR_MODELS } from "../src/shared/models.ts";
+import type { JiraWorkspaceInfo } from "./jira/load.ts";
 import { LINEAR_SEED_GROUPS, linearBulkIssueMutations, linearSeedMutations } from "./seed.ts";
 
 function createSqlite(): SqlStorageLike {
@@ -47,7 +49,13 @@ const DIST_DIR = path.resolve(import.meta.dir, "../dist");
 const schema = resolveSchema({ models: LINEAR_MODELS, lockfile }).schema;
 const wasm = await loadSyncbaseWasm();
 const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
-const r2 = new MemoryR2Bucket();
+// `LINEAR_WORKSPACE=<dir>`: serve a workspace built on disk (`server/jira/load.ts`) instead of the seed.
+const WORKSPACE_DIR = process.env.LINEAR_WORKSPACE;
+const workspace = WORKSPACE_DIR
+  ? (JSON.parse(readFileSync(path.join(WORKSPACE_DIR, "workspace.json"), "utf8")) as JiraWorkspaceInfo)
+  : null;
+const SYNC_GROUPS = workspace?.syncGroups ?? LINEAR_SEED_GROUPS;
+const r2 = WORKSPACE_DIR ? new FileSystemObjectStore(path.join(WORKSPACE_DIR, "store")) : new MemoryR2Bucket();
 const reader = new EdgeSegmentReader(r2, codec);
 const doState: DurableObjectStateLike = { storage: { sql: createSqlite() } };
 
@@ -66,11 +74,12 @@ const sequencer = new WorkspaceSequencer({
 });
 fanout = new WorkspaceFanout(doState, sequencer);
 
-await sequencer.commitBatch({
-  userId: "system",
-  syncGroups: LINEAR_SEED_GROUPS,
-  mutations: linearSeedMutations(),
-});
+if (workspace) {
+  await sequencer.ensureInitialized();
+  console.log(`[syncbase-linear] serving ${WORKSPACE_DIR}: ${workspace.issues} issues, ${workspace.comments} comments in ${workspace.teams.length} teams`);
+} else {
+  await sequencer.commitBatch({ userId: "system", syncGroups: LINEAR_SEED_GROUPS, mutations: linearSeedMutations() });
+}
 // `SEED_ISSUES=50000`: a large workspace of realistic issues (benchmarks/browser).
 const SEED_ISSUES = Number(process.env.SEED_ISSUES ?? 0);
 if (SEED_ISSUES > 0) {
@@ -99,6 +108,8 @@ if (SEED_ISSUES > 0) {
   });
   console.log(`[syncbase-linear] compacted in ${Math.round(performance.now() - started)} ms`);
 }
+
+const SYNC_LOG = process.env.SYNC_LOG === "1";
 
 /** `TEST_HOOKS=1` (local benchmarks only): server-side changes and connection drops on request. */
 const TEST_HOOKS = process.env.TEST_HOOKS === "1";
@@ -146,7 +157,9 @@ const server = Bun.serve<WsData>({
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors() });
     const url = new URL(req.url);
     const userId = url.searchParams.get("user") ?? req.headers.get("x-user") ?? "jaap";
-    const syncGroups = ["team:eng", "team:des", "team:plt"];
+    const syncGroups = SYNC_GROUPS;
+    // `SYNC_LOG=1`: one line per sync request (which requests a screen costs).
+    if (SYNC_LOG && url.pathname.startsWith("/sync/")) console.log(`[sync] ${req.method} ${url.pathname}${url.pathname === "/sync/partial" ? url.search : ""}`);
 
     if (url.pathname === "/sync/ws") {
       const clientId = url.searchParams.get("clientId") ?? crypto.randomUUID();
@@ -250,6 +263,7 @@ const server = Bun.serve<WsData>({
       for (const ws of testSockets) ws.close(1012, "test drop");
       return jsonWithBytes({ dropped: n });
     }
+    if (url.pathname === "/api/sync-groups") return jsonWithBytes(syncGroups);
     if (url.pathname === "/api/stats") {
       return jsonWithBytes({
         manifest: sequencer.manifest,

@@ -80,6 +80,7 @@
         "@stylexjs/stylex": "^0.19.2",
         "@syncbase/cf": "workspace:*",
         "@syncbase/client": "workspace:*",
+        "@syncbase/node": "workspace:*",
         "@syncbase/react": "workspace:*",
         "@syncbase/reactive": "workspace:*",
         "@syncbase/ui": "workspace:*",
@@ -101,6 +102,7 @@
         "@stylexjs/unplugin": "^0.19.2",
         "@syncbase/cli": "workspace:*",
         "@vitejs/plugin-react": "^4.3.4",
+        "bson": "^7.3.4",
         "unplugin": "^2.3.11",
         "vite": "^6.2.0",
       },
@@ -519,6 +521,8 @@
     "baseline-browser-mapping": ["baseline-browser-mapping@2.11.40", "", { "bin": { "baseline-browser-mapping": "dist/cli.cjs" } }, "sha512-WJhaQ3kW5+5BpOduI64ewvykhCyK/IHHG5jCIzivmW2nkYPRowUjs0DbBXY4CAr1LLrN7QEzZGL9727aXH9sJA=="],
 
     "browserslist": ["browserslist@4.29.6", "", { "dependencies": { "baseline-browser-mapping": "^2.11.37", "caniuse-lite": "^1.0.30001826", "electron-to-chromium": "^1.5.486", "node-releases": "^2.0.64", "update-browserslist-db": "^1.4.0" }, "bin": { "browserslist": "cli.js" } }, "sha512-CmVVIQ3RVc5HxYEc9X84GvxK/C8C1wH8TlKAiO7uTxF8PDwt7r8t9Qk3J9NkMOVzX5O/HbLv3yzxZg9HPrnI9w=="],
+
+    "bson": ["bson@7.3.4", "", {}, "sha512-eb33j2Ha6xgygjJ8bhI3sYaI9cLAbSaopZLRJQ5/rxk32XyBSoVVcbeHIzVGJx1SyQpyyoElkoEZgQrg+RVVoA=="],
 
     "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
 
