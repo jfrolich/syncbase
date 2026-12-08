@@ -272,6 +272,40 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     });
   });
 
+  test("a socket that is closing does not stop a broadcast reaching the others", async () => {
+    const doState: DurableObjectStateLike = { storage: { sql: bunSqlite() } };
+    let fanout!: WorkspaceFanout;
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-closing",
+      schema,
+      sql: bunSqlite(),
+      r2: new MemoryR2Bucket(),
+      fanoutTargets: [{ broadcastDelta: (b, h, ev) => fanout.broadcastDelta(b, h, ev) }],
+    });
+    fanout = new WorkspaceFanout(doState, seq);
+    const closing = makeMockSocket();
+    closing.ws.send = () => {
+      throw new TypeError("Can't call WebSocket send() after close().");
+    };
+    const open = makeMockSocket();
+    for (const [clientId, sock] of [["c-closing", closing], ["c-open", open]] as const) {
+      fanout.acceptClient(sock.ws, { clientId, userId: "alice", syncGroups: ["team:eng"], subscriptions: [] });
+    }
+    const batch = await seq.commitBatch({
+      userId: "alice",
+      syncGroups: ["team:eng"],
+      mutations: [
+        {
+          localSeq: 1,
+          clientEventId: "closing-1",
+          op: { op: "put", model: "Issue", id: "i1", fields: { title: "Heard", votes: 0, teamId: "eng" }, syncGroups: ["team:eng"] },
+        },
+      ],
+    });
+    expect(batch.events).toHaveLength(1);
+    expect(open.sent.filter((m) => m.type === "delta" && m.batch.events.length === 1)).toHaveLength(1);
+  });
+
   test("Bug 7 + New Bug B: rejects unauthorized target syncGroups, prevents omitted-syncGroups leak, and evicts on row move", async () => {
     const r2 = new MemoryR2Bucket();
     const doState: DurableObjectStateLike = { storage: { sql: bunSqlite() } };

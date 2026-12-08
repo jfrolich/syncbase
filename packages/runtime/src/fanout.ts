@@ -517,18 +517,24 @@ export class WorkspaceFanout implements FanoutTarget {
           ...(batch.partitionSeqs ? { partitionSeqs: batch.partitionSeqs } : {}),
           ...(batch.durableSeq !== undefined ? { durableSeq: batch.durableSeq } : {}),
         };
-        if (att.binary) {
-          ws.send(encodeWire({ type: "delta", batch: outBatch }));
-        } else {
-          ws.send(
-            JSON.stringify({
-              type: "delta",
-              batch: {
-                ...outBatch,
-                events: matching.map(serializeCommittedEvent),
-              },
-            }),
-          );
+        try {
+          if (att.binary) {
+            ws.send(encodeWire({ type: "delta", batch: outBatch }));
+          } else {
+            ws.send(
+              JSON.stringify({
+                type: "delta",
+                batch: {
+                  ...outBatch,
+                  events: matching.map(serializeCommittedEvent),
+                },
+              }),
+            );
+          }
+        } catch {
+          // A socket closing at the same moment must not stop the others hearing; it resyncs
+          // when it reconnects.
+          continue;
         }
       }
 
@@ -557,7 +563,11 @@ export class WorkspaceFanout implements FanoutTarget {
             seq: maxEvictSeq || batch.headSeq,
             headSeq: batch.headSeq,
           };
-          ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
+          try {
+            ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
+          } catch {
+            // Closing: it resyncs when it reconnects.
+          }
         }
       }
     }
