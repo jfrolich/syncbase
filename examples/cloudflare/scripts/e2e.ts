@@ -80,7 +80,7 @@ async function connect(
 const text = (m: { description: { doc: any } }) => m.description.doc.getText("content").toString() as string;
 const debug = async (room: string) =>
   (await (await fetch(`${BASE}${room}/api/debug`)).json()) as {
-    sequencer: { manifest: { headSeq: number; segments: unknown[]; generation: number }; walSize: number; alarmAt: number; expiresAt: number; counters: Record<string, number> };
+    sequencer: { manifest: { headSeq: number; segments: Array<{ level: number; dedupMinKey?: unknown }>; generation: number }; walSize: number; alarmAt: number; expiresAt: number; counters: Record<string, number> };
     fanout: { sockets: number; sequencerRpcCount: number; counters: Record<string, number> };
   };
 
@@ -276,9 +276,12 @@ async function loopAudit(ctx: Awaited<ReturnType<typeof issuesSuite>>) {
   }
   check("no write was lost to the rate limiter", await until("bob caught up", () => bIss.title === "flush 119", 10_000), bIss.title);
   check("segments piled up and one maintenance alarm was armed", armedAt !== null, armedAt?.sequencer.manifest.segments.length);
-  const compacted = await until("compaction", async () => (await debug(room)).sequencer.manifest.segments.length === 1, 25_000);
+  // A compaction writes the rows and the dedup records as segments of their own.
+  const isCompacted = (segments: Array<{ level: number; dedupMinKey?: unknown }>) =>
+    segments.every((seg) => seg.level > 0) && segments.filter((seg) => seg.dedupMinKey === undefined).length === 1;
+  const compacted = await until("compaction", async () => isCompacted((await debug(room)).sequencer.manifest.segments), 25_000);
   const end = await debug(room);
-  check("the alarm compacted the room to one segment", compacted, end.sequencer.manifest.segments.length);
+  check("the alarm compacted the room to one segment of rows", compacted, end.sequencer.manifest.segments);
   // Counters live in memory, so they restart from zero if the object was evicted before its alarm.
   const alarmsBefore = end.sequencer.counters.commits! >= (armedAt?.sequencer.counters.commits ?? 0) ? (armedAt?.sequencer.counters.alarms ?? 0) : 0;
   check("the alarm ran exactly once", end.sequencer.counters.alarms! - alarmsBefore === 1, end.sequencer.counters);
@@ -413,7 +416,7 @@ async function expirySuite() {
   const before = await debug(room);
   check("room has flushed segments before expiry", before.sequencer.manifest.segments.length >= 2, before.sequencer.manifest.segments.length);
   let closed = false;
-  const off = (a as any)._transport.onConnectionState?.((st: string) => {
+  const off = (a as any)._transport?.onConnectionState?.((st: string) => {
     if (st === "disconnected") closed = true;
   });
   const res = await fetch(`${BASE}${room}/api/test-expire`, { method: "POST" });
@@ -425,6 +428,32 @@ async function expirySuite() {
   const after = await debug(room);
   check("expired room kept no data: it is back at the seed", after.sequencer.manifest.headSeq === 10 && after.sequencer.manifest.segments.length === 1, after.sequencer.manifest);
   check("recreated room has only its expiry alarm", after.sequencer.alarmAt === after.sequencer.expiresAt);
+}
+
+/** Needs `wrangler dev --var TEST_HOOKS:1`: a room an older build wrote starts over instead of failing every request. */
+async function olderFormatSuite() {
+  console.log("\nroom written by an older build: it starts over from the seed");
+  const room = await newRoom("issues");
+  const a = await connect(room, "alice", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
+  const eng = a.where(Issue, "teamId", "eng");
+  await eng.load();
+  const edited = eng.current[0]!;
+  for (let i = 0; i < 60; i++) {
+    edited.title = `older ${i}`;
+    await edited.save();
+    await sleep(10);
+  }
+  await sleep(500);
+  const before = await debug(room);
+  check("room has its own writes and segments", before.sequencer.manifest.headSeq > 10 && before.sequencer.manifest.segments.length >= 2, before.sequencer.manifest.headSeq);
+  const res = await fetch(`${BASE}${room}/api/test-older-format`, { method: "POST" });
+  check("older-format hook ran", res.status === 200 && (await res.text()) === "older", res.status);
+  const after = await debug(room);
+  check("the room answers, back at the seed", after.sequencer.manifest.headSeq === 10 && after.sequencer.manifest.segments.length === 1, after.sequencer.manifest);
+  check("it has only its expiry alarm", after.sequencer.alarmAt === after.sequencer.expiresAt);
+  // The client that was ahead of the new room bootstraps again: its edit is gone.
+  check("a connected client follows the new room", await until("seed title", () => a.connectionState === "connected" && !edited.title.startsWith("older "), 10_000), edited.title);
+  a.disconnect();
 }
 
 const started = Date.now();
@@ -440,7 +469,10 @@ try {
   await loopAudit(ctx);
   await linearSuite();
   await orchestratorSuite();
-  if (process.argv.includes("--test-hooks")) await expirySuite();
+  if (process.argv.includes("--test-hooks")) {
+    await expirySuite();
+    await olderFormatSuite();
+  }
 } catch (err) {
   if (err !== null) failures.push(`crashed: ${err instanceof Error ? err.stack : String(err)}`);
   if (err !== null) console.log(failures.at(-1));

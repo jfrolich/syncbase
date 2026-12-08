@@ -167,6 +167,10 @@ async function handleRoomApi(
     const stub = env.SEQUENCER.get(env.SEQUENCER.idFromName(identity));
     return stub.fetch("https://sequencer/expire-now", { method: "POST", headers: { [ROOM_HEADER]: identity } });
   }
+  if (path === "/api/test-older-format" && request.method === "POST" && env.TEST_HOOKS === "1") {
+    const stub = env.SEQUENCER.get(env.SEQUENCER.idFromName(identity));
+    return stub.fetch("https://sequencer/older-format-now", { method: "POST", headers: { [ROOM_HEADER]: identity } });
+  }
   // Drops every socket of the room, as a restart or a network blip would; clients reconnect.
   if (path === "/api/test-drop-sockets" && request.method === "POST" && env.TEST_HOOKS === "1") {
     const stub = env.FANOUT.get(env.FANOUT.idFromName(identity));

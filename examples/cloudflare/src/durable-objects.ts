@@ -24,6 +24,7 @@ import {
 import {
   type CommitBatchEntry,
   type HibernatableWebSocket,
+  MANIFEST_FORMAT_VERSION,
   type RowEviction,
   type TailSnapshot,
   WorkspaceFanout,
@@ -140,7 +141,10 @@ export class RoomSequencerDO {
     const storage = this.ctx.storage;
     const wsId = workspaceId(id.app, id.room);
 
-    // If the demo R2 bucket was wiped out-of-band, reset stale DO SQLite so the room re-seeds cleanly.
+    // A room this object served before starts over (it seeds again) when its data cannot be used:
+    // the demo R2 bucket was wiped out-of-band, or a build with another manifest format wrote it
+    // (the runtime refuses such a manifest, and every request of the room would fail until it
+    // expired). A client that was ahead of the new room bootstraps again.
     const hasManifestTable =
       storage.sql
         .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sb_manifest'")
@@ -148,14 +152,19 @@ export class RoomSequencerDO {
     if (hasManifestTable) {
       const row = storage.sql.exec<{ json: string }>("SELECT json FROM sb_manifest WHERE id = 1").toArray()[0];
       const saved = row ? (JSON.parse(row.json) as { flushedSeq?: number }) : null;
-      if ((saved?.flushedSeq ?? 0) > 0) {
-        const manifestKey = `workspaces/${wsId}/manifest.json`;
-        const listed = await this.env.SEGMENTS.list({ prefix: manifestKey, limit: 1 });
-        if (!listed.objects.some((o) => o.key === manifestKey)) {
-          await storage.deleteAll();
-          storage.sql.exec("CREATE TABLE IF NOT EXISTS room_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
-          storage.sql.exec("INSERT OR IGNORE INTO room_meta (k, v) VALUES ('identity', ?)", id.name);
+      const stored = await this.env.SEGMENTS.get(`workspaces/${wsId}/manifest.json`);
+      const format = stored ? ((JSON.parse(await stored.text()) as { formatVersion?: unknown }).formatVersion ?? null) : null;
+      const otherFormat = stored !== null && format !== MANIFEST_FORMAT_VERSION;
+      if (otherFormat || (stored === null && (saved?.flushedSeq ?? 0) > 0)) {
+        if (otherFormat) {
+          console.warn("room reset: manifest format", format, "expected", MANIFEST_FORMAT_VERSION, id.name);
+          await this.deleteObjects(id);
+          // Clients of the old room reconnect, and bootstrap again from the new one.
+          await fanout.fetch("https://fanout/close-all", { method: "POST", headers: { [ROOM_HEADER]: id.name } }).catch(() => null);
         }
+        await storage.deleteAll();
+        storage.sql.exec("CREATE TABLE IF NOT EXISTS room_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+        storage.sql.exec("INSERT OR IGNORE INTO room_meta (k, v) VALUES ('identity', ?)", id.name);
       }
     }
 
@@ -253,7 +262,8 @@ export class RoomSequencerDO {
     await this.ctx.storage.setAlarm(id.expiresAt);
   }
 
-  private async wipe(id: RoomIdentity): Promise<void> {
+  /** Delete every object of the room in the bucket. */
+  private async deleteObjects(id: RoomIdentity): Promise<void> {
     const prefix = `workspaces/${workspaceId(id.app, id.room)}/`;
     let cursor: string | undefined;
     do {
@@ -261,6 +271,10 @@ export class RoomSequencerDO {
       if (page.objects.length > 0) await this.env.SEGMENTS.delete(page.objects.map((o) => o.key));
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
+  }
+
+  private async wipe(id: RoomIdentity): Promise<void> {
+    await this.deleteObjects(id);
     const fanout = this.env.FANOUT.get(this.env.FANOUT.idFromName(id.name));
     await fanout
       .fetch("https://fanout/close-all", { method: "POST", headers: { [ROOM_HEADER]: id.name } })
@@ -278,6 +292,16 @@ export class RoomSequencerDO {
     if (this.env.TEST_HOOKS === "1" && new URL(request.url).pathname === "/expire-now") {
       await this.wipe(id);
       return new Response("wiped");
+    }
+    if (this.env.TEST_HOOKS === "1" && new URL(request.url).pathname === "/older-format-now") {
+      // As if an older build had written the room: its manifest names another format, and the
+      // next request starts the room again.
+      const key = `workspaces/${workspaceId(id.app, id.room)}/manifest.json`;
+      const stored = await this.env.SEGMENTS.get(key);
+      if (!stored) return new Response("no manifest", { status: 409 });
+      await this.env.SEGMENTS.put(key, JSON.stringify({ ...(JSON.parse(await stored.text()) as object), formatVersion: MANIFEST_FORMAT_VERSION - 1 }));
+      this.runtime = null;
+      return new Response("older");
     }
     const rt = await this.getRuntime(id);
     const { sequencer } = rt;
