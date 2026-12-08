@@ -33,7 +33,7 @@ export class Issue extends Model {
   @field() accessor identifier = "";
   @field() accessor title = "";
   @field<IssueStatus>({ default: () => "backlog" }) accessor status: IssueStatus = "backlog";
-  @field({ type: "number", default: () => 0 }) accessor votes = 0;
+  @field({ default: () => 0 }) accessor votes = 0;
   @field({ indexed: true }) accessor teamId = "";
   @belongsTo(() => Team, { foreignKey: "teamId" }) accessor team!: Team | undefined;
   @crdtField(yjsCodec) accessor description!: CrdtFieldController<Y.Doc>;

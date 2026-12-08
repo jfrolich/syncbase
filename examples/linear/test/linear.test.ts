@@ -12,13 +12,14 @@ import {
   moveIssueStatus,
 } from "../src/shared/models.ts";
 import { PAGE, groupCountQuery, groupQuery, preloadView } from "../src/client/queries.ts";
+import lockfile from "../syncbase.lock.json";
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
 /** The app's setup without a server: the engine host (with the commands) and a tab on it. */
 function setup() {
-  const host = createInProcessHost({ models: LINEAR_MODELS, commands: LINEAR_COMMANDS, wasm, opfsOptions: { getOpfsRoot: async () => null } });
-  const store = new SyncedStore({ models: LINEAR_MODELS, host });
+  const host = createInProcessHost({ models: LINEAR_MODELS, lockfile, commands: LINEAR_COMMANDS, wasm, opfsOptions: { getOpfsRoot: async () => null } });
+  const store = new SyncedStore({ models: LINEAR_MODELS, lockfile, host });
   const settle = async () => {
     for (let i = 0; i < 3; i++) {
       await host.settled();

@@ -5,7 +5,8 @@
   "scripts": {
     "dev:server": "bun run server/dev-server.ts",
     "dev:web": "vite",
-    "build:web": "vite build"
+    "build:web": "vite build",
+    "lock": "syncbase lock src/shared/models.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
@@ -24,6 +25,7 @@
   },
   "devDependencies": {
     "@stylexjs/unplugin": "^0.19.2",
+    "@syncbase/cli": "workspace:*",
     "@vitejs/plugin-react": "^4.3.4",
     "unplugin": "^2.3.11",
     "vite": "^6.2.0"

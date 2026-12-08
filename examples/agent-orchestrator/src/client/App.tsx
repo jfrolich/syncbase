@@ -76,6 +76,7 @@ import {
   type RunStatus,
   type StepKind,
 } from "../shared/models.ts";
+import lockfile from "../../syncbase.lock.json";
 import { APP_BASE, useOrchestratorRoute } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
@@ -136,6 +137,7 @@ export function App() {
   const [{ store, dispose }] = useState(() =>
     createBrowserSyncbase({
       models: ORCHESTRATOR_MODELS,
+      lockfile,
       // The engine host (with the commands) runs in this worker, shared by the app's tabs.
       worker: (kind, name) =>
         kind === "shared"

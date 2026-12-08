@@ -43,6 +43,7 @@ import { ArrowLeft, ChevronUp, Ellipsis, Layers, Lock, Merge, Plus, Trash2, Wifi
 import { Suspense, memo, useEffect, useState } from "react";
 import { BrowserRouter } from "react-router";
 import type * as Y from "yjs";
+import lockfile from "../../syncbase.lock.json";
 import { ISSUES_MODELS, Issue, type IssueStatus, Team, upvoteIssue } from "../shared/models.ts";
 import { APP_BASE, useIssuesRoute } from "./routes.ts";
 
@@ -105,6 +106,7 @@ export function App() {
   const [{ store, dispose }] = useState(() =>
     createBrowserSyncbase({
       models: ISSUES_MODELS,
+      lockfile,
       // The engine host (with the commands) runs in this worker, shared by the app's tabs.
       worker: (kind, name) =>
         kind === "shared"

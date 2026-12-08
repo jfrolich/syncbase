@@ -1,0 +1,410 @@
+{
+  "lockfileVersion": 1,
+  "source": "src/shared/models.ts",
+  "schemaVersion": 1,
+  "minClientVersion": 1,
+  "schemaHash": "cb855014",
+  "ir": {
+    "irVersion": 1,
+    "schemaVersion": 1,
+    "minClientVersion": 1,
+    "schemaHash": "cb855014",
+    "models": [
+      {
+        "name": "User",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "name",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "handle",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "color",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "#6366f1"
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": []
+      },
+      {
+        "name": "Team",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "name",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "key",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "icon",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "◆"
+          },
+          {
+            "name": "color",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "#5e6ad2"
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": [
+          {
+            "name": "issues",
+            "target": "Issue",
+            "foreignKey": "teamId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "Cycle",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "name",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "teamId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "rangeLabel",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "active",
+            "kind": "bool",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": false
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": [
+          {
+            "name": "issues",
+            "target": "Issue",
+            "foreignKey": "cycleId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "Project",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "name",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "status",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "In Progress"
+          },
+          {
+            "name": "color",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "#26b5ce"
+          },
+          {
+            "name": "targetDate",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": [
+          {
+            "name": "issues",
+            "target": "Issue",
+            "foreignKey": "projectId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "Issue",
+        "loadStrategy": "partial",
+        "syncGroups": [
+          "team:{teamId}"
+        ],
+        "fields": [
+          {
+            "name": "identifier",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "title",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "fullText": true,
+            "defaultValue": ""
+          },
+          {
+            "name": "status",
+            "kind": "enum",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "todo",
+            "enumValues": [
+              "triage",
+              "backlog",
+              "todo",
+              "in_progress",
+              "in_review",
+              "done",
+              "canceled"
+            ]
+          },
+          {
+            "name": "priority",
+            "kind": "int",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "estimate",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "sortOrder",
+            "kind": "float",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": 1000
+          },
+          {
+            "name": "labels",
+            "kind": "json",
+            "indexed": false,
+            "optional": false
+          },
+          {
+            "name": "teamId",
+            "kind": "ref",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "",
+            "refModel": "Team"
+          },
+          {
+            "name": "assigneeId",
+            "kind": "ref",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "",
+            "refModel": "User"
+          },
+          {
+            "name": "cycleId",
+            "kind": "ref",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "",
+            "refModel": "Cycle"
+          },
+          {
+            "name": "projectId",
+            "kind": "ref",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "",
+            "refModel": "Project"
+          }
+        ],
+        "indexes": [
+          {
+            "name": "team_status_order",
+            "fields": [
+              "teamId",
+              "status",
+              "sortOrder"
+            ]
+          },
+          {
+            "name": "cycle_status_order",
+            "fields": [
+              "cycleId",
+              "status",
+              "sortOrder"
+            ]
+          },
+          {
+            "name": "project_status_order",
+            "fields": [
+              "projectId",
+              "status",
+              "sortOrder"
+            ]
+          }
+        ],
+        "crdtFields": [
+          {
+            "name": "description",
+            "codec": "yjs"
+          }
+        ],
+        "hasMany": [
+          {
+            "name": "comments",
+            "target": "Comment",
+            "foreignKey": "issueId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "Comment",
+        "loadStrategy": "partial",
+        "syncGroups": [
+          "team:{teamId}"
+        ],
+        "fields": [
+          {
+            "name": "issueId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "teamId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "authorId",
+            "kind": "ref",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "",
+            "refModel": "User"
+          },
+          {
+            "name": "body",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "createdAt",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": []
+      }
+    ],
+    "commands": [
+      {
+        "name": "moveIssueStatus",
+        "model": "Issue",
+        "payload": [
+          {
+            "name": "status",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "enumValues": [
+              "triage",
+              "backlog",
+              "todo",
+              "in_progress",
+              "in_review",
+              "done",
+              "canceled"
+            ]
+          },
+          {
+            "name": "sortOrder",
+            "kind": "float",
+            "indexed": false,
+            "optional": true
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      },
+      {
+        "name": "bumpEstimate",
+        "model": "Issue",
+        "payload": [
+          {
+            "name": "delta",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      }
+    ],
+    "migrations": []
+  }
+}

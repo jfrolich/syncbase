@@ -70,10 +70,10 @@ export class AgentRun extends Model {
   @field<RunStatus>({ default: () => "queued" }) accessor status: RunStatus = "queued";
   @field({ indexed: true }) accessor projectId = "";
   @field({ indexed: true }) accessor parentRunId = "";
-  @field({ type: "number", default: () => 0 }) accessor tokensUsed = 0;
-  @field({ type: "number", default: () => 0 }) accessor costCents = 0;
-  @field({ type: "number", indexed: true, default: () => Date.now() }) accessor startedAt = Date.now();
-  @field({ type: "number", default: () => 0 }) accessor finishedAt = 0;
+  @field({ default: () => 0 }) accessor tokensUsed = 0;
+  @field({ default: () => 0 }) accessor costCents = 0;
+  @field({ indexed: true, default: () => Date.now() }) accessor startedAt = Date.now();
+  @field({ default: () => 0 }) accessor finishedAt = 0;
 
   @hasMany(() => ChatMessage, { foreignKey: "runId" }) accessor messages!: ReactiveCollection<ChatMessage>;
   @hasMany(() => AgentStep, { foreignKey: "runId" }) accessor steps!: ReactiveCollection<AgentStep>;
@@ -91,8 +91,8 @@ export class ChatMessage extends Model {
   @field<ChatSender>({ default: () => "user" }) accessor sender: ChatSender = "user";
   @field() accessor authorName = "";
   @field<ChatMessageStatus>({ default: () => "done" }) accessor status: ChatMessageStatus = "done";
-  @field<InlineToolCall[]>({ type: "json", default: () => [] }) accessor toolCalls: InlineToolCall[] = [];
-  @field({ type: "number", indexed: true, default: () => Date.now() }) accessor createdAt = Date.now();
+  @field<InlineToolCall[]>({ default: () => [] }) accessor toolCalls: InlineToolCall[] = [];
+  @field({ indexed: true, default: () => Date.now() }) accessor createdAt = Date.now();
 
   /** Streaming message body synced via commutative Yjs binary deltas. */
   @crdtField(yjsCodec) accessor body!: CrdtFieldController<Y.Doc>;
@@ -110,7 +110,7 @@ export class AgentStep extends Model {
   @field() accessor toolName = "";
   @field() accessor summary = "";
   @field() accessor detail = "";
-  @field({ type: "number", indexed: true, default: () => Date.now() }) accessor createdAt = Date.now();
+  @field({ indexed: true, default: () => Date.now() }) accessor createdAt = Date.now();
 }
 
 @model({ name: "ApprovalGate", loadStrategy: "instant" })
@@ -121,7 +121,7 @@ export class ApprovalGate extends Model {
   @field() accessor command = "";
   @field<ApprovalStatus>({ indexed: true, default: () => "pending" }) accessor status: ApprovalStatus = "pending";
   @field() accessor resolvedBy = "";
-  @field({ type: "number", indexed: true, default: () => Date.now() }) accessor createdAt = Date.now();
+  @field({ indexed: true, default: () => Date.now() }) accessor createdAt = Date.now();
 }
 
 /**

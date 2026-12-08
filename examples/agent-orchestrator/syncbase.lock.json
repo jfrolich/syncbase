@@ -1,0 +1,420 @@
+{
+  "lockfileVersion": 1,
+  "source": "src/shared/models.ts",
+  "schemaVersion": 1,
+  "minClientVersion": 1,
+  "schemaHash": "530f94aa",
+  "ir": {
+    "irVersion": 1,
+    "schemaVersion": 1,
+    "minClientVersion": 1,
+    "schemaHash": "530f94aa",
+    "models": [
+      {
+        "name": "Project",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "name",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "repoPath",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "branch",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "main"
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": [
+          {
+            "name": "runs",
+            "target": "AgentRun",
+            "foreignKey": "projectId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "AgentRun",
+        "loadStrategy": "partial",
+        "syncGroups": [
+          "proj:{projectId}"
+        ],
+        "fields": [
+          {
+            "name": "title",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "prompt",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "role",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "orchestrator",
+            "enumValues": [
+              "orchestrator",
+              "planner",
+              "builder",
+              "reviewer",
+              "shell"
+            ]
+          },
+          {
+            "name": "driver",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "local",
+            "enumValues": [
+              "claude-acp",
+              "codex-acp",
+              "opencode-acp",
+              "claude-cli",
+              "codex-cli",
+              "local"
+            ]
+          },
+          {
+            "name": "modelName",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "claude-opus-5.5"
+          },
+          {
+            "name": "externalSessionId",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "status",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "queued",
+            "enumValues": [
+              "queued",
+              "running",
+              "waiting_approval",
+              "done",
+              "failed",
+              "cancelled"
+            ]
+          },
+          {
+            "name": "projectId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "parentRunId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "tokensUsed",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "costCents",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "startedAt",
+            "kind": "float",
+            "indexed": true,
+            "optional": false
+          },
+          {
+            "name": "finishedAt",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          }
+        ],
+        "crdtFields": [
+          {
+            "name": "scratchpad",
+            "codec": "yjs"
+          }
+        ],
+        "hasMany": [
+          {
+            "name": "messages",
+            "target": "ChatMessage",
+            "foreignKey": "runId",
+            "load": "partial"
+          },
+          {
+            "name": "steps",
+            "target": "AgentStep",
+            "foreignKey": "runId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "ChatMessage",
+        "loadStrategy": "partial",
+        "syncGroups": [
+          "proj:{projectId}"
+        ],
+        "fields": [
+          {
+            "name": "runId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "projectId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "sender",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "user",
+            "enumValues": [
+              "user",
+              "assistant",
+              "system"
+            ]
+          },
+          {
+            "name": "authorName",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "status",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "done",
+            "enumValues": [
+              "done",
+              "streaming",
+              "error"
+            ]
+          },
+          {
+            "name": "toolCalls",
+            "kind": "json",
+            "indexed": false,
+            "optional": false
+          },
+          {
+            "name": "createdAt",
+            "kind": "float",
+            "indexed": true,
+            "optional": false
+          }
+        ],
+        "crdtFields": [
+          {
+            "name": "body",
+            "codec": "yjs"
+          }
+        ],
+        "hasMany": []
+      },
+      {
+        "name": "AgentStep",
+        "loadStrategy": "partial",
+        "syncGroups": [
+          "proj:{projectId}"
+        ],
+        "fields": [
+          {
+            "name": "runId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "projectId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "kind",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "thought",
+            "enumValues": [
+              "error",
+              "thought",
+              "tool",
+              "output",
+              "steer",
+              "approval"
+            ]
+          },
+          {
+            "name": "toolName",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "summary",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "detail",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "createdAt",
+            "kind": "float",
+            "indexed": true,
+            "optional": false
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": []
+      },
+      {
+        "name": "ApprovalGate",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "runId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "projectId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "title",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "command",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "status",
+            "kind": "enum",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "pending",
+            "enumValues": [
+              "pending",
+              "approved",
+              "rejected"
+            ]
+          },
+          {
+            "name": "resolvedBy",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "createdAt",
+            "kind": "float",
+            "indexed": true,
+            "optional": false
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": []
+      }
+    ],
+    "commands": [
+      {
+        "name": "recordUsage",
+        "model": "AgentRun",
+        "payload": [
+          {
+            "name": "tokens",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          },
+          {
+            "name": "costCents",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      }
+    ],
+    "migrations": []
+  }
+}

@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   SYNCBASE_BINARY_MIME,
-  buildSchemaDescriptor,
+  resolveSchema,
   decodeWire,
   encodeWire,
 } from "@syncbase/client";
@@ -19,6 +19,7 @@ import {
   createWasmSegmentCodec,
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import lockfile from "../syncbase.lock.json";
 import { ISSUES_COMMANDS, ISSUES_MODELS } from "../src/shared/models.ts";
 import { ISSUES_SEED_GROUPS, issuesSeedMutations } from "./seed.ts";
 
@@ -38,7 +39,7 @@ function createSqliteAdapter(): SqlStorageLike {
 
 const PORT = Number(process.env.PORT ?? process.env.SYNCBASE_PORT ?? 8787);
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
-const schema = buildSchemaDescriptor(ISSUES_MODELS);
+const schema = resolveSchema({ models: ISSUES_MODELS, lockfile }).schema;
 const wasm = await loadSyncbaseWasm();
 const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
 const r2 = new MemoryR2Bucket();

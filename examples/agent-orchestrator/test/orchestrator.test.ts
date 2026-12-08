@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as Y from "yjs";
-import { type RustWasmModule, SyncedStore, buildSchemaDescriptor, createInProcessHost } from "@syncbase/client";
+import { type RustWasmModule, SyncedStore, createInProcessHost, resolveSchema } from "@syncbase/client";
 import { EdgeSegmentReader, WorkspaceSequencer, createWasmSegmentCodec } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
@@ -16,6 +16,7 @@ import {
   Project,
   recordUsage,
 } from "../src/shared/models.ts";
+import lockfile from "../syncbase.lock.json";
 import { AcpStdioClient } from "../server/acp-client.ts";
 import { FileSystemR2Bucket, openDiskSqlite } from "../server/disk-storage.ts";
 
@@ -24,8 +25,8 @@ const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 describe("examples/agent-orchestrator models, streaming chat & ACP client", () => {
   test("project -> runs -> messages/steps relations, streaming Yjs ChatMessage, ApprovalGate, and recordUsage", async () => {
     // The app's setup without a server: the engine host (with the commands) and a tab on it.
-    const host = createInProcessHost({ models: ORCHESTRATOR_MODELS, commands: ORCHESTRATOR_COMMANDS, wasm, opfsOptions: { getOpfsRoot: async () => null } });
-    const store = new SyncedStore({ models: ORCHESTRATOR_MODELS, host });
+    const host = createInProcessHost({ models: ORCHESTRATOR_MODELS, lockfile, commands: ORCHESTRATOR_COMMANDS, wasm, opfsOptions: { getOpfsRoot: async () => null } });
+    const store = new SyncedStore({ models: ORCHESTRATOR_MODELS, lockfile, host });
     /** A query's rows reach the tab (relations read through the host's queries). */
     const load = async (q: Parameters<typeof store.preload>[0]) => {
       await store.preload(q);
@@ -171,7 +172,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
   test("disk-backed SQLite + FileSystemR2Bucket persists flushed segments and hot WAL across server restarts", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-orch-disk-"));
     try {
-      const schema = buildSchemaDescriptor(ORCHESTRATOR_MODELS);
+      const { schema } = resolveSchema({ models: ORCHESTRATOR_MODELS, lockfile });
       const wasm = await loadSyncbaseWasm();
       const codec = createWasmSegmentCodec(wasm, { blockSize: 512 });
 

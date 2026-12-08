@@ -29,6 +29,7 @@ import {
   LINEAR_COMMANDS,
   LINEAR_MODELS,
 } from "../../../examples/linear/src/shared/models.ts";
+import lockfile from "../../../examples/linear/syncbase.lock.json";
 import { memoryOpfs } from "../../../packages/client/test/scripted-server.ts";
 
 const baseUrl = process.argv[2] ?? "http://127.0.0.1:8888";
@@ -84,6 +85,7 @@ const mb = (n: number) => (n / 1e6).toFixed(1);
 const opfs = memoryOpfs();
 const host = createInProcessHost({
   models: LINEAR_MODELS,
+  lockfile,
   commands: LINEAR_COMMANDS,
   wasm,
   transport: new WebSocketSyncTransport({ baseUrl, userId: "jaap" }),
@@ -92,6 +94,7 @@ const host = createInProcessHost({
 });
 const store = new SyncedStore({
   models: LINEAR_MODELS,
+  lockfile,
   host,
   userId: "jaap",
   syncGroups: ["team:eng", "team:des", "team:plt"],

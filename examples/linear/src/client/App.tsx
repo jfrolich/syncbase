@@ -102,6 +102,7 @@ import {
   bumpEstimate,
   moveIssueStatus,
 } from "../shared/models.ts";
+import lockfile from "../../syncbase.lock.json";
 import { convertLegacyDescription } from "../shared/rich-text.ts";
 import { RichTextEditor, useEditingPeers } from "./RichText.tsx";
 import { PAGE, groupCountQuery, groupQuery, preloadView, scopeStatuses, viewCached } from "./queries.ts";
@@ -187,6 +188,7 @@ export function App() {
     () =>
       createBrowserSyncbase({
         models: LINEAR_MODELS,
+        lockfile,
         // The engine host (with the commands) runs in this worker, shared by the app's tabs.
         worker: (kind, name) =>
           kind === "shared"

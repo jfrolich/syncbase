@@ -5,9 +5,9 @@ import {
   type PendingMutation,
   type QuerySpec,
   SYNCBASE_BINARY_MIME,
-  buildSchemaDescriptor,
   decodeWire,
   encodeWire,
+  resolveSchema,
 } from "@syncbase/client";
 import {
   type DurableObjectStateLike,
@@ -24,6 +24,7 @@ import {
   wrapR2Bucket,
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import lockfile from "../syncbase.lock.json";
 import { LINEAR_COMMANDS, LINEAR_MODELS } from "../src/shared/models.ts";
 import { LINEAR_SEED_GROUPS, linearBulkIssueMutations, linearSeedMutations } from "./seed.ts";
 
@@ -43,7 +44,7 @@ function createSqlite(): SqlStorageLike {
 
 const PORT = Number(process.env.PORT ?? process.env.LINEAR_PORT ?? 8888);
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
-const schema = buildSchemaDescriptor(LINEAR_MODELS);
+const schema = resolveSchema({ models: LINEAR_MODELS, lockfile }).schema;
 const wasm = await loadSyncbaseWasm();
 const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
 const r2 = new MemoryR2Bucket();

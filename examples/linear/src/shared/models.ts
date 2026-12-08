@@ -47,7 +47,7 @@ export class Cycle extends Model {
   @field() accessor name = "";
   @field({ indexed: true }) accessor teamId = "";
   @field() accessor rangeLabel = "";
-  @field({ type: "boolean", default: () => false }) accessor active = false;
+  @field({ default: () => false }) accessor active = false;
   @hasMany(() => Issue, { foreignKey: "cycleId" }) accessor issues!: ReactiveCollection<Issue>;
 }
 
@@ -77,10 +77,10 @@ export class Issue extends Model {
   @field({ indexed: true }) accessor identifier = "";
   @field({ fullText: true }) accessor title = "";
   @field<LinearStatus>({ indexed: true, default: () => "todo" }) accessor status: LinearStatus = "todo";
-  @field<LinearPriority>({ type: "number", default: () => 0 }) accessor priority: LinearPriority = 0;
-  @field({ type: "number", default: () => 0 }) accessor estimate = 0;
-  @field({ type: "number", indexed: true, default: () => 1000 }) accessor sortOrder = 1000;
-  @field<string[]>({ type: "json", default: () => [] }) accessor labels: string[] = [];
+  @field<LinearPriority>({ default: () => 0 }) accessor priority: LinearPriority = 0;
+  @field({ default: () => 0 }) accessor estimate = 0;
+  @field({ indexed: true, default: () => 1000 }) accessor sortOrder = 1000;
+  @field<string[]>({ default: () => [] }) accessor labels: string[] = [];
   @field({ indexed: true }) accessor teamId = "";
   @field({ indexed: true }) accessor assigneeId = "";
   @field({ indexed: true }) accessor cycleId = "";
@@ -104,7 +104,7 @@ export class Comment extends Model {
   @field({ indexed: true }) accessor teamId = "";
   @field({ indexed: true }) accessor authorId = "";
   @field() accessor body = "";
-  @field({ type: "number", default: () => Date.now() }) accessor createdAt = Date.now();
+  @field({ default: () => Date.now() }) accessor createdAt = Date.now();
   @belongsTo(() => User, { foreignKey: "authorId", load: "eager" }) accessor author!: User | undefined;
 }
 

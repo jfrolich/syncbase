@@ -3,10 +3,10 @@ import path from "node:path";
 import * as Y from "yjs";
 import {
   SYNCBASE_BINARY_MIME,
-  buildSchemaDescriptor,
   decodeWire,
   encodeWire,
   type MutationOp,
+  resolveSchema,
 } from "@syncbase/client";
 import {
   type DurableObjectStateLike,
@@ -29,6 +29,7 @@ import {
   type RunStatus,
   type StepKind,
 } from "../src/shared/models.ts";
+import lockfile from "../syncbase.lock.json";
 import { FileSystemR2Bucket, openDiskSqlite } from "./disk-storage.ts";
 import {
   cancelDriverRun,
@@ -44,7 +45,7 @@ const DATA_DIR =
   process.env.ORCHESTRATOR_DATA_DIR ??
   path.join(REPO_ROOT, ".syncbase-data/agent-orchestrator");
 const PORT = Number(process.env.PORT ?? process.env.ORCHESTRATOR_PORT ?? 8889);
-const schema = buildSchemaDescriptor(ORCHESTRATOR_MODELS);
+const schema = resolveSchema({ models: ORCHESTRATOR_MODELS, lockfile }).schema;
 const wasm = await loadSyncbaseWasm();
 const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
 const r2 = new FileSystemR2Bucket(path.join(DATA_DIR, "r2"));

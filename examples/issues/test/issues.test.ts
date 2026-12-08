@@ -5,13 +5,14 @@ import {
   InMemorySyncHub,
   type RustWasmModule,
   SyncedStore,
-  buildSchemaDescriptor,
   commandApply,
   createInProcessHost,
   decodeRows,
   opToRustJson,
+  resolveSchema,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import lockfile from "../syncbase.lock.json";
 import { ISSUES_COMMANDS, ISSUES_MODELS, Issue, Team, upvoteIssue } from "../src/shared/models.ts";
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
@@ -19,7 +20,7 @@ const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 describe("examples/issues with real Yjs CRDT + semantic commands", () => {
   test("two clients merge concurrent offline Yjs rich-text edits and upvoteIssue commands", async () => {
     // The server's state: the Rust engine, as the runtime's sequencer keeps it.
-    const schema = buildSchemaDescriptor(ISSUES_MODELS);
+    const { schema } = resolveSchema({ models: ISSUES_MODELS, lockfile });
     const serverEngine = new wasm.WasmEngine(JSON.stringify(schema));
     serverEngine.registerCommand!(upvoteIssue.name, commandApply(upvoteIssue));
     let seq = 0;
@@ -53,13 +54,14 @@ describe("examples/issues with real Yjs CRDT + semantic commands", () => {
     const client = (userId: string) => {
       const host = createInProcessHost({
         models: ISSUES_MODELS,
+        lockfile,
         commands: ISSUES_COMMANDS,
         wasm,
         transport: hub.createTransport(),
         dbName: `issues-${userId}`,
         opfsOptions: { getOpfsRoot: async () => null },
       });
-      const store = new SyncedStore({ models: ISSUES_MODELS, host, userId, syncGroups: ["team:eng"] });
+      const store = new SyncedStore({ models: ISSUES_MODELS, lockfile, host, userId, syncGroups: ["team:eng"] });
       return { host, store };
     };
     const a = client("alice");

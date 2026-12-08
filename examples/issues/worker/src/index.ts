@@ -11,7 +11,7 @@ import {
   type RowState,
   SYNCBASE_BINARY_MIME,
   type ServerBatch,
-  buildSchemaDescriptor,
+  resolveSchema,
   decodeWire,
   encodeWire,
 } from "@syncbase/client";
@@ -30,6 +30,7 @@ import {
 import { initSyncbaseWasmSync } from "@syncbase/wasm";
 // Cloudflare Workers statically bundle `.wasm` imports as `WebAssembly.Module`.
 import wasmModule from "../../../../packages/wasm/pkg/syncbase_wasm_bg.wasm";
+import lockfile from "../../syncbase.lock.json";
 import { ISSUES_COMMANDS, ISSUES_MODELS } from "../../src/shared/models.ts";
 
 interface Env {
@@ -43,7 +44,7 @@ interface DurableObjectNamespaceLike {
   get(id: unknown): { fetch(input: Request | string, init?: RequestInit): Promise<Response> };
 }
 
-const schema = buildSchemaDescriptor(ISSUES_MODELS);
+const schema = resolveSchema({ models: ISSUES_MODELS, lockfile }).schema;
 
 function getWasmCodec() {
   const wasm = initSyncbaseWasmSync(wasmModule as WebAssembly.Module);
