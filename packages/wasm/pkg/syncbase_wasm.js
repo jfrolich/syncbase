@@ -900,6 +900,20 @@ export class WasmEngine {
         return ret !== 0;
     }
     /**
+     * The replica holds a part of the rows the subscription reads and the
+     * server has not answered it yet: the engine runs it on that part, and
+     * sends no empty first result, until `liveWindowAnswer` (RFC 0004
+     * section 6.8). Returns whether it does (point reads and named overlays
+     * never do).
+     * @param {number} tab
+     * @param {number} sub_id
+     * @returns {boolean}
+     */
+    liveLocalFirst(tab, sub_id) {
+        const ret = wasm.wasmengine_liveLocalFirst(this.__wbg_ptr, tab, sub_id);
+        return ret !== 0;
+    }
+    /**
      * `mutate`: apply an optimistic write once (see
      * `LiveTable::mutate`). Returns the pending mutation JSON to forward
      * to the server, or `undefined` (a re-send or a reject).

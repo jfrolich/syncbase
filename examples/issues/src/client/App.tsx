@@ -124,7 +124,7 @@ export function App() {
     // A replica saved by an earlier visit renders at once; the server catch-up runs behind it.
     // The first screen: the teams and the opened team's issues, loaded before it renders.
     const firstScreen = () =>
-      Promise.all([store.preload(store.query(Team)), store.preload(store.query(Issue).where("teamId", firstTeam))]);
+      Promise.all([store.preload(store.query(Team)), store.where(Issue, "teamId", firstTeam).load()]);
     void store.restoreLocal().then(async (restored) => {
       if (!restored) return;
       await firstScreen();

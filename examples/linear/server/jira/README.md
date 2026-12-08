@@ -74,6 +74,7 @@ queries. Typing "memory leak" into Spark's filter shows the matches 1.3 to 1.5 s
 key.
 
 Collections are paged as well: an issue's comments (`issue.comments`) load ten at a time, with
-"Show more comments". Known limits: a query that asks for every row of a slice still downloads it
-(only `where("teamId", …)`, no limit; the demo has none). The filter box sends about 10 queries per
-keystroke. Rows a client has seen stay in its replica.
+"Show more comments". A query without a limit reads a page of 100 rows, so nothing downloads a
+team. The command menu's issue list names no team: the server answers it over the whole workspace,
+and from then on the client follows every issue change in its teams. Known limits: the filter box
+sends about 10 queries per keystroke. Rows a client has seen stay in its replica.

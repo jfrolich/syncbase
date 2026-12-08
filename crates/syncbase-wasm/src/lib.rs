@@ -1172,6 +1172,16 @@ impl WasmEngine {
         self.live.hold_remote(tab, sub_id)
     }
 
+    /// The replica holds a part of the rows the subscription reads and the
+    /// server has not answered it yet: the engine runs it on that part, and
+    /// sends no empty first result, until `liveWindowAnswer` (RFC 0004
+    /// section 6.8). Returns whether it does (point reads and named overlays
+    /// never do).
+    #[wasm_bindgen(js_name = liveLocalFirst)]
+    pub fn live_local_first(&mut self, tab: u32, sub_id: u32) -> bool {
+        self.live.local_first(tab, sub_id)
+    }
+
     /// The server's answer for a waiting subscription: `resultJson` a
     /// `SubResult` (wire), `rows` a rows frame of the rows it names.
     /// Returns whether it was taken (`false`: gone, or local already).

@@ -378,7 +378,7 @@ export function belongsTo<T>(
 export interface HasManyOptions {
   foreignKey: string;
   load?: "partial" | "instant";
-  /** Rows the collection loads at first and with each `loadMore()` (default `COLLECTION_PAGE_SIZE`). */
+  /** Rows the collection loads at first and with each `loadMore()` (default `DEFAULT_PAGE_SIZE`). */
   pageSize?: number;
   /** The order of the collection's rows: a field of the target (ascending), or `[field, direction]`. Default: by id. */
   orderBy?: string | readonly [string, "asc" | "desc"];

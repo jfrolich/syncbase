@@ -915,6 +915,8 @@ interface Mount {
   stop: (() => void) | null;
   /** The issue whose comment slice the view reads (partial-slice views). */
   slice?: string;
+  /** A view of the whole partial model (no slice): the replica's rows first, then the server's answer. */
+  model?: boolean;
   /** Index of the first value of the current mount, and of the first value not checked yet. */
   since?: number;
   checked?: number;
@@ -1353,7 +1355,8 @@ class CacheWorld extends World {
       // the result oracle, not as one change.
       const remoteFirst = m.fresh === true && m.slice !== undefined;
       m.fresh = false;
-      if (action && !remoteFirst && (ONE_CHANGE.has(action as CacheAction) || ONE_CHANGE_SYNC.has(action as SyncAction) || ONE_CHANGE_SLICE.has(action as SliceAction))) {
+      // A view of the whole partial model shows the replica's part, then the server's answer: two changes by design.
+      if (action && !remoteFirst && !m.model && (ONE_CHANGE.has(action as CacheAction) || ONE_CHANGE_SYNC.has(action as SyncAction) || ONE_CHANGE_SLICE.has(action as SliceAction))) {
         cacheStats.flickerChecks++;
         const seen = m.values.slice(Math.max(0, before[mi]! - 1)).map((v) => (m.project ? m.project(v) : v));
         const prev = seen[0];
@@ -1401,7 +1404,7 @@ const SYNC_ACTIONS = [
 type SyncAction = (typeof SYNC_ACTIONS)[number];
 const ONE_CHANGE_SYNC = new Set<SyncAction>(["partial", "crdtRemote", "revoke", "walTrim", "freshBootstrap"]);
 const syncCovered = new Map<SyncAction, number>();
-const syncStats = { windowChecks: 0, remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, movesDestFirst: 0, exactlyOnce: 0, finalConverged: 0 };
+const syncStats = { windowChecks: 0, modelViews: 0, remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, movesDestFirst: 0, exactlyOnce: 0, finalConverged: 0 };
 
 const rowKey = (model: string, id: string) => `${model}\u0000${id}`;
 
@@ -1460,14 +1463,15 @@ class SyncWorld extends CacheWorld {
    */
   readonly r3: Rng;
   slicesOn = true;
+  /** Views of the whole partial model (no slice), from a stream of their own for the same reason (`SYNC_MODEL_VIEWS=0` turns them off). */
+  readonly r4: Rng;
+  modelViewsOn = process.env.SYNC_MODEL_VIEWS !== "0";
   /** The server's answers to `remoteQuery`, in order: what a remotely answered view may show. */
   readonly answers: Answer[] = [];
   /** Per store tab and subscription: the answers recorded before it subscribed (`answers.length`). */
   readonly subFloor = new Map<string, number>();
   /** Per store tab and subscription: the result it had when its host went (a rebind keeps it until the new host answers). */
   readonly beforeRebind = new Map<string, string>();
-  /** Per store tab and subscription of a slice: its last result while the slice was in (a held view keeps it once the slice goes). */
-  readonly lastLocal = new Map<string, string>();
   /** Partial fetches wait (a slow `/sync/partial`) until `releasePartials`; `failPartials` makes them fail. */
   partialsHeld = false;
   failPartials = false;
@@ -1476,6 +1480,7 @@ class SyncWorld extends CacheWorld {
   constructor(seed: number, tabCount: number) {
     super(seed, tabCount);
     this.r3 = rng(seed ^ 0x2545f491);
+    this.r4 = rng(seed ^ 0x1b873593);
     this.r2 = rng(seed ^ 0x5bd1e995);
     this.partitioned = seed % 3 === 0;
     if (this.partitioned) syncStats.partitionedSeeds++;
@@ -1594,6 +1599,7 @@ class SyncWorld extends CacheWorld {
     for (let i = 0; i < 2; i++) this.mount(this.r2.int(this.stores.length));
     // Views of comment slices on the reopened replica: restored slices answer locally, the rest remote-first.
     if (this.slicesOn) for (let i = 0; i < 2; i++) this.mountSlice(this.r3.int(this.stores.length));
+    if (this.slicesOn && this.modelViewsOn) this.mountModel(this.r4.int(this.stores.length));
     await this.settleAll();
   }
 
@@ -1607,6 +1613,8 @@ class SyncWorld extends CacheWorld {
       await this.reopen();
       return "reopen";
     }
+    // Besides the step's action: a view of every comment, in one store of ten steps.
+    if (this.slicesOn && this.modelViewsOn && this.r4.chance(0.1)) this.mountModel(this.r4.int(this.stores.length));
     if (this.slicesOn && this.r3.chance(0.3)) return this.sliceStep();
     const pool = SYNC_ACTIONS.filter((a) => (a !== "move" || this.partitioned) && a !== "reopen");
     const action = r.pick(pool.flatMap((a) => (["server", "local", "mount"].includes(a) ? [a, a] : [a])));
@@ -1782,7 +1790,7 @@ class SyncWorld extends CacheWorld {
 
   override makeStore(i: number): SyncedStore {
     // A new store numbers its subscriptions from 1 again.
-    for (const m of [this.subFloor, this.beforeRebind, this.lastLocal]) for (const k of [...m.keys()]) if (k.startsWith(`${i}:`)) m.delete(k);
+    for (const m of [this.subFloor, this.beforeRebind]) for (const k of [...m.keys()]) if (k.startsWith(`${i}:`)) m.delete(k);
     const store = super.makeStore(i);
     const client = store.cache!.client;
     const subscribe = client.subscribe.bind(client);
@@ -1811,15 +1819,6 @@ class SyncWorld extends CacheWorld {
     return h.opfsHost !== null && h.sync.sliceLoaded(h.opfsHost, slice);
   }
 
-  /**
-   * Whether the host loads the slice for a subscription (`loadsSlice` in the host): it reads
-   * every row of the slice (a `where()` collection, a page with no limit). Any other query of a
-   * slice is a window: the server answers it, and the replica holds the rows it named.
-   */
-  loadsSlice(req: LiveSubscribeRequest): boolean {
-    return (req.mode === "rows" || req.mode === "ids") && (req.spec.limit === undefined || req.spec.limit === null);
-  }
-
   /** What the server answers a window's query now, over the host's groups (the engine's `SubResult`, cursor aside). */
   serverAnswer(req: LiveSubscribeRequest): LiveResult {
     const groups = this.host.host.sync.status(this.host.host.opfsHost).syncGroups;
@@ -1830,12 +1829,13 @@ class SyncWorld extends CacheWorld {
   }
 
   /**
-   * A subscription of a partial slice the host has not loaded. One that loads the slice shows
-   * nothing (held) or, after its host or slice went, what it showed before. A window shows
-   * the engine's result over the part of the slice the replica holds, with the server's count,
-   * total and "more rows" as of its last answer: not predictable from here between answers, so
-   * it is checked when everything is delivered (online, quiet, caught up): then it is exactly
-   * what the server answers now. Once the slice is in, a view shows the replica's (a fresh run).
+   * A subscription of a partial slice the host has not loaded is a window (no query loads its
+   * slice: one without a limit reads a page). It shows the engine's result over the part of
+   * the slice the replica holds, with the server's count, total and "more rows" as of its last
+   * answer: not predictable from here between answers, so it is checked when everything is
+   * delivered (online, quiet, caught up): then it is exactly what the server answers now. Once
+   * the slice is in (a point load, or an answer that was the whole slice), a view shows the
+   * replica's (a fresh run).
    */
   override expectedResult(ti: number, subId: number, req: LiveSubscribeRequest, fresh: LiveResult): LiveResult | undefined {
     if (!req.slice) return fresh;
@@ -1848,21 +1848,13 @@ class SyncWorld extends CacheWorld {
       const k = this.beforeRebind.get(`${ti}:${subId}`);
       return k !== undefined && pickKept(JSON.parse(k)) === pickKept(shown) ? shown : fresh;
     }
-    if (!this.loadsSlice(req)) {
-      const online = this.stores.some((st) => (st as unknown as { _hostOnline: boolean })._hostOnline);
-      const pending = (JSON.parse(this.wasmEngine.pendingMutations!()) as unknown[]).length;
-      if (!online || !this.host.host.caughtUp || !this.isQuiet(pending)) return shown;
-      syncStats.windowChecks++;
-      const want = this.serverAnswer(req);
-      const pick = (r: LiveResult | undefined) => JSON.stringify(req.mode === "count" ? r?.count ?? null : [r?.ids ?? [], r?.total, r?.hasNext ?? false]);
-      return pick(shown) === pick(want) ? shown : want;
-    }
-    if (shown === undefined) return undefined;
-    const pick = (r: LiveResult) => ({ subId, ids: r.ids ?? [], ...(r.total !== undefined ? { total: r.total } : {}) });
-    const now = JSON.stringify(pick(shown));
-    const kept = [this.beforeRebind.get(`${ti}:${subId}`), this.lastLocal.get(`${ti}:${subId}`)];
-    if (kept.some((k) => k !== undefined && JSON.stringify(pick(JSON.parse(k))) === now)) return shown;
-    return fresh;
+    const online = this.stores.some((st) => (st as unknown as { _hostOnline: boolean })._hostOnline);
+    const pending = (JSON.parse(this.wasmEngine.pendingMutations!()) as unknown[]).length;
+    if (!online || !this.host.host.caughtUp || !this.isQuiet(pending)) return shown;
+    syncStats.windowChecks++;
+    const want = this.serverAnswer(req);
+    const pick = (r: LiveResult | undefined) => JSON.stringify(req.mode === "count" ? r?.count ?? null : [r?.ids ?? [], r?.total, r?.hasNext ?? false]);
+    return pick(shown) === pick(want) ? shown : want;
   }
 
   /** A window's rows are the engine's (the host hydrated the answer); a view held while its slice is out keeps its rows. */
@@ -1898,17 +1890,6 @@ class SyncWorld extends CacheWorld {
     });
   }
 
-  /** Each slice view's result while its slice is in (what it keeps if the slice goes). */
-  noteLocal(): void {
-    for (const [ti, t] of this.tabs.entries()) {
-      for (const subId of t.subscriptions()) {
-        const req = t.request(subId)!;
-        const r = t.result(subId);
-        if (req.slice && r && this.sliceIn(req.slice)) this.lastLocal.set(`${ti}:${subId}`, JSON.stringify(r));
-      }
-    }
-  }
-
   /** A comment view of one issue's slice: a page (sorted, maybe limited, maybe with its total), a count or the slice's collection. */
   mountSlice(si: number): Mount {
     const r = this.r3;
@@ -1936,6 +1917,32 @@ class SyncWorld extends CacheWorld {
     };
     const m: Mount = { store: si, label: `comments-${kind}:${issue}`, read, values: [], stop: null, slice: issue, fresh: true, project: ids };
     this.mounts.push(m);
+    return this.mount(si, m);
+  }
+
+  /**
+   * A view of every comment (no slice names it): a page by text, maybe limited, or the count.
+   * It is a window of the model: the server answers it, and until its first answer the page
+   * shows the comments the replica holds. Only comments of an issue: this server accepts a
+   * patch of a comment that never existed and shows the row it makes, which a replica keeps
+   * hidden (RFC 0004 section 10.9), and no slice holds.
+   */
+  mountModel(si: number): Mount {
+    const r = this.r4;
+    const store = this.stores[si]!;
+    const kind = r.pick(["page", "page", "count"] as const);
+    const limit = r.chance(0.6) ? 1 + r.int(3) : null;
+    const read =
+      kind === "page"
+        ? () => {
+            let q = store.query(Comment).whereExists("issueId").orderBy("text" as never).orderBy("id" as never);
+            if (limit !== null) q = q.limit(limit);
+            return q.page({ suspend: true }).items.map((c) => [c.id, c.text]);
+          }
+        : () => store.query(Comment).whereExists("issueId").count({ suspend: true });
+    const m: Mount = { store: si, label: `comments-${kind}:all`, read, values: [], stop: null, model: true, fresh: true };
+    this.mounts.push(m);
+    syncStats.modelViews++;
     return this.mount(si, m);
   }
 
@@ -2094,7 +2101,7 @@ class SyncWorld extends CacheWorld {
     const rejected = new Set(this.srv.rejectedModels.slice(this.rejectsChecked));
     this.rejectsChecked = this.srv.rejectedModels.length;
     for (const m of this.mounts) {
-      if (m.slice === undefined) continue;
+      if (m.slice === undefined && !m.model) continue;
       syncStats.sliceViewChecks++;
       const vs = m.values.map((v) => JSON.stringify(v));
       // Since it was (re)mounted: once it showed a value, never pending again.
@@ -2125,7 +2132,6 @@ class SyncWorld extends CacheWorld {
   override async checkCache(ctx: string, action: string | null): Promise<void> {
     await super.checkCache(ctx, action);
     this.checkSliceViews(ctx);
-    this.noteLocal();
     await this.checkSync(ctx);
   }
 
@@ -2154,16 +2160,6 @@ class SyncWorld extends CacheWorld {
     if (this.isQuiet(pending.size)) {
       syncStats.quietChecks++;
       this.checkConverged(ctx, host);
-      // Online and quiet: every view that reads a whole slice runs on the replica (the slice is
-      // in). A window never loads its slice; its result is checked in `expectedResult`.
-      if (this.stores.some((st) => (st as unknown as { _hostOnline: boolean })._hostOnline)) {
-        for (const [ti, t] of this.tabs.entries()) {
-          for (const subId of t.subscriptions()) {
-            const req = t.request(subId)!;
-            if (req.slice && this.loadsSlice(req)) expect(this.sliceIn(req.slice), `${ctx}: tab ${ti} sub ${subId} still waits for slice ${req.slice.keyValue} while online and quiet`).toBe(true);
-          }
-        }
-      }
     }
   }
 
@@ -2351,6 +2347,9 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [680234232, "(harness) a rebootstrap's slice fetches waited for the partial fetches a handover held, and the step waited for the host to settle"],
     [1373118761, "a row dropped while the tab's release of it was in flight came back with no result change, and the view whose items left it out never showed it"],
     [292777113, "(oracle) a page a new host keeps until it caught up names a row a pending delete removed: the row leaves the screen as on a server answer"],
+    [102284662, "a server event for a row the replica lacked moved a window's count, which the server's next answer took back"],
+    [214053472, "a pending write moved a page's row past the end of the server's page: the page was empty until the server took the write"],
+    [195033490, "the same for a view of the whole model, whose rows two pending writes had moved past the end of the server's page"],
   ];
   for (const [seed, found] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {
@@ -2370,6 +2369,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     expect(SLICE_ACTIONS.filter((a) => !sliceCovered.get(a))).toEqual([]);
     expect(syncStats.remoteAnswers, "views answered by the server").toBeGreaterThan(0);
     expect(syncStats.windowChecks, "window views compared with the server's answer while quiet").toBeGreaterThan(0);
+    if (process.env.SYNC_MODEL_VIEWS !== "0") expect(syncStats.modelViews, "views of the whole partial model (no slice)").toBeGreaterThan(0);
     expect(syncStats.handovers, "hand-overs from the server's answer to the replica's").toBeGreaterThan(0);
     expect(syncStats.quietChecks, "convergence checked while quiet").toBeGreaterThan(0);
     expect(syncStats.heldDuringBootstrap, "views mounted during a first bootstrap").toBeGreaterThan(0);

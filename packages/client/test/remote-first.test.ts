@@ -14,8 +14,10 @@ import {
   SyncedStore,
   buildSchemaDescriptor,
   createInProcessHost,
+  DEFAULT_PAGE_SIZE,
   field,
   model,
+  modelSubscriptionHash,
   subscriptionHash,
   type MutationOp,
   type RustWasmModule,
@@ -287,6 +289,122 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     expect(transport.calls.partial).toBe(0);
     top.stop();
     far.stop();
+    close();
+  }, 60_000);
+
+  test("a query without .limit() reads a page: the slice is never downloaded for it", async () => {
+    const { srv, transport, store, quiet, held, close } = setup(400);
+    // (It warns once per model in development that the list was cut short.)
+    const warn = console.warn;
+    console.warn = () => {};
+    await store.connect();
+    const eng = srv.rowIds("Issue").filter((id) => srv.field("Issue", id, "teamId") === "eng").sort();
+    expect(eng.length).toBeGreaterThan(2 * DEFAULT_PAGE_SIZE);
+    const view = watch(() => {
+      const p = store.query(Issue).where("teamId", "eng").orderBy("id" as never).page({ suspend: true });
+      return `${p.items.map((i) => i.id).join(",")}|${p.hasNext}`;
+    });
+    // `all()` is that page too.
+    const all = watch(() => store.query(Issue).where("teamId", "eng").orderBy("id" as never).all({ suspend: true }).length);
+    await quiet();
+    expect(view.values.at(-1)).toBe(`${eng.slice(0, DEFAULT_PAGE_SIZE).join(",")}|true`);
+    expect(all.values.at(-1)).toBe(DEFAULT_PAGE_SIZE);
+    expect(held("eng").length).toBe(DEFAULT_PAGE_SIZE);
+    expect(transport.calls.partial).toBe(0);
+    // A JS predicate filters that page, and says rows follow that it did not see.
+    const odd = (id: string) => Number(id.slice(1)) % 2 === 1;
+    const filtered = watch(() => {
+      const p = store.query(Issue).where("teamId", "eng").orderBy("id" as never).filter((i) => odd(i.id)).page({ suspend: true });
+      return `${p.items.map((i) => i.id).join(",")}|${p.hasNext}`;
+    });
+    await quiet();
+    expect(filtered.values.at(-1)).toBe(`${eng.slice(0, DEFAULT_PAGE_SIZE).filter(odd).join(",")}|true`);
+    expect(held("eng").length).toBe(DEFAULT_PAGE_SIZE);
+    expect(transport.calls.partial).toBe(0);
+    console.warn = warn;
+    for (const v of [view, all, filtered]) v.stop();
+    close();
+  }, 60_000);
+
+  test("a query that names no slice shows the rows the replica holds, then the server's answer, and follows the model", async () => {
+    const { srv, transport, store, quiet, close } = setup();
+    let subscribed: number[] = [];
+    (transport as { updateSubscriptions(hashes: number[]): Promise<void> }).updateSubscriptions = async (hashes) => void (subscribed = hashes);
+    await store.connect();
+    // The replica holds the ten rows a view of one team showed.
+    const team = watch(engView(store));
+    await quiet();
+    const heldRows = serverEng(srv);
+    const top = (n: number) =>
+      srv
+        .rowIds("Issue")
+        .map((id) => ({ id, prio: srv.field("Issue", id, "prio") as number }))
+        .sort((a, b) => a.prio - b.prio || (a.id < b.id ? -1 : 1))
+        .slice(0, n)
+        .map((r) => r.id);
+    transport.holdQueries = true;
+    const all = watch(() => store.query(Issue).orderBy("prio").orderBy("id" as never).limit(15).page({ suspend: true }).items.map((i) => i.id));
+    const count = watch(() => store.query(Issue).count({ suspend: true }));
+    await quiet();
+    // Before the server answered: the rows the replica holds; the count waits (a part would be wrong).
+    expect(all.values.at(-1)).toEqual(heldRows.map((r) => r.split(":")[0]));
+    expect(count.values.every((v) => v === "pending")).toBe(true);
+    transport.releaseQueries();
+    await quiet();
+    expect(all.values.at(-1)).toEqual(top(15));
+    expect(count.values.at(-1)).toBe(30);
+    // The host follows the model: another client's row of a team no view names reaches the list.
+    expect(subscribed).toContain(modelSubscriptionHash("Issue"));
+    srv.commit([put("new", "ops", -3)]);
+    await quiet();
+    expect((all.values.at(-1) as string[])[0]).toBe("new");
+    expect(all.values.at(-1)).toEqual(top(15));
+    expect(count.values.at(-1)).toBe(31);
+    // A `where` on a field without an index names no slice either: the server answers it all the same.
+    const titled = watch(() => store.query(Issue).where("title", "t-new").page({ suspend: true }).items.map((i) => i.id));
+    await quiet();
+    expect(titled.values.at(-1)).toEqual(["new"]);
+    expect(subscribed).not.toContain(subscriptionHash("Issue", "title", "t-new"));
+    expect(transport.calls.partial).toBe(0);
+    for (const v of [team, all, count, titled]) v.stop();
+    close();
+  }, 60_000);
+
+  test("a query that names no slice stays pending while the replica holds no row of it: never an empty list first", async () => {
+    const { transport, store, quiet, close } = setup();
+    await store.connect();
+    transport.holdQueries = true;
+    const view = watch(() => store.query(Issue).orderBy("prio").limit(5).page({ suspend: true }).items.length);
+    await quiet();
+    expect(view.values.every((v) => v === "pending")).toBe(true);
+    transport.releaseQueries();
+    await quiet();
+    // (The rows show when they are in the replica, and again with the server's "more follow".)
+    expect([...new Set(view.values.filter((v) => v !== "pending"))]).toEqual([5]);
+    view.stop();
+    close();
+  }, 60_000);
+
+  test("a view of the model mounted offline keeps its rows while a rebootstrap replaces the replica", async () => {
+    const { transport, store, quiet, close } = setup();
+    await store.connect();
+    const team = watch(engView(store));
+    await quiet();
+    team.stop();
+    // Offline, the view runs on the rows the replica holds: the server was never asked for it.
+    store.disconnect();
+    const view = watch(() => store.query(Issue).orderBy("prio").orderBy("id" as never).limit(5).page({ suspend: true }).items.length);
+    await quiet();
+    expect(view.values.at(-1)).toBe(5);
+    // One sync group more: a rebootstrap clears the replica.
+    await store.setSyncGroups(["g:1", "g:2"]);
+    await quiet();
+    expect(transport.calls.bootstrap).toBe(2);
+    await store.connect();
+    await quiet();
+    // Never the cleared replica's empty list between the rows it showed and the server's.
+    expect([...new Set(view.values.filter((v) => v !== "pending"))]).toEqual([5]);
+    view.stop();
     close();
   }, 60_000);
 

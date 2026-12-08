@@ -139,6 +139,14 @@ export class WasmEngine {
      */
     liveHoldRemote(tab: number, sub_id: number): boolean;
     /**
+     * The replica holds a part of the rows the subscription reads and the
+     * server has not answered it yet: the engine runs it on that part, and
+     * sends no empty first result, until `liveWindowAnswer` (RFC 0004
+     * section 6.8). Returns whether it does (point reads and named overlays
+     * never do).
+     */
+    liveLocalFirst(tab: number, sub_id: number): boolean;
+    /**
      * `mutate`: apply an optimistic write once (see
      * `LiveTable::mutate`). Returns the pending mutation JSON to forward
      * to the server, or `undefined` (a re-send or a reject).
@@ -685,6 +693,7 @@ export interface InitOutput {
     readonly wasmengine_liveHasUpdate: (a: number, b: number) => number;
     readonly wasmengine_liveHeldRows: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_liveHoldRemote: (a: number, b: number, c: number) => number;
+    readonly wasmengine_liveLocalFirst: (a: number, b: number, c: number) => number;
     readonly wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly wasmengine_liveRelease: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];

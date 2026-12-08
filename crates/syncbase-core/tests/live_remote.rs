@@ -582,6 +582,62 @@ fn a_window_held_again_keeps_its_result_until_the_next_answer() {
     w.assert_shows_the_servers().unwrap();
 }
 
+/// A world whose query is not held: it runs on the replica's rows until the server answers.
+fn local_first(seed: &[(bool, i64)]) -> World {
+    let mut w = World::new(seed, SubMode::Rows);
+    w.live.unsubscribe(0, 1);
+    w.live.subscribe(0, request(SubMode::Rows), &schema()).unwrap();
+    assert!(w.live.local_first(0, 1));
+    assert!(!w.live.is_waiting(0, 1));
+    w
+}
+
+#[test]
+fn a_query_run_on_the_replicas_rows_first_takes_the_servers_answer() {
+    // A query of a model (no slice) is not held: it shows what the replica holds, here the
+    // last rows of the server's order, until the server answers. Then it shows the server's
+    // page, without the rows after it that the replica held first.
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (true, (i % 4) as i64)).collect();
+    let mut w = local_first(&seed);
+    let last: Vec<(RowKey, RowState)> = (0..IDS)
+        .filter(|i| i % 4 == 3)
+        .map(|i| {
+            let key = RowKey::new("Issue", id(i));
+            let row = w.server.confirmed_view().get_raw(&key).unwrap().expect("row");
+            (key, row)
+        })
+        .collect();
+    w.live.hydrate_rows(&mut w.host, &last, None).unwrap();
+    assert!(w.take());
+    let local: Vec<String> = w.shown().into_iter().map(|(i, _)| i).collect();
+    assert!(!local.is_empty() && local.iter().all(|i| last.iter().any(|(k, _)| &k.id == i)));
+    w.window_sync();
+    assert!(w.take());
+    w.assert_shows_the_servers().unwrap();
+    assert!(w.shown().iter().all(|(i, _)| !local.contains(i)));
+}
+
+#[test]
+fn a_query_run_on_the_replicas_rows_first_does_not_show_an_empty_list_before_the_server_answered() {
+    // The replica holds no row of the query: the tab gets no result (it keeps waiting), not
+    // an empty one that the server's answer would then replace.
+    let mut w = local_first(&[(false, 1), (false, 2)]);
+    assert!(!w.take());
+    assert_eq!(w.result, None);
+    // The server's answer is empty too: now the tab shows it.
+    w.window_sync();
+    assert!(w.take());
+    assert_eq!(w.result.as_ref().map(|r| r.ids.len()), Some(0));
+    // And a row arriving before the answer shows without it.
+    let mut w = local_first(&[(false, 1), (true, 2)]);
+    assert!(!w.take());
+    let key = RowKey::new("Issue", id(1));
+    let row = w.server.confirmed_view().get_raw(&key).unwrap().expect("row");
+    w.live.hydrate_rows(&mut w.host, &[(key, row)], None).unwrap();
+    assert!(w.take());
+    assert_eq!(w.result.as_ref().map(|r| r.ids.clone()), Some(vec![id(1)]));
+}
+
 #[test]
 fn a_windows_count_and_total_follow_writes_to_rows_the_replica_holds() {
     // Between the server's answers the count is its number plus what the engine saw
@@ -629,6 +685,32 @@ fn a_windows_count_and_total_follow_writes_to_rows_the_replica_holds() {
         w.commit(MutationOp::Delete { model: "Issue".into(), id: other, sync_groups: None }, true);
         w.take();
         assert_eq!(n(&w), IDS - 1, "{mode:?}: a delivered delete");
+        w.window_sync();
+        w.take();
+        w.assert_shows_the_servers().unwrap();
+    }
+}
+
+#[test]
+fn a_servers_write_to_a_row_the_replica_lacks_does_not_move_a_windows_count() {
+    // The server's number has every row of the slice, held by the replica or not. Another
+    // client's put of one it lacks (a new title) is no new row: counted as one, the count was
+    // one too many until the next answer.
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (true, (i % 3) as i64)).collect();
+    for mode in [SubMode::Count, SubMode::Rows] {
+        let mut w = World::new(&seed, mode);
+        w.window_sync();
+        w.take();
+        let n = |w: &World| {
+            let r = w.result.as_ref().expect("result");
+            if mode == SubMode::Count { r.count.unwrap() as usize } else { r.total.unwrap() }
+        };
+        assert_eq!(n(&w), IDS);
+        // The last row sorts after the page: the replica does not hold it.
+        assert!(w.host.confirmed_view().get_raw(&RowKey::new("Issue", id(IDS - 1))).unwrap().is_none());
+        w.commit(put(IDS - 1, "eng", 2, "edited"), true);
+        w.take();
+        assert_eq!(n(&w), IDS, "{mode:?}");
         w.window_sync();
         w.take();
         w.assert_shows_the_servers().unwrap();

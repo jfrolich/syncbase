@@ -15,11 +15,11 @@ export interface CollectionHydrator {
 }
 
 /** Rows a collection loads at first, and with each `loadMore()`, unless it was given a `pageSize`. */
-export const COLLECTION_PAGE_SIZE = 100;
+export const DEFAULT_PAGE_SIZE = 100;
 
 /** How a collection pages its rows (`store.where(..., options)`, `@hasMany(..., options)`). */
 export interface CollectionOptions<T = Model> {
-  /** Rows loaded at first and with each `loadMore()` (default `COLLECTION_PAGE_SIZE`). */
+  /** Rows loaded at first and with each `loadMore()` (default `DEFAULT_PAGE_SIZE`). */
   pageSize?: number;
   /** The order of the rows: a field (ascending), or `[field, direction]`. Default: by id. */
   orderBy?: (keyof T & string) | readonly [keyof T & string, "asc" | "desc"];

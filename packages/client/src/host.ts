@@ -44,8 +44,9 @@ export interface LiveSubscribeRequest {
   ids?: string[];
   syncFilter?: { syncGroups: string[]; subscriptions: number[] };
   /**
-   * The partial slice whose rows the query reads (RFC 0004 section 6.8): until the host holds
-   * them, it answers the query from the server (remote-first), or holds it.
+   * What a query of a partial model binds (RFC 0004 section 6.8): the slice its filter names,
+   * or the model (`modelSlice`). Unless the host holds the slice whole, the server answers the
+   * query, and the host follows the slice's changes for it.
    */
   slice?: { model: string; indexName: string; keyValue: string };
   /**

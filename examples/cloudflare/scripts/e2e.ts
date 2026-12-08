@@ -96,8 +96,10 @@ async function issuesSuite() {
   const bob = await connect(room, "bob", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
   const teams = await allOf(alice, Team);
   check("bootstrap carries the instant model (3 teams)", teams.length === 3, teams.length);
-  const issues = await allOf(alice, Issue);
-  check("bootstrap does not carry the partial model", issues.length === 0, issues.length);
+  // The bootstrap itself: a query of the whole model asks the server and would show its rows.
+  const boot = await new WebSocketSyncTransport({ baseUrl: `${BASE}${room}`, userId: "alice" }).fetchBootstrap(ALL);
+  const booted = boot.rows.filter((r) => r.key.model === "Issue").length;
+  check("bootstrap does not carry the partial model", boot.rows.length > 0 && booted === 0, booted);
 
   const aEng = alice.where(Issue, "teamId", "eng");
   const bEng = bob.where(Issue, "teamId", "eng");

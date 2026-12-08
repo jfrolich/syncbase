@@ -127,6 +127,12 @@ export interface RustWasmEngineInstance {
    * JSON: `count`, `aggregate`, `total`, `hasNext`, `nextCursor`).
    */
   liveWindowAnswer?(tab: number, subId: number, factsJson: string): boolean;
+  /**
+   * RFC 0004 section 6.8: a query of a partial model that names no slice runs on the rows the
+   * replica holds until the server's first answer (`liveWindowAnswer`); an empty first result
+   * is not sent.
+   */
+  liveLocalFirst?(tab: number, subId: number): boolean;
   liveRelease?(tab: number, view: string | null | undefined, keysJson: string): void;
   liveRead?(tab: number, reqId: number, view: string | null | undefined, keysJson: string): void;
   liveMutate?(tab: number, localSeq: bigint, clientEventId: string, opJson: string, overlay?: string | null): string | undefined;

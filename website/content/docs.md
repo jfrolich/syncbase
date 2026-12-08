@@ -189,7 +189,7 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 **Load strategies**
 
 - `instant` — loaded with the bootstrap. Use for small, always-needed tables (teams, users, labels).
-- `partial` — never loaded as a whole. A query (`store.query(Issue).where("teamId", id)…`) is answered by the server once; the client keeps the rows of the answer, runs the query locally from then on (your own writes show at once, also offline) and follows the server's changes. A count or a total is the server's number, kept current with the changes the client sees. A collection (`team.issues`, `store.where(Issue, "teamId", id)`) is such a query too: a page of its rows that `loadMore()` grows. Only a query that asks for every row of an indexed slice (nothing but that `where`, and no `limit`) loads the slice.
+- `partial` — never loaded as a whole. A query (`store.query(Issue).where("teamId", id)…`) is answered by the server once; the client keeps the rows of the answer, runs the query locally from then on (your own writes show at once, also offline) and follows the server's changes. A count or a total is the server's number, kept current with the changes the client sees. A collection (`team.issues`, `store.where(Issue, "teamId", id)`) is such a query too: a page of its rows that `loadMore()` grows. Every query reads a page: without `.limit(n)`, the first 100 rows (`DEFAULT_PAGE_SIZE`). Nothing downloads a slice or the model.
 - `lazy` — loaded by primary key on first access (`store.getSuspense`).
 - `placeholder`, `explicit` — loaded only when your code asks.
 - `local` — never synced; lives only in this client.
@@ -293,7 +293,7 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 ```ts
 const urgent = store
   .query(Issue)
-  .where("teamId", team.id)          // first string equality → indexed slice, loads & subscribes
+  .where("teamId", team.id)          // first string equality on an indexed field: the slice whose changes the client follows
   .whereIn("status", ["todo", "doing"])
   .whereRange("priority", { gte: 2 })
   .search("checkout crash")          // every token must match (fullText fields)
@@ -305,20 +305,20 @@ const urgent = store
 
 | Method | Description |
 | --- | --- |
-| `where(field, value)` | Equality. On a `partial` model the first string equality names the indexed slice the query belongs to: the client follows that slice's changes and keeps the rows the server answered with, not the slice. |
+| `where(field, value)` | Equality. On a `partial` model the first string equality on an indexed field names the slice the query belongs to: the client follows that slice's changes and keeps the rows the server answered with, not the slice. A query without one follows every change of the model in the client's sync groups, and shows the rows the client already holds until the server's first answer. |
 | `whereIn(field, values)` | Membership. |
 | `whereRange(field, { gt?, gte?, lt?, lte? })` | Numeric or lexicographic range. |
-| `filter(fn)` | Arbitrary predicate over live models. |
+| `filter(fn)` | Arbitrary predicate over live models. On a `partial` model it sees one page of the other clauses' matches (100 rows, or `offset + limit` if more), so prefer `where*`. |
 | `search(text, fields?)` | Case-insensitive tokenized full-text search. |
 | `orderBy(field, "asc" \| "desc")` | Sort; repeat for tie-breakers. |
-| `offset(n)`, `limit(n)` | Paging. |
-| `all({ suspend? })`, `first({ suspend? })`, `count({ suspend? })` | Execute. With `suspend: true` an unhydrated slice throws its load promise. |
+| `offset(n)`, `limit(n)` | Paging. A query of a `partial` model without `limit` reads the first 100 rows (`DEFAULT_PAGE_SIZE`). |
+| `all({ suspend? })`, `first({ suspend? })`, `count({ suspend? })` | Execute. With `suspend: true` a query the host has not answered yet throws its promise. On a `partial` model `all()` is one page: use `page()` for `hasNext` and the cursor. |
 
 Queries are reactive: evaluated inside `useQuery` or `useReactive`, they re-run when any row they read changes. There is no SQL engine; queries compose over indexed slices in memory.
 
 ### `ReactiveCollection<T>`
 
-A collection is paged: it holds the first `pageSize` rows of its list (default `COLLECTION_PAGE_SIZE`, 100) in its `orderBy` order, never the whole list, so a relation with a million rows costs one page. It is a `ReadonlyArray<T>` of the loaded rows: `length`, indexes, `map`, `filter`, iteration and the other array reads behave like `items`.
+A collection is paged: it holds the first `pageSize` rows of its list (default `DEFAULT_PAGE_SIZE`, 100) in its `orderBy` order, never the whole list, so a relation with a million rows costs one page. It is a `ReadonlyArray<T>` of the loaded rows: `length`, indexes, `map`, `filter`, iteration and the other array reads behave like `items`.
 
 | Member | Description |
 | --- | --- |

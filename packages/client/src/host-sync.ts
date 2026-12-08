@@ -87,6 +87,19 @@ export interface SliceKey {
   keyValue: string;
 }
 
+/**
+ * What a query of a partial model binds when its filter names no slice: the model. Its hash is
+ * the model's (`modelSubscriptionHash`), which every event of the model carries, so the host
+ * follows such a query as it follows a slice's. Only ever a window: the model is never loaded.
+ */
+export function modelSlice(model: string): SliceKey {
+  return { model, indexName: "*", keyValue: "" };
+}
+
+export function isModelSlice(slice: SliceKey): boolean {
+  return slice.indexName === "*";
+}
+
 /** What `SharedSyncbaseHost` gives the loop. */
 export interface HostSyncDeps {
   transport(): SyncTransport | null;
@@ -116,9 +129,11 @@ export interface HostSyncDeps {
   /**
    * Slices left the replica (a rebootstrap cleared it): live queries that bind one are held
    * with the result they show until it is back (RFC 0004 section 6.8); `reload` slices are
-   * loaded again for them, the others the caller loads itself (then `slicesReady`).
+   * loaded again for them, the others the caller loads itself (then `slicesReady`). `cleared`:
+   * every row left, so every query the server answers is held, also one whose window the host
+   * does not follow yet (it runs on the replica's rows until it could ask the server).
    */
-  slicesDropped?(slices: SliceKey[], reload: ReadonlySet<string>): void;
+  slicesDropped?(slices: SliceKey[], reload: ReadonlySet<string>, cleared?: boolean): void;
   /** Slices are in again: the queries held for them run on the replica. */
   slicesReady?(slices: SliceKey[]): void;
   /**
@@ -1119,6 +1134,7 @@ export class HostSync {
         this._deps.slicesDropped?.(
           [...slices.map((s) => s.slice), ...windows],
           new Set([...slices.map((s) => sliceKey(s.slice)).filter((k) => !kept.has(k)), ...windows.map(sliceKey)]),
+          true,
         );
         await this.ingestBootstrap(host, boot, false);
       } finally {

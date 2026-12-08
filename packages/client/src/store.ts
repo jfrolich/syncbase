@@ -1,10 +1,10 @@
 import { Signal, batch, isCapturingRender, runInTransition, signal, suspendOn } from "@syncbase/reactive";
 import { HostCache, type LiveEntry, type LiveEntryStatus, type LiveQueryKey } from "./cache.ts";
 import { type LiveHostStatus, LiveHostClient } from "./host.ts";
-import type { HostSyncStatus, SliceKey } from "./host-sync.ts";
+import { type HostSyncStatus, type SliceKey, modelSlice } from "./host-sync.ts";
 import { SharedPortClient } from "./shared-syncbase-client.ts";
 import type { HostEngineRequest, HostSyncRequest, SharedPortLike } from "./shared-syncbase-host.ts";
-import { COLLECTION_PAGE_SIZE, type CollectionOptions, ReactiveCollection } from "./collection.ts";
+import { DEFAULT_PAGE_SIZE, type CollectionOptions, ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type ModelClass, getModelMeta } from "./decorators.ts";
 import { type SchemaLockfileLike, resolveSchema } from "./schema.ts";
@@ -579,7 +579,10 @@ export class SyncedStore {
     return this.hostGet(ModelCtor, id, true);
   }
 
-  /** Every row of `ModelCtor` (reactive): `query(ModelCtor).all()`. */
+  /**
+   * The rows of `ModelCtor` (reactive), `query(ModelCtor).all()`: every row of a model held
+   * whole (`instant`, `local`), the first `DEFAULT_PAGE_SIZE` of a partial one.
+   */
   all<T extends Model>(ModelCtor: ModelClass<T>): T[] {
     return this.query(ModelCtor).all();
   }
@@ -596,10 +599,10 @@ export class SyncedStore {
     options?: CollectionOptions<T>,
   ): ReactiveCollection<T> {
     const meta = getModelMeta(ModelCtor);
-    const pageSize = Math.max(1, Math.floor(options?.pageSize ?? COLLECTION_PAGE_SIZE));
+    const pageSize = Math.max(1, Math.floor(options?.pageSize ?? DEFAULT_PAGE_SIZE));
     const order = options?.orderBy;
     const sort: SortField | null = order === undefined ? null : typeof order === "string" ? { field: order, direction: "asc" } : { field: order[0], direction: order[1] };
-    const paged = pageSize === COLLECTION_PAGE_SIZE && !sort ? "" : `\x1f${pageSize}\x1f${sort ? `${sort.field} ${sort.direction}` : ""}`;
+    const paged = pageSize === DEFAULT_PAGE_SIZE && !sort ? "" : `\x1f${pageSize}\x1f${sort ? `${sort.field} ${sort.direction}` : ""}`;
     const colKey = `${meta.name}\x1f${indexName}\x1f${keyValue}${paged}`;
     const existing = this._collections.get(colKey);
     if (existing) {
@@ -1004,16 +1007,26 @@ export class SyncedStore {
     return this._hostSlices.has(this.sliceKey(model, indexName, keyValue));
   }
 
+  /** @internal Whether `.where(field, …)` names a slice: an indexed field, whose values the server's events carry. */
+  _indexed(ModelCtor: ModelClass, field: string): boolean {
+    const meta = getModelMeta(ModelCtor);
+    if (field === "id") return true;
+    if (meta.fields.get(field)?.indexed) return true;
+    for (const rel of meta.belongsTo.values()) if (rel.foreignKey === field && rel.indexed) return true;
+    return false;
+  }
+
   /**
-   * @internal The partial slice `.where(field, value)` binds, for a model this store loads by
-   * slice (`partial` or `lazy`, with an upstream); `null` otherwise. Sent with the query's
-   * subscription: unless the host holds the slice whole, the server answers the query and the
-   * host keeps the rows it names (section 6.8). A query never loads its slice.
+   * @internal What a query of a model this store reads in parts binds (`null` for any other
+   * model): the slice its `.where(indexedField, value)` names, or the model (`MODEL_SLICE`) when
+   * it names none. Sent with the query's subscription: unless the host holds the slice whole,
+   * the server answers the query and the host keeps the rows it names (section 6.8). A query
+   * never loads its slice.
    */
-  _sliceOf(ModelCtor: ModelClass, indexName: string, keyValue: string): { model: string; indexName: string; keyValue: string } | null {
+  _sliceOf(ModelCtor: ModelClass, indexName?: string, keyValue?: string): SliceKey | null {
     const meta = getModelMeta(ModelCtor);
     if (!this._upstream || (meta.loadStrategy !== "partial" && meta.loadStrategy !== "lazy")) return null;
-    return { model: meta.name, indexName, keyValue };
+    return indexName === undefined || keyValue === undefined ? modelSlice(meta.name) : { model: meta.name, indexName, keyValue };
   }
 
   /** @internal The live entry of a query key (subscribed on first use). */

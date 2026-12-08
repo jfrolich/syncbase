@@ -471,6 +471,12 @@ fn scores_full_text(filter: Option<&FilterExpr>, schema: &SchemaDescriptor, mode
 enum Remote {
     /// The engine runs it.
     Local,
+    /// The engine runs it over the rows the replica holds, which are a part
+    /// of the rows it reads, until the server's first answer (a query of a
+    /// partial model that names no slice): the rows it finds show at once.
+    /// An empty first result is not sent: the replica may only lack the
+    /// rows, so the tab keeps waiting for the server.
+    LocalFirst,
     /// Its rows are not local yet: no answer until the server's or the
     /// engine's (the host holds it).
     Waiting,
@@ -688,6 +694,23 @@ impl Tab {
     }
 }
 
+/// What a write observed by the table is, for the counts of windows (see
+/// [`Remote::Window`]), which are the server's number plus what the engine
+/// saw change since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// A tab's write: a row it makes match, or no longer match, counts.
+    Local,
+    /// The server's events: they count for the rows the replica held. A row
+    /// it did not hold (or held incomplete) is not counted: a put may be of a
+    /// row the server had already, in its number or not. The host asks the
+    /// server again after such a batch, and its answer has the row.
+    Server,
+    /// Which rows the replica holds changed (a hydration, an eviction):
+    /// nothing counts.
+    Held,
+}
+
 /// Old versions of predicted rows, per view, read before a write.
 pub struct Probe {
     keys: Keys,
@@ -862,6 +885,24 @@ impl LiveTable {
 
     // -- remote answers (RFC 0004 section 6.8) ------------------------------------
 
+    /// The replica holds a part of the rows a subscription reads and the
+    /// server has not answered it yet: the engine runs it on that part (see
+    /// [`Remote::LocalFirst`]) until [`Self::window_answer`]. Returns
+    /// `false` when the subscription is gone or never waits (a point read, a
+    /// named overlay).
+    pub fn local_first(&mut self, tab: TabId, sub: SubId) -> bool {
+        let Some(s) = self.tabs.get_mut(&tab).and_then(|t| t.subs.get_mut(&sub)) else {
+            return false;
+        };
+        if s.req.mode == SubMode::Get || matches!(s.view, LiveView::Overlay(_)) {
+            return false;
+        }
+        if s.remote == Remote::Local {
+            s.remote = Remote::LocalFirst;
+        }
+        true
+    }
+
     /// The rows a subscription reads are not local yet (a slice still
     /// loading, or gone): it gets no answer until [`Self::remote_answer`]
     /// gives it the server's or [`Self::go_local`] lets the engine run it.
@@ -876,7 +917,7 @@ impl LiveTable {
         if s.req.mode == SubMode::Get || matches!(s.view, LiveView::Overlay(_)) {
             return false;
         }
-        if matches!(s.remote, Remote::Local | Remote::Window(_)) {
+        if matches!(s.remote, Remote::Local | Remote::LocalFirst | Remote::Window(_)) {
             s.remote = Remote::Waiting;
         }
         true
@@ -947,7 +988,7 @@ impl LiveTable {
         let Some(s) = t.subs.get_mut(&sub) else {
             return false;
         };
-        if s.remote == Remote::Local {
+        if matches!(s.remote, Remote::Local | Remote::LocalFirst) {
             return false;
         }
         // The server has not seen the view's pending writes on this model: its
@@ -1160,18 +1201,17 @@ impl LiveTable {
         probe: Probe,
         affected: &[AffectedRow],
     ) {
-        self.observe_change(e, probe, affected, true);
+        self.observe_change(e, probe, affected, Change::Local);
     }
 
-    /// [`Self::observe`]; `data` is false for a write that only changes
-    /// which rows the replica holds (a hydration, an eviction): the counts
-    /// of windows, which are the server's, do not move with those.
+    /// [`Self::observe`] of a write of `kind`, which decides what moves the
+    /// counts of windows (see [`Change`]).
     fn observe_change<O: ObjectStore, W: WalStore>(
         &mut self,
         e: &SyncbaseEngine<O, W>,
         probe: Probe,
         affected: &[AffectedRow],
-        data: bool,
+        kind: Change,
     ) {
         if self.tabs.is_empty() {
             return;
@@ -1329,10 +1369,11 @@ impl LiveTable {
                 }
                 for (tid, sid) in cands {
                     let s = &self.tabs[&tid].subs[&sid];
-                    if let (true, Some(o)) = (data && s.counts_window(), old_ref) {
+                    if let (true, Some(o)) = (kind != Change::Held && s.counts_window(), old_ref) {
+                        let unheld = o.is_none_or(|r| r.incomplete);
                         let d = i64::from(s.matches(&k.id, new.as_ref(), &schema))
                             - i64::from(s.matches(&k.id, o, &schema));
-                        if d != 0 {
+                        if d != 0 && !(kind == Change::Server && unheld) {
                             window_deltas.push((tid, sid, d));
                         }
                     }
@@ -1544,7 +1585,7 @@ impl LiveTable {
         };
         let probe = self.probe(e, keys);
         let affected = e.apply_server_batch(batch)?;
-        self.observe(e, probe, &affected);
+        self.observe_change(e, probe, &affected, Change::Server);
         for ev in &batch.events {
             for cid in ev.confirmed_client_ids() {
                 if let Some((tab, local_seq)) = self.origin.remove(cid) {
@@ -1580,7 +1621,7 @@ impl LiveTable {
         let keys = Self::with_pending(e, rows.iter().map(|(k, _)| k.clone()));
         let probe = self.probe(e, keys);
         let affected = e.hydrate_rows(rows, head_seq)?;
-        self.observe_change(e, probe, &affected, false);
+        self.observe_change(e, probe, &affected, Change::Held);
         Ok(affected)
     }
 
@@ -1596,7 +1637,7 @@ impl LiveTable {
         let predicted = Self::with_pending(e, keys.iter().cloned());
         let probe = self.probe(e, predicted);
         let affected = e.evict_rows(keys)?;
-        self.observe_change(e, probe, &affected, false);
+        self.observe_change(e, probe, &affected, Change::Held);
         Ok(affected)
     }
 
@@ -1663,7 +1704,7 @@ impl LiveTable {
         });
         let step = e.step_job(budget)?;
         if let (Some(probe), JobStep::Done(d)) = (probe, &step) {
-            self.observe_change(e, probe, &d.affected, false);
+            self.observe_change(e, probe, &d.affected, Change::Held);
         }
         Ok(step)
     }
@@ -1825,6 +1866,10 @@ impl LiveTable {
                 Remote::Window(facts) => window_result(e, &sub.req, facts, sub.window_adj),
                 _ => run_subscription(e, &sub.req),
             };
+            // Nothing to show before the server's first answer: the tab keeps waiting.
+            if sub.remote == Remote::LocalFirst && sub.last.is_none() && result.ids.is_empty() && result.error.is_none() {
+                continue;
+            }
             sub.members = result.ids.iter().cloned().collect();
             if matches!(sub.req.mode, SubMode::Rows | SubMode::Get) {
                 for (k, r) in result_rows {

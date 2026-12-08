@@ -78,6 +78,7 @@ export const wasmengine_liveGoLocal: (a: number, b: number, c: number) => void;
 export const wasmengine_liveHasUpdate: (a: number, b: number) => number;
 export const wasmengine_liveHeldRows: (a: number, b: number) => [number, number, number, number];
 export const wasmengine_liveHoldRemote: (a: number, b: number, c: number) => number;
+export const wasmengine_liveLocalFirst: (a: number, b: number, c: number) => number;
 export const wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
 export const wasmengine_liveRelease: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];

@@ -607,13 +607,21 @@ function RunIntro({
   );
 }
 
+/** Messages of a chat and steps of a timeline shown at first, and added by "Show earlier". */
+const HISTORY_PAGE = 50;
+
 function ChatThread({ run }: { run: AgentRun }) {
-  const ordered = useQuery((st) => st.query(ChatMessage).where("runId", run.id).orderBy("createdAt").all());
+  // The newest messages (a query of a partial model reads a page), shown oldest first.
+  const [limit, setLimit] = useState(HISTORY_PAGE);
+  const page = useQuery((st) => st.query(ChatMessage).where("runId", run.id).orderBy("createdAt", "desc").limit(limit).page());
+  const ordered = [...page.items].reverse();
+  const newest = ordered.at(-1)?.id;
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
+  // A new message scrolls into view; earlier ones loaded above do not move the view.
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [ordered.length]);
+  }, [newest]);
 
   if (ordered.length === 0) {
     return <div {...stylex.props(s.muted)}>Send a message to start working with this agent.</div>;
@@ -621,6 +629,13 @@ function ChatThread({ run }: { run: AgentRun }) {
 
   return (
     <>
+      {page.hasNext && (
+        <div>
+          <Button variant="ghost" size="sm" onClick={() => setLimit((n) => n + HISTORY_PAGE)}>
+            Show earlier messages
+          </Button>
+        </div>
+      )}
       {ordered.map((m) => (
         <Message key={m.id} message={m} />
       ))}
@@ -949,10 +964,20 @@ const STEP_ICON: Record<StepKind, ReactNode> = {
 };
 
 function Timeline({ run }: { run: AgentRun }) {
-  const ordered = useQuery((st) => st.query(AgentStep).where("runId", run.id).orderBy("createdAt").all());
+  // The newest steps, shown oldest first.
+  const [limit, setLimit] = useState(HISTORY_PAGE);
+  const page = useQuery((st) => st.query(AgentStep).where("runId", run.id).orderBy("createdAt", "desc").limit(limit).page());
+  const ordered = [...page.items].reverse();
   if (ordered.length === 0) return <div {...stylex.props(s.muted, s.pad)}>No steps yet.</div>;
   return (
     <ScrollArea xstyle={s.grow}>
+      {page.hasNext && (
+        <div {...stylex.props(s.pad)}>
+          <Button variant="ghost" size="sm" onClick={() => setLimit((n) => n + HISTORY_PAGE)}>
+            Show earlier steps
+          </Button>
+        </div>
+      )}
       <ol {...stylex.props(s.timeline)}>
         {ordered.map((step) => (
           <TimelineStep key={step.id} step={step} />

@@ -1,4 +1,5 @@
 import type { LiveEntry } from "./cache.ts";
+import { DEFAULT_PAGE_SIZE } from "./collection.ts";
 import { type ModelClass, getModelMeta } from "./decorators.ts";
 import type { Model } from "./model.ts";
 import type {
@@ -23,6 +24,9 @@ export type { SortDirection } from "./query-types.ts";
 /** Above this many matches, a `.filter(fn)` query warns in development (RFC 0004 section 8.2). */
 export const FILTER_FN_WARN_MATCHES = 2_000;
 let warnedFilterFn = false;
+/** Models an unlimited query was cut short for and warned about (development). */
+const warnedCutShort = new Set<string>();
+const development = () => (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV !== "production";
 
 export interface RangeBounds<T = number | string> {
   gt?: T;
@@ -50,9 +54,12 @@ type SortableField<T> = (keyof T & string) | "_id" | "_score";
  * on the engine host (Rust `syncbase-core::query`, RFC 0004 section 8.2) and returns the
  * cached result.
  *
- * - The first `.where(field, stringValue)` names the slice of a partial model the query reads.
- *   The host never downloads the slice for a query: the server answers the query, the rows it
- *   names join the replica, and the query runs there from then on (RFC 0004 section 6.8).
+ * - A query of a partial model is never answered by downloading the model or a slice of it: the
+ *   server answers the query, the rows it names join the replica, and the query runs there
+ *   from then on (RFC 0004 section 6.8). The first `.where(indexedField, stringValue)` names
+ *   the slice whose changes the host follows for it; a query without one follows the model's.
+ * - A query of a partial model always reads a page: without `.limit(n)`, the first
+ *   `DEFAULT_PAGE_SIZE` rows (`page().hasNext` tells whether more follow).
  * - A read with nothing cached yet suspends (`{ suspend: true }`, the default inside a
  *   React render) or returns an empty result while `store.queryStatus(query)` is `"pending"`.
  * - Declarative clauses run in the host's engine. Opaque `.filter(fn)` predicates run
@@ -77,9 +84,9 @@ export class SyncbaseQuery<T extends Model> {
     this._ctor = ctor;
   }
 
-  /** Equality filter; the first string equality also binds the partial-load slice. */
+  /** Equality filter; the first string equality on an indexed field also names the query's slice. */
   where<K extends keyof T & string>(field: K, value: T[K]): this {
-    if (!this._slice && typeof value === "string") {
+    if (!this._slice && typeof value === "string" && this._store._indexed(this._ctor, field)) {
       this._slice = { field, value };
     }
     this._filters.push({ type: "eq", field, value: value as QueryValue });
@@ -204,7 +211,9 @@ export class SyncbaseQuery<T extends Model> {
 
   /**
    * The `QuerySpec` sent to the engine. With JS `.filter()` predicates the
-   * engine only receives the filter and sort: paging then happens in JS.
+   * engine only receives the filter and sort: paging then happens in JS. A query of a partial
+   * model has a limit in either case (`DEFAULT_PAGE_SIZE` unless `.limit(n)` set one): no
+   * query reads every row of such a model.
    */
   toSpec(): QuerySpec {
     const model = getModelMeta(this._ctor).name;
@@ -212,8 +221,14 @@ export class SyncbaseQuery<T extends Model> {
     const filter = this.filterExpr();
     if (filter) spec.filter = filter;
     if (this._sorts.length > 0) spec.sort = this._sorts.map((s) => ({ ...s }));
-    if (this._predicates.length > 0) return spec;
+    const paged = isPaged(this._ctor);
+    if (this._predicates.length > 0) {
+      // The predicates see at least the rows the page asks for.
+      if (paged) spec.limit = Math.max(DEFAULT_PAGE_SIZE, this._offset + (this._limit ?? 0));
+      return spec;
+    }
     if (this._limit !== null) spec.limit = this._limit;
+    else if (paged) spec.limit = DEFAULT_PAGE_SIZE;
     if (this._offset > 0) spec.offset = this._offset;
     if (this._after) spec.after = this._after;
     if (this._includeTotal) spec.includeTotal = true;
@@ -251,9 +266,24 @@ export class SyncbaseQuery<T extends Model> {
     return page;
   }
 
-  /** Matching live models (reactive). */
+  /**
+   * Matching live models (reactive). Of a partial model, the rows of one page: the first
+   * `DEFAULT_PAGE_SIZE` without `.limit(n)` (use `page()` to know whether more follow).
+   */
   all(options?: { suspend?: boolean }): T[] {
-    return this.page(options).items;
+    const page = this.page(options);
+    if (page.hasNext && this._limit === null && this._predicates.length === 0) this.warnCutShort("it");
+    return page.items;
+  }
+
+  /** Development: an unlimited query of a partial model showed a part of its matches. */
+  private warnCutShort(what: string): void {
+    const model = getModelMeta(this._ctor).name;
+    if (warnedCutShort.has(model) || !development()) return;
+    warnedCutShort.add(model);
+    console.warn(
+      `syncbase: a query of ${model} without .limit() read the first ${DEFAULT_PAGE_SIZE} rows of more (${model} is a partial model, so ${what} reads a page): set .limit(n), or page with .page() and .after(cursor)`,
+    );
   }
 
   first(options?: { suspend?: boolean }): T | undefined {
@@ -283,7 +313,7 @@ export class SyncbaseQuery<T extends Model> {
     if (this._after) {
       throw new Error("SyncbaseQuery.aggregate() cannot be combined with .after(cursor)");
     }
-    const slice = this._slice ? this._store._sliceOf(this._ctor, this._slice.field, this._slice.value) : null;
+    const slice = this._store._sliceOf(this._ctor, this._slice?.field, this._slice?.value);
     return this._store._liveAggregate({ ...this.countSpec(), aggregate: spec }, this._overlay ?? undefined, options?.suspend, slice);
   }
 
@@ -334,12 +364,16 @@ export class SyncbaseQuery<T extends Model> {
   }
 
   private liveEntry(mode: "rows" | "count", spec: QuerySpec): LiveEntry {
-    const slice = this._slice ? this._store._sliceOf(this._ctor, this._slice.field, this._slice.value) : null;
+    const slice = this._store._sliceOf(this._ctor, this._slice?.field, this._slice?.value);
     return this._store._live({ spec, mode, ...(this._overlay !== null ? { overlay: this._overlay } : {}), ...(slice ? { slice } : {}) });
   }
 
-  /** The declarative part's whole result from the cache, then the JS predicates. */
-  private matches(options?: { suspend?: boolean }): { items: T[]; scores?: Map<string, number> } {
+  /**
+   * The declarative part's result from the cache (its whole result, or of a partial model its
+   * first page: `more` then says rows follow that the predicates did not see), then the JS
+   * predicates.
+   */
+  private matches(options?: { suspend?: boolean }): { items: T[]; scores?: Map<string, number>; more?: boolean } {
     if (this._after) {
       throw new Error(
         "SyncbaseQuery.after(cursor) cannot be combined with a JS .filter() predicate: express the filter with where*/whereExpr",
@@ -350,7 +384,8 @@ export class SyncbaseQuery<T extends Model> {
     const r = cache.read(e, options?.suspend);
     if (!r) return { items: [] };
     const all = cache.items(e, r) as T[];
-    if (all.length > FILTER_FN_WARN_MATCHES && !warnedFilterFn && (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV !== "production") {
+    if (r.hasNext) this.warnCutShort("a .filter(fn) predicate");
+    if (all.length > FILTER_FN_WARN_MATCHES && !warnedFilterFn && development()) {
       warnedFilterFn = true;
       console.warn(
         `syncbase: a query with .filter(fn) reads all ${all.length} matches of its declarative part on the main thread; express the filter with where*/whereExpr`,
@@ -367,7 +402,7 @@ export class SyncbaseQuery<T extends Model> {
       const sc = scoreOf.get(item.id);
       if (sc !== undefined) (scores ??= new Map()).set(item.id, sc);
     }
-    return scores ? { items, scores } : { items };
+    return { items, ...(scores ? { scores } : {}), ...(r.hasNext ? { more: true } : {}) };
   }
 
   private filterExpr(): FilterExpr | null {
@@ -384,10 +419,10 @@ export class SyncbaseQuery<T extends Model> {
   }
 
   private pageWithPredicates(options?: { suspend?: boolean }): QueryPage<T> {
-    const { items: matches, scores } = this.matches(options);
+    const { items: matches, scores, more } = this.matches(options);
     const end = this._limit !== null ? this._offset + this._limit : matches.length;
     const items = matches.slice(this._offset, end);
-    const page: QueryPage<T> = { items, hasNext: matches.length > end };
+    const page: QueryPage<T> = { items, hasNext: matches.length > end || more === true };
     if (this._includeTotal) page.total = matches.length;
     if (scores) {
       const kept = new Map<string, number>();
@@ -399,4 +434,10 @@ export class SyncbaseQuery<T extends Model> {
     }
     return page;
   }
+}
+
+/** Whether queries of `ctor` always read a page: a model loaded in parts (`partial`, `lazy`). */
+function isPaged(ctor: ModelClass): boolean {
+  const strategy = getModelMeta(ctor).loadStrategy;
+  return strategy === "partial" || strategy === "lazy";
 }
