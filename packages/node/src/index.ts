@@ -42,6 +42,7 @@ import {
   type R2GetOptionsLike,
   type SqlStorageLike,
   type SyncbaseMetricEvent,
+  answerDeclarativeRead,
   WorkspaceFanout,
   WorkspaceSequencer,
   compactWorkspaceR2,
@@ -488,6 +489,18 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
             ),
           );
           return respond(req, { results });
+        }
+
+        if ((url.pathname === "/sync/query" || url.pathname === "/sync/aggregate") && req.method === "POST") {
+          // What a client's views of partial models are answered with (RFC 0004 section 6.8).
+          const r = await answerDeclarativeRead(req, {
+            reader,
+            workspaceId: options.workspaceId,
+            schema,
+            syncGroups: auth.syncGroups,
+            tail: (m) => sequencer.readTail(m),
+          });
+          return respond(req, r.payload, r.status);
         }
 
         if (url.pathname === "/sync/delta") {

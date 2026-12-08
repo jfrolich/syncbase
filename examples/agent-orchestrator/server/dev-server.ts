@@ -14,6 +14,7 @@ import {
   type HibernatableWebSocket,
   WorkspaceFanout,
   WorkspaceSequencer,
+  answerDeclarativeRead,
   compactWorkspaceR2,
   createWasmSegmentCodec,
 } from "@syncbase/cf";
@@ -862,6 +863,13 @@ const server = Bun.serve<WsData>({
         headSeq: sequencer.manifest.headSeq,
       });
     }
+    if ((url.pathname === "/sync/query" || url.pathname === "/sync/aggregate") && req.method === "POST") {
+      // What the client's views of partial models are answered with: a page of a collection, a count.
+      const r = await answerDeclarativeRead(req, { reader, workspaceId: "agent-orchestrator", schema, syncGroups, tail: (m) => sequencer.readTail(m) });
+      if (r.status === 200) return respond(req, r.payload);
+      return new Response(JSON.stringify(r.payload), { status: r.status, headers: cors({ "content-type": "application/json" }) });
+    }
+
     if (url.pathname === "/sync/partial") {
       const model = url.searchParams.get("model") ?? "";
       const indexName = url.searchParams.get("index") ?? "";

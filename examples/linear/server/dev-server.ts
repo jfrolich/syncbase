@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   type PendingMutation,
-  type QuerySpec,
   SYNCBASE_BINARY_MIME,
   decodeWire,
   encodeWire,
@@ -17,6 +16,7 @@ import {
   type SqlStorageLike,
   WorkspaceFanout,
   WorkspaceSequencer,
+  answerDeclarativeRead,
   compactIndexUntilDone,
   compactWorkspaceR2,
   createWasmSegmentCodec,
@@ -170,18 +170,10 @@ const server = Bun.serve<WsData>({
       );
     }
     if ((url.pathname === "/sync/query" || url.pathname === "/sync/aggregate") && req.method === "POST") {
-      // Declarative queries over the server's index (remote-first views, RFC 0004 section 6.8).
-      const body = (await req.json()) as { spec: QuerySpec; syncGroups?: string[] };
-      const groups = body.syncGroups ? body.syncGroups.filter((g) => syncGroups.includes(g)) : syncGroups;
-      const base = { workspaceId: "linear-demo", schema, spec: body.spec, syncGroups: groups, tail: (m: string) => sequencer.readTail(m) };
-      try {
-        return respond(req, url.pathname === "/sync/query" ? await reader.readDeclarativeQuery(base) : await reader.readDeclarativeAggregate(base));
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }), {
-          status: 400,
-          headers: cors({ "content-type": "application/json" }),
-        });
-      }
+      // What the client's views of partial models are answered with (RFC 0004 section 6.8).
+      const r = await answerDeclarativeRead(req, { reader, workspaceId: "linear-demo", schema, syncGroups, tail: (m) => sequencer.readTail(m) });
+      if (r.status === 200) return respond(req, r.payload);
+      return new Response(JSON.stringify(r.payload), { status: r.status, headers: cors({ "content-type": "application/json" }) });
     }
     if (url.pathname === "/sync/partial") {
       const model = url.searchParams.get("model") ?? "";

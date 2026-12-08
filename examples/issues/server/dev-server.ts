@@ -15,6 +15,7 @@ import {
   type SqlStorageLike,
   WorkspaceFanout,
   WorkspaceSequencer,
+  answerDeclarativeRead,
   compactWorkspaceR2,
   createWasmSegmentCodec,
 } from "@syncbase/cf";
@@ -137,6 +138,13 @@ const server = Bun.serve<WsData>({
       // Bootstrap returns instant models (Team); partial models (Issue) load via /sync/partial + Suspense!
       const instantRows = all.rows.filter((r) => r.key.model === "Team");
       return respond(req, { rows: instantRows, headSeq: sequencer.manifest.headSeq });
+    }
+
+    if ((url.pathname === "/sync/query" || url.pathname === "/sync/aggregate") && req.method === "POST") {
+      // What the client's views of partial models are answered with: a page of a collection, a count.
+      const r = await answerDeclarativeRead(req, { reader, workspaceId: "demo", schema, syncGroups, tail: (m) => sequencer.readTail(m) });
+      if (r.status === 200) return respond(req, r.payload);
+      return new Response(JSON.stringify(r.payload), { status: r.status, headers: corsHeaders({ "content-type": "application/json" }) });
     }
 
     if (url.pathname === "/sync/partial") {

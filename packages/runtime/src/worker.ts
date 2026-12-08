@@ -608,6 +608,44 @@ export function narrowSyncGroups(auth: readonly string[], requested: readonly st
 }
 
 /**
+ * `POST /sync/query` and `POST /sync/aggregate` for a server that routes its own requests (the
+ * standalone server, a dev server): the declarative read a client's views of partial models
+ * are answered with (RFC 0004 section 6.8), over the caller's groups or the ones of them the
+ * body names. Returns the payload and its HTTP status (400: the request is the client's
+ * mistake); a storage fault throws.
+ */
+export async function answerDeclarativeRead(
+  request: Request,
+  opts: {
+    reader: EdgeSegmentReader;
+    workspaceId: string;
+    schema: SchemaDescriptor;
+    /** The caller's authorized groups. */
+    syncGroups: readonly string[];
+    tail?: TailSource;
+  },
+): Promise<{ status: 200 | 400; payload: unknown }> {
+  const aggregate = new URL(request.url).pathname.endsWith("/aggregate");
+  try {
+    const body = await readDeclarativeBody(request);
+    if (!Object.hasOwn(opts.schema.models, body.spec.model)) throw new Error(`unknown model: ${body.spec.model}`);
+    if (aggregate && !body.spec.aggregate) throw new Error("invalid query: POST /sync/aggregate requires spec.aggregate");
+    const base = {
+      workspaceId: opts.workspaceId,
+      schema: opts.schema,
+      spec: body.spec,
+      syncGroups: narrowSyncGroups(opts.syncGroups, body.syncGroups),
+      ...(opts.tail ? { tail: opts.tail } : {}),
+    };
+    return { status: 200, payload: aggregate ? await opts.reader.readDeclarativeAggregate(base) : await opts.reader.readDeclarativeQuery(base) };
+  } catch (err) {
+    if (err instanceof DeclarativeQueryError && !err.clientError) throw err;
+    if (err instanceof IndexBuildingError || err instanceof IndexReadRetryError) throw err;
+    return { status: 400, payload: { error: errorMessage(err) } };
+  }
+}
+
+/**
  * Answer a query or partial load: a client error (bad spec, limit, cursor)
  * is HTTP 400, an index built for another schema version (a reindex in
  * progress) or an index that changed faster than a read could settle a
