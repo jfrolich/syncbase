@@ -126,6 +126,7 @@ export function MenuSeparator() {
   return <BaseMenu.Separator {...stylex.props(styles.separator)} />;
 }
 
+/** The label of a `MenuGroup`: it must be inside one (Base UI throws outside a group). */
 export function MenuLabel({ children }: { children: ReactNode }) {
   return <BaseMenu.GroupLabel {...stylex.props(styles.groupLabel)}>{children}</BaseMenu.GroupLabel>;
 }

@@ -14,6 +14,7 @@ import {
   Kbd,
   Menu,
   MenuContent,
+  MenuGroup,
   MenuItem,
   MenuLabel,
   MenuSeparator,
@@ -324,13 +325,15 @@ function LinearWorkspace({ currentHandle }: { currentHandle: string }) {
             <ChevronDown size={13} {...stylex.props(s.faint)} />
           </MenuTrigger>
           <MenuContent width={220}>
-            <MenuLabel>{currentUser?.name ?? currentHandle}</MenuLabel>
-            <MenuItem icon={<SquarePen size={14} />} shortcut="C" onClick={() => openCreate()}>
-              New issue
-            </MenuItem>
-            <MenuItem icon={<Search size={14} />} shortcut="⌘K" onClick={() => setShowPalette(true)}>
-              Command menu
-            </MenuItem>
+            <MenuGroup>
+              <MenuLabel>{currentUser?.name ?? currentHandle}</MenuLabel>
+              <MenuItem icon={<SquarePen size={14} />} shortcut="C" onClick={() => openCreate()}>
+                New issue
+              </MenuItem>
+              <MenuItem icon={<Search size={14} />} shortcut="⌘K" onClick={() => setShowPalette(true)}>
+                Command menu
+              </MenuItem>
+            </MenuGroup>
             <MenuSeparator />
             <MenuItem
               icon={<ArrowRight size={14} />}
