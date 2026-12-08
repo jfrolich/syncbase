@@ -61,7 +61,8 @@ use crate::mutation::{MutationOp, PendingMutation};
 use crate::protocol::{AffectedRow, ServerBatch, SyncFilter};
 use crate::query::ast::{FilterExpr, QueryCursor, QuerySpec};
 use crate::query::exec::{
-    allows_sync_filter, compare_sort_tuples, eval_filter_in, extract_sort_values, AggregateResult,
+    allows_sync_filter, compare_sort_tuples, eval_filter_in, extract_sort_values,
+    query_binding_hash, AggregateResult,
 };
 use crate::schema::SchemaDescriptor;
 use crate::storage::{ObjectStore, WalStore};
@@ -476,6 +477,14 @@ enum Remote {
     /// The server's answer, shown until the rows are local; its rows are
     /// the tab's remote bases.
     Answered(Box<SubResult>),
+    /// The replica holds a part of the rows the query reads, among them the
+    /// rows of the server's answer (the host hydrated them): the engine runs
+    /// the query over what it holds, so the tab's own writes move rows at
+    /// once. What a part of the rows cannot tell is the server's (the
+    /// facts): a count, an aggregate, a total, and where the rows it did not
+    /// send follow (`next_cursor`: the replica may hold rows after it, from
+    /// other answers, with rows it lacks in between; they are not shown).
+    Window(Box<SubResult>),
 }
 
 struct Sub {
@@ -488,9 +497,19 @@ struct Sub {
     members: HashSet<String>,
     dirty: bool,
     remote: Remote,
+    /// A window's count and total (see [`Remote::Window`]): matching rows the
+    /// engine saw enter, less those it saw leave, since the server counted.
+    window_adj: i64,
 }
 
 impl Sub {
+    /// A window whose count or total the engine keeps current between the
+    /// server's answers.
+    fn counts_window(&self) -> bool {
+        matches!(self.remote, Remote::Window(_))
+            && (self.req.mode == SubMode::Count || self.req.spec.include_total)
+    }
+
     fn model(&self) -> &str {
         &self.req.spec.model
     }
@@ -808,6 +827,7 @@ impl LiveTable {
                 members: HashSet::new(),
                 dirty: true,
                 remote: Remote::Local,
+                window_adj: 0,
             },
         );
         Ok(())
@@ -856,9 +876,52 @@ impl LiveTable {
         if s.req.mode == SubMode::Get || matches!(s.view, LiveView::Overlay(_)) {
             return false;
         }
-        if s.remote == Remote::Local {
+        if matches!(s.remote, Remote::Local | Remote::Window(_)) {
             s.remote = Remote::Waiting;
         }
+        true
+    }
+
+    /// The rows of the server's answer are in the replica, which holds only
+    /// a part of the rows the subscription reads (a window, RFC 0004 section
+    /// 6.8): the engine runs it from now on, and `facts` carries what the
+    /// server alone knows (`count`, `aggregate`, `total`, `has_next`), shown
+    /// until the next call replaces it. Unlike [`Self::remote_answer`] it is
+    /// taken with writes pending: rows and ids are the engine's, with them.
+    /// Returns `false` when the subscription is gone or never waits (a point
+    /// read, a named overlay).
+    ///
+    /// The server counted without this view's pending writes: the count and
+    /// total start from its number plus what those writes change, and follow
+    /// every change the engine sees from then on.
+    pub fn window_answer<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &SyncbaseEngine<O, W>,
+        tab: TabId,
+        sub: SubId,
+        mut facts: SubResult,
+    ) -> bool {
+        let Some(t) = self.tabs.get_mut(&tab) else {
+            return false;
+        };
+        let Some(s) = t.subs.get_mut(&sub) else {
+            return false;
+        };
+        if s.req.mode == SubMode::Get || matches!(s.view, LiveView::Overlay(_)) {
+            return false;
+        }
+        let was_waiting = s.remote == Remote::Waiting;
+        facts.sub_id = sub;
+        s.remote = Remote::Window(Box::new(facts));
+        s.window_adj = if s.counts_window() { Self::pending_count_delta(e, s) } else { 0 };
+        s.dirty = true;
+        self.epoch += 1;
+        if was_waiting {
+            let s = t.subs.remove(&sub).expect("sub");
+            t.recheck_members(&s);
+            t.subs.insert(sub, s);
+        }
+        t.prune_remote();
         true
     }
 
@@ -937,6 +1000,34 @@ impl LiveTable {
             t.subs.insert(sub, s);
         }
         t.prune_remote();
+    }
+
+    /// What the optimistic view's pending writes change in a window's count:
+    /// rows that match with them and did not without, less the reverse.
+    fn pending_count_delta<O: ObjectStore, W: WalStore>(e: &SyncbaseEngine<O, W>, s: &Sub) -> i64 {
+        if s.view != LiveView::Optimistic {
+            return 0;
+        }
+        let mut keys = BTreeSet::new();
+        if !Self::pending_keys(e, e.pending_mutations(), TailView::Optimistic, &mut keys) {
+            return 0;
+        }
+        let (Ok(confirmed), Ok(optimistic)) = (
+            e.tail_view(TailView::Confirmed),
+            e.tail_view(TailView::Optimistic),
+        ) else {
+            return 0;
+        };
+        let schema = e.schema();
+        keys.iter()
+            .filter(|k| k.model == s.model())
+            .map(|k| {
+                let old = confirmed.get_raw(k).ok().flatten();
+                let new = optimistic.get_raw(k).ok().flatten();
+                i64::from(s.matches(&k.id, new.as_ref(), schema))
+                    - i64::from(s.matches(&k.id, old.as_ref(), schema))
+            })
+            .sum()
     }
 
     /// Whether the subscription waits for its rows (no answer yet, tests).
@@ -1069,6 +1160,19 @@ impl LiveTable {
         probe: Probe,
         affected: &[AffectedRow],
     ) {
+        self.observe_change(e, probe, affected, true);
+    }
+
+    /// [`Self::observe`]; `data` is false for a write that only changes
+    /// which rows the replica holds (a hydration, an eviction): the counts
+    /// of windows, which are the server's, do not move with those.
+    fn observe_change<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &SyncbaseEngine<O, W>,
+        probe: Probe,
+        affected: &[AffectedRow],
+        data: bool,
+    ) {
         if self.tabs.is_empty() {
             return;
         }
@@ -1130,7 +1234,8 @@ impl LiveTable {
         let mut unkeyed: HashMap<(&LiveView, &str), Vec<Ref>> = HashMap::new();
         for (tid, t) in &self.tabs {
             for (sid, s) in &t.subs {
-                if s.dirty {
+                // A window's count follows every change, also while it waits to re-run.
+                if s.dirty && !s.counts_window() {
                     continue;
                 }
                 match (&s.key, s.scored) {
@@ -1152,6 +1257,7 @@ impl LiveTable {
             }
         }
         let mut marks: Vec<Ref> = Vec::new();
+        let mut window_deltas: Vec<(TabId, SubId, i64)> = Vec::new();
         let mut touched: Vec<(TabId, (LiveView, RowKey))> = Vec::new();
         for view in &views {
             let Ok(rv) = e.tail_view(view.tail()) else {
@@ -1223,6 +1329,13 @@ impl LiveTable {
                 }
                 for (tid, sid) in cands {
                     let s = &self.tabs[&tid].subs[&sid];
+                    if let (true, Some(o)) = (data && s.counts_window(), old_ref) {
+                        let d = i64::from(s.matches(&k.id, new.as_ref(), &schema))
+                            - i64::from(s.matches(&k.id, o, &schema));
+                        if d != 0 {
+                            window_deltas.push((tid, sid, d));
+                        }
+                    }
                     if s.affected(&k.id, old_ref, new.as_ref(), &schema) {
                         marks.push((tid, sid));
                     }
@@ -1232,6 +1345,11 @@ impl LiveTable {
         for (tid, hk) in touched {
             if let Some(t) = self.tabs.get_mut(&tid) {
                 t.touched.insert(hk);
+            }
+        }
+        for (tid, sid, d) in window_deltas {
+            if let Some(s) = self.tabs.get_mut(&tid).and_then(|t| t.subs.get_mut(&sid)) {
+                s.window_adj += d;
             }
         }
         let scratch_marks = marks;
@@ -1462,7 +1580,7 @@ impl LiveTable {
         let keys = Self::with_pending(e, rows.iter().map(|(k, _)| k.clone()));
         let probe = self.probe(e, keys);
         let affected = e.hydrate_rows(rows, head_seq)?;
-        self.observe(e, probe, &affected);
+        self.observe_change(e, probe, &affected, false);
         Ok(affected)
     }
 
@@ -1478,7 +1596,7 @@ impl LiveTable {
         let predicted = Self::with_pending(e, keys.iter().cloned());
         let probe = self.probe(e, predicted);
         let affected = e.evict_rows(keys)?;
-        self.observe(e, probe, &affected);
+        self.observe_change(e, probe, &affected, false);
         Ok(affected)
     }
 
@@ -1545,7 +1663,7 @@ impl LiveTable {
         });
         let step = e.step_job(budget)?;
         if let (Some(probe), JobStep::Done(d)) = (probe, &step) {
-            self.observe(e, probe, &d.affected);
+            self.observe_change(e, probe, &d.affected, false);
         }
         Ok(step)
     }
@@ -1704,6 +1822,7 @@ impl LiveTable {
             reruns += 1;
             let (result, result_rows) = match &sub.remote {
                 Remote::Answered(r) => ((**r).clone(), remote_result_rows(e, sub, r, remote_rows)),
+                Remote::Window(facts) => window_result(e, &sub.req, facts, sub.window_adj),
                 _ => run_subscription(e, &sub.req),
             };
             sub.members = result.ids.iter().cloned().collect();
@@ -1944,6 +2063,75 @@ fn remote_result_rows<O: ObjectStore, W: WalStore>(
         }
     }
     out
+}
+
+/// A window's result (see [`Remote::Window`]): an aggregate is the
+/// server's, a count and a total the server's plus what the engine saw
+/// change since (`adj`); hits are the engine's over the rows it holds, up to
+/// where the rows the server did not send follow.
+fn window_result<O: ObjectStore, W: WalStore>(
+    e: &SyncbaseEngine<O, W>,
+    req: &SubscribeRequest,
+    facts: &SubResult,
+    adj: i64,
+) -> (SubResult, Vec<(RowKey, RowState)>) {
+    let adjusted = |n: u64| (n as i64).saturating_add(adj).max(0) as u64;
+    if matches!(req.mode, SubMode::Count | SubMode::Aggregate) {
+        let mut out = facts.clone();
+        out.count = out.count.map(adjusted);
+        return (out, Vec::new());
+    }
+    let (mut out, mut rows) = run_subscription(e, req);
+    if out.error.is_some() {
+        return (out, rows);
+    }
+    if let Some(total) = facts.total {
+        out.total = Some(adjusted(total as u64) as usize);
+    }
+    if !facts.has_next {
+        return (out, rows);
+    }
+    let sort = &req.spec.sort;
+    let score_at = |out: &SubResult, i: usize| out.scores.as_ref().and_then(|s| s.get(i).copied().flatten());
+    // The server has rows after `boundary` that the replica may lack: a held
+    // row that sorts after it is not shown (rows are missing in between).
+    // (A page ranked by score has no such place: the engine's scores are its own.)
+    let by_score = sort.iter().any(|s| s.field == "_score");
+    if let Some(boundary) = facts.next_cursor.as_ref().filter(|_| !by_score) {
+        let keep = (0..out.ids.len())
+            .find(|&i| {
+                let id = &out.ids[i];
+                let vals = rows
+                    .iter()
+                    .find(|(k, _)| &k.id == id)
+                    .map(|(_, r)| extract_sort_values(sort, id, r, score_at(&out, i)));
+                vals.is_some_and(|v| {
+                    compare_sort_tuples(&v, id, &boundary.sort_values, &boundary.last_id, sort).is_gt()
+                })
+            })
+            .unwrap_or(out.ids.len());
+        if keep < out.ids.len() {
+            let gone: HashSet<String> = out.ids.drain(keep..).collect();
+            rows.retain(|(k, _)| !gone.contains(&k.id));
+            if let Some(s) = out.scores.as_mut() {
+                s.truncate(keep);
+            }
+        }
+    }
+    out.has_next = true;
+    out.next_cursor = match out.ids.last() {
+        Some(last) => rows.iter().find(|(k, _)| &k.id == last).map(|(k, row)| QueryCursor {
+            version: 1,
+            model: req.spec.model.clone(),
+            binding_hash: query_binding_hash(&req.spec),
+            sort_values: extract_sort_values(sort, &k.id, row, score_at(&out, out.ids.len() - 1)),
+            last_id: k.id.clone(),
+            score_stats: None,
+            partition_score_stats: Default::default(),
+        }),
+        None => facts.next_cursor.clone(),
+    };
+    (out, rows)
 }
 
 fn view_of(name: Option<&str>) -> LiveView {

@@ -1294,7 +1294,7 @@ function CollaborativeDescription({ issue, user }: { issue: Issue; user: User | 
 
 function Activity({ issue, currentUserId }: { issue: Issue; currentUserId: string }) {
   const store = useSyncbase();
-  const ordered = useQuery((st) => st.query(Comment).where("issueId", issue.id).orderBy("createdAt").all());
+  const comments = useCollection(issue.comments);
   const [body, setBody] = useState("");
 
   const submit = async () => {
@@ -1314,7 +1314,7 @@ function Activity({ issue, currentUserId }: { issue: Issue; currentUserId: strin
   return (
     <section {...stylex.props(s.activity)}>
       <div {...stylex.props(s.activityTitle)}>Activity</div>
-      {ordered.map((c) => (
+      {comments.map((c) => (
         <div key={c.id} {...stylex.props(s.comment)}>
           <Avatar name={c.author?.name ?? "Teammate"} tint={c.author?.color} size={20} />
           <div {...stylex.props(s.commentMain)}>
@@ -1326,6 +1326,13 @@ function Activity({ issue, currentUserId }: { issue: Issue; currentUserId: strin
           </div>
         </div>
       ))}
+      {comments.hasMore && (
+        <div>
+          <Button variant="ghost" size="sm" onClick={() => void comments.loadMore()}>
+            Show more comments ({comments.length} of {comments.count})
+          </Button>
+        </div>
+      )}
       <form
         {...stylex.props(s.composer)}
         onSubmit={(e) => {

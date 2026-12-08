@@ -88,6 +88,7 @@ export const wasmengine_liveStats: (a: number, b: number) => [number, number, nu
 export const wasmengine_liveSubscribe: (a: number, b: number, c: number, d: number) => [number, number];
 export const wasmengine_liveTakeUpdate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const wasmengine_liveUnsubscribe: (a: number, b: number, c: number) => void;
+export const wasmengine_liveWindowAnswer: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const wasmengine_manifestJson: (a: number) => [number, number, number, number];
 export const wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
 export const wasmengine_memtableRows: (a: number) => number;

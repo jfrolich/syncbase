@@ -53,7 +53,7 @@ describe("examples/linear clone models & commands", () => {
     );
     await issue.save();
     // Relations read through the host's queries: the first read loads them.
-    await store.preload(store.query(Issue).where("teamId", team.id));
+    await team.issues.load();
     await settle();
 
     expect(issue.team).toBe(team);
@@ -81,7 +81,7 @@ describe("examples/linear clone models & commands", () => {
       body: "Shipped!",
     });
     await comment.save();
-    await store.preload(store.query(Comment).where("issueId", issue.id));
+    await issue.comments.load();
     await settle();
     expect(issue.comments.items.map((c) => c.body)).toEqual(["Shipped!"]);
   });

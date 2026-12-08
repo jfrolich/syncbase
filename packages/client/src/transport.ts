@@ -113,10 +113,11 @@ export interface SyncTransport {
     schemaVersion?: number,
     opts?: { syncGroups?: string[] },
   ): Promise<QueryResult & { headSeq: number }>;
-  /** Run a grouped aggregate (`spec.aggregate`) on the server (`POST /sync/aggregate`). */
+  /** Run a grouped aggregate (`spec.aggregate`) on the server (`POST /sync/aggregate`); `opts` as for `remoteQuery`. */
   remoteAggregate?(
     spec: QuerySpec,
     schemaVersion?: number,
+    opts?: { syncGroups?: string[] },
   ): Promise<AggregateResult & { headSeq: number }>;
   /** Server `EXPLAIN` / `EXPLAIN ANALYZE` (`POST /sync/explain`). */
   remoteExplain?(
@@ -592,8 +593,10 @@ export class WebSocketSyncTransport implements SyncTransport {
   async remoteAggregate(
     spec: QuerySpec,
     schemaVersion?: number,
+    opts?: { syncGroups?: string[] },
   ): Promise<AggregateResult & { headSeq: number }> {
-    return this.postDeclarative("/sync/aggregate", { spec }, "Remote aggregate", schemaVersion);
+    const body = opts?.syncGroups ? { spec, syncGroups: opts.syncGroups } : { spec };
+    return this.postDeclarative("/sync/aggregate", body, "Remote aggregate", schemaVersion);
   }
 
   async remoteExplain(

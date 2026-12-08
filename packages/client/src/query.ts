@@ -50,8 +50,9 @@ type SortableField<T> = (keyof T & string) | "_id" | "_score";
  * on the engine host (Rust `syncbase-core::query`, RFC 0004 section 8.2) and returns the
  * cached result.
  *
- * - The first `.where(field, stringValue)` also binds the indexed partial-load slice: the
- *   host fetches it once, and with `{ suspend: true }` a read suspends while it loads.
+ * - The first `.where(field, stringValue)` names the slice of a partial model the query reads.
+ *   The host never downloads the slice for a query: the server answers the query, the rows it
+ *   names join the replica, and the query runs there from then on (RFC 0004 section 6.8).
  * - A read with nothing cached yet suspends (`{ suspend: true }`, the default inside a
  *   React render) or returns an empty result while `store.queryStatus(query)` is `"pending"`.
  * - Declarative clauses run in the host's engine. Opaque `.filter(fn)` predicates run
@@ -224,7 +225,6 @@ export class SyncbaseQuery<T extends Model> {
    * `suspend: true`, suspends until the host's first answer.
    */
   page(options?: { suspend?: boolean }): QueryPage<T> {
-    this.trackSlice();
     if (this._predicates.length > 0) return this.pageWithPredicates(options);
     const cache = this._store.cache;
     if (this._limit === 0) {
@@ -269,7 +269,6 @@ export class SyncbaseQuery<T extends Model> {
   /** Number of matches, ignoring `offset`, `limit`, and `after`. */
   count(options?: { suspend?: boolean }): number {
     if (this._predicates.length > 0) return this.matches(options).items.length;
-    this.trackSlice();
     const r = this._store.cache.read(this.liveEntry("count", this.countSpec()), options?.suspend);
     return r?.count ?? 0;
   }
@@ -284,7 +283,6 @@ export class SyncbaseQuery<T extends Model> {
     if (this._after) {
       throw new Error("SyncbaseQuery.aggregate() cannot be combined with .after(cursor)");
     }
-    this.trackSlice();
     const slice = this._slice ? this._store._sliceOf(this._ctor, this._slice.field, this._slice.value) : null;
     return this._store._liveAggregate({ ...this.countSpec(), aggregate: spec }, this._overlay ?? undefined, options?.suspend, slice);
   }
@@ -335,25 +333,9 @@ export class SyncbaseQuery<T extends Model> {
     return this.liveEntry("rows", this.toSpec());
   }
 
-  /** @internal The partial slice this query binds, fetched when it is not loaded yet. */
-  _ensureSlice(): Promise<void> | null {
-    if (!this._slice) return null;
-    return this._store._hostSlice(this._ctor, this._slice.field, this._slice.value);
-  }
-
   private liveEntry(mode: "rows" | "count", spec: QuerySpec): LiveEntry {
     const slice = this._slice ? this._store._sliceOf(this._ctor, this._slice.field, this._slice.value) : null;
     return this._store._live({ spec, mode, ...(this._overlay !== null ? { overlay: this._overlay } : {}), ...(slice ? { slice } : {}) });
-  }
-
-  /**
-   * Read the slice binding: fetch it when it is not loaded. The read does not wait for it: the
-   * host holds the query's first answer until it can give a whole one, from the server while
-   * the slice loads (remote-first) or from the replica once it is in (RFC 0004 section 6.8).
-   */
-  private trackSlice(): void {
-    if (!this._slice) return;
-    this._store._hostSlice(this._ctor, this._slice.field, this._slice.value);
   }
 
   /** The declarative part's whole result from the cache, then the JS predicates. */
@@ -363,7 +345,6 @@ export class SyncbaseQuery<T extends Model> {
         "SyncbaseQuery.after(cursor) cannot be combined with a JS .filter() predicate: express the filter with where*/whereExpr",
       );
     }
-    this.trackSlice();
     const cache = this._store.cache;
     const e = this.liveEntry("rows", this.toSpec());
     const r = cache.read(e, options?.suspend);

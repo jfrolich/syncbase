@@ -90,7 +90,8 @@ export class Issue extends Model {
   @belongsTo(() => User, { foreignKey: "assigneeId", load: "eager" }) accessor assignee!: User | undefined;
   @belongsTo(() => Cycle, { foreignKey: "cycleId", load: "eager" }) accessor cycle!: Cycle | undefined;
   @belongsTo(() => Project, { foreignKey: "projectId", load: "eager" }) accessor project!: Project | undefined;
-  @hasMany(() => Comment, { foreignKey: "issueId" }) accessor comments!: ReactiveCollection<Comment>;
+  /** Oldest first, ten at a time (`loadMore()`): an issue never downloads all its comments at once. */
+  @hasMany(() => Comment, { foreignKey: "issueId", orderBy: "createdAt", pageSize: 10 }) accessor comments!: ReactiveCollection<Comment>;
   @crdtField(yjsCodec) accessor description!: CrdtFieldController<Y.Doc>;
 }
 

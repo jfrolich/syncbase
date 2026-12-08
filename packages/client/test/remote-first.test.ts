@@ -1,7 +1,9 @@
 /**
- * Remote-first views (RFC 0004 section 6.8): a view of a partial slice the host has not loaded
- * is answered by the server (`POST /sync/query`) while the slice loads, then by the replica,
- * without a visible change. Offline, with the slice missing, the view stays pending.
+ * Views of partial models (RFC 0004 section 6.8, "windows"): a query never makes the host
+ * download its slice. The server answers the query, the rows it names join the replica, and
+ * the engine runs the query over the part of the slice the replica holds, with what only the
+ * server knows (count, total, more rows) from the answer. The view follows the tab's writes at
+ * once and other clients' through the server; answered once, it shows again offline.
  */
 import { describe, expect, test } from "bun:test";
 import { autorun } from "@syncbase/reactive";
@@ -14,9 +16,8 @@ import {
   createInProcessHost,
   field,
   model,
+  subscriptionHash,
   type MutationOp,
-  type PartialLoadRequest,
-  type PartialLoadResult,
   type RustWasmModule,
 } from "../src/index.ts";
 
@@ -39,38 +40,44 @@ const put = (id: string, teamId: string, prio: number, title = `t-${id}`): { op:
   op: { op: "put", model: "Issue", id, fields: { teamId, title, prio }, syncGroups: ["g:1"] } as MutationOp,
 });
 
-function setup(rows = 30) {
+function setup(rows = 30, opfs = memoryOpfs()) {
   const srv = new ScriptedServer(wasm, schema);
   srv.commit([{ op: { op: "put", model: "Team", id: "eng", fields: { name: "Eng" }, syncGroups: ["g:1"] } as MutationOp }]);
   srv.commit(Array.from({ length: rows }, (_, i) => put(`i${String(i).padStart(3, "0")}`, i % 3 === 0 ? "des" : "eng", i % 4)));
+  return { srv, opfs, ...open(srv, opfs) };
+}
+
+/** A host on `opfs` (a new session of the app when the replica was saved there) and its tab. */
+function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>) {
   const transport = srv.transport();
-  // Slice loads wait for `releasePartials` (a slow `/sync/partial`), so the server's answer comes first.
-  let partialsHeld = true;
-  const waiting: Array<() => void> = [];
-  const fetchPartialBatch = transport.fetchPartialBatch.bind(transport);
-  const fetchPartial = transport.fetchPartial.bind(transport);
-  const held = () => (partialsHeld ? new Promise<void>((r) => waiting.push(r)) : Promise.resolve());
-  transport.fetchPartialBatch = async (reqs: PartialLoadRequest[]): Promise<PartialLoadResult[]> => {
-    await held();
-    return fetchPartialBatch(reqs);
-  };
-  transport.fetchPartial = async (req: PartialLoadRequest): Promise<PartialLoadResult> => {
-    await held();
-    return fetchPartial(req);
-  };
-  const releasePartials = () => {
-    partialsHeld = false;
-    for (const r of waiting.splice(0)) r();
-  };
   const host = createInProcessHost({
     schema,
     wasm,
     dbName: "remote-first",
     transport,
-    opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 },
+    opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 },
   });
   const store = new SyncedStore({ models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups: ["g:1"] });
-  return { srv, transport, host, store, releasePartials };
+  const quiet = async () => {
+    for (let i = 0; i < 3; i++) {
+      await host.settled();
+      await store.settled();
+    }
+  };
+  /** Rows of the model the replica holds (complete ones). */
+  const held = (teamId?: string) =>
+    srv
+      .rowIds("Issue")
+      .filter((id) => {
+        const raw = host.host.opfsHost!.engine!.getRawConfirmed!("Issue", id);
+        return raw !== undefined;
+      })
+      .filter((id) => teamId === undefined || srv.field("Issue", id, "teamId") === teamId);
+  const close = () => {
+    store.dispose?.();
+    host.host.dispose();
+  };
+  return { transport, host, store, quiet, held, close };
 }
 
 /** Every value a view showed, `pending` while it had none. */
@@ -96,199 +103,293 @@ const engView = (store: SyncedStore) => () =>
     .page({ suspend: true })
     .items.map((i) => `${i.id}:${i.prio}:${i.title}`);
 
-describe("remote-first views (RFC 0004 section 6.8)", () => {
-  test("a view of a slice not loaded shows the server's answer, then the replica's, unchanged", async () => {
-    const { transport, host, store, releasePartials } = setup();
+const engPage = (store: SyncedStore) => store.query(Issue).where("teamId", "eng").orderBy("prio").orderBy("id" as never).limit(10).withTotal();
+/** What the server would answer the view's query now. */
+const serverEng = (srv: ScriptedServer, limit = 10) =>
+  srv
+    .rowIds("Issue")
+    .filter((id) => srv.field("Issue", id, "teamId") === "eng")
+    .map((id) => ({ id, prio: srv.field("Issue", id, "prio") as number, title: srv.field("Issue", id, "title") as string }))
+    .sort((a, b) => a.prio - b.prio || (a.id < b.id ? -1 : 1))
+    .slice(0, limit)
+    .map((r) => `${r.id}:${r.prio}:${r.title}`);
+const shown = (view: { values: unknown[] }) => view.values.filter((v) => v !== "pending") as string[][];
+
+describe("views of partial models never download their slice (RFC 0004 section 6.8)", () => {
+  test("a view shows the server's answer; the replica holds the rows it names, not the slice", async () => {
+    const { srv, transport, host, store, quiet, held, close } = setup();
+    let subscribed: number[] = [];
+    (transport as { updateSubscriptions(hashes: number[]): Promise<void> }).updateSubscriptions = async (hashes) => void (subscribed = hashes);
     await store.connect();
     const view = watch(engView(store));
-    await host.settled();
-    await store.settled();
-    // The slice has not come yet: the view shows the server's rows.
-    expect(transport.calls.query).toBeGreaterThan(0);
-    const remote = view.values.at(-1);
-    expect(Array.isArray(remote) && remote.length === 10).toBe(true);
-    const engine = host.host.opfsHost!.engine!;
-    for (const shown of remote as string[]) expect(engine.getRawConfirmed!("Issue", shown.split(":")[0]!)).toBeUndefined();
-    releasePartials();
-    await host.settled();
-    await store.settled();
-    expect(host.host.sync.slices().map((s) => s.keyValue)).toEqual(["eng"]);
-    // Local now, and nothing on screen changed: no value after the server's answer differs from it.
-    const after = view.values.slice(view.values.indexOf(remote));
-    for (const v of after) expect(v).toEqual(remote);
-    // The local answer is the replica's own (a fresh read of the replica agrees).
-    expect(engView(store)()).toEqual(remote as string[]);
+    await quiet();
+    expect(shown(view)).toEqual([serverEng(srv)]);
+    // The host follows the slice's changes (the server sends it the slice's events).
+    expect(subscribed).toContain(subscriptionHash("Issue", "teamId", "eng"));
+    const page = watch(() => {
+      const p = engPage(store).page({ suspend: true });
+      return `${p.total}:${p.hasNext}:${p.nextCursor?.lastId}`;
+    });
+    await quiet();
+    expect(page.values.at(-1)).toBe(`20:true:${serverEng(srv).at(-1)!.split(":")[0]}`);
+    page.stop();
+    // No slice was fetched; the replica has the page's 10 rows of the team's 20.
+    expect(transport.calls.partial).toBe(0);
+    expect(held("eng").sort()).toEqual(serverEng(srv).map((s) => s.split(":")[0]!).sort());
+    expect(host.host.sync.slices()).toEqual([]);
     view.stop();
-    store.dispose?.();
-    host.host.dispose();
+    close();
   }, 60_000);
 
-  test("a large slice reaches the engine in parts of a bootstrap chunk, and the view does not change", async () => {
-    // A 16,700-row slice went to the engine as one 20 MB frame, copied into WebAssembly memory
-    // (which never shrinks) twice (RFC 0004 section 10.8).
-    const { host, store, releasePartials } = setup(1500);
-    await store.connect();
-    const view = watch(engView(store));
-    await host.settled();
-    await store.settled();
-    const engine = host.host.opfsHost!.engine!;
-    const parts: number[] = [];
-    const begin = engine.beginHydrate!.bind(engine);
-    engine.beginHydrate = (rows: Uint8Array, head?: bigint) => {
-      parts.push(new DataView(rows.buffer, rows.byteOffset).getUint32(0, true));
-      return begin(rows, head);
-    };
-    const remote = view.values.at(-1);
-    releasePartials();
-    await host.settled();
-    await store.settled();
-    // 1,000 rows of team eng: two parts.
-    expect(parts).toEqual([512, 488]);
-    const ids = Array.from({ length: 1500 }, (_, i) => i).filter((i) => i % 3 !== 0);
-    expect(ids.filter((i) => engine.getRawConfirmed!("Issue", `i${String(i).padStart(3, "0")}`) !== undefined).length).toBe(1000);
-    for (const v of view.values.slice(view.values.indexOf(remote))) expect(v).toEqual(remote);
-    view.stop();
-    store.dispose?.();
-    host.host.dispose();
-  }, 60_000);
-
-  test("a count of a slice not loaded is the server's count, then the replica's", async () => {
-    const { host, store, releasePartials } = setup();
+  test("a count is the server's, and no row is fetched for it", async () => {
+    const { transport, store, quiet, held, close } = setup();
     await store.connect();
     const view = watch(() => store.query(Issue).where("teamId", "des").count({ suspend: true }));
-    await host.settled();
-    await store.settled();
-    expect(view.values.at(-1)).toBe(10);
-    releasePartials();
-    await host.settled();
-    await store.settled();
-    expect(view.values.filter((v) => v !== "pending")).toEqual(view.values.filter((v) => v !== "pending").map(() => 10));
+    await quiet();
+    expect(view.values.filter((v) => v !== "pending")).toEqual([10]);
+    expect(transport.calls.partial).toBe(0);
+    expect(held()).toEqual([]);
     view.stop();
-    store.dispose?.();
-    host.host.dispose();
+    close();
   }, 60_000);
 
-  test("offline, a view of a slice the replica lacks stays pending (never the replica's part of it)", async () => {
-    const { host, store } = setup();
-    // Never connected: no server answer and no slice.
+  test("offline, a view never answered stays pending (never the replica's part of the slice)", async () => {
+    const { store, quiet, close } = setup();
+    // Never connected: no server answer.
     const view = watch(engView(store));
-    await host.settled();
-    await store.settled();
+    await quiet();
     expect(view.values.every((v) => v === "pending")).toBe(true);
     view.stop();
-    store.dispose?.();
-    host.host.dispose();
+    close();
   }, 60_000);
 
-  test("a server write while the view shows the server's answer reaches it, and survives going local", async () => {
-    const { srv, host, store, releasePartials } = setup();
+  test("another client's changes reach the view: a field of a shown row, a row entering, a row leaving", async () => {
+    const { srv, transport, store, quiet, close } = setup();
     await store.connect();
     const view = watch(engView(store));
-    await host.settled();
-    await store.settled();
-    const first = view.values.at(-1) as string[];
-    // A server write to a row of the answer (the host does not hold the row yet).
+    const count = watch(() => store.query(Issue).where("teamId", "eng").count({ suspend: true }));
+    await quiet();
+    const first = serverEng(srv);
     const id = first[0]!.split(":")[0]!;
+    // A field the query neither filters nor sorts by: the row changes, the server is not asked.
+    const asked = transport.calls.query;
     srv.commit([{ op: { op: "patch", model: "Issue", id, fields: { title: "edited" }, syncGroups: ["g:1"] } as MutationOp }]);
-    await host.settled();
-    await store.settled();
-    expect((view.values.at(-1) as string[])[0]).toBe(`${id}:${first[0]!.split(":")[1]}:edited`);
-    releasePartials();
-    await host.settled();
-    await store.settled();
-    expect((view.values.at(-1) as string[])[0]).toBe(`${id}:${first[0]!.split(":")[1]}:edited`);
-    // From the server's answer on, the view showed the old row, then only the edited one.
-    const shown = view.values.filter((v) => v !== "pending").map((v) => (v as string[])[0]);
-    const firstEdited = shown.findIndex((s) => s!.endsWith(":edited"));
-    expect(firstEdited).toBeGreaterThan(-1);
-    for (const s of shown.slice(firstEdited)) expect(s!.endsWith(":edited")).toBe(true);
+    await quiet();
+    expect(shown(view).at(-1)![0]).toBe(`${id}:0:edited`);
+    expect(transport.calls.query).toBe(asked);
+    // A row the replica never held moves to the top of the page; one of the page leaves the team.
+    const hidden = srv.rowIds("Issue").find((x) => srv.field("Issue", x, "teamId") === "eng" && !first.some((f) => f.startsWith(`${x}:`)))!;
+    srv.commit([{ op: { op: "patch", model: "Issue", id: hidden, fields: { prio: -1 }, syncGroups: ["g:1"] } as MutationOp }]);
+    srv.commit([{ op: { op: "patch", model: "Issue", id, fields: { teamId: "des" }, syncGroups: ["g:1"] } as MutationOp }]);
+    await quiet();
+    expect(shown(view).at(-1)).toEqual(serverEng(srv));
+    expect(shown(view).at(-1)![0]).toBe(`${hidden}:-1:t-${hidden}`);
+    expect(count.values.at(-1)).toBe(19);
+    expect(transport.calls.query).toBeGreaterThan(asked);
+    expect(transport.calls.partial).toBe(0);
     view.stop();
-    store.dispose?.();
-    host.host.dispose();
+    count.stop();
+    close();
   }, 60_000);
 
-  test("a local write while the view shows the server's answer shows at once and stays", async () => {
-    const { host, store, releasePartials } = setup();
+  test("the tab's own writes move rows and counts at once, before the server has taken them", async () => {
+    const { srv, store, quiet, close } = setup();
     await store.connect();
     const view = watch(engView(store));
-    await host.settled();
-    await store.settled();
-    const first = view.values.at(-1) as string[];
-    const [id, prio] = first[0]!.split(":") as [string, string];
-    const it = store.query(Issue).where("teamId", "eng").orderBy("prio").orderBy("id" as never).limit(10).page().items[0]!;
-    it.title = "mine";
-    void it.save();
-    await host.settled();
-    await store.settled();
-    expect((view.values.at(-1) as string[])[0]).toBe(`${id}:${prio}:mine`);
-    releasePartials();
-    await host.settled();
-    await store.settled();
-    expect((view.values.at(-1) as string[])[0]).toBe(`${id}:${prio}:mine`);
+    const count = watch(() => store.query(Issue).where("teamId", "eng").count({ suspend: true }));
+    const des = watch(() => store.query(Issue).where("teamId", "des").count({ suspend: true }));
+    await quiet();
+    const first = serverEng(srv);
+    expect(count.values.at(-1)).toBe(20);
+    // A new issue that sorts first, and the page's first row moved to another team. The server
+    // has not processed either (`srv.process` below).
+    const created = store.create(Issue, { teamId: "eng", prio: -5, title: "mine" }, { id: "mine", syncGroups: ["g:1"] });
+    void created.save();
+    const moved = store.query(Issue).where("teamId", "eng").orderBy("prio").orderBy("id" as never).limit(10).page().items.find((i) => i.id === first[0]!.split(":")[0])!;
+    moved.teamId = "des";
+    void moved.save();
+    await quiet();
+    const now = shown(view).at(-1)!;
+    expect(now[0]).toBe("mine:-5:mine");
+    expect(now).toEqual(["mine:-5:mine", ...first.slice(1)]);
+    expect(count.values.at(-1)).toBe(20);
+    expect(des.values.at(-1)).toBe(11);
+    // The server takes the writes: nothing the view shows goes back, and it ends as the server has it.
+    srv.process();
+    await quiet();
+    expect(srv.field("Issue", "mine", "teamId")).toBe("eng");
+    for (const v of shown(view).slice(shown(view).indexOf(now))) expect(v[0]).toBe("mine:-5:mine");
+    expect(shown(view).at(-1)).toEqual(serverEng(srv));
+    expect(count.values.at(-1)).toBe(20);
+    expect(des.values.at(-1)).toBe(11);
     view.stop();
-    store.dispose?.();
-    host.host.dispose();
+    count.stop();
+    des.stop();
+    close();
   }, 60_000);
 
-  test("a slice that loads before the server answers: the view shows the replica's answer only", async () => {
-    const { transport, host, store, releasePartials } = setup();
-    transport.holdQueries = true;
-    await store.connect();
-    const view = watch(engView(store));
-    await host.settled();
-    releasePartials();
-    await host.settled();
-    await store.settled();
-    // The answer that comes late is dropped: the replica answered.
-    transport.releaseQueries();
-    await host.settled();
-    await store.settled();
-    const shown = view.values.filter((v) => v !== "pending");
-    expect(new Set(shown.map((v) => JSON.stringify(v))).size).toBe(1);
-    expect(shown.at(-1)).toEqual(engView(store)());
+  test("a view answered before shows at once in a new session, offline too, from the rows the replica holds", async () => {
+    const first = setup();
+    await first.store.connect();
+    const view = watch(engView(first.store));
+    const count = watch(() => first.store.query(Issue).where("teamId", "eng").count({ suspend: true }));
+    const paged = watch(() => engPage(first.store).page({ suspend: true }).total);
+    await first.quiet();
+    const answered = shown(view).at(-1)!;
+    await first.host.host.opfsHost!.flushL0();
     view.stop();
-    store.dispose?.();
-    host.host.dispose();
+    count.stop();
+    paged.stop();
+    first.close();
+    // A new session with the server unreachable: the saved replica answers.
+    first.srv.down = true;
+    const next = open(first.srv, first.opfs);
+    void next.store.connect().catch(() => {});
+    const again = watch(engView(next.store));
+    const total = watch(() => engPage(next.store).page({ suspend: true }).total);
+    const countAgain = watch(() => next.store.query(Issue).where("teamId", "eng").count({ suspend: true }));
+    await next.quiet();
+    expect(shown(again)).toEqual([answered]);
+    expect(total.values.at(-1)).toBe(20);
+    expect(countAgain.values.at(-1)).toBe(20);
+    expect(next.transport.calls.partial).toBe(0);
+    // A view of the same slice the server never answered stays pending: the replica has a part of it.
+    const other = watch(() => next.store.query(Issue).where("teamId", "eng").orderBy("prio", "desc").limit(3).page({ suspend: true }).items.length);
+    await next.quiet();
+    expect(other.values.every((v) => v === "pending")).toBe(true);
+    again.stop();
+    total.stop();
+    countAgain.stop();
+    other.stop();
+    next.close();
   }, 60_000);
 
-  test("a tab's cache entries of a loaded slice going away leave the slice in the replica: the next visit is local, with no fetch", async () => {
-    const { transport, host, store, releasePartials } = setup();
-    releasePartials();
+  test("a larger page asks the server for it; the rows between are not skipped", async () => {
+    const { srv, transport, store, quiet, held, close } = setup(90);
     await store.connect();
-    // The app loads the team's slice (a `where` collection, as `trackSlice` / `preload` do).
-    await store.where(Issue, "teamId", "eng").load();
+    const q = (limit: number) => () =>
+      store.query(Issue).where("teamId", "eng").orderBy("prio", "desc").orderBy("id" as never).limit(limit).page({ suspend: true }).items.map((i) => i.id);
+    const top = watch(q(5));
+    await quiet();
+    // Another view of the team brought rows from the far end of this order.
+    const far = watch(engView(store));
+    await quiet();
+    expect(held("eng").length).toBe(15);
+    // A row of the top page leaves: the page is one short until the server answers, then whole;
+    // the far rows never move up over the rows the replica lacks.
+    const gone = (top.values.at(-1) as string[])[1]!;
+    const allowed = new Set(srv.rowIds("Issue").filter((id) => srv.field("Issue", id, "prio") === 3));
+    srv.commit([{ op: { op: "delete", model: "Issue", id: gone, syncGroups: ["g:1"] } as MutationOp }]);
+    await quiet();
+    for (const v of top.values) if (v !== "pending") for (const id of v as string[]) expect(allowed.has(id)).toBe(true);
+    expect((top.values.at(-1) as string[]).length).toBe(5);
+    expect(top.values.at(-1)).not.toContain(gone);
+    expect(transport.calls.partial).toBe(0);
+    top.stop();
+    far.stop();
+    close();
+  }, 60_000);
+
+  test("a where() collection is a page of its slice: loadMore() grows it, and the slice is never downloaded", async () => {
+    const { srv, transport, store, quiet, held, close } = setup();
+    await store.connect();
+    const col = store.where(Issue, "teamId", "eng", { pageSize: 6, orderBy: "prio" });
+    const seen = watch(() => `${col.items.map((i) => i.id).join(",")}|${col.count}|${col.hasMore}`);
+    await quiet();
+    const all = serverEng(srv, 100).map((x) => x.split(":")[0]!);
+    expect(all.length).toBe(20);
+    expect(seen.values.at(-1)).toBe(`${all.slice(0, 6).join(",")}|20|true`);
+    expect(held("eng").length).toBe(6);
+    // The next page: the rows shown stay while it loads (no pending, no shorter list).
+    const from = seen.values.length;
+    await col.loadMore();
+    await quiet();
+    expect(seen.values.slice(from)).toEqual([`${all.slice(0, 12).join(",")}|20|true`]);
+    expect(held("eng").length).toBe(12);
+    // Another client adds a row after the loaded ones: the count follows, the rows do not.
+    srv.commit([put("zzz", "eng", 9)]);
+    await quiet();
+    expect(seen.values.at(-1)).toBe(`${all.slice(0, 12).join(",")}|21|true`);
+    // This tab adds one that sorts first: it shows at once (the server has not processed it).
+    void store.create(Issue, { teamId: "eng", prio: -1, title: "mine" }, { id: "mine", syncGroups: ["g:1"] }).save();
+    await quiet();
+    expect(seen.values.at(-1)).toBe(`mine,${all.slice(0, 11).join(",")}|22|true`);
+    srv.process();
+    await quiet();
+    // To the end: no more rows, and what was asked for is all the server ever sent.
+    await col.loadMore(100);
+    await quiet();
+    expect(seen.values.at(-1)).toBe(`mine,${all.join(",")},zzz|22|false`);
+    expect(transport.calls.partial).toBe(0);
+    seen.stop();
+    close();
+  }, 60_000);
+
+  test("a collection whose first page is the whole slice makes the slice local: its queries are the engine's", async () => {
+    const { transport, host, store, quiet, held, close } = setup();
+    await store.connect();
+    const col = store.where(Issue, "teamId", "des");
+    await col.load();
+    await quiet();
+    expect(col.length).toBe(10);
+    expect(col.count).toBe(10);
+    expect(col.hasMore).toBe(false);
+    expect(held("des").length).toBe(10);
+    expect(transport.calls.partial).toBe(0);
+    expect(host.host.sync.slices().map((s) => s.keyValue)).toEqual(["des"]);
+    const asked = transport.calls.query;
+    const view = watch(() => store.query(Issue).where("teamId", "des").orderBy("prio", "desc").limit(3).page({ suspend: true }).items.length);
+    await quiet();
+    expect(view.values.at(-1)).toBe(3);
+    expect(transport.calls.query).toBe(asked);
+    view.stop();
+    close();
+  }, 60_000);
+
+  test("a tab's cache entries going away leave the rows in the replica: the next visit shows at once", async () => {
+    const { transport, store, quiet, held, close } = setup();
+    await store.connect();
     const first = watch(engView(store));
-    await host.settled();
-    await store.settled();
-    expect(host.host.sync.slices().map((s) => s.keyValue)).toEqual(["eng"]);
-    const shown = first.values.at(-1);
+    await quiet();
+    const answered = shown(first).at(-1)!;
     first.stop();
     // Retention ran out (or memory pressure): every unwatched entry of the tab goes.
     const cache = (store as unknown as { _cache: { entries(): unknown[]; drop(e: unknown): void } })._cache;
-    // One at a time, as their timers run out, the view's own entry first.
     for (const e of cache.entries().reverse()) {
       cache.drop(e);
-      await host.settled();
-      await store.settled();
+      await quiet();
     }
     expect(cache.entries()).toHaveLength(0);
-    await host.settled();
-    await store.settled();
-    // The replica keeps the slice and its rows (RFC 0004 section 9): only an explicit request
-    // (dehydrateSlice, a collection's dehydrateAfterMs, a group shrink) unloads it.
-    expect(host.host.sync.slices().map((s) => s.keyValue)).toEqual(["eng"]);
-    const engine = host.host.opfsHost!.engine!;
-    for (const v of shown as string[]) expect(engine.getRawConfirmed!("Issue", v.split(":")[0]!)).toBeDefined();
-    const partials = transport.calls.partial;
-    const queries = transport.calls.query;
+    expect(held("eng").length).toBe(10);
+    // Held back, the server has no say in the first value the returning view shows.
+    transport.holdQueries = true;
     const again = watch(engView(store));
-    await host.settled();
-    await store.settled();
-    expect(again.values.at(-1)).toEqual(shown);
-    expect(transport.calls.partial).toBe(partials);
-    expect(transport.calls.query).toBe(queries);
+    await quiet();
+    expect(shown(again)).toEqual([answered]);
+    transport.releaseQueries();
+    await quiet();
+    expect(shown(again).at(-1)).toEqual(answered);
+    expect(transport.calls.partial).toBe(0);
     again.stop();
-    store.dispose?.();
-    host.host.dispose();
+    close();
+  }, 60_000);
+
+  test("an aggregate is the server's", async () => {
+    const { srv, store, quiet, close } = setup();
+    await store.connect();
+    const view = watch(() =>
+      JSON.stringify(
+        store
+          .query(Issue)
+          .where("teamId", "eng")
+          .aggregate({ groups: [{ name: "p", field: "prio", form: "value" }], measures: [{ name: "n", kind: "countAll" }], orderBy: [{ field: "p" }] } as never, { suspend: true })
+          .groups.map((g) => [g.columns.p, g.columns.n]),
+      ),
+    );
+    await quiet();
+    const eng = srv.rowIds("Issue").filter((id) => srv.field("Issue", id, "teamId") === "eng");
+    expect(view.values.at(-1)).toBe(JSON.stringify([0, 1, 2, 3].map((p) => [p, eng.filter((id) => srv.field("Issue", id, "prio") === p).length])));
+    view.stop();
+    close();
   }, 60_000);
 });

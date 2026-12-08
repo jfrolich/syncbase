@@ -288,8 +288,22 @@ export function useModel<T extends Model>(
 }
 
 /**
- * Subscribe to a `ReactiveCollection<T>` (e.g. `team.todos` or `store.where(...)`).
- * With `suspense: true` (default), a slice that is still loading suspends for up to
+ * The rows `useCollection` returns: the collection's loaded page as an array, with what a list
+ * needs to page it.
+ */
+export type CollectionRows<T> = T[] & {
+  /** Rows in the whole collection, also those not loaded. */
+  readonly count: number;
+  /** Whether rows follow the loaded ones. */
+  readonly hasMore: boolean;
+  /** Load the next page (`rows` more; the collection's page size by default). */
+  loadMore(rows?: number): Promise<void>;
+};
+
+/**
+ * Subscribe to a `ReactiveCollection<T>` (e.g. `team.todos` or `store.where(...)`): its loaded
+ * page of rows, with `count`, `hasMore` and `loadMore()` on the returned array.
+ * With `suspense: true` (default), a first page that is still loading suspends for up to
  * `COLLECTION_SUSPEND_MS`, then renders the rows in memory (`[]` on a first load) and renders
  * again when the load ends. With `suspense: false` it never suspends.
  *
@@ -302,7 +316,7 @@ export function useModel<T extends Model>(
 export function useCollection<T extends Model>(
   collection: ReactiveCollection<T>,
   options?: { suspense?: boolean },
-): T[] {
+): CollectionRows<T> {
   const suspense = options?.suspense ?? true;
   const liveCollection = unwrapCollection(collection);
   return useTrackedRender((tracker, session) => {
@@ -311,7 +325,13 @@ export function useCollection<T extends Model>(
           throw wait;
         })
       : liveCollection.current;
-    return items.map((m) => wrapModelForSession(tracker, session, m));
+    const hasMore = liveCollection.hasMore;
+    // `count` suspends while the first page loads: the rows in memory until then.
+    const count = liveCollection.isHydrated ? liveCollection.count : items.length;
+    return Object.assign(
+      items.map((m) => wrapModelForSession(tracker, session, m)),
+      { count, hasMore, loadMore: (rows?: number) => liveCollection.loadMore(rows) },
+    );
   }, false);
 }
 

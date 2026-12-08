@@ -270,6 +270,66 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     }
   });
 
+  test("useCollection() renders a page: its count is the whole list's, and loadMore() adds rows without emptying the list", async () => {
+    const dom = installMinimalDom();
+    try {
+      const store = hostStore();
+      await store.create(Team, { name: "Core" }, { id: "core" }).save();
+      for (let i = 0; i < 7; i++) await store.create(Todo, { title: `T${i}`, teamId: "core" }, { id: `t${i}` }).save();
+      await store.create(Todo, { title: "other team", teamId: "ops" }, { id: "x" }).save();
+      const todos = store.where(Todo, "teamId", "core", { pageSize: 3, orderBy: ["title", "desc"] });
+      await todos.load();
+
+      const screens: string[] = [];
+      let more: (() => Promise<void>) | null = null;
+      function List() {
+        const items = useCollection(todos);
+        more = () => items.loadMore();
+        const screen = `${items.map((t) => t.title).join(",")} | ${items.length} of ${items.count}${items.hasMore ? " +" : ""}`;
+        screens.push(screen);
+        return <p>{screen}</p>;
+      }
+      const container = dom.document.createElement("div");
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <SyncbaseProvider store={store}>
+            <Suspense fallback={<span>Loading...</span>}>
+              <List />
+            </Suspense>
+          </SyncbaseProvider>,
+        );
+      });
+      expect(container.textContent).toBe("T6,T5,T4 | 3 of 7 +");
+
+      const from = screens.length;
+      await act(async () => {
+        await more!();
+        await store.settled();
+      });
+      expect(container.textContent).toBe("T6,T5,T4,T3,T2,T1 | 6 of 7 +");
+      // Between the click and the larger page: the first page, never an empty or pending list.
+      for (const sc of screens.slice(from)) expect(["T6,T5,T4 | 3 of 7 +", "T6,T5,T4,T3,T2,T1 | 6 of 7 +"]).toContain(sc);
+
+      await act(async () => {
+        await more!();
+        await store.settled();
+      });
+      expect(container.textContent).toBe("T6,T5,T4,T3,T2,T1,T0 | 7 of 7");
+
+      // A row created in the list shows in its place and counts.
+      await act(async () => {
+        await store.create(Todo, { title: "T9", teamId: "core" }, { id: "t9" }).save();
+        await store.settled();
+      });
+      expect(container.textContent).toBe("T9,T6,T5,T4,T3,T2,T1,T0 | 8 of 8");
+      await act(async () => root.unmount());
+      store.dispose();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
   test("useCrdt() renders live CRDT document text", async () => {
     const store = hostStore();
     const todo = store.create(Todo, { title: "Doc", teamId: "eng" }, { id: "d1" });

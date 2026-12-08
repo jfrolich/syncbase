@@ -40,6 +40,8 @@ export interface HasManyMeta {
   foreignKey: string;
   target: () => ModelClass;
   load: "partial" | "instant";
+  pageSize?: number;
+  orderBy?: string | readonly [string, "asc" | "desc"];
 }
 
 export interface CrdtFieldMeta {
@@ -376,11 +378,16 @@ export function belongsTo<T>(
 export interface HasManyOptions {
   foreignKey: string;
   load?: "partial" | "instant";
+  /** Rows the collection loads at first and with each `loadMore()` (default `COLLECTION_PAGE_SIZE`). */
+  pageSize?: number;
+  /** The order of the collection's rows: a field of the target (ascending), or `[field, direction]`. Default: by id. */
+  orderBy?: string | readonly [string, "asc" | "desc"];
 }
 
 /**
- * Stage 3 decorator declaring a one-to-many `ReactiveCollection<T>` (`team.todos`).
- * Reading `.items` triggers partial loading + React Suspense when not hydrated.
+ * Stage 3 decorator declaring a one-to-many `ReactiveCollection<T>` (`team.todos`): a page of
+ * the rows (`pageSize`, in `orderBy` order) with `hasMore`, `loadMore()` and `count`.
+ * Reading `.items` loads the first page + React Suspense when not hydrated.
  */
 export function hasMany<T>(
   targetFactory: () => ModelClass<T>,
@@ -399,6 +406,8 @@ export function hasMany<T>(
       foreignKey: options.foreignKey,
       target: targetFactory,
       load: options.load ?? "partial",
+      ...(options.pageSize !== undefined ? { pageSize: options.pageSize } : {}),
+      ...(options.orderBy !== undefined ? { orderBy: options.orderBy } : {}),
     });
 
     if (context.kind === "accessor") {

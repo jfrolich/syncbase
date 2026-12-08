@@ -184,6 +184,14 @@ export class WasmEngine {
      */
     liveTakeUpdate(tab: number, budget_ms?: number | null): Uint8Array | undefined;
     liveUnsubscribe(tab: number, sub_id: number): void;
+    /**
+     * The rows of the server's answer are in the replica, which holds a
+     * part of the rows the subscription reads (a window): the engine runs
+     * it, with the server's `factsJson` (a `SubResult`: `count`,
+     * `aggregate`, `total`, `hasNext`, `nextCursor`). Returns whether it
+     * was taken.
+     */
+    liveWindowAnswer(tab: number, sub_id: number, facts_json: string): boolean;
     manifestJson(): string;
     markPartialLoaded(model: string, index_name: string, key_value: string): number;
     /**
@@ -687,6 +695,7 @@ export interface InitOutput {
     readonly wasmengine_liveSubscribe: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmengine_liveTakeUpdate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly wasmengine_liveUnsubscribe: (a: number, b: number, c: number) => void;
+    readonly wasmengine_liveWindowAnswer: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmengine_manifestJson: (a: number) => [number, number, number, number];
     readonly wasmengine_markPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly wasmengine_memtableRows: (a: number) => number;

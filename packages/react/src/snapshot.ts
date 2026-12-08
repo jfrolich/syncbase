@@ -565,12 +565,17 @@ export function wrapCollection<T extends Model>(
         }
         return live.isHydrated;
       }
-      // The collection's array surface reads the tracked, wrapped rows. `sort` and `count` are
-      // the collection's own (a sorted copy, the row count).
+      // The collection's array surface reads the tracked, wrapped rows. `sort` is the
+      // collection's own (a sorted copy).
       if (prop === "sort") {
         return (fn: (a: T, b: T) => number) => [...readItems()].sort(fn);
       }
-      if (prop === "count") return readItems().length;
+      // The rows in the whole collection and whether more follow the loaded ones: tracked
+      // (their source is the collection's page), suspending like the rows.
+      if (prop === "count" || prop === "hasMore") {
+        readItems();
+        return captureReadsInto(tracker, ownerEntry, session, () => live[prop]);
+      }
       if (prop !== "constructor" && (prop in Array.prototype || arrayIndex(prop) >= 0)) {
         const items = readItems();
         const value = Reflect.get(items, prop);

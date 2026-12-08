@@ -1118,6 +1118,28 @@ export class WasmEngine {
         wasm.wasmengine_liveUnsubscribe(this.__wbg_ptr, tab, sub_id);
     }
     /**
+     * The rows of the server's answer are in the replica, which holds a
+     * part of the rows the subscription reads (a window): the engine runs
+     * it, with the server's `factsJson` (a `SubResult`: `count`,
+     * `aggregate`, `total`, `hasNext`, `nextCursor`). Returns whether it
+     * was taken.
+     * @param {number} tab
+     * @param {number} sub_id
+     * @param {string} facts_json
+     * @returns {boolean}
+     */
+    liveWindowAnswer(tab, sub_id, facts_json) {
+        const val2 = +tab;
+        const val3 = +sub_id;
+        const ptr0 = passStringToWasm0(facts_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_liveWindowAnswer(this.__wbg_ptr, val2, val3, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
      * @returns {string}
      */
     manifestJson() {

@@ -37,7 +37,7 @@ import {
   opToRustJson,
 } from "../src/index.ts";
 import { queryResultFromFrame } from "../src/engine-binding.ts";
-import { toWireQuerySpec, type QueryResult, type QuerySpec } from "../src/query-types.ts";
+import { fromWireAggregateResult, toWireQuerySpec, type AggregateResult, type QueryResult, type QuerySpec, type WireAggregateResult } from "../src/query-types.ts";
 
 interface LogEvent extends CommittedEvent {
   /** Row groups after the event (who sees it). */
@@ -129,6 +129,19 @@ export class ScriptedServer {
   row(key: RowKey): RowState | null {
     const b = this.engine.get(key.model, key.id);
     return b ? decodeRow(b) : null;
+  }
+
+  /** Ids of the live rows of `model`. */
+  rowIds(model: string): string[] {
+    return decodeRows(this.engine.exportConfirmedRows!(false))
+      .filter((r) => r.key.model === model && !isRowDeleted(r.row))
+      .map((r) => r.key.id);
+  }
+
+  /** A scalar field of a row as the server has it. */
+  field(model: string, id: string, name: string): unknown {
+    const f = this.row({ model, id })?.fields[name];
+    return f?.kind === "scalar" ? f.value : undefined;
   }
 
   /** Live rows visible to `groups`. */
@@ -517,6 +530,16 @@ export class ScriptedTransport implements SyncTransport {
     const filter = JSON.stringify({ syncGroups: opts?.syncGroups ?? this.groups, subscriptions: [] });
     const frame = this.server.engine.query!(JSON.stringify(toWireQuerySpec(spec)), filter);
     return { ...structuredClone(queryResultFromFrame(frame)), headSeq: this.server.seq };
+  }
+
+  /** `POST /sync/aggregate`, as `remoteQuery`. */
+  async remoteAggregate(spec: QuerySpec, _schemaVersion?: number, opts?: { syncGroups?: string[] }): Promise<AggregateResult & { headSeq: number }> {
+    this.calls.query++;
+    await Promise.resolve();
+    if (this.server.down) throw new Error("server unreachable");
+    const filter = JSON.stringify({ syncGroups: opts?.syncGroups ?? this.groups, subscriptions: [] });
+    const json = this.server.engine.aggregateJson!(JSON.stringify(toWireQuerySpec(spec)), filter);
+    return { ...fromWireAggregateResult(JSON.parse(json) as WireAggregateResult), headSeq: this.server.seq };
   }
 
   /** Answer the held `remoteQuery` calls (as the server is now). */

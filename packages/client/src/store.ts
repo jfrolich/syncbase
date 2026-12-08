@@ -4,7 +4,7 @@ import { type LiveHostStatus, LiveHostClient } from "./host.ts";
 import type { HostSyncStatus, SliceKey } from "./host-sync.ts";
 import { SharedPortClient } from "./shared-syncbase-client.ts";
 import type { HostEngineRequest, HostSyncRequest, SharedPortLike } from "./shared-syncbase-host.ts";
-import { ReactiveCollection } from "./collection.ts";
+import { COLLECTION_PAGE_SIZE, type CollectionOptions, ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type ModelClass, getModelMeta } from "./decorators.ts";
 import { type SchemaLockfileLike, resolveSchema } from "./schema.ts";
@@ -17,7 +17,9 @@ import {
   type FilterExpr,
   type QueryResult,
   type QuerySpec,
+  type SortField,
   type WireAggregateResult,
+  DEFAULT_QUERY_LIMITS,
   fromWireAggregateResult,
   fromWireExplainReport,
   toWireQuerySpec,
@@ -183,7 +185,6 @@ export class SyncedStore {
   private readonly _dehydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private _syncGroups: string[];
   private _unsubPort: Array<() => void> = [];
-  private readonly _queryLoads = new Map<string, { promise: Promise<void>; failedAt?: number }>();
 
   constructor(options: SyncedStoreOptions) {
     if (!options.host) {
@@ -585,21 +586,27 @@ export class SyncedStore {
 
   /**
    * Return a cached, Suspense-ready `ReactiveCollection<T>` for an indexed
-   * equality slice `(ModelCtor, indexName, keyValue)`.
+   * equality slice `(ModelCtor, indexName, keyValue)`: a page of its rows (`options.pageSize`,
+   * in `options.orderBy` order) that `loadMore()` grows. One collection per slice and options.
    */
   where<T extends Model>(
     ModelCtor: ModelClass<T>,
     indexName: string,
     keyValue: string,
+    options?: CollectionOptions<T>,
   ): ReactiveCollection<T> {
     const meta = getModelMeta(ModelCtor);
-    const colKey = `${meta.name}\x1f${indexName}\x1f${keyValue}`;
+    const pageSize = Math.max(1, Math.floor(options?.pageSize ?? COLLECTION_PAGE_SIZE));
+    const order = options?.orderBy;
+    const sort: SortField | null = order === undefined ? null : typeof order === "string" ? { field: order, direction: "asc" } : { field: order[0], direction: order[1] };
+    const paged = pageSize === COLLECTION_PAGE_SIZE && !sort ? "" : `\x1f${pageSize}\x1f${sort ? `${sort.field} ${sort.direction}` : ""}`;
+    const colKey = `${meta.name}\x1f${indexName}\x1f${keyValue}${paged}`;
     const existing = this._collections.get(colKey);
     if (existing) {
       return existing as ReactiveCollection<T>;
     }
     const subHash = subscriptionHash(meta.name, indexName, keyValue);
-    const col = this.hostCollection(ModelCtor, indexName, keyValue, colKey, subHash);
+    const col = this.hostCollection(ModelCtor, indexName, keyValue, colKey, subHash, pageSize, sort);
     this._collections.set(colKey, col);
     return col;
   }
@@ -723,12 +730,14 @@ export class SyncedStore {
   dehydrateSlice(col: ReactiveCollection<any>): number {
     if (col.isWatched) return 0;
     const cache = this._cache;
-    // The collection's own entry (`hostCollection`), not another query of the slice.
-    const own = JSON.stringify({ spec: { model: col.modelName, filter: { type: "eq", field: col.indexName, value: col.keyValue } }, mode: "rows" });
-    const e = cache.entries().find((x) => x.key === own);
-    // Its entry may have gone already (retention): the slice's rows this tab still pools.
-    const ids = e?.result?.ids ?? [...(this._pool.get(col.modelName)?.values() ?? [])].filter((m) => (m as unknown as Record<string, unknown>)[col.indexName] === col.keyValue).map((m) => m.id);
-    if (e && e.watchers === 0 && e.holds === 0) cache.drop(e);
+    // The collection's own entries (`hostCollection`: its pages), not another query of the slice.
+    const own = this._collectionPages.get(col)?.reset() ?? [];
+    // The rows of its largest page; its entries may have gone already (retention): the slice's
+    // rows this tab still pools.
+    const ids =
+      own.map((e) => e.result?.ids).reduce<readonly string[] | undefined>((a, b) => (b && b.length >= (a?.length ?? 0) ? b : a), undefined) ??
+      [...(this._pool.get(col.modelName)?.values() ?? [])].filter((m) => (m as unknown as Record<string, unknown>)[col.indexName] === col.keyValue).map((m) => m.id);
+    for (const e of own) if (e.watchers === 0 && e.holds === 0) cache.drop(e);
     // A view still mounted on the slice keeps it, and its rows: the request is refused (RFC 0004
     // section 6.8: an unloaded slice never empties a mounted view). A cache entry going away
     // never unloads a slice (section 9): only a request like this one does.
@@ -925,7 +934,10 @@ export class SyncedStore {
     const st = (await this._port.request({ type: "syncState" })) as { headSeq: number; pending: number; slicesJson: string };
     this.applyHostStatus(st);
     // Slices the host has (restored, or another tab's): this tab reads them without a fetch.
-    for (const sl of JSON.parse(st.slicesJson || "[]") as SliceKey[]) this._hostSlices.set(this.sliceKey(sl.model, sl.indexName, sl.keyValue), sl);
+    // (Not the ones it holds a part of, `window`: a query of those is the server's to answer.)
+    for (const sl of JSON.parse(st.slicesJson || "[]") as Array<SliceKey & { window?: boolean }>) {
+      if (!sl.window) this._hostSlices.set(this.sliceKey(sl.model, sl.indexName, sl.keyValue), { model: sl.model, indexName: sl.indexName, keyValue: sl.keyValue });
+    }
   }
 
   private applyHostStatus(st: LiveHostStatus): void {
@@ -993,43 +1005,10 @@ export class SyncedStore {
   }
 
   /**
-   * @internal The partial slice a query binds (RFC 0004 section 8.3): fetched once
-   * for every query of it (one Promise per slice), and only the slice: the query's own entry
-   * brings the rows it shows. A query's read does not wait for it: the host holds the query's
-   * first answer until it can give a whole one, from the server while the slice loads or from
-   * the replica once it is in (section 6.8). A slice that failed to load (offline) is not
-   * asked for again for 5 s. Returns the load in flight, if any.
-   */
-  _hostSlice(ModelCtor: ModelClass, indexName: string, keyValue: string): Promise<void> | null {
-    const meta = getModelMeta(ModelCtor);
-    if (!this._upstream || (meta.loadStrategy !== "partial" && meta.loadStrategy !== "lazy")) return null;
-    if (this.isSliceLoaded(meta.name, indexName, keyValue)) return null;
-    const key = this.sliceKey(meta.name, indexName, keyValue);
-    let load = this._queryLoads.get(key);
-    if (load?.failedAt !== undefined) {
-      if (Date.now() - load.failedAt < 5_000) return null;
-      load = undefined;
-    }
-    if (!load) {
-      const entry: { promise: Promise<void>; failedAt?: number } = { promise: Promise.resolve() };
-      entry.promise = this.loadPartialSlice(meta.name, indexName, keyValue).then(
-        () => {
-          this._queryLoads.delete(key);
-        },
-        () => {
-          entry.failedAt = Date.now();
-        },
-      );
-      this._queryLoads.set(key, entry);
-      load = entry;
-    }
-    return load.promise;
-  }
-
-  /**
    * @internal The partial slice `.where(field, value)` binds, for a model this store loads by
    * slice (`partial` or `lazy`, with an upstream); `null` otherwise. Sent with the query's
-   * subscription, so the host answers it remotely while the slice loads (section 6.8).
+   * subscription: unless the host holds the slice whole, the server answers the query and the
+   * host keeps the rows it names (section 6.8). A query never loads its slice.
    */
   _sliceOf(ModelCtor: ModelClass, indexName: string, keyValue: string): { model: string; indexName: string; keyValue: string } | null {
     const meta = getModelMeta(ModelCtor);
@@ -1130,14 +1109,11 @@ export class SyncedStore {
    * Subscribe a query and wait for its first result (route loaders, hover, tests): a later
    * read of the same query is answered from the cache.
    */
-  async preload(query: { _liveEntry(): LiveEntry | null; _ensureSlice(): Promise<void> | null }): Promise<void> {
+  async preload(query: { _liveEntry(): LiveEntry | null }): Promise<void> {
     const e = query._liveEntry();
     if (!e) return;
     const release = this._cache.hold(e);
     try {
-      // The slice loads meanwhile; the first answer does not wait for it (the host answers from
-      // the server until it is in, RFC 0004 section 6.8).
-      query._ensureSlice()?.catch(() => {});
       await e.ready();
     } finally {
       release();
@@ -1158,13 +1134,11 @@ export class SyncedStore {
   }
 
   /**
-   * Whether a read of `query` answers now, without waiting for the host: its result is cached
-   * and the partial slice it binds is loaded (a load starts if not). A view whose queries are
-   * all cached can render in the event's own frame instead of in a transition (RFC 0004
-   * section 10.4). Not reactive.
+   * Whether a read of `query` answers now, without waiting for the host: its result is cached.
+   * A view whose queries are all cached can render in the event's own frame instead of in a
+   * transition (RFC 0004 section 10.4). Not reactive.
    */
-  isCached(query: { _liveEntry(): LiveEntry | null; _ensureSlice(): Promise<void> | null }): boolean {
-    if (query._ensureSlice() !== null) return false;
+  isCached(query: { _liveEntry(): LiveEntry | null }): boolean {
     const e = query._liveEntry();
     return !e || e.status !== "pending";
   }
@@ -1211,50 +1185,115 @@ export class SyncedStore {
     })().catch(() => {});
   }
 
+  /** Per collection: forget how far it was paged, and return the live entries of its pages. */
+  private readonly _collectionPages = new WeakMap<ReactiveCollection<any>, { reset(): LiveEntry[] }>();
+
+  /**
+   * A collection is a page of its slice's rows: the query `index = key` with the collection's
+   * order, a limit (`pageSize`, more after each `loadMore`) and the total. Its query has a
+   * limit, so a partial model's slice is never downloaded for it (RFC 0004 section 6.8): the
+   * server answers the page, and the host keeps its rows.
+   */
   private hostCollection<T extends Model>(
     ModelCtor: ModelClass<T>,
     indexName: string,
     keyValue: string,
     colKey: string,
     subHash: number,
+    pageSize: number,
+    sort: SortField | null,
   ): ReactiveCollection<T> {
     const cache = this._cache;
     const meta = getModelMeta(ModelCtor);
-    const spec: QuerySpec = { model: meta.name, filter: { type: "eq", field: indexName, value: keyValue } };
-    // Bound to its slice like a query of it: the host holds it until the server's answer or the
-    // whole slice is in, never the replica's part of the slice (RFC 0004 section 6.8).
     const slice = this._sliceOf(ModelCtor, indexName, keyValue);
-    const entry = () => cache.entry({ spec, mode: "rows", ...(slice ? { slice } : {}) });
-    const needsSlice = () =>
-      this._upstream && (meta.loadStrategy === "partial" || meta.loadStrategy === "lazy");
+    const keyOf = (limit: number): LiveQueryKey => ({
+      spec: { model: meta.name, filter: { type: "eq", field: indexName, value: keyValue }, ...(sort ? { sort: [sort] } : {}), limit, includeTotal: true },
+      mode: "rows",
+      ...(slice ? { slice } : {}),
+    });
+    const entryOf = (limit: number) => cache.entry(keyOf(limit));
+    /** Rows asked for, and the limit of the page that shows (the larger one once it is in). */
+    let limit = pageSize;
+    let shown = pageSize;
+    let more: Promise<void> | null = null;
+    let watched = false;
     let release: (() => void) | null = null;
-    return new ReactiveCollection<T>({
+    /** The page that shows: the one asked for, or while that loads, the one before. */
+    const page = (): LiveEntry => {
+      const wanted = entryOf(limit);
+      // Read by every reader, so the larger page's arrival re-runs them.
+      wanted.version.get();
+      if (limit === shown) return wanted;
+      if (wanted.status !== "pending") {
+        shown = limit;
+        return wanted;
+      }
+      const prev = entryOf(shown);
+      prev.version.get();
+      return prev;
+    };
+    /** The page that shows, if it is subscribed: a read that must not subscribe (a dehydrated collection stays so). */
+    const loaded = (): LiveEntry | undefined => {
+      const wanted = cache.peek(keyOf(limit));
+      wanted?.version.get();
+      if (limit === shown || (wanted && wanted.status !== "pending")) return wanted;
+      const prev = cache.peek(keyOf(shown));
+      prev?.version.get();
+      return prev;
+    };
+    const hold = () => {
+      release?.();
+      release = watched ? cache.hold(entryOf(limit)) : null;
+    };
+    const partial = () => this._upstream && (meta.loadStrategy === "partial" || meta.loadStrategy === "lazy");
+    const col = new ReactiveCollection<T>({
       modelName: meta.name,
       indexName,
       keyValue,
       getItems: () => {
-        const e = entry();
-        e.version.get();
+        const e = page();
         if (!e.result || e.result.error) return [];
         return cache.items(e, e.result) as T[];
       },
       hydrator: {
-        isHydrated: () => (!needsSlice() || this.isSliceLoaded(meta.name, indexName, keyValue)) && entry().status !== "pending",
+        isHydrated: () => {
+          const e = loaded();
+          return e !== undefined && e.status !== "pending";
+        },
         ensureHydrated: async () => {
-          const e = entry();
+          const e = page();
           const held = cache.hold(e);
           try {
-            if (needsSlice() && !this.isSliceLoaded(meta.name, indexName, keyValue)) {
-              await this.loadPartialSlice(meta.name, indexName, keyValue);
-            }
             await e.ready();
           } finally {
             held();
           }
         },
+        hasMore: () => loaded()?.result?.hasNext ?? false,
+        count: () => {
+          const r = loaded()?.result;
+          return r?.total ?? r?.ids?.length ?? 0;
+        },
+        loadMore: (rows = pageSize) => {
+          if (more) return more;
+          const cur = page();
+          if (!cur.result?.hasNext) return cur.ready();
+          // The page that shows stays (held) until the larger one is in.
+          const keep = cache.hold(cur);
+          limit = Math.min(shown + Math.max(1, Math.floor(rows)), DEFAULT_QUERY_LIMITS.maxLimit);
+          const wanted = entryOf(limit);
+          const held = cache.hold(wanted);
+          hold();
+          more = wanted.ready().finally(() => {
+            more = null;
+            keep();
+            held();
+          });
+          return more;
+        },
         onWatched: () => {
-          release?.();
-          release = cache.hold(entry());
+          watched = true;
+          hold();
           const pendingTimer = this._dehydrateTimers.get(colKey);
           if (pendingTimer) {
             clearTimeout(pendingTimer);
@@ -1265,8 +1304,8 @@ export class SyncedStore {
           if (prev === 0) this.sendSubscriptions();
         },
         onUnwatched: () => {
-          release?.();
-          release = null;
+          watched = false;
+          hold();
           const prev = this._activeSubscriptions.get(subHash) ?? 0;
           if (prev <= 1) {
             this._activeSubscriptions.delete(subHash);
@@ -1274,7 +1313,7 @@ export class SyncedStore {
           } else {
             this._activeSubscriptions.set(subHash, prev - 1);
           }
-          if (needsSlice() && this._dehydrateAfterMs >= 0) {
+          if (partial() && this._dehydrateAfterMs >= 0) {
             const existingTimer = this._dehydrateTimers.get(colKey);
             if (existingTimer) clearTimeout(existingTimer);
             const timer = setTimeout(() => {
@@ -1289,6 +1328,14 @@ export class SyncedStore {
         },
       },
     });
+    this._collectionPages.set(col, {
+      reset: () => {
+        const limits = new Set([pageSize, shown, limit]);
+        if (!more) limit = shown = pageSize;
+        return [...limits].flatMap((n) => cache.peek(keyOf(n)) ?? []);
+      },
+    });
+    return col;
   }
 
   /** Whether a live entry that a view watches or a load holds binds this slice. */

@@ -6,6 +6,23 @@ export interface CollectionHydrator {
   ensureHydrated(): Promise<void>;
   onWatched(): void;
   onUnwatched(): void;
+  /** Whether rows follow the loaded ones. */
+  hasMore(): boolean;
+  /** Rows in the collection, also those not loaded. */
+  count(): number;
+  /** Load `rows` more (a page by default); resolves once they show. */
+  loadMore(rows?: number): Promise<void>;
+}
+
+/** Rows a collection loads at first, and with each `loadMore()`, unless it was given a `pageSize`. */
+export const COLLECTION_PAGE_SIZE = 100;
+
+/** How a collection pages its rows (`store.where(..., options)`, `@hasMany(..., options)`). */
+export interface CollectionOptions<T = Model> {
+  /** Rows loaded at first and with each `loadMore()` (default `COLLECTION_PAGE_SIZE`). */
+  pageSize?: number;
+  /** The order of the rows: a field (ascending), or `[field, direction]`. Default: by id. */
+  orderBy?: (keyof T & string) | readonly [keyof T & string, "asc" | "desc"];
 }
 
 /**
@@ -33,10 +50,13 @@ export interface ReactiveCollection<T extends Model> extends ReadonlyArray<T> {}
  * Reactive, Suspense-aware model collection (backing `@hasMany` relations and
  * indexed queries such as `store.where(Todo, "teamId", teamId)`).
  *
- * - A `ReadonlyArray` of its rows: `length`, indexes, `map`, iteration and the other
+ * - Paged: it holds the first `pageSize` rows (in its `orderBy` order), never the whole
+ *   list. `hasMore` says rows follow, `loadMore()` loads the next page (the rows shown stay
+ *   meanwhile), `count` is the number of rows in the whole collection.
+ * - A `ReadonlyArray` of its loaded rows: `length`, indexes, `map`, iteration and the other
  *   array reads go to `.items`.
  * - Reading `.items` throws the hydration `Promise` for React `<Suspense>` if
- *   this partial slice is not yet loaded.
+ *   its first page is not yet loaded.
  * - Tracks `onWatched` / `onUnwatched` transitions to drive FNV-1a sync
  *   subscriptions and LRU dehydration when unused.
  */
@@ -106,7 +126,7 @@ export class ReactiveCollection<T extends Model> {
     return this._version;
   }
 
-  /** Preload this partial slice without suspending. */
+  /** Preload the first page without suspending. */
   load(): Promise<T[]> {
     this._lastAccessedAt = Date.now();
     if (this._hydrator.isHydrated()) {
@@ -169,8 +189,29 @@ export class ReactiveCollection<T extends Model> {
     }
   }
 
+  /**
+   * Rows in the collection, also those not loaded (`length` counts the loaded ones). Suspends
+   * like `items`.
+   */
   get count(): number {
-    return this.items.length;
+    void this.items;
+    return this._hydrator.count();
+  }
+
+  /** Whether rows follow the loaded ones (`false` until the first page is in). */
+  get hasMore(): boolean {
+    this._version.get();
+    return this._hydrator.hasMore();
+  }
+
+  /**
+   * Load the next page (`rows` more; the collection's page size by default). The rows shown
+   * stay until the larger page is in. Resolves once it shows; a call while one is loading
+   * returns that load.
+   */
+  loadMore(rows?: number): Promise<void> {
+    this._lastAccessedAt = Date.now();
+    return this._hydrator.loadMore(rows).finally(() => runInTransition(() => this._version.bump()));
   }
 
   sort(compareFn: (a: T, b: T) => number): T[] {

@@ -442,3 +442,220 @@ fn a_tabs_delete_of_a_row_the_answer_shows_removes_it_while_answered() {
         "the deleted row left the tab"
     );
 }
+
+// -- windows (RFC 0004 section 6.8) -----------------------------------------------
+//
+// The host never holds the slice: only the rows the server's answers named, and
+// every event of the slice (it is subscribed). The engine runs the query over
+// that part; the server's answer gives what a part cannot tell.
+
+/// A patch of one field (the host may not hold the row: it stays incomplete there).
+fn patch_prio(i: usize, prio: i64) -> MutationOp {
+    MutationOp::Patch {
+        model: "Issue".into(),
+        id: id(i),
+        fields: BTreeMap::from([("prio".to_string(), Value::I64(prio))]),
+        sync_groups: None,
+    }
+}
+
+impl World {
+    /// The server answers the query: its rows join the replica, its facts the subscription.
+    fn window_sync(&mut self) {
+        let (result, rows) = run_subscription(&self.server, &request(self.mode));
+        self.live.hydrate_rows(&mut self.host, &rows, None).unwrap();
+        let facts = SubResult {
+            count: result.count,
+            total: result.total,
+            has_next: result.has_next,
+            next_cursor: result.next_cursor,
+            ..Default::default()
+        };
+        assert!(self.live.window_answer(&self.host, 0, 1, facts));
+    }
+
+    fn assert_shows_the_servers(&self) -> Result<(), TestCaseError> {
+        let (server, rows) = run_subscription(&self.server, &request(self.mode));
+        prop_assert_eq!(self.result.as_ref(), Some(&server), "the window shows the server's result");
+        if self.mode == SubMode::Rows {
+            for (k, r) in &rows {
+                prop_assert_eq!(self.rows.get(k).map(visible), Some(visible(r)), "row {:?}", k);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum WindowStep {
+    Put { i: usize, eng: bool, prio: i64 },
+    Patch { i: usize, prio: i64 },
+    Delete { i: usize },
+}
+
+fn window_step() -> impl Strategy<Value = WindowStep> {
+    prop_oneof![
+        (0..IDS, any::<bool>(), 0..4i64).prop_map(|(i, eng, prio)| WindowStep::Put { i, eng, prio }),
+        (0..IDS, 0..4i64).prop_map(|(i, prio)| WindowStep::Patch { i, prio }),
+        (0..IDS).prop_map(|i| WindowStep::Delete { i }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// After every answer the tab shows what the server would answer: ids, order, rows,
+    /// total, whether more rows follow and the cursor to them, or the count. The host
+    /// held at no point more of the slice than the answers' rows and its events.
+    #[test]
+    fn a_window_shows_the_servers_result_after_every_answer(
+        seed in proptest::collection::vec((any::<bool>(), 0..4i64), IDS),
+        rounds in proptest::collection::vec(proptest::collection::vec(window_step(), 0..4), 0..5),
+        rows in any::<bool>(),
+    ) {
+        let mut w = World::new(&seed, if rows { SubMode::Rows } else { SubMode::Count });
+        w.take();
+        prop_assert!(w.result.is_none(), "a waiting query has no result");
+        w.window_sync();
+        w.take();
+        w.assert_shows_the_servers()?;
+        for round in rounds {
+            for s in round {
+                // Every event of the slice reaches the host (it is subscribed).
+                match s {
+                    WindowStep::Put { i, eng, prio } => w.commit(put(i, if eng { "eng" } else { "des" }, prio, "s"), true),
+                    WindowStep::Patch { i, prio } => w.commit(patch_prio(i, prio), true),
+                    WindowStep::Delete { i } => w.commit(MutationOp::Delete { model: "Issue".into(), id: id(i), sync_groups: None }, true),
+                }
+                w.take();
+            }
+            w.window_sync();
+            w.take();
+            w.assert_shows_the_servers()?;
+        }
+    }
+}
+
+#[test]
+fn a_tabs_write_moves_a_row_into_a_window_at_once_and_an_answer_is_taken_with_it_pending() {
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (true, 1 + (i % 3) as i64)).collect();
+    let mut w = World::new(&seed, SubMode::Rows);
+    w.window_sync();
+    w.take();
+    let before = w.result.clone().expect("the window's result");
+    assert!(before.has_next && before.total == Some(IDS));
+    // A new row that sorts first: in the result with the write's own update, no server needed.
+    w.live
+        .apply_local(&mut w.host, "c-new", put(IDS, "eng", 0, "mine"))
+        .unwrap();
+    w.take();
+    let shown = w.result.clone().expect("result");
+    assert_eq!(shown.ids.first(), Some(&id(IDS)));
+    assert_eq!(shown.ids.len(), 5);
+    // More rows follow, as the server said; the total counts the new row.
+    assert!(shown.has_next && shown.next_cursor.is_some());
+    assert_eq!(shown.total, Some(IDS + 1));
+    // The server answers while the write is pending (it has not seen it): taken, the row stays.
+    w.window_sync();
+    w.take();
+    assert_eq!(w.result.as_ref().and_then(|r| r.ids.first()), Some(&id(IDS)));
+}
+
+#[test]
+fn a_window_held_again_keeps_its_result_until_the_next_answer() {
+    // A rebootstrap clears the replica: the query is held with what it shows, then
+    // answered again.
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (i % 2 == 0, (i % 3) as i64)).collect();
+    let mut w = World::new(&seed, SubMode::Rows);
+    w.window_sync();
+    w.take();
+    let shown = w.shown();
+    assert!(!shown.is_empty());
+    let keys: Vec<RowKey> = (0..IDS).map(|i| RowKey::new("Issue", id(i))).collect();
+    w.live.evict_rows(&mut w.host, &keys).unwrap();
+    assert!(w.live.hold_remote(0, 1));
+    assert!(w.live.is_waiting(0, 1));
+    w.take();
+    assert_eq!(w.shown(), shown, "held: the result and its rows stay");
+    w.window_sync();
+    w.take();
+    w.assert_shows_the_servers().unwrap();
+}
+
+#[test]
+fn a_windows_count_and_total_follow_writes_to_rows_the_replica_holds() {
+    // Between the server's answers the count is its number plus what the engine saw
+    // change: a tab's write moves it at once, the server's confirmation not again.
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (true, (i % 3) as i64)).collect();
+    for mode in [SubMode::Count, SubMode::Rows] {
+        let mut w = World::new(&seed, mode);
+        // The rows a view of the slice shows are in the replica (another query's answer).
+        let (_, rows) = run_subscription(&w.server, &request(SubMode::Rows));
+        w.live.hydrate_rows(&mut w.host, &rows, None).unwrap();
+        w.window_sync();
+        w.take();
+        let n = |w: &World| {
+            let r = w.result.as_ref().expect("result");
+            if mode == SubMode::Count { r.count.unwrap() as usize } else { r.total.unwrap() }
+        };
+        assert_eq!(n(&w), IDS);
+        // The tab deletes a row it sees, and creates one.
+        let gone = rows[0].0.id.clone();
+        let delete = MutationOp::Delete { model: "Issue".into(), id: gone, sync_groups: None };
+        w.live.apply_local(&mut w.host, "c-del", delete.clone()).unwrap();
+        w.take();
+        assert_eq!(n(&w), IDS - 1, "{mode:?}: the delete counts at once");
+        w.live.apply_local(&mut w.host, "c-new", put(IDS, "eng", 9, "mine")).unwrap();
+        w.live.apply_local(&mut w.host, "c-new2", put(IDS + 1, "des", 9, "other team")).unwrap();
+        w.take();
+        assert_eq!(n(&w), IDS, "{mode:?}: a row created in the slice counts, one outside does not");
+        // An answer that has not seen the pending writes is taken with them on top.
+        w.window_sync();
+        w.take();
+        assert_eq!(n(&w), IDS);
+        // The server commits them: confirming changes nothing the view shows.
+        for (cid, op) in [("c-del", delete), ("c-new", put(IDS, "eng", 9, "mine")), ("c-new2", put(IDS + 1, "des", 9, "other team"))] {
+            w.seq += 1;
+            let mut ev = CommittedEvent::new(w.seq, None, op);
+            ev.client_event_id = Some(cid.to_string());
+            let batch = ServerBatch { events: vec![ev], rejected: vec![], head_seq: w.seq };
+            w.server.apply_server_batch(&batch).unwrap();
+            w.live.apply_server_batch(&mut w.host, &batch).unwrap();
+            w.take();
+            assert_eq!(n(&w), IDS, "{mode:?}: confirmed");
+        }
+        // Another client's change to a row the replica holds counts with its event.
+        let other = rows[1].0.id.clone();
+        w.commit(MutationOp::Delete { model: "Issue".into(), id: other, sync_groups: None }, true);
+        w.take();
+        assert_eq!(n(&w), IDS - 1, "{mode:?}: a delivered delete");
+        w.window_sync();
+        w.take();
+        w.assert_shows_the_servers().unwrap();
+    }
+}
+
+#[test]
+fn a_window_does_not_show_rows_past_the_servers_page_with_rows_missing_in_between() {
+    // The replica holds a row far down the order (another query's answer). When a row of
+    // the page leaves, the page is one short until the server answers: the far row does
+    // not move up over rows the replica lacks.
+    let seed: Vec<(bool, i64)> = (0..IDS).map(|_| (true, 1)).collect();
+    let mut w = World::new(&seed, SubMode::Rows);
+    let far = RowKey::new("Issue", id(IDS - 1));
+    let row = w.server.confirmed_view().get_raw(&far).unwrap().unwrap();
+    w.live.hydrate_rows(&mut w.host, &[(far.clone(), row)], None).unwrap();
+    w.window_sync();
+    w.take();
+    let page = w.result.clone().expect("result");
+    assert_eq!(page.ids, (0..5).map(id).collect::<Vec<_>>());
+    w.commit(MutationOp::Delete { model: "Issue".into(), id: id(2), sync_groups: None }, true);
+    w.take();
+    let short = w.result.clone().expect("result");
+    assert_eq!(short.ids, [0, 1, 3, 4].map(id).to_vec());
+    assert!(short.has_next);
+    w.window_sync();
+    w.take();
+    w.assert_shows_the_servers().unwrap();
+    assert_eq!(w.result.as_ref().unwrap().ids, [0, 1, 3, 4, 5].map(id).to_vec());
+}

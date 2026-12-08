@@ -334,6 +334,11 @@ export class HostCache implements RowSource {
     return e;
   }
 
+  /** The entry of `q` if it is subscribed (no subscription is made, no read counted). */
+  peek(q: LiveQueryKey): LiveEntry | undefined {
+    return this._entries.get(JSON.stringify({ spec: q.spec, mode: q.mode, ...(q.overlay !== undefined ? { overlay: q.overlay } : {}), ...(q.ids ? { ids: q.ids } : {}) }));
+  }
+
   /** Keep `e` while held (a watched collection, a preload in flight). */
   hold(e: LiveEntry): () => void {
     e.holds++;

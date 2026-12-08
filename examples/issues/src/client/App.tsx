@@ -304,7 +304,7 @@ function TeamView({
   onSelect: (id: string | null) => void;
 }) {
   const store = useSyncbase();
-  const issues = useCollection(team.issues); // suspends on first open: partial load from R2
+  const issues = useCollection(team.issues); // the first page; suspends on first open
   const [draft, setDraft] = useState("");
   const active = issues.find((i) => i.id === selectedIssueId) ?? null;
 
@@ -329,7 +329,7 @@ function TeamView({
         <SidebarToggle />
         <Dot tint={team.color} size={8} />
         <span {...stylex.props(s.title)}>{team.name}</span>
-        <span {...stylex.props(s.count)}>{issues.length}</span>
+        <span {...stylex.props(s.count)}>{issues.count}</span>
         <span {...stylex.props(s.grow)} />
         <Chip mono xstyle={s.hideOnMobile}>
           team:{team.id}
@@ -372,6 +372,11 @@ function TeamView({
                 onSelect={() => onSelect(issue.id)}
               />
             ))
+          )}
+          {issues.hasMore && (
+            <Button variant="ghost" size="sm" onClick={() => void issues.loadMore()}>
+              Show more ({issues.length} of {issues.count})
+            </Button>
           )}
         </ScrollArea>
         {active ? (

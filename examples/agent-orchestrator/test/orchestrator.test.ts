@@ -52,7 +52,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
       { id: "r1" },
     );
     await run.save();
-    await load(store.query(AgentRun).where("projectId", project.id));
+    await project.runs.load();
 
     expect(project.runs.items).toEqual([run]);
 
@@ -69,14 +69,14 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
     msg.body.doc.getText("content").insert(16, "on main.");
     msg.status = "done";
     await msg.save();
-    await load(store.query(ChatMessage).where("runId", run.id));
+    await run.messages.load();
 
     expect(run.messages.items.length).toBe(1);
     expect(msg.body.doc.getText("content").toString()).toBe("Branch is clean on main.");
 
     await store.runCommand(recordUsage, run, { tokens: 1000, costCents: 1.25 });
     await store.runCommand(recordUsage, run, { tokens: 500, costCents: 0.75 });
-    await load(store.query(AgentRun).where("projectId", project.id));
+    await project.runs.load();
     expect(run.tokensUsed).toBe(1500);
     expect(run.costCents).toBe(2);
 
@@ -88,7 +88,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
       summary: "bun test packages/reactive",
     });
     await step.save();
-    await load(store.query(AgentStep).where("runId", run.id));
+    await run.steps.load();
     expect(run.steps.items).toEqual([step]);
 
     const gate = store.create(ApprovalGate, {

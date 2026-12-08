@@ -1182,6 +1182,17 @@ impl WasmEngine {
         Ok(self.live.remote_answer(&self.inner, tab, sub_id, result, rows))
     }
 
+    /// The rows of the server's answer are in the replica, which holds a
+    /// part of the rows the subscription reads (a window): the engine runs
+    /// it, with the server's `factsJson` (a `SubResult`: `count`,
+    /// `aggregate`, `total`, `hasNext`, `nextCursor`). Returns whether it
+    /// was taken.
+    #[wasm_bindgen(js_name = liveWindowAnswer)]
+    pub fn live_window_answer(&mut self, tab: u32, sub_id: u32, facts_json: &str) -> Result<bool, JsValue> {
+        let facts: SubResult = serde_json::from_str(facts_json).map_err(to_js_err)?;
+        Ok(self.live.window_answer(&self.inner, tab, sub_id, facts))
+    }
+
     /// The subscription's rows are local: the engine answers it from now on.
     #[wasm_bindgen(js_name = liveGoLocal)]
     pub fn live_go_local(&mut self, tab: u32, sub_id: u32) {

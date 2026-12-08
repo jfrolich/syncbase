@@ -121,6 +121,12 @@ export interface RustWasmEngineInstance {
   liveHoldRemote?(tab: number, subId: number): boolean;
   liveRemoteAnswer?(tab: number, subId: number, resultJson: string, rows: Uint8Array): boolean;
   liveGoLocal?(tab: number, subId: number): void;
+  /**
+   * RFC 0004 section 6.8, windows: the replica holds a part of the rows the query reads (the
+   * server's answer among them), so the engine runs it, with the server's facts (`SubResult`
+   * JSON: `count`, `aggregate`, `total`, `hasNext`, `nextCursor`).
+   */
+  liveWindowAnswer?(tab: number, subId: number, factsJson: string): boolean;
   liveRelease?(tab: number, view: string | null | undefined, keysJson: string): void;
   liveRead?(tab: number, reqId: number, view: string | null | undefined, keysJson: string): void;
   liveMutate?(tab: number, localSeq: bigint, clientEventId: string, opJson: string, overlay?: string | null): string | undefined;

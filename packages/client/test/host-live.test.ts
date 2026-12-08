@@ -41,6 +41,7 @@ import { describe, expect, test } from "bun:test";
 import { autorun } from "@syncbase/reactive";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import { ScriptedServer, memoryOpfs, type ScriptedTransport } from "./scripted-server.ts";
+import { queryResultFromFrame } from "../src/engine-binding.ts";
 import {
   type LiveHostClient,
   type LiveResult,
@@ -1400,7 +1401,7 @@ const SYNC_ACTIONS = [
 type SyncAction = (typeof SYNC_ACTIONS)[number];
 const ONE_CHANGE_SYNC = new Set<SyncAction>(["partial", "crdtRemote", "revoke", "walTrim", "freshBootstrap"]);
 const syncCovered = new Map<SyncAction, number>();
-const syncStats = { remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, movesDestFirst: 0, exactlyOnce: 0, finalConverged: 0 };
+const syncStats = { windowChecks: 0, remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, movesDestFirst: 0, exactlyOnce: 0, finalConverged: 0 };
 
 const rowKey = (model: string, id: string) => `${model}\u0000${id}`;
 
@@ -1439,7 +1440,6 @@ function remoteSpec(req: LiveSubscribeRequest): QuerySpec {
 }
 const answerKey = (spec: QuerySpec) => JSON.stringify(spec);
 const isPending = (json: string) => json === '"error: [object Promise]"';
-const mergeRowStates = (a: Uint8Array, b: Uint8Array): Uint8Array => (wasm as unknown as { mergeRowStates(a: Uint8Array, b: Uint8Array): Uint8Array }).mergeRowStates(a, b);
 
 class SyncWorld extends CacheWorld {
   readonly srv: ScriptedServer;
@@ -1812,10 +1812,30 @@ class SyncWorld extends CacheWorld {
   }
 
   /**
-   * A subscription of a partial slice the host has not loaded shows nothing (held), the
-   * server's answer to its query (one the server gave since it subscribed: over the replica's
-   * groups, at the head the server had), or, after its host went, what it showed before. Once
-   * the slice is in, it shows the replica's (a fresh run).
+   * Whether the host loads the slice for a subscription (`loadsSlice` in the host): it reads
+   * every row of the slice (a `where()` collection, a page with no limit). Any other query of a
+   * slice is a window: the server answers it, and the replica holds the rows it named.
+   */
+  loadsSlice(req: LiveSubscribeRequest): boolean {
+    return (req.mode === "rows" || req.mode === "ids") && (req.spec.limit === undefined || req.spec.limit === null);
+  }
+
+  /** What the server answers a window's query now, over the host's groups (the engine's `SubResult`, cursor aside). */
+  serverAnswer(req: LiveSubscribeRequest): LiveResult {
+    const groups = this.host.host.sync.status(this.host.host.opfsHost).syncGroups;
+    const frame = this.srv.engine.query!(JSON.stringify(toWireQuerySpec(remoteSpec(req))), JSON.stringify({ syncGroups: groups, subscriptions: [] }));
+    const r = queryResultFromFrame(frame);
+    if (req.mode === "count") return { subId: req.subId, count: r.total ?? 0 };
+    return { subId: req.subId, ids: r.hits.map((h) => h.id), ...(r.total !== undefined ? { total: r.total } : {}), ...(r.hasNext ? { hasNext: true } : {}) };
+  }
+
+  /**
+   * A subscription of a partial slice the host has not loaded. One that loads the slice shows
+   * nothing (held) or, after its host or slice went, what it showed before. A window shows
+   * the engine's result over the part of the slice the replica holds, with the server's count,
+   * total and "more rows" as of its last answer: not predictable from here between answers, so
+   * it is checked when everything is delivered (online, quiet, caught up): then it is exactly
+   * what the server answers now. Once the slice is in, a view shows the replica's (a fresh run).
    */
   override expectedResult(ti: number, subId: number, req: LiveSubscribeRequest, fresh: LiveResult): LiveResult | undefined {
     if (!req.slice) return fresh;
@@ -1828,62 +1848,29 @@ class SyncWorld extends CacheWorld {
       const k = this.beforeRebind.get(`${ti}:${subId}`);
       return k !== undefined && pickKept(JSON.parse(k)) === pickKept(shown) ? shown : fresh;
     }
-    if (shown === undefined) return undefined;
-    const allowed: LiveResult[] = [];
-    const floor = Math.max(this.hostFloor, this.subFloor.get(`${ti}:${subId}`) ?? 0);
-    const key = answerKey(remoteSpec(req));
-    for (const a of this.answers) {
-      if (a.n < floor || a.key !== key) continue;
-      allowed.push(req.mode === "count" ? { subId, count: a.total ?? 0 } : { subId, ids: a.ids, ...(a.total !== undefined ? { total: a.total } : {}) });
+    if (!this.loadsSlice(req)) {
+      const online = this.stores.some((st) => (st as unknown as { _hostOnline: boolean })._hostOnline);
+      const pending = (JSON.parse(this.wasmEngine.pendingMutations!()) as unknown[]).length;
+      if (!online || !this.host.host.caughtUp || !this.isQuiet(pending)) return shown;
+      syncStats.windowChecks++;
+      const want = this.serverAnswer(req);
+      const pick = (r: LiveResult | undefined) => JSON.stringify(req.mode === "count" ? r?.count ?? null : [r?.ids ?? [], r?.total, r?.hasNext ?? false]);
+      return pick(shown) === pick(want) ? shown : want;
     }
-    const pick = (r: LiveResult) => (req.mode === "count" ? { subId, count: r.count ?? 0 } : { subId, ids: r.ids ?? [], ...(r.total !== undefined ? { total: r.total } : {}) });
+    if (shown === undefined) return undefined;
+    const pick = (r: LiveResult) => ({ subId, ids: r.ids ?? [], ...(r.total !== undefined ? { total: r.total } : {}) });
     const now = JSON.stringify(pick(shown));
     const kept = [this.beforeRebind.get(`${ti}:${subId}`), this.lastLocal.get(`${ti}:${subId}`)];
-    if (allowed.some((a) => JSON.stringify(pick(a)) === now) || kept.some((k) => k !== undefined && JSON.stringify(pick(JSON.parse(k))) === now)) return shown;
-    return allowed.at(-1) ?? fresh;
+    if (kept.some((k) => k !== undefined && JSON.stringify(pick(JSON.parse(k))) === now)) return shown;
+    return fresh;
   }
 
-  /**
-   * Rows a remotely answered view names (by the tab's default view): the server's row of the
-   * last answer naming it, merged with what the host holds of it (the engine's
-   * `row_over_base`). Its pending writes go on top; such rows are only checked when the view
-   * has none on them.
-   */
-  remoteBases(ti: number): Map<string, RowState> {
-    const out = new Map<string, { n: number; row: RowState }>();
-    const t = this.tabs[ti]!;
-    for (const subId of t.subscriptions()) {
-      const req = t.request(subId)!;
-      if (!req.slice || this.sliceIn(req.slice) || req.mode !== "rows") continue;
-      const shown = t.result(subId);
-      if (!shown?.ids) continue;
-      const key = answerKey(remoteSpec(req));
-      const floor = Math.max(this.hostFloor, this.subFloor.get(`${ti}:${subId}`) ?? 0);
-      const a = [...this.answers].reverse().find((x) => x.n >= floor && x.key === key && JSON.stringify(x.ids) === JSON.stringify(shown.ids));
-      if (!a) continue;
-      for (const id of a.ids) {
-        const row = a.rows.get(id);
-        const k = rowKey(req.spec.model, id);
-        if (row && (out.get(k)?.n ?? -1) < a.n) out.set(k, { n: a.n, row });
-      }
-    }
-    return new Map([...out].map(([k, v]) => [k, v.row]));
-  }
-
+  /** A window's rows are the engine's (the host hydrated the answer); a view held while its slice is out keeps its rows. */
   override expectedHeldRow(ti: number, view: string | undefined, key: RowKey): Uint8Array | undefined | "unchecked" {
-    if (view !== undefined || ti >= this.stores.length) return super.expectedHeldRow(ti, view, key);
-    const base = this.remoteBases(ti).get(rowKey(key.model, key.id));
-    if (!base) {
-      const out = super.expectedHeldRow(ti, view, key);
-      // A view held while its slice is out keeps its last result, and the rows it names.
-      if (out === undefined && this.heldNames(ti, key)) return "unchecked";
-      return out;
-    }
-    const pending = JSON.parse(this.wasmEngine.pendingMutations!()) as Array<{ op: { model: string; id: string } }>;
-    if (pending.some((p) => p.op.model === key.model && p.op.id === key.id)) return "unchecked";
-    const held = this.wasmEngine.getRawConfirmed!(key.model, key.id);
-    const merged = held ? mergeRowStates(encodeRow(base), held) : encodeRow(base);
-    return isRowDeleted(decodeRow(merged)) ? undefined : merged;
+    const out = super.expectedHeldRow(ti, view, key);
+    if (view !== undefined || ti >= this.stores.length) return out;
+    if (out === undefined && this.heldNames(ti, key)) return "unchecked";
+    return out;
   }
 
   /**
@@ -2167,13 +2154,13 @@ class SyncWorld extends CacheWorld {
     if (this.isQuiet(pending.size)) {
       syncStats.quietChecks++;
       this.checkConverged(ctx, host);
-      // Online and quiet: every view of a slice runs on the replica (the slice is in), so a
-      // remote answer lasts no longer than its slice's fetch.
+      // Online and quiet: every view that reads a whole slice runs on the replica (the slice is
+      // in). A window never loads its slice; its result is checked in `expectedResult`.
       if (this.stores.some((st) => (st as unknown as { _hostOnline: boolean })._hostOnline)) {
         for (const [ti, t] of this.tabs.entries()) {
           for (const subId of t.subscriptions()) {
-            const slice = t.request(subId)!.slice;
-            if (slice) expect(this.sliceIn(slice), `${ctx}: tab ${ti} sub ${subId} still waits for slice ${slice.keyValue} while online and quiet`).toBe(true);
+            const req = t.request(subId)!;
+            if (req.slice && this.loadsSlice(req)) expect(this.sliceIn(req.slice), `${ctx}: tab ${ti} sub ${subId} still waits for slice ${req.slice.keyValue} while online and quiet`).toBe(true);
           }
         }
       }
@@ -2382,6 +2369,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     expect(SYNC_ACTIONS.filter((a) => !syncCovered.get(a))).toEqual([]);
     expect(SLICE_ACTIONS.filter((a) => !sliceCovered.get(a))).toEqual([]);
     expect(syncStats.remoteAnswers, "views answered by the server").toBeGreaterThan(0);
+    expect(syncStats.windowChecks, "window views compared with the server's answer while quiet").toBeGreaterThan(0);
     expect(syncStats.handovers, "hand-overs from the server's answer to the replica's").toBeGreaterThan(0);
     expect(syncStats.quietChecks, "convergence checked while quiet").toBeGreaterThan(0);
     expect(syncStats.heldDuringBootstrap, "views mounted during a first bootstrap").toBeGreaterThan(0);

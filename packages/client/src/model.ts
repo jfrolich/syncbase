@@ -445,7 +445,10 @@ export abstract class Model {
     }
     const store = this.requireStore();
     const targetCtor = rel.target();
-    const col = store.where(targetCtor, rel.foreignKey, this.id);
+    const col = store.where(targetCtor, rel.foreignKey, this.id, {
+      ...(rel.pageSize !== undefined ? { pageSize: rel.pageSize } : {}),
+      ...(rel.orderBy !== undefined ? { orderBy: rel.orderBy as never } : {}),
+    });
     this._collections.set(propName, col);
     return col;
   }

@@ -122,6 +122,12 @@ export interface HostSyncDeps {
   /** Slices are in again: the queries held for them run on the replica. */
   slicesReady?(slices: SliceKey[]): void;
   /**
+   * A server batch (or a catch-up page) was applied: queries the server answers for a slice
+   * the replica holds only a part of are asked again when it can change their answer (RFC 0004
+   * section 6.8, "windows"). Without a batch: every such query (rows left with their sync group).
+   */
+  batchApplied?(batch: ServerBatch | null): void;
+  /**
    * The replica holds the server's state as of a head the server gave this host (the bootstrap
    * or catch-up that precedes every connect answers with it) and what the connection delivered
    * since: views kept from a previous host may run on it (RFC 0004 section 6.8).
@@ -172,6 +178,12 @@ export class HostSync {
   private _groups: string[] | null = null;
   /** Slices loaded, by key: the tabs that keep them (a restored slice has none until a tab loads it). */
   private readonly _slices = new Map<string, { slice: SliceKey; tabs: Set<string> }>();
+  /**
+   * Slices the replica holds only a part of (RFC 0004 section 6.8, "windows"): the rows the
+   * server's answers to queries of them named. Subscribed like a loaded slice, so the rows the
+   * replica has of them stay current; never complete, so a query of one is asked of the server.
+   */
+  private readonly _windows = new Map<string, Window>();
   private _slicesRestored = false;
   private readonly _partialLoads = new Map<string, Promise<void>>();
   /** Slices being fetched: subscribed before their rows are asked for (section 8.9). */
@@ -366,11 +378,13 @@ export class HostSync {
     const evict = new Map<string, RowKey>(keys.map((k) => [`${k.model}\u0000${k.id}`, k]));
     for (const s of slices) {
       const e = this._slices.get(sliceKey(s));
-      if (!e) continue;
-      e.tabs.delete(tabId);
+      const window = this._windows.has(sliceKey(s));
+      if (!e && !window) continue;
+      e?.tabs.delete(tabId);
       // A slice a tab's live query binds stays: no mounted view loses its rows (section 6.8).
-      if (e.tabs.size === 0 && !this._deps.sliceBound?.(s)) {
+      if ((e?.tabs.size ?? 0) === 0 && !this._deps.sliceBound?.(s)) {
         this._slices.delete(sliceKey(s));
+        this._windows.delete(sliceKey(s));
         changed = true;
         // Its rows as the replica holds them, not only the ones the tab knows of (its cache
         // entry may have gone, or never named them all).
@@ -395,6 +409,142 @@ export class HostSync {
   sliceLoaded(host: OpfsWorkerHost, slice: SliceKey): boolean {
     if (host.engine) this.restoreSlices(host);
     return this._slices.has(sliceKey(slice));
+  }
+
+  /**
+   * Follow a slice the replica will hold a part of (a window): subscribed before the server is
+   * asked for rows of it, so a change committed after the server read them reaches this host
+   * (one committed before is in the rows). Resolves once the server filters by it.
+   */
+  async trackWindow(slice: SliceKey): Promise<void> {
+    const host = await this._deps.ready();
+    this.restoreSlices(host);
+    const key = sliceKey(slice);
+    if (!this._windows.has(key) && !this._slices.has(key)) {
+      this._windows.set(key, { slice: { model: slice.model, indexName: slice.indexName, keyValue: slice.keyValue }, facts: new Map() });
+      this.saveSlices(host);
+    }
+    await this.syncSubscriptions();
+  }
+
+  /**
+   * Rows the server answered a query of a window with join the replica, in line with server
+   * batches. The replica catches up first when it is behind them: hydration moves the engine's
+   * head to the newest row, which would skip the events in between (as for a slice,
+   * `hydrateResults`); and while this host has writes pending, when it is behind the answer's
+   * head at all: the answer may count a write the replica still holds as pending (the engine
+   * would count it twice). A partitioned replica cannot compare its cursors with either, so it
+   * catches up before it takes rows.
+   *
+   * `counts`: the answer carries a count or a total of `counts` rows. The engine adds what
+   * this host's pending writes change in it, which it can tell only for rows whose confirmed
+   * version the replica holds, so those are fetched first (`fetchPendingBases`).
+   */
+  async hydrateAnswer(rows: Array<{ key: RowKey; row: RowState }>, headSeq: number, counts?: string): Promise<void> {
+    const host = await this._deps.ready();
+    await this.enqueue(async () => {
+      if (counts !== undefined) await this.fetchPendingBases(host, counts);
+      const partitioned = Object.keys(host.partitionSeqs).length > 0;
+      const synced = (this._bootstrapped || this.replicaRestored(host)) && Boolean(this._deps.transport()?.fetchDelta);
+      const head = Number(host.engine!.headSeq());
+      const newest = rows.reduce((n, r) => Math.max(n, r.row.updatedSeq ?? 0), 0);
+      const behind = synced && (partitioned ? rows.length > 0 : newest > head || (headSeq > head && host.liveWrites().length > 0));
+      if (!behind && rows.length === 0) return;
+      if (behind) host.beginReplace();
+      try {
+        if (behind) await this.catchUp(host);
+        // In parts of a bootstrap chunk, as a slice (one ingest).
+        const bytes: Uint8Array[] = [];
+        for (let i = 0; i < rows.length; i += this._chunk) bytes.push(encodeRows(rows.slice(i, i + this._chunk)));
+        if (bytes.length > 0) await this.write(() => host.hydrateRows(bytes));
+      } finally {
+        if (behind) {
+          host.endReplace();
+          this._deps.flushLive();
+        }
+      }
+    });
+  }
+
+  /** Pending writes (by client event id) whose row's confirmed version was asked of the server. */
+  private readonly _basesAsked = new Set<string>();
+
+  /**
+   * The confirmed rows of this host's pending writes to `model` that the replica lacks (it
+   * holds a part of a partial model's rows; a rebootstrap cleared them): fetched by id, once
+   * per write. A write that moves a row out of a list is then counted as one row less, not
+   * as none. A command's writes to rows other than its own are not covered.
+   */
+  private async fetchPendingBases(host: OpfsWorkerHost, model: string): Promise<void> {
+    const transport = this._deps.transport();
+    const pending = host.liveWrites();
+    if (this._basesAsked.size > 0) {
+      const live = new Set(pending.map((m) => m.clientEventId));
+      for (const cid of this._basesAsked) if (!live.has(cid)) this._basesAsked.delete(cid);
+    }
+    if (!transport || pending.length === 0 || this.instantModels(host).includes(model)) return;
+    const engine = host.engine!;
+    const ids = new Set<string>();
+    const visit = (op: MutationOp): void => {
+      if (op.op === "batch") for (const o of op.ops) visit(o);
+      else if ((op as { model?: string }).model === model && typeof (op as { id?: unknown }).id === "string") {
+        const id = (op as { id: string }).id;
+        if (!engine.getRawConfirmed?.(model, id)) ids.add(id);
+      }
+    };
+    for (const m of pending) {
+      if (this._basesAsked.has(m.clientEventId)) continue;
+      this._basesAsked.add(m.clientEventId);
+      visit(m.op);
+    }
+    if (ids.size === 0) return;
+    const p = this.defaultParams();
+    const reqs: PartialLoadRequest[] = [...ids].map((id) => ({ model, indexName: "id", keyValue: id, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
+    let results: PartialLoadResult[];
+    try {
+      results = reqs.length === 1 || !transport.fetchPartialBatch ? await Promise.all(reqs.map((r) => transport.fetchPartial(r))) : await transport.fetchPartialBatch(reqs);
+    } catch {
+      // Asked again with the next answer.
+      for (const m of pending) this._basesAsked.delete(m.clientEventId);
+      return;
+    }
+    const rows = results.flatMap((r) => r.rows);
+    if (rows.length > 0) await this.write(() => host.hydrateRows([encodeRows(rows)]));
+  }
+
+  /**
+   * The server's answer to a query was every row of the slice (hydrated, `hydrateAnswer`), and
+   * the host follows the slice: it is loaded, like one fetched whole. No tab keeps it, so a
+   * rebootstrap does not fetch it again (its queries are asked again instead).
+   */
+  windowIsWhole(host: OpfsWorkerHost, slice: SliceKey): void {
+    const key = sliceKey(slice);
+    if (!this._windows.delete(key) || this._slices.has(key)) return;
+    this._slices.set(key, { slice: { model: slice.model, indexName: slice.indexName, keyValue: slice.keyValue }, tabs: new Set() });
+    this.saveSlices(host);
+  }
+
+  /**
+   * What the server alone knows of a window's query (its count, total, and where more rows
+   * follow), as of its last answer: saved with the replica, so the query is answered at once
+   * the next time, also offline, from the rows the replica holds.
+   */
+  windowFacts(host: OpfsWorkerHost, slice: SliceKey, query: string): WindowFacts | null {
+    if (host.engine) this.restoreSlices(host);
+    return this._windows.get(sliceKey(slice))?.facts.get(query) ?? null;
+  }
+
+  saveWindowFacts(host: OpfsWorkerHost, slice: SliceKey, query: string, facts: WindowFacts): void {
+    const w = this._windows.get(sliceKey(slice));
+    if (!w || JSON.stringify(w.facts.get(query)) === JSON.stringify(facts)) return;
+    // Most recently answered last; the oldest go (a search box asks a query per keystroke).
+    w.facts.delete(query);
+    w.facts.set(query, facts);
+    for (const k of w.facts.keys()) {
+      if (w.facts.size <= WINDOW_FACTS_KEPT) break;
+      w.facts.delete(k);
+    }
+    this.saveSlices(host);
   }
 
   /** The groups a slice is fetched for (a server answer of a held query covers the same rows). */
@@ -603,19 +753,22 @@ export class HostSync {
     this.replicaRestored(host);
     if (this._slicesRestored) return;
     this._slicesRestored = true;
-    for (const s of JSON.parse(host.slicesJson || "[]") as SliceKey[]) {
-      this._slices.set(sliceKey(s), { slice: { model: s.model, indexName: s.indexName, keyValue: s.keyValue }, tabs: new Set() });
+    for (const s of JSON.parse(host.slicesJson || "[]") as SavedSlice[]) {
+      const slice = { model: s.model, indexName: s.indexName, keyValue: s.keyValue };
+      if (s.window) this._windows.set(sliceKey(s), { slice, facts: new Map(Object.entries(s.facts ?? {})) });
+      else this._slices.set(sliceKey(s), { slice, tabs: new Set() });
     }
   }
 
   private saveSlices(host: OpfsWorkerHost): void {
-    host.setSlices(JSON.stringify(this.slices()));
+    const windows: SavedSlice[] = [...this._windows.values()].map((w) => ({ ...w.slice, window: true, facts: Object.fromEntries(w.facts) }));
+    host.setSlices(JSON.stringify([...this.slices(), ...windows]));
   }
 
   /**
    * The complete subscription set (RFC 0004 section 8.9): the model hash of every model held
    * whole (the instant ones, which the bootstrap carries), and the hash of every slice loaded,
-   * being fetched, or watched by a tab. The fan-out sends a connection with a set only the events
+   * held in part (a window), being fetched, or watched by a tab. The fan-out sends a connection with a set only the events
    * carrying one of its hashes.
    */
   private sliceHashes(host: OpfsWorkerHost): number[] {
@@ -623,6 +776,7 @@ export class HostSync {
     for (const m of this.instantModels(host)) hashes.add(modelSubscriptionHash(m));
     for (const s of this._slices.values()) hashes.add(subscriptionHash(s.slice.model, s.slice.indexName, s.slice.keyValue));
     for (const s of this._fetching.values()) hashes.add(subscriptionHash(s.slice.model, s.slice.indexName, s.slice.keyValue));
+    for (const { slice } of this._windows.values()) hashes.add(subscriptionHash(slice.model, slice.indexName, slice.keyValue));
     return [...hashes].sort((a, b) => a - b);
   }
 
@@ -682,6 +836,10 @@ export class HostSync {
         this._deps.flushLive();
         return n;
       });
+      // What the server said of windows' queries counted rows of the groups that left.
+      for (const w of this._windows.values()) w.facts.clear();
+      this.saveSlices(host);
+      this._deps.batchApplied?.(null);
     }
     if (grew && this._bootstrapped && this._deps.transport()) {
       // Until the new groups' rows are in, the replica (and what it saves) has only the groups it
@@ -949,14 +1107,18 @@ export class HostSync {
       // held with what they show until their slice is back, so the update that ends the
       // replace does not show them without it.
       const keep = slices.filter((s) => s.tabs.size > 0);
+      // The rows of windows went as well: queries of them are held, and asked of the server again.
+      const windows = [...this._windows.values()].map((w) => w.slice);
+      this._basesAsked.clear();
       host.beginReplace();
       try {
         await this.write(() => host.clearOpfs(true));
         this._slices.clear();
+        this._windows.clear();
         const kept = new Set(keep.map((s) => sliceKey(s.slice)));
         this._deps.slicesDropped?.(
-          slices.map((s) => s.slice),
-          new Set(slices.map((s) => sliceKey(s.slice)).filter((k) => !kept.has(k))),
+          [...slices.map((s) => s.slice), ...windows],
+          new Set([...slices.map((s) => sliceKey(s.slice)).filter((k) => !kept.has(k)), ...windows.map(sliceKey)]),
         );
         await this.ingestBootstrap(host, boot, false);
       } finally {
@@ -1037,6 +1199,7 @@ export class HostSync {
     }
     if (tracks) this.advanceDurable(b.durableSeq!);
     else if (this._durableSeq !== null && !b.partitionId && !b.partitionSeqs && b.headSeq > 0) this.advanceDurable(b.headSeq);
+    this._deps.batchApplied?.(b);
     this.pushStatus();
   }
 
@@ -1216,6 +1379,7 @@ export class HostSync {
     const transport = this._deps.transport();
     const mark = () => {
       for (const s of slices) {
+        this._windows.delete(sliceKey(s));
         const e = this._slices.get(sliceKey(s));
         if (e) for (const t of tabs) e.tabs.add(t);
         else this._slices.set(sliceKey(s), { slice: s, tabs: new Set(tabs) });
@@ -1254,42 +1418,52 @@ export class HostSync {
       void this.syncSubscriptions();
       throw err;
     }
-    // The engine's head follows the rows it hydrates (their newest seq), so a slice newer than
-    // the replica's cursor would make it skip the events in between: the host catches up first.
-    // Partition cursors never move with a slice (it covers that slice only).
-    // A load that first catches up (the replica missed events) reaches the tabs as one change.
     const apply = async () => {
-      let replacing = false;
       try {
-        for (let i = 0; i < slices.length; i++) {
-          const r = results[i] ?? { rows: [], firstSeq: 0 };
-          if (r.rows.length === 0) continue;
-          if (this.behind(host, r)) {
-            if (!replacing) host.beginReplace();
-            replacing = true;
-            await this.catchUp(host);
-          }
-          let t = trace?.now() ?? 0;
-          // In parts of a bootstrap chunk: the host's engine holds one at a time (one ingest).
-          const bytes: Uint8Array[] = [];
-          for (let i = 0; i < r.rows.length; i += this._chunk) bytes.push(encodeRows(r.rows.slice(i, i + this._chunk)));
-          trace?.add("slice.encode", t, { n: r.rows.length, bytes: bytes.reduce((n, b) => n + b.byteLength, 0) });
-          t = trace?.now() ?? 0;
-          await this.write(() => host.hydrateRows(bytes));
-          trace?.add("slice.hydrate", t, { n: r.rows.length });
-        }
+        await this.hydrateResults(host, results);
         mark();
       } finally {
         this.doneFetching(slices);
-        if (replacing) {
-          host.endReplace();
-          this._deps.flushLive();
-        }
       }
     };
     // In line with server batches (inside the chain already when a rebootstrap fetches them again).
     if (inChain) await apply();
     else await this.enqueue(apply);
+  }
+
+  /**
+   * Hydrate fetched rows (inside the chain). The engine's head follows the rows it hydrates
+   * (their newest seq), so rows newer than the replica's cursor would make it skip the events in
+   * between: the host catches up first. Partition cursors never move with a slice (it covers
+   * that slice only). A load that first catches up (the replica missed events) reaches the tabs
+   * as one change.
+   */
+  private async hydrateResults(host: OpfsWorkerHost, results: PartialLoadResult[]): Promise<void> {
+    const trace = this._deps.trace;
+    let replacing = false;
+    try {
+      for (const r of results) {
+        if (r.rows.length === 0) continue;
+        if (this.behind(host, r)) {
+          if (!replacing) host.beginReplace();
+          replacing = true;
+          await this.catchUp(host);
+        }
+        let t = trace?.now() ?? 0;
+        // In parts of a bootstrap chunk: the host's engine holds one at a time (one ingest).
+        const bytes: Uint8Array[] = [];
+        for (let i = 0; i < r.rows.length; i += this._chunk) bytes.push(encodeRows(r.rows.slice(i, i + this._chunk)));
+        trace?.add("slice.encode", t, { n: r.rows.length, bytes: bytes.reduce((n, b) => n + b.byteLength, 0) });
+        t = trace?.now() ?? 0;
+        await this.write(() => host.hydrateRows(bytes));
+        trace?.add("slice.hydrate", t, { n: r.rows.length });
+      }
+    } finally {
+      if (replacing) {
+        host.endReplace();
+        this._deps.flushLive();
+      }
+    }
   }
 
   private doneFetching(slices: SliceKey[]): void {
@@ -1388,6 +1562,31 @@ export class HostSync {
     return this._rollback;
   }
 }
+
+/**
+ * What only the server knows of a query of a window, as of its last answer: fields of the
+ * engine's `SubResult` (wire form).
+ */
+export interface WindowFacts {
+  count?: number;
+  total?: number;
+  hasNext?: boolean;
+  nextCursor?: unknown;
+  aggregate?: unknown;
+}
+
+/** A slice the replica holds a part of, and what the server last said of each query of it. */
+interface Window {
+  slice: SliceKey;
+  /** By query (a hash, `windowQueryKey` in the host). */
+  facts: Map<string, WindowFacts>;
+}
+
+/** Queries per window whose facts are kept. */
+const WINDOW_FACTS_KEPT = 32;
+
+/** A slice as saved with the replica: loaded whole, or (`window`) held in part. */
+type SavedSlice = SliceKey & { window?: boolean; facts?: Record<string, WindowFacts> };
 
 export function sliceKey(s: SliceKey): string {
   return `${s.model}\x1f${s.indexName}\x1f${s.keyValue}`;

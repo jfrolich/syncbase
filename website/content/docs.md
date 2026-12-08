@@ -189,7 +189,7 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 **Load strategies**
 
 - `instant` — loaded with the bootstrap. Use for small, always-needed tables (teams, users, labels).
-- `partial` — loaded per indexed slice on first read, e.g. `team.issues` or `store.where(Issue, "teamId", id)`. Reading an unhydrated slice in a React render suspends for up to 150 ms, then renders the rows loaded so far.
+- `partial` — never loaded as a whole. A query (`store.query(Issue).where("teamId", id)…`) is answered by the server once; the client keeps the rows of the answer, runs the query locally from then on (your own writes show at once, also offline) and follows the server's changes. A count or a total is the server's number, kept current with the changes the client sees. A collection (`team.issues`, `store.where(Issue, "teamId", id)`) is such a query too: a page of its rows that `loadMore()` grows. Only a query that asks for every row of an indexed slice (nothing but that `where`, and no `limit`) loads the slice.
 - `lazy` — loaded by primary key on first access (`store.getSuspense`).
 - `placeholder`, `explicit` — loaded only when your code asks.
 - `local` — never synced; lives only in this client.
@@ -224,7 +224,7 @@ Every field is merged **per field, last-writer-wins** by `seq`. Two clients edit
 ```
 
 - `belongsTo(target, { foreignKey?, indexed?, load?: "lazy" | "eager" })` resolves the parent from the store. Reading an unhydrated lazy parent suspends.
-- `hasMany(target, { foreignKey, load?: "partial" | "instant" })` returns a `ReactiveCollection` backed by the target's index on `foreignKey`.
+- `hasMany(target, { foreignKey, load?: "partial" | "instant", pageSize?, orderBy? })` returns a `ReactiveCollection` backed by the target's index on `foreignKey`: a page of `pageSize` rows (default 100) in `orderBy` order (a field, or `[field, "desc"]`; default by id).
 
 ### `@crdtField(codec, { lazy? })`
 
@@ -276,7 +276,7 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 | `get(Model, id)` | Synchronous lookup. Returns `undefined` if not loaded. |
 | `getSuspense(Model, id)` | Like `get`, but loads by id and throws the promise for `<Suspense>`. |
 | `all(Model)` | All hydrated rows of a model (reactive). |
-| `where(Model, field, value)` | Cached `ReactiveCollection` for an indexed equality slice. Registers a server subscription while watched. |
+| `where(Model, field, value, { pageSize?, orderBy? })` | Cached `ReactiveCollection` for an indexed equality slice: a page of its rows. Registers a server subscription while watched. |
 | `query(Model)` | Fluent query builder. See [Queries](#queries). |
 | `runCommand(cmd, target, payload)` | Run a semantic command. See [Commands](#commands). |
 | `createOverlay`, `applyLocalToOverlay`, `promoteOverlay`, `discardOverlay`, `listOverlays` | Named drafts. See [Overlays](#overlays). |
@@ -305,7 +305,7 @@ const urgent = store
 
 | Method | Description |
 | --- | --- |
-| `where(field, value)` | Equality. The first string equality selects the indexed partial-load slice; others filter locally. |
+| `where(field, value)` | Equality. On a `partial` model the first string equality names the indexed slice the query belongs to: the client follows that slice's changes and keeps the rows the server answered with, not the slice. |
 | `whereIn(field, values)` | Membership. |
 | `whereRange(field, { gt?, gte?, lt?, lte? })` | Numeric or lexicographic range. |
 | `filter(fn)` | Arbitrary predicate over live models. |
@@ -318,17 +318,28 @@ Queries are reactive: evaluated inside `useQuery` or `useReactive`, they re-run 
 
 ### `ReactiveCollection<T>`
 
-A `ReadonlyArray<T>` of its rows: `length`, indexes, `map`, `filter`, iteration and the other array reads behave like `items`.
+A collection is paged: it holds the first `pageSize` rows of its list (default `COLLECTION_PAGE_SIZE`, 100) in its `orderBy` order, never the whole list, so a relation with a million rows costs one page. It is a `ReadonlyArray<T>` of the loaded rows: `length`, indexes, `map`, `filter`, iteration and the other array reads behave like `items`.
 
 | Member | Description |
 | --- | --- |
-| `items` | Rows; suspends if the slice is not hydrated. |
+| `items` | The loaded rows; suspends if the first page is not loaded. |
 | `current` | Rows loaded so far; never suspends. |
-| `isHydrated` | Whether the slice is loaded. |
-| `load(): Promise<T[]>` | Hydrate explicitly (outside React). |
-| `sort(fn)` | A sorted copy of the rows. |
+| `count` | Rows in the whole collection, also those not loaded (`length` counts the loaded ones). |
+| `hasMore` | Whether rows follow the loaded ones. |
+| `loadMore(rows?): Promise<void>` | Load the next page. The rows shown stay until the larger page is in. |
+| `isHydrated` | Whether the first page is loaded. |
+| `load(): Promise<T[]>` | Load the first page explicitly (outside React). |
+| `sort(fn)` | A sorted copy of the loaded rows. |
 
-In a React render, a slice that is still loading suspends for up to `COLLECTION_SUSPEND_MS` (150 ms), then renders the rows in memory (`[]` on a first load) and renders again when the load ends: a fast load never paints an empty list, and a slow one never holds the screen.
+```tsx
+const issues = useCollection(team.issues);
+// issues.map(...), then:
+{issues.hasMore && <button onClick={() => issues.loadMore()}>Show more ({issues.length} of {issues.count})</button>}
+```
+
+A page is a query like any other: on a `partial` model the server answers it and the client keeps its rows; your own writes move rows in and out of the page at once. For a filtered, sorted or grouped list, use `store.query(...)` with a `limit`.
+
+In a React render, a first page that is still loading suspends for up to `COLLECTION_SUSPEND_MS` (150 ms), then renders the rows in memory (`[]` on a first load) and renders again when the load ends: a fast load never paints an empty list, and a slow one never holds the screen.
 
 A watched collection holds a server subscription (an FNV-1a hash of `(model, index, key)`). When nothing watches it for `dehydrateAfterMs`, it unsubscribes and may be evicted from memory.
 
@@ -522,7 +533,7 @@ import {
 | `<SyncbaseProvider store>` | Provides the store. |
 | `useSyncbase()` | Returns the store. |
 | `useModel(Model, id, { suspense = true })` | One row by id (or `useModel(instance)` to isolate a heavy child component's subscriptions). Returns a tracking snapshot proxy. |
-| `useCollection(collection, { suspense = true })` | Rows of a `ReactiveCollection` you hold without a tracked model, e.g. `store.where(...)`, as tracking snapshot proxies with `React.memo` structural sharing. A relation of a tracked model (`run.steps`) needs no hook. |
+| `useCollection(collection, { suspense = true })` | The loaded page of a `ReactiveCollection`, e.g. `team.issues` or `store.where(...)`, as tracking snapshot proxies with `React.memo` structural sharing; the array carries `count`, `hasMore` and `loadMore()`. A relation of a tracked model (`run.steps`) needs no hook. |
 | `useQuery(store => expr)` | Any reactive expression, e.g. a `store.query(…).all()`, wrapping returned models in tracking proxies. |
 | `useReactive(() => expr)` | Subscribe to standalone `@syncbase/reactive` signals/computeds without `<SyncbaseProvider>`. |
 | `useCrdt(model, field)` | `{ doc, controller, version }`; re-renders on local and remote updates. |
