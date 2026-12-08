@@ -7,13 +7,27 @@
  * and Rust bindings.
  */
 
-import { type CommandDefinition, type ModelClass, getModelMeta } from "@syncbase/client";
+import {
+  type CommandDefinition,
+  type LoadStrategy,
+  type ModelClass,
+  type SchemaDescriptor,
+  engineCrdtCodecName,
+  getModelMeta,
+  schemaDescriptorOfIR,
+} from "@syncbase/client";
 
-export type ScalarKind = "string" | "int" | "float" | "bool" | "json" | "enum" | "ref";
+export type { LoadStrategy };
+
+export type ScalarKind = "string" | "int" | "float" | "bool" | "bytes" | "json" | "enum" | "ref";
 
 export type BuiltinCrdtKind = "yjs" | "fractional_order" | "pn_counter" | "lww_set";
 
-export type LoadStrategy = "instant" | "partial";
+/** A built-in codec, or the `name` of an app's own `CrdtCodec`. */
+export type CrdtCodecKind = BuiltinCrdtKind | (string & {});
+
+/** How a `hasMany` collection loads. */
+export type HasManyLoad = "instant" | "partial";
 
 export interface IndexIR {
   name: string;
@@ -24,6 +38,7 @@ export interface FieldDef {
   readonly kind: ScalarKind;
   readonly indexed: boolean;
   readonly optional: boolean;
+  readonly lazy?: boolean;
   readonly fullText?: boolean;
   readonly defaultValue?: string | number | boolean | null;
   readonly enumValues?: readonly string[];
@@ -31,18 +46,21 @@ export interface FieldDef {
 }
 
 export interface CrdtDef {
-  readonly codec: BuiltinCrdtKind;
+  readonly codec: CrdtCodecKind;
+  /** `false`: the document comes with the row (default: fetched on first read). */
+  readonly lazy?: boolean;
 }
 
 export interface HasManyDef {
   readonly target: string;
   readonly foreignKey: string;
-  readonly load?: LoadStrategy;
+  readonly load?: HasManyLoad;
 }
 
 export interface ModelDef {
   readonly loadStrategy: LoadStrategy;
   readonly syncGroups: readonly string[];
+  readonly allowedSyncGroupPrefixes?: readonly string[];
   readonly fields: Record<string, FieldBuilder<any> | FieldDef>;
   readonly indexes?: readonly IndexIR[];
   readonly hasMany?: Record<string, HasManyDef>;
@@ -108,6 +126,12 @@ export class FieldBuilder<T extends ScalarKind = ScalarKind> {
     return this;
   }
 
+  /** Fetch the value on first read instead of with the row. */
+  lazy(): this {
+    this._def = { ...this._def, lazy: true };
+    return this;
+  }
+
   optional(): this {
     this._def = { ...this._def, optional: true };
     return this;
@@ -128,6 +152,7 @@ export const f = {
   int: () => new FieldBuilder({ kind: "int", indexed: false, optional: false }),
   float: () => new FieldBuilder({ kind: "float", indexed: false, optional: false }),
   bool: () => new FieldBuilder({ kind: "bool", indexed: false, optional: false }),
+  bytes: () => new FieldBuilder({ kind: "bytes", indexed: false, optional: false }),
   json: () => new FieldBuilder({ kind: "json", indexed: false, optional: false }),
   enum: <const T extends readonly [string, ...string[]]>(values: T) =>
     new FieldBuilder({
@@ -143,13 +168,14 @@ export const f = {
       optional: false,
       refModel: targetModel,
     }),
-  crdt: (codec: BuiltinCrdtKind): CrdtDef => ({ codec }),
+  crdt: (codec: CrdtCodecKind, options: { lazy?: boolean } = {}): CrdtDef => ({ codec, ...options }),
 };
 
 export const m = {
   model: (def: {
     loadStrategy?: LoadStrategy;
     syncGroups?: readonly string[];
+    allowedSyncGroupPrefixes?: readonly string[];
     fields: Record<string, FieldBuilder<any> | FieldDef>;
     indexes?: readonly IndexIR[];
     hasMany?: Record<string, HasManyDef>;
@@ -157,6 +183,7 @@ export const m = {
   }): ModelDef => ({
     loadStrategy: def.loadStrategy ?? "instant",
     syncGroups: def.syncGroups ?? [],
+    allowedSyncGroupPrefixes: def.allowedSyncGroupPrefixes,
     fields: def.fields,
     indexes: def.indexes,
     hasMany: def.hasMany,
@@ -273,6 +300,8 @@ export interface FieldIR {
   kind: ScalarKind;
   indexed: boolean;
   optional: boolean;
+  /** Present when the value is fetched on first read instead of with the row. */
+  lazy?: true;
   fullText?: boolean;
   defaultValue?: string | number | boolean | null;
   enumValues?: string[];
@@ -281,20 +310,24 @@ export interface FieldIR {
 
 export interface CrdtFieldIR {
   name: string;
-  codec: BuiltinCrdtKind;
+  codec: CrdtCodecKind;
+  /** Present when the document comes with the row; a CRDT field is otherwise fetched on first read. */
+  lazy?: false;
 }
 
 export interface HasManyIR {
   name: string;
   target: string;
   foreignKey: string;
-  load: LoadStrategy;
+  load: HasManyLoad;
 }
 
 export interface ModelIR {
   name: string;
   loadStrategy: LoadStrategy;
   syncGroups: string[];
+  /** Present when the model restricts the group prefixes a row may carry. */
+  allowedSyncGroupPrefixes?: string[];
   fields: FieldIR[];
   indexes?: IndexIR[];
   crdtFields: CrdtFieldIR[];
@@ -325,6 +358,7 @@ function unwrapField(name: string, raw: FieldBuilder<any> | FieldDef): FieldIR {
     kind: d.kind,
     indexed: d.indexed,
     optional: d.optional,
+    ...(d.lazy ? { lazy: true as const } : {}),
     ...(d.fullText ? { fullText: true } : {}),
     ...(d.defaultValue !== undefined ? { defaultValue: d.defaultValue } : {}),
     ...(d.enumValues ? { enumValues: [...d.enumValues] } : {}),
@@ -390,7 +424,8 @@ export function compileSchemaToIR(def: SchemaDefinition): SchemaIR {
 
     const crdtFields: CrdtFieldIR[] = Object.entries(mDef.crdt ?? {}).map(([name, c]) => ({
       name,
-      codec: c.codec,
+      codec: crdtCodecKindOfName(c.codec),
+      ...(c.lazy === false ? { lazy: false as const } : {}),
     }));
 
     const hasMany: HasManyIR[] = Object.entries(mDef.hasMany ?? {}).map(([name, rel]) => ({
@@ -418,6 +453,9 @@ export function compileSchemaToIR(def: SchemaDefinition): SchemaIR {
       name: modelName,
       loadStrategy: mDef.loadStrategy,
       syncGroups: [...mDef.syncGroups],
+      ...(mDef.allowedSyncGroupPrefixes && mDef.allowedSyncGroupPrefixes.length > 0
+        ? { allowedSyncGroupPrefixes: [...mDef.allowedSyncGroupPrefixes] }
+        : {}),
       fields,
       ...(indexes.length > 0 ? { indexes } : {}),
       crdtFields,
@@ -684,12 +722,13 @@ export interface ExtractModelsOptions {
   migrations?: readonly MigrationIR[];
 }
 
-function normalizeCodecName(name: string): BuiltinCrdtKind {
-  const clean = name.toLowerCase().replace(/-/g, "_");
-  if (clean === "pn_counter") return "pn_counter";
-  if (clean === "lww_set") return "lww_set";
-  if (clean === "fractional_order") return "fractional_order";
-  return "yjs";
+/**
+ * The IR codec of a `CrdtCodec.name`: the built-in it names (the IR calls Yjs documents
+ * `yjs`, the engine `yrs`), else the name itself.
+ */
+export function crdtCodecKindOfName(name: string): CrdtCodecKind {
+  const engineName = engineCrdtCodecName(name);
+  return engineName === "yrs" ? "yjs" : engineName;
 }
 
 /**
@@ -721,12 +760,15 @@ export function extractSchemaIRFromModels(
             ? "bool"
             : fMeta.type === "json"
               ? "json"
-              : "string";
+              : fMeta.type === "bytes"
+                ? "bytes"
+                : "string";
       fields.push({
         name: fMeta.name,
         kind,
         indexed: fMeta.indexed,
         optional: fMeta.optional,
+        ...(fMeta.lazy ? { lazy: true as const } : {}),
         ...(fMeta.fullText ? { fullText: true } : {}),
         ...(fMeta.enumValues?.length ? { enumValues: [...fMeta.enumValues] } : {}),
       });
@@ -748,7 +790,8 @@ export function extractSchemaIRFromModels(
 
     const crdtFields: CrdtFieldIR[] = Array.from(meta.crdtFields.values()).map((c) => ({
       name: c.property,
-      codec: normalizeCodecName(c.codec.name),
+      codec: crdtCodecKindOfName(c.codec.name),
+      ...(c.lazy ? {} : { lazy: false as const }),
     }));
 
     const hasMany: HasManyIR[] = Array.from(meta.hasMany.values()).map((rel) => ({
@@ -762,8 +805,11 @@ export function extractSchemaIRFromModels(
 
     modelIRs.push({
       name: meta.name,
-      loadStrategy: meta.loadStrategy === "instant" ? "instant" : "partial",
+      loadStrategy: meta.loadStrategy,
       syncGroups: [...meta.syncGroupTemplates],
+      ...(meta.allowedSyncGroupPrefixes.length > 0
+        ? { allowedSyncGroupPrefixes: [...meta.allowedSyncGroupPrefixes] }
+        : {}),
       fields,
       ...(indexes.length > 0 ? { indexes } : {}),
       crdtFields,
@@ -808,65 +854,9 @@ export function extractSchemaIRFromModels(
 /**
  * Convert a compiled `SchemaIR` into the runtime `SchemaDescriptor` format
  * consumed by `SyncbaseEngine`, `WorkspaceSequencer`, and `compactWorkspaceR2`.
+ * For an IR parsed from `@model` classes whose fields name their `type`, it is the
+ * descriptor `buildSchemaDescriptor` gives for those classes.
  */
-export function schemaIRToDescriptor(ir: SchemaIR): {
-  models: Record<
-    string,
-    {
-      name: string;
-      loadStrategy: LoadStrategy;
-      fields: Array<{
-        name: string;
-        fieldType: "string" | "number" | "boolean" | "bytes" | "json" | "crdt";
-        indexed: boolean;
-        lazy: boolean;
-        fullText?: boolean;
-        crdtCodec?: string;
-      }>;
-      indexes: Array<{ name: string; fields: string[] }>;
-      allowedSyncGroupPrefixes: string[];
-    }
-  >;
-} {
-  const models: Record<string, any> = {};
-  for (const model of ir.models) {
-    const fields: Array<{
-      name: string;
-      fieldType: "string" | "number" | "boolean" | "bytes" | "json" | "crdt";
-      indexed: boolean;
-      lazy: boolean;
-      fullText?: boolean;
-      crdtCodec?: string;
-    }> = model.fields.map((fld) => ({
-      name: fld.name,
-      fieldType:
-        fld.kind === "int" || fld.kind === "float"
-          ? ("number" as const)
-          : fld.kind === "bool"
-            ? ("boolean" as const)
-            : fld.kind === "json"
-              ? ("json" as const)
-              : ("string" as const),
-      indexed: fld.indexed,
-      lazy: false,
-      ...(fld.fullText ? { fullText: true } : {}),
-    }));
-    for (const c of model.crdtFields) {
-      fields.push({
-        name: c.name,
-        fieldType: "crdt" as const,
-        indexed: false,
-        lazy: true,
-        crdtCodec: c.codec === "yjs" ? "yrs" : c.codec,
-      });
-    }
-    models[model.name] = {
-      name: model.name,
-      loadStrategy: model.loadStrategy,
-      fields,
-      indexes: (model.indexes ?? []).map((i) => ({ name: i.name, fields: [...i.fields] })),
-      allowedSyncGroupPrefixes: [],
-    };
-  }
-  return { models };
+export function schemaIRToDescriptor(ir: SchemaIR): SchemaDescriptor {
+  return schemaDescriptorOfIR(ir);
 }

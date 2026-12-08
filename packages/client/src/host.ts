@@ -19,7 +19,8 @@
  */
 
 import { decodeUpdateFrame } from "./row-codec.ts";
-import { buildSchemaDescriptor, type ModelClass } from "./decorators.ts";
+import type { ModelClass } from "./decorators.ts";
+import { type SchemaLockfileLike, resolveSchema } from "./schema.ts";
 import { SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
 import { isRowDeleted, type CrdtFieldState, type MutationOp, type RowKey, type RowState, type SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
@@ -793,6 +794,11 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
   loadWasm?: SharedSyncbaseHostOptions["loadWasm"];
   /** The app's models (the host builds the schema it opens the engine with). */
   models?: ModelClass[];
+  /**
+   * The app's `syncbase.lock.json`: the host takes its schema and its schema version from it,
+   * as a `SyncedStore` given the same lockfile does.
+   */
+  lockfile?: SchemaLockfileLike;
   /** Or the schema itself. */
   schema?: SchemaDescriptor;
   /**
@@ -802,7 +808,7 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
    */
   commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
   /**
-   * The app's schema version (default 1). The host saves it with its replica and migrates a
+   * The app's schema version (default: the lockfile's, else 1). The host saves it with its replica and migrates a
    * replica saved at an older version when it opens it (`migrations`); a tab whose
    * `SyncedStore.schemaVersion` differs is refused at connect (`UpgradeRequiredError`, RFC 0004
    * section 8.9).
@@ -815,8 +821,10 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
 }
 
 function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostOptions["loadWasm"] }): SharedSyncbaseHostOptions {
-  const schema = opts.schema ?? (opts.models ? buildSchemaDescriptor(opts.models) : undefined);
-  const { commands, schemaVersion, migrations, ...rest } = opts;
+  const resolved = opts.schema ? null : opts.models || opts.lockfile ? resolveSchema(opts) : null;
+  const schema = opts.schema ?? resolved?.schema;
+  const { commands, migrations, models: _models, lockfile: _lockfile, schemaVersion: _version, ...rest } = opts;
+  const schemaVersion = resolved?.schemaVersion ?? opts.schemaVersion;
   return {
     ...rest,
     ...(schema ? { schema } : {}),

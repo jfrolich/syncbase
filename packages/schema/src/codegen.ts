@@ -1,4 +1,4 @@
-import type { BuiltinCrdtKind, CommandIR, FieldIR, ModelIR, SchemaIR } from "./schema.ts";
+import type { BuiltinCrdtKind, CommandIR, CrdtFieldIR, FieldIR, ModelIR, SchemaIR } from "./schema.ts";
 
 export type CodegenTarget = "ir" | "ts" | "swift" | "kotlin" | "rust";
 
@@ -38,6 +38,19 @@ function camel(s: string): string {
   return p ? p[0]!.toLowerCase() + p.slice(1) : s;
 }
 
+const BUILTIN_CRDT_KINDS: readonly BuiltinCrdtKind[] = ["yjs", "fractional_order", "pn_counter", "lww_set"];
+
+/** A CRDT field's built-in codec: the targets have no code for an app's own codec. */
+function builtinCrdtKind(model: ModelIR, field: CrdtFieldIR): BuiltinCrdtKind {
+  const kind = BUILTIN_CRDT_KINDS.find((k) => k === field.codec);
+  if (!kind) {
+    throw new Error(
+      `Cannot generate code for '${model.name}.${field.name}': its CRDT codec '${field.codec}' is not built in`,
+    );
+  }
+  return kind;
+}
+
 // ───────────────────────────── TypeScript Emitter ─────────────────────────────
 
 function tsTypeForField(modelName: string, field: FieldIR): string {
@@ -50,6 +63,8 @@ function tsTypeForField(modelName: string, field: FieldIR): string {
       return field.optional ? "number | null" : "number";
     case "bool":
       return field.optional ? "boolean | null" : "boolean";
+    case "bytes":
+      return field.optional ? "Uint8Array | null" : "Uint8Array";
     case "json":
       return "unknown";
     case "enum":
@@ -69,6 +84,8 @@ function tsDefaultForField(field: FieldIR): string {
       return "0";
     case "bool":
       return "false";
+    case "bytes":
+      return "new Uint8Array(0)";
     case "json":
       return "null";
     case "enum":
@@ -112,7 +129,7 @@ export function emitTypeScript(ir: SchemaIR): string {
   for (const m of ir.models) {
     for (const c of m.crdtFields) {
       if (c.codec !== "yjs") {
-        const info = tsCrdtCodecExpr(c.codec);
+        const info = tsCrdtCodecExpr(builtinCrdtKind(m, c));
         builtinImports.add(info.importName);
         builtinImports.add(`type ${info.docType}`);
       }
@@ -169,8 +186,11 @@ export function emitTypeScript(ir: SchemaIR): string {
 
   // Models
   for (const m of ir.models) {
+    const prefixes = m.allowedSyncGroupPrefixes
+      ? `, allowedSyncGroupPrefixes: ${JSON.stringify(m.allowedSyncGroupPrefixes)}`
+      : "";
     lines.push(
-      `@model({ name: ${JSON.stringify(m.name)}, loadStrategy: ${JSON.stringify(m.loadStrategy)}${tsSyncGroupsFn(m)} })`,
+      `@model({ name: ${JSON.stringify(m.name)}, loadStrategy: ${JSON.stringify(m.loadStrategy)}${prefixes}${tsSyncGroupsFn(m)} })`,
     );
     lines.push(`export class ${m.name} extends Model {`);
     for (const f of m.fields) {
@@ -178,7 +198,9 @@ export function emitTypeScript(ir: SchemaIR): string {
       if (f.kind === "int" || f.kind === "float") opts.push(`type: "number"`);
       else if (f.kind === "bool") opts.push(`type: "boolean"`);
       else if (f.kind === "json") opts.push(`type: "json"`);
+      else if (f.kind === "bytes") opts.push(`type: "bytes"`);
       if (f.indexed) opts.push(`indexed: true`);
+      if (f.lazy) opts.push(`lazy: true`);
       const defVal = tsDefaultForField(f);
       if (f.defaultValue !== undefined) opts.push(`default: () => ${defVal}`);
       const optStr = opts.length > 0 ? `{ ${opts.join(", ")} }` : "";
@@ -191,9 +213,10 @@ export function emitTypeScript(ir: SchemaIR): string {
       );
     }
     for (const c of m.crdtFields) {
-      const info = tsCrdtCodecExpr(c.codec);
+      const info = tsCrdtCodecExpr(builtinCrdtKind(m, c));
+      const crdtOpts = c.lazy === false ? ", { lazy: false }" : "";
       lines.push(
-        `  @crdtField(${info.expr}) accessor ${c.name}!: CrdtFieldController<${info.docType}>;`,
+        `  @crdtField(${info.expr}${crdtOpts}) accessor ${c.name}!: CrdtFieldController<${info.docType}>;`,
       );
     }
     lines.push(`}`);
@@ -268,6 +291,9 @@ function swiftType(modelName: string, f: FieldIR): string {
     case "bool":
       base = "Bool";
       break;
+    case "bytes":
+      base = "Data";
+      break;
     case "json":
       base = "SyncbaseJsonValue";
       break;
@@ -340,7 +366,7 @@ export function emitSwift(ir: SchemaIR): string {
     }
     for (const c of m.crdtFields) {
       lines.push(
-        `    public var ${c.name}: ${swiftCrdtType(c.codec)} { crdtHandle(${JSON.stringify(c.name)}) }`,
+        `    public var ${c.name}: ${swiftCrdtType(builtinCrdtKind(m, c))} { crdtHandle(${JSON.stringify(c.name)}) }`,
       );
     }
     for (const c of modelCmds) {
@@ -376,6 +402,9 @@ function kotlinType(modelName: string, f: FieldIR): string {
       break;
     case "bool":
       base = "Boolean";
+      break;
+    case "bytes":
+      base = "ByteArray";
       break;
     case "json":
       base = "SyncbaseJsonValue";
@@ -444,7 +473,7 @@ export function emitKotlin(ir: SchemaIR): string {
       );
     }
     for (const c of m.crdtFields) {
-      lines.push(`    val ${c.name}: ${kotlinCrdtType(c.codec)} = crdtHandle(${JSON.stringify(c.name)})`);
+      lines.push(`    val ${c.name}: ${kotlinCrdtType(builtinCrdtKind(m, c))} = crdtHandle(${JSON.stringify(c.name)})`);
     }
     for (const c of modelCmds) {
       const params = c.payload.map((p) => `${p.name}: ${kotlinType(m.name, p)}`).join(", ");

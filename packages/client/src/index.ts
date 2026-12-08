@@ -7,6 +7,7 @@ export * from "./builtin-crdts.ts";
 export * from "./yjs.ts";
 export * from "./command.ts";
 export * from "./decorators.ts";
+export * from "./schema.ts";
 export * from "./collection.ts";
 export * from "./model.ts";
 export * from "./query.ts";

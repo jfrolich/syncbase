@@ -1,4 +1,4 @@
-import type { CrdtCodec } from "./crdt.ts";
+import { type CrdtCodec, engineCrdtCodecName } from "./crdt.ts";
 import type { FieldType, IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor } from "./types.ts";
 
 // Polyfill Symbol.metadata for browsers (Chrome/Safari/Firefox) that haven't shipped it natively yet,
@@ -163,7 +163,7 @@ export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {
           fieldType: "crdt",
           indexed: false,
           lazy: cf.lazy,
-          ...(cf.codec.name ? { crdtCodec: cf.codec.name } : {}),
+          ...(cf.codec.name ? { crdtCodec: engineCrdtCodecName(cf.codec.name) } : {}),
         });
       }
     }

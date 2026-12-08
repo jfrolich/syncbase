@@ -22,6 +22,18 @@ export interface CrdtCodec<TDoc = unknown> {
 }
 
 /**
+ * The name the engine knows a codec by (`FieldSchema.crdtCodec`): a built-in codec's name as
+ * the Rust core spells it, else the codec's own name. `pn-counter` is `pn_counter`, and a Yjs
+ * codec is `yrs`, the implementation that folds its updates on compaction.
+ */
+export function engineCrdtCodecName(codecName: string): string {
+  const canonical = codecName.trim().toLowerCase().replace(/-/g, "_");
+  if (canonical === "yjs" || canonical === "yrs") return "yrs";
+  if (canonical === "pn_counter" || canonical === "lww_set" || canonical === "fractional_order") return canonical;
+  return codecName;
+}
+
+/**
  * Reactive controller attached to a single `(model, id, field)` CRDT value.
  * Merges confirmed checkpoints + server updates + optimistic local updates
  * commutatively so concurrent rich-text edits never overwrite each other.

@@ -1,17 +1,37 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  Model,
+  type ModelSchema,
+  type RustWasmModule,
+  SyncedStore,
+  buildSchemaDescriptor,
+  createInProcessHost,
+  field,
+  model,
+} from "@syncbase/client";
+import { partialQuerySpec } from "../../runtime/src/index.ts";
+import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import { runCli } from "../../cli/src/index.ts";
 import {
   checkLockfile,
+  compileSchemaToIR,
   createLockfile,
+  defineSchema,
+  extractSchemaIRFromModels,
+  f,
   generateTargets,
+  m,
   parseSchemaFromSource,
   parseSchemaFromTypeScript,
   readLockfile,
+  schemaIRToDescriptor,
   writeLockfile,
 } from "../src/index.ts";
+import { MODELS as PARITY_MODELS } from "./fixtures/descriptor-parity-models.ts";
+import { MODELS as UNTYPED_MODELS, Project, Run } from "./fixtures/untyped-models.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 
@@ -253,6 +273,205 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
       expect(await runCli(["lock", modelsFile, "--out", lockFile])).toBe(0);
       expect(readLockfile(lockFile).schemaVersion).toBe(2);
       expect(await runCli(["lock", modelsFile, "--out", lockFile, "--check"])).toBe(0);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("a lockfile gives the schema descriptor the decorators declare", () => {
+    const fixture = path.join(import.meta.dir, "fixtures/descriptor-parity-models.ts");
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-lock-parity-"));
+    try {
+      const lockFile = path.join(tmpDir, "syncbase.lock.json");
+      writeLockfile(lockFile, createLockfile(parseSchemaFromTypeScript(fixture), { source: fixture }));
+      const fromLockfile = schemaIRToDescriptor(readLockfile(lockFile).ir);
+
+      const doc: ModelSchema = {
+        name: "Doc",
+        loadStrategy: "partial",
+        fields: [
+          { name: "teamId", fieldType: "string", indexed: true, lazy: false },
+          { name: "kind", fieldType: "string", indexed: true, lazy: false },
+          { name: "title", fieldType: "string", indexed: false, lazy: false, fullText: true },
+          { name: "body", fieldType: "string", indexed: false, lazy: true },
+          { name: "rank", fieldType: "number", indexed: true, lazy: false },
+          { name: "archived", fieldType: "boolean", indexed: false, lazy: false },
+          { name: "labels", fieldType: "json", indexed: false, lazy: true },
+          { name: "thumbnail", fieldType: "bytes", indexed: false, lazy: false },
+          { name: "ownerTeamId", fieldType: "string", indexed: false, lazy: false },
+          { name: "content", fieldType: "crdt", indexed: false, lazy: true, crdtCodec: "yrs" },
+          { name: "summary", fieldType: "crdt", indexed: false, lazy: false, crdtCodec: "yrs" },
+          { name: "votes", fieldType: "crdt", indexed: false, lazy: true, crdtCodec: "pn_counter" },
+          { name: "custom", fieldType: "crdt", indexed: false, lazy: true, crdtCodec: "automerge" },
+        ],
+        indexes: [{ name: "team_kind", fields: ["teamId", "kind"] }],
+        allowedSyncGroupPrefixes: ["team:"],
+      };
+      expect(fromLockfile.models.Doc).toEqual(doc);
+      expect(fromLockfile.models.Team!.allowedSyncGroupPrefixes).toEqual(["team:", "org:"]);
+      expect(Object.fromEntries(Object.values(fromLockfile.models).map((x) => [x.name, x.loadStrategy]))).toEqual({
+        Team: "instant",
+        Doc: "partial",
+        Draft: "local",
+        Profile: "lazy",
+        Archive: "explicit",
+        Stub: "placeholder",
+        Unnamed: "partial",
+      });
+
+      // The same descriptor whichever way the classes are read: by the type checker, or at runtime.
+      const fromDecorators = buildSchemaDescriptor(PARITY_MODELS);
+      expect(fromLockfile).toEqual(fromDecorators);
+      expect(schemaIRToDescriptor(extractSchemaIRFromModels(PARITY_MODELS))).toEqual(fromDecorators);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("generated TypeScript models declare what the schema says, and no codec that is not built in", () => {
+    const ir = compileSchemaToIR(
+      defineSchema({
+        version: 1,
+        models: {
+          Clip: m.model({
+            loadStrategy: "local",
+            allowedSyncGroupPrefixes: ["user:"],
+            fields: {
+              title: f.string().indexed(),
+              transcript: f.string().lazy(),
+              waveform: f.bytes(),
+              plays: f.int(),
+            },
+            crdt: { notes: f.crdt("yjs", { lazy: false }), order: f.crdt("fractional_order") },
+          }),
+        },
+      }),
+    );
+    // In the workspace, so the generated file's imports resolve.
+    const tmpDir = mkdtempSync(path.join(import.meta.dir, ".tmp-codegen-parity-"));
+    try {
+      const generated = path.join(tmpDir, "models.ts");
+      writeFileSync(generated, generateTargets(ir, ["ts"])["ts/models.ts"]!, "utf8");
+      const clip = schemaIRToDescriptor(parseSchemaFromTypeScript(generated)).models.Clip!;
+      expect(clip).toEqual(schemaIRToDescriptor(ir).models.Clip!);
+      expect(clip.fields.map((x) => [x.name, x.fieldType, x.lazy])).toEqual([
+        ["title", "string", false],
+        ["transcript", "string", true],
+        ["waveform", "bytes", false],
+        ["plays", "number", false],
+        ["notes", "crdt", false],
+        ["order", "crdt", true],
+      ]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const custom = parseSchemaFromTypeScript(path.join(import.meta.dir, "fixtures/descriptor-parity-models.ts"));
+    for (const target of ["ts", "swift", "kotlin"] as const) {
+      expect(() => generateTargets(custom, [target])).toThrow("'Doc.custom': its CRDT codec 'automerge' is not built in");
+    }
+  }, 20_000);
+
+  test("a hasMany needs its foreign key on the target model, indexed", () => {
+    const source = (issueBody: string, target = "Issue") => `
+      @model({ name: "Team" })
+      export class Team {
+        @hasMany(() => ${target}, { foreignKey: "teamId" }) accessor issues!: unknown;
+      }
+      @model({ name: "Issue" })
+      export class Issue { ${issueBody} }
+    `;
+    expect(() => parseSchemaFromSource(source(`@field() accessor title = "";`))).toThrow(
+      "Relation 'Team.issues' references missing foreignKey 'Issue.teamId'",
+    );
+    expect(() => parseSchemaFromSource(source(`@field() accessor teamId = "";`))).toThrow(
+      "Relation 'Team.issues' requires 'Issue.teamId' to be indexed",
+    );
+    expect(() => parseSchemaFromSource(source(`@field({ indexed: true }) accessor teamId = "";`, "Ticket"))).toThrow(
+      "Relation 'Team.issues' targets unknown model 'Ticket'",
+    );
+    // Indexed by the field, or by the relation that owns the key.
+    const key = (body: string) =>
+      parseSchemaFromSource(source(body)).models.find((x) => x.name === "Issue")!.fields.find((x) => x.name === "teamId");
+    expect(key(`@field({ indexed: true }) accessor teamId = "";`)).toMatchObject({ kind: "string", indexed: true });
+    expect(key(`@belongsTo(() => Team) accessor team: unknown;`)).toMatchObject({ kind: "ref", indexed: true });
+  }, 20_000);
+
+  test("a store and its host take the schema and its version from the lockfile, with no `type` on a field", async () => {
+    const fixture = path.join(import.meta.dir, "fixtures/untyped-models.ts");
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-lock-client-"));
+    try {
+      const lockFile = path.join(tmpDir, "syncbase.lock.json");
+      expect(await runCli(["lock", fixture, "--out", lockFile])).toBe(0);
+      // As `import lockfile from "./syncbase.lock.json"` gives it.
+      const lockfile = JSON.parse(readFileSync(lockFile, "utf8"));
+
+      const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+      const host = createInProcessHost({ models: UNTYPED_MODELS, lockfile, wasm, opfsOptions: { getOpfsRoot: async () => null } });
+      const store = new SyncedStore({ models: UNTYPED_MODELS, lockfile, host, syncGroups: ["proj:p1"] });
+
+      // The types the checker read; the decorators alone call every one of these a string.
+      const types = (schema: typeof store.schema) => Object.fromEntries(schema.models.Run!.fields.map((x) => [x.name, x.fieldType]));
+      expect(types(store.schema)).toEqual({
+        projectId: "string",
+        status: "string",
+        tokensUsed: "number",
+        cancelled: "boolean",
+        tags: "json",
+      });
+      expect(types(buildSchemaDescriptor(UNTYPED_MODELS)).tokensUsed).toBe("string");
+      expect(store.schemaVersion).toBe(3);
+      expect(host.host.opfsHost).toBeNull();
+      // A server's slice of an indexed number field is keyed by the number, not by its text.
+      expect(partialQuerySpec(store.schema, "Run", "tokensUsed", "1200").filter).toEqual({ type: "eq", field: "tokensUsed", value: 1200 });
+
+      // The host opened its engine at the lockfile's version: a store of that version connects and reads.
+      await store.create(Project, { name: "Apollo" }, { id: "p1" }).save();
+      await store.create(Run, { projectId: "p1", tokensUsed: 1200, tags: ["nightly"] }, { id: "r1" }).save();
+      await store.create(Run, { projectId: "p1", tokensUsed: 7 }, { id: "r2" }).save();
+      const read = async <T,>(f: () => T): Promise<T> => {
+        f();
+        for (let i = 0; i < 3; i++) {
+          await host.settled();
+          await store.settled();
+        }
+        return f();
+      };
+      expect((await read(() => store.query(Run).whereRange("tokensUsed", { gte: 100 }).all())).map((r) => [r.id, r.tags])).toEqual([
+        ["r1", ["nightly"]],
+      ]);
+      expect(host.host.opfsHost!.schemaVersion).toBe(3);
+      store.dispose();
+      host.host.dispose();
+
+      // A version beside the lockfile's is a contradiction, and a class changed since `syncbase lock` is stale.
+      const blank = () => createInProcessHost({ models: UNTYPED_MODELS, lockfile, wasm, opfsOptions: { getOpfsRoot: async () => null } });
+      expect(() => new SyncedStore({ models: UNTYPED_MODELS, lockfile, schemaVersion: 4, host: blank() })).toThrow(
+        "schemaVersion 4 is not the lockfile's (3)",
+      );
+      @model({ name: "Run", loadStrategy: "instant" })
+      class RunWithCost extends Model {
+        @field({ indexed: true }) accessor projectId = "";
+        @field() accessor status = "queued";
+        @field({ indexed: true }) accessor tokensUsed = 0;
+        @field() accessor cancelled = false;
+        @field() accessor tags: string[] = [];
+        @field() accessor costCents = 0;
+      }
+      expect(() => new SyncedStore({ models: [Project, RunWithCost], lockfile, host: blank() })).toThrow(
+        "Model 'Run' changed since syncbase.lock.json was written (the lockfile lacks the field 'costCents'). Run 'syncbase lock'.",
+      );
+      @model({ name: "Run", loadStrategy: "instant" })
+      class RunIndexedStatus extends Model {
+        @field({ indexed: true }) accessor projectId = "";
+        @field({ indexed: true }) accessor status = "queued";
+        @field({ indexed: true }) accessor tokensUsed = 0;
+        @field() accessor cancelled = false;
+        @field() accessor tags: string[] = [];
+      }
+      expect(() => createInProcessHost({ models: [Project, RunIndexedStatus], lockfile, wasm })).toThrow(
+        "'status' is indexed, in the lockfile it is not",
+      );
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

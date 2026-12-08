@@ -12,7 +12,8 @@
  * the port (engine requests, transport and sync requests; live queries share the port).
  */
 
-import { type ModelClass, buildSchemaDescriptor } from "./decorators.ts";
+import type { ModelClass } from "./decorators.ts";
+import { type SchemaLockfileLike, resolveSchema, schemaFingerprint } from "./schema.ts";
 import type { HostSyncStatus } from "./host-sync.ts";
 import type {
   BroadcastChannelLike,
@@ -525,6 +526,8 @@ export interface SyncbaseWorkerLike {
 
 export interface BrowserSyncbaseOptions {
   models: ModelClass[];
+  /** The app's `syncbase.lock.json` (`SyncedStoreOptions.lockfile`); give the worker entry the same one. */
+  lockfile?: SchemaLockfileLike;
   /**
    * The app's worker entry, a module that calls `serveSyncbaseHost({ models, commands, ... })`
    * (RFC 0004 section 8.1). Construct it with the URL inline so the bundler emits the worker:
@@ -548,7 +551,7 @@ export interface BrowserSyncbaseOptions {
   syncGroups?: string[];
   /** Database & SharedWorker/lock namespace (default: `syncbase-<userId>`). */
   dbName?: string;
-  /** Must equal the worker entry's `schemaVersion` (default 1). */
+  /** Must equal the worker entry's `schemaVersion` (default: the lockfile's, else 1). */
   schemaVersion?: number;
   onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
   onReject?: SyncedStoreOptions["onReject"];
@@ -571,7 +574,8 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
     throw new Error("createBrowserSyncbase runs in a browser tab; elsewhere use new SyncedStore({ models, host: createInProcessHost(...) })");
   }
   const dbName = options.dbName ?? `syncbase-${options.userId ?? "default"}`;
-  const name = `syncbase:${dbName}:${schemaFingerprint(buildSchemaDescriptor(options.models), options.schemaVersion ?? 1)}`;
+  const { schema, schemaVersion } = resolveSchema(options);
+  const name = `syncbase:${dbName}:${schemaFingerprint(`${schemaVersion}:${JSON.stringify(schema)}`)}`;
   let port: SharedPortLike;
   let mode: MultiTabMode;
   let close: () => void;
@@ -603,6 +607,7 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
   }
   const store = new SyncedStore({
     models: options.models,
+    ...(options.lockfile ? { lockfile: options.lockfile } : {}),
     host: {
       connect: () => port,
       dbName,
@@ -627,17 +632,6 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
       close();
     },
   };
-}
-
-/** A short hash of the schema and its version: the host's name part (FNV-1a). */
-function schemaFingerprint(schema: SchemaDescriptor, version: number): string {
-  const text = `${version}:${JSON.stringify(schema)}`;
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h.toString(36);
 }
 
 /**

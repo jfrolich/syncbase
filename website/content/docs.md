@@ -91,7 +91,7 @@ export class Issue extends Model {
   @field({ indexed: true }) accessor teamId = "";
   @field({ fullText: true }) accessor title = "";
   @field({ enumValues: ["todo", "doing", "done"] }) accessor status = "todo";
-  @field({ type: "number", default: () => 0 }) accessor priority = 0;
+  @field({ default: () => 0 }) accessor priority = 0;
   @belongsTo(() => Team) accessor team: Team | undefined;
 }
 
@@ -153,6 +153,28 @@ export const App = () => (
 
 A model is a class that extends `Model` and is registered with `@model`. Schema is extracted at runtime from the decorators — no codegen is required for TypeScript apps.
 
+### Schema lockfile
+
+Decorators cannot see TypeScript types at runtime. `syncbase lock` reads them with the type checker and writes the schema to `syncbase.lock.json`, which you commit:
+
+```bash
+syncbase lock src/models.ts           # write syncbase.lock.json; refuses a breaking change without a new schemaVersion
+syncbase lock src/models.ts --check   # CI: fail when the lockfile is out of date
+```
+
+Give the store and the worker entry the lockfile and they take the schema and `schemaVersion` from it:
+
+```ts
+import lockfile from "./syncbase.lock.json";
+
+createBrowserSyncbase({ models: MODELS, lockfile, worker, baseUrl });
+serveSyncbaseHost({ models: MODELS, lockfile, commands });   // syncbase.worker.ts
+```
+
+A model class whose fields, indexes or load strategy no longer match the lockfile throws at startup with `Run 'syncbase lock'`. A change of type alone is only caught by `--check`.
+
+A browser replica is saved with a hash of its schema. One saved under another schema of the same `schemaVersion`, such as before an index was added, is rebuilt from its rows when it is opened.
+
 ### `@model(options)`
 
 | Option | Type | Default | Meaning |
@@ -178,13 +200,13 @@ Works on `accessor` fields (recommended) and on plain class fields.
 
 ```ts
 @field() accessor title = "";
-@field({ type: "number", default: () => Date.now() }) accessor createdAt = Date.now();
-@field<string[]>({ type: "json", default: () => [] }) accessor labels: string[] = [];
+@field({ default: () => Date.now() }) accessor createdAt = Date.now();
+@field<string[]>({ default: () => [] }) accessor labels: string[] = [];
 ```
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `type` | `"string" \| "number" \| "boolean" \| "bytes" \| "json"` | `"string"` | Stored value type. |
+| `type` | `"string" \| "number" \| "boolean" \| "bytes" \| "json"` | from the TypeScript type | Stored value type. `syncbase lock` and `syncbase serve` read it from the field's TypeScript type. Name it only for an indexed number or boolean field on a server that is given `models` without a lockfile. |
 | `indexed` | `boolean` | `false` | Build a posting-list index. Required for `where()` slices and `hasMany` foreign keys. |
 | `fullText` | `boolean` | `false` | Tokenize into full-text postings (`__ft:<field>`). Enables `query().search()`. |
 | `lazy` | `boolean` | `false` | Value is fetched on first read instead of with the row. |
@@ -228,6 +250,7 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 | Option | Type | Description |
 | --- | --- | --- |
 | `models` | `ModelClass[]` | All model classes. Required. |
+| `lockfile` | `syncbase.lock.json` | The schema lockfile. The store takes its schema and `schemaVersion` from it. |
 | `commands` | `CommandDefinition[]` | Semantic commands this client may run. |
 | `transport` | `SyncTransport` | `WebSocketSyncTransport`, or `InMemorySyncTransport` for tests. Omit for a local-only store. |
 | `localEngine` | `LocalEngineAdapter` | Override the engine. Default in browsers: the WASM engine in an OPFS Worker (SharedWorker leader across tabs). |
@@ -237,7 +260,7 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 | `persistence` | `string \| SyncPersistence` | A database name (OPFS → IndexedDB) or a custom adapter. Omit for memory only. |
 | `maxCachedModels` | `number` | Soft cap on hydrated models before LRU dehydration of unwatched slices. |
 | `dehydrateAfterMs` | `number` | Grace period before an unwatched partial slice is dehydrated (default `30000`). |
-| `schemaVersion` | `number` | This client's schema version (default `1`). |
+| `schemaVersion` | `number` | This client's schema version (default: the lockfile's, else `1`). |
 | `migrations` | `MigrationRegistry \| Migration[]` | Forward migrations for rows and pending ops persisted by older versions. |
 | `onUpgradeRequired` | `(info) => void` | Called when the server rejects this client's schema version (HTTP 426). |
 

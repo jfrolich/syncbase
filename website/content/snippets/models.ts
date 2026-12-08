@@ -5,7 +5,7 @@ import * as Y from "yjs";
 export class Run extends Model {
   @field({ indexed: true }) accessor projectId = "";
   @field() accessor status: "queued" | "running" | "done" = "queued";
-  @field({ type: "number" }) accessor tokensUsed = 0;
+  @field() accessor tokensUsed = 0;
   @hasMany(() => Step, { foreignKey: "runId" }) accessor steps!: ReactiveCollection<Step>;
 
   // Streamed by the agent, edited by the human — merged, never overwritten.

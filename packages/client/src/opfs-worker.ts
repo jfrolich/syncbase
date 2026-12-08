@@ -4,6 +4,7 @@ import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration
 import type { PartitionCursorMap, PendingMutation } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 import type { HostTrace } from "./host-trace.ts";
+import { schemaFingerprint } from "./schema.ts";
 import { commandApply, opToRustJson, rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 
 interface SyncAccessHandleLike {
@@ -150,11 +151,20 @@ export interface OpfsWorkerHostOptions {
    * The app's schema version (default 1), saved with the replica. A replica saved at an older
    * version is migrated when the host opens it (`migrations`, rows and the host's pending
    * writes); one saved at a newer version, or with no path, is discarded and bootstrapped again.
+   * A replica saved at this version under another schema (an index or a field added without a
+   * new version) is rebuilt from its rows.
    */
   schemaVersion?: number;
   /** Forward migrations between schema versions (`defineMigration`, declarative migrations). */
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
 }
+
+/**
+ * What the host did with the replica it found (`openedReplica`): opened it as saved, migrated
+ * it from an older schema version, rebuilt its indexes from its rows because it was saved under
+ * another schema of the same version, or discarded it.
+ */
+export type OpenedReplicaOutcome = "same" | "migrated" | "rebuilt" | "discarded";
 
 /** Outcome of a job step (`stepJob`). */
 interface JobStepResult {
@@ -286,17 +296,19 @@ export class OpfsWorkerHost {
   }
 
   /** How the replica was opened: `migrated` from an older version, `discarded` (newer, or no path). */
-  get openedReplica(): { savedVersion: number; outcome: "same" | "migrated" | "discarded" } | null {
+  get openedReplica(): { savedVersion: number; outcome: OpenedReplicaOutcome } | null {
     return this._openedReplica;
   }
 
-  private _openedReplica: { savedVersion: number; outcome: "same" | "migrated" | "discarded" } | null = null;
+  private _openedReplica: { savedVersion: number; outcome: OpenedReplicaOutcome } | null = null;
 
   get schemaJson(): string | null {
     return this._state.status === "ready" ? this._schemaJson : null;
   }
 
   private _schemaJson: string | null = null;
+  /** `schemaFingerprint` of `_schemaJson`: saved with the replica, which is indexed for that schema. */
+  private _schemaHash = "";
 
   get hasOpfs(): boolean {
     return this._state.status === "ready" && this._state.dirs !== null;
@@ -495,6 +507,7 @@ export class OpfsWorkerHost {
     const promise = (async () => {
       const tOpen = this._trace?.now() ?? 0;
       this._schemaJson = schemaJson;
+      this._schemaHash = schemaFingerprint(schemaJson);
       let engine: RustWasmEngineInstance | null = null;
       const tDirs = this._trace?.now() ?? 0;
       const dirs = await this.openOpfs(dbName);
@@ -506,6 +519,9 @@ export class OpfsWorkerHost {
       let synced = false;
       const objectsOnDisk = new Map<string, string>();
       let savedVersion = this._schemaVersion;
+      // A replica is indexed for the schema that saved it. One saved before the schema's hash
+      // was recorded may be any schema's, so it counts as another.
+      let savedUnderThisSchema = true;
       let migrated = false;
       if (dirs) {
         const tRestore = this._trace?.now() ?? 0;
@@ -523,6 +539,7 @@ export class OpfsWorkerHost {
           syncGroups = restored.syncGroups;
           synced = restored.synced;
           if (restored.schemaVersion !== null) savedVersion = restored.schemaVersion;
+          if (restored.engine) savedUnderThisSchema = restored.schemaHash === this._schemaHash;
         }
         // Files a session wrote without a manifest naming them (it crashed between an object
         // and its manifest, or before deleting what a compaction replaced) are never read again:
@@ -540,7 +557,18 @@ export class OpfsWorkerHost {
           } catch {}
           savedVersion = v;
         }
-        if (savedVersion !== this._schemaVersion) {
+        if (savedVersion === this._schemaVersion && engine && !savedUnderThisSchema) {
+          // Same version, another schema: the rows stand, the indexes are this schema's only
+          // once they are built from them. The cursors, loaded slices and pending writes stay.
+          const head = engine.headSeq();
+          const rows = engine.exportConfirmedRows!(false);
+          engine = this.newEngine(schemaJson);
+          objectsOnDisk.clear();
+          await this.wipeConfirmedFiles(dirs);
+          engine.hydrateRows(rows, head);
+          migrated = true;
+          this._openedReplica = { savedVersion, outcome: "rebuilt" };
+        } else if (savedVersion !== this._schemaVersion) {
           // The replica was saved by another version of the app (RFC 0004 section 8.9).
           const canMigrate = savedVersion < this._schemaVersion && this._migrations.canMigrate(savedVersion, this._schemaVersion);
           const old = engine ?? this.newEngine(schemaJson);
@@ -1111,9 +1139,11 @@ export class OpfsWorkerHost {
     syncGroups: string[] | null;
     synced: boolean;
     schemaVersion: number | null;
+    /** `schemaFingerprint` of the schema the replica was saved under (`null`: not recorded). */
+    schemaHash: string | null;
   } | null> {
     const manifestBytes = await this.readOpfsFile(dbDir, "manifest.json");
-    if (!manifestBytes) return { engine: null, slicesJson: "[]", partitionSeqs: {}, syncGroups: null, synced: false, schemaVersion: null };
+    if (!manifestBytes) return { engine: null, slicesJson: "[]", partitionSeqs: {}, syncGroups: null, synced: false, schemaVersion: null, schemaHash: null };
     let manifest: {
       format?: number;
       engine?: unknown;
@@ -1123,6 +1153,7 @@ export class OpfsWorkerHost {
       syncGroups?: string[];
       synced?: boolean;
       schemaVersion?: number;
+      schemaHash?: string;
     };
     try {
       manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
@@ -1155,6 +1186,7 @@ export class OpfsWorkerHost {
       synced: manifest.synced === true,
       // A replica saved before versions were recorded is version 1.
       schemaVersion: typeof manifest.schemaVersion === "number" ? manifest.schemaVersion : 1,
+      schemaHash: typeof manifest.schemaHash === "string" ? manifest.schemaHash : null,
     };
   }
 
@@ -1214,6 +1246,7 @@ export class OpfsWorkerHost {
       files: Object.fromEntries(keys.map((k) => [k, objectsOnDisk.get(k)!])),
       loadedSlices: JSON.parse(ready.persistedSlicesJson) as unknown[],
       schemaVersion: this._schemaVersion,
+      schemaHash: this._schemaHash,
     };
     if (Object.keys(persistedPartitionSeqs).length > 0) manifest.partitionSeqs = persistedPartitionSeqs;
     if (syncGroups) manifest.syncGroups = syncGroups;

@@ -6,7 +6,8 @@ import { SharedPortClient } from "./shared-syncbase-client.ts";
 import type { HostEngineRequest, HostSyncRequest, SharedPortLike } from "./shared-syncbase-host.ts";
 import { ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
-import { type ModelClass, buildSchemaDescriptor, getModelMeta } from "./decorators.ts";
+import { type ModelClass, getModelMeta } from "./decorators.ts";
+import { type SchemaLockfileLike, resolveSchema } from "./schema.ts";
 import { Model, unwrapModel } from "./model.ts";
 import { SyncbaseQuery } from "./query.ts";
 import {
@@ -56,6 +57,13 @@ export interface SyncbaseHostConnection {
 export interface SyncedStoreOptions {
   models: ModelClass[];
   /**
+   * The app's `syncbase.lock.json` (`import lockfile from "./syncbase.lock.json"`), written by
+   * `syncbase lock` from the models' TypeScript types. The store takes its schema and its schema
+   * version from it, so a field needs no `type`, and refuses `models` that changed since it was
+   * written. Without it the schema is built from the decorators.
+   */
+  lockfile?: SchemaLockfileLike;
+  /**
    * The engine host (RFC 0004): it owns the engine, its storage, the upstream transport, the
    * commands and the migrations. The store keeps a cache of the host's rows and live query
    * results, and a patch layer of its writes the host has not processed yet.
@@ -71,7 +79,7 @@ export interface SyncedStoreOptions {
    * explicitly, an unwatched partial slice's collection also drops its slice after it.
    */
   dehydrateAfterMs?: number;
-  /** The app's schema version; must equal the host's (default 1). */
+  /** The app's schema version; must equal the host's (default: the lockfile's, else 1). */
   schemaVersion?: number;
   /** Invoked when the server or the host needs another schema version of this tab. */
   onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
@@ -183,7 +191,9 @@ export class SyncedStore {
     }
     this.clientId = options.clientId ?? generateId();
     this.userId = options.userId ?? "anonymous";
-    this.schemaVersion = options.schemaVersion ?? 1;
+    const resolved = resolveSchema(options);
+    this.schema = resolved.schema;
+    this.schemaVersion = resolved.schemaVersion;
     this._onUpgradeRequired = options.onUpgradeRequired;
     this._syncGroups = [...(options.syncGroups ?? [])];
     this._alwaysDehydrateOnIdle = options.dehydrateAfterMs !== undefined;
@@ -195,7 +205,6 @@ export class SyncedStore {
       this._pool.set(meta.name, new Map());
       this._modelVersions.set(meta.name, signal(0));
     }
-    this.schema = buildSchemaDescriptor(options.models);
 
     this._hostDbName = options.host.dbName ?? "syncbase";
     this._port = new SharedPortClient({ port: options.host.connect(), ...(options.host.transport ?? {}) });

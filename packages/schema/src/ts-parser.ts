@@ -13,19 +13,23 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import type {
-  BuiltinCrdtKind,
-  CommandIR,
-  CrdtFieldIR,
-  FieldIR,
-  HasManyIR,
-  IndexIR,
-  LoadStrategy,
-  MigrationIR,
-  ModelIR,
-  ScalarKind,
-  SchemaIR,
+import {
+  type BuiltinCrdtKind,
+  type CommandIR,
+  type CrdtCodecKind,
+  type CrdtFieldIR,
+  type FieldIR,
+  type HasManyIR,
+  type IndexIR,
+  type LoadStrategy,
+  type MigrationIR,
+  type ModelIR,
+  type ScalarKind,
+  type SchemaIR,
+  crdtCodecKindOfName,
 } from "./schema.ts";
+
+const LOAD_STRATEGIES: readonly LoadStrategy[] = ["instant", "placeholder", "lazy", "partial", "explicit", "local"];
 
 export interface ParseTsSchemaOptions {
   /** Override schema version (falls back to `export const schemaVersion = N` or `1`). */
@@ -230,6 +234,28 @@ function extractSchemaFromProgram(
     );
   }
 
+  // A collection is loaded by its foreign key's index: `@hasMany` needs the key on the target, indexed.
+  const modelByName = new Map(models.map((m) => [m.name, m]));
+  for (const model of models) {
+    for (const rel of model.hasMany) {
+      const target = modelByName.get(rel.target);
+      if (!target) {
+        throw new Error(`Relation '${model.name}.${rel.name}' targets unknown model '${rel.target}'`);
+      }
+      const key = target.fields.find((f) => f.name === rel.foreignKey);
+      if (!key) {
+        throw new Error(
+          `Relation '${model.name}.${rel.name}' references missing foreignKey '${rel.target}.${rel.foreignKey}'`,
+        );
+      }
+      if (!key.indexed) {
+        throw new Error(
+          `Relation '${model.name}.${rel.name}' requires '${rel.target}.${rel.foreignKey}' to be indexed`,
+        );
+      }
+    }
+  }
+
   const version = options.version ?? discoveredVersion ?? 1;
   const minClientVersion = options.minClientVersion ?? discoveredMinClientVersion ?? 1;
   const migrations: MigrationIR[] = (options.migrations ?? discoveredMigrations ?? [])
@@ -272,7 +298,9 @@ function extractModelIR(
   const className = cls.name?.text ?? "AnonymousModel";
   const modelName = (optsObj ? getStringProp(optsObj, "name") : undefined) ?? className;
   const rawStrategy = optsObj ? getStringProp(optsObj, "loadStrategy") : undefined;
-  const loadStrategy: LoadStrategy = rawStrategy === "instant" ? "instant" : "partial";
+  const loadStrategy = LOAD_STRATEGIES.find((s) => s === rawStrategy) ?? "partial";
+  const allowedSyncGroupPrefixes =
+    (optsObj ? getStringArrayProp(optsObj, "allowedSyncGroupPrefixes") : undefined) ?? [];
 
   // Extract syncGroups from either `syncGroupTemplates: [...]` or `syncGroups: (x) => [`team:${x.teamId}`]`.
   let syncGroups: string[] = [];
@@ -314,6 +342,7 @@ function extractModelIR(
   const fieldByName = new Map<string, FieldIR>();
   const crdtFields: CrdtFieldIR[] = [];
   const hasMany: HasManyIR[] = [];
+  const relations: Array<{ foreignKey: string; targetName: string; indexed: boolean; optional: boolean }> = [];
 
   for (const member of cls.members) {
     if (!ts.isPropertyDeclaration(member) && !ts.isAutoAccessorPropertyDeclaration(member)) {
@@ -328,6 +357,7 @@ function extractModelIR(
       const fOpts = getFirstObjectArg(fieldDec);
       const explicitType = fOpts ? getStringProp(fOpts, "type") : undefined;
       const explicitIndexed = fOpts ? getBoolProp(fOpts, "indexed") : undefined;
+      const explicitLazy = fOpts ? getBoolProp(fOpts, "lazy") : undefined;
       const explicitFullText = fOpts ? getBoolProp(fOpts, "fullText") : undefined;
       const explicitOptional = fOpts ? getBoolProp(fOpts, "optional") : undefined;
       const explicitEnums = fOpts ? getStringArrayProp(fOpts, "enumValues") : undefined;
@@ -365,6 +395,7 @@ function extractModelIR(
         kind,
         indexed: Boolean(explicitIndexed),
         optional: isOptional,
+        ...(explicitLazy ? { lazy: true as const } : {}),
         ...(explicitFullText ? { fullText: true } : {}),
         ...(defaultValue !== undefined ? { defaultValue } : {}),
         ...(enumValues && enumValues.length > 0 ? { enumValues } : {}),
@@ -374,30 +405,16 @@ function extractModelIR(
       continue;
     }
 
-    // 2. @belongsTo(() => Target, { foreignKey, indexed })
+    // 2. @belongsTo(() => Target, { foreignKey, indexed }): resolved once every @field is known.
     const belongsToDec = findDecoratorCall(member, "belongsTo");
     if (belongsToDec) {
-      const targetName = resolveTargetModelName(belongsToDec.arguments[0], classToModelName);
       const bOpts = getObjectArgAt(belongsToDec, 1);
-      const foreignKey = (bOpts ? getStringProp(bOpts, "foreignKey") : undefined) ?? `${propName}Id`;
-      const indexed = (bOpts ? getBoolProp(bOpts, "indexed") : undefined) ?? true;
-
-      const existing = fieldByName.get(foreignKey);
-      if (existing) {
-        existing.kind = "ref";
-        existing.refModel = targetName;
-        if (indexed) existing.indexed = true;
-      } else {
-        const refField: FieldIR = {
-          name: foreignKey,
-          kind: "ref",
-          indexed,
-          optional: Boolean(member.questionToken),
-          refModel: targetName,
-        };
-        fields.push(refField);
-        fieldByName.set(foreignKey, refField);
-      }
+      relations.push({
+        foreignKey: (bOpts ? getStringProp(bOpts, "foreignKey") : undefined) ?? `${propName}Id`,
+        targetName: resolveTargetModelName(belongsToDec.arguments[0], classToModelName),
+        indexed: (bOpts ? getBoolProp(bOpts, "indexed") : undefined) ?? true,
+        optional: Boolean(member.questionToken),
+      });
       continue;
     }
 
@@ -421,12 +438,39 @@ function extractModelIR(
     const crdtDec = findDecoratorCall(member, "crdtField");
     if (crdtDec) {
       const codecArg = crdtDec.arguments[0];
-      const codec =
+      const codecName = codecArg ? resolveCrdtCodecName(codecArg, checker) : undefined;
+      // A codec whose `name` cannot be read statically (declared without its source) is
+      // guessed from what it is called.
+      const codec: CrdtCodecKind =
+        (codecName !== undefined ? crdtCodecKindOfName(codecName) : undefined) ??
         (codecArg ? inferCrdtCodecFromExpr(codecArg, codecDecls) : undefined) ??
         inferCrdtCodecFromTypeNode(member.type) ??
         "yjs";
-      crdtFields.push({ name: propName, codec });
+      const cOpts = getObjectArgAt(crdtDec, 1);
+      const lazy = cOpts ? getBoolProp(cOpts, "lazy") : undefined;
+      crdtFields.push({ name: propName, codec, ...(lazy === false ? { lazy: false as const } : {}) });
       continue;
+    }
+  }
+
+  // A relation's foreign key is the @field of that name wherever the class declares it, else a
+  // field of its own after the declared ones: the order `buildSchemaDescriptor` gives them.
+  for (const rel of relations) {
+    const existing = fieldByName.get(rel.foreignKey);
+    if (existing) {
+      existing.kind = "ref";
+      existing.refModel = rel.targetName;
+      if (rel.indexed) existing.indexed = true;
+    } else {
+      const refField: FieldIR = {
+        name: rel.foreignKey,
+        kind: "ref",
+        indexed: rel.indexed,
+        optional: rel.optional,
+        refModel: rel.targetName,
+      };
+      fields.push(refField);
+      fieldByName.set(rel.foreignKey, refField);
     }
   }
 
@@ -434,6 +478,7 @@ function extractModelIR(
     name: modelName,
     loadStrategy,
     syncGroups,
+    ...(allowedSyncGroupPrefixes.length > 0 ? { allowedSyncGroupPrefixes } : {}),
     fields,
     ...(indexes.length > 0 ? { indexes } : {}),
     crdtFields,
@@ -542,6 +587,9 @@ function mapTsTypeToFieldKind(
   if (explicitFieldType === "json") return { kind: "json", optional };
   if (explicitFieldType === "boolean") return { kind: "bool", optional };
   if (explicitFieldType === "number") return { kind: "float", optional };
+  if (explicitFieldType === "bytes" || effectiveType.getSymbol()?.getName() === "Uint8Array") {
+    return { kind: "bytes", optional };
+  }
 
   if (effectiveType.isStringLiteral()) {
     if (hasExplicitTypeAnnotation) {
@@ -751,6 +799,44 @@ function resolveTargetModelName(
   }
   if (ts.isStringLiteral(u)) return u.text;
   return "Unknown";
+}
+
+/**
+ * The `name` of the `CrdtCodec` an expression evaluates to, read from its source: an object
+ * literal's `name`, through the variables, imports and factory functions (`createYjsCodec(Y)`)
+ * that lead to it. `undefined` when the source does not say (a declaration file, a computed name).
+ */
+function resolveCrdtCodecName(expr: ts.Expression, checker: ts.TypeChecker, depth = 0): string | undefined {
+  if (depth > 8) return undefined;
+  const u = unwrapExpression(expr);
+  if (ts.isObjectLiteralExpression(u)) return getStringProp(u, "name");
+  if (ts.isIdentifier(u) || ts.isPropertyAccessExpression(u)) {
+    const decl = resolveValueDeclaration(u, checker);
+    return decl && ts.isVariableDeclaration(decl) && decl.initializer
+      ? resolveCrdtCodecName(decl.initializer, checker, depth + 1)
+      : undefined;
+  }
+  if (ts.isCallExpression(u)) {
+    const decl = resolveValueDeclaration(u.expression, checker);
+    const fn =
+      decl && ts.isVariableDeclaration(decl) && decl.initializer ? unwrapExpression(decl.initializer) : decl;
+    if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
+      return undefined;
+    }
+    if (!fn.body) return undefined;
+    if (!ts.isBlock(fn.body)) return resolveCrdtCodecName(fn.body, checker, depth + 1);
+    const returned = fn.body.statements.filter(ts.isReturnStatement);
+    return returned.length === 1 && returned[0]!.expression
+      ? resolveCrdtCodecName(returned[0]!.expression, checker, depth + 1)
+      : undefined;
+  }
+  return undefined;
+}
+
+function resolveValueDeclaration(node: ts.Expression, checker: ts.TypeChecker): ts.Declaration | undefined {
+  let symbol = checker.getSymbolAtLocation(node);
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
 }
 
 function inferCrdtCodecFromExpr(

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
   Model,
+  type ModelClass,
   type MutationOp,
   type RustWasmModule,
   type SchemaMigration,
@@ -148,6 +149,123 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     expect(hostDown.host.opfsHost!.openedReplica).toEqual({ savedVersion: 2, outcome: "discarded" });
     storeDown.dispose();
     hostDown.host.dispose();
+  });
+
+  test("a replica saved under another schema of the same version is rebuilt: new indexes answer, unsent writes stay", async () => {
+    @model({ name: "Card", loadStrategy: "instant" })
+    class CardV1 extends Model {
+      @field() accessor title = "";
+      @field() accessor status = "todo";
+    }
+    // A later build at the same schemaVersion: `status` indexed, a new indexed field, a new model.
+    @model({ name: "Card", loadStrategy: "instant" })
+    class Card extends Model {
+      @field() accessor title = "";
+      @field({ indexed: true }) accessor status = "todo";
+      @field({ type: "number", indexed: true }) accessor rank = 0;
+    }
+    @model({ name: "Label", loadStrategy: "instant" })
+    class Label extends Model {
+      @field({ indexed: true }) accessor cardId = "";
+    }
+
+    const opfs = memoryOpfs();
+    // The server runs the new schema and holds values the old build does not read.
+    const srv = new ScriptedServer(wasm, buildSchemaDescriptor([Card, Label]));
+    const put = (name: string, id: string, fields: Record<string, string | number>) => ({
+      op: { op: "put", model: name, id, fields, syncGroups: ["team:eng"] } as MutationOp,
+    });
+    srv.commit([
+      put("Card", "c1", { title: "Alpha", status: "todo", rank: 2 }),
+      put("Card", "c2", { title: "Beta", status: "done", rank: 5 }),
+      put("Label", "l1", { cardId: "c1" }),
+    ]);
+    const open = (models: ModelClass[], online: boolean) =>
+      createInProcessHost({
+        models,
+        wasm,
+        dbName: "rebuild",
+        ...(online ? { transport: srv.transport() } : {}),
+        opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 },
+      });
+    const settle = async (host: ReturnType<typeof open>, store: SyncedStore) => {
+      for (let i = 0; i < 4; i++) {
+        await host.settled();
+        await store.settled();
+      }
+    };
+
+    // The old build bootstraps, saves its replica, then goes offline with one unsent write.
+    const online = open([CardV1], true);
+    const first = new SyncedStore({ models: [CardV1], host: online, syncGroups: ["team:eng"] });
+    await first.connect();
+    expect((await first.load(CardV1, "c2"))?.status).toBe("done");
+    await online.host.opfsHost!.flushL0();
+    first.dispose();
+    online.host.dispose();
+
+    const offline = open([CardV1], false);
+    const second = new SyncedStore({ models: [CardV1], host: offline, syncGroups: ["team:eng"] });
+    const c1 = await second.load(CardV1, "c1");
+    expect(offline.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "same" });
+    c1!.status = "done";
+    void c1!.save();
+    await settle(offline, second);
+    second.dispose();
+    offline.host.dispose();
+
+    // The new build opens that replica offline.
+    const host = open([Card, Label], false);
+    const store = new SyncedStore({ models: [Card, Label], host, syncGroups: ["team:eng"] });
+    const read = async <T,>(f: () => T): Promise<T> => {
+      f();
+      await settle(host, store);
+      return f();
+    };
+    await store.load(Card, "c1");
+    expect(host.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "rebuilt" });
+    const ids = (rows: ReadonlyArray<Model>) => rows.map((r) => r.id).sort();
+    // The confirmed rows, by the indexes this schema added; the unsent write over them.
+    expect(ids(await read(() => store.query(Card).where("status", "done").all()))).toEqual(["c1", "c2"]);
+    expect(ids(await read(() => store.query(Card).where("status", "todo").all()))).toEqual([]);
+    expect(ids(await read(() => store.query(Card).where("rank", 5).all()))).toEqual(["c2"]);
+    expect(ids(await read(() => store.query(Card).whereRange("rank", { gte: 2 }).all()))).toEqual(["c1", "c2"]);
+    expect(ids(await read(() => store.query(Label).where("cardId", "c1").all()))).toEqual(["l1"]);
+    expect(store.pendingCount).toBe(1);
+    await host.host.opfsHost!.flushL0();
+    store.dispose();
+    host.host.dispose();
+
+    // Saved under the new schema now: the next open takes it as it is.
+    const again = open([Card, Label], false);
+    const last = new SyncedStore({ models: [Card, Label], host: again, syncGroups: ["team:eng"] });
+    await last.load(Card, "c1");
+    expect(again.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "same" });
+    expect(ids(await (async () => {
+      last.query(Card).where("rank", 5).all();
+      await settle(again, last);
+      return last.query(Card).where("rank", 5).all();
+    })())).toEqual(["c2"]);
+    last.dispose();
+    again.host.dispose();
+
+    // A replica saved before the schema's hash was recorded may be any schema's: rebuilt once.
+    const files = opfs as unknown as { keys(): string[]; get(k: string): Uint8Array | undefined };
+    const manifestKey = files.keys().find((k) => k.endsWith("manifest.json"))!;
+    const { schemaHash, ...manifest } = JSON.parse(new TextDecoder().decode(files.get(manifestKey)));
+    expect(typeof schemaHash).toBe("string");
+    const dirs = manifestKey.split("/");
+    let dir = opfs;
+    for (const name of dirs.slice(0, -1)) dir = await dir.getDirectoryHandle(name, { create: false });
+    const writable = await (await dir.getFileHandle(dirs.at(-1)!, { create: false })).createWritable!();
+    await writable.write(new TextEncoder().encode(JSON.stringify(manifest)));
+    await writable.close();
+    const legacy = open([Card, Label], false);
+    const legacyStore = new SyncedStore({ models: [Card, Label], host: legacy, syncGroups: ["team:eng"] });
+    expect((await legacyStore.load(Card, "c2"))?.rank).toBe(5);
+    expect(legacy.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "rebuilt" });
+    legacyStore.dispose();
+    legacy.host.dispose();
   });
 
   test("revokeSyncGroups purges unauthorized cached rows immediately", async () => {
