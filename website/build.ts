@@ -60,7 +60,9 @@ const slugify = (s: string) =>
 const ICONS: Record<string, string> = {
   copy: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>`,
 };
-const LOGO = `<svg viewBox="0 0 18 18" fill="none" aria-hidden="true"><rect x="0.5" y="0.5" width="11" height="11" rx="1.5" stroke="#ededf0"/><rect x="6" y="6" width="11.5" height="11.5" rx="1.5" fill="#ff6b2c"/><path d="M6 11.5h5.5V6" stroke="#08080a"/></svg>`;
+// The nav mark is the favicon, inlined. src/logo.svg is the full-size icon it was redrawn from,
+// and src/logo-light.svg is that icon on a light base, for use outside this dark site.
+const LOGO = readFileSync(join(ROOT, "src/favicon.svg"), "utf8").trim().replace("<svg ", `<svg aria-hidden="true" `);
 
 function head(opts: { title: string; description: string; path: string; md: string }) {
   return `<!doctype html>
