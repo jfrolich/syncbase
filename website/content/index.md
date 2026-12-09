@@ -24,16 +24,16 @@ A sync engine replaces all of it with one primitive: a replicated database with 
 
 ## 02 — Architecture
 
-| Layer | Runs on | Does |
-| --- | --- | --- |
-| Client replica | Rust → WebAssembly in a background worker, saved on the device | Local copy of the data, optimistic overlay, reactive models |
-| Fan-out | Durable Object at the edge | Hibernated sockets, sync-group filtering, presence, CRDT relay, write coalescing |
-| Sequencer | Durable Object, one per workspace | Validate, run commands, assign `seq`, log each change, save segments to R2 |
-| Segments | R2 + edge cache | Immutable files with built-in search indexes, merged in the background |
+Every client — browser tab, phone or agent — keeps a local replica of the data it is allowed to see. Writes render immediately, flow through one ordered log per workspace, and settle as immutable, indexed segments in plain object storage — on Cloudflare Workers and R2, or self-hosted Bun replicas (`@syncbase/node`, `syncbase serve`) over any S3-compatible bucket.
 
-Write path: write locally → sequence → fan out → rebase (drop overlay, apply, replay pending) → compact.
+| Layer | Role |
+| --- | --- |
+| Local replica | Runs in your app or agent, persisted on device, instant reads and optimistic writes |
+| Fan-out | Holds live WebSockets near users, filters by sync group, relays presence and deltas |
+| Sequencer | One owner per workspace: validates writes, runs commands, assigns global order |
+| Object storage (S3 / R2) | Immutable, indexed segments with fast cold starts via range reads and no database server |
 
-Self-hosted, the same sequencer, fan-out and segment layout run as a multi-node Bun cluster (`@syncbase/node`, `syncbase serve`) over an S3-compatible bucket: one owner replica per workspace, coordinated only through conditional writes on the bucket. Qualified stores: AWS S3, Cloudflare R2, Tigris; RustFS for local development and CI.
+Full walkthrough (optimistic overlays, sync groups, CRDTs, segments, and failover): {{origin}}/architecture (Markdown: {{origin}}/architecture.md)
 
 ## 03 — Built for agents
 

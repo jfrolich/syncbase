@@ -1,7 +1,6 @@
-import { useModel, useAwareness } from "@syncbase/react";
+import { useAwareness } from "@syncbase/react";
 
-export function RunView({ run: initialRun }: { run: Run }) {
-  const run = useModel(initialRun);                // tracks what JSX reads, run.steps too
+export function RunView({ run }: { run: Run }) {
   const { peers } = useAwareness(`run:${run.id}`); // who is here, human or agent
 
   return (

@@ -151,12 +151,11 @@ await store.connect(); // opens what an earlier visit saved, loads or catches up
 ```tsx
 // App.tsx
 import { Suspense } from "react";
-import { SyncbaseProvider, useModel, useQuery } from "@syncbase/react";
+import { SyncbaseProvider, useQuery } from "@syncbase/react";
 import { Issue, Team } from "./models";
 import { store } from "./store";
 
-function IssueList({ team: initialTeam }: { team: Team }) {
-  const team = useModel(initialTeam); // tracks what this render reads
+function IssueList({ team }: { team: Team }) {
   return (
     <section>
       <h2>{team.name}</h2>

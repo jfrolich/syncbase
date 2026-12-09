@@ -111,47 +111,40 @@ step  ─── refetch ×6 ──▶ render</div>
   <!-- ───────────── 02 how it works -->
   <section class="section" id="architecture">
     <div class="frame">
-      <div class="section-head"><span class="label"><span class="num">02</span> — Architecture</span><span class="label">Client · Edge · Sequencer · Storage</span></div>
+      <div class="section-head"><span class="label"><span class="num">02</span> — Architecture</span><span class="label">Replica · Fan-out · Sequencer · Object storage</span></div>
       <div class="grid intro">
         <h2 class="h-section reveal">The database lives where the user is.</h2>
         <div class="side reveal">
-          <p>The same Rust engine runs in the browser, in Workers and on mobile. One sequencer per workspace orders writes; fan-out servers at the edge push them out; immutable segments in R2 hold everything else.</p>
-          <p style="margin-top:20px"><a class="btn" href="/architecture">How it works, in plain words <span class="arrow">→</span></a></p>
+          <p>Every client — browser tab, phone or agent — keeps a local replica of the data it is allowed to see. Writes render immediately, flow through one ordered log per workspace, and settle in plain object storage — on Cloudflare Workers and R2, or self-hosted over any S3 bucket.</p>
+          <p style="margin-top:20px"><a class="btn" href="/architecture">Explore the full architecture <span class="arrow">→</span></a></p>
         </div>
       </div>
-      <div class="arch reveal">
+      <div class="arch reveal" style="padding-bottom:56px">
         <div class="arch-row">
           <div class="node hot">
             <span class="label">Client</span>
-            <h4>Replica</h4>
-            <ul><li>Rust → WASM in a Worker</li><li>Saved on the device</li><li>Optimistic overlay</li><li>Reactive models</li></ul>
+            <h4>Local replica</h4>
+            <ul><li>Runs in your app or agent</li><li>Saved on device &amp; offline</li><li>0 ms reads &amp; local writes</li><li>Scoped to your permissions</li></ul>
           </div>
           <div class="wire"><span>WebSocket</span></div>
           <div class="node">
-            <span class="label">Edge · Durable Object</span>
+            <span class="label">Edge · Replicas</span>
             <h4>Fan-out</h4>
-            <ul><li>Hibernated sockets</li><li>Sync-group filtering</li><li>Presence · CRDT relay</li><li>Write coalescing</li></ul>
+            <ul><li>Live connections near users</li><li>Filters by sync group</li><li>Presence &amp; live cursors</li><li>Pushes ordered deltas</li></ul>
           </div>
-          <div class="wire"><span>batch</span></div>
+          <div class="wire"><span>writes</span></div>
           <div class="node">
-            <span class="label">Durable Object</span>
+            <span class="label">Workspace</span>
             <h4>Sequencer</h4>
-            <ul><li>One per workspace</li><li>Validate · run commands</li><li>Assign seq · log it</li><li>Save segments to R2</li></ul>
+            <ul><li>One owner per workspace</li><li>Validates &amp; runs commands</li><li>Assigns one global order</li><li>Flushes to object storage</li></ul>
           </div>
-          <div class="wire"><span>range read</span></div>
+          <div class="wire"><span>segments</span></div>
           <div class="node">
-            <span class="label">R2 · edge cache</span>
-            <h4>Segments</h4>
-            <ul><li>Immutable files</li><li>Built-in search indexes</li><li>Compacted out of band</li><li>Bootstrap by range read</li></ul>
+            <span class="label">S3 · R2</span>
+            <h4>Object storage</h4>
+            <ul><li>Immutable, indexed files</li><li>No database to manage</li><li>Compacted in the background</li><li>Fast cold-start range reads</li></ul>
           </div>
         </div>
-      </div>
-      <div class="grid steps" style="margin-top:32px">
-        <div class="step"><span class="label">1</span><h4>Write locally</h4><p>The mutation lands in the optimistic overlay and the UI renders it in the same frame.</p><code>issue.save()</code></div>
-        <div class="step"><span class="label">2</span><h4>Sequence</h4><p>The sequencer checks sync groups and policies, runs commands authoritatively and assigns the next <code>seq</code>.</p><code>validate · apply · seq++</code></div>
-        <div class="step"><span class="label">3</span><h4>Fan out</h4><p>Fan-out pushes the batch only to clients whose sync groups and loaded slices match.</p><code>groups ∩ row.groups</code></div>
-        <div class="step"><span class="label">4</span><h4>Rebase</h4><p>Each client drops its overlay, applies the batch in order and replays what is still pending. Intent survives.</p><code>drop · apply · replay</code></div>
-        <div class="step"><span class="label">5</span><h4>Compact</h4><p>Hot rows flush to immutable segments in R2. New clients bootstrap from the edge cache, never from a database.</p><code>save · merge · swap manifest</code></div>
       </div>
     </div>
   </section>
