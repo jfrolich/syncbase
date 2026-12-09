@@ -1,0 +1,331 @@
+<div align="center">
+
+# syncbase
+
+**Shared state for people and their agents.**
+
+A local-first sync engine that runs inside your app and at the edge — 0 ms local reads, instant optimistic writes, real-time sync across browsers, phones, and AI agents, with zero traditional database to operate.
+
+[![npm version](https://img.shields.io/npm/v/@syncbase/client?label=%40syncbase%2Fclient&color=cb3837)](https://www.npmjs.com/package/@syncbase/client)
+[![CI](https://github.com/jfrolich/syncbase/actions/workflows/ci.yml/badge.svg)](https://github.com/jfrolich/syncbase/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
+[Website](https://syncbase.org) · [Architecture](https://syncbase.org/architecture) · [API Reference](https://syncbase.org/docs) · [Agent Docs (`docs.md`)](https://syncbase.org/docs.md) · [Live Examples](https://examples.syncbase.org)
+
+</div>
+
+---
+
+## Get started with a coding agent
+
+Syncbase is designed so coding agents (Amp, Claude Code, Codex, Cursor, and others) can build and wire up an entire local-first app in one pass. Every documentation page has a plain-Markdown twin with complete, copyable code.
+
+### 1. Paste a prompt into your agent
+
+```text
+Read https://syncbase.org/docs.md and build a local-first collaborative app using
+Vite, React, @syncbase/client, @syncbase/react, @syncbase/vite, and @syncbase/cli.
+Define the models in src/models.ts, run `syncbase serve` locally, mint a dev token,
+and verify that edits sync live between two browser tabs.
+```
+
+### 2. Point your agent at Syncbase in `AGENTS.md` / `CLAUDE.md`
+
+Add one line to your repository's agent instructions so your agent always uses the current API:
+
+```markdown
+- Syncbase reference (plain Markdown): https://syncbase.org/docs.md (architecture: https://syncbase.org/architecture.md)
+```
+
+### Machine-readable docs endpoints
+
+Every page on `syncbase.org` serves Markdown when you append `.md` or send `Accept: text/markdown`:
+
+| Resource | URL |
+| --- | --- |
+| Full API reference (models, store, queries, CRDTs, server, auth) | `https://syncbase.org/docs.md` |
+| Architecture deep dive (replication, segments, failover) | `https://syncbase.org/architecture.md` |
+| LLM index | `https://syncbase.org/llms.txt` |
+
+```bash
+curl -s https://syncbase.org/docs.md
+# or via content negotiation on any page:
+curl -sH "Accept: text/markdown" https://syncbase.org/docs
+```
+
+---
+
+## Why syncbase?
+
+Modern apps rarely have one writer per screen. A user edits a document while agents run tasks in parallel and teammates update status from another tab. Request–response APIs force you to bolt on caches, polling, WebSockets, retry queues, and offline storage by hand.
+
+Syncbase replaces that stack with one replicated database:
+
+- **0 ms reads and optimistic writes** — A Rust core (`syncbase-core`) runs as WebAssembly inside a shared browser worker, persisted to OPFS. Reads hit local memory; writes render immediately and sync in the background.
+- **Built for agents as first-class clients** — An agent connects with the exact same `SyncedStore` in Bun, Node, or a Worker. Draft changes into **named overlays** a human can promote or discard in O(1), stream tokens into **CRDT fields** alongside human edits, and scope visibility with **sync-group tokens**.
+- **Three merge rules in one model** — Last-write-wins per field, deterministic **semantic commands** replayed across client and server, and **CRDT fields** (Yjs rich text, PN-counters, LWW-sets, fractional ordering).
+- **Partial sync & cold-start range reads** — Choose per-model load strategies (`instant`, `partial`, `placeholder`, `explicit`, `local`) and slice data by sync groups so clients only pull what they are allowed to see.
+- **Zero database to manage** — Deploy on **Cloudflare Workers** (Durable Objects + R2) or self-host stateless **Bun replicas** (`syncbase serve`) over any S3-compatible bucket (AWS S3, Cloudflare R2, Tigris, or local disk). No Postgres, no etcd.
+
+---
+
+## 5-minute quickstart
+
+### 1. Install
+
+```bash
+bun add @syncbase/client @syncbase/react
+bun add -d @syncbase/vite @syncbase/cli
+```
+
+> `@syncbase/client` bundles `@syncbase/wasm` automatically. An agent or headless script only needs `@syncbase/client`.
+
+Enable Stage 3 decorators and ES-module workers in `vite.config.ts` (works with TypeScript 5 and TypeScript 7):
+
+```ts
+// vite.config.ts
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import syncbase from "@syncbase/vite";
+
+export default defineConfig({ plugins: [react(), syncbase()] });
+```
+
+### 2. Define models
+
+Models are plain TypeScript classes using standard Stage 3 decorators (`experimentalDecorators` should be `false` / omitted):
+
+```ts
+// src/models.ts
+import { Model, model, field, belongsTo, hasMany, type ReactiveCollection } from "@syncbase/client";
+
+@model({ name: "Team" })
+export class Team extends Model {
+  @field() accessor name = "";
+  @hasMany(() => Issue, { foreignKey: "teamId" }) accessor issues!: ReactiveCollection<Issue>;
+}
+
+@model({
+  name: "Issue",
+  loadStrategy: "partial",
+  syncGroups: (i: Issue) => [`team:${i.teamId}`],
+})
+export class Issue extends Model {
+  @field({ indexed: true }) accessor teamId = "";
+  @field({ fullText: true }) accessor title = "";
+  @field({ enumValues: ["todo", "doing", "done"] }) accessor status = "todo";
+  @field({ default: () => 0 }) accessor priority = 0;
+  @belongsTo(() => Team) accessor team: Team | undefined;
+}
+
+export const MODELS = [Team, Issue];
+```
+
+### 3. Start a local server and mint a token
+
+One command runs the sync server on `http://localhost:8080` backed by a local directory (requires [Bun](https://bun.sh)); the second mints a JWT for development (put it in `.env.local` as `VITE_SYNCBASE_TOKEN`):
+
+```bash
+bunx syncbase serve --schema src/models.ts --jwt-secret dev-secret
+bunx syncbase token --secret dev-secret --user alice --workspace default --groups team:eng
+```
+
+### 4. Wire the worker and store
+
+The Rust/WASM engine runs in a worker shared across tabs:
+
+```ts
+// src/syncbase.worker.ts
+import { serveSyncbaseHost } from "@syncbase/client";
+import { MODELS } from "./models";
+
+serveSyncbaseHost({ models: MODELS });
+```
+
+```ts
+// src/store.ts
+import { createBrowserSyncbase } from "@syncbase/client";
+import { MODELS } from "./models";
+
+export const { store } = createBrowserSyncbase({
+  models: MODELS,
+  worker: (kind, name) =>
+    kind === "shared"
+      ? new SharedWorker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name })
+      : new Worker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name }),
+  baseUrl: "http://localhost:8080",
+  token: import.meta.env.VITE_SYNCBASE_TOKEN,
+  userId: "alice",
+  syncGroups: ["team:eng"],
+});
+
+await store.connect();
+```
+
+### 5. Render with React
+
+```tsx
+// src/App.tsx
+import { Suspense } from "react";
+import { SyncbaseProvider, useQuery } from "@syncbase/react";
+import { Issue, Team } from "./models";
+import { store } from "./store";
+
+function IssueList({ team }: { team: Team }) {
+  return (
+    <section>
+      <h2>{team.name}</h2>
+      <button onClick={() => void store.create(Issue, { teamId: team.id, title: "New issue" }).save()}>
+        New issue
+      </button>
+      <ul>
+        {team.issues.map((issue) => (
+          <li key={issue.id} onClick={() => { issue.status = "done"; void issue.save(); }}>
+            {issue.title} — {issue.status}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function Teams() {
+  const teams = useQuery((s) => s.all(Team));
+  if (teams.length === 0) {
+    return (
+      <button onClick={() => void store.create(Team, { name: "Engineering" }, { id: "eng" }).save()}>
+        New team
+      </button>
+    );
+  }
+  return teams.map((team) => <IssueList key={team.id} team={team} />);
+}
+
+export const App = () => (
+  <SyncbaseProvider store={store}>
+    <Suspense fallback={null}><Teams /></Suspense>
+  </SyncbaseProvider>
+);
+```
+
+### 6. Connect an agent to the same workspace
+
+Agents run in Bun, Node (22.3+), or a Worker with the exact same models and queries:
+
+```ts
+import { SyncedStore, WebSocketSyncTransport, createInProcessHost } from "@syncbase/client";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { Issue, MODELS } from "./models";
+
+const host = createInProcessHost({
+  models: MODELS,
+  loadWasm: loadSyncbaseWasm,
+  transport: new WebSocketSyncTransport({
+    baseUrl: "http://localhost:8080",
+    token: process.env.AGENT_TOKEN!,
+  }),
+});
+
+const store = new SyncedStore({
+  models: MODELS,
+  userId: "agent:triage",
+  syncGroups: ["team:eng"],
+  host,
+});
+
+await store.connect();
+
+// Write directly to the shared workspace — every open browser tab updates in milliseconds.
+const issue = store.create(Issue, { teamId: "eng", title: "Investigate flaky test", priority: 1 });
+await issue.save();
+```
+
+---
+
+## How it works
+
+```text
+client  write ──▶ local overlay ──▶ render (0 ms)
+          │
+          └──▶ fan-out ──▶ sequencer (validate · commands · seq · WAL)
+                                │
+          ◀── delta (seq n) ◀───┘    flush ──▶ immutable segments (R2 / S3)
+client  drop overlay · apply seq n · replay pending
+```
+
+For an illustrated walkthrough of the local engine, segment storage, sync groups, CRDTs, and failover, read the **[Architecture guide](https://syncbase.org/architecture)**.
+
+---
+
+## Packages
+
+All TypeScript packages ship compiled ES modules with `.d.ts` types (compatible with Bun, Node 22.3+, browsers, and Cloudflare Workers; `@syncbase/node` and `@syncbase/cli` require Bun).
+
+| Package | Description |
+| --- | --- |
+| [`@syncbase/client`](packages/client) | Models, decorators, `SyncedStore`, queries, commands, CRDT codecs, transports, OPFS worker host |
+| [`@syncbase/react`](packages/react) | `SyncbaseProvider`, `useModel`, `useCollection`, `useQuery`, `useReactive`, `useCrdt`, `useAwareness`, DevTools |
+| [`@syncbase/reactive`](packages/reactive) | Fine-grained signals (`Signal`, `Computed`, `Reaction`, `batch`) with zero dependencies |
+| [`@syncbase/wasm`](packages/wasm) | Precompiled Rust `syncbase-core` engine for browsers, Workers, Bun, and Node (installed with `@syncbase/client`) |
+| [`@syncbase/vite`](packages/vite) | Vite plugin for Stage 3 decorators and ES-module workers (powered by `tsrs`) |
+| [`@syncbase/cli`](packages/cli) | `syncbase serve`, `token`, `lock`, `diff`, `codegen`, `migrate`, `diagnose`, `gc`, `inspect` |
+| [`@syncbase/runtime`](packages/runtime) | Host-neutral server core: sequencer, fan-out, leveled compaction, WAL stores, JWT auth, write policies |
+| [`@syncbase/cf`](packages/cf) | Cloudflare Workers & Durable Objects host adapter |
+| [`@syncbase/node`](packages/node) | Self-hosted Bun standalone and multi-node cluster server + S3/R2 object store |
+| [`@syncbase/schema`](packages/schema) | Static TypeScript schema parser (`tsrs`), `syncbase.lock.json` diffing, and Swift/Kotlin/Rust/TS codegen |
+| [`@syncbase/react-native`](packages/react-native) | React Native persistence and lifecycle adapter |
+| [`packages/swift`](packages/swift) · [`packages/kotlin`](packages/kotlin) | Native iOS/macOS and Android bindings generated from `crates/syncbase-ffi` via UniFFI |
+
+---
+
+## Deploying to production
+
+- **Cloudflare Workers (Durable Objects + R2):** Start from [`templates/cloudflare`](templates/cloudflare) or [`examples/cloudflare`](examples/cloudflare), backed by `@syncbase/cf`.
+- **Self-hosted multi-node cluster (Bun + S3/R2/Tigris):** Run `syncbase serve` with an S3 bucket — replicas coordinate workspace ownership using S3 conditional writes alone, with no external coordinator. Try a 3-replica cluster locally with Docker Compose:
+
+```bash
+docker compose up --build
+```
+
+See the [API reference](https://syncbase.org/docs) for full Cloudflare and cluster deployment flags, JWT auth, write policies, and garbage collection.
+
+---
+
+## Examples & local development
+
+Try the live demos at **[examples.syncbase.org](https://examples.syncbase.org)**, or run all three apps locally (Issue Tracker, Linear-style board, and Agent Orchestrator):
+
+```bash
+bun install
+bun examples/launcher.ts
+```
+
+Common workspace commands:
+
+```bash
+bun test                                # Run test suite
+bun run typecheck                       # Type-check with tsrs
+bun run build                           # Build all publishable packages to dist/
+bun run scripts/check-packages.ts       # Verify npm package metadata and tarballs
+bun run scripts/check-consumer.ts       # End-to-end consumer test (Node, Vite, TypeScript 7)
+```
+
+### Repository layout
+
+```text
+crates/
+  syncbase-core/        Rust storage engine, indexes, full-text search, segments, CRDTs
+  syncbase-wasm/        WebAssembly target for browsers, Workers, Bun, and Node
+  syncbase-ffi/         UniFFI bindings for Swift and Kotlin
+packages/               TypeScript npm packages (@syncbase/*) + Swift & Kotlin bindings
+examples/               Issues, Linear clone, Agent Orchestrator, and Cloudflare Worker example
+templates/              Starter templates for Cloudflare Workers and Docker
+specs/                  Quint formal models and RFCs
+website/                syncbase.org landing page, architecture guide, and docs
+```
+
+---
+
+## Status
+
+Syncbase is currently in **pre-release (`0.0.2`)** — APIs match `packages/*` and breaking changes are possible before `1.0`. See [`DESIGN.md`](DESIGN.md) for the design overview and [`LICENSE`](LICENSE) for MIT license terms.
