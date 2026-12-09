@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/runtime",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Host-neutral Syncbase server core: sequencer, WAL stores, compaction, fan-out and node leases",
   "license": "MIT",
   "homepage": "https://syncbase.org",

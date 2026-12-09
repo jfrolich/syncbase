@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/schema",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Syncbase schema tooling: TypeScript model parser, schema IR, lockfiles and code generation",
   "license": "MIT",
   "homepage": "https://syncbase.org",

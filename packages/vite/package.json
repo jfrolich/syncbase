@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/vite",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Vite plugin that compiles the Stage 3 decorators Syncbase models use",
   "license": "MIT",
   "homepage": "https://syncbase.org",

@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/reactive",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Fine-grained reactive primitives behind Syncbase models and queries",
   "license": "MIT",
   "homepage": "https://syncbase.org",

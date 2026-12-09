@@ -1,7 +1,7 @@
 ---
 title: syncbase API reference
 description: Complete reference for the syncbase sync engine — models, store, queries, mutations, commands, CRDT fields, overlays, presence, React bindings, authorization, the Cloudflare server and the self-hosted multi-node cluster.
-version: 0.0.1
+version: 0.0.2
 ---
 
 # syncbase API reference
@@ -10,7 +10,7 @@ version: 0.0.1
 
 syncbase is a local-first sync engine. Your app reads and writes a local replica of the data it is allowed to see; one sequencer per workspace orders every write; fan-out servers push the result to every connected client — browser tabs, phones and agents — in milliseconds.
 
-**Status:** `0.0.1`, pre-release. APIs below match the source in `packages/*` at this version. Breaking changes are possible before `1.0`.
+**Status:** `0.0.2`, pre-release. APIs below match the source in `packages/*` at this version. Breaking changes are possible before `1.0`.
 
 ## Packages
 

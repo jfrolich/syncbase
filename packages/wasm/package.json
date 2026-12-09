@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/wasm",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Syncbase Rust core compiled to WebAssembly, with its loader",
   "license": "MIT",
   "homepage": "https://syncbase.org",

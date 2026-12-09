@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/cli",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Syncbase CLI: schema lock, codegen, diff and migrate, token minting, `syncbase serve`, `syncbase diagnose` and `syncbase gc`",
   "license": "MIT",
   "homepage": "https://syncbase.org",
