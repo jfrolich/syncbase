@@ -408,7 +408,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           headers: {
             "access-control-allow-origin": "*",
             "access-control-allow-methods": "GET, POST, OPTIONS",
-            "access-control-allow-headers": "content-type, authorization, x-user",
+            "access-control-allow-headers": "content-type, authorization, accept, x-user, x-syncbase-schema-version",
           },
         });
       }

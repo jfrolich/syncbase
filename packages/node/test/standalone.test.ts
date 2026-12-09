@@ -77,4 +77,43 @@ describe("@syncbase/node standalone self-hosted server", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("a browser on another origin may send every header the client sends", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-node-test-"));
+    const secret = "node-adapter-test-secret";
+    const auth = createJwtAuthenticator<Record<string, never>>({ getSecret: () => secret });
+    const srv = await createStandaloneSyncbaseServer({
+      workspaceId: "selfhosted-ws",
+      models: [Memo],
+      dataDir: tmpDir,
+      port: 0,
+      authenticate: (req) => auth(req, {}),
+    });
+    const realFetch = globalThis.fetch;
+    try {
+      const token = await signSyncbaseToken({ sub: "alice", workspaceId: "selfhosted-ws", syncGroups: ["team:all"] }, secret);
+      // What the client really sends on a first load.
+      const sent = new Set<string>();
+      globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        for (const name of new Headers(init?.headers).keys()) sent.add(name);
+        return realFetch(input, init);
+      }) as typeof fetch;
+      await new WebSocketSyncTransport({ baseUrl: srv.url, token, userId: "alice" }).fetchBootstrap(["team:all"]);
+      globalThis.fetch = realFetch;
+      expect(sent.has("authorization")).toBe(true);
+
+      // The browser asks first; a header missing from the answer blocks the request.
+      const preflight = await fetch(`${srv.url}/sync/bootstrap`, {
+        method: "OPTIONS",
+        headers: { origin: "http://localhost:5173", "access-control-request-method": "GET", "access-control-request-headers": [...sent].join(", ") },
+      });
+      const allowed = new Set((preflight.headers.get("access-control-allow-headers") ?? "").split(",").map((h) => h.trim().toLowerCase()));
+      expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+      expect([...sent].filter((h) => !allowed.has(h))).toEqual([]);
+    } finally {
+      globalThis.fetch = realFetch;
+      srv.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
