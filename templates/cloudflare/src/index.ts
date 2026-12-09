@@ -24,9 +24,7 @@ import {
 } from "@syncbase/cf";
 import { Model, buildSchemaDescriptor, field, model } from "@syncbase/client";
 import { initSyncbaseWasmSync } from "@syncbase/wasm";
-// Static WASM module import bundled cleanly by Wrangler:
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore Wrangler resolves .wasm static imports to WebAssembly.Module
+// Workers bundle a static `.wasm` import as a compiled `WebAssembly.Module`.
 import syncbaseWasmModule from "@syncbase/wasm/syncbase_wasm_bg.wasm";
 
 @model({ name: "Item", loadStrategy: "partial", syncGroupTemplates: ["team:{teamId}"] })

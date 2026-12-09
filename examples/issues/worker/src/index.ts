@@ -29,7 +29,7 @@ import {
 } from "@syncbase/cf";
 import { initSyncbaseWasmSync } from "@syncbase/wasm";
 // Cloudflare Workers statically bundle `.wasm` imports as `WebAssembly.Module`.
-import wasmModule from "../../../../packages/wasm/pkg/syncbase_wasm_bg.wasm";
+import wasmModule from "@syncbase/wasm/syncbase_wasm_bg.wasm";
 import lockfile from "../../syncbase.lock.json";
 import { ISSUES_COMMANDS, ISSUES_MODELS } from "../../src/shared/models.ts";
 

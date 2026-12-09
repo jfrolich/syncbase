@@ -21,13 +21,5 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomSequencerDO", "RoomFanoutDO"] }],
   "r2_buckets": [{ "binding": "SEGMENTS", "bucket_name": "syncbase-examples-segments" }],
-  "observability": { "enabled": true },
-  // Workspace packages resolve straight to source, as in the Vite examples.
-  "alias": {
-    "@syncbase/reactive": "../../packages/reactive/src/index.ts",
-    "@syncbase/client": "../../packages/client/src/index.ts",
-    "@syncbase/cf": "../../packages/cf/src/index.ts",
-    "@syncbase/runtime": "../../packages/runtime/src/index.ts",
-    "@syncbase/wasm": "../../packages/wasm/src/index.ts"
-  }
+  "observability": { "enabled": true }
 }

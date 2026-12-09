@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import stylex from "@stylexjs/unplugin";
 import react from "@vitejs/plugin-react";
@@ -35,20 +36,21 @@ function stage3DecoratorsPlugin(): Plugin {
   };
 }
 
-/** Workspace packages resolved straight to source (exact-match aliases). */
-const WORKSPACE_ENTRIES: Record<string, string> = {
-  "@syncbase/reactive": "packages/reactive/src/index.ts",
-  "@syncbase/client": "packages/client/src/index.ts",
-  "@syncbase/react": "packages/react/src/index.tsx",
-  "@syncbase/cf": "packages/cf/src/index.ts",
-  "@syncbase/runtime": "packages/runtime/src/index.ts",
-  "@syncbase/wasm": "packages/wasm/src/index.ts",
-  "@syncbase/ui": "packages/ui/src/index.ts",
-  "@syncbase/ui/tokens.stylex": "packages/ui/src/tokens.stylex.ts",
-  "@syncbase/ui/global.css": "packages/ui/src/global.css",
-};
+/**
+ * In this repository the `@syncbase/*` packages run from source, and the root tsconfig's `paths`
+ * say where each name's source is. tsrs, Bun and Wrangler read them; Vite needs them as aliases.
+ */
+const { paths } = (
+  JSON.parse(readFileSync(path.join(REPO_ROOT, "tsconfig.json"), "utf8")) as {
+    compilerOptions: { paths: Record<string, [string]> };
+  }
+).compilerOptions;
+const SOURCE_ALIASES = Object.entries(paths).map(([name, [file]]) => ({
+  find: new RegExp(`^${name.replace(/[/.]/g, "\\$&")}$`),
+  replacement: path.join(REPO_ROOT, file),
+}));
 
-/** Shared Vite config for the example apps: decorators, StyleX, React, workspace aliases. */
+/** Shared Vite config for the example apps: decorators, StyleX, React, the packages from source. */
 export function exampleConfig({ port }: { port: number }): UserConfig {
   return defineConfig({
     base: "./",
@@ -63,14 +65,7 @@ export function exampleConfig({ port }: { port: number }): UserConfig {
       }),
       react(),
     ],
-    resolve: {
-      alias: [
-        ...Object.entries(WORKSPACE_ENTRIES).map(([name, file]) => ({
-          find: new RegExp(`^${name.replace("/", "\\/")}$`),
-          replacement: path.join(REPO_ROOT, file),
-        })),
-      ],
-    },
+    resolve: { alias: SOURCE_ALIASES },
     server: { port, host: "127.0.0.1" },
   });
 }

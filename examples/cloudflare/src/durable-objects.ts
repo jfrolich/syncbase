@@ -35,7 +35,7 @@ import {
 } from "@syncbase/cf";
 import { initSyncbaseWasmSync } from "@syncbase/wasm";
 // Workers bundle a static `.wasm` import as a compiled `WebAssembly.Module`.
-import wasmModule from "../../../packages/wasm/pkg/syncbase_wasm_bg.wasm";
+import wasmModule from "@syncbase/wasm/syncbase_wasm_bg.wasm";
 import { APPS, type ExampleApp } from "./apps.ts";
 import type { DurableObjectStateFull, DurableObjectStubLike, Env } from "./cf-types.ts";
 import { type AppSlug, isSharedRoom, parseRoomIdentity, roomExpiresAt, roomIdentity, workspaceId } from "./rooms.ts";
