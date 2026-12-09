@@ -1,10 +1,15 @@
-// An agent is just another client. Bun, Node or a Worker.
-const store = new SyncedStore({
+// An agent is just another client, with the engine in its own process.
+const host = createInProcessHost({
   models: [Run, Step],
   commands: [recordUsage],
+  loadWasm: loadSyncbaseWasm,
+  transport: new WebSocketSyncTransport({ baseUrl, token }),
+});
+const store = new SyncedStore({
+  models: [Run, Step],
   userId: "agent:reviewer",
   syncGroups: ["proj:42"],                       // sees only what its token grants
-  transport: new WebSocketSyncTransport({ baseUrl, token }),
+  host,
 });
 await store.connect();
 

@@ -63,7 +63,7 @@ bun add -d @syncbase/vite @syncbase/cli
 
 `@syncbase/client` brings the engine (`@syncbase/wasm`) with it. An agent or a script that renders nothing needs only `@syncbase/client`.
 
-Models use TypeScript Stage 3 decorators (TypeScript ≥ 5.0, no `experimentalDecorators`). With Vite, add the plugin:
+Models use TypeScript Stage 3 decorators (no `experimentalDecorators`). With Vite, add the plugin.
 
 ```ts
 // vite.config.ts
@@ -102,56 +102,99 @@ export class Issue extends Model {
 export const MODELS = [Team, Issue];
 ```
 
-### 3. Create a store and connect
+### 3. Run a server
+
+For development, one command serves the models at `http://localhost:8080` from a folder on disk (it needs [Bun](https://bun.sh)). The second prints a token for a user; put it in `.env.local` as `VITE_SYNCBASE_TOKEN`.
+
+```bash
+bunx syncbase serve --schema src/models.ts --jwt-secret dev-secret
+bunx syncbase token --secret dev-secret --user alice --workspace default --groups team:eng
+```
+
+In production the server is a [Cloudflare Worker](#server-cloudflare) or [your own replicas](#server-multi-node-self-hosted), and your backend issues the tokens (see [Authorization](#authorization)).
+
+### 4. Create a store and connect
+
+The engine runs in a worker that every tab of the app shares. The worker entry is two lines:
+
+```ts
+// syncbase.worker.ts
+import { serveSyncbaseHost } from "@syncbase/client";
+import { MODELS } from "./models";
+
+serveSyncbaseHost({ models: MODELS });
+```
 
 ```ts
 // store.ts
-import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { createBrowserSyncbase } from "@syncbase/client";
 import { MODELS } from "./models";
 
-export const store = new SyncedStore({
+export const { store } = createBrowserSyncbase({
   models: MODELS,
+  // Keep the URL inline so the bundler emits the worker.
+  worker: (kind, name) =>
+    kind === "shared"
+      ? new SharedWorker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name })
+      : new Worker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name }),
+  baseUrl: "http://localhost:8080",
+  token: import.meta.env.VITE_SYNCBASE_TOKEN,
   userId: "alice",
   syncGroups: ["team:eng"],
-  persistence: "my-app",                 // OPFS, with IndexedDB fallback
-  transport: new WebSocketSyncTransport({
-    baseUrl: "https://sync.example.com",
-    token: await getToken(),             // HS256 JWT, see Authorization
-  }),
 });
 
-await store.restoreFromPersistence();    // instant warm start from disk
-await store.connect();                   // bootstrap / catch up, then live
+await store.connect(); // opens what an earlier visit saved, loads or catches up, then stays live
 ```
 
-### 4. Render
+### 5. Render
 
 ```tsx
+// App.tsx
 import { Suspense } from "react";
-import { SyncbaseProvider, useModel } from "@syncbase/react";
+import { SyncbaseProvider, useModel, useQuery } from "@syncbase/react";
+import { Issue, Team } from "./models";
+import { store } from "./store";
 
 function IssueList({ team: initialTeam }: { team: Team }) {
   const team = useModel(initialTeam); // tracks what this render reads
   return (
-    <ul>
-      {/* `team.issues` is an array; a slice still loading suspends briefly, then renders [] until it arrives */}
-      {team.issues.map((issue) => (
-        <li key={issue.id} onClick={() => { issue.status = "done"; void issue.save(); }}>
-          {issue.title} — {issue.status}
-        </li>
-      ))}
-    </ul>
+    <section>
+      <h2>{team.name}</h2>
+      <button onClick={() => void store.create(Issue, { teamId: team.id, title: "New issue" }).save()}>
+        New issue
+      </button>
+      <ul>
+        {/* `team.issues` is an array; a slice still loading suspends briefly, then renders [] until it arrives */}
+        {team.issues.map((issue) => (
+          <li key={issue.id} onClick={() => { issue.status = "done"; void issue.save(); }}>
+            {issue.title} — {issue.status}
+          </li>
+        ))}
+      </ul>
+    </section>
   );
+}
+
+function Teams() {
+  const teams = useQuery((s) => s.all(Team));
+  if (teams.length === 0) {
+    return (
+      <button onClick={() => void store.create(Team, { name: "Engineering" }, { id: "eng" }).save()}>
+        New team
+      </button>
+    );
+  }
+  return teams.map((team) => <IssueList key={team.id} team={team} />);
 }
 
 export const App = () => (
   <SyncbaseProvider store={store}>
-    <Suspense fallback={null}><Root /></Suspense>
+    <Suspense fallback={null}><Teams /></Suspense>
   </SyncbaseProvider>
 );
 ```
 
-`issue.save()` re-renders immediately, sends a field-level patch, and every other client viewing that issue updates within one round trip to the edge.
+Open the app in two browsers: a team or an issue made in one shows in the other. `issue.save()` re-renders immediately, sends a field-level patch, and every other client viewing that issue updates within one round trip to the edge.
 
 ## Models
 
@@ -246,34 +289,60 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 
 ## Store
 
-`SyncedStore` owns the object pool, the local engine, the optimistic overlay, subscriptions and the connection.
+A `SyncedStore` is what the app reads and writes: models, queries and the cache of rows it shows. The engine behind it, with the saved local copy, the commands and the one connection to the server, runs in an **engine host**: a worker in a browser, the same process elsewhere.
 
-### `new SyncedStore(options)`
+### `createBrowserSyncbase(options)`
+
+Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's worker, a `SharedWorker` where the browser has one; otherwise the tab elected leader runs it in a dedicated worker and the other tabs reach it through that tab.
 
 | Option | Type | Description |
 | --- | --- | --- |
 | `models` | `ModelClass[]` | All model classes. Required. |
-| `lockfile` | `syncbase.lock.json` | The schema lockfile. The store takes its schema and `schemaVersion` from it. |
-| `commands` | `CommandDefinition[]` | Semantic commands this client may run. |
-| `transport` | `SyncTransport` | `WebSocketSyncTransport`, or `InMemorySyncTransport` for tests. Omit for a local-only store. |
-| `localEngine` | `LocalEngineAdapter` | Override the engine. Default in browsers: the WASM engine in an OPFS Worker (SharedWorker leader across tabs). |
-| `userId` | `string` | Acting user or agent id. |
-| `clientId` | `string` | Stable id for this replica. Generated if omitted. |
+| `worker` | `(kind, name) => Worker \| SharedWorker` | Constructs the worker entry, a module that calls `serveSyncbaseHost`. Required. See the [Quickstart](#4-create-a-store-and-connect). |
+| `baseUrl` | `string` | The sync server. Required. |
+| `token` | `string` | The client's JWT. See [Authorization](#authorization). |
+| `userId` | `string` | Acting user id. |
 | `syncGroups` | `string[]` | Groups this client subscribes to. Must be a subset of what its token grants. |
-| `persistence` | `string \| SyncPersistence` | A database name (OPFS → IndexedDB) or a custom adapter. Omit for memory only. |
-| `maxCachedModels` | `number` | Soft cap on hydrated models before LRU dehydration of unwatched slices. |
-| `dehydrateAfterMs` | `number` | Grace period before an unwatched partial slice is dehydrated (default `30000`). |
+| `lockfile` | `syncbase.lock.json` | The schema lockfile. The store takes its schema and `schemaVersion` from it; give the worker entry the same one. |
+| `dbName` | `string` | Name of the saved local copy and of the shared worker (default `syncbase-<userId>`). |
 | `schemaVersion` | `number` | This client's schema version (default: the lockfile's, else `1`). |
-| `migrations` | `MigrationRegistry \| Migration[]` | Forward migrations for rows and pending ops persisted by older versions. |
-| `onUpgradeRequired` | `(info) => void` | Called when the server rejects this client's schema version (HTTP 426). |
+| `maxCachedModels` | `number` | Rows a tab keeps beyond those its live queries show (default `5000`). |
+| `dehydrateAfterMs` | `number` | How long a query nobody watches keeps its result (default `30000`). |
+| `onUpgradeRequired` | `(info) => void` | Called when the server or the host needs another schema version (HTTP 426). |
+| `onReject` | `(reject) => void` | Called when the host or the server refuses one of this store's writes. |
+
+### `serveSyncbaseHost(options)` and `createInProcessHost(options)`
+
+`serveSyncbaseHost` is the whole worker entry. `createInProcessHost` makes a host in the current process, for agents, scripts and tests: pass it as `host` to `new SyncedStore`. See [Agents](#agents).
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `models` | `ModelClass[]` | All model classes (or `schema`, or a `lockfile`). |
+| `lockfile` | `syncbase.lock.json` | The schema lockfile, the same one the store is given. |
+| `commands` | `CommandDefinition[]` | Semantic commands. They run in the host. |
+| `schemaVersion` | `number` | The app's schema version (default: the lockfile's, else `1`). |
+| `migrations` | `MigrationRegistry \| Migration[]` | Forward migrations for a local copy and pending writes saved by an older version. |
+| `dbName` | `string` | Name of the saved local copy. |
+| `transport` | `SyncTransport` | `createInProcessHost` only: `WebSocketSyncTransport`, or `InMemorySyncTransport` for tests. Omit for a local-only store. The worker gets its connection from `createBrowserSyncbase`. |
+| `loadWasm` | `() => Promise<module>` | The engine. `serveSyncbaseHost` loads `@syncbase/wasm` itself; give `createInProcessHost` `loadSyncbaseWasm` from `@syncbase/wasm`. |
+
+### `new SyncedStore(options)`
+
+`createBrowserSyncbase` calls this for you. Outside a browser:
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `models` | `ModelClass[]` | All model classes. Required. |
+| `host` | engine host | From `createInProcessHost(...)`. Required. |
+| `lockfile`, `userId`, `clientId`, `syncGroups`, `schemaVersion`, `maxCachedModels`, `dehydrateAfterMs`, `onUpgradeRequired`, `onReject` | | As above. `clientId` is a stable id for this replica, generated if omitted. |
 
 ### Methods
 
 | Method | Description |
 | --- | --- |
-| `connect(): Promise<void>` | Bootstrap (or catch up from `headSeq`) and open the live socket. Reconnects with backoff. |
+| `connect(): Promise<void>` | Open the saved local copy, then load or catch up and stay live. Reconnects with backoff. Offline with a saved copy it resolves too. |
 | `disconnect()` / `dispose()` | Close the connection / release everything. |
-| `restoreFromPersistence(): Promise<boolean>` | Load the persisted replica and pending writes. Returns `false` on a cold start. |
+| `restoreLocal(): Promise<boolean>` | Open the saved local copy without touching the network. `true` when an earlier visit left one, so the app can render from it while `connect()` catches up. `connect()` calls it itself. |
 | `flushPersistence()` / `clearPersistence()` | Force a write to disk / wipe local data. |
 | `create(Model, fields?, { id?, syncGroups? })` | New unsaved instance bound to the store. Call `save()`. |
 | `get(Model, id)` | Synchronous lookup. Returns `undefined` if not loaded. |
@@ -380,7 +449,8 @@ export const recordUsage = defineCommand<{ tokens: number }>({
   },
 });
 
-const store = new SyncedStore({ models, commands: [recordUsage] /* … */ });
+serveSyncbaseHost({ models, commands: [recordUsage] });   // syncbase.worker.ts: commands run in the host
+
 await store.runCommand(recordUsage, run, { tokens: 1840 });
 ```
 
@@ -548,20 +618,21 @@ Read fields, `@belongsTo`, `@hasMany`, and `@crdtField` properties directly in J
 
 ## Agents
 
-An agent is a client like any other: it gets a token with the sync groups it may see, creates a `SyncedStore` with the same models, and writes through the same API. Run it in a browser, a Worker, Bun or Node.
+An agent is a client like any other: it gets a token with the sync groups it may see, creates a `SyncedStore` with the same models, and writes through the same API. Outside a browser the engine runs in the agent's own process.
 
 ```ts
-// agent.ts — runs in Bun / Node / a Worker
-import { SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+// agent.ts — runs in Bun as it is, and in Node once compiled (Node does not run decorators)
+import { SyncedStore, WebSocketSyncTransport, createInProcessHost } from "@syncbase/client";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { MODELS, recordUsage, AgentRun, AgentStep } from "./models";
 
-const store = new SyncedStore({
+const host = createInProcessHost({
   models: MODELS,
   commands: [recordUsage],
-  userId: "agent:reviewer",
-  syncGroups: ["proj:42"],
+  loadWasm: loadSyncbaseWasm,
   transport: new WebSocketSyncTransport({ baseUrl: SYNC_URL, token: AGENT_TOKEN }),
 });
+const store = new SyncedStore({ models: MODELS, userId: "agent:reviewer", syncGroups: ["proj:42"], host });
 await store.connect();
 
 const run = await store.query(AgentRun).where("projectId", "42").first({ suspend: false });
