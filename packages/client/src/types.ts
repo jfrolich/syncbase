@@ -7,7 +7,6 @@ export * from "./query-types.ts";
 export type LoadStrategy =
   | "instant"
   | "placeholder"
-  | "lazy"
   | "partial"
   | "explicit"
   | "local";

@@ -416,11 +416,11 @@
 
       <div class="ag-sub">
         <h3>Being allowed to see a row does not mean downloading it.</h3>
-        <p>A workspace can hold far more rows than a phone should carry. Each kind of row has a loading rule, set with <code>loadStrategy</code> on the model. In each picture, a dot is a row and an orange dot is a row on the device.</p>
+        <p>A workspace can hold far more rows than a phone should carry. Each kind of row has a loading rule. Rows load whole unless you set <code>loadStrategy</code> on the model. In each picture, a dot is a row and an orange dot is a row on the device.</p>
       </div>
       <div class="grid cells cells-3 ag-load">
-        <div class="cell reveal"><div class="ag-dots" aria-hidden="true"><i></i></div><span class="label">"instant"</span><h3 class="h-card">All of it, when the app starts</h3><p>Every row the device may see is loaded up front, so every query is answered on the device. For small lists every screen needs: teams, people, labels.</p></div>
-        <div class="cell reveal"><div class="ag-dots" aria-hidden="true"><i style="--h:20px"></i></div><span class="label">"partial" <small>· the default</small></span><h3 class="h-card">A page at a time</h3><p>A list asks the server for one page (100 rows unless you ask for more), and a single row is fetched by its id when something opens it. The device keeps what it received, answers the same query itself from then on and follows the changes. For long lists: issues, messages.</p></div>
+        <div class="cell reveal"><div class="ag-dots" aria-hidden="true"><i></i></div><span class="label">"instant" <small>· the default</small></span><h3 class="h-card">All of it, when the app starts</h3><p>Every row the device may see is loaded up front, so every query is answered on the device. For most things: teams, people, labels, projects.</p></div>
+        <div class="cell reveal"><div class="ag-dots" aria-hidden="true"><i style="--h:20px"></i></div><span class="label">"partial"</span><h3 class="h-card">A page at a time</h3><p>A list asks the server for one page (100 rows unless you ask for more), and a single row is fetched by its id when something opens it. The device keeps what it received, answers the same query itself from then on and follows the changes. For lists too long to download whole: issues, messages.</p></div>
         <div class="cell reveal"><div class="ag-dots local" aria-hidden="true"><i></i></div><span class="label">"local"</span><h3 class="h-card">Never leaves the device</h3><p>Kept in the local copy and never sent anywhere. For unsent drafts and view settings.</p></div>
       </div>
     </div>
@@ -693,8 +693,8 @@
         <table class="compare ag-cheat">
           <thead><tr><th>You are building</th><th class="us">Use</th><th>What you get</th></tr></thead>
           <tbody>
-            <tr><th>A small list every screen needs<small>teams, people, labels</small></th><td class="us"><a class="inline" href="/docs#model-options"><code>loadStrategy: "instant"</code></a></td><td>Loaded whole when the app starts, then always there.</td></tr>
-            <tr><th>A long list<small>issues, messages, runs</small></th><td class="us"><a class="inline" href="/docs#queries"><code>loadStrategy: "partial"</code></a> and a query</td><td>One page at a time. Your own edits show at once, also offline.</td></tr>
+            <tr><th>Most of your data<small>teams, people, labels</small></th><td class="us"><a class="inline" href="/docs#model-options"><code>@model()</code></a>, nothing to set</td><td>Loaded whole when the app starts, then always there.</td></tr>
+            <tr><th>A list too long to download whole<small>issues, messages, runs</small></th><td class="us"><a class="inline" href="/docs#queries"><code>loadStrategy: "partial"</code></a> and a query</td><td>One page at a time. Your own edits show at once, also offline.</td></tr>
             <tr><th>Ordinary fields<small>title, status, assignee</small></th><td class="us"><a class="inline" href="/docs#field-edits"><code>@field()</code> and <code>save()</code></a></td><td>Only the changed fields are sent. Edits to different fields are all kept.</td></tr>
             <tr><th>A counter or a total<small>votes, usage, stock</small></th><td class="us"><a class="inline" href="/docs#commands"><code>defineCommand()</code></a></td><td>The action runs again on the newest value, so nothing is lost.</td></tr>
             <tr><th>Text several people type in<small>descriptions, agent output</small></th><td class="us"><a class="inline" href="/docs#crdt-fields"><code>@crdtField()</code></a></td><td>Everyone's typing is merged, and streams to others as it is written.</td></tr>

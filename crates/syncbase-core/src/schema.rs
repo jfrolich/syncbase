@@ -8,10 +8,9 @@ use crate::value::{RowState, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LoadStrategy {
+    #[default]
     Instant,
     Placeholder,
-    Lazy,
-    #[default]
     Partial,
     Explicit,
     Local,

@@ -76,7 +76,7 @@ export default defineConfig({ plugins: [react(), syncbase()] });
 // models.ts
 import { Model, model, field, belongsTo, hasMany, type ReactiveCollection } from "@syncbase/client";
 
-@model({ name: "Team", loadStrategy: "instant" })
+@model({ name: "Team" })
 export class Team extends Model {
   @field() accessor name = "";
   @hasMany(() => Issue, { foreignKey: "teamId" }) accessor issues!: ReactiveCollection<Issue>;
@@ -180,7 +180,7 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | `string` | class name | Stable model name on the wire and in storage. Set it explicitly; minifiers rename classes. |
-| `loadStrategy` | `"instant" \| "partial" \| "lazy" \| "placeholder" \| "explicit" \| "local"` | `"partial"` | When rows are loaded. See below. |
+| `loadStrategy` | `"instant" \| "partial" \| "placeholder" \| "explicit" \| "local"` | `"instant"` | When rows are loaded. See below. |
 | `indexes` | `{ name: string; fields: string[] }[]` | `[]` | Extra composite indexes. |
 | `syncGroups` | `(row) => string[]` | — | Computes the sync groups a row belongs to. Authorization and routing derive from this. |
 | `syncGroupTemplates` | `string[]` | `[]` | Declarative form, e.g. `["team:{teamId}"]`. Used by schema extraction and diffing. |
@@ -188,9 +188,8 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 
 **Load strategies**
 
-- `instant` — loaded with the bootstrap. Use for small, always-needed tables (teams, users, labels).
-- `partial` — never loaded as a whole. A query (`store.query(Issue).where("teamId", id)…`) is answered by the server once; the client keeps the rows of the answer, runs the query locally from then on (your own writes show at once, also offline) and follows the server's changes. A count or a total is the server's number, kept current with the changes the client sees. A collection (`team.issues`, `store.where(Issue, "teamId", id)`) is such a query too: a page of its rows that `loadMore()` grows. Every query reads a page: without `.limit(n)`, the first 100 rows (`DEFAULT_PAGE_SIZE`). Nothing downloads a slice or the model.
-- `lazy` — loaded by primary key on first access (`store.getSuspense`).
+- `instant` (the default) — loaded with the bootstrap, so every query is answered on the device. Right for most models; change it for a table too large to download whole.
+- `partial` — for large tables (issues, messages, events): never loaded as a whole. A query (`store.query(Issue).where("teamId", id)…`) is answered by the server once; the client keeps the rows of the answer, runs the query locally from then on (your own writes show at once, also offline) and follows the server's changes. A count or a total is the server's number, kept current with the changes the client sees. A collection (`team.issues`, `store.where(Issue, "teamId", id)`) is such a query too: a page of its rows that `loadMore()` grows. Every query reads a page: without `.limit(n)`, the first 100 rows (`DEFAULT_PAGE_SIZE`). Nothing downloads a slice or the model.
 - `placeholder`, `explicit` — loaded only when your code asks.
 - `local` — never synced; lives only in this client.
 

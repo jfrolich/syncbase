@@ -1,10 +1,10 @@
-// A small table every screen needs: loaded whole when the app starts.
-@model({ name: "Team", loadStrategy: "instant" })
+// Loaded whole when the app starts. That is the default, so there is nothing to set.
+@model({ name: "Team" })
 export class Team extends Model {
   @field() accessor name = "";
 }
 
-// A big table: loaded one page at a time, as screens ask for it.
+// A big table: "partial" loads it one page at a time, as screens ask for it.
 // A device receives an issue only if its token holds one of these groups.
 @model({
   name: "Issue",

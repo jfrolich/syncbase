@@ -183,6 +183,7 @@ export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {
 
 export interface ModelOptions<T = any> {
   name?: string;
+  /** When the model's rows are loaded (default `"instant"`: all of them, with the bootstrap). */
   loadStrategy?: LoadStrategy;
   indexes?: IndexSchema[];
   allowedSyncGroupPrefixes?: string[];
@@ -206,7 +207,7 @@ export function model<T = any>(options: ModelOptions<T> = {}) {
     const modelMeta: ModelMeta = {
       name,
       ctor: target,
-      loadStrategy: options.loadStrategy ?? "partial",
+      loadStrategy: options.loadStrategy ?? "instant",
       fields: new Map(pending.fields),
       belongsTo: new Map(pending.belongsTo),
       hasMany: new Map(pending.hasMany),

@@ -26,14 +26,14 @@ export type LinearStatus =
 
 export type LinearPriority = 0 | 1 | 2 | 3 | 4; // 0 None, 1 Urgent, 2 High, 3 Medium, 4 Low
 
-@model({ name: "User", loadStrategy: "instant" })
+@model({ name: "User" })
 export class User extends Model {
   @field() accessor name = "";
   @field() accessor handle = "";
   @field() accessor color = "#6366f1";
 }
 
-@model({ name: "Team", loadStrategy: "instant" })
+@model({ name: "Team" })
 export class Team extends Model {
   @field() accessor name = "";
   @field() accessor key = "";
@@ -42,7 +42,7 @@ export class Team extends Model {
   @hasMany(() => Issue, { foreignKey: "teamId" }) accessor issues!: ReactiveCollection<Issue>;
 }
 
-@model({ name: "Cycle", loadStrategy: "instant" })
+@model({ name: "Cycle" })
 export class Cycle extends Model {
   @field() accessor name = "";
   @field({ indexed: true }) accessor teamId = "";
@@ -51,7 +51,7 @@ export class Cycle extends Model {
   @hasMany(() => Issue, { foreignKey: "cycleId" }) accessor issues!: ReactiveCollection<Issue>;
 }
 
-@model({ name: "Project", loadStrategy: "instant" })
+@model({ name: "Project" })
 export class Project extends Model {
   @field() accessor name = "";
   @field() accessor status = "In Progress";

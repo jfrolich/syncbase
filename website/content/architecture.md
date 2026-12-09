@@ -175,13 +175,13 @@ Every row carries one or more labels called *sync groups*, such as `team:eng` or
 The same check runs on first load, on paging and on live changes. A row outside a device's groups never reaches it, so there is nothing to hide in the interface. For writing, the sequencer also refuses edits to rows outside the writer's groups, and you can add your own rules in code, such as "only the creator may delete" or "agents cannot approve".
 
 ```ts
-// A small table every screen needs: loaded whole when the app starts.
-@model({ name: "Team", loadStrategy: "instant" })
+// Loaded whole when the app starts. That is the default, so there is nothing to set.
+@model({ name: "Team" })
 export class Team extends Model {
   @field() accessor name = "";
 }
 
-// A big table: loaded one page at a time, as screens ask for it.
+// A big table: "partial" loads it one page at a time, as screens ask for it.
 // A device receives an issue only if its token holds one of these groups.
 @model({
   name: "Issue",
@@ -211,12 +211,12 @@ const token = await signSyncbaseToken(
 );
 ```
 
-Being allowed to see a row does not mean downloading it. Each kind of row has a loading rule, set with `loadStrategy` on the model:
+Being allowed to see a row does not mean downloading it. Each kind of row has a loading rule. Rows load whole unless you set `loadStrategy` on the model:
 
 | `loadStrategy` | What is loaded | Use for |
 | --- | --- | --- |
-| `"instant"` | All of it, when the app starts. Every row the device may see is loaded up front, so every query is answered on the device. | Small lists every screen needs: teams, people, labels |
-| `"partial"` (the default) | A page at a time. A list asks the server for one page (100 rows unless you ask for more), and a single row is fetched by its id when something opens it. The device keeps what it received, answers the same query itself from then on and follows the changes. | Long lists: issues, messages |
+| `"instant"` (the default) | All of it, when the app starts. Every row the device may see is loaded up front, so every query is answered on the device. | Most things: teams, people, labels, projects |
+| `"partial"` | A page at a time. A list asks the server for one page (100 rows unless you ask for more), and a single row is fetched by its id when something opens it. The device keeps what it received, answers the same query itself from then on and follows the changes. | Lists too long to download whole: issues, messages |
 | `"local"` | Nothing is sent anywhere; the row stays in the local copy | Unsent drafts, view settings |
 
 ## 06 — AI agents
@@ -341,8 +341,8 @@ The bucket in the search test was a folder on the test machine, so its times con
 
 | You are building | Use | What you get |
 | --- | --- | --- |
-| A small list every screen needs (teams, people, labels) | [`loadStrategy: "instant"`]({{origin}}/docs#model-options) | Loaded whole when the app starts, then always there. |
-| A long list (issues, messages, runs) | [`loadStrategy: "partial"`]({{origin}}/docs#queries) and a query | One page at a time. Your own edits show at once, also offline. |
+| Most of your data (teams, people, labels) | [`@model()`]({{origin}}/docs#model-options), nothing to set | Loaded whole when the app starts, then always there. |
+| A list too long to download whole (issues, messages, runs) | [`loadStrategy: "partial"`]({{origin}}/docs#queries) and a query | One page at a time. Your own edits show at once, also offline. |
 | Ordinary fields (title, status, assignee) | [`@field()` and `save()`]({{origin}}/docs#field-edits) | Only the changed fields are sent. Edits to different fields are all kept. |
 | A counter or a total (votes, usage, stock) | [`defineCommand()`]({{origin}}/docs#commands) | The action runs again on the newest value, so nothing is lost. |
 | Text several people type in (descriptions, agent output) | [`@crdtField()`]({{origin}}/docs#crdt-fields) | Everyone's typing is merged, and streams to others as it is written. |

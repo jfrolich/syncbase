@@ -1025,7 +1025,7 @@ export class SyncedStore {
    */
   _sliceOf(ModelCtor: ModelClass, indexName?: string, keyValue?: string): SliceKey | null {
     const meta = getModelMeta(ModelCtor);
-    if (!this._upstream || (meta.loadStrategy !== "partial" && meta.loadStrategy !== "lazy")) return null;
+    if (!this._upstream || meta.loadStrategy !== "partial") return null;
     return indexName === undefined || keyValue === undefined ? modelSlice(meta.name) : { model: meta.name, indexName, keyValue };
   }
 
@@ -1091,7 +1091,7 @@ export class SyncedStore {
     return this._cache.entry({ spec: { model }, mode: "get", ids: [id] });
   }
 
-  /** A partial (or lazy) model's row the server was not asked for yet: its fetch. */
+  /** A row of a model that is not loaded whole, which the server was not asked for yet: its fetch. */
   private pointSlice(meta: ReturnType<typeof getModelMeta>, id: string): Promise<void> | null {
     if (!this._upstream || meta.loadStrategy === "instant" || meta.loadStrategy === "local") return null;
     if (this.isSliceLoaded(meta.name, "id", id)) return null;
@@ -1258,7 +1258,7 @@ export class SyncedStore {
       release?.();
       release = watched ? cache.hold(entryOf(limit)) : null;
     };
-    const partial = () => this._upstream && (meta.loadStrategy === "partial" || meta.loadStrategy === "lazy");
+    const partial = () => this._upstream && meta.loadStrategy === "partial";
     const col = new ReactiveCollection<T>({
       modelName: meta.name,
       indexName,

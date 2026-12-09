@@ -313,10 +313,9 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
         Team: "instant",
         Doc: "partial",
         Draft: "local",
-        Profile: "lazy",
         Archive: "explicit",
         Stub: "placeholder",
-        Unnamed: "partial",
+        Unnamed: "instant",
       });
 
       // The same descriptor whichever way the classes are read: by the type checker, or at runtime.

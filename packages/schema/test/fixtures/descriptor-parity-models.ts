@@ -72,11 +72,6 @@ export class Draft extends Model {
   @field() accessor text = "";
 }
 
-@model({ name: "Profile", loadStrategy: "lazy" })
-export class Profile extends Model {
-  @field() accessor bio = "";
-}
-
 @model({ name: "Archive", loadStrategy: "explicit" })
 export class Archive extends Model {
   @field() accessor blob = "";
@@ -92,4 +87,4 @@ export class Unnamed extends Model {
   @field() accessor x = "";
 }
 
-export const MODELS = [Team, Doc, Draft, Profile, Archive, Stub, Unnamed];
+export const MODELS = [Team, Doc, Draft, Archive, Stub, Unnamed];

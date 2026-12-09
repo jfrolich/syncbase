@@ -436,8 +436,7 @@ export class SyncbaseQuery<T extends Model> {
   }
 }
 
-/** Whether queries of `ctor` always read a page: a model loaded in parts (`partial`, `lazy`). */
+/** Whether queries of `ctor` always read a page: a model loaded in parts (`partial`). */
 function isPaged(ctor: ModelClass): boolean {
-  const strategy = getModelMeta(ctor).loadStrategy;
-  return strategy === "partial" || strategy === "lazy";
+  return getModelMeta(ctor).loadStrategy === "partial";
 }

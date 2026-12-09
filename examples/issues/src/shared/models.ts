@@ -16,7 +16,7 @@ export const yjsCodec = createYjsCodec(Y);
 
 export type IssueStatus = "backlog" | "in_progress" | "done";
 
-@model({ name: "Team", loadStrategy: "instant" })
+@model({ name: "Team" })
 export class Team extends Model {
   @field() accessor name = "";
   @field() accessor key = "";

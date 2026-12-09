@@ -47,7 +47,7 @@ export interface InlineToolCall {
   output?: string;
 }
 
-@model({ name: "Project", loadStrategy: "instant" })
+@model({ name: "Project" })
 export class Project extends Model {
   @field() accessor name = "";
   @field() accessor repoPath = "";
@@ -113,7 +113,7 @@ export class AgentStep extends Model {
   @field({ indexed: true, default: () => Date.now() }) accessor createdAt = Date.now();
 }
 
-@model({ name: "ApprovalGate", loadStrategy: "instant" })
+@model({ name: "ApprovalGate" })
 export class ApprovalGate extends Model {
   @field({ indexed: true }) accessor runId = "";
   @field({ indexed: true }) accessor projectId = "";

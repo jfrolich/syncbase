@@ -29,7 +29,7 @@ import {
   crdtCodecKindOfName,
 } from "./schema.ts";
 
-const LOAD_STRATEGIES: readonly LoadStrategy[] = ["instant", "placeholder", "lazy", "partial", "explicit", "local"];
+const LOAD_STRATEGIES: readonly LoadStrategy[] = ["instant", "placeholder", "partial", "explicit", "local"];
 
 export interface ParseTsSchemaOptions {
   /** Override schema version (falls back to `export const schemaVersion = N` or `1`). */
@@ -298,7 +298,7 @@ function extractModelIR(
   const className = cls.name?.text ?? "AnonymousModel";
   const modelName = (optsObj ? getStringProp(optsObj, "name") : undefined) ?? className;
   const rawStrategy = optsObj ? getStringProp(optsObj, "loadStrategy") : undefined;
-  const loadStrategy = LOAD_STRATEGIES.find((s) => s === rawStrategy) ?? "partial";
+  const loadStrategy = LOAD_STRATEGIES.find((s) => s === rawStrategy) ?? "instant";
   const allowedSyncGroupPrefixes =
     (optsObj ? getStringArrayProp(optsObj, "allowedSyncGroupPrefixes") : undefined) ?? [];
 
