@@ -35,26 +35,36 @@ import type { DeclarativeMigration, MigrationRegistry, SchemaDescriptor, SchemaM
 import type { SegmentCodec } from "./bindings.ts";
 import type { CrdtMergeFn } from "./crdt-row-compaction.ts";
 import {
+  type IndexCompactionCheckpoint,
   type IndexCompactionResult,
   type IndexCompactionStepOptions,
+  compactIndexOnce,
   compactIndexUntilDone,
+  indexCompactionOptionsJson,
+  indexNeedsReindex,
 } from "./index-compaction.ts";
 import {
   type LeveledCompactionOptions,
   type LeveledCompactionResult,
   type OrphanSweepOptions,
   type OrphanSweepResult,
+  type RowCompactionCheckpoint,
   compactLeveled,
+  compactLeveledOnce,
+  isRowCompactionDue,
   sweepOrphans,
 } from "./leveled-compaction.ts";
 import {
   CompactorFencedError,
   type LevelsManifestCache,
+  type ManifestV2,
   ObjectManifestStore,
+  resolveAllSegments,
   toManifestV2,
 } from "./manifest-v2.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
-import type { IndexLevelsCache } from "./search-index.ts";
+import type { CompactionSliceBudget, IndexLevelsCache } from "./search-index.ts";
+import { isRangeReadableCodec } from "./wasm-codec.ts";
 
 export interface WorkspaceCompactorOptions {
   store: ObjectStoreLike;
@@ -99,6 +109,33 @@ export interface WorkspaceCompactorOptions {
 export interface WorkspaceCompactionResult {
   rows: LeveledCompactionResult[];
   index: IndexCompactionResult[];
+}
+
+/** Serializable checkpoint for a paused row or index compaction slice. */
+export type CompactionSliceCheckpoint = RowCompactionCheckpoint | IndexCompactionCheckpoint;
+
+export interface CompactStepOptions {
+  /** Compact `l0` even when it holds fewer than `l0FanIn` segments. */
+  force?: boolean;
+  /** Force a whole-index merge (use only for small workspaces or explicit requests). */
+  forceIndex?: boolean;
+  /** Bound one slice's I/O (e.g. inside a Durable Object alarm). */
+  slice?: CompactionSliceBudget;
+  /** Resume a paused slice returned by a prior `compactStep` call. */
+  resume?: CompactionSliceCheckpoint;
+  rowOptions?: LeveledCompactionOptions;
+  indexOptions?: IndexCompactionStepOptions;
+}
+
+export interface CompactStepResult {
+  status: "idle" | "in_progress" | "compacted" | "aborted";
+  kind: "none" | "rows" | "index";
+  /** Present when `status === "in_progress"`: persist and pass as `resume` next alarm. */
+  checkpoint: CompactionSliceCheckpoint | null;
+  /** True when another compaction step (rows or index) is due right now. */
+  moreDue: boolean;
+  rows?: LeveledCompactionResult;
+  index?: IndexCompactionResult;
 }
 
 export class WorkspaceCompactor {
@@ -156,6 +193,128 @@ export class WorkspaceCompactor {
     return this.serialized(async () => {
       const compactorEpoch = await this.ensureClaimed();
       return compactorEpoch === null ? [] : this.runIndex(compactorEpoch, options);
+    });
+  }
+
+  /**
+   * Run at most one bounded compaction slice (resuming `options.resume` if
+   * given, otherwise one due row step, otherwise one due index step). Designed
+   * for memory- and subrequest-bounded hosts such as Cloudflare Durable Object
+   * alarms: persist `checkpoint` whenever `status === "in_progress"` and
+   * re-arm while `status === "in_progress" || moreDue`.
+   */
+  compactStep(options?: CompactStepOptions): Promise<CompactStepResult> {
+    return this.serialized(async () => {
+      if (options?.resume && this._epoch === null) {
+        // Adopt the checkpoint's claimed epoch across host restarts/evictions
+        // without bumping `compactorEpoch` and fencing our own in-flight work.
+        this._epoch = options.resume.compactorEpoch;
+      }
+      const compactorEpoch = await this.ensureClaimed();
+      if (compactorEpoch === null) {
+        return { status: "idle", kind: "none", checkpoint: null, moreDue: false };
+      }
+      const o = this._options;
+      const rowOpts: LeveledCompactionOptions = { ...this.checkpointLifetime(), ...o.compaction, ...options?.rowOptions };
+      const idxOpts: IndexCompactionStepOptions = {
+        ...this.checkpointLifetime(),
+        ...o.indexCompaction,
+        ...options?.indexOptions,
+        ...(options?.forceIndex !== undefined ? { force: options.forceIndex } : {}),
+      };
+
+      const checkMoreDue = async (manifest: ManifestV2): Promise<boolean> => {
+        const resolved = await resolveAllSegments(
+          o.store,
+          o.prefix,
+          manifest,
+          o.levelsCache ? { cache: o.levelsCache } : {},
+        );
+        if (isRowCompactionDue(resolved.l0, resolved.byLevel, rowOpts)) return true;
+        const wasm = o.codec && isRangeReadableCodec(o.codec) ? o.codec.searchIndex : undefined;
+        if (wasm) {
+          if (wasm.indexJobDue(JSON.stringify(manifest.index), indexCompactionOptionsJson({ ...idxOpts, force: false }))) {
+            return true;
+          }
+          const targetVersion = Math.max(1, o.schemaVersion ?? manifest.schemaVersion ?? 1);
+          const fp = wasm.indexSchemaFingerprint(JSON.stringify(o.schema), targetVersion);
+          if (indexNeedsReindex(manifest.index, fp, resolved.all.length > 0)) return true;
+        }
+        return false;
+      };
+
+      if (!options?.resume || options.resume.kind === "rows") {
+        const rowRes = await compactLeveledOnce({
+          store: o.store,
+          prefix: o.prefix,
+          schema: o.schema,
+          codec: o.codec,
+          options: rowOpts,
+          force: options?.force === true,
+          schemaVersion: o.schemaVersion,
+          migrations: o.migrations,
+          crdtCompactors: o.crdtCompactors,
+          levelsCache: o.levelsCache,
+          compactorEpoch,
+          slice: options?.slice,
+          resume: options?.resume?.kind === "rows" ? options.resume : undefined,
+        });
+        if (rowRes) {
+          if (rowRes.status === "in_progress") {
+            return {
+              status: "in_progress",
+              kind: "rows",
+              checkpoint: rowRes.checkpoint ?? null,
+              moreDue: true,
+              rows: rowRes,
+            };
+          }
+          return {
+            status: rowRes.status,
+            kind: "rows",
+            checkpoint: null,
+            moreDue: rowRes.status === "compacted" ? await checkMoreDue(rowRes.manifest) : false,
+            rows: rowRes,
+          };
+        }
+        if (options?.resume) {
+          return { status: "idle", kind: "none", checkpoint: null, moreDue: false };
+        }
+      }
+
+      const idxRes = await compactIndexOnce({
+        store: o.store,
+        prefix: o.prefix,
+        schema: o.schema,
+        codec: o.codec,
+        options: idxOpts,
+        schemaVersion: o.schemaVersion,
+        migrations: o.migrations,
+        levelsCache: o.levelsCache,
+        indexLevelsCache: o.indexLevelsCache,
+        compactorEpoch,
+        slice: options?.slice,
+        resume: options?.resume?.kind === "index" ? options.resume : undefined,
+      });
+      if (!idxRes) {
+        return { status: "idle", kind: "none", checkpoint: null, moreDue: false };
+      }
+      if (idxRes.status === "in_progress") {
+        return {
+          status: "in_progress",
+          kind: "index",
+          checkpoint: idxRes.checkpoint ?? null,
+          moreDue: true,
+          index: idxRes,
+        };
+      }
+      return {
+        status: idxRes.status,
+        kind: "index",
+        checkpoint: null,
+        moreDue: idxRes.status === "compacted" ? await checkMoreDue(idxRes.manifest) : false,
+        index: idxRes,
+      };
     });
   }
 

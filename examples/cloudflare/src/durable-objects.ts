@@ -23,6 +23,8 @@ import {
 } from "@syncbase/client";
 import {
   type CommitBatchEntry,
+  type CompactionSliceBudget,
+  type CompactionSliceCheckpoint,
   type HibernatableWebSocket,
   MANIFEST_FORMAT_VERSION,
   type RowEviction,
@@ -44,12 +46,20 @@ export const MAX_ROOM_EVENTS = 20_000;
 /** A shared workspace takes a week of everyone's edits (typing is many small events). */
 export const MAX_SHARED_ROOM_EVENTS = 500_000;
 const FLUSH_THRESHOLD_EVENTS = 50;
-/**
- * Compact as soon as a flush adds a second segment. Posting lists skip tombstones, so until a
- * delete is merged into the segment that holds the row, an index read still finds the old row.
- */
 const COMPACT_AT_SEGMENTS = 2;
 const MAINTENANCE_DELAY_MS = 10_000;
+const CONTINUATION_DELAY_MS = 100;
+/** Output segment and index file caps tuned for a 128 MB Durable Object (~8-12 MB peak per merge). */
+const DO_MAX_SEGMENT_BYTES = 4 * 1024 * 1024;
+const DO_MAX_INDEX_FILE_BYTES = 4 * 1024 * 1024;
+/** Work budget per alarm so arbitrarily large workspaces stay within DO subrequest and CPU limits. */
+const DO_COMPACTION_SLICE: CompactionSliceBudget = {
+  maxBytes: 16 * 1024 * 1024,
+  maxRequests: 200,
+};
+/** Small demo rooms compact eagerly to one segment; larger workspaces follow standard leveled fan-in. */
+const SMALL_ROOM_BYTES = 4 * 1024 * 1024;
+const COMPACTION_CHECKPOINT_KEY = "compaction_checkpoint";
 
 export function getWasm() {
   return initSyncbaseWasmSync(wasmModule as unknown as WebAssembly.Module);
@@ -232,16 +242,59 @@ export class RoomSequencerDO {
     await this.ctx.storage.setAlarm(Date.now() + MAINTENANCE_DELAY_MS);
   }
 
-  private async compact(_id: RoomIdentity, rt: SequencerRuntime) {
-    await rt.sequencer.flushL0ToR2();
-    if (rt.sequencer.manifest.segments.length < 2) return null;
-    this.counters.compactions++;
-    return rt.sequencer.compactLeveled({ force: true });
+  private loadCompactionCheckpoint(): CompactionSliceCheckpoint | null {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS room_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    const row = sql
+      .exec<{ v: string }>("SELECT v FROM room_meta WHERE k = ?", COMPACTION_CHECKPOINT_KEY)
+      .toArray()[0];
+    if (!row) return null;
+    try {
+      return JSON.parse(row.v) as CompactionSliceCheckpoint;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveCompactionCheckpoint(checkpoint: CompactionSliceCheckpoint | null): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS room_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    if (checkpoint) {
+      sql.exec("INSERT OR REPLACE INTO room_meta (k, v) VALUES (?, ?)", COMPACTION_CHECKPOINT_KEY, JSON.stringify(checkpoint));
+    } else {
+      sql.exec("DELETE FROM room_meta WHERE k = ?", COMPACTION_CHECKPOINT_KEY);
+    }
+  }
+
+  /** Run one bounded, resumable compaction slice (rows or index). */
+  private async compactSlice(_id: RoomIdentity, rt: SequencerRuntime) {
+    const resume = this.loadCompactionCheckpoint();
+    if (!resume) await rt.sequencer.flushL0ToR2();
+    const segs = rt.sequencer.manifest.segments;
+    if (!resume && segs.length < 2) return null;
+    const totalBytes = segs.reduce((n, s) => n + s.byteSize, 0);
+    const smallRoom = totalBytes < SMALL_ROOM_BYTES;
+    const res = await rt.sequencer.compactStep({
+      slice: DO_COMPACTION_SLICE,
+      ...(resume ? { resume } : {}),
+      // Eagerly collapse small demo rooms to one segment; large workspaces use standard leveled fan-in
+      // and tiered index merges, never rewriting the whole index on maintenance alarms.
+      force: !resume && smallRoom,
+      forceIndex: false,
+      rowOptions: { maxSegmentBytes: DO_MAX_SEGMENT_BYTES },
+      indexOptions: { maxFileBytes: DO_MAX_INDEX_FILE_BYTES },
+    });
+    this.saveCompactionCheckpoint(res.status === "in_progress" ? res.checkpoint : null);
+    if (res.status === "compacted" || res.status === "in_progress") {
+      this.counters.compactions++;
+    }
+    return res;
   }
 
   /**
    * The room's single alarm. It is one-shot in both roles:
-   * - maintenance (armed by a commit): flush, compact, then put the expiry alarm back;
+   * - maintenance (armed by a commit): run one bounded compaction slice, re-arming
+   *   shortly if more slices/steps remain, otherwise put the expiry alarm back;
    * - expiry: delete the room. Nothing is armed afterwards.
    */
   async alarm(): Promise<void> {
@@ -253,13 +306,22 @@ export class RoomSequencerDO {
       return;
     }
     this.maintenanceArmed = false;
+    let needsContinuation = false;
     try {
-      await this.compact(id, await this.getRuntime(id));
+      const res = await this.compactSlice(id, await this.getRuntime(id));
+      needsContinuation = res !== null && (res.status === "in_progress" || res.moreDue);
     } catch (err) {
+      // Clear any broken checkpoint so a later commit can start fresh cleanly.
+      this.saveCompactionCheckpoint(null);
       // Swallowed on purpose: a thrown alarm is retried by the platform, and the next commit re-arms it anyway.
       console.error("maintenance failed", id.name, err);
     }
-    await this.ctx.storage.setAlarm(id.expiresAt);
+    if (needsContinuation) {
+      this.maintenanceArmed = true;
+      await this.ctx.storage.setAlarm(Math.min(Date.now() + CONTINUATION_DELAY_MS, id.expiresAt));
+    } else {
+      await this.ctx.storage.setAlarm(id.expiresAt);
+    }
   }
 
   /** Delete every object of the room in the bucket. */
@@ -348,7 +410,11 @@ export class RoomSequencerDO {
       });
     }
     if (url.pathname === "/compact" && request.method === "POST") {
-      const compacted = await this.compact(id, rt);
+      const compacted = await this.compactSlice(id, rt);
+      if (compacted && (compacted.status === "in_progress" || compacted.moreDue)) {
+        this.maintenanceArmed = true;
+        await this.ctx.storage.setAlarm(Math.min(Date.now() + CONTINUATION_DELAY_MS, id.expiresAt));
+      }
       return Response.json({ compacted, manifest: sequencer.manifest });
     }
     return new Response("Not Found", { status: 404 });

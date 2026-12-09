@@ -234,10 +234,52 @@ proptest! {
             interleave: false,
             read_ahead_bytes: read_ahead,
             id_prefix: "j".into(),
+            resume_after_key: None,
+            start_output_num: 0,
         };
-        let mut job = IndexMergeJob::new(spec, &FooterCache::default()).unwrap();
+        let mut job = IndexMergeJob::new(spec.clone(), &FooterCache::default()).unwrap();
         let (outputs, _) = run_merge_job(&mut job, &store).unwrap();
         prop_assert_eq!(read_all(&outputs), read_all(&expected));
+        // Pausing after every output file and resuming by max_key yields byte-identical outputs.
+        if outputs.len() >= 2 {
+            let mut resumed = Vec::new();
+            let mut resume_after: Option<PostingKey> = None;
+            let mut start_num = 0usize;
+            loop {
+                let mut s = spec.clone();
+                s.resume_after_key = resume_after.clone();
+                s.start_output_num = start_num;
+                let mut rjob = IndexMergeJob::new(s, &FooterCache::default()).unwrap();
+                let mut supplied = Vec::new();
+                let mut produced = false;
+                let done = loop {
+                    match rjob.step(std::mem::take(&mut supplied)).unwrap() {
+                        MergeStep::Need(reqs) => {
+                            for r in reqs {
+                                let bytes = store.get_range(&r.key, r.offset, r.len as usize).unwrap();
+                                supplied.push((r, bytes));
+                            }
+                        }
+                        MergeStep::Output(bytes, meta) => {
+                            resume_after = Some(meta.max_key.clone());
+                            start_num = rjob.cut_count();
+                            resumed.push((bytes, *meta));
+                            produced = true;
+                            break false;
+                        }
+                        MergeStep::Done(_) => break true,
+                    }
+                };
+                if done && !produced {
+                    break;
+                }
+            }
+            prop_assert_eq!(resumed.len(), outputs.len());
+            for (a, b) in outputs.iter().zip(resumed.iter()) {
+                prop_assert_eq!(&a.1.id, &b.1.id);
+                prop_assert_eq!(&a.0, &b.0);
+            }
+        }
         for w in outputs.windows(2) {
             prop_assert!(w[0].1.max_key < w[1].1.min_key);
         }
@@ -367,6 +409,8 @@ fn merge_job_rejects_unrequested_and_short_ranges() {
         interleave: false,
         read_ahead_bytes: 1 << 20,
         id_prefix: "o".into(),
+        resume_after_key: None,
+        start_output_num: 0,
     };
     let mut job = IndexMergeJob::new(spec.clone(), &FooterCache::default()).unwrap();
     let MergeStep::Need(reqs) = job.step(vec![]).unwrap() else {

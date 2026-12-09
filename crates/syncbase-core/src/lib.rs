@@ -14,6 +14,7 @@ pub mod mutation;
 pub mod overlay;
 pub mod protocol;
 pub mod query;
+pub mod row_merge_job;
 pub mod schema;
 pub mod schema_ir;
 pub mod segment;
@@ -61,6 +62,10 @@ pub use query::index_exec::{
 };
 pub use query::index_exec::partitioned::{
     PartitionedExecution, PartitionedKind, PartitionedOutput,
+};
+pub use row_merge_job::{
+    KeyRange, RowMergeFile, RowMergeIo, RowMergeJob, RowMergeMeta, RowMergeSpec, RowMergeStats,
+    RowMergeStep, DEFAULT_ROW_MERGE_MAX_SYNC_GROUPS, DEFAULT_ROW_MERGE_READ_AHEAD_BYTES,
 };
 pub use schema::{
     compound_ordered_index_name, full_text_index_name, ordered_index_name, tokenize_full_text, tokenize_full_text_counts,

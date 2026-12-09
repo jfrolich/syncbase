@@ -171,6 +171,27 @@ export interface WasmIndexMergeLike {
   free?(): void;
 }
 
+export interface WasmRowMergeLike {
+  step(requestsJson: string, blobs: Uint8Array[]): Array<string | Uint8Array>;
+  ioJson(): string;
+  free?(): void;
+}
+
+/**
+ * Work budget for one resumable compaction slice (e.g. one Durable Object
+ * alarm). When any limit is reached right after uploading an immutable output
+ * segment or index file, the step stops cleanly and returns a small
+ * serializable checkpoint to resume in the next invocation.
+ */
+export interface CompactionSliceBudget {
+  /** Pause after uploading an output once `bytesRead + bytesWritten >= maxBytes`. */
+  maxBytes?: number;
+  /** Pause after uploading an output once object-store requests `>= maxRequests`. */
+  maxRequests?: number;
+  /** Pause after uploading this many output segments/files in one slice. */
+  maxOutputs?: number;
+}
+
 export interface WasmIndexRunBuilderLike {
   add(rowsJson: string): void;
   isFull(): boolean;
@@ -245,6 +266,7 @@ export interface SyncbaseIndexWasm {
   ): string;
   WasmFooterCache: new () => WasmFooterCacheLike;
   WasmIndexMerge: new (specJson: string, cache: WasmFooterCacheLike) => WasmIndexMergeLike;
+  WasmRowMerge?: new (specJson: string) => WasmRowMergeLike;
   WasmIndexRunBuilder: new (schemaJson: string, budgetBytes?: number | null) => WasmIndexRunBuilderLike;
   WasmIndexExecution: new (
     kind: "query" | "aggregate" | "count",
@@ -506,11 +528,20 @@ export async function runIndexMerge(params: {
   specJson: string;
   footerCache: WasmFooterCacheLike;
   uploaded: string[];
-}): Promise<{ outputs: IndexFileMeta[]; stats: MergeStats; io: MergeIo; bytesWritten: number }> {
-  const { wasm, store, prefix } = params;
+  slice?: CompactionSliceBudget;
+}): Promise<{
+  outputs: IndexFileMeta[];
+  stats: MergeStats | null;
+  io: MergeIo;
+  bytesWritten: number;
+  pausedAfterKey: PostingKey | null;
+}> {
+  const { wasm, store, prefix, slice } = params;
   const job = new wasm.WasmIndexMerge(params.specJson, params.footerCache);
   const outputs: IndexFileMeta[] = [];
   let bytesWritten = 0;
+  let sliceBytesRead = 0;
+  let sliceRequests = 0;
   try {
     let reqsJson = "";
     let blobs: Uint8Array[] = [];
@@ -523,13 +554,31 @@ export async function runIndexMerge(params: {
         const reqs = JSON.parse(step[1] as string) as BlockRequest[];
         // No block cache: a merge reads its inputs once, in windows no query asks for.
         blobs = await fetchRanges(store, prefix, reqs);
+        sliceRequests += reqs.length;
+        for (const b of blobs) sliceBytesRead += b.byteLength;
         reqsJson = step[1] as string;
       } else if (kind === "output") {
         const meta = JSON.parse(step[1] as string) as IndexFileMeta;
         const bytes = step[2] as Uint8Array;
         params.uploaded.push(await putIndexFile(store, prefix, meta.id, bytes));
         bytesWritten += bytes.byteLength;
+        sliceRequests += 1;
         outputs.push(meta);
+        if (
+          slice &&
+          ((slice.maxOutputs !== undefined && outputs.length >= slice.maxOutputs) ||
+            (slice.maxBytes !== undefined && sliceBytesRead + bytesWritten >= slice.maxBytes) ||
+            (slice.maxRequests !== undefined && sliceRequests >= slice.maxRequests))
+        ) {
+          job.absorbInto(params.footerCache);
+          return {
+            outputs,
+            stats: null,
+            io: JSON.parse(job.ioJson()) as MergeIo,
+            bytesWritten,
+            pausedAfterKey: meta.maxKey,
+          };
+        }
       } else {
         job.absorbInto(params.footerCache);
         return {
@@ -537,6 +586,7 @@ export async function runIndexMerge(params: {
           stats: JSON.parse(step[1] as string) as MergeStats,
           io: JSON.parse(job.ioJson()) as MergeIo,
           bytesWritten,
+          pausedAfterKey: null,
         };
       }
     }

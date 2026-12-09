@@ -109,7 +109,11 @@ import {
   createWasmSegmentCodec,
   loadDefaultWasmModule,
 } from "./wasm-codec.ts";
-import { WorkspaceCompactor } from "./workspace-compactor.ts";
+import {
+  type CompactStepOptions,
+  type CompactStepResult,
+  WorkspaceCompactor,
+} from "./workspace-compactor.ts";
 
 export { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
 
@@ -992,6 +996,46 @@ export class WorkspaceSequencer {
       });
     }
     return this._compactor;
+  }
+
+  /**
+   * Run at most one bounded, streaming compaction slice (row or index) and
+   * adopt the result when a step lands. Designed for Durable Object alarms
+   * and other memory-/subrequest-bounded hosts: persist `result.checkpoint`
+   * when `result.status === "in_progress"` and re-arm while
+   * `result.status === "in_progress" || result.moreDue`.
+   */
+  async compactStep(options?: CompactStepOptions): Promise<CompactStepResult> {
+    await this.ensureInitialized();
+    await this.reclaimCheckpoints();
+    const compactor = this.embeddedCompactor(true);
+    const claimed = compactor.compactorEpoch;
+    const res = await compactor.compactStep(options);
+    if (res.status === "compacted" || compactor.compactorEpoch !== claimed) {
+      await this.refreshManifest();
+    }
+    if (res.kind === "rows" && res.rows?.status === "compacted") {
+      this._rowSource?.invalidate();
+      this._onMetric?.({
+        type: "compact",
+        workspaceId: this.workspaceId,
+        partitionId: this.partitionId,
+        durationMs: 0,
+        count: res.rows.outputs.length,
+        bytes: res.rows.outputs.reduce((n, s) => n + s.byteSize, 0),
+      });
+    } else if (res.kind === "index" && res.index?.status === "compacted") {
+      this._lastIndexCompaction = [res.index];
+      this._onMetric?.({
+        type: "compact",
+        workspaceId: this.workspaceId,
+        partitionId: this.partitionId,
+        durationMs: 0,
+        count: res.index.outputs.length,
+        bytes: res.index.bytesWritten,
+      });
+    }
+    return res;
   }
 
   /**

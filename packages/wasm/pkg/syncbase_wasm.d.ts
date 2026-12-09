@@ -421,6 +421,22 @@ export class WasmIndexRunBuilder {
 }
 
 /**
+ * A resumable, streaming row merge (`RowMergeSpec` JSON). `step` returns
+ * `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
+ * `step` with nothing) or `["done", statsJson]`.
+ */
+export class WasmRowMerge {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * `{ rounds, requests, bytes, peakWindowBytes }`.
+     */
+    ioJson(): string;
+    constructor(spec_json: string);
+    step(requests_json: string, blobs: Array<any>): Array<any>;
+}
+
+/**
  * Stateless range-read helper: probe a segment footer's key Bloom filter
  * (`lanes`, `seed`) for `(model, id)`. Returns `false` when the segment
  * definitely does not contain the key.
@@ -621,6 +637,7 @@ export interface InitOutput {
     readonly __wbg_wasmindexexecution_free: (a: number, b: number) => void;
     readonly __wbg_wasmindexmerge_free: (a: number, b: number) => void;
     readonly __wbg_wasmindexrunbuilder_free: (a: number, b: number) => void;
+    readonly __wbg_wasmrowmerge_free: (a: number, b: number) => void;
     readonly bloomMayContainKey: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => number;
     readonly buildSegmentFromRows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly buildSegmentFromRowsWithVersion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
@@ -758,6 +775,9 @@ export interface InitOutput {
     readonly wasmindexrunbuilder_new: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmindexrunbuilder_resultJson: (a: number) => [number, number, number, number];
     readonly wasmindexrunbuilder_takeRun: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmrowmerge_ioJson: (a: number) => [number, number, number, number];
+    readonly wasmrowmerge_new: (a: number, b: number) => [number, number, number];
+    readonly wasmrowmerge_step: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

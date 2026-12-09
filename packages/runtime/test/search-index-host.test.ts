@@ -300,11 +300,13 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
     expect(cold.rounds).toBeLessThanOrEqual(6);
     expect(warm.rounds).toBeLessThanOrEqual(3);
     expect(total).toBeGreaterThan(0);
-    // An absolute bound, whatever the store's size (59 KB of 703 KB here):
-    // one index block per run for the term (7 runs, about 38 KB) and the
-    // footers and data blocks of the segments holding the page; no trailers
-    // (the manifest locates every footer).
-    expect(cold.stats.bytes).toBeLessThan(80 * 1024);
+    // An absolute bound, whatever the store's size (~95 KB cold / ~43 KB warm
+    // of ~654 KB live objects here): one index block per run for the term
+    // (7 runs, ~38 KB) plus the footers (~9 KB each for full 64 KB segments
+    // with 2 KB blocks) and data blocks of the segments holding the page; no
+    // trailers (the manifest locates every footer).
+    expect(cold.stats.bytes).toBeLessThan(110 * 1024);
+    expect(warm.stats.bytes).toBeLessThan(60 * 1024);
     expect(warm.stats.bytes).toBeLessThan(cold.stats.bytes);
     console.log(
       `selective query over ${fx.all.size} rows: cold ${cold.rounds} rounds ${cold.stats.requests} ranges ${cold.stats.bytes} B, ` +

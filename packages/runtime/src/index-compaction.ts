@@ -68,6 +68,7 @@ import {
 } from "./manifest-v2.ts";
 import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
 import {
+  type CompactionSliceBudget,
   type IndexCompactionOptions,
   type IndexFileMeta,
   type IndexJob,
@@ -76,6 +77,7 @@ import {
   type IndexLevelsObject,
   type ManifestIndex,
   type MergeIo,
+  type PostingKey,
   type SyncbaseIndexWasm,
   footerCacheFor,
   indexFilesOf,
@@ -107,6 +109,28 @@ export interface IndexCompactionStepOptions extends IndexCompactionOptions {
   nowMs?: number;
 }
 
+/**
+ * Serializable checkpoint returned by `compactIndexOnce` when a `slice` budget
+ * pauses an index merge between output files. Pass back as `resume` on the
+ * next invocation (e.g. the next Durable Object alarm).
+ */
+export interface IndexCompactionCheckpoint {
+  kind: "index";
+  compactorEpoch: number;
+  baseIndex: ManifestIndex;
+  job: IndexJob;
+  runId: string;
+  maxFileBytes: number;
+  readAheadBytes?: number;
+  resumeAfterKey: PostingKey;
+  nextOutputNum: number;
+  outputs: IndexFileMeta[];
+  uploadedKeys: string[];
+  bytesRead: number;
+  bytesWritten: number;
+  io: MergeIo;
+}
+
 export interface CompactIndexParams {
   store: ObjectStoreLike;
   prefix: string;
@@ -126,11 +150,18 @@ export interface CompactIndexParams {
   maxSwapAttempts?: number;
   /** Runs before every swap attempt (tests interleave writes here). */
   beforeSwap?: (attempt: number) => Promise<void> | void;
+  /** Bound one invocation's I/O (e.g. a Durable Object alarm); returns `status: "in_progress"` + `checkpoint`. */
+  slice?: CompactionSliceBudget;
+  /** Resume a paused index compaction from a prior `checkpoint`. */
+  resume?: IndexCompactionCheckpoint;
 }
 
 export interface IndexCompactionResult {
-  /** `"aborted"`: the manifest changed other than by consolidation (or a compactor claimed under a step without `compactorEpoch`); outputs were deleted. */
-  status: "compacted" | "aborted";
+  /**
+   * `"aborted"`: the manifest changed other than by consolidation (or a compactor claimed under a step without `compactorEpoch`); outputs were deleted.
+   * `"in_progress"`: the step paused at a clean output-file boundary after hitting `slice`; pass `checkpoint` back as `resume`.
+   */
+  status: "compacted" | "aborted" | "in_progress";
   kind: "merge" | "reclaim" | "force" | "reindex";
   /** Tier of the output run. */
   tier: number;
@@ -156,6 +187,8 @@ export interface IndexCompactionResult {
   deletedKeys: string[];
   /** Object keys the step replaced that a checkpoint keeps until it expires. */
   pinnedKeys: string[];
+  /** Present when `status === "in_progress"`: pass as `resume` to continue. */
+  checkpoint?: IndexCompactionCheckpoint;
 }
 
 function wasmOf(codec: SegmentCodec): SyncbaseIndexWasm | null {
@@ -191,55 +224,196 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
   if (!wasm) return null;
   const { store, prefix } = params;
   const manifestStore = new ObjectManifestStore(store, prefix);
-  const loaded = await loadStepBase(manifestStore, {
-    ...(params.compactorEpoch !== undefined ? { compactorEpoch: params.compactorEpoch } : {}),
-    ...(params.options?.nowMs !== undefined ? { nowMs: params.options.nowMs } : {}),
-    ...caches(params),
-  });
+  let loaded: { manifest: ManifestV2; etag: string } | null;
+  try {
+    loaded = await loadStepBase(manifestStore, {
+      ...(params.compactorEpoch !== undefined ? { compactorEpoch: params.compactorEpoch } : {}),
+      ...(params.options?.nowMs !== undefined ? { nowMs: params.options.nowMs } : {}),
+      ...caches(params),
+    });
+  } catch (err) {
+    if (err instanceof CompactorFencedError && params.resume && params.resume.uploadedKeys.length > 0) {
+      const latest = await manifestStore.load().catch(() => null);
+      if (latest) {
+        await discardStepOutputs(store, prefix, latest.manifest, params.resume.uploadedKeys, caches(params));
+      }
+    }
+    throw err;
+  }
   if (!loaded) return null;
-  const base = loaded.manifest;
+  const current = loaded.manifest;
   const schemaJson = JSON.stringify(params.schema);
-  const targetVersion = Math.max(1, params.schemaVersion ?? base.schemaVersion ?? 1);
-  assertCompactorSchemaVersion(base, targetVersion);
-  const fingerprint = wasm.indexSchemaFingerprint(schemaJson, targetVersion);
-  const segments = await resolveAllSegments(store, prefix, base, params.levelsCache ? { cache: params.levelsCache } : {});
-  const levels = await resolveIndexLevels(store, base.index, params.indexLevelsCache);
-  const registry = toMigrationRegistry(params.migrations);
-  const migrationPending = segments.all.some(
-    (s) => (s.schemaVersion ?? 1) < targetVersion && registry.canMigrate(s.schemaVersion ?? 1, targetVersion),
-  );
-  const hasRows = segments.all.length > 0;
-  if (!migrationPending && indexNeedsReindex(base.index, fingerprint, hasRows)) {
-    return reindex({ ...params, codec, wasm, base, etag: loaded.etag, segments: segments.all, levels, fingerprint, schemaJson });
+  const targetVersion = Math.max(1, params.schemaVersion ?? current.schemaVersion ?? 1);
+  assertCompactorSchemaVersion(current, targetVersion);
+  const resume = params.resume;
+
+  let base: ManifestV2 = current;
+  let job: IndexJob;
+  let indexJson: string;
+  let levelsJson: string;
+  let jobJson: string;
+  let runId: string;
+  let maxFileBytes: number;
+  let readAheadBytes: number | undefined;
+  const uploaded: string[] = resume ? [...resume.uploadedKeys] : [];
+
+  if (resume) {
+    const stillValid =
+      current.compactorEpoch === resume.compactorEpoch &&
+      current.index.levels === resume.baseIndex.levels &&
+      current.index.schema === resume.baseIndex.schema &&
+      current.index.runs.length >= resume.baseIndex.runs.length &&
+      resume.baseIndex.runs.every((r, i) => current.index.runs[i]?.id === r.id);
+    if (!stillValid) {
+      await discardStepOutputs(store, prefix, current, resume.uploadedKeys, caches(params));
+      if (current.compactorEpoch !== resume.compactorEpoch && params.compactorEpoch !== undefined) {
+        throw new CompactorFencedError(params.compactorEpoch, current.compactorEpoch);
+      }
+      const inputs = resume.job.inputs.flatMap((r) => r.files ?? []);
+      return {
+        status: "aborted",
+        kind: resume.job.kind,
+        tier: resume.job.tier,
+        inputRuns: resume.job.inputs.length,
+        whole: resume.job.whole,
+        inputs,
+        outputs: [],
+        bytesRead: resume.bytesRead,
+        bytesWritten: 0,
+        objectsWritten: 0,
+        io: resume.io,
+        manifest: toManifestV2(current),
+        etag: loaded.etag,
+        swapAttempts: 0,
+        deletedKeys: [],
+        pinnedKeys: [],
+      };
+    }
+    base = { ...toManifestV2(current), index: resume.baseIndex };
+    const levels = await resolveIndexLevels(store, resume.baseIndex, params.indexLevelsCache);
+    job = resume.job;
+    indexJson = JSON.stringify(resume.baseIndex);
+    levelsJson = JSON.stringify(levels);
+    jobJson = JSON.stringify(job);
+    runId = resume.runId;
+    maxFileBytes = resume.maxFileBytes;
+    readAheadBytes = resume.readAheadBytes;
+  } else {
+    const fingerprint = wasm.indexSchemaFingerprint(schemaJson, targetVersion);
+    const segments = await resolveAllSegments(
+      store,
+      prefix,
+      current,
+      params.levelsCache ? { cache: params.levelsCache } : {},
+    );
+    const levels = await resolveIndexLevels(store, current.index, params.indexLevelsCache);
+    const registry = toMigrationRegistry(params.migrations);
+    const migrationPending = segments.all.some(
+      (s) => (s.schemaVersion ?? 1) < targetVersion && registry.canMigrate(s.schemaVersion ?? 1, targetVersion),
+    );
+    const hasRows = segments.all.length > 0;
+    if (!migrationPending && indexNeedsReindex(current.index, fingerprint, hasRows)) {
+      return reindex({
+        ...params,
+        codec,
+        wasm,
+        base: current,
+        etag: loaded.etag,
+        segments: segments.all,
+        levels,
+        fingerprint,
+        schemaJson,
+      });
+    }
+
+    const opts = params.options ?? {};
+    maxFileBytes = Math.max(1, opts.maxFileBytes ?? 16 * 1024 * 1024);
+    readAheadBytes = opts.readAheadBytes;
+    indexJson = JSON.stringify(current.index);
+    levelsJson = JSON.stringify(levels);
+    jobJson = wasm.indexPickJob(indexJson, levelsJson, indexCompactionOptionsJson(opts));
+    const picked = JSON.parse(jobJson) as IndexJob | null;
+    if (!picked) return null;
+    job = picked;
+    runId = compactorObjectId(params.compactorEpoch);
   }
 
-  const opts = params.options ?? {};
-  const maxFileBytes = Math.max(1, opts.maxFileBytes ?? 16 * 1024 * 1024);
-  const indexJson = JSON.stringify(base.index);
-  const levelsJson = JSON.stringify(levels);
-  const jobJson = wasm.indexPickJob(indexJson, levelsJson, indexCompactionOptionsJson(opts));
-  const job = JSON.parse(jobJson) as IndexJob | null;
-  if (!job) return null;
-
   const footerCache = footerCacheFor(wasm, store, prefix);
-  const runId = compactorObjectId(params.compactorEpoch);
-  const specJson = wasm.indexJobMergeSpec(
+  let specJson = wasm.indexJobMergeSpec(
     jobJson,
     indexJson,
     levelsJson,
     schemaJson,
     `idx-t${job.tier}-${runId}`,
     maxFileBytes,
-    opts.readAheadBytes ?? null,
+    readAheadBytes ?? null,
   );
-  const uploaded: string[] = [];
+  if (resume) {
+    const parsedSpec = JSON.parse(specJson) as Record<string, unknown>;
+    parsedSpec.resumeAfterKey = resume.resumeAfterKey;
+    parsedSpec.startOutputNum = resume.nextOutputNum;
+    specJson = JSON.stringify(parsedSpec);
+  }
   let merged: Awaited<ReturnType<typeof runIndexMerge>>;
+  let allOutputs: IndexFileMeta[];
+  let totalIo: MergeIo;
+  let totalBytesWritten: number;
   let layout: IndexLayout;
   let levelsKey: string | null = null;
   let levelsBytes = 0;
   try {
-    merged = await runIndexMerge({ wasm, store, prefix, specJson, footerCache, uploaded });
-    layout = JSON.parse(wasm.indexAfterJob(indexJson, levelsJson, jobJson, JSON.stringify(merged.outputs))) as IndexLayout;
+    merged = await runIndexMerge({ wasm, store, prefix, specJson, footerCache, uploaded, slice: params.slice });
+    allOutputs = resume ? [...resume.outputs, ...merged.outputs] : merged.outputs;
+    totalIo = resume
+      ? {
+          rounds: resume.io.rounds + merged.io.rounds,
+          requests: resume.io.requests + merged.io.requests,
+          bytes: resume.io.bytes + merged.io.bytes,
+          peakBlockBytes: Math.max(resume.io.peakBlockBytes, merged.io.peakBlockBytes),
+          deletedIds: Math.max(resume.io.deletedIds, merged.io.deletedIds),
+        }
+      : merged.io;
+    totalBytesWritten = (resume ? resume.bytesWritten : 0) + merged.bytesWritten;
+
+    if (merged.pausedAfterKey) {
+      const inputs = job.inputs.flatMap((r) => r.files ?? []);
+      return {
+        status: "in_progress",
+        kind: job.kind,
+        tier: job.tier,
+        inputRuns: job.inputs.length,
+        whole: job.whole,
+        inputs,
+        outputs: [],
+        bytesRead: totalIo.bytes,
+        bytesWritten: totalBytesWritten,
+        objectsWritten: allOutputs.length,
+        io: totalIo,
+        manifest: toManifestV2(current),
+        etag: loaded.etag,
+        swapAttempts: 0,
+        deletedKeys: [],
+        pinnedKeys: [],
+        checkpoint: {
+          kind: "index",
+          compactorEpoch: base.compactorEpoch,
+          baseIndex: base.index,
+          job,
+          runId,
+          maxFileBytes,
+          ...(readAheadBytes !== undefined ? { readAheadBytes } : {}),
+          resumeAfterKey: merged.pausedAfterKey,
+          nextOutputNum: allOutputs.length,
+          outputs: allOutputs,
+          uploadedKeys: [...uploaded],
+          bytesRead: totalIo.bytes,
+          bytesWritten: totalBytesWritten,
+          io: totalIo,
+        },
+      };
+    }
+
+    layout = JSON.parse(wasm.indexAfterJob(indexJson, levelsJson, jobJson, JSON.stringify(allOutputs))) as IndexLayout;
     if (layout.levels) {
       const written = await writeIndexLevels(store, prefix, runId, layout.levels, params.indexLevelsCache);
       levelsKey = written.key;
@@ -260,6 +434,7 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
     wasm,
     manifestStore,
     base,
+    current,
     etag: loaded.etag,
     layout,
     replaced: job.inputs.map((r) => r.id),
@@ -277,8 +452,8 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
     inputRuns: job.inputs.length,
     whole: job.whole,
     inputs,
-    bytesRead: merged.io.bytes,
-    io: merged.io,
+    bytesRead: totalIo.bytes,
+    io: totalIo,
     swapAttempts: swap.attempts,
   };
   if (!swap.swapped) {
@@ -301,9 +476,9 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
   return {
     ...common,
     status: "compacted",
-    outputs: merged.outputs,
-    bytesWritten: merged.bytesWritten + levelsBytes,
-    objectsWritten: merged.outputs.length + (levelsKey ? 1 : 0),
+    outputs: allOutputs,
+    bytesWritten: totalBytesWritten + levelsBytes,
+    objectsWritten: allOutputs.length + (levelsKey ? 1 : 0),
     manifest: swap.manifest,
     etag: swap.etag,
     deletedKeys: swap.deletedKeys,
@@ -333,6 +508,8 @@ async function swapIndex(p: {
   wasm: SyncbaseIndexWasm;
   manifestStore: ObjectManifestStore;
   base: ManifestV2;
+  /** Latest manifest to CAS-swap against (defaults to `base`; differs when resuming across slices). */
+  current?: ManifestV2;
   etag: string;
   layout: IndexLayout;
   replaced: string[];
@@ -354,7 +531,7 @@ async function swapIndex(p: {
   pinnedKeys: string[];
 }> {
   const maxAttempts = Math.max(1, p.maxAttempts ?? 8);
-  let current = p.base;
+  let current = p.current ?? p.base;
   let etag = p.etag;
   let attempts = 0;
   // The new manifest no longer names the inputs; its checkpoint keeps them
@@ -592,7 +769,7 @@ export async function compactIndexUntilDone(
     const result = await compactIndexOnce({ ...params, ...(options ? { options } : {}) });
     if (!result) break;
     results.push(result);
-    if (result.status === "aborted") break;
+    if (result.status !== "compacted") break;
     // `force` (a whole merge) applies to the first merge only.
     if (result.kind !== "reindex" && options?.force) options = { ...options, force: false };
   }

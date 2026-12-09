@@ -484,6 +484,8 @@ pub fn job_merge_spec(
         interleave: false,
         read_ahead_bytes: read_ahead_bytes.unwrap_or(DEFAULT_MERGE_READ_AHEAD_BYTES),
         id_prefix: id_prefix.to_string(),
+        resume_after_key: None,
+        start_output_num: 0,
     }
 }
 
@@ -643,6 +645,8 @@ pub fn runs_merge_spec(
         interleave: true,
         read_ahead_bytes: read_ahead_bytes.unwrap_or(DEFAULT_MERGE_READ_AHEAD_BYTES),
         id_prefix: id_prefix.to_string(),
+        resume_after_key: None,
+        start_output_num: 0,
     }
 }
 

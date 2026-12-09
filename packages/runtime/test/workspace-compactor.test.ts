@@ -24,6 +24,7 @@ import {
   ObjectManifestStore,
   ObjectStoreError,
   type ObjectStoreLike,
+  type CompactionSliceCheckpoint,
   type SyncbaseMetricEvent,
   WorkspaceCompactor,
   type WorkspaceCompactorOptions,
@@ -928,5 +929,182 @@ describe("checkpoints under compactor epochs", () => {
     await applied.aborted([entry2!]);
     expect(objectsOf()).toEqual([checkpointObjectKey(w.prefix, entry2!.id)]);
     expect([...(await checkpointPinnedKeys(w.store, w.prefix, [entry2!]))]).toEqual(replaced);
+  });
+});
+
+describe("resumable streaming compaction slices", () => {
+  test("row compaction pauses across slices, survives host restarts, and rebases concurrent writes", async () => {
+    const w = workspace();
+    const seq = sqlWriter(w);
+    const pad = "x".repeat(300);
+
+    // Build L1 + L0 segments large enough to split into >= 4 output segments under a small cap.
+    const batch1 = [];
+    for (let i = 0; i < 60; i++) {
+      batch1.push(put(`i-${String(i).padStart(3, "0")}`, `v1-${i}-${pad}`, "team:a"));
+    }
+    await seq.commitBatch(entry("b1", batch1, GROUPS));
+    await seq.flushL0ToR2();
+
+    const batch2 = [];
+    for (let i = 0; i < 60; i += 2) {
+      batch2.push(put(`i-${String(i).padStart(3, "0")}`, `v2-${i}-${pad}`, "team:a"));
+    }
+    await seq.commitBatch(entry("b2", batch2, GROUPS));
+    await seq.flushL0ToR2();
+
+    const maxSegmentBytes = 8 * 1024;
+    let checkpoint: CompactionSliceCheckpoint | null = null;
+    let slices = 0;
+    let concurrentWrites = 0;
+
+    for (let guard = 0; guard < 20; guard++) {
+      // Fresh compactor instance on every slice, simulating a Durable Object eviction between alarms.
+      const compactor = compactorOn(w, w.store, {
+        compaction: { maxSegmentBytes, l0FanIn: 2, tombstoneRetentionMs: 0 },
+      });
+      const res = await compactor.compactStep({
+        force: !checkpoint,
+        slice: { maxOutputs: 1 },
+        ...(checkpoint ? { resume: JSON.parse(JSON.stringify(checkpoint)) as CompactionSliceCheckpoint } : {}),
+      });
+      slices++;
+      if (res.status === "in_progress") {
+        expect(res.kind).toBe("rows");
+        expect(res.checkpoint?.kind).toBe("rows");
+        checkpoint = res.checkpoint;
+        // Land a concurrent live write + flush between slices to verify rebasing across slices.
+        concurrentWrites++;
+        await seq.commitBatch(entry(`live-${concurrentWrites}`, [put(`live-${concurrentWrites}`, `live-title-${concurrentWrites}`, "team:a")], GROUPS));
+        await seq.flushL0ToR2();
+        continue;
+      }
+      expect(res.status).toBe("compacted");
+      expect(res.kind).toBe("rows");
+      expect(res.checkpoint).toBeNull();
+      expect(res.rows!.outputs.length).toBeGreaterThanOrEqual(3);
+      for (const seg of res.rows!.outputs) {
+        if (seg.rowCount > 1) expect(seg.byteSize).toBeLessThanOrEqual(maxSegmentBytes);
+      }
+      checkpoint = null;
+      break;
+    }
+
+    expect(checkpoint).toBeNull();
+    expect(slices).toBeGreaterThanOrEqual(3);
+    expect(concurrentWrites).toBeGreaterThanOrEqual(2);
+
+    // Every original row (merged) plus every concurrent live write is present, with zero leaked objects.
+    const titles = new Map(await liveTitles(w.store, w.ws));
+    expect(titles.size).toBe(60 + concurrentWrites);
+    expect(titles.get("i-000")).toBe(`v2-0-${pad}`);
+    expect(titles.get("i-001")).toBe(`v1-1-${pad}`);
+    for (let k = 1; k <= concurrentWrites; k++) {
+      expect(titles.get(`live-${k}`)).toBe(`live-title-${k}`);
+    }
+    expect(await unreferenced(w)).toEqual([]);
+  });
+
+  test("index compaction pauses across slices, survives host restarts, and keeps index invariants under live writes", async () => {
+    const w = workspace();
+    const seq = sqlWriter(w);
+
+    // Write 4 flushes with distinct terms so an index merge produces multiple files under a small file cap.
+    for (let flush = 0; flush < 4; flush++) {
+      const muts = [];
+      for (let i = 0; i < 30; i++) {
+        const id = `doc-${flush}-${String(i).padStart(2, "0")}`;
+        muts.push({
+          op: "put" as const,
+          model: "Issue",
+          id,
+          fields: {
+            title: `alpha${flush} beta${i} gamma${flush * 30 + i} term${i % 7}`,
+            body: `bodyword${flush}_${i} commonterm delta${i % 11}`,
+            votes: i,
+            teamId: i % 2 === 0 ? "a" : "b",
+          },
+          syncGroups: [i % 2 === 0 ? "team:a" : "team:b"],
+        });
+      }
+      await seq.commitBatch(entry(`idx-${flush}`, muts, GROUPS));
+      await seq.flushL0ToR2();
+    }
+
+    // Compact rows first so `compactStep` runs the index merge.
+    await compactorOn(w, w.store).compactLeveled({ force: true });
+
+    const maxFileBytes = 2048;
+    let checkpoint: CompactionSliceCheckpoint | null = null;
+    let slices = 0;
+    let liveUpdates = 0;
+
+    for (let guard = 0; guard < 30; guard++) {
+      const compactor = compactorOn(w, w.store, {
+        indexCompaction: { fanIn: 4, maxFileBytes },
+      });
+      const res = await compactor.compactStep({
+        slice: { maxOutputs: 1 },
+        ...(checkpoint ? { resume: JSON.parse(JSON.stringify(checkpoint)) as CompactionSliceCheckpoint } : {}),
+      });
+      slices++;
+      if (res.status === "in_progress") {
+        expect(res.kind).toBe("index");
+        expect(res.checkpoint?.kind).toBe("index");
+        checkpoint = res.checkpoint;
+        // Supersede an existing document between index slices to verify dead-count rebasing.
+        liveUpdates++;
+        await seq.commitBatch(
+          entry(
+            `idx-live-${liveUpdates}`,
+            [put(`doc-0-${String(liveUpdates).padStart(2, "0")}`, `updated-live-${liveUpdates}`, "team:a")],
+            GROUPS,
+          ),
+        );
+        await seq.flushL0ToR2();
+        continue;
+      }
+      expect(res.status).toBe("compacted");
+      expect(res.kind).toBe("index");
+      expect(res.checkpoint).toBeNull();
+      expect(res.index!.outputs.length).toBeGreaterThanOrEqual(2);
+      checkpoint = null;
+      break;
+    }
+
+    expect(checkpoint).toBeNull();
+    expect(slices).toBeGreaterThanOrEqual(2);
+    expect(liveUpdates).toBeGreaterThanOrEqual(1);
+    expect(await unreferenced(w)).toEqual([]);
+    expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
+  });
+
+  test("a paused slice checkpoint is fenced and its uploaded outputs are deleted when another compactor claims", async () => {
+    const w = workspace();
+    const seq = sqlWriter(w);
+    const pad = "y".repeat(300);
+    const muts = [];
+    for (let i = 0; i < 40; i++) {
+      muts.push(put(`f-${String(i).padStart(3, "0")}`, `t-${i}-${pad}`, "team:a"));
+    }
+    await seq.commitBatch(entry("fence", muts, GROUPS));
+    await seq.flushL0ToR2();
+
+    const first = compactorOn(w, w.store, { compaction: { maxSegmentBytes: 4 * 1024 } });
+    const paused = await first.compactStep({ force: true, slice: { maxOutputs: 1 } });
+    expect(paused.status).toBe("in_progress");
+    const cp = paused.checkpoint!;
+    expect(cp.uploadedKeys.length).toBe(1);
+    expect(w.store.keys()).toContain(cp.uploadedKeys[0]!);
+
+    // Another compactor claims a higher epoch while the first is paused.
+    const rival = compactorOn(w, w.store);
+    await rival.claim();
+
+    // Resuming the stale checkpoint on a fresh host detects fencing and deletes the uploaded slice output.
+    const resumed = compactorOn(w, w.store, { compaction: { maxSegmentBytes: 4 * 1024 } });
+    await expect(resumed.compactStep({ resume: cp, slice: { maxOutputs: 1 } })).rejects.toBeInstanceOf(CompactorFencedError);
+    expect(w.store.keys()).not.toContain(cp.uploadedKeys[0]!);
+    expect(await unreferenced(w)).toEqual([]);
   });
 });

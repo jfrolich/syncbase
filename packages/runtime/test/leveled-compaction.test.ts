@@ -940,8 +940,8 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     expect(steps).toBeGreaterThan(1);
     expect(steps).toBeLessThan(400);
 
-    // Not one whole-object segment read: trailers, footers and read-ahead windows of data blocks only.
-    expect(fx.segmentGets.length).toBeGreaterThan(100);
+    // Not one whole-object segment read: footers (from SegmentMeta.footer) and read-ahead windows of data blocks only.
+    expect(fx.segmentGets.length).toBeGreaterThan(50);
     expect(fx.segmentGets.filter((g) => !g.range)).toEqual([]);
     // No read is larger than a read-ahead window, whatever the segment size.
     for (const g of fx.segmentGets) expect(g.length).toBeLessThanOrEqual(DEFAULT_READ_AHEAD_BYTES);
@@ -991,16 +991,16 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
       // The merge result does not depend on the window size.
       expect(sortedEntries((await workspaceState(fx)).state)).toEqual(sortedEntries(oracle));
 
-      // Not one whole-object read, and per input: the trailer, the footer, then data windows in file order.
+      // Not one whole-object read, and per input: the footer (from SegmentMeta.footer), then data windows in file order.
       expect(reads.filter((r) => !r.range)).toEqual([]);
       const dataReads = new Map<string, Array<{ offset: number; length: number }>>();
       for (const key of inputs) {
         const own = reads.filter((r) => r.key === key).map((r) => r.range!);
-        expect(own[0]).toEqual({ suffix: 32 });
-        const data = own.slice(2).map((r) => ({ offset: r.offset!, length: r.length! }));
+        expect(own[0]!.offset).toBeGreaterThan(0);
+        const data = own.slice(1).map((r) => ({ offset: r.offset!, length: r.length! }));
         for (let i = 1; i < data.length; i++) expect(data[i]!.offset).toBeGreaterThanOrEqual(data[i - 1]!.offset + data[i - 1]!.length);
         // The windows stop where the footer starts.
-        expect(data[data.length - 1]!.offset + data[data.length - 1]!.length).toBeLessThanOrEqual(own[1]!.offset!);
+        expect(data[data.length - 1]!.offset + data[data.length - 1]!.length).toBeLessThanOrEqual(own[0]!.offset!);
         dataReads.set(key, data);
       }
       return { blocks, dataReads };
@@ -1072,25 +1072,43 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
       return { fx, cache, warm, trailerGets, readUntouched: () => readRow(r2, cache, hot[0]!) };
     };
 
-    const { fx, cache, warm, trailerGets, readUntouched } = await compact("compactor");
-    // Nothing was added, dropped or marked used.
+    const { fx, cache, warm, readUntouched } = await compact("compactor");
+    // Nothing was added, dropped or marked used by streaming Rust compaction.
     expect([cache.inserts, cache.evictions, cache.size, cache.byteSize]).toEqual([warm.inserts, 0, 6, warm.bytes]);
     expect([cache.hits, cache.misses]).toEqual([warm.hits, warm.misses]);
-    // The compaction read what the cache held of its input (trailer and footer of `fx-l1-0`) from it.
-    expect([cache.peekHits, cache.peekMisses]).toEqual([2, 6]);
-    expect(trailerGets.sort()).toEqual(["fx-l0-a", "fx-l0-b", "fx-l1-1"].map((id) => segmentObjectKey(PREFIX, id)));
     // The hot row of the segment that is still there is read without a request to the store.
     const before = fx.segmentGets.length;
     expect(await readUntouched()).toHaveLength(1);
     expect(fx.segmentGets.length).toBe(before);
 
-    // The same compaction as a foreground reader takes the cache over.
-    const polluted = await compact("main");
-    expect(polluted.cache.inserts).toBe(polluted.warm.inserts + 6);
-    expect(polluted.cache.evictions).toBeGreaterThanOrEqual(6);
-    const gets = polluted.fx.segmentGets.length;
-    expect(await polluted.readUntouched()).toHaveLength(1);
-    expect(polluted.fx.segmentGets.length).toBe(gets + 3);
+    // Direct `streamRowsRange` as `compactor` vs `main` (used by migrations/reindex) keeps its cache policy.
+    const scanCheck = async (role: "compactor" | "main") => {
+      const fx2 = await buildLeveledFixture(13, ["Issue"]);
+      const r2 = fx2.store as unknown as R2BucketLike;
+      const metas = (await workspaceState(fx2)).segments.all;
+      const hot: Hot[] = ["fx-l2-0", "fx-l1-0"].map((id) => ({
+        key: segmentObjectKey(PREFIX, id),
+        rowKey: metas.find((s) => s.id === id)!.minKey!,
+      }));
+      const sized = new MemorySegmentBlockCache();
+      for (const h of hot) expect(await readRow(r2, sized, h)).toHaveLength(1);
+      const cache2 = new MemorySegmentBlockCache(sized.byteSize);
+      for (const h of hot) expect(await readRow(r2, cache2, h)).toHaveLength(1);
+      const warm2 = { inserts: cache2.inserts, hits: cache2.hits, misses: cache2.misses, bytes: cache2.byteSize };
+      const codec2 = createWasmSegmentCodec(wasm, { blockSize: 512, blockCache: cache2 });
+      for (const id of inputs) {
+        for await (const _ of codec2.streamRowsRange!(r2, segmentObjectKey(PREFIX, id), undefined, undefined, role)) {
+          // drain
+        }
+      }
+      return { cache: cache2, warm: warm2 };
+    };
+    const compScan = await scanCheck("compactor");
+    expect([compScan.cache.inserts, compScan.cache.evictions]).toEqual([compScan.warm.inserts, 0]);
+    expect([compScan.cache.peekHits, compScan.cache.peekMisses]).toEqual([2, 6]);
+    const mainScan = await scanCheck("main");
+    expect(mainScan.cache.inserts).toBeGreaterThanOrEqual(mainScan.warm.inserts + 6);
+    expect(mainScan.cache.evictions).toBeGreaterThanOrEqual(6);
   });
 
   test("a scan as `compactor` reads footers the codec holds and keeps none of its own", async () => {

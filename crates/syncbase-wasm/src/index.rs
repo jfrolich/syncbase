@@ -19,8 +19,8 @@ use syncbase_core::index::server::{
 use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexRun, MergeStep, RunJob};
 use syncbase_core::{
     BlockRequest, FooterCache, Manifest, MemoryObjectStore, ObjectStore, PartitionedExecution,
-    PartitionedKind, PartitionedOutput, QueryLimits, QuerySpec, RowKey, RowState,
-    SchemaDescriptor, SegmentMeta, Step, SyncFilter, TailRow,
+    PartitionedKind, PartitionedOutput, QueryLimits, QuerySpec, RowKey, RowMergeJob, RowMergeSpec,
+    RowMergeStep, RowState, SchemaDescriptor, SegmentMeta, Step, SyncFilter, TailRow,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -435,6 +435,44 @@ impl WasmIndexMerge {
     #[wasm_bindgen(js_name = absorbInto)]
     pub fn absorb_into(&self, cache: &mut WasmFooterCache) {
         cache.absorb(self.job.footer_cache());
+    }
+}
+
+/// A resumable, streaming row merge (`RowMergeSpec` JSON). `step` returns
+/// `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
+/// `step` with nothing) or `["done", statsJson]`.
+#[wasm_bindgen]
+pub struct WasmRowMerge {
+    job: RowMergeJob,
+}
+
+#[wasm_bindgen]
+impl WasmRowMerge {
+    #[wasm_bindgen(constructor)]
+    pub fn new(spec_json: &str) -> Result<WasmRowMerge, JsValue> {
+        let spec: RowMergeSpec = parse(spec_json, "spec")?;
+        Ok(WasmRowMerge {
+            job: RowMergeJob::new(spec).map_err(err)?,
+        })
+    }
+
+    pub fn step(&mut self, requests_json: &str, blobs: Array) -> Result<Array, JsValue> {
+        let supplied = supplied(requests_json, &blobs)?;
+        Ok(match self.job.step(supplied).map_err(err)? {
+            RowMergeStep::Need(reqs) => arr(&["need".into(), to_json(&reqs)?.into()]),
+            RowMergeStep::Output(bytes, meta) => arr(&[
+                "output".into(),
+                to_json(&meta)?.into(),
+                Uint8Array::from(bytes.as_slice()).into(),
+            ]),
+            RowMergeStep::Done(stats) => arr(&["done".into(), to_json(&stats)?.into()]),
+        })
+    }
+
+    /// `{ rounds, requests, bytes, peakWindowBytes }`.
+    #[wasm_bindgen(js_name = ioJson)]
+    pub fn io_json(&self) -> Result<String, JsValue> {
+        to_json(&self.job.io())
     }
 }
 

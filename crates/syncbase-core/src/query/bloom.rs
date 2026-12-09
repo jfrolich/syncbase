@@ -117,6 +117,19 @@ impl KeyBloomFilter {
         self.seed
     }
 
+    /// Encoded size in bytes for a filter sized for `expected_keys` keys.
+    pub fn encoded_len_for(expected_keys: usize) -> usize {
+        let blocks = if expected_keys == 0 {
+            0
+        } else {
+            expected_keys
+                .saturating_mul(FILTER_BITS_PER_KEY)
+                .div_ceil(BLOCK_BITS)
+                .clamp(1, MAX_BLOCKS)
+        };
+        12 + blocks * BLOCK_LANES * 4
+    }
+
     /// Encoded size in bytes.
     pub fn byte_len(&self) -> usize {
         12 + self.lanes.len() * 4

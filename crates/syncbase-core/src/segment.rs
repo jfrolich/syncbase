@@ -602,6 +602,8 @@ impl SegmentBuilder {
             cur_rows: 0,
             cur_first: None,
             key_hashes: Vec::new(),
+            data_blocks_footer_bytes: 0,
+            sync_groups_footer_bytes: 0,
         }
     }
 }
@@ -627,12 +629,70 @@ pub struct SegmentWriter {
     cur_first: Option<RowKey>,
     /// Bloom hashes of every key ([`KeyBloomFilter::key_hash`]).
     key_hashes: Vec<u64>,
+    /// Encoded footer bytes of all closed `data_blocks` so far.
+    data_blocks_footer_bytes: usize,
+    /// Encoded footer bytes of all `sync_groups` so far.
+    sync_groups_footer_bytes: usize,
 }
 
 impl SegmentWriter {
     /// Rows pushed so far.
     pub fn row_count(&self) -> usize {
         self.key_hashes.len()
+    }
+
+    /// Model name of the first row pushed so far (`None` while empty).
+    pub fn first_model(&self) -> Option<&str> {
+        self.min_key.as_ref().map(|k| k.model.as_str())
+    }
+
+    /// Strict upper bound on the finished segment byte size if one more row
+    /// with `next_key`, `next_row_bytes` encoded `RowState` bytes, and
+    /// `next_sync_groups` were pushed next (assuming an identity block
+    /// transformer). Used by streaming compaction to cut output segments at
+    /// `max_segment_bytes` without buffering decoded rows or re-encoding.
+    pub fn encoded_size_upper_bound(
+        &self,
+        next_key: &RowKey,
+        next_row_bytes: usize,
+        next_sync_groups: &BTreeSet<String>,
+    ) -> usize {
+        // Key encoding in a data block: at most 3 varints (<= 15 B) + model + id + doc_id (<= 11 B).
+        let next_key_entry_bytes = 26 + next_key.model.len() + next_key.id.len();
+        let next_entry_total = next_key_entry_bytes + next_row_bytes;
+
+        // Data bytes: already-written blocks + open block + new row (if closing current block and
+        // opening a new one, add 4 bytes for the second block's row_count prefix).
+        let open_plus_next = self.cur.len() + 4 + next_entry_total + 4;
+
+        // Footer entry bytes for the open block (if any) and potentially one more block for `next_key`.
+        let key_encoded_len = |k: &RowKey| 8 + k.model.len() + k.id.len();
+        let cur_block_footer = if self.cur_rows > 0 {
+            let first = self.cur_first.as_ref().unwrap_or(next_key);
+            let last = self.max_key.as_ref().unwrap_or(next_key);
+            key_encoded_len(first) + key_encoded_len(last) + 21
+        } else {
+            0
+        };
+        let next_block_footer = 2 * key_encoded_len(next_key) + 21;
+
+        let mut extra_sg_bytes = 0usize;
+        for sg in next_sync_groups {
+            if !self.sync_groups.contains(sg) {
+                extra_sg_bytes += 4 + sg.len();
+            }
+        }
+
+        // Fixed footer header (41 B) + data_blocks + sync_groups + Bloom + trailer (32 B).
+        let footer_upper = 41
+            + self.data_blocks_footer_bytes
+            + cur_block_footer
+            + next_block_footer
+            + self.sync_groups_footer_bytes
+            + extra_sg_bytes
+            + KeyBloomFilter::encoded_len_for(self.key_hashes.len() + 1);
+
+        self.out.len() + open_plus_next + footer_upper + TRAILER_LEN
     }
 
     /// Append one row. Keys must strictly ascend (readers reject a block
@@ -676,6 +736,7 @@ impl SegmentWriter {
         if !row.is_deleted() {
             for g in &row.sync_groups {
                 if !self.sync_groups.contains(g) {
+                    self.sync_groups_footer_bytes += 4 + g.len();
                     self.sync_groups.insert(g.clone());
                 }
             }
@@ -720,8 +781,11 @@ impl SegmentWriter {
         let crc32 = crc32fast::hash(&block_bytes);
         let len = block_bytes.len() as u32;
         self.out.write_raw(&block_bytes);
+        let min_key = self.cur_first.take().expect("block has rows");
+        self.data_blocks_footer_bytes +=
+            8 + min_key.model.len() + min_key.id.len() + 8 + last.model.len() + last.id.len() + 21;
         self.data_blocks.push(DataBlockEntry {
-            min_key: self.cur_first.take().expect("block has rows"),
+            min_key,
             max_key: last,
             offset,
             len,

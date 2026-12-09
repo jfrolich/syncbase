@@ -84,7 +84,13 @@ import {
 import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
 import { approxBytes } from "./pack.ts";
 import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds, segmentFooterLoc } from "./row-source.ts";
-import { type IndexLevelsCache, IndexLevelsMissingError } from "./search-index.ts";
+import {
+  type BlockRequest,
+  type CompactionSliceBudget,
+  type IndexLevelsCache,
+  IndexLevelsMissingError,
+  type WasmRowMergeLike,
+} from "./search-index.ts";
 import {
   SegmentObjectMissingError,
   cmpRowKeysBytewise,
@@ -139,6 +145,35 @@ export interface LeveledCompactionOptions {
   readAheadBytes?: number;
 }
 
+/**
+ * Serializable checkpoint returned by `compactLeveledOnce` when a `slice`
+ * budget pauses a streaming row compaction between output segments. Pass it
+ * back as `resume` on the next call (e.g. the next Durable Object alarm).
+ */
+export interface RowCompactionCheckpoint {
+  kind: "rows";
+  compactorEpoch: number;
+  baseLevelsFingerprint: string;
+  runId: string;
+  sourceLevel: number;
+  targetLevel: number;
+  outVersion: number;
+  upper: SegmentMeta[];
+  lower: SegmentMeta[];
+  deeperRanges: Array<{ minKey: RowKey; maxKey: RowKey }>;
+  pruneTombstones: boolean;
+  watermark: number;
+  dedupRetention?: { beforeSeq?: number; beforeCreatedAtMs?: number };
+  maxSegmentBytes: number;
+  maxSyncGroups: number;
+  readAheadBytes?: number;
+  resumeAfterKey: RowKey;
+  nextOutputNum: number;
+  outputs: SegmentMeta[];
+  uploadedKeys: string[];
+  prunedTombstones: number;
+}
+
 export interface CompactLeveledParams {
   store: ObjectStoreLike;
   /** Storage prefix of the workspace partition (`workspaceStoragePrefix`). */
@@ -167,6 +202,10 @@ export interface CompactLeveledParams {
   maxSwapAttempts?: number;
   /** Runs before every swap attempt (tests use it to interleave a consolidation). */
   beforeSwap?: (attempt: number) => Promise<void> | void;
+  /** Bound one invocation's I/O (e.g. a Durable Object alarm); returns `status: "in_progress"` + `checkpoint`. */
+  slice?: CompactionSliceBudget;
+  /** Resume a paused streaming row compaction from a prior `checkpoint`. */
+  resume?: RowCompactionCheckpoint;
 }
 
 export interface LeveledCompactionResult {
@@ -174,8 +213,10 @@ export interface LeveledCompactionResult {
    * `"aborted"`: the manifest changed in a way the step cannot be rebased onto
    * (another compaction replaced the levels or its inputs, or a compactor
    * claimed under a step without `compactorEpoch`); the outputs were deleted again.
+   * `"in_progress"`: the step paused at a clean output-segment boundary after
+   * hitting `slice`; pass `checkpoint` back as `resume` on the next call.
    */
-  status: "compacted" | "aborted";
+  status: "compacted" | "aborted" | "in_progress";
   /**
    * The step rewrote outdated segments to the target schema version instead of
    * moving data down: each segment in its own level, plus a merge into
@@ -198,6 +239,8 @@ export interface LeveledCompactionResult {
   deletedKeys: string[];
   /** Object keys the step replaced that a checkpoint keeps until it expires. */
   pinnedKeys: string[];
+  /** Present when `status === "in_progress"`: pass as `resume` to continue. */
+  checkpoint?: RowCompactionCheckpoint;
 }
 
 /** A row with the largest document id stored with its versions (RFC 0003: merges keep it). */
@@ -488,6 +531,131 @@ function pickJob(
   return null;
 }
 
+/** True when a non-forced row compaction step is currently due on `l0` / `byLevel`. */
+export function isRowCompactionDue(
+  l0: SegmentMeta[],
+  byLevel: Map<number, SegmentMeta[]>,
+  options: LeveledCompactionOptions = {},
+): boolean {
+  const maxSegmentBytes = Math.max(1, options.maxSegmentBytes ?? DEFAULT_MAX_SEGMENT_BYTES);
+  const l0FanIn = Math.max(1, options.l0FanIn ?? DEFAULT_L0_FAN_IN);
+  const levelSizeMultiplier = Math.max(2, options.levelSizeMultiplier ?? DEFAULT_LEVEL_SIZE_MULTIPLIER);
+  return pickJob(l0, byLevel, { maxSegmentBytes, l0FanIn, levelSizeMultiplier }, false) !== null;
+}
+
+type WasmRowMergeCtor = new (specJson: string) => WasmRowMergeLike;
+
+function wasmRowMergeOf(codec: SegmentCodec): WasmRowMergeCtor | null {
+  if (!isRangeReadableCodec(codec)) return null;
+  const ctor = codec.searchIndex?.WasmRowMerge;
+  return typeof ctor === "function" ? ctor : null;
+}
+
+function buildDeeperRanges(deeper: SegmentMeta[]): {
+  pruneTombstones: boolean;
+  deeperRanges: Array<{ minKey: RowKey; maxKey: RowKey }>;
+} {
+  const deeperRanges: Array<{ minKey: RowKey; maxKey: RowKey }> = [];
+  for (const seg of deeper) {
+    if (!seg.minKey || !seg.maxKey) {
+      // Unbounded deeper segment: never prune tombstones.
+      return { pruneTombstones: false, deeperRanges: [] };
+    }
+    if (!isDedupOnlySegment(seg)) {
+      deeperRanges.push({ minKey: seg.minKey, maxKey: seg.maxKey });
+    }
+    const dsMin = seg.dedupMinKey ?? (isDedupOnlySegment(seg) ? seg.minKey : undefined);
+    const dsMax = seg.dedupMaxKey ?? (isDedupOnlySegment(seg) ? seg.maxKey : undefined);
+    if (dsMin && dsMax) {
+      deeperRanges.push({ minKey: dsMin, maxKey: dsMax });
+    }
+  }
+  return { pruneTombstones: true, deeperRanges };
+}
+
+async function runWasmRowMerge(params: {
+  WasmRowMerge: WasmRowMergeCtor;
+  store: ObjectStoreLike;
+  prefix: string;
+  spec: Record<string, unknown>;
+  uploadedKeys: string[];
+  slice?: CompactionSliceBudget;
+}): Promise<{
+  outputs: SegmentMeta[];
+  prunedTombstones: number;
+  pausedAfterKey: RowKey | null;
+}> {
+  const { store, slice } = params;
+  const job = new params.WasmRowMerge(JSON.stringify(params.spec));
+  const outputs: SegmentMeta[] = [];
+  let sliceBytesRead = 0;
+  let sliceBytesWritten = 0;
+  let sliceRequests = 0;
+  try {
+    let reqsJson = "";
+    let blobs: Uint8Array[] = [];
+    for (;;) {
+      const step = job.step(reqsJson, blobs);
+      reqsJson = "";
+      blobs = [];
+      const kind = step[0] as string;
+      if (kind === "need") {
+        const reqs = JSON.parse(step[1] as string) as BlockRequest[];
+        blobs = await Promise.all(
+          reqs.map(async (r) => {
+            const obj = await store.get(r.key, { range: { offset: r.offset, length: r.len } });
+            if (!obj || obj === "not-modified") throw new SegmentObjectMissingError(r.key);
+            const buf = new Uint8Array(await obj.arrayBuffer());
+            if (buf.byteLength !== r.len) {
+              throw new Error(`range ${r.key}@${r.offset}+${r.len} returned ${buf.byteLength} bytes`);
+            }
+            return buf;
+          }),
+        );
+        sliceRequests += reqs.length;
+        for (const b of blobs) sliceBytesRead += b.byteLength;
+        reqsJson = step[1] as string;
+      } else if (kind === "output") {
+        const meta = JSON.parse(step[1] as string) as SegmentMeta;
+        const bytes = step[2] as Uint8Array;
+        const objectKey = segmentObjectKey(params.prefix, meta.id);
+        await store.put(objectKey, bytes, {
+          httpMetadata: {
+            contentType: "application/octet-stream",
+            cacheControl: "public, max-age=31536000, immutable",
+          },
+        });
+        params.uploadedKeys.push(objectKey);
+        outputs.push(meta);
+        sliceBytesWritten += bytes.byteLength;
+        sliceRequests += 1;
+        if (
+          slice &&
+          meta.maxKey &&
+          ((slice.maxOutputs !== undefined && outputs.length >= slice.maxOutputs) ||
+            (slice.maxBytes !== undefined && sliceBytesRead + sliceBytesWritten >= slice.maxBytes) ||
+            (slice.maxRequests !== undefined && sliceRequests >= slice.maxRequests))
+        ) {
+          return {
+            outputs,
+            prunedTombstones: 0,
+            pausedAfterKey: meta.maxKey,
+          };
+        }
+      } else {
+        const stats = JSON.parse(step[1] as string) as { prunedTombstones?: number };
+        return {
+          outputs,
+          prunedTombstones: stats.prunedTombstones ?? 0,
+          pausedAfterKey: null,
+        };
+      }
+    }
+  } finally {
+    job.free?.();
+  }
+}
+
 /**
  * A compactor behind the workspace (an old deploy next to newer owners) would
  * stamp rows of a version it does not know with its own, and rebuild the
@@ -515,11 +683,22 @@ export async function compactLeveledOnce(
   const manifestStore = new ObjectManifestStore(store, prefix);
   const cacheOpt = params.levelsCache ? { cache: params.levelsCache } : {};
 
-  const loaded = await loadStepBase(manifestStore, {
-    ...(params.compactorEpoch !== undefined ? { compactorEpoch: params.compactorEpoch } : {}),
-    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-    ...cacheOpt,
-  });
+  let loaded: { manifest: ManifestV2; etag: string } | null;
+  try {
+    loaded = await loadStepBase(manifestStore, {
+      ...(params.compactorEpoch !== undefined ? { compactorEpoch: params.compactorEpoch } : {}),
+      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+      ...cacheOpt,
+    });
+  } catch (err) {
+    if (err instanceof CompactorFencedError && params.resume && params.resume.uploadedKeys.length > 0) {
+      const latest = await manifestStore.load().catch(() => null);
+      if (latest) {
+        await discardStepOutputs(store, prefix, latest.manifest, params.resume.uploadedKeys, cacheOpt);
+      }
+    }
+    throw err;
+  }
   if (!loaded) return null;
   const base = loaded.manifest;
   const compactorEpoch = base.compactorEpoch;
@@ -531,16 +710,52 @@ export async function compactLeveledOnce(
   const needsMigration = (seg: SegmentMeta) =>
     (seg.schemaVersion ?? 1) < targetVersion && registry.canMigrate(seg.schemaVersion ?? 1, targetVersion);
 
-  const migrating = resolved.all.some(needsMigration);
+  const resume = params.resume;
+  const baseLevelsFp = JSON.stringify(base.levels);
   let job: Job | null = null;
-  if (!migrating) {
-    job = pickJob(
-      resolved.l0,
-      resolved.byLevel,
-      { maxSegmentBytes, l0FanIn, levelSizeMultiplier },
-      params.force === true,
-    );
-    if (!job) return null;
+  if (resume) {
+    const l0Ids = new Set(resolved.l0.map((s) => s.id));
+    const stillValid =
+      base.compactorEpoch === resume.compactorEpoch &&
+      baseLevelsFp === resume.baseLevelsFingerprint &&
+      (resume.sourceLevel !== 0 || resume.upper.every((s) => l0Ids.has(s.id)));
+    if (!stillValid) {
+      await discardStepOutputs(store, prefix, base, resume.uploadedKeys, cacheOpt);
+      if (base.compactorEpoch !== resume.compactorEpoch && params.compactorEpoch !== undefined) {
+        throw new CompactorFencedError(params.compactorEpoch, base.compactorEpoch);
+      }
+      return {
+        status: "aborted",
+        migration: false,
+        sourceLevel: resume.sourceLevel,
+        targetLevel: resume.targetLevel,
+        inputs: [...resume.upper, ...resume.lower],
+        outputs: [],
+        manifest: toManifestV2(base),
+        etag: loaded.etag,
+        swapAttempts: 0,
+        prunedTombstones: 0,
+        deletedKeys: [],
+        pinnedKeys: [],
+      };
+    }
+    job = {
+      sourceLevel: resume.sourceLevel,
+      targetLevel: resume.targetLevel,
+      upper: resume.upper,
+      lower: resume.lower,
+    };
+  } else {
+    const migrating = resolved.all.some(needsMigration);
+    if (!migrating) {
+      job = pickJob(
+        resolved.l0,
+        resolved.byLevel,
+        { maxSegmentBytes, l0FanIn, levelSizeMultiplier },
+        params.force === true,
+      );
+      if (!job) return null;
+    }
   }
   const deepestLevel = Math.max(1, ...Array.from(resolved.byLevel.keys()));
   const targetLevel = job ? job.targetLevel : deepestLevel;
@@ -550,11 +765,13 @@ export async function compactLeveledOnce(
   const r2 = objectStoreAsR2Bucket(store);
   const retentionMs =
     options.tombstoneRetentionMs === undefined ? DEFAULT_TOMBSTONE_RETENTION_MS : options.tombstoneRetentionMs;
-  const watermark = Math.max(
-    retainedTombstoneWatermark(base, retentionMs, options.nowMs ?? Date.now()),
-    options.tombstoneWatermark ?? 0,
-  );
-  const retention = options.dedupRetention;
+  const watermark = resume
+    ? resume.watermark
+    : Math.max(
+        retainedTombstoneWatermark(base, retentionMs, options.nowMs ?? Date.now()),
+        options.tombstoneWatermark ?? 0,
+      );
+  const retention = resume ? resume.dedupRetention : options.dedupRetention;
   const dedupExpired = (item: Row): boolean => {
     if (!retention) return false;
     const dedup = decodeDedupRow(item);
@@ -573,11 +790,11 @@ export async function compactLeveledOnce(
   }
   const isBottomFor = (key: RowKey) => !deeper.some((seg) => segmentMayContainKey(seg, key));
 
-  const uploadedKeys: string[] = [];
-  let prunedTombstones = 0;
+  const uploadedKeys: string[] = resume ? [...resume.uploadedKeys] : [];
+  let prunedTombstones = resume ? resume.prunedTombstones : 0;
   // Every object of the step carries the claimed epoch in its id (`sweepOrphans`).
-  const runId = compactorObjectId(params.compactorEpoch);
-  let outputNum = 0;
+  const runId = resume ? resume.runId : compactorObjectId(params.compactorEpoch);
+  let outputNum = resume ? resume.nextOutputNum : 0;
 
   /** What a merged row becomes on its way out; `null` drops it. */
   const prepare = (item: Row, pruneTombstones: boolean): Row | null => {
@@ -698,27 +915,123 @@ export async function compactLeveledOnce(
   };
   /** Outputs of this step that a later phase of it merged away again. */
   const supersededKeys: string[] = [];
-  let outVersion = targetVersion;
+  let outVersion = resume ? resume.outVersion : targetVersion;
+  const WasmRowMerge = !params.crdtCompactors ? wasmRowMergeOf(codec) : null;
 
   try {
     if (job) {
-      // Inputs no migration reaches keep their (older) version, and so does the output.
-      for (const seg of [...job.upper, ...job.lower]) {
-        if ((seg.schemaVersion ?? 1) < targetVersion) outVersion = Math.min(outVersion, seg.schemaVersion ?? 1);
+      if (!resume) {
+        // Inputs no migration reaches keep their (older) version, and so does the output.
+        for (const seg of [...job.upper, ...job.lower]) {
+          if ((seg.schemaVersion ?? 1) < targetVersion) outVersion = Math.min(outVersion, seg.schemaVersion ?? 1);
+        }
       }
-      const writer = newWriter(targetLevel, outVersion);
-      // Lower level first, so equal keys fold in the order old-to-new.
-      await mergeSortedStreams([...chainStreams(job.lower), ...chainStreams(job.upper)], async (item) => {
-        const out = prepare(item, true);
-        if (out) await writer.add(out);
-      });
+      let mergedOutputs: SegmentMeta[];
+      if (WasmRowMerge) {
+        const effMaxSegBytes = resume ? resume.maxSegmentBytes : maxSegmentBytes;
+        const effMaxGroups = resume ? resume.maxSyncGroups : maxGroups;
+        const effReadAhead = resume ? resume.readAheadBytes : readAheadBytes;
+        const { pruneTombstones, deeperRanges } = resume
+          ? { pruneTombstones: resume.pruneTombstones, deeperRanges: resume.deeperRanges }
+          : buildDeeperRanges(deeper);
+        const toMergeFile = (seg: SegmentMeta) => ({
+          key: segmentObjectKey(prefix, seg.id),
+          byteSize: seg.byteSize,
+          ...(seg.footer ? { footer: seg.footer } : {}),
+          ...(seg.minKey ? { minKey: seg.minKey } : {}),
+          ...(seg.maxKey ? { maxKey: seg.maxKey } : {}),
+          ...(seg.dedupMinKey ? { dedupMinKey: seg.dedupMinKey } : {}),
+          ...(seg.dedupMaxKey ? { dedupMaxKey: seg.dedupMaxKey } : {}),
+        });
+        const inputChains = [...chainSegments(job.lower), ...chainSegments(job.upper)].map((chain) =>
+          chain.map(toMergeFile),
+        );
+        const codecBlockSize = (codec as { blockSize?: number }).blockSize;
+        const spec = {
+          inputs: inputChains,
+          targetLevel,
+          schemaVersion: outVersion,
+          ...(codecBlockSize !== undefined ? { blockSize: codecBlockSize } : {}),
+          maxSegmentBytes: effMaxSegBytes,
+          ...(effReadAhead !== undefined ? { readAheadBytes: effReadAhead } : {}),
+          maxSyncGroups: effMaxGroups,
+          idPrefix: `seg-l${targetLevel}-${runId}`,
+          startOutputNum: outputNum,
+          tombstoneWatermark: watermark,
+          pruneTombstones,
+          deeperRanges,
+          ...(retention?.beforeSeq !== undefined ? { dedupBeforeSeq: retention.beforeSeq } : {}),
+          ...(retention?.beforeCreatedAtMs !== undefined ? { dedupBeforeCreatedAtMs: retention.beforeCreatedAtMs } : {}),
+          compactBuiltinCrdts: false,
+          ...(resume ? { resumeAfterKey: resume.resumeAfterKey } : {}),
+        };
+        const res = await runWasmRowMerge({
+          WasmRowMerge,
+          store,
+          prefix,
+          spec,
+          uploadedKeys,
+          slice: params.slice,
+        });
+        prunedTombstones += res.prunedTombstones;
+        const allOutputs = resume ? [...resume.outputs, ...res.outputs] : res.outputs;
+        outputNum += res.outputs.length;
+        if (res.pausedAfterKey) {
+          return {
+            status: "in_progress",
+            migration: false,
+            sourceLevel: job.sourceLevel,
+            targetLevel,
+            inputs: [...job.upper, ...job.lower],
+            outputs: [],
+            manifest: toManifestV2(base),
+            etag: loaded.etag,
+            swapAttempts: 0,
+            prunedTombstones,
+            deletedKeys: [],
+            pinnedKeys: [],
+            checkpoint: {
+              kind: "rows",
+              compactorEpoch,
+              baseLevelsFingerprint: baseLevelsFp,
+              runId,
+              sourceLevel: job.sourceLevel,
+              targetLevel,
+              outVersion,
+              upper: job.upper,
+              lower: job.lower,
+              deeperRanges,
+              pruneTombstones,
+              watermark,
+              ...(retention ? { dedupRetention: retention } : {}),
+              maxSegmentBytes: effMaxSegBytes,
+              maxSyncGroups: effMaxGroups,
+              ...(effReadAhead !== undefined ? { readAheadBytes: effReadAhead } : {}),
+              resumeAfterKey: res.pausedAfterKey,
+              nextOutputNum: outputNum,
+              outputs: allOutputs,
+              uploadedKeys: [...uploadedKeys],
+              prunedTombstones,
+            },
+          };
+        }
+        mergedOutputs = allOutputs;
+      } else {
+        const writer = newWriter(targetLevel, outVersion);
+        // Lower level first, so equal keys fold in the order old-to-new.
+        await mergeSortedStreams([...chainStreams(job.lower), ...chainStreams(job.upper)], async (item) => {
+          const out = prepare(item, true);
+          if (out) await writer.add(out);
+        });
+        mergedOutputs = await writer.finish();
+      }
       inputs.push(...job.upper, ...job.lower);
       const l0Ids = new Set(resolved.l0.map((s) => s.id));
       for (const seg of inputs) {
         if (l0Ids.has(seg.id)) l0Replace.set(seg.id, []);
         else removedFromLevels.add(seg.id);
       }
-      addToLevel(targetLevel, await writer.finish());
+      addToLevel(targetLevel, mergedOutputs);
     } else {
       // Migration. Every outdated segment is rewritten on its own, a block at a
       // time, into the level it already is in: a row whose key the migration
@@ -1023,7 +1336,7 @@ export async function compactLeveled(
     const result = await compactLeveledOnce({ ...params, force });
     if (!result) break;
     results.push(result);
-    if (result.status === "aborted") break;
+    if (result.status !== "compacted") break;
     // `force` applies to the first compaction only (a migration step leaves
     // `l0` where it is): later steps follow the level targets.
     if (!result.migration) force = false;

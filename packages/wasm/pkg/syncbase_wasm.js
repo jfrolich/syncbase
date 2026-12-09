@@ -2285,6 +2285,75 @@ export class WasmIndexRunBuilder {
 if (Symbol.dispose) WasmIndexRunBuilder.prototype[Symbol.dispose] = WasmIndexRunBuilder.prototype.free;
 
 /**
+ * A resumable, streaming row merge (`RowMergeSpec` JSON). `step` returns
+ * `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
+ * `step` with nothing) or `["done", statsJson]`.
+ */
+export class WasmRowMerge {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmRowMergeFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmrowmerge_free(ptr, 0);
+    }
+    /**
+     * `{ rounds, requests, bytes, peakWindowBytes }`.
+     * @returns {string}
+     */
+    ioJson() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmrowmerge_ioJson(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * @param {string} spec_json
+     */
+    constructor(spec_json) {
+        const ptr0 = passStringToWasm0(spec_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmrowmerge_new(ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmRowMergeFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {string} requests_json
+     * @param {Array<any>} blobs
+     * @returns {Array<any>}
+     */
+    step(requests_json, blobs) {
+        const ptr0 = passStringToWasm0(requests_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmrowmerge_step(this.__wbg_ptr, ptr0, len0, blobs);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+}
+if (Symbol.dispose) WasmRowMerge.prototype[Symbol.dispose] = WasmRowMerge.prototype.free;
+
+/**
  * Stateless range-read helper: probe a segment footer's key Bloom filter
  * (`lanes`, `seed`) for `(model, id)`. Returns `false` when the segment
  * definitely does not contain the key.
@@ -3563,6 +3632,9 @@ const WasmIndexMergeFinalization = (typeof FinalizationRegistry === 'undefined')
 const WasmIndexRunBuilderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmindexrunbuilder_free(ptr, 1));
+const WasmRowMergeFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmrowmerge_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();
