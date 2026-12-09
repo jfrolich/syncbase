@@ -533,7 +533,8 @@ table.compare tbody tr:last-child th, table.compare tbody tr:last-child td { bor
 .cta-box .row { display: flex; align-items: center; gap: 14px; padding: 16px 18px; border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 14px; }
 .cta-box .row:last-child { border-bottom: 0; }
 .cta-box .row .prompt { color: var(--accent); }
-.cta-box .row .copy { margin-left: auto; }
+.cta-box .row .copy { margin-left: auto; flex: none; }
+.cta-box .row [data-copy-src] { min-width: 0; overflow-wrap: anywhere; }
 .cta-box .row .c { color: var(--fg-4); }
 .cta-side { grid-column: 10 / span 3; align-self: end; color: var(--fg-3); font-size: 14.5px; }
 .cta-side ul { margin: 0; padding: 0; list-style: none; }
