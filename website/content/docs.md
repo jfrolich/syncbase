@@ -21,7 +21,7 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | `@syncbase/reactive` | The reactive core: `Signal`, `Computed`, `Reaction`, `batch`, `untrack` (no external signal library) |
 | `@syncbase/runtime` | Host-neutral server core: `WorkspaceSequencer`, `WorkspaceFanout`, `createSyncbaseWorker`, manifest v2, leveled compaction, delta packs, WAL stores (`FollowerWalStore`, `ObjectEpochWalStore`), `NodeLeaseCoordinator`, JWT auth, write policies |
 | `@syncbase/cf` | Cloudflare host: re-exports `@syncbase/runtime` for Workers and Durable Objects |
-| `@syncbase/wasm` | Precompiled Rust engine (`syncbase-core`) for browsers and Workers |
+| `@syncbase/wasm` | Precompiled Rust engine (`syncbase-core`) for browsers and Workers. Installed with `@syncbase/client`, which loads it |
 | `@syncbase/schema` | Language-neutral schema DSL, `schema.ir.json`, breaking-change diffing, codegen |
 | `@syncbase/node` | Bun/Node host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
 | `@syncbase/react-native` | React Native bridge (MMKV/AsyncStorage persistence, AppState/NetInfo) |
@@ -55,9 +55,11 @@ client  drop overlay · apply seq n · replay pending
 ### 1. Install
 
 ```bash
-bun add @syncbase/client @syncbase/react @syncbase/wasm
+bun add @syncbase/client @syncbase/react
 bun add -d @syncbase/vite @syncbase/cli
 ```
+
+`@syncbase/client` brings the engine (`@syncbase/wasm`) with it. An agent or a script that renders nothing needs only `@syncbase/client`.
 
 Models use TypeScript Stage 3 decorators (TypeScript ≥ 5.0, no `experimentalDecorators`). With Vite, add the plugin:
 

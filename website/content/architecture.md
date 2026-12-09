@@ -383,7 +383,7 @@ The bucket in the search test was a folder on the test machine, so its times con
 ## Next
 
 ```bash
-bun add @syncbase/client @syncbase/react @syncbase/wasm
+bun add @syncbase/client @syncbase/react
 ```
 
 - Quickstart: {{origin}}/docs#quickstart
