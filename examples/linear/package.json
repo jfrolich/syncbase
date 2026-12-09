@@ -6,7 +6,7 @@
     "dev:server": "bun run server/dev-server.ts",
     "dev:web": "vite",
     "build:web": "vite build",
-    "lock": "syncbase lock src/shared/models.ts"
+    "lock": "bun ../../packages/cli/src/index.ts lock src/shared/models.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
@@ -15,7 +15,6 @@
     "@syncbase/node": "workspace:*",
     "@syncbase/client": "workspace:*",
     "@syncbase/react": "workspace:*",
-    "@syncbase/reactive": "workspace:*",
     "@syncbase/ui": "workspace:*",
     "@syncbase/wasm": "workspace:*",
     "@tiptap/extension-collaboration": "^3.35.1",
@@ -33,7 +32,6 @@
   },
   "devDependencies": {
     "@stylexjs/unplugin": "^0.19.2",
-    "@syncbase/cli": "workspace:*",
     "@vitejs/plugin-react": "^4.3.4",
     "bson": "^7.3.4",
     "unplugin": "^2.3.11",

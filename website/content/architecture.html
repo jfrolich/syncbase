@@ -578,7 +578,7 @@
       <div class="grid cells cells-3">
         <div class="cell reveal"><span class="label">On the server</span><h3 class="h-card">Parts of files, not whole files</h3><p>To answer a first load, the server asks the bucket for just the pieces it needs: “bytes 4,000 to 9,000 of this file”. That is called a <dfn>range request</dfn>. One lookup takes a few of them and under 1 MB of memory.</p></div>
         <div class="cell reveal"><span class="label">In the browser</span><h3 class="h-card">One engine for all your tabs</h3><p>Open the app in five tabs and they share one engine and one connection, running in a background worker. The tabs stay in step with each other, and each page stays free to draw.</p></div>
-        <div class="cell reveal"><span class="label">Everywhere else</span><h3 class="h-card">The same engine on every platform</h3><p>The engine is compiled to WebAssembly for browsers and runs natively behind Swift and Kotlin on phones, and under Bun or Node for agents and servers. Every copy reads the same file format.</p></div>
+        <div class="cell reveal"><span class="label">Everywhere else</span><h3 class="h-card">The same engine on every platform</h3><p>The engine is compiled to WebAssembly for browsers and runs natively behind Swift and Kotlin on phones, under Bun or Node for agents, and under Bun for self-hosted servers. Every copy reads the same file format.</p></div>
       </div>
     </div>
   </section>
@@ -595,7 +595,7 @@
       <div class="ag-hosts reveal">
         <div class="role"></div>
         <div class="hh us"><b>On Cloudflare</b><small>Workers · Durable Objects · R2</small></div>
-        <div class="hh alt"><b>On your own machines</b><small>syncbase serve · Bun or Node · one bucket</small></div>
+        <div class="hh alt"><b>On your own machines</b><small>syncbase serve · Bun · one bucket</small></div>
 
         <div class="role">Front door</div>
         <div><h4>A Worker</h4><p>Checks the token, answers first loads from the files and routes live connections.</p></div>

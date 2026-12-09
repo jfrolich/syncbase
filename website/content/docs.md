@@ -23,11 +23,13 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | `@syncbase/cf` | Cloudflare host: re-exports `@syncbase/runtime` for Workers and Durable Objects |
 | `@syncbase/wasm` | Precompiled Rust engine (`syncbase-core`) for browsers and Workers. Installed with `@syncbase/client`, which loads it |
 | `@syncbase/schema` | Language-neutral schema DSL, `schema.ir.json`, breaking-change diffing, codegen |
-| `@syncbase/node` | Bun/Node host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
+| `@syncbase/node` | Bun host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
 | `@syncbase/react-native` | React Native bridge (MMKV/AsyncStorage persistence, AppState/NetInfo) |
 | `@syncbase/vite` | Vite plugin: Stage 3 decorators in Rollup/esbuild builds, ES-module workers |
 | `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token` |
 | Swift / Kotlin | UniFFI bindings to the same Rust core (`packages/swift`, `packages/kotlin`) |
+
+The packages are compiled ES modules with type declarations. They run in browsers, in Workers, under Bun and under Node (22.3 or later for loading the engine from disk); `@syncbase/node` and `@syncbase/cli` use Bun's own APIs and need Bun.
 
 `@syncbase/cf` is `export * from "@syncbase/runtime"`: every server symbol below can be imported from either. `@syncbase/node` and `@syncbase/cli` depend on `@syncbase/runtime` directly and never load Cloudflare code.
 
@@ -734,7 +736,7 @@ wrangler deploy
 
 ## Server (Multi-node & Self-hosted)
 
-`@syncbase/node` runs the same sequencer, fan-out and storage format on Bun or Node as a cluster of identical replicas over one shared object-store bucket. The bucket is the only shared state: there is no external database and no ZooKeeper or etcd. All coordination is conditional writes (`If-None-Match: *`, `If-Match`) on a handful of small objects. The design is RFC 0002 (`docs/rfcs/0002-stateless-workers-wal-cas.md`).
+`@syncbase/node` runs the same sequencer, fan-out and storage format on Bun as a cluster of identical replicas over one shared object-store bucket. The bucket is the only shared state: there is no external database and no ZooKeeper or etcd. All coordination is conditional writes (`If-None-Match: *`, `If-Match`) on a handful of small objects. The design is RFC 0002 (`docs/rfcs/0002-stateless-workers-wal-cas.md`).
 
 ### Single-owner architecture
 
@@ -1077,4 +1079,4 @@ syncbase is honest about what it does not do at `0.1`:
 - No SQL or incremental view maintenance; queries compose over indexed slices.
 - No Postgres or CDC ingest; syncbase is the database of record.
 - No declarative permission language; policies are code.
-- Server hosts are Cloudflare Workers and Bun/Node (standalone or multi-node cluster). The cluster is verified against RustFS in CI; the live suite has not yet been run against AWS S3 or Cloudflare R2 themselves.
+- Server hosts are Cloudflare Workers and Bun (standalone or multi-node cluster). The cluster is verified against RustFS in CI; the live suite has not yet been run against AWS S3 or Cloudflare R2 themselves.

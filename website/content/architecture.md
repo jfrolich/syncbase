@@ -280,13 +280,13 @@ Times measured in Chrome on a desktop against a workspace of 50,000 issues. In a
 
 - **Parts of files, not whole files.** To answer a first load, the server asks the bucket for just the pieces it needs: "bytes 4,000 to 9,000 of this file". That is called a *range request*. One lookup takes a few of them and under 1 MB of memory.
 - **One engine for all your tabs.** Open the app in five tabs and they share one engine and one connection, running in a background worker. The tabs stay in step with each other, and each page stays free to draw.
-- **The same engine on every platform.** The engine is compiled to WebAssembly for browsers and runs natively behind Swift and Kotlin on phones, and under Bun or Node for agents and servers. Every copy reads the same file format.
+- **The same engine on every platform.** The engine is compiled to WebAssembly for browsers and runs natively behind Swift and Kotlin on phones, under Bun or Node for agents, and under Bun for self-hosted servers. Every copy reads the same file format.
 
 ## 08 — Running it
 
 Run it on Cloudflare, or on your own machines over any S3-style bucket. The four parts and the files in the bucket are the same in both setups; only the host differs. On Cloudflare, fan-out and the sequencer are *Durable Objects*: Cloudflare's name for a tiny server with its own storage that exists exactly once and wakes up when it is needed.
 
-| | On Cloudflare (Workers, Durable Objects, R2) | On your own machines (`syncbase serve`, Bun or Node, one bucket) |
+| | On Cloudflare (Workers, Durable Objects, R2) | On your own machines (`syncbase serve`, Bun, one bucket) |
 | --- | --- | --- |
 | Front door | A Worker. Checks the token, answers first loads from the files and routes live connections. | Any replica. Run the same program on as many machines as you like behind an ordinary load balancer. Any of them accepts any request. |
 | Fan-out | A Durable Object. Holds the open connections and sleeps between messages. | Every replica. Each one holds connections and can answer first loads from the files. |

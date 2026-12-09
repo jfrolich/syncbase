@@ -74,7 +74,7 @@ async function until(cond: () => boolean | Promise<boolean>, what: string, timeo
 interface LbData {
   target: string;
   upstream?: WebSocket;
-  queue: Array<string | Uint8Array>;
+  queue: Array<string | Uint8Array<ArrayBuffer>>;
 }
 
 /** Round-robin HTTP and WebSocket proxy that skips replicas that refuse the connection. */

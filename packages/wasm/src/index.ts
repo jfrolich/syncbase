@@ -13,7 +13,7 @@ export type WasmInitSource =
  * Initialize the compiled Rust `syncbase-wasm` module across runtimes:
  * - Cloudflare Workers: pass the statically imported `WebAssembly.Module` (`import wasmMod from "@syncbase/wasm/syncbase_wasm_bg.wasm"`).
  * - Browser / Dedicated Worker: pass a URL or omit to fetch relative to `syncbase_wasm.js`.
- * - Bun / Node: omit to load `packages/wasm/pkg/syncbase_wasm_bg.wasm` directly from disk via `initSync`.
+ * - Bun / Node (22.3 or later): omit to read the `.wasm` file next to this package from disk.
  */
 export async function loadSyncbaseWasm(source?: WasmInitSource): Promise<typeof wasm> {
   if (initialized) {
@@ -30,11 +30,12 @@ export async function loadSyncbaseWasm(source?: WasmInitSource): Promise<typeof 
     return wasm;
   }
 
-  // Bun / Node local file fallback so tests and CLI scripts need zero config.
+  // Bun / Node: read the file from disk, so servers, tests and scripts need no setup. `fetch`
+  // cannot load a `file:` URL there. `getBuiltinModule` keeps `node:fs` out of browser bundles.
   const wasmUrl = new URL("../pkg/syncbase_wasm_bg.wasm", import.meta.url);
-  if (typeof Bun !== "undefined" && wasmUrl.protocol === "file:") {
-    const bytes = await Bun.file(wasmUrl).arrayBuffer();
-    wasm.initSync({ module: bytes });
+  const fs = wasmUrl.protocol === "file:" ? builtinFs() : undefined;
+  if (fs) {
+    wasm.initSync({ module: fs.readFileSync(wasmUrl) });
     initialized = true;
     return wasm;
   }
@@ -42,6 +43,12 @@ export async function loadSyncbaseWasm(source?: WasmInitSource): Promise<typeof 
   await init({ module_or_path: wasmUrl });
   initialized = true;
   return wasm;
+}
+
+/** `node:fs` where the runtime has it (Bun, Node 22.3 or later), without importing it. */
+function builtinFs(): typeof import("node:fs") | undefined {
+  const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+  return proc?.getBuiltinModule?.("node:fs") as typeof import("node:fs") | undefined;
 }
 
 /**

@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "${configDir}/src",
+    "outDir": "${configDir}/dist",
+    "rewriteRelativeImportExtensions": true,
+    "declarationMap": false,
+    "sourceMap": false
+  },
+  "include": ["${configDir}/src"]
+}

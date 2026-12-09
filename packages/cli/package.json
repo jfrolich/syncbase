@@ -13,11 +13,14 @@
     "access": "public"
   },
   "files": [
-    "src"
+    "dist"
   ],
   "type": "module",
+  "engines": {
+    "bun": ">=1.4.0"
+  },
   "bin": {
-    "syncbase": "./src/index.ts"
+    "syncbase": "./dist/index.js"
   },
   "dependencies": {
     "@syncbase/runtime": "workspace:*",

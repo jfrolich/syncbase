@@ -6,7 +6,8 @@
  * For every package that is not `private`:
  * - the metadata npm shows is there (name, version, description, license,
  *   homepage, repository with the package directory, public publishConfig, files);
- * - every `exports` and `bin` target exists on disk;
+ * - every `exports` and `bin` target exists on disk (run `bun run build` first) and is compiled
+ *   output, not TypeScript source: an app's compiler and Node both reject source in `node_modules`;
  * - every `workspace:` dependency is itself a publishable package;
  * - `bun pm pack --dry-run` succeeds, contains every `exports` / `bin` target,
  *   and contains nothing outside `files` (no tests, fixtures or scratch files).
@@ -110,6 +111,7 @@ async function checkPackage(ws: Workspace, all: Map<string, Workspace>): Promise
   for (const target of targets) {
     const abs = path.join(dir, target);
     if (!existsSync(abs) || !statSync(abs).isFile()) problem(`exports/bin target does not exist: ${target}`);
+    if (/\.tsx?$/.test(target) && !target.endsWith(".d.ts")) problem(`exports/bin target is TypeScript source: ${target}`);
   }
   for (const bin of bins) {
     const abs = path.join(dir, bin);

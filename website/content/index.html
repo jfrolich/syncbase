@@ -261,7 +261,7 @@ step  ─── refetch ×6 ──▶ render</div>
             <tr><th>Conflicts</th><td class="us">Last write wins per field · commands · CRDT fields</td><td>Server decides</td><td>A CRDT for every value</td><td>Event reducers</td></tr>
             <tr><th>Partial sync</th><td class="us">Sync groups + index subscriptions</td><td>Queries or shapes</td><td>Per document</td><td>Per store</td></tr>
             <tr><th>Cold start</th><td class="us">Range reads of immutable segments from edge cache</td><td>Replicate query results</td><td>Load documents</td><td>Replay or snapshot</td></tr>
-            <tr><th>To operate</th><td class="us">A Worker and a bucket, or Bun/Node replicas and a bucket</td><td>Postgres + sync service</td><td>Sync server or hosted</td><td>Sync backend</td></tr>
+            <tr><th>To operate</th><td class="us">A Worker and a bucket, or Bun replicas and a bucket</td><td>Postgres + sync service</td><td>Sync server or hosted</td><td>Sync backend</td></tr>
           </tbody>
         </table>
       </div>
@@ -280,7 +280,7 @@ step  ─── refetch ×6 ──▶ render</div>
         <dl>
           <div><dt>Core</dt><dd>Rust · <code>syncbase-core</code></dd></div>
           <div><dt>Client runtime</dt><dd>WebAssembly in a background worker shared by all tabs · saved in the browser's private file storage (OPFS)</dd></div>
-          <div><dt>Server runtime</dt><dd>Cloudflare Workers · SQLite Durable Objects · R2 — or a multi-node Bun/Node cluster over S3 (<code>syncbase serve</code>)</dd></div>
+          <div><dt>Server runtime</dt><dd>Cloudflare Workers · SQLite Durable Objects · R2 — or a multi-node Bun cluster over S3 (<code>syncbase serve</code>)</dd></div>
           <div><dt>Segment format</dt><dd>Immutable block-based files · built-in search indexes · checksummed</dd></div>
           <div><dt>Wire format</dt><dd>Compact binary frames · JSON fallback</dd></div>
           <div><dt>Merge</dt><dd>Last write wins per field, by <code>seq</code> · commands · mergeable text (Yjs), list order, counters, sets</dd></div>

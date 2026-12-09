@@ -1,7 +1,7 @@
 {
   "name": "@syncbase/node",
   "version": "0.0.1",
-  "description": "Syncbase server for Bun and Node: cluster and standalone servers, S3 and filesystem object stores",
+  "description": "Syncbase server for Bun: cluster and standalone servers, S3 and filesystem object stores",
   "license": "MIT",
   "homepage": "https://syncbase.org",
   "repository": {
@@ -13,11 +13,17 @@
     "access": "public"
   },
   "files": [
-    "src"
+    "dist"
   ],
   "type": "module",
+  "engines": {
+    "bun": ">=1.4.0"
+  },
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
   "dependencies": {
     "@syncbase/runtime": "workspace:*",

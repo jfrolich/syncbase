@@ -25,7 +25,9 @@ jobs:
           bun-version: 1.4.0
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
+      - run: bun run build
       - run: bun run scripts/check-packages.ts
+      - run: bun run scripts/check-consumer.ts
 
   docker:
     name: Docker image (linux/amd64, linux/arm64)
@@ -78,6 +80,8 @@ jobs:
         with:
           bun-version: 1.4.0
       - run: bun install --frozen-lockfile
+      # The packages are published compiled: `dist` is not committed.
+      - run: bun run build
       - name: Package versions match the tag
         if: github.event_name == 'push'
         run: |

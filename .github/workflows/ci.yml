@@ -28,7 +28,10 @@ jobs:
           bun-version: 1.4.0
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
+      # What npm receives: compiled packages, checked as metadata and then as an app installs them.
+      - run: bun run build
       - run: bun run scripts/check-packages.ts
+      - run: bun run scripts/check-consumer.ts
       # The committed schema lockfiles match the models they were written from.
       - run: bun run --cwd examples/issues lock --check
       - run: bun run --cwd examples/linear lock --check

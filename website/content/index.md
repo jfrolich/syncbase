@@ -7,7 +7,7 @@ syncbase is a local-first sync engine: a database that runs inside your app and 
 - 0 ms reads and optimistic writes against the local replica
 - 1 hop from a write to every subscriber (edge fan-out → sequencer → push)
 - <1 MB of memory to answer a lookup from immutable segments with range reads
-- 0 databases: Durable Objects and R2 are the whole backend, or self-hosted Bun/Node replicas over one S3 bucket (`syncbase serve`)
+- 0 databases: Durable Objects and R2 are the whole backend, or self-hosted Bun replicas over one S3 bucket (`syncbase serve`)
 
 Live examples (issue tracker, Linear-style board, agent orchestrator): https://examples.syncbase.org
 
@@ -33,7 +33,7 @@ A sync engine replaces all of it with one primitive: a replicated database with 
 
 Write path: write locally → sequence → fan out → rebase (drop overlay, apply, replay pending) → compact.
 
-Self-hosted, the same sequencer, fan-out and segment layout run as a multi-node Bun/Node cluster (`@syncbase/node`, `syncbase serve`) over an S3-compatible bucket: one owner replica per workspace, coordinated only through conditional writes on the bucket. Qualified stores: AWS S3, Cloudflare R2, Tigris; RustFS for local development and CI.
+Self-hosted, the same sequencer, fan-out and segment layout run as a multi-node Bun cluster (`@syncbase/node`, `syncbase serve`) over an S3-compatible bucket: one owner replica per workspace, coordinated only through conditional writes on the bucket. Qualified stores: AWS S3, Cloudflare R2, Tigris; RustFS for local development and CI.
 
 ## 03 — Built for agents
 
@@ -48,14 +48,14 @@ Self-hosted, the same sequencer, fan-out and segment layout run as a multi-node 
 
 - Linear's sync architecture (partial loading, sync groups, segment store, semantic commands) as an open library.
 - One segment format from R2 to OPFS: a cold start is a cacheable range read.
-- No database to run: Durable Objects + R2, or Bun/Node replicas + an S3 bucket. No Postgres, no etcd.
+- No database to run: Durable Objects + R2, or Bun replicas + an S3 bucket. No Postgres, no etcd.
 - Three merge rules in one model: last write wins per field, commands, CRDT fields.
 - Named overlays as a primitive for drafts and agent proposals.
 - One Rust core: WASM in browsers and Workers, native bindings for Swift and Kotlin; verified with property-based state machines, crash-consistency tests and Quint specs.
 
 | | syncbase | Postgres sync (Zero, Electric) | Document CRDTs (Jazz, Automerge, Liveblocks) | Event-sourced SQLite (LiveStore) |
 | --- | --- | --- | --- | --- |
-| Source of truth | Own engine on DOs + R2, or Bun/Node + S3 | Your Postgres | Documents merged on every peer | Event log per store |
+| Source of truth | Own engine on DOs + R2, or Bun + S3 | Your Postgres | Documents merged on every peer | Event log per store |
 | Writes | Optimistic, offline, rebased by seq | Server mutators or your API | Local, merged commutatively | Local events, rebased |
 | Conflicts | Last write wins per field · commands · CRDT fields | Server decides | CRDT for every value | Event reducers |
 | Partial sync | Sync groups + index subscriptions | Queries or shapes | Per document | Per store |

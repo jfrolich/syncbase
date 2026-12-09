@@ -13,13 +13,20 @@
     "access": "public"
   },
   "files": [
-    "src",
-    "pkg"
+    "dist",
+    "pkg",
+    "wasm-module.d.ts"
   ],
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
     "./pkg": "./pkg/syncbase_wasm.js",
-    "./syncbase_wasm_bg.wasm": "./pkg/syncbase_wasm_bg.wasm"
+    "./syncbase_wasm_bg.wasm": {
+      "types": "./wasm-module.d.ts",
+      "default": "./pkg/syncbase_wasm_bg.wasm"
+    }
   }
 }
