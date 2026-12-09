@@ -24,7 +24,8 @@
   }
   for (const btn of $$("[data-copy-page]")) {
     btn.addEventListener("click", async () => {
-      const md = await fetch("/docs.md").then((r) => r.text());
+      const url = btn.dataset.copyPage || "/docs.md";
+      const md = await fetch(url).then((r) => r.text());
       await copy(md, btn);
       const label = btn.lastChild;
       const prev = label.textContent;
@@ -101,6 +102,29 @@
     };
     addEventListener("scroll", onScroll, { passive: true });
     onScroll();
+  }
+
+  // ───────────── architecture: chapter bar scrollspy
+  const chapterLinks = $$(".chapter-strip a[href^='#']");
+  if (chapterLinks.length) {
+    const sections = chapterLinks
+      .map((a) => ({ a, el: $(a.getAttribute("href")) }))
+      .filter((x) => x.el);
+    const onChapterScroll = () => {
+      const y = 140;
+      let active = sections[0];
+      for (const s of sections) {
+        if (s.el.getBoundingClientRect().top - y <= 0) active = s;
+        else break;
+      }
+      if (!active || active.a.classList.contains("on")) return;
+      chapterLinks.forEach((a) => a.classList.toggle("on", a === active.a));
+      // keep the current chapter visible when the strip scrolls sideways (phones)
+      const strip = active.a.parentElement;
+      strip.scrollTo({ left: active.a.offsetLeft - strip.clientWidth / 2 + active.a.offsetWidth / 2, behavior: reduced ? "auto" : "smooth" });
+    };
+    addEventListener("scroll", onChapterScroll, { passive: true });
+    onChapterScroll();
   }
 
   // ───────────── hero: live trace

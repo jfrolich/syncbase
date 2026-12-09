@@ -26,10 +26,10 @@ A sync engine replaces all of it with one primitive: a replicated database with 
 
 | Layer | Runs on | Does |
 | --- | --- | --- |
-| Client replica | Rust → WASM in a Worker, OPFS | Segments + WAL, optimistic overlay, reactive models |
+| Client replica | Rust → WebAssembly in a background worker, saved on the device | Local copy of the data, optimistic overlay, reactive models |
 | Fan-out | Durable Object at the edge | Hibernated sockets, sync-group filtering, presence, CRDT relay, write coalescing |
-| Sequencer | Durable Object, one per workspace | Validate, run commands, assign `seq`, hot WAL, flush L0 segments |
-| Segments | R2 + edge cache | Immutable `SBSEG001` files, posting-list indexes, compacted out of band |
+| Sequencer | Durable Object, one per workspace | Validate, run commands, assign `seq`, log each change, save segments to R2 |
+| Segments | R2 + edge cache | Immutable files with built-in search indexes, merged in the background |
 
 Write path: write locally → sequence → fan out → rebase (drop overlay, apply, replay pending) → compact.
 
@@ -49,15 +49,15 @@ Self-hosted, the same sequencer, fan-out and segment layout run as a multi-node 
 - Linear's sync architecture (partial loading, sync groups, segment store, semantic commands) as an open library.
 - One segment format from R2 to OPFS: a cold start is a cacheable range read.
 - No database to run: Durable Objects + R2, or Bun/Node replicas + an S3 bucket. No Postgres, no etcd.
-- Three merge rules in one model: per-field LWW, commands, CRDT fields.
+- Three merge rules in one model: last write wins per field, commands, CRDT fields.
 - Named overlays as a primitive for drafts and agent proposals.
-- One Rust core: WASM in browsers and Workers, UniFFI for Swift and Kotlin; verified with property-based state machines, crash-consistency tests and Quint specs.
+- One Rust core: WASM in browsers and Workers, native bindings for Swift and Kotlin; verified with property-based state machines, crash-consistency tests and Quint specs.
 
 | | syncbase | Postgres sync (Zero, Electric) | Document CRDTs (Jazz, Automerge, Liveblocks) | Event-sourced SQLite (LiveStore) |
 | --- | --- | --- | --- | --- |
 | Source of truth | Own engine on DOs + R2, or Bun/Node + S3 | Your Postgres | Documents merged on every peer | Event log per store |
 | Writes | Optimistic, offline, rebased by seq | Server mutators or your API | Local, merged commutatively | Local events, rebased |
-| Conflicts | Per-field LWW · commands · CRDT fields | Server decides | CRDT for every value | Event reducers |
+| Conflicts | Last write wins per field · commands · CRDT fields | Server decides | CRDT for every value | Event reducers |
 | Partial sync | Sync groups + index subscriptions | Queries or shapes | Per document | Per store |
 | Cold start | Range reads from edge cache | Replicate query results | Load documents | Replay or snapshot |
 

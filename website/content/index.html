@@ -114,16 +114,19 @@ step  ─── refetch ×6 ──▶ render</div>
       <div class="section-head"><span class="label"><span class="num">02</span> — Architecture</span><span class="label">Client · Edge · Sequencer · Storage</span></div>
       <div class="grid intro">
         <h2 class="h-section reveal">The database lives where the user is.</h2>
-        <div class="side reveal"><p>The same Rust engine runs in the browser, in Workers and on mobile. One sequencer per workspace orders writes; fan-out servers at the edge push them out; immutable segments in R2 hold everything else.</p></div>
+        <div class="side reveal">
+          <p>The same Rust engine runs in the browser, in Workers and on mobile. One sequencer per workspace orders writes; fan-out servers at the edge push them out; immutable segments in R2 hold everything else.</p>
+          <p style="margin-top:20px"><a class="btn" href="/architecture">How it works, in plain words <span class="arrow">→</span></a></p>
+        </div>
       </div>
       <div class="arch reveal">
         <div class="arch-row">
           <div class="node hot">
             <span class="label">Client</span>
             <h4>Replica</h4>
-            <ul><li>Rust → WASM in a Worker</li><li>Segments + WAL on OPFS</li><li>Optimistic overlay</li><li>Reactive models</li></ul>
+            <ul><li>Rust → WASM in a Worker</li><li>Saved on the device</li><li>Optimistic overlay</li><li>Reactive models</li></ul>
           </div>
-          <div class="wire"><span>SBW1 / ws</span></div>
+          <div class="wire"><span>WebSocket</span></div>
           <div class="node">
             <span class="label">Edge · Durable Object</span>
             <h4>Fan-out</h4>
@@ -133,13 +136,13 @@ step  ─── refetch ×6 ──▶ render</div>
           <div class="node">
             <span class="label">Durable Object</span>
             <h4>Sequencer</h4>
-            <ul><li>One per workspace</li><li>Validate · run commands</li><li>Assign seq · hot WAL</li><li>Flush L0 segments</li></ul>
+            <ul><li>One per workspace</li><li>Validate · run commands</li><li>Assign seq · log it</li><li>Save segments to R2</li></ul>
           </div>
           <div class="wire"><span>range read</span></div>
           <div class="node">
             <span class="label">R2 · edge cache</span>
             <h4>Segments</h4>
-            <ul><li>Immutable SBSEG001</li><li>Posting-list indexes</li><li>Compacted out of band</li><li>Bootstrap by range read</li></ul>
+            <ul><li>Immutable files</li><li>Built-in search indexes</li><li>Compacted out of band</li><li>Bootstrap by range read</li></ul>
           </div>
         </div>
       </div>
@@ -148,7 +151,7 @@ step  ─── refetch ×6 ──▶ render</div>
         <div class="step"><span class="label">2</span><h4>Sequence</h4><p>The sequencer checks sync groups and policies, runs commands authoritatively and assigns the next <code>seq</code>.</p><code>validate · apply · seq++</code></div>
         <div class="step"><span class="label">3</span><h4>Fan out</h4><p>Fan-out pushes the batch only to clients whose sync groups and loaded slices match.</p><code>groups ∩ row.groups</code></div>
         <div class="step"><span class="label">4</span><h4>Rebase</h4><p>Each client drops its overlay, applies the batch in order and replays what is still pending. Intent survives.</p><code>drop · apply · replay</code></div>
-        <div class="step"><span class="label">5</span><h4>Compact</h4><p>Hot rows flush to immutable segments in R2. New clients bootstrap from the edge cache, never from a database.</p><code>L0 → L1 · CAS manifest</code></div>
+        <div class="step"><span class="label">5</span><h4>Compact</h4><p>Hot rows flush to immutable segments in R2. New clients bootstrap from the edge cache, never from a database.</p><code>save · merge · swap manifest</code></div>
       </div>
     </div>
   </section>
@@ -239,7 +242,7 @@ step  ─── refetch ×6 ──▶ render</div>
         <div class="cell reveal"><span class="label">05.3</span><h3 class="h-card">Three merge rules, one model</h3><p>Per-field last-writer-wins for records, semantic commands for intent, CRDT fields for text. Chosen per field, not per product.</p></div>
         <div class="cell reveal"><span class="label">05.4</span><h3 class="h-card">Partial by design</h3><p>Sync groups decide what a client may see; index subscriptions decide what it has loaded. Large workspaces stay light.</p></div>
         <div class="cell reveal"><span class="label">05.5</span><h3 class="h-card">Drafts are a primitive</h3><p>Named overlays share the confirmed base without copying it. Agent proposals and previews cost nothing until promoted.</p></div>
-        <div class="cell reveal"><span class="label">05.6</span><h3 class="h-card">One Rust core, verified</h3><p>The engine runs as WASM in browsers and Workers, and through UniFFI on iOS and Android. Checked with state-machine property tests, crash-consistency tests and Quint specs.</p></div>
+        <div class="cell reveal"><span class="label">05.6</span><h3 class="h-card">One Rust core, verified</h3><p>The engine runs as WASM in browsers and Workers, and as a native library on iOS and Android. Checked with state-machine property tests, crash-consistency tests and Quint specs.</p></div>
       </div>
       <div class="table-wrap reveal">
         <table class="compare">
@@ -255,7 +258,7 @@ step  ─── refetch ×6 ──▶ render</div>
           <tbody>
             <tr><th>Source of truth</th><td class="us">Its own engine on Durable Objects + R2</td><td>Your Postgres</td><td>Documents merged on every peer</td><td>An event log per store</td></tr>
             <tr><th>Writes</th><td class="us">Optimistic and offline, rebased by <code>seq</code></td><td>Through server mutators or your API</td><td>Local, merged commutatively</td><td>Local events, rebased</td></tr>
-            <tr><th>Conflicts</th><td class="us">Per-field LWW · commands · CRDT fields</td><td>Server decides</td><td>A CRDT for every value</td><td>Event reducers</td></tr>
+            <tr><th>Conflicts</th><td class="us">Last write wins per field · commands · CRDT fields</td><td>Server decides</td><td>A CRDT for every value</td><td>Event reducers</td></tr>
             <tr><th>Partial sync</th><td class="us">Sync groups + index subscriptions</td><td>Queries or shapes</td><td>Per document</td><td>Per store</td></tr>
             <tr><th>Cold start</th><td class="us">Range reads of immutable segments from edge cache</td><td>Replicate query results</td><td>Load documents</td><td>Replay or snapshot</td></tr>
             <tr><th>To operate</th><td class="us">A Worker and a bucket, or Bun/Node replicas and a bucket</td><td>Postgres + sync service</td><td>Sync server or hosted</td><td>Sync backend</td></tr>
@@ -276,13 +279,13 @@ step  ─── refetch ×6 ──▶ render</div>
         </div>
         <dl>
           <div><dt>Core</dt><dd>Rust · <code>syncbase-core</code></dd></div>
-          <div><dt>Client runtime</dt><dd>WASM in a dedicated Worker · OPFS · SharedWorker leader across tabs</dd></div>
+          <div><dt>Client runtime</dt><dd>WebAssembly in a background worker shared by all tabs · saved in the browser's private file storage (OPFS)</dd></div>
           <div><dt>Server runtime</dt><dd>Cloudflare Workers · SQLite Durable Objects · R2 — or a multi-node Bun/Node cluster over S3 (<code>syncbase serve</code>)</dd></div>
-          <div><dt>Segment format</dt><dd><code>SBSEG001</code> · block-based · posting lists · CRC32 trailer</dd></div>
-          <div><dt>Wire format</dt><dd><code>SBW1</code> binary frames · JSON fallback</dd></div>
-          <div><dt>Merge</dt><dd>Per-field LWW by <code>seq</code> · commands · Yjs/yrs, fractional order, PN-counter, LWW-set</dd></div>
-          <div><dt>Authorization</dt><dd>Sync groups in HS256 JWTs · per-model write policies</dd></div>
-          <div><dt>Subscriptions</dt><dd>FNV-1a slice hashes per <code>(model, index, key)</code></dd></div>
+          <div><dt>Segment format</dt><dd>Immutable block-based files · built-in search indexes · checksummed</dd></div>
+          <div><dt>Wire format</dt><dd>Compact binary frames · JSON fallback</dd></div>
+          <div><dt>Merge</dt><dd>Last write wins per field, by <code>seq</code> · commands · mergeable text (Yjs), list order, counters, sets</dd></div>
+          <div><dt>Authorization</dt><dd>Sync groups in signed tokens (JWT) · per-model write policies</dd></div>
+          <div><dt>Subscriptions</dt><dd>One per <code>(model, index, key)</code> slice a screen watches</dd></div>
           <div><dt>Platforms</dt><dd>Web · React · React Native · Swift · Kotlin</dd></div>
           <div><dt>Verification</dt><dd>proptest state machines · crash consistency · network simulation · Quint</dd></div>
         </dl>

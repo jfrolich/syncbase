@@ -86,20 +86,21 @@ function head(opts: { title: string; description: string; path: string; md: stri
 <body>`;
 }
 
-function nav(active: "home" | "docs") {
+function nav(active: "home" | "docs" | "architecture") {
   const cur = (k: string) => (k === active ? ` aria-current="page"` : "");
+  const mdHref = active === "docs" ? "/docs.md" : active === "architecture" ? "/architecture.md" : "/index.md";
   return `<header class="nav"><div class="frame">
   <a class="brand" href="/">${LOGO}syncbase</a>
   <nav class="nav-links">
     <a href="/docs"${cur("docs")}>Docs</a>
+    <a href="/architecture"${cur("architecture")}>Architecture</a>
     <a href="https://examples.syncbase.org">Examples</a>
-    <a href="/#architecture">Architecture</a>
     <a href="/#agents">Agents</a>
     <a href="/#different">Why syncbase</a>
   </nav>
   <div class="nav-right">
     <span class="pill">v${VERSION}</span>
-    <a class="md-link" href="${active === "docs" ? "/docs.md" : "/index.md"}">.md</a>
+    <a class="md-link" href="${mdHref}">.md</a>
     <a class="gh" href="https://github.com/jfrolich/syncbase">GitHub</a>
   </div>
 </div></header>`;
@@ -108,8 +109,8 @@ function nav(active: "home" | "docs") {
 const footer = `<footer class="section footer"><div class="frame">
   <div class="grid">
     <div><span class="label">syncbase</span><p>A local-first sync engine for apps where people and agents work on the same data.</p></div>
-    <div><span class="label">Docs</span><a href="/docs#quickstart">Quickstart</a><a href="/docs#models">Models</a><a href="/docs#agents">Agents</a><a href="/docs#server-cloudflare">Server</a></div>
-    <div><span class="label">For agents</span><a href="/docs.md">docs.md</a><a href="/llms.txt">llms.txt</a><a href="/index.md">index.md</a></div>
+    <div><span class="label">Docs</span><a href="/docs#quickstart">Quickstart</a><a href="/architecture">Architecture</a><a href="/docs#models">Models</a><a href="/docs#server-cloudflare">Server</a></div>
+    <div><span class="label">For agents</span><a href="/docs.md">docs.md</a><a href="/architecture.md">architecture.md</a><a href="/llms.txt">llms.txt</a><a href="/index.md">index.md</a></div>
     <div><span class="label">Project</span><a href="https://github.com/jfrolich/syncbase">GitHub</a><a href="/#spec">Specification</a><a href="/#limits">Limits</a></div>
   </div>
   <div class="colophon"><span>MIT License · © 2026 Jaap Frolich</span><span>Built on Cloudflare Workers · set in Geist</span></div>
@@ -122,7 +123,7 @@ function fill(html: string) {
   return html
     .replace(/\{\{icon:(\w+)\}\}/g, (_, n) => ICONS[n] ?? "")
     .replace(/\{\{origin\}\}/g, ORIGIN)
-    .replace(/\{\{code:([\w.]+)\}\}/g, (_, f: string) => {
+    .replace(/\{\{code:([\w.-]+)\}\}/g, (_, f: string) => {
       const ext = f.split(".").pop()!;
       return highlight(read(`content/snippets/${f}`).trimEnd(), ext);
     });
@@ -223,6 +224,7 @@ function llmsTxt(toc: TocEntry[]) {
 ## Docs
 
 - [Full API reference](${ORIGIN}/docs.md): the complete reference as one Markdown file
+- [Architecture guide](${ORIGIN}/architecture.md): how syncbase works in plain words, with one worked example, a glossary and measurements
 - [Landing page](${ORIGIN}/index.md): what syncbase is and why it exists
 
 ## Reference sections
@@ -241,6 +243,7 @@ ${toc.map((e) => `- [${e.text.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").repl
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(join(OUT, "fonts"), { recursive: true });
 mkdirSync(join(OUT, "docs"), { recursive: true });
+mkdirSync(join(OUT, "architecture"), { recursive: true });
 
 const fontDir = join(ROOT, "node_modules/geist/dist/fonts");
 copyFileSync(join(fontDir, "geist-sans/Geist-Variable.woff2"), join(OUT, "fonts/Geist-Variable.woff2"));
@@ -254,6 +257,21 @@ writeFileSync(join(OUT, "docs.md"), body.trimStart());
 writeFileSync(join(OUT, "docs/index.html"), docsPage(body, meta));
 writeFileSync(join(OUT, "llms.txt"), llmsTxt(renderDocs(body).toc));
 writeFileSync(join(OUT, "index.md"), read("content/index.md").replace(/\{\{origin\}\}/g, ORIGIN));
+writeFileSync(join(OUT, "architecture.md"), read("content/architecture.md").replace(/\{\{origin\}\}/g, ORIGIN));
+
+const architecture =
+  head({
+    title: "Architecture — how syncbase works",
+    description:
+      "How syncbase works, in plain words and pictures: a local copy on every device, one sequencer per workspace that orders changes, three rules for conflicts, offline edits, who sees what, agent drafts, and files in a storage bucket.",
+    path: "/architecture",
+    md: "/architecture.md",
+  }) +
+  nav("architecture") +
+  fill(read("content/architecture.html")) +
+  footer +
+  tail;
+writeFileSync(join(OUT, "architecture/index.html"), architecture);
 
 const landing =
   head({

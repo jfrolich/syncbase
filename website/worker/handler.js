@@ -19,6 +19,9 @@ const PAGES = {
   "/docs": ["/docs/index.html", "/docs.md"],
   "/docs/": ["/docs/index.html", "/docs.md"],
   "/docs/index.html": ["/docs/index.html", "/docs.md"],
+  "/architecture": ["/architecture/index.html", "/architecture.md"],
+  "/architecture/": ["/architecture/index.html", "/architecture.md"],
+  "/architecture/index.html": ["/architecture/index.html", "/architecture.md"],
 };
 
 function wantsMarkdown(request) {

@@ -1,0 +1,765 @@
+<main class="ag">
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="ag-db" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2">
+      <ellipse cx="6" cy="2.8" rx="4" ry="1.6"/><path d="M2 2.8v6.4c0 .9 1.8 1.6 4 1.6s4-.7 4-1.6V2.8M2 6c0 .9 1.8 1.6 4 1.6s4-.7 4-1.6"/>
+    </symbol>
+  </svg>
+
+  <!-- ───────────── hero -->
+  <section class="section hero">
+    <div class="frame">
+      <div class="grid">
+        <div class="hero-copy ag-hero-copy">
+          <span class="label"><span class="num">●</span>&nbsp; Architecture · explained with one example</span>
+          <h1 class="h-display">Every device keeps a copy. <em>One sequencer keeps them in step.</em></h1>
+          <p class="lede">syncbase puts a real database inside your app, so screens open and edits apply without waiting for a server. Behind it, one small process per workspace, the sequencer, puts everyone's changes into a single numbered order, and plain files in a storage bucket keep them. This page explains each part in plain words by following one issue in a team's issue tracker.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#big-picture">Start with the big picture <span class="arrow">↓</span></a>
+            <a class="btn" href="/docs">API reference</a>
+            <button class="btn" data-copy-page="/architecture.md">{{icon:copy}} Copy as Markdown</button>
+          </div>
+          <div class="hero-foot">
+            <span class="label"><span class="dot"></span> Every term explained where it first appears</span>
+            <span class="label"><span class="dot accent"></span> Numbers from the project's own benchmarks</span>
+          </div>
+        </div>
+        <div class="hero-visual ag-hero-visual">
+          <div class="trace ag-cast">
+            <div class="trace-bar"><span>The example on this page</span><span class="live">workspace acme</span></div>
+            <div class="record">
+              <div class="record-title"><span><b>Issue</b> ISS-42</span><span>last change #18,231</span></div>
+              <dl class="kv">
+                <dt>title</dt><dd>Fix checkout on Safari</dd>
+                <dt>status</dt><dd><span class="status-chip"><i></i><span>todo</span></span></dd>
+                <dt>team</dt><dd>eng</dd>
+                <dt>project</dt><dd>42</dd>
+              </dl>
+            </div>
+            <ul class="ag-people">
+              <li><span class="ag-av">A</span><b>Alice</b><span>in a browser tab</span><small>may see team eng and her own private rows</small></li>
+              <li><span class="ag-av b">B</span><b>Bob</b><span>on his phone</span><small>may see team eng</small></li>
+              <li><span class="ag-av g">◆</span><b>Builder</b><span>an AI agent</span><small>may see project 42 only</small></li>
+            </ul>
+            <div class="trace-foot"><span>3 devices</span><span>3 local copies</span><span>1 order of changes</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── chapter bar -->
+  <nav class="chapter-bar" aria-label="Sections of this page">
+    <div class="frame">
+      <div class="chapter-strip">
+        <a href="#big-picture"><span>01</span>Big picture</a>
+        <a href="#one-change"><span>02</span>One change</a>
+        <a href="#conflicts"><span>03</span>Conflicts</a>
+        <a href="#offline"><span>04</span>Offline</a>
+        <a href="#access"><span>05</span>Who sees what</a>
+        <a href="#agents"><span>06</span>Agents</a>
+        <a href="#storage"><span>07</span>Storage</a>
+        <a href="#hosting"><span>08</span>Hosting</a>
+        <a href="#measured"><span>09</span>Measured</a>
+        <a href="#cheatsheet"><span>10</span>Cheat sheet</a>
+        <a href="#glossary"><span>11</span>Glossary</a>
+      </div>
+    </div>
+  </nav>
+
+  <!-- ───────────── 01 big picture -->
+  <section class="section" id="big-picture">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">01</span> — The big picture</span><span class="label">Four parts</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">Four parts, and each has one job.</h2>
+        <p class="lede reveal">Alice, Bob and an AI agent called Builder work on the same issue tracker. Each of their devices holds its own copy of the data. Three more parts keep those copies the same.</p>
+      </div>
+
+      <figure class="ag-fig reveal">
+        <div class="ag-fig-body">
+          <div class="ag-map" role="img" aria-label="Three devices each hold a local copy. They send changes to fan-out, which passes them to the sequencer. The sequencer numbers each change and sends it back through fan-out to every device, and saves the data as files in a storage bucket.">
+            <div class="ag-zone">
+              <span class="zk">Devices · one copy each</span>
+              <div class="ag-dev"><span class="ag-av">A</span><span><b>Alice</b><small>browser</small></span><span class="ag-copytag"><svg class="ag-ico"><use href="#ag-db"/></svg>copy</span></div>
+              <div class="ag-dev"><span class="ag-av b">B</span><span><b>Bob</b><small>phone</small></span><span class="ag-copytag"><svg class="ag-ico"><use href="#ag-db"/></svg>copy</span></div>
+              <div class="ag-dev"><span class="ag-av g">◆</span><span><b>Builder</b><small>AI agent</small></span><span class="ag-copytag"><svg class="ag-ico"><use href="#ag-db"/></svg>copy</span></div>
+            </div>
+            <div class="ag-hop">
+              <span class="ag-lane hot"><em>their changes</em><i></i></span>
+              <span class="ag-lane back good"><i></i><em>everyone's changes, in&nbsp;order</em></span>
+            </div>
+            <div class="ag-zone server">
+              <span class="zk">The sync server · hosted or your own</span>
+              <div class="ag-node">
+                <span class="k">Delivers</span>
+                <h4>Fan-out</h4>
+                <p>Keeps one live connection per device and passes changes along.</p>
+              </div>
+              <div class="ag-hop">
+                <span class="ag-lane hot"><em>changes to check</em><i></i></span>
+                <span class="ag-lane back good"><i></i><em>numbered changes</em></span>
+              </div>
+              <div class="ag-node hot">
+                <span class="k">Decides the order</span>
+                <h4>Sequencer</h4>
+                <p>One per workspace. Checks each change, then numbers it.</p>
+                <div class="ag-nums" aria-hidden="true"><span>#18,231</span><span class="on">#18,232</span></div>
+              </div>
+            </div>
+            <div class="ag-hop">
+              <span class="ag-lane"><em>saves as files</em><i></i></span>
+            </div>
+            <div class="ag-zone">
+              <span class="zk">Your bucket</span>
+              <div class="ag-node">
+                <span class="k">Keeps the data</span>
+                <h4>Storage</h4>
+                <p>Plain files. No database server.</p>
+                <div class="ag-blocks" aria-hidden="true"><i class="big"></i><i class="big"></i><i></i><i></i><i></i></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <figcaption><b>Fig. 1</b><span>Orange is a change on its way to be checked. Green is the same change after it got its number, on its way to every device that may see it.</span></figcaption>
+      </figure>
+
+      <div class="grid cells cells-4">
+        <div class="cell reveal"><span class="label">Part 1 · in your app</span><h3 class="h-card">The local copy</h3><p>The same database engine, written in Rust, runs inside the browser tab, the phone app and the agent's process. Screens read from it and edits land in it first, so nothing on screen waits for the network.</p></div>
+        <div class="cell reveal"><span class="label">Part 2 · like a mail room</span><h3 class="h-card">Fan-out</h3><p>Holds the open connections and forwards each change, but only to the devices that are allowed to see it. It does not decide anything about the data.</p></div>
+        <div class="cell reveal"><span class="label">Part 3 · like a referee</span><h3 class="h-card">The sequencer</h3><p>One per workspace. It checks every change and gives it the next number: #1, #2, #3. Devices apply changes in number order, which is why they all end up with the same data.</p></div>
+        <div class="cell reveal"><span class="label">Part 4 · like a filing cabinet</span><h3 class="h-card">Storage</h3><p>Ordinary files in a storage bucket: Cloudflare R2, or any service that speaks the S3 protocol. There is no database server to install, back up or tune.</p></div>
+      </div>
+
+      <div class="statement">
+        <span class="label">The one rule</span>
+        <p><b>Every change gets a number, and every device applies changes in number order.</b> The rest of this page is that rule applied to edits, conflicts, working offline and storage.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 02 one change -->
+  <section class="section" id="one-change">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">02</span> — One change, start to finish</span><span class="label">Five steps</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">Alice renames an issue. Her screen changes at once, and Bob's follows one round trip later.</h2>
+        <p class="lede reveal">Follow a single edit through all four parts. Read it top to bottom: each row is one step, and each column is one of the parts. Alice's screen only ever waits for step 1.</p>
+      </div>
+
+      <figure class="ag-fig reveal">
+        <div class="ag-fig-body flush">
+          <div class="ag-seq" role="img" aria-label="Sequence of one edit. Step 1: Alice's screen shows the new title at once. Step 2: the change travels from Alice through fan-out to the sequencer. Step 3: the sequencer checks it and numbers it 18,232. Step 4: fan-out sends change 18,232 to Bob and back to Alice. Step 5: later, the sequencer saves recent changes to storage as a file.">
+            <div class="ag-seq-head">
+              <span class="label">What happens</span>
+              <div class="ag-parties"><span class="a">Alice<small>browser</small></span><span class="b">Bob<small>phone</small></span><span>Fan-out<small>delivers</small></span><span>Sequencer<small>orders</small></span><span>Storage<small>keeps</small></span></div>
+            </div>
+
+            <div class="ag-seq-row">
+              <div class="ag-seq-text"><span class="n">1</span><h4>Alice types the new title</h4><p>The edit lands in her local copy and the screen repaints. It is marked <dfn>pending</dfn>: shown, but not yet confirmed.</p><span class="ag-when now">at once · no network</span></div>
+              <div class="ag-lanes">
+                <div class="ag-parties mini" aria-hidden="true"><span class="a">Alice</span><span class="b">Bob</span><span>Fan-out</span><span>Sequencer</span><span>Storage</span></div>
+                <div class="ag-evt" style="--a:1"><em>on screen: “…Safari 18”, pending</em></div>
+              </div>
+            </div>
+
+            <div class="ag-seq-row">
+              <div class="ag-seq-text"><span class="n">2</span><h4>The change goes up</h4><p>Her app sends the edit over its open connection. Fan-out bundles it with edits from other people and hands the bundle to the sequencer.</p><span class="ag-when">one trip up</span></div>
+              <div class="ag-lanes">
+                <div class="ag-parties mini" aria-hidden="true"><span class="a">Alice</span><span class="b">Bob</span><span>Fan-out</span><span>Sequencer</span><span>Storage</span></div>
+                <div class="ag-msg hot" style="--a:1;--b:3"><em>title = “…Safari 18”</em><i></i></div>
+                <div class="ag-msg hot" style="--a:3;--b:4"><em>in a bundle</em><i></i></div>
+              </div>
+            </div>
+
+            <div class="ag-seq-row">
+              <div class="ag-seq-text"><span class="n">3</span><h4>The sequencer checks and numbers it</h4><p>Is Alice allowed to change this issue? If so, the change becomes #18,232 and goes into the sequencer's own log, so it cannot be lost.</p><span class="ag-when">on the server</span></div>
+              <div class="ag-lanes">
+                <div class="ag-parties mini" aria-hidden="true"><span class="a">Alice</span><span class="b">Bob</span><span>Fan-out</span><span>Sequencer</span><span>Storage</span></div>
+                <div class="ag-evt left" style="--a:4"><em>allowed → it is #18,232</em></div>
+              </div>
+            </div>
+
+            <div class="ag-seq-row">
+              <div class="ag-seq-text"><span class="n">4</span><h4>Everyone receives #18,232</h4><p>Fan-out sends it to every device that may see this issue. Bob's title updates. Alice's app sees its own change come back and marks it confirmed.</p><span class="ag-when">one trip down</span></div>
+              <div class="ag-lanes">
+                <div class="ag-parties mini" aria-hidden="true"><span class="a">Alice</span><span class="b">Bob</span><span>Fan-out</span><span>Sequencer</span><span>Storage</span></div>
+                <div class="ag-msg rev good" style="--a:3;--b:4"><em>#18,232</em><i></i></div>
+                <div class="ag-msg rev good" style="--a:2;--b:3"><em>#18,232: new title</em><i></i></div>
+                <div class="ag-msg rev good" style="--a:1;--b:3"><em>#18,232: yours, confirmed</em><i></i></div>
+              </div>
+            </div>
+
+            <div class="ag-seq-row">
+              <div class="ag-seq-text"><span class="n">5</span><h4>Later, it is written to files</h4><p>When enough changes have piled up, the sequencer saves them to the bucket as a new file. No screen waits for this.</p><span class="ag-when">in the background</span></div>
+              <div class="ag-lanes">
+                <div class="ag-parties mini" aria-hidden="true"><span class="a">Alice</span><span class="b">Bob</span><span>Fan-out</span><span>Sequencer</span><span>Storage</span></div>
+                <div class="ag-msg" style="--a:4;--b:5"><em>a new file</em><i></i></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <figcaption><b>Fig. 2</b><span>Orange travels up to be checked, green comes back numbered. Steps 2 to 4 together are one round trip to the server.</span></figcaption>
+      </figure>
+
+      <div class="code-wrap">
+        <div class="code-side">
+          <h3>In your code, it is two lines.</h3>
+          <p><code>save()</code> finishes as soon as the edit is in the local copy and queued for sending. Your code never waits for the server and never needs fetch, retry or cache logic.</p>
+          <span class="ag-note"><b>Measured:</b> in Chrome, in a workspace of 50,000 issues, 95 of 100 keystrokes in a title field were on screen within 9 ms. <a class="inline" href="#measured">See all measurements</a>.</span>
+        </div>
+        <div class="code-main">
+          <div class="panel on">
+            <div class="file-bar"><span>IssueTitle.tsx</span><button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>
+            {{code:arch-save.tsx}}
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 03 conflicts -->
+  <section class="section" id="conflicts">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">03</span> — Two edits at the same moment</span><span class="label">Three rules</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">When two people edit the same thing, the outcome follows a rule you chose for that field.</h2>
+        <p class="lede reveal">Because every change has a number, “who came last” always has one answer, and every device reaches it. That settles most fields. Counters and shared text need more, so each has its own rule.</p>
+      </div>
+
+      <div class="ag-rules">
+        <div class="ag-rule reveal">
+          <span class="label">Rule 1 · the default</span>
+          <h3>Plain fields: each field is settled on its own</h3>
+          <p>A save sends only the fields you changed, so edits to different fields are all kept. When two people change the same field, the change with the higher number wins. Engineers call this <dfn>last write wins</dfn>.</p>
+          <div class="ag-race" role="img" aria-label="Alice changes the title and Bob changes the status at the same moment. Both edits are kept.">
+            <div class="cap">Different fields</div>
+            <div class="w"><span class="ag-av">A</span><span>title → “…Safari 18”</span><span>#18,232</span></div>
+            <div class="w"><span class="ag-av b">B</span><span>status → doing</span><span>#18,233</span></div>
+            <div class="r"><span>every copy</span><b>both kept</b></div>
+          </div>
+          <div class="ag-race" role="img" aria-label="Alice sets the priority to high and Bob sets it to urgent. Bob's change has the higher number, so every copy shows urgent.">
+            <div class="cap">The same field</div>
+            <div class="w"><span class="ag-av">A</span><span>priority → high</span><span>#18,234</span></div>
+            <div class="w"><span class="ag-av b">B</span><span>priority → urgent</span><span>#18,235</span></div>
+            <div class="r"><span>every copy</span><b>urgent · higher number</b></div>
+          </div>
+          <p class="use"><b>Use for</b> titles, statuses, assignees, dates: nearly everything.</p>
+        </div>
+
+        <div class="ag-rule reveal">
+          <span class="label">Rule 2 · the new value depends on the old one</span>
+          <h3>Commands: send the action, not the result</h3>
+          <p>A <dfn>command</dfn> is a small named function such as “add one vote”. The sequencer runs it again on the latest confirmed value, so two votes cast at the same moment both count.</p>
+          <div class="ag-race bad" role="img" aria-label="The issue has 7 votes. As a plain field, Alice and Bob both read 7 and both write 8, so one vote is lost.">
+            <div class="cap">7 votes · saved as a plain field</div>
+            <div class="w"><span class="ag-av">A</span><span>votes → 8</span><span>#18,236</span></div>
+            <div class="w"><span class="ag-av b">B</span><span>votes → 8</span><span>#18,237</span></div>
+            <div class="r"><span>every copy</span><b>8 · one vote lost</b></div>
+          </div>
+          <div class="ag-race" role="img" aria-label="As a command, Alice and Bob each send add one. The sequencer runs both, so every copy ends at 9.">
+            <div class="cap">7 votes · sent as a command</div>
+            <div class="w"><span class="ag-av">A</span><span>add 1</span><span>#18,236</span></div>
+            <div class="w"><span class="ag-av b">B</span><span>add 1</span><span>#18,237</span></div>
+            <div class="r"><span>every copy</span><b>9 · both counted</b></div>
+          </div>
+          <p class="use"><b>Use for</b> counters, totals, moving an item in a list: anything that reads a value and then writes it.</p>
+        </div>
+
+        <div class="ag-rule reveal">
+          <span class="label">Rule 3 · text several people type in</span>
+          <h3>Shared text: every keystroke is kept</h3>
+          <p>A shared text field merges typing from several writers, wherever each one typed. The technical name is a <dfn>CRDT</dfn> (conflict-free replicated data type): data built so that edits merge the same way on every device, in any order.</p>
+          <div class="ag-race" role="img" aria-label="Builder appends a sentence to the notes while Bob inserts three words in the middle. On every copy the text contains both.">
+            <div class="cap">Typed at the same time</div>
+            <div class="w"><span class="ag-av g">◆</span><span>adds a sentence at the end</span><span></span></div>
+            <div class="w"><span class="ag-av b">B</span><span>inserts “(iOS too)” mid-sentence</span><span></span></div>
+            <div class="r"><span>every copy</span><b>both kept, in place</b></div>
+          </div>
+          <div class="ag-merged" aria-hidden="true">
+            <div class="cap">The text on every copy</div>
+            Safari blocks storage access in the payment iframe<mark class="b"> (iOS too)</mark>.<mark> Fix: request access before the form mounts.</mark>
+          </div>
+          <p class="use"><b>Use for</b> descriptions, comments, and text an agent writes while someone edits it.</p>
+        </div>
+      </div>
+
+      <div class="code-wrap" data-tabs>
+        <div class="code-side">
+          <h3>The three rules in code</h3>
+          <p>You pick the rule when you declare the field. Nothing else in your app changes.</p>
+          <button class="tab" data-tab="0" aria-selected="true"><span class="label">1</span><strong>Plain fields</strong><small>Set a field, call save()</small></button>
+          <button class="tab" data-tab="1" aria-selected="false"><span class="label">2</span><strong>A command</strong><small>Define it once, run it anywhere</small></button>
+          <button class="tab" data-tab="2" aria-selected="false"><span class="label">3</span><strong>Shared text</strong><small>Declare the field, then type into it</small></button>
+        </div>
+        <div class="code-main">
+          <div class="panel on" data-panel="0">
+            <div class="file-bar"><span>plain-fields.ts</span><button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>
+            {{code:arch-fields.ts}}
+          </div>
+          <div class="panel" data-panel="1">
+            <div class="file-bar"><span>commands.ts</span><button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>
+            {{code:arch-command.ts}}
+          </div>
+          <div class="panel" data-panel="2">
+            <div class="file-bar"><span>shared-text.ts</span><button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>
+            {{code:arch-text.ts}}
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 04 offline -->
+  <section class="section" id="offline">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">04</span> — Offline and catching up</span><span class="label">Rebase</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">Offline is not a special mode. Your edits wait, then go back on top of the newest data.</h2>
+        <p class="lede reveal">A screen always shows two things added together: the data the sequencer has confirmed, and your own edits that are still pending. When newer confirmed changes arrive, the device takes your pending edits off, applies the new changes in number order, and puts your edits back on top. Engineers call this a <dfn>rebase</dfn>.</p>
+      </div>
+
+      <figure class="ag-fig reveal">
+        <div class="ag-fig-body">
+          <div class="ag-rebase" role="img" aria-label="Bob sets the status to done while offline. When he reconnects, changes 18,238 from Alice and 18,239 from Builder are applied first, then Bob's pending edit is put back on top and sent. The issue ends with all three edits.">
+            <div class="ag-panel">
+              <div class="ag-panel-head"><span class="n">1</span><b>Bob edits in a tunnel</b><small>offline</small></div>
+              <dl class="ag-fields">
+                <div><dt>title</dt><dd>Fix checkout on Safari 18</dd></div>
+                <div class="mine"><dt>status</dt><dd>done</dd><span class="tag">Bob's edit · pending</span></div>
+                <div><dt>assignee</dt><dd>nobody</dd></div>
+              </dl>
+              <div class="ag-panel-foot">confirmed up to <b>#18,237</b> · 1 edit pending</div>
+            </div>
+            <div class="ag-hop"><span class="ag-lane good"><em>back online</em><i></i></span></div>
+            <div class="ag-panel">
+              <div class="ag-panel-head"><span class="n">2</span><b>Missed changes go in</b><small>in number order</small></div>
+              <dl class="ag-fields">
+                <div class="new"><dt>title</dt><dd>Fix checkout on Safari 18 and iOS</dd><span class="tag">#18,238 · Alice</span></div>
+                <div><dt>status</dt><dd>doing</dd><span class="tag">Bob's edit is set aside for a moment</span></div>
+                <div class="new"><dt>assignee</dt><dd>Bob</dd><span class="tag">#18,239 · Builder</span></div>
+              </dl>
+              <div class="ag-panel-foot">confirmed up to <b>#18,239</b></div>
+            </div>
+            <div class="ag-hop"><span class="ag-lane hot"><em>his edit goes back on top</em><i></i></span></div>
+            <div class="ag-panel">
+              <div class="ag-panel-head"><span class="n">3</span><b>Bob sees all three</b><small>and it is sent</small></div>
+              <dl class="ag-fields">
+                <div><dt>title</dt><dd>Fix checkout on Safari 18 and iOS</dd></div>
+                <div class="mine"><dt>status</dt><dd>done</dd><span class="tag">Bob's edit · will become #18,240</span></div>
+                <div><dt>assignee</dt><dd>Bob</dd></div>
+              </dl>
+              <div class="ag-panel-foot">confirmed up to <b>#18,239</b> · 1 edit on its way</div>
+            </div>
+          </div>
+        </div>
+        <figcaption><b>Fig. 3</b><span>Steps 2 and 3 are one operation inside the engine, so Bob's screen goes from 1 straight to 3 and his edit never flickers away. All three edits survive because each touched a different field.</span></figcaption>
+      </figure>
+
+      <div class="grid cells cells-3">
+        <div class="cell reveal"><span class="label">Closing the app</span><h3 class="h-card">Pending edits are saved on the device</h3><p>The local copy and the list of pending edits are written to the device's own storage. Close the tab in the tunnel and reopen it later: the edits are still there and are sent when the connection returns.</p></div>
+        <div class="cell reveal"><span class="label">A refused edit</span><h3 class="h-card">If the server says no, the screen goes back</h3><p>When the sequencer refuses an edit, for example because Bob may not change that issue, the edit is dropped at the next rebase and his screen shows the confirmed value again.</p></div>
+        <div class="cell reveal"><span class="label">Pending commands</span><h3 class="h-card">Commands are run again, not copied</h3><p>A pending “add one vote” is run again on top of the new data. If the count moved from 7 to 12 while Bob was away, his vote makes it 13, not 8.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 05 access -->
+  <section class="section" id="access">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">05</span> — Who sees what</span><span class="label">Sync groups · loading</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">A device receives a row only if it is allowed to see it, and loads it only when a screen needs it.</h2>
+        <p class="lede reveal">Every row carries one or more labels called <dfn>sync groups</dfn>, such as <code>team:eng</code> or <code>proj:42</code>. Every person and agent connects with a <dfn>token</dfn>: a signed pass, issued by your own server, that lists the groups they belong to. A row is sent to a device when the two lists have a group in common.</p>
+      </div>
+
+      <figure class="ag-fig reveal">
+        <div class="ag-fig-body flush">
+          <table class="ag-matrix">
+            <thead>
+              <tr>
+                <th scope="col">Row and its groups</th>
+                <th scope="col"><span class="who"><span class="ag-av">A</span>Alice</span><small><code>team:eng</code><code>user:alice</code></small></th>
+                <th scope="col"><span class="who"><span class="ag-av b">B</span>Bob</span><small><code>team:eng</code></small></th>
+                <th scope="col"><span class="who"><span class="ag-av g">◆</span>Builder</span><small><code>proj:42</code></small></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Issue “Fix checkout on Safari”<small><code>team:eng</code><code>proj:42</code></small></th><td class="yes">sent</td><td class="yes">sent</td><td class="yes">sent</td></tr>
+              <tr><th scope="row">Issue “Dark mode for settings”<small><code>team:eng</code></small></th><td class="yes">sent</td><td class="yes">sent</td><td class="no">never sent</td></tr>
+              <tr><th scope="row">Alice's private note<small><code>user:alice</code></small></th><td class="yes">sent</td><td class="no">never sent</td><td class="no">never sent</td></tr>
+              <tr><th scope="row">Issue “New pricing page”<small><code>team:design</code></small></th><td class="no">never sent</td><td class="no">never sent</td><td class="no">never sent</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <figcaption><b>Fig. 4</b><span>The same check runs on first load, on paging and on live changes. A row outside a device's groups never reaches it, so there is nothing to hide in the interface.</span></figcaption>
+      </figure>
+
+      <div class="code-wrap" data-tabs>
+        <div class="code-side">
+          <h3>Groups are one line on the model</h3>
+          <p>A function on the model says which groups a row belongs to. Your server puts a person's groups into their token when they sign in.</p>
+          <p>Groups decide reading. For writing, the sequencer also refuses edits to rows outside the writer's groups, and you can add your own rules in code, such as “only the creator may delete” or “agents cannot approve”.</p>
+          <button class="tab" data-tab="0" aria-selected="true"><span class="label">1</span><strong>The model</strong><small>Which groups a row belongs to</small></button>
+          <button class="tab" data-tab="1" aria-selected="false"><span class="label">2</span><strong>The token</strong><small>Which groups a person or agent holds</small></button>
+        </div>
+        <div class="code-main">
+          <div class="panel on" data-panel="0">
+            <div class="file-bar"><span>models.ts</span><button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>
+            {{code:arch-groups.ts}}
+          </div>
+          <div class="panel" data-panel="1">
+            <div class="file-bar"><span>sign-in.ts</span><button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>
+            {{code:arch-token.ts}}
+          </div>
+        </div>
+      </div>
+
+      <div class="ag-sub">
+        <h3>Being allowed to see a row does not mean downloading it.</h3>
+        <p>A workspace can hold far more rows than a phone should carry. Each kind of row has a loading rule, set with <code>loadStrategy</code> on the model. In each picture, a dot is a row and an orange dot is a row on the device.</p>
+      </div>
+      <div class="grid cells cells-3 ag-load">
+        <div class="cell reveal"><div class="ag-dots" aria-hidden="true"><i></i></div><span class="label">"instant"</span><h3 class="h-card">All of it, when the app starts</h3><p>Every row the device may see is loaded up front, so every query is answered on the device. For small lists every screen needs: teams, people, labels.</p></div>
+        <div class="cell reveal"><div class="ag-dots" aria-hidden="true"><i style="--h:20px"></i></div><span class="label">"partial" <small>· the default</small></span><h3 class="h-card">A page at a time</h3><p>A list asks the server for one page (100 rows unless you ask for more), and a single row is fetched by its id when something opens it. The device keeps what it received, answers the same query itself from then on and follows the changes. For long lists: issues, messages.</p></div>
+        <div class="cell reveal"><div class="ag-dots local" aria-hidden="true"><i></i></div><span class="label">"local"</span><h3 class="h-card">Never leaves the device</h3><p>Kept in the local copy and never sent anywhere. For unsent drafts and view settings.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 06 agents -->
+  <section class="section" id="agents">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">06</span> — AI agents</span><span class="label">Drafts · live activity</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">An AI agent is one more device. It can also propose changes instead of making them.</h2>
+        <p class="lede reveal">Builder runs the same engine in a server process, connects with its own token, sees only its groups and writes through the same three rules. One extra tool matters when agents and people share data: a <dfn>draft</dfn> (in the API, an <em>overlay</em>), a private layer of edits that sits on top of the confirmed data until a person approves it.</p>
+      </div>
+
+      <figure class="ag-fig reveal">
+        <div class="ag-fig-body">
+          <div class="ag-flow" role="img" aria-label="An agent writes edits into a draft. A person reviews the proposed changes. If approved, the edits are sent, numbered and delivered like any others. If discarded, they are dropped and nothing was ever sent.">
+            <div class="ag-node">
+              <span class="k">Builder · in a draft</span>
+              <h4>Proposes three edits</h4>
+              <p>They are written into a draft, not into the live data. Nothing is sent.</p>
+              <ul class="ag-diff">
+                <li><b>ISS-57</b><span>priority</span><span><del>none</del> → <ins>high</ins></span></li>
+                <li><b>ISS-61</b><span>priority</span><span><del>none</del> → <ins>low</ins></span></li>
+                <li><b>ISS-64</b><span>priority</span><span><del>none</del> → <ins>urgent</ins></span></li>
+              </ul>
+            </div>
+            <div class="ag-hop"><span class="ag-lane"><em>shown for review</em><i></i></span></div>
+            <div class="ag-node">
+              <span class="k">A person</span>
+              <h4>Decides</h4>
+              <p>Your app lists what the draft would change. Other devices see nothing yet.</p>
+              <div class="ag-btns" aria-hidden="true"><span class="yes">Approve 3 edits</span><span>Discard</span></div>
+            </div>
+            <div class="ag-hop split">
+              <span class="ag-lane good"><em>approve</em><i></i></span>
+              <span class="ag-lane dash"><em>discard</em><i></i></span>
+            </div>
+            <div class="ag-outs">
+              <div class="ag-node good"><span class="k">Approved</span><h4>Sent like any other edit</h4><p>Checked and numbered by the sequencer, then delivered to everyone who may see the issues.</p></div>
+              <div class="ag-node ghost"><span class="k">Discarded</span><h4>Dropped</h4><p>Nothing was sent, so there is nothing to undo.</p></div>
+            </div>
+          </div>
+        </div>
+        <figcaption><b>Fig. 5</b><span>Until someone approves, the confirmed data is untouched and no other device has seen the proposal.</span></figcaption>
+      </figure>
+
+      <div class="code-wrap">
+        <div class="code-side">
+          <h3>A draft in code</h3>
+          <p>A draft has a name. Edits go into it with one call, and it ends with one of two calls: promote or discard.</p>
+          <p>A draft does not copy the data underneath it, so making one is cheap even in a large workspace.</p>
+        </div>
+        <div class="code-main">
+          <div class="panel on">
+            <div class="file-bar"><span>triage-agent.ts</span><button class="copy" data-copy-code aria-label="Copy code">{{icon:copy}}</button></div>
+            {{code:arch-overlay.ts}}
+          </div>
+        </div>
+      </div>
+
+      <div class="grid cells cells-3">
+        <div class="cell reveal"><span class="label">Live activity</span><h3 class="h-card">“Builder is running tests” is shown, never stored</h3><p>Cursors, selections and status lines are called <dfn>presence</dfn>. Fan-out passes them to the people who share a group with the sender. They are never saved and they vanish when the sender disconnects.</p></div>
+        <div class="cell reveal"><span class="label">Streaming</span><h3 class="h-card">Text appears while the agent writes it</h3><p>An agent types into a shared text field (rule 3). Fan-out passes each piece to the other devices straight away, without waiting for the sequencer, which numbers and saves it afterwards.</p></div>
+        <div class="cell reveal"><span class="label">Limits</span><h3 class="h-card">An agent sees only what its token allows</h3><p>Give each agent a token with only the groups its task needs. It cannot read or change anything outside them, and your own write rules apply to it like to anyone else.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 07 storage -->
+  <section class="section" id="storage">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">07</span> — Where the data lives</span><span class="label">Files in a bucket</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">All the data is plain files in a storage bucket. No database server runs anywhere.</h2>
+        <p class="lede reveal">The sequencer keeps the newest changes in a small log of its own. From time to time it saves them to the bucket as a file called a <dfn>segment</dfn>: a sorted batch of rows that is written once and never edited afterwards.</p>
+      </div>
+
+      <figure class="ag-fig reveal">
+        <div class="ag-fig-body">
+          <div class="ag-pipe" role="img" aria-label="The sequencer writes each accepted change to its log. About every 256 kilobytes the log is saved to the bucket as a small segment. When 8 small segments have piled up they are merged into larger ones. A manifest file lists which segments are current.">
+            <div class="ag-zone">
+              <span class="zk">In the sequencer</span>
+              <div class="ag-node hot">
+                <span class="k">Written first</span>
+                <h4>Log of recent changes</h4>
+                <p>Every accepted change, in number order.</p>
+                <div class="ag-loglines" aria-hidden="true"><span><b>#18,238</b> title</span><span><b>#18,239</b> assignee</span><span><b>#18,240</b> status</span></div>
+              </div>
+            </div>
+            <div class="ag-hop"><span class="ag-lane"><em>saved about every 256&nbsp;KB</em><i></i></span></div>
+            <div class="ag-zone">
+              <span class="zk">In your bucket</span>
+              <div class="ag-pipe-row">
+                <div class="ag-node">
+                  <span class="k">New files</span>
+                  <h4>Small segments</h4>
+                  <p>One per save. Never edited.</p>
+                  <div class="ag-blocks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i class="new"></i></div>
+                </div>
+                <div class="ag-hop"><span class="ag-lane"><em>merged when 8 pile up</em><i></i></span></div>
+                <div class="ag-node">
+                  <span class="k">Merged files</span>
+                  <h4>Large segments</h4>
+                  <p>Up to about 16 MB each.</p>
+                  <div class="ag-blocks" aria-hidden="true"><i class="big"></i><i class="big"></i><i class="big"></i></div>
+                </div>
+              </div>
+              <div class="ag-node ag-manifest">
+                <span class="k">The table of contents</span>
+                <h4>Manifest</h4>
+                <p>A small file that lists which segments are current. Each save and each merge finishes by replacing it in a single step.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+        <figcaption><b>Fig. 6</b><span>Data moves from the log into the bucket. Only the log changes with every edit; files in the bucket are added or replaced, never modified.</span></figcaption>
+      </figure>
+
+      <div class="grid cells cells-4">
+        <div class="cell reveal"><span class="label">Why a log first</span><h3 class="h-card">Nothing accepted is lost</h3><p>A change is written to the log before anyone is told it was accepted. If the sequencer restarts, it reads the log and carries on. This kind of log is called a <dfn>write-ahead log</dfn>.</p></div>
+        <div class="cell reveal"><span class="label">Why files never change</span><h3 class="h-card">Safe to cache anywhere</h3><p>A file that never changes can be cached close to the user, read by many devices at once, and can never be seen half-written.</p></div>
+        <div class="cell reveal"><span class="label">Why merge</span><h3 class="h-card">Old versions are cleaned up</h3><p>Merging keeps the newest value of each field and drops the rest. A marker for a deleted row is kept for 30 days, then removed. Engineers call the merge <dfn>compaction</dfn>.</p></div>
+        <div class="cell reveal"><span class="label">Why one small list</span><h3 class="h-card">Readers never see a mix</h3><p>The manifest is replaced with a conditional write: “replace it only if it is still the version I read”. This is called <dfn>compare-and-swap</dfn>. A reader sees the old list or the new one.</p></div>
+      </div>
+
+      <div class="ag-sub">
+        <h3>Opening the app downloads little, then keeps it.</h3>
+        <p>A device never downloads the bucket. It asks the server for what its first screen needs, keeps that in its own storage, and from then on asks only for what changed.</p>
+      </div>
+      <figure class="ag-fig reveal">
+        <div class="ag-fig-body">
+          <div class="ag-visits" role="img" aria-label="On a first visit the server sends the small lists and the pages on screen, and the engine saves them to the device's storage. On later visits the engine opens from the device's storage and asks the server only for what changed since.">
+            <div class="ag-visit">
+              <div class="ag-visit-k"><b>First visit</b><span>647 ms</span><small>to the first screen</small></div>
+              <div class="ag-node"><h4>The sync server</h4><p>Reads only the parts of the files it needs.</p></div>
+              <div class="ag-hop"><span class="ag-lane hot"><em>small lists + the pages on screen</em><i></i></span></div>
+              <div class="ag-node"><h4>The engine in the app</h4><p>The local copy, in memory.</p></div>
+              <div class="ag-hop"><span class="ag-lane"><em>saved for next time</em><i></i></span></div>
+              <div class="ag-node"><h4>The device's storage</h4><p>Empty before this visit.</p></div>
+            </div>
+            <div class="ag-visit">
+              <div class="ag-visit-k"><b>Later visits</b><span>467 ms</span><small>to the first screen</small></div>
+              <div class="ag-node"><h4>The sync server</h4><p>Looks up what is new.</p></div>
+              <div class="ag-hop"><span class="ag-lane good"><em>only what changed since</em><i></i></span></div>
+              <div class="ag-node"><h4>The engine in the app</h4><p>Shows the saved copy first.</p></div>
+              <div class="ag-hop"><span class="ag-lane back hot"><i></i><em>opened from here</em></span></div>
+              <div class="ag-node"><h4>The device's storage</h4><p>Holds the copy from last time.</p></div>
+            </div>
+          </div>
+        </div>
+        <figcaption><b>Fig. 7</b><span>Orange is where the first screen comes from. Times measured in Chrome on a desktop against a workspace of 50,000 issues. In a browser, the device's storage is the browser's private file area (called OPFS).</span></figcaption>
+      </figure>
+
+      <div class="grid cells cells-3">
+        <div class="cell reveal"><span class="label">On the server</span><h3 class="h-card">Parts of files, not whole files</h3><p>To answer a first load, the server asks the bucket for just the pieces it needs: “bytes 4,000 to 9,000 of this file”. That is called a <dfn>range request</dfn>. One lookup takes a few of them and under 1 MB of memory.</p></div>
+        <div class="cell reveal"><span class="label">In the browser</span><h3 class="h-card">One engine for all your tabs</h3><p>Open the app in five tabs and they share one engine and one connection, running in a background worker. The tabs stay in step with each other, and each page stays free to draw.</p></div>
+        <div class="cell reveal"><span class="label">Everywhere else</span><h3 class="h-card">The same engine on every platform</h3><p>The engine is compiled to WebAssembly for browsers and runs natively behind Swift and Kotlin on phones, and under Bun or Node for agents and servers. Every copy reads the same file format.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 08 hosting -->
+  <section class="section" id="hosting">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">08</span> — Running it</span><span class="label">Two hosts, same parts</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">Run it on Cloudflare, or on your own machines over any S3-style bucket.</h2>
+        <p class="lede reveal">The four parts and the files in the bucket are the same in both setups; only the host differs. On Cloudflare, fan-out and the sequencer are <dfn>Durable Objects</dfn>: Cloudflare's name for a tiny server with its own storage that exists exactly once and wakes up when it is needed.</p>
+      </div>
+
+      <div class="ag-hosts reveal">
+        <div class="role"></div>
+        <div class="hh us"><b>On Cloudflare</b><small>Workers · Durable Objects · R2</small></div>
+        <div class="hh alt"><b>On your own machines</b><small>syncbase serve · Bun or Node · one bucket</small></div>
+
+        <div class="role">Front door</div>
+        <div><h4>A Worker</h4><p>Checks the token, answers first loads from the files and routes live connections.</p></div>
+        <div><h4>Any replica</h4><p>Run the same program on as many machines as you like behind an ordinary load balancer. Any of them accepts any request.</p></div>
+
+        <div class="role">Fan-out</div>
+        <div><h4>A Durable Object</h4><p>Holds the open connections and sleeps between messages.</p></div>
+        <div><h4>Every replica</h4><p>Each one holds connections and can answer first loads from the files.</p></div>
+
+        <div class="role">Sequencer</div>
+        <div><h4>One Durable Object per workspace</h4><p>Cloudflare makes sure there is only one, and wakes it when a change arrives.</p></div>
+        <div><h4>One replica owns each workspace</h4><p>The others forward changes to it. An owner lets go of a workspace nobody has used for 60 seconds.</p></div>
+
+        <div class="role">If a machine fails</div>
+        <div><h4>Cloudflare restarts it</h4><p>The Durable Object comes back with its log and carries on.</p></div>
+        <div><h4>Another replica takes over</h4><p>Each replica renews a small lease file in the bucket every 5 seconds. If it stops for 15 seconds, another replica claims its workspaces and recovers every change that was accepted.</p></div>
+
+        <div class="role">Storage</div>
+        <div><h4>R2</h4><p>Cloudflare's file storage.</p></div>
+        <div><h4>One bucket</h4><p>AWS S3, Cloudflare R2 or Tigris; RustFS for development and tests. The bucket is the only thing the replicas share: no extra database and no coordination service.</p></div>
+      </div>
+
+      <div class="grid cells cells-3">
+        <div class="cell reveal"><span class="label">How much one handles</span><h3 class="h-card">About 1,000 requests a second per workspace</h3><p>That is one sequencer. Fan-out packs many edits into one request, and a very busy workspace can be split across several sequencers.</p></div>
+        <div class="cell reveal"><span class="label">Moving between hosts</span><h3 class="h-card">The same files either way</h3><p>Both setups write the same kinds of files in the same layout. Only the place where the log of recent changes is kept differs.</p></div>
+        <div class="cell reveal"><span class="label">Not proven yet</span><h3 class="h-card">Self-hosting is newer</h3><p>The self-hosted cluster is tested against RustFS on every change. Its live test suite has not yet been run against AWS S3 or Cloudflare R2 themselves.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 09 measured -->
+  <section class="section" id="measured">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">09</span> — What we measured</span><span class="label">4 December 2026</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">Typing is on screen in 9 ms. The other actions we time are still 1 to 17 ms over our own targets.</h2>
+        <p class="lede reveal">The example issue tracker, production build, in Chrome on a desktop with 50,000 issues in the workspace. Each bar is the time from a click or key press until the screen has changed; 95 of 100 tries were at least this fast (engineers write <dfn>p95</dfn>). The white mark is the target we set ourselves: one frame for edits you see under your cursor, two frames for a list that changes.</p>
+      </div>
+
+      <figure class="ag-fig reveal">
+        <div class="ag-fig-body flush">
+          <div class="ag-bars" role="img" aria-label="Time from input to changed screen, 95th percentile, 50,000 issues. Typing in a title: 9.0 milliseconds, target 16. A changed status showing: 21.1, target 16. Switching to a team's list that was loaded ahead: 34.3, target 33. A row leaving a filtered list after a status change: 37.2, target 33. Switching to a team's list that was not loaded ahead: 44.6, target 33. Searching per key press: 50.1, target 33.">
+            <div class="ag-bar hit"><span class="what">Typing in a title</span><span class="ag-track"><i style="--v:9"></i><u style="--t:16"></u></span><span class="val">9.0 ms</span><span class="verdict">inside the 16 ms target</span></div>
+            <div class="ag-bar"><span class="what">Changing a status<small>until the new status shows</small></span><span class="ag-track"><i style="--v:21.1"></i><u style="--t:16"></u></span><span class="val">21.1 ms</span><span class="verdict">5.1 ms over the 16 ms target</span></div>
+            <div class="ag-bar"><span class="what">Switching to another team's list<small>loaded ahead while the pointer hovers it</small></span><span class="ag-track"><i style="--v:34.3"></i><u style="--t:33"></u></span><span class="val">34.3 ms</span><span class="verdict">1.3 ms over the 33 ms target</span></div>
+            <div class="ag-bar"><span class="what">Changing a status<small>until the row has left a filtered list</small></span><span class="ag-track"><i style="--v:37.2"></i><u style="--t:33"></u></span><span class="val">37.2 ms</span><span class="verdict">4.2 ms over the 33 ms target</span></div>
+            <div class="ag-bar"><span class="what">Switching to another team's list<small>not loaded ahead</small></span><span class="ag-track"><i style="--v:44.6"></i><u style="--t:33"></u></span><span class="val">44.6 ms</span><span class="verdict">11.6 ms over the 33 ms target</span></div>
+            <div class="ag-bar"><span class="what">Searching, per key press</span><span class="ag-track"><i style="--v:50.1"></i><u style="--t:33"></u></span><span class="val">50.1 ms</span><span class="verdict">17.1 ms over the 33 ms target</span></div>
+            <div class="ag-axis" aria-hidden="true"><div><span style="--at:0">0</span><span style="--at:16">16 ms<br>one frame</span><span style="--at:33">33 ms<br>two frames</span><span style="--at:50">50 ms</span></div></div>
+          </div>
+        </div>
+        <figcaption><b>Fig. 8</b><span>A screen that redraws 60 times a second shows a new frame about every 16 ms. Five of the six actions are 1 to 17 ms over target; closing that gap is the open work in this release.</span></figcaption>
+      </figure>
+
+      <div class="grid metrics ag-tiles">
+        <div class="metric reveal"><div class="v">647<small>ms</small></div><p><b>First visit</b>, nothing on the device yet, until the first screen is up.</p></div>
+        <div class="metric reveal"><div class="v">467<small>ms</small></div><p><b>Later visit</b>, opened from the copy on the device.</p></div>
+        <div class="metric reveal"><div class="v">0<small>slow frames</small></div><p>Frames over 50 ms while <b>1,000 rows arrive</b> from the server during scrolling.</p></div>
+        <div class="metric reveal"><div class="v">112<small>MB</small></div><p><b>Engine memory</b> in its background worker. The page itself uses 28.5 MB.</p></div>
+      </div>
+
+      <div class="ag-sub">
+        <h3>Inside the engine, a query takes well under a millisecond.</h3>
+        <p>50,000 rows of about 1 KB each, engine only, no screen involved. Each figure is the typical (median) time.</p>
+      </div>
+      <div class="grid metrics ag-tiles">
+        <div class="metric reveal"><div class="v">0.25<small>ms</small></div><p><b>Text search</b>, the best 20 results.</p></div>
+        <div class="metric reveal"><div class="v">0.32<small>ms</small></div><p><b>A sorted list</b>: the first 50 of 2,500 matching rows.</p></div>
+        <div class="metric reveal"><div class="v">0.007<small>ms</small></div><p><b>A count</b> of 2,500 matching rows.</p></div>
+        <div class="metric reveal"><div class="v">0.012<small>ms</small></div><p><b>Applying an edit</b> to the local copy.</p></div>
+      </div>
+
+      <div class="ag-sub">
+        <h3>A search over the files in a bucket reads about half a percent of them.</h3>
+        <p>100,000 rows saved as segments. The search is a text search limited to one sync group, run straight against the files.</p>
+      </div>
+      <div class="ag-share reveal" role="img" aria-label="Of 429.8 megabytes stored, a first search read 2.1 megabytes in 9.5 milliseconds. The same search again read 7.4 kilobytes in 3.5 milliseconds.">
+        <div class="ag-share-row"><span>Everything stored for 100,000 rows</span><span class="t all"></span><span class="val">429.8 MB</span></div>
+        <div class="ag-share-row"><span>Read by a first search</span><span class="t"><i style="--p:0.49"></i></span><span class="val">2.1 MB<small>0.5% · 9.5 ms</small></span></div>
+        <div class="ag-share-row"><span>Read by the same search again</span><span class="t"><i style="--p:0.002"></i></span><span class="val">7.4 KB<small>0.002% · 3.5 ms</small></span></div>
+      </div>
+      <p class="ag-src">The bucket in this test was a folder on the test machine, so its times contain no network delay. Full reports: <a href="https://github.com/jfrolich/syncbase/blob/main/benchmarks/browser/results/rfc0004-tail.md">browser</a> · <a href="https://github.com/jfrolich/syncbase/blob/main/benchmarks/engine/results/rfc0004-tail-engine.md">engine</a> · <a href="https://github.com/jfrolich/syncbase/blob/main/benchmarks/search/results/2026-12-04-rfc0004-enc.md">search over a bucket</a>.</p>
+    </div>
+  </section>
+
+  <!-- ───────────── 10 cheat sheet -->
+  <section class="section" id="cheatsheet">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">10</span> — Cheat sheet</span><span class="label">What to use when</span></div>
+      <div class="ag-intro">
+        <h2 class="h-section reveal">Match what you are building to one line of code.</h2>
+        <p class="lede reveal">You do not need to remember how the parts work to use them. Each row links to the API reference.</p>
+      </div>
+      <div class="table-wrap reveal">
+        <table class="compare ag-cheat">
+          <thead><tr><th>You are building</th><th class="us">Use</th><th>What you get</th></tr></thead>
+          <tbody>
+            <tr><th>A small list every screen needs<small>teams, people, labels</small></th><td class="us"><a class="inline" href="/docs#model-options"><code>loadStrategy: "instant"</code></a></td><td>Loaded whole when the app starts, then always there.</td></tr>
+            <tr><th>A long list<small>issues, messages, runs</small></th><td class="us"><a class="inline" href="/docs#queries"><code>loadStrategy: "partial"</code></a> and a query</td><td>One page at a time. Your own edits show at once, also offline.</td></tr>
+            <tr><th>Ordinary fields<small>title, status, assignee</small></th><td class="us"><a class="inline" href="/docs#field-edits"><code>@field()</code> and <code>save()</code></a></td><td>Only the changed fields are sent. Edits to different fields are all kept.</td></tr>
+            <tr><th>A counter or a total<small>votes, usage, stock</small></th><td class="us"><a class="inline" href="/docs#commands"><code>defineCommand()</code></a></td><td>The action runs again on the newest value, so nothing is lost.</td></tr>
+            <tr><th>Text several people type in<small>descriptions, agent output</small></th><td class="us"><a class="inline" href="/docs#crdt-fields"><code>@crdtField()</code></a></td><td>Everyone's typing is merged, and streams to others as it is written.</td></tr>
+            <tr><th>Cursors and “is typing”<small>also “agent is running tests”</small></th><td class="us"><a class="inline" href="/docs#presence"><code>useAwareness()</code></a></td><td>Shown live to people in the same groups. Never stored.</td></tr>
+            <tr><th>Agent changes a person approves<small>bulk triage, suggested edits</small></th><td class="us"><a class="inline" href="/docs#overlays"><code>createOverlay()</code></a></td><td>A private draft that is promoted or discarded as a whole.</td></tr>
+            <tr><th>Who may see which rows<small>teams, projects, private rows</small></th><td class="us"><a class="inline" href="/docs#authorization"><code>syncGroups</code> and a token</a></td><td>Rows outside a device's groups are never sent to it.</td></tr>
+            <tr><th>Extra rules for writing<small>“only the creator may delete”</small></th><td class="us"><a class="inline" href="/docs#write-policies">a write policy</a></td><td>The sequencer refuses the edit and the writer's screen goes back.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 11 glossary -->
+  <section class="section" id="glossary">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">11</span> — Glossary</span><span class="label">The words on this page, and their technical names</span></div>
+      <dl class="ag-gloss">
+        <div><dt>Local copy <small>replica</small></dt><dd>The database inside your app. Screens read from it and edits land in it first.</dd></div>
+        <div><dt>Workspace</dt><dd>One team's whole set of data. Each workspace has its own sequencer and its own files.</dd></div>
+        <div><dt>Sequencer</dt><dd>The one process per workspace that checks each change and gives it the next number.</dd></div>
+        <div><dt>Change number <small>seq</small></dt><dd>The position of a change in the workspace's single order. Devices apply changes in this order.</dd></div>
+        <div><dt>Fan-out</dt><dd>The part that holds the live connections and passes changes to the devices allowed to see them.</dd></div>
+        <div><dt>Pending edit <small>optimistic write</small></dt><dd>An edit already on your screen that the sequencer has not confirmed yet.</dd></div>
+        <div><dt>Rebase</dt><dd>Taking pending edits off, applying newer confirmed changes, and putting the pending edits back on top.</dd></div>
+        <div><dt>Last write wins <small>LWW</small></dt><dd>When two edits change the same field, the one with the higher number stays.</dd></div>
+        <div><dt>Command</dt><dd>A named action such as “add one vote” that is run again on the newest value instead of sending a result.</dd></div>
+        <div><dt>CRDT</dt><dd>Conflict-free replicated data type. Data, such as shared text, built so simultaneous edits merge the same way everywhere.</dd></div>
+        <div><dt>Sync group</dt><dd>A label on a row, such as <code>team:eng</code>. A device receives the rows whose groups it holds.</dd></div>
+        <div><dt>Token <small>JWT</small></dt><dd>A signed pass from your server that says who is connecting and which groups they hold.</dd></div>
+        <div><dt>Draft <small>overlay</small></dt><dd>A private layer of edits on top of the confirmed data, sent only when someone promotes it.</dd></div>
+        <div><dt>Presence <small>awareness</small></dt><dd>Live signals such as cursors and “is typing”. Passed along, never stored.</dd></div>
+        <div><dt>Segment</dt><dd>A file of sorted rows in the bucket. Written once and never edited.</dd></div>
+        <div><dt>Write-ahead log <small>WAL</small></dt><dd>The sequencer's log of recent changes. A change is written there before it is confirmed.</dd></div>
+        <div><dt>Manifest</dt><dd>A small file that lists which segments are current.</dd></div>
+        <div><dt>Compare-and-swap <small>CAS</small></dt><dd>Replacing a file only if it is still the version you read, so two writers cannot overwrite each other.</dd></div>
+        <div><dt>Compaction</dt><dd>Merging small segments into larger ones and dropping values that were overwritten.</dd></div>
+        <div><dt>Range request</dt><dd>Asking for part of a file, such as bytes 4,000 to 9,000, instead of all of it.</dd></div>
+        <div><dt>Durable Object</dt><dd>On Cloudflare, a tiny server with its own storage that exists exactly once and wakes when needed.</dd></div>
+        <div><dt>WebAssembly <small>WASM</small></dt><dd>A way to run compiled code, here the Rust engine, inside a browser.</dd></div>
+        <div><dt>OPFS</dt><dd>Origin private file system: a browser's private file area for one website. The local copy is saved there.</dd></div>
+        <div><dt>p95</dt><dd>The 95th percentile: 95 of 100 measurements were this fast or faster.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <!-- ───────────── next -->
+  <section class="section" id="next-steps">
+    <div class="frame">
+      <div class="grid cta">
+        <h2 class="h-display reveal">Now build something on it.</h2>
+        <div class="cta-box reveal">
+          <div class="row"><span class="prompt">$</span><span data-copy-src>bun add @syncbase/client @syncbase/react @syncbase/wasm</span><button class="copy" data-copy aria-label="Copy">{{icon:copy}}</button></div>
+          <div class="row"><span class="prompt">$</span><span data-copy-src>curl -s {{origin}}/architecture.md</span><button class="copy" data-copy aria-label="Copy">{{icon:copy}}</button></div>
+          <div class="row"><span class="c"># this page as Markdown, for you or your coding agent</span></div>
+        </div>
+        <div class="cta-side">
+          <ul>
+            <li><span>Quickstart</span><a href="/docs#quickstart">/docs#quickstart</a></li>
+            <li><span>API reference</span><a href="/docs">/docs</a></li>
+            <li><span>Live examples</span><a href="https://examples.syncbase.org">examples</a></li>
+            <li><span>This page as Markdown</span><a href="/architecture.md">/architecture.md</a></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
