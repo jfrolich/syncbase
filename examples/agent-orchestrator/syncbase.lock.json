@@ -3,12 +3,12 @@
   "source": "src/shared/models.ts",
   "schemaVersion": 1,
   "minClientVersion": 1,
-  "schemaHash": "530f94aa",
+  "schemaHash": "83fc0c06",
   "ir": {
     "irVersion": 1,
     "schemaVersion": 1,
     "minClientVersion": 1,
-    "schemaHash": "530f94aa",
+    "schemaHash": "83fc0c06",
     "models": [
       {
         "name": "Project",
@@ -236,8 +236,8 @@
             "optional": false,
             "defaultValue": "done",
             "enumValues": [
-              "done",
               "streaming",
+              "done",
               "error"
             ]
           },
@@ -290,12 +290,12 @@
             "optional": false,
             "defaultValue": "thought",
             "enumValues": [
-              "error",
               "thought",
               "tool",
               "output",
               "steer",
-              "approval"
+              "approval",
+              "error"
             ]
           },
           {

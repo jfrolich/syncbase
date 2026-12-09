@@ -36,9 +36,9 @@ import { MODELS as UNTYPED_MODELS, Project, Run } from "./fixtures/untyped-model
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 
 describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => {
-  test("parses all 3 real example app models.ts files directly without a separate defineSchema DSL", () => {
+  test("parses all 3 real example app models.ts files directly without a separate defineSchema DSL", async () => {
     // 1. examples/issues/src/shared/models.ts
-    const issuesIr = parseSchemaFromTypeScript(
+    const issuesIr = await parseSchemaFromTypeScript(
       path.join(REPO_ROOT, "examples/issues/src/shared/models.ts"),
     );
     expect(issuesIr.models.map((m) => m.name)).toEqual(["Team", "Issue"]);
@@ -63,7 +63,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     });
 
     // 2. examples/linear/src/shared/models.ts
-    const linearIr = parseSchemaFromTypeScript(
+    const linearIr = await parseSchemaFromTypeScript(
       path.join(REPO_ROOT, "examples/linear/src/shared/models.ts"),
     );
     expect(linearIr.models.map((m) => m.name)).toEqual([
@@ -102,7 +102,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     expect(moveCmd.payload.find((p) => p.name === "sortOrder")?.optional).toBe(true);
 
     // 3. examples/agent-orchestrator/src/shared/models.ts
-    const orchIr = parseSchemaFromTypeScript(
+    const orchIr = await parseSchemaFromTypeScript(
       path.join(REPO_ROOT, "examples/agent-orchestrator/src/shared/models.ts"),
     );
     const runModel = orchIr.models.find((m) => m.name === "AgentRun")!;
@@ -123,7 +123,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     expect(generated["rust/schema.rs"]).toContain("Issue");
   }, 20_000);
 
-  test("extracts optionality, fullText, composite indexes, built-in CRDTs, and detects breaking lockfile drift", () => {
+  test("extracts optionality, fullText, composite indexes, built-in CRDTs, and detects breaking lockfile drift", async () => {
     const v1Source = `
       type Status = "todo" | "in_progress" | "done";
 
@@ -143,7 +143,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
       }
     `;
 
-    const irV1 = parseSchemaFromSource(v1Source);
+    const irV1 = await parseSchemaFromSource(v1Source);
     const lockV1 = createLockfile(irV1, { source: "src/models.ts" });
 
     const taskV1 = irV1.models[0]!;
@@ -162,14 +162,14 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     ]);
 
     // Same schema -> up-to-date
-    expect(checkLockfile(lockV1, parseSchemaFromSource(v1Source)).status).toBe("up-to-date");
+    expect(checkLockfile(lockV1, await parseSchemaFromSource(v1Source)).status).toBe("up-to-date");
 
     // Additive enum value + new field -> needs-update (compatible!)
     const v1Additive = v1Source.replace(
       `"todo" | "in_progress" | "done"`,
       `"todo" | "in_progress" | "done" | "archived"`,
     );
-    const addCheck = checkLockfile(lockV1, parseSchemaFromSource(v1Additive));
+    const addCheck = checkLockfile(lockV1, await parseSchemaFromSource(v1Additive));
     expect(addCheck.status).toBe("needs-update");
     expect(addCheck.diff.compatible).toBe(true);
     expect(addCheck.diff.additive.some((a) => a.includes("archived"))).toBe(true);
@@ -193,7 +193,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
         @crdtField(LwwSetCrdtCodec) accessor tags!: unknown;
       }
     `;
-    const breakCheck = checkLockfile(lockV1, parseSchemaFromSource(v1Breaking));
+    const breakCheck = checkLockfile(lockV1, await parseSchemaFromSource(v1Breaking));
     expect(breakCheck.status).toBe("breaking");
     expect(breakCheck.diff.breaking.some((b) => b.includes("in_progress"))).toBe(true);
     expect(breakCheck.diff.breaking.some((b) => b.includes("Dropped full-text index"))).toBe(true);
@@ -203,7 +203,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
 
     // Bumping `export const schemaVersion = 2` makes the intentional breaking change compatible!
     const v2Intentional = `export const schemaVersion = 2;\n${v1Breaking}`;
-    const v2Check = checkLockfile(lockV1, parseSchemaFromSource(v2Intentional));
+    const v2Check = checkLockfile(lockV1, await parseSchemaFromSource(v2Intentional));
     expect(v2Check.status).toBe("needs-update");
     expect(v2Check.diff.compatible).toBe(true);
   }, 20_000);
@@ -278,12 +278,12 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     }
   }, 30_000);
 
-  test("a lockfile gives the schema descriptor the decorators declare", () => {
+  test("a lockfile gives the schema descriptor the decorators declare", async () => {
     const fixture = path.join(import.meta.dir, "fixtures/descriptor-parity-models.ts");
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-lock-parity-"));
     try {
       const lockFile = path.join(tmpDir, "syncbase.lock.json");
-      writeLockfile(lockFile, createLockfile(parseSchemaFromTypeScript(fixture), { source: fixture }));
+      writeLockfile(lockFile, createLockfile(await parseSchemaFromTypeScript(fixture), { source: fixture }));
       const fromLockfile = schemaIRToDescriptor(readLockfile(lockFile).ir);
 
       const doc: ModelSchema = {
@@ -327,7 +327,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     }
   }, 20_000);
 
-  test("generated TypeScript models declare what the schema says, and no codec that is not built in", () => {
+  test("generated TypeScript models declare what the schema says, and no codec that is not built in", async () => {
     const ir = compileSchemaToIR(
       defineSchema({
         version: 1,
@@ -351,7 +351,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     try {
       const generated = path.join(tmpDir, "models.ts");
       writeFileSync(generated, generateTargets(ir, ["ts"])["ts/models.ts"]!, "utf8");
-      const clip = schemaIRToDescriptor(parseSchemaFromTypeScript(generated)).models.Clip!;
+      const clip = schemaIRToDescriptor(await parseSchemaFromTypeScript(generated)).models.Clip!;
       expect(clip).toEqual(schemaIRToDescriptor(ir).models.Clip!);
       expect(clip.fields.map((x) => [x.name, x.fieldType, x.lazy])).toEqual([
         ["title", "string", false],
@@ -365,13 +365,13 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
       rmSync(tmpDir, { recursive: true, force: true });
     }
 
-    const custom = parseSchemaFromTypeScript(path.join(import.meta.dir, "fixtures/descriptor-parity-models.ts"));
+    const custom = await parseSchemaFromTypeScript(path.join(import.meta.dir, "fixtures/descriptor-parity-models.ts"));
     for (const target of ["ts", "swift", "kotlin"] as const) {
       expect(() => generateTargets(custom, [target])).toThrow("'Doc.custom': its CRDT codec 'automerge' is not built in");
     }
   }, 20_000);
 
-  test("a hasMany needs its foreign key on the target model, indexed", () => {
+  test("a hasMany needs its foreign key on the target model, indexed", async () => {
     const source = (issueBody: string, target = "Issue") => `
       @model({ name: "Team" })
       export class Team {
@@ -380,20 +380,20 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
       @model({ name: "Issue" })
       export class Issue { ${issueBody} }
     `;
-    expect(() => parseSchemaFromSource(source(`@field() accessor title = "";`))).toThrow(
+    await expect(parseSchemaFromSource(source(`@field() accessor title = "";`))).rejects.toThrow(
       "Relation 'Team.issues' references missing foreignKey 'Issue.teamId'",
     );
-    expect(() => parseSchemaFromSource(source(`@field() accessor teamId = "";`))).toThrow(
+    await expect(parseSchemaFromSource(source(`@field() accessor teamId = "";`))).rejects.toThrow(
       "Relation 'Team.issues' requires 'Issue.teamId' to be indexed",
     );
-    expect(() => parseSchemaFromSource(source(`@field({ indexed: true }) accessor teamId = "";`, "Ticket"))).toThrow(
+    await expect(parseSchemaFromSource(source(`@field({ indexed: true }) accessor teamId = "";`, "Ticket"))).rejects.toThrow(
       "Relation 'Team.issues' targets unknown model 'Ticket'",
     );
     // Indexed by the field, or by the relation that owns the key.
-    const key = (body: string) =>
-      parseSchemaFromSource(source(body)).models.find((x) => x.name === "Issue")!.fields.find((x) => x.name === "teamId");
-    expect(key(`@field({ indexed: true }) accessor teamId = "";`)).toMatchObject({ kind: "string", indexed: true });
-    expect(key(`@belongsTo(() => Team) accessor team: unknown;`)).toMatchObject({ kind: "ref", indexed: true });
+    const key = async (body: string) =>
+      (await parseSchemaFromSource(source(body))).models.find((x) => x.name === "Issue")!.fields.find((x) => x.name === "teamId");
+    expect(await key(`@field({ indexed: true }) accessor teamId = "";`)).toMatchObject({ kind: "string", indexed: true });
+    expect(await key(`@belongsTo(() => Team) accessor team: unknown;`)).toMatchObject({ kind: "ref", indexed: true });
   }, 20_000);
 
   test("a store and its host take the schema and its version from the lockfile, with no `type` on a field", async () => {

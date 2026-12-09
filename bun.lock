@@ -12,7 +12,6 @@
         "react": "^19.0.0",
         "react-dom": "^19.0.0",
         "tsrs": "^7.1.0-rc.2",
-        "typescript": "^5.8.0",
       },
     },
     "examples/agent-orchestrator": {
@@ -177,9 +176,7 @@
       "version": "0.0.1",
       "dependencies": {
         "@syncbase/client": "workspace:*",
-      },
-      "peerDependencies": {
-        "typescript": "^5.0.0",
+        "tsrs": "^7.1.0-rc.2",
       },
     },
     "packages/ui": {
@@ -199,8 +196,10 @@
     "packages/vite": {
       "name": "@syncbase/vite",
       "version": "0.0.1",
+      "dependencies": {
+        "tsrs": "^7.1.0-rc.2",
+      },
       "peerDependencies": {
-        "typescript": ">=5.5.0",
         "vite": ">=5.0.0",
       },
     },
@@ -677,8 +676,6 @@
     "tinyglobby": ["tinyglobby@0.2.17", "", { "dependencies": { "fdir": "^6.5.0", "picomatch": "^4.0.4" } }, "sha512-wXR/dYpcqKmfWpEdZjiKJOwCNFndD0DMnrW/cYjVGttEkBfVgcLFHoNrlj47mjOVic9yyNu65alsgF4NQyTa2g=="],
 
     "tsrs": ["tsrs@7.1.0-rc.2", "", { "optionalDependencies": { "@tsrs/darwin-arm64": "7.1.0-rc.2", "@tsrs/darwin-x64": "7.1.0-rc.2", "@tsrs/linux-arm64-gnu": "7.1.0-rc.2", "@tsrs/linux-arm64-musl": "7.1.0-rc.2", "@tsrs/linux-x64-gnu": "7.1.0-rc.2", "@tsrs/linux-x64-musl": "7.1.0-rc.2", "@tsrs/win32-arm64": "7.1.0-rc.2", "@tsrs/win32-x64": "7.1.0-rc.2" }, "bin": { "tsrs": "./bin/tsrs", "tsrs-lint": "./bin/tsrs-lint" } }, "sha512-xea0fm1FP6VIwIVacTLczPcgsrcrlG1S9Bj6VFKgY+gM82wLATX611++vpcRcY6VMdLXoyvoLe1ULRJACNUlZg=="],
-
-    "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
 
     "undici-types": ["undici-types@8.13.1", "", {}, "sha512-wEtfquPVc1e9umZh73XVwnPauVuGQp20M/u/4ENuWMRkZ8NZx0ut6q3HLLdMUb9awNlxxHcsaGVhaerZu/2SSw=="],
 

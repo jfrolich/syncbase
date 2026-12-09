@@ -20,7 +20,7 @@ export async function loadSchemaIRFromInput(
 
   // Prefer static TypeScript AST + TypeChecker parsing of @model classes (zero separate DSL needed!).
   try {
-    return parseSchemaFromTypeScript(abs, {
+    return await parseSchemaFromTypeScript(abs, {
       version: options.version,
       minClientVersion: options.minClientVersion,
     });

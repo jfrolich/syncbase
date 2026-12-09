@@ -20,7 +20,6 @@
     "fast-check": "^4.11.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "tsrs": "^7.1.0-rc.2",
-    "typescript": "^5.8.0"
+    "tsrs": "^7.1.0-rc.2"
   }
 }

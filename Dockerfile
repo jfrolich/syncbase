@@ -11,10 +11,11 @@
 # Bun runs the TypeScript sources directly, so nothing is compiled. The Bun
 # version matches CI.
 
-# Installed on the build machine's own architecture: the result is TypeScript
-# and symlinks only, so a multi-arch build runs no emulated `bun install`.
+# Installed on the build machine's own architecture, targeting TARGETARCH's
+# optional native binaries (such as `@tsrs/linux-*-gnu`) without emulation.
 FROM --platform=$BUILDPLATFORM oven/bun:1.4.0-slim AS deps
 
+ARG TARGETARCH
 WORKDIR /app
 
 # The server packages only. bun.lock also lists the examples and the browser
@@ -29,9 +30,14 @@ COPY packages/schema packages/schema
 COPY packages/node packages/node
 COPY packages/cli packages/cli
 
-# --production leaves out the root devDependencies and keeps `typescript`, which
+# --production leaves out the root devDependencies and keeps `tsrs`, which
 # @syncbase/schema needs to read a schema file.
-RUN bun install --frozen-lockfile --production
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) CPU=x64 ;; \
+      arm64) CPU=arm64 ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && bun install --frozen-lockfile --production --os=linux --libc=glibc --cpu="$CPU"
 
 FROM oven/bun:1.4.0-slim
 

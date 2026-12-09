@@ -12,7 +12,68 @@
 
 import { existsSync } from "node:fs";
 import path from "node:path";
-import ts from "typescript";
+import {
+  type AutoAccessorPropertyDeclaration,
+  type CallExpression,
+  type ClassDeclaration,
+  type Declaration,
+  type Expression,
+  type Node,
+  type ObjectLiteralExpression,
+  type PropertyDeclaration,
+  type PropertyName,
+  type SourceFile,
+  SyntaxKind,
+  type TypeNode,
+} from "tsrs/ast";
+import {
+  isArrayLiteralExpression,
+  isArrowFunction,
+  isAsExpression,
+  isAutoAccessorPropertyDeclaration,
+  isBlock,
+  isCallExpression,
+  isClassDeclaration,
+  isDecorator,
+  isFunctionDeclaration,
+  isFunctionExpression,
+  isIdentifier,
+  isLiteralTypeNode,
+  isNonNullExpression,
+  isNoSubstitutionTemplateLiteral,
+  isNumericLiteral,
+  isObjectLiteralExpression,
+  isParenthesizedExpression,
+  isParenthesizedTypeNode,
+  isPrefixUnaryExpression,
+  isPropertyAccessExpression,
+  isPropertyAssignment,
+  isPropertyDeclaration,
+  isReturnStatement,
+  isSatisfiesExpression,
+  isSpreadElement,
+  isStringLiteral,
+  isTemplateExpression,
+  isTypeAliasDeclaration,
+  isTypeReferenceNode,
+  isUnionTypeNode,
+  isVariableDeclaration,
+  isVariableStatement,
+} from "tsrs/ast/is";
+import {
+  API,
+  type Checker,
+  ModuleKind,
+  ModuleResolutionKind,
+  type NumberLiteralType,
+  type RawCompilerOptions,
+  ScriptTarget,
+  type StringLiteralType,
+  SymbolFlags,
+  type Type,
+  TypeFlags,
+} from "tsrs/async";
+import { createFileSystemLayer } from "tsrs/fs";
 import {
   type BuiltinCrdtKind,
   type CommandIR,
@@ -62,12 +123,24 @@ function findNearestTsconfig(startFile: string): string | undefined {
   }
 }
 
-function loadCompilerOptions(entryFile: string, explicitTsconfig?: string): ts.CompilerOptions {
+const DEFAULT_COMPILER_OPTIONS: RawCompilerOptions = {
+  target: ScriptTarget.ESNext,
+  module: ModuleKind.ESNext,
+  moduleResolution: ModuleResolutionKind.Bundler,
+  strict: true,
+  noEmit: true,
+  skipLibCheck: true,
+};
+
+async function loadCompilerOptions(
+  api: API,
+  entryFile: string,
+  explicitTsconfig?: string,
+): Promise<RawCompilerOptions> {
   const cfgPath = explicitTsconfig ?? findNearestTsconfig(entryFile);
   if (cfgPath && existsSync(cfgPath)) {
-    const read = ts.readConfigFile(cfgPath, ts.sys.readFile);
-    if (!read.error) {
-      const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(cfgPath));
+    const parsed = await api.parseConfigFile(cfgPath);
+    if (parsed.errors.length === 0) {
       return {
         ...parsed.options,
         noEmit: true,
@@ -75,24 +148,34 @@ function loadCompilerOptions(entryFile: string, explicitTsconfig?: string): ts.C
       };
     }
   }
-  return {
-    target: ts.ScriptTarget.ESNext,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
-    strict: true,
-    noEmit: true,
-    skipLibCheck: true,
-  };
+  return DEFAULT_COMPILER_OPTIONS;
+}
+
+async function withTsrsApi<T>(fn: (api: API) => Promise<T>): Promise<T> {
+  // Under Bun's `expect(promise).rejects/.resolves` matchers, stdio pipe events from `tsrs`'s
+  // child process can sit unread until the next timer wakes the event loop (~1s per RPC).
+  const wake = "Bun" in globalThis ? setInterval(() => {}, 1) : undefined;
+  wake?.unref?.();
+  const api = new API();
+  try {
+    return await fn(api);
+  } finally {
+    try {
+      await api.close();
+    } finally {
+      if (wake !== undefined) clearInterval(wake);
+    }
+  }
 }
 
 /**
  * Parse one or more TypeScript files containing `@model` classes and
  * `defineCommand(...)` declarations into a canonical `SchemaIR`.
  */
-export function parseSchemaFromTypeScript(
+export async function parseSchemaFromTypeScript(
   entryFiles: string | readonly string[],
   options: ParseTsSchemaOptions = {},
-): SchemaIR {
+): Promise<SchemaIR> {
   const files = (Array.isArray(entryFiles) ? entryFiles : [entryFiles]).map((f) =>
     path.resolve(f),
   );
@@ -105,62 +188,53 @@ export function parseSchemaFromTypeScript(
     }
   }
 
-  const compilerOptions = loadCompilerOptions(files[0]!, options.tsconfigPath);
-  const program = ts.createProgram(files, compilerOptions);
-  const sourceFiles = files
-    .map((f) => program.getSourceFile(f))
-    .filter((sf): sf is ts.SourceFile => sf !== undefined);
-
-  return extractSchemaFromProgram(program, sourceFiles, options);
+  return withTsrsApi(async (api) => {
+    const compilerOptions = await loadCompilerOptions(api, files[0]!, options.tsconfigPath);
+    const program = await api.createProgram(files, compilerOptions);
+    try {
+      const loaded = await Promise.all(files.map((f) => program.getSourceFile(f)));
+      const sourceFiles = loaded.filter((sf): sf is SourceFile => sf !== undefined);
+      return await extractSchemaFromProgram(program.getProject().checker, sourceFiles, options);
+    } finally {
+      await program.dispose();
+    }
+  });
 }
 
 /**
  * Parse an in-memory TypeScript source string into a canonical `SchemaIR`.
  * Useful for tests, playgrounds, and editor integrations.
  */
-export function parseSchemaFromSource(
+export async function parseSchemaFromSource(
   source: string,
   options: ParseTsSchemaOptions & { fileName?: string } = {},
-): SchemaIR {
+): Promise<SchemaIR> {
   const fileName = path.resolve(options.fileName ?? "__syncbase_virtual_schema__.ts");
-  const compilerOptions: ts.CompilerOptions = {
-    target: ts.ScriptTarget.ESNext,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
-    strict: true,
-    noEmit: true,
-    skipLibCheck: true,
-  };
-  const baseHost = ts.createCompilerHost(compilerOptions);
-  const origGetSourceFile = baseHost.getSourceFile.bind(baseHost);
-  const origFileExists = baseHost.fileExists.bind(baseHost);
-  const origReadFile = baseHost.readFile.bind(baseHost);
-
-  baseHost.getSourceFile = (name, languageVersion, onError, shouldCreate) => {
-    if (path.resolve(name) === fileName) {
-      return ts.createSourceFile(name, source, languageVersion, true);
+  return withTsrsApi(async (api) => {
+    const snapshot = await api.createSnapshot({
+      fileSystem: createFileSystemLayer([[fileName, source]]),
+      createPrograms: [{ rootFiles: [fileName], compilerOptions: DEFAULT_COMPILER_OPTIONS }],
+    });
+    try {
+      const program = snapshot.operation.createdPrograms[0];
+      const sf = program ? await program.getSourceFile(fileName) : undefined;
+      if (!program || !sf) {
+        throw new Error("Failed to create in-memory TypeScript source file");
+      }
+      return await extractSchemaFromProgram(program.getProject().checker, [sf], options);
+    } finally {
+      await snapshot.dispose();
     }
-    return origGetSourceFile(name, languageVersion, onError, shouldCreate);
-  };
-  baseHost.fileExists = (name) => path.resolve(name) === fileName || origFileExists(name);
-  baseHost.readFile = (name) => (path.resolve(name) === fileName ? source : origReadFile(name));
-
-  const program = ts.createProgram([fileName], compilerOptions, baseHost);
-  const sf = program.getSourceFile(fileName);
-  if (!sf) {
-    throw new Error("Failed to create in-memory TypeScript source file");
-  }
-  return extractSchemaFromProgram(program, [sf], options);
+  });
 }
 
 // ──────────────────── AST + TypeChecker Extraction ────────────────────
 
-function extractSchemaFromProgram(
-  program: ts.Program,
-  sourceFiles: ts.SourceFile[],
+async function extractSchemaFromProgram(
+  checker: Checker,
+  sourceFiles: SourceFile[],
   options: ParseTsSchemaOptions,
-): SchemaIR {
-  const checker = program.getTypeChecker();
+): Promise<SchemaIR> {
   const models: ModelIR[] = [];
   const commands: CommandIR[] = [];
   const classToModelName = new Map<string, string>();
@@ -172,8 +246,8 @@ function extractSchemaFromProgram(
 
   // Pass 1: discover @model class names, codec variable declarations, and optional version/migrations exports.
   for (const sf of sourceFiles) {
-    ts.forEachChild(sf, (node) => {
-      if (ts.isClassDeclaration(node) && node.name) {
+    sf.forEachChild((node) => {
+      if (isClassDeclaration(node) && node.name) {
         const modelDec = findDecoratorCall(node, "model");
         if (modelDec) {
           const optsObj = getFirstObjectArg(modelDec);
@@ -181,9 +255,9 @@ function extractSchemaFromProgram(
           classToModelName.set(node.name.text, explicitName ?? node.name.text);
         }
       }
-      if (ts.isVariableStatement(node)) {
+      if (isVariableStatement(node)) {
         for (const decl of node.declarationList.declarations) {
-          if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+          if (!isIdentifier(decl.name) || !decl.initializer) continue;
           const varName = decl.name.text;
 
           const inferredCodec = inferCrdtCodecFromExpr(decl.initializer, codecDecls);
@@ -208,24 +282,28 @@ function extractSchemaFromProgram(
 
   // Pass 2: extract every @model class and every defineCommand(...) call.
   for (const sf of sourceFiles) {
-    ts.forEachChild(sf, (node) => {
-      if (ts.isClassDeclaration(node) && node.name) {
+    const topLevel: Node[] = [];
+    sf.forEachChild((node) => {
+      topLevel.push(node);
+    });
+    for (const node of topLevel) {
+      if (isClassDeclaration(node) && node.name) {
         const modelDec = findDecoratorCall(node, "model");
         if (modelDec) {
-          models.push(extractModelIR(node, modelDec, checker, classToModelName, codecDecls));
+          models.push(await extractModelIR(node, modelDec, checker, classToModelName, codecDecls));
         }
       }
-      if (ts.isVariableStatement(node)) {
+      if (isVariableStatement(node)) {
         for (const decl of node.declarationList.declarations) {
           if (!decl.initializer) continue;
           const unwrapped = unwrapExpression(decl.initializer);
-          if (ts.isCallExpression(unwrapped) && getCallName(unwrapped) === "defineCommand") {
-            const cmd = extractCommandIR(unwrapped, checker);
+          if (isCallExpression(unwrapped) && getCallName(unwrapped) === "defineCommand") {
+            const cmd = await extractCommandIR(unwrapped, checker);
             if (cmd) commands.push(cmd);
           }
         }
       }
-    });
+    }
   }
 
   if (models.length === 0) {
@@ -287,13 +365,13 @@ function extractSchemaFromProgram(
   };
 }
 
-function extractModelIR(
-  cls: ts.ClassDeclaration,
-  modelDec: ts.CallExpression,
-  checker: ts.TypeChecker,
+async function extractModelIR(
+  cls: ClassDeclaration,
+  modelDec: CallExpression,
+  checker: Checker,
   classToModelName: Map<string, string>,
   codecDecls: Map<string, BuiltinCrdtKind>,
-): ModelIR {
+): Promise<ModelIR> {
   const optsObj = getFirstObjectArg(modelDec);
   const className = cls.name?.text ?? "AnonymousModel";
   const modelName = (optsObj ? getStringProp(optsObj, "name") : undefined) ?? className;
@@ -345,7 +423,7 @@ function extractModelIR(
   const relations: Array<{ foreignKey: string; targetName: string; indexed: boolean; optional: boolean }> = [];
 
   for (const member of cls.members) {
-    if (!ts.isPropertyDeclaration(member) && !ts.isAutoAccessorPropertyDeclaration(member)) {
+    if (!isPropertyDeclaration(member) && !isAutoAccessorPropertyDeclaration(member)) {
       continue;
     }
     const propName = getPropertyName(member.name);
@@ -363,20 +441,21 @@ function extractModelIR(
       const explicitEnums = fOpts ? getStringArrayProp(fOpts, "enumValues") : undefined;
 
       // Resolve TS type from annotation, type argument on @field<T>(), or checker!
-      const tsType = resolveMemberTsType(member, fieldDec, checker);
-      const hasExplicitTypeAnnotation = Boolean(
-        member.type || (fieldDec.typeArguments && fieldDec.typeArguments.length > 0),
-      );
-      const mapped = mapTsTypeToFieldKind(
+      const typeNode = member.type ?? fieldDec.typeArguments?.[0];
+      const tsType = await resolveMemberTsType(member, fieldDec, checker);
+      const hasExplicitTypeAnnotation = Boolean(typeNode);
+      const mapped = await mapTsTypeToFieldKind(
         tsType,
         checker,
         explicitType,
         hasExplicitTypeAnnotation,
+        typeNode,
       );
 
+      const hasQuestionToken = member.postfixToken?.kind === SyntaxKind.QuestionToken;
       const optional =
-        explicitOptional ?? Boolean(member.questionToken) ?? mapped.optional;
-      const isOptional = Boolean(explicitOptional || member.questionToken || mapped.optional);
+        explicitOptional ?? hasQuestionToken ?? mapped.optional;
+      const isOptional = Boolean(explicitOptional || hasQuestionToken || mapped.optional);
 
       let enumValues = explicitEnums ?? mapped.enumValues;
       let kind: ScalarKind = mapped.kind;
@@ -413,7 +492,7 @@ function extractModelIR(
         foreignKey: (bOpts ? getStringProp(bOpts, "foreignKey") : undefined) ?? `${propName}Id`,
         targetName: resolveTargetModelName(belongsToDec.arguments[0], classToModelName),
         indexed: (bOpts ? getBoolProp(bOpts, "indexed") : undefined) ?? true,
-        optional: Boolean(member.questionToken),
+        optional: member.postfixToken?.kind === SyntaxKind.QuestionToken,
       });
       continue;
     }
@@ -438,7 +517,7 @@ function extractModelIR(
     const crdtDec = findDecoratorCall(member, "crdtField");
     if (crdtDec) {
       const codecArg = crdtDec.arguments[0];
-      const codecName = codecArg ? resolveCrdtCodecName(codecArg, checker) : undefined;
+      const codecName = codecArg ? await resolveCrdtCodecName(codecArg, checker) : undefined;
       // A codec whose `name` cannot be read statically (declared without its source) is
       // guessed from what it is called.
       const codec: CrdtCodecKind =
@@ -486,7 +565,7 @@ function extractModelIR(
   };
 }
 
-function extractCommandIR(call: ts.CallExpression, checker: ts.TypeChecker): CommandIR | null {
+async function extractCommandIR(call: CallExpression, checker: Checker): Promise<CommandIR | null> {
   const optsObj = getFirstObjectArg(call);
   if (!optsObj) return null;
   const name = getStringProp(optsObj, "name");
@@ -496,14 +575,17 @@ function extractCommandIR(call: ts.CallExpression, checker: ts.TypeChecker): Com
   const payload: FieldIR[] = [];
   const payloadTypeNode = call.typeArguments?.[0];
   if (payloadTypeNode) {
-    const payloadType = checker.getTypeFromTypeNode(payloadTypeNode);
-    for (const sym of payloadType.getProperties()) {
-      const decl = sym.valueDeclaration ?? sym.declarations?.[0];
-      const propType = decl ? checker.getTypeOfSymbolAtLocation(sym, decl) : checker.getAnyType();
-      const mapped = mapTsTypeToFieldKind(propType, checker);
-      const isOpt = Boolean(sym.flags & ts.SymbolFlags.Optional) || mapped.optional;
+    const payloadType = await checker.getTypeFromTypeNode(payloadTypeNode);
+    for (const sym of await payloadType.getProperties()) {
+      const decl = await (sym.valueDeclaration ?? sym.declarations[0])?.resolve();
+      const propType = decl
+        ? await checker.getTypeOfSymbolAtLocation(sym, decl)
+        : await checker.getTypeOfSymbol(sym);
+      const declTypeNode = decl && "type" in decl ? (decl.type as TypeNode | undefined) : undefined;
+      const mapped = await mapTsTypeToFieldKind(propType, checker, undefined, false, declTypeNode);
+      const isOpt = Boolean(sym.flags & SymbolFlags.Optional) || mapped.optional;
       payload.push({
-        name: sym.getName(),
+        name: sym.name,
         kind: mapped.kind,
         indexed: false,
         optional: isOpt,
@@ -524,11 +606,11 @@ function extractCommandIR(call: ts.CallExpression, checker: ts.TypeChecker): Com
 
 // ──────────────────── TypeScript Type -> ScalarKind Mapping ────────────────────
 
-function resolveMemberTsType(
-  member: ts.PropertyDeclaration | ts.AutoAccessorPropertyDeclaration,
-  fieldDec: ts.CallExpression,
-  checker: ts.TypeChecker,
-): ts.Type {
+async function resolveMemberTsType(
+  member: PropertyDeclaration | AutoAccessorPropertyDeclaration,
+  fieldDec: CallExpression,
+  checker: Checker,
+): Promise<Type> {
   if (member.type) {
     return checker.getTypeFromTypeNode(member.type);
   }
@@ -538,19 +620,74 @@ function resolveMemberTsType(
   return checker.getTypeAtLocation(member);
 }
 
-function mapTsTypeToFieldKind(
-  rawType: ts.Type,
-  checker: ts.TypeChecker,
+/**
+ * Collect string literal values in their source declaration order from a type node (or a type's
+ * alias declaration). TypeScript 7 sorts union members canonically; this preserves the author's
+ * enum order (e.g. `"triage" | "backlog" | "todo" | "done"`).
+ */
+async function collectStringLiteralOrder(
+  typeNode: TypeNode | undefined,
+  rawType: Type,
+  checker: Checker,
+): Promise<Map<string, number>> {
+  const order = new Map<string, number>();
+  const visited = new Set<number>();
+
+  const walk = async (node: TypeNode | undefined): Promise<void> => {
+    if (!node) return;
+    if (isParenthesizedTypeNode(node)) {
+      await walk(node.type);
+      return;
+    }
+    if (isUnionTypeNode(node)) {
+      for (const part of node.types) await walk(part);
+      return;
+    }
+    if (isLiteralTypeNode(node) && isStringLiteral(node.literal)) {
+      if (!order.has(node.literal.text)) order.set(node.literal.text, order.size);
+      return;
+    }
+    if (isTypeReferenceNode(node)) {
+      let sym = await checker.getSymbolAtLocation(node.typeName);
+      if (sym && (sym.flags & SymbolFlags.Alias)) sym = await checker.getAliasedSymbol(sym);
+      if (!sym || visited.has(sym.id)) return;
+      visited.add(sym.id);
+      for (const handle of sym.declarations) {
+        const decl = await handle.resolve();
+        if (decl && isTypeAliasDeclaration(decl)) await walk(decl.type);
+      }
+    }
+  };
+
+  if (typeNode) {
+    await walk(typeNode);
+  } else {
+    const aliasSym = await rawType.getAliasSymbol();
+    if (aliasSym) {
+      visited.add(aliasSym.id);
+      for (const handle of aliasSym.declarations) {
+        const decl = await handle.resolve();
+        if (decl && isTypeAliasDeclaration(decl)) await walk(decl.type);
+      }
+    }
+  }
+  return order;
+}
+
+async function mapTsTypeToFieldKind(
+  rawType: Type,
+  checker: Checker,
   explicitFieldType?: string,
   hasExplicitTypeAnnotation = false,
-): { kind: ScalarKind; optional: boolean; enumValues?: string[] } {
+  typeNode?: TypeNode,
+): Promise<{ kind: ScalarKind; optional: boolean; enumValues?: string[] }> {
   let optional = false;
   let effectiveType = rawType;
 
-  if (rawType.isUnion()) {
-    const nonNullish: ts.Type[] = [];
-    for (const part of rawType.types) {
-      if (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) {
+  if (rawType.isUnionType()) {
+    const nonNullish: Type[] = [];
+    for (const part of await rawType.getTypes()) {
+      if (part.flags & (TypeFlags.Undefined | TypeFlags.Null)) {
         optional = true;
       } else {
         nonNullish.push(part);
@@ -560,25 +697,29 @@ function mapTsTypeToFieldKind(
       effectiveType = nonNullish[0]!;
     } else if (nonNullish.length > 1) {
       // Check if every remaining branch is a string literal -> enum!
-      if (nonNullish.every((t) => t.isStringLiteral())) {
-        const enumValues = nonNullish.map((t) => (t as ts.StringLiteralType).value);
+      if (nonNullish.every((t) => t.isStringLiteralType())) {
+        const enumValues = nonNullish.map((t) => (t as StringLiteralType).value);
+        const order = await collectStringLiteralOrder(typeNode, rawType, checker);
+        if (order.size > 0) {
+          enumValues.sort((a, b) => (order.get(a) ?? Number.MAX_SAFE_INTEGER) - (order.get(b) ?? Number.MAX_SAFE_INTEGER));
+        }
         return { kind: "enum", optional, enumValues };
       }
       // Check if boolean (true | false)
-      if (nonNullish.every((t) => Boolean(t.flags & ts.TypeFlags.BooleanLike))) {
+      if (nonNullish.every((t) => Boolean(t.flags & TypeFlags.BooleanLike))) {
         return { kind: "bool", optional };
       }
       // Check if all branches are integer numeric literals (e.g. `0 | 1 | 2 | 3 | 4`)
-      if (nonNullish.every((t) => t.isNumberLiteral())) {
-        const allInts = nonNullish.every((t) => Number.isInteger((t as ts.NumberLiteralType).value));
+      if (nonNullish.every((t) => t.isNumberLiteralType())) {
+        const allInts = nonNullish.every((t) => Number.isInteger((t as NumberLiteralType).value));
         return { kind: allInts ? "int" : "float", optional };
       }
       // Check if all branches are number-like
-      if (nonNullish.every((t) => Boolean(t.flags & ts.TypeFlags.NumberLike))) {
+      if (nonNullish.every((t) => Boolean(t.flags & TypeFlags.NumberLike))) {
         return { kind: "float", optional };
       }
       // Check if all branches are string-like
-      if (nonNullish.every((t) => Boolean(t.flags & ts.TypeFlags.StringLike))) {
+      if (nonNullish.every((t) => Boolean(t.flags & TypeFlags.StringLike))) {
         return { kind: "string", optional };
       }
     }
@@ -587,29 +728,29 @@ function mapTsTypeToFieldKind(
   if (explicitFieldType === "json") return { kind: "json", optional };
   if (explicitFieldType === "boolean") return { kind: "bool", optional };
   if (explicitFieldType === "number") return { kind: "float", optional };
-  if (explicitFieldType === "bytes" || effectiveType.getSymbol()?.getName() === "Uint8Array") {
+  if (explicitFieldType === "bytes" || (await effectiveType.getSymbol())?.name === "Uint8Array") {
     return { kind: "bytes", optional };
   }
 
-  if (effectiveType.isStringLiteral()) {
+  if (effectiveType.isStringLiteralType()) {
     if (hasExplicitTypeAnnotation) {
       return { kind: "enum", optional, enumValues: [effectiveType.value] };
     }
     return { kind: "string", optional };
   }
-  if (effectiveType.flags & ts.TypeFlags.StringLike) {
+  if (effectiveType.flags & TypeFlags.StringLike) {
     return { kind: "string", optional };
   }
-  if (effectiveType.flags & ts.TypeFlags.BooleanLike) {
+  if (effectiveType.flags & TypeFlags.BooleanLike) {
     return { kind: "bool", optional };
   }
-  if (effectiveType.flags & ts.TypeFlags.NumberLike) {
+  if (effectiveType.flags & TypeFlags.NumberLike) {
     return { kind: "float", optional };
   }
-  if (checker.isArrayType(effectiveType) || checker.isTupleType(effectiveType)) {
+  if ((await checker.isArrayType(effectiveType)) || (await checker.isTupleType(effectiveType))) {
     return { kind: "json", optional };
   }
-  if (effectiveType.flags & ts.TypeFlags.Object) {
+  if (effectiveType.flags & TypeFlags.Object) {
     return { kind: "json", optional };
   }
 
@@ -618,88 +759,92 @@ function mapTsTypeToFieldKind(
 
 // ──────────────────── AST Helpers ────────────────────
 
-function findDecoratorCall(node: ts.HasDecorators, name: string): ts.CallExpression | undefined {
-  const decorators = ts.getDecorators(node);
-  if (!decorators) return undefined;
-  for (const dec of decorators) {
-    const expr = dec.expression;
-    if (ts.isCallExpression(expr) && getCallName(expr) === name) {
+function findDecoratorCall(
+  node: { readonly modifiers?: readonly Node[] | undefined },
+  name: string,
+): CallExpression | undefined {
+  const modifiers = node.modifiers;
+  if (!modifiers) return undefined;
+  for (const mod of modifiers) {
+    if (!isDecorator(mod)) continue;
+    const expr = mod.expression;
+    if (isCallExpression(expr) && getCallName(expr) === name) {
       return expr;
     }
   }
   return undefined;
 }
 
-function getCallName(call: ts.CallExpression): string | undefined {
-  if (ts.isIdentifier(call.expression)) return call.expression.text;
-  if (ts.isPropertyAccessExpression(call.expression)) return call.expression.name.text;
+function getCallName(call: CallExpression): string | undefined {
+  if (isIdentifier(call.expression)) return call.expression.text;
+  if (isPropertyAccessExpression(call.expression)) return call.expression.name.text;
   return undefined;
 }
 
-function unwrapExpression(expr: ts.Expression): ts.Expression {
+function unwrapExpression(expr: Expression): Expression {
   let cur = expr;
   while (
-    ts.isParenthesizedExpression(cur) ||
-    ts.isAsExpression(cur) ||
-    ts.isSatisfiesExpression(cur) ||
-    ts.isNonNullExpression(cur)
+    isParenthesizedExpression(cur) ||
+    isAsExpression(cur) ||
+    isSatisfiesExpression(cur) ||
+    isNonNullExpression(cur)
   ) {
     cur = cur.expression;
   }
   return cur;
 }
 
-function getFirstObjectArg(call: ts.CallExpression): ts.ObjectLiteralExpression | undefined {
+function getFirstObjectArg(call: CallExpression): ObjectLiteralExpression | undefined {
   return getObjectArgAt(call, 0);
 }
 
 function getObjectArgAt(
-  call: ts.CallExpression,
+  call: CallExpression,
   idx: number,
-): ts.ObjectLiteralExpression | undefined {
+): ObjectLiteralExpression | undefined {
   const arg = call.arguments[idx];
   if (!arg) return undefined;
   const unwrapped = unwrapExpression(arg);
-  return ts.isObjectLiteralExpression(unwrapped) ? unwrapped : undefined;
+  return isObjectLiteralExpression(unwrapped) ? unwrapped : undefined;
 }
 
-function getPropertyName(name: ts.PropertyName): string | undefined {
-  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) {
+function getPropertyName(name: PropertyName): string | undefined {
+  if (isIdentifier(name) || isStringLiteral(name) || isNumericLiteral(name)) {
     return name.text;
   }
   return undefined;
 }
 
 function getObjectProp(
-  obj: ts.ObjectLiteralExpression,
+  obj: ObjectLiteralExpression,
   key: string,
-): ts.Expression | undefined {
+): Expression | undefined {
   for (const prop of obj.properties) {
-    if (ts.isPropertyAssignment(prop) && getPropertyName(prop.name) === key) {
+    if (isPropertyAssignment(prop) && getPropertyName(prop.name) === key) {
       return prop.initializer;
     }
   }
   return undefined;
 }
 
-function getStringProp(obj: ts.ObjectLiteralExpression, key: string): string | undefined {
+function getStringProp(obj: ObjectLiteralExpression, key: string): string | undefined {
   const expr = getObjectProp(obj, key);
   if (!expr) return undefined;
   const u = unwrapExpression(expr);
-  if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return u.text;
+  if (isStringLiteral(u) || isNoSubstitutionTemplateLiteral(u)) return u.text;
   return undefined;
 }
 
-function getBoolProp(obj: ts.ObjectLiteralExpression, key: string): boolean | undefined {
+function getBoolProp(obj: ObjectLiteralExpression, key: string): boolean | undefined {
   const expr = getObjectProp(obj, key);
   if (!expr) return undefined;
   const u = unwrapExpression(expr);
-  if (u.kind === ts.SyntaxKind.TrueKeyword) return true;
-  if (u.kind === ts.SyntaxKind.FalseKeyword) return false;
+  if (u.kind === SyntaxKind.TrueKeyword) return true;
+  if (u.kind === SyntaxKind.FalseKeyword) return false;
   return undefined;
 }
 
-function getStringArrayProp(obj: ts.ObjectLiteralExpression, key: string): string[] | undefined {
+function getStringArrayProp(obj: ObjectLiteralExpression, key: string): string[] | undefined {
   const expr = getObjectProp(obj, key);
   if (!expr) return undefined;
   const val = evalStaticJson(expr);
@@ -709,13 +854,13 @@ function getStringArrayProp(obj: ts.ObjectLiteralExpression, key: string): strin
   return undefined;
 }
 
-function evalStaticNumber(expr: ts.Expression): number | undefined {
+function evalStaticNumber(expr: Expression): number | undefined {
   const u = unwrapExpression(expr);
-  if (ts.isNumericLiteral(u)) return Number(u.text);
+  if (isNumericLiteral(u)) return Number(u.text);
   if (
-    ts.isPrefixUnaryExpression(u) &&
-    u.operator === ts.SyntaxKind.MinusToken &&
-    ts.isNumericLiteral(u.operand)
+    isPrefixUnaryExpression(u) &&
+    u.operator === SyntaxKind.MinusToken &&
+    isNumericLiteral(u.operand)
   ) {
     return -Number(u.operand.text);
   }
@@ -723,34 +868,34 @@ function evalStaticNumber(expr: ts.Expression): number | undefined {
 }
 
 function evalStaticPrimitive(
-  expr: ts.Expression,
+  expr: Expression,
 ): string | number | boolean | null | undefined {
   const u = unwrapExpression(expr);
-  if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return u.text;
-  if (u.kind === ts.SyntaxKind.TrueKeyword) return true;
-  if (u.kind === ts.SyntaxKind.FalseKeyword) return false;
-  if (u.kind === ts.SyntaxKind.NullKeyword) return null;
+  if (isStringLiteral(u) || isNoSubstitutionTemplateLiteral(u)) return u.text;
+  if (u.kind === SyntaxKind.TrueKeyword) return true;
+  if (u.kind === SyntaxKind.FalseKeyword) return false;
+  if (u.kind === SyntaxKind.NullKeyword) return null;
   return evalStaticNumber(u);
 }
 
-function evalStaticJson(expr: ts.Expression): unknown {
+function evalStaticJson(expr: Expression): unknown {
   const prim = evalStaticPrimitive(expr);
   if (prim !== undefined) return prim;
   const u = unwrapExpression(expr);
-  if (ts.isArrayLiteralExpression(u)) {
+  if (isArrayLiteralExpression(u)) {
     const out: unknown[] = [];
     for (const el of u.elements) {
-      if (ts.isSpreadElement(el)) return undefined;
+      if (isSpreadElement(el)) return undefined;
       const v = evalStaticJson(el);
       if (v === undefined) return undefined;
       out.push(v);
     }
     return out;
   }
-  if (ts.isObjectLiteralExpression(u)) {
+  if (isObjectLiteralExpression(u)) {
     const out: Record<string, unknown> = {};
     for (const prop of u.properties) {
-      if (!ts.isPropertyAssignment(prop)) return undefined;
+      if (!isPropertyAssignment(prop)) return undefined;
       const k = getPropertyName(prop.name);
       if (!k) return undefined;
       const v = evalStaticJson(prop.initializer);
@@ -763,8 +908,8 @@ function evalStaticJson(expr: ts.Expression): unknown {
 }
 
 function extractDefaultValue(
-  member: ts.PropertyDeclaration | ts.AutoAccessorPropertyDeclaration,
-  fOpts?: ts.ObjectLiteralExpression,
+  member: PropertyDeclaration | AutoAccessorPropertyDeclaration,
+  fOpts?: ObjectLiteralExpression,
 ): string | number | boolean | null | undefined {
   if (member.initializer) {
     const lit = evalStaticPrimitive(member.initializer);
@@ -774,7 +919,7 @@ function extractDefaultValue(
     const defFn = getObjectProp(fOpts, "default");
     if (defFn) {
       const u = unwrapExpression(defFn);
-      if (ts.isArrowFunction(u) && !ts.isBlock(u.body)) {
+      if (isArrowFunction(u) && !isBlock(u.body)) {
         return evalStaticPrimitive(u.body);
       }
     }
@@ -783,21 +928,21 @@ function extractDefaultValue(
 }
 
 function resolveTargetModelName(
-  arg: ts.Expression | undefined,
+  arg: Expression | undefined,
   classToModelName: Map<string, string>,
 ): string {
   if (!arg) return "Unknown";
   const u = unwrapExpression(arg);
-  if (ts.isArrowFunction(u) && !ts.isBlock(u.body)) {
+  if (isArrowFunction(u) && !isBlock(u.body)) {
     const body = unwrapExpression(u.body);
-    if (ts.isIdentifier(body)) {
+    if (isIdentifier(body)) {
       return classToModelName.get(body.text) ?? body.text;
     }
   }
-  if (ts.isIdentifier(u)) {
+  if (isIdentifier(u)) {
     return classToModelName.get(u.text) ?? u.text;
   }
-  if (ts.isStringLiteral(u)) return u.text;
+  if (isStringLiteral(u)) return u.text;
   return "Unknown";
 }
 
@@ -806,26 +951,26 @@ function resolveTargetModelName(
  * literal's `name`, through the variables, imports and factory functions (`createYjsCodec(Y)`)
  * that lead to it. `undefined` when the source does not say (a declaration file, a computed name).
  */
-function resolveCrdtCodecName(expr: ts.Expression, checker: ts.TypeChecker, depth = 0): string | undefined {
+async function resolveCrdtCodecName(expr: Expression, checker: Checker, depth = 0): Promise<string | undefined> {
   if (depth > 8) return undefined;
   const u = unwrapExpression(expr);
-  if (ts.isObjectLiteralExpression(u)) return getStringProp(u, "name");
-  if (ts.isIdentifier(u) || ts.isPropertyAccessExpression(u)) {
-    const decl = resolveValueDeclaration(u, checker);
-    return decl && ts.isVariableDeclaration(decl) && decl.initializer
+  if (isObjectLiteralExpression(u)) return getStringProp(u, "name");
+  if (isIdentifier(u) || isPropertyAccessExpression(u)) {
+    const decl = await resolveValueDeclaration(u, checker);
+    return decl && isVariableDeclaration(decl) && decl.initializer
       ? resolveCrdtCodecName(decl.initializer, checker, depth + 1)
       : undefined;
   }
-  if (ts.isCallExpression(u)) {
-    const decl = resolveValueDeclaration(u.expression, checker);
+  if (isCallExpression(u)) {
+    const decl = await resolveValueDeclaration(u.expression, checker);
     const fn =
-      decl && ts.isVariableDeclaration(decl) && decl.initializer ? unwrapExpression(decl.initializer) : decl;
-    if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
+      decl && isVariableDeclaration(decl) && decl.initializer ? unwrapExpression(decl.initializer) : decl;
+    if (!fn || !(isFunctionDeclaration(fn) || isArrowFunction(fn) || isFunctionExpression(fn))) {
       return undefined;
     }
     if (!fn.body) return undefined;
-    if (!ts.isBlock(fn.body)) return resolveCrdtCodecName(fn.body, checker, depth + 1);
-    const returned = fn.body.statements.filter(ts.isReturnStatement);
+    if (!isBlock(fn.body)) return resolveCrdtCodecName(fn.body, checker, depth + 1);
+    const returned = fn.body.statements.filter(isReturnStatement);
     return returned.length === 1 && returned[0]!.expression
       ? resolveCrdtCodecName(returned[0]!.expression, checker, depth + 1)
       : undefined;
@@ -833,18 +978,19 @@ function resolveCrdtCodecName(expr: ts.Expression, checker: ts.TypeChecker, dept
   return undefined;
 }
 
-function resolveValueDeclaration(node: ts.Expression, checker: ts.TypeChecker): ts.Declaration | undefined {
-  let symbol = checker.getSymbolAtLocation(node);
-  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
-  return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+async function resolveValueDeclaration(node: Expression, checker: Checker): Promise<Declaration | undefined> {
+  let symbol = await checker.getSymbolAtLocation(node);
+  if (symbol && (symbol.flags & SymbolFlags.Alias)) symbol = await checker.getAliasedSymbol(symbol);
+  const handle = symbol?.valueDeclaration ?? symbol?.declarations[0];
+  return handle ? await handle.resolve() : undefined;
 }
 
 function inferCrdtCodecFromExpr(
-  expr: ts.Expression,
+  expr: Expression,
   codecDecls: Map<string, BuiltinCrdtKind>,
 ): BuiltinCrdtKind | undefined {
   const u = unwrapExpression(expr);
-  if (ts.isIdentifier(u)) {
+  if (isIdentifier(u)) {
     const known = codecDecls.get(u.text);
     if (known) return known;
     const lower = u.text.toLowerCase();
@@ -853,7 +999,7 @@ function inferCrdtCodecFromExpr(
     if (lower.includes("fractional")) return "fractional_order";
     if (lower.includes("yjs") || lower.includes("yrs")) return "yjs";
   }
-  if (ts.isCallExpression(u)) {
+  if (isCallExpression(u)) {
     const name = (getCallName(u) ?? "").toLowerCase();
     if (name.includes("yjs") || name.includes("yrs")) return "yjs";
     if (name.includes("pncounter")) return "pn_counter";
@@ -863,7 +1009,7 @@ function inferCrdtCodecFromExpr(
   return undefined;
 }
 
-function inferCrdtCodecFromTypeNode(typeNode: ts.TypeNode | undefined): BuiltinCrdtKind | undefined {
+function inferCrdtCodecFromTypeNode(typeNode: TypeNode | undefined): BuiltinCrdtKind | undefined {
   if (!typeNode) return undefined;
   const text = typeNode.getText().toLowerCase();
   if (text.includes("pncounter")) return "pn_counter";
@@ -878,9 +1024,9 @@ function inferCrdtCodecFromTypeNode(typeNode: ts.TypeNode | undefined): BuiltinC
  * `syncGroups: (issue: Issue) => (issue.teamId ? [`team:${issue.teamId}`] : [])`
  * or `syncGroups: (i) => [`team:${i.teamId}`, "global"]`.
  */
-function extractSyncGroupTemplatesFromFn(fnExpr: ts.Expression): string[] {
+function extractSyncGroupTemplatesFromFn(fnExpr: Expression): string[] {
   const u = unwrapExpression(fnExpr);
-  if (!ts.isArrowFunction(u) && !ts.isFunctionExpression(u)) {
+  if (!isArrowFunction(u) && !isFunctionExpression(u)) {
     const arr = evalStaticJson(u);
     if (Array.isArray(arr) && arr.every((x) => typeof x === "string")) {
       return arr as string[];
@@ -889,25 +1035,25 @@ function extractSyncGroupTemplatesFromFn(fnExpr: ts.Expression): string[] {
   }
 
   const param = u.parameters[0];
-  const paramName = param && ts.isIdentifier(param.name) ? param.name.text : undefined;
+  const paramName = param && isIdentifier(param.name) ? param.name.text : undefined;
   const found = new Set<string>();
 
-  const visit = (node: ts.Node) => {
-    if (ts.isNoSubstitutionTemplateLiteral(node) || ts.isStringLiteral(node)) {
+  const visit = (node: Node) => {
+    if (isNoSubstitutionTemplateLiteral(node) || isStringLiteral(node)) {
       // Only include standalone string literals inside an array literal (not conditional test values).
-      if (node.parent && ts.isArrayLiteralExpression(node.parent)) {
+      if (node.parent && isArrayLiteralExpression(node.parent)) {
         found.add(node.text);
       }
       return;
     }
-    if (ts.isTemplateExpression(node)) {
+    if (isTemplateExpression(node)) {
       let tpl = node.head.text;
       let valid = true;
       for (const span of node.templateSpans) {
         const inner = unwrapExpression(span.expression);
         if (
-          ts.isPropertyAccessExpression(inner) &&
-          ts.isIdentifier(inner.expression) &&
+          isPropertyAccessExpression(inner) &&
+          isIdentifier(inner.expression) &&
           (!paramName || inner.expression.text === paramName)
         ) {
           tpl += `{${inner.name.text}}${span.literal.text}`;
@@ -919,7 +1065,7 @@ function extractSyncGroupTemplatesFromFn(fnExpr: ts.Expression): string[] {
       if (valid) found.add(tpl);
       return;
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
 
   visit(u.body);

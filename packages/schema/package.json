@@ -23,9 +23,7 @@
     }
   },
   "dependencies": {
-    "@syncbase/client": "workspace:*"
-  },
-  "peerDependencies": {
-    "typescript": "^5.0.0"
+    "@syncbase/client": "workspace:*",
+    "tsrs": "^7.1.0-rc.2"
   }
 }

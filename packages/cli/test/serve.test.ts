@@ -236,7 +236,7 @@ describe("syncbase serve: schema loading", () => {
     expect(fromTs.ir?.schemaVersion).toBe(1);
 
     const lock = path.join(tmpDir(), "syncbase.lock.json");
-    writeLockfile(lock, createLockfile(parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
+    writeLockfile(lock, createLockfile(await parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
     const fromLock = await loadServeSchema(lock);
     expect(fromLock.schema).toEqual(fromTs.schema);
     expect(fromLock.commands).toBeUndefined();
@@ -247,7 +247,7 @@ describe("syncbase serve --mode standalone", () => {
   test("serves /health and JWT-authenticated HTTP and WebSocket sync from a lockfile schema", async () => {
     const dir = tmpDir();
     const lock = path.join(dir, "syncbase.lock.json");
-    writeLockfile(lock, createLockfile(parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
+    writeLockfile(lock, createLockfile(await parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
     const lines: string[] = [];
     const handle = await serve(
       ["--mode", "standalone", "--schema", lock, "--port", "0", "--hostname", "127.0.0.1", "--workspace", "acme"],
