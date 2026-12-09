@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/client",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Syncbase client: local-first models, queries, optimistic writes and sync over WebSocket",
   "license": "MIT",
   "homepage": "https://syncbase.org",

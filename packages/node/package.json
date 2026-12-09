@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/node",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Syncbase server for Bun and Node: cluster and standalone servers, S3 and filesystem object stores",
   "license": "MIT",
   "homepage": "https://syncbase.org",

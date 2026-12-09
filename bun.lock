@@ -109,7 +109,7 @@
     },
     "packages/cf": {
       "name": "@syncbase/cf",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@syncbase/client": "workspace:*",
         "@syncbase/runtime": "workspace:*",
@@ -118,7 +118,7 @@
     },
     "packages/cli": {
       "name": "@syncbase/cli",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "bin": {
         "syncbase": "./src/index.ts",
       },
@@ -132,7 +132,7 @@
     },
     "packages/client": {
       "name": "@syncbase/client",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@syncbase/reactive": "workspace:*",
         "@syncbase/wasm": "workspace:*",
@@ -140,7 +140,7 @@
     },
     "packages/node": {
       "name": "@syncbase/node",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@syncbase/client": "workspace:*",
         "@syncbase/runtime": "workspace:*",
@@ -149,7 +149,7 @@
     },
     "packages/react": {
       "name": "@syncbase/react",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@syncbase/client": "workspace:*",
         "@syncbase/reactive": "workspace:*",
@@ -160,18 +160,18 @@
     },
     "packages/react-native": {
       "name": "@syncbase/react-native",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@syncbase/client": "workspace:*",
       },
     },
     "packages/reactive": {
       "name": "@syncbase/reactive",
-      "version": "0.1.0",
+      "version": "0.0.1",
     },
     "packages/runtime": {
       "name": "@syncbase/runtime",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@syncbase/client": "workspace:*",
         "@syncbase/wasm": "workspace:*",
@@ -179,7 +179,7 @@
     },
     "packages/schema": {
       "name": "@syncbase/schema",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@syncbase/client": "workspace:*",
       },
@@ -189,7 +189,7 @@
     },
     "packages/ui": {
       "name": "@syncbase/ui",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@base-ui/react": "^1.9.0",
         "@fontsource-variable/inter": "^5.3.0",
@@ -203,7 +203,7 @@
     },
     "packages/vite": {
       "name": "@syncbase/vite",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "peerDependencies": {
         "typescript": ">=5.5.0",
         "vite": ">=5.0.0",
@@ -211,7 +211,7 @@
     },
     "packages/wasm": {
       "name": "@syncbase/wasm",
-      "version": "0.1.0",
+      "version": "0.0.1",
     },
   },
   "packages": {

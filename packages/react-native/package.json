@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/react-native",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "React Native and Expo adapters for the Syncbase client: key-value persistence and app lifecycle handling",
   "license": "MIT",
   "homepage": "https://syncbase.org",
