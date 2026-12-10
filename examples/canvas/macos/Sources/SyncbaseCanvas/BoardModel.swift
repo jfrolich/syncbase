@@ -181,6 +181,45 @@ struct Proposal: Equatable {
     var frozen: [String: CGRect]?
 }
 
+/// Canvas commands (`examples/canvas/src/shared/models.ts`) ported to Swift so
+/// nudges and alignments apply optimistically and compose with concurrent edits.
+enum CanvasCommands {
+    private static func jsRound(_ x: Double) -> Double { (x + 0.5).rounded(.down) }
+
+    private static func payload(_ ctx: SyncbaseCommandContext, _ key: String) -> SyncbaseValue? {
+        if case let .object(o) = ctx.payload { return o[key] } else { return nil }
+    }
+
+    static let nudgeNodes = SyncbaseCommand("nudgeNodes") { ctx in
+        guard let dx = payload(ctx, "dx")?.doubleValue, let dy = payload(ctx, "dy")?.doubleValue else {
+            throw SyncbaseError.command("nudgeNodes needs dx and dy")
+        }
+        let x = (ctx.current?["x"]?.doubleValue ?? 0) + dx
+        let y = (ctx.current?["y"]?.doubleValue ?? 0) + dy
+        return [["op": "patch", "model": ctx.model, "id": ctx.id, "fields": ["x": x, "y": y]]]
+    }
+
+    static let alignNodes = SyncbaseCommand("alignNodes") { ctx in
+        guard let edge = payload(ctx, "edge")?.stringValue, let to = payload(ctx, "to")?.doubleValue else {
+            throw SyncbaseError.command("alignNodes needs edge and to")
+        }
+        let w = ctx.current?["width"]?.doubleValue ?? 200
+        let h = ctx.current?["height"]?.doubleValue ?? 200
+        let fields: [String: Any]
+        switch edge {
+        case "left": fields = ["x": to]
+        case "centerX": fields = ["x": jsRound(to - w / 2)]
+        case "right": fields = ["x": to - w]
+        case "top": fields = ["y": to]
+        case "centerY": fields = ["y": jsRound(to - h / 2)]
+        default: fields = ["y": to - h]
+        }
+        return [["op": "patch", "model": ctx.model, "id": ctx.id, "fields": fields]]
+    }
+
+    static let all = [nudgeNodes, alignNodes]
+}
+
 /// One open board: the Syncbase client for its room and everything the window shows.
 @MainActor
 @Observable
@@ -221,9 +260,12 @@ final class BoardModel {
     init(roomURL: URL, handle: String) throws {
         self.roomURL = roomURL
         me = Person.forHandle(handle)
-        client = try SyncbaseClient(config: SyncbaseClientConfig(
-            baseURL: roomURL, lockfile: try loadLockfile(), userId: handle, syncGroups: syncGroups
-        ))
+        client = try SyncbaseClient(
+            config: SyncbaseClientConfig(
+                baseURL: roomURL, lockfile: try loadLockfile(), userId: handle, syncGroups: syncGroups
+            ),
+            commands: CanvasCommands.all
+        )
     }
 
     func open() async {
@@ -456,29 +498,35 @@ final class BoardModel {
         select([])
     }
 
-    /// Move by a delta (the web runs this as the `nudgeNodes` command; the SDK has no local commands).
+    /// Move by a delta via the native `nudgeNodes` command so concurrent nudges both apply.
     func nudge(dx: Double, dy: Double) {
         for id in selection {
-            guard let r = node(id)?.rect else { continue }
-            setGeometry(id, ["x": r.minX + dx, "y": r.minY + dy])
+            _ = try? client.runCommand("nudgeNodes", model: "CanvasNode", id: id, payload: .object([
+                "dx": .double(dx),
+                "dy": .double(dy),
+            ]))
         }
     }
 
+    /// Align edges or centers via the native `alignNodes` command so concurrent resizes stay aligned.
     func align(_ edge: AlignEdge) {
         let rects = selection.compactMap { node($0)?.rect }
         guard rects.count >= 2 else { return }
         let minX = rects.map(\.minX).min()!, maxX = rects.map(\.maxX).max()!
         let minY = rects.map(\.minY).min()!, maxY = rects.map(\.maxY).max()!
+        let to: Double = switch edge {
+        case .left: minX
+        case .centerX: (minX + maxX) / 2
+        case .right: maxX
+        case .top: minY
+        case .centerY: (minY + maxY) / 2
+        case .bottom: maxY
+        }
         for id in selection {
-            guard let r = node(id)?.rect else { continue }
-            switch edge {
-            case .left: setGeometry(id, ["x": minX])
-            case .centerX: setGeometry(id, ["x": ((minX + maxX) / 2 - r.width / 2)])
-            case .right: setGeometry(id, ["x": maxX - r.width])
-            case .top: setGeometry(id, ["y": minY])
-            case .centerY: setGeometry(id, ["y": ((minY + maxY) / 2 - r.height / 2)])
-            case .bottom: setGeometry(id, ["y": maxY - r.height])
-            }
+            _ = try? client.runCommand("alignNodes", model: "CanvasNode", id: id, payload: .object([
+                "edge": .string(edge.rawValue),
+                "to": .double(to),
+            ]))
         }
     }
 

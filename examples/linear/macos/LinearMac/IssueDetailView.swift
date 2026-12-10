@@ -141,8 +141,12 @@ private struct IssueProperties: View {
             }
             GridRow {
                 propertyLabel("Estimate")
-                Stepper(value: Binding(get: { issue.estimate }, set: { workspace.setEstimate(issue, $0) }), in: 0 ... 21, step: 1) {
+                Stepper {
                     Text("\(estimateLabel(issue.estimate)) pts").monospacedDigit()
+                } onIncrement: {
+                    workspace.bumpEstimate(issue, delta: 1)
+                } onDecrement: {
+                    workspace.bumpEstimate(issue, delta: -1)
                 }
                 .fixedSize()
             }

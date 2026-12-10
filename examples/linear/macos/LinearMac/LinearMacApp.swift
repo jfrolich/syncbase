@@ -113,9 +113,9 @@ struct AppCommands: Commands {
             .keyboardShortcut("a", modifiers: [.command, .shift])
             Button("Unassign") { if let issue { workspace?.setAssignee(issue, "") } }
             Divider()
-            Button("Increase Estimate") { if let issue { workspace?.setEstimate(issue, issue.estimate + 1) } }
+            Button("Increase Estimate") { if let issue { workspace?.bumpEstimate(issue, delta: 1) } }
                 .keyboardShortcut("=", modifiers: [.option])
-            Button("Decrease Estimate") { if let issue { workspace?.setEstimate(issue, issue.estimate - 1) } }
+            Button("Decrease Estimate") { if let issue { workspace?.bumpEstimate(issue, delta: -1) } }
                 .keyboardShortcut("-", modifiers: [.option])
             Divider()
             Button("Copy Identifier") {

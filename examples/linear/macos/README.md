@@ -34,4 +34,4 @@ The app signs in as `marcus` (Marcus Chen). Another user: `open Linear.app --arg
 
 Teams, users, cycles and projects sync whole at launch (about 2 seconds). Issues are a partial model: a team's first page appears 0.2 to 0.8 seconds after you click it, and nothing else of the million is downloaded. Every group's count is the server's, kept current as you and others move issues between statuses.
 
-The Swift SDK does not run the example's local commands (`moveIssueStatus`, `bumpEstimate`): the app writes the same fields directly. The description is a collaborative rich-text document that the app does not show or edit yet.
+Status moves and estimate changes run the native `moveIssueStatus` and `bumpEstimate` commands through `SyncbaseClient(commands:)`, so concurrent updates compose with browser edits. The description is a collaborative rich-text document that the app does not show or edit yet.

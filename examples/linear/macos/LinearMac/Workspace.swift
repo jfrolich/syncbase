@@ -8,6 +8,34 @@ enum Layout: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Linear commands (`examples/linear/src/shared/models.ts`) ported to Swift so
+/// status moves and estimate bumps apply optimistically and compose with concurrent edits.
+enum LinearCommands {
+    private static func payload(_ ctx: SyncbaseCommandContext, _ key: String) -> SyncbaseValue? {
+        if case let .object(o) = ctx.payload { return o[key] } else { return nil }
+    }
+
+    static let moveIssueStatus = SyncbaseCommand("moveIssueStatus") { ctx in
+        guard let status = payload(ctx, "status")?.stringValue else {
+            throw SyncbaseError.command("moveIssueStatus needs status")
+        }
+        let prevOrder = ctx.current?["sortOrder"]?.doubleValue ?? 1000
+        let sortOrder = payload(ctx, "sortOrder")?.doubleValue ?? prevOrder
+        return [["op": "patch", "model": ctx.model, "id": ctx.id, "fields": ["status": status, "sortOrder": sortOrder]]]
+    }
+
+    static let bumpEstimate = SyncbaseCommand("bumpEstimate") { ctx in
+        guard let delta = payload(ctx, "delta")?.doubleValue else {
+            throw SyncbaseError.command("bumpEstimate needs delta")
+        }
+        let prev = ctx.current?["estimate"]?.doubleValue ?? 0
+        let next = max(0, min(21, prev + delta))
+        return [["op": "patch", "model": ctx.model, "id": ctx.id, "fields": ["estimate": next]]]
+    }
+
+    static let all = [moveIssueStatus, bumpEstimate]
+}
+
 /// The app's state: the Syncbase client of the shared Jira room, the workspace's small models
 /// (teams, users, cycles, projects: synced whole), and what the window shows. Issues are a
 /// partial model: each view asks the server for its first page and pages in more as it scrolls.
@@ -88,12 +116,15 @@ final class Workspace {
         guard let lockURL = Bundle.main.url(forResource: "syncbase.lock", withExtension: "json") else {
             throw CocoaError(.fileNoSuchFile)
         }
-        let client = try SyncbaseClient(config: SyncbaseClientConfig(
-            baseURL: roomURL,
-            lockfile: try Data(contentsOf: lockURL),
-            userId: handle,
-            syncGroups: groups
-        ))
+        let client = try SyncbaseClient(
+            config: SyncbaseClientConfig(
+                baseURL: roomURL,
+                lockfile: try Data(contentsOf: lockURL),
+                userId: handle,
+                syncGroups: groups
+            ),
+            commands: LinearCommands.all
+        )
         return Workspace(client: client, handle: handle)
     }
 
@@ -209,7 +240,11 @@ final class Workspace {
     // MARK: - Writes
 
     func setStatus(_ issue: Issue, _ status: IssueStatus) {
-        write { try self.client.update("Issue", id: issue.id, fields: ["status": .string(status.rawValue)]) }
+        write {
+            try self.client.runCommand("moveIssueStatus", model: "Issue", id: issue.id, payload: .object([
+                "status": .string(status.rawValue),
+            ]))
+        }
     }
 
     func setPriority(_ issue: Issue, _ priority: IssuePriority) {
@@ -220,9 +255,17 @@ final class Workspace {
         write { try self.client.update("Issue", id: issue.id, fields: ["assigneeId": .string(userId)]) }
     }
 
+    func bumpEstimate(_ issue: Issue, delta: Double) {
+        guard delta != 0 else { return }
+        write {
+            try self.client.runCommand("bumpEstimate", model: "Issue", id: issue.id, payload: .object([
+                "delta": .double(delta),
+            ]))
+        }
+    }
+
     func setEstimate(_ issue: Issue, _ estimate: Double) {
-        let value = min(21, max(0, estimate))
-        write { try self.client.update("Issue", id: issue.id, fields: ["estimate": .double(value)]) }
+        bumpEstimate(issue, delta: min(21, max(0, estimate)) - issue.estimate)
     }
 
     func setTitle(_ issue: Issue, _ title: String) {

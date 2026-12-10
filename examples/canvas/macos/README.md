@@ -51,4 +51,4 @@ The sidebar lists who is on the board and outlines the frames and notes; the ins
 - `setAwareness` / `peers` on the `board:main` channel with the web app's payload (`{"n","c","x","y","sel"}`), for cursors, selection halos and the facepile.
 - The AI layout (`Layouts.swift`, a port of `layouts.ts`) writes its proposal into a named overlay (`createOverlay`, `write(_:inOverlay:)`), reads it back with `rows(_:inOverlay:)`, and `promoteOverlay` applies it or `discardOverlay` drops it.
 
-Arrow-key nudges and Align write fields directly: the web runs them as the `nudgeNodes` and `alignNodes` commands, and the Swift SDK cannot run app commands locally yet. The replica is kept in memory, so the app needs a connection to open a board.
+Arrow-key nudges and Align run the native `nudgeNodes` and `alignNodes` commands through `SyncbaseClient(commands:)`, so concurrent nudges and resizes compose with browser edits. The replica is kept in memory, so the app needs a connection to open a board.
