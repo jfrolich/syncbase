@@ -306,7 +306,7 @@ final class Planner {
         do {
             try client.createOverlay(name: name, fromOptimistic: true)
             for (id, fields) in sc.patches(allLines.items) {
-                try client.write(["op": "patch", "model": BudgetLine.modelName, "id": id, "fields": fields.mapValues(\.json)], overlay: name)
+                try client.write(["op": "patch", "model": BudgetLine.modelName, "id": id, "fields": fields.mapValues(\.json)], inOverlay: name)
             }
             scenario = ActiveScenario(scenario: sc, overlay: name)
         } catch {
@@ -330,7 +330,7 @@ final class Planner {
     var draft: [String: BudgetLine]? {
         guard let scenario else { return nil }
         let q = SyncbaseQuery(BudgetLine.self).where("workbookId", .string(workbookId)).orderBy("sortOrder")
-        let rows = (try? client.rows(q, overlay: scenario.overlay)) ?? []
+        let rows = (try? client.rows(q, inOverlay: scenario.overlay)) ?? []
         return Dictionary(rows.compactMap { try? BudgetLine(syncbaseRow: $0) }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 

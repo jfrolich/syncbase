@@ -623,13 +623,6 @@ public final class SyncbaseClient {
         return try runLocal(query).rows
     }
 
-    /// Run a query in a named overlay (a what-if draft) once: the replica with
-    /// the overlay's writes on top (observable like `rows`).
-    public func rows(_ query: SyncbaseQuery, overlay: String) throws -> [SyncbaseRow] {
-        _ = revision
-        return try runLocal(query, overlay: overlay).rows
-    }
-
     /// How many rows of the replica (or of a named overlay) match a query's filter (its limit aside).
     func countLocal(_ query: SyncbaseQuery, overlay: String? = nil) throws -> Int {
         let spec = try engineQuerySpecFromClient(specJson: query.limit(nil).withTotal(false).specJSON)
@@ -920,19 +913,24 @@ public final class SyncbaseClient {
         return try engine.listOverlays()
     }
 
-    /// Apply a client `MutationOp` (as `write` takes) in a named overlay. It
-    /// stays local until `promoteOverlay` sends it.
-    @discardableResult
-    public func write(_ op: [String: Any], overlay: String) throws -> String {
-        try mutateInOverlay(name: overlay, opJSON: try engineOpFromClient(opJson: try jsonString(op)))
-    }
-
     @discardableResult
     public func mutateInOverlay(name: String, opJSON: String) throws -> String {
         let eventId = "\(clientId):\(UUID().uuidString.lowercased())"
         let res = try engine.applyLocalToOverlay(name: name, clientEventId: eventId, opJson: opJSON)
         revision &+= 1
         return res
+    }
+
+    /// Apply a client `MutationOp` (as `write` takes) to a named overlay only.
+    @discardableResult
+    public func write(_ op: [String: Any], inOverlay name: String) throws -> String {
+        try mutateInOverlay(name: name, opJSON: try engineOpFromClient(opJson: try jsonString(op)))
+    }
+
+    /// Run a query against a named overlay (its writes over the replica), as `rows` does.
+    public func rows(_ query: SyncbaseQuery, inOverlay name: String) throws -> [SyncbaseRow] {
+        _ = revision
+        return try runLocal(query, overlay: name).rows
     }
 
     @discardableResult
