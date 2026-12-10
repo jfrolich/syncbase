@@ -389,7 +389,7 @@ impl WasmFooterCache {
     /// names (all without it). An execution's cache starts as a copy of this
     /// one, so taking back what it did not use would undo what was dropped
     /// while it ran.
-    fn absorb<'a>(&mut self, other: &FooterCache, used: Option<&mut dyn Iterator<Item = &'a str>>) {
+    fn absorb(&mut self, other: &FooterCache, used: Option<&mut dyn Iterator<Item = &str>>) {
         self.tick += 1;
         let used: Option<BTreeSet<&str>> = used.map(|u| u.collect());
         for (k, v) in &other.index {
