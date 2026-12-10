@@ -684,7 +684,8 @@ function CanvasApp({ board }: { board: Board }) {
 
   const onDoubleClick = (e: React.MouseEvent) => {
     if (locked || tool !== "select") return;
-    const target = e.target as HTMLElement;
+    // The press captured the pointer to the viewport, so the event targets it: hit-test instead.
+    const target = (document.elementFromPoint(e.clientX, e.clientY) ?? e.target) as HTMLElement;
     if (target.closest("textarea, input, button")) return;
     const nodeEl = target.closest<HTMLElement>("[data-node-id]");
     const node = nodeEl ? nodeMap.get(nodeEl.dataset.nodeId!) : undefined;
@@ -830,7 +831,7 @@ function CanvasApp({ board }: { board: Board }) {
               <line x1={connectStart.x + connectStart.width / 2} y1={connectStart.y + connectStart.height / 2} x2={pointer.x} y2={pointer.y} {...stylex.props(s.rubber)} />
             </svg>
           )}
-          {single && singleGeo && !editingId && !locked && (
+          {single && singleGeo && !editingId && !locked && !dragging && (
             <>
               {(["nw", "ne", "sw", "se"] as const).map((c) => (
                 <span
