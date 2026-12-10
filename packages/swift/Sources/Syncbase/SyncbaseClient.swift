@@ -431,6 +431,9 @@ public final class SyncbaseClient {
         receiveTask = nil
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
+        // Peers that leave while we are away send no `gone` frame to us: drop
+        // them now; the next connection asks the ones still here to announce.
+        awarenessPeers = [:]
         // Unanswered `subscribe` frames resolve: the next hello carries the set.
         let acks = subAcks
         subAcks = [:]
@@ -620,20 +623,32 @@ public final class SyncbaseClient {
         return try runLocal(query).rows
     }
 
-    /// How many rows of the replica match a query's filter (its limit aside).
-    func countLocal(_ query: SyncbaseQuery) throws -> Int {
+    /// Run a query in a named overlay (a what-if draft) once: the replica with
+    /// the overlay's writes on top (observable like `rows`).
+    public func rows(_ query: SyncbaseQuery, overlay: String) throws -> [SyncbaseRow] {
+        _ = revision
+        return try runLocal(query, overlay: overlay).rows
+    }
+
+    /// How many rows of the replica (or of a named overlay) match a query's filter (its limit aside).
+    func countLocal(_ query: SyncbaseQuery, overlay: String? = nil) throws -> Int {
         let spec = try engineQuerySpecFromClient(specJson: query.limit(nil).withTotal(false).specJSON)
+        if let overlay {
+            return Int(try engine.countQueryInOverlayJson(overlay: overlay, specJson: spec, filterJson: nil))
+        }
         return Int(try engine.countQueryJson(specJson: spec, filterJson: nil))
     }
 
-    func runLocal(_ query: SyncbaseQuery) throws -> (rows: [SyncbaseRow], total: Int?, hasMore: Bool) {
+    func runLocal(_ query: SyncbaseQuery, overlay: String? = nil) throws -> (rows: [SyncbaseRow], total: Int?, hasMore: Bool) {
         if query.limit == 0 {
             // A count: the engine refuses `limit: 0` too.
-            let count = try countLocal(query)
+            let count = try countLocal(query, overlay: overlay)
             return ([], query.includeTotal ? count : nil, count > 0)
         }
         let spec = try engineQuerySpecFromClient(specJson: query.specJSON)
-        let result = try clientQueryResultFromEngine(resultJson: try engine.queryJson(specJson: spec, filterJson: nil), model: query.model)
+        let raw = try overlay.map { try engine.queryInOverlayJson(overlay: $0, specJson: spec, filterJson: nil) }
+            ?? engine.queryJson(specJson: spec, filterJson: nil)
+        let result = try clientQueryResultFromEngine(resultJson: raw, model: query.model)
         let obj = try parseJSON(result) as? [String: Any] ?? [:]
         return (
             (obj["rows"] as? [[String: Any]] ?? []).map(SyncbaseRow.init(appRow:)),
@@ -903,6 +918,13 @@ public final class SyncbaseClient {
     public func listOverlays() throws -> [String] {
         _ = revision
         return try engine.listOverlays()
+    }
+
+    /// Apply a client `MutationOp` (as `write` takes) in a named overlay. It
+    /// stays local until `promoteOverlay` sends it.
+    @discardableResult
+    public func write(_ op: [String: Any], overlay: String) throws -> String {
+        try mutateInOverlay(name: overlay, opJSON: try engineOpFromClient(opJson: try jsonString(op)))
     }
 
     @discardableResult
