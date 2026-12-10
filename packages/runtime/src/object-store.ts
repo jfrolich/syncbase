@@ -1021,7 +1021,9 @@ export class SqlPageCache {
       get: async (key, options) => {
         const { offset, length } = options?.range ?? {};
         const size = this._sizes.get(key);
-        if (size === undefined || offset === undefined || length === undefined || offset >= size) return bucket.get(key, options);
+        if (size === undefined || offset === undefined || length === undefined || length <= 0 || offset >= size) {
+          return bucket.get(key, options);
+        }
         const bytes = this.read({ key, offset, length: Math.min(length, size - offset) });
         if (!bytes) {
           this.misses++;
@@ -1031,7 +1033,7 @@ export class SqlPageCache {
         return {
           key,
           size,
-          arrayBuffer: async () => bytes.buffer as ArrayBuffer,
+          arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
           text: async () => new TextDecoder().decode(bytes),
         };
       },
@@ -1132,11 +1134,17 @@ export class SqlPageCache {
         if (held.has(p)) continue;
         // Its own buffer: the driver is handed an ArrayBuffer, and the response's is all of it.
         const part = bytes.slice((p - first) * page, Math.min(length, (p - first + 1) * page));
-        this._sql.exec("INSERT INTO sb_pages (k, p, n, v) VALUES (?, ?, ?, ?)", key, p, part.byteLength, part.buffer);
+        const prev = this._sql
+          .exec<{ n: number }>("SELECT n FROM sb_pages WHERE k = ? AND p = ?", key, p)
+          .toArray()[0];
+        if (prev) continue;
+        this._sql.exec("INSERT OR IGNORE INTO sb_pages (k, p, n, v) VALUES (?, ?, ?, ?)", key, p, part.byteLength, part.buffer);
         total += part.byteLength;
       }
     } catch {
       // The disk is full (a Durable Object's holds 10 GB): the pages stored so far stay.
+      this._bytes = null;
+      return;
     }
     this._bytes = total;
   }

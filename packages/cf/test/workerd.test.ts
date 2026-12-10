@@ -92,6 +92,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
         durableObjects: {
           SEQUENCER: { className: "TestSequencerDO", useSQLite: true },
           FANOUT: { className: "TestFanoutDO", useSQLite: true },
+          READER: { className: "TestReaderDO", useSQLite: true },
         },
         r2Buckets: ["SEGMENTS"],
         modules: [
@@ -635,5 +636,134 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
     expect(postRevokeLeaks).toEqual([]);
 
     carolWs.close();
+  }, 30_000);
+
+  test("SqlPageCache reader DO survives concurrent overlapping fills, DO eviction, and compaction root swaps", async () => {
+    const ws = "ws-reader-page-cache";
+
+    // Commit two flushed batches so we have real SBSEG001 segments + SBIDX001 index files in R2.
+    await mutate(
+      ws,
+      Array.from({ length: 12 }, (_, i) => ({
+        localSeq: i + 1,
+        clientEventId: `reader-ev-a-${i}`,
+        op: {
+          op: "put",
+          model: "Item",
+          id: `item-${i}`,
+          fields: { title: `Alpha item ${i}`, teamId: i % 2 === 0 ? "eng" : "ops", val: i * 10 },
+          syncGroups: ["team:eng"],
+        },
+      })),
+    );
+    await ctrl(ws, "/ctrl/seq/flush");
+
+    await mutate(
+      ws,
+      Array.from({ length: 12 }, (_, i) => ({
+        localSeq: i + 13,
+        clientEventId: `reader-ev-b-${i}`,
+        op: {
+          op: "put",
+          model: "Item",
+          id: `item-${i + 12}`,
+          fields: { title: `Beta item ${i}`, teamId: "eng", val: (i + 12) * 10 },
+          syncGroups: ["team:eng"],
+        },
+      })),
+    );
+    await ctrl(ws, "/ctrl/seq/flush");
+
+    const queryReader = async (spec: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/reader/sync/query`, {
+        method: "POST",
+        headers: { ...headers(ws), "content-type": "application/json" },
+        body: JSON.stringify(spec),
+      });
+      if (!res.ok) throw new Error(`reader query failed (${res.status}): ${await res.text()}`);
+      return (await res.json()) as {
+        hits: Array<{ id: string; row: { fields: Record<string, { value: unknown }> } }>;
+        headSeq: number;
+      };
+    };
+
+    // 1. Cold query discovers the workspace objects via onRoot and registers them in SqlPageCache.
+    const cold = await queryReader({
+      model: "Item",
+      filter: { type: "eq", field: "teamId", value: "eng" },
+      sort: [{ field: "val", direction: "desc" }],
+      limit: 5,
+    });
+    expect(cold.headSeq).toBe(24);
+    expect(cold.hits.length).toBe(5);
+    expect(Number(cold.hits[0]!.row.fields.val?.value)).toBe(230);
+
+    // 2. Run two concurrent overlapping `fill()` passes on real DO SQLite (tests UNIQUE(k, p)
+    //    race safety and exact `byteSize === SUM(n)` accounting).
+    const fillRes = (await ctrl(ws, "/reader/ctrl/fill", "POST")) as {
+      byteSize: number;
+      objectCount: number;
+    };
+    expect(fillRes.objectCount).toBeGreaterThan(0);
+    expect(fillRes.byteSize).toBeGreaterThan(0);
+
+    // 3. Evict the Reader DO (wipes JS memory, keeps DO SQLite `sb_pages`), reset stats,
+    //    and re-run the query: range reads must be served from DO SQLite with ZERO R2 range misses!
+    await ctrl(ws, "/reader/ctrl/evict", "POST");
+    await ctrl(ws, "/reader/ctrl/reset-stats", "POST");
+
+    const warmAfterEvict = await queryReader({
+      model: "Item",
+      filter: { type: "eq", field: "teamId", value: "eng" },
+      sort: [{ field: "val", direction: "desc" }],
+      limit: 5,
+    });
+    expect(warmAfterEvict.hits.map((h) => h.id)).toEqual(cold.hits.map((h) => h.id));
+
+    const statsAfterEvict = (await ctrl(ws, "/reader/ctrl/stats", "GET")) as {
+      hits: number;
+      misses: number;
+      byteSize: number;
+      sqlBytes: number;
+      r2RangeGets: number;
+    };
+    expect(statsAfterEvict.hits).toBeGreaterThan(0);
+    expect(statsAfterEvict.r2RangeGets).toBe(0);
+    // Exact byteSize parity after concurrent overlapping fills + DO eviction!
+    expect(statsAfterEvict.byteSize).toBe(statsAfterEvict.sqlBytes);
+
+    // 4. Compact segments/index in the Sequencer DO and re-query through the Reader DO:
+    //    `setObjects` must drop replaced object pages and serve the exact compacted data!
+    await ctrl(ws, "/ctrl/seq/alarm", "POST");
+    await mutate(ws, [
+      {
+        localSeq: 99,
+        clientEventId: "reader-ev-post-compact",
+        op: {
+          op: "put",
+          model: "Item",
+          id: "item-top",
+          fields: { title: "Newest top item", teamId: "eng", val: 999 },
+          syncGroups: ["team:eng"],
+        },
+      },
+    ]);
+    await ctrl(ws, "/ctrl/seq/flush");
+
+    const postCompact = await queryReader({
+      model: "Item",
+      filter: { type: "eq", field: "teamId", value: "eng" },
+      sort: [{ field: "val", direction: "desc" }],
+      limit: 5,
+    });
+    expect(postCompact.headSeq).toBe(25);
+    expect(postCompact.hits[0]!.id).toBe("item-top");
+    expect(Number(postCompact.hits[0]!.row.fields.val?.value)).toBe(999);
+
+    const statsFinal = (await ctrl(ws, "/reader/ctrl/stats", "GET")) as {
+      byteSize: number;
+      sqlBytes: number;
+    };
+    expect(statsFinal.byteSize).toBe(statsFinal.sqlBytes);
   }, 30_000);
 });

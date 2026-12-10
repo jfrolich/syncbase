@@ -69,25 +69,39 @@ function makeBatch(seq, id, title) {
 }
 
 self.onmessage = async (ev) => {
-  const { id, cmd, dbName, seq, rowId, title, pendingId } = ev.data;
+  const { id, cmd, dbName, seq, rowId, title, pendingId, buildTime, workerUrl, stallOnTakeover } = ev.data;
   try {
     if (cmd === "init") {
       const wasmBytes = await fetch("/syncbase_wasm_bg.wasm").then((r) => r.arrayBuffer());
       await initWasm({ module_or_path: wasmBytes });
       let unavailable = false;
+      let takeoverFrom = null;
       let takeoverRequested = false;
       host = new OpfsWorkerHost(wasm, {
         idleFlushMs: 0,
         autoFlushThreshold: 1,
+        ...(workerUrl || buildTime !== undefined
+          ? {
+              address: {
+                url: workerUrl || "/worker.js",
+                name: "test-host",
+                protocol: 1,
+                ...(buildTime !== undefined ? { buildTime } : {}),
+              },
+            }
+          : {}),
         onDatabaseUnavailable: () => {
           unavailable = true;
           self.postMessage({ type: "unavailable" });
         },
-        onDatabaseTakeover: async () => {
+        onDatabaseTakeover: async (from) => {
           takeoverRequested = true;
-          self.postMessage({ type: "takeover" });
-          // Stall so parent can simulate hard worker.terminate() mid-handover!
-          await new Promise(() => {});
+          takeoverFrom = from || null;
+          self.postMessage({ type: "takeover", from: takeoverFrom });
+          if (stallOnTakeover !== false) {
+            // Stall so parent can simulate hard worker.terminate() mid-handover!
+            await new Promise(() => {});
+          }
         },
       });
       const opened = await host.init(SCHEMA_JSON, dbName);
@@ -96,7 +110,7 @@ self.onmessage = async (ev) => {
         title: r.row.fields.title?.value,
       }));
       const pending = host.liveWrites().map((p) => p.clientEventId);
-      self.postMessage({ id, ok: true, opened, rows, pending, unavailable, takeoverRequested });
+      self.postMessage({ id, ok: true, opened, rows, pending, unavailable, takeoverFrom, takeoverRequested });
       return;
     }
     if (cmd === "commit") {
@@ -224,6 +238,56 @@ window.__runPhase2AfterReload = async function(dbName) {
     pending: init3.pending,
   };
 };
+
+window.__runDowngradeCheck = async function(dbName) {
+  // Newer build (buildTime=2000) holds the real Chromium Web Lock.
+  const newer = spawnWorker();
+  const newerInit = await newer.call({
+    cmd: "init",
+    dbName,
+    buildTime: 2000,
+    workerUrl: "/worker-v2.js",
+    stallOnTakeover: false,
+  });
+  await newer.call({ cmd: "commit", seq: 1, rowId: "r-new", title: "Newer build row" });
+
+  // Stale build (buildTime=1000) asks for the lock -> MUST be denied with newer's address,
+  // and its aborted Web Lock request must NOT steal OPFS later when newer terminates!
+  const stale = spawnWorker();
+  const staleInit = await stale.call({
+    cmd: "init",
+    dbName,
+    buildTime: 1000,
+    workerUrl: "/worker-v1.js",
+    stallOnTakeover: false,
+  });
+
+  // Kill newer build; verify a third fresh build (buildTime=3000) immediately acquires OPFS
+  // without being blocked by a leaked lock waiter from stale.
+  newer.worker.terminate();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const newest = spawnWorker();
+  const newestInit = await newest.call({
+    cmd: "init",
+    dbName,
+    buildTime: 3000,
+    workerUrl: "/worker-v3.js",
+    stallOnTakeover: false,
+  });
+
+  stale.worker.terminate();
+  newest.worker.terminate();
+
+  return {
+    newerOpfs: newerInit.opened.opfs,
+    newerTookOver: newer.events.includes("takeover"),
+    staleOpfs: staleInit.opened.opfs,
+    staleRedirectedTo: staleInit.takeoverFrom ? staleInit.takeoverFrom.url : null,
+    newestOpfs: newestInit.opened.opfs,
+    newestRows: newestInit.rows,
+  };
+};
 </script>
 </body>
 </html>`;
@@ -343,6 +407,26 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
           phase2.rows.some((r) => r.id === "t-after" && r.title === "Committed after takeover"),
         ).toBe(true);
         expect(phase2.pending).toContain("offline-p1");
+
+        // Verify real Chromium Web Locks + BroadcastChannel downgrade rejection & AbortController cleanup:
+        const dgRaw = await runAgentBrowser(session, [
+          "eval",
+          `window.__runDowngradeCheck(${JSON.stringify(dbName + "-dg")}).then(r => JSON.stringify(r))`,
+        ]);
+        const dg = JSON.parse(JSON.parse(dgRaw)) as {
+          newerOpfs: boolean;
+          newerTookOver: boolean;
+          staleOpfs: boolean;
+          staleRedirectedTo: string | null;
+          newestOpfs: boolean;
+          newestRows: Array<{ id: string; title: string }>;
+        };
+        expect(dg.newerOpfs).toBe(true);
+        expect(dg.newerTookOver).toBe(false);
+        expect(dg.staleOpfs).toBe(false);
+        expect(dg.staleRedirectedTo).toBe("/worker-v2.js");
+        expect(dg.newestOpfs).toBe(true);
+        expect(dg.newestRows.some((r) => r.id === "r-new" && r.title === "Newer build row")).toBe(true);
       } finally {
         try {
           await runAgentBrowser(session, ["close"]);

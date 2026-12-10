@@ -28,11 +28,16 @@ import {
   type CompactionSliceBudget,
   type CompactionSliceCheckpoint,
   type DurableObjectStateLike,
+  EdgeIndexCaches,
+  type EdgeRootObject,
   type HibernatableWebSocket,
+  MemoryLevelsManifestCache,
   ObjectManifestStore,
+  type ObjectRange,
   type R2BucketLike,
   type R2GetOptionsLike,
   type RowEviction,
+  SqlPageCache,
   type SyncbaseIndexWasm,
   type TailSnapshot,
   WorkspaceFanout,
@@ -46,6 +51,7 @@ import {
   resolveAllSegments,
   resolveIndexLevels,
   segmentObjectKey,
+  setDecodedCacheBytes,
   wrapR2Bucket,
 } from "@syncbase/cf";
 import { initSyncbaseWasmSync } from "@syncbase/wasm";
@@ -116,6 +122,10 @@ interface Env {
     get(id: unknown): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
   };
   FANOUT: {
+    idFromName(name: string): unknown;
+    get(id: unknown): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
+  };
+  READER: {
     idFromName(name: string): unknown;
     get(id: unknown): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
   };
@@ -638,6 +648,158 @@ export class TestFanoutDO {
 // Track edge cache misses reaching R2 inside the stateless Worker isolate.
 const edgeStats = { r2Gets: 0, r2RangeGets: 0 };
 
+/**
+ * Durable Object reader exercising real DO SQLite `SqlPageCache` + `EdgeIndexCaches`
+ * across R2 reads, concurrent `fill()` calls, compaction root swaps, and DO evictions.
+ */
+export class TestReaderDO {
+  private pages: SqlPageCache | null = null;
+  private caches: EdgeIndexCaches | null = null;
+  private worker: ReturnType<typeof createSyncbaseWorker<Env>> | null = null;
+  private r2Gets = 0;
+  private r2RangeGets = 0;
+  private lastObjects: EdgeRootObject[] = [];
+  private lastPrefix = "";
+
+  constructor(
+    private readonly ctx: DoCtx,
+    private readonly env: Env,
+  ) {}
+
+  private ensureInit(): void {
+    if (this.worker && this.pages && this.caches) return;
+    const wasm = getWasm();
+    const codec = createWasmSegmentCodec(wasm, { blockSize: 512 });
+    const pages = new SqlPageCache(this.ctx.storage.sql, { pageBytes: 4096, maxBytes: 8 * 1024 * 1024 });
+    const caches = new EdgeIndexCaches({
+      levels: new MemoryLevelsManifestCache(),
+      rootMaxAgeMs: 0,
+      onRoot: (prefix, objects) => {
+        this.lastPrefix = prefix;
+        this.lastObjects = objects.slice();
+        pages.setObjects(prefix, new Map(objects.map((o) => [o.key, o.byteSize])));
+      },
+    });
+    const countingBucket: R2BucketLike = {
+      get: async (key, options) => {
+        this.r2Gets++;
+        if (options?.range) this.r2RangeGets++;
+        return this.env.SEGMENTS.get(key, options);
+      },
+      put: (k, v, o) => this.env.SEGMENTS.put(k, v, o),
+      delete: (k) => this.env.SEGMENTS.delete(k),
+    };
+    const pagedBucket = pages.through(countingBucket);
+    this.pages = pages;
+    this.caches = caches;
+    this.worker = createSyncbaseWorker<Env>({
+      schema: SCHEMA,
+      segmentCodec: codec,
+      indexCaches: caches,
+      edgeCacheCallsPerRequest: 0,
+      authenticate: async (request) => {
+        const url = new URL(request.url);
+        const workspaceId = request.headers.get("x-sb-ws") ?? url.searchParams.get("ws") ?? "ws-default";
+        const userId = request.headers.get("x-sb-user") ?? url.searchParams.get("userId") ?? "alice";
+        const rawGroups = request.headers.get("x-sb-groups") ?? url.searchParams.get("groups") ?? "team:eng";
+        return { userId, workspaceId, syncGroups: rawGroups.split(",").filter((s) => s.length > 0) };
+      },
+      getR2: () => pagedBucket,
+      getSequencer: (env, wsId) => {
+        const stub = env.SEQUENCER.get(env.SEQUENCER.idFromName(wsId));
+        return {
+          commitBatch: async (entry) => {
+            const res = await stub.fetch("https://seq/commit", {
+              method: "POST",
+              headers: { "content-type": SYNCBASE_BINARY_MIME, [WS_HEADER]: wsId },
+              body: encodeWire(entry),
+            });
+            return decodeWire<ServerBatch>(new Uint8Array(await res.arrayBuffer()));
+          },
+          readDelta: async (afterSeq, syncGroups) => {
+            const res = await stub.fetch("https://seq/delta", {
+              method: "POST",
+              headers: { "content-type": "application/json", [WS_HEADER]: wsId },
+              body: JSON.stringify({ afterSeq, syncGroups }),
+            });
+            return decodeWire<ServerBatch>(new Uint8Array(await res.arrayBuffer()));
+          },
+          readHotRows: async (syncGroups, model) => {
+            const res = await stub.fetch("https://seq/hot-rows", {
+              method: "POST",
+              headers: { "content-type": "application/json", [WS_HEADER]: wsId },
+              body: JSON.stringify({ syncGroups, model }),
+            });
+            return decodeWire<Array<{ key: RowKey; row: RowState }>>(new Uint8Array(await res.arrayBuffer()));
+          },
+          readTail: async (model) => {
+            const res = await stub.fetch("https://seq/tail", {
+              method: "POST",
+              headers: { "content-type": "application/json", [WS_HEADER]: wsId },
+              body: JSON.stringify({ model }),
+            });
+            return decodeWire<Record<string, TailSnapshot>>(new Uint8Array(await res.arrayBuffer()));
+          },
+        };
+      },
+      upgradeToFanout: async () => new Response("Reader DO does not upgrade WebSockets", { status: 405 }),
+    });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/ctrl/evict" && request.method === "POST") {
+      // Simulate full DO isolate eviction: drop JS state AND WASM decoded read caches,
+      // while preserving DO SQLite `sb_pages`!
+      setDecodedCacheBytes(getWasm() as unknown as SyncbaseIndexWasm, 0);
+      this.pages = null;
+      this.caches = null;
+      this.worker = null;
+      return Response.json({ evicted: true });
+    }
+    this.ensureInit();
+    if (url.pathname === "/ctrl/fill" && request.method === "POST") {
+      const ranges: ObjectRange[] = this.lastObjects.map((o) => ({ key: o.key, offset: 0, length: o.byteSize }));
+      // Exercise concurrent overlapping fills against real DO SQLite UNIQUE(k, p)
+      const [a, b] = await Promise.all([
+        this.pages!.fill(this.env.SEGMENTS, ranges, { budgetBytes: 4 * 1024 * 1024, concurrency: 2 }),
+        this.pages!.fill(this.env.SEGMENTS, ranges, { budgetBytes: 4 * 1024 * 1024, concurrency: 2 }),
+      ]);
+      return Response.json({
+        a,
+        b,
+        byteSize: this.pages!.byteSize,
+        objectCount: this.pages!.objects.size,
+        prefix: this.lastPrefix,
+      });
+    }
+    if (url.pathname === "/ctrl/stats") {
+      const sqlBytes = Number(
+        this.ctx.storage.sql
+          .exec<{ b: number }>("SELECT COALESCE(SUM(n), 0) AS b FROM sb_pages")
+          .toArray()[0]?.b ?? 0,
+      );
+      return Response.json({
+        hits: this.pages!.hits,
+        misses: this.pages!.misses,
+        byteSize: this.pages!.byteSize,
+        sqlBytes,
+        objectCount: this.pages!.objects.size,
+        r2Gets: this.r2Gets,
+        r2RangeGets: this.r2RangeGets,
+      });
+    }
+    if (url.pathname === "/ctrl/reset-stats" && request.method === "POST") {
+      this.r2Gets = 0;
+      this.r2RangeGets = 0;
+      this.pages!.hits = 0;
+      this.pages!.misses = 0;
+      return Response.json({ ok: true });
+    }
+    return this.worker!.fetch(request, this.env);
+  }
+}
+
 function countingEdgeR2(bucket: R2BucketLike): R2BucketLike {
   return {
     async get(key, options) {
@@ -752,6 +914,20 @@ export default {
       const stub = env.FANOUT.get(env.FANOUT.idFromName(wsId));
       const nextUrl = new URL(request.url);
       nextUrl.pathname = "/ctrl/" + url.pathname.slice("/ctrl/fanout/".length);
+      const headers = new Headers(request.headers);
+      headers.set(WS_HEADER, wsId);
+      return stub.fetch(
+        new Request(nextUrl.toString(), {
+          method: request.method,
+          headers,
+          body: request.method === "GET" ? undefined : await request.arrayBuffer(),
+        }),
+      );
+    }
+    if (url.pathname.startsWith("/reader/")) {
+      const stub = env.READER.get(env.READER.idFromName(wsId));
+      const nextUrl = new URL(request.url);
+      nextUrl.pathname = "/" + url.pathname.slice("/reader/".length);
       const headers = new Headers(request.headers);
       headers.set(WS_HEADER, wsId);
       return stub.fetch(
