@@ -78,9 +78,40 @@ jobs:
       - run: bunx @informalsystems/quint test --backend=typescript --main=SequencerCompactor specs/syncbase.qnt
       - run: bunx @informalsystems/quint test --backend=typescript --main=PartitionedRowMoves specs/syncbase.qnt
       - run: bunx @informalsystems/quint test --backend=typescript --main=SingleOwnerFencing specs/syncbase.qnt
+      - run: bunx @informalsystems/quint test --backend=typescript --main=SearchIndexCompaction specs/syncbase.qnt
+      - run: bunx @informalsystems/quint test --backend=typescript --main=FanoutHibernationAndSync specs/syncbase.qnt
+      - run: bunx @informalsystems/quint test --backend=typescript --main=FollowerWalStore specs/syncbase.qnt
       - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
       - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
       - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SearchIndexCompaction --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FanoutHibernationAndSync --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FollowerWalStore --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+
+  native-swift:
+    name: Native Swift SDK & UniFFI tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - run: chmod +x scripts/test-swift.sh && ./scripts/test-swift.sh
+
+  native-kotlin:
+    name: Native Kotlin SDK & UniFFI tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - run: chmod +x scripts/test-kotlin.sh && ./scripts/test-kotlin.sh
 
   live-s3-rustfs:
     name: Live S3 integration (RustFS)
@@ -173,9 +204,16 @@ jobs:
         run: PROPTEST_CASES=1500 cargo test -p syncbase-core --release --tests
       - name: Quint extended trace soak (20k traces x 40 steps)
         run: |
-          bunx @informalsystems/quint run specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
-          bunx @informalsystems/quint run specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
-          bunx @informalsystems/quint run specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SearchIndexCompaction --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FanoutHibernationAndSync --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FollowerWalStore --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+      - name: Unified virtual-time DST soak (150 seeds)
+        run: DST_SEEDS=150 bun test packages/runtime/test/unified-dst.test.ts
+      - name: Cloudflare 128 MB scale & memory-ceiling soak (15k rows)
+        run: SYNCBASE_SOAK_ROWS=15000 bun test packages/runtime/test/scale-soak.test.ts
       - name: TS epoch WAL randomized fault simulation (100 seeds)
         run: SB_SIM_SEEDS=100 bun test packages/runtime/test/epoch-wal.test.ts
       - name: Rust single-owner fencing soak (2000 seeds x 400 steps, release)
