@@ -97,7 +97,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Miri UB check on syncbase-core codecs & framing
         run: |
-          cargo +nightly miri test -p syncbase-core --lib \
+          cargo +nightly miri test -p syncbase-core --lib -- \
             segment::tests::row_fields_and_document_ids_round_trip \
             segment::tests::corrupt_footer_ranges_and_counts_are_rejected \
             segment::tests::footer_json_without_compressed_flag_defaults_to_uncompressed \
