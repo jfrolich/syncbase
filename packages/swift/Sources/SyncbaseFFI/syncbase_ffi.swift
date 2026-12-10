@@ -591,7 +591,7 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     
     /**
      * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
-     * view: JSON `ExplainReport` plus a rendered `text` field.
+     * view: JSON `IndexExplain` plus a rendered `text` field.
      */
     func explainJson(specJson: String, filterJson: String?, analyze: Bool) throws  -> String
     
@@ -901,7 +901,7 @@ open func explainInOverlayJson(overlay: String, specJson: String, filterJson: St
     
     /**
      * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
-     * view: JSON `ExplainReport` plus a rendered `text` field.
+     * view: JSON `IndexExplain` plus a rendered `text` field.
      */
 open func explainJson(specJson: String, filterJson: String?, analyze: Bool)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
@@ -1805,7 +1805,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_in_overlay_json() != 39127) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json() != 59530) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json() != 48003) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0() != 45865) {

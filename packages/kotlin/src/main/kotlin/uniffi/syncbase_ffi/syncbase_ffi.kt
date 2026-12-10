@@ -1211,7 +1211,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_in_overlay_json() != 39127.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json() != 59530.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json() != 48003.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0() != 45865.toShort()) {
@@ -1726,7 +1726,7 @@ public interface SyncbaseNativeEngineInterface {
     
     /**
      * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
-     * view: JSON `ExplainReport` plus a rendered `text` field.
+     * view: JSON `IndexExplain` plus a rendered `text` field.
      */
     fun `explainJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?, `analyze`: kotlin.Boolean): kotlin.String
     
@@ -2104,7 +2104,7 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     
     /**
      * `EXPLAIN` (or `EXPLAIN ANALYZE` when `analyze`) over the optimistic
-     * view: JSON `ExplainReport` plus a rendered `text` field.
+     * view: JSON `IndexExplain` plus a rendered `text` field.
      */
     @Throws(FfiException::class)override fun `explainJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?, `analyze`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
