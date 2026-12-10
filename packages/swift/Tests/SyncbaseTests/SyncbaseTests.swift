@@ -405,4 +405,20 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(votes.contribution(of: "me"), 0)
         XCTAssertEqual(client.pendingCount, 2)
     }
+
+    /// A board's layer order: two people restack different items at once and both moves apply.
+    func testFractionalOrderMergesConcurrentMoves() throws {
+        let base = FractionalOrder()
+            .moving("a", after: nil, before: nil, ts: 1)
+        let seeded = base.moving("b", after: "a", before: nil, ts: 2).moving("c", after: "b", before: nil, ts: 3)
+        XCTAssertEqual(seeded.orderedIds, ["a", "b", "c"])
+        // Ada sends `a` to the front while Ben sends `c` to the back, each from the seeded state.
+        let ada = seeded.moving("a", after: "c", before: nil, ts: 10)
+        let ben = seeded.moving("c", after: nil, before: "a", ts: 11)
+        let merged = try FractionalOrder(updates: [seeded.encoded(), ada.encoded(), ben.encoded()])
+        XCTAssertEqual(merged.orderedIds, ["c", "b", "a"])
+        // A stale update for `a` does not undo the newer move.
+        let stale = try FractionalOrder(updates: [ada.encoded(), seeded.encoded()])
+        XCTAssertEqual(stale.orderedIds.last, "a")
+    }
 }

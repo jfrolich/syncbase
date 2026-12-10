@@ -890,6 +890,22 @@ public final class SyncbaseClient {
         return res
     }
 
+    /// Apply a client `MutationOp` (as `write` takes) to a named overlay only.
+    @discardableResult
+    public func write(_ op: [String: Any], inOverlay name: String) throws -> String {
+        try mutateInOverlay(name: name, opJSON: try engineOpFromClient(opJson: try jsonString(op)))
+    }
+
+    /// Run a query against a named overlay (its writes over the replica), as `rows` does.
+    public func rows(_ query: SyncbaseQuery, inOverlay name: String) throws -> [SyncbaseRow] {
+        _ = revision
+        let spec = try engineQuerySpecFromClient(specJson: query.specJSON)
+        let result = try clientQueryResultFromEngine(
+            resultJson: try engine.queryInOverlayJson(overlay: name, specJson: spec, filterJson: nil), model: query.model
+        )
+        return ((try parseJSON(result) as? [String: Any])?["rows"] as? [[String: Any]] ?? []).map(SyncbaseRow.init(appRow:))
+    }
+
     @discardableResult
     public func promoteOverlay(name: String) async throws -> String {
         let res = try engine.promoteOverlay(name: name)

@@ -78,9 +78,11 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 **Write.** `create(model, id:, fields:)` (sync groups from the lockfile's templates), `update(model, id:, fields:)`, `delete(model, id:)` and `write(op)` (a web-client `MutationOp` dictionary) apply at once and return the write's `clientEventId`. Values are `SyncbaseValue` literals: `["x": 12.5, "text": "hi", "labels": ["a"]]`.
 
-**CRDT fields.** `row.pnCounter("votes")` merges a `pn_counter` field; `addToCounter(model, id:, field:, by:)` adds to this user's slot, as the web's `PnCounterDoc.increment` does, so concurrent votes add up. Other codecs' updates are in `row.crdtUpdates[field]` (`YrsTextDocument` merges `yrs` ones).
+**CRDT fields.** `row.pnCounter("votes")` merges a `pn_counter` field; `addToCounter(model, id:, field:, by:)` adds to this user's slot, as the web's `PnCounterDoc.increment` does, so concurrent votes add up. `row.fractionalOrder("layerOrder")` merges a `fractional_order` field; `moving(id, after:, before:)` returns the state after a move, which a `crdtUpdate` op writes as `encoded()` (`FractionalOrderDoc.moveBetween`). Other codecs' updates are in `row.crdtUpdates[field]` (`YrsTextDocument` merges `yrs` ones).
 
 **Awareness.** `setAwareness(payload, channel:)` publishes this client's presence (the canvas sends `{"n","c","x","y","sel"}` JSON); `peers(channel:)` lists the others', and `awarenessPeers` holds every channel's.
+
+**Overlays.** `createOverlay(name:fromOptimistic:)`, then `write(op, inOverlay:)` (a client `MutationOp`, as `write` takes) and `rows(query, inOverlay:)` draft changes no one else sees; `promoteOverlay` sends them, `discardOverlay` drops them.
 
 **Engine JSON.** `queryJson`, `aggregateJson`, `explainJson`, the overlay methods (`createOverlay`, `mutateInOverlay`, `promoteOverlay`, ...) and `mutate(opJSON:)` take and return the engine's own serde shapes (`{"t": "I64", "v": 3}` values), as before.
 

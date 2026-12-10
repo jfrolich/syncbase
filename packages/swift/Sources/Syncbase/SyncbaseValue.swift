@@ -245,3 +245,86 @@ public struct PnCounter: Hashable, Sendable {
         try encodeWireJson(json: "{\"p\":\(try jsonString(p)),\"n\":\(try jsonString(n))}")
     }
 }
+
+/// The built-in `fractional_order` CRDT: each item's position is a fractional
+/// key, last writer (by `ts`) wins per item, so concurrent moves of different
+/// items all apply (`FractionalOrderDoc` on the web).
+public struct FractionalOrder: Hashable, Sendable {
+    public struct Position: Hashable, Sendable {
+        public var key: String
+        public var ts: Int64
+    }
+
+    public var positions: [String: Position]
+
+    public init(positions: [String: Position] = [:]) {
+        self.positions = positions
+    }
+
+    /// The merge of a field's checkpoint and updates (`SyncbaseRow.crdtUpdates`).
+    public init(updates: [Data]) throws {
+        self.init()
+        let parts = updates.filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return }
+        let merged = try mergeBuiltinCrdt(codecName: "fractional_order", updates: parts)
+        let state = try parseJSON(try decodeWireJson(bytes: merged)) as? [String: Any] ?? [:]
+        for (id, entry) in state["positions"] as? [String: [String: Any]] ?? [:] {
+            guard let key = entry["key"] as? String else { continue }
+            positions[id] = Position(key: key, ts: (entry["ts"] as? NSNumber)?.int64Value ?? 0)
+        }
+    }
+
+    /// Item ids in order (by key, then id).
+    public var orderedIds: [String] {
+        positions.sorted { a, b in a.value.key != b.value.key ? a.value.key < b.value.key : a.key < b.key }.map(\.key)
+    }
+
+    /// The state after moving `id` between `after` and `before` (`nil`: the start or end),
+    /// as `FractionalOrderDoc.moveBetween` does.
+    public func moving(_ id: String, after: String?, before: String?, ts: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> FractionalOrder {
+        var next = self
+        let key = Self.keyBetween(after.flatMap { positions[$0]?.key }, before.flatMap { positions[$0]?.key })
+        next.positions[id] = Position(key: key, ts: max(ts, (positions[id]?.ts ?? 0) + 1))
+        return next
+    }
+
+    /// The `SBW1` update a `crdtUpdate` op carries: the whole state, `{positions}`.
+    public func encoded() throws -> Data {
+        let obj = ["positions": positions.mapValues { ["key": $0.key, "ts": $0.ts] as [String: Any] }]
+        return try encodeWireJson(json: try jsonString(obj))
+    }
+
+    private static let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+
+    /// A key strictly between `prev` and `next` (`fractionalKeyBetween` on the web).
+    static func keyBetween(_ prev: String?, _ next: String?) -> String {
+        let a = Array(prev ?? ""), b = Array(next ?? "")
+        let mid = alphabet[alphabet.count / 2]
+        var prefix = "", candidate = ""
+        var i = 0
+        while true {
+            let lo = i < a.count ? alphabet.firstIndex(of: a[i]) ?? 0 : 0
+            let hi = !b.isEmpty && i < b.count ? alphabet.firstIndex(of: b[i]) ?? alphabet.count : alphabet.count
+            if hi - lo > 1 {
+                candidate = prefix + String(alphabet[(lo + hi) / 2])
+                break
+            }
+            prefix.append(i < a.count ? a[i] : alphabet[0])
+            i += 1
+            if i > 64 {
+                candidate = prefix + String(mid)
+                break
+            }
+        }
+        let between = { (k: String) in (a.isEmpty || String(a) < k) && (b.isEmpty || k < String(b)) }
+        if !between(candidate) { candidate = String(a) + String(mid) }
+        return candidate
+    }
+}
+
+public extension SyncbaseRow {
+    /// The merged state of a `fractional_order` field.
+    func fractionalOrder(_ field: String) throws -> FractionalOrder {
+        try FractionalOrder(updates: crdtUpdates[field] ?? [])
+    }
+}
