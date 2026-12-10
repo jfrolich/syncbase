@@ -17,7 +17,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 CLEANUP_DIRS=()
 cleanup() {
-  for d in "${CLEANUP_DIRS[@]}"; do
+  for d in "${CLEANUP_DIRS[@]:-}"; do
     [[ -n "$d" && "$d" == /tmp/* ]] && rm -rf "$d"
   done
 }

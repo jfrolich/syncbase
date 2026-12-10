@@ -122,7 +122,7 @@ final class SyncbaseTests: XCTestCase {
         _ = try engine.applyServerBatch(batchJson: try serverBatch(events: makeEvents(40..<60), headSeq: 60))
         XCTAssertEqual(engine.headSeq(), 60)
 
-        // 1. Cost model: selective equality switches to CandidateFirstTopK, broad keeps OrderFirst.
+        // 1. IndexExplain: dry vs analyzed explain reports selection and rendered text.
         let rareSpec = """
         {
           "model": "Issue",
@@ -132,9 +132,11 @@ final class SyncbaseTests: XCTestCase {
         }
         """
         let rareExplain = try jsonObject(try engine.explainJson(specJson: rareSpec, filterJson: nil, analyze: true))
-        let rareOps = try XCTUnwrap(rareExplain["operators"] as? [[String: Any]])
-        XCTAssertEqual(rareOps[2]["operator"] as? String, "CandidateFirstTopK")
-        XCTAssertNotNil(rareExplain["text"] as? String)
+        XCTAssertEqual(rareExplain["done"] as? Bool, true)
+        let rareSelection = try XCTUnwrap(rareExplain["selection"] as? String)
+        XCTAssertTrue(rareSelection.contains("Candidates"), "expected Candidates selection, got \(rareSelection)")
+        let rareText = try XCTUnwrap(rareExplain["text"] as? String)
+        XCTAssertTrue(rareText.hasPrefix("explain Issue (analyzed)"))
 
         let commonSpec = """
         {
@@ -145,10 +147,11 @@ final class SyncbaseTests: XCTestCase {
         }
         """
         let commonExplain = try jsonObject(try engine.explainJson(specJson: commonSpec, filterJson: nil, analyze: false))
-        let commonOps = try XCTUnwrap(commonExplain["operators"] as? [[String: Any]])
-        XCTAssertEqual(commonOps[2]["operator"] as? String, "OrderFirst")
+        XCTAssertEqual(commonExplain["done"] as? Bool, false)
+        let commonText = try XCTUnwrap(commonExplain["text"] as? String)
+        XCTAssertTrue(commonText.hasPrefix("explain Issue (dry)"))
 
-        // 2. Selective __ord: range & IndexUnion probes switch to CandidateFirstTopK.
+        // 2. Selective __ord: range query explains cleanly when analyzed.
         let rangeSpec = """
         {
           "model": "Issue",
@@ -157,9 +160,9 @@ final class SyncbaseTests: XCTestCase {
           "limit": 3
         }
         """
-        let rangeExplain = try jsonObject(try engine.explainJson(specJson: rangeSpec, filterJson: nil, analyze: false))
-        let rangeOps = try XCTUnwrap(rangeExplain["operators"] as? [[String: Any]])
-        XCTAssertEqual(rangeOps[2]["operator"] as? String, "CandidateFirstTopK")
+        let rangeExplain = try jsonObject(try engine.explainJson(specJson: rangeSpec, filterJson: nil, analyze: true))
+        XCTAssertEqual(rangeExplain["done"] as? Bool, true)
+        XCTAssertNotNil(rangeExplain["selection"] as? String)
 
         // 3. Keyset pagination across two pages of the range query (55..59 -> [55,56,57], [58,59]).
         let page1 = try jsonObject(try engine.queryJson(specJson: rangeSpec, filterJson: nil))

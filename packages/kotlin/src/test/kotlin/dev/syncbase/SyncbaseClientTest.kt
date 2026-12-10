@@ -43,20 +43,34 @@ class SyncbaseClientTest {
                     ),
                     "sync_groups" to listOf("team:core"),
                 ),
+            )
+            val serverBatch = JSONObject(
+                mapOf(
+                    "events" to listOf(
+                        mapOf(
+                            "seq" to 1,
+                            "clientEventId" to "ev-1",
+                            "op" to putOp,
+                        ),
+                    ),
+                    "headSeq" to 1,
+                ),
             ).toString()
 
             SyncbaseNativeEngine.open(schemaJson, dir.absolutePath).use { engine ->
                 engine.setSchemaVersion(1u)
-                engine.applyLocal("ev-1", putOp)
+                engine.applyServerBatch(serverBatch)
+                assertEquals(1uL, engine.headSeq())
                 engine.flushL0()
                 val fetched = engine.get("Issue", "iss-1")
                 assertNotNull(fetched)
                 assertTrue(fetched.contains("Kotlin durability verification"))
             }
 
-            // Reopen from disk and confirm persistence + full-text + query parity.
+            // Reopen from disk and confirm confirmed row persistence + full-text query parity.
             SyncbaseNativeEngine.open(schemaJson, dir.absolutePath).use { reopened ->
                 reopened.setSchemaVersion(1u)
+                assertEquals(1uL, reopened.headSeq())
                 val fetched = reopened.get("Issue", "iss-1")
                 assertNotNull(fetched)
                 assertTrue(fetched.contains("Kotlin durability verification"))
