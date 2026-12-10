@@ -19,6 +19,7 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "fast-check": "^4.11.0",
+    "miniflare": "^5.20261207.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "tsrs": "^7.1.0-rc.2"

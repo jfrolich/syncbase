@@ -1,0 +1,113 @@
+{
+  "formatVersion": 3,
+  "epoch": 0,
+  "compactorEpoch": 0,
+  "flushedSeq": 2,
+  "l0": [
+    {
+      "id": "seg-l0-000001-s2-0mxgn6a5v-b454c9b116b8",
+      "level": 0,
+      "minSeq": 1,
+      "maxSeq": 2,
+      "byteSize": 511,
+      "rowCount": 4,
+      "syncGroups": [
+        "team:a"
+      ],
+      "schemaVersion": 1,
+      "minKey": {
+        "model": "Issue",
+        "id": "i-golden-1"
+      },
+      "maxKey": {
+        "model": "Issue",
+        "id": "i-golden-2"
+      },
+      "dedupMinKey": {
+        "model": "__sb_dedup",
+        "id": "golden-1-0"
+      },
+      "dedupMaxKey": {
+        "model": "__sb_dedup",
+        "id": "golden-1-1"
+      },
+      "footer": {
+        "offset": 312,
+        "len": 167,
+        "crc32": 1982327637
+      }
+    }
+  ],
+  "levels": null,
+  "tombstoneWatermark": 0,
+  "schemaVersion": 1,
+  "seqCheckpoints": [
+    {
+      "seq": 2,
+      "atMs": 1796851810288
+    }
+  ],
+  "index": {
+    "runs": [
+      {
+        "id": "idx-c-0mxgn6a5v-2016de6f9fbe",
+        "tier": 0,
+        "docRanges": {
+          "Issue": [
+            0,
+            1
+          ]
+        },
+        "docs": 2,
+        "dead": 0,
+        "deletes": 0,
+        "byteSize": 394,
+        "files": [
+          {
+            "id": "idx-c-0mxgn6a5v-2016de6f9fbe",
+            "minKey": {
+              "model": "Issue",
+              "index_name": "__doc",
+              "key_value": ""
+            },
+            "maxKey": {
+              "model": "Issue",
+              "index_name": "__sg",
+              "key_value": "team:a"
+            },
+            "docRanges": {
+              "Issue": [
+                0,
+                1
+              ]
+            },
+            "docs": 2,
+            "deletes": 0,
+            "byteSize": 394,
+            "analyzers": {
+              "Issue.title": "word_v0"
+            },
+            "footer": {
+              "offset": 272,
+              "len": 90,
+              "crc32": 782353932
+            }
+          }
+        ]
+      }
+    ],
+    "levels": null,
+    "nextDocId": {
+      "Issue": 2
+    },
+    "stats": {
+      "Issue": {
+        "title": {
+          "docs": 2,
+          "tokens": 6
+        }
+      }
+    },
+    "schema": "v1-6a17ec917d671d4b"
+  }
+}
