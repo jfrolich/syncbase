@@ -14,3 +14,6 @@ benchmarks/search/.cache/
 # Amp orb portals
 .amp/portals/*
 
+
+# Database comparison scratch data (benchmarks/compare)
+benchmarks/compare/.cache/

@@ -11,7 +11,8 @@
     "build": "bun scripts/build-packages.ts",
     "bench:search": "bun benchmarks/search/run.ts",
     "bench:engine": "bun benchmarks/engine/run.ts",
-    "bench:browser": "bun benchmarks/browser/run.ts"
+    "bench:browser": "bun benchmarks/browser/run.ts",
+    "bench:compare": "bun benchmarks/compare/run.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.3.0",
