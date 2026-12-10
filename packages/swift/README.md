@@ -82,6 +82,8 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 **Awareness.** `setAwareness(payload, channel:)` publishes this client's presence (the canvas sends `{"n","c","x","y","sel"}` JSON); `peers(channel:)` lists the others', and `awarenessPeers` holds every channel's.
 
+**What-if overlays.** `createOverlay(name:fromOptimistic:)` forks the replica; `write(op, overlay:)` stages a client `MutationOp` there and `rows(query, overlay:)` reads the replica with the overlay on top, without sending anything. `promoteOverlay` sends its writes, `discardOverlay` drops them.
+
 **Engine JSON.** `queryJson`, `aggregateJson`, `explainJson`, the overlay methods (`createOverlay`, `mutateInOverlay`, `promoteOverlay`, ...) and `mutate(opJSON:)` take and return the engine's own serde shapes (`{"t": "I64", "v": 3}` values), as before.
 
 The conversions between the server's JSON (`{seq, kind: "scalar", value}` fields, `{"__u8": [...]}` bytes, client ops) and the engine's live in Rust, in `crates/syncbase-ffi/src/client_json.rs` (`engine_rows_from_server`, `engine_batch_from_server`, `client_mutations_from_engine`, `schema_json_from_lockfile`, ...), following `engine-binding.ts` and `host-sync.ts`.

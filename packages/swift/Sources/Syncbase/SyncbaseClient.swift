@@ -430,6 +430,9 @@ public final class SyncbaseClient {
         receiveTask = nil
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
+        // Peers that leave while we are away send no `gone` frame to us: drop
+        // them now; the next connection asks the ones still here to announce.
+        awarenessPeers = [:]
         // Unanswered `subscribe` frames resolve: the next hello carries the set.
         let acks = subAcks
         subAcks = [:]
@@ -608,9 +611,18 @@ public final class SyncbaseClient {
         return try runLocal(query).rows
     }
 
-    func runLocal(_ query: SyncbaseQuery) throws -> (rows: [SyncbaseRow], total: Int?, hasMore: Bool) {
+    /// Run a query in a named overlay (a what-if draft) once: the replica with
+    /// the overlay's writes on top (observable like `rows`).
+    public func rows(_ query: SyncbaseQuery, overlay: String) throws -> [SyncbaseRow] {
+        _ = revision
+        return try runLocal(query, overlay: overlay).rows
+    }
+
+    func runLocal(_ query: SyncbaseQuery, overlay: String? = nil) throws -> (rows: [SyncbaseRow], total: Int?, hasMore: Bool) {
         let spec = try engineQuerySpecFromClient(specJson: query.specJSON)
-        let result = try clientQueryResultFromEngine(resultJson: try engine.queryJson(specJson: spec, filterJson: nil), model: query.model)
+        let raw = try overlay.map { try engine.queryInOverlayJson(overlay: $0, specJson: spec, filterJson: nil) }
+            ?? engine.queryJson(specJson: spec, filterJson: nil)
+        let result = try clientQueryResultFromEngine(resultJson: raw, model: query.model)
         let obj = try parseJSON(result) as? [String: Any] ?? [:]
         return (
             (obj["rows"] as? [[String: Any]] ?? []).map(SyncbaseRow.init(appRow:)),
@@ -880,6 +892,13 @@ public final class SyncbaseClient {
     public func listOverlays() throws -> [String] {
         _ = revision
         return try engine.listOverlays()
+    }
+
+    /// Apply a client `MutationOp` (as `write` takes) in a named overlay. It
+    /// stays local until `promoteOverlay` sends it.
+    @discardableResult
+    public func write(_ op: [String: Any], overlay: String) throws -> String {
+        try mutateInOverlay(name: overlay, opJSON: try engineOpFromClient(opJson: try jsonString(op)))
     }
 
     @discardableResult

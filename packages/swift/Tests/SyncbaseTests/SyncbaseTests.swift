@@ -282,6 +282,12 @@ final class SyncbaseTests: XCTestCase {
         ))
         XCTAssertNotNil(draftExplain["text"] as? String)
 
+        // A typed patch in the fork reads back through a typed query there, and not outside it.
+        try client.write(["op": "patch", "model": "Issue", "id": "i-opt", "fields": ["title": "Forked title"]], overlay: "fork")
+        let titles = { (rows: [SyncbaseRow]) in rows.map { $0["title"]?.stringValue } }
+        XCTAssertEqual(titles(try client.rows(SyncbaseQuery("Issue"), overlay: "fork")), ["Forked title"])
+        XCTAssertEqual(titles(try client.rows(SyncbaseQuery("Issue"))), ["Optimistic issue"])
+
         // Discard fork (true first time, false second time).
         XCTAssertTrue(try client.discardOverlay(name: "fork"))
         XCTAssertFalse(try client.discardOverlay(name: "fork"))
