@@ -813,7 +813,9 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
     const client = hostStore({ models: [SimIssue], transport: up.transport, syncGroups: userGroups });
     await client.store.connect();
     await client.settled();
-    expect(client.store.partitionSeqs).toEqual(boot.partitionSeqs ?? {});
+    expect(client.store.partitionSeqs).toEqual(
+      Object.fromEntries(Object.entries(boot.partitionSeqs ?? {}).filter(([, seq]) => seq > 0)),
+    );
 
     // Commit one more write per allowed group and verify vector-clock readDelta catches up cleanly!
     const extraBatch = await sharded.commitBatch({

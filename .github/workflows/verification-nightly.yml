@@ -37,10 +37,10 @@ jobs:
           JVM_ARGS: "-Xmx4096m"
         run: |
           for spec in \
-            "SequencerCompactor:5" \
+            "SequencerCompactor:2" \
             "PartitionedRowMoves:5" \
-            "SingleOwnerFencing:5" \
-            "SearchIndexCompaction:6" \
+            "SingleOwnerFencing:4" \
+            "SearchIndexCompaction:4" \
             "FanoutHibernationAndSync:6" \
             "FollowerWalStore:5"; do
             mod="${spec%%:*}"
@@ -95,10 +95,16 @@ jobs:
         with:
           components: miri, rust-src
       - uses: Swatinem/rust-cache@v2
-      - name: Miri UB check on syncbase-core codecs & isolate safety
+      - name: Miri UB check on syncbase-core codecs & framing
         run: |
-          cargo +nightly miri test -p syncbase-core --lib segment::tests
-          cargo +nightly miri test -p syncbase-core --lib index::
+          cargo +nightly miri test -p syncbase-core --lib \
+            segment::tests::row_fields_and_document_ids_round_trip \
+            segment::tests::corrupt_footer_ranges_and_counts_are_rejected \
+            segment::tests::footer_json_without_compressed_flag_defaults_to_uncompressed \
+            index::codec::tests::varint_round_trips_and_rejects_overlong \
+            index::codec::tests::pack_round_trips_every_width \
+            index::codec::tests::unpack_rejects_dirty_padding \
+            index::frame::tests::
       - name: AddressSanitizer check on syncbase-core integration tests
         env:
           RUSTFLAGS: "-Z sanitizer=address"

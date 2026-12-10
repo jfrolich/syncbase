@@ -408,16 +408,13 @@ module SequencerCompactor {
     sqlManifest.segIds.subseteq(r2Segments.keys()) and
     r2Manifest.segIds.subseteq(r2Segments.keys())
 
-  // 3. Delta coverage: for every possible client cursor `afterSeq in 0..headSeq`,
-  //    either `readDelta(afterSeq)` demands rebootstrap OR every seq in `(afterSeq, headSeq]`
-  //    is present in `sqlWal` (no silent gaps!).
-  val invDeltaCoverage: bool = {
-    val walSeqs = sqlWal.foldl(Set(), (s, e) => s.union(Set(e.seq)))
-    0.to(sqlManifest.headSeq).forall(afterSeq =>
-      deltaRequiresRebootstrap(afterSeq) or
-      (afterSeq + 1).to(sqlManifest.headSeq).forall(s => s.in(walSeqs))
-    )
-  }
+  // 3. Delta coverage: every seq in `(flushedSeq, headSeq]` is present contiguously in `sqlWal`,
+  //    and any cursor `< flushedSeq` demands rebootstrap (no silent gaps!).
+  val invDeltaCoverage: bool =
+    sqlWal.length() == sqlManifest.headSeq - sqlManifest.flushedSeq and
+    not(deltaRequiresRebootstrap(sqlManifest.flushedSeq)) and
+    (sqlManifest.flushedSeq == 0 or deltaRequiresRebootstrap(sqlManifest.flushedSeq - 1)) and
+    sqlWal.indices().forall(i => sqlWal[i].seq == sqlManifest.flushedSeq + 1 + i)
 
   // 4. When R2 manifest is published (steady state), EdgeSegmentReader.readBootstrap(g)
   //    matches the live, authorized oracle rows for EVERY sync group subset — zero zombie
@@ -782,16 +779,18 @@ module SingleOwnerFencing {
 
   // First slot after the trim floor that holds no batch (it is empty or a seal).
   pure def firstGap(w: (int, int) -> WalObj, floor: int, e: int): int =
-    (floor + 1).to(MAX_SLOT + 1).fold(MAX_SLOT + 1, (m, g) =>
-      if (not(hasBatch(w, e, g)) and g < m) g else m
+    1.to(MAX_SLOT + 1).fold(MAX_SLOT + 1, (m, g) =>
+      if (g > floor and not(hasBatch(w, e, g)) and g < m) g else m
     )
 
   // Events of the contiguous batches before the first gap. A batch uploaded
   // past the gap (pipelined, never acknowledged) is not read.
-  pure def prefixEvents(w: (int, int) -> WalObj, floor: int, e: int): List[Event] =
-    range(floor + 1, firstGap(w, floor, e)).foldl(List(), (acc, s) =>
-      acc.concat(w.get((e, s)).events)
+  pure def prefixEvents(w: (int, int) -> WalObj, floor: int, e: int): List[Event] = {
+    val gap = firstGap(w, floor, e)
+    range(1, MAX_SLOT + 1).foldl(List(), (acc, s) =>
+      if (s > floor and s < gap) acc.concat(w.get((e, s)).events) else acc
     )
+  }
 
   pure def lastSeqOf(evs: List[Event], base: int): int =
     if (evs.length() == 0) base else evs[evs.length() - 1].seq
@@ -804,8 +803,9 @@ module SingleOwnerFencing {
   // What a takeover starting now would recover: the unflushed events below the
   // first gap of every epoch from `manifest.epoch` on.
   pure def hotTail(s: Store): List[Event] =
-    range(s.manifest.epoch, MAX_EPOCH + 1).foldl(List(), (acc, e) =>
-      appendNew(acc, prefixEvents(s.wal, s.walFloor.get(e), e), s.manifest.flushedSeq)
+    range(0, MAX_EPOCH + 1).foldl(List(), (acc, e) =>
+      if (e < s.manifest.epoch) acc
+      else appendNew(acc, prefixEvents(s.wal, s.walFloor.get(e), e), s.manifest.flushedSeq)
     )
 
   // What a catching-up client reads from `packs/` alone with cursor `cursor`:
@@ -1198,7 +1198,7 @@ module SingleOwnerFencing {
     val me = nodes.get(n)
     val e = me.epoch
     val through = me.trimThrough
-    val sealInside = 1.to(through).exists(s => (e, s).in(store.wal.keys()) and store.wal.get((e, s)).seal)
+    val sealInside = 1.to(MAX_SLOT).exists(s => s <= through and (e, s).in(store.wal.keys()) and store.wal.get((e, s)).seal)
     all {
       nodeAlive.get(n),
       me.phase == "owner",
@@ -1340,14 +1340,17 @@ module SingleOwnerFencing {
   // 5. Packs reproduce the oracle from any cursor: listing `packs/` after the
   //    cursor yields committed events only, in order, at least up to flushedSeq.
   val invPacksReproduceOracle: bool =
-    0.to(flushed).forall(cursor => {
-      val replay = packsReplay(store.packs, cursor)
-      and {
-        cursor + replay.length() >= flushed,
-        cursor + replay.length() <= ghost.committed.length(),
-        replay == ghost.committed.slice(cursor, cursor + replay.length()),
+    0.to(MAX_SEQ).forall(cursor =>
+      if (cursor > flushed) true
+      else {
+        val replay = packsReplay(store.packs, cursor)
+        and {
+          cursor + replay.length() >= flushed,
+          cursor + replay.length() <= ghost.committed.length(),
+          replay == ghost.committed.slice(cursor, cursor + replay.length()),
+        }
       }
-    })
+    )
 
   val allInvariants: bool =
     invContiguousLog and
