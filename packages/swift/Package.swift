@@ -30,6 +30,12 @@ let package = Package(
             dependencies: ["SyncbaseFFI"],
             path: "Sources/Syncbase"
         ),
+        // Live checks against the hosted examples: `swift run SyncbaseProbe canvas`.
+        .executableTarget(
+            name: "SyncbaseProbe",
+            dependencies: ["Syncbase"],
+            path: "Sources/SyncbaseProbe"
+        ),
         .testTarget(
             name: "SyncbaseTests",
             dependencies: ["Syncbase", "SyncbaseFFI"],

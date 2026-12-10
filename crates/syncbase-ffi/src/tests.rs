@@ -1000,3 +1000,241 @@ fn named_overlay_lifecycle_through_native_engine() {
     assert_eq!(overlay_ids(&e, None, "eng"), want);
     assert_eq!(e.count_query_json(eng, None).unwrap(), base_count + 1);
 }
+
+// ---------------------------------------------------------------------------
+// Server (web client) JSON shapes through the engine
+// ---------------------------------------------------------------------------
+
+fn canvas_engine() -> Arc<SyncbaseNativeEngine> {
+    let lock = include_str!("../../../examples/canvas/syncbase.lock.json");
+    let schema = schema_json_from_lockfile(lock.into()).unwrap();
+    SyncbaseNativeEngine::open(schema, None).unwrap()
+}
+
+/// A `CanvasNode` as `/sync/bootstrap` sends it.
+fn server_node(id: &str, y: Json, seq: u64) -> Json {
+    let f = |v: Json| json!({ "seq": seq, "kind": "scalar", "value": v });
+    json!({
+        "key": { "model": "CanvasNode", "id": id },
+        "row": {
+            "fields": {
+                "boardId": f(json!("main")), "x": f(json!(12.5)), "y": f(y),
+                "text": f(json!("North star")), "locked": f(json!(false)),
+                "votes": { "seq": seq, "kind": "crdt", "value": {
+                    "checkpoint": { "__u8": [] }, "checkpointCoveredSeq": 0,
+                    "updates": [{ "seq": seq, "bytes": { "__u8": [83, 66, 87, 1, 7] } }]
+                } }
+            },
+            "deletedAt": null, "recreatedSeq": seq, "syncGroupsSeq": seq,
+            "syncGroups": ["board:main"], "updatedSeq": seq
+        }
+    })
+}
+
+fn hydrate_server(e: &SyncbaseNativeEngine, rows: Vec<Json>, head: u64) {
+    let rows = engine_rows_from_server(Json::Array(rows).to_string()).unwrap();
+    e.hydrate_rows(rows, Some(head)).unwrap();
+}
+
+fn app_node(e: &SyncbaseNativeEngine, id: &str) -> Json {
+    let rows: Json = serde_json::from_str(
+        &client_rows_from_engine(e.scan_model("CanvasNode".into()).unwrap()).unwrap(),
+    )
+    .unwrap();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .cloned()
+        .unwrap_or(Json::Null)
+}
+
+fn pending_ids(e: &SyncbaseNativeEngine) -> Vec<String> {
+    let pending: Vec<Json> = serde_json::from_str(&e.pending_mutations_json().unwrap()).unwrap();
+    pending
+        .iter()
+        .map(|p| p["clientEventId"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn local(e: &SyncbaseNativeEngine, cid: &str, op: Json) {
+    e.apply_local(cid.into(), engine_op_from_client(op.to_string()).unwrap())
+        .unwrap();
+}
+
+fn apply_server(e: &SyncbaseNativeEngine, batch: Json) {
+    if let Some(b) = engine_batch_from_server(batch.to_string(), e.head_seq()).unwrap() {
+        e.apply_server_batch(b).unwrap();
+    }
+}
+
+#[test]
+fn server_rows_hydrate_and_read_back_as_plain_values() {
+    let e = canvas_engine();
+    hydrate_server(&e, vec![server_node("c-goal", json!(620), 23)], 34);
+    assert_eq!(e.head_seq(), 34);
+    let node = app_node(&e, "c-goal");
+    assert_eq!(node["model"], "CanvasNode");
+    assert_eq!(node["fields"]["x"], json!(12.5));
+    assert_eq!(node["fields"]["y"], json!(620));
+    assert_eq!(node["fields"]["locked"], json!(false));
+    assert_eq!(node["fields"]["text"], "North star");
+    assert_eq!(
+        node["crdt"]["votes"],
+        json!([{ "$bytes": [83, 66, 87, 1, 7] }])
+    );
+    // Arrays and objects are `Json` values; integral floats are `I64`, as `scalarToRustValue` stores them.
+    let op: Json = serde_json::from_str(
+        &engine_op_from_client(
+            json!({ "op": "patch", "model": "Issue", "id": "i", "fields": { "labels": ["SQL"], "n": 3.0, "f": 0.5 } })
+                .to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        op["fields"]["labels"],
+        json!({ "t": "Json", "v": "[\"SQL\"]" })
+    );
+    assert_eq!(op["fields"]["n"], json!({ "t": "I64", "v": 3 }));
+    assert_eq!(op["fields"]["f"], json!({ "t": "F64", "v": 0.5 }));
+    assert_eq!(op["sync_groups"], Json::Null);
+}
+
+#[test]
+fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
+    let e = canvas_engine();
+    hydrate_server(&e, vec![server_node("c1", json!(10), 5)], 10);
+    let patch = |field: &str, v: Json| json!({ "op": "patch", "model": "CanvasNode", "id": "c1", "fields": { field: v } });
+    local(&e, "me:1", patch("text", json!("mine")));
+    local(&e, "me:2", patch("y", json!(99)));
+    local(&e, "me:3", patch("x", json!(1.5)));
+    local(&e, "me:4", patch("locked", json!(true)));
+    local(
+        &e,
+        "me:5",
+        json!({ "op": "crdtUpdate", "model": "CanvasNode", "id": "c1", "field": "votes", "update": { "$bytes": [83, 66, 87, 1, 9] } }),
+    );
+
+    // What the server is sent: plain values, bytes as `$bytes` (a byte string once SBW1-encoded).
+    let sent: Json = serde_json::from_str(
+        &client_mutations_from_engine(e.pending_mutations_json().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sent[1]["op"],
+        json!({ "op": "patch", "model": "CanvasNode", "id": "c1", "fields": { "y": 99 } })
+    );
+    assert_eq!(
+        sent[4]["op"]["update"],
+        json!({ "$bytes": [83, 66, 87, 1, 9] })
+    );
+    let frame =
+        encode_wire_json(json!({ "type": "mutate", "mutations": sent }).to_string()).unwrap();
+    let back: Json = serde_json::from_str(&decode_wire_json(frame).unwrap()).unwrap();
+    assert_eq!(back["mutations"], sent);
+
+    // me:1 commits as itself; me:2 folded into another client's event; me:3 already committed
+    // (the server's ack); me:4 rejected, so its optimistic value goes.
+    apply_server(
+        &e,
+        json!({
+            "events": [
+                { "seq": 11, "clientEventId": "me:1", "op": { "op": "patch", "model": "CanvasNode", "id": "c1", "fields": { "text": "mine" }, "syncGroups": ["board:main"] }, "syncGroups": ["board:main"] },
+                { "seq": 12, "clientEventId": "peer:1", "coalescedClientEventIds": ["peer:1", "me:2"], "op": { "op": "patch", "model": "CanvasNode", "id": "c1", "fields": { "y": 99 } } }
+            ],
+            "rejected": [{ "clientEventId": "me:4", "reason": "forbidden" }],
+            "ackedClientEventIds": ["me:3"],
+            "headSeq": 12, "prevSeq": 10
+        }),
+    );
+    assert_eq!(e.head_seq(), 12);
+    assert_eq!(pending_ids(&e), ["me:5"]);
+    let node = app_node(&e, "c1");
+    assert_eq!(node["fields"]["text"], "mine");
+    assert_eq!(node["fields"]["y"], json!(99));
+    assert_eq!(
+        node["fields"]["x"],
+        json!(12.5),
+        "an acked write without its event leaves the confirmed value"
+    );
+    assert_eq!(
+        node["fields"]["locked"],
+        json!(false),
+        "a rejected write rolls back"
+    );
+
+    // An event the replica already holds still settles the write it carries, and is not applied again.
+    apply_server(
+        &e,
+        json!({ "events": [{ "seq": 12, "clientEventId": "me:5", "op": { "op": "crdtUpdate", "model": "CanvasNode", "id": "c1", "field": "votes", "update": [83, 66, 87, 1, 9] } }], "rejected": [], "headSeq": 12 }),
+    );
+    assert!(pending_ids(&e).is_empty());
+    assert_eq!(
+        app_node(&e, "c1")["crdt"]["votes"],
+        json!([{ "$bytes": [83, 66, 87, 1, 7] }])
+    );
+    assert_eq!(
+        engine_batch_from_server(
+            json!({ "events": [], "rejected": [], "headSeq": 0, "durableSeq": 12 }).to_string(),
+            12
+        )
+        .unwrap(),
+        None
+    );
+
+    // A put without groups takes the event's groups (a replica without the row would make an ungrouped one).
+    apply_server(
+        &e,
+        json!({ "events": [{ "seq": 13, "clientEventId": null, "op": { "op": "put", "model": "CanvasNode", "id": "c2", "fields": { "boardId": "main", "y": 5 } }, "syncGroups": ["board:main"] }], "rejected": [], "headSeq": 13 }),
+    );
+    let row: RowState =
+        serde_json::from_str(&e.get("CanvasNode".into(), "c2".into()).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        row.sync_groups.into_iter().collect::<Vec<_>>(),
+        ["board:main"]
+    );
+}
+
+#[test]
+fn client_query_specs_run_on_the_engine() {
+    let e = canvas_engine();
+    hydrate_server(
+        &e,
+        vec![
+            server_node("low", json!(50), 1),
+            server_node("top", json!(620), 2),
+            server_node("mid", json!(300), 3),
+        ],
+        3,
+    );
+    let spec = json!({
+        "model": "CanvasNode",
+        "filter": { "type": "and", "clauses": [
+            { "type": "eq", "field": "boardId", "value": "main" },
+            { "type": "range", "field": "y", "gte": 100 }
+        ] },
+        "sort": [{ "field": "y", "direction": "desc" }],
+        "limit": 5,
+        "includeTotal": true
+    });
+    let result = e
+        .query_json(
+            engine_query_spec_from_client(spec.to_string()).unwrap(),
+            None,
+        )
+        .unwrap();
+    let out: Json = serde_json::from_str(
+        &client_query_result_from_engine(result, "CanvasNode".into()).unwrap(),
+    )
+    .unwrap();
+    let ids: Vec<&str> = out["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["top", "mid"]);
+    assert_eq!(out["total"], json!(2));
+    assert_eq!(out["rows"][0]["fields"]["y"], json!(620));
+}

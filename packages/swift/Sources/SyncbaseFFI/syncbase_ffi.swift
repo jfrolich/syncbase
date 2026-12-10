@@ -1653,6 +1653,37 @@ fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
     }
 }
 /**
+ * `pending_mutations_json` output as the server's `mutations` (bytes as `$bytes`).
+ */
+public func clientMutationsFromEngine(pendingJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_func_client_mutations_from_engine(
+        FfiConverterString.lower(pendingJson),$0
+    )
+})
+}
+/**
+ * `query_json` output as `{rows, total?, hasNext}` with app rows.
+ */
+public func clientQueryResultFromEngine(resultJson: String, model: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_func_client_query_result_from_engine(
+        FfiConverterString.lower(resultJson),
+        FfiConverterString.lower(model),$0
+    )
+})
+}
+/**
+ * Engine `[[key, row]]` pairs (scans) as app rows `{model, id, fields, crdt}`.
+ */
+public func clientRowsFromEngine(rowsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_func_client_rows_from_engine(
+        FfiConverterString.lower(rowsJson),$0
+    )
+})
+}
+/**
  * Decode an `SBW1` binary frame to JSON (byte strings become `{"$bytes": [..]}`).
  */
 public func decodeWireJson(bytes: Data)throws  -> String {
@@ -1670,6 +1701,48 @@ public func encodeWireJson(json: String)throws  -> Data {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_func_encode_wire_json(
         FfiConverterString.lower(json),$0
+    )
+})
+}
+/**
+ * A server batch as `apply_server_batch` input over a replica at `head_seq`,
+ * or `None` when it changes nothing (see `batch_to_engine`).
+ */
+public func engineBatchFromServer(batchJson: String, headSeq: UInt64)throws  -> String? {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_func_engine_batch_from_server(
+        FfiConverterString.lower(batchJson),
+        FfiConverterUInt64.lower(headSeq),$0
+    )
+})
+}
+/**
+ * A client `MutationOp` (plain values) as `apply_local` input.
+ */
+public func engineOpFromClient(opJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_func_engine_op_from_client(
+        FfiConverterString.lower(opJson),$0
+    )
+})
+}
+/**
+ * A client `QuerySpec` (plain filter values) as `query_json` input.
+ */
+public func engineQuerySpecFromClient(specJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_func_engine_query_spec_from_client(
+        FfiConverterString.lower(specJson),$0
+    )
+})
+}
+/**
+ * Server rows `[{key, row}]` as `hydrate_rows` input (`[[key, row]]`).
+ */
+public func engineRowsFromServer(rowsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_func_engine_rows_from_server(
+        FfiConverterString.lower(rowsJson),$0
     )
 })
 }
@@ -1721,6 +1794,16 @@ public func mergeYrsUpdates(updates: [Data])throws  -> Data {
 })
 }
 /**
+ * The engine `SchemaDescriptor` JSON of a `syncbase.lock.json`.
+ */
+public func schemaJsonFromLockfile(lockfileJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_func_schema_json_from_lockfile(
+        FfiConverterString.lower(lockfileJson),$0
+    )
+})
+}
+/**
  * 30-bit FNV-1a partial-index subscription hash.
  */
 public func subscriptionHash(model: String, indexName: String, keyValue: String) -> UInt32 {
@@ -1748,10 +1831,31 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_func_client_mutations_from_engine() != 27379) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_func_client_query_result_from_engine() != 5687) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_func_client_rows_from_engine() != 33564) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_func_decode_wire_json() != 45947) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_func_encode_wire_json() != 8137) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_func_engine_batch_from_server() != 50449) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_func_engine_op_from_client() != 41750) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_func_engine_query_spec_from_client() != 49372) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_func_engine_rows_from_server() != 30476) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_func_eval_declarative_command() != 4712) {
@@ -1764,6 +1868,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_func_merge_yrs_updates() != 29291) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_func_schema_json_from_lockfile() != 13263) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_func_subscription_hash() != 18135) {

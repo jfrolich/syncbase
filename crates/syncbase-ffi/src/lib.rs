@@ -23,9 +23,15 @@ use syncbase_core::{
     SchemaDescriptor, ServerBatch, SyncFilter, SyncbaseEngine, WalStore,
 };
 
+mod client_json;
 mod wire_json;
 mod yrs_doc;
 
+pub use client_json::{
+    client_mutations_from_engine, client_query_result_from_engine, client_rows_from_engine,
+    engine_batch_from_server, engine_op_from_client, engine_query_spec_from_client,
+    engine_rows_from_server, schema_json_from_lockfile,
+};
 pub use yrs_doc::YrsDocument;
 
 uniffi::setup_scaffolding!();

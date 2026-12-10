@@ -1,21 +1,115 @@
-# Syncbase Native Swift SDK (`packages/swift`)
+# Syncbase Swift SDK (`packages/swift`)
 
-Native iOS 17+ / macOS 14+ Syncbase runtime wrapping the precompiled Rust `syncbase-ffi` core (`SBSEG001` storage + `SBW1` wire codec + `yrs` rich-text CRDT) via UniFFI, paired with `URLSessionWebSocketTask` and Swift 6 `@Observable`.
+A native iOS 17+ / macOS 14+ Syncbase client. The Rust engine (`crates/syncbase-ffi`, through UniFFI) holds the local replica; the client syncs it with a Syncbase server over HTTP and a WebSocket the way `@syncbase/client` syncs a browser, so a Swift app and the web app share the same rooms, writes and cursors. Reads are observable (`@Observable`), so SwiftUI views redraw when synced data changes.
 
-## Building the native XCFramework
+## SwiftUI in one screen
 
-```bash
-cargo build -p syncbase-ffi --release --target aarch64-apple-ios
-cargo build -p syncbase-ffi --release --target aarch64-apple-ios-sim
-cargo build -p syncbase-ffi --release --target aarch64-apple-darwin
+```swift
+import Syncbase
+import SwiftUI
+
+/// A model is a `Decodable` struct of the fields you read (plus `id`).
+struct CanvasNode: SyncbaseModel {
+    static let modelName = "CanvasNode"
+    let id: String
+    var x: Double
+    var y: Double
+    var text: String
+}
+
+@main
+struct CanvasApp: App {
+    @State private var client = try! SyncbaseClient(config: SyncbaseClientConfig(
+        baseURL: URL(string: "https://examples.syncbase.org/canvas/r/my-room/")!,
+        lockfile: try! Data(contentsOf: Bundle.main.url(forResource: "syncbase.lock", withExtension: "json")!),
+        userId: "ada",
+        syncGroups: ["board:main"]
+    ))
+
+    var body: some Scene {
+        WindowGroup {
+            BoardView(client: client).task { try? await client.connect() }
+        }
+    }
+}
+
+struct BoardView: View {
+    let client: SyncbaseClient
+    @State private var nodes: SyncbaseLiveQuery<CanvasNode>
+
+    init(client: SyncbaseClient) {
+        self.client = client
+        _nodes = State(initialValue: client.liveQuery(
+            CanvasNode.self,
+            SyncbaseQuery(CanvasNode.self).where("boardId", "main").orderBy("y")
+        ))
+    }
+
+    var body: some View {
+        List(nodes.items) { node in
+            HStack {
+                Text(node.text)
+                Spacer()
+                let votes = (try? client.row("CanvasNode", node.id)?.pnCounter("votes").value) ?? 0
+                Button("+1 (\(votes))") {
+                    _ = try? client.addToCounter("CanvasNode", id: node.id, field: "votes")
+                }
+            }
+        }
+        .overlay { if nodes.isLoading { ProgressView() } }
+        .toolbar { Text(client.pendingCount == 0 ? "Saved" : "Saving…") }
+    }
+}
 ```
 
-Regenerate Swift UniFFI bindings from any built library:
+Bundle the example's `syncbase.lock.json` with the app: the config reads the schema, its version and each model's sync group templates from it, as `resolveSchema({ lockfile })` does on the web.
+
+## API
+
+`SyncbaseClient` is `@MainActor @Observable`. Every read below is observable.
+
+**Connect.** `connect()` bootstraps (or catches up a saved replica, with `storageDirectory`), then stays connected and reconnects on its own. `connectionState`, `headSeq`, `pendingCount` (writes the server has not confirmed), `rejections` (writes it refused, which the replica rolled back) and `lastError` report sync. `baseURL` is the root the server serves `sync/*` under; a hosted example's room is `https://examples.syncbase.org/<app>/r/<room>/`.
+
+**Read.** `liveQuery(Model.self, query)` returns a `SyncbaseLiveQuery`: its `items` (typed), `rows` (`SyncbaseRow`), `total`, `hasMore`, `isLoading` and `error` stay current as writes, server batches and loads change its model. It is `useQuery`: keep it in `@State` while it is shown, and set its `query` to change what it shows (a search, a longer page). `row(model, id)`, `get(Model.self, id:)` and `rows(query)` read once and redraw the view that called them on any change.
+
+**Query.** `SyncbaseQuery(Model.self)` builds the web client's `QuerySpec`: `.where(field, value)`, `.filter(.range/.isIn/.prefix/.text/.or/.not ...)`, `.orderBy(field, descending:)`, `.limit(n)`, `.withTotal()`.
+
+**Partial models load on demand.** A live query of a partial model (Linear's `Issue`) asks the server for its page (`/sync/query`), loads those rows into the replica, subscribes to the slice its filter names (`teamId = …`, else the model) so they stay current, and reports the server's `total`. Growing `limit` loads the next rows. `loadSlice(SyncbaseSlice(model:field:value:))` loads every row of a slice (`/sync/partial`), after which its queries run locally. Nothing else of the model is fetched.
+
+**Write.** `create(model, id:, fields:)` (sync groups from the lockfile's templates), `update(model, id:, fields:)`, `delete(model, id:)` and `write(op)` (a web-client `MutationOp` dictionary) apply at once and return the write's `clientEventId`. Values are `SyncbaseValue` literals: `["x": 12.5, "text": "hi", "labels": ["a"]]`.
+
+**CRDT fields.** `row.pnCounter("votes")` merges a `pn_counter` field; `addToCounter(model, id:, field:, by:)` adds to this user's slot, as the web's `PnCounterDoc.increment` does, so concurrent votes add up. Other codecs' updates are in `row.crdtUpdates[field]` (`YrsTextDocument` merges `yrs` ones).
+
+**Awareness.** `setAwareness(payload, channel:)` publishes this client's presence (the canvas sends `{"n","c","x","y","sel"}` JSON); `peers(channel:)` lists the others', and `awarenessPeers` holds every channel's.
+
+**Engine JSON.** `queryJson`, `aggregateJson`, `explainJson`, the overlay methods (`createOverlay`, `mutateInOverlay`, `promoteOverlay`, ...) and `mutate(opJSON:)` take and return the engine's own serde shapes (`{"t": "I64", "v": 3}` values), as before.
+
+The conversions between the server's JSON (`{seq, kind: "scalar", value}` fields, `{"__u8": [...]}` bytes, client ops) and the engine's live in Rust, in `crates/syncbase-ffi/src/client_json.rs` (`engine_rows_from_server`, `engine_batch_from_server`, `client_mutations_from_engine`, `schema_json_from_lockfile`, ...), following `engine-binding.ts` and `host-sync.ts`.
+
+Not supported yet: partitioned workspaces (`partitionSeqs`), the speculative relay's rollbacks (`durableSeq`), relayed CRDT updates before they commit (`crdtRelay`), running app-defined commands locally (the server's expanded commands apply), changing sync groups on a connected client, and query cursors or aggregates in `SyncbaseQuery` (use the engine JSON methods). A `rebootstrapRequired` catch-up hydrates the bootstrap over the replica, so rows deleted while it was away can stay. `syncbase codegen --targets swift` emits models for an older API that this package does not have; write models as `SyncbaseModel` structs.
+
+## Build, test, probe
+
 ```bash
-cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate \
-  --library target/release/libsyncbase_ffi.dylib \
-  --language swift \
-  --out-dir packages/swift/Sources/SyncbaseFFI
+./scripts/test-swift.sh          # builds syncbase-ffi, runs the SwiftPM tests (CI: native-swift)
+cargo test -p syncbase-ffi       # the JSON conversions, through the engine
+
+cd packages/swift
+FLAGS="-Xlinker -L../../target/debug -Xlinker -lsyncbase_ffi -Xlinker -rpath -Xlinker $PWD/../../target/debug"
+swift run $FLAGS SyncbaseProbe canvas --listen 60     # a fresh canvas room; prints web writes and cursors
+swift run $FLAGS SyncbaseProbe spreadsheet <room-url>
+swift run $FLAGS SyncbaseProbe linear                 # the shared Jira room
 ```
 
-Pair with Swift `@Observable` models emitted by `syncbase codegen schema.ts --targets swift`.
+`SyncbaseProbe` drives the hosted examples through the public API: bootstrap, reads, acked writes, votes, partial loads, and, with `--listen`, other clients' writes and cursors as they arrive.
+
+Regenerate the bindings after changing `syncbase-ffi`'s exports:
+
+```bash
+cargo build -p syncbase-ffi
+cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate --no-format \
+  --library target/debug/libsyncbase_ffi.dylib --language swift --out-dir /tmp/gen
+cp /tmp/gen/syncbase_ffi.swift Sources/SyncbaseFFI/ && cp /tmp/gen/syncbase_ffiFFI.h Sources/CSyncbaseFFI/
+```
+
+For an app, build the library for each target (`cargo build -p syncbase-ffi --release --target aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`) and link it as the test script does, or package it as an XCFramework.

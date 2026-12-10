@@ -315,4 +315,94 @@ final class SyncbaseTests: XCTestCase {
             XCTAssertTrue(err is FfiError)
         }
     }
+
+    // MARK: - Public API over the server's JSON shapes
+
+    private struct Node: SyncbaseModel {
+        static let modelName = "CanvasNode"
+        let id: String
+        var y: Double
+        var text: String
+    }
+
+    /// A `CanvasNode` as `/sync/bootstrap` sends it.
+    private func serverNode(_ id: String, y: Int, seq: Int) -> [String: Any] {
+        let f = { (v: Any) -> [String: Any] in ["seq": seq, "kind": "scalar", "value": v] }
+        return [
+            "key": ["model": "CanvasNode", "id": id],
+            "row": [
+                "fields": ["boardId": f("main"), "y": f(y), "x": f(0), "text": f("orig"), "kind": f("sticky")],
+                "deletedAt": NSNull(), "recreatedSeq": seq, "syncGroupsSeq": seq,
+                "syncGroups": ["board:main"], "updatedSeq": seq,
+            ] as [String: Any],
+        ]
+    }
+
+    @MainActor
+    func testLiveQueriesFollowServerBatchesWritesAndRejections() async throws {
+        let lockfile = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(
+            baseURL: URL(string: "http://127.0.0.1:1/")!,
+            lockfile: try Data(contentsOf: lockfile),
+            userId: "me",
+            syncGroups: ["board:main"]
+        ))
+        let boot: [String: Any] = ["rows": [serverNode("a", y: 300, seq: 1), serverNode("b", y: 100, seq: 2)], "headSeq": 2]
+        _ = try await client.hydrate(body: try JSONSerialization.data(withJSONObject: boot), setHead: true)
+        XCTAssertEqual(client.headSeq, 2)
+
+        let live = client.liveQuery(Node.self, SyncbaseQuery(Node.self).where("boardId", "main").orderBy("y"))
+        XCTAssertEqual(live.items.map(\.id), ["b", "a"])
+        XCTAssertEqual(live.items.first?.y, 100)
+
+        // An own write shows at once and stays pending until the server's event carries it back.
+        let moved = try client.update("CanvasNode", id: "b", fields: ["y": 500])
+        XCTAssertEqual(live.items.map(\.id), ["a", "b"])
+        XCTAssertEqual(client.pendingCount, 1)
+        try client.applyBatch([
+            "events": [["seq": 3, "clientEventId": moved, "op": ["op": "patch", "model": "CanvasNode", "id": "b", "fields": ["y": 500]]]],
+            "rejected": [], "headSeq": 3, "prevSeq": 2,
+        ])
+        XCTAssertEqual(client.pendingCount, 0)
+        XCTAssertEqual(client.headSeq, 3)
+
+        // Another client's write arrives and the query re-sorts.
+        try client.applyBatch([
+            "events": [[
+                "seq": 4, "clientEventId": "peer:1", "syncGroups": ["board:main"],
+                "op": ["op": "put", "model": "CanvasNode", "id": "c", "fields": ["boardId": "main", "y": 0, "text": "new"]],
+            ]],
+            "rejected": [], "headSeq": 4,
+        ])
+        XCTAssertEqual(live.items.map(\.id), ["c", "a", "b"])
+
+        // A rejected write rolls back and is reported.
+        let refused = try client.update("CanvasNode", id: "a", fields: ["text": "nope"])
+        XCTAssertEqual(client.get(Node.self, id: "a")?.text, "nope")
+        try client.applyBatch(["events": [], "rejected": [["clientEventId": refused, "reason": "forbidden"]], "headSeq": 0])
+        XCTAssertEqual(client.get(Node.self, id: "a")?.text, "orig")
+        XCTAssertEqual(client.rejections, [SyncbaseRejection(clientEventId: refused, reason: "forbidden")])
+        XCTAssertEqual(client.pendingCount, 0)
+
+        // PN-counter votes: a web client's (its own slot, sent as `__u8` bytes) and ours add up.
+        let web = try PnCounter(p: ["ada": 1]).encoded()
+        try client.applyBatch([
+            "events": [[
+                "seq": 5, "clientEventId": "peer:2",
+                "op": ["op": "crdtUpdate", "model": "CanvasNode", "id": "a", "field": "votes", "update": ["__u8": [UInt8](web)]],
+            ]],
+            "rejected": [], "headSeq": 5,
+        ])
+        try client.addToCounter("CanvasNode", id: "a", field: "votes")
+        var votes = try XCTUnwrap(client.row("CanvasNode", "a")).pnCounter("votes")
+        XCTAssertEqual(votes.value, 2)
+        XCTAssertEqual(votes.contribution(of: "me"), 1)
+        try client.addToCounter("CanvasNode", id: "a", field: "votes", by: -1)
+        votes = try XCTUnwrap(client.row("CanvasNode", "a")).pnCounter("votes")
+        XCTAssertEqual(votes.value, 1)
+        XCTAssertEqual(votes.contribution(of: "me"), 0)
+        XCTAssertEqual(client.pendingCount, 2)
+    }
 }

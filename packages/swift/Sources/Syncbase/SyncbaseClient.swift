@@ -18,7 +18,11 @@ public struct SyncbaseClientConfig: Sendable {
     public let syncGroups: [String]
     public let storageDirectory: URL?
     public let schemaVersion: UInt32
+    /// Each model's sync group templates (`"board:{boardId}"`): `create` fills a row's groups from them.
+    public let syncGroupTemplates: [String: [String]]
 
+    /// `baseURL` is the server's root, under which it serves `sync/*` (a hosted
+    /// example room: `https://examples.syncbase.org/canvas/r/<room>/`).
     public init(
         baseURL: URL,
         schemaJSON: String,
@@ -26,7 +30,8 @@ public struct SyncbaseClientConfig: Sendable {
         token: String? = nil,
         syncGroups: [String] = [],
         storageDirectory: URL? = nil,
-        schemaVersion: UInt32 = 1
+        schemaVersion: UInt32 = 1,
+        syncGroupTemplates: [String: [String]] = [:]
     ) {
         self.baseURL = baseURL
         self.schemaJSON = schemaJSON
@@ -35,6 +40,36 @@ public struct SyncbaseClientConfig: Sendable {
         self.syncGroups = syncGroups
         self.storageDirectory = storageDirectory
         self.schemaVersion = schemaVersion
+        self.syncGroupTemplates = syncGroupTemplates
+    }
+
+    /// The schema, its version and the sync group templates from the app's
+    /// `syncbase.lock.json` (what `resolveSchema({ lockfile })` reads on the web).
+    public init(
+        baseURL: URL,
+        lockfile: Data,
+        userId: String,
+        token: String? = nil,
+        syncGroups: [String] = [],
+        storageDirectory: URL? = nil
+    ) throws {
+        let text = String(decoding: lockfile, as: UTF8.self)
+        let lock = try parseJSON(text) as? [String: Any] ?? [:]
+        let models = (lock["ir"] as? [String: Any])?["models"] as? [[String: Any]] ?? []
+        var templates: [String: [String]] = [:]
+        for m in models {
+            if let name = m["name"] as? String, let t = m["syncGroups"] as? [String], !t.isEmpty { templates[name] = t }
+        }
+        self.init(
+            baseURL: baseURL,
+            schemaJSON: try schemaJsonFromLockfile(lockfileJson: text),
+            userId: userId,
+            token: token,
+            syncGroups: syncGroups,
+            storageDirectory: storageDirectory,
+            schemaVersion: (lock["schemaVersion"] as? NSNumber)?.uint32Value ?? 1,
+            syncGroupTemplates: templates
+        )
     }
 }
 
@@ -94,9 +129,53 @@ public final class YrsTextDocument {
     }
 }
 
-/// Native iOS/macOS Syncbase client powered by the precompiled Rust `syncbase-ffi`
-/// storage engine (`SBSEG001` segments + optimistic overlay + `SBW1` wire codec + `yrs`)
-/// and native `URLSession` / `URLSessionWebSocketTask`.
+/// A write the server refused: the replica dropped it and shows the server's value again.
+public struct SyncbaseRejection: Hashable, Sendable {
+    public let clientEventId: String
+    public let reason: String
+}
+
+/// A peer's presence on an awareness channel (cursor, selection, name).
+public struct SyncbaseAwarenessPeer: Identifiable, Hashable, Sendable {
+    /// The peer's client (`clientId`).
+    public let id: String
+    public let userId: String
+    public let connectionId: String?
+    public let payload: Data
+    public let timestampMs: Int64
+}
+
+public enum SyncbaseError: Error, CustomStringConvertible {
+    case http(status: Int, path: String, body: String)
+    case upgradeRequired(String)
+
+    public var description: String {
+        switch self {
+        case let .http(status, path, body): "\(path) failed (\(status)): \(body.prefix(300))"
+        case let .upgradeRequired(reason): "upgrade required: \(reason)"
+        }
+    }
+}
+
+/// The engine is a Rust object behind a mutex: safe to use from any thread.
+private final class EngineBox: @unchecked Sendable {
+    let engine: SyncbaseNativeEngine
+    init(_ engine: SyncbaseNativeEngine) { self.engine = engine }
+}
+
+private struct WeakLiveQuery {
+    weak var query: (any LiveQueryRefreshing)?
+}
+
+/// Native iOS/macOS Syncbase client: the Rust engine (`syncbase-ffi`) as the
+/// local replica, synced with a Syncbase server over HTTP and a WebSocket the
+/// way `@syncbase/client` syncs a browser.
+///
+/// Reads come from the replica and are observable: a `SyncbaseLiveQuery`
+/// keeps a query's rows current, and `row(_:_:)` / `get(_:id:)` redraw a view
+/// when anything synced changes. Writes apply at once (optimistically) and go
+/// to the server; its answer confirms them (`pendingCount` drops) or rejects
+/// them (`rejections`), and other clients' writes arrive live.
 @Observable
 @MainActor
 public final class SyncbaseClient {
@@ -104,54 +183,596 @@ public final class SyncbaseClient {
     public let clientId: String
     public private(set) var connectionState: SyncbaseConnectionState = .disconnected
     public private(set) var headSeq: UInt64 = 0
+    /// Bumped whenever the replica changes.
     public private(set) var revision: UInt64 = 0
+    /// Local writes the server has not confirmed yet.
+    public private(set) var pendingCount = 0
+    /// Writes the server rejected, oldest first.
+    public private(set) var rejections: [SyncbaseRejection] = []
+    /// The last sync error (cleared by the next successful sync).
+    public private(set) var lastError: String?
+    /// Peers on each awareness channel, by client id.
+    public private(set) var awarenessPeers: [String: [String: SyncbaseAwarenessPeer]] = [:]
 
-    private let engine: SyncbaseNativeEngine
-    private let session: URLSession
-    private var webSocketTask: URLSessionWebSocketTask?
-    private var receiveTask: Task<Void, Never>?
-    private var reconnectAttempt = 0
-    private var isDisposed = false
-    private var activeSubscriptions: Set<UInt32> = []
-    private let instantModelHashes: Set<UInt32>
+    @ObservationIgnored private let engineBox: EngineBox
+    private var engine: SyncbaseNativeEngine { engineBox.engine }
+    @ObservationIgnored private let session: URLSession
+    @ObservationIgnored private var socket: URLSessionWebSocketTask?
+    @ObservationIgnored private var receiveTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectAttempt = 0
+    @ObservationIgnored private var isDisposed = false
+    @ObservationIgnored private var tail: Task<Void, Never> = Task {}
+    @ObservationIgnored private var sentOnSocket: Set<String> = []
+    @ObservationIgnored private var subAcks: [Int: CheckedContinuation<Void, Never>] = [:]
+    @ObservationIgnored private var nextAckId = 1
+    @ObservationIgnored private var slices: Set<SyncbaseSlice> = []
+    @ObservationIgnored private var windows: Set<UInt32> = []
+    @ObservationIgnored private var awarenessLocal: [String: Data] = [:]
+    @ObservationIgnored private var awarenessWatched: Set<String> = []
+    @ObservationIgnored private var liveQueries: [WeakLiveQuery] = []
+    @ObservationIgnored private let instantModels: [String]
+    @ObservationIgnored private let partialModels: Set<String>
+    @ObservationIgnored private let indexedFields: [String: Set<String>]
 
     public init(config: SyncbaseClientConfig, session: URLSession = .shared) throws {
         self.config = config
-        self.clientId = UUID().uuidString.lowercased()
+        clientId = UUID().uuidString.lowercased()
         self.session = session
-        self.instantModelHashes = Self.instantModelHashes(schemaJSON: config.schemaJSON)
-        self.engine = try SyncbaseNativeEngine.open(
+        engineBox = EngineBox(try SyncbaseNativeEngine.open(
             schemaJson: config.schemaJSON,
             storageDir: config.storageDirectory?.path
-        )
-        try self.engine.setSchemaVersion(version: config.schemaVersion)
-        self.headSeq = self.engine.headSeq()
+        ))
+        let models = (try? parseJSON(config.schemaJSON) as? [String: Any])?["models"] as? [String: [String: Any]] ?? [:]
+        instantModels = models.filter { ($0.value["loadStrategy"] as? String ?? "instant") == "instant" }.keys.sorted()
+        partialModels = Set(models.filter { $0.value["loadStrategy"] as? String == "partial" }.keys)
+        indexedFields = models.mapValues { m in
+            Set((m["fields"] as? [[String: Any]] ?? []).filter { $0["indexed"] as? Bool == true }.compactMap { $0["name"] as? String })
+        }
+        try engine.setSchemaVersion(version: config.schemaVersion)
+        headSeq = engine.headSeq()
+        pendingCount = (try? pendingMutations().count) ?? 0
     }
 
+    // MARK: - Connection
+
+    /// Load the server's state (a bootstrap, or the changes since the saved
+    /// replica's head), then stay connected over the WebSocket.
     public func connect() async throws {
         isDisposed = false
         connectionState = .connecting
-
-        if headSeq == 0 {
-            try await fetchBootstrap()
-        } else {
-            try await catchUpDelta()
+        do {
+            try await serial { [self] in
+                if engine.headSeq() == 0 { try await bootstrap() } else { try await catchUp() }
+            }
+            try await openSocket()
+            lastError = nil
+        } catch {
+            connectionState = .disconnected
+            lastError = String(describing: error)
+            throw error
         }
-
-        openWebSocket()
-        try await flushPendingMutations()
     }
 
     public func disconnect() {
         isDisposed = true
-        receiveTask?.cancel()
-        receiveTask = nil
-        webSocketTask?.cancel(with: .normalClosure, reason: nil)
-        webSocketTask = nil
+        closeSocket()
         connectionState = .disconnected
     }
 
-    // MARK: - Local Reads & Reactive Queries
+    /// Run sync work that changes the replica in order (bootstraps, catch-ups, batches, loads).
+    private func serial<T: Sendable>(_ work: @escaping @MainActor () async throws -> T) async throws -> T {
+        let prev = tail
+        let task = Task { @MainActor in
+            await prev.value
+            return try await work()
+        }
+        tail = Task { _ = await task.result }
+        return try await task.value
+    }
+
+    // MARK: - HTTP
+
+    private func request(_ path: String, query: [URLQueryItem] = [], body: Data? = nil) -> URLRequest {
+        var components = URLComponents(url: config.baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        if !query.isEmpty { components.queryItems = query }
+        var req = URLRequest(url: components.url!)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(String(config.schemaVersion), forHTTPHeaderField: "x-syncbase-schema-version")
+        req.setValue(config.userId, forHTTPHeaderField: "x-user")
+        if let token = config.token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            req.httpMethod = "POST"
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func fetch(_ path: String, query: [URLQueryItem] = [], body: Data? = nil) async throws -> Data {
+        let (data, resp) = try await session.data(for: request(path, query: query, body: body))
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 426 { throw SyncbaseError.upgradeRequired(String(decoding: data, as: UTF8.self)) }
+        guard (200 ..< 300).contains(status) else {
+            throw SyncbaseError.http(status: status, path: path, body: String(decoding: data, as: UTF8.self))
+        }
+        return data
+    }
+
+    private var groupsParam: URLQueryItem { URLQueryItem(name: "syncGroups", value: config.syncGroups.joined(separator: ",")) }
+
+    // MARK: - Ingest
+
+    /// Rows a response carries (`rows: [{key, row}]`), hydrated off the main thread.
+    /// Returns the models that changed and the response's `headSeq`.
+    func hydrate(body: Data, rowsKey: String = "rows", setHead: Bool) async throws -> (Set<String>, UInt64?) {
+        let box = engineBox
+        let (models, head) = try await Task.detached { () throws -> (Set<String>, UInt64?) in
+            let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
+            let head = (obj["headSeq"] as? NSNumber)?.uint64Value
+            let rows = obj[rowsKey] ?? []
+            let engineRows = try engineRowsFromServer(rowsJson: try jsonString(rows))
+            let affected = try box.engine.hydrateRows(rowsJson: engineRows, headSeq: setHead ? head : nil)
+            return (Self.affectedModels(affected), head)
+        }.value
+        changed(models)
+        return (models, head)
+    }
+
+    private nonisolated static func affectedModels(_ affectedJSON: String) -> Set<String> {
+        let rows = (try? parseJSON(affectedJSON)) as? [[String: Any]] ?? []
+        return Set(rows.compactMap { ($0["key"] as? [String: Any])?["model"] as? String })
+    }
+
+    /// Something changed `models` in the replica: observers redraw.
+    private func changed(_ models: Set<String>) {
+        headSeq = engine.headSeq()
+        pendingCount = (try? pendingMutations().count) ?? pendingCount
+        revision &+= 1
+        liveQueries.removeAll { $0.query == nil }
+        for live in liveQueries {
+            if let q = live.query, models.contains(q.model) { q.refresh() }
+        }
+    }
+
+    private func bootstrap() async throws {
+        let body = try await fetch("sync/bootstrap", query: [groupsParam])
+        _ = try await hydrate(body: body, setHead: true)
+    }
+
+    /// Fetch the changes since the replica's head, page by page.
+    private func catchUp() async throws {
+        while true {
+            let body = try await fetch("sync/delta", query: [
+                URLQueryItem(name: "lastSeq", value: String(engine.headSeq())),
+                groupsParam,
+                URLQueryItem(name: "limit", value: "250"),
+            ])
+            let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
+            if obj["rebootstrapRequired"] as? Bool == true {
+                try await bootstrap()
+                return
+            }
+            try applyBatch(obj)
+            if obj["hasMore"] as? Bool != true { return }
+        }
+    }
+
+    /// Apply a server batch (a `delta` frame or a `/sync/delta` page).
+    func applyBatch(_ batch: [String: Any]) throws {
+        var models: Set<String> = []
+        if let json = try engineBatchFromServer(batchJson: try jsonString(batch), headSeq: engine.headSeq()) {
+            models = Self.affectedModels(try engine.applyServerBatch(batchJson: json))
+        }
+        if let keys = batch["evictedKeys"] as? [Any], !keys.isEmpty {
+            models.formUnion(Self.affectedModels(try engine.evictRows(keysJson: try jsonString(keys))))
+        }
+        for r in batch["rejected"] as? [[String: Any]] ?? [] {
+            if let cid = r["clientEventId"] as? String {
+                rejections.append(SyncbaseRejection(clientEventId: cid, reason: r["reason"] as? String ?? ""))
+                sentOnSocket.remove(cid)
+            }
+        }
+        changed(models)
+    }
+
+    // MARK: - WebSocket
+
+    private func openSocket() async throws {
+        closeSocket()
+        var components = URLComponents(url: config.baseURL.appendingPathComponent("sync/ws"), resolvingAgainstBaseURL: false)!
+        components.scheme = components.scheme == "https" ? "wss" : "ws"
+        var items = [
+            URLQueryItem(name: "clientId", value: clientId),
+            URLQueryItem(name: "lastSeq", value: String(engine.headSeq())),
+            URLQueryItem(name: "schemaVersion", value: String(config.schemaVersion)),
+            URLQueryItem(name: "user", value: config.userId),
+        ]
+        if let token = config.token { items.append(URLQueryItem(name: "token", value: token)) }
+        components.queryItems = items
+        let task = session.webSocketTask(with: components.url!)
+        task.maximumMessageSize = 64 << 20
+        socket = task
+        sentOnSocket = []
+        task.resume()
+
+        // A binary hello: the server answers in `SBW1` frames from then on.
+        let hello: [String: Any] = [
+            "type": "hello",
+            "clientId": clientId,
+            "userId": config.userId,
+            "syncGroups": config.syncGroups,
+            "lastSeq": engine.headSeq(),
+            "subscriptions": subscriptions(),
+            "schemaVersion": config.schemaVersion,
+        ]
+        try await task.send(.data(try encodeWireJson(json: try jsonString(hello))))
+        guard socket === task else { return }
+        connectionState = .connected
+        reconnectAttempt = 0
+        receiveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let message: URLSessionWebSocketTask.Message
+                do {
+                    message = try await task.receive()
+                } catch {
+                    await self?.socketClosed(task, error: error)
+                    return
+                }
+                await self?.receive(message)
+            }
+        }
+        await sendPending()
+        announceAwareness()
+    }
+
+    private func closeSocket() {
+        receiveTask?.cancel()
+        receiveTask = nil
+        socket?.cancel(with: .normalClosure, reason: nil)
+        socket = nil
+        // Unanswered `subscribe` frames resolve: the next hello carries the set.
+        let acks = subAcks
+        subAcks = [:]
+        for done in acks.values { done.resume() }
+    }
+
+    private func socketClosed(_ task: URLSessionWebSocketTask, error: any Error) async {
+        guard socket === task, !isDisposed else { return }
+        closeSocket()
+        awarenessPeers = awarenessPeers.mapValues { $0.filter { $0.value.connectionId == nil } }
+        connectionState = .reconnecting
+        lastError = String(describing: error)
+        while !isDisposed {
+            reconnectAttempt = min(reconnectAttempt + 1, 6)
+            try? await Task.sleep(nanoseconds: UInt64(250 << reconnectAttempt) * 1_000_000)
+            guard !isDisposed else { return }
+            do {
+                try await serial { [self] in try await catchUp() }
+                try await openSocket()
+                lastError = nil
+                return
+            } catch {
+                lastError = String(describing: error)
+            }
+        }
+    }
+
+    private func send(_ object: [String: Any]) async {
+        await send(json: (try? jsonString(object)) ?? "{}")
+    }
+
+    private func send(json: String) async {
+        guard let socket, connectionState == .connected, let frame = try? encodeWireJson(json: json) else { return }
+        try? await socket.send(.data(frame))
+    }
+
+    private func receive(_ message: URLSessionWebSocketTask.Message) async {
+        let text: String
+        switch message {
+        case let .data(bytes): text = (try? decodeWireJson(bytes: bytes)) ?? String(decoding: bytes, as: UTF8.self)
+        case let .string(s): text = s
+        @unknown default: return
+        }
+        guard let msg = (try? parseJSON(text)) as? [String: Any], let type = msg["type"] as? String else { return }
+        do {
+            switch type {
+            case "delta":
+                guard let batch = msg["batch"] as? [String: Any] else { return }
+                try await serial { [self] in
+                    // The stream skipped events (`prevSeq` past our head): fetch them first.
+                    if let prev = (batch["prevSeq"] as? NSNumber)?.uint64Value, prev > engine.headSeq() {
+                        try await catchUp()
+                    }
+                    try applyBatch(batch)
+                }
+            case "subscribed":
+                if let id = (msg["ackId"] as? NSNumber)?.intValue { subAcks.removeValue(forKey: id)?.resume() }
+            case "awareness":
+                if let frame = msg["frame"] as? [String: Any] { receiveAwareness(frame) }
+            case "evict":
+                if let keys = msg["keys"] as? [Any] {
+                    changed(Self.affectedModels(try engine.evictRows(keysJson: try jsonString(keys))))
+                }
+            case "revoke":
+                if let removed = msg["removedGroups"] as? [String] {
+                    let allowed = config.syncGroups.filter { !removed.contains($0) }
+                    changed(Self.affectedModels(try engine.purgeUnauthorizedRows(allowedGroups: allowed)))
+                }
+            case "upgrade_required":
+                lastError = "upgrade required: \(msg["reason"] as? String ?? "")"
+                disconnect()
+            default:
+                break
+            }
+        } catch {
+            lastError = String(describing: error)
+        }
+    }
+
+    // MARK: - Subscriptions & partial loading
+
+    /// Instant models (held whole), loaded slices and query windows: the server
+    /// sends this client the events of these and filters out the rest.
+    private func subscriptions() -> [UInt32] {
+        var set = Set(instantModels.map { subscriptionHash(model: $0, indexName: "*", keyValue: "") })
+        set.formUnion(slices.map(\.subscription))
+        set.formUnion(windows)
+        return set.sorted()
+    }
+
+    /// Send the subscription set; resolves once the server filters by it.
+    private func syncSubscriptions() async {
+        guard socket != nil, connectionState == .connected else { return }
+        let ackId = nextAckId
+        nextAckId += 1
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            subAcks[ackId] = done
+            Task { await send(["type": "subscribe", "subscriptions": subscriptions(), "ackId": ackId]) }
+        }
+    }
+
+    /// Load a partial model's slice (`/sync/partial`): every row of `model`
+    /// whose indexed `field` is `value`, kept current from then on.
+    public func loadSlice(_ slice: SyncbaseSlice) async throws {
+        guard !slices.contains(slice) else { return }
+        slices.insert(slice)
+        // Subscribed first: an event committed after the rows were read arrives live.
+        await syncSubscriptions()
+        do {
+            let body = try await fetch("sync/partial", query: [
+                URLQueryItem(name: "model", value: slice.model),
+                URLQueryItem(name: "index", value: slice.field),
+                URLQueryItem(name: "value", value: slice.value),
+                groupsParam,
+            ])
+            _ = try await serial { [self] in try await hydrate(body: body, setHead: false) }
+        } catch {
+            slices.remove(slice)
+            throw error
+        }
+    }
+
+    /// Whether a query reads rows the replica may not hold: a partial model
+    /// outside the loaded slices.
+    func needsServer(_ query: SyncbaseQuery) -> Bool {
+        guard partialModels.contains(query.model) else { return false }
+        return !query.equalities.contains { field, value in
+            indexKey(value).map { slices.contains(SyncbaseSlice(model: query.model, field: field, value: $0)) } ?? false
+        }
+    }
+
+    /// Ask the server for a query's page (`/sync/query`) and load its rows into
+    /// the replica, kept current through the slice its filter names (or the
+    /// model). Returns the server's `total` when asked for.
+    @discardableResult
+    public func loadQuery(_ query: SyncbaseQuery) async throws -> Int? {
+        let indexed = indexedFields[query.model] ?? []
+        let hash = query.equalities.first { indexed.contains($0.0) }
+            .flatMap { f, v in indexKey(v).map { subscriptionHash(model: query.model, indexName: f, keyValue: $0) } }
+            ?? subscriptionHash(model: query.model, indexName: "*", keyValue: "")
+        if windows.insert(hash).inserted { await syncSubscriptions() }
+        let body = try await fetch(
+            "sync/query",
+            body: Data("{\"spec\":\(query.specJSON),\"syncGroups\":\(try jsonString(config.syncGroups))}".utf8)
+        )
+        let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
+        let rows: [[String: Any]] = (obj["hits"] as? [[String: Any]] ?? []).compactMap { hit in
+            guard let id = hit["id"] as? String, let row = hit["row"] else { return nil }
+            return ["key": ["model": query.model, "id": id], "row": row]
+        }
+        let rowsBody = try JSONSerialization.data(withJSONObject: ["rows": rows])
+        _ = try await serial { [self] in try await hydrate(body: rowsBody, setHead: false) }
+        return (obj["total"] as? NSNumber)?.intValue
+    }
+
+    // MARK: - Reads
+
+    /// A row as the replica holds it now (observable: a view reading it redraws on changes).
+    public func row(_ model: String, _ id: String) -> SyncbaseRow? {
+        _ = revision
+        guard let raw = try? engine.get(model: model, id: id),
+              let pairs = try? clientRowsFromEngine(rowsJson: "[[{\"model\":\(try jsonString(model)),\"id\":\(try jsonString(id))},\(raw)]]"),
+              let obj = (try? parseJSON(pairs) as? [[String: Any]])?.first
+        else { return nil }
+        return SyncbaseRow(appRow: obj)
+    }
+
+    /// A typed row (`nil` when absent or when it does not decode).
+    public func get<M: SyncbaseModel>(_: M.Type, id: String) -> M? {
+        row(M.modelName, id).flatMap { try? M(syncbaseRow: $0) }
+    }
+
+    /// Run a query on the replica once (observable like `row`).
+    public func rows(_ query: SyncbaseQuery) throws -> [SyncbaseRow] {
+        _ = revision
+        return try runLocal(query).rows
+    }
+
+    func runLocal(_ query: SyncbaseQuery) throws -> (rows: [SyncbaseRow], total: Int?, hasMore: Bool) {
+        let spec = try engineQuerySpecFromClient(specJson: query.specJSON)
+        let result = try clientQueryResultFromEngine(resultJson: try engine.queryJson(specJson: spec, filterJson: nil), model: query.model)
+        let obj = try parseJSON(result) as? [String: Any] ?? [:]
+        return (
+            (obj["rows"] as? [[String: Any]] ?? []).map(SyncbaseRow.init(appRow:)),
+            (obj["total"] as? NSNumber)?.intValue,
+            obj["hasNext"] as? Bool ?? false
+        )
+    }
+
+    /// A query whose rows stay current (`useQuery`). Keep it alive (in `@State`) while it is shown.
+    public func liveQuery(_ query: SyncbaseQuery) -> SyncbaseLiveQuery<SyncbaseRow> {
+        register(SyncbaseLiveQuery<SyncbaseRow>(client: self, query: query))
+    }
+
+    /// A typed live query; `query` defaults to every row of the model.
+    public func liveQuery<M: SyncbaseModel>(_: M.Type, _ query: SyncbaseQuery? = nil) -> SyncbaseLiveQuery<M> {
+        register(SyncbaseLiveQuery<M>(client: self, query: query ?? SyncbaseQuery(M.self)))
+    }
+
+    private func register<Q: LiveQueryRefreshing>(_ q: Q) -> Q {
+        liveQueries.append(WeakLiveQuery(query: q))
+        return q
+    }
+
+    // MARK: - Writes
+
+    /// Create (or replace) a row. Its sync groups default to the model's templates.
+    @discardableResult
+    public func create(_ model: String, id: String, fields: [String: SyncbaseValue], syncGroups: [String]? = nil) throws -> String {
+        var groups = syncGroups
+        if groups == nil, let templates = config.syncGroupTemplates[model] {
+            var row = fields.mapValues(\.jsonObject)
+            row["id"] = id
+            groups = try parseJSON(try evalSyncGroups(templatesJson: try jsonString(templates), rowJson: try jsonString(row))) as? [String]
+        }
+        return try write(["op": "put", "model": model, "id": id, "fields": fields.mapValues(\.jsonObject), "syncGroups": groups ?? []])
+    }
+
+    /// Set some fields of a row (last writer wins per field).
+    @discardableResult
+    public func update(_ model: String, id: String, fields: [String: SyncbaseValue]) throws -> String {
+        try write(["op": "patch", "model": model, "id": id, "fields": fields.mapValues(\.jsonObject)])
+    }
+
+    @discardableResult
+    public func delete(_ model: String, id: String) throws -> String {
+        try write(["op": "delete", "model": model, "id": id])
+    }
+
+    /// Add `by` (negative subtracts) to a `pn_counter` field, counted for
+    /// `replica` (default: this user), as `PnCounterDoc.increment` does.
+    @discardableResult
+    public func addToCounter(_ model: String, id: String, field: String, by: Int64 = 1, replica: String? = nil) throws -> String {
+        let current = try row(model, id)?.pnCounter(field) ?? PnCounter()
+        let update = try current.adding(by, replica: replica ?? config.userId).encoded()
+        return try write([
+            "op": "crdtUpdate", "model": model, "id": id, "field": field, "update": ["$bytes": [UInt8](update)],
+        ])
+    }
+
+    /// Apply a client `MutationOp` (the web client's shape, plain values) and
+    /// send it. Returns its `clientEventId`.
+    @discardableResult
+    public func write(_ op: [String: Any]) throws -> String {
+        let cid = "\(clientId):\(UUID().uuidString.lowercased())"
+        let res = try engine.applyLocal(clientEventId: cid, opJson: try engineOpFromClient(opJson: try jsonString(op)))
+        let affected = (try? parseJSON(res) as? [String: Any])?["affected"] as? [Any] ?? []
+        changed(Self.affectedModels((try? jsonString(affected)) ?? "[]"))
+        // The server sends a connection only the events it subscribes to, its own included: a
+        // row of a partial model is subscribed by id, so the write's confirmation comes back.
+        var subscribe = false
+        if let model = op["model"] as? String, let id = op["id"] as? String, partialModels.contains(model) {
+            subscribe = windows.insert(subscriptionHash(model: model, indexName: "id", keyValue: id)).inserted
+        }
+        Task {
+            if subscribe { await syncSubscriptions() }
+            await sendPending()
+        }
+        return cid
+    }
+
+    private func pendingMutations() throws -> [[String: Any]] {
+        try parseJSON(try clientMutationsFromEngine(pendingJson: try engine.pendingMutationsJson())) as? [[String: Any]] ?? []
+    }
+
+    /// Send the pending writes this connection has not carried (all of them after a reconnect:
+    /// the server acknowledges ones it committed).
+    private func sendPending() async {
+        guard connectionState == .connected, let pending = try? pendingMutations() else { return }
+        pendingCount = pending.count
+        let fresh = pending.filter { !sentOnSocket.contains($0["clientEventId"] as? String ?? "") }
+        guard !fresh.isEmpty else { return }
+        for m in fresh { if let cid = m["clientEventId"] as? String { sentOnSocket.insert(cid) } }
+        await send(["type": "mutate", "mutations": fresh])
+    }
+
+    /// Send pending writes now (they are sent after every write and on reconnect).
+    public func flushPendingMutations() async throws {
+        await sendPending()
+    }
+
+    // MARK: - Awareness
+
+    /// Publish this client's presence on `channel` (`nil` clears it).
+    public func setAwareness(_ payload: Data?, channel: String) {
+        if let payload { awarenessLocal[channel] = payload } else { awarenessLocal.removeValue(forKey: channel) }
+        sendAwareness(channel: channel, payload: payload ?? Data())
+    }
+
+    /// Peers on `channel`, other than this client (observable). The first call asks peers to announce themselves.
+    public func peers(channel: String) -> [SyncbaseAwarenessPeer] {
+        if awarenessWatched.insert(channel).inserted {
+            sendAwareness(channel: channel, payload: Data(), kind: "query")
+        }
+        return (awarenessPeers[channel] ?? [:]).values.filter { $0.id != clientId }.sorted { $0.id < $1.id }
+    }
+
+    private func sendAwareness(channel: String, payload: Data, kind: String? = nil) {
+        var frame: [String: Any] = [
+            "channel": channel, "clientId": clientId, "userId": config.userId,
+            "payload": ["$bytes": [UInt8](payload)], "timestampMs": Int64(Date().timeIntervalSince1970 * 1000),
+        ]
+        if let kind { frame["kind"] = kind }
+        Task { await send(["type": "awareness", "frame": frame]) }
+    }
+
+    /// A new connection knows nothing about us: send our states, and ask for the peers'.
+    private func announceAwareness() {
+        for channel in awarenessWatched { sendAwareness(channel: channel, payload: Data(), kind: "query") }
+        for (channel, payload) in awarenessLocal { sendAwareness(channel: channel, payload: payload) }
+    }
+
+    private func receiveAwareness(_ frame: [String: Any]) {
+        let channel = frame["channel"] as? String ?? ""
+        let userId = frame["userId"] as? String ?? ""
+        let connectionId = frame["connectionId"] as? String
+        switch frame["kind"] as? String {
+        case "gone":
+            guard let connectionId else { return }
+            awarenessPeers = awarenessPeers.mapValues {
+                $0.filter { $0.value.connectionId != connectionId || $0.value.userId != userId }
+            }
+        case "query":
+            if let mine = awarenessLocal[channel], frame["clientId"] as? String != clientId {
+                sendAwareness(channel: channel, payload: mine)
+            }
+        default:
+            guard let peer = frame["clientId"] as? String else { return }
+            var payload = Data()
+            if let raw = frame["payload"], case let .bytes(d) = SyncbaseValue(json: raw) { payload = d }
+            else if let raw = frame["payload"] as? [NSNumber] { payload = Data(raw.map(\.uint8Value)) }
+            if payload.isEmpty {
+                awarenessPeers[channel]?.removeValue(forKey: peer)
+            } else {
+                awarenessPeers[channel, default: [:]][peer] = SyncbaseAwarenessPeer(
+                    id: peer, userId: userId, connectionId: connectionId, payload: payload,
+                    timestampMs: (frame["timestampMs"] as? NSNumber)?.int64Value ?? 0
+                )
+            }
+        }
+    }
+
+    // MARK: - Raw engine JSON (engine serde shapes)
 
     public func getRaw(model: String, id: String) throws -> String? {
         _ = revision
@@ -180,129 +801,64 @@ public final class SyncbaseClient {
     ) throws -> String {
         _ = revision
         return try engine.scanIndexRange(
-            model: model,
-            indexName: indexName,
-            minKey: minKey,
-            maxKey: maxKey,
-            inclusiveMin: inclusiveMin,
-            inclusiveMax: inclusiveMax,
-            limit: limit,
-            descending: descending
+            model: model, indexName: indexName, minKey: minKey, maxKey: maxKey,
+            inclusiveMin: inclusiveMin, inclusiveMax: inclusiveMax, limit: limit, descending: descending
         )
     }
 
-    public func searchFullTextRaw(
-        model: String,
-        fieldName: String,
-        query: String,
-        limit: UInt32? = nil
-    ) throws -> String {
+    public func searchFullTextRaw(model: String, fieldName: String, query: String, limit: UInt32? = nil) throws -> String {
         _ = revision
-        return try engine.searchFullText(
-            model: model,
-            fieldName: fieldName,
-            query: query,
-            limit: limit
-        )
+        return try engine.searchFullText(model: model, fieldName: fieldName, query: query, limit: limit)
     }
 
-    // MARK: - Declarative Queries
-    //
-    // `specJSON` is a `QuerySpec`; `filterJSON` an optional `SyncFilter`
-    // (`nil` = trusted). Results use the same JSON shapes as the web client.
-    // The `*InOverlay` variants read the named fork overlay `overlay`.
-
-    /// `QueryResult` JSON (`hits`, `hasNext`, optional `total` / `nextCursor`).
+    /// `QueryResult` JSON for an engine `QuerySpec` (`{"t", "v"}` filter values).
     public func queryJson(specJSON: String, filterJSON: String? = nil) throws -> String {
         _ = revision
         return try engine.queryJson(specJson: specJSON, filterJson: filterJSON)
     }
 
-    public func queryInOverlayJson(
-        overlay: String,
-        specJSON: String,
-        filterJSON: String? = nil
-    ) throws -> String {
+    public func queryInOverlayJson(overlay: String, specJSON: String, filterJSON: String? = nil) throws -> String {
         _ = revision
-        return try engine.queryInOverlayJson(
-            overlay: overlay,
-            specJson: specJSON,
-            filterJson: filterJSON
-        )
+        return try engine.queryInOverlayJson(overlay: overlay, specJson: specJSON, filterJson: filterJSON)
     }
 
-    /// Number of rows matching `spec.filter`.
     public func countQueryJson(specJSON: String, filterJSON: String? = nil) throws -> UInt64 {
         _ = revision
         return try engine.countQueryJson(specJson: specJSON, filterJson: filterJSON)
     }
 
-    public func countQueryInOverlayJson(
-        overlay: String,
-        specJSON: String,
-        filterJSON: String? = nil
-    ) throws -> UInt64 {
+    public func countQueryInOverlayJson(overlay: String, specJSON: String, filterJSON: String? = nil) throws -> UInt64 {
         _ = revision
-        return try engine.countQueryInOverlayJson(
-            overlay: overlay,
-            specJson: specJSON,
-            filterJson: filterJSON
-        )
+        return try engine.countQueryInOverlayJson(overlay: overlay, specJson: specJSON, filterJson: filterJSON)
     }
 
-    /// `AggregateResult` JSON for a spec with `aggregate` set.
     public func aggregateJson(specJSON: String, filterJSON: String? = nil) throws -> String {
         _ = revision
         return try engine.aggregateJson(specJson: specJSON, filterJson: filterJSON)
     }
 
-    public func aggregateInOverlayJson(
-        overlay: String,
-        specJSON: String,
-        filterJSON: String? = nil
-    ) throws -> String {
+    public func aggregateInOverlayJson(overlay: String, specJSON: String, filterJSON: String? = nil) throws -> String {
         _ = revision
-        return try engine.aggregateInOverlayJson(
-            overlay: overlay,
-            specJson: specJSON,
-            filterJson: filterJSON
-        )
+        return try engine.aggregateInOverlayJson(overlay: overlay, specJson: specJSON, filterJson: filterJSON)
     }
 
-    /// `ExplainReport` JSON plus a rendered `text`; `analyze` also executes
-    /// the query and reports `actual` counters.
-    public func explainJson(
-        specJSON: String,
-        filterJSON: String? = nil,
-        analyze: Bool = false
-    ) throws -> String {
+    public func explainJson(specJSON: String, filterJSON: String? = nil, analyze: Bool = false) throws -> String {
         _ = revision
         return try engine.explainJson(specJson: specJSON, filterJson: filterJSON, analyze: analyze)
     }
 
-    public func explainInOverlayJson(
-        overlay: String,
-        specJSON: String,
-        filterJSON: String? = nil,
-        analyze: Bool = false
-    ) throws -> String {
+    public func explainInOverlayJson(overlay: String, specJSON: String, filterJSON: String? = nil, analyze: Bool = false) throws -> String {
         _ = revision
-        return try engine.explainInOverlayJson(
-            overlay: overlay,
-            specJson: specJSON,
-            filterJson: filterJSON,
-            analyze: analyze
-        )
+        return try engine.explainInOverlayJson(overlay: overlay, specJson: specJSON, filterJson: filterJSON, analyze: analyze)
     }
 
-    // MARK: - Optimistic Mutations
-
+    /// Apply an engine `MutationOp` (`sync_groups`, `{"t", "v"}` values) and send it.
     @discardableResult
     public func mutate(opJSON: String) async throws -> String {
         let eventId = "\(clientId):\(UUID().uuidString.lowercased())"
         let res = try engine.applyLocal(clientEventId: eventId, opJson: opJSON)
-        revision &+= 1
-        try? await flushPendingMutations()
+        changed(Set(instantModels).union(partialModels))
+        await sendPending()
         return res
     }
 
@@ -310,27 +866,22 @@ public final class SyncbaseClient {
         try engine.flushL0()
     }
 
-    // MARK: - Named Overlays
+    // MARK: - Named overlays
     //
     // Forks / drafts sharing the confirmed base. Writes stay local to the
     // overlay (never sent to the server) until `promoteOverlay` moves them
     // into the default optimistic overlay.
 
-    /// Create the named overlay `name`: empty, or a copy of the current
-    /// optimistic edits when `fromOptimistic`. Throws on an empty or taken name.
     public func createOverlay(name: String, fromOptimistic: Bool = false) throws {
         try engine.createOverlay(name: name, fromOptimistic: fromOptimistic)
         revision &+= 1
     }
 
-    /// Names of the named overlays, sorted.
     public func listOverlays() throws -> [String] {
         _ = revision
         return try engine.listOverlays()
     }
 
-    /// Apply `opJSON` (a `MutationOp`) to the named overlay only. Returns
-    /// `{"pending", "affected"}` JSON.
     @discardableResult
     public func mutateInOverlay(name: String, opJSON: String) throws -> String {
         let eventId = "\(clientId):\(UUID().uuidString.lowercased())"
@@ -339,224 +890,18 @@ public final class SyncbaseClient {
         return res
     }
 
-    /// Move the named overlay's mutations into the default optimistic
-    /// overlay, remove the overlay, and push them to the server. Returns
-    /// `{"pending", "affected"}` JSON.
     @discardableResult
     public func promoteOverlay(name: String) async throws -> String {
         let res = try engine.promoteOverlay(name: name)
-        revision &+= 1
-        try? await flushPendingMutations()
+        changed(Set(instantModels).union(partialModels))
+        await sendPending()
         return res
     }
 
-    /// Drop the named overlay and its edits. Returns whether it existed.
     @discardableResult
     public func discardOverlay(name: String) throws -> Bool {
         let existed = try engine.discardOverlay(name: name)
         revision &+= 1
         return existed
-    }
-
-    // MARK: - Server HTTP & WebSocket Transport
-
-    private func authorizedRequest(path: String, method: String = "GET") -> URLRequest {
-        var req = URLRequest(url: config.baseURL.appendingPathComponent(path))
-        req.httpMethod = method
-        req.setValue("application/vnd.syncbase.wire+bin", forHTTPHeaderField: "Accept")
-        req.setValue(String(config.schemaVersion), forHTTPHeaderField: "x-syncbase-schema-version")
-        if let token = config.token {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        } else {
-            req.setValue(config.userId, forHTTPHeaderField: "x-syncbase-user")
-        }
-        return req
-    }
-
-    private func decodeServerPayload(_ data: Data, response: URLResponse) throws -> String {
-        if let http = response as? HTTPURLResponse,
-           let ct = http.value(forHTTPHeaderField: "Content-Type"),
-           ct.contains("application/vnd.syncbase.wire+bin") {
-            return try decodeWireJson(bytes: data)
-        }
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    public func fetchBootstrap() async throws {
-        var components = URLComponents(url: config.baseURL.appendingPathComponent("sync/bootstrap"), resolvingAgainstBaseURL: false)!
-        components.queryItems = [
-            URLQueryItem(name: "groups", value: config.syncGroups.joined(separator: ",")),
-            URLQueryItem(name: "schemaVersion", value: String(config.schemaVersion)),
-        ]
-        var req = authorizedRequest(path: "sync/bootstrap")
-        req.url = components.url
-        let (data, resp) = try await session.data(for: req)
-        let jsonStr = try decodeServerPayload(data, response: resp)
-        if let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any],
-           let rows = obj["rows"] {
-            let rowsData = try JSONSerialization.data(withJSONObject: rows)
-            let newSeq = (obj["headSeq"] as? NSNumber)?.uint64Value
-            _ = try engine.hydrateRows(
-                rowsJson: String(decoding: rowsData, as: UTF8.self),
-                headSeq: newSeq
-            )
-            self.headSeq = engine.headSeq()
-            self.revision &+= 1
-        }
-    }
-
-    public func catchUpDelta() async throws {
-        var components = URLComponents(url: config.baseURL.appendingPathComponent("sync/delta"), resolvingAgainstBaseURL: false)!
-        components.queryItems = [
-            URLQueryItem(name: "afterSeq", value: String(headSeq)),
-            URLQueryItem(name: "groups", value: config.syncGroups.joined(separator: ",")),
-        ]
-        var req = authorizedRequest(path: "sync/delta")
-        req.url = components.url
-        let (data, resp) = try await session.data(for: req)
-        let batchJSON = try decodeServerPayload(data, response: resp)
-        _ = try engine.applyServerBatch(batchJson: batchJSON)
-        self.headSeq = engine.headSeq()
-        self.revision &+= 1
-    }
-
-    public func flushPendingMutations() async throws {
-        let pendingJSON = try engine.pendingMutationsJson()
-        guard pendingJSON != "[]" else { return }
-        if let ws = webSocketTask, connectionState == .connected {
-            let envelope = "{\"type\":\"mutate\",\"mutations\":\(pendingJSON)}"
-            let wire = try encodeWireJson(json: envelope)
-            try await ws.send(.data(wire))
-            return
-        }
-        var req = authorizedRequest(path: "sync/mutate", method: "POST")
-        req.setValue("application/vnd.syncbase.wire+bin", forHTTPHeaderField: "Content-Type")
-        let body = "{\"mutations\":\(pendingJSON)}"
-        req.httpBody = try encodeWireJson(json: body)
-        let (data, resp) = try await session.data(for: req)
-        let batchJSON = try decodeServerPayload(data, response: resp)
-        _ = try engine.applyServerBatch(batchJson: batchJSON)
-        self.headSeq = engine.headSeq()
-        self.revision &+= 1
-    }
-
-    public func subscribe(model: String, indexName: String, keyValue: String) {
-        let hash = subscriptionHash(model: model, indexName: indexName, keyValue: keyValue)
-        if activeSubscriptions.insert(hash).inserted {
-            sendSubscriptionsOverWS()
-        }
-    }
-
-    /// The model hash (`subscriptionHash(model, "*", "")`) of each instant model: the bootstrap
-    /// carries them whole, so a subscription set names them, or the server filters their events
-    /// out once the set is non-empty (RFC 0004 section 8.9).
-    private static func instantModelHashes(schemaJSON: String) -> Set<UInt32> {
-        guard let obj = try? JSONSerialization.jsonObject(with: Data(schemaJSON.utf8)) as? [String: Any],
-              let models = obj["models"] as? [String: Any] else { return [] }
-        var hashes: Set<UInt32> = []
-        for (name, model) in models where (model as? [String: Any])?["loadStrategy"] as? String == "instant" {
-            hashes.insert(subscriptionHash(model: name, indexName: "*", keyValue: ""))
-        }
-        return hashes
-    }
-
-    private func sendSubscriptionsOverWS() {
-        guard let ws = webSocketTask, connectionState == .connected else { return }
-        let list = activeSubscriptions.union(instantModelHashes).sorted().map(String.init).joined(separator: ",")
-        let json = "{\"type\":\"subscribe\",\"subscriptions\":[\(list)]}"
-        Task {
-            if let wire = try? encodeWireJson(json: json) {
-                try? await ws.send(.data(wire))
-            }
-        }
-    }
-
-    private func openWebSocket() {
-        var components = URLComponents(url: config.baseURL.appendingPathComponent("sync/ws"), resolvingAgainstBaseURL: false)!
-        components.scheme = (components.scheme == "https") ? "wss" : "ws"
-        var queryItems = [
-            URLQueryItem(name: "clientId", value: clientId),
-            URLQueryItem(name: "userId", value: config.userId),
-            URLQueryItem(name: "lastSeq", value: String(headSeq)),
-            URLQueryItem(name: "groups", value: config.syncGroups.joined(separator: ",")),
-            URLQueryItem(name: "schemaVersion", value: String(config.schemaVersion)),
-            URLQueryItem(name: "wire", value: "sbw1"),
-        ]
-        if let token = config.token {
-            queryItems.append(URLQueryItem(name: "token", value: token))
-        }
-        components.queryItems = queryItems
-
-        let task = session.webSocketTask(with: components.url!)
-        webSocketTask = task
-        task.resume()
-        connectionState = .connected
-        reconnectAttempt = 0
-        sendSubscriptionsOverWS()
-
-        receiveTask?.cancel()
-        receiveTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                do {
-                    let message = try await task.receive()
-                    let jsonStr: String
-                    switch message {
-                    case .data(let bytes):
-                        jsonStr = try decodeWireJson(bytes: bytes)
-                    case .string(let text):
-                        jsonStr = text
-                    @unknown default:
-                        continue
-                    }
-                    try self.handleIncomingFrame(jsonStr)
-                } catch {
-                    if !self.isDisposed {
-                        await self.scheduleReconnect()
-                    }
-                    return
-                }
-            }
-        }
-    }
-
-    private func handleIncomingFrame(_ jsonStr: String) throws {
-        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any],
-              let type = obj["type"] as? String else { return }
-        switch type {
-        case "delta":
-            if let batch = obj["batch"] {
-                let batchData = try JSONSerialization.data(withJSONObject: batch)
-                _ = try engine.applyServerBatch(batchJson: String(decoding: batchData, as: UTF8.self))
-                headSeq = engine.headSeq()
-                revision &+= 1
-            }
-        case "revoke":
-            if let removed = obj["removedGroups"] as? [String] {
-                let removedSet = Set(removed)
-                let remaining = config.syncGroups.filter { !removedSet.contains($0) }
-                _ = try engine.purgeUnauthorizedRows(allowedGroups: remaining)
-                revision &+= 1
-            }
-        case "evict":
-            if let keys = obj["keys"] {
-                let keysData = try JSONSerialization.data(withJSONObject: keys)
-                _ = try engine.evictRows(keysJson: String(decoding: keysData, as: UTF8.self))
-                revision &+= 1
-            }
-        default:
-            break
-        }
-    }
-
-    private func scheduleReconnect() async {
-        connectionState = .reconnecting
-        reconnectAttempt = min(reconnectAttempt + 1, 6)
-        let delayMs = UInt64(250 * (1 << reconnectAttempt))
-        try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
-        guard !isDisposed else { return }
-        try? await catchUpDelta()
-        openWebSocket()
-        try? await flushPendingMutations()
     }
 }
