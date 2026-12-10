@@ -680,7 +680,7 @@ table.compare tbody tr:last-child th, table.compare tbody tr:last-child td { bor
   .spec dl > div { border-right: 0; }
   .spec dl > div:nth-last-child(2) { border-bottom: 1px solid var(--line); }
   .footer .grid > div { grid-column: 1 / -1; border-right: 0; }
-  .nav-right .pill, .nav-right .gh { display: none; }
+  .nav-right .pill, .nav-right .md-link { display: none; }
   .hero-actions .cmd { width: 100%; }
   .log-head, .log-row { grid-template-columns: 44px 104px 1fr 34px; }
   .colophon { flex-direction: column; gap: 4px; }
