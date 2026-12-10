@@ -25,6 +25,8 @@ import type {
   SharedTabMessage,
   WebLocksLike,
 } from "./shared-syncbase-host.ts";
+import { HOST_PROTOCOL } from "./shared-syncbase-host.ts";
+import type { HostAddress } from "./opfs-worker.ts";
 import { SyncedStore, type SyncedStoreOptions } from "./store.ts";
 import { ATTACH_PORT_MESSAGE } from "./host.ts";
 import { type ConnectionState, RemoteQueryError, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
@@ -109,6 +111,8 @@ export class SharedPortClient {
     this._port = port;
     port.addEventListener("message", this._onMessage);
     port.start?.();
+    // Another host: it has not heard where the server is.
+    this._configured = null;
     this.failPending("host replaced");
   }
 
@@ -554,6 +558,16 @@ export interface BrowserSyncbaseOptions {
   /** Must equal the worker entry's `schemaVersion` (default: the lockfile's, else 1). */
   schemaVersion?: number;
   onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
+  /**
+   * The app was opened or reloaded in another tab on another build (after a deploy), and this
+   * tab's host handed the local database to that build's host: one host opens it at a time.
+   * A tab whose build has the same schema and host protocol (`HOST_PROTOCOL`) connects to that
+   * host and keeps running; this is not called. It is called for a tab that cannot talk to that
+   * host. Default: reload the page, which loads the new build. The tab's writes are in the
+   * database. Give a function to ask the user first; the store answers nothing until the page
+   * is reloaded.
+   */
+  onDatabaseHandedOver?: () => void;
   onReject?: SyncedStoreOptions["onReject"];
   maxCachedModels?: number;
   dehydrateAfterMs?: number;
@@ -605,6 +619,20 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
     mode = leader.role === "follower" ? "follower-tab" : "leader-tab";
     close = () => leader.close();
   }
+  const outdated = options.onDatabaseHandedOver ?? reloadForNewBuild;
+  // The host of another build has the local database now. Its worker speaks to this tab as the
+  // tab's own did when the schema (the worker's name carries its fingerprint) and the protocol
+  // are the same: the tab connects to it and goes on, with its views on screen.
+  const follow = (to: HostAddress | null) => {
+    if (mode !== "shared-worker" || !to || to.name !== name || to.protocol !== HOST_PROTOCOL) return outdated();
+    try {
+      const next = new SharedWorker(to.url, { name: to.name, type: to.module ? "module" : "classic" });
+      next.addEventListener("error", outdated);
+      store._rebindHost(next.port as unknown as SharedPortLike);
+    } catch {
+      outdated();
+    }
+  };
   const store = new SyncedStore({
     models: options.models,
     ...(options.lockfile ? { lockfile: options.lockfile } : {}),
@@ -618,6 +646,7 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
     ...(options.syncGroups ? { syncGroups: options.syncGroups } : {}),
     ...(options.schemaVersion !== undefined ? { schemaVersion: options.schemaVersion } : {}),
     ...(options.onUpgradeRequired ? { onUpgradeRequired: options.onUpgradeRequired } : {}),
+    onDatabaseHandedOver: follow,
     ...(options.onReject ? { onReject: options.onReject } : {}),
     ...(options.maxCachedModels !== undefined ? { maxCachedModels: options.maxCachedModels } : {}),
     ...(options.dehydrateAfterMs !== undefined ? { dehydrateAfterMs: options.dehydrateAfterMs } : {}),
@@ -632,6 +661,22 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
       close();
     },
   };
+}
+
+/**
+ * Reload the page for the build that took the local database, for a tab that cannot talk to
+ * that build's host. Not twice within ten seconds: two tabs that keep loading different builds
+ * (a cached page) would reload each other forever.
+ */
+function reloadForNewBuild(): void {
+  const key = "syncbase:reloaded-for-new-build";
+  const last = Number(window.sessionStorage?.getItem(key) ?? 0);
+  if (Date.now() - last < 10_000) {
+    console.warn("syncbase: another build of this app took the local database again; reload this tab to continue");
+    return;
+  }
+  window.sessionStorage?.setItem(key, String(Date.now()));
+  window.location.reload();
 }
 
 /**

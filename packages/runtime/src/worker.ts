@@ -114,6 +114,24 @@ export interface SyncbaseWorkerConfig<TEnv> {
     shardKey: string,
   ): Promise<Response>;
   segmentCodec?: SegmentCodec;
+  /**
+   * Cache API calls a request may spend on the edge cache of segment and index ranges
+   * (`createEdgeCachedR2`). Default: 50, what Workers Free allows; Workers Paid allows 1,000.
+   */
+  edgeCacheCallsPerRequest?: number;
+  /**
+   * How long an isolate reuses a workspace's `manifest.json` for queries (`EdgeIndexCaches`,
+   * `rootMaxAgeMs`). Default 0: every query reads it, a round trip to the bucket. A query never
+   * misses a write either way; keep it well below the compactions' `checkpointLifetimeMs`.
+   */
+  manifestMaxAgeMs?: number;
+  /**
+   * The caches of immutable objects this handler's readers use (decoded footers and lists,
+   * index levels, byte ranges, levels manifests). Default: its own set, made with
+   * `manifestMaxAgeMs`. Pass one to share it with other readers of the isolate (a bootstrap
+   * the host answers itself), so each object is held once.
+   */
+  indexCaches?: EdgeIndexCaches;
   /** `"plain"` (default) or `"hashed"` object key prefixes; must match the sequencers'. */
   keyPrefixMode?: KeyPrefixMode;
   /**
@@ -151,10 +169,11 @@ export interface SyncbaseWorkerConfig<TEnv> {
  *   pushdown into the Rust engine over R2 segments + hot rows (sync groups enforced in Rust)
  */
 export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
-  // `manifests/<id>.json` objects are immutable: one cache for the isolate.
-  const levelsCache: LevelsManifestCache = new MemoryLevelsManifestCache();
-  // Footers, index levels and byte ranges of immutable objects: one set per isolate.
-  const indexCaches = new EdgeIndexCaches({ levels: levelsCache });
+  // Footers, index levels and byte ranges of immutable objects, and the immutable
+  // `manifests/<id>.json` objects: one set per isolate.
+  const indexCaches =
+    config.indexCaches ?? new EdgeIndexCaches({ levels: new MemoryLevelsManifestCache(), rootMaxAgeMs: config.manifestMaxAgeMs });
+  const levelsCache: LevelsManifestCache = indexCaches.levels;
   return {
     async fetch(request: Request, env: TEnv): Promise<Response> {
       const auth = await config.authenticate(request, env);
@@ -164,7 +183,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
       const url = new URL(request.url);
       const rawR2 = config.getR2(env);
-      const r2 = createEdgeCachedR2(rawR2);
+      const r2 = createEdgeCachedR2(rawR2, { maxCacheCalls: config.edgeCacheCallsPerRequest });
       const packStore =
         config.getObjectStore?.(env) ??
         (typeof (rawR2 as { list?: unknown }).list === "function" ? wrapR2Bucket(rawR2) : undefined);

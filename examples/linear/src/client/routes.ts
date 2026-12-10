@@ -1,5 +1,5 @@
-import { type ReactNode, createElement, startTransition, useLayoutEffect, useMemo, useState } from "react";
-import { Router, UNSAFE_createBrowserHistory, generatePath, matchPath, useMatch, useNavigate, useSearchParams } from "react-router";
+import { type ReactNode, createElement, useLayoutEffect, useMemo, useState } from "react";
+import { Router, UNSAFE_createBrowserHistory, generatePath, matchPath, useLocation, useNavigate, useSearchParams } from "react-router";
 
 /** The app's URLs, relative to wherever it is mounted. The open issue and the layout live in the query string. */
 export const ROUTES = {
@@ -32,8 +32,8 @@ function scopePath(scope: ViewScope): string {
   return generatePath(ROUTES.project, { projectId: scope.projectId });
 }
 
-/** The view a path (below `APP_BASE`) shows. */
-export function scopeOfPath(pathname: string): ViewScope {
+/** The view a path (below `APP_BASE`) names; `null` when it names none (the app's root). */
+function scopeOfPath(pathname: string): ViewScope | null {
   const team = matchPath(ROUTES.team, pathname);
   if (team?.params.teamId) {
     const filter = TEAM_FILTERS.find((f) => f === team.params.filter) ?? "all";
@@ -43,48 +43,52 @@ export function scopeOfPath(pathname: string): ViewScope {
   if (cycle?.params.cycleId) return { kind: "cycle", cycleId: cycle.params.cycleId };
   const project = matchPath(ROUTES.project, pathname);
   if (project?.params.projectId) return { kind: "project", projectId: project.params.projectId };
-  return DEFAULT_SCOPE;
+  return null;
+}
+
+/** Where this browser keeps the view it showed last, per mount point (a hosted room has its own). */
+const LAST_VIEW_KEY = `linear:last-view:${APP_BASE}`;
+
+/** Remember the view on screen: the app's root opens it on the next visit (`viewToOpen`). */
+export function rememberView(scope: ViewScope): void {
+  localStorage.setItem(LAST_VIEW_KEY, scopePath(scope));
 }
 
 /**
- * The app's router (React Router's `BrowserRouter`, with the priority of a navigation chosen
- * here). A push renders with the priority its caller gave it: `goTo` renders a view whose
- * queries are all cached at once, in the click's own frame, and starts a transition for one
- * that has to wait for the host (the previous view stays meanwhile). Back and forward render
- * at once when the view is cached, else in a transition.
+ * The view to open, known before the router is mounted (`LinearApp` asks for its rows first):
+ * the one the address names, else the one shown last, which the address then names too, else
+ * the default view.
  */
-export function LinearRouter({ children, cached }: { children: ReactNode; cached: (scope: ViewScope) => boolean }) {
+export function viewToOpen(): ViewScope {
+  const named = scopeOfPath(window.location.pathname.slice(APP_BASE.length) || "/");
+  if (named) return named;
+  const last = localStorage.getItem(LAST_VIEW_KEY);
+  const scope = last ? scopeOfPath(last) : null;
+  if (!scope) return DEFAULT_SCOPE;
+  window.history.replaceState(window.history.state, "", `${APP_BASE}${last}${window.location.search}`);
+  return scope;
+}
+
+/**
+ * The app's router (React Router's `BrowserRouter`). Every navigation renders at once: the
+ * address and the sidebar follow a click, Back or Forward in its own frame, so the next click
+ * lands on what the address names. Only the title and the issue list wait for a view that is
+ * not cached: they stay the previous view's until the next view's rows are in (`LinearWorkspace`).
+ */
+export function LinearRouter({ children }: { children: ReactNode }) {
   const history = useMemo(() => UNSAFE_createBrowserHistory({ v5Compat: true }), []);
   const [state, setState] = useState({ action: history.action, location: history.location });
-  useLayoutEffect(
-    () =>
-      history.listen(({ action, location }) => {
-        const next = { action, location };
-        const path = location.pathname.startsWith(APP_BASE) ? location.pathname.slice(APP_BASE.length) : location.pathname;
-        if (action === "POP" && !cached(scopeOfPath(path))) startTransition(() => setState(next));
-        else setState(next);
-      }),
-    [history, cached],
-  );
+  useLayoutEffect(() => history.listen(({ action, location }) => setState({ action, location })), [history]);
   return createElement(Router, { basename: APP_BASE, location: state.location, navigationType: state.action, navigator: history }, children);
 }
 
 /** Current view from the URL, and navigation that keeps unrelated query parameters (`?user=`). */
 export function useLinearRoute() {
-  const team = useMatch(ROUTES.team);
-  const cycle = useMatch(ROUTES.cycle);
-  const project = useMatch(ROUTES.project);
+  const { pathname } = useLocation();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
 
-  const filter = TEAM_FILTERS.find((f) => f === team?.params.filter) ?? "all";
-  const scope: ViewScope = team?.params.teamId
-    ? { kind: "team", teamId: team.params.teamId, filter }
-    : cycle?.params.cycleId
-      ? { kind: "cycle", cycleId: cycle.params.cycleId }
-      : project?.params.projectId
-        ? { kind: "project", projectId: project.params.projectId }
-        : DEFAULT_SCOPE;
+  const scope = scopeOfPath(pathname) ?? DEFAULT_SCOPE;
   const layout: Layout = params.get("layout") === "board" ? "board" : "list";
 
   return {

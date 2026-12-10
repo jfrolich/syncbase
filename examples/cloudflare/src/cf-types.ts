@@ -8,7 +8,7 @@ export interface DurableObjectStubLike {
 
 export interface DurableObjectNamespaceLike {
   idFromName(name: string): unknown;
-  get(id: unknown): DurableObjectStubLike;
+  get(id: unknown, options?: { locationHint?: string }): DurableObjectStubLike;
 }
 
 export interface R2BucketWithList extends R2BucketLike {
@@ -39,6 +39,10 @@ export interface ExecutionContextLike {
 export interface Env {
   SEQUENCER: DurableObjectNamespaceLike;
   FANOUT: DurableObjectNamespaceLike;
+  /** The reader of a pinned workspace (`RoomReaderDO`). */
+  READER: DurableObjectNamespaceLike;
+  /** Objects that read byte ranges from the bucket for a reader (`RangeLoaderDO`). */
+  LOADER: DurableObjectNamespaceLike;
   SEGMENTS: R2BucketWithList;
   ASSETS: { fetch(input: Request | string): Promise<Response> };
   /** Set to "1" only by the end-to-end test (`wrangler dev --var TEST_HOOKS:1`) to expire a room on demand. */

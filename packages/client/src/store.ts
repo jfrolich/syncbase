@@ -4,6 +4,7 @@ import { type LiveHostStatus, LiveHostClient } from "./host.ts";
 import { type HostSyncStatus, type SliceKey, modelSlice } from "./host-sync.ts";
 import { SharedPortClient } from "./shared-syncbase-client.ts";
 import type { HostEngineRequest, HostSyncRequest, SharedPortLike } from "./shared-syncbase-host.ts";
+import type { HostAddress } from "./opfs-worker.ts";
 import { DEFAULT_PAGE_SIZE, type CollectionOptions, ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type ModelClass, getModelMeta } from "./decorators.ts";
@@ -85,6 +86,13 @@ export interface SyncedStoreOptions {
   schemaVersion?: number;
   /** Invoked when the server or the host needs another schema version of this tab. */
   onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
+  /**
+   * Invoked when this store's host handed the local database to the host of another build of
+   * the app and closed (`HostSyncStatus.databaseHandedOver`): the store is answered nothing
+   * until it talks to the host that has it (`to`, see `_rebindHost`). `createBrowserSyncbase`
+   * connects to that host, or reloads the page when the tab cannot talk to it.
+   */
+  onDatabaseHandedOver?: (to: HostAddress | null) => void;
   /**
    * Called when the host or the server rejects one of this store's writes, after the cache
    * dropped it (RFC 0004 section 6.5). `op` is the write as the store sent it; the write's
@@ -180,6 +188,7 @@ export class SyncedStore {
   private readonly _persistenceBackend = signal<string>("host");
   private readonly _upgradeRequired = signal<UpgradeRequiredInfo | null>(null);
   private readonly _onUpgradeRequired?: (info: UpgradeRequiredInfo) => void;
+  private readonly _onDatabaseHandedOver?: (to: HostAddress | null) => void;
   private readonly _dehydrateAfterMs: number;
   private readonly _alwaysDehydrateOnIdle: boolean;
   private readonly _dehydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -196,6 +205,7 @@ export class SyncedStore {
     this.schema = resolved.schema;
     this.schemaVersion = resolved.schemaVersion;
     this._onUpgradeRequired = options.onUpgradeRequired;
+    this._onDatabaseHandedOver = options.onDatabaseHandedOver;
     this._syncGroups = [...(options.syncGroups ?? [])];
     this._alwaysDehydrateOnIdle = options.dehydrateAfterMs !== undefined;
     this._dehydrateAfterMs = options.dehydrateAfterMs ?? 30_000;
@@ -954,6 +964,7 @@ export class SyncedStore {
 
   /** The host's sync loop status: cursors, durable watermark, upgrade notice. */
   private applySyncStatus(st: HostSyncStatus): void {
+    if (st.databaseHandedOver && !this._hostSync?.databaseHandedOver) this._onDatabaseHandedOver?.(st.databaseHandedOver.to);
     this._hostSync = st;
     if (st.headSeq > this._hostHead || st.headSeq === 0) this._hostHead = st.headSeq;
     runInTransition(() => {

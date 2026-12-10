@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -7,14 +8,18 @@ import {
   FaultInjectingObjectStore,
   MemoryObjectStore,
   MemorySegmentBlockCache,
+  type PageCacheSql,
   type SegmentBlockCache,
+  SqlPageCache,
   cacheForRole,
   cachePolicy,
   ObjectStoreCapabilityError,
   ObjectStoreError,
   type ObjectStoreLike,
   type R2BucketLike,
+  type R2ObjectBodyLike,
   WorkspaceSequencer,
+  createEdgeCachedR2,
   objectStoreAsR2Bucket,
   probeObjectStoreCapabilities,
   segmentBlockCacheKey,
@@ -319,6 +324,221 @@ describe("stores stay usable as R2BucketLike", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("createEdgeCachedR2", () => {
+  /** `caches.default` as a Worker has it: a request may make `limit` calls, then every call throws. */
+  function fakeEdgeCache(limit: number) {
+    const held = new Map<string, ArrayBuffer>();
+    const state = { calls: 0, refused: 0, limit };
+    const call = () => {
+      if (state.calls >= state.limit) {
+        state.refused++;
+        throw new Error("Too many subrequests by single Worker invocation.");
+      }
+      state.calls++;
+    };
+    const cache = {
+      async match(request: Request) {
+        call();
+        const hit = held.get(request.url);
+        return hit ? new Response(hit.slice(0)) : undefined;
+      },
+      async put(request: Request, response: Response) {
+        call();
+        held.set(request.url, await response.arrayBuffer());
+      },
+    };
+    return { cache, state, nextRequest: () => ((state.calls = 0), (state.refused = 0)) };
+  }
+
+  test("a request spends no more cache calls than it may, reads the rest from the bucket, and the cache fills over requests", async () => {
+    const bytes = new Uint8Array(1000).map((_, i) => (i * 7) & 0xff);
+    const inner = new MemoryObjectStore();
+    await inner.put("w/segments/a.sbseg", bytes);
+    await inner.put("w/manifest.json", "{}");
+    let gets = 0;
+    const bucket: R2BucketLike = {
+      get: (key, options) => (gets++, inner.get(key, options)),
+      put: (k, v, o) => inner.put(k, v as Uint8Array, o),
+      delete: (k) => inner.delete(k),
+    };
+    const ranges = [0, 100, 200, 300, 400].map((offset) => ({ offset, length: 100 }));
+    const read = async (r2: R2BucketLike, range: { offset: number; length: number }) => {
+      const got = new Uint8Array(await (await r2.get("w/segments/a.sbseg", { range }))!.arrayBuffer());
+      expect(Array.from(got)).toEqual(Array.from(bytes.slice(range.offset, range.offset + range.length)));
+    };
+    const edge = fakeEdgeCache(6);
+    const globals = globalThis as { caches?: unknown };
+    const before = globals.caches;
+    globals.caches = { default: edge.cache };
+    try {
+      // Cold, all at once: three ranges are looked up and stored (six calls), two are read directly.
+      let r2 = createEdgeCachedR2(bucket, { maxCacheCalls: 6 });
+      await Promise.all(ranges.map((range) => read(r2, range)));
+      expect({ gets, ...edge.state }).toEqual({ gets: 5, calls: 6, refused: 0, limit: 6 });
+
+      // A hit costs one call, so each later request has calls left to store another range.
+      const perRequest: Array<{ gets: number; calls: number; refused: number }> = [];
+      for (let request = 0; request < 3; request++) {
+        gets = 0;
+        edge.nextRequest();
+        r2 = createEdgeCachedR2(bucket, { maxCacheCalls: 6 });
+        for (const range of ranges) await read(r2, range);
+        perRequest.push({ gets, calls: edge.state.calls, refused: edge.state.refused });
+      }
+      expect(perRequest).toEqual([
+        { gets: 2, calls: 5, refused: 0 },
+        { gets: 1, calls: 6, refused: 0 },
+        { gets: 0, calls: 5, refused: 0 },
+      ]);
+
+      // The manifest changes in place: never cached.
+      edge.nextRequest();
+      expect(await (await r2.get("w/manifest.json"))!.text()).toBe("{}");
+      expect(edge.state.calls).toBe(0);
+
+      // The request spent its calls elsewhere: the first lookup fails, and every read is still answered.
+      edge.state.limit = 0;
+      gets = 0;
+      r2 = createEdgeCachedR2(bucket);
+      for (const range of ranges) await read(r2, range);
+      expect({ gets, ...edge.state }).toEqual({ gets: 5, calls: 0, refused: 1, limit: 0 });
+    } finally {
+      globals.caches = before;
+    }
+  });
+});
+
+/** SQLite as a Durable Object's `ctx.storage.sql` gives it: BLOBs are bound and returned as `ArrayBuffer`. */
+function durableObjectSql(db: Database): PageCacheSql {
+  return {
+    exec<T>(query: string, ...bindings: unknown[]) {
+      const stmt = db.query(query);
+      const args = bindings.map((b) => (b instanceof ArrayBuffer ? new Uint8Array(b) : b)) as any[];
+      if (!/^\s*SELECT/i.test(query)) {
+        stmt.run(...args);
+        return { toArray: () => [] as T[] };
+      }
+      const rows = (stmt.all(...args) as Record<string, unknown>[]).map((r) =>
+        Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Uint8Array ? v.slice().buffer : v])),
+      );
+      return { toArray: () => rows as T[] };
+    },
+  };
+}
+
+describe("SqlPageCache", () => {
+  /** An object of `size` bytes whose byte `i` is `(seed + i * 7) % 251`. */
+  const content = (seed: number, size: number) => Uint8Array.from({ length: size }, (_, i) => (seed + i * 7) % 251);
+  const slice = (seed: number, offset: number, length: number) => Array.from(content(seed, offset + length).subarray(offset));
+  /** A bucket of two objects (`a`: 1,000 bytes, `b`: 130) that records every range read from it. */
+  function bucket() {
+    const store = new MemoryObjectStore();
+    const reads: string[] = [];
+    const r2: R2BucketLike = {
+      async get(key, options) {
+        const r = options?.range;
+        reads.push(r ? `${key}@${r.offset}+${r.length}` : key);
+        return store.get(key, options) as Promise<R2ObjectBodyLike | null>;
+      },
+      put: (key, value, options) => store.put(key, value as Uint8Array, options),
+      delete: (key) => store.delete(key),
+    };
+    return { store, reads, r2 };
+  }
+  const read = async (r2: R2BucketLike, key: string, offset: number, length: number) =>
+    Array.from(new Uint8Array(await (await r2.get(key, { range: { offset, length } }))!.arrayBuffer()));
+
+  test("a range inside what fill read is answered from the table, also after a restart; any other is the bucket's, and stores nothing", async () => {
+    const { store, reads, r2 } = bucket();
+    await store.put("a", content(3, 1000));
+    await store.put("b", content(9, 130));
+    const db = new Database(":memory:");
+    const cache = new SqlPageCache(durableObjectSql(db), { pageBytes: 100 });
+    cache.setObjects("", new Map([["a", 1000], ["b", 130]]));
+    // Bytes 250..550 of `a` lie in pages 2..5, and `b` is two pages, the last one short.
+    const ranges = [{ key: "a", offset: 250, length: 300 }, { key: "b", offset: 0, length: 130 }];
+    expect(await cache.fill(r2, ranges, { budgetBytes: 10_000, concurrency: 1 })).toEqual({ bytes: 530, ranges: 2, full: false });
+    expect(reads).toEqual(["a@200+400", "b@0+130"]);
+    reads.length = 0;
+    const paged = cache.through(r2);
+    // Ranges in those pages, whoever asks and also across their boundaries, read nothing.
+    expect(await read(paged, "a", 200, 1)).toEqual(slice(3, 200, 1));
+    expect(await read(paged, "a", 350, 70)).toEqual(slice(3, 350, 70));
+    expect(await read(paged, "a", 499, 101)).toEqual(slice(3, 499, 101));
+    expect(await read(paged, "b", 95, 35)).toEqual(slice(9, 95, 35));
+    expect([reads, cache.hits]).toEqual([[], 4]);
+    // A range that reaches past them (page 6) is read from the bucket as it was asked for, every time.
+    for (let i = 0; i < 2; i++) expect(await read(paged, "a", 580, 40)).toEqual(slice(3, 580, 40));
+    expect(reads).toEqual(["a@580+40", "a@580+40"]);
+    expect([cache.byteSize, cache.misses]).toEqual([530, 2]);
+
+    // The reader was evicted from memory and started again: the table still answers.
+    const restarted = new SqlPageCache(durableObjectSql(db), { pageBytes: 100 });
+    expect([restarted.byteSize, [...restarted.objects.keys()]]).toEqual([530, ["a", "b"]]);
+    reads.length = 0;
+    expect(await read(restarted.through(r2), "a", 250, 300)).toEqual(slice(3, 250, 300));
+    expect(reads).toEqual([]);
+    // An object it was not told of, and a read without a range, go to the bucket as they are.
+    await store.put("c", content(1, 50));
+    expect(await read(restarted.through(r2), "c", 10, 20)).toEqual(slice(1, 10, 20));
+    expect(new Uint8Array(await (await restarted.through(r2).get("a"))!.arrayBuffer())).toHaveLength(1000);
+    expect(reads).toEqual(["c@10+20", "a"]);
+  });
+
+  test("fill reads in order and within its budget, goes on where it stopped, and stops when the table is full", async () => {
+    const { store, reads, r2 } = bucket();
+    await store.put("a", content(3, 1000));
+    await store.put("b", content(9, 130));
+    const cache = new SqlPageCache(durableObjectSql(new Database(":memory:")), { pageBytes: 100, maxBytes: 750 });
+    cache.setObjects("", new Map([["a", 1000], ["b", 130]]));
+    const ranges = [
+      { key: "b", offset: 0, length: 130 },
+      { key: "a", offset: 250, length: 500 },
+      { key: "a", offset: 0, length: 1000 },
+    ];
+    // 450 bytes at most, 300 a request: all of `b`, then pages 2..4 of `a`; pages 5..7 would pass the budget.
+    expect(await cache.fill(r2, ranges, { budgetBytes: 450, requestBytes: 300, concurrency: 1 })).toEqual({ bytes: 430, ranges: 1, full: false });
+    expect(reads).toEqual(["b@0+130", "a@200+300"]);
+    // The next call goes on from the first range not held, and stops at the request the table has no room for.
+    reads.length = 0;
+    expect(await cache.fill(r2, ranges.slice(1), { budgetBytes: 10_000, requestBytes: 300, concurrency: 1 })).toEqual({ bytes: 300, ranges: 1, full: true });
+    expect(reads).toEqual(["a@500+300"]);
+    expect(cache.byteSize).toBe(730);
+    // Everything a range names is held: nothing is read.
+    reads.length = 0;
+    expect(await cache.fill(r2, ranges.slice(0, 2), { budgetBytes: 10_000 })).toEqual({ bytes: 0, ranges: 2, full: false });
+    expect(await read(cache.through(r2), "a", 250, 500)).toEqual(slice(3, 250, 500));
+    expect(reads).toEqual([]);
+  });
+
+  test("pages of objects that are named no longer go at once", async () => {
+    const { store, reads, r2 } = bucket();
+    await store.put("a", content(3, 1000));
+    await store.put("b", content(9, 130));
+    const cache = new SqlPageCache(durableObjectSql(new Database(":memory:")), { pageBytes: 100 });
+    cache.setObjects("", new Map([["a", 1000], ["b", 130]]));
+    const paged = cache.through(r2);
+    await cache.fill(r2, [{ key: "a", offset: 0, length: 300 }, { key: "b", offset: 0, length: 130 }], { budgetBytes: 10_000 });
+    expect(cache.byteSize).toBe(430);
+    // A compaction replaced `a`: its pages go, and a read of it is the bucket's.
+    cache.setObjects("", new Map([["b", 130]]));
+    expect(cache.byteSize).toBe(130);
+    reads.length = 0;
+    expect(await read(paged, "a", 0, 100)).toEqual(slice(3, 0, 100));
+    expect(reads).toEqual(["a@0+100"]);
+    // Objects of another storage root stay when one root's objects are named.
+    cache.setObjects("x/", new Map([["x/c", 50]]));
+    expect([cache.byteSize, [...cache.objects.keys()]]).toEqual([130, ["b", "x/c"]]);
+    expect(await read(paged, "b", 100, 30)).toEqual(slice(9, 100, 30));
+    expect(reads).toEqual(["a@0+100"]);
+    // An object of another size under a known key is another object.
+    cache.setObjects("", new Map([["b", 120]]));
+    expect(cache.byteSize).toBe(0);
+    // An object the bucket does not have reads as missing (the reader then loads a fresh manifest).
+    expect(await paged.get("x/c", { range: { offset: 0, length: 10 } })).toBeNull();
   });
 });
 

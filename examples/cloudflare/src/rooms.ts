@@ -25,6 +25,44 @@ export function newRoomId(now = Date.now(), random = crypto.getRandomValues(new 
   return `${day}-${suffix}`;
 }
 
+/**
+ * A workspace built elsewhere and uploaded to the bucket (`examples/linear/server/jira`), served
+ * under a fixed room name. It is not a demo room: it does not expire and is never reset, and its
+ * sync groups are the ones `workspace.json` next to its manifest lists.
+ */
+export interface PinnedRoom {
+  app: AppSlug;
+  /** The workspace's prefix in the bucket is `workspaces/<workspaceId>/`. */
+  workspaceId: string;
+  /**
+   * It is the app's shared workspace: `/<app>/` opens it where it is uploaded, and the app's seed
+   * (the demo's own teams) is committed on top of the upload once.
+   */
+  shared?: boolean;
+  /**
+   * Where the room's Durable Objects are created (a Durable Object location hint): where the
+   * bucket is. Without it they are created near the first visitor and stay there, and every
+   * query asks the sequencer for its unflushed rows: an ocean away from the bucket and from most
+   * visitors, that was 150 ms or more per query.
+   */
+  location?: string;
+}
+
+const PINNED_ROOMS: Readonly<Record<string, PinnedRoom>> = {
+  // A million real issues: The Public Jira Dataset as a Linear workspace. The bucket is in WEUR.
+  jira: { app: "linear", workspaceId: "linear-demo", shared: true, location: "weur" },
+};
+
+export function pinnedRoom(app: AppSlug, room: string): PinnedRoom | null {
+  const pinned = Object.hasOwn(PINNED_ROOMS, room) ? PINNED_ROOMS[room]! : null;
+  return pinned?.app === app ? pinned : null;
+}
+
+/** The pinned room that is an app's shared workspace, if it has one. */
+export function sharedPinnedRoom(app: AppSlug): string | null {
+  return Object.keys(PINNED_ROOMS).find((room) => PINNED_ROOMS[room]!.app === app && PINNED_ROOMS[room]!.shared) ?? null;
+}
+
 const SHARED_SUFFIX = "shared";
 
 /**
@@ -100,17 +138,27 @@ export function roomIdentity(app: AppSlug, room: string): string {
   return `${app}:${room}`;
 }
 
+/**
+ * The Durable Objects of a room: their name, and where to create them. A hint only applies when
+ * an object is first created, so a room with a location has its own object name.
+ */
+export function roomObject(identity: string): { name: string; locationHint?: string } {
+  const parsed = parseRoomIdentity(identity);
+  const location = parsed ? pinnedRoom(parsed.app, parsed.room)?.location : undefined;
+  return location ? { name: `${identity}@${location}`, locationHint: location } : { name: identity };
+}
+
 export function parseRoomIdentity(identity: string): { app: AppSlug; room: string } | null {
   const i = identity.indexOf(":");
   if (i <= 0) return null;
   const app = identity.slice(0, i);
   const room = identity.slice(i + 1);
-  if (!isAppSlug(app) || roomCreatedAt(room) === null) return null;
+  if (!isAppSlug(app) || (roomCreatedAt(room) === null && !pinnedRoom(app, room))) return null;
   return { app, room };
 }
 
 export function workspaceId(app: AppSlug, room: string): string {
-  return `ex-${app}-${room}`;
+  return pinnedRoom(app, room)?.workspaceId ?? `ex-${app}-${room}`;
 }
 
 /** Display names come from `?user=`; keep them short and boring. */

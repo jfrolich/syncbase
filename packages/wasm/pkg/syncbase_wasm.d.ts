@@ -340,7 +340,15 @@ export class WasmFooterCache {
     free(): void;
     [Symbol.dispose](): void;
     clear(): void;
-    constructor();
+    /**
+     * `segment_footer_bytes`: keep at most about this many decoded bytes of
+     * segment footers, dropping the ones used longest ago (absent or 0:
+     * keep all). A segment footer lists every data block of its segment, so
+     * a store with small blocks has large ones: megabytes each, where a
+     * Worker isolate has 128 MB. Index footers are always kept: every query
+     * of a model reads all of them.
+     */
+    constructor(segment_footer_bytes?: number | null);
     /**
      * Drop entries of objects not in `live_keys_json` (objects no manifest
      * names any more).
@@ -819,7 +827,7 @@ export interface InitOutput {
     readonly wasmengine_takeJobAffected: (a: number) => [number, number, number, number];
     readonly wasmexecutormanifest_new: (a: number, b: number) => [number, number, number];
     readonly wasmfootercache_clear: (a: number) => void;
-    readonly wasmfootercache_new: () => number;
+    readonly wasmfootercache_new: (a: number) => number;
     readonly wasmfootercache_retain: (a: number, b: number, c: number) => [number, number];
     readonly wasmfootercache_size: (a: number) => number;
     readonly wasmindexexecution_absorbInto: (a: number, b: number, c: number) => void;

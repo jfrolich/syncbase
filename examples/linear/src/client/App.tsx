@@ -57,6 +57,7 @@ import {
   useReactive,
   useSyncbase,
 } from "@syncbase/react";
+import { autorun } from "@syncbase/reactive";
 import {
   ArrowRight,
   Box,
@@ -87,7 +88,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useTransition,
 } from "react";
 import type * as Y from "yjs";
 import {
@@ -106,8 +106,8 @@ import {
 import lockfile from "../../syncbase.lock.json";
 import { convertLegacyDescription } from "../shared/rich-text.ts";
 import { RichTextEditor, useEditingPeers } from "./RichText.tsx";
-import { PAGE, groupCountQuery, groupQuery, preloadView, scopeStatuses, teamCountQuery, viewCached } from "./queries.ts";
-import { APP_BASE, type Layout, LinearRouter, type ViewScope, useLinearRoute } from "./routes.ts";
+import { PAGE, firstAnswer, groupCountQuery, groupQuery, preloadView, scopeStatuses, teamCountQuery, viewCached } from "./queries.ts";
+import { APP_BASE, type Layout, LinearRouter, type ViewScope, rememberView, useLinearRoute, viewToOpen } from "./routes.ts";
 
 /** Hosted demo rooms (`/<app>/r/<room>/`) each keep their own local replica. */
 const ROOM_SUFFIX = (() => {
@@ -117,14 +117,24 @@ const ROOM_SUFFIX = (() => {
 
 /**
  * Everyone sees every team: the sync groups are the workspace's teams. The last list seen is kept,
- * so a reload asks for the same groups at once. A first visit asks the server (`/api/sync-groups`,
- * the dev server's; the seed's teams where there is none), so the first queries already carry them.
+ * so a reload asks for the same groups at once. On a first visit they come with the page where the
+ * server put them there (`window.__linearSyncGroups`, the hosted examples), else from the server
+ * (`/api/sync-groups`, the dev server's; the seed's teams where there is none), so the first
+ * queries already carry them.
  */
 const syncGroupsKey = (dbName: string) => `${dbName}:sync-groups`;
 
-async function workspaceSyncGroups(dbName: string): Promise<string[]> {
+/** The groups known without asking: the last list seen, or the list that came with the page. */
+function knownSyncGroups(dbName: string): string[] | null {
   const saved = localStorage.getItem(syncGroupsKey(dbName));
   if (saved) return JSON.parse(saved) as string[];
+  const inPage = (window as { __linearSyncGroups?: unknown }).__linearSyncGroups;
+  if (!Array.isArray(inPage) || inPage.length === 0) return null;
+  localStorage.setItem(syncGroupsKey(dbName), JSON.stringify(inPage));
+  return inPage as string[];
+}
+
+async function workspaceSyncGroups(dbName: string): Promise<string[]> {
   const res = await fetch(`${SERVER_URL}/api/sync-groups`).catch(() => null);
   const groups = res?.ok ? ((await res.json()) as string[]) : ["team:eng", "team:des", "team:plt"];
   localStorage.setItem(syncGroupsKey(dbName), JSON.stringify(groups));
@@ -200,10 +210,10 @@ type PaletteAction =
 export function App() {
   const [userHandle] = useState(() => new URLSearchParams(window.location.search).get("user") ?? "jaap");
   const dbName = `linear-${userHandle}${ROOM_SUFFIX}`;
-  const [syncGroups, setSyncGroups] = useState<string[] | null>(null);
+  const [syncGroups, setSyncGroups] = useState<string[] | null>(() => knownSyncGroups(dbName));
   useEffect(() => {
-    void workspaceSyncGroups(dbName).then(setSyncGroups);
-  }, [dbName]);
+    if (!syncGroups) void workspaceSyncGroups(dbName).then(setSyncGroups);
+  }, [dbName, syncGroups]);
   if (!syncGroups) return <BootScreen label="Syncing workspace" />;
   return <LinearApp userHandle={userHandle} dbName={dbName} syncGroups={syncGroups} />;
 }
@@ -230,8 +240,6 @@ function LinearApp({ userHandle, dbName, syncGroups }: { userHandle: string; dbN
       }),
     [dbName, userHandle, syncGroups],
   );
-  const waiting = useReactive(() => store.hostSyncStatus?.waitingForDatabase ?? false);
-  const cached = useCallback((scope: ViewScope) => viewCached(store, scope), [store]);
   // A handle for the console and the browser benchmark (`benchmarks/browser`).
   useEffect(() => {
     (window as unknown as { __syncbase?: unknown }).__syncbase = store;
@@ -240,25 +248,43 @@ function LinearApp({ userHandle, dbName, syncGroups }: { userHandle: string; dbN
   useEffect(() => {
     let cancelled = false;
     // A replica saved by an earlier visit renders at once; the server catch-up runs behind it.
-    void store.restoreLocal().then((restored) => {
-      if (restored && !cancelled) setReady(true);
+    // The open view's queries are asked first, as a route loader would (RFC 0004 section 10.4,
+    // rule 4): the host answers them from the replica within a few frames, so the first render
+    // has the rows and never the list's fallback. A view the replica lacks has to ask the
+    // server: the app does not wait for that.
+    void store.restoreLocal().then(async (restored) => {
+      const local = new Promise<void>((resolve) => setTimeout(resolve, QUERY_PENDING_DELAY_MS));
+      // A first visit renders once the bootstrap's rows are in (the teams, the users): the
+      // connection to the server opens behind it, as it does behind a saved replica.
+      await (restored ? Promise.race([opened, local]) : bootstrapped);
+      if (!cancelled) setReady(true);
     });
     void store.connect().then(() => {
       if (!cancelled) setReady(true);
     });
+    let stop = () => {};
+    const bootstrapped = new Promise<void>((resolve) => {
+      stop = autorun(() => {
+        if (store.hostSyncStatus?.bootstrapped) resolve();
+      });
+    });
+    // After `connect`, so a first visit's bootstrap is requested first: the server is asked for
+    // the view's rows while the bootstrap loads, not after the first render.
+    const opened = preloadView(store, viewToOpen()).catch(() => undefined);
     return () => {
       cancelled = true;
+      stop();
       dispose();
     };
   }, [store, dispose]);
 
   if (!ready) {
-    return <BootScreen label={waiting ? "Another version of this app is open in another tab. Reload or close it to continue." : "Syncing workspace"} />;
+    return <BootScreen label="Syncing workspace" />;
   }
 
   return (
     <SyncbaseProvider store={store}>
-      <LinearRouter cached={cached}>
+      <LinearRouter>
         <LinearWorkspace currentHandle={userHandle} dbName={dbName} />
       </LinearRouter>
       <SyncbaseDevTools />
@@ -269,8 +295,14 @@ function LinearApp({ userHandle, dbName, syncGroups }: { userHandle: string; dbN
 function LinearWorkspace({ currentHandle, dbName }: { currentHandle: string; dbName: string }) {
   const allTeams = useQuery((s) => s.all(Team));
   // How many issues each team has: a count the server answers per team (no issue is loaded for
-  // it), `null` until every team's is in. The largest team comes first then.
+  // it), `null` until every team's is in. The largest team comes first then. Asked once the
+  // open view's own queries are out (an effect runs after the render that subscribes them): the
+  // host asks the server a few queries at a time, and twenty counts ahead of the open view's
+  // rows held those back on a first visit.
+  const [sizesWanted, setSizesWanted] = useState(false);
+  useEffect(() => setSizesWanted(true), []);
   const teamSizes = useQuery((s) => {
+    if (!sizesWanted) return null;
     const sizes = new Map<string, number>();
     let known = true;
     for (const t of allTeams) {
@@ -302,34 +334,64 @@ function LinearWorkspace({ currentHandle, dbName }: { currentHandle: string; dbN
     localStorage.setItem(syncGroupsKey(dbName), JSON.stringify(groups));
     if (groups.length !== store.syncGroups.length || groups.some((g) => !store.syncGroups.includes(g))) void store.setSyncGroups(groups);
   }, [teams, store, dbName]);
+  // Local-first navigation: once the open view is on screen, the first screen of every team in
+  // the sidebar is fetched in the background, two teams at a time, largest first. Its rows and
+  // counts join the replica, so a click on a team is answered there, in the click's frame or the
+  // next, without the server, and offline. A page per status and team, never a team's issues.
+  // The host asks the newest query first, so a click on a team not fetched yet does not wait.
+  const teamsRef = useRef(teams);
+  teamsRef.current = teams;
+  const sidebarSorted = teamSizes !== null && teams.length > 0;
+  useEffect(() => {
+    if (!sidebarSorted) return;
+    let live = true;
+    void (async () => {
+      await preloadView(store, scope).catch(() => undefined);
+      const rest = teamsRef.current.slice(0, BACKGROUND_PRELOAD_TEAMS);
+      const next = async (): Promise<void> => {
+        const team = rest.shift();
+        if (!team || !live) return;
+        await preloadView(store, { kind: "team", teamId: team.id, filter: "all" }).catch(() => undefined);
+        return next();
+      };
+      await Promise.all([next(), next()]);
+    })();
+    return () => {
+      live = false;
+    };
+    // Once per store: `scope` is the view open when the sidebar was ready.
+  }, [store, sidebarSorted]);
   const unknownTeam = scope.kind === "team" && teams.length > 0 && !teams.some((t) => t.id === scope.teamId);
   useEffect(() => {
     if (unknownTeam) void route.goTo({ kind: "team", teamId: teams[0]!.id, filter: "all" }, { replace: true });
   }, [unknownTeam]);
+  // The app's root opens the view shown last (`viewToOpen`), whose rows the replica holds.
+  const knownScopeKey = teams.length > 0 && !unknownTeam ? JSON.stringify(scope) : null;
+  useEffect(() => {
+    if (knownScopeKey) rememberView(JSON.parse(knownScopeKey) as ViewScope);
+  }, [knownScopeKey]);
   const [search, setSearch] = useState("");
   // Each keystroke is a new query; the list renders it as a transition, so the previous
   // results stay until the host answers the new one (RFC 0004 section 10.4).
   const deferredSearch = useDeferredValue(search);
   const searchPending = useQueryPending(search !== deferredSearch ? groupQuery(store, scope, scopeStatuses(scope)[0]!, search, PAGE) : null);
-  const [routePending, startRoute] = useTransition();
-  const showPending = useDelayed(routePending, QUERY_PENDING_DELAY_MS) || searchPending;
+  // The sidebar follows the address in the click's own frame, so a click on "Active" right
+  // after a click on a team is that team's, not the previous one's. So do the title and the list
+  // when the view's queries are cached (shown before, preloaded on hover or in the background).
+  // A view that has to wait for the host is a deferred value: the title and the list stay the
+  // previous view's until its rows are in (RFC 0004 section 10.4).
+  const scopeKey = JSON.stringify(scope);
+  const deferredScopeKey = useDeferredValue(scopeKey);
+  const listScopeKey = viewCached(store, scope, deferredSearch) ? scopeKey : deferredScopeKey;
+  const listScope = useMemo(() => JSON.parse(listScopeKey) as ViewScope, [listScopeKey]);
+  const showPending = useDelayed(listScopeKey !== scopeKey, QUERY_PENDING_DELAY_MS) || searchPending;
   const [createStatus, setCreateStatus] = useState<LinearStatus | null>(null);
   const [showPalette, setShowPalette] = useState(false);
 
-  /**
-   * Switch view. A view whose queries are all cached (preloaded on hover, or shown before)
-   * renders in the click's own frame; another starts its queries and changes in a transition,
-   * so the previous view stays until the new one is complete (RFC 0004 section 10.4).
-   */
+  /** Switch view: its queries start now, and the address changes in the click's own frame. */
   const goTo = (next: ViewScope) => {
-    if (viewCached(store, next)) {
-      void route.goTo(next);
-      return;
-    }
     void preloadView(store, next);
-    startRoute(() => {
-      void route.goTo(next);
-    });
+    void route.goTo(next);
   };
   const preload = (next: ViewScope) => () => void preloadView(store, next);
   const openIssueRef = useRef(route.openIssue);
@@ -514,7 +576,7 @@ function LinearWorkspace({ currentHandle, dbName }: { currentHandle: string; dbN
     <AppShell sidebar={sidebar}>
       <PanelHeader>
         <SidebarToggle />
-        <ScopeTitle scope={scope} teams={teams} cycles={cycles} projects={projects} />
+        <ScopeTitle scope={listScope} teams={teams} cycles={cycles} projects={projects} />
         <span {...stylex.props(s.grow)} />
         <TextInput
           appearance="field"
@@ -544,7 +606,7 @@ function LinearWorkspace({ currentHandle, dbName }: { currentHandle: string; dbN
         <div aria-busy={showPending} data-search={deferredSearch} {...stylex.props(s.stageMain, showPending && s.stagePending)}>
           <Suspense fallback={<IssuesFallback />}>
             <IssuesView
-              scope={scope}
+              scope={listScope}
               layout={layout}
               search={deferredSearch}
               selectedIssueId={selectedIssueId}
@@ -614,14 +676,16 @@ function useDelayed(value: boolean, ms: number): boolean {
 
 /**
  * The issue list's Suspense fallback: only a first mount with nothing cached shows it (a view
- * switch keeps the previous screen). It marks itself so benchmarks can count fallback mounts.
+ * switch keeps the previous screen). It says "Loading" only when the host takes longer than a
+ * local answer does: rows the replica holds arrive a few frames after the mount, and a text
+ * shown for those frames is a flash. It marks itself so benchmarks can count fallback mounts.
  */
 function IssuesFallback() {
   useLayoutEffect(() => {
     const w = window as unknown as { __syncbaseFallbacks?: number };
     w.__syncbaseFallbacks = (w.__syncbaseFallbacks ?? 0) + 1;
   }, []);
-  return <EmptyState title="Loading issues…" />;
+  return useDelayed(true, QUERY_PENDING_DELAY_MS) ? <EmptyState title="Loading issues…" /> : null;
 }
 
 function TeamBadge({ team }: { team: Team }) {
@@ -727,28 +791,64 @@ const ROW_H = 40;
 const HEADER_H = 36;
 /** Rows rendered above and below the viewport. */
 const OVERSCAN = 12;
-/** Grow a group's page once the viewport is this many rows from its end. */
-const PREFETCH_ROWS = 20;
+/**
+ * Grow a group's page once the viewport is this many rows from its end: three screens of rows,
+ * so the next rows are in the replica before a scroll reaches them.
+ */
+const PREFETCH_ROWS = 60;
+/** Rows a group's page grows by at most in one request (a jump down the scrollbar takes several). */
+const MAX_STEP_ROWS = 10 * PAGE;
+/** Teams whose first screen is fetched in the background after the open view (`LinearWorkspace`). */
+const BACKGROUND_PRELOAD_TEAMS = 30;
 
 interface GroupData {
   status: LinearStatus;
+  /** Rows the group has: the server's count, or (`counted` false) the matches found so far. */
   total: number;
   items: Issue[];
+  /** `total` is the group's count. `false` while a search shows the replica's matches only. */
+  counted: boolean;
 }
 
 /**
  * The issues of a view, from the host: per status, a count and the first `limit` rows in
  * manual order (`groupQuery`); `limit` grows as the list scrolls. Nothing here filters or
  * sorts in JS, so the tab receives what the screen shows.
+ *
+ * A search is local first: the host answers its rows at once from the issues the replica holds
+ * (RFC 0004 section 6.8), and the server's answer follows. So a search renders as soon as one
+ * group has matches, with those and no counts; a group gets its count and its other rows when
+ * the server answered both. Until a group has a match or all are answered the read suspends:
+ * the list keeps what it shows, and never says "no matches" for a part of the issues.
  */
 function useViewGroups(scope: ViewScope, search: string, limits: Partial<Record<LinearStatus, number>>): GroupData[] {
-  return useQuery((s) =>
-    scopeStatuses(scope).map((status) => ({
-      status,
-      total: groupCountQuery(s, scope, status, search).count(),
-      items: groupQuery(s, scope, status, search, limits[status] ?? PAGE).all(),
-    })),
-  );
+  return useQuery((s) => {
+    const statuses = scopeStatuses(scope);
+    // A list that grew was answered by the server: its larger page is read as any view's (the
+    // rows shown stay until it is in).
+    if (!search.trim() || Object.keys(limits).length > 0) {
+      return statuses.map((status) => ({
+        status,
+        total: groupCountQuery(s, scope, status, search).count(),
+        items: groupQuery(s, scope, status, search, limits[status] ?? PAGE).all(),
+        counted: true,
+      }));
+    }
+    const waiting: Array<{ name: string; query: Parameters<typeof s.preload>[0] }> = [];
+    const groups = statuses.map((status) => {
+      const rows = groupQuery(s, scope, status, search, PAGE);
+      const count = groupCountQuery(s, scope, status, search).limit(0);
+      const items = rows.all({ suspend: false });
+      const n = count.count({ suspend: false });
+      if (s.queryStatus(rows) === "pending") waiting.push({ name: `${status} rows`, query: rows });
+      if (s.queryStatus(count) === "pending") waiting.push({ name: status, query: count });
+      // The count is in, and so are the rows it counts (as many as the page takes).
+      const counted = s.queryStatus(count) !== "pending" && items.length >= Math.min(n, PAGE);
+      return { status, total: counted ? n : items.length, items, counted };
+    });
+    if (waiting.length === 0 || groups.some((g) => g.items.length > 0)) return groups;
+    throw firstAnswer(s, `${JSON.stringify(scope)}\u0000${search}\u0000${waiting.map((w) => w.name).join()}`, waiting.map((w) => w.query));
+  });
 }
 
 /**
@@ -787,9 +887,13 @@ function IssuesViewImpl({
   const limits = paging.key === viewKey ? paging.limits : {};
   const groups = useViewGroups(scope, search, limits);
   const grow = (status: LinearStatus, loaded: number, wanted: number) => {
-    // Up to the row the window reaches (a jump down the scrollbar asks once, not a page per
-    // round trip), in whole pages. A transition: the rows shown so far stay until it arrives.
-    const next = Math.max(loaded + PAGE, Math.ceil(wanted / PAGE) * PAGE);
+    // A larger page costs the server only the rows after the ones loaded (the host asks for
+    // those, RFC 0004 section 6.8), so a step is a page or two whatever the depth. A jump down
+    // the scrollbar asks up to the row the window reaches, `MAX_STEP_ROWS` at a time: one
+    // request stays small, and the rows on the way arrive in order. A transition: the rows
+    // shown so far stay until it arrives.
+    const step = Math.min(Math.max(PAGE, Math.ceil(loaded / 2 / PAGE) * PAGE), 2 * PAGE);
+    const next = Math.min(Math.max(loaded + step, Math.ceil(wanted / PAGE) * PAGE), loaded + MAX_STEP_ROWS);
     startTransition(() =>
       setPaging((prev) => {
         const cur = prev.key === viewKey ? prev.limits : {};
@@ -992,7 +1096,7 @@ function VirtualIssueList({
               <header {...stylex.props(s.groupHeader)}>
                 <StatusIcon state={meta.glyph} />
                 <span {...stylex.props(s.groupLabel)}>{meta.label}</span>
-                <span {...stylex.props(s.count)}>{group.total}</span>
+                {group.counted && <span {...stylex.props(s.count)}>{group.total}</span>}
                 <span {...stylex.props(s.grow)} />
                 <Button variant="ghost" size="sm" iconOnly aria-label={`New ${meta.label} issue`} onClick={() => onCreate(group.status)}>
                   <Plus size={14} />
@@ -1039,7 +1143,7 @@ function BoardColumn({
       <header {...stylex.props(s.columnHeader)}>
         <StatusIcon state={meta.glyph} />
         <span {...stylex.props(s.groupLabel)}>{meta.label}</span>
-        <span {...stylex.props(s.count)}>{group.total}</span>
+        {group.counted && <span {...stylex.props(s.count)}>{group.total}</span>}
         <span {...stylex.props(s.grow)} />
         <Button variant="ghost" size="sm" iconOnly aria-label={`New ${meta.label} issue`} onClick={() => onCreate(group.status)}>
           <Plus size={14} />

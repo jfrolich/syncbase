@@ -76,6 +76,21 @@ export function preloadView(store: SyncedStore, scope: ViewScope, search = ""): 
   return Promise.all(viewQueries(store, scope, search).map((q) => store.preload(q))).then(() => undefined);
 }
 
+const firstAnswers = new Map<string, Promise<void>>();
+
+/**
+ * Resolves when the host has a result for any of `queries` (the same promise for the same
+ * `key` until then, as a render that suspends on it needs).
+ */
+export function firstAnswer(store: SyncedStore, key: string, queries: ReadonlyArray<Parameters<SyncedStore["preload"]>[0]>): Promise<void> {
+  let p = firstAnswers.get(key);
+  if (!p) {
+    p = Promise.race(queries.map((q) => store.preload(q).catch(() => undefined))).then(() => void firstAnswers.delete(key));
+    firstAnswers.set(key, p);
+  }
+  return p;
+}
+
 /**
  * Whether every query of a view's first screen is cached (preloaded on hover, or shown
  * before): the view can then render in the click's own frame, with nothing to wait for.

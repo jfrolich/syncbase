@@ -6,6 +6,7 @@ import { decodeWire, encodeWire } from "./wire.ts";
 import type { HostTrace } from "./host-trace.ts";
 import { schemaFingerprint } from "./schema.ts";
 import { commandApply, opToRustJson, rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
+import type { BroadcastChannelLike, WebLocksLike } from "./shared-syncbase-host.ts";
 
 interface SyncAccessHandleLike {
   getSize(): number;
@@ -108,12 +109,32 @@ export interface OpfsWorkerHostOptions {
   getOpfsRoot?: () => Promise<OpfsDirectoryHandleLike | null>;
   /**
    * The browser's OPFS replica is opened by one host at a time: with the default root and Web
-   * Locks available, the host holds the lock `syncbase-db:<dbName>` while it lives. A host of
-   * another build of the app (a new SharedWorker after a deploy or a dev reload that changed
-   * the models) waits until the old one is gone; this is called with `true` while it waits and
-   * `false` once it holds the lock.
+   * Locks available, the host holds the lock `syncbase-db:<dbName>` while it lives. Each build
+   * of an app has a worker of its own, so after a deploy a tab opened or reloaded while a tab
+   * of the build before is open starts a second host. It asks the one that holds the lock to
+   * hand the replica over (`onDatabaseTakeover`) and has it a moment later.
+   *
+   * This is called when the holder does not hand it over (a build from before hand-overs, or a
+   * host that hangs: no answer within a second). The host then runs without the saved replica
+   * for as long as it lives: it loads from the server as on a first visit, and saves nothing.
    */
-  onDatabaseWait?: (waiting: boolean) => void;
+  onDatabaseUnavailable?: () => void;
+  /**
+   * A host of another build asked for the replica this host holds (`from`: the worker it runs
+   * in, `null` when it runs in none a tab could connect to). Called once. The lock is released
+   * when the returned promise settles, and this host must not touch the replica after that:
+   * save what it holds, tell its tabs where to go, and close. Without it this host keeps the
+   * replica while it lives.
+   */
+  onDatabaseTakeover?: (from: HostAddress | null) => void | Promise<void>;
+  /** The worker this host runs in: sent along when it asks another host for the replica. */
+  address?: HostAddress;
+  /**
+   * The Web Locks and the channel of the replica's lock (default: `navigator.locks` and
+   * `BroadcastChannel`). For tests: with them the lock is also held with a custom root.
+   * `ackMs`: how long a holder has to say it hands over (default 1,000).
+   */
+  databaseLock?: { locks: WebLocksLike; createChannel: (name: string) => BroadcastChannelLike; ackMs?: number };
   /**
    * Time budget of one step of a background job (flush, compaction, index merge,
    * checkpoint, eviction; RFC 0004 section 10.3) or of a server batch or hydration slice, in
@@ -261,7 +282,10 @@ export class OpfsWorkerHost {
         step();
       });
     this._customRoot = options.getOpfsRoot !== undefined;
-    this._onDatabaseWait = options.onDatabaseWait;
+    this._onDatabaseUnavailable = options.onDatabaseUnavailable;
+    this._onDatabaseTakeover = options.onDatabaseTakeover;
+    this._address = options.address;
+    this._databaseLock = options.databaseLock;
     this._trace = options.trace;
     this._getOpfsRoot =
       options.getOpfsRoot ??
@@ -274,7 +298,12 @@ export class OpfsWorkerHost {
   }
 
   private readonly _customRoot: boolean;
-  private readonly _onDatabaseWait?: (waiting: boolean) => void;
+  private readonly _onDatabaseUnavailable?: () => void;
+  private readonly _onDatabaseTakeover?: (from: HostAddress | null) => void | Promise<void>;
+  private readonly _address?: HostAddress;
+  private readonly _databaseLock?: { locks: WebLocksLike; createChannel: (name: string) => BroadcastChannelLike; ackMs?: number };
+  /** The replica locks this host asked for, by name, and whether it got them: asked once each. */
+  private readonly _databaseLocks = new Map<string, Promise<boolean>>();
   private readonly _trace?: HostTrace;
 
   get isReady(): boolean {
@@ -1108,12 +1137,30 @@ export class OpfsWorkerHost {
     return this._state;
   }
 
+  /** Whether this host holds the replica's lock; `false` when another host keeps it. */
+  private holdDatabaseLock(name: string): Promise<boolean> {
+    let held = this._databaseLocks.get(name);
+    if (!held) {
+      held = acquireLock(name, {
+        ...(this._onDatabaseTakeover ? { onTakeover: this._onDatabaseTakeover } : {}),
+        ...(this._address ? { address: this._address } : {}),
+        ...this._databaseLock,
+      });
+      this._databaseLocks.set(name, held);
+    }
+    return held;
+  }
+
   private async openOpfs(dbName: string): Promise<OpfsDirs | null> {
     try {
       const root = await this._getOpfsRoot();
       if (!root) return null;
       const clean = dbName.replace(/[^a-zA-Z0-9._-]/g, "_");
-      if (!this._customRoot) await holdDatabaseLock(`syncbase-db:${clean}`, this._onDatabaseWait);
+      if ((!this._customRoot || this._databaseLock) && !(await this.holdDatabaseLock(`syncbase-db:${clean}`))) {
+        // Another host keeps the replica: this one runs without it, as where there is no OPFS.
+        this._onDatabaseUnavailable?.();
+        return null;
+      }
       const dbDir = await root.getDirectoryHandle(`syncbase-${clean}`, { create: true });
       const objDir = await dbDir.getDirectoryHandle("objects", { create: true });
       return { dbDir, objDir };
@@ -1310,45 +1357,101 @@ export class OpfsWorkerHost {
   }
 }
 
-interface LockManagerLike {
-  request(name: string, options: { ifAvailable?: boolean; mode?: "exclusive" }, cb: (lock: unknown) => Promise<void>): Promise<void>;
-  request(name: string, cb: (lock: unknown) => Promise<void>): Promise<void>;
+/**
+ * The SharedWorker a host runs in, as a tab needs it to connect: `new SharedWorker(url, { name,
+ * type })`. `protocol` is the host's `HOST_PROTOCOL`.
+ */
+export interface HostAddress {
+  url: string;
+  name: string;
+  /** A module worker (`type: "module"`). */
+  module: boolean;
+  protocol: number;
 }
+
+/** What a host posts on the channel named like the replica's lock to ask the holder for the replica, and the holder's answer. */
+const TAKEOVER_MESSAGE = "syncbase:takeover";
+const TAKEOVER_ACK = "syncbase:handing-over";
+/** A waiting host asks again this often: the holder may have taken the lock after the first ask. */
+const TAKEOVER_ASK_MS = 250;
+/** A holder that has not said it hands over after this long does not know how to. */
+const TAKEOVER_ACK_MS = 1_000;
+/** A holder that said so and still holds the lock after this long hangs. */
+const TAKEOVER_DONE_MS = 10_000;
 
 /**
- * Hold the Web Lock `name` for the rest of this worker's life (no-op without Web Locks). When
- * another host holds it, `onWait(true)` is called and this waits for it; `onWait(false)` once
- * held.
+ * Take the Web Lock `name` and hold it until another host asks for it. Resolves with whether
+ * the lock is held (`true` also without Web Locks).
+ *
+ * When another host holds it, this one asks for it on the `BroadcastChannel` of the same name:
+ * a holder with `onTakeover` says it hands over, runs `onTakeover` and lets go. A holder that
+ * does not answer within `ackMs`, or does not let go within `TAKEOVER_DONE_MS`, keeps the lock:
+ * this resolves `false`. (The lock is still taken when it comes free, and handed on when a
+ * later host asks.)
  */
-const heldLocks = new Map<string, Promise<void>>();
-
-function holdDatabaseLock(name: string, onWait?: (waiting: boolean) => void): Promise<void> {
-  let held = heldLocks.get(name);
-  if (!held) {
-    held = acquireLock(name, onWait);
-    heldLocks.set(name, held);
-  }
-  return held;
-}
-
-async function acquireLock(name: string, onWait?: (waiting: boolean) => void): Promise<void> {
-  const locks = (globalThis as { navigator?: { locks?: LockManagerLike } }).navigator?.locks;
-  if (!locks) return;
-  const forever = () => new Promise<void>(() => {});
+async function acquireLock(
+  name: string,
+  on: {
+    onTakeover?: (from: HostAddress | null) => void | Promise<void>;
+    address?: HostAddress;
+    locks?: WebLocksLike;
+    createChannel?: (name: string) => BroadcastChannelLike;
+    ackMs?: number;
+  },
+): Promise<boolean> {
+  const locks = on.locks ?? (globalThis as { navigator?: { locks?: WebLocksLike } }).navigator?.locks;
+  if (!locks) return true;
+  const channel: BroadcastChannelLike | null = on.createChannel ? on.createChannel(name) : typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(name) : null;
+  type Message = { type?: unknown; from?: HostAddress | null } | null;
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  // The lock is held: until a later host asks for the replica, else while this worker lives.
+  const hold = (): Promise<void> => {
+    const asked = (ev: { data: unknown }) => {
+      const msg = ev.data as Message;
+      if (msg?.type !== TAKEOVER_MESSAGE) return;
+      channel?.removeEventListener("message", asked);
+      channel?.postMessage({ type: TAKEOVER_ACK });
+      void Promise.resolve()
+        .then(() => on.onTakeover?.(msg.from ?? null))
+        .catch(() => {})
+        .then(() => {
+          channel?.close();
+          release();
+        });
+    };
+    if (on.onTakeover) channel?.addEventListener("message", asked);
+    return released;
+  };
   const got = await new Promise<boolean>((resolve) => {
     void locks.request(name, { ifAvailable: true, mode: "exclusive" }, async (lock) => {
       resolve(lock !== null);
-      if (lock !== null) await forever();
+      if (lock !== null) await hold();
     });
   });
-  if (got) return;
-  onWait?.(true);
-  console.warn(`syncbase: another build of this app holds the local database (${name}); waiting until its tabs close or reload`);
-  await new Promise<void>((resolve) => {
+  if (got) return true;
+  let acked = false;
+  const onAck = (ev: { data: unknown }) => {
+    if ((ev.data as Message)?.type === TAKEOVER_ACK) acked = true;
+  };
+  channel?.addEventListener("message", onAck);
+  const ask = () => {
+    if (!acked) channel?.postMessage({ type: TAKEOVER_MESSAGE, from: on.address ?? null });
+  };
+  ask();
+  const asking = setInterval(ask, TAKEOVER_ASK_MS);
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  const held = await new Promise<boolean>((resolve) => {
     void locks.request(name, async () => {
-      resolve();
-      await forever();
+      resolve(true);
+      await hold();
     });
+    timers.push(setTimeout(() => !acked && resolve(false), on.ackMs ?? TAKEOVER_ACK_MS));
+    timers.push(setTimeout(() => resolve(false), TAKEOVER_DONE_MS));
   });
-  onWait?.(false);
+  clearInterval(asking);
+  timers.forEach(clearTimeout);
+  channel?.removeEventListener("message", onAck);
+  if (!held) console.warn(`syncbase: another build of this app keeps the local database (${name}); running without it until this page is reloaded after that build's tabs are closed`);
+  return held;
 }

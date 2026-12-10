@@ -21,6 +21,7 @@ import {
   EdgeIndexCaches,
   EdgeSegmentReader,
   MemoryObjectStore,
+  MemorySegmentBlockCache,
   ObjectManifestStore,
   type ObjectStoreLike,
   type R2BucketLike,
@@ -28,7 +29,9 @@ import {
   type SegmentCodec,
   type SyncbaseIndexWasm,
   WorkspaceSequencer,
+  RANGE_MERGE_GAP_BYTES,
   createWasmSegmentCodec,
+  fetchRanges,
   hasSearchIndex,
   objectStoreAsR2Bucket,
   runEdgeQuery,
@@ -283,6 +286,43 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
     expect(none.result.hits).toEqual([]);
     expect(counting.wholeObjectGets).toEqual([]);
     expect(counting.rangeGets).toBeGreaterThan(0);
+  });
+
+  test("ranges of one object that lie close together are one request, and each is returned and cached as asked", async () => {
+    const far = 3 * RANGE_MERGE_GAP_BYTES;
+    const bytes = new Uint8Array(far + 4096).map((_, i) => (i * 31 + (i >> 8)) & 0xff);
+    const inner = new MemoryObjectStore();
+    await inner.put("p/a.sbseg", bytes);
+    await inner.put("p/b.sbidx", bytes.slice(0, 2000));
+    const gets: string[] = [];
+    const store = {
+      get: async (key: string, options?: { range?: { offset: number; length: number } }) => {
+        gets.push(`${key}@${options!.range!.offset}+${options!.range!.length}`);
+        return inner.get(key, options);
+      },
+    };
+    // Out of order, with a gap of 100 bytes, a range asked twice, a range far away, another object.
+    const requests = [
+      { key: "a.sbseg", offset: 700, len: 300 },
+      { key: "b.sbidx", offset: 10, len: 90 },
+      { key: "a.sbseg", offset: far, len: 4096 },
+      { key: "a.sbseg", offset: 100, len: 500 },
+      { key: "a.sbseg", offset: 700, len: 300 },
+      { key: "a.sbseg", offset: 0, len: 100 },
+    ];
+    const expected = requests.map((r) => (r.key === "a.sbseg" ? bytes : bytes.slice(0, 2000)).slice(r.offset, r.offset + r.len));
+    const cache = new MemorySegmentBlockCache();
+    const stats: RangeReadStats = { requests: 0, bytes: 0 };
+    const storeKey = (key: string) => `p/${key}`;
+    const got = await fetchRanges(store, "", requests, { cache, stats, storeKey });
+    expect(got.map((b) => Array.from(b))).toEqual(expected.map((b) => Array.from(b)));
+    expect(gets.sort()).toEqual(["p/a.sbseg@0+1000", `p/a.sbseg@${far}+4096`, "p/b.sbidx@10+90"]);
+    expect(stats).toEqual({ requests: 3, bytes: 1000 + 4096 + 90 });
+    // Each range is cached by itself: any of them is answered without a request, in any grouping.
+    gets.length = 0;
+    const again = await fetchRanges(store, "", [requests[3]!, requests[2]!], { cache, stats, storeKey });
+    expect(again.map((b) => Array.from(b))).toEqual([expected[3]!, expected[2]!].map((b) => Array.from(b)));
+    expect(gets).toEqual([]);
   });
 
   test("a selective query reads few bytes in few rounds; a warm footer cache reads fewer", async () => {

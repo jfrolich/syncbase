@@ -911,6 +911,242 @@ export class MemorySegmentBlockCache implements SegmentBlockCache {
   }
 }
 
+/** The slice of a SQLite handle `SqlPageCache` needs (a Durable Object's `ctx.storage.sql`). */
+export interface PageCacheSql {
+  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): { toArray(): T[] };
+}
+
+/** A byte range of an object. */
+export interface ObjectRange {
+  key: string;
+  offset: number;
+  length: number;
+}
+
+/**
+ * The parts of a bucket's immutable objects that every query reads, kept on a reader's own disk
+ * in pages: the small cache of a reader that all of a workspace's queries are routed to (a
+ * Durable Object next to the bucket).
+ *
+ * A read from the bucket is a round trip (100 ms and more from a Worker to R2), and a query that
+ * was never asked before makes several in a row: the index's key blocks, its posting lists, the
+ * footers of the segments it reaches, then its rows. A cache of the exact ranges a query asked
+ * for helps only the same query. This one holds the ranges a host names (`fill`: the index
+ * files and the segments' footers), whoever asks, so a query never asked before reads only its
+ * rows from the bucket, in one round.
+ *
+ * - **It is small.** A host's disk is not a second copy of the bucket: rows are not kept here.
+ *   `fill` stops when the table would pass `maxBytes`, and nothing is evicted.
+ * - **A range is answered from the table when all its pages are there**, and otherwise read
+ *   from the bucket as it was asked for; nothing is stored on the way.
+ * - **Only objects named by `setObjects`** (a manifest's live objects, with their sizes) have
+ *   pages. Pages of objects that are named no longer are deleted.
+ *
+ * The table survives the reader's restarts.
+ */
+export class SqlPageCache {
+  readonly pageBytes: number;
+  readonly maxBytes: number;
+  private readonly _sql: PageCacheSql;
+  private readonly _sizes = new Map<string, number>();
+  private _bytes: number | null = null;
+  /** Ranges answered from the table, and ranges of paged objects read from the bucket. */
+  public hits = 0;
+  public misses = 0;
+
+  constructor(
+    sql: PageCacheSql,
+    options: {
+      /** Default 64 KiB. A table made with another size is emptied. */
+      pageBytes?: number;
+      /** Default 256 MiB. */
+      maxBytes?: number;
+    } = {},
+  ) {
+    this._sql = sql;
+    this.pageBytes = options.pageBytes ?? 64 * 1024;
+    this.maxBytes = options.maxBytes ?? 256 * 1024 * 1024;
+    sql.exec("CREATE TABLE IF NOT EXISTS sb_page_objects (k TEXT PRIMARY KEY, size INTEGER NOT NULL, page INTEGER NOT NULL) WITHOUT ROWID");
+    // The bytes last: SQLite walks a row's overflow pages to reach a column behind them.
+    sql.exec("CREATE TABLE IF NOT EXISTS sb_pages (k TEXT NOT NULL, p INTEGER NOT NULL, n INTEGER NOT NULL, v BLOB NOT NULL, UNIQUE (k, p))");
+    // The table's size on a start is summed from this, not from the rows with their bytes.
+    sql.exec("CREATE INDEX IF NOT EXISTS sb_pages_size ON sb_pages (n)");
+    const known = sql.exec<{ k: string; size: number; page: number }>("SELECT k, size, page FROM sb_page_objects").toArray();
+    if (known.some((o) => Number(o.page) !== this.pageBytes)) {
+      sql.exec("DELETE FROM sb_pages");
+      sql.exec("DELETE FROM sb_page_objects");
+    } else {
+      for (const o of known) this._sizes.set(o.k, Number(o.size));
+    }
+  }
+
+  /** Bytes of the pages in the table. */
+  get byteSize(): number {
+    return (this._bytes ??= Number(this._sql.exec<{ b: number }>("SELECT COALESCE(SUM(n), 0) AS b FROM sb_pages").toArray()[0]?.b ?? 0));
+  }
+
+  /** The objects that may have pages, by key. */
+  get objects(): ReadonlyMap<string, number> {
+    return this._sizes;
+  }
+
+  /**
+   * The objects under `prefix` that may have pages, with their sizes: a manifest's live segments
+   * and index files. Pages of other objects under `prefix` (a compaction replaced them) are
+   * deleted.
+   */
+  setObjects(prefix: string, objects: ReadonlyMap<string, number>): void {
+    const drop = (key: string) => {
+      this._sql.exec("DELETE FROM sb_pages WHERE k = ?", key);
+      this._bytes = null;
+    };
+    for (const key of [...this._sizes.keys()]) {
+      if (!key.startsWith(prefix) || objects.has(key)) continue;
+      this._sizes.delete(key);
+      drop(key);
+      this._sql.exec("DELETE FROM sb_page_objects WHERE k = ?", key);
+    }
+    for (const [key, size] of objects) {
+      if (this._sizes.get(key) === size) continue;
+      // An object of another size under a known key is another object.
+      if (this._sizes.has(key)) drop(key);
+      this._sizes.set(key, size);
+      this._sql.exec("INSERT OR REPLACE INTO sb_page_objects (k, size, page) VALUES (?, ?, ?)", key, size, this.pageBytes);
+    }
+  }
+
+  /** `bucket` with the range reads that lie in the table's pages answered from them. */
+  through(bucket: R2BucketLike): R2BucketLike {
+    return {
+      get: async (key, options) => {
+        const { offset, length } = options?.range ?? {};
+        const size = this._sizes.get(key);
+        if (size === undefined || offset === undefined || length === undefined || offset >= size) return bucket.get(key, options);
+        const bytes = this.read({ key, offset, length: Math.min(length, size - offset) });
+        if (!bytes) {
+          this.misses++;
+          return bucket.get(key, options);
+        }
+        this.hits++;
+        return {
+          key,
+          size,
+          arrayBuffer: async () => bytes.buffer as ArrayBuffer,
+          text: async () => new TextDecoder().decode(bytes),
+        };
+      },
+      put: (key, value, options) => bucket.put(key, value, options),
+      delete: (key) => bucket.delete(key),
+    };
+  }
+
+  /**
+   * Read `ranges` into pages, in order, until `budgetBytes` were read from `bucket` or the next
+   * request would take the table past `maxBytes`; `concurrency` requests at a time (default 2),
+   * each of at most `requestBytes` (default 4 MiB). Resolves with the bytes read, how many of
+   * the ranges are in the table now, counted from the first (`ranges`: a caller goes on from
+   * there), and whether it stopped for lack of room (`full`).
+   */
+  async fill(
+    bucket: R2BucketLike,
+    ranges: readonly ObjectRange[],
+    options: { budgetBytes: number; requestBytes?: number; concurrency?: number },
+  ): Promise<{ bytes: number; ranges: number; full: boolean }> {
+    const perRequest = Math.max(this.pageBytes, options.requestBytes ?? 4 * 1024 * 1024);
+    const plan: Array<{ key: string; size: number; first: number; last: number }> = [];
+    let bytes = 0;
+    let complete = 0;
+    let full = false;
+    plan: for (const range of ranges) {
+      const size = this._sizes.get(range.key);
+      if (size === undefined || range.length <= 0 || range.offset >= size) {
+        complete++;
+        continue;
+      }
+      const first = Math.floor(range.offset / this.pageBytes);
+      const last = Math.floor((Math.min(size, range.offset + range.length) - 1) / this.pageBytes);
+      const held = this.heldPages(range.key, first, last);
+      for (let p = first; p <= last; ) {
+        if (held.has(p)) {
+          p++;
+          continue;
+        }
+        let q = p;
+        while (q < last && !held.has(q + 1) && (q + 2 - p) * this.pageBytes <= perRequest) q++;
+        const length = Math.min(size, (q + 1) * this.pageBytes) - p * this.pageBytes;
+        if (this.byteSize + bytes + length > this.maxBytes) {
+          full = true;
+          break plan;
+        }
+        if (bytes + length > options.budgetBytes && bytes > 0) break plan;
+        bytes += length;
+        plan.push({ key: range.key, size, first: p, last: q });
+        p = q + 1;
+      }
+      complete++;
+    }
+    let next = 0;
+    const work = async () => {
+      for (let r = plan[next++]; r; r = plan[next++]) await this.fetchPages(bucket, r.key, r.size, r.first, r.last);
+    };
+    await Promise.all(Array.from({ length: Math.max(1, options.concurrency ?? 2) }, work));
+    return { bytes, ranges: complete, full };
+  }
+
+  /** The bytes of a range within a paged object; `null` when one of its pages is not in the table. */
+  private read(range: ObjectRange): Uint8Array | null {
+    const page = this.pageBytes;
+    const first = Math.floor(range.offset / page);
+    const last = Math.floor((range.offset + range.length - 1) / page);
+    const out = new Uint8Array(range.length);
+    for (let p = first; p <= last; p++) {
+      const from = Math.max(range.offset, p * page);
+      const to = Math.min(range.offset + range.length, (p + 1) * page);
+      const row = this._sql
+        .exec<{ v: ArrayBuffer | Uint8Array }>("SELECT substr(v, ?, ?) AS v FROM sb_pages WHERE k = ? AND p = ?", from - p * page + 1, to - from, range.key, p)
+        .toArray()[0];
+      if (!row) return null;
+      const part = row.v instanceof ArrayBuffer ? new Uint8Array(row.v) : row.v;
+      if (part.byteLength !== to - from) return null;
+      out.set(part, from - range.offset);
+    }
+    return out;
+  }
+
+  /**
+   * Pages `first..last` of an object, read from the bucket in one request and stored. Nothing
+   * is stored of an object the bucket does not have, or that `setObjects` dropped meanwhile.
+   */
+  private async fetchPages(bucket: R2BucketLike, key: string, size: number, first: number, last: number): Promise<void> {
+    const page = this.pageBytes;
+    const offset = first * page;
+    const length = Math.min(size, (last + 1) * page) - offset;
+    const obj = await bucket.get(key, { range: { offset, length } });
+    if (!obj) return;
+    const bytes = new Uint8Array(await obj.arrayBuffer());
+    if (bytes.byteLength !== length || this._sizes.get(key) !== size) return;
+    const held = this.heldPages(key, first, last);
+    let total = this.byteSize;
+    try {
+      for (let p = first; p <= last; p++) {
+        if (held.has(p)) continue;
+        // Its own buffer: the driver is handed an ArrayBuffer, and the response's is all of it.
+        const part = bytes.slice((p - first) * page, Math.min(length, (p - first + 1) * page));
+        this._sql.exec("INSERT INTO sb_pages (k, p, n, v) VALUES (?, ?, ?, ?)", key, p, part.byteLength, part.buffer);
+        total += part.byteLength;
+      }
+    } catch {
+      // The disk is full (a Durable Object's holds 10 GB): the pages stored so far stay.
+    }
+    this._bytes = total;
+  }
+
+  private heldPages(key: string, first: number, last: number): Set<number> {
+    const rows = this._sql.exec<{ p: number }>("SELECT p FROM sb_pages WHERE k = ? AND p BETWEEN ? AND ?", key, first, last).toArray();
+    return new Set(rows.map((r) => Number(r.p)));
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Storage prefixes
 // -----------------------------------------------------------------------------

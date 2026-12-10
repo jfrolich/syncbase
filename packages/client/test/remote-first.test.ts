@@ -165,6 +165,30 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   }, 60_000);
 
+  test("regression: a view whose request failed is asked again (it stayed pending until a reload)", async () => {
+    const { store, transport, quiet, close } = setup();
+    // The server restarts: its first two answers are errors, as a 502 is to the transport.
+    const remoteQuery = transport.remoteQuery.bind(transport);
+    let failures = 2;
+    transport.remoteQuery = async (...args) => {
+      if (failures-- > 0) throw new Error("Remote query failed (502)");
+      return remoteQuery(...args);
+    };
+    await store.connect();
+    const q = store.query(Issue).where("teamId", "eng").orderBy("prio").limit(5);
+    q.all();
+    await quiet();
+    expect(store.queryStatus(q)).toBe("pending");
+    // No change and no reconnect: the host asks again by itself.
+    for (let i = 0; i < 40 && store.queryStatus(q) === "pending"; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      await quiet();
+    }
+    expect(store.queryStatus(q)).toBe("ready");
+    expect(q.all()).toHaveLength(5);
+    close();
+  });
+
   test("another client's changes reach the view: a field of a shown row, a row entering, a row leaving", async () => {
     const { srv, transport, store, quiet, close } = setup();
     await store.connect();
@@ -292,6 +316,61 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   }, 60_000);
 
+  test("a larger page of a view asks the server only for the rows after the ones the replica holds", async () => {
+    // 60 issues of the team, in an order that is not the order of their ids.
+    const { srv, transport, store, quiet, held, close } = setup(90);
+    const asked: Array<{ limit: number | null | undefined; after: string | undefined }> = [];
+    const remote = transport.remoteQuery.bind(transport);
+    transport.remoteQuery = (spec, ...rest) => {
+      asked.push({ limit: spec.limit, after: spec.after?.lastId });
+      return remote(spec, ...rest);
+    };
+    await store.connect();
+    const q = (limit: number) => () =>
+      store.query(Issue).where("teamId", "eng").orderBy("prio").orderBy("id" as never).limit(limit).page({ suspend: true }).items.map((i) => i.id);
+    const ids = (limit: number) => serverEng(srv, limit).map((r) => r.split(":")[0]!);
+    const small = watch(q(10));
+    await quiet();
+    const larger = watch(q(25));
+    await quiet();
+    expect(larger.values.at(-1)).toEqual(ids(25));
+    // The first page from its first row; the larger one, the 15 rows after the first page's last.
+    expect(asked).toEqual([
+      { limit: 10, after: undefined },
+      { limit: 15, after: ids(10).at(-1) },
+    ]);
+    expect(held("eng").sort()).toEqual(ids(25).sort());
+
+    // A row the replica never held moves to the top: both pages are asked again from their first
+    // row (the rows after a cursor would not include it), and show it.
+    asked.length = 0;
+    const far = ids(60).at(-1)!;
+    srv.commit([{ op: { op: "patch", model: "Issue", id: far, fields: { prio: -1 }, syncGroups: ["g:1"] } as MutationOp }]);
+    await quiet();
+    expect(ids(10)[0]).toBe(far);
+    expect(small.values.at(-1)).toEqual(ids(10));
+    expect(larger.values.at(-1)).toEqual(ids(25));
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((a) => a.after === undefined)).toBe(true);
+
+    // The next larger page continues from the largest one answered, as the server has it now.
+    asked.length = 0;
+    const largest = watch(q(40));
+    await quiet();
+    expect(largest.values.at(-1)).toEqual(ids(40));
+    expect(asked).toEqual([{ limit: 15, after: ids(25).at(-1) }]);
+
+    // A page larger than the team: the rows that are left, and nothing follows them.
+    asked.length = 0;
+    const all = watch(q(100));
+    await quiet();
+    expect(all.values.at(-1)).toEqual(ids(60));
+    expect(asked).toEqual([{ limit: 60, after: ids(40).at(-1) }]);
+    expect(transport.calls.partial).toBe(0);
+    for (const v of [small, larger, largest, all]) v.stop();
+    close();
+  }, 60_000);
+
   test("a query without .limit() reads a page: the slice is never downloaded for it", async () => {
     const { srv, transport, store, quiet, held, close } = setup(400);
     // (It warns once per model in development that the list was cut short.)
@@ -382,6 +461,39 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     // (The rows show when they are in the replica, and again with the server's "more follow".)
     expect([...new Set(view.values.filter((v) => v !== "pending"))]).toEqual([5]);
     view.stop();
+    close();
+  }, 60_000);
+
+  test("a search of a slice shows the matches the replica holds at once, then the server's page; its count waits", async () => {
+    const { srv, transport, store, quiet, close } = setup();
+    // Titles the search finds: three of them among the ten rows the team's view holds, two not.
+    const eng = srv.rowIds("Issue").filter((id) => srv.field("Issue", id, "teamId") === "eng");
+    const heldIds = serverEng(srv).map((r) => r.split(":")[0]!);
+    const others = eng.filter((id) => !heldIds.includes(id));
+    const named = [heldIds[1]!, heldIds[4]!, heldIds[7]!, others[0]!, others[3]!];
+    srv.commit(named.map((id) => put(id, "eng", srv.field("Issue", id, "prio") as number, `crash ${id}`)));
+    await store.connect();
+    const team = watch(engView(store));
+    await quiet();
+    const search = (text: string) => store.query(Issue).where("teamId", "eng").whereExpr({ type: "text", field: "title", query: text }).orderBy("id" as never).limit(10);
+    transport.holdQueries = true;
+    const found = watch(() => search("crash").page({ suspend: true }).items.map((i) => i.id));
+    const count = watch(() => search("crash").count({ suspend: true }));
+    const none = watch(() => search("nothing has this").page({ suspend: true }).items.length);
+    await quiet();
+    // Before the server answered: the three matches among the rows the replica holds.
+    expect(found.values.at(-1)).toEqual([heldIds[1]!, heldIds[4]!, heldIds[7]!].sort());
+    // A count of a part of the rows would be wrong, and so would "no match" from a part.
+    expect(count.values.every((v) => v === "pending")).toBe(true);
+    expect(none.values.every((v) => v === "pending")).toBe(true);
+    transport.releaseQueries();
+    await quiet();
+    expect(found.values.at(-1)).toEqual([...named].sort());
+    expect(count.values.at(-1)).toBe(5);
+    expect(none.values.at(-1)).toBe(0);
+    // Never a list that shrank on the way: the matches held, then all of them.
+    expect(shown(found).every((v) => v.length === 3 || v.length === 5)).toBe(true);
+    for (const v of [team, found, count, none]) v.stop();
     close();
   }, 60_000);
 

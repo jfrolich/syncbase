@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   type BroadcastChannelLike,
+  HOST_PROTOCOL,
+  type HostAddress,
   type InMemoryServerBackend,
   InMemorySyncHub,
   LeaderElectedPort,
@@ -292,6 +294,94 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     expect((await storeC.load(Card, "c1"))?.title).toBe("Shared WASM card");
     storeC.dispose();
     host2.dispose();
+  });
+
+  /** Two builds of an app in one browser: each has a host of its own, on one replica, one lock and one server. */
+  async function twoBuilds(dbName: string) {
+    const wasm = await loadSyncbaseWasm();
+    const schema = buildSchemaDescriptor([Card]);
+    const hub = createTestHub();
+    const opfs = createMemoryOpfsRoot();
+    // The replica's lock and its channel, as one browser's workers share them.
+    const env = createMultiTabEnv();
+    const address = (build: string) => ({ url: `https://app.test/assets/worker-${build}.js`, name: `syncbase:${dbName}:schema`, module: true, protocol: HOST_PROTOCOL });
+    const closed: string[] = [];
+    // No idle flush: what another host finds in the replica, a hand-over wrote.
+    const host = (build: string) =>
+      new SharedSyncbaseHost({
+        loadWasm: () => wasm,
+        opfsOptions: { getOpfsRoot: async () => opfs.root, idleFlushMs: 0, databaseLock: { ...env, ackMs: 30 } },
+        transport: hub.createTransport(),
+        schema,
+        dbName,
+        worker: { close: () => closed.push(build), address: address(build) },
+      });
+    const connect = (to: SharedSyncbaseHost) => {
+      const [port, hostPort] = createPortPair();
+      to.attachPort(hostPort);
+      return port;
+    };
+    const tab = (of: SharedSyncbaseHost, onDatabaseHandedOver?: (to: HostAddress | null) => void) =>
+      new SyncedStore({ models: [Card], host: { connect: () => connect(of), dbName, upstream: true }, userId: "alice", ...(onDatabaseHandedOver ? { onDatabaseHandedOver } : {}) });
+    return { opfs, env, address, closed, host, connect, tab };
+  }
+
+  test("a tab on a new build takes the database from the old build's host, and the old build's tab goes on with the new host", async () => {
+    const { opfs, address, closed, host, connect, tab } = await twoBuilds("builds-db");
+    const oldBuild = host("1");
+    const moved: Array<HostAddress | null> = [];
+    // As `createBrowserSyncbase` does for a host it can talk to: connect to its worker.
+    const oldTab: SyncedStore = tab(oldBuild, (to) => {
+      moved.push(to);
+      oldTab._rebindHost(connect(newBuild));
+    });
+    await oldTab.connect();
+    await oldTab.create(Card, { title: "Written before the deploy", boardId: "eng" }, { id: "c1" }).save();
+    expect(Array.from(opfs.files.keys()).some((k) => k.endsWith(".sbseg"))).toBe(false);
+
+    // A tab on the next build: its worker is another one, which opens the same database.
+    const newBuild = host("2");
+    const newTab = tab(newBuild);
+    expect(await newTab.restoreLocal()).toBe(true);
+    expect((await newTab.load(Card, "c1"))?.title).toBe("Written before the deploy");
+    expect(newTab.hostSyncStatus?.localDatabaseUnavailable).toBeUndefined();
+    // The old build's host said where the database went, once, and ended its worker.
+    expect([moved, closed, oldBuild.tabCount]).toEqual([[address("2")], ["1"], 0]);
+
+    // The old build's tab was not reloaded: it reads and writes through the new build's host.
+    await newTab.connect();
+    await Bun.sleep(25);
+    expect(newBuild.tabCount).toBe(2);
+    expect((await oldTab.load(Card, "c1"))?.title).toBe("Written before the deploy");
+    await oldTab.create(Card, { title: "Written by the old tab after", boardId: "eng" }, { id: "c2" }).save();
+    await Bun.sleep(25);
+    expect((await newTab.load(Card, "c2"))?.title).toBe("Written by the old tab after");
+    expect(oldTab.hostSyncStatus?.databaseHandedOver).toBeUndefined();
+    oldTab.dispose();
+    newTab.dispose();
+    newBuild.dispose();
+  });
+
+  test("a host that cannot get the database (a build that does not hand it over) loads from the server and saves nothing", async () => {
+    const { opfs, env, host, tab } = await twoBuilds("kept-db");
+    // A build from before hand-overs: it holds the replica's lock and answers no one.
+    let letGo = () => {};
+    void env.locks.request("syncbase-db:kept-db", () => new Promise<void>((resolve) => (letGo = resolve)));
+
+    const newBuild = host("2");
+    const newTab = tab(newBuild);
+    // Not blocked: no replica to restore, and the server answers.
+    expect(await newTab.restoreLocal()).toBe(false);
+    await newTab.connect();
+    expect(newTab.hostSyncStatus?.localDatabaseUnavailable).toBe(true);
+    await newTab.create(Card, { title: "Sent to the server", boardId: "eng" }, { id: "c1" }).save();
+    await newTab.flushPersistence();
+    expect((await newTab.load(Card, "c1"))?.title).toBe("Sent to the server");
+    // The other build's replica is not touched.
+    expect([...opfs.files.keys()]).toEqual([]);
+    letGo();
+    newTab.dispose();
+    newBuild.dispose();
   });
 
   test("awareness between tabs: a closed tab leaves, for the other tabs and for remote peers", async () => {

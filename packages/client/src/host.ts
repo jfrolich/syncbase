@@ -21,7 +21,7 @@
 import { decodeUpdateFrame } from "./row-codec.ts";
 import type { ModelClass } from "./decorators.ts";
 import { type SchemaLockfileLike, resolveSchema } from "./schema.ts";
-import { SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
+import { HOST_PROTOCOL, SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
 import { isRowDeleted, type CrdtFieldState, type MutationOp, type RowKey, type RowState, type SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
 import type { RustWasmModule } from "./engine-binding.ts";
@@ -877,6 +877,10 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
 }
 
 interface WorkerGlobalLike {
+  close?: () => void;
+  location?: { href: string };
+  name?: string;
+  importScripts?: (...urls: string[]) => void;
   onconnect?: ((ev: { ports: ReadonlyArray<SharedPortLike> }) => void) | null;
   postMessage?: (data: unknown, transfer?: unknown[]) => void;
   addEventListener?: (type: "message", listener: (ev: { data: unknown; ports?: ReadonlyArray<SharedPortLike> }) => void) => void;
@@ -888,6 +892,16 @@ interface WorkerGlobalLike {
  * tab and, relayed, every other tab, each on its own `MessageChannel`).
  */
 export const ATTACH_PORT_MESSAGE = "syncbase:attachPort";
+
+/** Whether this worker was started with `type: "module"`: `importScripts` throws in one, also without arguments. */
+function isModuleWorker(scope: WorkerGlobalLike): boolean {
+  try {
+    scope.importScripts?.();
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 /**
  * The worker entry an app bundles (RFC 0004 section 8.1):
@@ -910,8 +924,11 @@ export function serveSyncbaseHost(opts: SyncbaseHostOptions): SharedSyncbaseHost
       const mod = (await import("@syncbase/wasm")) as { loadSyncbaseWasm: () => Promise<RustWasmModule> };
       return mod.loadSyncbaseWasm();
     });
-  const host = new SharedSyncbaseHost(hostOptions({ ...opts, loadWasm }));
   const scope = globalThis as unknown as WorkerGlobalLike;
+  // A host that handed its replica to another build's host ends its worker, and a SharedWorker
+  // says where it runs when it asks for the replica, so the other build's tabs can join it.
+  const address = "onconnect" in scope && scope.location ? { url: scope.location.href, name: scope.name ?? "", module: isModuleWorker(scope), protocol: HOST_PROTOCOL } : undefined;
+  const host = new SharedSyncbaseHost({ ...hostOptions({ ...opts, loadWasm }), worker: { close: () => scope.close?.(), ...(address ? { address } : {}) } });
   if ("onconnect" in scope) {
     scope.onconnect = (ev) => {
       for (const port of ev.ports) host.attachPort(port);

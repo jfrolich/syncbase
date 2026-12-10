@@ -1829,6 +1829,13 @@ impl<'t> IndexExecution<'t> {
         &self.cache
     }
 
+    /// Keys of the objects whose footers this execution used: the ones it
+    /// found in its cache and the ones it read. [`Self::footer_cache`] also
+    /// holds the footers it was made with and did not need.
+    pub fn footers_used(&self) -> impl Iterator<Item = &str> {
+        self.cache_hits.iter().chain(&self.objects_seen).map(String::as_str)
+    }
+
     /// Plan, and actual cost so far.
     pub fn explain(&self) -> IndexExplain {
         IndexExplain {

@@ -18,9 +18,9 @@ import {
   type UpgradeRequiredInfo,
   WebSocketSyncTransport,
 } from "./transport.ts";
-import { OpfsWorkerHost, yieldMacrotask, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
+import { OpfsWorkerHost, yieldMacrotask, type HostAddress, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
 import { opToRustJson, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
-import { jsValueToWireValue, toWireCursor, toWireQuerySpec, type FilterExpr, type QuerySpec } from "./query-types.ts";
+import { jsValueToWireValue, toWireCursor, toWireQuerySpec, type FilterExpr, type QueryCursor, type QuerySpec } from "./query-types.ts";
 import { encodeRows } from "./row-codec.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
 import type { LiveSubscribeRequest, LiveTabMessage } from "./host.ts";
@@ -58,6 +58,16 @@ export type HostEngineRequest =
 
 /** A server-side query a tab runs over the host's upstream. */
 export type RemoteMethod = "remoteQuery" | "remoteAggregate" | "remoteExplain";
+
+/**
+ * The version of what a tab and its host say to each other (`SharedTabMessage`,
+ * `SharedHostMessage`, the live messages and the engine requests on the same port). A tab keeps
+ * running when the host of a newer build takes over only if both builds have the same number
+ * (and the same schema); otherwise the tab reloads. Raise it with every change a tab or a host
+ * of the build before could not take: a message removed or renamed, a field whose meaning
+ * changed, a new message the other side must answer.
+ */
+export const HOST_PROTOCOL = 1;
 
 /** Minimal MessagePort abstraction (native `MessagePort`, `SharedWorker.port`, or test double). */
 export interface SharedPortLike {
@@ -156,6 +166,12 @@ export interface SharedSyncbaseHostOptions {
   schema?: SchemaDescriptor;
   /** Local database name for such an engine (default `"syncbase"`). */
   dbName?: string;
+  /**
+   * The worker this host runs in (`serveSyncbaseHost` passes it). `close` ends it (`close()` of
+   * its global scope), called after the host handed the replica to another build's host
+   * (`handOver`). `address`: where a tab connects to it, for a SharedWorker.
+   */
+  worker?: { close: () => void; address?: HostAddress };
   /** Rows per queue task of a first bootstrap (default 512, `host-sync.ts`). */
   bootstrapChunkRows?: number;
   /**
@@ -206,8 +222,15 @@ class HostQueue {
   }
 }
 
-/** Server queries of windows in flight at once (a browser opens six HTTP/1.1 connections to a host). */
-const MAX_WINDOW_ASKS = 6;
+/**
+ * Server queries of windows in flight at once. A grouped view asks a page and a count per group
+ * (ten for five groups): with fewer at once its last answers waited a round trip for its first.
+ * Few enough that the newest query (the view just opened, the text just typed) is asked soon.
+ */
+const MAX_WINDOW_ASKS = 12;
+/** A window query whose request failed is asked again after this long, doubled per failure up to `WINDOW_RETRY_MAX_MS`. */
+const WINDOW_RETRY_MS = 300;
+const WINDOW_RETRY_MAX_MS = 15_000;
 
 /**
  * A live query of a slice the replica does not hold whole (RFC 0004 section 6.8): waiting for a
@@ -225,14 +248,27 @@ interface WaitingSub {
   again?: boolean;
   /** The server was not asked when it should have been (offline, or the request failed): asked on the next connect. */
   due?: boolean;
+  /** Requests of this query that failed in a row: the next one waits longer (`WINDOW_RETRY_MS`). */
+  failures?: number;
   /** The transport has no server queries: the host loads the slice. */
   loads?: boolean;
+  /**
+   * The server's last answer to a page that more rows follow: where they follow (`next`), and
+   * how many rows the server sent up to there (`rows`). The replica holds those, so a larger
+   * page of the same query asks only for the rows after the cursor (`pageBase`).
+   */
+  page?: PageEnd;
   /**
    * A view a tab showed before this host started (a rebind): it keeps that result until this
    * host caught up with the server once, not only until its slice is in (a restored replica is
    * behind the server: going local on it would show an older state, then the newer one).
    */
   catchUp?: boolean;
+}
+
+interface PageEnd {
+  next: QueryCursor;
+  rows: number;
 }
 
 interface TabSession {
@@ -297,7 +333,9 @@ export class SharedSyncbaseHost {
   private _liveFlushAgain = false;
 
   private readonly _liveUpdateBudgetMs: number;
-  private _waitingForDb = false;
+  private _withoutDb = false;
+  private _handedOver: { to: HostAddress | null } | null = null;
+  private readonly _worker?: { close: () => void; address?: HostAddress };
   /** The sync loop (RFC 0004 section 8.1), active once a tab asks it to connect. */
   private readonly _sync: HostSync;
   /** Models a first bootstrap is loading: their live queries wait (section 6.8). */
@@ -320,6 +358,7 @@ export class SharedSyncbaseHost {
         }));
     this._schema = options.schema;
     this._dbName = options.dbName ?? "syncbase";
+    this._worker = options.worker;
     this._liveUpdateBudgetMs = options.liveUpdateBudgetMs ?? 3;
     this._transport = options.transport ?? null;
     this._sync = new HostSync({
@@ -342,7 +381,7 @@ export class SharedSyncbaseHost {
       releaseModel: (model) => this.releaseModel(model),
       caughtUp: () => this.markCaughtUp(),
       status: (status) => {
-        this.broadcast({ type: "syncStatus", status: this._waitingForDb ? { ...status, waitingForDatabase: true } : status });
+        this.broadcast({ type: "syncStatus", status: this.withDatabaseState(status) });
       },
       opened: (transport) => {
         if (!transport.onConnectionState) this.upstreamState("connected");
@@ -395,11 +434,13 @@ export class SharedSyncbaseHost {
         const host = new OpfsWorkerHost(wasm, {
           ...this._opfsOptions,
           trace: this.trace,
-          onDatabaseWait: (waiting) => {
-            this._waitingForDb = waiting;
-            this._opfsOptions?.onDatabaseWait?.(waiting);
-            this.broadcast({ type: "syncStatus", status: { ...this._sync.status(null), waitingForDatabase: waiting } });
+          onDatabaseUnavailable: () => {
+            this._withoutDb = true;
+            this._opfsOptions?.onDatabaseUnavailable?.();
+            this.broadcast({ type: "syncStatus", status: this.withDatabaseState(this._sync.status(null)) });
           },
+          onDatabaseTakeover: (from) => this.handOver(from),
+          ...(this._worker?.address ? { address: this._worker.address } : {}),
           scheduleStep: async (step, priority) => {
             await yieldMacrotask();
             await this._queue.run(priority, async () => {
@@ -469,6 +510,38 @@ export class SharedSyncbaseHost {
 
     // The last tab closed: the memtable goes to the replica (the sync loop closed the connection).
     if (this._tabs.size === 0 && this._opfsHost?.isReady) void this._opfsHost.flushL0().catch(() => {});
+  }
+
+  private withDatabaseState(status: HostSyncStatus): HostSyncStatus {
+    if (!this._withoutDb && !this._handedOver) return status;
+    return { ...status, ...(this._withoutDb ? { localDatabaseUnavailable: true } : {}), ...(this._handedOver ? { databaseHandedOver: this._handedOver } : {}) };
+  }
+
+  /**
+   * The host of another build of the app asked for the replica (a tab was opened or reloaded on
+   * that build; `OpfsWorkerHostOptions.onDatabaseTakeover`). One host opens the replica at a
+   * time, and the build asking is the newest, so this one lets go: what the replica lacks is
+   * written (the memtable, and the writes the server has not taken yet), the tabs are told
+   * where the replica went (`HostSyncStatus.databaseHandedOver`: they connect to that host, or
+   * reload when they cannot talk to it), and this host and its worker end. The replica's lock
+   * is released when this resolves.
+   */
+  private async handOver(to: HostAddress | null): Promise<void> {
+    const host = this._opfsHost;
+    try {
+      if (host?.isReady) {
+        await host.flushL0();
+        // After the flush: a write a tab made while it ran.
+        await host.liveDurable();
+      }
+    } catch {
+      // The new host catches up from the server what this one could not write.
+    }
+    this._handedOver = { to };
+    this._opfsOptions?.onDatabaseTakeover?.(to);
+    this.broadcast({ type: "syncStatus", status: this.withDatabaseState(this._sync.status(null)) });
+    this.dispose();
+    this._worker?.close();
   }
 
   dispose(): void {
@@ -797,12 +870,14 @@ export class SharedSyncbaseHost {
    * earlier one: the facts are saved with the replica) runs at once from the replica's rows and
    * is asked again.
    *
-   * A query that names no slice binds the model (`modelSlice`) and is a window of it. Its rows
-   * are not held: the engine runs it on what the replica holds until the server's first answer
-   * (`localFirst`, `liveLocalFirst`), so the rows it finds show at once, also offline, and the
-   * list fills in; when it finds none, the query stays pending until the answer. A count, a
-   * total, an aggregate and a page ranked by score are held as for a slice: over a part of the
-   * rows the number or the ranking would be wrong.
+   * Two kinds of query are not held (`localFirst`, `liveLocalFirst`): the engine runs them on
+   * what the replica holds until the server's first answer, so the rows it finds show at once,
+   * also offline, and the list fills in; when it finds none, the query stays pending until the
+   * answer. One is a query that names no slice: it binds the model (`modelSlice`) and is a
+   * window of it. The other is a search (`searches`), on a slice or not: every text typed is a
+   * query no answer was saved for, so held, a search box would show nothing new until the
+   * server answered each one. A count, a total, an aggregate and a page ranked by score are
+   * held in either case: over a part of the rows the number or the ranking would be wrong.
    *
    * Only a transport without server queries makes the host load a slice; a loaded slice is the
    * engine's alone. Without them a query of the model runs on the rows the replica holds.
@@ -833,7 +908,32 @@ export class SharedSyncbaseHost {
     }
     const w: WaitingSub = { req, slice, answered: shown === true || facts !== null, asking: null, catchUp, loads };
     tab.remoteSubs.set(req.subId, w);
-    if (!loaded && !catchUp) this.askWindow(tab, w);
+    if (!loaded && !catchUp) this.askWindow(tab, w, true);
+  }
+
+  /**
+   * The page a larger page of the same query continues from: a list grows by raising its limit,
+   * and the server answers a page from its first row, so row 300 cost 300 row reads again. A
+   * query subscribed now, answered, and not due to be asked again (no change that may move its
+   * answer arrived since) holds its rows in the replica up to its cursor: the larger page asks
+   * for the rows after it. Only for a page's first request: when a change arrives, both are
+   * asked again, from their first row.
+   */
+  private pageBase(w: WaitingSub): PageEnd | null {
+    const { spec, mode } = w.req;
+    if ((mode !== "rows" && mode !== "ids") || spec.limit == null || spec.after || spec.offset || spec.includeTotal || byScore(w.req)) return null;
+    const rest = (r: LiveSubscribeRequest) => JSON.stringify({ ...r.spec, limit: null, mode: r.mode, confirmed: r.confirmed === true, overlay: r.overlay ?? null });
+    const same = rest(w.req);
+    const slice = sliceKey(w.slice);
+    let best: PageEnd | null = null;
+    for (const tab of this._tabs.values()) {
+      for (const b of tab.remoteSubs.values()) {
+        if (b === w || !b.page || !b.answered || b.asking || b.again || b.due || b.catchUp || b.loads) continue;
+        if (b.page.rows >= spec.limit || sliceKey(b.slice) !== slice || rest(b.req) !== same) continue;
+        if (!best || b.page.rows > best.rows) best = b.page;
+      }
+    }
+    return best;
   }
 
   /** Load a slice whole (the queries held for it run on the replica once it is in). */
@@ -849,9 +949,11 @@ export class SharedSyncbaseHost {
    * Ask the server for a window query's answer (RFC 0004 section 6.8): its rows join the
    * replica, then the engine runs the query with the answer's facts. One request per query at
    * a time; a change that arrives meanwhile asks again after it. A failed request leaves the
-   * query as it is (pending, or the last answer) until the next change or connect.
+   * query as it is (pending, or the last answer) and is sent again with backoff: a server that
+   * restarts answers 502 for a moment, and a view that never asked again stayed pending until
+   * the page was reloaded. A query the server refuses (400) is not asked again.
    */
-  private askWindow(tab: TabSession, w: WaitingSub): void {
+  private askWindow(tab: TabSession, w: WaitingSub, first = false): void {
     const transport = this._transport;
     const host = this._opfsHost;
     const req = w.req;
@@ -879,7 +981,12 @@ export class SharedSyncbaseHost {
       try {
         // Unsubscribed while it waited its turn (a search box's earlier keystrokes): not asked.
         if (!current()) return;
-        answer = await remoteAnswer(transport, req, host.schemaVersion, this._sync.sliceGroups(), pendingRows(host.liveWrites(), req.spec.model));
+        const ask = (base: PageEnd | null) =>
+          remoteAnswer(transport, req, host.schemaVersion, this._sync.sliceGroups(), pendingRows(host.liveWrites(), req.spec.model), base ?? undefined);
+        // Chosen now, not when the query was subscribed: a change may have arrived while it waited.
+        const base = first ? this.pageBase(w) : null;
+        // A cursor the server refuses (it was built for another index): the page from its first row.
+        answer = await (base ? ask(base).catch((err) => (err instanceof RemoteQueryError ? ask(null) : Promise.reject(err))) : ask(null));
       } finally {
         done();
       }
@@ -906,14 +1013,23 @@ export class SharedSyncbaseHost {
         }
         if (!engine.liveWindowAnswer?.(tab.liveTab!, req.subId, JSON.stringify({ ...answer.facts, subId: req.subId }))) return;
         w.answered = true;
+        w.failures = 0;
+        w.page = answer.page;
         // Not an aggregate's groups: asked again in the next session.
         if (req.mode !== "aggregate") this._sync.saveWindowFacts(host, w.slice, windowQueryKey(req), answer.facts);
       });
     })()
       .then(
         () => this.scheduleLiveFlush(),
-        () => {
+        (err) => {
           w.due = true;
+          if (err instanceof RemoteQueryError) return;
+          const delay = Math.min(WINDOW_RETRY_MAX_MS, WINDOW_RETRY_MS * 2 ** (w.failures ?? 0));
+          w.failures = (w.failures ?? 0) + 1;
+          setTimeout(() => {
+            // Still subscribed, and neither a change nor a reconnect asked meanwhile.
+            if (this._transport === transport && current() && w.due && !w.asking) this.askWindow(tab, w);
+          }, delay);
         },
       )
       .finally(() => {
@@ -1017,6 +1133,8 @@ export class SharedSyncbaseHost {
         if (!known && !loads && !windowEligible(req, this._transport)) continue;
         if (!engine.liveHoldRemote(tab.liveTab, subId)) continue;
         const w: WaitingSub = known ?? { req, slice: req.slice, answered: true, asking: null, loads };
+        // Its rows left the replica: no page continues from it until the server answered it again.
+        w.page = undefined;
         tab.remoteSubs.set(subId, w);
         // A slice a tab keeps is loaded again by the caller (then `slicesReady`).
         if (!w.loads || reload.has(sliceKey(req.slice))) this.askWindow(tab, w);
@@ -1060,7 +1178,7 @@ export class SharedSyncbaseHost {
     switch (req.kind) {
       case "connect":
         await this._sync.connect(tab.id, req.params);
-        return this._sync.status(this._opfsHost);
+        return this.withDatabaseState(this._sync.status(this._opfsHost));
       case "setSyncGroups":
         return this._sync.setSyncGroups(tab.id, req.syncGroups);
       case "loadPartial":
@@ -1074,7 +1192,7 @@ export class SharedSyncbaseHost {
         return null;
       case "status":
         await this.liveEngine();
-        return this._sync.status(this._opfsHost);
+        return this.withDatabaseState(this._sync.status(this._opfsHost));
     }
   }
 
@@ -1353,11 +1471,21 @@ function loadsSlice(req: LiveSubscribeRequest, transport: SyncTransport | null):
 
 /**
  * Whether a query shows the replica's rows until the server's first answer: the rows of a query
- * of the model, unless only the server knows what it shows (a total, a ranking by score).
+ * of the model or of a search, unless only the server knows what it shows (a total, a ranking
+ * by score).
  */
 function localFirst(req: LiveSubscribeRequest): boolean {
-  if (!req.slice || !isModelSlice(req.slice) || byScore(req) || req.spec.includeTotal) return false;
+  if (!req.slice || byScore(req) || req.spec.includeTotal) return false;
+  if (!isModelSlice(req.slice) && !searches(req.spec.filter)) return false;
   return req.mode === "rows" || req.mode === "ids";
+}
+
+/** Whether a filter searches text: a `text` clause anywhere in it (a search box's query). */
+function searches(filter: FilterExpr | null | undefined): boolean {
+  if (!filter) return false;
+  if (filter.type === "text") return true;
+  if (filter.type === "and" || filter.type === "or") return filter.clauses.some(searches);
+  return filter.type === "not" && searches(filter.clause);
 }
 
 /** A page ranked by full-text score: the server's BM25 statistics cover rows the replica lacks. */
@@ -1445,6 +1573,10 @@ function pendingRows(pending: PendingMutation[], model: string): number {
  * page (rows may be missing in between). So a write that deletes a row of the page, or moves
  * it down, would leave the page short, or empty, until the server took the write. The page is
  * asked for with that many rows more: the engine then has the rows that move up.
+ *
+ * `base`: the replica holds the query's first `base.rows` rows, up to the cursor `base.next` (a
+ * smaller page of it was answered, `pageBase`). Only the rows after it are asked for; the
+ * answer's facts are the larger page's all the same (where the rows it did not send follow).
  */
 async function remoteAnswer(
   transport: SyncTransport,
@@ -1452,7 +1584,8 @@ async function remoteAnswer(
   schemaVersion: number | undefined,
   syncGroups: string[],
   pending = 0,
-): Promise<{ facts: WindowFacts; resultJson?: string; rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; whole?: boolean }> {
+  base?: PageEnd,
+): Promise<{ facts: WindowFacts; page?: PageEnd; resultJson?: string; rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; whole?: boolean }> {
   const { select: _select, ...spec } = req.spec;
   // The rows of the replica's groups: the answer the replica would give if it held them all.
   const opts = { syncGroups };
@@ -1471,7 +1604,8 @@ async function remoteAnswer(
     return { facts: { aggregate }, rows: [], headSeq: r.headSeq };
   }
   const more = spec.limit != null && !byScore(req) ? Math.min(pending, MAX_PENDING_ROWS) : 0;
-  const r = await transport.remoteQuery!(more > 0 ? { ...spec, limit: spec.limit! + more } : spec, schemaVersion, opts);
+  const asked = base ? { ...spec, after: base.next, limit: Math.max(1, spec.limit! - base.rows + more) } : more > 0 ? { ...spec, limit: spec.limit! + more } : spec;
+  const r = await transport.remoteQuery!(asked, schemaVersion, opts);
   const rows = r.hits.flatMap((h) => (h.row ? [{ key: { model: spec.model, id: h.id }, row: h.row }] : []));
   const facts: WindowFacts = {
     ...(r.total !== undefined ? { total: r.total } : {}),
@@ -1481,8 +1615,9 @@ async function remoteAnswer(
   // No row follows and the query filters by the slice alone: these are all rows of the slice.
   const f = spec.filter;
   const whole =
-    !r.hasNext && !spec.after && !spec.offset && req.slice !== undefined && f?.type === "eq" && f.field === req.slice.indexName && String(f.value) === req.slice.keyValue;
-  if (!byScore(req)) return { facts, rows, headSeq: r.headSeq, whole };
+    !r.hasNext && !asked.after && !spec.offset && req.slice !== undefined && f?.type === "eq" && f.field === req.slice.indexName && String(f.value) === req.slice.keyValue;
+  const page = r.hasNext && r.nextCursor ? { next: r.nextCursor, rows: (base?.rows ?? 0) + r.hits.length } : undefined;
+  if (!byScore(req)) return { facts, ...(page ? { page } : {}), rows, headSeq: r.headSeq, whole };
   const scores = r.hits.map((h) => h.score ?? null);
   const result = { ...facts, subId: req.subId, ids: r.hits.map((h) => h.id), ...(scores.some((x) => x !== null) ? { scores } : {}) };
   return { facts, resultJson: JSON.stringify(result), rows, headSeq: r.headSeq };

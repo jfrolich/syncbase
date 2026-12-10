@@ -20,7 +20,7 @@
  */
 
 import { encodeRows, decodeRow, decodeRows } from "./row-codec.ts";
-import type { OpfsWorkerHost } from "./opfs-worker.ts";
+import type { HostAddress, OpfsWorkerHost } from "./opfs-worker.ts";
 import { yieldMacrotask } from "./opfs-worker.ts";
 import {
   type BootstrapResult,
@@ -66,10 +66,19 @@ export interface HostSyncStatus {
   error: string | null;
   upgradeRequired: UpgradeRequiredInfo | null;
   /**
-   * The host waits for another build of the app (an older SharedWorker whose tabs are still
-   * open) to let go of the local database (`OpfsWorkerHostOptions.onDatabaseWait`).
+   * The host of another build of the app (an older worker whose tabs are still open) keeps the
+   * local database and did not hand it over (`OpfsWorkerHostOptions.onDatabaseUnavailable`):
+   * this host runs without it. It loaded from the server and saves nothing.
    */
-  waitingForDatabase?: boolean;
+  localDatabaseUnavailable?: boolean;
+  /**
+   * The host handed the local database to the host of another build of the app (a tab opened
+   * or reloaded on that build) and is closed: nothing this tab asks is answered any more. `to`
+   * is the worker of the host that has it now (`null` when a tab cannot connect to it): a tab
+   * that speaks its protocol connects to it, any other reloads the page
+   * (`createBrowserSyncbase`). The writes the tab made are in the replica.
+   */
+  databaseHandedOver?: { to: HostAddress | null };
 }
 
 /** A tab's part in the sync loop. */

@@ -8,9 +8,11 @@
  *   RoomFanoutDO ──▶ RoomSequencerDO   one coalesced commit per burst of writes
  *   RoomSequencerDO ──▶ RoomFanoutDO   broadcast, sent after the commit has returned
  *
- * Neither object runs a timer or polls. The sequencer owns the room's only alarm,
- * which is always one-shot: either a maintenance pass armed by a commit, or the
- * room's expiry. A WebSocket-only fan-out object hibernates between messages.
+ * Neither object polls. The sequencer owns the room's only alarm, which is always
+ * one-shot: either a maintenance pass armed by a commit, or the room's expiry. A
+ * WebSocket-only fan-out object hibernates between messages. Only the sequencer of a
+ * pinned workspace runs a timer: it stays in memory for ten minutes after a request
+ * (`KeepWarm`).
  */
 import {
   type MutationOp,
@@ -37,15 +39,39 @@ import { initSyncbaseWasmSync } from "@syncbase/wasm";
 // Workers bundle a static `.wasm` import as a compiled `WebAssembly.Module`.
 import wasmModule from "@syncbase/wasm/syncbase_wasm_bg.wasm";
 import { APPS, type ExampleApp } from "./apps.ts";
-import type { DurableObjectStateFull, DurableObjectStubLike, Env } from "./cf-types.ts";
-import { type AppSlug, isSharedRoom, parseRoomIdentity, roomExpiresAt, roomIdentity, workspaceId } from "./rooms.ts";
+import type { DurableObjectNamespaceLike, DurableObjectStateFull, DurableObjectStubLike, Env } from "./cf-types.ts";
+import { type AppSlug, type PinnedRoom, isSharedRoom, parseRoomIdentity, pinnedRoom, roomExpiresAt, roomIdentity, roomObject, workspaceId } from "./rooms.ts";
 
 export const ROOM_HEADER = "x-sb-room";
+
+/** The Durable Object of a room (`identity`: `roomIdentity`) in one of the two namespaces. */
+export function roomStub(namespace: DurableObjectNamespaceLike, identity: string): DurableObjectStubLike {
+  const { name, locationHint } = roomObject(identity);
+  return namespace.get(namespace.idFromName(name), locationHint ? { locationHint } : undefined);
+}
 /** A room stops accepting writes after this many events, so an abandoned script cannot grow it forever. */
 export const MAX_ROOM_EVENTS = 20_000;
 /** A shared workspace takes a week of everyone's edits (typing is many small events). */
 export const MAX_SHARED_ROOM_EVENTS = 500_000;
+/**
+ * A pinned workspace takes this many events on top of what was uploaded. It is never reset, and
+ * nothing here compacts it (see `compactSlice`): every flush adds a segment and an index file that
+ * reads then have to look at, and this bounds them (40 with the flush threshold below).
+ */
+export const MAX_PINNED_ROOM_EVENTS = 20_000;
+/**
+ * Parsed segment footers the sequencer of a pinned workspace keeps. An edit reads the footers of
+ * the segments that may hold its row, and a Durable Object has 128 MB: the codec's default (2,048
+ * footers) would hold every footer of the Jira workspace (358 segments).
+ */
+const PINNED_CACHED_FOOTERS = 32;
 const FLUSH_THRESHOLD_EVENTS = 50;
+/** A pinned workspace is not compacted here (see `compactSlice`), so it flushes less often. */
+const PINNED_FLUSH_THRESHOLD_EVENTS = 500;
+/**
+ * Compact as soon as a flush adds a second segment. Posting lists skip tombstones, so until a
+ * delete is merged into the segment that holds the row, an index read still finds the old row.
+ */
 const COMPACT_AT_SEGMENTS = 2;
 const MAINTENANCE_DELAY_MS = 10_000;
 const CONTINUATION_DELAY_MS = 100;
@@ -73,11 +99,40 @@ export async function readWire<T>(source: Request | Response): Promise<T> {
   return decodeWire<T>(new Uint8Array(await source.arrayBuffer()));
 }
 
+/** How long the objects of a pinned workspace stay in memory after their last request. */
+const PINNED_WARM_MS = 10 * 60_000;
+
+/**
+ * Stay in memory for `ms` after the last call. A Durable Object without WebSockets is removed
+ * from memory ten seconds after its last request, and with it everything it decoded: the reader
+ * of a pinned workspace then starts with empty caches, and its sequencer takes half a second to
+ * start, which every query waits for (it asks the sequencer for the unflushed rows). A pending
+ * timer keeps an object in memory, billed as time in memory at 128 MB.
+ */
+export class KeepWarm {
+  private until = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(private readonly ms = PINNED_WARM_MS) {}
+
+  touch(): void {
+    this.until = Date.now() + this.ms;
+    if (this.timer) return;
+    const tick = () => {
+      this.timer = Date.now() < this.until ? setTimeout(tick, 20_000) : null;
+    };
+    this.timer = setTimeout(tick, 20_000);
+  }
+}
+
 interface RoomIdentity {
   app: AppSlug;
   room: string;
   name: string;
+  /** Infinity for a pinned room. */
   expiresAt: number;
+  /** A workspace uploaded to the bucket (`pinnedRoom`): not reset, compacted or expired here. */
+  pinned: PinnedRoom | null;
 }
 
 /**
@@ -101,9 +156,10 @@ class IdentityStore {
       name = sql.exec<{ v: string }>("SELECT v FROM room_meta WHERE k = 'identity'").toArray()[0]?.v ?? null;
     }
     const parsed = name ? parseRoomIdentity(name) : null;
-    const expiresAt = parsed ? roomExpiresAt(parsed.room) : null;
+    const pinned = parsed ? pinnedRoom(parsed.app, parsed.room) : null;
+    const expiresAt = pinned ? Number.POSITIVE_INFINITY : parsed ? roomExpiresAt(parsed.room) : null;
     if (!name || !parsed || expiresAt === null) return null;
-    this.cached = { ...parsed, name, expiresAt };
+    this.cached = { ...parsed, name, expiresAt, pinned };
     return this.cached;
   }
 
@@ -124,6 +180,7 @@ export class RoomSequencerDO {
   /** True between arming a maintenance alarm and running it (best effort: lost on eviction, which is harmless). */
   private maintenanceArmed = false;
   private readonly counters = { commits: 0, broadcasts: 0, alarms: 0, compactions: 0 };
+  private readonly warm = new KeepWarm();
 
   constructor(
     private readonly ctx: DurableObjectStateFull,
@@ -146,8 +203,11 @@ export class RoomSequencerDO {
   private async start(id: RoomIdentity): Promise<SequencerRuntime> {
     const app = APPS[id.app];
     const wasm = getWasm();
-    const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
-    const fanout = this.env.FANOUT.get(this.env.FANOUT.idFromName(id.name));
+    // A demo room is small, and 1 KB blocks show how little a read of one row fetches. A pinned
+    // workspace is large: its segments have the default 16 KB blocks, or their footers (an entry
+    // per block) would be megabytes each.
+    const codec = createWasmSegmentCodec(wasm, id.pinned ? { maxCachedFooters: PINNED_CACHED_FOOTERS } : { blockSize: 1024 });
+    const fanout = roomStub(this.env.FANOUT, id.name);
     const storage = this.ctx.storage;
     const wsId = workspaceId(id.app, id.room);
 
@@ -159,7 +219,7 @@ export class RoomSequencerDO {
       storage.sql
         .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sb_manifest'")
         .toArray().length > 0;
-    if (hasManifestTable) {
+    if (hasManifestTable && !id.pinned) {
       const row = storage.sql.exec<{ json: string }>("SELECT json FROM sb_manifest WHERE id = 1").toArray()[0];
       const saved = row ? (JSON.parse(row.json) as { flushedSeq?: number }) : null;
       const stored = await this.env.SEGMENTS.get(`workspaces/${wsId}/manifest.json`);
@@ -178,6 +238,7 @@ export class RoomSequencerDO {
       }
     }
 
+    let maxSeq = isSharedRoom(id.room) ? MAX_SHARED_ROOM_EVENTS : MAX_ROOM_EVENTS;
     const sequencer: WorkspaceSequencer = new WorkspaceSequencer({
       workspaceId: wsId,
       schema: app.schema,
@@ -189,7 +250,7 @@ export class RoomSequencerDO {
       wasm,
       segmentCodec: codec,
       commands: app.commands,
-      flushThresholdEvents: FLUSH_THRESHOLD_EVENTS,
+      flushThresholdEvents: id.pinned ? PINNED_FLUSH_THRESHOLD_EVENTS : FLUSH_THRESHOLD_EVENTS,
       // Flushes and broadcasts run after the commit has answered, kept alive by waitUntil.
       flushMode: "background",
       fanoutMode: "background",
@@ -197,7 +258,7 @@ export class RoomSequencerDO {
       rateLimitPerSec: 120,
       maxMutationsPerBatch: 200,
       beforeWrite: (ctx) => {
-        if (sequencer.manifest.headSeq >= (isSharedRoom(id.room) ? MAX_SHARED_ROOM_EVENTS : MAX_ROOM_EVENTS)) {
+        if (sequencer.manifest.headSeq >= maxSeq) {
           return { ok: false, reason: "This demo room is full. Add ?new to the example's address for a fresh one." };
         }
         return app.beforeWrite ? app.beforeWrite(ctx) : { ok: true };
@@ -218,6 +279,23 @@ export class RoomSequencerDO {
     });
     await sequencer.ensureInitialized();
 
+    if (id.pinned) {
+      // Seeding an empty one would write a manifest where the uploaded one belongs.
+      if (sequencer.manifest.headSeq === 0) throw new Error(`pinned workspace ${wsId} is not in the bucket`);
+      // The head it was uploaded with, kept from the first start: visitors add to that.
+      storage.sql.exec("INSERT OR IGNORE INTO room_meta (k, v) VALUES ('pinned_base_seq', ?)", String(sequencer.manifest.headSeq));
+      const base = Number(storage.sql.exec<{ v: string }>("SELECT v FROM room_meta WHERE k = 'pinned_base_seq'").toArray()[0]!.v);
+      maxSeq = base + MAX_PINNED_ROOM_EVENTS;
+      const seeded = storage.sql.exec("SELECT v FROM room_meta WHERE k = 'pinned_seeded'").toArray().length > 0;
+      if (id.pinned.shared && !seeded) {
+        // The app's shared workspace: the demo's own teams next to the uploaded ones. Once: the
+        // seed's event ids are fixed, so a start that failed after the commit cannot apply it twice.
+        const batch = await sequencer.commitBatch({ userId: "system", syncGroups: app.seedGroups, mutations: app.seed() });
+        if (batch.rejected.length > 0) console.error("seed rejected", id.name, batch.rejected.slice(0, 3));
+        storage.sql.exec("INSERT OR IGNORE INTO room_meta (k, v) VALUES ('pinned_seeded', '1')");
+      }
+      return { app, sequencer, codec };
+    }
     if (sequencer.manifest.headSeq === 0) {
       // Seed events carry fixed client event ids, so a retried start cannot apply them twice.
       const seeded = await sequencer.commitBatch({
@@ -236,9 +314,19 @@ export class RoomSequencerDO {
     return { app, sequencer, codec };
   }
 
+  private coloName: Promise<string> | null = null;
+  /** The Cloudflare location this object runs in (it stays where its first request came from). */
+  private colo(): Promise<string> {
+    this.coloName ??= fetch("https://www.cloudflare.com/cdn-cgi/trace")
+      .then((r) => r.text())
+      .then((t) => /^colo=(.+)$/m.exec(t)?.[1] ?? "?")
+      .catch(() => "?");
+    return this.coloName;
+  }
+
   /** After a commit: arm one maintenance alarm once a flush has added a segment. */
-  private async armMaintenance(rt: SequencerRuntime): Promise<void> {
-    if (this.maintenanceArmed) return;
+  private async armMaintenance(id: RoomIdentity, rt: SequencerRuntime): Promise<void> {
+    if (this.maintenanceArmed || id.pinned) return;
     if (rt.sequencer.manifest.segments.length < COMPACT_AT_SEGMENTS) return;
     this.maintenanceArmed = true;
     await this.ctx.storage.setAlarm(Date.now() + MAINTENANCE_DELAY_MS);
@@ -269,7 +357,9 @@ export class RoomSequencerDO {
   }
 
   /** Run one bounded, resumable compaction slice (rows or index). */
-  private async compactSlice(_id: RoomIdentity, rt: SequencerRuntime) {
+  private async compactSlice(id: RoomIdentity, rt: SequencerRuntime) {
+    // A pinned workspace holds gigabytes, far more than a Durable Object's memory and time.
+    if (id.pinned) return null;
     const resume = this.loadCompactionCheckpoint();
     if (!resume) await rt.sequencer.flushL0ToR2();
     const segs = rt.sequencer.manifest.segments;
@@ -302,7 +392,7 @@ export class RoomSequencerDO {
   async alarm(): Promise<void> {
     this.counters.alarms++;
     const id = this.identity.get();
-    if (!id) return;
+    if (!id || id.pinned) return;
     if (Date.now() >= id.expiresAt) {
       await this.wipe(id);
       return;
@@ -338,8 +428,9 @@ export class RoomSequencerDO {
   }
 
   private async wipe(id: RoomIdentity): Promise<void> {
+    if (id.pinned) return;
     await this.deleteObjects(id);
-    const fanout = this.env.FANOUT.get(this.env.FANOUT.idFromName(id.name));
+    const fanout = roomStub(this.env.FANOUT, id.name);
     await fanout
       .fetch("https://fanout/close-all", { method: "POST", headers: { [ROOM_HEADER]: id.name } })
       .catch(() => null);
@@ -367,6 +458,7 @@ export class RoomSequencerDO {
       this.runtime = null;
       return new Response("older");
     }
+    if (id.pinned) this.warm.touch();
     const rt = await this.getRuntime(id);
     const { sequencer } = rt;
     const url = new URL(request.url);
@@ -377,7 +469,7 @@ export class RoomSequencerDO {
         url.pathname === "/commit"
           ? await sequencer.commitBatch(await readWire<CommitBatchEntry>(request))
           : await sequencer.commitMultiUserBatch(await readWire<CommitBatchEntry[]>(request));
-      await this.armMaintenance(rt);
+      await this.armMaintenance(id, rt);
       return wireResponse(batch);
     }
     if (url.pathname === "/hot") {
@@ -403,6 +495,7 @@ export class RoomSequencerDO {
     }
     if (url.pathname === "/stats") {
       return Response.json({
+        colo: await this.colo(),
         manifest: sequencer.manifest,
         walSize: sequencer.walSize,
         engine: sequencer.engineBackend,
@@ -429,7 +522,7 @@ function groupsParam(url: URL): string[] {
 
 /** RPC client for a room's sequencer, used by the Worker and by the fan-out object. */
 export function sequencerClient(env: Env, identity: string) {
-  const stub: DurableObjectStubLike = env.SEQUENCER.get(env.SEQUENCER.idFromName(identity));
+  const stub = roomStub(env.SEQUENCER, identity);
   const call = async (path: string, init?: RequestInit): Promise<Response> => {
     const res = await stub.fetch(`https://sequencer${path}`, {
       ...init,

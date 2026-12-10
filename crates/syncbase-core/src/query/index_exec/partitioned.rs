@@ -851,6 +851,16 @@ impl<'t> PartitionedExecution<'t> {
         self.parts.get(i).map(|p| p.exec.footer_cache())
     }
 
+    /// Keys of the objects whose footers partition `i` used
+    /// ([`IndexExecution::footers_used`]).
+    pub fn footers_used(&self, i: usize) -> impl Iterator<Item = &str> {
+        self.parts.get(i).into_iter().flat_map(|p| {
+            p.exec
+                .footers_used()
+                .chain(p.matched.iter().flat_map(|m| m.footers_used()))
+        })
+    }
+
     pub fn partitions(&self) -> usize {
         self.parts.len()
     }

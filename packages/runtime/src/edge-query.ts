@@ -89,6 +89,16 @@ export const MAX_MISSING_RESTARTS = 3;
 /** Indexed tails kept (`EdgeIndexCaches.tail`): one per storage root, model and schema with unflushed rows. */
 const MAX_KEPT_TAILS = 256;
 
+/** An immutable object a storage root's manifest names: a row segment or an index file. */
+export interface EdgeRootObject {
+  /** Its key in the bucket. */
+  key: string;
+  kind: "index" | "segment";
+  byteSize: number;
+  /** Where its footer lies: every read of the object starts there. */
+  footer: { offset: number; length: number };
+}
+
 /**
  * Caches of immutable objects an edge isolate keeps across requests: decoded
  * footers per storage root, parsed index levels objects, levels manifests
@@ -108,16 +118,64 @@ export class EdgeIndexCaches {
   private readonly _schemas = new WeakMap<SchemaDescriptor, { json: string; fingerprints: Map<number, string> }>();
   /** Least recently used first; `rows` is the array `tail` was last updated with. */
   private readonly _tails = new Map<string, { tail: WasmTailLike; rows: readonly IndexTailRow[] }>();
+  private readonly _roots = new Map<string, { loaded: LoadedPartition; fingerprint: string; at: number }>();
+  private readonly _rootMaxAgeMs: number;
+  private readonly _segmentFooterBytes: number;
+  private readonly _onRoot: ((prefix: string, objects: readonly EdgeRootObject[]) => void) | undefined;
 
-  constructor(options: { levels?: LevelsManifestCache; blocks?: SegmentBlockCache; blockBytes?: number } = {}) {
+  /**
+   * The defaults fit a Worker isolate (128 MB) reading one large workspace:
+   * - `blockBytes` (24 MB): fetched byte ranges.
+   * - `segmentFooterBytes` (32 MB per storage root): decoded segment footers. A footer lists
+   *   every data block of its segment, so segments with small blocks have large ones (2.4 MB
+   *   decoded for 8.5 MB segments of 1 KB blocks).
+   * - `rootMaxAgeMs` (default 0: read it for every query): how long a storage root's
+   *   `manifest.json` is reused. A query uses a kept root only when the owner's tail names the
+   *   same `flushedSeq`, so it never misses a write; what it can miss for that long is a
+   *   compaction, whose replaced objects stay behind a checkpoint (`checkpointLifetimeMs`,
+   *   15 minutes by default: keep this well below it, or a query finds an object gone and
+   *   starts over on a fresh root). A read of the root is a round trip to the bucket (150 ms
+   *   from a Worker to R2), which a query otherwise pays every time.
+   * - `onRoot`: called with the live objects of a storage root each time its manifest was
+   *   read, for a reader that keeps them near (`SqlPageCache.setObjects`, `fill`).
+   */
+  constructor(
+    options: {
+      levels?: LevelsManifestCache;
+      blocks?: SegmentBlockCache;
+      blockBytes?: number;
+      segmentFooterBytes?: number;
+      rootMaxAgeMs?: number;
+      onRoot?: (prefix: string, objects: readonly EdgeRootObject[]) => void;
+    } = {},
+  ) {
     this.levels = options.levels ?? new MemoryLevelsManifestCache();
-    this.blocks = options.blocks ?? new MemorySegmentBlockCache(options.blockBytes ?? 32 * 1024 * 1024);
+    this.blocks = options.blocks ?? new MemorySegmentBlockCache(options.blockBytes ?? 24 * 1024 * 1024);
+    this._segmentFooterBytes = options.segmentFooterBytes ?? 32 * 1024 * 1024;
+    this._rootMaxAgeMs = options.rootMaxAgeMs ?? 0;
+    this._onRoot = options.onRoot;
   }
+
+  /** The root of `prefix` a query loaded for this schema at most `rootMaxAgeMs` ago. */
+  root(prefix: string, fingerprint: string): LoadedPartition | undefined {
+    const hit = this._roots.get(prefix);
+    if (!hit || hit.fingerprint !== fingerprint || Date.now() - hit.at >= this._rootMaxAgeMs) return undefined;
+    return hit.loaded;
+  }
+
+  keepRoot(prefix: string, fingerprint: string, loaded: LoadedPartition): void {
+    this._onRoot?.(prefix, loaded.objects);
+    if (this._rootMaxAgeMs <= 0) return;
+    this._roots.delete(prefix);
+    this._roots.set(prefix, { loaded, fingerprint, at: Date.now() });
+    if (this._roots.size > 64) this._roots.delete(this._roots.keys().next().value!);
+  }
+
 
   footers(wasm: SyncbaseIndexWasm, prefix: string): WasmFooterCacheLike {
     let c = this._footers.get(prefix);
     if (!c) {
-      c = new wasm.WasmFooterCache();
+      c = new wasm.WasmFooterCache(this._segmentFooterBytes);
       this._footers.set(prefix, c);
     }
     return c;
@@ -240,6 +298,7 @@ interface LoadedPartition {
   flushedSeq: number;
   headSeq: number;
   liveKeys: string[];
+  objects: EdgeRootObject[];
 }
 
 const MAX_ROUNDS = 64;
@@ -257,7 +316,8 @@ export async function runEdgeQuery(p: EdgeQueryParams): Promise<EdgeQueryOutcome
   const store = p.store ?? (p.r2 as RangeReadStore);
   let restarts = 0;
   for (;;) {
-    const { loaded, tails } = await loadConsistent(p, fingerprint);
+    // After a restart, not a kept root: it named the object that is gone.
+    const { loaded, tails } = await loadConsistent(p, fingerprint, restarts > 0);
     try {
       return { ...(await execute(p, store, { json: schemaJson, fingerprint }, specJson, loaded, tails)), restarts };
     } catch (err) {
@@ -271,14 +331,32 @@ export async function runEdgeQuery(p: EdgeQueryParams): Promise<EdgeQueryOutcome
   }
 }
 
-/** Manifests and tails with equal `flushedSeq` per partition. */
+/**
+ * Manifests and tails with equal `flushedSeq` per partition. A root kept from an earlier query
+ * (`EdgeIndexCaches.root`) is used when the tail names its `flushedSeq`; `fresh` reads every root.
+ */
 async function loadConsistent(
   p: EdgeQueryParams,
   fingerprint: string,
+  fresh: boolean,
 ): Promise<{ loaded: LoadedPartition[]; tails: Record<string, TailSnapshot> }> {
   const ids = p.partitions.map((x) => x.id);
+  const kept = new Set<LoadedPartition>();
+  const read = async (part: EdgePartition): Promise<LoadedPartition> => {
+    const loaded = await loadPartition(p, part, fingerprint);
+    p.caches.keepRoot(part.prefix, fingerprint, loaded);
+    return loaded;
+  };
+  const load = (part: EdgePartition): LoadedPartition | Promise<LoadedPartition> => {
+    const hit = fresh ? undefined : p.caches.root(part.prefix, fingerprint);
+    if (!hit) return read(part);
+    kept.add(hit);
+    return hit;
+  };
   let tails = await p.readTail(ids);
-  let loaded = await Promise.all(p.partitions.map((part) => loadPartition(p, part, fingerprint)));
+  let loaded = await Promise.all(p.partitions.map(load));
+  // Only a tail vouches for a kept root: without one the answer is as of the manifest in the bucket.
+  loaded = await Promise.all(loaded.map((l) => (kept.has(l) && tails[l.part.id] === undefined ? read(l.part) : l)));
   for (let attempt = 0; ; attempt++) {
     const stale = loaded.filter((l) => {
       const t = tails[l.part.id];
@@ -292,9 +370,7 @@ async function loadConsistent(
     // Read the older side again: the manifest when the tail is ahead, the
     // tail when a consolidation landed after it was read.
     if (stale.some((l) => tails[l.part.id]!.flushedSeq < l.flushedSeq)) tails = await p.readTail(ids, true);
-    loaded = await Promise.all(
-      loaded.map((l) => (tails[l.part.id] && tails[l.part.id]!.flushedSeq > l.flushedSeq ? loadPartition(p, l.part, fingerprint) : l)),
-    );
+    loaded = await Promise.all(loaded.map((l) => (tails[l.part.id] && tails[l.part.id]!.flushedSeq > l.flushedSeq ? read(l.part) : l)));
   }
 }
 
@@ -316,6 +392,7 @@ async function loadPartition(p: EdgeQueryParams, part: EdgePartition, fingerprin
       flushedSeq: 0,
       headSeq: 0,
       liveKeys: [],
+      objects: [],
     };
   }
   // Derived once per manifest version and schema; `part` is this request's.
@@ -346,9 +423,12 @@ async function derivePartition(
     }
   }
   const levels = await resolveIndexLevels(p.r2 as R2BucketLike, index, p.caches.indexLevels);
-  const liveKeys = [
-    ...rowSegments.map((s) => s.id),
-    ...indexFilesOf(index, levels).map((f) => `index/${f.id}.sbidx`),
+  const indexFiles = indexFilesOf(index, levels);
+  const liveKeys = [...rowSegments.map((s) => s.id), ...indexFiles.map((f) => `index/${f.id}.sbidx`)];
+  const footer = (f: { offset: number; len: number }) => ({ offset: f.offset, length: f.len });
+  const objects: EdgeRootObject[] = [
+    ...indexFiles.map((f) => ({ key: storeKeyOf(part.prefix, `index/${f.id}.sbidx`), kind: "index" as const, byteSize: f.byteSize, footer: footer(f.footer) })),
+    ...rowSegments.map((s) => ({ key: storeKeyOf(part.prefix, s.id), kind: "segment" as const, byteSize: s.byteSize, footer: footer(s.footer) })),
   ];
   const manifestJson = executorManifestJson(p.wasm, {
     segments: rowSegments,
@@ -364,6 +444,7 @@ async function derivePartition(
     flushedSeq: manifest.flushedSeq,
     headSeq: view.headSeq,
     liveKeys,
+    objects,
   };
 }
 

@@ -50,26 +50,57 @@ export interface HibernatableWebSocket {
 }
 
 /**
- * Wraps an `R2BucketLike` with Cloudflare's Edge Cache API (`caches.default`)
- * for immutable segments and index files (`*.sbseg`, `*.sbidx`), keyed by R2
- * object key + exact byte range. Mutable keys (`manifest.json`) always
- * bypass the edge cache.
+ * Cache API calls one request may make on the Workers Free plan (Workers Paid allows 1,000).
+ * A request that makes more fails with "Too many subrequests"; calls to R2 have their own,
+ * larger allowance (1,000 on Free).
  */
-export function createEdgeCachedR2(bucket: R2BucketLike): R2BucketLike {
+export const EDGE_CACHE_CALLS_PER_REQUEST = 50;
+
+/**
+ * Wraps an `R2BucketLike` with Cloudflare's Edge Cache API (`caches.default`)
+ * for immutable objects: segments and index files (`*.sbseg`, `*.sbidx`),
+ * keyed by R2 object key + exact byte range, and the objects under
+ * `manifests/`. Mutable keys (`manifest.json`) always bypass the edge cache.
+ *
+ * Make one per request: it spends at most `maxCacheCalls` Cache API calls
+ * (default `EDGE_CACHE_CALLS_PER_REQUEST`), two for a read the cache does not
+ * hold (the lookup and the store) and one for a read it holds. The reads past
+ * that go to the bucket, as does a read whose lookup fails, so a request that
+ * reads many ranges fills the cache a part at a time instead of failing.
+ */
+/** `manifests/<id>.json`: levels manifests, index levels objects and checkpoints, each written once. */
+const IMMUTABLE_MANIFEST_KEY = /\/manifests\/[^/]+\.json$/;
+
+export function createEdgeCachedR2(
+  bucket: R2BucketLike,
+  options: { maxCacheCalls?: number } = {},
+): R2BucketLike {
   const cfCaches = (globalThis as { caches?: { default?: Cache } }).caches?.default;
   if (!cfCaches) return bucket;
+  let callsLeft = options.maxCacheCalls ?? EDGE_CACHE_CALLS_PER_REQUEST;
 
   return {
     async get(key, options) {
-      if (!key.endsWith(".sbseg") && !key.endsWith(".sbidx")) {
+      if (!key.endsWith(".sbseg") && !key.endsWith(".sbidx") && !IMMUTABLE_MANIFEST_KEY.test(key)) {
         return bucket.get(key, options);
       }
+      // Room for the lookup and the store, or the lookup alone would use up a call for nothing.
+      if (callsLeft < 2) return bucket.get(key, options);
+      callsLeft -= 2;
       const rangeTag = options?.range
         ? `o=${options.range.offset ?? ""}&l=${options.range.length ?? ""}&s=${options.range.suffix ?? ""}`
         : "full";
       const cacheKey = new Request(`https://syncbase-r2-cache.internal/${encodeURIComponent(key)}?${rangeTag}`);
-      const cached = await cfCaches.match(cacheKey);
+      let cached: Response | undefined;
+      try {
+        cached = await cfCaches.match(cacheKey);
+      } catch {
+        // The request spent its calls elsewhere: no more lookups or stores.
+        callsLeft = 0;
+        return bucket.get(key, options);
+      }
       if (cached) {
+        callsLeft += 1;
         const buf = await cached.arrayBuffer();
         return {
           key,

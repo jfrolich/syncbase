@@ -300,7 +300,8 @@ export interface SyncbaseIndexWasm {
     keysJson: string,
     blobs: Uint8Array[],
   ): string;
-  WasmFooterCache: new () => WasmFooterCacheLike;
+  /** `segmentFooterBytes`: budget of decoded segment footers, least recently used out first (absent: keep all). */
+  WasmFooterCache: new (segmentFooterBytes?: number) => WasmFooterCacheLike;
   WasmReadCaches?: new (budgetBytes: number) => WasmReadCachesLike;
   WasmExecutorManifest?: new (manifestJson: string) => WasmExecutorManifestLike;
   WasmTail?: new (schemaJson: string, model: string) => WasmTailLike;
@@ -516,10 +517,23 @@ export interface RangeReadStore {
 }
 
 /**
+ * Ranges of one object that lie at most this far apart are read as one request. A scan asks
+ * for a run of consecutive blocks (5,000 rows in 834 blocks of 0.5 KB, a posting list in 193
+ * blocks), and a request costs far more than the bytes between two blocks: a round trip each,
+ * and on Cloudflare Workers a subrequest of the 50 a request on the Free plan may make.
+ */
+export const RANGE_MERGE_GAP_BYTES = 64 * 1024;
+/** A merged request is at most this long (a range longer than this is still read whole). */
+export const RANGE_MERGE_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
  * Fetch every requested range in parallel (one round trip), through `cache`
  * when given, as `role` may use it (default `"main"`, see `cachePolicy`).
- * Never reads a whole object. `storeKey` maps a requested key to its object
- * key (default: `storeKeyOf(prefix, key)`).
+ * Never reads a whole object. Ranges of one object that touch or lie close
+ * together are one request (`RANGE_MERGE_GAP_BYTES`); the cache holds each
+ * requested range under its own key all the same. `stats` counts the requests
+ * made and the bytes they returned, the gaps included. `storeKey` maps a
+ * requested key to its object key (default: `storeKeyOf(prefix, key)`).
  */
 export async function fetchRanges(
   store: RangeReadStore,
@@ -535,28 +549,62 @@ export async function fetchRanges(
   const { stats } = options;
   const cache = cacheForRole(options.cache, options.role ?? "main");
   const toStoreKey = options.storeKey ?? ((k: string) => storeKeyOf(prefix, k));
-  return Promise.all(
-    requests.map(async (r) => {
+  const out = new Array<Uint8Array>(requests.length);
+  // The ranges the cache does not hold, by object.
+  const missing = new Map<string, Array<{ at: number; offset: number; len: number }>>();
+  await Promise.all(
+    requests.map(async (r, at) => {
       const key = toStoreKey(r.key);
-      const cacheKey = `${key}#${r.offset}+${r.len}`;
-      if (cache) {
-        const hit = await cache.get(cacheKey);
-        if (hit) return hit;
+      const hit = cache ? await cache.get(`${key}#${r.offset}+${r.len}`) : undefined;
+      if (hit) {
+        out[at] = hit;
+        return;
       }
-      const obj = await store.get(key, { range: { offset: r.offset, length: r.len } });
-      if (!obj || obj === "not-modified") throw new IndexObjectMissingError(key);
-      const bytes = new Uint8Array(await obj.arrayBuffer());
-      if (bytes.byteLength !== r.len) {
-        throw new Error(`range ${key}@${r.offset}+${r.len} returned ${bytes.byteLength} bytes`);
-      }
-      if (stats) {
-        stats.requests++;
-        stats.bytes += bytes.byteLength;
-      }
-      if (cache) await cache.set(cacheKey, bytes);
-      return bytes;
+      let list = missing.get(key);
+      if (!list) missing.set(key, (list = []));
+      list.push({ at, offset: r.offset, len: r.len });
     }),
   );
+  const reads: Promise<void>[] = [];
+  for (const [key, list] of missing) {
+    list.sort((a, b) => a.offset - b.offset);
+    for (let i = 0; i < list.length; ) {
+      const start = list[i]!.offset;
+      let end = start + list[i]!.len;
+      let j = i + 1;
+      while (j < list.length) {
+        const next = list[j]!;
+        const nextEnd = Math.max(end, next.offset + next.len);
+        if (next.offset > end + RANGE_MERGE_GAP_BYTES || nextEnd - start > RANGE_MERGE_MAX_BYTES) break;
+        end = nextEnd;
+        j++;
+      }
+      const run = list.slice(i, j);
+      i = j;
+      reads.push(
+        (async () => {
+          const obj = await store.get(key, { range: { offset: start, length: end - start } });
+          if (!obj || obj === "not-modified") throw new IndexObjectMissingError(key);
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          if (bytes.byteLength !== end - start) {
+            throw new Error(`range ${key}@${start}+${end - start} returned ${bytes.byteLength} bytes`);
+          }
+          if (stats) {
+            stats.requests++;
+            stats.bytes += bytes.byteLength;
+          }
+          for (const r of run) {
+            // A copy, so a cached range does not keep the whole response alive.
+            const part = run.length === 1 ? bytes : bytes.slice(r.offset - start, r.offset - start + r.len);
+            out[r.at] = part;
+            if (cache) await cache.set(`${key}#${r.offset}+${r.len}`, part);
+          }
+        })(),
+      );
+    }
+  }
+  await Promise.all(reads);
+  return out;
 }
 
 /** A range read hit an object that is gone (a compaction replaced it): reload the manifest. */

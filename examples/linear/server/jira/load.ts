@@ -259,7 +259,7 @@ async function openWriter(outDir: string, name: string) {
   const store = new FileSystemObjectStore(path.join(outDir, "store"));
   const schema = buildSchemaDescriptor(LINEAR_MODELS);
   const wasm = await loadSyncbaseWasm();
-  const codec = createWasmSegmentCodec(wasm, { blockSize: 1024 });
+  const codec = createWasmSegmentCodec(wasm);
   const sql = memorySql();
   let engine!: RustEngine;
   const open = () => {

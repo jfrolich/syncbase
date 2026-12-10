@@ -1,4 +1,4 @@
-// Hosted syncbase examples: one Worker, two Durable Object classes, one R2 bucket, static assets.
+// Hosted syncbase examples: one Worker, four Durable Object classes, one R2 bucket, static assets.
 // Build and deploy:  bun run build && bunx wrangler@4 deploy
 {
   "name": "syncbase-examples",
@@ -16,10 +16,22 @@
   "durable_objects": {
     "bindings": [
       { "name": "SEQUENCER", "class_name": "RoomSequencerDO" },
-      { "name": "FANOUT", "class_name": "RoomFanoutDO" }
-    ]
+      { "name": "FANOUT", "class_name": "RoomFanoutDO" },
+      { "name": "READER", "class_name": "RoomReaderDO" },
+      { "name": "LOADER", "class_name": "RangeLoaderDO" }
+    ],
+    // An object that never hibernates runs its old code for five minutes after a deploy by
+    // default, and the objects of a pinned workspace stay in memory on purpose (`KeepWarm`).
+    "code_update_strategy": { "mode": "deferred", "max_delay": 10 }
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomSequencerDO", "RoomFanoutDO"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RoomSequencerDO", "RoomFanoutDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["RoomReaderDO"] },
+    { "tag": "v3", "new_sqlite_classes": ["RangeLoaderDO"] }
+  ],
   "r2_buckets": [{ "binding": "SEGMENTS", "bucket_name": "syncbase-examples-segments" }],
-  "observability": { "enabled": true }
+  "observability": { "enabled": true },
+  // The bucket is in western Europe, and a query makes tens of reads from it: run next to it,
+  // one round trip from the visitor, not tens. (Static assets are still served near the visitor.)
+  "placement": { "region": "gcp:europe-west4" }
 }

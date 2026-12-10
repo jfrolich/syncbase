@@ -381,7 +381,8 @@ async function routingSuite() {
   // Linear has one workspace for everyone: two browsers that never met land in the same room.
   const first = (await fetch(`${BASE}/linear/`, { redirect: "manual" })).headers.get("location") ?? "";
   const second = (await fetch(`${BASE}/linear/?user=elena`, { redirect: "manual", headers: { cookie: `sb_room_linear=${room.split("/").pop()}` } })).headers.get("location") ?? "";
-  check("every visitor opens the same shared workspace", /^\/linear\/r\/\d{8}-shared\/$/.test(first) && second === `${first}?user=elena`, [first, second]);
+  // The week's shared room, or the pinned Jira workspace where the bucket holds it.
+  check("every visitor opens the same shared workspace", /^\/linear\/r\/(\d{8}-shared|jira)\/$/.test(first) && second === `${first}?user=elena`, [first, second]);
   const shared = await fetch(`${BASE}${first}`);
   await shared.arrayBuffer();
   check("the shared workspace serves the app and sets no room cookie", shared.status === 200 && shared.headers.get("set-cookie") === null, shared.status);

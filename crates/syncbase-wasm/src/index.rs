@@ -5,7 +5,7 @@
 //! JSON array of `{ key, offset, len }` plus a parallel array of
 //! `Uint8Array`s.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use js_sys::{Array, Uint8Array};
 use serde::Deserialize;
@@ -20,7 +20,7 @@ use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexRu
 use syncbase_core::{
     BlockCache, BlockRequest, FooterCache, HostTail, Manifest, MemoryObjectStore, ObjectStore,
     PartitionedExecution, PartitionedKind, PartitionedOutput, QueryLimits, QuerySpec, ReadCaches,
-    RowKey, RowMergeJob, RowMergeSpec, RowMergeStep, RowState, SchemaDescriptor, SegmentMeta, Step,
+    RowKey, RowMergeJob, RowMergeSpec, RowMergeStep, RowState, SchemaDescriptor, SegmentFooter, SegmentMeta, Step,
     SyncFilter, TailRow,
 };
 use wasm_bindgen::prelude::*;
@@ -334,13 +334,33 @@ pub fn check_index_invariants(
 #[derive(Default)]
 pub struct WasmFooterCache {
     inner: FooterCache,
+    /// Budget of segment footers in approximate decoded bytes (0: none).
+    segment_bytes: usize,
+    /// When each segment footer was last used.
+    used: HashMap<String, u64>,
+    tick: u64,
+}
+
+/// Approximate decoded size of a segment footer: an entry per data block
+/// with two row keys (four strings), measured at about 280 bytes each.
+fn segment_footer_weight(f: &SegmentFooter) -> usize {
+    4096 + 280 * f.data_blocks.len()
 }
 
 #[wasm_bindgen]
 impl WasmFooterCache {
+    /// `segment_footer_bytes`: keep at most about this many decoded bytes of
+    /// segment footers, dropping the ones used longest ago (absent or 0:
+    /// keep all). A segment footer lists every data block of its segment, so
+    /// a store with small blocks has large ones: megabytes each, where a
+    /// Worker isolate has 128 MB. Index footers are always kept: every query
+    /// of a model reads all of them.
     #[wasm_bindgen(constructor)]
-    pub fn new() -> WasmFooterCache {
-        WasmFooterCache::default()
+    pub fn new(segment_footer_bytes: Option<usize>) -> WasmFooterCache {
+        WasmFooterCache {
+            segment_bytes: segment_footer_bytes.unwrap_or(0),
+            ..WasmFooterCache::default()
+        }
     }
 
     /// Objects with a cached footer.
@@ -350,6 +370,7 @@ impl WasmFooterCache {
 
     pub fn clear(&mut self) {
         self.inner = FooterCache::default();
+        self.used.clear();
     }
 
     /// Drop entries of objects not in `live_keys_json` (objects no manifest
@@ -358,12 +379,19 @@ impl WasmFooterCache {
         let live: BTreeSet<String> = parse(live_keys_json, "keys")?;
         self.inner.index.retain(|k, _| live.contains(k));
         self.inner.segments.retain(|k, _| live.contains(k));
+        self.used.retain(|k, _| live.contains(k));
         Ok(())
     }
 }
 
 impl WasmFooterCache {
-    fn absorb(&mut self, other: &FooterCache) {
+    /// Keep the footers of `other`; of its segment footers only those `used`
+    /// names (all without it). An execution's cache starts as a copy of this
+    /// one, so taking back what it did not use would undo what was dropped
+    /// while it ran.
+    fn absorb<'a>(&mut self, other: &FooterCache, used: Option<&mut dyn Iterator<Item = &'a str>>) {
+        self.tick += 1;
+        let used: Option<BTreeSet<&str>> = used.map(|u| u.collect());
         for (k, v) in &other.index {
             self.inner
                 .index
@@ -371,10 +399,40 @@ impl WasmFooterCache {
                 .or_insert_with(|| v.clone());
         }
         for (k, v) in &other.segments {
-            self.inner
-                .segments
-                .entry(k.clone())
-                .or_insert_with(|| v.clone());
+            if used.as_ref().is_some_and(|u| !u.contains(k.as_str())) {
+                continue;
+            }
+            self.inner.segments.entry(k.clone()).or_insert_with(|| v.clone());
+            self.used.insert(k.clone(), self.tick);
+        }
+        self.evict();
+    }
+
+    /// Drop the segment footers used longest ago until the rest fit.
+    fn evict(&mut self) {
+        if self.segment_bytes == 0 {
+            return;
+        }
+        let mut bytes: usize = self.inner.segments.values().map(|f| segment_footer_weight(f)).sum();
+        if bytes <= self.segment_bytes {
+            return;
+        }
+        let mut oldest: Vec<(u64, String)> = self
+            .inner
+            .segments
+            .keys()
+            .map(|k| (self.used.get(k).copied().unwrap_or(0), k.clone()))
+            .collect();
+        oldest.sort_unstable();
+        for (tick, k) in oldest {
+            // What the last execution used stays, whatever the budget.
+            if bytes <= self.segment_bytes || tick == self.tick {
+                break;
+            }
+            if let Some(f) = self.inner.segments.remove(&k) {
+                bytes -= segment_footer_weight(&f);
+            }
+            self.used.remove(&k);
         }
     }
 }
@@ -516,7 +574,7 @@ impl WasmIndexMerge {
     /// Keep the footers this merge read in `cache`.
     #[wasm_bindgen(js_name = absorbInto)]
     pub fn absorb_into(&self, cache: &mut WasmFooterCache) {
-        cache.absorb(self.job.footer_cache());
+        cache.absorb(self.job.footer_cache(), None);
     }
 }
 
@@ -771,7 +829,7 @@ impl WasmIndexExecution {
     #[wasm_bindgen(js_name = absorbInto)]
     pub fn absorb_into(&self, i: usize, cache: &mut WasmFooterCache) {
         if let Some(f) = self.exec.footer_cache(i) {
-            cache.absorb(f);
+            cache.absorb(f, Some(&mut self.exec.footers_used(i)));
         }
     }
 }
