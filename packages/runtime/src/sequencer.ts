@@ -414,6 +414,12 @@ export class WorkspaceSequencer {
   private _publishing: Promise<void> | null = null;
   /** Bumped whenever a consolidation finished publishing: flushed document ids changed. */
   private _tailGeneration = 0;
+  /** Writes to the engine (events applied, rows hydrated or evicted): part of `tailStamp`. */
+  private _engineWrites = 0;
+  /** `readTail` per model, valid while `tailStamp()` is the one it was read at. */
+  private readonly _tailMemo = new Map<string, { stamp: string; tails: Record<string, TailSnapshot> }>();
+  /** Full-text lengths of the flushed versions under tail rows, by row and document id; of one `_tailGeneration`. */
+  private _flushedLens = { generation: -1, byKey: new Map<string, { docId: number | null; lens: Record<string, number> }>() };
   private _dedup = new Map<string, number>();
   private _nextSegmentNum = 1;
   /**
@@ -543,14 +549,16 @@ export class WorkspaceSequencer {
           return this._rowSource.hasClientEventIds(ids);
         },
         applyEvent: async (ev) => {
-          await this._engine.applyServerBatch({
-            events: [ev],
-            rejected: [],
-            headSeq: ev.seq,
-            ...(this.partitionId
-              ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: ev.seq } }
-              : {}),
-          });
+          await this.engineWrite(() =>
+            this._engine.applyServerBatch({
+              events: [ev],
+              rejected: [],
+              headSeq: ev.seq,
+              ...(this.partitionId
+                ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: ev.seq } }
+                : {}),
+            }),
+          );
         },
         recordCommitted: (ev, clientEventIds) => {
           this._manifest.headSeq = ev.seq;
@@ -632,7 +640,7 @@ export class WorkspaceSequencer {
     }
     // `hydrateRows` joins with what the engine holds, so a row that got a WAL
     // event before its segment state arrived still converges.
-    if (rows.length > 0) await this._engine.hydrateRows(rows);
+    if (rows.length > 0) await this.engineWrite(() => this._engine.hydrateRows(rows));
   }
 
   /**
@@ -655,6 +663,20 @@ export class WorkspaceSequencer {
     if (evict.length === 0) return;
     for (const key of evict) this._loadedKeys.delete(`${key.model}\x1f${key.id}`);
     this._engine.evictRows(evict);
+    this._engineWrites++;
+  }
+
+  /**
+   * Run a write to the engine. `tailStamp` changes once it ran (also when it
+   * failed part way), never before: a tail read meanwhile must not pass for
+   * one read after the write.
+   */
+  private async engineWrite<T>(write: () => T | Promise<T>): Promise<T> {
+    try {
+      return await write();
+    } finally {
+      this._engineWrites++;
+    }
   }
 
   /** Initialize DO SQLite tables (idempotent) and restore manifest + hot WAL. */
@@ -685,6 +707,8 @@ export class WorkspaceSequencer {
     // The hot engine serves point reads and key scans; queries run on the
     // index reader over the tail, so it keeps no postings (RFC 0003 9.7).
     engine.setRowsOnly(true);
+    // Its durable state is the sequencer's WAL and the segments: it keeps no log of its own.
+    engine.setUnlogged(true);
     for (const cmd of this._commands) engine.registerCommand(cmd);
   }
 
@@ -748,11 +772,9 @@ export class WorkspaceSequencer {
           touched.push({ model, id });
         }
         await this.ensureRowsLoaded(touched);
-        await this._engine.applyServerBatch({
-          events: this._wal,
-          rejected: [],
-          headSeq: this._manifest.headSeq,
-        });
+        await this.engineWrite(() =>
+          this._engine.applyServerBatch({ events: this._wal, rejected: [], headSeq: this._manifest.headSeq }),
+        );
       }
     } else {
       await this.restoreRootFromStore();
@@ -809,11 +831,9 @@ export class WorkspaceSequencer {
         touched.push({ model, id });
       }
       await this.ensureRowsLoaded(touched);
-      await this._engine.applyServerBatch({
-        events: this._wal,
-        rejected: [],
-        headSeq: this._manifest.headSeq,
-      });
+      await this.engineWrite(() =>
+        this._engine.applyServerBatch({ events: this._wal, rejected: [], headSeq: this._manifest.headSeq }),
+      );
       this._rowSource?.recordCommittedBatch(this._wal);
     }
     if (this._flushThresholdBytes > 0) this._walBytes = this.sumWalBytes();
@@ -2284,12 +2304,19 @@ export class WorkspaceSequencer {
    * another `flushedSeq` reloads whichever is older. Rows are not filtered
    * by sync group: the executor authorizes them. Keyed by partition id
    * (`""` without partitions).
+   *
+   * Until the tail changes, every call returns the object of the first one
+   * (its `rows` array tells a reader that what it derived from the rows
+   * still holds): callers must not change it.
    */
   async readTail(model: string, _partitionIds?: readonly string[]): Promise<Record<string, TailSnapshot>> {
     await this.ensureInitialized();
     const fullText = (this.schema.models[model]?.fields ?? []).filter((f) => f.fullText).map((f) => f.name);
     for (let attempt = 0; ; attempt++) {
       while (this._publishing) await this._publishing;
+      const stamp = this.tailStamp();
+      const memo = this._tailMemo.get(model);
+      if (memo?.stamp === stamp) return memo.tails;
       const generation = this._tailGeneration;
       const flushedSeq = this._manifest.flushedSeq;
       const headSeq = this._manifest.headSeq;
@@ -2310,8 +2337,15 @@ export class WorkspaceSequencer {
         if (attempt >= 8) throw new Error("readTail: consolidations kept landing; retry");
         continue;
       }
+      // A row's flushed version is the same one until the next consolidation publishes.
+      if (this._flushedLens.generation !== generation) this._flushedLens = { generation, byKey: new Map() };
+      const lensByKey = this._flushedLens.byKey;
       const tail: IndexTailRow[] = rows.map(({ key, row }) => {
-        const base = bases?.get(`${key.model}\x1f${key.id}`) ?? null;
+        const compound = `${key.model}\x1f${key.id}`;
+        const base = bases?.get(compound) ?? null;
+        const flushedDocId = base?.docId ?? null;
+        const known = lensByKey.get(compound);
+        if (known && known.docId === flushedDocId) return { key, row, flushedDocId, flushedLens: known.lens };
         const flushedLens: Record<string, number> = {};
         if (base && !isRowDeleted(base.row)) {
           for (const f of fullText) {
@@ -2322,10 +2356,30 @@ export class WorkspaceSequencer {
             }
           }
         }
-        return { key, row, flushedDocId: base?.docId ?? null, flushedLens };
+        lensByKey.set(compound, { docId: flushedDocId, lens: flushedLens });
+        return { key, row, flushedDocId, flushedLens };
       });
-      return { [this.partitionId ?? ""]: { rows: tail, flushedSeq, headSeq } };
+      const tails = { [this.partitionId ?? ""]: { rows: tail, flushedSeq, headSeq } };
+      // The rows were read at `stamp`: a write since then makes the next call read again.
+      this._tailMemo.set(model, { stamp, tails });
+      return tails;
     }
+  }
+
+  /**
+   * Changes whenever the tail of a model may have: a commit or a hydration
+   * (the engine's rows, the head), a consolidation starting, failing or
+   * publishing (which rows are unflushed, their flushed versions).
+   */
+  private tailStamp(): string {
+    return [
+      this._tailGeneration,
+      this._manifest.flushedSeq,
+      this._manifest.headSeq,
+      this._engineWrites,
+      this._dirtyKeys.size,
+      this._flushingKeys?.size ?? -1,
+    ].join(":");
   }
 
   /** Look up one authoritative row, loading it from segments first when it is cold. */

@@ -740,7 +740,17 @@ fn arb_ranked_spec() -> impl Strategy<Value = QuerySpec> {
 fn arb_aggregate() -> impl Strategy<Value = QuerySpec> {
     (
         prop::option::of(arb_filter()),
-        prop::sample::select(vec![vec![], vec!["team"], vec!["status", "done"]]),
+        // One indexed group key with only `countAll` measures is counted from the lists: string
+        // keys (`team`), truncated strings and a number among them (`status`), booleans
+        // (`done`), numbers of both types (`rank`).
+        prop::sample::select(vec![
+            vec![],
+            vec!["team"],
+            vec!["status"],
+            vec!["done"],
+            vec!["rank"],
+            vec!["status", "done"],
+        ]),
         prop::sample::select(vec![
             (MeasureKind::CountAll, None),
             (MeasureKind::Sum, Some("weight")),
@@ -1776,6 +1786,125 @@ fn ranked_query_reads_only_its_lists_and_the_page() {
     );
 }
 
+/// A count, and a count per value of an indexed field, come from the index's
+/// lists: no row is fetched, whatever the filter, the caller's groups, the
+/// deletes and the unflushed rows. A group key whose lists do not name one
+/// value each (numbers: `I64` and `F64` share keys) reads the rows instead.
+#[test]
+fn counting_aggregates_read_no_rows() {
+    let mut engine = SyncbaseEngine::open(
+        schema_variant(false),
+        MemoryObjectStore::new(),
+        MemoryWalStore::new(),
+    )
+    .unwrap();
+    let mut seq = 0;
+    for i in 0..430 {
+        let team = ["eng", "ops", "design"][i % 3];
+        let mut fields = vec![
+            ("title", Value::String("words".into())),
+            ("rank", if i % 2 == 0 { Value::I64(1) } else { Value::F64(1.0) }),
+            ("done", Value::Bool(i % 5 == 0)),
+        ];
+        // Every 40th row has no team: the group of rows without a value.
+        if i % 40 != 7 {
+            fields.push(("team", Value::String(team.into())));
+        }
+        commit(&mut engine, &mut seq, put(&format!("r{i:04}"), &fields, &[&format!("g:{team}")]));
+        // The last 30 rows stay in memory.
+        if i % 50 == 49 && i < 400 {
+            engine.flush_l0().unwrap();
+        }
+    }
+    // Over flushed rows, unflushed: a delete, and a row that changes group.
+    commit(
+        &mut engine,
+        &mut seq,
+        MutationOp::Delete {
+            model: MODEL.into(),
+            id: "r0003".into(),
+            sync_groups: None,
+        },
+    );
+    commit(
+        &mut engine,
+        &mut seq,
+        MutationOp::Patch {
+            model: MODEL.into(),
+            id: "r0004".into(),
+            fields: [("team".to_string(), Value::String("eng".into()))].into(),
+            sync_groups: None,
+        },
+    );
+
+    let counting = |groups: &[&str], filter: Option<FilterExpr>| QuerySpec {
+        filter,
+        aggregate: Some(AggregateSpec {
+            groups: groups
+                .iter()
+                .map(|g| GroupKey {
+                    name: g.to_string(),
+                    field: g.to_string(),
+                    form: GroupForm::Value,
+                })
+                .collect(),
+            measures: vec![MeasureSpec {
+                name: "n".into(),
+                kind: MeasureKind::CountAll,
+                field: None,
+                elements: false,
+            }],
+            having: None,
+            order_by: vec![],
+            limit: None,
+        }),
+        ..QuerySpec::new(MODEL)
+    };
+    let eng_only = SyncFilter {
+        sync_groups: ["g:eng".to_string()].into(),
+        subscriptions: Default::default(),
+    };
+    let done = FilterExpr::Eq {
+        field: "done".into(),
+        value: Value::Bool(true),
+    };
+    let view = engine.confirmed_view();
+    let cases = [
+        (counting(&[], None), None),
+        (counting(&["team"], None), None),
+        (counting(&["team"], Some(done.clone())), None),
+        (counting(&["team"], None), Some(&eng_only)),
+        (counting(&["done"], Some(done)), Some(&eng_only)),
+    ];
+    for (spec, sf) in &cases {
+        let ctx = format!("{} sf={sf:?}", serde_json::to_string(spec).unwrap());
+        let (out, _, exec) = run_new(&engine, TailView::Confirmed, spec, *sf);
+        let res = out.into_aggregate().unwrap();
+        assert!(!res.groups.is_empty(), "{ctx}");
+        assert_eq!(exec.io().data_blocks, 0, "{ctx}: {:?}", exec.io());
+        assert_eq!(exec.counts().rows_fetched, 0, "{ctx}");
+        assert_eq!(exec.counts().docs_resolved, 0, "{ctx}");
+        assert!(exec.explain().format_text().contains("counts from lists"), "{ctx}");
+        // The fold over the rows gives the same groups.
+        check_aggregate(&engine, TailView::Confirmed, &view, spec, *sf).unwrap();
+    }
+    // 430 rows, one deleted; the rows without a team are a group of their own.
+    let (out, _, _) = run_new(&engine, TailView::Confirmed, &cases[0].0, None);
+    let total = out.into_aggregate().unwrap();
+    assert_eq!(total.groups[0].columns["n"], Value::I64(429));
+    let (out, _, _) = run_new(&engine, TailView::Confirmed, &cases[1].0, None);
+    let by_team = out.into_aggregate().unwrap();
+    assert_eq!(by_team.groups.len(), 4, "{by_team:?}");
+    assert!(by_team.groups.iter().any(|g| g.columns["team"] == Value::Null));
+
+    // Numbers: one key for `1` and `1.0`, two groups in the result.
+    let by_rank = counting(&["rank"], None);
+    let (out, _, exec) = run_new(&engine, TailView::Confirmed, &by_rank, None);
+    assert_eq!(out.into_aggregate().unwrap().groups.len(), 2);
+    assert!(exec.io().data_blocks > 0, "{:?}", exec.io());
+    check_aggregate(&engine, TailView::Confirmed, &view, &by_rank, None).unwrap();
+}
+
 /// Regression: the engine's cache of resolved row ids was keyed by index
 /// file only, but document ids are allocated per model, so a file holding
 /// documents of two models answered one model's id with the other's row
@@ -2798,5 +2927,119 @@ fn compound_index_answers_filter_and_order_with_a_range_read() {
             .and_then(|n| n.parse().ok())
             .unwrap();
         assert!(rows_fetched <= 6, "flushed={flushed}: {explain}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A host's tail, kept between queries
+// ---------------------------------------------------------------------------
+
+/// A row as a write leaves it in the tail: its state, whether the write
+/// deleted it, and the document of its flushed version.
+#[derive(Debug, Clone)]
+struct TailWrite {
+    id: String,
+    fields: Fields,
+    groups: Vec<String>,
+    deleted: bool,
+    doc: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+enum TailStep {
+    /// Rows written (or written again, or deleted) since the last query.
+    Write(Vec<TailWrite>),
+    /// Rows that left the tail: a flush put them in the index.
+    Leave(Vec<String>),
+}
+
+fn arb_tail_step() -> impl Strategy<Value = TailStep> {
+    prop_oneof![
+        5 => prop::collection::vec(
+            (arb_id(), arb_fields(), arb_groups(), prop::bool::weighted(0.15), prop::option::of(0..40u64))
+                .prop_map(|(id, fields, groups, deleted, doc)| TailWrite { id, fields, groups, deleted, doc }),
+            0..5,
+        )
+        .prop_map(TailStep::Write),
+        1 => prop::collection::vec(arb_id(), 1..6).prop_map(TailStep::Leave),
+    ]
+}
+
+/// What a query over the rows of `layer` alone answers, as JSON (where a
+/// `NaN` group key is the `null` of the rows it is grouped with).
+fn answer_of(schema: &SchemaDescriptor, manifest: &Manifest, layer: &Arc<MemLayer>, spec: &QuerySpec) -> String {
+    let tail = Tail {
+        layers: vec![LayerRef::Shared(layer.clone())],
+        masked: DocSet64::new(),
+        masked_stats: BTreeMap::new(),
+    };
+    let limits = QueryLimits::default();
+    let cache = FooterCache::default();
+    let exec = match spec.aggregate {
+        Some(_) => IndexExecution::aggregate(schema, manifest, spec.clone(), None, tail, &limits, &cache),
+        None => IndexExecution::query(schema, manifest, spec.clone(), None, tail, &limits, &cache),
+    };
+    match exec.and_then(|mut e| e.run(&MemoryObjectStore::new())) {
+        Ok(IndexOutput::Query(q)) => serde_json::to_string(&q).unwrap(),
+        Ok(IndexOutput::Aggregate(a)) => serde_json::to_string(&a).unwrap(),
+        Ok(other) => format!("{other:?}"),
+        Err(_) => "rejected".into(),
+    }
+}
+
+proptest! {
+    #![proptest_config(cfg(96))]
+
+    /// A tail a host keeps and updates answers every query like one built
+    /// from the same rows afresh, and a query that began before an update
+    /// keeps reading the rows it began with.
+    #[test]
+    fn host_tail_updates_match_a_fresh_build(
+        steps in prop::collection::vec(arb_tail_step(), 1..12),
+        specs in prop::collection::vec(prop_oneof![arb_spec(), arb_ranked_spec(), arb_aggregate()], 1..4),
+    ) {
+        let schema = schema_variant(false);
+        let manifest = SyncbaseEngine::open(schema.clone(), MemoryObjectStore::new(), MemoryWalStore::new())
+            .unwrap()
+            .manifest()
+            .clone();
+        let mut rows: BTreeMap<String, TailRow> = BTreeMap::new();
+        let mut kept = HostTail::new(&schema, MODEL, Vec::new());
+        for (n, step) in steps.iter().enumerate() {
+            match step {
+                TailStep::Write(writes) => {
+                    for TailWrite { id, fields, groups, deleted, doc } in writes {
+                        let seq = n as u64 + 1;
+                        let mut row = seed_row(seq, fields, groups);
+                        if *deleted {
+                            let delete = MutationOp::Delete { model: MODEL.into(), id: id.clone(), sync_groups: None };
+                            apply_primitive_op(&mut row, seq, &delete).unwrap();
+                        }
+                        rows.insert(id.clone(), TailRow {
+                            key: RowKey::new(MODEL, id.as_str()),
+                            row,
+                            flushed_doc_id: *doc,
+                            flushed_lens: doc.map(|d| [("title".to_string(), d as u32 % 7)].into()).unwrap_or_default(),
+                        });
+                    }
+                }
+                TailStep::Leave(ids) => ids.iter().for_each(|id| { rows.remove(id); }),
+            }
+            let before = kept.layer.clone();
+            let answers_before: Vec<_> = specs.iter().map(|s| answer_of(&schema, &manifest, &before, s)).collect();
+
+            let now: Vec<TailRow> = rows.values().cloned().collect();
+            kept.update(&schema, now.clone());
+            let fresh = HostTail::new(&schema, MODEL, now);
+
+            prop_assert_eq!(kept.layer.rows(), fresh.layer.rows());
+            prop_assert_eq!(&kept.masked, &fresh.masked);
+            prop_assert_eq!(&kept.masked_stats, &fresh.masked_stats);
+            for (spec, was) in specs.iter().zip(&answers_before) {
+                let ctx = serde_json::to_string(spec).unwrap();
+                prop_assert_eq!(answer_of(&schema, &manifest, &kept.layer, spec), answer_of(&schema, &manifest, &fresh.layer, spec), "{}", ctx);
+                prop_assert_eq!(&answer_of(&schema, &manifest, &before, spec), was, "snapshot: {}", ctx);
+            }
+        }
     }
 }

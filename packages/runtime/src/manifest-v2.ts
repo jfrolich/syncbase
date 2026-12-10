@@ -545,6 +545,42 @@ export async function resolveAllSegments(
   return { l0: [...manifest.l0], byLevel, levels: flat, all: [...manifest.l0, ...flat] };
 }
 
+export interface ResolvedManifest {
+  manifest: ManifestV2;
+  segments: ResolvedSegments;
+  view: WorkspaceManifest;
+}
+
+/**
+ * What the last `manifest.json` read under each prefix resolved to. A reader that passes one to
+ * `readResolvedManifest` gets the same (shared, read-only) object back for as long as the
+ * manifest's text is unchanged, which is every read between two flushes: the text is still read
+ * every time, but not parsed and resolved again. Least recently used prefixes go first.
+ */
+export class ResolvedManifestMemo {
+  private readonly _entries = new Map<string, { text: string; resolved: ResolvedManifest }>();
+
+  constructor(public readonly maxEntries = 256) {}
+
+  get(prefix: string, text: string): ResolvedManifest | undefined {
+    const hit = this._entries.get(prefix);
+    if (!hit || hit.text !== text) return undefined;
+    this._entries.delete(prefix);
+    this._entries.set(prefix, hit);
+    return hit.resolved;
+  }
+
+  set(prefix: string, text: string, resolved: ResolvedManifest): void {
+    this._entries.delete(prefix);
+    this._entries.set(prefix, { text, resolved });
+    while (this._entries.size > this.maxEntries) {
+      const oldest = this._entries.keys().next();
+      if (oldest.done) break;
+      this._entries.delete(oldest.value);
+    }
+  }
+}
+
 /**
  * Every `segments/`, `index/` and `manifests/` object key `manifest` names
  * itself (not what its checkpoints keep, see `checkpoints.ts`). Throws
@@ -594,15 +630,20 @@ export function manifestFlatView(
 export async function readResolvedManifest(
   store: ManifestReadStore,
   prefix: string,
-  options: { cache?: LevelsManifestCache } = {},
-): Promise<{ manifest: ManifestV2; segments: ResolvedSegments; view: WorkspaceManifest } | null> {
+  options: { cache?: LevelsManifestCache; memo?: ResolvedManifestMemo } = {},
+): Promise<ResolvedManifest | null> {
   for (let attempt = 0; ; attempt++) {
     const obj = await store.get(manifestObjectKey(prefix));
     if (!obj || obj === "not-modified") return null;
-    const manifest = parseManifestV2(await obj.text());
+    const text = await obj.text();
+    const kept = options.memo?.get(prefix, text);
+    if (kept) return kept;
+    const manifest = parseManifestV2(text);
     try {
       const segments = await resolveAllSegments(store, prefix, manifest, options);
-      return { manifest, segments, view: manifestFlatView(manifest, segments.all) };
+      const resolved = { manifest, segments, view: manifestFlatView(manifest, segments.all) };
+      options.memo?.set(prefix, text, resolved);
+      return resolved;
     } catch (err) {
       if (!(err instanceof LevelsManifestMissingError) || attempt >= 1) throw err;
     }

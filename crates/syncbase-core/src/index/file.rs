@@ -237,8 +237,10 @@ impl IndexFooter {
 
     /// Blocks that may hold keys in `range`.
     pub fn blocks_for_range(&self, range: &PostingRange<'_>) -> Vec<BlockRef> {
-        (0..self.blocks.len())
-            .filter(|&i| range.overlaps_block(&self.blocks[i].first_key, &self.blocks[i].last_key))
+        // Blocks are in key order: the ones below the range are a prefix.
+        let start = self.blocks.partition_point(|b| range.is_below(&b.last_key));
+        (start..self.blocks.len())
+            .take_while(|&i| !range.is_above(&self.blocks[i].first_key))
             .map(|i| self.block_ref(i))
             .collect()
     }

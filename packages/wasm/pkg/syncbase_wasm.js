@@ -1932,6 +1932,38 @@ export class WasmEngine {
 if (Symbol.dispose) WasmEngine.prototype[Symbol.dispose] = WasmEngine.prototype.free;
 
 /**
+ * An engine manifest (`indexExecutorManifest` JSON) parsed once, for every
+ * execution over one version of a storage root's manifest.
+ */
+export class WasmExecutorManifest {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmExecutorManifestFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmexecutormanifest_free(ptr, 0);
+    }
+    /**
+     * @param {string} manifest_json
+     */
+    constructor(manifest_json) {
+        const ptr0 = passStringToWasm0(manifest_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmexecutormanifest_new(ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmExecutorManifestFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) WasmExecutorManifest.prototype[Symbol.dispose] = WasmExecutorManifest.prototype.free;
+
+/**
  * Trailers and footers of immutable index files and segments, shared by
  * the executions and merges of one storage root. Never stale.
  */
@@ -2008,6 +2040,72 @@ export class WasmIndexExecution {
     absorbInto(i, cache) {
         _assertClass(cache, WasmFooterCache);
         wasm.wasmindexexecution_absorbInto(this.__wbg_ptr, i, cache.__wbg_ptr);
+    }
+    /**
+     * `addPartition` for a host that keeps what it read: `manifest` parsed
+     * once per manifest version, and `shared` (decoded blocks and lists)
+     * under `namespace`, which names the partition's storage root: object
+     * keys are unique within a root only.
+     * @param {string} id
+     * @param {WasmExecutorManifest} manifest
+     * @param {string} tail_json
+     * @param {WasmFooterCache} cache
+     * @param {WasmReadCaches} shared
+     * @param {string} namespace
+     */
+    addPartitionCached(id, manifest, tail_json, cache, shared, namespace) {
+        _assertClass(manifest, WasmExecutorManifest);
+        _assertClass(cache, WasmFooterCache);
+        _assertClass(shared, WasmReadCaches);
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(tail_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(namespace, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmindexexecution_addPartitionCached(this.__wbg_ptr, ptr0, len0, manifest.__wbg_ptr, ptr1, len1, cache.__wbg_ptr, shared.__wbg_ptr, ptr2, len2);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * `addPartitionCached` with the partition's unflushed rows in `tail`,
+     * the `WasmTail` of the queried model the host keeps for this root.
+     * @param {string} id
+     * @param {WasmExecutorManifest} manifest
+     * @param {WasmTail} tail
+     * @param {WasmFooterCache} cache
+     * @param {WasmReadCaches} shared
+     * @param {string} namespace
+     */
+    addPartitionTail(id, manifest, tail, cache, shared, namespace) {
+        _assertClass(manifest, WasmExecutorManifest);
+        _assertClass(tail, WasmTail);
+        _assertClass(cache, WasmFooterCache);
+        _assertClass(shared, WasmReadCaches);
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(namespace, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmindexexecution_addPartitionTail(this.__wbg_ptr, ptr0, len0, manifest.__wbg_ptr, tail.__wbg_ptr, cache.__wbg_ptr, shared.__wbg_ptr, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * Add a partition: `manifest_json` from `indexExecutorManifest`,
@@ -2285,6 +2383,39 @@ export class WasmIndexRunBuilder {
 if (Symbol.dispose) WasmIndexRunBuilder.prototype[Symbol.dispose] = WasmIndexRunBuilder.prototype.free;
 
 /**
+ * Decoded index blocks, posting lists, row ids and data blocks of immutable
+ * index files and segments, kept across the executions of a host (the
+ * server query path): a query whose lists are here asks for no bytes and
+ * decodes nothing. One instance serves every storage root, each under the
+ * namespace `addPartitionCached` names, within one budget. Never stale.
+ */
+export class WasmReadCaches {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmReadCachesFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmreadcaches_free(ptr, 0);
+    }
+    /**
+     * `budget_bytes` bounds what is kept: half for decoded data blocks, a
+     * quarter each for decoded index blocks and posting lists (least
+     * recently used out first).
+     * @param {number} budget_bytes
+     */
+    constructor(budget_bytes) {
+        const ret = wasm.wasmreadcaches_new(budget_bytes);
+        this.__wbg_ptr = ret;
+        WasmReadCachesFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) WasmReadCaches.prototype[Symbol.dispose] = WasmReadCaches.prototype.free;
+
+/**
  * A resumable, streaming row merge (`RowMergeSpec` JSON). `step` returns
  * `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
  * `step` with nothing) or `["done", statsJson]`.
@@ -2352,6 +2483,63 @@ export class WasmRowMerge {
     }
 }
 if (Symbol.dispose) WasmRowMerge.prototype[Symbol.dispose] = WasmRowMerge.prototype.free;
+
+/**
+ * The unflushed rows of one model in one storage root, indexed for queries
+ * and kept between them: `update` with the rows as they are now indexes
+ * only the ones that changed, and an execution reads the rows as they were
+ * when it was given the tail. Bound to the schema it was made with.
+ */
+export class WasmTail {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmTailFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmtail_free(ptr, 0);
+    }
+    /**
+     * @param {string} schema_json
+     * @param {string} model
+     */
+    constructor(schema_json, model) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmtail_new(ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmTailFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Hold exactly the rows of `tail_json` (`TailRow[]`, as `addPartition`
+     * takes them; empty for none).
+     * @param {string} tail_json
+     */
+    update(tail_json) {
+        const ptr0 = passStringToWasm0(tail_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmtail_update(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+}
+if (Symbol.dispose) WasmTail.prototype[Symbol.dispose] = WasmTail.prototype.free;
 
 /**
  * Stateless range-read helper: probe a segment footer's key Bloom filter
@@ -3620,6 +3808,9 @@ function __wbg_get_imports() {
 const WasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmengine_free(ptr, 1));
+const WasmExecutorManifestFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmexecutormanifest_free(ptr, 1));
 const WasmFooterCacheFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmfootercache_free(ptr, 1));
@@ -3632,9 +3823,15 @@ const WasmIndexMergeFinalization = (typeof FinalizationRegistry === 'undefined')
 const WasmIndexRunBuilderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmindexrunbuilder_free(ptr, 1));
+const WasmReadCachesFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmreadcaches_free(ptr, 1));
 const WasmRowMergeFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmrowmerge_free(ptr, 1));
+const WasmTailFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmtail_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();

@@ -18,9 +18,10 @@ use syncbase_core::index::server::{
 };
 use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexRun, MergeStep, RunJob};
 use syncbase_core::{
-    BlockRequest, FooterCache, Manifest, MemoryObjectStore, ObjectStore, PartitionedExecution,
-    PartitionedKind, PartitionedOutput, QueryLimits, QuerySpec, RowKey, RowMergeJob, RowMergeSpec,
-    RowMergeStep, RowState, SchemaDescriptor, SegmentMeta, Step, SyncFilter, TailRow,
+    BlockCache, BlockRequest, FooterCache, HostTail, Manifest, MemoryObjectStore, ObjectStore,
+    PartitionedExecution, PartitionedKind, PartitionedOutput, QueryLimits, QuerySpec, ReadCaches,
+    RowKey, RowMergeJob, RowMergeSpec, RowMergeStep, RowState, SchemaDescriptor, SegmentMeta, Step,
+    SyncFilter, TailRow,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -378,6 +379,87 @@ impl WasmFooterCache {
     }
 }
 
+/// Decoded index blocks, posting lists, row ids and data blocks of immutable
+/// index files and segments, kept across the executions of a host (the
+/// server query path): a query whose lists are here asks for no bytes and
+/// decodes nothing. One instance serves every storage root, each under the
+/// namespace `addPartitionCached` names, within one budget. Never stale.
+#[wasm_bindgen]
+pub struct WasmReadCaches {
+    inner: std::sync::Arc<ReadCaches>,
+}
+
+#[wasm_bindgen]
+impl WasmReadCaches {
+    /// `budget_bytes` bounds what is kept: half for decoded data blocks, a
+    /// quarter each for decoded index blocks and posting lists (least
+    /// recently used out first).
+    #[wasm_bindgen(constructor)]
+    pub fn new(budget_bytes: f64) -> WasmReadCaches {
+        let budget = if budget_bytes.is_finite() && budget_bytes > 0.0 {
+            budget_bytes as usize
+        } else {
+            0
+        };
+        WasmReadCaches {
+            inner: std::sync::Arc::new(ReadCaches::with_budgets(
+                std::sync::Arc::new(BlockCache::new(budget / 2)),
+                budget / 4,
+                budget / 4,
+            )),
+        }
+    }
+}
+
+/// An engine manifest (`indexExecutorManifest` JSON) parsed once, for every
+/// execution over one version of a storage root's manifest.
+#[wasm_bindgen]
+pub struct WasmExecutorManifest {
+    inner: Manifest,
+}
+
+#[wasm_bindgen]
+impl WasmExecutorManifest {
+    #[wasm_bindgen(constructor)]
+    pub fn new(manifest_json: &str) -> Result<WasmExecutorManifest, JsValue> {
+        Ok(WasmExecutorManifest {
+            inner: parse(manifest_json, "manifest")?,
+        })
+    }
+}
+
+/// The unflushed rows of one model in one storage root, indexed for queries
+/// and kept between them: `update` with the rows as they are now indexes
+/// only the ones that changed, and an execution reads the rows as they were
+/// when it was given the tail. Bound to the schema it was made with.
+#[wasm_bindgen]
+pub struct WasmTail {
+    schema: SchemaDescriptor,
+    inner: HostTail,
+}
+
+#[wasm_bindgen]
+impl WasmTail {
+    #[wasm_bindgen(constructor)]
+    pub fn new(schema_json: &str, model: &str) -> Result<WasmTail, JsValue> {
+        let schema: SchemaDescriptor = parse(schema_json, "schema")?;
+        let inner = HostTail::new(&schema, model, Vec::new());
+        Ok(WasmTail { schema, inner })
+    }
+
+    /// Hold exactly the rows of `tail_json` (`TailRow[]`, as `addPartition`
+    /// takes them; empty for none).
+    pub fn update(&mut self, tail_json: &str) -> Result<(), JsValue> {
+        let rows: Vec<TailRow> = if tail_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse(tail_json, "tail")?
+        };
+        self.inner.update(&self.schema, rows);
+        Ok(())
+    }
+}
+
 /// A resumable index merge (`IndexMergeSpec` JSON). `step` returns
 /// `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
 /// `step` with nothing) or `["done", statsJson]`.
@@ -603,6 +685,60 @@ impl WasmIndexExecution {
         };
         self.exec
             .add_partition(id, &manifest, rows, &cache.inner)
+            .map_err(err)
+    }
+
+    /// `addPartition` for a host that keeps what it read: `manifest` parsed
+    /// once per manifest version, and `shared` (decoded blocks and lists)
+    /// under `namespace`, which names the partition's storage root: object
+    /// keys are unique within a root only.
+    #[wasm_bindgen(js_name = addPartitionCached)]
+    pub fn add_partition_cached(
+        &mut self,
+        id: &str,
+        manifest: &WasmExecutorManifest,
+        tail_json: &str,
+        cache: &WasmFooterCache,
+        shared: &WasmReadCaches,
+        namespace: &str,
+    ) -> Result<(), JsValue> {
+        let manifest = &manifest.inner;
+        let rows: Vec<TailRow> = if tail_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse(tail_json, "tail")?
+        };
+        self.exec
+            .add_partition_cached(
+                id,
+                manifest,
+                rows,
+                &cache.inner,
+                Some((shared.inner.clone(), namespace.to_string())),
+            )
+            .map_err(err)
+    }
+
+    /// `addPartitionCached` with the partition's unflushed rows in `tail`,
+    /// the `WasmTail` of the queried model the host keeps for this root.
+    #[wasm_bindgen(js_name = addPartitionTail)]
+    pub fn add_partition_tail(
+        &mut self,
+        id: &str,
+        manifest: &WasmExecutorManifest,
+        tail: &WasmTail,
+        cache: &WasmFooterCache,
+        shared: &WasmReadCaches,
+        namespace: &str,
+    ) -> Result<(), JsValue> {
+        self.exec
+            .add_partition_with_tail(
+                id,
+                &manifest.inner,
+                &tail.inner,
+                &cache.inner,
+                Some((shared.inner.clone(), namespace.to_string())),
+            )
             .map_err(err)
     }
 

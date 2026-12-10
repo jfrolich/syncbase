@@ -300,7 +300,7 @@ impl PostingRange<'_> {
     }
 
     /// Whether `pk` sorts below every key in the range.
-    fn is_below(&self, pk: &PostingKey) -> bool {
+    pub(crate) fn is_below(&self, pk: &PostingKey) -> bool {
         match self.cmp_index(pk) {
             Ordering::Less => true,
             Ordering::Greater => false,
@@ -313,7 +313,7 @@ impl PostingRange<'_> {
     }
 
     /// Whether `pk` sorts above every key in the range.
-    fn is_above(&self, pk: &PostingKey) -> bool {
+    pub(crate) fn is_above(&self, pk: &PostingKey) -> bool {
         match self.cmp_index(pk) {
             Ordering::Less => false,
             Ordering::Greater => true,

@@ -97,9 +97,10 @@ async function runHostQuery(
     partitions: [{ id: "", prefix }],
     readTail: () => seq.readTail(spec.model),
     caches,
+    explain: "analyze",
     stats,
   });
-  return { result: JSON.parse(out.json!) as WireQueryResult, rounds: out.rounds, stats, explain: out.explain };
+  return { result: JSON.parse(out.json!) as WireQueryResult, rounds: out.rounds, stats, explain: out.explain! };
 }
 
 function tokens(s: string): string[] {
@@ -312,6 +313,65 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
       `selective query over ${fx.all.size} rows: cold ${cold.rounds} rounds ${cold.stats.requests} ranges ${cold.stats.bytes} B, ` +
         `warm ${warm.rounds} rounds ${warm.stats.requests} ranges ${warm.stats.bytes} B, objects total ${total} B`,
     );
+  });
+
+  test("a reader that keeps the tail indexed answers like brute force between writes and consolidations", async () => {
+    const fx = await fixture(600, 23);
+    const store = fx.inner as unknown as ObjectStoreLike;
+    // One set of caches for every query: the tail stays indexed between them.
+    const caches = new EdgeIndexCaches();
+    let s = 97;
+    const rand = (k: number) => {
+      s = (s * 1103515245 + 12345) % 2 ** 31;
+      return s % k;
+    };
+    const filters: FilterExpr[] = [
+      { type: "eq", field: "teamId", value: "t7" },
+      { type: "range", field: "votes", gte: 80 },
+      { type: "text", field: "title", query: "alpha" },
+      { type: "and", clauses: [{ type: "eq", field: "teamId", value: "t3" }, { type: "text", field: "title", query: "rust" }] },
+    ];
+    /** Every current row, read without the index: the bootstrap's merge of segments and hot rows. */
+    const currentRows = async () => {
+      const hot = fx.seq.readHotRows(["team:a"]);
+      const boot = await new EdgeSegmentReader(objectStoreAsR2Bucket(fx.inner), fx.codec).readBootstrap(fx.ws, ["team:a"], hot);
+      return new Map(boot.rows.map((r) => [r.key.id, r]));
+    };
+    const tailRows = async () => (await fx.seq.readTail("Issue"))[""]!.rows;
+    let flushes = 0;
+    for (let step = 0; step < 40; step++) {
+      const action = rand(10);
+      if (action < 6) {
+        // Rows of the index and of the tail, rewritten or deleted, and new ones.
+        const ops = Array.from({ length: 1 + rand(4) }, () => {
+          const id = rand(3) === 0 ? `new-${rand(30)}` : rand(2) === 0 ? `hot-${10 + rand(10)}` : `i-${String(rand(600)).padStart(6, "0")}`;
+          return rand(5) === 0
+            ? { op: "delete" as const, model: "Issue", id }
+            : {
+                op: "put" as const,
+                model: "Issue",
+                id,
+                fields: { title: `${WORDS[rand(WORDS.length)]} ${WORDS[rand(WORDS.length)]}`, votes: rand(100), teamId: `t${rand(20)}` },
+                syncGroups: ["team:a"],
+              };
+        });
+        const before = await tailRows();
+        await fx.seq.commitBatch(entry(uniqueTag("k"), ops, ["team:a"]));
+        expect(await tailRows()).not.toBe(before);
+      } else if (action < 8) {
+        await fx.seq.flushL0ToR2();
+        await fx.seq.waitForBackgroundWork();
+        flushes++;
+      }
+      // Nothing was written since: the sequencer hands out the rows it handed out before.
+      expect(await tailRows()).toBe(await tailRows());
+      const all = await currentRows();
+      for (const filter of filters) {
+        const run = await runHostQuery(fx.wasm, store, fx.prefix, { model: "Issue", filter, limit: 100_000 }, fx.seq, caches, ["team:a"]);
+        expect(run.result.hits.map((h) => h.id).sort(), `step ${step}: ${JSON.stringify(filter)}`).toEqual(bruteForce(all, filter));
+      }
+    }
+    expect(flushes).toBeGreaterThan(3);
   });
 
   // Earlier-phase bug (Phase 2 `/sync/query`): a full-text query only merged

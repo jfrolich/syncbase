@@ -526,15 +526,59 @@ impl Accumulator {
     }
 }
 
-pub(crate) fn fold_aggregate(
-    rows: &[(RowKey, RowState)],
-    agg: &AggregateSpec,
-    limits: &QueryLimits,
-) -> Result<AggregateResult> {
-    // Map canonical group key tuple -> (display key values, accumulators).
-    let mut groups: BTreeMap<Vec<String>, (Vec<Value>, Vec<Accumulator>)> = BTreeMap::new();
+/// Folds matched rows, or whole groups counted from the index, into an
+/// [`AggregateResult`].
+pub(crate) struct AggregateFold<'a> {
+    agg: &'a AggregateSpec,
+    limits: &'a QueryLimits,
+    /// Canonical group key tuple -> (display key values, accumulators).
+    groups: BTreeMap<Vec<String>, (Vec<Value>, Vec<Accumulator>)>,
+}
 
-    for (key, row) in rows {
+impl<'a> AggregateFold<'a> {
+    pub(crate) fn new(agg: &'a AggregateSpec, limits: &'a QueryLimits) -> Self {
+        Self {
+            agg,
+            limits,
+            groups: BTreeMap::new(),
+        }
+    }
+
+    /// The group of `tuple` (one value per group key), created on first use.
+    /// A value without a canonical key (a NaN, an infinity) groups with
+    /// null and shows as null, whichever row of the group comes first.
+    fn group(&mut self, mut tuple: Vec<Value>) -> Result<&mut (Vec<Value>, Vec<Accumulator>)> {
+        let canonical_key: Vec<String> = tuple
+            .iter_mut()
+            .map(|v| {
+                encode_canonical_value(v).unwrap_or_else(|| {
+                    *v = Value::Null;
+                    "0:null".to_string()
+                })
+            })
+            .collect();
+        if !self.groups.contains_key(&canonical_key)
+            && self.groups.len() >= self.limits.max_aggregate_groups
+        {
+            return Err(Error::QueryLimitExceeded(format!(
+                "aggregate group count exceeds max_aggregate_groups ({})",
+                self.limits.max_aggregate_groups
+            )));
+        }
+        let agg = self.agg;
+        Ok(self.groups.entry(canonical_key).or_insert_with(|| {
+            let accs = agg
+                .measures
+                .iter()
+                .map(|m| Accumulator::new(m.kind))
+                .collect();
+            (tuple, accs)
+        }))
+    }
+
+    /// One matched row.
+    pub(crate) fn push_row(&mut self, key: &RowKey, row: &RowState) -> Result<()> {
+        let agg = self.agg;
         // Compute possible values per group key (Cartesian product if any key uses `Expand`).
         let mut per_key_values: Vec<Vec<Value>> = Vec::with_capacity(agg.groups.len());
         for g in &agg.groups {
@@ -559,26 +603,7 @@ pub(crate) fn fold_aggregate(
         // Emit tuples (1 tuple when there are 0 group keys -> global rollup!).
         let tuples = cartesian_tuples(&per_key_values);
         for tuple in tuples {
-            let canonical_key: Vec<String> = tuple
-                .iter()
-                .map(|v| encode_canonical_value(v).unwrap_or_else(|| "0:null".to_string()))
-                .collect();
-
-            if !groups.contains_key(&canonical_key) && groups.len() >= limits.max_aggregate_groups {
-                return Err(Error::QueryLimitExceeded(format!(
-                    "aggregate group count exceeds max_aggregate_groups ({})",
-                    limits.max_aggregate_groups
-                )));
-            }
-
-            let entry = groups.entry(canonical_key).or_insert_with(|| {
-                let accs = agg
-                    .measures
-                    .iter()
-                    .map(|m| Accumulator::new(m.kind))
-                    .collect();
-                (tuple, accs)
-            });
+            let entry = self.group(tuple)?;
 
             for (m_idx, m) in agg.measures.iter().enumerate() {
                 let field_val = m
@@ -588,78 +613,116 @@ pub(crate) fn fold_aggregate(
                 entry.1[m_idx].push_row(field_val.as_ref(), m.elements);
             }
         }
+        Ok(())
     }
 
-    // Materialize group rows and evaluate optional `HAVING`.
-    let mut out_rows: Vec<AggregateRow> = Vec::with_capacity(groups.len());
-    for (_, (key_vals, accs)) in groups {
-        let mut cols = BTreeMap::new();
-        for (g, v) in agg.groups.iter().zip(key_vals) {
-            cols.insert(g.name.clone(), v);
+    /// `n` matched rows of the group `tuple` (one value per group key), for
+    /// a specification whose measures are all `countAll`: what
+    /// [`Self::push_row`] does for `n` rows with these group values.
+    pub(crate) fn push_count(&mut self, tuple: Vec<Value>, n: u64) -> Result<()> {
+        if n == 0 {
+            return Ok(());
         }
-        for (m, acc) in agg.measures.iter().zip(accs.iter()) {
-            cols.insert(m.name.clone(), acc.finish());
-        }
-        if let Some(having) = &agg.having {
-            if !eval_having(having, &cols) {
-                continue;
+        for acc in &mut self.group(tuple)?.1 {
+            match acc {
+                Accumulator::CountAll(c) => *c += n,
+                _ => {
+                    return Err(Error::Validation(
+                        "push_count on a measure that reads rows".into(),
+                    ))
+                }
             }
         }
-        out_rows.push(AggregateRow { columns: cols });
+        Ok(())
     }
 
-    // Order group rows by `agg.order_by` (tie-break deterministically on group key names).
-    if !agg.order_by.is_empty() {
-        out_rows.sort_by(|a, b| {
-            for s in &agg.order_by {
-                let av = a.columns.get(&s.field).unwrap_or(&Value::Null);
-                let bv = b.columns.get(&s.field).unwrap_or(&Value::Null);
-                let a_null = matches!(av, Value::Null);
-                let b_null = matches!(bv, Value::Null);
-                let cmp = match (a_null, b_null) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => match s.nulls {
-                        NullsOrder::First => Ordering::Less,
-                        NullsOrder::Last => Ordering::Greater,
-                    },
-                    (false, true) => match s.nulls {
-                        NullsOrder::First => Ordering::Greater,
-                        NullsOrder::Last => Ordering::Less,
-                    },
-                    (false, false) => {
-                        let raw = compare_values(av, bv);
-                        match s.direction {
-                            SortDirection::Asc => raw,
-                            SortDirection::Desc => raw.reverse(),
+    /// Group rows after `HAVING`, ordered and cut to the page.
+    pub(crate) fn finish(self) -> AggregateResult {
+        let agg = self.agg;
+        let limits = self.limits;
+        // Materialize group rows and evaluate optional `HAVING`.
+        let mut out_rows: Vec<AggregateRow> = Vec::with_capacity(self.groups.len());
+        for (_, (key_vals, accs)) in self.groups {
+            let mut cols = BTreeMap::new();
+            for (g, v) in agg.groups.iter().zip(key_vals) {
+                cols.insert(g.name.clone(), v);
+            }
+            for (m, acc) in agg.measures.iter().zip(accs.iter()) {
+                cols.insert(m.name.clone(), acc.finish());
+            }
+            if let Some(having) = &agg.having {
+                if !eval_having(having, &cols) {
+                    continue;
+                }
+            }
+            out_rows.push(AggregateRow { columns: cols });
+        }
+
+        // Order group rows by `agg.order_by` (tie-break deterministically on group key names).
+        if !agg.order_by.is_empty() {
+            out_rows.sort_by(|a, b| {
+                for s in &agg.order_by {
+                    let av = a.columns.get(&s.field).unwrap_or(&Value::Null);
+                    let bv = b.columns.get(&s.field).unwrap_or(&Value::Null);
+                    let a_null = matches!(av, Value::Null);
+                    let b_null = matches!(bv, Value::Null);
+                    let cmp = match (a_null, b_null) {
+                        (true, true) => Ordering::Equal,
+                        (true, false) => match s.nulls {
+                            NullsOrder::First => Ordering::Less,
+                            NullsOrder::Last => Ordering::Greater,
+                        },
+                        (false, true) => match s.nulls {
+                            NullsOrder::First => Ordering::Greater,
+                            NullsOrder::Last => Ordering::Less,
+                        },
+                        (false, false) => {
+                            let raw = compare_values(av, bv);
+                            match s.direction {
+                                SortDirection::Asc => raw,
+                                SortDirection::Desc => raw.reverse(),
+                            }
                         }
+                    };
+                    if cmp != Ordering::Equal {
+                        return cmp;
                     }
-                };
-                if cmp != Ordering::Equal {
-                    return cmp;
                 }
-            }
-            for g in &agg.groups {
-                let av = a.columns.get(&g.name).unwrap_or(&Value::Null);
-                let bv = b.columns.get(&g.name).unwrap_or(&Value::Null);
-                let cmp = compare_values(av, bv);
-                if cmp != Ordering::Equal {
-                    return cmp;
+                for g in &agg.groups {
+                    let av = a.columns.get(&g.name).unwrap_or(&Value::Null);
+                    let bv = b.columns.get(&g.name).unwrap_or(&Value::Null);
+                    let cmp = compare_values(av, bv);
+                    if cmp != Ordering::Equal {
+                        return cmp;
+                    }
                 }
-            }
-            Ordering::Equal
-        });
+                Ordering::Equal
+            });
+        }
+
+        let total_groups = out_rows.len();
+        let page_limit = agg.limit.unwrap_or(limits.default_aggregate_page_groups);
+        let has_next = out_rows.len() > page_limit;
+        out_rows.truncate(page_limit);
+
+        AggregateResult {
+            groups: out_rows,
+            total_groups,
+            has_next,
+        }
     }
+}
 
-    let total_groups = out_rows.len();
-    let page_limit = agg.limit.unwrap_or(limits.default_aggregate_page_groups);
-    let has_next = out_rows.len() > page_limit;
-    out_rows.truncate(page_limit);
-
-    Ok(AggregateResult {
-        groups: out_rows,
-        total_groups,
-        has_next,
-    })
+pub(crate) fn fold_aggregate(
+    rows: &[(RowKey, RowState)],
+    agg: &AggregateSpec,
+    limits: &QueryLimits,
+) -> Result<AggregateResult> {
+    let mut fold = AggregateFold::new(agg, limits);
+    for (key, row) in rows {
+        fold.push_row(key, row)?;
+    }
+    Ok(fold.finish())
 }
 
 fn cartesian_tuples(per_key: &[Vec<Value>]) -> Vec<Vec<Value>> {

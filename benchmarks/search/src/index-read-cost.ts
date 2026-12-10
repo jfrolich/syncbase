@@ -80,10 +80,11 @@ async function main() {
       partitions: [{ id: "", prefix }],
       readTail: async () => ({}),
       caches,
+      explain: "analyze",
       stats,
     });
     const ms = performance.now() - t;
-    const io = out.explain.io as { rounds: number; requests: number; bytes: number };
+    const io = out.explain!.io as { rounds: number; requests: number; bytes: number };
     const res = JSON.parse(out.json!) as WireQueryResult;
     return { rounds: io.rounds, requests: io.requests, bytes: io.bytes, store: stats, ms, hits: res.hits.length, total: res.total ?? null };
   };

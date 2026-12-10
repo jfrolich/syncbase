@@ -323,6 +323,16 @@ export class WasmEngine {
 }
 
 /**
+ * An engine manifest (`indexExecutorManifest` JSON) parsed once, for every
+ * execution over one version of a storage root's manifest.
+ */
+export class WasmExecutorManifest {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor(manifest_json: string);
+}
+
+/**
  * Trailers and footers of immutable index files and segments, shared by
  * the executions and merges of one storage root. Never stale.
  */
@@ -359,6 +369,18 @@ export class WasmIndexExecution {
      * Keep the footers partition `i` read in `cache` (its root's).
      */
     absorbInto(i: number, cache: WasmFooterCache): void;
+    /**
+     * `addPartition` for a host that keeps what it read: `manifest` parsed
+     * once per manifest version, and `shared` (decoded blocks and lists)
+     * under `namespace`, which names the partition's storage root: object
+     * keys are unique within a root only.
+     */
+    addPartitionCached(id: string, manifest: WasmExecutorManifest, tail_json: string, cache: WasmFooterCache, shared: WasmReadCaches, namespace: string): void;
+    /**
+     * `addPartitionCached` with the partition's unflushed rows in `tail`,
+     * the `WasmTail` of the queried model the host keeps for this root.
+     */
+    addPartitionTail(id: string, manifest: WasmExecutorManifest, tail: WasmTail, cache: WasmFooterCache, shared: WasmReadCaches, namespace: string): void;
     /**
      * Add a partition: `manifest_json` from `indexExecutorManifest`,
      * `tail_json` its unflushed rows (`TailRow[]`: `{ key, row,
@@ -421,6 +443,24 @@ export class WasmIndexRunBuilder {
 }
 
 /**
+ * Decoded index blocks, posting lists, row ids and data blocks of immutable
+ * index files and segments, kept across the executions of a host (the
+ * server query path): a query whose lists are here asks for no bytes and
+ * decodes nothing. One instance serves every storage root, each under the
+ * namespace `addPartitionCached` names, within one budget. Never stale.
+ */
+export class WasmReadCaches {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * `budget_bytes` bounds what is kept: half for decoded data blocks, a
+     * quarter each for decoded index blocks and posting lists (least
+     * recently used out first).
+     */
+    constructor(budget_bytes: number);
+}
+
+/**
  * A resumable, streaming row merge (`RowMergeSpec` JSON). `step` returns
  * `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
  * `step` with nothing) or `["done", statsJson]`.
@@ -434,6 +474,23 @@ export class WasmRowMerge {
     ioJson(): string;
     constructor(spec_json: string);
     step(requests_json: string, blobs: Array<any>): Array<any>;
+}
+
+/**
+ * The unflushed rows of one model in one storage root, indexed for queries
+ * and kept between them: `update` with the rows as they are now indexes
+ * only the ones that changed, and an execution reads the rows as they were
+ * when it was given the tail. Bound to the schema it was made with.
+ */
+export class WasmTail {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor(schema_json: string, model: string);
+    /**
+     * Hold exactly the rows of `tail_json` (`TailRow[]`, as `addPartition`
+     * takes them; empty for none).
+     */
+    update(tail_json: string): void;
 }
 
 /**
@@ -633,11 +690,14 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_wasmengine_free: (a: number, b: number) => void;
+    readonly __wbg_wasmexecutormanifest_free: (a: number, b: number) => void;
     readonly __wbg_wasmfootercache_free: (a: number, b: number) => void;
     readonly __wbg_wasmindexexecution_free: (a: number, b: number) => void;
     readonly __wbg_wasmindexmerge_free: (a: number, b: number) => void;
     readonly __wbg_wasmindexrunbuilder_free: (a: number, b: number) => void;
+    readonly __wbg_wasmreadcaches_free: (a: number, b: number) => void;
     readonly __wbg_wasmrowmerge_free: (a: number, b: number) => void;
+    readonly __wbg_wasmtail_free: (a: number, b: number) => void;
     readonly bloomMayContainKey: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => number;
     readonly buildSegmentFromRows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly buildSegmentFromRowsWithVersion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
@@ -757,12 +817,15 @@ export interface InitOutput {
     readonly wasmengine_storedManifestJson: (a: number) => [number, number, number, number];
     readonly wasmengine_storedObjectKeys: (a: number) => [number, number, number, number];
     readonly wasmengine_takeJobAffected: (a: number) => [number, number, number, number];
+    readonly wasmexecutormanifest_new: (a: number, b: number) => [number, number, number];
     readonly wasmfootercache_clear: (a: number) => void;
     readonly wasmfootercache_new: () => number;
     readonly wasmfootercache_retain: (a: number, b: number, c: number) => [number, number];
     readonly wasmfootercache_size: (a: number) => number;
     readonly wasmindexexecution_absorbInto: (a: number, b: number, c: number) => void;
     readonly wasmindexexecution_addPartition: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly wasmindexexecution_addPartitionCached: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number];
+    readonly wasmindexexecution_addPartitionTail: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
     readonly wasmindexexecution_explainJson: (a: number) => [number, number, number, number];
     readonly wasmindexexecution_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly wasmindexexecution_step: (a: number, b: number, c: number, d: any) => [number, number, number];
@@ -775,9 +838,12 @@ export interface InitOutput {
     readonly wasmindexrunbuilder_new: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmindexrunbuilder_resultJson: (a: number) => [number, number, number, number];
     readonly wasmindexrunbuilder_takeRun: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmreadcaches_new: (a: number) => number;
     readonly wasmrowmerge_ioJson: (a: number) => [number, number, number, number];
     readonly wasmrowmerge_new: (a: number, b: number) => [number, number, number];
     readonly wasmrowmerge_step: (a: number, b: number, c: number, d: any) => [number, number, number];
+    readonly wasmtail_new: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wasmtail_update: (a: number, b: number, c: number) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

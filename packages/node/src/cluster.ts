@@ -72,6 +72,7 @@ import {
   type OwnershipRecord,
   type SegmentBlockCache,
   type SegmentCodec,
+  type SyncbaseIndexWasm,
   type SyncbaseMetricEvent,
   WalFencedError,
   type WalStore,
@@ -87,6 +88,7 @@ import {
   ownershipKey,
   rendezvousPickOwner,
   resolveGcPolicies,
+  setDecodedCacheBytes,
   sweepNodesGc,
   sweepWorkspaceGc,
   sweepsWorkspaces,
@@ -205,6 +207,9 @@ export class NodeFollowerFileSystem implements FollowerFileSystem {
 // Options
 // -----------------------------------------------------------------------------
 
+/** Default `ClusterServerOptions.queryCacheBytes`. */
+export const DEFAULT_QUERY_CACHE_BYTES = 256 * 1024 * 1024;
+
 export const CLUSTER_PATH_PREFIX = "/__syncbase/cluster";
 export const CLUSTER_COMMIT_PATH = `${CLUSTER_PATH_PREFIX}/commit`;
 export const CLUSTER_REGISTER_SHARD_PATH = `${CLUSTER_PATH_PREFIX}/register-shard`;
@@ -254,6 +259,15 @@ export interface ClusterServerOptions {
 
   /** Default: a `DiskSegmentBlockCache` in `<dataDir>/block-cache`. `null`: no block cache. */
   blockCache?: SegmentBlockCache | null;
+  /**
+   * Memory for what queries decoded and keep across requests (posting lists, index blocks and
+   * row blocks of immutable objects), for every workspace of this replica together. Default
+   * 256 MiB; 0 keeps nothing, and every query then fetches and decodes what it reads. A query
+   * whose lists and rows are kept reads nothing from the object store, so size it for the
+   * rows queries touch often. It is memory of the engine's WASM instance, which grows up to
+   * about twice this and does not shrink.
+   */
+  queryCacheBytes?: number;
   /**
    * Leveled compaction after flushes, in the owner's process (default `true`).
    * `false` turns it off: run a `WorkspaceCompactor` per workspace elsewhere
@@ -479,6 +493,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const shardRefreshMs = Math.max(20, options.shardRefreshMs ?? 1_000);
   const codec =
     options.segmentCodec ?? createWasmSegmentCodec(await loadSyncbaseWasm(), { blockSize: 4096 });
+  const indexWasm = (codec as { searchIndex?: SyncbaseIndexWasm }).searchIndex;
+  if (indexWasm) setDecodedCacheBytes(indexWasm, options.queryCacheBytes ?? DEFAULT_QUERY_CACHE_BYTES);
 
   const nodeId = `${options.nodeName ?? "node"}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   const workspaces = new Map<string, LocalWorkspace>();

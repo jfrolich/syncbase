@@ -875,6 +875,8 @@ export class WorkspaceFanout implements FanoutTarget {
   private async openHotRowEngine(schema: SchemaDescriptor): Promise<RustEngine> {
     const engine = new RustEngine(this._hotRowWasm ?? (await loadDefaultWasmModule()), schema);
     engine.setRowsOnly(true);
+    // A mirror of rows the sequencer owns: nothing reopens it.
+    engine.setUnlogged(true);
     this._hotRowEngineReady = engine;
     return engine;
   }

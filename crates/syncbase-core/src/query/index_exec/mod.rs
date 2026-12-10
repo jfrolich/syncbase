@@ -73,9 +73,10 @@ use crate::protocol::SyncFilter;
 use crate::query::ast::{NullsOrder, QueryCursor, QueryLimits, QuerySpec, SortDirection};
 use crate::query::ast::FilterExpr;
 use crate::query::canonical::{compound_ordered_prefix, encode_ordered_index_key};
+use crate::query::ast::{GroupForm, MeasureKind};
 use crate::query::exec::{
     allows_sync_filter, compare_sort_tuples, eval_filter_in, extract_sort_values, fold_aggregate,
-    materialize_hit, query_binding_hash, AggregateResult, QueryResult, ScoredRow,
+    materialize_hit, query_binding_hash, AggregateFold, AggregateResult, QueryResult, ScoredRow,
 };
 use crate::schema::{
     compound_ordered_index_name, full_text_index_name, ordered_index_name, ModelSchema,
@@ -200,7 +201,32 @@ pub struct ReadCaches {
     doc_rows: Mutex<DocRowCache>,
     flushed_versions: Mutex<FlushedVersions>,
     lists: Mutex<ListCache>,
+    auth: Mutex<AuthCache>,
     data: Arc<BlockCache>,
+    /// Budget of decoded index blocks, in stored block bytes.
+    index_block_bytes: usize,
+    /// Budget of decoded lists (approximate bytes).
+    list_bytes: usize,
+}
+
+/// The caches an execution reads through: an engine's (borrowed for the
+/// query), or a host's that outlive it (the server query path keeps one
+/// [`ReadCaches`] for every storage root it reads, across requests).
+#[derive(Debug, Clone)]
+enum SharedCaches<'t> {
+    Borrowed(&'t ReadCaches),
+    Owned(Arc<ReadCaches>),
+}
+
+impl std::ops::Deref for SharedCaches<'_> {
+    type Target = ReadCaches;
+
+    fn deref(&self) -> &ReadCaches {
+        match self {
+            SharedCaches::Borrowed(c) => c,
+            SharedCaches::Owned(c) => c,
+        }
+    }
 }
 
 /// Lists decoded from index files, per file and request, least recently
@@ -215,6 +241,33 @@ struct ListCache {
 
 /// Budget of decoded lists per engine (approximate bytes).
 pub const LIST_CACHE_BYTES: usize = 8 << 20;
+
+/// What the index files of a manifest say about deletes and authorization
+/// for one caller: the union over the files of the `__del` list, and of the
+/// `__sg` lists of the caller's groups. Every query needs both, and merging
+/// them (one list per group and file) costs more than most queries do.
+#[derive(Debug)]
+struct FlushedAuth {
+    deleted: DocSet64,
+    /// `None` without a sync filter (trusted callers).
+    authorized: Option<DocSet64>,
+}
+
+impl FlushedAuth {
+    fn weight(&self) -> usize {
+        64 + 2 * (self.deleted.len() + self.authorized.as_ref().map_or(0, DocSet64::len)) as usize
+    }
+}
+
+/// [`FlushedAuth`] per model, index files and sync groups (immutable files,
+/// so never stale), least recently used out first.
+#[derive(Debug, Default)]
+struct AuthCache {
+    entries: HashMap<String, (Arc<FlushedAuth>, usize, u64)>,
+    order: BTreeMap<u64, String>,
+    tick: u64,
+    weight: usize,
+}
 
 /// The flushed document id and full-text lengths of rows an overlay holds
 /// over flushed rows the memtable does not hold (RFC 0003 section 9.4), so
@@ -336,13 +389,22 @@ pub const INDEX_BLOCK_CACHE_BYTES: usize = 16 << 20;
 
 impl ReadCaches {
     pub fn new(data: Arc<BlockCache>) -> Self {
+        Self::with_budgets(data, INDEX_BLOCK_CACHE_BYTES, LIST_CACHE_BYTES)
+    }
+
+    /// Caches with their own budgets for decoded index blocks (stored block
+    /// bytes) and decoded lists (approximate bytes); `data` has its own.
+    pub fn with_budgets(data: Arc<BlockCache>, index_block_bytes: usize, list_bytes: usize) -> Self {
         Self {
             footers: Mutex::new(FooterCache::default()),
             index_blocks: Mutex::new(IndexBlockCache::default()),
             doc_rows: Mutex::new(DocRowCache::default()),
             flushed_versions: Mutex::new(FlushedVersions::default()),
             lists: Mutex::new(ListCache::default()),
+            auth: Mutex::new(AuthCache::default()),
             data,
+            index_block_bytes,
+            list_bytes,
         }
     }
 
@@ -404,17 +466,18 @@ impl ReadCaches {
         c.tick += 1;
         let tick = c.tick;
         let mut out = Vec::new();
+        // Ascending, so each file's document range is one slice of it.
+        let docs = docs.to_vec();
         for (name, [lo, hi]) in files {
             let Some((ids, used)) = c.files.get_mut(name) else {
                 continue;
             };
             *used = tick;
-            for d in docs.iter() {
-                if d < *lo || d > *hi {
-                    continue;
-                }
-                if let Some(id) = ids.get(&d) {
-                    out.push((d, id.clone()));
+            let from = docs.partition_point(|d| d < lo);
+            let to = docs.partition_point(|d| d <= hi);
+            for d in &docs[from..to] {
+                if let Some(id) = ids.get(d) {
+                    out.push((*d, id.clone()));
                 }
             }
         }
@@ -472,7 +535,7 @@ impl ReadCaches {
 
     fn keep_list(&self, file: &str, req: &ListReq, list: Arc<FileList>) {
         let w = list.weight();
-        if w > LIST_CACHE_BYTES / 4 {
+        if w > self.list_bytes / 4 {
             return;
         }
         let mut c = self.lists.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,7 +548,47 @@ impl ReadCaches {
         }
         c.order.insert(tick, k);
         c.weight += w;
-        while c.weight > LIST_CACHE_BYTES {
+        while c.weight > self.list_bytes {
+            let Some((_, old)) = c.order.pop_first() else {
+                break;
+            };
+            if let Some((_, w, _)) = c.entries.remove(&old) {
+                c.weight -= w;
+            }
+        }
+    }
+
+    fn auth(&self, key: &str) -> Option<Arc<FlushedAuth>> {
+        let mut c = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+        c.tick += 1;
+        let tick = c.tick;
+        let (a, old) = {
+            let e = c.entries.get_mut(key)?;
+            let old = e.2;
+            e.2 = tick;
+            (e.0.clone(), old)
+        };
+        c.order.remove(&old);
+        c.order.insert(tick, key.to_string());
+        Some(a)
+    }
+
+    /// Kept within the budget of decoded lists (on top of the lists).
+    fn keep_auth(&self, key: String, auth: Arc<FlushedAuth>) {
+        let w = auth.weight() + key.len();
+        if w > self.list_bytes / 4 {
+            return;
+        }
+        let mut c = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+        c.tick += 1;
+        let tick = c.tick;
+        if let Some((_, old_w, t)) = c.entries.insert(key.clone(), (auth, w, tick)) {
+            c.weight -= old_w;
+            c.order.remove(&t);
+        }
+        c.order.insert(tick, key);
+        c.weight += w;
+        while c.weight > self.list_bytes {
             let Some((_, old)) = c.order.pop_first() else {
                 break;
             };
@@ -513,7 +616,7 @@ impl ReadCaches {
 
     fn keep_index_block(&self, key: &str, offset: u64, blk: Arc<IndexBlock>, size: usize) {
         let mut c = self.index_blocks.lock().unwrap_or_else(|e| e.into_inner());
-        if size > INDEX_BLOCK_CACHE_BYTES {
+        if size > self.index_block_bytes {
             return;
         }
         c.tick += 1;
@@ -525,7 +628,7 @@ impl ReadCaches {
         }
         c.order.insert(tick, k);
         c.bytes += size;
-        while c.bytes > INDEX_BLOCK_CACHE_BYTES {
+        while c.bytes > self.index_block_bytes {
             let Some((_, old)) = c.order.pop_first() else {
                 break;
             };
@@ -977,17 +1080,18 @@ impl Fetched {
     }
 }
 
-/// A layer of a [`Tail`], borrowed from an engine or owned by the query.
+/// A layer of a [`Tail`], borrowed from an engine or shared with the
+/// [`HostTail`] it is a snapshot of.
 enum LayerRef<'t> {
     Borrowed(&'t MemLayer),
-    Owned(Box<MemLayer>),
+    Shared(Arc<MemLayer>),
 }
 
 impl LayerRef<'_> {
     fn get(&self) -> &MemLayer {
         match self {
             LayerRef::Borrowed(l) => l,
-            LayerRef::Owned(l) => l,
+            LayerRef::Shared(l) => l,
         }
     }
 }
@@ -1028,32 +1132,127 @@ impl<'t> Tail<'t> {
 
     /// Rows a host collected (the server's hot rows), indexed for the query.
     pub fn from_rows(schema: &SchemaDescriptor, model: &str, rows: Vec<TailRow>) -> Tail<'static> {
-        let mut layer = MemLayer::new();
-        let mut masked = DocSet64::new();
-        let mut masked_stats: BTreeMap<String, FieldStats> = BTreeMap::new();
-        for t in rows {
-            if t.key.model != model {
-                continue;
-            }
-            if let Some(id) = t.flushed_doc_id {
-                masked.insert(id);
-                for (field, len) in &t.flushed_lens {
-                    let s = masked_stats.entry(field.clone()).or_default();
-                    s.docs += 1;
-                    s.tokens += u64::from(*len);
-                }
-            }
-            layer.upsert(t.key, t.row, schema);
-        }
-        Tail {
-            layers: vec![LayerRef::Owned(Box::new(layer))],
-            masked,
-            masked_stats,
-        }
+        HostTail::new(schema, model, rows).tail()
     }
 
     fn layer(&self, i: usize) -> &MemLayer {
         self.layers[i].get()
+    }
+}
+
+/// The rows of one model a host collected (the server's unflushed rows),
+/// indexed for queries. A host that keeps it between queries pays for a
+/// row's postings once: [`Self::update`] indexes only the rows that changed.
+/// A query reads a snapshot ([`Self::tail`]) that later updates leave alone.
+/// It is bound to the schema it was first given.
+#[derive(Debug, Clone)]
+pub struct HostTail {
+    model: String,
+    layer: Arc<MemLayer>,
+    masked: DocSet64,
+    masked_stats: BTreeMap<String, FieldStats>,
+}
+
+impl HostTail {
+    pub fn new(schema: &SchemaDescriptor, model: &str, rows: Vec<TailRow>) -> Self {
+        let mut tail = Self {
+            model: model.to_string(),
+            layer: Arc::default(),
+            masked: DocSet64::new(),
+            masked_stats: BTreeMap::new(),
+        };
+        tail.update(schema, rows);
+        tail
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Hold exactly `rows` (those of another model are skipped).
+    pub fn update(&mut self, schema: &SchemaDescriptor, rows: Vec<TailRow>) {
+        let rows: Vec<TailRow> = rows.into_iter().filter(|t| t.key.model == self.model).collect();
+        self.masked = DocSet64::new();
+        self.masked_stats.clear();
+        for t in &rows {
+            if let Some(id) = t.flushed_doc_id {
+                self.masked.insert(id);
+                for (field, len) in &t.flushed_lens {
+                    let s = self.masked_stats.entry(field.clone()).or_default();
+                    s.docs += 1;
+                    s.tokens += u64::from(*len);
+                }
+            }
+        }
+        // Rows only ever leave together (a flush), so a row that left, or
+        // a key given twice, starts the layer over.
+        let keys: BTreeSet<&RowKey> = rows.iter().map(|t| &t.key).collect();
+        let kept = keys.len() == rows.len() && self.layer.rows().keys().all(|k| keys.contains(k));
+        if !kept {
+            self.layer = Arc::default();
+        }
+        for t in rows {
+            if kept && self.layer.get(&t.key) == Some(&RowBytes::encode(&t.row)) {
+                continue;
+            }
+            // A query still reading the layer keeps its copy.
+            Arc::make_mut(&mut self.layer).upsert(t.key, t.row, schema);
+        }
+    }
+
+    /// The rows as they are now, for one query.
+    pub fn tail(&self) -> Tail<'static> {
+        Tail {
+            layers: vec![LayerRef::Shared(self.layer.clone())],
+            masked: self.masked.clone(),
+            masked_stats: self.masked_stats.clone(),
+        }
+    }
+}
+
+/// How an aggregate that only counts rows (every measure is `countAll`) is
+/// answered without reading them: with no group key it is the number of
+/// matches; with one `value` group key on an indexed field, the field's
+/// `__ord:` lists name every group and its documents, and the matches in
+/// none of them are the group of rows without a value.
+#[derive(Debug, Clone)]
+struct CountPlan {
+    /// `__ord:<field>` of the group key.
+    group_index: Option<String>,
+}
+
+impl CountPlan {
+    fn of(model: &ModelSchema, spec: &QuerySpec) -> Option<Self> {
+        let agg = spec.aggregate.as_ref()?;
+        if !agg.measures.iter().all(|m| m.kind == MeasureKind::CountAll) {
+            return None;
+        }
+        match agg.groups.as_slice() {
+            [] => Some(Self { group_index: None }),
+            [g] if g.form == GroupForm::Value
+                && model.fields.iter().any(|f| f.name == g.field && f.indexed) =>
+            {
+                Some(Self {
+                    group_index: Some(ordered_index_name(&g.field)),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The value every row under ordered-index key `key` holds, when the key
+/// names exactly one value of one type: a string that was not truncated, or
+/// a boolean. Numbers share keys between `I64` and `F64`, which a row-based
+/// aggregate keeps apart.
+fn ordered_key_value(key: &str) -> Option<Value> {
+    match key {
+        "b:0" => Some(Value::Bool(false)),
+        "b:1" => Some(Value::Bool(true)),
+        _ => key
+            .strip_prefix("s:")
+            .filter(|_| !ordered_key_is_lossy(key))
+            .map(|s| Value::String(s.to_string())),
     }
 }
 
@@ -1079,7 +1278,16 @@ pub struct IndexExecution<'t> {
     tail_stats: BTreeMap<String, FieldStats>,
     lowered: Lowered,
     cache: FooterCache,
-    shared: Option<&'t ReadCaches>,
+    shared: Option<SharedCaches<'t>>,
+    /// Prefix of this storage root's keys in `shared` (empty: an engine's
+    /// own caches).
+    cache_ns: String,
+    /// Deletes and authorization of the index files (from `shared`, or
+    /// merged from the lists once they are read).
+    flushed_auth: Option<Arc<FlushedAuth>>,
+    /// An aggregate answered from the index's lists instead of from every
+    /// matched row (`None` once a list turned out not to allow it).
+    count_plan: Option<CountPlan>,
     /// What the store's segments and index files were written with.
     transformer: BlockTransformerRef,
 
@@ -1266,6 +1474,22 @@ impl<'t> IndexExecution<'t> {
         self
     }
 
+    /// Undo [`Self::raw`] before the first step: the execution turned out
+    /// to be the only partition's, so nothing is merged after it.
+    pub(crate) fn finish_itself(&mut self) {
+        self.raw = false;
+    }
+
+    /// The plan of an aggregate that folds its own result from the lists (a
+    /// raw execution hands rows to a merge instead).
+    fn count_plan(&self) -> Option<&CountPlan> {
+        if self.raw {
+            None
+        } else {
+            self.count_plan.as_ref()
+        }
+    }
+
     pub(crate) fn take_raw_page(&mut self) -> Option<RawPage> {
         self.raw_page.take()
     }
@@ -1295,8 +1519,30 @@ impl<'t> IndexExecution<'t> {
     /// are then served without a request) and footers.
     pub fn with_caches(mut self, caches: &'t ReadCaches) -> Self {
         self.cache.absorb(&caches.footers());
-        self.shared = Some(caches);
+        self.shared = Some(SharedCaches::Borrowed(caches));
         self
+    }
+
+    /// Read decoded blocks, lists and row ids through caches a host keeps
+    /// across executions (the server query path, which steps executions
+    /// itself). `namespace` names the storage root the manifest belongs to:
+    /// object keys are unique within a root only, so every entry is kept
+    /// under it and one [`ReadCaches`] (one budget) serves every root.
+    /// Footers stay in the [`FooterCache`] the execution was created with.
+    pub fn with_shared_caches(mut self, caches: Arc<ReadCaches>, namespace: &str) -> Self {
+        self.shared = Some(SharedCaches::Owned(caches));
+        self.cache_ns = namespace.to_string();
+        self
+    }
+
+    /// Key of object `key` (an index object key or a segment id) in the
+    /// shared caches.
+    fn cache_key(&self, key: &str) -> String {
+        if self.cache_ns.is_empty() {
+            key.to_string()
+        } else {
+            format!("{}\x1e{key}", self.cache_ns)
+        }
     }
 
     /// Read the supplied footers and blocks through `transformer`, the one
@@ -1399,6 +1645,10 @@ impl<'t> IndexExecution<'t> {
                 }
             }
         }
+        let count_plan = match mode {
+            Mode::Aggregate => CountPlan::of(&model, &spec),
+            _ => None,
+        };
         let mut exec = Self {
             mode,
             model_stats: manifest.index.stats.get(name).cloned().unwrap_or_default(),
@@ -1416,6 +1666,9 @@ impl<'t> IndexExecution<'t> {
             lowered,
             cache: cache.clone(),
             shared: None,
+            cache_ns: String::new(),
+            flushed_auth: None,
+            count_plan,
             transformer: BlockTransformerRef::default(),
             supplied: HashMap::new(),
             outstanding: BTreeSet::new(),
@@ -1555,7 +1808,7 @@ impl<'t> IndexExecution<'t> {
         manifest: &Manifest,
     ) -> Result<IndexOutput> {
         let out = self.run(store)?;
-        if let Some(c) = self.shared {
+        if let Some(c) = self.shared.clone() {
             if self.io.index_footers + self.io.segment_footers > 0 {
                 c.keep_footers(&self.cache, manifest);
             }
@@ -1598,6 +1851,9 @@ impl<'t> IndexExecution<'t> {
 
     fn describe_selection(&self) -> String {
         match &self.mode {
+            Mode::Aggregate if self.count_plan().is_some() => {
+                return "Aggregate(counts from lists; rows of every match if a list or a match needs them)".into()
+            }
             Mode::Aggregate => return "Aggregate(rows of every match)".into(),
             Mode::Count => return "Count(sure documents; rows only for row checks)".into(),
             Mode::ScanCount(_) => return "Count(list)".into(),
@@ -1765,11 +2021,22 @@ impl<'t> IndexExecution<'t> {
             return Ok(None);
         };
         if self.postings.is_none() {
+            if self.flushed_auth.is_none() {
+                let key = self.auth_key();
+                self.flushed_auth = self.shared.as_deref().and_then(|c| c.auth(&key));
+            }
             let reqs = self.list_requests();
             let postings = self.read_postings(&footers, &reqs)?;
             let (Some(postings), true) = (postings, ids_ready) else {
                 return Ok(None);
             };
+            if self.flushed_auth.is_none() {
+                let auth = Arc::new(self.merge_auth(&postings));
+                if let Some(c) = self.shared.clone() {
+                    c.keep_auth(self.auth_key(), auth.clone());
+                }
+                self.flushed_auth = Some(auth);
+            }
             self.postings = Some(postings);
         }
         if self.evaluated.is_none() {
@@ -1777,6 +2044,13 @@ impl<'t> IndexExecution<'t> {
             self.counts.sure_docs = ev.sure.len();
             self.counts.maybe_docs = ev.maybe.len();
             self.evaluated = Some(ev);
+        }
+        if self.count_plan().is_some() {
+            if let Some(res) = self.count_from_lists()? {
+                return Ok(Some(IndexOutput::Aggregate(res)));
+            }
+            // Not exact from the lists: fold the matched rows instead.
+            self.count_plan = None;
         }
         match &self.mode {
             Mode::Count | Mode::ScanCount(_) => {
@@ -1816,6 +2090,59 @@ impl<'t> IndexExecution<'t> {
             return Ok(None);
         }
         self.finish().map(Some)
+    }
+
+    /// The aggregate of a [`CountPlan`] from the evaluated documents: flushed
+    /// matches are counted per group through the lists of the group key,
+    /// tail matches through their in-memory rows. `None` when that is not
+    /// exact: a match still needs its row checked, or a list's key does not
+    /// name one value ([`ordered_key_value`]).
+    fn count_from_lists(&mut self) -> Result<Option<AggregateResult>> {
+        let ev = self.evaluated.as_ref().expect("evaluated");
+        if !ev.maybe.is_empty() {
+            return Ok(None);
+        }
+        let plan = self.count_plan.as_ref().expect("checked by the caller");
+        let agg = self.spec.aggregate.as_ref().expect("a count plan has an aggregate");
+        let matched = ev.sure.len();
+        let (flushed, tail) = ev.sure.split_at_part(TAIL_HI);
+        let mut fold = AggregateFold::new(agg, &self.limits);
+        match &plan.group_index {
+            None => fold.push_count(Vec::new(), flushed.len())?,
+            Some(index) => {
+                let postings = self.postings.as_ref().expect("postings read");
+                // A key's list comes file by file.
+                let mut per_key: BTreeMap<&str, u64> = BTreeMap::new();
+                let mut counted = 0u64;
+                for (key, ids) in postings.range(&ListReq::whole(&self.spec.model, index)) {
+                    let n = ids.intersect(&flushed).len();
+                    if n > 0 {
+                        *per_key.entry(key.as_str()).or_default() += n;
+                        counted += n;
+                    }
+                }
+                // A row is under the key of its one value, or under none.
+                if counted > flushed.len() {
+                    return Ok(None);
+                }
+                for (key, n) in per_key {
+                    let Some(value) = ordered_key_value(key) else {
+                        return Ok(None);
+                    };
+                    fold.push_count(vec![value], n)?;
+                }
+                fold.push_count(vec![Value::Null], flushed.len() - counted)?;
+            }
+        }
+        for d in tail.iter() {
+            if let Some((key, row)) = self.tail_entry(d) {
+                fold.push_row(key, &row.decode())?;
+            }
+        }
+        let res = fold.finish();
+        self.counts.rows_matched = matched;
+        self.counts.rows_returned = res.groups.len() as u64;
+        Ok(Some(res))
     }
 
     /// [`Self::begin_versions`]: tail rows as they are, other rows from segments.
@@ -1953,7 +2280,7 @@ impl<'t> IndexExecution<'t> {
     /// present.
     fn lookup_rows(&mut self, ids: &[Arc<str>]) -> Result<bool> {
         if self.segment_ids.len() != self.segments.len() {
-            self.segment_ids = self.segments.iter().map(|s| Arc::from(s.id.as_str())).collect();
+            self.segment_ids = self.segments.iter().map(|s| Arc::from(self.cache_key(&s.id).as_str())).collect();
         }
         let mut complete = true;
         for id in ids {
@@ -1989,7 +2316,7 @@ impl<'t> IndexExecution<'t> {
                     Some(r) => r.clone(),
                     None => {
                         let sid = &self.segment_ids[i];
-                        if let Some(rows) = self.shared.and_then(|c| c.data.get(CacheRole::Main, sid, entry.offset)) {
+                        if let Some(rows) = self.shared.as_deref().and_then(|c| c.data.get(CacheRole::Main, sid, entry.offset)) {
                             self.io.block_cache_hits += 1;
                             self.data.insert(dkey, rows.clone());
                             rows
@@ -2009,7 +2336,7 @@ impl<'t> IndexExecution<'t> {
                                         entry,
                                         &mut raw_len,
                                     )?);
-                                    if let Some(c) = self.shared {
+                                    if let Some(c) = self.shared.clone() {
                                         c.data.insert(CacheRole::Main, sid, entry.offset, rows.clone(), raw_len);
                                     }
                                     self.data.insert(dkey, rows.clone());
@@ -2045,9 +2372,11 @@ impl<'t> IndexExecution<'t> {
         if self.files.is_empty() {
             return Vec::new();
         }
-        reqs.insert(ListReq::Key(PostingKey::index(model, DELETE_INDEX, "")));
-        match &self.sync_filter {
-            Some(sf) => {
+        // The `__del` list and the caller's `__sg` lists, unless what they
+        // merge to is known already ([`FlushedAuth`]).
+        if self.flushed_auth.is_none() {
+            reqs.insert(ListReq::Key(PostingKey::index(model, DELETE_INDEX, "")));
+            if let Some(sf) = &self.sync_filter {
                 reqs.insert(ListReq::Key(PostingKey::index(model, SYNC_GROUP_INDEX, "")));
                 for g in &sf.sync_groups {
                     reqs.insert(ListReq::Key(PostingKey::index(
@@ -2057,10 +2386,13 @@ impl<'t> IndexExecution<'t> {
                     )));
                 }
             }
-            None if self.lowered.needs_universe() => {
-                reqs.insert(ListReq::whole(&self.spec.model, SYNC_GROUP_INDEX));
-            }
-            None => {}
+        }
+        if self.sync_filter.is_none() && self.lowered.needs_universe() {
+            reqs.insert(ListReq::whole(&self.spec.model, SYNC_GROUP_INDEX));
+        }
+        // An aggregate counted from the lists: every list of its group key.
+        if let Some(index) = self.count_plan().and_then(|p| p.group_index.as_ref()) {
+            reqs.insert(ListReq::whole(&self.spec.model, index));
         }
         for leaf in &self.lowered.leaves {
             match leaf {
@@ -2081,6 +2413,41 @@ impl<'t> IndexExecution<'t> {
         reqs.into_iter().collect()
     }
 
+    /// Key of this execution's [`FlushedAuth`] in the shared caches: the
+    /// storage root, the model, its index files and the caller's groups.
+    fn auth_key(&self) -> String {
+        let mut key = self.cache_key(&self.spec.model);
+        for f in &self.files {
+            key.push('\x1f');
+            key.push_str(&f.id);
+        }
+        key.push('\x1e');
+        match &self.sync_filter {
+            None => key.push('*'),
+            Some(sf) => {
+                for g in &sf.sync_groups {
+                    key.push('\x1f');
+                    key.push_str(g);
+                }
+            }
+        }
+        key
+    }
+
+    /// [`FlushedAuth`] from the lists [`Self::list_requests`] asked for.
+    fn merge_auth(&self, postings: &Postings) -> FlushedAuth {
+        let model = self.spec.model.as_str();
+        let deleted = postings.ids(&PostingKey::index(model, DELETE_INDEX, ""));
+        let authorized = self.sync_filter.as_ref().map(|sf| {
+            let mut a = postings.ids(&PostingKey::index(model, SYNC_GROUP_INDEX, ""));
+            for g in &sf.sync_groups {
+                a = a.union(&postings.ids(&PostingKey::index(model, SYNC_GROUP_INDEX, g.as_str())));
+            }
+            a
+        });
+        FlushedAuth { deleted, authorized }
+    }
+
     /// Blocks of `req` in file `f` (footer positions).
     fn blocks_of(&self, f: usize, footer: &IndexFooter, req: &ListReq) -> Vec<usize> {
         file_blocks(&self.files[f], footer, &self.spec.model, req)
@@ -2098,7 +2465,8 @@ impl<'t> IndexExecution<'t> {
         if let Some(blk) = self.blocks.get(&(key.clone(), entry.offset)) {
             return Ok(Some(blk.clone()));
         }
-        if let Some(blk) = self.shared.and_then(|c| c.index_block(&key, entry.offset)) {
+        let shared_key = self.cache_key(&key);
+        if let Some(blk) = self.shared.as_deref().and_then(|c| c.index_block(&shared_key, entry.offset)) {
             self.io.block_cache_hits += 1;
             self.blocks.insert((key, entry.offset), blk.clone());
             return Ok(Some(blk));
@@ -2116,8 +2484,8 @@ impl<'t> IndexExecution<'t> {
                     &key,
                     &self.transformer,
                 )?);
-                if let Some(c) = self.shared {
-                    c.keep_index_block(&key, entry.offset, blk.clone(), bytes.len());
+                if let Some(c) = self.shared.clone() {
+                    c.keep_index_block(&shared_key, entry.offset, blk.clone(), bytes.len());
                 }
                 self.blocks.insert((key, entry.offset), blk.clone());
                 Ok(Some(blk))
@@ -2146,7 +2514,7 @@ impl<'t> IndexExecution<'t> {
                 if blocks.is_empty() {
                     continue;
                 }
-                if let Some(l) = self.shared.and_then(|c| c.list(&name, req)) {
+                if let Some(l) = self.shared.as_deref().and_then(|c| c.list(&self.cache_key(&name), req)) {
                     self.io.block_cache_hits += 1;
                     lists.push((r, Ok(l)));
                     continue;
@@ -2186,8 +2554,8 @@ impl<'t> IndexExecution<'t> {
                                 FileList::Range(per_key)
                             }
                         });
-                        if let Some(c) = self.shared {
-                            c.keep_list(&index_object_key(&self.files[f].id), &reqs[r], l.clone());
+                        if let Some(c) = self.shared.clone() {
+                            c.keep_list(&self.cache_key(&index_object_key(&self.files[f].id)), &reqs[r], l.clone());
                         }
                         l
                     }
@@ -2222,18 +2590,17 @@ impl<'t> IndexExecution<'t> {
     fn evaluate(&self) -> Result<Evaluated> {
         let model = self.spec.model.as_str();
         let postings = self.postings.as_ref().expect("postings read");
-        let key_ids = |k: &PostingKey| postings.ids(k);
 
-        let deleted = key_ids(&PostingKey::index(model, DELETE_INDEX, ""))
-            .union(&self.tail.masked)
-            .union(&self.hidden);
+        let flushed = self.flushed_auth.as_ref().expect("merged with the postings");
+        let deleted = flushed.deleted.union(&self.tail.masked).union(&self.hidden);
         let authorized: Option<DocSet64> = self.sync_filter.as_ref().map(|sf| {
-            let mut a = key_ids(&PostingKey::index(model, SYNC_GROUP_INDEX, ""))
+            let mut a = flushed
+                .authorized
+                .clone()
+                .unwrap_or_default()
                 .union(&self.tail_list(SYNC_GROUP_INDEX, ""));
             for g in &sf.sync_groups {
-                a = a
-                    .union(&key_ids(&PostingKey::index(model, SYNC_GROUP_INDEX, g.as_str())))
-                    .union(&self.tail_list(SYNC_GROUP_INDEX, g));
+                a = a.union(&self.tail_list(SYNC_GROUP_INDEX, g));
             }
             a
         });
@@ -2909,10 +3276,11 @@ impl<'t> IndexExecution<'t> {
     /// from the engine's cache of resolved ids, else from the frames of the
     /// lists that hold them (only the asked-for ids are copied out).
     fn resolve_doc_ids(&mut self, footers: &[Arc<IndexFooter>], need: &DocSet64) -> Result<bool> {
-        let mut missing: DocSet64 = need
-            .iter()
-            .filter(|d| !self.doc_ids.contains_key(d))
-            .collect();
+        let mut missing: DocSet64 = if self.doc_ids.is_empty() {
+            need.clone()
+        } else {
+            need.iter().filter(|d| !self.doc_ids.contains_key(d)).collect()
+        };
         if missing.is_empty() {
             return Ok(true);
         }
@@ -2924,13 +3292,18 @@ impl<'t> IndexExecution<'t> {
             .filter(|&f| key >= self.files[f].min_key && key <= self.files[f].max_key)
             .filter_map(|f| self.files[f].doc_ranges.get(model).map(|r| (f, *r)))
             .collect();
-        if let Some(c) = self.shared {
+        if let Some(c) = self.shared.clone() {
             let names: Vec<(String, [u64; 2])> = files
                 .iter()
-                .map(|&(f, r)| (doc_rows_key(&self.files[f].id, model), r))
+                .map(|&(f, r)| (self.cache_key(&doc_rows_key(&self.files[f].id, model)), r))
                 .collect();
             let found = c.cached_doc_rows(&names, &missing);
-            if !found.is_empty() {
+            if found.len() as u64 == missing.len() {
+                // Every document (the usual case once a list was resolved).
+                self.doc_ids.reserve(found.len());
+                self.doc_ids.extend(found);
+                missing = DocSet64::new();
+            } else if !found.is_empty() {
                 let mut hit = DocSet64::new();
                 for (d, id) in found {
                     hit.insert(d);
@@ -2990,8 +3363,8 @@ impl<'t> IndexExecution<'t> {
                     )?;
                 }
             }
-            if let Some(c) = self.shared {
-                c.keep_doc_rows(&doc_rows_key(&self.files[f].id, &self.spec.model), &found);
+            if let Some(c) = self.shared.clone() {
+                c.keep_doc_rows(&self.cache_key(&doc_rows_key(&self.files[f].id, &self.spec.model)), &found);
             }
             let mut hit = DocSet64::new();
             for (d, id) in found {

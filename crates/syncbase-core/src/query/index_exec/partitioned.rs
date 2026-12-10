@@ -38,10 +38,11 @@
 //! id or `index/<id>.sbidx`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::{
-    BlockRequest, FooterCache, IndexExecution, IndexExplain, IndexOutput, IoStats, RawPage,
-    ScoreStats, Step, Tail, TailRow,
+    BlockRequest, FooterCache, HostTail, IndexExecution, IndexExplain, IndexOutput, IoStats, RawPage,
+    ReadCaches, ScoreStats, Step, TailRow,
 };
 use crate::block_transform::BlockTransformerRef;
 use crate::error::{Error, Result};
@@ -78,13 +79,16 @@ struct Part<'t> {
     page: Option<RawPage>,
     /// The engine manifest, tail rows and footers, kept until the first
     /// step decides whether matched rows are read too.
-    spare: Option<(Manifest, Vec<TailRow>, FooterCache)>,
+    spare: Option<(Manifest, HostTail, FooterCache)>,
     /// The same inputs for a hit query with an offset, kept to continue
     /// past a page that superseded rows emptied before its offset.
-    inputs: Option<(Manifest, Vec<TailRow>, FooterCache)>,
+    inputs: Option<(Manifest, HostTail, FooterCache)>,
     /// Reads every matched row (counts and totals over partitions).
     matched: Option<IndexExecution<'t>>,
     matched_rows: Option<Vec<(RowKey, RowState)>>,
+    /// The host's caches and this partition's namespace in them, for every
+    /// execution over the partition.
+    shared: Option<(Arc<ReadCaches>, String)>,
     /// The current live versions (`updatedSeq`) this partition holds of the
     /// rows other partitions matched.
     versions: Option<HashMap<String, u64>>,
@@ -194,6 +198,43 @@ impl<'t> PartitionedExecution<'t> {
         tail: Vec<TailRow>,
         cache: &FooterCache,
     ) -> Result<()> {
+        self.add_partition_cached(id, manifest, tail, cache, None)
+    }
+
+    /// [`Self::add_partition`], reading through `shared`: the caches of
+    /// decoded blocks, lists and row ids the host keeps across executions,
+    /// and the namespace of this partition's storage root in them
+    /// ([`IndexExecution::with_shared_caches`]).
+    pub fn add_partition_cached(
+        &mut self,
+        id: &str,
+        manifest: &Manifest,
+        tail: Vec<TailRow>,
+        cache: &FooterCache,
+        shared: Option<(Arc<ReadCaches>, String)>,
+    ) -> Result<()> {
+        let tail = HostTail::new(&self.schema, &self.spec.model, tail);
+        self.add_partition_with_tail(id, manifest, &tail, cache, shared)
+    }
+
+    /// [`Self::add_partition_cached`] with the partition's unflushed rows
+    /// already indexed: the [`HostTail`] of the queried model the host
+    /// keeps for this partition, as it is now.
+    pub fn add_partition_with_tail(
+        &mut self,
+        id: &str,
+        manifest: &Manifest,
+        tail: &HostTail,
+        cache: &FooterCache,
+        shared: Option<(Arc<ReadCaches>, String)>,
+    ) -> Result<()> {
+        if tail.model() != self.spec.model {
+            return Err(Error::Validation(format!(
+                "partition {id}: a tail of {} for a query of {}",
+                tail.model(),
+                self.spec.model
+            )));
+        }
         if self.parts.iter().any(|p| p.id == id) {
             return Err(Error::Validation(format!("partition {id} added twice")));
         }
@@ -208,7 +249,7 @@ impl<'t> PartitionedExecution<'t> {
         let spare = wants_matched.then(|| (manifest.clone(), tail.clone(), cache.clone()));
         let inputs = (self.kind == PartitionedKind::Query && self.spec.offset.unwrap_or(0) > 0)
             .then(|| (manifest.clone(), tail.clone(), cache.clone()));
-        let tail = Tail::from_rows(&self.schema, &self.spec.model, tail);
+        let tail = tail.tail();
         let sf = self.sync_filter.clone();
         let exec = match self.kind {
             PartitionedKind::Query => IndexExecution::query(
@@ -241,8 +282,10 @@ impl<'t> PartitionedExecution<'t> {
         }
         .raw()
         .with_block_transformer(self.transformer.clone());
+        let exec = with_shared(exec, &shared);
         self.parts.push(Part {
             id: id.to_string(),
+            shared,
             exec,
             out: None,
             page: None,
@@ -350,6 +393,11 @@ impl<'t> PartitionedExecution<'t> {
     /// read every partition's matched rows.
     fn start(&mut self) -> Result<()> {
         let multi = self.parts.len() > 1;
+        if !multi && self.kind == PartitionedKind::Aggregate {
+            // Nothing to merge with: the partition folds its own result,
+            // from the index's lists when the aggregate allows it.
+            self.parts[0].exec.finish_itself();
+        }
         for p in &mut self.parts {
             let Some((manifest, tail, cache)) = p.spare.take() else {
                 continue;
@@ -357,7 +405,7 @@ impl<'t> PartitionedExecution<'t> {
             if !multi {
                 continue;
             }
-            let tail = Tail::from_rows(&self.schema, &self.spec.model, tail);
+            let tail = tail.tail();
             let exec = IndexExecution::matched_rows(
                 &self.schema,
                 &manifest,
@@ -368,6 +416,7 @@ impl<'t> PartitionedExecution<'t> {
                 &cache,
             )?
             .with_block_transformer(self.transformer.clone());
+            let exec = with_shared(exec, &p.shared);
             if self.kind == PartitionedKind::Count {
                 // The matched rows are the count.
                 p.exec = exec;
@@ -547,6 +596,13 @@ impl<'t> PartitionedExecution<'t> {
                 self.returned = Some(n);
                 Ok(Some(PartitionedOutput::Count(n)))
             }
+            PartitionedKind::Aggregate if !multi => {
+                let part = &mut self.parts[0];
+                let res = part.out.take().expect("finished").into_aggregate()?;
+                self.matched_total = Some(part.exec.counts().rows_matched);
+                self.returned = Some(res.groups.len() as u64);
+                Ok(Some(PartitionedOutput::Aggregate(res)))
+            }
             PartitionedKind::Aggregate => {
                 let mut rows: Vec<(RowKey, RowState)> = Vec::new();
                 for i in 0..self.parts.len() {
@@ -593,7 +649,7 @@ impl<'t> PartitionedExecution<'t> {
                 .clone()
                 .ok_or_else(|| Error::Validation("continuation without inputs".into()))?;
             let spec = self.part_spec(&self.parts[i].id);
-            let tail = Tail::from_rows(&self.schema, &self.spec.model, tail);
+            let tail = tail.tail();
             let exec = IndexExecution::query(
                 &self.schema,
                 &manifest,
@@ -606,7 +662,7 @@ impl<'t> PartitionedExecution<'t> {
             .raw()
             .with_block_transformer(self.transformer.clone());
             let p = &mut self.parts[i];
-            p.exec = exec;
+            p.exec = with_shared(exec, &p.shared);
             p.out = None;
             p.page = None;
             p.matched = None;
@@ -797,6 +853,17 @@ impl<'t> PartitionedExecution<'t> {
 
     pub fn partitions(&self) -> usize {
         self.parts.len()
+    }
+}
+
+/// `exec` reading through the host's caches, when it keeps any.
+fn with_shared<'t>(
+    exec: IndexExecution<'t>,
+    shared: &Option<(Arc<ReadCaches>, String)>,
+) -> IndexExecution<'t> {
+    match shared {
+        Some((caches, namespace)) => exec.with_shared_caches(caches.clone(), namespace),
+        None => exec,
     }
 }
 

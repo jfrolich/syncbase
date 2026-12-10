@@ -26,24 +26,35 @@ import {
   toWireQuerySpec,
 } from "@syncbase/client";
 import type { R2BucketLike } from "./bindings.ts";
-import { type LevelsManifestCache, MemoryLevelsManifestCache, readResolvedManifest } from "./manifest-v2.ts";
+import {
+  type LevelsManifestCache,
+  MemoryLevelsManifestCache,
+  type ResolvedManifest,
+  ResolvedManifestMemo,
+  readResolvedManifest,
+} from "./manifest-v2.ts";
 import { MemorySegmentBlockCache, type SegmentBlockCache } from "./object-store.ts";
 import { isDedupOnlySegment } from "./row-source.ts";
 import {
   IndexLevelsCache,
   IndexObjectMissingError,
   IndexQueryExecution,
+  type IndexTailRow,
   type RangeReadStats,
   type RangeReadStore,
   type SyncbaseIndexWasm,
   type TailSnapshot,
+  type WasmExecutorManifestLike,
   type WasmFooterCacheLike,
+  type WasmTailLike,
+  decodedCachesFor,
   executorManifestJson,
   fetchRanges,
   indexFilesOf,
   resolveIndexLevels,
   splitPartitionKey,
   storeKeyOf,
+  updateWasmTail,
 } from "./search-index.ts";
 import { DeclarativeQueryError, syncFilterJson, toDeclarativeQueryError } from "./wasm-codec.ts";
 
@@ -75,16 +86,28 @@ export const MAX_SETTLE_ATTEMPTS = 8;
 /** Executions restarted on a fresh manifest because an object was gone. */
 export const MAX_MISSING_RESTARTS = 3;
 
+/** Indexed tails kept (`EdgeIndexCaches.tail`): one per storage root, model and schema with unflushed rows. */
+const MAX_KEPT_TAILS = 256;
+
 /**
  * Caches of immutable objects an edge isolate keeps across requests: decoded
  * footers per storage root, parsed index levels objects, levels manifests
- * and fetched byte ranges.
+ * and fetched byte ranges; what the manifest last read under each root
+ * resolved to, so that queries between two flushes derive nothing from it
+ * again; and the unflushed rows of each root indexed, so that a query
+ * indexes only the rows written since the one before.
  */
 export class EdgeIndexCaches {
   readonly levels: LevelsManifestCache;
   readonly indexLevels = new IndexLevelsCache(64);
   readonly blocks: SegmentBlockCache;
+  readonly manifests = new ResolvedManifestMemo();
   private readonly _footers = new Map<string, WasmFooterCacheLike>();
+  /** Per resolved manifest (`manifests` returns one object per manifest version): what executions need of it. */
+  private readonly _loaded = new WeakMap<ResolvedManifest, { key: string; loaded: LoadedPartition }>();
+  private readonly _schemas = new WeakMap<SchemaDescriptor, { json: string; fingerprints: Map<number, string> }>();
+  /** Least recently used first; `rows` is the array `tail` was last updated with. */
+  private readonly _tails = new Map<string, { tail: WasmTailLike; rows: readonly IndexTailRow[] }>();
 
   constructor(options: { levels?: LevelsManifestCache; blocks?: SegmentBlockCache; blockBytes?: number } = {}) {
     this.levels = options.levels ?? new MemoryLevelsManifestCache();
@@ -98,6 +121,66 @@ export class EdgeIndexCaches {
       this._footers.set(prefix, c);
     }
     return c;
+  }
+
+  /** `schema` as JSON and its index fingerprint for `schemaVersion`, computed once per schema object. */
+  schema(wasm: SyncbaseIndexWasm, schema: SchemaDescriptor, schemaVersion: number): { json: string; fingerprint: string } {
+    let entry = this._schemas.get(schema);
+    if (!entry) {
+      entry = { json: JSON.stringify(schema), fingerprints: new Map() };
+      this._schemas.set(schema, entry);
+    }
+    let fingerprint = entry.fingerprints.get(schemaVersion);
+    if (fingerprint === undefined) {
+      fingerprint = wasm.indexSchemaFingerprint(entry.json, schemaVersion);
+      entry.fingerprints.set(schemaVersion, fingerprint);
+    }
+    return { json: entry.json, fingerprint };
+  }
+
+  /**
+   * The unflushed `rows` of `model` under `prefix`, indexed for the schema with `fingerprint`
+   * (`schemaJson`). The array a tail source returns again while nothing changed
+   * (`WorkspaceSequencer.readTail`) costs nothing; another array indexes its rows that differ
+   * from the last one's. `undefined` without rows, or for a bundle that keeps no tails.
+   */
+  tail(
+    wasm: SyncbaseIndexWasm,
+    prefix: string,
+    model: string,
+    schema: { json: string; fingerprint: string },
+    rows: readonly IndexTailRow[],
+  ): WasmTailLike | undefined {
+    if (!wasm.WasmTail) return undefined;
+    const key = `${prefix}\n${model}\n${schema.fingerprint}`;
+    let entry = this._tails.get(key);
+    this._tails.delete(key);
+    if (rows.length === 0) {
+      // Flushed: nothing to keep until the next write.
+      entry?.tail.free?.();
+      return undefined;
+    }
+    if (!entry) entry = { tail: new wasm.WasmTail(schema.json, model), rows: [] };
+    if (entry.rows !== rows) {
+      updateWasmTail(entry.tail, rows);
+      entry.rows = rows;
+    }
+    this._tails.set(key, entry);
+    if (this._tails.size > MAX_KEPT_TAILS) {
+      const [oldest, dropped] = this._tails.entries().next().value!;
+      this._tails.delete(oldest);
+      dropped.tail.free?.();
+    }
+    return entry.tail;
+  }
+
+  /** What `load` derived from `resolved` for `key` (the reader's schema), derived once per manifest version. */
+  async loaded(resolved: ResolvedManifest, key: string, load: () => Promise<LoadedPartition>): Promise<LoadedPartition> {
+    const hit = this._loaded.get(resolved);
+    if (hit?.key === key) return hit.loaded;
+    const loaded = await load();
+    this._loaded.set(resolved, { key, loaded });
+    return loaded;
   }
 }
 
@@ -129,7 +212,7 @@ export interface EdgeQueryParams {
    */
   readTail: (partitionIds: string[], fresh?: boolean) => Promise<Record<string, TailSnapshot>>;
   caches: EdgeIndexCaches;
-  /** `dry`: plan only (no reads beyond manifests); `analyze`: run and report. */
+  /** `dry`: plan only (no reads beyond manifests); `analyze`: run and report. A run without it reports nothing. */
   explain?: "dry" | "analyze";
   /** Bytes and requests read, for tests and benchmarks. */
   stats?: RangeReadStats;
@@ -138,7 +221,8 @@ export interface EdgeQueryParams {
 export interface EdgeQueryOutcome {
   /** Wire result JSON (absent for a dry explain). */
   json?: string;
-  explain: Record<string, unknown> & { text: string };
+  /** The plan, with what the run read when it ran; present when `explain` was asked for. */
+  explain?: Record<string, unknown> & { text: string };
   /** Newest seq the answer reflects. */
   headSeq: number;
   /** Flushed head (manifest `headSeq`) per partition id. */
@@ -151,6 +235,8 @@ export interface EdgeQueryOutcome {
 interface LoadedPartition {
   part: EdgePartition;
   manifestJson: string;
+  /** `manifestJson` parsed in the engine, when the bundle keeps it (freed with this object). */
+  parsed?: WasmExecutorManifestLike;
   flushedSeq: number;
   headSeq: number;
   liveKeys: string[];
@@ -167,14 +253,13 @@ export async function runEdgeQuery(p: EdgeQueryParams): Promise<EdgeQueryOutcome
   } catch (err) {
     throw new DeclarativeQueryError(err instanceof Error ? err.message : String(err), true);
   }
-  const schemaJson = JSON.stringify(p.schema);
-  const fingerprint = p.wasm.indexSchemaFingerprint(schemaJson, p.schemaVersion);
+  const { json: schemaJson, fingerprint } = p.caches.schema(p.wasm, p.schema, p.schemaVersion);
   const store = p.store ?? (p.r2 as RangeReadStore);
   let restarts = 0;
   for (;;) {
     const { loaded, tails } = await loadConsistent(p, fingerprint);
     try {
-      return { ...(await execute(p, store, schemaJson, specJson, loaded, tails)), restarts };
+      return { ...(await execute(p, store, { json: schemaJson, fingerprint }, specJson, loaded, tails)), restarts };
     } catch (err) {
       if (!(err instanceof IndexObjectMissingError)) throw err;
       // The object's checkpoint expired (or the compaction kept none) after this manifest was read.
@@ -214,7 +299,10 @@ async function loadConsistent(
 }
 
 async function loadPartition(p: EdgeQueryParams, part: EdgePartition, fingerprint: string): Promise<LoadedPartition> {
-  const resolved = await readResolvedManifest(p.r2 as R2BucketLike, part.prefix, { cache: p.caches.levels });
+  const resolved = await readResolvedManifest(p.r2 as R2BucketLike, part.prefix, {
+    cache: p.caches.levels,
+    memo: p.caches.manifests,
+  });
   if (!resolved) {
     return {
       part,
@@ -230,6 +318,19 @@ async function loadPartition(p: EdgeQueryParams, part: EdgePartition, fingerprin
       liveKeys: [],
     };
   }
+  // Derived once per manifest version and schema; `part` is this request's.
+  const loaded = await p.caches.loaded(resolved, `${part.prefix}\n${fingerprint}\n${p.schemaVersion}`, () =>
+    derivePartition(p, part, fingerprint, resolved),
+  );
+  return { ...loaded, part };
+}
+
+async function derivePartition(
+  p: EdgeQueryParams,
+  part: EdgePartition,
+  fingerprint: string,
+  resolved: ResolvedManifest,
+): Promise<LoadedPartition> {
   const { manifest, segments, view } = resolved;
   const index = manifest.index;
   const rowSegments = segments.all;
@@ -249,15 +350,17 @@ async function loadPartition(p: EdgeQueryParams, part: EdgePartition, fingerprin
     ...rowSegments.map((s) => s.id),
     ...indexFilesOf(index, levels).map((f) => `index/${f.id}.sbidx`),
   ];
+  const manifestJson = executorManifestJson(p.wasm, {
+    segments: rowSegments,
+    index,
+    levels,
+    flushedSeq: manifest.flushedSeq,
+    schemaVersion: manifest.schemaVersion,
+  });
   return {
     part,
-    manifestJson: executorManifestJson(p.wasm, {
-      segments: rowSegments,
-      index,
-      levels,
-      flushedSeq: manifest.flushedSeq,
-      schemaVersion: manifest.schemaVersion,
-    }),
+    manifestJson,
+    ...(p.wasm.WasmExecutorManifest ? { parsed: new p.wasm.WasmExecutorManifest(manifestJson) } : {}),
     flushedSeq: manifest.flushedSeq,
     headSeq: view.headSeq,
     liveKeys,
@@ -267,7 +370,7 @@ async function loadPartition(p: EdgeQueryParams, part: EdgePartition, fingerprin
 async function execute(
   p: EdgeQueryParams,
   store: RangeReadStore,
-  schemaJson: string,
+  schema: { json: string; fingerprint: string },
   specJson: string,
   loaded: LoadedPartition[],
   tails: Record<string, TailSnapshot>,
@@ -276,7 +379,7 @@ async function execute(
   try {
     exec = new IndexQueryExecution(p.wasm, {
       kind: p.kind,
-      schemaJson,
+      schemaJson: schema.json,
       specJson,
       syncFilterJson: syncFilterJson(p.syncGroups),
     });
@@ -288,10 +391,22 @@ async function execute(
   for (const l of loaded) partitionSeqs[l.part.id] = l.headSeq;
   try {
     const caches = loaded.map((l) => p.caches.footers(p.wasm, l.part.prefix));
+    const decoded = decodedCachesFor(p.wasm);
     try {
       loaded.forEach((l, i) => {
         const tail = tails[l.part.id];
-        exec.addPartition(l.part.id, l.manifestJson, tail?.rows ?? [], caches[i]!);
+        const rows = tail?.rows ?? [];
+        // Updated and handed over in one turn: no other query sees the tail in between.
+        const kept = decoded && l.parsed ? p.caches.tail(p.wasm, l.part.prefix, p.spec.model, schema, rows) : undefined;
+        exec.addPartition(
+          l.part.id,
+          l.manifestJson,
+          rows,
+          caches[i]!,
+          decoded && l.parsed
+            ? { manifest: l.parsed, caches: decoded, namespace: l.part.prefix, ...(kept ? { tail: kept } : {}) }
+            : undefined,
+        );
         headSeq = Math.max(headSeq, l.headSeq, tail?.headSeq ?? 0);
         for (const r of tail?.rows ?? []) headSeq = Math.max(headSeq, r.row.updatedSeq);
       });
@@ -321,7 +436,7 @@ async function execute(
           // Footers of objects no manifest names any more go.
           if (caches[i]!.size() > 2 * l.liveKeys.length + 16) caches[i]!.retain(JSON.stringify(l.liveKeys));
         });
-        return { json: step.done, explain: exec.explain(), headSeq, partitionSeqs, rounds };
+        return { json: step.done, ...(p.explain ? { explain: exec.explain() } : {}), headSeq, partitionSeqs, rounds };
       }
       rounds++;
       if (rounds > MAX_ROUNDS) throw new Error(`edge query did not finish in ${MAX_ROUNDS} rounds`);

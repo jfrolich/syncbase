@@ -56,7 +56,7 @@ pub use query::{
     QuerySpec, SortDirection, SortField, TimeBucket,
 };
 pub use query::index_exec::{
-    execute_index_aggregate, execute_index_query, BlockRequest, ExecCounts, FooterCache,
+    execute_index_aggregate, execute_index_query, BlockRequest, ExecCounts, FooterCache, HostTail,
     IndexExecution, IndexExplain, IndexOutput, IoStats, ReadCaches, ScanSpec, ScoreStats, Step,
     Tail, TailRow,
 };

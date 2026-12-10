@@ -106,6 +106,22 @@ fn doc_range_reads_skip_blocks_and_frames() {
     };
     let refs = file.footer().blocks_for_range(&range);
     assert!(!refs.is_empty() && refs.len() < file.footer().blocks.len());
+
+    // Every range gets exactly the blocks that overlap it.
+    let footer = file.footer();
+    let bounds = [None, Some(""), Some("a"), Some("alpha"), Some("b"), Some("m"), Some("zzz")];
+    for index_name in ["__ft:title", "__ft:a", "status", "zz"] {
+        for (min_key, max_key) in bounds.iter().flat_map(|lo| bounds.iter().map(move |hi| (*lo, *hi))) {
+            for (inclusive_min, inclusive_max) in [(true, true), (false, false)] {
+                let range = PostingRange { model: "Issue", index_name, min_key, max_key, inclusive_min, inclusive_max };
+                let overlapping: Vec<usize> = (0..footer.blocks.len())
+                    .filter(|&i| range.overlaps_block(&footer.blocks[i].first_key, &footer.blocks[i].last_key))
+                    .collect();
+                let got: Vec<usize> = footer.blocks_for_range(&range).iter().map(|b| b.block).collect();
+                assert_eq!(got, overlapping, "{range:?}");
+            }
+        }
+    }
 }
 
 #[test]

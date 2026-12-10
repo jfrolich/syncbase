@@ -85,6 +85,16 @@ export class RustEngine {
     this._wasm.setRowsOnly?.(rowsOnly);
   }
 
+  /**
+   * Keep no WAL and no replay log inside the engine (`true`). For an engine
+   * that is never reopened from its own store: the server's hot engine is
+   * rebuilt from the sequencer's WAL and segments, so the engine's own log
+   * would hold every unflushed row a second time and be copied on every write.
+   */
+  setUnlogged(unlogged: boolean): void {
+    this._wasm.setUnlogged?.(unlogged);
+  }
+
   partitionSeqs(): PartitionCursorMap {
     const out: PartitionCursorMap = {};
     for (const [k, v] of this._partitionSeqs) out[k] = v;

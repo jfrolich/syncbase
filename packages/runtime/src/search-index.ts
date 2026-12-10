@@ -200,8 +200,44 @@ export interface WasmIndexRunBuilderLike {
   free?(): void;
 }
 
+/** An `executorManifestJson` parsed once, for every execution over one manifest version. */
+export interface WasmExecutorManifestLike {
+  free?(): void;
+}
+
+/** Decoded blocks and lists of immutable objects, kept across executions (Rust `ReadCaches`). */
+export interface WasmReadCachesLike {
+  free?(): void;
+}
+
+/**
+ * The unflushed rows of one model under one storage root, indexed for queries and kept between
+ * them (Rust `HostTail`): `update` indexes only the rows that changed since the last one.
+ */
+export interface WasmTailLike {
+  /** Hold exactly these rows (`TailRow[]` JSON; `""` for none). */
+  update(tailJson: string): void;
+  free?(): void;
+}
+
 export interface WasmIndexExecutionLike {
   addPartition(id: string, manifestJson: string, tailJson: string, cache: WasmFooterCacheLike): void;
+  addPartitionCached?(
+    id: string,
+    manifest: WasmExecutorManifestLike,
+    tailJson: string,
+    cache: WasmFooterCacheLike,
+    shared: WasmReadCachesLike,
+    namespace: string,
+  ): void;
+  addPartitionTail?(
+    id: string,
+    manifest: WasmExecutorManifestLike,
+    tail: WasmTailLike,
+    cache: WasmFooterCacheLike,
+    shared: WasmReadCachesLike,
+    namespace: string,
+  ): void;
   step(requestsJson: string, blobs: Uint8Array[]): [string, string];
   explainJson(): string;
   absorbInto(partition: number, cache: WasmFooterCacheLike): void;
@@ -265,6 +301,9 @@ export interface SyncbaseIndexWasm {
     blobs: Uint8Array[],
   ): string;
   WasmFooterCache: new () => WasmFooterCacheLike;
+  WasmReadCaches?: new (budgetBytes: number) => WasmReadCachesLike;
+  WasmExecutorManifest?: new (manifestJson: string) => WasmExecutorManifestLike;
+  WasmTail?: new (schemaJson: string, model: string) => WasmTailLike;
   WasmIndexMerge: new (specJson: string, cache: WasmFooterCacheLike) => WasmIndexMergeLike;
   WasmRowMerge?: new (specJson: string) => WasmRowMergeLike;
   WasmIndexRunBuilder: new (schemaJson: string, budgetBytes?: number | null) => WasmIndexRunBuilderLike;
@@ -288,6 +327,40 @@ export function hasSearchIndex(wasm: unknown): wasm is SyncbaseIndexWasm {
  * never go stale. Only index compaction uses these: a merge adds the footers
  * it read here, not to the footer caches of queries (`EdgeIndexCaches`).
  */
+/** Default budget of the decoded blocks and lists the query path keeps (`decodedCachesFor`). */
+export const DEFAULT_DECODED_CACHE_BYTES = 32 * 1024 * 1024;
+
+const decodedCaches = new WeakMap<object, { caches: WasmReadCachesLike; budgetBytes: number }>();
+
+/**
+ * The decoded index blocks, posting lists and data blocks the query path keeps across requests:
+ * one set per WASM instance (their memory is its linear memory), shared by every reader and
+ * storage root. A query whose lists are in it fetches and decodes nothing. `undefined` for a
+ * bundle without them.
+ */
+export function decodedCachesFor(wasm: SyncbaseIndexWasm): WasmReadCachesLike | undefined {
+  if (!wasm.WasmReadCaches) return undefined;
+  let entry = decodedCaches.get(wasm);
+  if (!entry) {
+    entry = { caches: new wasm.WasmReadCaches(DEFAULT_DECODED_CACHE_BYTES), budgetBytes: DEFAULT_DECODED_CACHE_BYTES };
+    decodedCaches.set(wasm, entry);
+  }
+  return entry.budgetBytes > 0 ? entry.caches : undefined;
+}
+
+/**
+ * Set the budget of {@link decodedCachesFor} (half for data blocks, a quarter each for index
+ * blocks and posting lists; 0 turns them off). What was kept under another budget is dropped.
+ * A server with memory to spare raises it; a Cloudflare isolate keeps the default.
+ */
+export function setDecodedCacheBytes(wasm: SyncbaseIndexWasm, budgetBytes: number): void {
+  if (!wasm.WasmReadCaches) return;
+  const current = decodedCaches.get(wasm);
+  if (current?.budgetBytes === budgetBytes) return;
+  current?.caches.free?.();
+  decodedCaches.set(wasm, { caches: new wasm.WasmReadCaches(budgetBytes), budgetBytes });
+}
+
 const footerCaches = new WeakMap<object, Map<string, WasmFooterCacheLike>>();
 
 export function footerCacheFor(wasm: SyncbaseIndexWasm, store: object, prefix: string): WasmFooterCacheLike {
@@ -746,9 +819,26 @@ export class IndexQueryExecution {
     );
   }
 
-  /** Add partition `id` (position = number of partitions added before). */
-  addPartition(id: string, manifestJson: string, tail: readonly IndexTailRow[], footerCache: WasmFooterCacheLike): number {
-    this._exec.addPartition(id, manifestJson, tailRowsJson(tail), footerCache);
+  /**
+   * Add partition `id` (position = number of partitions added before). With `kept` the
+   * partition uses what the host kept from earlier executions: its manifest parsed, the
+   * decoded blocks and lists under `namespace` (its storage prefix: object keys are unique
+   * within a prefix only), and `kept.tail`, which holds `tail` indexed (`updateWasmTail`).
+   */
+  addPartition(
+    id: string,
+    manifestJson: string,
+    tail: readonly IndexTailRow[],
+    footerCache: WasmFooterCacheLike,
+    kept?: { manifest: WasmExecutorManifestLike; caches: WasmReadCachesLike; namespace: string; tail?: WasmTailLike },
+  ): number {
+    if (kept?.tail && this._exec.addPartitionTail) {
+      this._exec.addPartitionTail(id, kept.manifest, kept.tail, footerCache, kept.caches, kept.namespace);
+    } else if (kept && this._exec.addPartitionCached) {
+      this._exec.addPartitionCached(id, kept.manifest, tailRowsJson(tail), footerCache, kept.caches, kept.namespace);
+    } else {
+      this._exec.addPartition(id, manifestJson, tailRowsJson(tail), footerCache);
+    }
     return this._partitions++;
   }
 
@@ -777,7 +867,13 @@ export class IndexQueryExecution {
   }
 }
 
+/** Make `tail` hold exactly `rows`. */
+export function updateWasmTail(tail: WasmTailLike, rows: readonly IndexTailRow[]): void {
+  tail.update(tailRowsJson(rows));
+}
+
 function tailRowsJson(tail: readonly IndexTailRow[]): string {
+  if (tail.length === 0) return "";
   return JSON.stringify(
     tail.map((t) => ({
       key: t.key,
