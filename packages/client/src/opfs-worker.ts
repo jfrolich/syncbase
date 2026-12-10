@@ -302,8 +302,8 @@ export class OpfsWorkerHost {
   private readonly _onDatabaseTakeover?: (from: HostAddress | null) => void | Promise<void>;
   private readonly _address?: HostAddress;
   private readonly _databaseLock?: { locks: WebLocksLike; createChannel: (name: string) => BroadcastChannelLike; ackMs?: number };
-  /** The replica locks this host asked for, by name, and whether it got them: asked once each. */
-  private readonly _databaseLocks = new Map<string, Promise<boolean>>();
+  /** The replica locks this host asked for, by name, and the outcome: asked once each. */
+  private readonly _databaseLocks = new Map<string, Promise<{ held: boolean; deniedBy?: HostAddress | null }>>();
   private readonly _trace?: HostTrace;
 
   get isReady(): boolean {
@@ -1158,8 +1158,8 @@ export class OpfsWorkerHost {
     return this._state;
   }
 
-  /** Whether this host holds the replica's lock; `false` when another host keeps it. */
-  private holdDatabaseLock(name: string): Promise<boolean> {
+  /** Whether this host holds the replica's lock, or the newer host that denied takeover. */
+  private holdDatabaseLock(name: string): Promise<{ held: boolean; deniedBy?: HostAddress | null }> {
     let held = this._databaseLocks.get(name);
     if (!held) {
       held = acquireLock(name, {
@@ -1177,10 +1177,18 @@ export class OpfsWorkerHost {
       const root = await this._getOpfsRoot();
       if (!root) return null;
       const clean = dbName.replace(/[^a-zA-Z0-9._-]/g, "_");
-      if ((!this._customRoot || this._databaseLock) && !(await this.holdDatabaseLock(`syncbase-db:${clean}`))) {
-        // Another host keeps the replica: this one runs without it, as where there is no OPFS.
-        this._onDatabaseUnavailable?.();
-        return null;
+      if (!this._customRoot || this._databaseLock) {
+        const lock = await this.holdDatabaseLock(`syncbase-db:${clean}`);
+        if (!lock.held) {
+          if (lock.deniedBy !== undefined && this._onDatabaseTakeover) {
+            // A newer build already holds the replica and declined takeover: hand our tabs over to it.
+            await this._onDatabaseTakeover(lock.deniedBy);
+            return null;
+          }
+          // Another host keeps the replica: this one runs without it, as where there is no OPFS.
+          this._onDatabaseUnavailable?.();
+          return null;
+        }
       }
       const dbDir = await root.getDirectoryHandle(`syncbase-${clean}`, { create: true });
       const objDir = await dbDir.getDirectoryHandle("objects", { create: true });
@@ -1414,21 +1422,28 @@ export class OpfsWorkerHost {
   }
 }
 
-/**
- * The SharedWorker a host runs in, as a tab needs it to connect: `new SharedWorker(url, { name,
- * type })`. `protocol` is the host's `HOST_PROTOCOL`.
- */
+  /**
+   * The SharedWorker a host runs in, as a tab needs it to connect: `new SharedWorker(url, { name,
+   * type })`. `protocol` is the host's `HOST_PROTOCOL`; `compat` hashes schema + protocol + command
+   * names so incompatible builds reload instead of rebinding; `buildTime` (ms since epoch) lets a
+   * newer build reject takeover asks from an older build.
+   */
 export interface HostAddress {
   url: string;
   name: string;
   /** A module worker (`type: "module"`). */
   module: boolean;
   protocol: number;
+  /** Compatibility key (schema + protocol + command names). */
+  compat?: string;
+  /** Build timestamp (ms since epoch); older builds never evict newer ones. */
+  buildTime?: number;
 }
 
 /** What a host posts on the channel named like the replica's lock to ask the holder for the replica, and the holder's answer. */
 const TAKEOVER_MESSAGE = "syncbase:takeover";
 const TAKEOVER_ACK = "syncbase:handing-over";
+const TAKEOVER_DENY = "syncbase:keep";
 /** A waiting host asks again this often: the holder may have taken the lock after the first ask. */
 const TAKEOVER_ASK_MS = 250;
 /** A holder that has not said it hands over after this long does not know how to. */
@@ -1437,14 +1452,18 @@ const TAKEOVER_ACK_MS = 1_000;
 const TAKEOVER_DONE_MS = 10_000;
 
 /**
- * Take the Web Lock `name` and hold it until another host asks for it. Resolves with whether
- * the lock is held (`true` also without Web Locks).
+ * Take the Web Lock `name` and hold it until a newer (or equal-age) host asks for it.
+ * Resolves with `{ held, deniedBy }`: `held: true` when this host holds the lock (also without
+ * Web Locks); `held: false` when another host kept it (`deniedBy` carries that holder's address
+ * when it declined takeover because it is a newer build).
  *
- * When another host holds it, this one asks for it on the `BroadcastChannel` of the same name:
- * a holder with `onTakeover` says it hands over, runs `onTakeover` and lets go. A holder that
- * does not answer within `ackMs`, or does not let go within `TAKEOVER_DONE_MS`, keeps the lock:
- * this resolves `false`. (The lock is still taken when it comes free, and handed on when a
- * later host asks.)
+ * When another host holds the lock, this one asks for it on the `BroadcastChannel` of the same
+ * name. A holder with `onTakeover` checks `buildTime`: if the requester is strictly older
+ * (`from.buildTime < own.buildTime`), the holder replies with `TAKEOVER_DENY` and its own address
+ * so the older requester can redirect its tabs to the newer host instead of evicting it.
+ * Otherwise the holder replies with `TAKEOVER_ACK`, runs `onTakeover` and releases the lock.
+ * When takeover times out or is denied, the pending `locks.request` is aborted with an
+ * `AbortController` so this host never leaks a queued waiter that would steal the lock later.
  */
 async function acquireLock(
   name: string,
@@ -1455,18 +1474,24 @@ async function acquireLock(
     createChannel?: (name: string) => BroadcastChannelLike;
     ackMs?: number;
   },
-): Promise<boolean> {
+): Promise<{ held: boolean; deniedBy?: HostAddress | null }> {
   const locks = on.locks ?? (globalThis as { navigator?: { locks?: WebLocksLike } }).navigator?.locks;
-  if (!locks) return true;
+  if (!locks) return { held: true };
   const channel: BroadcastChannelLike | null = on.createChannel ? on.createChannel(name) : typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(name) : null;
   type Message = { type?: unknown; from?: HostAddress | null } | null;
   let release = () => {};
   const released = new Promise<void>((resolve) => (release = resolve));
-  // The lock is held: until a later host asks for the replica, else while this worker lives.
+  const ownBuild = on.address?.buildTime;
+  // The lock is held: until a newer host asks for the replica, else while this worker lives.
   const hold = (): Promise<void> => {
     const asked = (ev: { data: unknown }) => {
       const msg = ev.data as Message;
       if (msg?.type !== TAKEOVER_MESSAGE) return;
+      const requesterBuild = msg.from?.buildTime;
+      if (ownBuild !== undefined && requesterBuild !== undefined && requesterBuild < ownBuild) {
+        channel?.postMessage({ type: TAKEOVER_DENY, from: on.address ?? null });
+        return;
+      }
       channel?.removeEventListener("message", asked);
       channel?.postMessage({ type: TAKEOVER_ACK });
       void Promise.resolve()
@@ -1486,29 +1511,66 @@ async function acquireLock(
       if (lock !== null) await hold();
     });
   });
-  if (got) return true;
+  if (got) return { held: true };
   let acked = false;
-  const onAck = (ev: { data: unknown }) => {
-    if ((ev.data as Message)?.type === TAKEOVER_ACK) acked = true;
-  };
-  channel?.addEventListener("message", onAck);
-  const ask = () => {
-    if (!acked) channel?.postMessage({ type: TAKEOVER_MESSAGE, from: on.address ?? null });
-  };
-  ask();
-  const asking = setInterval(ask, TAKEOVER_ASK_MS);
+  let settled = false;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timers: Array<ReturnType<typeof setTimeout>> = [];
-  const held = await new Promise<boolean>((resolve) => {
-    void locks.request(name, async () => {
-      resolve(true);
-      await hold();
-    });
-    timers.push(setTimeout(() => !acked && resolve(false), on.ackMs ?? TAKEOVER_ACK_MS));
-    timers.push(setTimeout(() => resolve(false), TAKEOVER_DONE_MS));
+  const result = await new Promise<{ held: boolean; deniedBy?: HostAddress | null }>((resolve) => {
+    const finish = (res: { held: boolean; deniedBy?: HostAddress | null }) => {
+      if (settled) return;
+      settled = true;
+      if (!res.held) {
+        try {
+          controller?.abort();
+        } catch {}
+      }
+      resolve(res);
+    };
+    const onMsg = (ev: { data: unknown }) => {
+      const msg = ev.data as Message;
+      if (msg?.type === TAKEOVER_ACK) {
+        acked = true;
+      } else if (msg?.type === TAKEOVER_DENY) {
+        finish({ held: false, deniedBy: msg.from ?? null });
+      }
+    };
+    channel?.addEventListener("message", onMsg);
+    const ask = () => {
+      if (!acked && !settled) channel?.postMessage({ type: TAKEOVER_MESSAGE, from: on.address ?? null });
+    };
+    ask();
+    const asking = setInterval(ask, TAKEOVER_ASK_MS);
+    const lockOpts = controller ? { mode: "exclusive" as const, signal: controller.signal } : { mode: "exclusive" as const };
+    void locks
+      .request(name, lockOpts, async () => {
+        // Fallback when `locks` ignored `signal` (e.g. a minimal test double): drop the lock immediately.
+        if (settled) return;
+        finish({ held: true });
+        await hold();
+      })
+      .catch(() => {
+        // Expected AbortError when the pending lock request was canceled on timeout or denial.
+      });
+    timers.push(setTimeout(() => !acked && finish({ held: false }), on.ackMs ?? TAKEOVER_ACK_MS));
+    timers.push(setTimeout(() => finish({ held: false }), TAKEOVER_DONE_MS));
+    const cleanup = () => {
+      clearInterval(asking);
+      timers.forEach(clearTimeout);
+      channel?.removeEventListener("message", onMsg);
+    };
+    // Ensure timers and listeners are cleaned up as soon as `finish` runs.
+    const prevResolve = resolve;
+    resolve = (res) => {
+      cleanup();
+      prevResolve(res);
+    };
   });
-  clearInterval(asking);
-  timers.forEach(clearTimeout);
-  channel?.removeEventListener("message", onAck);
-  if (!held) console.warn(`syncbase: another build of this app keeps the local database (${name}); running without it until this page is reloaded after that build's tabs are closed`);
-  return held;
+  if (!result.held) {
+    channel?.close();
+    if (result.deniedBy === undefined) {
+      console.warn(`syncbase: another build of this app keeps the local database (${name}); running without it until this page is reloaded after that build's tabs are closed`);
+    }
+  }
+  return result;
 }

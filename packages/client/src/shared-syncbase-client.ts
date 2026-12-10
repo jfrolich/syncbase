@@ -13,7 +13,8 @@
  */
 
 import type { ModelClass } from "./decorators.ts";
-import { type SchemaLockfileLike, resolveSchema, schemaFingerprint } from "./schema.ts";
+import type { CommandDefinition } from "./command.ts";
+import { type SchemaLockfileLike, hostCompatKey, resolveSchema } from "./schema.ts";
 import type { HostSyncStatus } from "./host-sync.ts";
 import type {
   BroadcastChannelLike,
@@ -533,6 +534,12 @@ export interface BrowserSyncbaseOptions {
   /** The app's `syncbase.lock.json` (`SyncedStoreOptions.lockfile`); give the worker entry the same one. */
   lockfile?: SchemaLockfileLike;
   /**
+   * Optional command definitions when no `lockfile` is passed, so the compatibility check
+   * across worker handovers includes command names. With a `lockfile`, command names are read
+   * from `lockfile.ir.commands` automatically.
+   */
+  commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
+  /**
    * The app's worker entry, a module that calls `serveSyncbaseHost({ models, commands, ... })`
    * (RFC 0004 section 8.1). Construct it with the URL inline so the bundler emits the worker:
    *
@@ -589,7 +596,11 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
   }
   const dbName = options.dbName ?? `syncbase-${options.userId ?? "default"}`;
   const { schema, schemaVersion } = resolveSchema(options);
-  const name = `syncbase:${dbName}:${schemaFingerprint(`${schemaVersion}:${JSON.stringify(schema)}`)}`;
+  const commandNames = options.commands
+    ? (Array.isArray(options.commands) ? options.commands : Object.values(options.commands)).map((c) => c.name)
+    : options.lockfile?.ir.commands?.map((c) => c.name) ?? [];
+  const compat = hostCompatKey({ schemaVersion, schema, protocol: HOST_PROTOCOL, commands: commandNames });
+  const name = `syncbase:${dbName}:${compat}`;
   let port: SharedPortLike;
   let mode: MultiTabMode;
   let close: () => void;
@@ -621,12 +632,12 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
   }
   const outdated = options.onDatabaseHandedOver ?? reloadForNewBuild;
   // The host of another build has the local database now. Its worker speaks to this tab as the
-  // tab's own did when the schema (the worker's name carries its fingerprint) and the protocol
-  // are the same: the tab connects to it and goes on, with its views on screen.
+  // tab's own did when the compatibility key (schema + protocol + command names) and protocol
+  // match: the tab connects to it and goes on, with its views on screen.
   const follow = (to: HostAddress | null) => {
-    if (mode !== "shared-worker" || !to || to.name !== name || to.protocol !== HOST_PROTOCOL) return outdated();
+    if (!canRebindToHost(mode, name, compat, to)) return outdated();
     try {
-      const next = new SharedWorker(to.url, { name: to.name, type: to.module ? "module" : "classic" });
+      const next = new SharedWorker(to!.url, { name: to!.name, type: to!.module ? "module" : "classic" });
       next.addEventListener("error", outdated);
       store._rebindHost(next.port as unknown as SharedPortLike);
     } catch {
@@ -661,6 +672,17 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
       close();
     },
   };
+}
+
+/**
+ * Whether a tab with `(mode, name, compat)` can rebind live to `to` without reloading.
+ * Requires a SharedWorker host with the same worker name, matching `HOST_PROTOCOL`, and (when
+ * reported by the target host) matching `compat` key (schema + protocol + command names).
+ */
+export function canRebindToHost(mode: MultiTabMode, name: string, compat: string, to: HostAddress | null): boolean {
+  if (mode !== "shared-worker" || !to || to.name !== name || to.protocol !== HOST_PROTOCOL) return false;
+  if (to.compat !== undefined && to.compat !== compat) return false;
+  return true;
 }
 
 /**

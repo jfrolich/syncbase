@@ -55,10 +55,14 @@ function stage3Decorators(options?: SyncbaseVitePluginOptions) {
  * (`syncbase.worker.ts`) imports the app's models, and Vite builds workers with their own plugins.
  */
 export function syncbaseVitePlugin(options?: SyncbaseVitePluginOptions) {
+  const buildTime = Date.now();
   return {
     ...stage3Decorators(options),
     config() {
-      return { worker: { format: "es" as const, plugins: () => [stage3Decorators(options)] } };
+      return {
+        define: { __SYNCBASE_BUILD_TIME__: JSON.stringify(buildTime) },
+        worker: { format: "es" as const, plugins: () => [stage3Decorators(options)] },
+      };
     },
   };
 }

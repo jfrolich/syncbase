@@ -16,12 +16,14 @@ import {
   type SyncTransport,
   type RustWasmModule,
   type WebLocksLike,
+  canRebindToHost,
   createInProcessHost,
   buildSchemaDescriptor,
   decodeRow,
   encodeRows,
   encodeWire,
   field,
+  hostCompatKey,
   model,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
@@ -170,14 +172,28 @@ function createMultiTabEnv() {
     };
   };
 
-  const held = new Map<string, Array<() => void>>();
+  const held = new Map<string, Array<{ resolve: () => void; reject: (err: unknown) => void }>>();
   const locks: WebLocksLike = {
     async request(name, optionsOrCb, maybeCb) {
       const opts = typeof optionsOrCb === "function" ? {} : optionsOrCb;
       const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb!;
+      if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       if (held.has(name)) {
         if (opts.ifAvailable) return cb(null);
-        await new Promise<void>((res) => held.get(name)!.push(res));
+        await new Promise<void>((resolve, reject) => {
+          const entry = { resolve, reject };
+          held.get(name)!.push(entry);
+          opts.signal?.addEventListener(
+            "abort",
+            () => {
+              const list = held.get(name);
+              const idx = list ? list.indexOf(entry) : -1;
+              if (idx >= 0) list!.splice(idx, 1);
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
       } else {
         held.set(name, []);
       }
@@ -186,13 +202,13 @@ function createMultiTabEnv() {
       } finally {
         const waiters = held.get(name) ?? [];
         const next = waiters.shift();
-        if (next) next();
+        if (next) next.resolve();
         else held.delete(name);
       }
     },
   };
 
-  return { createChannel, locks };
+  return { createChannel, locks, held };
 }
 
 describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS across tabs)", () => {
@@ -304,17 +320,25 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const opfs = createMemoryOpfsRoot();
     // The replica's lock and its channel, as one browser's workers share them.
     const env = createMultiTabEnv();
-    const address = (build: string) => ({ url: `https://app.test/assets/worker-${build}.js`, name: `syncbase:${dbName}:schema`, module: true, protocol: HOST_PROTOCOL });
+    const compat = hostCompatKey({ schemaVersion: 1, schema, protocol: HOST_PROTOCOL, commands: ["rename"] });
+    const address = (build: string, opts: { buildTime?: number; compat?: string } = {}): HostAddress => ({
+      url: `https://app.test/assets/worker-${build}.js`,
+      name: `syncbase:${dbName}:${opts.compat ?? compat}`,
+      module: true,
+      protocol: HOST_PROTOCOL,
+      compat: opts.compat ?? compat,
+      ...(opts.buildTime !== undefined ? { buildTime: opts.buildTime } : {}),
+    });
     const closed: string[] = [];
     // No idle flush: what another host finds in the replica, a hand-over wrote.
-    const host = (build: string) =>
+    const host = (build: string, opts: { buildTime?: number; compat?: string } = {}) =>
       new SharedSyncbaseHost({
         loadWasm: () => wasm,
         opfsOptions: { getOpfsRoot: async () => opfs.root, idleFlushMs: 0, databaseLock: { ...env, ackMs: 30 } },
         transport: hub.createTransport(),
         schema,
         dbName,
-        worker: { close: () => closed.push(build), address: address(build) },
+        worker: { close: () => closed.push(build), address: address(build, opts) },
       });
     const connect = (to: SharedSyncbaseHost) => {
       const [port, hostPort] = createPortPair();
@@ -323,7 +347,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     };
     const tab = (of: SharedSyncbaseHost, onDatabaseHandedOver?: (to: HostAddress | null) => void) =>
       new SyncedStore({ models: [Card], host: { connect: () => connect(of), dbName, upstream: true }, userId: "alice", ...(onDatabaseHandedOver ? { onDatabaseHandedOver } : {}) });
-    return { opfs, env, address, closed, host, connect, tab };
+    return { opfs, env, schema, compat, address, closed, host, connect, tab };
   }
 
   test("a tab on a new build takes the database from the old build's host, and the old build's tab goes on with the new host", async () => {
@@ -377,11 +401,60 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     await newTab.create(Card, { title: "Sent to the server", boardId: "eng" }, { id: "c1" }).save();
     await newTab.flushPersistence();
     expect((await newTab.load(Card, "c1"))?.title).toBe("Sent to the server");
-    // The other build's replica is not touched.
+    // The other build's replica is not touched, and the timed-out lock request was aborted (no leaked waiter).
     expect([...opfs.files.keys()]).toEqual([]);
+    expect(env.held.get("syncbase-db:kept-db")?.length).toBe(0);
     letGo();
+    await Bun.sleep(15);
+    // Releasing the old holder does not let the timed-out memory-only host steal the lock later.
+    expect(env.held.has("syncbase-db:kept-db")).toBe(false);
     newTab.dispose();
     newBuild.dispose();
+  });
+
+  test("an older build cannot evict a newer build: the newer host keeps the lock and redirects the older build's tab", async () => {
+    const { address, closed, host, connect, tab } = await twoBuilds("downgrade-db");
+    const newBuild = host("2", { buildTime: 2_000 });
+    const newTab = tab(newBuild);
+    await newTab.connect();
+    await newTab.create(Card, { title: "On newer build", boardId: "eng" }, { id: "c1" }).save();
+
+    // A stale tab opens on an older build (smaller buildTime): it asks for the lock, is denied,
+    // closes itself, and redirects its tab to the newer build's worker without disturbing newBuild.
+    const oldBuild = host("1", { buildTime: 1_000 });
+    const redirected: Array<HostAddress | null> = [];
+    const staleTab: SyncedStore = tab(oldBuild, (to) => {
+      redirected.push(to);
+      staleTab._rebindHost(connect(newBuild));
+    });
+    await staleTab.restoreLocal().catch(() => {});
+    await Bun.sleep(25);
+    expect(redirected).toEqual([address("2", { buildTime: 2_000 })]);
+    expect(closed).toEqual(["1"]);
+    expect(newBuild.tabCount).toBe(2);
+    expect((await staleTab.load(Card, "c1"))?.title).toBe("On newer build");
+
+    staleTab.dispose();
+    newTab.dispose();
+    newBuild.dispose();
+  });
+
+  test("compatibility key distinguishes command names, schema, and protocol", () => {
+    const schema = buildSchemaDescriptor([Card]);
+    const a = hostCompatKey({ schemaVersion: 1, schema, protocol: HOST_PROTOCOL, commands: ["move", "bump"] });
+    const b = hostCompatKey({ schemaVersion: 1, schema, protocol: HOST_PROTOCOL, commands: ["bump", "move"] });
+    const added = hostCompatKey({ schemaVersion: 1, schema, protocol: HOST_PROTOCOL, commands: ["bump", "move", "archive"] });
+    const bumpedProto = hostCompatKey({ schemaVersion: 1, schema, protocol: HOST_PROTOCOL + 1, commands: ["bump", "move"] });
+    expect(a).toBe(b);
+    expect(added).not.toBe(a);
+    expect(bumpedProto).not.toBe(a);
+
+    const name = `syncbase:db:${a}`;
+    const same: HostAddress = { url: "https://app.test/w2.js", name, module: true, protocol: HOST_PROTOCOL, compat: a };
+    const diffCmd: HostAddress = { url: "https://app.test/w2.js", name, module: true, protocol: HOST_PROTOCOL, compat: added };
+    expect(canRebindToHost("shared-worker", name, a, same)).toBe(true);
+    expect(canRebindToHost("shared-worker", name, a, diffCmd)).toBe(false);
+    expect(canRebindToHost("leader-tab", name, a, same)).toBe(false);
   });
 
   test("awareness between tabs: a closed tab leaves, for the other tabs and for remote peers", async () => {

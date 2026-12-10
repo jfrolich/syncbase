@@ -20,7 +20,7 @@
 
 import { decodeUpdateFrame } from "./row-codec.ts";
 import type { ModelClass } from "./decorators.ts";
-import { type SchemaLockfileLike, resolveSchema } from "./schema.ts";
+import { type SchemaLockfileLike, hostCompatKey, resolveSchema } from "./schema.ts";
 import { HOST_PROTOCOL, SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
 import { isRowDeleted, type CrdtFieldState, type MutationOp, type RowKey, type RowState, type SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
@@ -819,12 +819,43 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
   migrations?: MigrationRegistry | readonly (SchemaMigration | DeclarativeMigration)[];
   /** Name of the local database (OPFS directory). */
   dbName?: string;
+  /**
+   * Build timestamp (ms since epoch) of this bundle. When provided (or injected as
+   * `__SYNCBASE_BUILD_TIME__` by `@syncbase/vite`), a newer worker rejects takeover requests
+   * from an older build instead of letting an old tab downgrade the active worker.
+   */
+  buildTime?: number;
 }
+
+/** Command names from either `commands` definitions or a schema lockfile's IR. */
+function commandNamesOf(
+  commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>,
+  lockfile?: SchemaLockfileLike,
+): string[] {
+  if (commands) {
+    const defs = Array.isArray(commands) ? commands : Object.values(commands);
+    return defs.map((c) => c.name);
+  }
+  return lockfile?.ir.commands?.map((c) => c.name) ?? [];
+}
+
+/** Build timestamp injected by `@syncbase/vite` (`define.__SYNCBASE_BUILD_TIME__`), if present. */
+function injectedBuildTime(): number | undefined {
+  try {
+    // eslint-disable-next-line no-undef
+    const t = typeof __SYNCBASE_BUILD_TIME__ === "number" ? __SYNCBASE_BUILD_TIME__ : undefined;
+    return typeof t === "number" && Number.isFinite(t) && t > 0 ? t : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+declare const __SYNCBASE_BUILD_TIME__: number | undefined;
 
 function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostOptions["loadWasm"] }): SharedSyncbaseHostOptions {
   const resolved = opts.schema ? null : opts.models || opts.lockfile ? resolveSchema(opts) : null;
   const schema = opts.schema ?? resolved?.schema;
-  const { commands, migrations, models: _models, lockfile: _lockfile, schemaVersion: _version, ...rest } = opts;
+  const { commands, migrations, models: _models, lockfile: _lockfile, schemaVersion: _version, buildTime: _buildTime, ...rest } = opts;
   const schemaVersion = resolved?.schemaVersion ?? opts.schemaVersion;
   return {
     ...rest,
@@ -925,10 +956,30 @@ export function serveSyncbaseHost(opts: SyncbaseHostOptions): SharedSyncbaseHost
       return mod.loadSyncbaseWasm();
     });
   const scope = globalThis as unknown as WorkerGlobalLike;
+  const resolved = hostOptions({ ...opts, loadWasm });
+  const compat = resolved.schema
+    ? hostCompatKey({
+        schemaVersion: resolved.opfsOptions?.schemaVersion ?? 1,
+        schema: resolved.schema,
+        protocol: HOST_PROTOCOL,
+        commands: commandNamesOf(opts.commands, opts.lockfile),
+      })
+    : undefined;
+  const buildTime = opts.buildTime ?? injectedBuildTime();
   // A host that handed its replica to another build's host ends its worker, and a SharedWorker
   // says where it runs when it asks for the replica, so the other build's tabs can join it.
-  const address = "onconnect" in scope && scope.location ? { url: scope.location.href, name: scope.name ?? "", module: isModuleWorker(scope), protocol: HOST_PROTOCOL } : undefined;
-  const host = new SharedSyncbaseHost({ ...hostOptions({ ...opts, loadWasm }), worker: { close: () => scope.close?.(), ...(address ? { address } : {}) } });
+  const address =
+    "onconnect" in scope && scope.location
+      ? {
+          url: scope.location.href,
+          name: scope.name ?? "",
+          module: isModuleWorker(scope),
+          protocol: HOST_PROTOCOL,
+          ...(compat ? { compat } : {}),
+          ...(buildTime !== undefined ? { buildTime } : {}),
+        }
+      : undefined;
+  const host = new SharedSyncbaseHost({ ...resolved, worker: { close: () => scope.close?.(), ...(address ? { address } : {}) } });
   if ("onconnect" in scope) {
     scope.onconnect = (ev) => {
       for (const port of ev.ports) host.attachPort(port);

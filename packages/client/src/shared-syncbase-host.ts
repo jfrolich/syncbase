@@ -93,7 +93,7 @@ export interface WebLocksLike {
     name: string,
     optionsOrCallback:
       | ((lock: { name: string } | null) => Promise<T> | T)
-      | { ifAvailable?: boolean; mode?: "exclusive" | "shared" },
+      | { ifAvailable?: boolean; mode?: "exclusive" | "shared"; signal?: AbortSignal },
     callback?: (lock: { name: string } | null) => Promise<T> | T,
   ): Promise<T>;
 }

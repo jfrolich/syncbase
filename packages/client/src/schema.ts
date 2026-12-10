@@ -25,6 +25,7 @@ export interface SchemaIRLike {
     readonly indexes?: ReadonlyArray<{ readonly name: string; readonly fields: readonly string[] }>;
     readonly crdtFields: ReadonlyArray<{ readonly name: string; readonly codec: string; readonly lazy?: boolean }>;
   }>;
+  readonly commands?: ReadonlyArray<{ readonly name: string }>;
 }
 
 /** A `syncbase.lock.json`, as far as a client reads it. */
@@ -97,6 +98,21 @@ export function schemaFingerprint(schemaJson: string): string {
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   return h.toString(36);
+}
+
+/**
+ * Compatibility fingerprint shared between a tab and a host worker: schema version, schema
+ * descriptor, host protocol version, and the sorted command names. Two builds with the same
+ * key can rebind across a worker handover without reloading.
+ */
+export function hostCompatKey(params: {
+  schemaVersion: number;
+  schema: SchemaDescriptor;
+  protocol: number;
+  commands?: ReadonlyArray<string>;
+}): string {
+  const cmds = params.commands ? [...new Set(params.commands)].sort() : [];
+  return schemaFingerprint(`${params.protocol}:${params.schemaVersion}:${JSON.stringify(params.schema)}:${cmds.join(",")}`);
 }
 
 /**
