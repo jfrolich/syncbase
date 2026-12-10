@@ -261,10 +261,53 @@ step  ─── refetch ×6 ──▶ render</div>
     </div>
   </section>
 
-  <!-- ───────────── 06 spec -->
+  <!-- ───────────── 06 examples -->
+  <section class="section" id="examples">
+    <div class="frame">
+      <div class="section-head"><span class="label"><span class="num">06</span> — Live examples</span><span class="label">Web · Native macOS (SwiftUI)</span></div>
+      <div class="grid intro">
+        <h2 class="h-section reveal">Same room in Chrome and on a Mac.</h2>
+        <div class="side reveal">
+          <p>Try five live apps at <a href="https://examples.syncbase.org" style="text-decoration:underline;text-underline-offset:3px">examples.syncbase.org</a>, or download the native SwiftUI Mac apps. They run the same Rust core through UniFFI and sync live with the browser — edits, commands, overlays and cursors flow both ways.</p>
+          <p style="margin-top:16px;font-size:13.5px;color:var(--fg-4)">Apple Silicon (macOS 14+), ad-hoc signed: unzip and run <code>xattr -cr "App Name.app"</code> (or Right-click → Open) on first launch.</p>
+        </div>
+      </div>
+      <div class="grid cells cells-3">
+        <div class="cell reveal">
+          <span class="label">06.1 · 1M Jira issues</span>
+          <h3 class="h-card">Linear</h3>
+          <p>One shared workspace with a million real Jira issues across 18 projects, loaded on demand in 230–810 ms with list and board views, commands and live presence.</p>
+          <div class="cell-actions">
+            <a class="btn btn-primary" href="https://examples.syncbase.org/linear/">Open web <span class="arrow">→</span></a>
+            <a class="btn" href="https://github.com/jfrolich/syncbase/releases/latest/download/Linear-macOS-arm64.zip">macOS app ↓</a>
+          </div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">06.2 · 60 fps whiteboard</span>
+          <h3 class="h-card">Multiplayer canvas</h3>
+          <p>Pan-and-zoom board with stickies, frames, connectors, live cursors, PN-counter votes, and AI layout proposals staged in named overlays.</p>
+          <div class="cell-actions">
+            <a class="btn btn-primary" href="https://examples.syncbase.org/canvas/">Open web <span class="arrow">→</span></a>
+            <a class="btn" href="https://github.com/jfrolich/syncbase/releases/latest/download/Syncbase-Canvas-macOS-arm64.zip">macOS app ↓</a>
+          </div>
+        </div>
+        <div class="cell reveal">
+          <span class="label">06.3 · Operating plan</span>
+          <h3 class="h-card">Budget planner</h3>
+          <p>Multiplayer spreadsheet with cell-level merges, composable native math commands, comments, cell cursors and what-if forecast overlays.</p>
+          <div class="cell-actions">
+            <a class="btn btn-primary" href="https://examples.syncbase.org/spreadsheet/">Open web <span class="arrow">→</span></a>
+            <a class="btn" href="https://github.com/jfrolich/syncbase/releases/latest/download/Budget-Planner-macOS-arm64.zip">macOS app ↓</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── 07 spec -->
   <section class="section" id="spec">
     <div class="frame">
-      <div class="section-head"><span class="label"><span class="num">06</span> — Specification</span><span class="label">Datenblatt</span></div>
+      <div class="section-head"><span class="label"><span class="num">07</span> — Specification</span><span class="label">Datenblatt</span></div>
       <div class="grid spec">
         <div class="spec-intro">
           <h2 class="h-section" style="font-size:clamp(28px,3vw,40px)">Every part has a name and a number.</h2>
@@ -286,10 +329,10 @@ step  ─── refetch ×6 ──▶ render</div>
     </div>
   </section>
 
-  <!-- ───────────── 07 not yet -->
+  <!-- ───────────── 08 not yet -->
   <section class="section" id="limits">
     <div class="frame">
-      <div class="section-head"><span class="label"><span class="num">07</span> — Honest limits</span><span class="label">v0.1</span></div>
+      <div class="section-head"><span class="label"><span class="num">08</span> — Honest limits</span><span class="label">v0.1</span></div>
       <div class="grid cells cells-4 limits" style="border-top:0">
         <div class="cell"><span class="label">Not yet</span><h3 class="h-card">No SQL engine</h3><p>Queries compose over indexed slices in memory. No joins planner, no incremental view maintenance.</p></div>
         <div class="cell"><span class="label">Not yet</span><h3 class="h-card">No Postgres ingest</h3><p>syncbase is the database of record. There is no CDC bridge from an existing database.</p></div>

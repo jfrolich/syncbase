@@ -376,6 +376,8 @@ p { margin: 0; }
 .cells-3 > .cell:nth-child(3n) { border-right: 0; }
 .cells-2 > .cell { grid-column: span 6; }
 .cells-2 > .cell:nth-child(2n) { border-right: 0; }
+.cell .cell-actions { margin-top: auto; padding-top: 24px; display: flex; flex-wrap: wrap; gap: 10px; }
+.cell .cell-actions .btn { height: 34px; padding: 0 12px; font-size: 12.5px; font-family: var(--mono); }
 
 .statement {
   padding: 64px var(--gutter);

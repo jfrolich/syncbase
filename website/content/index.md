@@ -11,6 +11,11 @@ syncbase is a local-first sync engine: a database that runs inside your app and 
 
 Live examples (Linear-style board, agent orchestrator, multiplayer canvas, collaborative docs, budget planner): https://examples.syncbase.org
 
+Native macOS SwiftUI example apps (Apple Silicon, ad-hoc signed, syncing with the same live rooms):
+- Linear: https://github.com/jfrolich/syncbase/releases/latest/download/Linear-macOS-arm64.zip
+- Multiplayer canvas: https://github.com/jfrolich/syncbase/releases/latest/download/Syncbase-Canvas-macOS-arm64.zip
+- Budget planner: https://github.com/jfrolich/syncbase/releases/latest/download/Budget-Planner-macOS-arm64.zip
+
 ## 01 — Why a sync engine
 
 Apps no longer have one user per screen. A person opens a task, three agents start working on it, a teammate comments while the person rewrites the plan. Everyone is a writer, and agents write fast, in parallel, for minutes at a time. Request–response apps were built for one writer who waits, and break in four ways:
