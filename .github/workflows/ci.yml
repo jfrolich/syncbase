@@ -38,6 +38,8 @@ jobs:
       - run: bun run --cwd examples/canvas lock --check
       - run: bun run --cwd examples/docs lock --check
       - run: bun run --cwd examples/spreadsheet lock --check
+      # The Swift ports of the spreadsheet's commands are tested against these.
+      - run: bun run --cwd examples/spreadsheet vectors --check
       - run: bun run test
       - run: bun run --cwd examples/linear build:web
       - run: bun run --cwd examples/agent-orchestrator build:web

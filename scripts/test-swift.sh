@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build `syncbase-ffi` as a macOS dylib and run the SwiftPM `SyncbaseTests`
-# suite linked against it. Pass `--ephemeral` to use temporary Cargo & SwiftPM
+# suite and the Budget Planner's command tests linked against it. Pass `--ephemeral` to use temporary Cargo & SwiftPM
 # build directories and remove them on exit.
 set -euo pipefail
 
@@ -43,17 +43,21 @@ if [[ ! -f "$LIB_DIR/libsyncbase_ffi.dylib" ]]; then
   exit 1
 fi
 
-SWIFT_ARGS=(
-  test
-  --package-path "$ROOT/packages/swift"
-  -j 1
-  -Xlinker "-L$LIB_DIR"
-  -Xlinker -lsyncbase_ffi
-  -Xlinker -rpath
-  -Xlinker "$LIB_DIR"
-)
-if [[ -n "$SWIFT_SCRATCH" ]]; then
-  SWIFT_ARGS+=(--scratch-path "$SWIFT_SCRATCH")
-fi
+run_swift_tests() {
+  local args=(
+    test
+    --package-path "$1"
+    -j 1
+    -Xlinker "-L$LIB_DIR"
+    -Xlinker -lsyncbase_ffi
+    -Xlinker -rpath
+    -Xlinker "$LIB_DIR"
+  )
+  if [[ -n "$SWIFT_SCRATCH" ]]; then
+    args+=(--scratch-path "$SWIFT_SCRATCH/$(basename "$1")")
+  fi
+  swift "${args[@]}"
+}
 
-swift "${SWIFT_ARGS[@]}"
+run_swift_tests "$ROOT/packages/swift"
+run_swift_tests "$ROOT/examples/spreadsheet/macos"

@@ -1,0 +1,755 @@
+{
+  "generatedBy": "examples/spreadsheet/scripts/command-vectors.ts",
+  "vectors": [
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q1",
+        "delta": 5000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 97000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q1",
+        "delta": -2000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 90000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q2",
+        "delta": 5000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q2": 103000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q2",
+        "delta": -2000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q2": 96000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q3",
+        "delta": 5000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q3": 111000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q3",
+        "delta": -2000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q3": 104000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q4",
+        "delta": 5000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q4": 123000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q4",
+        "delta": -2000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q4": 116000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 0,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q1",
+        "delta": 2.5
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 3
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 0,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q1",
+        "delta": -2.5
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": -2
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 10,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q2",
+        "delta": -10.5
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q2": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026"
+      },
+      "payload": {
+        "quarter": "q3",
+        "delta": 1000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q3": 1000
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": null,
+        "status": "planned"
+      },
+      "payload": {
+        "quarter": "q4",
+        "delta": 7
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q4": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "adjustQuarter",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": null,
+      "payload": {
+        "quarter": "q2",
+        "delta": 1000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q2": 1000
+          }
+        }
+      ]
+    },
+    {
+      "name": "scaleRow",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "percent": 10
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 101200,
+            "q2": 107800,
+            "q3": 116600,
+            "q4": 129800
+          }
+        }
+      ]
+    },
+    {
+      "name": "scaleRow",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "percent": -15
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 78200,
+            "q2": 83300,
+            "q3": 90100,
+            "q4": 100300
+          }
+        }
+      ]
+    },
+    {
+      "name": "scaleRow",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "percent": 10,
+        "quarters": [
+          "q4"
+        ]
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q4": 129800
+          }
+        }
+      ]
+    },
+    {
+      "name": "scaleRow",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 5,
+        "q2": -5,
+        "q3": 25,
+        "q4": 105,
+        "status": "planned"
+      },
+      "payload": {
+        "percent": 10
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 6,
+            "q2": -5,
+            "q3": 28,
+            "q4": 116
+          }
+        }
+      ]
+    },
+    {
+      "name": "scaleRow",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 25,
+        "q2": -25,
+        "q3": 15,
+        "q4": 1,
+        "status": "planned"
+      },
+      "payload": {
+        "percent": -10
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 23,
+            "q2": -22,
+            "q3": 14,
+            "q4": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "scaleRow",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 8200,
+        "q2": 8600,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "percent": 33.3,
+        "quarters": [
+          "q1",
+          "q2"
+        ]
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 10931,
+            "q2": 11464
+          }
+        }
+      ]
+    },
+    {
+      "name": "scaleRow",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": null,
+      "payload": {
+        "percent": 10
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "q1": 0,
+            "q2": 0,
+            "q3": 0,
+            "q4": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "setRowStatus",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "status": "approved"
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "status": "approved"
+          }
+        }
+      ]
+    },
+    {
+      "name": "setRowStatus",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "planned"
+      },
+      "payload": {
+        "status": "approved",
+        "from": [
+          "planned"
+        ]
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "status": "approved"
+          }
+        }
+      ]
+    },
+    {
+      "name": "setRowStatus",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "flagged"
+      },
+      "payload": {
+        "status": "approved",
+        "from": [
+          "planned"
+        ]
+      },
+      "ops": []
+    },
+    {
+      "name": "setRowStatus",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026",
+        "item": "AWS production compute",
+        "q1": 92000,
+        "q2": 98000,
+        "q3": 106000,
+        "q4": 118000,
+        "status": "flagged"
+      },
+      "payload": {
+        "status": "planned",
+        "from": [
+          "flagged",
+          "approved"
+        ]
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "status": "planned"
+          }
+        }
+      ]
+    },
+    {
+      "name": "setRowStatus",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": {
+        "workbookId": "fy2026"
+      },
+      "payload": {
+        "status": "approved",
+        "from": [
+          "planned"
+        ]
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "status": "approved"
+          }
+        }
+      ]
+    },
+    {
+      "name": "setRowStatus",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": null,
+      "payload": {
+        "status": "flagged",
+        "from": [
+          "planned"
+        ]
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "BudgetRow",
+          "id": "r1",
+          "fields": {
+            "status": "flagged"
+          }
+        }
+      ]
+    },
+    {
+      "name": "setRowStatus",
+      "model": "BudgetRow",
+      "id": "r1",
+      "current": null,
+      "payload": {
+        "status": "flagged",
+        "from": [
+          "approved"
+        ]
+      },
+      "ops": []
+    }
+  ]
+}

@@ -24,6 +24,7 @@ use syncbase_core::{
 };
 
 mod client_json;
+mod commands;
 mod wire_json;
 mod yrs_doc;
 
@@ -32,6 +33,7 @@ pub use client_json::{
     engine_batch_from_server, engine_op_from_client, engine_query_spec_from_client,
     engine_rows_from_server, schema_json_from_lockfile,
 };
+pub use commands::NativeCommandHandler;
 pub use yrs_doc::YrsDocument;
 
 uniffi::setup_scaffolding!();
@@ -223,6 +225,12 @@ pub struct SyncbaseNativeEngine {
 
 impl SyncbaseNativeEngine {
     fn lock(&self) -> FfiResult<MutexGuard<'_, Engine>> {
+        // A command handler runs while the engine is locked: calling back in would wait forever.
+        if commands::in_handler() {
+            return Err(FfiError::Engine {
+                msg: "a command handler called the engine; handlers must only read their arguments".into(),
+            });
+        }
         self.inner.lock().map_err(|_| FfiError::Poisoned)
     }
 }
@@ -232,6 +240,22 @@ impl SyncbaseNativeEngine {
     /// Open (or create) an engine for `schema_json` (`SchemaDescriptor` JSON).
     #[uniffi::constructor]
     pub fn open(schema_json: String, storage_dir: Option<String>) -> FfiResult<Arc<Self>> {
+        Self::open_with_commands(schema_json, storage_dir, None, Vec::new(), None)
+    }
+
+    /// [`Self::open`] with the app's commands registered before it returns:
+    /// `handler` runs the `handled` names; the lockfile's other commands
+    /// (`commands_json`, its `ir.commands`) run their declarative op, and a
+    /// `serverOnly` one is queued with no local effect for the server to apply.
+    #[uniffi::constructor]
+    pub fn open_with_commands(
+        schema_json: String,
+        storage_dir: Option<String>,
+        commands_json: Option<String>,
+        handled: Vec<String>,
+        handler: Option<Arc<dyn NativeCommandHandler>>,
+    ) -> FfiResult<Arc<Self>> {
+        let commands = commands::app_commands(commands_json.as_deref(), &handled, handler)?;
         let schema: SchemaDescriptor = serde_json::from_str(&schema_json)?;
         let (objects, wal): (Box<dyn ObjectStore>, Box<dyn WalStore>) = match storage_dir {
             Some(dir) => {
@@ -246,7 +270,10 @@ impl SyncbaseNativeEngine {
                 Box::new(MemoryWalStore::new()),
             ),
         };
-        let engine = SyncbaseEngine::open(schema, AnyObjectStore(objects), AnyWalStore(wal))?;
+        let mut engine = SyncbaseEngine::open(schema, AnyObjectStore(objects), AnyWalStore(wal))?;
+        for (name, command) in commands {
+            engine.register_command(name, command);
+        }
         Ok(Arc::new(Self {
             inner: Mutex::new(engine),
         }))

@@ -11,11 +11,22 @@ let package = Package(
         .package(path: "../../../packages/swift"),
     ],
     targets: [
+        // The spreadsheet's commands in Swift, checked against the JS by `command-vectors.json`.
+        .target(
+            name: "BudgetCommands",
+            dependencies: [.product(name: "Syncbase", package: "swift")],
+            path: "Sources/BudgetCommands"
+        ),
         .executableTarget(
             name: "BudgetPlanner",
-            dependencies: [.product(name: "Syncbase", package: "swift")],
+            dependencies: ["BudgetCommands", .product(name: "Syncbase", package: "swift")],
             path: "Sources/BudgetPlanner",
             swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
+            name: "BudgetCommandsTests",
+            dependencies: ["BudgetCommands", .product(name: "Syncbase", package: "swift")],
+            path: "Tests/BudgetCommandsTests"
         ),
     ]
 )

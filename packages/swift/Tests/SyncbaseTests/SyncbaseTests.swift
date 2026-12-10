@@ -469,6 +469,70 @@ final class SyncbaseTests: XCTestCase {
     }
 
     /// A board's layer order: two people restack different items at once and both moves apply.
+    /// The spreadsheet's `adjustQuarter`, as the server's JS expands it.
+    private static let adjustQuarter = SyncbaseCommand("adjustQuarter") { ctx in
+        guard case let .object(p) = ctx.payload, let q = p["quarter"]?.stringValue, let delta = p["delta"]?.doubleValue else {
+            throw SyncbaseError.command("bad payload")
+        }
+        return [["op": "patch", "model": ctx.model, "id": ctx.id, "fields": [q: (ctx.current?[q]?.doubleValue ?? 0) + delta]]]
+    }
+
+    @MainActor
+    func testConcurrentCommandsComposeAndRebaseOverEarlierCommits() async throws {
+        let lockfile = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/spreadsheet/syncbase.lock.json"))
+        @MainActor func client(_ user: String) async throws -> SyncbaseClient {
+            let c = try SyncbaseClient(
+                config: SyncbaseClientConfig(baseURL: URL(string: "http://127.0.0.1:1/")!, lockfile: lockfile, userId: user, syncGroups: ["sheet:fy2026"]),
+                commands: [Self.adjustQuarter]
+            )
+            let f = { (v: Any) in ["seq": 1, "kind": "scalar", "value": v] as [String: Any] }
+            let row: [String: Any] = [
+                "key": ["model": "BudgetRow", "id": "r1"],
+                "row": ["fields": ["workbookId": f("fy2026"), "q1": f(1000), "status": f("flagged")], "deletedAt": NSNull(),
+                        "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["sheet:fy2026"], "updatedSeq": 1],
+            ]
+            _ = try await c.hydrate(body: try JSONSerialization.data(withJSONObject: ["rows": [row], "headSeq": 1]), setHead: true)
+            return c
+        }
+        let a = try await client("ada"), b = try await client("bo")
+        let q1 = { (c: SyncbaseClient) in c.row("BudgetRow", "r1")?["q1"]?.doubleValue }
+
+        // Both nudge Q1 at once; each sees its own nudge at once.
+        let up = try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": 5000])
+        let down = try b.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": -2000])
+        XCTAssertEqual(q1(a), 6000)
+        XCTAssertEqual(q1(b), -1000)
+
+        // The server commits Ada's first: Bo's pending nudge re-expands on top of it.
+        let first: [String: Any] = ["events": [["seq": 2, "clientEventId": up, "op": ["op": "patch", "model": "BudgetRow", "id": "r1", "fields": ["q1": 6000]]]], "rejected": [], "headSeq": 2]
+        try a.applyBatch(first)
+        try b.applyBatch(first)
+        XCTAssertEqual(q1(b), 4000)
+        XCTAssertEqual(b.pendingCount, 1)
+
+        // Then Bo's, expanded against Ada's: both clients end with both nudges.
+        let second: [String: Any] = ["events": [["seq": 3, "clientEventId": down, "op": ["op": "patch", "model": "BudgetRow", "id": "r1", "fields": ["q1": 4000]]]], "rejected": [], "headSeq": 3]
+        try a.applyBatch(second)
+        try b.applyBatch(second)
+        XCTAssertEqual(q1(a), 4000)
+        XCTAssertEqual(q1(b), 4000)
+        XCTAssertEqual(a.pendingCount + b.pendingCount, 0)
+
+        // A refused payload throws; an unported serverOnly command queues with no local effect.
+        XCTAssertThrowsError(try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1"]))
+        try a.runCommand("setRowStatus", model: "BudgetRow", id: "r1", payload: ["status": "approved"])
+        XCTAssertEqual(a.row("BudgetRow", "r1")?["status"]?.stringValue, "flagged")
+        XCTAssertEqual(a.pendingCount, 1)
+
+        // In an overlay, the command stays there until promoted.
+        try a.createOverlay(name: "whatif", fromOptimistic: true)
+        try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": 100], inOverlay: "whatif")
+        XCTAssertEqual(try a.rows(SyncbaseQuery("BudgetRow"), inOverlay: "whatif").first?["q1"]?.doubleValue, 4100)
+        XCTAssertEqual(q1(a), 4000)
+    }
+
     func testFractionalOrderMergesConcurrentMoves() throws {
         let base = FractionalOrder()
             .moving("a", after: nil, before: nil, ts: 1)

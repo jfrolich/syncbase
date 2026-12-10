@@ -1238,3 +1238,127 @@ fn client_query_specs_run_on_the_engine() {
     assert_eq!(out["total"], json!(2));
     assert_eq!(out["rows"][0]["fields"]["y"], json!(620));
 }
+
+// ---------------------------------------------------------------------------
+// App commands
+// ---------------------------------------------------------------------------
+
+/// `adjustQuarter` as an app would write it natively: `{"error"}` for a payload it refuses.
+struct AdjustQuarter;
+
+impl NativeCommandHandler for AdjustQuarter {
+    fn apply(&self, name: String, model: String, id: String, current_json: Option<String>, payload_json: String) -> String {
+        assert_eq!(name, "adjustQuarter");
+        let payload: Json = serde_json::from_str(&payload_json).unwrap();
+        let Some(delta) = payload["delta"].as_f64() else {
+            return json!({ "error": "delta must be a number" }).to_string();
+        };
+        let q = payload["quarter"].as_str().unwrap();
+        let current: Json = current_json.map(|c| serde_json::from_str(&c).unwrap()).unwrap_or(Json::Null);
+        let now = current["fields"][q].as_f64().unwrap_or(0.0);
+        json!({ "ops": [{ "op": "patch", "model": model, "id": id, "fields": { q: (now + delta).round() } }] }).to_string()
+    }
+}
+
+fn sheet_engine(handler: Option<Arc<dyn NativeCommandHandler>>) -> Arc<SyncbaseNativeEngine> {
+    let lock = include_str!("../../../examples/spreadsheet/syncbase.lock.json");
+    let commands: Json = serde_json::from_str::<Json>(lock).unwrap()["ir"]["commands"].clone();
+    let schema = schema_json_from_lockfile(lock.into()).unwrap();
+    SyncbaseNativeEngine::open_with_commands(schema, None, Some(commands.to_string()), vec!["adjustQuarter".into()], handler)
+        .unwrap()
+}
+
+fn sheet_row(e: &SyncbaseNativeEngine, id: &str) -> Json {
+    let rows: Json = serde_json::from_str(&client_rows_from_engine(e.scan_model("BudgetRow".into()).unwrap()).unwrap()).unwrap();
+    rows.as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap_or(Json::Null)
+}
+
+fn hydrate_line(e: &SyncbaseNativeEngine, q1: f64, status: &str) {
+    let f = |v: Json| json!({ "seq": 1, "kind": "scalar", "value": v });
+    let row = json!({
+        "key": { "model": "BudgetRow", "id": "r1" },
+        "row": {
+            "fields": { "workbookId": f(json!("fy2026")), "q1": f(json!(q1)), "status": f(json!(status)) },
+            "deletedAt": null, "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["sheet:fy2026"], "updatedSeq": 1
+        }
+    });
+    let rows = engine_rows_from_server(json!([row]).to_string()).unwrap();
+    e.hydrate_rows(rows, Some(1)).unwrap();
+}
+
+fn command(name: &str, payload: Json) -> Json {
+    json!({ "op": "command", "name": name, "model": "BudgetRow", "id": "r1", "payload": payload })
+}
+
+#[test]
+fn app_commands_predict_locally_and_re_expand_on_rebase() {
+    let e = sheet_engine(Some(Arc::new(AdjustQuarter)));
+    hydrate_line(&e, 100.0, "flagged");
+
+    local(&e, "me:1", command("adjustQuarter", json!({ "quarter": "q1", "delta": 50 })));
+    assert_eq!(sheet_row(&e, "r1")["fields"]["q1"], json!(150));
+    // What goes to the server is the command, for its JS to expand.
+    let sent: Json = serde_json::from_str(&client_mutations_from_engine(e.pending_mutations_json().unwrap()).unwrap()).unwrap();
+    assert_eq!(sent[0]["op"]["op"], json!("command"));
+
+    // Someone else's nudge commits first (as the server's expanded patch): ours applies on top.
+    apply_server(&e, json!({
+        "events": [{ "seq": 2, "clientEventId": "other:1", "op": { "op": "patch", "model": "BudgetRow", "id": "r1", "fields": { "q1": 1000 } } }],
+        "headSeq": 2
+    }));
+    assert_eq!(sheet_row(&e, "r1")["fields"]["q1"], json!(1050));
+    assert_eq!(pending_ids(&e), ["me:1"]);
+
+    // The commit of ours carries the server's expansion and settles it.
+    apply_server(&e, json!({
+        "events": [{ "seq": 3, "clientEventId": "me:1", "op": { "op": "patch", "model": "BudgetRow", "id": "r1", "fields": { "q1": 1050 } } }],
+        "headSeq": 3
+    }));
+    assert!(pending_ids(&e).is_empty());
+    assert_eq!(sheet_row(&e, "r1")["fields"]["q1"], json!(1050));
+}
+
+#[test]
+fn commands_without_a_handler_queue_and_handler_errors_reject() {
+    let e = sheet_engine(Some(Arc::new(AdjustQuarter)));
+    hydrate_line(&e, 100.0, "flagged");
+
+    // `setRowStatus` is serverOnly and unhandled: queued, no local effect, sent as is.
+    local(&e, "me:1", command("setRowStatus", json!({ "status": "approved" })));
+    assert_eq!(pending_ids(&e), ["me:1"]);
+    assert_eq!(sheet_row(&e, "r1")["fields"]["status"], json!("flagged"));
+
+    // A handler's `{"error"}` rejects the write; a name no one knows fails too.
+    let bad = |op: Json| e.apply_local("me:x".into(), engine_op_from_client(op.to_string()).unwrap());
+    assert!(bad(command("adjustQuarter", json!({ "quarter": "q1", "delta": "lots" }))).is_err());
+    assert!(bad(command("noSuchCommand", json!({}))).is_err());
+    assert_eq!(pending_ids(&e), ["me:1"]);
+
+    // Without a handler, the lockfile's serverOnly `adjustQuarter` queues too.
+    let plain = sheet_engine(None);
+    hydrate_line(&plain, 100.0, "flagged");
+    local(&plain, "me:1", command("adjustQuarter", json!({ "quarter": "q1", "delta": 50 })));
+    assert_eq!(sheet_row(&plain, "r1")["fields"]["q1"], json!(100));
+}
+
+/// A handler that (wrongly) calls the engine gets an error instead of deadlocking on its lock.
+struct Reentrant(std::sync::OnceLock<Arc<SyncbaseNativeEngine>>, std::sync::Mutex<Option<bool>>);
+
+impl NativeCommandHandler for Reentrant {
+    fn apply(&self, _: String, model: String, id: String, _: Option<String>, _: String) -> String {
+        let failed = self.0.get().unwrap().pending_mutations_json().is_err();
+        *self.1.lock().unwrap() = Some(failed);
+        json!({ "ops": [{ "op": "patch", "model": model, "id": id, "fields": { "q1": 1 } }] }).to_string()
+    }
+}
+
+#[test]
+fn a_handler_calling_the_engine_errors_instead_of_deadlocking() {
+    let h = Arc::new(Reentrant(std::sync::OnceLock::new(), std::sync::Mutex::new(None)));
+    let e = sheet_engine(Some(h.clone()));
+    h.0.set(e.clone()).ok();
+    hydrate_line(&e, 100.0, "flagged");
+    local(&e, "me:1", command("adjustQuarter", json!({ "quarter": "q1", "delta": 1 })));
+    assert_eq!(*h.1.lock().unwrap(), Some(true));
+    assert!(e.pending_mutations_json().is_ok());
+}

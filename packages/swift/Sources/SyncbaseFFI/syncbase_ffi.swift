@@ -515,6 +515,215 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
+ * The app's command handlers, called by the engine when a write or a rebase
+ * expands a command it handles. `current_json` is the target row as an app
+ * row (`{model, id, fields, crdt}`), `None` when absent or deleted;
+ * `payload_json` is the payload as plain JSON. Returns `{"ops": [..]}` (the
+ * client `MutationOp`s it expands to) or `{"error": ".."}`, which rejects
+ * the write as a throwing JS `apply` does.
+ *
+ * It runs synchronously while the engine is locked and again on every
+ * rebase, so it must be deterministic and must not call the engine.
+ */
+public protocol NativeCommandHandler : AnyObject {
+    
+    func apply(name: String, model: String, id: String, currentJson: String?, payloadJson: String)  -> String
+    
+}
+
+/**
+ * The app's command handlers, called by the engine when a write or a rebase
+ * expands a command it handles. `current_json` is the target row as an app
+ * row (`{model, id, fields, crdt}`), `None` when absent or deleted;
+ * `payload_json` is the payload as plain JSON. Returns `{"ops": [..]}` (the
+ * client `MutationOp`s it expands to) or `{"error": ".."}`, which rejects
+ * the write as a throwing JS `apply` does.
+ *
+ * It runs synchronously while the engine is locked and again on every
+ * rebase, so it must be deterministic and must not call the engine.
+ */
+open class NativeCommandHandlerImpl:
+    NativeCommandHandler {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_syncbase_ffi_fn_clone_nativecommandhandler(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_syncbase_ffi_fn_free_nativecommandhandler(pointer, $0) }
+    }
+
+    
+
+    
+open func apply(name: String, model: String, id: String, currentJson: String?, payloadJson: String) -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_syncbase_ffi_fn_method_nativecommandhandler_apply(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(model),
+        FfiConverterString.lower(id),
+        FfiConverterOptionString.lower(currentJson),
+        FfiConverterString.lower(payloadJson),$0
+    )
+})
+}
+    
+
+}
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+private let IDX_CALLBACK_FREE: Int32 = 0
+// Callback return codes
+private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
+private let UNIFFI_CALLBACK_ERROR: Int32 = 1
+private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceNativeCommandHandler {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    static var vtable: UniffiVTableCallbackInterfaceNativeCommandHandler = UniffiVTableCallbackInterfaceNativeCommandHandler(
+        apply: { (
+            uniffiHandle: UInt64,
+            name: RustBuffer,
+            model: RustBuffer,
+            id: RustBuffer,
+            currentJson: RustBuffer,
+            payloadJson: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> String in
+                guard let uniffiObj = try? FfiConverterTypeNativeCommandHandler.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.apply(
+                     name: try FfiConverterString.lift(name),
+                     model: try FfiConverterString.lift(model),
+                     id: try FfiConverterString.lift(id),
+                     currentJson: try FfiConverterOptionString.lift(currentJson),
+                     payloadJson: try FfiConverterString.lift(payloadJson)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterString.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterTypeNativeCommandHandler.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface NativeCommandHandler: handle missing in uniffiFree")
+            }
+        }
+    )
+}
+
+private func uniffiCallbackInitNativeCommandHandler() {
+    uniffi_syncbase_ffi_fn_init_callback_vtable_nativecommandhandler(&UniffiCallbackInterfaceNativeCommandHandler.vtable)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeCommandHandler: FfiConverter {
+    fileprivate static var handleMap = UniffiHandleMap<NativeCommandHandler>()
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = NativeCommandHandler
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeCommandHandler {
+        return NativeCommandHandlerImpl(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: NativeCommandHandler) -> UnsafeMutableRawPointer {
+        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
+            fatalError("Cast to UnsafeMutableRawPointer failed")
+        }
+        return ptr
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeCommandHandler {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: NativeCommandHandler, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeCommandHandler_lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeCommandHandler {
+    return try FfiConverterTypeNativeCommandHandler.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeCommandHandler_lower(_ value: NativeCommandHandler) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeNativeCommandHandler.lower(value)
+}
+
+
+
+
+/**
  * Thread-safe native Syncbase engine. With a `storage_dir`, segments live
  * under `<dir>/objects/` and the hot WAL + manifest under `<dir>/wal/`, so
  * state survives process restarts; without one, everything is in memory.
@@ -744,6 +953,24 @@ public static func `open`(schemaJson: String, storageDir: String?)throws  -> Syn
     uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open(
         FfiConverterString.lower(schemaJson),
         FfiConverterOptionString.lower(storageDir),$0
+    )
+})
+}
+    
+    /**
+     * [`Self::open`] with the app's commands registered before it returns:
+     * `handler` runs the `handled` names; the lockfile's other commands
+     * (`commands_json`, its `ir.commands`) run their declarative op, and a
+     * `serverOnly` one is queued with no local effect for the server to apply.
+     */
+public static func openWithCommands(schemaJson: String, storageDir: String?, commandsJson: String?, handled: [String], handler: NativeCommandHandler?)throws  -> SyncbaseNativeEngine {
+    return try  FfiConverterTypeSyncbaseNativeEngine.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open_with_commands(
+        FfiConverterString.lower(schemaJson),
+        FfiConverterOptionString.lower(storageDir),
+        FfiConverterOptionString.lower(commandsJson),
+        FfiConverterSequenceString.lower(handled),
+        FfiConverterOptionTypeNativeCommandHandler.lower(handler),$0
     )
 })
 }
@@ -1606,6 +1833,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeNativeCommandHandler: FfiConverterRustBuffer {
+    typealias SwiftType = NativeCommandHandler?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeNativeCommandHandler.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeNativeCommandHandler.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -1876,6 +2127,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_func_subscription_hash() != 18135) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_nativecommandhandler_apply() != 64215) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_in_overlay_json() != 1789) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1990,6 +2244,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open() != 28625) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open_with_commands() != 15205) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_constructor_yrsdocument_from_update() != 42890) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1997,6 +2254,7 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitNativeCommandHandler()
     return InitializationResult.ok
 }()
 

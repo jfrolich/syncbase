@@ -20,6 +20,9 @@ public struct SyncbaseClientConfig: Sendable {
     public let schemaVersion: UInt32
     /// Each model's sync group templates (`"board:{boardId}"`): `create` fills a row's groups from them.
     public let syncGroupTemplates: [String: [String]]
+    /// The lockfile's commands (`ir.commands` JSON): ones without a Swift
+    /// handler run their declarative op, or queue for the server (`serverOnly`).
+    public let commandsJSON: String?
 
     /// `baseURL` is the server's root, under which it serves `sync/*` (a hosted
     /// example room: `https://examples.syncbase.org/canvas/r/<room>/`).
@@ -31,7 +34,8 @@ public struct SyncbaseClientConfig: Sendable {
         syncGroups: [String] = [],
         storageDirectory: URL? = nil,
         schemaVersion: UInt32 = 1,
-        syncGroupTemplates: [String: [String]] = [:]
+        syncGroupTemplates: [String: [String]] = [:],
+        commandsJSON: String? = nil
     ) {
         self.baseURL = baseURL
         self.schemaJSON = schemaJSON
@@ -41,6 +45,7 @@ public struct SyncbaseClientConfig: Sendable {
         self.storageDirectory = storageDirectory
         self.schemaVersion = schemaVersion
         self.syncGroupTemplates = syncGroupTemplates
+        self.commandsJSON = commandsJSON
     }
 
     /// The schema, its version and the sync group templates from the app's
@@ -55,7 +60,8 @@ public struct SyncbaseClientConfig: Sendable {
     ) throws {
         let text = String(decoding: lockfile, as: UTF8.self)
         let lock = try parseJSON(text) as? [String: Any] ?? [:]
-        let models = (lock["ir"] as? [String: Any])?["models"] as? [[String: Any]] ?? []
+        let ir = lock["ir"] as? [String: Any] ?? [:]
+        let models = ir["models"] as? [[String: Any]] ?? []
         var templates: [String: [String]] = [:]
         for m in models {
             if let name = m["name"] as? String, let t = m["syncGroups"] as? [String], !t.isEmpty { templates[name] = t }
@@ -68,7 +74,8 @@ public struct SyncbaseClientConfig: Sendable {
             syncGroups: syncGroups,
             storageDirectory: storageDirectory,
             schemaVersion: (lock["schemaVersion"] as? NSNumber)?.uint32Value ?? 1,
-            syncGroupTemplates: templates
+            syncGroupTemplates: templates,
+            commandsJSON: try jsonString(ir["commands"] ?? [])
         )
     }
 }
@@ -148,11 +155,14 @@ public struct SyncbaseAwarenessPeer: Identifiable, Hashable, Sendable {
 public enum SyncbaseError: Error, CustomStringConvertible {
     case http(status: Int, path: String, body: String)
     case upgradeRequired(String)
+    /// A command handler refused a write (or none is registered).
+    case command(String)
 
     public var description: String {
         switch self {
         case let .http(status, path, body): "\(path) failed (\(status)): \(body.prefix(300))"
         case let .upgradeRequired(reason): "upgrade required: \(reason)"
+        case let .command(reason): reason
         }
     }
 }
@@ -214,14 +224,25 @@ public final class SyncbaseClient {
     @ObservationIgnored private let partialModels: Set<String>
     @ObservationIgnored private let indexedFields: [String: Set<String>]
 
-    public init(config: SyncbaseClientConfig, session: URLSession = .shared) throws {
+    /// `commands` are the app's commands ported to Swift (`SyncbaseCommand`):
+    /// fixed for the client's life, and registered before a saved replica's
+    /// pending commands are replayed.
+    public init(config: SyncbaseClientConfig, commands: [SyncbaseCommand] = [], session: URLSession = .shared) throws {
         self.config = config
         clientId = UUID().uuidString.lowercased()
         self.session = session
-        engineBox = EngineBox(try SyncbaseNativeEngine.open(
+        let registry = CommandRegistry(commands)
+        engineBox = EngineBox(try SyncbaseNativeEngine.openWithCommands(
             schemaJson: config.schemaJSON,
-            storageDir: config.storageDirectory?.path
+            storageDir: config.storageDirectory?.path,
+            commandsJson: config.commandsJSON,
+            handled: registry.names,
+            handler: commands.isEmpty ? nil : registry
         ))
+        for c in (try? parseJSON(config.commandsJSON ?? "[]") as? [[String: Any]]) ?? []
+        where (c["op"] as? [String: Any])?["kind"] as? String == "serverOnly" && !registry.names.contains(c["name"] as? String ?? "") {
+            commandLog.warning("command \(c["name"] as? String ?? "?", privacy: .public) has no Swift handler: its writes apply when the server commits them")
+        }
         let models = (try? parseJSON(config.schemaJSON) as? [String: Any])?["models"] as? [String: [String: Any]] ?? [:]
         instantModels = models.filter { ($0.value["loadStrategy"] as? String ?? "instant") == "instant" }.keys.sorted()
         partialModels = Set(models.filter { $0.value["loadStrategy"] as? String == "partial" }.keys)
@@ -922,6 +943,23 @@ public final class SyncbaseClient {
     }
 
     /// Apply a client `MutationOp` (as `write` takes) to a named overlay only.
+    /// Write an app command: its Swift handler (or declarative op) applies it
+    /// at once, and the server's run of the JS `apply` settles it.
+    @discardableResult
+    public func runCommand(_ name: String, model: String, id: String, payload: SyncbaseValue) throws -> String {
+        try write(Self.commandOp(name, model: model, id: id, payload: payload))
+    }
+
+    /// `runCommand` in a named overlay: staged there until `promoteOverlay` sends it.
+    @discardableResult
+    public func runCommand(_ name: String, model: String, id: String, payload: SyncbaseValue, inOverlay overlay: String) throws -> String {
+        try write(Self.commandOp(name, model: model, id: id, payload: payload), inOverlay: overlay)
+    }
+
+    private static func commandOp(_ name: String, model: String, id: String, payload: SyncbaseValue) -> [String: Any] {
+        ["op": "command", "name": name, "model": model, "id": id, "payload": payload.jsonObject]
+    }
+
     @discardableResult
     public func write(_ op: [String: Any], inOverlay name: String) throws -> String {
         try mutateInOverlay(name: name, opJSON: try engineOpFromClient(opJson: try jsonString(op)))

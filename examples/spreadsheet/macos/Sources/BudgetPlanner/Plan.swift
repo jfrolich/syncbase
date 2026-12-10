@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import BudgetCommands
 import Syncbase
 
 // The plan's vocabulary, as `src/shared/plan.ts` and `models.ts` define it for the web app.
@@ -203,6 +204,22 @@ enum Column: Hashable {
         }
     }
 
+    /// Its width; `compact` when the window is narrow (the inspector is open), with owners as avatars only.
+    func width(compact: Bool) -> CGFloat {
+        if compact {
+            switch self {
+            case .item: return 0
+            case .department: return 108
+            case .category: return 78
+            case .owner: return 44
+            case .quarter: return 88
+            case .total: return 100
+            case .status: return 108
+            }
+        }
+        return width
+    }
+
     var width: CGFloat {
         switch self {
         case .item: 0 // takes the rest
@@ -278,28 +295,27 @@ enum AmountEdit: Equatable {
         let suffix = m.3.map(String.init)
         if suffix == "k" { n *= 1000 } else if suffix == "m" { n *= 1_000_000 }
         if suffix == "%" { self = .percent(sign == "-" ? -n : n); return }
-        if let sign { self = .delta((sign == "-" ? -n : n).rounded()); return }
-        self = .set(n.rounded())
-    }
-
-    func applied(to current: Double) -> Double {
-        switch self {
-        case let .set(v): v
-        case let .delta(d): (current + d).rounded()
-        case let .percent(p): (current * (1 + p / 100)).rounded()
-        }
+        // `Math.round`, as the web parses: −2.5k → −2,500, −2.5 → −2.
+        if let sign { self = .delta(jsRound(sign == "-" ? -n : n)); return }
+        self = .set(jsRound(n))
     }
 }
 
 // MARK: - What-if scenarios
+
+/// A write the analyst proposes: a command (as the web's scenarios run them) or a field patch.
+enum ProposedWrite {
+    case command(_ name: String, id: String, payload: SyncbaseValue)
+    case patch(id: String, fields: [String: SyncbaseValue])
+}
 
 struct Scenario: Identifiable {
     let id: String
     let label: String
     let description: String
     let symbol: String
-    /// The patches the analyst proposes, staged into a named overlay (never sent until committed).
-    let patches: ([BudgetLine]) -> [(id: String, fields: [String: SyncbaseValue])]
+    /// The writes the analyst proposes, staged into a named overlay (never sent until committed).
+    let writes: ([BudgetLine]) -> [ProposedWrite]
 }
 
 func inferCategory(_ item: String) -> String? {
@@ -312,21 +328,20 @@ func inferCategory(_ item: String) -> String? {
     return nil
 }
 
+/// The web app's scenarios (`src/shared/plan.ts`), op for op.
 let scenarios: [Scenario] = [
     Scenario(id: "q4-growth", label: "+10% Q4 growth forecast", description: "Scale every line's Q4 by 10% for the growth case.", symbol: "chart.line.uptrend.xyaxis") { lines in
-        lines.map { ($0.id, ["q4": .double(($0.q4 * 1.1).rounded())]) }
+        lines.map { .command("scaleRow", id: $0.id, payload: ["percent": 10, "quarters": ["q4"]]) }
     },
     Scenario(id: "trim-cloud", label: "Trim Cloud 15%", description: "Cut every Cloud line by 15% in all quarters.", symbol: "scissors") { lines in
-        lines.filter { $0.category == "Cloud" }.map { l in
-            (l.id, Dictionary(uniqueKeysWithValues: quarters.map { ($0, SyncbaseValue.double((l.quarter($0) * 0.85).rounded())) }))
-        }
+        lines.filter { $0.category == "Cloud" }.map { .command("scaleRow", id: $0.id, payload: ["percent": -15]) }
     },
     Scenario(id: "categorize", label: "Auto-categorize & approve planned", description: "File uncategorized lines by their name, then approve every line still planned.", symbol: "wand.and.stars") { lines in
-        lines.compactMap { l in
-            var fields: [String: SyncbaseValue] = [:]
-            if l.category == "Other", let c = inferCategory(l.item) { fields["category"] = .string(c) }
-            if l.status == "planned" { fields["status"] = "approved" }
-            return fields.isEmpty ? nil : (l.id, fields)
+        lines.flatMap { l -> [ProposedWrite] in
+            var out: [ProposedWrite] = []
+            if l.category == "Other", let c = inferCategory(l.item) { out.append(.patch(id: l.id, fields: ["category": .string(c)])) }
+            if l.status == "planned" { out.append(.command("setRowStatus", id: l.id, payload: ["status": "approved", "from": ["planned"]])) }
+            return out
         }
     },
 ]

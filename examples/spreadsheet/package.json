@@ -6,7 +6,8 @@
     "dev:server": "bun run server/dev-server.ts",
     "dev:web": "vite",
     "build:web": "vite build",
-    "lock": "bun ../../packages/cli/src/index.ts lock src/shared/models.ts"
+    "lock": "bun ../../packages/cli/src/index.ts lock src/shared/models.ts",
+    "vectors": "bun scripts/command-vectors.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

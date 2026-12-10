@@ -251,6 +251,41 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureStr
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_NATIVE_COMMAND_HANDLER_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_NATIVE_COMMAND_HANDLER_METHOD0
+typedef void (*UniffiCallbackInterfaceNativeCommandHandlerMethod0)(uint64_t, RustBuffer, RustBuffer, RustBuffer, RustBuffer, RustBuffer, RustBuffer* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_NATIVE_COMMAND_HANDLER
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_NATIVE_COMMAND_HANDLER
+typedef struct UniffiVTableCallbackInterfaceNativeCommandHandler {
+    UniffiCallbackInterfaceNativeCommandHandlerMethod0 _Nonnull apply;
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+} UniffiVTableCallbackInterfaceNativeCommandHandler;
+
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_CLONE_NATIVECOMMANDHANDLER
+#define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_CLONE_NATIVECOMMANDHANDLER
+void*_Nonnull uniffi_syncbase_ffi_fn_clone_nativecommandhandler(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_FREE_NATIVECOMMANDHANDLER
+#define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_FREE_NATIVECOMMANDHANDLER
+void uniffi_syncbase_ffi_fn_free_nativecommandhandler(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_INIT_CALLBACK_VTABLE_NATIVECOMMANDHANDLER
+#define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_INIT_CALLBACK_VTABLE_NATIVECOMMANDHANDLER
+void uniffi_syncbase_ffi_fn_init_callback_vtable_nativecommandhandler(UniffiVTableCallbackInterfaceNativeCommandHandler* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_METHOD_NATIVECOMMANDHANDLER_APPLY
+#define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_METHOD_NATIVECOMMANDHANDLER_APPLY
+RustBuffer uniffi_syncbase_ffi_fn_method_nativecommandhandler_apply(void*_Nonnull ptr, RustBuffer name, RustBuffer model, RustBuffer id, RustBuffer current_json, RustBuffer payload_json, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_CLONE_SYNCBASENATIVEENGINE
 #define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_CLONE_SYNCBASENATIVEENGINE
 void*_Nonnull uniffi_syncbase_ffi_fn_clone_syncbasenativeengine(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -264,6 +299,11 @@ void uniffi_syncbase_ffi_fn_free_syncbasenativeengine(void*_Nonnull ptr, RustCal
 #ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_CONSTRUCTOR_SYNCBASENATIVEENGINE_OPEN
 #define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_CONSTRUCTOR_SYNCBASENATIVEENGINE_OPEN
 void*_Nonnull uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open(RustBuffer schema_json, RustBuffer storage_dir, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_CONSTRUCTOR_SYNCBASENATIVEENGINE_OPEN_WITH_COMMANDS
+#define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_CONSTRUCTOR_SYNCBASENATIVEENGINE_OPEN_WITH_COMMANDS
+void*_Nonnull uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open_with_commands(RustBuffer schema_json, RustBuffer storage_dir, RustBuffer commands_json, RustBuffer handled, RustBuffer handler, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_FN_METHOD_SYNCBASENATIVEENGINE_AGGREGATE_IN_OVERLAY_JSON
@@ -917,6 +957,12 @@ uint16_t uniffi_syncbase_ffi_checksum_func_subscription_hash(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_CHECKSUM_METHOD_NATIVECOMMANDHANDLER_APPLY
+#define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_CHECKSUM_METHOD_NATIVECOMMANDHANDLER_APPLY
+uint16_t uniffi_syncbase_ffi_checksum_method_nativecommandhandler_apply(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_CHECKSUM_METHOD_SYNCBASENATIVEENGINE_AGGREGATE_IN_OVERLAY_JSON
 #define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_CHECKSUM_METHOD_SYNCBASENATIVEENGINE_AGGREGATE_IN_OVERLAY_JSON
 uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_in_overlay_json(void
@@ -1142,6 +1188,12 @@ uint16_t uniffi_syncbase_ffi_checksum_method_yrsdocument_set_text(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_CHECKSUM_CONSTRUCTOR_SYNCBASENATIVEENGINE_OPEN
 #define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_CHECKSUM_CONSTRUCTOR_SYNCBASENATIVEENGINE_OPEN
 uint16_t uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_CHECKSUM_CONSTRUCTOR_SYNCBASENATIVEENGINE_OPEN_WITH_COMMANDS
+#define UNIFFI_FFIDEF_UNIFFI_SYNCBASE_FFI_CHECKSUM_CONSTRUCTOR_SYNCBASENATIVEENGINE_OPEN_WITH_COMMANDS
+uint16_t uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open_with_commands(void
     
 );
 #endif

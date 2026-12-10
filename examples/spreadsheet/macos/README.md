@@ -33,4 +33,6 @@ The app opens on a welcome screen: **New Budget Room** gets a freshly seeded roo
 
 ## Differences from the web app
 
-The Swift SDK does not run the app's commands locally, so `+5k`, `10%`, `[`/`]` and status changes are plain field writes computed from the value this replica holds. Unlike the web's `adjustQuarter` command, two people nudging the same cell at the same moment end with one nudge, not both. The what-if scenarios stage those same field writes in the overlay. Totals are summed in Swift; the SDK's queries have no aggregates.
+`+5k`, `10%`, `[`/`]` and status changes run the app's commands (`adjustQuarter`, `scaleRow`, `setRowStatus`), as on the web, so two people nudging the same cell at once both keep their nudge. The app registers Swift ports of them (`Sources/BudgetCommands`) to show the result at once; the server runs the JS and its result settles each write. The what-if scenarios stage the same commands in the overlay. Totals are summed in Swift; the SDK's queries have no aggregates.
+
+`swift test` checks the ports against `../command-vectors.json`, which `bun run vectors` writes from the JS commands (`bun run vectors --check` fails when it is stale). Link the Rust library as `build.sh` does: `L=$PWD/../../../target/debug; swift test -Xlinker -L$L -Xlinker -lsyncbase_ffi -Xlinker -rpath -Xlinker $L` after `cargo build -p syncbase-ffi`. `SYNCBASE_LIVE=1` adds a two-client test against a fresh hosted room.

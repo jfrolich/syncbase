@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import BudgetCommands
 import Syncbase
 
 /// What the sidebar filters the grid by.
@@ -67,7 +68,7 @@ final class Planner {
         self.me = me
         client = try SyncbaseClient(config: SyncbaseClientConfig(
             baseURL: room, lockfile: try Self.lockfile(), userId: me, syncGroups: [sheetGroup]
-        ))
+        ), commands: BudgetCommands.all)
         let lines = SyncbaseQuery(BudgetLine.self).where("workbookId", .string(workbookId)).orderBy("sortOrder")
         allLines = client.liveQuery(BudgetLine.self, lines)
         visible = client.liveQuery(BudgetLine.self, lines)
@@ -226,8 +227,9 @@ final class Planner {
         if let (dr, dc) = then { move(dr, dc, wrap: dc != 0) }
     }
 
-    /// Write an edit as a field write: per-field last-writer-wins, so someone else's edit of
-    /// another cell of the line survives. `+5k` and `10%` apply to the value this replica holds.
+    /// Write an edit. A plain value is a field write (per-field last-writer-wins: someone else's
+    /// edit of another cell of the line survives). `+5k`, `10%` and a status change are commands
+    /// that run on the current value, so they compose with concurrent edits as on the web.
     func apply(_ e: Editing) {
         guard let line = line(e.cell.row) else { return }
         var fields: [String: SyncbaseValue] = [:]
@@ -236,22 +238,34 @@ final class Planner {
             let next = e.draft.trimmingCharacters(in: .whitespacesAndNewlines)
             if next != line.item { fields["item"] = .string(next) }
         case let .quarter(q):
-            guard let edit = AmountEdit(e.draft) else { return }
-            let next = edit.applied(to: line.quarter(q))
-            if next != line.quarter(q) { fields[q] = .double(next) }
+            switch AmountEdit(e.draft) {
+            case let .set(v)?: if v != line.quarter(q) { fields[q] = .double(v) }
+            case let .delta(d)?: return command("adjustQuarter", line.id, ["quarter": .string(q), "delta": .double(d)])
+            case let .percent(p)?: return command("scaleRow", line.id, ["percent": .double(p), "quarters": [.string(q)]])
+            case nil: return
+            }
         case .total:
             return
         default:
             guard let value = e.cell.col.options?[safe: e.index], value != line.text(e.cell.col) else { return }
+            if e.cell.col == .status { return setStatus(value, of: line.id) }
             fields[e.cell.col.key] = .string(value)
         }
         if !fields.isEmpty { _ = try? client.update(BudgetLine.modelName, id: line.id, fields: fields) }
     }
 
-    /// `]` and `[`: ±1,000 on a quarter cell.
+    /// `]` and `[`: ±1,000 on a quarter cell. A command: two people nudging at once both count.
     func nudge(_ delta: Double) {
-        guard let cell = active, case let .quarter(q) = cell.col, let line = line(cell.row) else { return }
-        _ = try? client.update(BudgetLine.modelName, id: line.id, fields: [q: .double(line.quarter(q) + delta)])
+        guard let cell = active, case let .quarter(q) = cell.col else { return }
+        command("adjustQuarter", cell.row, ["quarter": .string(q), "delta": .double(delta)])
+    }
+
+    func setStatus(_ status: String, of id: String) {
+        command("setRowStatus", id, ["status": .string(status)])
+    }
+
+    private func command(_ name: String, _ id: String, _ payload: SyncbaseValue) {
+        do { try client.runCommand(name, model: BudgetLine.modelName, id: id, payload: payload) } catch { failure = String(describing: error) }
     }
 
     func clearCell() {
@@ -305,8 +319,13 @@ final class Planner {
         let name = "whatif:\(sc.id):\(overlaySeq)"
         do {
             try client.createOverlay(name: name, fromOptimistic: true)
-            for (id, fields) in sc.patches(allLines.items) {
-                try client.write(["op": "patch", "model": BudgetLine.modelName, "id": id, "fields": fields.mapValues(\.json)], inOverlay: name)
+            for w in sc.writes(allLines.items) {
+                switch w {
+                case let .command(command, id, payload):
+                    try client.runCommand(command, model: BudgetLine.modelName, id: id, payload: payload, inOverlay: name)
+                case let .patch(id, fields):
+                    try client.write(["op": "patch", "model": BudgetLine.modelName, "id": id, "fields": fields.mapValues(\.json)], inOverlay: name)
+                }
             }
             scenario = ActiveScenario(scenario: sc, overlay: name)
         } catch {
@@ -366,3 +385,4 @@ extension SyncbaseValue {
 extension Array {
     subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }
+

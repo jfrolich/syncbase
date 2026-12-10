@@ -18,8 +18,10 @@ struct SheetGrid: View {
         let draft = planner.draft
         let peers = planner.peers.filter { $0.cell != nil }
         GeometryReader { geo in
-            let fixed = numberWidth + Column.all.map(\.width).reduce(0, +) + commentsWidth
-            let itemWidth = max(210, geo.size.width - fixed)
+            // Narrow (the inspector is open): tighter columns, so FY total and status stay in view.
+            let compact = geo.size.width < numberWidth + Column.all.map(\.width).reduce(0, +) + commentsWidth + 210
+            let fixed = numberWidth + Column.all.map { $0.width(compact: compact) }.reduce(0, +) + commentsWidth
+            let itemWidth = max(compact ? 150 : 210, geo.size.width - fixed)
             ScrollViewReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders, .sectionFooters]) {
@@ -45,6 +47,7 @@ struct SheetGrid: View {
                     .frame(minHeight: geo.size.height, alignment: .top)
                 }
                 .scrollIndicators(.automatic)
+                .environment(\.compactGrid, compact)
                 .onChange(of: planner.active) { _, cell in
                     guard let cell else { return }
                     withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(cell.row) }
@@ -159,16 +162,24 @@ struct SheetGrid: View {
 
 // MARK: - Rows
 
+private extension EnvironmentValues {
+    @Entry var compactGrid = false
+}
+
 private struct HeaderRow: View {
     let itemWidth: CGFloat
+    @Environment(\.compactGrid) private var compact
 
     var body: some View {
         HStack(spacing: 0) {
             Color.clear.frame(width: numberWidth)
             ForEach(Column.all, id: \.self) { col in
-                Text(col.label)
+                Group {
+                    if compact, col == .owner { Image(systemName: "person").help("Owner") } else { Text(col.label) }
+                }
                     .padding(.horizontal, 10)
-                    .frame(width: col == .item ? itemWidth : col.width, alignment: col.isNumeric ? .trailing : .leading)
+                    .lineLimit(1)
+                    .frame(width: col == .item ? itemWidth : col.width(compact: compact), alignment: col.isNumeric ? .trailing : .leading)
                     .overlay(alignment: .trailing) { if col == .item { Theme.line.frame(width: 1) } }
             }
             Color.clear.frame(width: commentsWidth)
@@ -185,6 +196,7 @@ private struct TotalsRow: View {
     let lines: [BudgetLine]
     let draft: [String: BudgetLine]?
     let itemWidth: CGFloat
+    @Environment(\.compactGrid) private var compact
 
     var body: some View {
         let live = Planner.totals(lines)
@@ -201,12 +213,12 @@ private struct TotalsRow: View {
             ForEach(Column.all.filter { $0 != .item }, id: \.self) { col in
                 Group {
                     switch col {
-                    case let .quarter(q): totalCell(live.q(q), proposed?.q(q))
-                    case .total: totalCell(live.total, proposed?.total)
+                    case let .quarter(q): totalCell(live.q(q), proposed?.q(q)).lineLimit(1)
+                    case .total: totalCell(live.total, proposed?.total).lineLimit(1)
                     default: Color.clear
                     }
                 }
-                .frame(width: col.width, alignment: .trailing)
+                .frame(width: col.width(compact: compact), alignment: .trailing)
             }
             Color.clear.frame(width: commentsWidth)
         }
@@ -238,6 +250,7 @@ private struct LineRow: View {
     let itemWidth: CGFloat
     let onClick: (CellRef) -> Void
     @State private var hovering = false
+    @Environment(\.compactGrid) private var compact
 
     var body: some View {
         let activeRow = planner.active?.row == line.id
@@ -261,7 +274,7 @@ private struct LineRow: View {
                     planner: planner, line: line, col: col, proposed: draft,
                     peers: peers.filter { $0.cell?.col == col }
                 )
-                .frame(width: col == .item ? itemWidth : col.width, height: rowHeight)
+                .frame(width: col == .item ? itemWidth : col.width(compact: compact), height: rowHeight)
                 .overlay(alignment: .trailing) { if col == .item { Theme.line.frame(width: 1) } }
                 .contentShape(Rectangle())
                 .onTapGesture { onClick(cell) }
@@ -290,7 +303,7 @@ struct LineMenu: View {
         }
         Divider()
         Picker("Status", selection: Binding(get: { line.status }, set: { s in
-            _ = try? planner.client.update(BudgetLine.modelName, id: line.id, fields: ["status": .string(s)])
+            planner.setStatus(s, of: line.id)
         })) {
             ForEach(statuses, id: \.self) { Text($0.capitalized).tag($0) }
         }
@@ -422,6 +435,7 @@ private struct CellView: View {
 struct CellContent: View {
     let line: BudgetLine
     let col: Column
+    @Environment(\.compactGrid) private var compact
 
     var body: some View {
         switch col {
@@ -446,7 +460,7 @@ struct CellContent: View {
         case .owner:
             HStack(spacing: 6) {
                 Avatar(person: person(line.owner), size: 18)
-                Text(person(line.owner).firstName).lineLimit(1)
+                if !compact { Text(person(line.owner).firstName).lineLimit(1) }
             }
         case let .quarter(q):
             Text(amount(line.quarter(q))).monospacedDigit()
