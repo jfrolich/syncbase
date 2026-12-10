@@ -1,0 +1,102 @@
+/* Content styles for the page body. ProseMirror renders plain elements, so these are descendant
+   rules; the colours come from custom properties set by RichText.tsx. */
+.docs-prose {
+  min-height: 160px;
+  outline: none;
+  color: var(--rt-text);
+  font-size: 15.5px;
+  line-height: 1.72;
+  letter-spacing: -0.003em;
+  overflow-wrap: anywhere;
+}
+.docs-prose > * + * { margin-top: 0.85em; }
+.docs-prose p,
+.docs-prose h1,
+.docs-prose h2,
+.docs-prose h3,
+.docs-prose ul,
+.docs-prose ol,
+.docs-prose blockquote,
+.docs-prose pre { margin-bottom: 0; }
+.docs-prose > :first-child { margin-top: 0; }
+.docs-prose h1,
+.docs-prose h2,
+.docs-prose h3 {
+  color: var(--rt-strong);
+  font-weight: 620;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+.docs-prose h1 { font-size: 1.55em; }
+.docs-prose h2 { font-size: 1.22em; }
+.docs-prose h3 { font-size: 1.04em; }
+.docs-prose > h1:not(:first-child),
+.docs-prose > h2:not(:first-child),
+.docs-prose > h3:not(:first-child) { margin-top: 1.9em; }
+.docs-prose > h2 + *,
+.docs-prose > h3 + * { margin-top: 0.45em; }
+.docs-prose strong { color: var(--rt-strong); font-weight: 600; }
+.docs-prose ul,
+.docs-prose ol { padding-left: 1.35em; }
+.docs-prose li::marker { color: var(--rt-faint); }
+.docs-prose li > p { margin: 0; }
+.docs-prose li + li { margin-top: 0.3em; }
+.docs-prose code {
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px var(--rt-border);
+  background: var(--rt-code);
+  font-family: var(--rt-mono);
+  font-size: 0.86em;
+}
+.docs-prose pre {
+  padding: 12px 14px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--rt-border);
+  background: var(--rt-code);
+  overflow-x: auto;
+}
+.docs-prose pre code { padding: 0; box-shadow: none; background: none; }
+.docs-prose blockquote {
+  margin-inline: 0;
+  padding: 2px 0 2px 16px;
+  border-left: 3px solid var(--rt-accent);
+  color: var(--rt-muted);
+  font-style: italic;
+}
+.docs-prose hr { border: 0; border-top: 1px solid var(--rt-border); }
+.docs-prose[contenteditable="false"] { cursor: default; }
+/* Remote carets (Tiptap CollaborationCaret): a thin caret in the user's colour with a name tag. */
+.docs-prose .collaboration-carets__caret {
+  position: relative;
+  margin-inline: -1px;
+  border-inline: 1px solid;
+  pointer-events: none;
+  word-break: normal;
+}
+.docs-prose .collaboration-carets__label {
+  position: absolute;
+  top: -1.5em;
+  left: -1px;
+  padding: 1px 6px;
+  border-radius: 4px 4px 4px 0;
+  color: #fff;
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: 0;
+  white-space: nowrap;
+  user-select: none;
+}
+.docs-prose .collaboration-carets__selection { opacity: 0.85; }
+.docs-prose p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  color: var(--rt-faint);
+  pointer-events: none;
+}
+
+/* Textareas that grow with their content (page summary, comment composer). */
+.docs-autosize { field-sizing: content; }

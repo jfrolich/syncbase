@@ -9,7 +9,7 @@ syncbase is a local-first sync engine: a database that runs inside your app and 
 - <1 MB of memory to answer a lookup from immutable segments with range reads
 - 0 databases: Durable Objects and R2 are the whole backend, or self-hosted Bun replicas over one S3 bucket (`syncbase serve`)
 
-Live examples (issue tracker, Linear-style board, agent orchestrator): https://examples.syncbase.org
+Live examples (Linear-style board, agent orchestrator, multiplayer canvas, collaborative docs, budget planner): https://examples.syncbase.org
 
 ## 01 — Why a sync engine
 

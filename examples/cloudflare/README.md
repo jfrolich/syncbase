@@ -1,7 +1,7 @@
 # Hosted examples
 
-One Cloudflare Worker that serves the three example apps at <https://examples.syncbase.org>:
-`/issues/`, `/linear/` and `/orchestrator/`.
+One Cloudflare Worker that serves the five example apps at <https://examples.syncbase.org>:
+`/linear/`, `/orchestrator/`, `/canvas/`, `/docs/`, and `/spreadsheet/`.
 
 ## Layout
 
@@ -27,7 +27,7 @@ One Cloudflare Worker that serves the three example apps at <https://examples.sy
 ## Commands
 
 ```sh
-bun run build                 # builds the three Vite apps into ./site
+bun run build                 # builds the Vite apps into ./site
 bunx wrangler@4 dev --var TEST_HOOKS:1
 bun run e2e                   # against http://127.0.0.1:8799
 bun run e2e https://examples.syncbase.org --slow
@@ -36,4 +36,4 @@ bun run deploy                # needs wrangler credentials
 ```
 
 `--slow` adds the idle-silence and compaction checks, `--test-hooks` the room-expiry check (local
-only), and `--verify-room=/issues/r/<room>` re-reads a room written by an earlier run.
+only), and `--verify-room=/linear/r/<room>` re-reads a room written by an earlier run.

@@ -1,4 +1,4 @@
-// Builds the three example apps into ./site, the Worker's static asset directory.
+// Builds the example apps into ./site, the Worker's static asset directory.
 //
 //   site/index.html                 landing page
 //   site/<app>/app.html             the app shell, served by the Worker for /<app>/r/<room>/
@@ -11,9 +11,11 @@ const EXAMPLES = path.resolve(ROOT, "..");
 const SITE = path.join(ROOT, "site");
 
 const APPS: Array<{ slug: string; dir: string }> = [
-  { slug: "issues", dir: "issues" },
   { slug: "linear", dir: "linear" },
   { slug: "orchestrator", dir: "agent-orchestrator" },
+  { slug: "canvas", dir: "canvas" },
+  { slug: "docs", dir: "docs" },
+  { slug: "spreadsheet", dir: "spreadsheet" },
 ];
 
 rmSync(SITE, { recursive: true, force: true });

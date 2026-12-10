@@ -33,13 +33,17 @@ jobs:
       - run: bun run scripts/check-packages.ts
       - run: bun run scripts/check-consumer.ts
       # The committed schema lockfiles match the models they were written from.
-      - run: bun run --cwd examples/issues lock --check
       - run: bun run --cwd examples/linear lock --check
       - run: bun run --cwd examples/agent-orchestrator lock --check
+      - run: bun run --cwd examples/canvas lock --check
+      - run: bun run --cwd examples/docs lock --check
+      - run: bun run --cwd examples/spreadsheet lock --check
       - run: bun run test
-      - run: bun run --cwd examples/issues build:web
       - run: bun run --cwd examples/linear build:web
       - run: bun run --cwd examples/agent-orchestrator build:web
+      - run: bun run --cwd examples/canvas build:web
+      - run: bun run --cwd examples/docs build:web
+      - run: bun run --cwd examples/spreadsheet build:web
 
   rust:
     name: Rust tests, clippy & wasm32 check

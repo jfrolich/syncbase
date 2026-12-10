@@ -9,7 +9,7 @@
   "assets": {
     "directory": "./site",
     "binding": "ASSETS",
-    // Exact paths only: `/issues/` must reach the Worker (it redirects to a room), not an index.html.
+    // Exact paths only: `/linear/` must reach the Worker (it redirects to a room), not an index.html.
     "html_handling": "none",
     "not_found_handling": "none"
   },

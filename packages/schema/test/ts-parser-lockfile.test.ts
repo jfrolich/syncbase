@@ -36,33 +36,8 @@ import { MODELS as UNTYPED_MODELS, Project, Run } from "./fixtures/untyped-model
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 
 describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => {
-  test("parses all 3 real example app models.ts files directly without a separate defineSchema DSL", async () => {
-    // 1. examples/issues/src/shared/models.ts
-    const issuesIr = await parseSchemaFromTypeScript(
-      path.join(REPO_ROOT, "examples/issues/src/shared/models.ts"),
-    );
-    expect(issuesIr.models.map((m) => m.name)).toEqual(["Team", "Issue"]);
-    const issueModel = issuesIr.models.find((m) => m.name === "Issue")!;
-    expect(issueModel.loadStrategy).toBe("partial");
-    expect(issueModel.syncGroups).toEqual(["team:{teamId}"]);
-    expect(issueModel.fields.find((f) => f.name === "status")).toMatchObject({
-      kind: "enum",
-      enumValues: ["backlog", "in_progress", "done"],
-      defaultValue: "backlog",
-    });
-    expect(issueModel.fields.find((f) => f.name === "teamId")).toMatchObject({
-      kind: "ref",
-      refModel: "Team",
-      indexed: true,
-    });
-    expect(issueModel.crdtFields).toEqual([{ name: "description", codec: "yjs" }]);
-    expect(issuesIr.commands.find((c) => c.name === "upvoteIssue")).toMatchObject({
-      name: "upvoteIssue",
-      model: "Issue",
-      payload: [{ name: "delta", kind: "float", optional: false }],
-    });
-
-    // 2. examples/linear/src/shared/models.ts
+  test("parses all real example app models.ts files directly without a separate defineSchema DSL", async () => {
+    // 1. examples/linear/src/shared/models.ts
     const linearIr = await parseSchemaFromTypeScript(
       path.join(REPO_ROOT, "examples/linear/src/shared/models.ts"),
     );
@@ -115,6 +90,24 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
       "failed",
       "cancelled",
     ]);
+
+    // 3. examples/canvas/src/shared/models.ts
+    const canvasIr = await parseSchemaFromTypeScript(
+      path.join(REPO_ROOT, "examples/canvas/src/shared/models.ts"),
+    );
+    expect(canvasIr.models.map((m) => m.name)).toEqual(["Board", "CanvasNode", "Connector"]);
+
+    // 4. examples/docs/src/shared/models.ts
+    const docsIr = await parseSchemaFromTypeScript(
+      path.join(REPO_ROOT, "examples/docs/src/shared/models.ts"),
+    );
+    expect(docsIr.models.map((m) => m.name)).toEqual(["Space", "DocPage", "DocComment"]);
+
+    // 5. examples/spreadsheet/src/shared/models.ts
+    const sheetIr = await parseSchemaFromTypeScript(
+      path.join(REPO_ROOT, "examples/spreadsheet/src/shared/models.ts"),
+    );
+    expect(sheetIr.models.map((m) => m.name)).toEqual(["Workbook", "BudgetRow", "RowComment"]);
 
     // And the TS-parsed IR feeds Swift, Kotlin, and Rust codegen directly!
     const generated = generateTargets(linearIr, ["swift", "kotlin", "rust"]);

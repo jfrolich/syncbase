@@ -1,13 +1,15 @@
 /**
- * Unified single-port launcher & HTTP/WebSocket gateway for all 3 Syncbase
- * example apps (`orchestrator`, `linear`, `issues`).
+ * Unified single-port launcher & HTTP/WebSocket gateway for the Syncbase
+ * example apps (`orchestrator`, `linear`, `canvas`, `docs`, `spreadsheet`).
  *
- * Ideal for running all 3 apps behind a single Open Session Portal or local
+ * Ideal for running the apps behind a single Open Session Portal or local
  * port:
- *   /                -> Landing page with links to all 3 apps
+ *   /                -> Landing page with links to the apps
  *   /orchestrator/   -> Local Agent Orchestrator (ACP + Claude/Codex + Yjs chat)
  *   /linear/         -> Linear Clone (List/Kanban, Cmd+K, Yjs specs, comments)
- *   /issues/         -> Issues Demo (Yjs CRDT + semantic commands + R2 stats)
+ *   /canvas/         -> Multiplayer Canvas (60 fps drag, cursors, AI layout overlays)
+ *   /docs/           -> Collaborative Docs (Tiptap/Yjs, local search, sync groups, overlays)
+ *   /spreadsheet/    -> Budget Planner (cell LWW, commands, what-if overlays)
  */
 
 import path from "node:path";
@@ -39,11 +41,25 @@ const APPS: AppTarget[] = [
     port: Number(process.env.LINEAR_INTERNAL_PORT ?? 18888),
   },
   {
-    prefix: "/issues",
-    name: "Issues",
-    tagline: "The minimal reference app, with engine and R2 telemetry.",
-    script: "examples/issues/server/dev-server.ts",
-    port: Number(process.env.ISSUES_INTERNAL_PORT ?? 18787),
+    prefix: "/canvas",
+    name: "Multiplayer Canvas",
+    tagline: "Infinite whiteboard with live cursors, CRDT reactions, and AI layout overlays.",
+    script: "examples/canvas/server/dev-server.ts",
+    port: Number(process.env.CANVAS_INTERNAL_PORT ?? 18892),
+  },
+  {
+    prefix: "/docs",
+    name: "Collaborative Docs",
+    tagline: "Team wiki with Yjs rich text, instant local search, sync-group spaces, and overlays.",
+    script: "examples/docs/server/dev-server.ts",
+    port: Number(process.env.DOCS_INTERNAL_PORT ?? 18893),
+  },
+  {
+    prefix: "/spreadsheet",
+    name: "Budget Planner",
+    tagline: "Multiplayer operating plan with cell-level merges, math commands, and what-if overlays.",
+    script: "examples/spreadsheet/server/dev-server.ts",
+    port: Number(process.env.SPREADSHEET_INTERNAL_PORT ?? 18894),
   },
 ];
 
@@ -267,5 +283,5 @@ const server = Bun.serve<ProxyWsData>({
 });
 
 console.log(
-  `[syncbase-launcher] listening on http://127.0.0.1:${server.port} (/orchestrator, /linear, /issues)`,
+  `[syncbase-launcher] listening on http://127.0.0.1:${server.port} (${APPS.map((a) => a.prefix).join(", ")})`,
 );

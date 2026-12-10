@@ -1,0 +1,299 @@
+{
+  "lockfileVersion": 1,
+  "source": "src/shared/models.ts",
+  "schemaVersion": 1,
+  "minClientVersion": 1,
+  "schemaHash": "d7f24b17",
+  "ir": {
+    "irVersion": 1,
+    "schemaVersion": 1,
+    "minClientVersion": 1,
+    "schemaHash": "d7f24b17",
+    "models": [
+      {
+        "name": "Workbook",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "title",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "currency",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "USD"
+          },
+          {
+            "name": "fiscalYear",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 2026
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": [
+          {
+            "name": "rows",
+            "target": "BudgetRow",
+            "foreignKey": "workbookId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "BudgetRow",
+        "loadStrategy": "instant",
+        "syncGroups": [
+          "sheet:{workbookId}"
+        ],
+        "fields": [
+          {
+            "name": "workbookId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "department",
+            "kind": "enum",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "Engineering",
+            "enumValues": [
+              "Engineering",
+              "Design",
+              "Infrastructure",
+              "Marketing",
+              "Operations"
+            ]
+          },
+          {
+            "name": "item",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "fullText": true,
+            "defaultValue": ""
+          },
+          {
+            "name": "category",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "Other",
+            "enumValues": [
+              "People",
+              "Cloud",
+              "Tools",
+              "Travel",
+              "Other"
+            ]
+          },
+          {
+            "name": "q1",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "q2",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "q3",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "q4",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "owner",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "status",
+            "kind": "enum",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "planned",
+            "enumValues": [
+              "planned",
+              "approved",
+              "flagged"
+            ]
+          },
+          {
+            "name": "notes",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "sortOrder",
+            "kind": "float",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": 1000
+          }
+        ],
+        "indexes": [
+          {
+            "name": "sheet_department_order",
+            "fields": [
+              "workbookId",
+              "department",
+              "sortOrder"
+            ]
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": []
+      },
+      {
+        "name": "RowComment",
+        "loadStrategy": "partial",
+        "syncGroups": [
+          "sheet:{workbookId}"
+        ],
+        "fields": [
+          {
+            "name": "workbookId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "rowId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "authorId",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "body",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "createdAt",
+            "kind": "float",
+            "indexed": true,
+            "optional": false
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": []
+      }
+    ],
+    "commands": [
+      {
+        "name": "adjustQuarter",
+        "model": "BudgetRow",
+        "payload": [
+          {
+            "name": "quarter",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "enumValues": [
+              "q1",
+              "q2",
+              "q3",
+              "q4"
+            ]
+          },
+          {
+            "name": "delta",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      },
+      {
+        "name": "scaleRow",
+        "model": "BudgetRow",
+        "payload": [
+          {
+            "name": "percent",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          },
+          {
+            "name": "quarters",
+            "kind": "json",
+            "indexed": false,
+            "optional": true
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      },
+      {
+        "name": "setRowStatus",
+        "model": "BudgetRow",
+        "payload": [
+          {
+            "name": "status",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "enumValues": [
+              "planned",
+              "approved",
+              "flagged"
+            ]
+          },
+          {
+            "name": "from",
+            "kind": "json",
+            "indexed": false,
+            "optional": true
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      }
+    ],
+    "migrations": []
+  }
+}

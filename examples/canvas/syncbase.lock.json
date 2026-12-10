@@ -1,0 +1,262 @@
+{
+  "lockfileVersion": 1,
+  "source": "src/shared/models.ts",
+  "schemaVersion": 1,
+  "minClientVersion": 1,
+  "schemaHash": "c7cc7cdd",
+  "ir": {
+    "irVersion": 1,
+    "schemaVersion": 1,
+    "minClientVersion": 1,
+    "schemaHash": "c7cc7cdd",
+    "models": [
+      {
+        "name": "Board",
+        "loadStrategy": "instant",
+        "syncGroups": [
+          "board:{id}"
+        ],
+        "fields": [
+          {
+            "name": "title",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "background",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "dots",
+            "enumValues": [
+              "dots",
+              "grid",
+              "plain"
+            ]
+          }
+        ],
+        "crdtFields": [
+          {
+            "name": "layerOrder",
+            "codec": "fractional_order",
+            "lazy": false
+          }
+        ],
+        "hasMany": [
+          {
+            "name": "nodes",
+            "target": "CanvasNode",
+            "foreignKey": "boardId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "CanvasNode",
+        "loadStrategy": "instant",
+        "syncGroups": [
+          "board:{boardId}"
+        ],
+        "fields": [
+          {
+            "name": "boardId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "kind",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "sticky",
+            "enumValues": [
+              "sticky",
+              "card",
+              "frame"
+            ]
+          },
+          {
+            "name": "x",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "y",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "width",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 200
+          },
+          {
+            "name": "height",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 200
+          },
+          {
+            "name": "text",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "color",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "yellow",
+            "enumValues": [
+              "yellow",
+              "orange",
+              "pink",
+              "violet",
+              "blue",
+              "green",
+              "gray"
+            ]
+          },
+          {
+            "name": "authorId",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "locked",
+            "kind": "bool",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": false
+          }
+        ],
+        "crdtFields": [
+          {
+            "name": "votes",
+            "codec": "pn_counter",
+            "lazy": false
+          }
+        ],
+        "hasMany": []
+      },
+      {
+        "name": "Connector",
+        "loadStrategy": "instant",
+        "syncGroups": [
+          "board:{boardId}"
+        ],
+        "fields": [
+          {
+            "name": "boardId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "fromNodeId",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "toNodeId",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "label",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "style",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "solid",
+            "enumValues": [
+              "solid",
+              "dashed"
+            ]
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": []
+      }
+    ],
+    "commands": [
+      {
+        "name": "nudgeNodes",
+        "model": "CanvasNode",
+        "payload": [
+          {
+            "name": "dx",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          },
+          {
+            "name": "dy",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      },
+      {
+        "name": "alignNodes",
+        "model": "CanvasNode",
+        "payload": [
+          {
+            "name": "edge",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "enumValues": [
+              "left",
+              "centerX",
+              "right",
+              "top",
+              "centerY",
+              "bottom"
+            ]
+          },
+          {
+            "name": "to",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      }
+    ],
+    "migrations": []
+  }
+}

@@ -1,0 +1,319 @@
+{
+  "lockfileVersion": 1,
+  "source": "src/shared/models.ts",
+  "schemaVersion": 1,
+  "minClientVersion": 1,
+  "schemaHash": "ad48d569",
+  "ir": {
+    "irVersion": 1,
+    "schemaVersion": 1,
+    "minClientVersion": 1,
+    "schemaHash": "ad48d569",
+    "models": [
+      {
+        "name": "Space",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "name",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "slug",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "icon",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "📚"
+          },
+          {
+            "name": "description",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "syncGroup",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "visibility",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "team",
+            "enumValues": [
+              "public",
+              "team",
+              "private"
+            ]
+          },
+          {
+            "name": "sortOrder",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": [
+          {
+            "name": "pages",
+            "target": "DocPage",
+            "foreignKey": "spaceId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "DocPage",
+        "loadStrategy": "instant",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "spaceId",
+            "kind": "ref",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": "",
+            "refModel": "Space"
+          },
+          {
+            "name": "parentId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "syncGroup",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "title",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "fullText": true,
+            "defaultValue": ""
+          },
+          {
+            "name": "summary",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "fullText": true,
+            "defaultValue": ""
+          },
+          {
+            "name": "bodyText",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "fullText": true,
+            "defaultValue": ""
+          },
+          {
+            "name": "icon",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "📄"
+          },
+          {
+            "name": "status",
+            "kind": "enum",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": "draft",
+            "enumValues": [
+              "draft",
+              "published",
+              "archived"
+            ]
+          },
+          {
+            "name": "revision",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "publishedBy",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "publishedAt",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 0
+          },
+          {
+            "name": "createdBy",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "updatedBy",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "updatedAt",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          },
+          {
+            "name": "sortOrder",
+            "kind": "float",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": 1000
+          }
+        ],
+        "crdtFields": [
+          {
+            "name": "body",
+            "codec": "yjs"
+          },
+          {
+            "name": "tags",
+            "codec": "lww_set"
+          }
+        ],
+        "hasMany": [
+          {
+            "name": "comments",
+            "target": "DocComment",
+            "foreignKey": "pageId",
+            "load": "partial"
+          }
+        ]
+      },
+      {
+        "name": "DocComment",
+        "loadStrategy": "partial",
+        "syncGroups": [],
+        "fields": [
+          {
+            "name": "pageId",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "syncGroup",
+            "kind": "string",
+            "indexed": true,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "authorId",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "body",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "resolved",
+            "kind": "bool",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": false
+          },
+          {
+            "name": "resolvedBy",
+            "kind": "string",
+            "indexed": false,
+            "optional": false,
+            "defaultValue": ""
+          },
+          {
+            "name": "createdAt",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "crdtFields": [],
+        "hasMany": []
+      }
+    ],
+    "commands": [
+      {
+        "name": "publishPage",
+        "model": "DocPage",
+        "payload": [
+          {
+            "name": "by",
+            "kind": "string",
+            "indexed": false,
+            "optional": false
+          },
+          {
+            "name": "at",
+            "kind": "float",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      },
+      {
+        "name": "toggleCommentResolved",
+        "model": "DocComment",
+        "payload": [
+          {
+            "name": "by",
+            "kind": "string",
+            "indexed": false,
+            "optional": false
+          }
+        ],
+        "op": {
+          "kind": "serverOnly"
+        }
+      }
+    ],
+    "migrations": []
+  }
+}

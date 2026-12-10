@@ -6,18 +6,18 @@
 // period while its sockets are still attached, the object was evicted and woken by the write.
 import { WebSocketSyncTransport } from "@syncbase/client";
 import { hostStore } from "./host-store.ts";
-import { ISSUES_COMMANDS, ISSUES_MODELS, Issue } from "../../issues/src/shared/models.ts";
+import { LINEAR_COMMANDS, LINEAR_MODELS, Issue } from "../../linear/src/shared/models.ts";
 
 const BASE = (process.argv[2] ?? "http://127.0.0.1:8799").replace(/\/+$/, "");
 const IDLE_S = Number(process.argv[3] ?? "45");
-const GROUPS = ["team:eng", "team:design", "team:infra"];
+const GROUPS = ["team:eng", "team:des", "team:plt"];
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-const redirect = await fetch(`${BASE}/issues/`, { redirect: "manual" });
+const redirect = await fetch(`${BASE}/linear/?new`, { redirect: "manual" });
 const room = new URL(redirect.headers.get("location")!, BASE).pathname.replace(/\/$/, "");
 const connect = async (userId: string) => {
   const transport = new WebSocketSyncTransport({ baseUrl: `${BASE}${room}`, userId });
-  const store = hostStore({ models: ISSUES_MODELS, commands: ISSUES_COMMANDS, userId, syncGroups: GROUPS, transport });
+  const store = hostStore({ models: LINEAR_MODELS, commands: LINEAR_COMMANDS, userId, syncGroups: GROUPS, transport });
   let drops = 0;
   transport.onConnectionState((s) => {
     if (s === "disconnected") drops++;

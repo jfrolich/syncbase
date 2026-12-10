@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>syncbase examples</title>
-<meta name="description" content="Three example apps running on syncbase at the edge: Cloudflare Workers, Durable Objects and R2.">
+<meta name="description" content="Example apps running on syncbase at the edge: Cloudflare Workers, Durable Objects and R2.">
 <meta name="theme-color" content="#08080a">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
@@ -25,9 +25,10 @@ header a.back:hover { color:var(--fg); }
 h1 { margin:24px 0 0; font-size:clamp(40px,6vw,72px); line-height:.98; letter-spacing:-.045em; font-weight:500; max-width:12em; }
 h1 em { font-style:normal; color:var(--fg-3); }
 .intro p { margin:24px 0 0; color:var(--fg-2); font-size:18px; line-height:1.55; max-width:36em; }
-.cells { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
-.cell { position:relative; display:flex; flex-direction:column; min-height:300px; padding:28px 24px 28px; border-right:1px solid var(--line); border-bottom:1px solid var(--line); transition:background .3s; }
-.cell:last-child { border-right:0; }
+.cells { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); }
+.cell { position:relative; display:flex; flex-direction:column; min-height:290px; padding:28px 24px 28px; grid-column:span 2; border-right:1px solid var(--line); border-bottom:1px solid var(--line); transition:background .3s; }
+.cell.wide { grid-column:span 3; }
+.cell.end { border-right:0; }
 .cell:hover { background:var(--bg-1); }
 .cell h2 { margin:44px 0 10px; font-size:22px; letter-spacing:-.02em; font-weight:500; }
 .cell p { margin:0; color:var(--fg-3); font-size:14.5px; line-height:1.55; }
@@ -42,7 +43,7 @@ h1 em { font-style:normal; color:var(--fg-3); }
 .note p b { color:var(--fg); font-weight:500; }
 .note code { font:13px var(--mono); color:var(--fg-2); }
 footer { margin-top:auto; display:flex; justify-content:space-between; padding:16px 24px; font:11px var(--mono); color:var(--fg-4); }
-@media (max-width:860px) { .cells { grid-template-columns:1fr; } .cell { border-right:0; min-height:0; } .cell h2 { margin-top:28px; } .note .label, .note p { grid-column:1 / -1; } .note p { margin-top:12px; } .intro { padding-top:48px; } footer { flex-direction:column; gap:4px; } }
+@media (max-width:860px) { .cells { grid-template-columns:1fr; } .cell, .cell.wide { grid-column:span 1; border-right:0; min-height:0; } .cell h2 { margin-top:28px; } .note .label, .note p { grid-column:1 / -1; } .note p { margin-top:12px; } .intro { padding-top:48px; } footer { flex-direction:column; gap:4px; } }
 </style>
 </head>
 <body>
@@ -54,30 +55,44 @@ footer { margin-top:auto; display:flex; justify-content:space-between; padding:1
   </header>
   <section class="intro">
     <span class="label"><b>●</b>&nbsp; Live · Workers · Durable Objects · R2</span>
-    <h1>Three apps, <em>one sync engine.</em></h1>
-    <p>Linear is one shared workspace: everyone who opens it sees the same issues and each other's cursors, and it starts over every Monday. The other two open a private room that is yours for a week. Open any of them in a second tab or another browser and every edit shows up on both sides.</p>
+    <h1>Five apps, <em>one sync engine.</em></h1>
+    <p>Linear is one shared workspace: everyone who opens it sees the same issues and each other's cursors, and it starts over every Monday. The other four open a private room that is yours for a week. Open any of them in a second tab or another browser and every edit shows up on both sides.</p>
   </section>
   <section class="cells">
-    <a class="cell" href="/linear/">
+    <a class="cell wide" href="/linear/">
       <span class="label">01 · Linear clone</span>
       <h2>Linear</h2>
       <p>Issue tracking with list and board views, a command menu, comments and collaborative specs.</p>
       <ul><li>Partial loading per team</li><li>Commands for status and estimates</li><li>Yjs documents as CRDT fields</li></ul>
       <span class="open"><span>/linear/</span><span>Open →</span></span>
     </a>
-    <a class="cell" href="/orchestrator/">
+    <a class="cell wide end" href="/orchestrator/">
       <span class="label">02 · Agents</span>
       <h2>Agent orchestrator</h2>
       <p>Runs, streamed chat, tool calls and approval gates. Here a scripted agent writes through the engine like any other client.</p>
       <ul><li>Token streams into CRDT fields</li><li>Usage as a semantic command</li><li>Human approval gates</li></ul>
       <span class="open"><span>/orchestrator/</span><span>Open →</span></span>
     </a>
-    <a class="cell" href="/issues/">
-      <span class="label">03 · Reference</span>
-      <h2>Issues</h2>
-      <p>The smallest complete app, with a panel showing the engine at work: sequence numbers, segments and the hot WAL.</p>
-      <ul><li>Sync groups: try <span style="color:var(--fg-2)">?user=carol</span></li><li>Offline toggle and replay</li><li>Manual compaction</li></ul>
-      <span class="open"><span>/issues/</span><span>Open →</span></span>
+    <a class="cell" href="/canvas/">
+      <span class="label">03 · Whiteboard</span>
+      <h2>Multiplayer canvas</h2>
+      <p>Infinite pan-and-zoom board with stickies, frames, connectors, live cursors and an AI layout assistant.</p>
+      <ul><li>60 fps optimistic drag &amp; resize</li><li>AI layout proposals in named overlays</li><li>Fractional-order z-index &amp; PN-counter votes</li></ul>
+      <span class="open"><span>/canvas/</span><span>Open →</span></span>
+    </a>
+    <a class="cell" href="/docs/">
+      <span class="label">04 · Knowledge base</span>
+      <h2>Collaborative docs</h2>
+      <p>Nested wiki with real-time rich text, instant local search, space permissions and AI writing proposals.</p>
+      <ul><li>Yjs rich text + live peer carets</li><li>Sync-group isolation: try <span style="color:var(--fg-2)">?user=carol</span></li><li>Cmd+K local full-text search &amp; overlays</li></ul>
+      <span class="open"><span>/docs/</span><span>Open →</span></span>
+    </a>
+    <a class="cell end" href="/spreadsheet/">
+      <span class="label">05 · Operating plan</span>
+      <h2>Budget planner</h2>
+      <p>Multiplayer spreadsheet with cell-level merges, live selection presence and what-if forecast scenarios.</p>
+      <ul><li>Per-field LWW &amp; composable math commands</li><li>What-if forecast diffs in named overlays</li><li>Live KPI aggregates &amp; cell cursors</li></ul>
+      <span class="open"><span>/spreadsheet/</span><span>Open →</span></span>
     </a>
   </section>
   <section class="note">

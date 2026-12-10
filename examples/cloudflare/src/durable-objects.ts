@@ -196,10 +196,12 @@ export class RoomSequencerDO {
       waitUntil: (p) => this.ctx.waitUntil(p),
       rateLimitPerSec: 120,
       maxMutationsPerBatch: 200,
-      beforeWrite: () =>
-        sequencer.manifest.headSeq >= (isSharedRoom(id.room) ? MAX_SHARED_ROOM_EVENTS : MAX_ROOM_EVENTS)
-          ? { ok: false, reason: "This demo room is full. Add ?new to the example's address for a fresh one." }
-          : { ok: true },
+      beforeWrite: (ctx) => {
+        if (sequencer.manifest.headSeq >= (isSharedRoom(id.room) ? MAX_SHARED_ROOM_EVENTS : MAX_ROOM_EVENTS)) {
+          return { ok: false, reason: "This demo room is full. Add ?new to the example's address for a fresh one." };
+        }
+        return app.beforeWrite ? app.beforeWrite(ctx) : { ok: true };
+      },
       fanoutTargets: [
         {
           broadcastDelta: async (batch, hashes, evictions) => {

@@ -10,7 +10,7 @@ export const ROOM_TTL_DAYS = 7;
 const DAY_MS = 86_400_000;
 const ROOM_RE = /^(\d{4})(\d{2})(\d{2})-[a-z0-9]{6,20}$/;
 
-export const APP_SLUGS = ["issues", "linear", "orchestrator"] as const;
+export const APP_SLUGS = ["linear", "orchestrator", "canvas", "docs", "spreadsheet"] as const;
 export type AppSlug = (typeof APP_SLUGS)[number];
 
 export function isAppSlug(value: string): value is AppSlug {
@@ -80,9 +80,9 @@ export type Route =
   | { kind: "unknown" };
 
 /**
- * `/`                         -> landing
- * `/issues`, `/issues/`       -> app (redirects to a room)
- * `/issues/r/<room>/<rest>`   -> room (`rest` is "" or starts with "/")
+ * `/`                              -> landing
+ * `/linear`, `/linear/`            -> app (redirects to a room)
+ * `/linear/r/<room>/<rest>`        -> room (`rest` is "" or starts with "/")
  */
 export function parseRoute(pathname: string): Route {
   if (pathname === "/" || pathname === "") return { kind: "landing" };

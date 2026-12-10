@@ -37,6 +37,27 @@
         "vite": "^6.2.0",
       },
     },
+    "examples/canvas": {
+      "name": "@syncbase/example-canvas",
+      "dependencies": {
+        "@base-ui/react": "^1.9.0",
+        "@stylexjs/stylex": "^0.19.2",
+        "@syncbase/cf": "workspace:*",
+        "@syncbase/client": "workspace:*",
+        "@syncbase/react": "workspace:*",
+        "@syncbase/ui": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
+        "lucide-react": "^1.84.0",
+        "react": "^19.0.0",
+        "react-dom": "^19.0.0",
+      },
+      "devDependencies": {
+        "@stylexjs/unplugin": "^0.19.2",
+        "@vitejs/plugin-react": "^4.3.4",
+        "unplugin": "^2.3.11",
+        "vite": "^6.2.0",
+      },
+    },
     "examples/cloudflare": {
       "name": "@syncbase/example-cloudflare",
       "dependencies": {
@@ -46,16 +67,24 @@
         "yjs": "^13.6.24",
       },
     },
-    "examples/issues": {
-      "name": "@syncbase/example-issues",
+    "examples/docs": {
+      "name": "@syncbase/example-docs",
       "dependencies": {
         "@base-ui/react": "^1.9.0",
         "@stylexjs/stylex": "^0.19.2",
         "@syncbase/cf": "workspace:*",
         "@syncbase/client": "workspace:*",
+        "@syncbase/node": "workspace:*",
         "@syncbase/react": "workspace:*",
         "@syncbase/ui": "workspace:*",
         "@syncbase/wasm": "workspace:*",
+        "@tiptap/extension-collaboration": "^3.35.1",
+        "@tiptap/extension-collaboration-caret": "^3.35.1",
+        "@tiptap/extensions": "^3.35.1",
+        "@tiptap/pm": "^3.35.1",
+        "@tiptap/react": "^3.35.1",
+        "@tiptap/starter-kit": "^3.35.1",
+        "@tiptap/y-tiptap": "^3.3.1",
         "lucide-react": "^1.84.0",
         "react": "^19.0.0",
         "react-dom": "^19.0.0",
@@ -97,6 +126,27 @@
         "@stylexjs/unplugin": "^0.19.2",
         "@vitejs/plugin-react": "^4.3.4",
         "bson": "^7.3.4",
+        "unplugin": "^2.3.11",
+        "vite": "^6.2.0",
+      },
+    },
+    "examples/spreadsheet": {
+      "name": "@syncbase/example-spreadsheet",
+      "dependencies": {
+        "@base-ui/react": "^1.9.0",
+        "@stylexjs/stylex": "^0.19.2",
+        "@syncbase/cf": "workspace:*",
+        "@syncbase/client": "workspace:*",
+        "@syncbase/react": "workspace:*",
+        "@syncbase/ui": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
+        "lucide-react": "^1.84.0",
+        "react": "^19.0.0",
+        "react-dom": "^19.0.0",
+      },
+      "devDependencies": {
+        "@stylexjs/unplugin": "^0.19.2",
+        "@vitejs/plugin-react": "^4.3.4",
         "unplugin": "^2.3.11",
         "vite": "^6.2.0",
       },
@@ -403,11 +453,15 @@
 
     "@syncbase/example-agent-orchestrator": ["@syncbase/example-agent-orchestrator@workspace:examples/agent-orchestrator"],
 
+    "@syncbase/example-canvas": ["@syncbase/example-canvas@workspace:examples/canvas"],
+
     "@syncbase/example-cloudflare": ["@syncbase/example-cloudflare@workspace:examples/cloudflare"],
 
-    "@syncbase/example-issues": ["@syncbase/example-issues@workspace:examples/issues"],
+    "@syncbase/example-docs": ["@syncbase/example-docs@workspace:examples/docs"],
 
     "@syncbase/example-linear": ["@syncbase/example-linear@workspace:examples/linear"],
+
+    "@syncbase/example-spreadsheet": ["@syncbase/example-spreadsheet@workspace:examples/spreadsheet"],
 
     "@syncbase/node": ["@syncbase/node@workspace:packages/node"],
 

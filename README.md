@@ -293,7 +293,7 @@ See the [API reference](https://syncbase.org/docs) for full Cloudflare and clust
 
 ## Examples & local development
 
-Try the live demos at **[examples.syncbase.org](https://examples.syncbase.org)**, or run all three apps locally (Issue Tracker, Linear-style board, and Agent Orchestrator):
+Try the live demos at **[examples.syncbase.org](https://examples.syncbase.org)**, or run all five apps locally (Linear-style board, Agent Orchestrator, Multiplayer Canvas, Collaborative Docs, and Budget Planner):
 
 ```bash
 bun install
@@ -318,7 +318,7 @@ crates/
   syncbase-wasm/        WebAssembly target for browsers, Workers, Bun, and Node
   syncbase-ffi/         UniFFI bindings for Swift and Kotlin
 packages/               TypeScript npm packages (@syncbase/*) + Swift & Kotlin bindings
-examples/               Issues, Linear clone, Agent Orchestrator, and Cloudflare Worker example
+examples/               Linear, Agent Orchestrator, Canvas, Docs, Spreadsheet, and Cloudflare host
 templates/              Starter templates for Cloudflare Workers and Docker
 specs/                  Quint formal models and RFCs
 website/                syncbase.org landing page, architecture guide, and docs

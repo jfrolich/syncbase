@@ -15,12 +15,13 @@ import {
   ORCHESTRATOR_COMMANDS,
   ORCHESTRATOR_MODELS,
 } from "../../agent-orchestrator/src/shared/models.ts";
-import { ISSUES_COMMANDS, ISSUES_MODELS, Issue, Team, upvoteIssue } from "../../issues/src/shared/models.ts";
 import {
   LINEAR_COMMANDS,
   LINEAR_MODELS,
-  Issue as LinearIssue,
+  Issue,
+  Team,
   User as LinearUser,
+  bumpEstimate,
   moveIssueStatus,
 } from "../../linear/src/shared/models.ts";
 
@@ -54,7 +55,7 @@ async function newRoom(app: string): Promise<string> {
   const res = await fetch(`${BASE}/${app}/?new`, { redirect: "manual" });
   const loc = res.headers.get("location") ?? "";
   if (res.status !== 302 || !loc) throw new Error(`no room redirect for ${app}: ${res.status}`);
-  return new URL(loc, BASE).pathname.replace(/\/$/, ""); // "/issues/r/<room>"
+  return new URL(loc, BASE).pathname.replace(/\/$/, ""); // "/linear/r/<room>"
 }
 
 const stores: SyncedStore[] = [];
@@ -84,18 +85,20 @@ const debug = async (room: string) =>
     fanout: { sockets: number; sequencerRpcCount: number; counters: Record<string, number> };
   };
 
-const ALL = ["team:eng", "team:design", "team:infra"];
+const ALL = ["team:eng", "team:des", "team:plt"];
+const LINEAR_SEED_EVENTS = 23;
 
-async function issuesSuite() {
-  console.log("\nissues: rooms, merges, commands, shared text, sync groups");
-  const room = await newRoom("issues");
+async function linearCoreSuite() {
+  console.log("\nlinear: rooms, merges, commands, shared text, sync groups");
+  const room = await newRoom("linear");
   const html = await fetch(`${BASE}${room}/`);
-  check("room serves the app shell", html.status === 200 && (await html.text()).includes("/issues/assets/"));
+  check("room serves the app shell", html.status === 200 && (await html.text()).includes("/linear/assets/"));
 
-  const alice = await connect(room, "alice", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
-  const bob = await connect(room, "bob", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
+  const alice = await connect(room, "alice", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
+  const bob = await connect(room, "bob", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
   const teams = await allOf(alice, Team);
-  check("bootstrap carries the instant model (3 teams)", teams.length === 3, teams.length);
+  const users = await allOf(alice, LinearUser);
+  check("bootstrap carries instant models (3 teams, 3 users)", teams.length === 3 && users.length === 3, [teams.length, users.length]);
   // The bootstrap itself: a query of the whole model asks the server and would show its rows.
   const boot = await new WebSocketSyncTransport({ baseUrl: `${BASE}${room}`, userId: "alice" }).fetchBootstrap(ALL);
   const booted = boot.rows.filter((r) => r.key.model === "Issue").length;
@@ -104,10 +107,10 @@ async function issuesSuite() {
   const aEng = alice.where(Issue, "teamId", "eng");
   const bEng = bob.where(Issue, "teamId", "eng");
   await Promise.all([aEng.load(), bEng.load()]);
-  check("partial load returns the seeded eng issues", aEng.current.length === 2, aEng.current.length);
+  check("partial load returns the seeded eng issues", aEng.current.length === 6, aEng.current.length);
 
   // A new row reaches the other client through its slice subscription.
-  const created = alice.create(Issue, { identifier: "ENG-900", title: "Created by alice", teamId: "eng", votes: 0 }, { id: "e2e-1" });
+  const created = alice.create(Issue, { identifier: "SYN-900", title: "Created by alice", teamId: "eng", estimate: 0 }, { id: "e2e-1" });
   await created.save();
   check("bob receives alice's new issue", await until("new issue", () => bob.get(Issue, "e2e-1") !== undefined));
   const aIss = alice.get(Issue, "e2e-1")!;
@@ -123,11 +126,14 @@ async function issuesSuite() {
   );
   check("concurrent edits to different fields both survive", merged, { a: [aIss.title, aIss.status], b: [bIss.title, bIss.status] });
 
+  await alice.runCommand(moveIssueStatus, aIss, { status: "done" });
+  check("a status command reaches the other client", await until("status", () => bIss.status === "done"));
+
   // Twenty concurrent increments from two clients add up (semantic command, not a value write).
   await Promise.all(
-    Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? alice.runCommand(upvoteIssue, aIss, { delta: 1 }) : bob.runCommand(upvoteIssue, bIss, { delta: 1 }))),
+    Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? alice.runCommand(bumpEstimate, aIss, { delta: 1 }) : bob.runCommand(bumpEstimate, bIss, { delta: 1 }))),
   );
-  check("20 concurrent upvote commands add up to 20", await until("votes", () => aIss.votes === 20 && bIss.votes === 20), [aIss.votes, bIss.votes]);
+  check("20 concurrent estimate commands add up to 20", await until("estimate", () => aIss.estimate === 20 && bIss.estimate === 20), [aIss.estimate, bIss.estimate]);
 
   // Both type into the same text at once (CRDT field).
   aIss.description.doc.getText("content").insert(0, "[alice]");
@@ -135,20 +141,20 @@ async function issuesSuite() {
   const converged = await until("text merge", () => text(aIss) === text(bIss) && text(aIss).includes("[alice]") && text(aIss).includes("[bob]"));
   check("concurrent text edits merge identically on both clients", converged, [text(aIss), text(bIss)]);
 
-  // Sync groups: carol is only in team:design.
-  const carol = await connect(room, "carol", ["team:design"], ISSUES_MODELS, ISSUES_COMMANDS);
+  // Sync groups: carol is only in team:des.
+  const carol = await connect(room, "carol", ["team:des"], LINEAR_MODELS, LINEAR_COMMANDS);
   const cEng = carol.where(Issue, "teamId", "eng");
-  const cDes = carol.where(Issue, "teamId", "design");
+  const cDes = carol.where(Issue, "teamId", "des");
   await Promise.all([cEng.load(), cDes.load()]);
   check("carol cannot load eng issues", cEng.current.length === 0, cEng.current.length);
-  check("carol can load design issues", cDes.current.length === 1, cDes.current.length);
+  check("carol can load des issues", cDes.current.length === 2, cDes.current.length);
   aIss.title = "Secret eng title";
   await aIss.save();
   await until("bob sees it", () => bIss.title === "Secret eng title");
   await sleep(400);
   check("carol is never sent eng changes", carol.get(Issue, "e2e-1") === undefined);
   // A forged write from carol into an eng row is rejected by the sequencer.
-  const forged = carol.create(Issue, { identifier: "ENG-666", title: "forged", teamId: "eng" }, { id: "e2e-forged", syncGroups: ["team:eng"] });
+  const forged = carol.create(Issue, { identifier: "SYN-666", title: "forged", teamId: "eng" }, { id: "e2e-forged", syncGroups: ["team:eng"] });
   await forged.save().catch(() => null);
   await sleep(600);
   check("carol's write into team:eng is rejected", alice.get(Issue, "e2e-forged") === undefined && bob.get(Issue, "e2e-forged") === undefined);
@@ -157,29 +163,29 @@ async function issuesSuite() {
   bob.disconnect();
   bIss.title = "Edited offline by bob";
   await bIss.save();
-  await bob.runCommand(upvoteIssue, bIss, { delta: 5 });
-  await alice.runCommand(upvoteIssue, aIss, { delta: 2 });
+  await bob.runCommand(bumpEstimate, bIss, { delta: 5 });
+  await alice.runCommand(bumpEstimate, aIss, { delta: 2 });
   await sleep(300);
   await bob.connect();
   check(
     "offline edits and commands replay after reconnect",
-    await until("replay", () => aIss.votes === 27 && bIss.votes === 27 && aIss.title === "Edited offline by bob"),
-    [aIss.votes, bIss.votes, aIss.title],
+    await until("replay", () => aIss.estimate === 27 && bIss.estimate === 27 && aIss.title === "Edited offline by bob"),
+    [aIss.estimate, bIss.estimate, aIss.title],
   );
 
   // Rooms are isolated from each other.
-  const other = await newRoom("issues");
-  const eve = await connect(other, "eve", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
+  const other = await newRoom("linear");
+  const eve = await connect(other, "eve", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
   const eEng = eve.where(Issue, "teamId", "eng");
   await eEng.load();
-  check("another room does not see this room's data", eEng.current.length === 2 && eve.get(Issue, "e2e-1") === undefined, eEng.current.length);
+  check("another room does not see this room's data", eEng.current.length === 6 && eve.get(Issue, "e2e-1") === undefined, eEng.current.length);
 
   // A cold client reads the same converged state from R2 segments + hot rows.
-  const dave = await connect(room, "dave", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
+  const dave = await connect(room, "dave", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
   const dEng = dave.where(Issue, "teamId", "eng");
   await dEng.load();
   const dIss = dave.get(Issue, "e2e-1");
-  check("a cold client loads the converged row", dIss?.votes === 27 && dIss?.title === "Edited offline by bob" && text(dIss!) === text(aIss), dIss && [dIss.votes, dIss.title]);
+  check("a cold client loads the converged row", dIss?.estimate === 27 && dIss?.title === "Edited offline by bob" && text(dIss!) === text(aIss), dIss && [dIss.estimate, dIss.title]);
 
   // Presence: ephemeral state on a channel, relayed by the fan-out object and never stored.
   const seqBeforePresence = (await debug(room)).sequencer.manifest.headSeq + (await debug(room)).sequencer.walSize;
@@ -207,14 +213,14 @@ async function issuesSuite() {
   return { room, alice, bob, aIss, bIss };
 }
 
-/** `--verify-room=/issues/r/<room>`: after a deploy or restart, a room written by an earlier run is intact. */
+/** `--verify-room=/linear/r/<room>`: after a deploy or restart, a room written by an earlier run is intact. */
 async function verifyRoom(room: string) {
   console.log(`\npersistence: ${room} survived a Durable Object restart`);
-  const s = await connect(room, "zoe", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
+  const s = await connect(room, "zoe", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
   const eng = s.where(Issue, "teamId", "eng");
   await eng.load();
   const iss = s.get(Issue, "e2e-1");
-  check("row written before the restart is still there", iss !== undefined && iss.votes === 27, iss && [iss.title, iss.votes]);
+  check("row written before the restart is still there", iss !== undefined && iss.estimate === 27, iss && [iss.title, iss.estimate]);
   check("its shared text survived", !!iss && text(iss).includes("[alice]") && text(iss).includes("[bob]"));
   iss!.title = "written after restart";
   await iss!.save();
@@ -222,7 +228,7 @@ async function verifyRoom(room: string) {
   check("the room accepts writes again", await until("write", async () => (await debug(room)).sequencer.manifest.headSeq > d.sequencer.manifest.headSeq - 1));
 }
 
-async function loopAudit(ctx: Awaited<ReturnType<typeof issuesSuite>>) {
+async function loopAudit(ctx: Awaited<ReturnType<typeof linearCoreSuite>>) {
   console.log("\ndurable objects: call counts, no feedback loops, idle silence");
   const { room, alice, bob, aIss, bIss } = ctx;
   await sleep(500);
@@ -295,33 +301,16 @@ async function loopAudit(ctx: Awaited<ReturnType<typeof issuesSuite>>) {
   const later = await debug(room);
   check("no further alarms fire", later.sequencer.counters.alarms === end.sequencer.counters.alarms);
 
-  const frank = await connect(room, "frank", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
+  const frank = await connect(room, "frank", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
   const fEng = frank.where(Issue, "teamId", "eng");
   await fEng.load();
   const fIss = frank.get(Issue, "e2e-1");
-  check("a cold client reads correct data after compaction", fIss?.title === "flush 119" && fIss?.votes === 27 && fEng.current.length === 3, fIss && [fIss.title, fIss.votes, fEng.current.length]);
+  check("a cold client reads correct data after compaction", fIss?.title === "flush 119" && fIss?.estimate === 27 && fEng.current.length === 7, fIss && [fIss.title, fIss.estimate, fEng.current.length]);
   aIss.title = "after compaction";
   await aIss.save();
   check("live sync continues after compaction", await until("post-compaction delta", () => fIss?.title === "after compaction" && bIss.title === "after compaction"));
   void alice;
   void bob;
-}
-
-async function linearSuite() {
-  console.log("\nlinear: bootstrap, partial load, command");
-  const room = await newRoom("linear");
-  const groups = ["team:eng", "team:des", "team:plt"];
-  const a = await connect(room, "jaap", groups, LINEAR_MODELS, LINEAR_COMMANDS);
-  const b = await connect(room, "elena", groups, LINEAR_MODELS, LINEAR_COMMANDS);
-  const users = await allOf(a, LinearUser);
-  check("bootstrap carries users", users.length === 3, users.length);
-  const aEng = a.where(LinearIssue, "teamId", "eng");
-  const bEng = b.where(LinearIssue, "teamId", "eng");
-  await Promise.all([aEng.load(), bEng.load()]);
-  check("partial load returns seeded issues", aEng.current.length > 0, aEng.current.length);
-  const first = aEng.current[0]!;
-  await a.runCommand(moveIssueStatus, first, { status: "done" });
-  check("a status command reaches the other client", await until("status", () => b.get(LinearIssue, first.id)?.status === "done"));
 }
 
 async function orchestratorSuite() {
@@ -368,25 +357,25 @@ async function orchestratorSuite() {
 async function routingSuite() {
   console.log("\nrouting");
   const landing = await fetch(`${BASE}/`);
-  check("landing page", landing.status === 200 && (await landing.text()).includes("Three apps"));
-  check("malformed room is a 404", (await fetch(`${BASE}/issues/r/nope/`)).status === 404);
-  const old = await fetch(`${BASE}/issues/r/20260101-abcdefgh/`, { redirect: "manual" });
-  check("expired room redirects a visitor to a fresh one", old.status === 302 && old.headers.get("location") === "/issues/");
-  check("expired room refuses API calls without waking a Durable Object", (await fetch(`${BASE}/issues/r/20260101-abcdefgh/sync/bootstrap`)).status === 410);
-  check("future-dated room is rejected", (await fetch(`${BASE}/issues/r/20991231-abcdefgh/`)).status === 404);
+  check("landing page", landing.status === 200 && (await landing.text()).includes("Five apps"));
+  check("malformed room is a 404", (await fetch(`${BASE}/orchestrator/r/nope/`)).status === 404);
+  const old = await fetch(`${BASE}/orchestrator/r/20260101-abcdefgh/`, { redirect: "manual" });
+  check("expired room redirects a visitor to a fresh one", old.status === 302 && old.headers.get("location") === "/orchestrator/");
+  check("expired room refuses API calls without waking a Durable Object", (await fetch(`${BASE}/orchestrator/r/20260101-abcdefgh/sync/bootstrap`)).status === 410);
+  check("future-dated room is rejected", (await fetch(`${BASE}/orchestrator/r/20991231-abcdefgh/`)).status === 404);
   check("unknown app is a 404", (await fetch(`${BASE}/nope/`)).status === 404);
   // A returning browser goes back to its room; `?new` starts a fresh one.
-  const room = await newRoom("issues");
+  const room = await newRoom("orchestrator");
   const page = await fetch(`${BASE}${room}/`);
   const cookie = (page.headers.get("set-cookie") ?? "").split(";")[0]!;
   await page.arrayBuffer();
-  check("opening a room remembers it in a cookie", cookie === `sb_room_issues=${room.split("/").pop()}`, cookie);
-  const back = await fetch(`${BASE}/issues/`, { redirect: "manual", headers: { cookie } });
+  check("opening a room remembers it in a cookie", cookie === `sb_room_orchestrator=${room.split("/").pop()}`, cookie);
+  const back = await fetch(`${BASE}/orchestrator/`, { redirect: "manual", headers: { cookie } });
   check("the next visit returns to the same room", back.headers.get("location") === `${room}/`, back.headers.get("location"));
-  const fresh = await fetch(`${BASE}/issues/?new&user=elena`, { redirect: "manual", headers: { cookie } });
+  const fresh = await fetch(`${BASE}/orchestrator/?new&user=elena`, { redirect: "manual", headers: { cookie } });
   const freshLoc = fresh.headers.get("location") ?? "";
-  check("?new starts a fresh room and keeps other parameters", freshLoc !== `${room}/?user=elena` && /^\/issues\/r\/[a-z0-9-]+\/\?user=elena$/.test(freshLoc), freshLoc);
-  const stale = await fetch(`${BASE}/issues/`, { redirect: "manual", headers: { cookie: "sb_room_issues=20260101-abcdefgh" } });
+  check("?new starts a fresh room and keeps other parameters", freshLoc !== `${room}/?user=elena` && /^\/orchestrator\/r\/[a-z0-9-]+\/\?user=elena$/.test(freshLoc), freshLoc);
+  const stale = await fetch(`${BASE}/orchestrator/`, { redirect: "manual", headers: { cookie: "sb_room_orchestrator=20260101-abcdefgh" } });
   check("an expired remembered room is replaced", !(stale.headers.get("location") ?? "").includes("20260101-abcdefgh"));
 
   // Linear has one workspace for everyone: two browsers that never met land in the same room.
@@ -403,8 +392,8 @@ async function routingSuite() {
 /** Needs `wrangler dev --var TEST_HOOKS:1`: expires a room on demand and checks that nothing is left. */
 async function expirySuite() {
   console.log("\nroom expiry: data, alarm and sockets are all cleaned up");
-  const room = await newRoom("issues");
-  const a = await connect(room, "alice", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
+  const room = await newRoom("linear");
+  const a = await connect(room, "alice", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
   const eng = a.where(Issue, "teamId", "eng");
   await eng.load();
   for (let i = 0; i < 60; i++) {
@@ -426,15 +415,15 @@ async function expirySuite() {
   off?.();
   // The id is still inside its date window, so a new visit recreates the room from the seed.
   const after = await debug(room);
-  check("expired room kept no data: it is back at the seed", after.sequencer.manifest.headSeq === 10 && after.sequencer.manifest.segments.length === 1, after.sequencer.manifest);
+  check("expired room kept no data: it is back at the seed", after.sequencer.manifest.headSeq === LINEAR_SEED_EVENTS && after.sequencer.manifest.segments.length === 1, after.sequencer.manifest);
   check("recreated room has only its expiry alarm", after.sequencer.alarmAt === after.sequencer.expiresAt);
 }
 
 /** Needs `wrangler dev --var TEST_HOOKS:1`: a room an older build wrote starts over instead of failing every request. */
 async function olderFormatSuite() {
   console.log("\nroom written by an older build: it starts over from the seed");
-  const room = await newRoom("issues");
-  const a = await connect(room, "alice", ALL, ISSUES_MODELS, ISSUES_COMMANDS);
+  const room = await newRoom("linear");
+  const a = await connect(room, "alice", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
   const eng = a.where(Issue, "teamId", "eng");
   await eng.load();
   const edited = eng.current[0]!;
@@ -445,11 +434,11 @@ async function olderFormatSuite() {
   }
   await sleep(500);
   const before = await debug(room);
-  check("room has its own writes and segments", before.sequencer.manifest.headSeq > 10 && before.sequencer.manifest.segments.length >= 2, before.sequencer.manifest.headSeq);
+  check("room has its own writes and segments", before.sequencer.manifest.headSeq > LINEAR_SEED_EVENTS && before.sequencer.manifest.segments.length >= 2, before.sequencer.manifest.headSeq);
   const res = await fetch(`${BASE}${room}/api/test-older-format`, { method: "POST" });
   check("older-format hook ran", res.status === 200 && (await res.text()) === "older", res.status);
   const after = await debug(room);
-  check("the room answers, back at the seed", after.sequencer.manifest.headSeq === 10 && after.sequencer.manifest.segments.length === 1, after.sequencer.manifest);
+  check("the room answers, back at the seed", after.sequencer.manifest.headSeq === LINEAR_SEED_EVENTS && after.sequencer.manifest.segments.length === 1, after.sequencer.manifest);
   check("it has only its expiry alarm", after.sequencer.alarmAt === after.sequencer.expiresAt);
   // The client that was ahead of the new room bootstraps again: its edit is gone.
   check("a connected client follows the new room", await until("seed title", () => a.connectionState === "connected" && !edited.title.startsWith("older "), 10_000), edited.title);
@@ -465,9 +454,8 @@ try {
     throw null;
   }
   await routingSuite();
-  const ctx = await issuesSuite();
+  const ctx = await linearCoreSuite();
   await loopAudit(ctx);
-  await linearSuite();
   await orchestratorSuite();
   if (process.argv.includes("--test-hooks")) {
     await expirySuite();
