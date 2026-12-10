@@ -159,12 +159,18 @@ function writeValue(w: ByteWriter, val: unknown): void {
   w.u8(TAG_NULL);
 }
 
+const MAX_WIRE_DEPTH = 512;
+
 class ByteReader {
   private _pos = 0;
   private readonly _dv: DataView;
 
   constructor(private readonly _buf: Uint8Array) {
     this._dv = new DataView(_buf.buffer, _buf.byteOffset, _buf.byteLength);
+  }
+
+  remaining(): number {
+    return this._buf.length - this._pos;
   }
 
   u8(): number {
@@ -185,19 +191,21 @@ class ByteReader {
   }
 
   i32(): number {
+    if (this._pos + 4 > this._buf.length) throw new Error("Unexpected EOF in SBW1 int32");
     const v = this._dv.getInt32(this._pos, true);
     this._pos += 4;
     return v;
   }
 
   f64(): number {
+    if (this._pos + 8 > this._buf.length) throw new Error("Unexpected EOF in SBW1 float64");
     const v = this._dv.getFloat64(this._pos, true);
     this._pos += 8;
     return v;
   }
 
   bytes(len: number): Uint8Array {
-    if (this._pos + len > this._buf.length) throw new Error("Unexpected EOF in SBW1 bytes");
+    if (len > this.remaining()) throw new Error("Unexpected EOF in SBW1 bytes");
     const out = this._buf.slice(this._pos, this._pos + len);
     this._pos += len;
     return out;
@@ -205,14 +213,17 @@ class ByteReader {
 
   str(): string {
     const len = this.varint();
-    if (this._pos + len > this._buf.length) throw new Error("Unexpected EOF in SBW1 string");
+    if (len > this.remaining()) throw new Error("Unexpected EOF in SBW1 string");
     const out = textDecoder.decode(this._buf.subarray(this._pos, this._pos + len));
     this._pos += len;
     return out;
   }
 }
 
-function readValue(r: ByteReader): unknown {
+function readValue(r: ByteReader, depth: number): unknown {
+  if (depth > MAX_WIRE_DEPTH) {
+    throw new Error("SBW1 nesting too deep");
+  }
   const tag = r.u8();
   switch (tag) {
     case TAG_NULL:
@@ -235,16 +246,30 @@ function readValue(r: ByteReader): unknown {
     }
     case TAG_ARRAY: {
       const len = r.varint();
-      const arr = new Array(len);
-      for (let i = 0; i < len; i++) arr[i] = readValue(r);
+      // Each array item requires at least 1 tag byte.
+      if (len > r.remaining()) throw new Error("Unexpected EOF in SBW1 array");
+      const arr: unknown[] = [];
+      for (let i = 0; i < len; i++) arr.push(readValue(r, depth + 1));
       return arr;
     }
     case TAG_OBJECT: {
       const len = r.varint();
+      // Each object entry requires at least 1 byte for key length + 1 tag byte for value.
+      if (len * 2 > r.remaining()) throw new Error("Unexpected EOF in SBW1 object");
       const obj: Record<string, unknown> = {};
       for (let i = 0; i < len; i++) {
         const k = r.str();
-        obj[k] = readValue(r);
+        const v = readValue(r, depth + 1);
+        if (k === "__proto__") {
+          Object.defineProperty(obj, k, {
+            value: v,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          obj[k] = v;
+        }
       }
       return obj;
     }
@@ -278,5 +303,5 @@ export function decodeWire<T = unknown>(bytes: Uint8Array): T {
     throw new Error("Invalid SBW1 binary frame magic");
   }
   const r = new ByteReader(bytes.subarray(4));
-  return readValue(r) as T;
+  return readValue(r, 0) as T;
 }

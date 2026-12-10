@@ -212,6 +212,110 @@ fn fold_inputs(state: &mut CrdtFieldState) -> Vec<Vec<u8>> {
     inputs
 }
 
+/// Pre-validate unchecked `try_reserve` length prefixes in a `yrs` v1 update
+/// before calling into `yrs::merge_updates_v1`. `yrs 0.21` calls
+/// `HashMap::try_reserve(clients_len)` and `VecDeque::try_reserve(blocks_len)`
+/// without checking those counts against the remaining input length, so a
+/// 10-byte hostile update can request multi-gigabyte allocations and OOM-kill
+/// a 128 MB isolate.
+#[cfg(feature = "yrs")]
+fn validate_yrs_v1_update(bytes: &[u8]) -> Result<()> {
+    fn read_var_u32(slice: &[u8], pos: &mut usize) -> Result<u32> {
+        let mut out: u32 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let &b = slice
+                .get(*pos)
+                .ok_or_else(|| Error::Validation("truncated yrs update".into()))?;
+            *pos += 1;
+            if shift >= 35 {
+                return Err(Error::Validation("yrs varint overflow".into()));
+            }
+            out |= u32::from(b & 0x7f).wrapping_shl(shift);
+            if b & 0x80 == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+    }
+
+    fn validate_delete_set(bytes: &[u8], pos: &mut usize) -> Result<()> {
+        if *pos >= bytes.len() {
+            return Ok(());
+        }
+        let ds_clients = read_var_u32(bytes, pos)? as usize;
+        if ds_clients > bytes.len().saturating_sub(*pos) / 2 {
+            return Err(Error::Validation(format!(
+                "yrs delete set claims {ds_clients} clients in {} bytes",
+                bytes.len()
+            )));
+        }
+        for _ in 0..ds_clients {
+            // client id (varint u64)
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                *pos += 1;
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            let ranges_len = read_var_u32(bytes, pos)? as usize;
+            // Each deleted range takes at least 2 bytes (clock + len).
+            if ranges_len > bytes.len().saturating_sub(*pos) / 2 {
+                return Err(Error::Validation(format!(
+                    "yrs delete set claims {ranges_len} ranges in {} bytes",
+                    bytes.len()
+                )));
+            }
+            for _ in 0..ranges_len {
+                let _ = read_var_u32(bytes, pos)?;
+                let _ = read_var_u32(bytes, pos)?;
+            }
+        }
+        Ok(())
+    }
+
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut pos = 0usize;
+    let clients_len = read_var_u32(bytes, &mut pos)? as usize;
+    // Each client entry requires at least 3 bytes (blocks_len, client, clock).
+    if clients_len > bytes.len().saturating_sub(pos) / 3 {
+        return Err(Error::Validation(format!(
+            "yrs update claims {clients_len} clients in {} bytes",
+            bytes.len()
+        )));
+    }
+    let mut all_empty_blocks = true;
+    for _ in 0..clients_len {
+        let blocks_len = read_var_u32(bytes, &mut pos)? as usize;
+        if blocks_len > bytes.len().saturating_sub(pos) {
+            return Err(Error::Validation(format!(
+                "yrs update claims {blocks_len} blocks in {} bytes",
+                bytes.len()
+            )));
+        }
+        if blocks_len > 0 {
+            all_empty_blocks = false;
+            break;
+        }
+        // client id (varint u64) + clock (varint u32)
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            pos += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let _ = read_var_u32(bytes, &mut pos)?;
+    }
+    if all_empty_blocks {
+        validate_delete_set(bytes, &mut pos)?;
+    }
+    Ok(())
+}
+
 impl CrdtMerger for BuiltInCrdtMerger<'_> {
     fn compact(&self, model: &str, field: &str, state: &mut CrdtFieldState) -> Result<()> {
         let codec = self.codec_for(model, field);
@@ -231,6 +335,9 @@ impl CrdtMerger for BuiltInCrdtMerger<'_> {
                     return Ok(());
                 }
                 let inputs = fold_inputs(state);
+                for u in &inputs {
+                    validate_yrs_v1_update(u)?;
+                }
                 state.checkpoint = yrs::merge_updates_v1(&inputs)
                     .map_err(|e| Error::Validation(format!("yrs merge failed: {e}")))?;
                 state.updates.clear();

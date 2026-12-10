@@ -37,11 +37,33 @@ export const DEFAULT_MAX_BLOCK_SYNC_GROUPS = 64;
 /** Bytes read from the end of a pack in the hope of getting trailer and footer in one request. */
 const TAIL_READ_BYTES = 8 * 1024;
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function packCrc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    c = CRC32_TABLE[(c ^ bytes[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 export interface PackBlockIndexEntry {
   firstSeq: number;
   lastSeq: number;
   offset: number;
   len: number;
+  /** IEEE CRC32 checksum of the raw SBW1 block bytes (detects bit-rot / silent corruption). */
+  crc32?: number;
   /**
    * Every sync group an event of the block is visible to or was removed from.
    * `[]`: the block holds a public event (or too many groups) and is never skipped.
@@ -205,6 +227,7 @@ export function encodeDeltaPack(
       lastSeq: current[current.length - 1]!.seq,
       offset,
       len: bytes.byteLength,
+      crc32: packCrc32(bytes),
       syncGroups: unskippable || groups.size > maxGroups ? [] : Array.from(groups),
     });
     chunks.push(bytes);
@@ -247,7 +270,15 @@ function parseTrailer(tail: Uint8Array, key: string): { footerOffset: number; fo
   return { footerOffset: view.getUint32(8, true), footerLen: view.getUint32(12, true) };
 }
 
-function decodeBlock(bytes: Uint8Array): CommittedEvent[] {
+function decodeBlock(bytes: Uint8Array, expectedCrc32?: number): CommittedEvent[] {
+  if (expectedCrc32 !== undefined) {
+    const actual = packCrc32(bytes);
+    if (actual !== expectedCrc32) {
+      throw new Error(
+        `pack block CRC32 mismatch (expected 0x${expectedCrc32.toString(16)}, got 0x${actual.toString(16)})`,
+      );
+    }
+  }
   return decodeWire<CommittedEvent[]>(bytes);
 }
 
@@ -257,7 +288,7 @@ export function decodeDeltaPack(bytes: Uint8Array): { footer: PackFooter; events
   const footer = decodeWire<PackFooter>(bytes.subarray(footerOffset, footerOffset + footerLen));
   const events: CommittedEvent[] = [];
   for (const block of footer.blocks) {
-    events.push(...decodeBlock(bytes.subarray(block.offset, block.offset + block.len)));
+    events.push(...decodeBlock(bytes.subarray(block.offset, block.offset + block.len), block.crc32));
   }
   return { footer, events };
 }
@@ -382,7 +413,7 @@ async function readPackBlocks(
       }
     }),
   );
-  return blocks.map((block) => decodeBlock(bytesByBlock.get(block)!));
+  return blocks.map((block) => decodeBlock(bytesByBlock.get(block)!, block.crc32));
 }
 
 /** Push the events of one pack after `fold.lastSeq` (and `<= upToSeq`) into `fold`, reading only the blocks needed. */

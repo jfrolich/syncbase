@@ -510,6 +510,9 @@ export class OpfsWorkerHost {
         try {
           await ready.dirs.dbDir.removeEntry("pending.sbw1");
         } catch {}
+        try {
+          await ready.dirs.dbDir.removeEntry("pending.sbw1.bak");
+        } catch {}
       }
     });
     return { resetEpoch };
@@ -575,7 +578,7 @@ export class OpfsWorkerHost {
         // removed in the background. This session's files have their own prefix (`_fileNonce`),
         // so none of them is a candidate.
         this._orphanSweep = this.sweepOrphans(dirs.objDir, new Set(objectsOnDisk.values()));
-        pendingBytes = await this.readOpfsFile(dirs.dbDir, "pending.sbw1");
+        pendingBytes = await this.readCrashSafePending(dirs.dbDir);
         if (restored?.schemaVersion === null && pendingBytes && pendingBytes.length > 0) {
           // No replica, but unsent writes: `schema.json` names the version that wrote them
           // (none: a build before it, version 1).
@@ -621,7 +624,7 @@ export class OpfsWorkerHost {
             const all = decodeWire<PendingMutation[]>(pendingBytes);
             const kept = canMigrate ? this._migrations.migratePendingMutations(all, savedVersion, this._schemaVersion) : [];
             pendingBytes = kept.length > 0 ? encodeWire(kept) : null;
-            await this.writeOpfsFile(dirs.dbDir, "pending.sbw1", pendingBytes ?? new Uint8Array());
+            await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", pendingBytes ?? encodeWire([]));
           }
           this._openedReplica = { savedVersion, outcome: canMigrate ? "migrated" : "discarded" };
         } else {
@@ -1012,8 +1015,26 @@ export class OpfsWorkerHost {
     if (!ready.dirs) return;
     const bytes = encodeWire([...ready.livePending.values()]);
     try {
-      await this.writeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
+      await this.writeCrashSafeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
     } catch {}
+  }
+
+  /**
+   * Read `pending.sbw1`, falling back to `pending.sbw1.bak` if the primary file
+   * was truncated or corrupted by a mid-write crash or `QuotaExceededError`.
+   */
+  private async readCrashSafePending(dbDir: OpfsDirectoryHandleLike): Promise<Uint8Array | null> {
+    for (const name of ["pending.sbw1", "pending.sbw1.bak"] as const) {
+      const bytes = await this.readOpfsFile(dbDir, name);
+      if (!bytes || bytes.length === 0) continue;
+      try {
+        const decoded = decodeWire<PendingMutation[]>(bytes);
+        if (Array.isArray(decoded)) return bytes;
+      } catch {
+        // Try backup slot
+      }
+    }
+    return null;
   }
 
   /** An engine with the app's commands registered, unlogged. */
@@ -1189,58 +1210,78 @@ export class OpfsWorkerHost {
     /** `schemaFingerprint` of the schema the replica was saved under (`null`: not recorded). */
     schemaHash: string | null;
   } | null> {
-    const manifestBytes = await this.readOpfsFile(dbDir, "manifest.json");
-    if (!manifestBytes) return { engine: null, slicesJson: "[]", partitionSeqs: {}, syncGroups: null, synced: false, schemaVersion: null, schemaHash: null };
-    let manifest: {
-      format?: number;
-      engine?: unknown;
-      files?: Record<string, string>;
-      loadedSlices?: unknown[];
-      partitionSeqs?: PartitionCursorMap;
-      syncGroups?: string[];
-      synced?: boolean;
-      schemaVersion?: number;
-      schemaHash?: string;
-    };
-    try {
-      manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
-    } catch {
-      return null;
+    const primaryBytes = await this.readOpfsFile(dbDir, "manifest.json");
+    const backupBytes = await this.readOpfsFile(dbDir, "manifest.json.bak");
+    if (!primaryBytes && !backupBytes) {
+      return { engine: null, slicesJson: "[]", partitionSeqs: {}, syncGroups: null, synced: false, schemaVersion: null, schemaHash: null };
     }
-    if (manifest.format !== OPFS_FORMAT || !manifest.engine || !manifest.files || !this._wasm.WasmEngine.openStored) return null;
-    const keys = Object.keys(manifest.files);
-    const blobs: Uint8Array[] = [];
-    for (const key of keys) {
-      const bytes = await this.readOpfsFile(objDir, manifest.files[key]!);
-      if (!bytes) return null;
-      blobs.push(bytes);
-      objectsOnDisk.set(key, manifest.files[key]!);
+    for (const manifestBytes of [primaryBytes, backupBytes]) {
+      if (!manifestBytes || manifestBytes.length === 0) continue;
+      let manifest: {
+        format?: number;
+        engine?: unknown;
+        files?: Record<string, string>;
+        loadedSlices?: unknown[];
+        partitionSeqs?: PartitionCursorMap;
+        syncGroups?: string[];
+        synced?: boolean;
+        schemaVersion?: number;
+        schemaHash?: string;
+      };
+      try {
+        manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+      } catch {
+        continue;
+      }
+      if (manifest.format !== OPFS_FORMAT || !manifest.engine || !manifest.files || !this._wasm.WasmEngine.openStored) {
+        continue;
+      }
+      const keys = Object.keys(manifest.files);
+      const blobs: Uint8Array[] = [];
+      let allPresent = true;
+      const loadedMap = new Map<string, string>();
+      for (const key of keys) {
+        const bytes = await this.readOpfsFile(objDir, manifest.files[key]!);
+        if (!bytes) {
+          allPresent = false;
+          break;
+        }
+        blobs.push(bytes);
+        loadedMap.set(key, manifest.files[key]!);
+      }
+      if (!allPresent) continue;
+      let engine: RustWasmEngineInstance;
+      // A store this build cannot open (an older format, corrupt bytes) is unusable like a missing
+      // file: try the backup slot, else the caller wipes it and the client bootstraps again.
+      try {
+        engine = this._wasm.WasmEngine.openStored(schemaJson, JSON.stringify(manifest.engine), JSON.stringify(keys), blobs);
+      } catch {
+        continue;
+      }
+      objectsOnDisk.clear();
+      for (const [k, v] of loadedMap) objectsOnDisk.set(k, v);
+      this.prepareEngine(engine);
+      return {
+        engine,
+        slicesJson: Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]",
+        partitionSeqs: manifest.partitionSeqs && typeof manifest.partitionSeqs === "object" ? { ...manifest.partitionSeqs } : {},
+        syncGroups: Array.isArray(manifest.syncGroups) ? [...manifest.syncGroups] : null,
+        synced: manifest.synced === true,
+        // A replica saved before versions were recorded is version 1.
+        schemaVersion: typeof manifest.schemaVersion === "number" ? manifest.schemaVersion : 1,
+        schemaHash: typeof manifest.schemaHash === "string" ? manifest.schemaHash : null,
+      };
     }
-    let engine: RustWasmEngineInstance;
-    // A store this build cannot open (an older format, corrupt bytes) is unusable like a missing
-    // file: the caller wipes it and the client bootstraps again.
-    try {
-      engine = this._wasm.WasmEngine.openStored(schemaJson, JSON.stringify(manifest.engine), JSON.stringify(keys), blobs);
-    } catch {
-      return null;
-    }
-    this.prepareEngine(engine);
-    return {
-      engine,
-      slicesJson: Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]",
-      partitionSeqs: manifest.partitionSeqs && typeof manifest.partitionSeqs === "object" ? { ...manifest.partitionSeqs } : {},
-      syncGroups: Array.isArray(manifest.syncGroups) ? [...manifest.syncGroups] : null,
-      synced: manifest.synced === true,
-      // A replica saved before versions were recorded is version 1.
-      schemaVersion: typeof manifest.schemaVersion === "number" ? manifest.schemaVersion : 1,
-      schemaHash: typeof manifest.schemaHash === "string" ? manifest.schemaHash : null,
-    };
+    return null;
   }
 
   /** Remove the saved confirmed state (manifest and segments); the offline queue file is kept. */
   private async wipeConfirmedFiles(dirs: OpfsDirs): Promise<void> {
     try {
       await dirs.dbDir.removeEntry("manifest.json");
+    } catch {}
+    try {
+      await dirs.dbDir.removeEntry("manifest.json.bak");
     } catch {}
     try {
       await dirs.dbDir.removeEntry("objects", { recursive: true });
@@ -1298,8 +1339,24 @@ export class OpfsWorkerHost {
     if (Object.keys(persistedPartitionSeqs).length > 0) manifest.partitionSeqs = persistedPartitionSeqs;
     if (syncGroups) manifest.syncGroups = syncGroups;
     manifest.synced = ready.synced;
-    await this.writeOpfsFile(dirs.dbDir, "manifest.json", new TextEncoder().encode(JSON.stringify(manifest)));
+    await this.writeCrashSafeOpfsFile(dirs.dbDir, "manifest.json", new TextEncoder().encode(JSON.stringify(manifest)));
     return true;
+  }
+
+  /**
+   * Two-phase crash-safe write for mutable OPFS metadata (`manifest.json`,
+   * `pending.sbw1`): writes `${name}.bak` first and flushes it before writing
+   * `${name}`. A mid-write tab/worker kill or `QuotaExceededError` after
+   * `truncate(0)` on either slot always leaves the other slot holding a
+   * complete, parseable version.
+   */
+  private async writeCrashSafeOpfsFile(
+    dir: OpfsDirectoryHandleLike,
+    name: string,
+    bytes: Uint8Array,
+  ): Promise<void> {
+    await this.writeOpfsFile(dir, `${name}.bak`, bytes);
+    await this.writeOpfsFile(dir, name, bytes);
   }
 
   private async writeOpfsFile(

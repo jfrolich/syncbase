@@ -30,7 +30,13 @@ pub const DEFAULT_INDEX_BLOCK_SIZE: usize = 32 * 1024;
 /// Size at which compaction cuts an output file.
 pub const DEFAULT_INDEX_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on a decompressed block, guarding against corrupt size prefixes.
-const MAX_DECOMPRESSED_BLOCK: usize = 256 * 1024 * 1024;
+const MAX_DECOMPRESSED_BLOCK: usize = 64 * 1024 * 1024;
+
+/// Maximum mathematically possible uncompressed bytes for an LZ4 block of
+/// `compressed_len` bytes (each 0xFF match-length byte adds at most 255 bytes).
+fn lz4_max_uncompressed(compressed_len: usize) -> usize {
+    compressed_len.saturating_mul(256).saturating_add(4096)
+}
 
 /// Object key of an index file: `index/<id>.sbidx`.
 pub fn index_object_key(id: &str) -> String {
@@ -311,8 +317,12 @@ fn unpack_block(
         return Err(corrupt("truncated compressed block"));
     }
     let size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if size > MAX_DECOMPRESSED_BLOCK {
-        return Err(corrupt(format!("compressed block claims {size} bytes")));
+    let max_possible = lz4_max_uncompressed(bytes.len() - 4).min(MAX_DECOMPRESSED_BLOCK);
+    if size > max_possible {
+        return Err(corrupt(format!(
+            "compressed block claims {size} bytes (max {max_possible} for {} compressed bytes)",
+            bytes.len() - 4
+        )));
     }
     lz4_flex::block::decompress_size_prepended(bytes)
         .map_err(|e| corrupt(format!("lz4 block decode failed: {e}")))

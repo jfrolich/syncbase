@@ -1945,7 +1945,7 @@ export class WorkspaceSequencer {
     // The snapshot is taken: commits may go on while it uploads.
     unlockCommits?.();
     try {
-      await this._r2.put(r2Key, bytes, { httpMetadata: immutable });
+      await this._objectStore!.put(r2Key, bytes, { httpMetadata: immutable });
       if (packEvents) {
         // Before the manifest swap and the WAL trim, so the deltas never exist
         // nowhere. The key is the seq range the consolidation covers;

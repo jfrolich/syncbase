@@ -74,8 +74,8 @@ export async function verifySyncbaseToken(
   if (parts.length !== 3) return null;
   const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
   try {
-    const header = JSON.parse(dec.decode(base64UrlDecode(headerB64))) as { alg?: string };
-    if (header.alg !== "HS256") return null;
+    const header = JSON.parse(dec.decode(base64UrlDecode(headerB64))) as { alg?: unknown } | null;
+    if (!header || typeof header !== "object" || header.alg !== "HS256") return null;
 
     const key = await importHmacKey(secret);
     const sigBytes = base64UrlDecode(sigB64);
@@ -87,14 +87,30 @@ export async function verifySyncbaseToken(
     );
     if (!valid) return null;
 
-    const claims = JSON.parse(dec.decode(base64UrlDecode(payloadB64))) as SyncbaseJwtClaims;
-    if (!claims.sub || !claims.workspaceId || !Array.isArray(claims.syncGroups)) {
+    const claims = JSON.parse(dec.decode(base64UrlDecode(payloadB64))) as Record<string, unknown> | null;
+    if (
+      !claims ||
+      typeof claims !== "object" ||
+      typeof claims.sub !== "string" ||
+      claims.sub.length === 0 ||
+      typeof claims.workspaceId !== "string" ||
+      claims.workspaceId.length === 0 ||
+      !Array.isArray(claims.syncGroups) ||
+      !claims.syncGroups.every((g) => typeof g === "string")
+    ) {
       return null;
     }
-    if (typeof claims.exp === "number" && claims.exp < nowSeconds) {
-      return null;
+    if (claims.exp !== undefined) {
+      if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp < nowSeconds) {
+        return null;
+      }
     }
-    return claims;
+    if (claims.roles !== undefined) {
+      if (!Array.isArray(claims.roles) || !claims.roles.every((r) => typeof r === "string")) {
+        return null;
+      }
+    }
+    return claims as unknown as SyncbaseJwtClaims;
   } catch {
     return null;
   }

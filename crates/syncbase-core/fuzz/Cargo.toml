@@ -1,0 +1,46 @@
+[package]
+name = "syncbase-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+crc32fast = "1.4"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+serde_json = "1.0"
+syncbase-core = { path = "..", features = ["yrs"] }
+
+[[bin]]
+name = "fuzz_segment_v8"
+path = "fuzz_targets/fuzz_segment_v8.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_index_sbidx"
+path = "fuzz_targets/fuzz_index_sbidx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wire_and_manifest"
+path = "fuzz_targets/fuzz_wire_and_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_query_differential"
+path = "fuzz_targets/fuzz_query_differential.rs"
+test = false
+doc = false
+bench = false

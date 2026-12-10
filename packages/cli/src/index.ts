@@ -37,10 +37,12 @@ import {
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { DIAGNOSE_USAGE, SERVE_USAGE, ServeStartupError, ServeUsageError, runDiagnose, startSyncbaseServe } from "./serve.ts";
 import { GC_USAGE, runGcCommand } from "./gc.ts";
+import { VERIFY_USAGE, runVerifyCommand } from "./verify.ts";
 import { loadSchemaIRFromInput, parseFlags } from "./shared.ts";
 
 export * from "./serve.ts";
 export * from "./gc.ts";
+export * from "./verify.ts";
 
 export async function runCli(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
@@ -62,6 +64,8 @@ export async function runCli(argv: string[]): Promise<number> {
         "                                                        Check the object store's conditional writes and range reads",
         "  gc (--s3-bucket <name> --s3-endpoint <url> ... | --object-dir <dir>) [--apply]",
         "                                                        Report what garbage collection finds; `gc --help` lists every flag",
+        "  verify (--s3-bucket <name> --s3-endpoint <url> ... | --object-dir <dir>) [--schema <path>]",
+        "                                                        Scrub object-store integrity, CRCs, packs, and search index parity",
       ].join("\n"),
     );
     return 0;
@@ -436,6 +440,14 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
     return runGcCommand(rest);
+  }
+
+  if (cmd === "verify") {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      console.log(VERIFY_USAGE);
+      return 0;
+    }
+    return runVerifyCommand(rest);
   }
 
   console.error(`Unknown command: ${cmd}`);

@@ -188,14 +188,20 @@ impl IndexBlock {
             if n_frames == 0 {
                 return Err(corrupt("list chunk without frames"));
             }
+            let next_total = total_frames
+                .checked_add(n_frames)
+                .ok_or_else(|| corrupt("frame count overflow in block"))?;
+            if next_total > r.remaining() / 4 {
+                return Err(corrupt("frame count exceeds block size"));
+            }
             frame_counts.push(n_frames);
             lists.push(BlockList {
                 kind: ListKind::of(&key.index_name),
                 key,
                 list_count,
-                frames: total_frames..total_frames + n_frames,
+                frames: total_frames..next_total,
             });
-            total_frames += n_frames;
+            total_frames = next_total;
         }
         let mut frames = Vec::with_capacity(total_frames);
         let mut body_offset = 0usize;

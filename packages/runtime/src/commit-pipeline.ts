@@ -310,6 +310,23 @@ export async function planCommit(
         continue;
       }
 
+      // Default authorization check #3: enforce the model's `allowedSyncGroupPrefixes` when declared.
+      const allowedPrefixes = ctx.schema.models[opToApply.model]?.allowedSyncGroupPrefixes;
+      if (
+        allowedPrefixes &&
+        allowedPrefixes.length > 0 &&
+        requestedTargetGroups.length > 0 &&
+        !requestedTargetGroups.every((g) => allowedPrefixes.some((p) => g.startsWith(p)))
+      ) {
+        for (const cid of allEventIds) {
+          rejected.push({
+            clientEventId: cid,
+            reason: `forbidden: target sync groups must match allowed prefixes (${allowedPrefixes.join(", ")})`,
+          });
+        }
+        continue;
+      }
+
       if (ctx.beforeWrite) {
         const verdict = await ctx.beforeWrite({
           workspaceId: ctx.workspaceId,

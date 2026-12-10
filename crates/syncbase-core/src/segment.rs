@@ -187,7 +187,13 @@ fn default_schema_version() -> u32 {
     1
 }
 /// Upper bound on a decompressed block, guarding against corrupt size prefixes.
-const MAX_DECOMPRESSED_BLOCK: usize = 256 * 1024 * 1024;
+const MAX_DECOMPRESSED_BLOCK: usize = 64 * 1024 * 1024;
+
+/// Maximum mathematically possible uncompressed bytes for an LZ4 block of
+/// `compressed_len` bytes (each 0xFF match-length byte adds at most 255 bytes).
+fn lz4_max_uncompressed(compressed_len: usize) -> usize {
+    compressed_len.saturating_mul(256).saturating_add(4096)
+}
 
 /// LZ4-compress an encoded block, keeping the raw bytes when compression
 /// does not shrink them. Returns `(stored_bytes, compressed)`.
@@ -254,9 +260,11 @@ fn decompress_block(bytes: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::CorruptSegment("truncated compressed block".into()));
     }
     let size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if size > MAX_DECOMPRESSED_BLOCK {
+    let max_possible = lz4_max_uncompressed(bytes.len() - 4).min(MAX_DECOMPRESSED_BLOCK);
+    if size > max_possible {
         return Err(Error::CorruptSegment(format!(
-            "compressed block claims {size} bytes"
+            "compressed block claims {size} bytes (max {max_possible} for {} compressed bytes)",
+            bytes.len() - 4
         )));
     }
     lz4_flex::block::decompress_size_prepended(bytes)
@@ -963,7 +971,7 @@ impl SegmentReader {
         footer: &SegmentFooter,
         entry: &DataBlockEntry,
     ) -> Result<Vec<DocRow>> {
-        let mut out = Vec::with_capacity(entry.row_count as usize);
+        let mut out = Vec::new();
         Self::decode_data_block_sized(bytes, segment_id, footer, entry, &mut 0, |k, v, id| {
             out.push((k, v, id))
         })?;
@@ -1063,7 +1071,7 @@ impl SegmentReader {
         entry: &DataBlockEntry,
         raw_len: &mut usize,
     ) -> Result<Vec<BlockRow>> {
-        let mut out = Vec::with_capacity(entry.row_count as usize);
+        let mut out = Vec::new();
         let block = StoredBlock::of(segment_id, footer, entry);
         Self::read_stored_block(bytes, &block, raw_len, RowBytes::read, |k, v, id| out.push((k, v, id)))?;
         Ok(out)

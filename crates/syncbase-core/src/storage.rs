@@ -40,10 +40,92 @@ pub enum ConditionalGetResult {
     NotFound,
 }
 
-/// Etag derived from the object's bytes. Used by stores that keep no version
-/// of their own (the trait defaults and `FsObjectStore`).
+/// Compact pure-Rust FIPS 180-4 SHA-256 (zero extra dependencies, safe on wasm32).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Cryptographic content etag (SHA-256 + byte length). Used by stores that keep
+/// no version of their own (the trait defaults and `FsObjectStore`), eliminating
+/// 32-bit CRC32 collision risks on conditional `If-Match` swaps.
 pub fn content_etag(data: &[u8]) -> String {
-    format!("c{:08x}-{:x}", crc32fast::hash(data), data.len())
+    let digest = sha256(data);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("s{hex}-{:x}", data.len())
 }
 
 /// Byte-range object store abstraction implemented by OPFS (browser Worker),
@@ -625,14 +707,17 @@ pub use fs::{FsObjectStore, FsWalStore};
 #[cfg(not(target_arch = "wasm32"))]
 mod fs {
     use std::fs::{self, File, OpenOptions};
-    use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+    use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
     use super::{content_etag, ObjectStore, PutCondition, WalStore};
     use crate::error::{Error, Result};
     use crate::manifest::Manifest;
     use crate::mutation::CommittedEvent;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn io_err(context: &str, e: std::io::Error) -> Error {
         if e.kind() == ErrorKind::NotFound {
@@ -642,18 +727,44 @@ mod fs {
         }
     }
 
-    /// Write `data` to `path` atomically (temp file + fsync + rename).
+    /// Fsync a directory on POSIX so renames, creates, and unlinks survive power loss.
+    fn sync_dir(dir: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let f = File::open(dir).map_err(|e| io_err(&dir.display().to_string(), e))?;
+            f.sync_all()
+                .map_err(|e| io_err(&dir.display().to_string(), e))?;
+        }
+        #[cfg(not(unix))]
+        let _ = dir;
+        Ok(())
+    }
+
+    /// Write `data` to `path` atomically (unique temp file + fsync + rename + parent dir fsync).
     fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         let ctx = path.display().to_string();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         // `%t` is never produced by `encode_key`, so temp files cannot collide
-        // with (or be listed as) object keys.
+        // with (or be listed as) object keys, and unique pid+seq avoids races
+        // between concurrent writers on the same key.
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push("%tmp");
+        tmp.push(format!("%t{}-{seq}", std::process::id()));
         let tmp = PathBuf::from(tmp);
-        let mut f = File::create(&tmp).map_err(|e| io_err(&ctx, e))?;
-        f.write_all(data).map_err(|e| io_err(&ctx, e))?;
-        f.sync_all().map_err(|e| io_err(&ctx, e))?;
-        fs::rename(&tmp, path).map_err(|e| io_err(&ctx, e))
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err(&ctx, e));
+        }
+        if let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
     }
 
     /// Escape an object key into a single safe file name (`%XX` for anything
@@ -746,7 +857,7 @@ mod fs {
 
         fn delete(&self, key: &str) -> Result<()> {
             match fs::remove_file(self.path(key)) {
-                Ok(()) => Ok(()),
+                Ok(()) => sync_dir(&self.root),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(io_err(key, e)),
             }
@@ -802,8 +913,43 @@ mod fs {
         }
     }
 
-    /// `WalStore` keeping the hot WAL as JSON lines (`wal.jsonl`) and the
-    /// manifest as `manifest.json` under `root`, both fsynced on write.
+    /// Encode one WAL event as a CRC32-checksummed JSON line: `!<8-hex-crc32> <json>\n`.
+    fn encode_wal_line(ev: &CommittedEvent, out: &mut Vec<u8>) -> Result<()> {
+        let json = serde_json::to_vec(ev).map_err(|e| Error::Serialization(e.to_string()))?;
+        let crc = crc32fast::hash(&json);
+        let header = format!("!{crc:08x} ");
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(&json);
+        out.push(b'\n');
+        Ok(())
+    }
+
+    /// Parse one raw WAL line (without trailing `\n` / `\r`). Supports both
+    /// CRC32-framed lines (`!<8-hex> <json>`) and legacy unframed JSON lines.
+    fn decode_wal_line(raw: &[u8]) -> std::result::Result<CommittedEvent, String> {
+        let line = std::str::from_utf8(raw).map_err(|e| format!("invalid UTF-8: {e}"))?;
+        let json_str = if let Some(rest) = line.strip_prefix('!') {
+            if rest.len() < 9 || rest.as_bytes()[8] != b' ' {
+                return Err("malformed WAL checksum frame header".to_string());
+            }
+            let expected = u32::from_str_radix(&rest[..8], 16)
+                .map_err(|_| "invalid WAL checksum hex".to_string())?;
+            let payload = &rest[9..];
+            let actual = crc32fast::hash(payload.as_bytes());
+            if actual != expected {
+                return Err(format!(
+                    "WAL line CRC32 mismatch (expected {expected:08x}, got {actual:08x})"
+                ));
+            }
+            payload
+        } else {
+            line
+        };
+        serde_json::from_str::<CommittedEvent>(json_str).map_err(|e| e.to_string())
+    }
+
+    /// `WalStore` keeping the hot WAL as CRC32-framed JSON lines (`wal.jsonl`)
+    /// and the manifest as `manifest.json` under `root`, both fsynced on write.
     #[derive(Debug)]
     pub struct FsWalStore {
         wal_path: PathBuf,
@@ -822,25 +968,69 @@ mod fs {
             })
         }
 
+        /// Read all valid WAL events. If the *final* record is truncated or
+        /// corrupted (e.g. partial write, missing newline, or NUL zero-fill from
+        /// a crash mid-append), truncate the file back to the last valid newline
+        /// offset so recovery is clean and future appends do not glue onto junk.
+        /// Any *interior* corruption returns `Error::CorruptSegment`.
         fn read_all(&self) -> Result<Vec<CommittedEvent>> {
             let ctx = self.wal_path.display().to_string();
-            let f = match File::open(&self.wal_path) {
-                Ok(f) => f,
+            let bytes = match fs::read(&self.wal_path) {
+                Ok(b) => b,
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(e) => return Err(io_err(&ctx, e)),
             };
             let mut events = Vec::new();
-            for line in BufReader::new(f).lines() {
-                let line = line.map_err(|e| io_err(&ctx, e))?;
-                if line.trim().is_empty() {
+            let mut offset = 0usize;
+            let mut truncate_to: Option<usize> = None;
+
+            while offset < bytes.len() {
+                let rel_nl = bytes[offset..].iter().position(|&b| b == b'\n');
+                let (line_end, next_offset, is_final) = match rel_nl {
+                    Some(pos) => {
+                        let end = offset + pos;
+                        let next = end + 1;
+                        (end, next, next == bytes.len())
+                    }
+                    None => (bytes.len(), bytes.len(), true),
+                };
+                let mut raw = &bytes[offset..line_end];
+                if raw.ends_with(b"\r") {
+                    raw = &raw[..raw.len() - 1];
+                }
+                if raw.iter().all(|b| b.is_ascii_whitespace()) {
+                    offset = next_offset;
                     continue;
                 }
-                match serde_json::from_str::<CommittedEvent>(&line) {
-                    Ok(ev) => events.push(ev),
-                    // A torn final line from a crash mid-append is ignored.
-                    Err(e) if e.is_eof() => break,
-                    Err(e) => return Err(Error::Serialization(e.to_string())),
+                // A line without a trailing newline at EOF was torn mid-append.
+                if rel_nl.is_none() {
+                    truncate_to = Some(offset);
+                    break;
                 }
+                match decode_wal_line(raw) {
+                    Ok(ev) => {
+                        events.push(ev);
+                        offset = next_offset;
+                    }
+                    Err(_) if is_final => {
+                        truncate_to = Some(offset);
+                        break;
+                    }
+                    Err(msg) => {
+                        return Err(Error::CorruptSegment(format!(
+                            "corrupt WAL record at offset {offset} in '{ctx}': {msg}"
+                        )));
+                    }
+                }
+            }
+
+            if let Some(valid_len) = truncate_to {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .open(&self.wal_path)
+                    .map_err(|e| io_err(&ctx, e))?;
+                f.set_len(valid_len as u64).map_err(|e| io_err(&ctx, e))?;
+                f.sync_all().map_err(|e| io_err(&ctx, e))?;
             }
             Ok(events)
         }
@@ -857,11 +1047,10 @@ mod fs {
             }
             let _g = self.guard()?;
             let ctx = self.wal_path.display().to_string();
+            let existed = self.wal_path.exists();
             let mut buf = Vec::new();
             for ev in events {
-                serde_json::to_writer(&mut buf, ev)
-                    .map_err(|e| Error::Serialization(e.to_string()))?;
-                buf.push(b'\n');
+                encode_wal_line(ev, &mut buf)?;
             }
             let mut f = OpenOptions::new()
                 .create(true)
@@ -869,7 +1058,13 @@ mod fs {
                 .open(&self.wal_path)
                 .map_err(|e| io_err(&ctx, e))?;
             f.write_all(&buf).map_err(|e| io_err(&ctx, e))?;
-            f.sync_all().map_err(|e| io_err(&ctx, e))
+            f.sync_all().map_err(|e| io_err(&ctx, e))?;
+            if !existed {
+                if let Some(parent) = self.wal_path.parent() {
+                    sync_dir(parent)?;
+                }
+            }
+            Ok(())
         }
 
         fn read_from(&self, after_seq: u64) -> Result<Vec<CommittedEvent>> {
@@ -885,9 +1080,7 @@ mod fs {
             let _g = self.guard()?;
             let mut buf = Vec::new();
             for ev in self.read_all()?.into_iter().filter(|e| e.seq > seq) {
-                serde_json::to_writer(&mut buf, &ev)
-                    .map_err(|e| Error::Serialization(e.to_string()))?;
-                buf.push(b'\n');
+                encode_wal_line(&ev, &mut buf)?;
             }
             write_atomic(&self.wal_path, &buf)
         }
@@ -911,6 +1104,27 @@ mod fs {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::mutation::MutationOp;
+        use crate::value::Value;
+        use std::collections::BTreeMap;
+
+        fn sample_event(seq: u64, title: &str) -> CommittedEvent {
+            let mut fields = BTreeMap::new();
+            fields.insert("title".to_string(), Value::String(title.to_string()));
+            CommittedEvent {
+                seq,
+                client_event_id: Some(format!("ev-{seq}")),
+                op: MutationOp::Put {
+                    model: "Issue".to_string(),
+                    id: format!("i-{seq}"),
+                    fields,
+                    sync_groups: vec!["team:a".to_string()],
+                },
+                sync_groups: Some(vec!["team:a".to_string()]),
+                coalesced_client_event_ids: None,
+                partition_id: None,
+            }
+        }
 
         #[test]
         fn key_escaping_round_trips_and_stays_in_root() {
@@ -919,6 +1133,65 @@ mod fs {
                 assert!(!enc.contains('/') && !enc.starts_with('.'), "{enc}");
                 assert_eq!(decode_key(&enc).as_deref(), Some(key));
             }
+        }
+
+        #[test]
+        fn content_etag_uses_sha256_known_vector() {
+            // Standard FIPS 180-4 SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+            assert_eq!(
+                content_etag(b""),
+                "se3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-0"
+            );
+            // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+            assert_eq!(
+                content_etag(b"abc"),
+                "sba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad-3"
+            );
+        }
+
+        #[test]
+        fn fs_wal_recovers_from_torn_or_nul_filled_tail_and_rejects_interior_bit_flip() {
+            let dir = std::env::temp_dir().join(format!(
+                "syncbase-wal-durability-{}",
+                TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let wal = FsWalStore::open(&dir).unwrap();
+            wal.append(&[sample_event(1, "first"), sample_event(2, "second")])
+                .unwrap();
+
+            // 1. Append a NUL-filled / non-EOF torn final line (simulating ext4 crash mid-append)
+            let mut f = OpenOptions::new().append(true).open(dir.join("wal.jsonl")).unwrap();
+            f.write_all(b"\0\0\0corrupt-tail\n").unwrap();
+            f.sync_all().unwrap();
+            drop(f);
+
+            // Recovery drops the torn tail, truncates cleanly, and lets subsequent appends succeed!
+            let recovered = wal.read_from(0).unwrap();
+            assert_eq!(recovered.len(), 2);
+            assert_eq!(recovered[1].seq, 2);
+
+            wal.append(&[sample_event(3, "third")]).unwrap();
+            let after_heal = wal.read_from(0).unwrap();
+            assert_eq!(after_heal.len(), 3);
+            assert_eq!(after_heal[2].seq, 3);
+
+            // 2. Flip a single bit in an INTERIOR record's payload ("first" -> "firsU")
+            let mut raw = fs::read(dir.join("wal.jsonl")).unwrap();
+            let pos = raw
+                .windows(5)
+                .position(|w| w == b"first")
+                .expect("first payload present");
+            raw[pos + 4] ^= 0x01;
+            fs::write(dir.join("wal.jsonl"), &raw).unwrap();
+
+            let err = wal.read_from(0).unwrap_err();
+            assert!(
+                matches!(err, Error::CorruptSegment(ref m) if m.contains("CRC32")),
+                "expected CRC32 CorruptSegment error, got {err:?}"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

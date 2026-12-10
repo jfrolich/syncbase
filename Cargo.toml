@@ -5,6 +5,9 @@ members = [
   "crates/syncbase-wasm",
   "crates/syncbase-ffi",
 ]
+exclude = [
+  "crates/syncbase-core/fuzz",
+]
 
 [workspace.package]
 version = "0.1.0"

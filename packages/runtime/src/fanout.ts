@@ -170,6 +170,10 @@ export class WorkspaceFanout implements FanoutTarget {
   // Hot-tail mirror keyed by partitionId (or "" for single-sequencer workspaces).
   private readonly _hotStreams = new Map<string, HotTailStream>();
   private _hotRowMirrorWarm = false;
+  // Overflow store for socket attachments that exceed Cloudflare's 2,048-byte
+  // WebSocket `serializeAttachment` cap (persisted in DO SQLite when available).
+  private readonly _attachmentOverflow = new Map<string, SocketAttachment>();
+  private _attachmentOverflowTableReady = false;
 
   /** Metric: total RPCs sent to Sequencer (useful for verifying batch coalescing). */
   public sequencerRpcCount = 0;
@@ -218,13 +222,14 @@ export class WorkspaceFanout implements FanoutTarget {
 
   acceptClient(ws: HibernatableWebSocket, initialAttachment: SocketAttachment): void {
     this._ctx.acceptWebSocket?.(ws);
-    ws.serializeAttachment(initialAttachment);
+    this.writeAttachment(ws, initialAttachment);
     this._sockets.add(ws);
   }
 
   onWebSocketClose(ws: HibernatableWebSocket): void {
     this._sockets.delete(ws);
     const att = this.readAttachment(ws);
+    this.deleteAttachmentOverflow(ws);
     if (!att.clientId) return;
     // A client that reconnected before the old socket was seen to close is still here.
     const others = this.allSockets().filter((peer) => peer !== ws);
@@ -292,36 +297,56 @@ export class WorkspaceFanout implements FanoutTarget {
       | { type: "mutate"; mutations: Array<PendingMutation & { op: any }> }
       | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } };
 
-    if (raw instanceof ArrayBuffer || raw instanceof Uint8Array) {
-      const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-      if (isSyncbaseBinary(u8)) {
-        isBinaryFrame = true;
-        msg = decodeWire(u8);
+    let parsed: unknown;
+    try {
+      if (raw instanceof ArrayBuffer || raw instanceof Uint8Array) {
+        const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+        if (isSyncbaseBinary(u8)) {
+          isBinaryFrame = true;
+          parsed = decodeWire(u8);
+        } else {
+          parsed = JSON.parse(new TextDecoder().decode(u8));
+        }
       } else {
-        msg = JSON.parse(new TextDecoder().decode(u8));
+        parsed = JSON.parse(raw);
       }
-    } else {
-      msg = JSON.parse(raw);
+    } catch {
+      return;
     }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return;
+    }
+    msg = parsed as typeof msg;
 
     if (isBinaryFrame && !att.binary) {
       att.binary = true;
-      ws.serializeAttachment(att);
+      this.writeAttachment(ws, att);
     }
 
     if (msg.type === "hello" || msg.type === "subscribe") {
-      if (msg.subscriptions) {
-        att.subscriptions = [...msg.subscriptions];
+      if (Array.isArray(msg.subscriptions)) {
+        const clean: number[] = [];
+        for (const h of msg.subscriptions) {
+          if (typeof h === "number" && Number.isFinite(h)) {
+            clean.push(h >>> 0);
+          }
+        }
+        att.subscriptions = clean;
       }
       if (msg.type === "hello") {
         if (typeof msg.lastSeq === "number" && Number.isFinite(msg.lastSeq)) {
           att.lastSentSeq = msg.lastSeq;
         }
-        if (msg.partitionSeqs && typeof msg.partitionSeqs === "object") {
-          att.lastSentPartitionSeqs = { ...msg.partitionSeqs };
+        if (msg.partitionSeqs && typeof msg.partitionSeqs === "object" && !Array.isArray(msg.partitionSeqs)) {
+          const cleanMap: PartitionCursorMap = {};
+          for (const [k, v] of Object.entries(msg.partitionSeqs)) {
+            if (typeof v === "number" && Number.isFinite(v)) cleanMap[k] = v;
+          }
+          att.lastSentPartitionSeqs = cleanMap;
         }
       }
-      if (msg.type === "hello" && msg.schemaVersion !== undefined) {
+      if (msg.type === "hello" && typeof msg.schemaVersion === "number" && Number.isFinite(msg.schemaVersion)) {
         att.schemaVersion = msg.schemaVersion;
         if (msg.schemaVersion < this._minClientSchemaVersion) {
           const payload = {
@@ -336,10 +361,10 @@ export class WorkspaceFanout implements FanoutTarget {
           return;
         }
       }
-      ws.serializeAttachment(att);
+      this.writeAttachment(ws, att);
       // The set is in force for every event fanned out from now on: a client that fetches a
       // slice after this answer misses none of its events (RFC 0004 section 8.9).
-      if (msg.type === "subscribe" && typeof msg.ackId === "number") {
+      if (msg.type === "subscribe" && typeof msg.ackId === "number" && Number.isFinite(msg.ackId)) {
         const payload = { type: "subscribed", ackId: msg.ackId };
         ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
       }
@@ -347,14 +372,17 @@ export class WorkspaceFanout implements FanoutTarget {
     }
 
     if (msg.type === "awareness") {
+      if (!msg.frame || typeof msg.frame !== "object") return;
       // Only the server reports a closed connection.
       if (msg.frame.kind === "gone") return;
+      const rawPayload = msg.frame.payload;
+      if (!(rawPayload instanceof Uint8Array) && !Array.isArray(rawPayload)) return;
       this.relayAwareness(ws, att.syncGroups, {
         ...msg.frame,
         payload:
-          msg.frame.payload instanceof Uint8Array
-            ? msg.frame.payload
-            : new Uint8Array(msg.frame.payload),
+          rawPayload instanceof Uint8Array
+            ? rawPayload
+            : new Uint8Array(rawPayload),
         // Who a frame is from comes from the socket, not from what the client wrote in it.
         userId: att.userId,
         connectionId: att.clientId,
@@ -363,9 +391,20 @@ export class WorkspaceFanout implements FanoutTarget {
     }
 
     if (msg.type === "mutate") {
-      const normalized = msg.mutations.map((m) => {
+      if (!Array.isArray(msg.mutations)) return;
+      const valid = msg.mutations.filter(
+        (m): m is PendingMutation & { op: any } =>
+          Boolean(m) &&
+          typeof m === "object" &&
+          typeof m.clientEventId === "string" &&
+          Boolean(m.op) &&
+          typeof m.op === "object" &&
+          typeof m.op.op === "string",
+      );
+      if (valid.length === 0) return;
+      const normalized = valid.map((m) => {
         if (m.op?.op === "crdtUpdate" && !(m.op.update instanceof Uint8Array)) {
-          return { ...m, op: { ...m.op, update: new Uint8Array(m.op.update) } };
+          return { ...m, op: { ...m.op, update: new Uint8Array(Array.isArray(m.op.update) ? m.op.update : []) } };
         }
         return m;
       });
@@ -443,7 +482,7 @@ export class WorkspaceFanout implements FanoutTarget {
       const next = att.syncGroups.filter((g) => !removed.has(g));
       if (next.length !== att.syncGroups.length) {
         att.syncGroups = next;
-        ws.serializeAttachment(att);
+        this.writeAttachment(ws, att);
         const payload = { type: "revoke", removedGroups };
         ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
         notified++;
@@ -505,7 +544,7 @@ export class WorkspaceFanout implements FanoutTarget {
         // `batch.prevSeq`: the sender knows the stream skipped events before this batch.
         const prevSeq = Math.max(att.lastSentSeq ?? 0, isPartitioned ? 0 : (batch.prevSeq ?? 0));
         att.lastSentSeq = Math.max(prevSeq, batch.headSeq);
-        ws.serializeAttachment(att);
+        this.writeAttachment(ws, att);
 
         const outBatch: ServerBatch = {
           events: matching,
@@ -646,7 +685,7 @@ export class WorkspaceFanout implements FanoutTarget {
       const att = this.readAttachment(ws);
       if ((att.lastSentSeq ?? 0) >= headSeq) continue;
       att.lastSentSeq = headSeq;
-      ws.serializeAttachment(att);
+      this.writeAttachment(ws, att);
       const payload = { type: "delta", batch: { events: [], rejected: [], headSeq: 0, prevSeq: headSeq } };
       try {
         ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
@@ -1166,10 +1205,88 @@ export class WorkspaceFanout implements FanoutTarget {
     return Array.from(this._sockets);
   }
 
+  private ensureOverflowTable(): void {
+    const sql = this._ctx?.storage?.sql;
+    if (!sql || this._attachmentOverflowTableReady) return;
+    sql.exec("CREATE TABLE IF NOT EXISTS sb_ws_attachments (k TEXT PRIMARY KEY, json TEXT NOT NULL)");
+    this._attachmentOverflowTableReady = true;
+  }
+
+  private overflowKeyOf(ws: HibernatableWebSocket): string | null {
+    const raw = ws.deserializeAttachment() as { __sbOverflow?: unknown } | null;
+    return raw && typeof raw === "object" && typeof raw.__sbOverflow === "string"
+      ? raw.__sbOverflow
+      : null;
+  }
+
+  private writeAttachment(ws: HibernatableWebSocket, att: SocketAttachment): void {
+    const prevKey = this.overflowKeyOf(ws);
+    try {
+      ws.serializeAttachment(att);
+      if (prevKey) this.clearOverflowKey(prevKey);
+      return;
+    } catch {
+      // Attachment exceeded Cloudflare's 2,048-byte `serializeAttachment` cap:
+      // store the full attachment in DO SQLite (hibernation-safe) and keep a tiny pointer on the socket.
+    }
+    const key = prevKey ?? `${att.clientId || "ws"}:${crypto.randomUUID()}`;
+    const copy: SocketAttachment = {
+      ...att,
+      syncGroups: [...att.syncGroups],
+      subscriptions: [...att.subscriptions],
+      ...(att.lastSentPartitionSeqs ? { lastSentPartitionSeqs: { ...att.lastSentPartitionSeqs } } : {}),
+    };
+    this._attachmentOverflow.set(key, copy);
+    const sql = this._ctx?.storage?.sql;
+    if (sql) {
+      this.ensureOverflowTable();
+      sql.exec(
+        "INSERT OR REPLACE INTO sb_ws_attachments (k, json) VALUES (?, ?)",
+        key,
+        JSON.stringify(copy),
+      );
+    }
+    ws.serializeAttachment({ __sbOverflow: key });
+  }
+
+  private clearOverflowKey(key: string): void {
+    this._attachmentOverflow.delete(key);
+    const sql = this._ctx?.storage?.sql;
+    if (sql) {
+      this.ensureOverflowTable();
+      sql.exec("DELETE FROM sb_ws_attachments WHERE k = ?", key);
+    }
+  }
+
+  private deleteAttachmentOverflow(ws: HibernatableWebSocket): void {
+    const key = this.overflowKeyOf(ws);
+    if (key) this.clearOverflowKey(key);
+  }
+
   private readAttachment(ws: HibernatableWebSocket): SocketAttachment {
-    const raw = ws.deserializeAttachment() as SocketAttachment | null;
+    const raw = ws.deserializeAttachment() as (SocketAttachment & { __sbOverflow?: string }) | null;
+    if (raw && typeof raw === "object" && typeof raw.__sbOverflow === "string") {
+      const cached = this._attachmentOverflow.get(raw.__sbOverflow);
+      if (cached) return cached;
+      const sql = this._ctx?.storage?.sql;
+      if (sql) {
+        this.ensureOverflowTable();
+        const row = sql
+          .exec<{ json: string }>("SELECT json FROM sb_ws_attachments WHERE k = ?", raw.__sbOverflow)
+          .toArray()[0];
+        if (row) {
+          try {
+            const parsed = JSON.parse(row.json) as SocketAttachment;
+            this._attachmentOverflow.set(raw.__sbOverflow, parsed);
+            return parsed;
+          } catch {
+            // Fall through to default empty attachment.
+          }
+        }
+      }
+    }
     return (
-      raw ?? {
+      (raw && !raw.__sbOverflow ? raw : null) ?? {
         clientId: "",
         userId: "anonymous",
         syncGroups: [],

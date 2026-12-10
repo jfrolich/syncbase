@@ -325,19 +325,28 @@ mod segment {
 
     #[test]
     fn decompressed_size_cap_is_enforced_exactly() {
-        const CAP: u32 = 256 * 1024 * 1024;
-        let claims = |size: u32| {
-            let bytes = [&size.to_le_bytes()[..], &[0u8; 8]].concat();
+        const CAP: u32 = 64 * 1024 * 1024;
+        // 8-byte compressed payload cannot legitimately expand past 8 * 256 + 4096 = 6144 bytes.
+        let claims_with_payload = |size: u32, payload_len: usize| {
+            let mut bytes = Vec::with_capacity(4 + payload_len);
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.resize(4 + payload_len, 0u8);
             match SegmentReader::decode_data_block_checked(&bytes, crc32fast::hash(&bytes), true) {
                 Err(Error::CorruptSegment(msg)) => msg.contains("claims"),
                 Err(_) => false,
                 Ok(_) => panic!("garbage block decoded"),
             }
         };
-        assert!(claims(CAP + 1));
-        assert!(claims(u32::MAX));
-        assert!(!claims(CAP), "exactly the cap is allowed past the guard");
-        assert!(!claims(16));
+        assert!(claims_with_payload(CAP + 1, 8));
+        assert!(claims_with_payload(u32::MAX, 8));
+        // Expansion-ratio guard blocks small payloads claiming impossible sizes:
+        assert!(claims_with_payload(8 * 256 + 4096 + 1, 8));
+        assert!(!claims_with_payload(8 * 256 + 4096, 8), "exactly the expansion cap is allowed past the guard");
+        assert!(!claims_with_payload(16, 8));
+        // Hard 64 MiB cap rejects even when payload is large enough to satisfy 256x ratio:
+        let large_payload = (CAP as usize / 256) + 1;
+        assert!(claims_with_payload(CAP + 1, large_payload));
+        assert!(!claims_with_payload(CAP, large_payload), "exactly 64 MiB cap is allowed past the guard");
     }
 
     /// `block_size` bounds data blocks (one oversized row may exceed it), and
