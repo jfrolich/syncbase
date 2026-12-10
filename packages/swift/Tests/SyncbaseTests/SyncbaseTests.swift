@@ -405,4 +405,105 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(votes.contribution(of: "me"), 0)
         XCTAssertEqual(client.pendingCount, 2)
     }
+
+    @MainActor
+    func testPartialPagesUseServerCursorsAndTotalsFollowWrites() async throws {
+        let lockfile = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/linear/syncbase.lock.json")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubServer.self]
+        StubServer.requests = []
+        let client = try SyncbaseClient(
+            config: SyncbaseClientConfig(
+                baseURL: URL(string: "http://stub.test/")!,
+                lockfile: try Data(contentsOf: lockfile),
+                userId: "me",
+                syncGroups: ["team:eng"]
+            ),
+            session: URLSession(configuration: config)
+        )
+        func waitLoaded<E>(_ q: SyncbaseLiveQuery<E>) async {
+            for _ in 0 ..< 200 where q.isLoading { try? await Task.sleep(for: .milliseconds(10)) }
+        }
+
+        // A count (`limit 0`) asks the server for one row and its total.
+        let count = client.liveQuery(SyncbaseQuery("Issue").where("teamId", "eng").limit(0).withTotal())
+        await waitLoaded(count)
+        XCTAssertNil(count.error)
+        XCTAssertEqual(count.total, 40)
+        XCTAssertEqual(StubServer.requests.last?["limit"] as? Int, 1)
+
+        let todo = client.liveQuery(SyncbaseQuery("Issue").where("teamId", "eng").where("status", "todo")
+            .orderBy("sortOrder").limit(2).withTotal())
+        await waitLoaded(todo)
+        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2"])
+        XCTAssertEqual(todo.total, 40)
+        XCTAssertTrue(todo.hasMore)
+
+        // A longer page asks only for the rows after the server's cursor.
+        todo.query = todo.query.limit(4)
+        await waitLoaded(todo)
+        let next = try XCTUnwrap(StubServer.requests.last)
+        XCTAssertEqual(next["limit"] as? Int, 2)
+        XCTAssertEqual((next["after"] as? [String: Any])?["lastId"] as? String, "i2")
+        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2", "i3", "i4"])
+        XCTAssertEqual(todo.total, 40)
+
+        // Writes that move rows out of the query move its total; loads do not.
+        try client.update("Issue", id: "i1", fields: ["status": "done"])
+        XCTAssertEqual(todo.rows.map(\.id), ["i2", "i3", "i4"])
+        XCTAssertEqual(todo.total, 39)
+        try client.applyBatch([
+            "events": [["seq": 9, "clientEventId": "peer:1",
+                        "op": ["op": "patch", "model": "Issue", "id": "i2", "fields": ["status": "in_progress"]]]],
+            "rejected": [], "headSeq": 9,
+        ])
+        XCTAssertEqual(todo.total, 38)
+    }
+}
+
+/// `/sync/query` for the partial-paging test: team eng has 40 todo issues `i1`…`i40`;
+/// each answer holds `limit` of them after the request's cursor, and a cursor after its last.
+private final class StubServer: URLProtocol {
+    nonisolated(unsafe) static var requests: [[String: Any]] = []
+
+    override class func canInit(with _: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var body = request.httpBody ?? Data()
+        if body.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 65536)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buffer, maxLength: buffer.count)
+                if n <= 0 { break }
+                body.append(buffer, count: n)
+            }
+            stream.close()
+        }
+        let spec = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["spec"] as? [String: Any] ?? [:]
+        StubServer.requests.append(spec)
+        let start = ((spec["after"] as? [String: Any])?["lastId"] as? String).flatMap { Int($0.dropFirst()) } ?? 0
+        let limit = spec["limit"] as? Int ?? 40
+        let ids = (start ..< min(40, start + limit)).map { "i\($0 + 1)" }
+        let hits: [[String: Any]] = ids.map { id in
+            let f = { (v: Any) -> [String: Any] in ["seq": 1, "kind": "scalar", "value": v] }
+            let order = Double(id.dropFirst())!
+            return ["id": id, "row": [
+                "fields": ["teamId": f("eng"), "status": f("todo"), "sortOrder": f(order), "title": f(id)],
+                "deletedAt": NSNull(), "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["team:eng"], "updatedSeq": 1,
+            ] as [String: Any]]
+        }
+        var answer: [String: Any] = ["hits": hits, "hasNext": ids.last != "i40", "headSeq": 1]
+        if spec["includeTotal"] as? Bool == true { answer["total"] = 40 }
+        if let last = ids.last { answer["nextCursor"] = ["version": 1, "model": "Issue", "sortValues": [Double(last.dropFirst())!], "lastId": last] }
+        let data = try! JSONSerialization.data(withJSONObject: answer)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

@@ -1,0 +1,37 @@
+# Linear for Mac
+
+A native SwiftUI Mac app of the [Linear example](../), on the [Swift SDK](../../../packages/swift) and the Rust engine. It opens the same shared room as the web app, https://examples.syncbase.org/linear/ (the Jira workspace: about a million real Jira issues in 18 projects plus three small teams), so edits and presence flow between the Mac and browsers.
+
+- A sidebar of teams with their issue counts (largest first), each team's Active and Backlog views, cycles and projects.
+- Issues grouped by status, as a list or a board (⌘1 / ⌘2). Each group asks the server for its first 60 issues, then pages in 200 more at a time as you scroll, from the server's cursor.
+- The issue inspector: edit the title, status, priority, assignee (search among 5,000 people) and estimate; read and add comments. Who else has the issue open in the web app shows at the top, and the web app shows this app's user editing it.
+- The command menu (⌘K): switch layout, go to a team, project or cycle, move the open issue, and find issues by title or identifier (`SPARK-377` searches Spark).
+- Filter (⌘F) by title words or identifier, on the server's full-text index.
+- The Issue menu: status ⌥⌘1–5, priority ⌃0–4, assign to me ⇧⌘A, estimate ⌥= / ⌥-, copy identifier ⇧⌘C. Rows and cards also have context menus; drag a card to another column to change its status. Esc closes the issue.
+- Light and dark mode, following the system.
+
+## Build and run
+
+You need Xcode 16 or later and Rust (`rustup`; the repository pins its toolchain).
+
+```bash
+cd examples/linear/macos
+open LinearMac.xcodeproj    # then Run (⌘R)
+```
+
+or from the command line:
+
+```bash
+xcodebuild -project LinearMac.xcodeproj -scheme LinearMac -configuration Release -derivedDataPath build build
+open build/Build/Products/Release/Linear.app
+```
+
+The build's first step compiles the engine (`crates/syncbase-ffi`) as a static library for the Mac's architecture with Cargo (`scripts/build-ffi.sh`); the first build takes a minute or two. The app links the Swift package `packages/swift` and bundles the web example's `syncbase.lock.json`, so its schema always matches the web app's.
+
+The app signs in as `marcus` (Marcus Chen). Another user: `open Linear.app --args -user elena`. To regenerate the Xcode project after changing `project.yml`: `brew install xcodegen && xcodegen`.
+
+## What it shows
+
+Teams, users, cycles and projects sync whole at launch (about 2 seconds). Issues are a partial model: a team's first page appears 0.2 to 0.8 seconds after you click it, and nothing else of the million is downloaded. Every group's count is the server's, kept current as you and others move issues between statuses.
+
+The Swift SDK does not run the example's local commands (`moveIssueStatus`, `bumpEstimate`): the app writes the same fields directly. The description is a collaborative rich-text document that the app does not show or edit yet.

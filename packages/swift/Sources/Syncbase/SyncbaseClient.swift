@@ -314,7 +314,7 @@ public final class SyncbaseClient {
             let affected = try box.engine.hydrateRows(rowsJson: engineRows, headSeq: setHead ? head : nil)
             return (Self.affectedModels(affected), head)
         }.value
-        changed(models)
+        changed(models, loaded: true)
         return (models, head)
     }
 
@@ -323,14 +323,15 @@ public final class SyncbaseClient {
         return Set(rows.compactMap { ($0["key"] as? [String: Any])?["model"] as? String })
     }
 
-    /// Something changed `models` in the replica: observers redraw.
-    private func changed(_ models: Set<String>) {
+    /// Something changed `models` in the replica: observers redraw. `loaded`: the
+    /// replica loaded or dropped copies of server rows, which writes did not change.
+    private func changed(_ models: Set<String>, loaded: Bool = false) {
         headSeq = engine.headSeq()
         pendingCount = (try? pendingMutations().count) ?? pendingCount
         revision &+= 1
         liveQueries.removeAll { $0.query == nil }
         for live in liveQueries {
-            if let q = live.query, models.contains(q.model) { q.refresh() }
+            if let q = live.query, models.contains(q.model) { q.refresh(loaded: loaded) }
         }
     }
 
@@ -491,7 +492,7 @@ public final class SyncbaseClient {
                 if let frame = msg["frame"] as? [String: Any] { receiveAwareness(frame) }
             case "evict":
                 if let keys = msg["keys"] as? [Any] {
-                    changed(Self.affectedModels(try engine.evictRows(keysJson: try jsonString(keys))))
+                    changed(Self.affectedModels(try engine.evictRows(keysJson: try jsonString(keys))), loaded: true)
                 }
             case "revoke":
                 if let removed = msg["removedGroups"] as? [String] {
@@ -566,14 +567,24 @@ public final class SyncbaseClient {
     /// model). Returns the server's `total` when asked for.
     @discardableResult
     public func loadQuery(_ query: SyncbaseQuery) async throws -> Int? {
+        try await loadPage(query).total
+    }
+
+    /// `loadQuery`, also returning the server's cursor after the page's last row
+    /// (`nextCursor`), from which the next page reads on (`SyncbaseQuery.after`).
+    func loadPage(_ query: SyncbaseQuery) async throws -> (total: Int?, cursor: String?) {
         let indexed = indexedFields[query.model] ?? []
         let hash = query.equalities.first { indexed.contains($0.0) }
             .flatMap { f, v in indexKey(v).map { subscriptionHash(model: query.model, indexName: f, keyValue: $0) } }
             ?? subscriptionHash(model: query.model, indexName: "*", keyValue: "")
         if windows.insert(hash).inserted { await syncSubscriptions() }
+        // The server refuses `limit: 0`: a count asks for one row and its total, as the web host does.
+        var spec = query.limit == 0 ? query.limit(1).withTotal() : query
+        // The replica needs whole rows, whatever the query reads of them.
+        spec.select = nil
         let body = try await fetch(
             "sync/query",
-            body: Data("{\"spec\":\(query.specJSON),\"syncGroups\":\(try jsonString(config.syncGroups))}".utf8)
+            body: Data("{\"spec\":\(spec.specJSON),\"syncGroups\":\(try jsonString(config.syncGroups))}".utf8)
         )
         let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
         let rows: [[String: Any]] = (obj["hits"] as? [[String: Any]] ?? []).compactMap { hit in
@@ -582,7 +593,8 @@ public final class SyncbaseClient {
         }
         let rowsBody = try JSONSerialization.data(withJSONObject: ["rows": rows])
         _ = try await serial { [self] in try await hydrate(body: rowsBody, setHead: false) }
-        return (obj["total"] as? NSNumber)?.intValue
+        let cursor = obj["nextCursor"].flatMap { $0 is NSNull ? nil : try? jsonString($0) }
+        return ((obj["total"] as? NSNumber)?.intValue, cursor)
     }
 
     // MARK: - Reads
@@ -608,7 +620,18 @@ public final class SyncbaseClient {
         return try runLocal(query).rows
     }
 
+    /// How many rows of the replica match a query's filter (its limit aside).
+    func countLocal(_ query: SyncbaseQuery) throws -> Int {
+        let spec = try engineQuerySpecFromClient(specJson: query.limit(nil).withTotal(false).specJSON)
+        return Int(try engine.countQueryJson(specJson: spec, filterJson: nil))
+    }
+
     func runLocal(_ query: SyncbaseQuery) throws -> (rows: [SyncbaseRow], total: Int?, hasMore: Bool) {
+        if query.limit == 0 {
+            // A count: the engine refuses `limit: 0` too.
+            let count = try countLocal(query)
+            return ([], query.includeTotal ? count : nil, count > 0)
+        }
         let spec = try engineQuerySpecFromClient(specJson: query.specJSON)
         let result = try clientQueryResultFromEngine(resultJson: try engine.queryJson(specJson: spec, filterJson: nil), model: query.model)
         let obj = try parseJSON(result) as? [String: Any] ?? [:]

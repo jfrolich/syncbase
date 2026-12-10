@@ -47,6 +47,10 @@ public struct SyncbaseQuery: Hashable, Sendable {
     var sortFields: [SortField] = []
     public var limit: Int?
     public var includeTotal = false
+    /// The scalar fields local reads return (`nil`: every field and CRDT payload).
+    public var select: [String]?
+    /// A server cursor (`nextCursor` JSON): the page starts after the row it names.
+    var after: String?
 
     struct SortField: Hashable, Sendable {
         var field: String
@@ -83,6 +87,15 @@ public struct SyncbaseQuery: Hashable, Sendable {
         return q
     }
 
+    /// Read only these scalar fields of each row (plus `id`): a list that shows a
+    /// few fields skips decoding the rest, such as CRDT documents. The server still
+    /// loads whole rows into the replica.
+    public func select(_ fields: [String]) -> Self {
+        var q = self
+        q.select = fields
+        return q
+    }
+
     /// Also count every matching row (`total`).
     public func withTotal(_ on: Bool = true) -> Self {
         var q = self
@@ -106,6 +119,8 @@ public struct SyncbaseQuery: Hashable, Sendable {
             spec["sort"] = sortFields.map { ["field": $0.field, "direction": $0.descending ? "desc" : "asc"] }
         }
         if let limit { spec["limit"] = limit }
+        if let select { spec["select"] = select }
+        if let after, let cursor = try? parseJSON(after) { spec["after"] = cursor }
         return (try? jsonString(spec)) ?? "{}"
     }
 
@@ -154,7 +169,8 @@ func indexKey(_ v: SyncbaseValue) -> String? {
 @MainActor
 protocol LiveQueryRefreshing: AnyObject {
     var model: String { get }
-    func refresh()
+    /// `loaded`: the replica gained rows the server already had (a load), not writes.
+    func refresh(loaded: Bool)
 }
 
 /// The result of a query, kept current as synced data changes: what
@@ -164,7 +180,9 @@ protocol LiveQueryRefreshing: AnyObject {
 ///
 /// For a partial model (rows that load on demand), the server answers the
 /// query first: its rows are loaded into the replica (`isLoading` until then)
-/// and kept current through a subscription, and `total` is the server's count.
+/// and kept current through a subscription, and `total` is the server's count,
+/// moved by the writes that bring rows into or out of the query since.
+/// Growing `limit` asks the server only for the rows after the last one shown.
 @MainActor
 @Observable
 public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRefreshing {
@@ -176,38 +194,53 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
     public private(set) var error: (any Error)?
     public var query: SyncbaseQuery {
         didSet {
-            if query != oldValue { start() }
+            if query != oldValue { start(previous: oldValue) }
         }
     }
 
     @ObservationIgnored private weak var client: SyncbaseClient?
     @ObservationIgnored private var remoteTotal: Int?
+    /// Rows of the replica matching the filter, when last counted, and how many
+    /// writes have added (or removed) since the server's `remoteTotal`.
+    @ObservationIgnored private var localCount = 0
+    @ObservationIgnored private var writtenSinceTotal = 0
     @ObservationIgnored private var generation = 0
+    /// The server's cursor after the last row loaded: the next page starts there.
+    @ObservationIgnored private var cursor: String?
 
     var model: String { query.model }
 
     init(client: SyncbaseClient, query: SyncbaseQuery) {
         self.client = client
         self.query = query
-        start()
+        start(previous: nil)
     }
 
-    private func start() {
+    private func start(previous: SyncbaseQuery?) {
         generation += 1
-        remoteTotal = nil
-        refresh()
+        let grown = previous.flatMap { nextPage(after: $0) }
+        if grown == nil {
+            remoteTotal = nil
+            cursor = nil
+            refresh(loaded: true)
+        }
         guard let client, client.needsServer(query) else { return }
         let gen = generation
-        let q = query
+        let q = grown ?? query
         isLoading = true
         Task { @MainActor [weak self, weak client] in
             do {
                 guard let client else { return }
-                let total = try await client.loadQuery(q)
+                let (total, cursor) = try await client.loadPage(q)
                 guard let self, gen == self.generation else { return }
-                self.remoteTotal = total
+                self.cursor = cursor
                 self.isLoading = false
-                self.refresh()
+                // A next page's rows refreshed this query as they loaded.
+                if grown == nil {
+                    self.remoteTotal = total
+                    self.writtenSinceTotal = 0
+                    self.refresh(loaded: true)
+                }
             } catch {
                 guard let self, gen == self.generation else { return }
                 self.isLoading = false
@@ -216,14 +249,35 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
         }
     }
 
-    func refresh() {
+    /// When `query` only grew the limit of a page the server answered in full,
+    /// the rows after its last one (from the server's cursor): the replica holds the rest.
+    private func nextPage(after previous: SyncbaseQuery) -> SyncbaseQuery? {
+        guard !isLoading, error == nil, let cursor,
+              let old = previous.limit, let new = query.limit, new > old,
+              query.limit(old) == previous
+        else { return nil }
+        var next = query.limit(new - old).withTotal(false)
+        next.after = cursor
+        return next
+    }
+
+    func refresh(loaded: Bool) {
         guard let client else { return }
         do {
             let page = try client.runLocal(query)
             rows = page.rows
             items = try page.rows.map { try Element(syncbaseRow: $0) }
             hasMore = page.hasMore
-            total = remoteTotal ?? page.total
+            if let remoteTotal {
+                let count = try client.countLocal(query)
+                if !loaded { writtenSinceTotal += count - localCount }
+                localCount = count
+                total = max(0, remoteTotal + writtenSinceTotal)
+                hasMore = rows.count < total ?? 0
+            } else {
+                // A partial model's total is the server's: unknown until it answers.
+                total = client.needsServer(query) ? nil : page.total
+            }
             error = nil
         } catch {
             self.error = error
