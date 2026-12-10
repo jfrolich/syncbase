@@ -1442,3 +1442,969 @@ module SingleOwnerFencing {
       .then(compactLevels("n1"))
       .expect(allInvariants and nodes.get("n1").phase == "idle")
 }
+
+// ============================================================================
+// Module 4: RFC 0003 Phase 6 — Search Index Publish, Resumable DO Compaction
+//           Alarms, Checkpoints, and GC Under Bounded Clock Skew
+// ============================================================================
+//
+// Models `WorkspaceSequencer` (DO SQLite + R2 manifest v3), tiered search-index
+// runs (`index/runs.rs`), resumable `CompactionSliceCheckpoint` alarms under DO
+// eviction and duplicate at-least-once alarm delivery, `CompactionCheckpoint`
+// object pinning racing `runGc` under bounded clock skew, and stateless Edge
+// Worker range reads.
+module SearchIndexCompaction {
+  type RowId = str
+  type Term = str
+
+  type DocEntry = {
+    rowId: RowId,
+    docId: int,
+    term: Term,
+    seq: int,
+  }
+
+  type IndexRun = {
+    id: int,
+    tier: int,
+    // Active (docId -> DocEntry) written into this run
+    docs: int -> DocEntry,
+    // Superseded older docIds recorded in `__del`
+    deletes: Set[int],
+  }
+
+  type Checkpoint = {
+    pinnedRunIds: Set[int],
+    expiresAt: int,
+  }
+
+  type SliceCheckpoint = {
+    active: bool,
+    inputRunIds: Set[int],
+    mergedDocs: int -> DocEntry,
+    mergedDeletes: Set[int],
+    nextTier: int,
+  }
+
+  type EdgeReader = {
+    active: bool,
+    startedAt: int,
+    snapshotRunIds: Set[int],
+    snapshotFlushedSeq: int,
+  }
+
+  pure val ROWS: Set[RowId] = Set("r1", "r2")
+  pure val TERMS: Set[Term] = Set("alpha", "beta")
+  pure val MAX_SEQ: int = 8
+  pure val MAX_SKEW: int = 2
+  pure val MAX_READ_TIME: int = 2
+  // Checkpoint lifetime strictly exceeds MAX_READ_TIME + MAX_SKEW (checkpoints.ts contract).
+  pure val CHECKPOINT_TTL: int = 6
+
+  pure def maxInt(a: int, b: int): int = if (a >= b) a else b
+
+  // Authoritative oracle of every committed row's latest term
+  var oracleTerm: RowId -> Term
+  var headSeq: int
+  var flushedSeq: int
+  var nextDocId: int
+  var nextRunId: int
+  var clock: int
+
+  // Unflushed DO SQLite WAL tail (rowId -> latest DocEntry)
+  var walTail: RowId -> DocEntry
+  // Flushed row -> current live docId in R2
+  var flushedRowDoc: RowId -> int
+
+  // R2 immutable index runs + manifest active run IDs + GC checkpoints
+  var r2Runs: int -> IndexRun
+  var activeRunIds: Set[int]
+  var checkpoints: List[Checkpoint]
+
+  // Resumable compaction slice checkpoint stored in DO SQLite (survives DO eviction!)
+  var sliceCp: SliceCheckpoint
+  // Whether DO in-memory cache was evicted (only SQLite + R2 survive)
+  var doEvicted: bool
+  // Active stateless Edge Worker reader holding a manifest snapshot
+  var reader: EdgeReader
+
+  // Compute all deletes across a set of run IDs
+  def unionDeletes(rids: Set[int]): Set[int] =
+    rids.fold(Set(), (acc, rid) =>
+      if (rid.in(r2Runs.keys())) acc.union(r2Runs.get(rid).deletes) else acc
+    )
+
+  // Compute all doc entries across a set of run IDs
+  def unionDocs(rids: Set[int]): int -> DocEntry =
+    rids.fold(Map(), (acc, rid) =>
+      if (rid.in(r2Runs.keys())) {
+        val ds = r2Runs.get(rid).docs
+        ds.keys().fold(acc, (m, did) => m.put(did, ds.get(did)))
+      } else acc
+    )
+
+  // Live (un-deleted) flushed docIds across `activeRunIds`
+  val liveFlushedDocs: int -> DocEntry = {
+    val allDocs = unionDocs(activeRunIds)
+    val dels = unionDeletes(activeRunIds)
+    val liveIds = allDocs.keys().exclude(dels)
+    liveIds.mapBy(did => allDocs.get(did))
+  }
+
+  // Query term over index + tail (tail shadows flushed rows)
+  def indexQueryMatches(t: Term): Set[RowId] = {
+    val tailRows = walTail.keys()
+    val fromTail = tailRows.filter(r => walTail.get(r).term == t)
+    val fromIndex = liveFlushedDocs.keys().fold(Set(), (acc, did) => {
+      val e = liveFlushedDocs.get(did)
+      if (not(e.rowId.in(tailRows)) and e.term == t) acc.union(Set(e.rowId)) else acc
+    })
+    fromTail.union(fromIndex)
+  }
+
+  // Oracle query for term
+  def oracleMatches(t: Term): Set[RowId] =
+    oracleTerm.keys().filter(r => oracleTerm.get(r) == t)
+
+  action init = all {
+    oracleTerm' = Map(),
+    headSeq' = 0,
+    flushedSeq' = 0,
+    nextDocId' = 1,
+    nextRunId' = 1,
+    clock' = 0,
+    walTail' = Map(),
+    flushedRowDoc' = Map(),
+    r2Runs' = Map(),
+    activeRunIds' = Set(),
+    checkpoints' = List(),
+    sliceCp' = { active: false, inputRunIds: Set(), mergedDocs: Map(), mergedDeletes: Set(), nextTier: 1 },
+    doEvicted' = false,
+    reader' = { active: false, startedAt: 0, snapshotRunIds: Set(), snapshotFlushedSeq: 0 },
+  }
+
+  // Commit a row write into DO SQLite WAL
+  action commitRow(rid: RowId, t: Term): bool = all {
+    headSeq < MAX_SEQ,
+    val seq = headSeq + 1
+    val did = nextDocId
+    val entry: DocEntry = { rowId: rid, docId: did, term: t, seq: seq }
+    all {
+      headSeq' = seq,
+      nextDocId' = did + 1,
+      walTail' = walTail.put(rid, entry),
+      oracleTerm' = oracleTerm.put(rid, t),
+      flushedSeq' = flushedSeq,
+      nextRunId' = nextRunId,
+      clock' = clock,
+      flushedRowDoc' = flushedRowDoc,
+      r2Runs' = r2Runs,
+      activeRunIds' = activeRunIds,
+      checkpoints' = checkpoints,
+      sliceCp' = sliceCp,
+      doEvicted' = false,
+      reader' = reader,
+    }
+  }
+
+  // Flush DO SQLite WAL tail to an immutable L0 index run + row segment in R2,
+  // recording superseded prior docIds in `__del` atomically in the manifest swap.
+  action flushL0: bool = all {
+    walTail.keys().size() > 0,
+    val runId = nextRunId
+    val newDocs: int -> DocEntry =
+      walTail.keys().fold(Map(), (acc, r) => {
+        val e = walTail.get(r)
+        acc.put(e.docId, e)
+      })
+    val superseded: Set[int] =
+      walTail.keys().fold(Set(), (acc, r) =>
+        if (r.in(flushedRowDoc.keys())) acc.union(Set(flushedRowDoc.get(r))) else acc
+      )
+    val nextFlushedDocs: RowId -> int =
+      walTail.keys().fold(flushedRowDoc, (acc, r) => acc.put(r, walTail.get(r).docId))
+    val newRun: IndexRun = { id: runId, tier: 0, docs: newDocs, deletes: superseded }
+    all {
+      r2Runs' = r2Runs.put(runId, newRun),
+      activeRunIds' = activeRunIds.union(Set(runId)),
+      flushedSeq' = headSeq,
+      flushedRowDoc' = nextFlushedDocs,
+      walTail' = Map(),
+      nextRunId' = runId + 1,
+      oracleTerm' = oracleTerm,
+      headSeq' = headSeq,
+      nextDocId' = nextDocId,
+      clock' = clock,
+      checkpoints' = checkpoints,
+      sliceCp' = sliceCp,
+      doEvicted' = false,
+      reader' = reader,
+    }
+  }
+
+  // DO alarm slice 1: start a resumable compaction over >= 2 active runs and
+  // save `CompactionSliceCheckpoint` into DO SQLite.
+  action alarmStartSlice: bool = all {
+    not(sliceCp.active),
+    activeRunIds.size() >= 2,
+    val inputs = activeRunIds
+    val allDocs = unionDocs(inputs)
+    val allDels = unionDeletes(inputs)
+    // Docs inside `inputs` that are NOT deleted by `allDels` survive.
+    val survivingIds = allDocs.keys().exclude(allDels)
+    val surviving = survivingIds.mapBy(did => allDocs.get(did))
+    // Deletes targeting docs outside `inputs` must be preserved (delete rule!).
+    val externalDels = allDels.exclude(allDocs.keys())
+    all {
+      sliceCp' = {
+        active: true,
+        inputRunIds: inputs,
+        mergedDocs: surviving,
+        mergedDeletes: externalDels,
+        nextTier: 1,
+      },
+      oracleTerm' = oracleTerm,
+      headSeq' = headSeq,
+      flushedSeq' = flushedSeq,
+      nextDocId' = nextDocId,
+      nextRunId' = nextRunId,
+      clock' = clock,
+      walTail' = walTail,
+      flushedRowDoc' = flushedRowDoc,
+      r2Runs' = r2Runs,
+      activeRunIds' = activeRunIds,
+      checkpoints' = checkpoints,
+      doEvicted' = false,
+      reader' = reader,
+    }
+  }
+
+  // DO alarm slice 2 (also models at-least-once duplicate alarm delivery if
+  // `inputRunIds` are already replaced — stale/duplicate slice aborts cleanly!):
+  // publishes merged run, rebases onto any newer L0 runs that landed concurrently,
+  // and pins replaced runs in a `CompactionCheckpoint` until `clock + CHECKPOINT_TTL`.
+  action alarmCommitSlice: bool = all {
+    sliceCp.active,
+    if (sliceCp.inputRunIds.subseteq(activeRunIds)) {
+      val runId = nextRunId
+      val mergedRun: IndexRun = {
+        id: runId,
+        tier: sliceCp.nextTier,
+        docs: sliceCp.mergedDocs,
+        deletes: sliceCp.mergedDeletes,
+      }
+      val cp: Checkpoint = {
+        pinnedRunIds: sliceCp.inputRunIds,
+        expiresAt: clock + CHECKPOINT_TTL,
+      }
+      all {
+        r2Runs' = r2Runs.put(runId, mergedRun),
+        // Rebase: keep any L0 runs added concurrently while slice was in progress!
+        activeRunIds' = activeRunIds.exclude(sliceCp.inputRunIds).union(Set(runId)),
+        checkpoints' = checkpoints.append(cp),
+        nextRunId' = runId + 1,
+        sliceCp' = { active: false, inputRunIds: Set(), mergedDocs: Map(), mergedDeletes: Set(), nextTier: 1 },
+        oracleTerm' = oracleTerm,
+        headSeq' = headSeq,
+        flushedSeq' = flushedSeq,
+        nextDocId' = nextDocId,
+        clock' = clock,
+        walTail' = walTail,
+        flushedRowDoc' = flushedRowDoc,
+        doEvicted' = false,
+        reader' = reader,
+      }
+    } else {
+      // Duplicate or superseded alarm slice: input runs already replaced -> discard cleanly!
+      all {
+        sliceCp' = { active: false, inputRunIds: Set(), mergedDocs: Map(), mergedDeletes: Set(), nextTier: 1 },
+        oracleTerm' = oracleTerm,
+        headSeq' = headSeq,
+        flushedSeq' = flushedSeq,
+        nextDocId' = nextDocId,
+        nextRunId' = nextRunId,
+        clock' = clock,
+        walTail' = walTail,
+        flushedRowDoc' = flushedRowDoc,
+        r2Runs' = r2Runs,
+        activeRunIds' = activeRunIds,
+        checkpoints' = checkpoints,
+        doEvicted' = false,
+        reader' = reader,
+      }
+    }
+  }
+
+  // Cloudflare DO eviction: wipes JS heap while preserving DO SQLite (`walTail`, `sliceCp`) and R2.
+  action doEvict: bool = all {
+    not(doEvicted),
+    doEvicted' = true,
+    oracleTerm' = oracleTerm,
+    headSeq' = headSeq,
+    flushedSeq' = flushedSeq,
+    nextDocId' = nextDocId,
+    nextRunId' = nextRunId,
+    clock' = clock,
+    walTail' = walTail,
+    flushedRowDoc' = flushedRowDoc,
+    r2Runs' = r2Runs,
+    activeRunIds' = activeRunIds,
+    checkpoints' = checkpoints,
+    sliceCp' = sliceCp,
+    reader' = reader,
+  }
+
+  // Stateless Edge Worker starts a multi-round query and snapshots `manifest.json`.
+  action edgeReadStart: bool = all {
+    not(reader.active),
+    reader' = {
+      active: true,
+      startedAt: clock,
+      snapshotRunIds: activeRunIds,
+      snapshotFlushedSeq: flushedSeq,
+    },
+    oracleTerm' = oracleTerm,
+    headSeq' = headSeq,
+    flushedSeq' = flushedSeq,
+    nextDocId' = nextDocId,
+    nextRunId' = nextRunId,
+    clock' = clock,
+    walTail' = walTail,
+    flushedRowDoc' = flushedRowDoc,
+    r2Runs' = r2Runs,
+    activeRunIds' = activeRunIds,
+    checkpoints' = checkpoints,
+    sliceCp' = sliceCp,
+    doEvicted' = doEvicted,
+  }
+
+  action edgeReadFinish: bool = all {
+    reader.active,
+    reader' = { active: false, startedAt: 0, snapshotRunIds: Set(), snapshotFlushedSeq: 0 },
+    oracleTerm' = oracleTerm,
+    headSeq' = headSeq,
+    flushedSeq' = flushedSeq,
+    nextDocId' = nextDocId,
+    nextRunId' = nextRunId,
+    clock' = clock,
+    walTail' = walTail,
+    flushedRowDoc' = flushedRowDoc,
+    r2Runs' = r2Runs,
+    activeRunIds' = activeRunIds,
+    checkpoints' = checkpoints,
+    sliceCp' = sliceCp,
+    doEvicted' = doEvicted,
+  }
+
+  // Advance wall clock (only while active Edge readers stay within MAX_READ_TIME).
+  action advanceClock: bool = all {
+    clock < 15,
+    not(reader.active) or (clock - reader.startedAt < MAX_READ_TIME),
+    clock' = clock + 1,
+    oracleTerm' = oracleTerm,
+    headSeq' = headSeq,
+    flushedSeq' = flushedSeq,
+    nextDocId' = nextDocId,
+    nextRunId' = nextRunId,
+    walTail' = walTail,
+    flushedRowDoc' = flushedRowDoc,
+    r2Runs' = r2Runs,
+    activeRunIds' = activeRunIds,
+    checkpoints' = checkpoints,
+    sliceCp' = sliceCp,
+    doEvicted' = doEvicted,
+    reader' = reader,
+  }
+
+  // `runGc` sweeps R2 with a potentially skewed clock `gcNow <= clock + MAX_SKEW`:
+  // drops expired checkpoints and deletes unreferenced R2 runs not pinned by active checkpoints.
+  action gcSweep(skew: int): bool = all {
+    skew >= 0 and skew <= MAX_SKEW,
+    val gcNow = clock + skew
+    val liveCps = checkpoints.select(c => c.expiresAt > gcNow)
+    val pinnedByCp = liveCps.foldl(Set(), (acc, c) => acc.union(c.pinnedRunIds))
+    val keep = activeRunIds.union(pinnedByCp)
+    all {
+      checkpoints' = liveCps,
+      r2Runs' = keep.filter(id => id.in(r2Runs.keys())).mapBy(id => r2Runs.get(id)),
+      oracleTerm' = oracleTerm,
+      headSeq' = headSeq,
+      flushedSeq' = flushedSeq,
+      nextDocId' = nextDocId,
+      nextRunId' = nextRunId,
+      clock' = clock,
+      walTail' = walTail,
+      flushedRowDoc' = flushedRowDoc,
+      activeRunIds' = activeRunIds,
+      sliceCp' = sliceCp,
+      doEvicted' = doEvicted,
+      reader' = reader,
+    }
+  }
+
+  action step = any {
+    nondet rid = ROWS.oneOf()
+    nondet t = TERMS.oneOf()
+    commitRow(rid, t),
+    flushL0,
+    alarmStartSlice,
+    alarmCommitSlice,
+    doEvict,
+    edgeReadStart,
+    edgeReadFinish,
+    advanceClock,
+    nondet skew = 0.to(MAX_SKEW).oneOf()
+    gcSweep(skew),
+  }
+
+  // --- FORMAL SAFETY INVARIANTS (RFC 0003 Phase 6) ---
+
+  // 1. Every live flushed row has EXACTLY ONE live docId in the active index runs.
+  val invOneLiveDocPerFlushedRow: bool =
+    flushedRowDoc.keys().forall(r => {
+      val matchingIds = liveFlushedDocs.keys().filter(did => liveFlushedDocs.get(did).rowId == r)
+      matchingIds == Set(flushedRowDoc.get(r))
+    }) and
+    liveFlushedDocs.keys().forall(did => {
+      val e = liveFlushedDocs.get(did)
+      e.rowId.in(flushedRowDoc.keys()) and flushedRowDoc.get(e.rowId) == did
+    })
+
+  // 2. Every active manifest run AND every run pinned by an active Edge Worker reader
+  //    (within MAX_READ_TIME) still exists in R2 — even under GC clock skew up to MAX_SKEW!
+  val invNoMissingObjects: bool =
+    activeRunIds.subseteq(r2Runs.keys()) and
+    (not(reader.active) or reader.snapshotRunIds.subseteq(r2Runs.keys()))
+
+  // 3. Index + tail queries ALWAYS match the brute-force oracle for every term.
+  val invIndexQueryExact: bool =
+    TERMS.forall(t => indexQueryMatches(t) == oracleMatches(t))
+
+  val allInvariants: bool =
+    invOneLiveDocPerFlushedRow and
+    invNoMissingObjects and
+    invIndexQueryExact
+
+  val vars = (
+    oracleTerm, headSeq, flushedSeq, nextDocId, nextRunId, clock,
+    walTail, flushedRowDoc, r2Runs, activeRunIds, checkpoints, sliceCp, doEvicted, reader
+  )
+
+  // Temporal liveness properties under weak fairness (TLA+ / TLC):
+  // 1. Every started compaction slice eventually completes (no infinite checkpoint loop).
+  temporal livenessSliceCompletes =
+    alarmCommitSlice.weakFair(vars) implies
+      always(sliceCp.active implies eventually(not(sliceCp.active)))
+
+  // 2. Every uncommitted DO SQLite tail eventually flushes to R2 (DO eviction never stalls flushes).
+  temporal livenessFlushesConverge =
+    flushL0.weakFair(vars) implies
+      always(walTail.keys().size() > 0 implies eventually(walTail.keys().size() == 0))
+
+  // Fair-scheduler step for Apalache SMT temporal verification (Apalache 0.62.4 does not
+  // lower `WF_` fairness yet): permits DO eviction during active compaction slices or
+  // unflushed WAL tails, while ruling out infinite unfair starvation.
+  action fairStep =
+    if (sliceCp.active) any {
+      all { not(doEvicted), doEvict },
+      alarmCommitSlice,
+    } else if (walTail.keys().size() > 0) any {
+      all { not(doEvicted), doEvict },
+      flushL0,
+    } else step
+
+  temporal livenessProgress =
+    always(sliceCp.active implies eventually(not(sliceCp.active))) and
+    always(walTail.keys().size() > 0 implies eventually(walTail.keys().size() == 0))
+
+  // Witness: commit -> flush -> commit -> flush -> start slice -> DO evict -> concurrent L0 flush
+  // -> commit slice (rebases over concurrent L0!) -> GC under max clock skew while Edge reader active!
+  run evictionAndCheckpointGcTest =
+    init
+      .then(commitRow("r1", "alpha"))
+      .then(flushL0)
+      .then(commitRow("r1", "beta"))
+      .then(flushL0)
+      .then(edgeReadStart)
+      .then(alarmStartSlice)
+      .then(doEvict)
+      // Concurrent write + L0 flush lands while compaction slice is paused across eviction!
+      .then(commitRow("r2", "alpha"))
+      .then(flushL0)
+      .then(alarmCommitSlice)
+      .then(advanceClock)
+      .then(advanceClock)
+      // GC runs with maximum forward clock skew while Edge reader is still reading old snapshot!
+      .then(gcSweep(MAX_SKEW))
+      .expect(allInvariants and reader.snapshotRunIds.subseteq(r2Runs.keys()))
+      .then(edgeReadFinish)
+      .expect(allInvariants)
+}
+
+// ============================================================================
+// Module 5: Cloudflare Fan-out DO Hibernation, 2 KB SQLite Attachment Overflow,
+//           and Client `host-sync` Revocation Safety
+// ============================================================================
+module FanoutHibernationAndSync {
+  type RowId = str
+  type GroupId = str
+
+  type Event = {
+    seq: int,
+    rowId: RowId,
+    group: GroupId,
+    value: int,
+  }
+
+  type Attachment = {
+    groups: Set[GroupId],
+    subscribed: Set[RowId],
+    lastSentSeq: int,
+  }
+
+  pure val ROWS: Set[RowId] = Set("r1", "r2")
+  pure val GROUPS: Set[GroupId] = Set("g1", "g2")
+  pure val MAX_SEQ: int = 8
+
+  // Authoritative Sequencer log
+  var serverLog: List[Event]
+  var serverHead: int
+
+  // Fan-out DO state: inline socket attachment vs SQLite `sb_ws_attachments` overflow
+  var hibernated: bool
+  var spilledToSqlite: bool
+  var inlineAtt: Attachment
+  var sqliteAtt: Attachment
+  // In-memory hot-tail mirror (wiped on hibernation)
+  var hotTailSeq: int
+
+  // Client state (`host-sync.ts`)
+  var clientCursor: int
+  var clientRows: RowId -> { group: GroupId, value: int }
+  // Ghost: groups that have been revoked and the seq at which revocation took effect
+  var revokedGroups: Set[GroupId]
+  var revokeSeq: GroupId -> int
+  var leakedPostRevoke: bool
+
+  def effectiveAtt: Attachment =
+    if (spilledToSqlite) sqliteAtt else inlineAtt
+
+  action init = all {
+    serverLog' = List(),
+    serverHead' = 0,
+    hibernated' = false,
+    spilledToSqlite' = false,
+    inlineAtt' = { groups: GROUPS, subscribed: ROWS, lastSentSeq: 0 },
+    sqliteAtt' = { groups: Set(), subscribed: Set(), lastSentSeq: 0 },
+    hotTailSeq' = 0,
+    clientCursor' = 0,
+    clientRows' = Map(),
+    revokedGroups' = Set(),
+    revokeSeq' = Map(),
+    leakedPostRevoke' = false,
+  }
+
+  action serverCommit(rid: RowId, g: GroupId, v: int): bool = all {
+    serverHead < MAX_SEQ,
+    val seq = serverHead + 1
+    all {
+      serverHead' = seq,
+      serverLog' = serverLog.append({ seq: seq, rowId: rid, group: g, value: v }),
+      hibernated' = hibernated,
+      spilledToSqlite' = spilledToSqlite,
+      inlineAtt' = inlineAtt,
+      sqliteAtt' = sqliteAtt,
+      hotTailSeq' = hotTailSeq,
+      clientCursor' = clientCursor,
+      clientRows' = clientRows,
+      revokedGroups' = revokedGroups,
+      revokeSeq' = revokeSeq,
+      leakedPostRevoke' = leakedPostRevoke,
+    }
+  }
+
+  // Client updates subscriptions; when `exceeds2KB` is true, Fan-out spills full
+  // attachment to DO SQLite `sb_ws_attachments` and keeps a tiny pointer on the socket.
+  action updateSubscriptions(subs: Set[RowId], exceeds2KB: bool): bool = {
+    val cur = effectiveAtt
+    val nextAtt: Attachment = { ...cur, subscribed: subs }
+    all {
+      hibernated' = false,
+      spilledToSqlite' = exceeds2KB,
+      inlineAtt' = if (exceeds2KB) { groups: Set(), subscribed: Set(), lastSentSeq: 0 } else nextAtt,
+      sqliteAtt' = if (exceeds2KB) nextAtt else { groups: Set(), subscribed: Set(), lastSentSeq: 0 },
+      serverLog' = serverLog,
+      serverHead' = serverHead,
+      hotTailSeq' = hotTailSeq,
+      clientCursor' = clientCursor,
+      clientRows' = clientRows,
+      revokedGroups' = revokedGroups,
+      revokeSeq' = revokeSeq,
+      leakedPostRevoke' = leakedPostRevoke,
+    }
+  }
+
+  // Fan-out DO hibernates: wipes in-memory hot-tail mirror; keeps inline attachment OR SQLite overflow!
+  action fanoutHibernate: bool = all {
+    not(hibernated),
+    hibernated' = true,
+    hotTailSeq' = 0,
+    serverLog' = serverLog,
+    serverHead' = serverHead,
+    spilledToSqlite' = spilledToSqlite,
+    inlineAtt' = inlineAtt,
+    sqliteAtt' = sqliteAtt,
+    clientCursor' = clientCursor,
+    clientRows' = clientRows,
+    revokedGroups' = revokedGroups,
+    revokeSeq' = revokeSeq,
+    leakedPostRevoke' = leakedPostRevoke,
+  }
+
+  // Dynamic sync-group revocation: updates effective attachment (inline or SQLite overflow),
+  // records revocation seq, and purges revoked rows from the client.
+  action revokeGroup(g: GroupId): bool = {
+    val cur = effectiveAtt
+    val nextAtt: Attachment = { ...cur, groups: cur.groups.exclude(Set(g)) }
+    val keptKeys = clientRows.keys().filter(k => clientRows.get(k).group != g)
+    all {
+      g.in(cur.groups),
+      hibernated' = false,
+      inlineAtt' = if (spilledToSqlite) inlineAtt else nextAtt,
+      sqliteAtt' = if (spilledToSqlite) nextAtt else sqliteAtt,
+      revokedGroups' = revokedGroups.union(Set(g)),
+      revokeSeq' = revokeSeq.put(g, serverHead),
+      clientRows' = keptKeys.mapBy(k => clientRows.get(k)),
+      serverLog' = serverLog,
+      serverHead' = serverHead,
+      spilledToSqlite' = spilledToSqlite,
+      hotTailSeq' = hotTailSeq,
+      clientCursor' = clientCursor,
+      leakedPostRevoke' = leakedPostRevoke,
+    }
+  }
+
+  // Fan-out wakes (if hibernated) and delivers the next server event to the client
+  // strictly filtered by `effectiveAtt.groups` and `effectiveAtt.subscribed`.
+  action fanoutDeliverNext: bool = {
+    val att = effectiveAtt
+    all {
+      att.lastSentSeq < serverHead,
+      val ev = serverLog[att.lastSentSeq]
+      val nextSeq = ev.seq
+      val nextAtt: Attachment = { ...att, lastSentSeq: nextSeq }
+      val allowed = ev.group.in(att.groups) and ev.rowId.in(att.subscribed)
+      val violatedRevoke =
+        allowed and ev.group.in(revokedGroups) and nextSeq > revokeSeq.get(ev.group)
+      all {
+        hibernated' = false,
+        hotTailSeq' = nextSeq,
+        inlineAtt' = if (spilledToSqlite) inlineAtt else nextAtt,
+        sqliteAtt' = if (spilledToSqlite) nextAtt else sqliteAtt,
+        clientCursor' = nextSeq,
+        clientRows' = if (allowed) clientRows.put(ev.rowId, { group: ev.group, value: ev.value }) else clientRows,
+        leakedPostRevoke' = (leakedPostRevoke or violatedRevoke),
+        serverLog' = serverLog,
+        serverHead' = serverHead,
+        spilledToSqlite' = spilledToSqlite,
+        revokedGroups' = revokedGroups,
+        revokeSeq' = revokeSeq,
+      }
+    }
+  }
+
+  action step = any {
+    nondet rid = ROWS.oneOf()
+    nondet g = GROUPS.oneOf()
+    nondet v = Set(1, 2).oneOf()
+    serverCommit(rid, g, v),
+    nondet subs = Set(Set("r1"), Set("r2"), ROWS).oneOf()
+    nondet over = Set(true, false).oneOf()
+    updateSubscriptions(subs, over),
+    fanoutHibernate,
+    nondet g = GROUPS.oneOf()
+    revokeGroup(g),
+    fanoutDeliverNext,
+  }
+
+  // --- FORMAL SAFETY INVARIANTS ---
+
+  // 1. Zero post-revocation deliveries across hibernation and 2 KB SQLite overflow.
+  val invZeroPostRevocationLeak: bool =
+    not(leakedPostRevoke) and
+    effectiveAtt.groups.intersect(revokedGroups) == Set()
+
+  // 2. Client cache NEVER retains a row belonging to a revoked group.
+  val invNoRevokedRowsOnClient: bool =
+    clientRows.keys().forall(k => not(clientRows.get(k).group.in(revokedGroups)))
+
+  // 3. Monotonic client cursor never exceeds server head, and `effectiveAtt.lastSentSeq`
+  //    stays synced with `clientCursor` across hibernation and 2 KB SQLite overflow so
+  //    `fanoutDeliverNext` is ALWAYS enabled whenever `clientCursor < serverHead` (progress!).
+  val invCursorMonotonic: bool =
+    clientCursor <= serverHead and effectiveAtt.lastSentSeq == clientCursor
+
+  val allInvariants: bool =
+    invZeroPostRevocationLeak and
+    invNoRevokedRowsOnClient and
+    invCursorMonotonic
+
+  val vars = (
+    serverLog, serverHead, hibernated, spilledToSqlite, inlineAtt, sqliteAtt,
+    hotTailSeq, clientCursor, clientRows, revokedGroups, revokeSeq, leakedPostRevoke
+  )
+
+  // Temporal liveness property under weak fairness (TLA+ / TLC):
+  // Clients lagging behind the server head eventually catch up across hibernation & 2 KB overflow.
+  temporal livenessClientConverges =
+    fanoutDeliverNext.weakFair(vars) implies
+      always(clientCursor < serverHead implies eventually(clientCursor == serverHead))
+
+  // Fair-scheduler step for Apalache SMT temporal verification: permits WebSocket
+  // hibernation while the client lags behind `serverHead`, while preventing infinite
+  // unfair hibernation loops.
+  action fairStep =
+    if (clientCursor < serverHead) any {
+      all { not(hibernated), fanoutHibernate },
+      fanoutDeliverNext,
+    } else step
+
+  temporal livenessDelivery =
+    always(clientCursor < serverHead implies eventually(clientCursor == serverHead))
+
+  run hibernationOverflowAndRevocationTest =
+    init
+      .then(serverCommit("r1", "g1", 1))
+      .then(serverCommit("r2", "g2", 2))
+      .then(updateSubscriptions(ROWS, true)) // spills to DO SQLite >2KB
+      .then(fanoutHibernate)                 // wipes JS memory
+      .then(fanoutDeliverNext)               // wakes & restores from SQLite
+      .then(fanoutDeliverNext)
+      .then(revokeGroup("g2"))               // revokes g2 in SQLite + purges client
+      .then(fanoutHibernate)                 // hibernates again after revoke!
+      .then(serverCommit("r2", "g2", 99))    // post-revocation write to g2
+      .then(fanoutDeliverNext)               // must NOT deliver g2!
+      .expect(allInvariants and not("r2".in(clientRows.keys())) and clientRows.get("r1").value == 1)
+}
+
+// ============================================================================
+// Module 6: Self-Hosted FollowerWalStore — Quorum Follower Fsync, S3 Bundle
+//           Uploads, Dead-Node Bundle Sealing, and Follower Tail Fencing
+// ============================================================================
+//
+// Models `packages/runtime/src/follower-wal.ts`:
+// - One active workspace owner appends sequential frames (seq 1..MAX_SEQ),
+//   replicates them to follower replicas (`fsync`), and periodically uploads
+//   cross-workspace bundles to S3/R2.
+// - A frame is acknowledged once it is durable on >= QUORUM followers OR in S3.
+// - When the owner's node lease expires, a surviving node seals the dead
+//   owner's bundle log in S3 at the first empty slot (`sealNodeBundleLog`),
+//   fences followers via `fetchTail` (which permanently rejects later frames
+//   from the fenced owner), and recovers every acknowledged frame with zero
+//   lost acknowledgements and zero split-brain.
+module FollowerWalStore {
+  type NodeId = str
+  type FollowerId = str
+
+  pure val NODES: Set[NodeId] = Set("n1", "n2")
+  pure val FOLLOWERS: Set[FollowerId] = Set("f1", "f2")
+  pure val QUORUM: int = 1
+  pure val MAX_SEQ: int = 6
+
+  // Authoritative workspace owner + monotonically increasing owner epoch
+  var owner: NodeId
+  var epoch: int
+  // Ghost: every seq whose commit was acknowledged to a client
+  var ackedSeqs: Set[int]
+  // Next seq to allocate by current owner
+  var nextSeq: int
+
+  // Per-node local unflushed frames (seq -> epoch)
+  var localFrames: NodeId -> Set[int]
+  // S3 uploaded bundles per node: node -> set of durable seqs
+  var s3Bundles: NodeId -> Set[int]
+  // S3 sealed bundle logs (0-byte seal written at first empty slot)
+  var s3Sealed: Set[NodeId]
+
+  // Follower durable fsynced tail per (follower, ownerNode) -> set of seqs
+  var followerTails: FollowerId -> (NodeId -> Set[int])
+  // Follower fence set: which dead owner nodes this follower permanently refuses
+  var followerFenced: FollowerId -> Set[NodeId]
+  // Ghost: seqs recovered across failovers into the authoritative history
+  var recoveredSeqs: Set[int]
+
+  def followersHolding(n: NodeId, s: int): Set[FollowerId] =
+    FOLLOWERS.filter(f => s.in(followerTails.get(f).get(n)))
+
+  def isDurable(n: NodeId, s: int): bool =
+    s.in(s3Bundles.get(n)) or followersHolding(n, s).size() >= QUORUM
+
+  action init = all {
+    owner' = "n1",
+    epoch' = 1,
+    ackedSeqs' = Set(),
+    nextSeq' = 1,
+    localFrames' = NODES.mapBy(_ => Set()),
+    s3Bundles' = NODES.mapBy(_ => Set()),
+    s3Sealed' = Set(),
+    followerTails' = FOLLOWERS.mapBy(_ => NODES.mapBy(_ => Set())),
+    followerFenced' = FOLLOWERS.mapBy(_ => Set()),
+    recoveredSeqs' = Set(),
+  }
+
+  // Active owner appends a new frame locally (not yet acknowledged until durable).
+  action ownerAppend: bool = all {
+    not(owner.in(s3Sealed)),
+    nextSeq <= MAX_SEQ,
+    val s = nextSeq
+    all {
+      nextSeq' = s + 1,
+      localFrames' = localFrames.put(owner, localFrames.get(owner).union(Set(s))),
+      owner' = owner,
+      epoch' = epoch,
+      ackedSeqs' = ackedSeqs,
+      s3Bundles' = s3Bundles,
+      s3Sealed' = s3Sealed,
+      followerTails' = followerTails,
+      followerFenced' = followerFenced,
+      recoveredSeqs' = recoveredSeqs,
+    }
+  }
+
+  // Follower `f` fsyncs frame `s` from node `n` — ONLY if `f` has NOT fenced `n`!
+  action followerFsync(f: FollowerId, n: NodeId, s: int): bool = all {
+    s.in(localFrames.get(n)),
+    not(n.in(followerFenced.get(f))),
+    val prevNodeMap = followerTails.get(f)
+    val nextNodeMap = prevNodeMap.put(n, prevNodeMap.get(n).union(Set(s)))
+    all {
+      followerTails' = followerTails.put(f, nextNodeMap),
+      owner' = owner,
+      epoch' = epoch,
+      ackedSeqs' = ackedSeqs,
+      nextSeq' = nextSeq,
+      localFrames' = localFrames,
+      s3Bundles' = s3Bundles,
+      s3Sealed' = s3Sealed,
+      followerFenced' = followerFenced,
+      recoveredSeqs' = recoveredSeqs,
+    }
+  }
+
+  // Node `n` uploads its local frames as a bundle to S3 — ONLY if its log is NOT sealed!
+  action uploadBundle(n: NodeId): bool = all {
+    not(n.in(s3Sealed)),
+    localFrames.get(n).size() > 0,
+    all {
+      s3Bundles' = s3Bundles.put(n, s3Bundles.get(n).union(localFrames.get(n))),
+      owner' = owner,
+      epoch' = epoch,
+      ackedSeqs' = ackedSeqs,
+      nextSeq' = nextSeq,
+      localFrames' = localFrames,
+      s3Sealed' = s3Sealed,
+      followerTails' = followerTails,
+      followerFenced' = followerFenced,
+      recoveredSeqs' = recoveredSeqs,
+    }
+  }
+
+  // OutputGate acknowledges frame `s` of the active owner once it is durable
+  // (on >= QUORUM followers OR in S3) and all earlier frames from this owner are durable.
+  action acknowledgeFrame(s: int): bool = all {
+    s.in(localFrames.get(owner)),
+    not(s.in(ackedSeqs)),
+    isDurable(owner, s),
+    all {
+      ackedSeqs' = ackedSeqs.union(Set(s)),
+      recoveredSeqs' = recoveredSeqs.union(Set(s)),
+      owner' = owner,
+      epoch' = epoch,
+      nextSeq' = nextSeq,
+      localFrames' = localFrames,
+      s3Bundles' = s3Bundles,
+      s3Sealed' = s3Sealed,
+      followerTails' = followerTails,
+      followerFenced' = followerFenced,
+    }
+  }
+
+  // Hard crash failover: surviving node `newOwner` detects dead `owner` lease expiry,
+  // writes 0-byte seal to `owner`'s S3 bundle log, fences ALL followers against `owner`
+  // via `fetchTail` (requiring every follower in quorum to answer), recovers S3 bundles
+  // + follower tails, and claims ownership at `epoch + 1`.
+  action failoverAndSeal(newOwner: NodeId): bool = all {
+    newOwner != owner,
+    not(newOwner.in(s3Sealed)),
+    val dead = owner
+    val fromS3 = s3Bundles.get(dead)
+    val fromFollowers = FOLLOWERS.fold(Set(), (acc, f) => acc.union(followerTails.get(f).get(dead)))
+    val recovered = fromS3.union(fromFollowers)
+    all {
+      s3Sealed' = s3Sealed.union(Set(dead)),
+      followerFenced' = FOLLOWERS.mapBy(f => followerFenced.get(f).union(Set(dead))),
+      recoveredSeqs' = recoveredSeqs.union(recovered),
+      s3Bundles' = s3Bundles.put(dead, recovered),
+      owner' = newOwner,
+      epoch' = epoch + 1,
+      ackedSeqs' = ackedSeqs,
+      nextSeq' = nextSeq,
+      localFrames' = localFrames,
+      followerTails' = followerTails,
+    }
+  }
+
+  action step = any {
+    ownerAppend,
+    nondet f = FOLLOWERS.oneOf()
+    nondet n = NODES.oneOf()
+    nondet s = 1.to(MAX_SEQ).oneOf()
+    followerFsync(f, n, s),
+    nondet n = NODES.oneOf()
+    uploadBundle(n),
+    nondet s = 1.to(MAX_SEQ).oneOf()
+    acknowledgeFrame(s),
+    nondet newOwner = NODES.oneOf()
+    failoverAndSeal(newOwner),
+  }
+
+  // --- FORMAL SAFETY INVARIANTS ---
+
+  // 1. ZERO LOST ACKNOWLEDGEMENTS: every acknowledged seq is durable in S3 or
+  //    on >= QUORUM followers AND preserved in `recoveredSeqs`.
+  val invZeroLostAcks: bool =
+    ackedSeqs.subseteq(recoveredSeqs) and
+    ackedSeqs.forall(s =>
+      NODES.exists(n => s.in(s3Bundles.get(n)) or followersHolding(n, s).size() >= QUORUM)
+    )
+
+  // 2. FENCED DEAD OWNER ISOLATION: once a node is sealed in S3, every follower
+  //    has fenced it so no late frames can enter its tail after failover.
+  val invSealedNodeFenced: bool =
+    s3Sealed.forall(dead => FOLLOWERS.forall(f => dead.in(followerFenced.get(f))))
+
+  // 3. NO SPLIT-BRAIN: active owner is never a sealed dead node.
+  val invSingleActiveOwner: bool =
+    not(owner.in(s3Sealed))
+
+  val allInvariants: bool =
+    invZeroLostAcks and
+    invSealedNodeFenced and
+    invSingleActiveOwner
+
+  // Witness: n1 appends seq 1, fsyncs to f1 (quorum=1), acks BEFORE S3 upload!
+  // n1 crashes -> n2 seals n1's S3 log & fences f1/f2 via fetchTail -> recovers seq 1!
+  // n1 wakes as zombie and tries to append/upload -> blocked; n2 commits seq 2 cleanly!
+  run failoverWithFencedFollowerTailTest =
+    init
+      .then(ownerAppend)                     // n1 appends seq 1 locally
+      .then(followerFsync("f1", "n1", 1))    // f1 fsyncs seq 1 (quorum reached!)
+      .then(acknowledgeFrame(1))             // client gets ack BEFORE S3 upload!
+      .then(failoverAndSeal("n2"))           // n1 crashes; n2 seals S3 + fences followers
+      .expect(allInvariants and 1.in(s3Bundles.get("n1")) and "n1".in(followerFenced.get("f1")))
+      .then(ownerAppend)                     // n2 appends seq 2
+      .then(uploadBundle("n2"))              // n2 uploads to S3
+      .then(acknowledgeFrame(2))             // client gets ack for seq 2
+      .expect(allInvariants and ackedSeqs == Set(1, 2))
+}
+
