@@ -44,7 +44,19 @@ let categories = ["People", "Cloud", "Tools", "Travel", "Other"]
 let statuses = ["planned", "approved", "flagged"]
 let quarters = ["q1", "q2", "q3", "q4"]
 
-let brand = Color(hex: 0x5E6AD2)
+/// The web app's indigo, a touch lighter in dark mode.
+let brand = Theme.dynamic(light: 0x5E6AD2, dark: 0x7D87EF)
+
+/// The symbol of a category in its pop-up menu.
+func categorySymbol(_ category: String) -> String {
+    switch category {
+    case "People": "person.2"
+    case "Cloud": "cloud"
+    case "Tools": "wrench.and.screwdriver"
+    case "Travel": "airplane"
+    default: "tray"
+    }
+}
 
 extension Color {
     init(hex: UInt32) {
@@ -209,12 +221,12 @@ enum Column: Hashable {
         if compact {
             switch self {
             case .item: return 0
-            case .department: return 108
-            case .category: return 78
-            case .owner: return 44
+            case .department: return 96
+            case .category: return 74
+            case .owner: return 40
             case .quarter: return 88
             case .total: return 100
-            case .status: return 108
+            case .status: return 106
             }
         }
         return width
@@ -312,6 +324,8 @@ enum ProposedWrite {
 struct Scenario: Identifiable {
     let id: String
     let label: String
+    /// The label where room is short (a narrow window).
+    let short: String
     let description: String
     let symbol: String
     /// The writes the analyst proposes, staged into a named overlay (never sent until committed).
@@ -330,13 +344,13 @@ func inferCategory(_ item: String) -> String? {
 
 /// The web app's scenarios (`src/shared/plan.ts`), op for op.
 let scenarios: [Scenario] = [
-    Scenario(id: "q4-growth", label: "+10% Q4 growth forecast", description: "Scale every line's Q4 by 10% for the growth case.", symbol: "chart.line.uptrend.xyaxis") { lines in
+    Scenario(id: "q4-growth", label: "+10% Q4 growth forecast", short: "+10% Q4", description: "Scale every line's Q4 by 10% for the growth case.", symbol: "chart.line.uptrend.xyaxis") { lines in
         lines.map { .command("scaleRow", id: $0.id, payload: ["percent": 10, "quarters": ["q4"]]) }
     },
-    Scenario(id: "trim-cloud", label: "Trim Cloud 15%", description: "Cut every Cloud line by 15% in all quarters.", symbol: "scissors") { lines in
+    Scenario(id: "trim-cloud", label: "Trim Cloud 15%", short: "Trim Cloud", description: "Cut every Cloud line by 15% in all quarters.", symbol: "scissors") { lines in
         lines.filter { $0.category == "Cloud" }.map { .command("scaleRow", id: $0.id, payload: ["percent": -15]) }
     },
-    Scenario(id: "categorize", label: "Auto-categorize & approve planned", description: "File uncategorized lines by their name, then approve every line still planned.", symbol: "wand.and.stars") { lines in
+    Scenario(id: "categorize", label: "Auto-categorize & approve planned", short: "Auto-categorize", description: "File uncategorized lines by their name, then approve every line still planned.", symbol: "wand.and.stars") { lines in
         lines.flatMap { l -> [ProposedWrite] in
             var out: [ProposedWrite] = []
             if l.category == "Other", let c = inferCategory(l.item) { out.append(.patch(id: l.id, fields: ["category": .string(c)])) }

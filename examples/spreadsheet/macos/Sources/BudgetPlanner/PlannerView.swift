@@ -14,7 +14,7 @@ struct PlannerView: View {
         } detail: {
             detail
                 .navigationTitle(planner.title)
-                .navigationSubtitle(planner.filterTitle)
+                .navigationSubtitle("\(planner.filterTitle) · \(Self.currency(planner))")
                 .searchable(text: $planner.search, placement: .toolbar, prompt: "Search lines")
                 .searchFocused($searchFocused)
                 .onChange(of: planner.searchRequest) { _, _ in searchFocused = true }
@@ -49,25 +49,20 @@ struct PlannerView: View {
                 AnalystBar(planner: planner)
                 SheetGrid(planner: planner) { planner.searchRequest += 1 }
                     .overlay(alignment: .bottom) {
-                        if let draft { ProposalBar(planner: planner, draft: draft).padding(.horizontal, 20) }
+                        if let draft {
+                            ProposalBar(planner: planner, draft: draft)
+                                .padding(.horizontal, 20)
+                                .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom)))
+                        }
                     }
+                    .animation(Theme.settle, value: draft == nil)
                 StatusBar(planner: planner)
             }
-            .animation(.snappy(duration: 0.2), value: planner.scenario?.overlay)
         }
     }
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            Text(Self.currency(planner))
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .overlay(Capsule().strokeBorder(Theme.lineStrong))
-                .help("Amounts are in \(Self.currency(planner))")
-        }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { planner.addLine() } label: { Label("Add Line", systemImage: "plus") }
                 .help("Add a line (⌥⌘N)")
@@ -99,23 +94,26 @@ struct PlannerView: View {
     static func currency(_ planner: Planner) -> String { planner.workbook?.currency ?? "USD" }
 }
 
-/// Who else is in the sheet, and where.
+/// Who else is in the sheet, and where. Avatars slide in as people join and out as they leave.
 private struct PresenceStack: View {
     let planner: Planner
 
     var body: some View {
         let byHandle = Dictionary(grouping: planner.peers, by: \.handle)
-        HStack(spacing: -4) {
+        HStack(spacing: -5) {
             ForEach(byHandle.keys.sorted(), id: \.self) { handle in
                 let cursor = byHandle[handle]?.first { $0.cell != nil }
                 let where_ = cursor?.cell.map { "\(cursor!.editing ? "editing" : "on") \($0.col.label)" } ?? "viewing"
                 Avatar(person: person(handle), size: 22)
                     .padding(1.5)
-                    .background(Circle().strokeBorder(person(handle).color, lineWidth: 1.5))
+                    .background(Circle().fill(Theme.canvas))
+                    .overlay(Circle().strokeBorder(person(handle).color, lineWidth: 1.5))
                     .help("\(person(handle).name) · \(where_)")
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
             }
         }
         .padding(.horizontal, 4)
+        .animation(.spring(response: 0.4, dampingFraction: 0.7), value: byHandle.keys.sorted())
     }
 }
 
@@ -195,32 +193,102 @@ private struct UserMenu: View {
     }
 }
 
-/// Shortcut hints and the room, at the bottom like the web app's footer.
+/// The window's footer, as in Numbers: what the selection is and adds up to, the keys that
+/// apply to it, and whether every edit has reached the server.
 private struct StatusBar: View {
     let planner: Planner
 
     var body: some View {
-        HStack(spacing: 5) {
-            Keycap("↑↓←→"); Text("move")
-            Keycap("↩").padding(.leading, 6); Text("edit")
-            Keycap("⇥").padding(.leading, 6); Text("next")
-            Keycap("esc").padding(.leading, 6); Text("cancel")
-            Keycap("["); Keycap("]"); Text("±1k")
-            Keycap("⇧↩").padding(.leading, 6); Text("comments")
-            Keycap("/").padding(.leading, 6); Text("search")
-            Spacer(minLength: 12)
-            Image(systemName: "square.stack.3d.up").font(.system(size: 10))
-            Text("Every cell merges on its own")
-            Text("·")
-            Text(planner.room.lastPathComponent).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                summary
+                Spacer(minLength: 12)
+                hints
+                Hairline(vertical: true, color: Theme.lineStrong).frame(height: 14)
+                sync
+            }
+            HStack(spacing: 10) {
+                summary
+                Spacer(minLength: 12)
+                sync
+            }
         }
         .font(.system(size: 11))
         .foregroundStyle(.secondary)
         .lineLimit(1)
         .padding(.horizontal, 14)
-        .frame(height: 30)
+        .frame(height: 28)
         .background(Theme.sunken)
-        .overlay(alignment: .top) { Divider() }
+        .overlay(alignment: .top) { Hairline() }
+        .animation(.snappy(duration: 0.2), value: planner.active)
+    }
+
+    @ViewBuilder
+    private var summary: some View {
+        if let cell = planner.active, let line = planner.line(cell.row) {
+            HStack(spacing: 6) {
+                Text(line.item.isEmpty ? "Untitled line" : line.item).foregroundStyle(.primary).fontWeight(.medium)
+                Text("·")
+                Text(cell.col.label)
+                switch cell.col {
+                case let .quarter(q):
+                    Text(money(line.quarter(q))).foregroundStyle(.primary).monospacedDigit()
+                        .contentTransition(.numericText(value: line.quarter(q)))
+                    if line.total > 0 {
+                        Text("\(Int((line.quarter(q) / line.total * 100).rounded()))% of line").monospacedDigit()
+                    }
+                case .total:
+                    Text(money(line.total)).foregroundStyle(.primary).monospacedDigit()
+                        .contentTransition(.numericText(value: line.total))
+                    Text("Sum of Q1–Q4")
+                default:
+                    EmptyView()
+                }
+            }
+            .transition(.opacity)
+        } else {
+            Text("\(planner.lines.count) lines · select a cell to edit it").transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private var hints: some View {
+        HStack(spacing: 4) {
+            switch planner.active?.col {
+            case nil:
+                Keycap("↓"); Text("select")
+            case .quarter?:
+                Keycap("↩"); Text("edit").padding(.trailing, 6)
+                Keycap("["); Keycap("]"); Text("±1,000").padding(.trailing, 6)
+                Keycap("⇧↩"); Text("comments")
+            case .total?:
+                Keycap("⇧↩"); Text("comments")
+            case let col? where col.options != nil:
+                Keycap("space"); Text("choose").padding(.trailing, 6)
+                Keycap("⇧↩"); Text("comments")
+            default:
+                Keycap("↩"); Text("rename").padding(.trailing, 6)
+                Keycap("⇧↩"); Text("comments")
+            }
+        }
+        .foregroundStyle(.tertiary)
+    }
+
+    private var sync: some View {
+        let pending = planner.client.pendingCount
+        return HStack(spacing: 5) {
+            Image(systemName: pending > 0 ? "arrow.triangle.2.circlepath" : "checkmark.icloud")
+                .symbolEffect(.rotate, isActive: pending > 0 && planner.online)
+                .contentTransition(.symbolEffect(.replace))
+            Text(pending > 0 ? "\(pending) \(pending == 1 ? "edit" : "edits") to send" : "All edits synced")
+                .contentTransition(.numericText())
+            Text(planner.room.lastPathComponent)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .textSelection(.enabled)
+        }
+        .animation(.snappy, value: pending)
+        .help("Room \(planner.room.absoluteString)")
     }
 }
 
@@ -251,6 +319,7 @@ struct WelcomeView: View {
                 .padding(.top, 8)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.canvas)
 
             Divider()
 
@@ -270,9 +339,8 @@ struct WelcomeView: View {
                     .padding(10)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .background(RoundedRectangle(cornerRadius: 10).fill(.background))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.line))
+                .buttonStyle(CardButtonStyle())
+                .focusEffectDisabled()
                 .keyboardShortcut(.defaultAction)
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -314,6 +382,22 @@ struct WelcomeView: View {
 
     private func openLink() {
         if let url = Session.roomURL(link) { session.open(url) }
+    }
+}
+
+/// A welcome-window card: lifts a little under the pointer and dips when pressed.
+private struct CardButtonStyle: ButtonStyle {
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(RoundedRectangle(cornerRadius: 10).fill(hovering ? Theme.canvas : Theme.canvas.opacity(0.7)))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(hovering ? brand.opacity(0.5) : Theme.lineStrong, lineWidth: hovering ? 1 : 0.5))
+            .shadow(color: .black.opacity(hovering ? 0.08 : 0), radius: 8, y: 3)
+            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .onHover { hovering = $0 }
+            .animation(.snappy(duration: 0.18), value: hovering)
+            .animation(.snappy(duration: 0.12), value: configuration.isPressed)
     }
 }
 

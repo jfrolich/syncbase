@@ -46,7 +46,11 @@ struct Sidebar: View {
             HStack {
                 Text(title)
                 Spacer()
-                Text(trailing).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                Text(trailing)
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+                    .animation(Theme.settle, value: trailing)
             }
         } icon: {
             icon()
@@ -89,6 +93,8 @@ func webURL(_ room: URL, as handle: String) -> URL {
 
 // MARK: - KPI strip
 
+/// The plan at a glance. Every figure rolls to its new value, and bars grow and shrink, as
+/// edits land from anyone or a what-if preview is shown.
 struct KPIStrip: View {
     let planner: Planner
     let draft: [String: BudgetLine]?
@@ -96,77 +102,153 @@ struct KPIStrip: View {
     var body: some View {
         let live = planner.liveTotals
         let proposed = draft.map { d in Planner.totals(planner.allLines.items.map { d[$0.id] ?? $0 }) }
-        let shown = proposed ?? live
-        let peak = max(1, quarters.map { shown.q($0) }.max() ?? 1)
-        let year = Int(planner.workbook?.fiscalYear ?? 2026)
-        HStack(alignment: .top, spacing: 0) {
-            kpi {
-                Text(verbatim: "FY\(year) total").kpiLabel()
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(compact(shown.total)).font(.system(size: 24, weight: .semibold).monospacedDigit()).help(money(shown.total))
-                        .fixedSize()
-                    if let proposed { DeltaBadge(delta: proposed.total - live.total).fixedSize() }
-                }
-                let flagged = planner.count(status: "flagged")
-                (Text("\(live.count) lines · ")
-                    + Text("\(planner.count(status: "approved")) approved").foregroundColor(Theme.success)
-                    + Text(" · ")
-                    + Text("\(flagged) flagged").foregroundColor(flagged > 0 ? Theme.danger : .secondary))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            .frame(width: 214, alignment: .leading)
-            ForEach(quarters, id: \.self) { q in
-                Divider()
-                kpi {
-                    HStack(spacing: 6) {
-                        Text(q.uppercased()).kpiLabel()
-                        if let proposed { DeltaBadge(delta: proposed.q(q) - live.q(q)) }
-                    }
-                    Text(compact(shown.q(q))).font(.system(size: 18, weight: .semibold).monospacedDigit()).help(money(shown.q(q)))
-                    GeometryReader { g in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Theme.shade)
-                            Capsule()
-                                .fill(proposed != nil && proposed!.q(q) != live.q(q) ? AnyShapeStyle(brand) : AnyShapeStyle(Color.secondary.opacity(0.45)))
-                                .frame(width: g.size.width * shown.q(q) / peak)
-                        }
-                    }
-                    .frame(height: 4)
-                    .padding(.top, 4)
-                }
-                .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
-            }
-            Divider()
-            kpi {
-                Text("By department").kpiLabel()
-                GeometryReader { g in
-                    let total = max(1, departments.map { shown.byDepartment[$0.name] ?? 0 }.reduce(0, +))
-                    HStack(spacing: 2) {
-                        ForEach(departments, id: \.name) { d in
-                            let v = shown.byDepartment[d.name] ?? 0
-                            if v > 0 {
-                                Capsule().fill(d.color).frame(width: max(2, (g.size.width - 8) * v / total)).help("\(d.name) \(money(v))")
-                            }
-                        }
-                    }
-                }
-                .frame(height: 6)
-                .padding(.vertical, 3)
-                FlowLegend(shown: shown, live: proposed != nil ? live : nil)
-            }
-            .frame(width: 270, alignment: .leading)
+        // The department card goes first when the window is narrow.
+        ViewThatFits(in: .horizontal) {
+            strip(live: live, proposed: proposed, departments: true)
+            strip(live: live, proposed: proposed, departments: false)
+            ScrollView(.horizontal) { strip(live: live, proposed: proposed, departments: false) }.scrollIndicators(.never)
         }
         .fixedSize(horizontal: false, vertical: true)
         .background(Theme.canvas)
-        .overlay(alignment: .bottom) { Divider() }
+        .overlay(alignment: .bottom) { Hairline() }
+        .animation(Theme.settle, value: (proposed ?? live).total)
+        .animation(Theme.settle, value: quarters.map { (proposed ?? live).q($0) })
+        .animation(Theme.settle, value: draft == nil)
+    }
+
+    private func strip(live: Planner.Totals, proposed: Planner.Totals?, departments showDepartments: Bool) -> some View {
+        let shown = proposed ?? live
+        let peak = max(1, quarters.map { shown.q($0) }.max() ?? 1)
+        let year = Int(planner.workbook?.fiscalYear ?? 2026)
+        let flagged = planner.count(status: "flagged")
+        return HStack(alignment: .top, spacing: 0) {
+            kpi {
+                HStack(spacing: 6) {
+                    Text(verbatim: "FY\(year) total").kpiLabel()
+                    if let proposed { DeltaBadge(delta: proposed.total - live.total).transition(.scale(scale: 0.6).combined(with: .opacity)) }
+                }
+                Text(compact(shown.total))
+                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(proposed != nil && proposed!.total != live.total ? AnyShapeStyle(Theme.accentText) : AnyShapeStyle(.primary))
+                    .contentTransition(.numericText(value: shown.total))
+                    .help(money(shown.total))
+                    .fixedSize()
+                HStack(spacing: 0) {
+                    Text("\(live.count) lines").contentTransition(.numericText(value: Double(live.count)))
+                    Text("  ·  ")
+                    Text("\(planner.count(status: "approved")) approved").foregroundStyle(Theme.success)
+                    Text("  ·  ")
+                    Text("\(flagged) flagged").foregroundStyle(flagged > 0 ? Theme.danger : .secondary)
+                }
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
+            }
+            .frame(minWidth: 200, alignment: .leading)
+            ForEach(Array(quarters.enumerated()), id: \.element) { i, q in
+                Divider()
+                let value = shown.q(q)
+                let changed = proposed.map { $0.q(q) != live.q(q) } ?? false
+                kpi {
+                    HStack(spacing: 6) {
+                        Text(q.uppercased()).kpiLabel()
+                        if let proposed { DeltaBadge(delta: proposed.q(q) - live.q(q)).transition(.scale(scale: 0.6).combined(with: .opacity)) }
+                        Spacer(minLength: 0)
+                        Text(shown.total > 0 ? "\(Int((value / shown.total * 100).rounded()))%" : "–")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                            .contentTransition(.numericText())
+                    }
+                    Text(compact(value))
+                        .font(.system(size: 19, weight: .semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(changed ? AnyShapeStyle(Theme.accentText) : AnyShapeStyle(.primary))
+                        .contentTransition(.numericText(value: value))
+                        .help(money(value))
+                    QuarterBar(fraction: value / peak, live: proposed.map { _ in live.q(q) / peak }, changed: changed)
+                    Text(i == 0 ? " " : growth(value, shown.q(quarters[i - 1])))
+                        .font(.system(size: 11).monospacedDigit())
+                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                }
+                .frame(minWidth: 112, maxWidth: .infinity, alignment: .leading)
+            }
+            if showDepartments {
+                Divider()
+                kpi {
+                    Text("By department").kpiLabel()
+                    DepartmentBar(shown: shown)
+                    FlowLegend(shown: shown, live: proposed != nil ? live : nil)
+                }
+                .frame(width: 262, alignment: .leading)
+            }
+        }
+    }
+
+    /// `+7.7% vs Q1`.
+    private func growth(_ value: Double, _ previous: Double) -> String {
+        guard previous > 0 else { return " " }
+        let p = (value / previous - 1) * 100
+        return String(format: "%@%.1f%% QoQ", p >= 0 ? "+" : "−", abs(p))
     }
 
     private func kpi(@ViewBuilder _ content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 6) { content() }
+        VStack(alignment: .leading, spacing: 5) { content() }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 11)
+    }
+}
+
+/// A quarter's share of the peak quarter; while previewing, the live length shows as a ghost.
+private struct QuarterBar: View {
+    let fraction: Double
+    let live: Double?
+    let changed: Bool
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.shade)
+                if let live, changed {
+                    Capsule().fill(Color.secondary.opacity(0.25)).frame(width: g.size.width * min(1, live))
+                }
+                Capsule()
+                    .fill(changed ? AnyShapeStyle(brand.gradient) : AnyShapeStyle(Color.secondary.opacity(0.5)))
+                    .frame(width: max(5, g.size.width * min(1, fraction)))
+            }
+        }
+        .frame(height: 5)
+        .padding(.vertical, 2)
+    }
+}
+
+/// Each department's share of the year, as one bar of segments.
+private struct DepartmentBar: View {
+    let shown: Planner.Totals
+
+    var body: some View {
+        GeometryReader { g in
+            let values = departments.map { shown.byDepartment[$0.name] ?? 0 }
+            let total = max(1, values.reduce(0, +))
+            let visible = values.filter { $0 > 0 }.count
+            let room = g.size.width - CGFloat(max(0, visible - 1)) * 2
+            HStack(spacing: 2) {
+                ForEach(Array(departments.enumerated()), id: \.element.name) { i, d in
+                    if values[i] > 0 {
+                        Rectangle().fill(d.color.gradient)
+                            .frame(width: max(2, room * values[i] / total))
+                            .help("\(d.name) \(money(values[i]))")
+                    }
+                }
+            }
+            .clipShape(Capsule())
+        }
+        .frame(height: 7)
+        .padding(.vertical, 3)
     }
 }
 
@@ -176,7 +258,7 @@ private struct FlowLegend: View {
 
     var body: some View {
         let rows = stride(from: 0, to: departments.count, by: 2).map { Array(departments[$0 ..< min($0 + 2, departments.count)]) }
-        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 3) {
             ForEach(rows.indices, id: \.self) { r in
                 GridRow {
                     ForEach(rows[r], id: \.name) { d in
@@ -188,6 +270,7 @@ private struct FlowLegend: View {
                             Text(compact(v))
                                 .fontWeight(.medium)
                                 .foregroundStyle(delta > 0 ? AnyShapeStyle(Theme.warning) : delta < 0 ? AnyShapeStyle(Theme.success) : AnyShapeStyle(.primary))
+                                .contentTransition(.numericText(value: v))
                         }
                         .font(.system(size: 11.5).monospacedDigit())
                         .fixedSize()
@@ -203,10 +286,10 @@ private extension View {
     func fieldBox() -> some View {
         textFieldStyle(.plain)
             .font(.system(size: 12.5))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Theme.canvas))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.lineStrong))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Theme.canvas))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.lineStrong, lineWidth: 0.5))
     }
 }
 
@@ -226,9 +309,11 @@ struct DeltaBadge: View {
             Text(signedMoney(delta))
                 .font(.system(size: large ? 12 : 10.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(delta > 0 ? Theme.warning : Theme.success)
-                .padding(.horizontal, large ? 6 : 4)
+                .contentTransition(.numericText(value: delta))
+                .padding(.horizontal, large ? 7 : 5)
                 .padding(.vertical, 1.5)
                 .background((delta > 0 ? Theme.warning : Theme.success).opacity(0.13), in: Capsule())
+                .fixedSize()
         }
     }
 }
@@ -240,37 +325,71 @@ struct AnalystBar: View {
     let planner: Planner
 
     var body: some View {
-        HStack(spacing: 8) {
-            Label("AI Analyst", systemImage: "sparkles")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(brand)
-                .help("Scenarios are staged in a named overlay: nothing is sent until you commit")
-            ForEach(Array(scenarios.enumerated()), id: \.element.id) { i, sc in
-                let on = planner.scenario?.scenario.id == sc.id
-                Button {
-                    planner.run(sc)
-                } label: {
-                    HStack(spacing: 5) {
-                        if on { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)) }
-                        Text(sc.label)
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .foregroundStyle(on ? AnyShapeStyle(brand) : AnyShapeStyle(.primary))
-                    .background(on ? brand.opacity(0.12) : Color.clear, in: Capsule())
-                    .overlay(Capsule().strokeBorder(on ? brand.opacity(0.5) : Theme.lineStrong))
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("\(sc.description) (⌘\(i + 1))")
-            }
-            Spacer()
+        // As much as the width allows: full labels and the note, full labels, then short labels.
+        ViewThatFits(in: .horizontal) {
+            row(short: false, note: true)
+            row(short: false, note: false)
+            row(short: true, note: false)
+            ScrollView(.horizontal) { row(short: true, note: false) }.scrollIndicators(.never)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .frame(height: 38)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.canvas)
-        .overlay(alignment: .bottom) { Divider() }
+        .overlay(alignment: .bottom) { Hairline() }
+    }
+
+    private func row(short: Bool, note: Bool) -> some View {
+        HStack(spacing: 6) {
+            Label("What-if", systemImage: "sparkles")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(brand)
+                .padding(.trailing, 4)
+                .fixedSize()
+            ForEach(Array(scenarios.enumerated()), id: \.element.id) { i, sc in
+                ScenarioChip(scenario: sc, short: short, on: planner.scenario?.scenario.id == sc.id) { planner.run(sc) }
+                    .help("\(sc.description) (⌘\(i + 1))")
+            }
+            if note {
+                Spacer(minLength: 16)
+                Text("Previewed in an overlay · sent only when you commit")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize()
+            }
+        }
+    }
+}
+
+private struct ScenarioChip: View {
+    let scenario: Scenario
+    let short: Bool
+    let on: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: on ? "checkmark" : scenario.symbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 13)
+                Text(short ? scenario.short : scenario.label)
+            }
+            .fixedSize()
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .foregroundStyle(on ? AnyShapeStyle(brand) : AnyShapeStyle(.primary))
+            .background(on ? brand.opacity(0.13) : Theme.shade.opacity(hovering ? 1 : 0), in: Capsule())
+            .overlay(Capsule().strokeBorder(on ? brand.opacity(0.45) : Theme.lineStrong, lineWidth: on ? 1 : 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .animation(.snappy(duration: 0.25), value: on)
     }
 }
 
@@ -284,16 +403,17 @@ struct ProposalBar: View {
             let (cells, lines) = planner.diff(draft)
             let delta = Planner.totals(planner.allLines.items.map { draft[$0.id] ?? $0 }).total - planner.liveTotals.total
             HStack(spacing: 12) {
-                Image(systemName: "sparkles")
+                Image(systemName: active.scenario.symbol)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 28, height: 28)
-                    .background(brand.gradient, in: RoundedRectangle(cornerRadius: 7))
+                    .frame(width: 30, height: 30)
+                    .background(brand.gradient, in: RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Previewing · \(active.scenario.label)").font(.system(size: 12.5, weight: .semibold))
+                    Text(active.scenario.label).font(.system(size: 12.5, weight: .semibold))
                     Text(cells == 0 ? "No changes · not sent yet" : "\(cells) \(cells == 1 ? "cell" : "cells") on \(lines) \(lines == 1 ? "line" : "lines") · not sent yet")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11.5).monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
                 }
                 DeltaBadge(delta: delta, large: true)
                 Spacer(minLength: 16)
@@ -302,15 +422,18 @@ struct ProposalBar: View {
                 Button("Commit to Sheet") { planner.commitScenario() }
                     .help("Send the scenario's changes (⌘↩)")
                     .buttonStyle(.borderedProminent)
+                    .tint(brand)
                     .disabled(cells == 0)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(maxWidth: 640)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.lineStrong.opacity(0.8)))
-            .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
-            .padding(.bottom, 14)
+            .padding(.leading, 10)
+            .padding(.trailing, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: 620)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.lineStrong.opacity(0.8), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.16), radius: 20, y: 10)
+            .padding(.bottom, 16)
+            .animation(Theme.settle, value: active.scenario.id)
         }
     }
 }
@@ -373,18 +496,33 @@ struct LineInspector: View {
                             }
                             ForEach(comments) { c in
                                 HStack(alignment: .top, spacing: 9) {
-                                    Avatar(person: person(c.authorId), size: 22)
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    Avatar(person: person(c.authorId), size: 24)
+                                    VStack(alignment: .leading, spacing: 3) {
                                         HStack(spacing: 6) {
                                             Text(person(c.authorId).name).fontWeight(.semibold)
                                             Text(timeAgo(c.createdAt)).foregroundStyle(.tertiary)
                                         }
-                                        .font(.system(size: 12))
-                                        Text(c.body).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                        .font(.system(size: 11.5))
+                                        Text(c.body)
+                                            .font(.system(size: 12.5))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 7)
+                                            .background(
+                                                c.authorId == planner.me ? brand.opacity(0.1) : Theme.shade,
+                                                in: UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 10, bottomTrailingRadius: 10, topTrailingRadius: 10)
+                                            )
                                     }
                                 }
+                                .id(c.id)
+                                .transition(.asymmetric(
+                                    insertion: .opacity.combined(with: .offset(y: 10)).combined(with: .scale(scale: 0.96, anchor: .topLeading)),
+                                    removal: .opacity
+                                ))
                             }
                         }
+                        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: comments.map(\.id))
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)

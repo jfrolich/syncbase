@@ -335,8 +335,10 @@ final class Planner {
 
     func commitScenario() {
         guard let scenario else { return }
-        self.scenario = nil
+        // Promoting writes the overlay into the replica before its first await; the preview is
+        // cleared by the task queued after it, so the grid keeps the new values as the marks fade.
         Task { _ = try? await client.promoteOverlay(name: scenario.overlay) }
+        Task { self.scenario = nil }
     }
 
     func discardScenario() {

@@ -1,9 +1,38 @@
 import AppKit
 import SwiftUI
 
-private let rowHeight: CGFloat = 34
-private let numberWidth: CGFloat = 38
-private let commentsWidth: CGFloat = 42
+/// The grid's metrics. Rows and columns have fixed sizes, so the selection and others' cursors
+/// are drawn in one layer over the rows and glide from cell to cell instead of redrawing cells.
+struct GridLayout: Equatable {
+    static let rowHeight: CGFloat = 34
+    static let headerHeight: CGFloat = 30
+    static let numberWidth: CGFloat = 42
+    static let commentsWidth: CGFloat = 46
+
+    /// Narrow (the inspector is open): tighter columns and owners as avatars, so FY total and status stay in view.
+    let compact: Bool
+    let itemWidth: CGFloat
+
+    init(width: CGFloat) {
+        let wide = Self.numberWidth + Column.all.map(\.width).reduce(0, +) + Self.commentsWidth
+        let compact = width < wide + 210
+        let fixed = Self.numberWidth + Column.all.map { $0.width(compact: compact) }.reduce(0, +) + Self.commentsWidth
+        self.compact = compact
+        itemWidth = max(compact ? 140 : 210, width - fixed)
+    }
+
+    func width(_ col: Column) -> CGFloat { col == .item ? itemWidth : col.width(compact: compact) }
+    func x(_ col: Column) -> CGFloat { Self.numberWidth + Column.all.prefix { $0 != col }.map(width).reduce(0, +) }
+    var contentWidth: CGFloat { Self.numberWidth + Column.all.map(width).reduce(0, +) + Self.commentsWidth }
+
+    func frame(_ col: Column, row: Int) -> CGRect {
+        CGRect(x: x(col), y: CGFloat(row) * Self.rowHeight, width: width(col), height: Self.rowHeight)
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var compactGrid = false
+}
 
 /// The budget grid: a keyboard-driven sheet of lines by quarter, like a Numbers table. Each
 /// cell commits on its own, others' selected cells show in their color, and a previewed
@@ -16,41 +45,44 @@ struct SheetGrid: View {
     var body: some View {
         let lines = planner.lines
         let draft = planner.draft
-        let peers = planner.peers.filter { $0.cell != nil }
+        let overlayKey = planner.scenario?.overlay
         GeometryReader { geo in
-            // Narrow (the inspector is open): tighter columns, so FY total and status stay in view.
-            let compact = geo.size.width < numberWidth + Column.all.map(\.width).reduce(0, +) + commentsWidth + 210
-            let fixed = numberWidth + Column.all.map { $0.width(compact: compact) }.reduce(0, +) + commentsWidth
-            let itemWidth = max(compact ? 150 : 210, geo.size.width - fixed)
+            let layout = GridLayout(width: geo.size.width)
             ScrollViewReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders, .sectionFooters]) {
                         Section {
-                            ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
-                                LineRow(
-                                    planner: planner, line: line, index: i, draft: draft?[line.id],
-                                    peers: peers.filter { $0.cell?.row == line.id }, itemWidth: itemWidth,
-                                    onClick: click
-                                )
-                                .id(line.id)
-                                .zIndex(planner.editing?.cell.row == line.id ? 1 : 0)
+                            VStack(spacing: 0) {
+                                ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
+                                    LineRow(planner: planner, line: line, index: i, proposed: draft?[line.id], layout: layout, onClick: click)
+                                        .id(line.id)
+                                        .zIndex(planner.editing?.cell.row == line.id ? 1 : 0)
+                                        // A what-if preview washes over the sheet top to bottom.
+                                        .animation(Theme.settle.delay(Double(min(i, 30)) * 0.022), value: overlayKey)
+                                        .transition(.asymmetric(
+                                            insertion: .opacity.combined(with: .offset(y: -8)),
+                                            removal: .opacity
+                                        ))
+                                }
                             }
+                            .overlay(alignment: .topLeading) { CursorLayer(planner: planner, lines: lines, layout: layout) }
+                            .animation(.snappy(duration: 0.3), value: lines.map(\.id))
                             addLineRow
                         } header: {
-                            HeaderRow(itemWidth: itemWidth)
+                            HeaderRow(layout: layout, active: planner.active?.col)
                         } footer: {
-                            TotalsRow(lines: lines, draft: draft, itemWidth: itemWidth)
+                            TotalsRow(lines: lines, draft: draft, layout: layout)
                         }
                     }
                     // A two-axis scroll view centers short content: keep the sheet at the top.
-                    .frame(width: itemWidth + fixed)
+                    .frame(width: layout.contentWidth)
                     .frame(minHeight: geo.size.height, alignment: .top)
                 }
                 .scrollIndicators(.automatic)
-                .environment(\.compactGrid, compact)
+                .environment(\.compactGrid, layout.compact)
                 .onChange(of: planner.active) { _, cell in
                     guard let cell else { return }
-                    withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(cell.row) }
+                    withAnimation(.smooth(duration: 0.22)) { proxy.scrollTo(cell.row) }
                 }
             }
         }
@@ -72,15 +104,14 @@ struct SheetGrid: View {
         Button {
             planner.addLine()
         } label: {
-            Label("Add line", systemImage: "plus")
+            Label("Add Line", systemImage: "plus")
                 .font(.system(size: 12.5, weight: .medium))
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
-        .foregroundStyle(.secondary)
-        .padding(.leading, numberWidth + 4)
+        .buttonStyle(HoverButtonStyle())
+        .padding(.leading, GridLayout.numberWidth + 2)
         .frame(height: 40)
         .frame(maxWidth: .infinity, alignment: .leading)
         .help("Add a line (⌥⌘N)")
@@ -88,33 +119,20 @@ struct SheetGrid: View {
 
     private func click(_ cell: CellRef) {
         if let e = planner.editing, e.cell != cell { planner.finishEdit(commit: true) }
+        let again = planner.active == cell
         planner.active = cell
         focused = true
-        if NSApp.currentEvent?.clickCount == 2 { planner.startEdit(cell) }
+        // Double-click edits; a second click on a pop-up cell opens its menu, as in Numbers.
+        if NSApp.currentEvent?.clickCount == 2 || again && cell.col.options != nil { planner.startEdit(cell) }
     }
 
     /// Spreadsheet keys: arrows move, Return edits, typing replaces, Tab and Return commit and move.
+    /// While a cell edits, its field or pop-up menu has the keys.
     private func key(_ press: KeyPress) -> KeyPress.Result {
+        guard planner.editing == nil else { return .ignored }
         let shift = press.modifiers.contains(.shift)
-        let command = press.modifiers.contains(.command)
         let isBacktab = press.key == .tab && shift || press.characters == "\u{19}"
-
-        // An enum cell edits in its option list; text and number cells edit in a field that has focus.
-        if let e = planner.editing {
-            guard let options = e.cell.col.options else { return .ignored }
-            switch press.key {
-            case .downArrow, .upArrow:
-                var next = e
-                next.index = (e.index + (press.key == .downArrow ? 1 : options.count - 1)) % options.count
-                planner.editing = next
-            case .return, .space: planner.finishEdit(commit: true)
-            case .tab: planner.finishEdit(commit: true, move: (0, isBacktab ? -1 : 1))
-            case .escape: planner.finishEdit(commit: false)
-            default: return .ignored
-            }
-            return .handled
-        }
-        if command {
+        if press.modifiers.contains(.command) {
             switch press.key {
             case .upArrow: planner.move(-1000, 0)
             case .downArrow: planner.move(1000, 0)
@@ -160,133 +178,153 @@ struct SheetGrid: View {
     }
 }
 
-// MARK: - Rows
+/// A borderless button that shows a soft fill under the pointer.
+struct HoverButtonStyle: ButtonStyle {
+    @State private var hovering = false
 
-private extension EnvironmentValues {
-    @Entry var compactGrid = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(hovering ? .primary : .secondary)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Theme.shade.opacity(configuration.isPressed ? 1 : hovering ? 0.8 : 0))
+            )
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+    }
 }
 
+// MARK: - Header and totals
+
 private struct HeaderRow: View {
-    let itemWidth: CGFloat
-    @Environment(\.compactGrid) private var compact
+    let layout: GridLayout
+    let active: Column?
 
     var body: some View {
         HStack(spacing: 0) {
-            Color.clear.frame(width: numberWidth)
+            Color.clear.frame(width: GridLayout.numberWidth)
             ForEach(Column.all, id: \.self) { col in
                 Group {
-                    if compact, col == .owner { Image(systemName: "person").help("Owner") } else { Text(col.label) }
+                    if layout.compact, col == .owner { Image(systemName: "person") } else { Text(col.label) }
                 }
-                    .padding(.horizontal, 10)
-                    .lineLimit(1)
-                    .frame(width: col == .item ? itemWidth : col.width(compact: compact), alignment: col.isNumeric ? .trailing : .leading)
-                    .overlay(alignment: .trailing) { if col == .item { Theme.line.frame(width: 1) } }
+                .foregroundStyle(active == col ? AnyShapeStyle(brand) : AnyShapeStyle(.secondary))
+                .padding(.horizontal, 10)
+                .lineLimit(1)
+                .frame(width: layout.width(col), alignment: col.isNumeric ? .trailing : .leading)
+                .frame(maxHeight: .infinity)
+                .overlay(alignment: .trailing) { if col != .status { Hairline(vertical: true) } }
+                .help(col == .owner ? "Owner" : "")
             }
-            Color.clear.frame(width: commentsWidth)
+            Color.clear.frame(width: GridLayout.commentsWidth)
         }
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(.secondary)
-        .frame(height: 30)
+        .font(.system(size: 11.5, weight: .semibold))
+        .frame(height: GridLayout.headerHeight)
         .background(Theme.sunken)
-        .overlay(alignment: .bottom) { Theme.lineStrong.frame(height: 1) }
+        .overlay(alignment: .bottomLeading) {
+            // The selected column's mark glides along under the headers.
+            if let active {
+                Capsule().fill(brand)
+                    .frame(width: layout.width(active) - 12, height: 2)
+                    .padding(.leading, layout.x(active) + 6)
+                    .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .bottom) { Hairline(color: Theme.lineStrong) }
+        .animation(Theme.glide, value: active)
     }
 }
 
 private struct TotalsRow: View {
     let lines: [BudgetLine]
     let draft: [String: BudgetLine]?
-    let itemWidth: CGFloat
-    @Environment(\.compactGrid) private var compact
+    let layout: GridLayout
 
     var body: some View {
         let live = Planner.totals(lines)
         let proposed = draft.map { d in Planner.totals(lines.map { d[$0.id] ?? $0 }) }
         HStack(spacing: 0) {
-            Color.clear.frame(width: numberWidth)
-            HStack(spacing: 4) {
+            Color.clear.frame(width: GridLayout.numberWidth)
+            HStack(spacing: 5) {
                 Text("Total").fontWeight(.semibold)
-                Text("· \(lines.count) \(lines.count == 1 ? "line" : "lines")").foregroundStyle(.secondary)
+                Text("\(lines.count) \(lines.count == 1 ? "line" : "lines")")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText(value: Double(lines.count)))
             }
             .padding(.horizontal, 10)
-            .frame(width: itemWidth, alignment: .leading)
-            .overlay(alignment: .trailing) { Theme.line.frame(width: 1) }
+            .frame(width: layout.itemWidth, alignment: .leading)
             ForEach(Column.all.filter { $0 != .item }, id: \.self) { col in
                 Group {
                     switch col {
-                    case let .quarter(q): totalCell(live.q(q), proposed?.q(q)).lineLimit(1)
-                    case .total: totalCell(live.total, proposed?.total).lineLimit(1)
+                    case let .quarter(q): total(live.q(q), proposed?.q(q))
+                    case .total: total(live.total, proposed?.total)
                     default: Color.clear
                     }
                 }
-                .frame(width: col.width(compact: compact), alignment: .trailing)
+                .frame(width: layout.width(col), alignment: .trailing)
             }
-            Color.clear.frame(width: commentsWidth)
+            Color.clear.frame(width: GridLayout.commentsWidth)
         }
         .font(.system(size: 13, weight: .semibold).monospacedDigit())
         .frame(height: 36)
         .background(Theme.sunken)
-        .overlay(alignment: .top) { Theme.lineStrong.frame(height: 1) }
+        .overlay(alignment: .top) { Hairline(color: Theme.lineStrong) }
+        .animation(Theme.settle, value: proposed?.total)
+        .animation(Theme.settle, value: live.total)
     }
 
-    @ViewBuilder
-    private func totalCell(_ live: Double, _ proposed: Double?) -> some View {
-        Group {
-            if let proposed, proposed != live {
-                Text(amount(proposed)).foregroundStyle(Theme.accentText)
-            } else {
-                Text(amount(live))
-            }
-        }
-        .padding(.horizontal, 10)
+    private func total(_ live: Double, _ proposed: Double?) -> some View {
+        let changed = proposed.map { $0 != live } ?? false
+        let shown = changed ? proposed! : live
+        return Text(amount(shown))
+            .foregroundStyle(changed ? AnyShapeStyle(Theme.accentText) : AnyShapeStyle(.primary))
+            .contentTransition(.numericText(value: shown))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, 10)
     }
 }
+
+// MARK: - Rows
 
 private struct LineRow: View {
     let planner: Planner
     let line: BudgetLine
     let index: Int
-    let draft: BudgetLine?
-    let peers: [PeerCursor]
-    let itemWidth: CGFloat
+    let proposed: BudgetLine?
+    let layout: GridLayout
     let onClick: (CellRef) -> Void
     @State private var hovering = false
-    @Environment(\.compactGrid) private var compact
 
     var body: some View {
         let activeRow = planner.active?.row == line.id
         HStack(spacing: 0) {
-            // Row number, or the first peer's color when someone is on this line.
-            Group {
-                if let peer = peers.first {
-                    Circle().fill(person(peer.handle).color).frame(width: 7, height: 7)
-                } else {
-                    Text("\(index + 1)")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(activeRow ? AnyShapeStyle(brand) : AnyShapeStyle(.tertiary))
-                        .fontWeight(activeRow ? .semibold : .regular)
-                }
-            }
-            .frame(width: numberWidth, height: rowHeight)
+            Text("\(index + 1)")
+                .font(.system(size: 11, weight: activeRow ? .semibold : .regular).monospacedDigit())
+                .foregroundStyle(activeRow ? AnyShapeStyle(brand) : AnyShapeStyle(.tertiary))
+                .frame(width: GridLayout.numberWidth, height: GridLayout.rowHeight)
+                .background(brand.opacity(activeRow ? 0.1 : 0))
+                .contentShape(Rectangle())
+                .onTapGesture { onClick(CellRef(row: line.id, col: .item)) }
 
             ForEach(Column.all, id: \.self) { col in
                 let cell = CellRef(row: line.id, col: col)
-                CellView(
-                    planner: planner, line: line, col: col, proposed: draft,
-                    peers: peers.filter { $0.cell?.col == col }
-                )
-                .frame(width: col == .item ? itemWidth : col.width(compact: compact), height: rowHeight)
-                .overlay(alignment: .trailing) { if col == .item { Theme.line.frame(width: 1) } }
-                .contentShape(Rectangle())
-                .onTapGesture { onClick(cell) }
-                .zIndex(planner.editing?.cell == cell ? 1 : 0)
+                CellView(planner: planner, line: line, col: col, proposed: proposed)
+                    .frame(width: layout.width(col), height: GridLayout.rowHeight)
+                    .overlay(alignment: .trailing) { if col != .status { Hairline(vertical: true) } }
+                    .contentShape(Rectangle())
+                    .onTapGesture { onClick(cell) }
+                    .zIndex(planner.editing?.cell == cell ? 1 : 0)
             }
 
-            CommentsButton(planner: planner, rowId: line.id)
-                .frame(width: commentsWidth, height: rowHeight)
+            CommentsButton(planner: planner, rowId: line.id, reveal: hovering || activeRow)
+                .frame(width: GridLayout.commentsWidth, height: GridLayout.rowHeight)
         }
-        .background(activeRow ? brand.opacity(0.06) : hovering ? Theme.shade.opacity(0.6) : Color.clear)
-        .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+        .background(Theme.shade.opacity(hovering && !activeRow ? 0.55 : 0))
+        .background(brand.opacity(activeRow ? 0.045 : 0))
+        .overlay(alignment: .bottom) { Hairline() }
         .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
         .contextMenu { LineMenu(planner: planner, line: line) }
     }
 }
@@ -320,6 +358,8 @@ struct LineMenu: View {
 private struct CommentsButton: View {
     let planner: Planner
     let rowId: String
+    /// Show the empty "add a comment" bubble (the row is hovered or selected).
+    let reveal: Bool
 
     var body: some View {
         let n = planner.commentCount(rowId)
@@ -331,15 +371,22 @@ private struct CommentsButton: View {
             }
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: n > 0 ? "bubble.left.fill" : "bubble.left")
-                    .font(.system(size: 11))
-                if n > 0 { Text("\(n)").font(.system(size: 11, weight: .medium).monospacedDigit()) }
+                Image(systemName: n > 0 ? "bubble.left.fill" : "plus.bubble")
+                    .font(.system(size: 11, weight: .medium))
+                    .symbolEffect(.bounce, value: n)
+                if n > 0 {
+                    Text("\(n)")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .contentTransition(.numericText(value: Double(n)))
+                }
             }
-            .foregroundStyle(open ? AnyShapeStyle(brand) : n > 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(.quaternary))
-            .frame(width: commentsWidth, height: rowHeight)
+            .foregroundStyle(open ? AnyShapeStyle(brand) : n > 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+            .opacity(n > 0 || open || reveal ? 1 : 0)
+            .frame(width: GridLayout.commentsWidth, height: GridLayout.rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .animation(.snappy, value: n)
         .help(n == 0 ? "Comment on this line" : "\(n) comment\(n == 1 ? "" : "s")")
     }
 }
@@ -351,71 +398,62 @@ private struct CellView: View {
     let line: BudgetLine
     let col: Column
     let proposed: BudgetLine?
-    let peers: [PeerCursor]
+    /// A tint that fades after the value changes, in the color of whoever is on the line.
+    @State private var flash: Color = .clear
 
     var body: some View {
-        let cell = CellRef(row: line.id, col: col)
-        let isActive = planner.active == cell
-        let editing = planner.editing.flatMap { $0.cell == cell ? $0 : nil }
+        let editing = planner.editing.flatMap { $0.cell.row == line.id && $0.cell.col == col ? $0 : nil }
         let changed = proposed.map { $0.value(col) != line.value(col) } ?? false
-        let peer = peers.first
+        let align: Alignment = col.isNumeric ? .trailing : .leading
 
-        ZStack(alignment: col.isNumeric ? .trailing : .leading) {
-            if col == .total { Theme.shade }
-            if changed { brand.opacity(0.1) }
+        ZStack(alignment: align) {
+            if col == .total { Theme.totalColumn }
+            brand.opacity(changed ? 0.09 : 0)
+            flash
 
             if let editing, col.options == nil {
+                Theme.canvas
                 CellTextField(
                     text: Binding(get: { planner.editing?.draft ?? "" }, set: { planner.editing?.draft = $0 }),
                     selectAll: !editing.typed, numeric: col.isNumeric
                 ) { commit, move in
                     planner.finishEdit(commit: commit, move: move)
                 }
-                .padding(.horizontal, 10)
-            } else if changed, let proposed {
-                // The proposed value, with the live one struck through above it.
+                .padding(.horizontal, 8)
+            } else {
                 VStack(alignment: col.isNumeric ? .trailing : .leading, spacing: 0) {
-                    Text(plain(line))
-                        .font(.system(size: 9.5).monospacedDigit())
-                        .strikethrough()
-                        .foregroundStyle(.secondary)
-                    CellContent(line: proposed, col: col).foregroundStyle(Theme.accentText).fontWeight(.semibold)
+                    if changed {
+                        // The live value, struck through above the proposed one.
+                        Text(plain(line))
+                            .font(.system(size: 9.5).monospacedDigit())
+                            .strikethrough()
+                            .foregroundStyle(.secondary)
+                            .transition(.opacity.combined(with: .scale(scale: 0.6, anchor: col.isNumeric ? .bottomTrailing : .bottomLeading)))
+                    }
+                    CellContent(line: changed ? proposed! : line, col: col, tint: changed ? Theme.accentText : nil)
                 }
                 .lineLimit(1)
                 .padding(.horizontal, 10)
-                .help("Was \(plain(line))")
-            } else {
-                CellContent(line: line, col: col).padding(.horizontal, 10)
+                .help(changed ? "Was \(plain(line))" : "")
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: col.isNumeric ? .trailing : .leading)
-        .overlay {
-            if let peer, !isActive {
-                Rectangle().strokeBorder(person(peer.handle).color, lineWidth: 2)
-            }
-        }
-        .overlay {
-            if isActive {
-                Rectangle().strokeBorder(brand, lineWidth: 2)
-                    .background(editing != nil ? Theme.canvas.opacity(0.0) : Color.clear)
-                    .shadow(color: editing != nil ? .black.opacity(0.15) : .clear, radius: 6, y: 2)
-            }
-        }
-        .overlay(alignment: .topTrailing) {
-            if let peer {
-                PeerBadge(peer: peer, others: peers.count - 1).offset(x: -2, y: -8)
-            }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: align)
         .overlay(alignment: col == .status ? .topTrailing : .topLeading) {
-            if let editing, let options = col.options {
-                OptionList(col: col, options: options, index: editing.index) { i in
-                    planner.editing?.index = i
-                    planner.finishEdit(commit: true)
-                }
-                .offset(y: rowHeight + 2)
-            } else if let editing, col.isNumeric, !editing.typed || !editing.draft.isEmpty {
-                AmountHint().offset(y: rowHeight + 2)
+            if let editing, col.isNumeric, !editing.typed || !editing.draft.isEmpty {
+                AmountHint()
+                    .offset(y: GridLayout.rowHeight + 4)
+                    .transition(.opacity.combined(with: .offset(y: -4)))
             }
+        }
+        .animation(.easeOut(duration: 0.16), value: editing == nil)
+        .onChange(of: line.value(col)) { _, _ in
+            // In the color of whoever is on this cell (or, for FY total, on one of its quarters).
+            let peer = planner.peers.first { p in
+                guard let c = p.cell, c.row == line.id else { return false }
+                return c.col == col || col == .total && c.col.isNumeric
+            }
+            flash = (peer.map { person($0.handle).color } ?? brand).opacity(0.2)
+            withAnimation(.easeOut(duration: 1.4)) { flash = flash.opacity(0) }
         }
     }
 
@@ -431,121 +469,269 @@ private struct CellView: View {
     }
 }
 
-/// A cell's value, drawn like the web app's.
+/// A cell's value, drawn like a Numbers cell: amounts in tabular figures that roll when they change.
 struct CellContent: View {
     let line: BudgetLine
     let col: Column
+    var tint: Color?
     @Environment(\.compactGrid) private var compact
 
     var body: some View {
+        content
+            .font(.system(size: 13))
+            .animation(.smooth(duration: 0.3), value: line.value(col))
+    }
+
+    @ViewBuilder
+    private var content: some View {
         switch col {
         case .item:
             if line.item.isEmpty {
-                Text("Untitled line").foregroundStyle(.tertiary).lineLimit(1)
+                Text("Untitled line").foregroundStyle(.tertiary)
             } else {
-                Text(line.item).lineLimit(1).truncationMode(.tail)
+                Text(line.item).truncationMode(.tail).foregroundStyle(tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(.primary))
             }
         case .department:
             HStack(spacing: 7) {
                 Circle().fill(departmentColor(line.department)).frame(width: 7, height: 7)
-                Text(line.department).lineLimit(1)
+                Text(line.department).foregroundStyle(tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(.primary))
             }
         case .category:
             Text(line.category)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1.5)
-                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Theme.lineStrong))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 5).fill(tint?.opacity(0.14) ?? Theme.shade))
+                .contentTransition(.interpolate)
         case .owner:
             HStack(spacing: 6) {
                 Avatar(person: person(line.owner), size: 18)
-                if !compact { Text(person(line.owner).firstName).lineLimit(1) }
+                if !compact { Text(person(line.owner).firstName) }
             }
         case let .quarter(q):
-            Text(amount(line.quarter(q))).monospacedDigit()
+            AmountText(value: line.quarter(q), tint: tint)
         case .total:
-            Text(amount(line.total)).monospacedDigit().fontWeight(.semibold)
+            AmountText(value: line.total, weight: .semibold, tint: tint)
         case .status:
             StatusPill(status: line.status)
         }
     }
 }
 
-/// The name of someone else on a cell, in their color.
-private struct PeerBadge: View {
-    let peer: PeerCursor
-    let others: Int
+/// `480,000`; zero as a quiet dash, negatives in red. The digits roll to a new value.
+private struct AmountText: View {
+    let value: Double
+    var weight: Font.Weight = .regular
+    var tint: Color?
 
     var body: some View {
-        HStack(spacing: 3) {
-            if peer.editing { Image(systemName: "pencil").font(.system(size: 8, weight: .bold)) }
-            Text(person(peer.handle).firstName + (others > 0 ? " +\(others)" : ""))
-        }
-        .font(.system(size: 9.5, weight: .semibold))
-        .foregroundStyle(.white)
-        .padding(.horizontal, 5)
-        .padding(.vertical, 1.5)
-        .background(person(peer.handle).color, in: RoundedRectangle(cornerRadius: 3))
-        .fixedSize()
-        .allowsHitTesting(false)
-    }
-}
-
-/// The options of an enum cell, below it like a pop-up menu.
-private struct OptionList: View {
-    let col: Column
-    let options: [String]
-    let index: Int
-    let pick: (Int) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            ForEach(Array(options.enumerated()), id: \.offset) { i, opt in
-                HStack(spacing: 7) {
-                    switch col {
-                    case .owner:
-                        Avatar(person: person(opt), size: 16)
-                        Text(person(opt).name)
-                    case .department:
-                        Circle().fill(departmentColor(opt)).frame(width: 7, height: 7)
-                        Text(opt)
-                    case .status:
-                        StatusPill(status: opt)
-                    default:
-                        Text(opt)
-                    }
-                    Spacer(minLength: 12)
-                }
-                .font(.system(size: 13))
-                .padding(.horizontal, 8)
-                .frame(height: 26)
-                .background(i == index ? brand.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                .contentShape(Rectangle())
-                .onTapGesture { pick(i) }
-            }
-        }
-        .padding(5)
-        .frame(width: 200)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.lineStrong.opacity(0.7)))
-        .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
-        .fixedSize()
+        Text(value == 0 ? "–" : amount(value))
+            .font(.system(size: 13, weight: tint != nil ? .semibold : weight).monospacedDigit())
+            .foregroundStyle(
+                tint.map(AnyShapeStyle.init)
+                    ?? (value == 0 ? AnyShapeStyle(.tertiary) : value < 0 ? AnyShapeStyle(Theme.danger) : AnyShapeStyle(.primary))
+            )
+            .contentTransition(.numericText(value: value))
+            .minimumScaleFactor(0.85)
+            .animation(Theme.settle, value: value)
     }
 }
 
 private struct AmountHint: View {
     var body: some View {
-        (Text("48k").bold() + Text(" sets · ") + Text("+5k").bold() + Text(" adds · ") + Text("−10%").bold() + Text(" scales"))
+        (Text("48k").bold() + Text(" sets  ") + Text("+5k").bold() + Text(" adds  ") + Text("−10%").bold() + Text(" scales"))
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.lineStrong.opacity(0.7)))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.lineStrong.opacity(0.7), lineWidth: 0.5))
             .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
             .fixedSize()
             .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Selection and cursors
+
+/// Your selection and everyone else's, drawn over the rows. Each is one view that moves, so it
+/// glides to the next cell on a spring instead of jumping.
+private struct CursorLayer: View {
+    let planner: Planner
+    let lines: [BudgetLine]
+    let layout: GridLayout
+
+    var body: some View {
+        let rows = Dictionary(lines.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let editing = planner.editing
+        ZStack(alignment: .topLeading) {
+            ForEach(planner.peers) { peer in
+                if let cell = peer.cell, let r = rows[cell.row] {
+                    PeerRing(peer: peer, frame: layout.frame(cell.col, row: r), firstRow: r == 0, leading: cell.col.isNumeric)
+                        .transition(.opacity.combined(with: .scale(scale: 1.15)))
+                }
+            }
+            if let active = planner.active, let r = rows[active.row] {
+                let frame = layout.frame(active.col, row: r)
+                SelectionRing(
+                    editing: editing?.cell == active, popUp: active.col.options != nil && frame.width > 70
+                )
+                .frame(width: frame.width + 2, height: frame.height + 1)
+                .overlay {
+                    if let editing, editing.cell == active, active.col.options != nil {
+                        OptionMenu(planner: planner, editing: editing)
+                    }
+                }
+                .padding(.leading, frame.minX - 1)
+                .padding(.top, frame.minY - 0.5)
+                .transition(.opacity.combined(with: .scale(scale: 1.08)))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+        .animation(Theme.glide, value: planner.active)
+        .animation(.spring(response: 0.38, dampingFraction: 0.82), value: planner.peers)
+    }
+}
+
+private struct SelectionRing: View {
+    let editing: Bool
+    /// A pop-up cell: shows the menu's arrows, as Numbers does.
+    let popUp: Bool
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 3)
+            .strokeBorder(brand, lineWidth: editing ? 2.5 : 2)
+            .shadow(color: brand.opacity(editing ? 0.35 : 0), radius: editing ? 8 : 0)
+            .overlay(alignment: .trailing) {
+                if popUp {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(brand)
+                        .padding(.trailing, 8)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.15), value: editing)
+    }
+}
+
+/// Someone else's cell: a ring in their color with their name, which tucks into a small flag
+/// once they have stayed a moment, and shows again when they move or edit.
+private struct PeerRing: View {
+    let peer: PeerCursor
+    let frame: CGRect
+    let firstRow: Bool
+    /// The tag sits on the leading corner over numbers (right-aligned, so the cell above is
+    /// empty there) and on the trailing corner over text.
+    let leading: Bool
+    @State private var named = true
+
+    var body: some View {
+        let color = person(peer.handle).color
+        RoundedRectangle(cornerRadius: 3)
+            .strokeBorder(color, lineWidth: 2)
+            .background(RoundedRectangle(cornerRadius: 3).fill(color.opacity(0.06)))
+            .frame(width: frame.width + 2, height: frame.height + 1)
+            .overlay(alignment: Alignment(horizontal: leading ? .leading : .trailing, vertical: firstRow ? .bottom : .top)) {
+                tag(color)
+                    .alignmentGuide(firstRow ? .bottom : .top) { d in firstRow ? d[.top] - 1 : d[.bottom] + 1 }
+            }
+            .padding(.leading, frame.minX - 1)
+            .padding(.top, frame.minY - 0.5)
+            .task(id: "\(frame)\(peer.editing)") {
+                withAnimation(.snappy(duration: 0.2)) { named = true }
+                guard !peer.editing else { return }
+                try? await Task.sleep(for: .seconds(2.5))
+                withAnimation(.snappy(duration: 0.3)) { named = false }
+            }
+    }
+
+    private func tag(_ color: Color) -> some View {
+        HStack(spacing: 3) {
+            if peer.editing { Image(systemName: "pencil").font(.system(size: 8, weight: .bold)) }
+            if named { Text(person(peer.handle).firstName).transition(.opacity.combined(with: .scale(scale: 0.5, anchor: leading ? .leading : .trailing))) }
+        }
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, named || peer.editing ? 5 : 0)
+        .frame(minWidth: 8, minHeight: named || peer.editing ? 16 : 6)
+        // Square where it meets the ring.
+        .background(color, in: UnevenRoundedRectangle(
+            topLeadingRadius: leading && firstRow ? 0 : 3, bottomLeadingRadius: leading && !firstRow ? 0 : 3,
+            bottomTrailingRadius: !leading && !firstRow ? 0 : 3, topTrailingRadius: !leading && firstRow ? 0 : 3
+        ))
+        .fixedSize()
+    }
+}
+
+/// A pop-up cell's options as a native menu, its current option over the cell like an
+/// `NSPopUpButton`. Choosing commits; Escape or a click outside cancels.
+private struct OptionMenu: NSViewRepresentable {
+    let planner: Planner
+    let editing: Editing
+
+    func makeNSView(context _: Context) -> NSView { Flipped() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let coordinator = context.coordinator
+        guard coordinator.shown != editing.id, let options = editing.cell.col.options else { return }
+        coordinator.shown = editing.id
+        let col = editing.cell.col, index = editing.index, planner = planner
+        // After this update: the menu runs its own event loop until it closes.
+        DispatchQueue.main.async { [weak view] in
+            guard let view, view.window != nil else { return planner.finishEdit(commit: false) }
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            menu.font = .systemFont(ofSize: 13)
+            for (i, option) in options.enumerated() {
+                let item = NSMenuItem(title: Self.title(col, option), action: #selector(Coordinator.pick(_:)), keyEquivalent: "")
+                item.target = coordinator
+                item.tag = i
+                item.image = Self.image(col, option)
+                item.state = i == index ? .on : .off
+                menu.addItem(item)
+            }
+            coordinator.picked = nil
+            menu.popUp(positioning: menu.item(at: index), at: NSPoint(x: -4, y: 7), in: view)
+            if let picked = coordinator.picked {
+                planner.editing?.index = picked
+                planner.finishEdit(commit: true)
+            } else {
+                planner.finishEdit(commit: false)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    static func title(_ col: Column, _ option: String) -> String {
+        switch col {
+        case .owner: person(option).name
+        case .status: option.capitalized
+        default: option
+        }
+    }
+
+    static func image(_ col: Column, _ option: String) -> NSImage? {
+        switch col {
+        case .owner: MenuImage.avatar(person(option))
+        case .department: MenuImage.dot(departmentColor(option))
+        case .status: MenuImage.dot(StatusPill.tone(option))
+        case .category: MenuImage.symbol(categorySymbol(option))
+        default: nil
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var shown = -1
+        var picked: Int?
+        @objc func pick(_ item: NSMenuItem) { picked = item.tag }
+    }
+
+    final class Flipped: NSView {
+        override var isFlipped: Bool { true }
     }
 }
 
@@ -564,7 +750,7 @@ struct CellTextField: NSViewRepresentable {
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = .systemFont(ofSize: 13)
+        field.font = numeric ? .monospacedDigitSystemFont(ofSize: 13, weight: .regular) : .systemFont(ofSize: 13)
         field.alignment = numeric ? .right : .left
         field.cell?.isScrollable = true
         field.cell?.wraps = false
@@ -572,7 +758,8 @@ struct CellTextField: NSViewRepresentable {
         DispatchQueue.main.async {
             guard let window = field.window else { return }
             window.makeFirstResponder(field)
-            if let editor = field.currentEditor() {
+            if let editor = field.currentEditor() as? NSTextView {
+                editor.insertionPointColor = NSColor(brand)
                 if selectAll { editor.selectAll(nil) } else {
                     editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
                 }
