@@ -3241,7 +3241,7 @@ fn pooled_caches_lend_list_budget_to_data_blocks() {
     caches.data().insert(CacheRole::Main, &seg, 0, Arc::new(Vec::new()), 37_000);
     assert_eq!(caches.data().bytes(), 37_000);
     let ids: DocSet64 = (0..950u64).collect();
-    let list = Arc::new(FileList::Range(vec![("k".into(), ids)]));
+    let list = Arc::new(FileList::Range(RangeList::single("k", ids)));
     let w = list.weight();
     for key in ["a", "b"] {
         let req = ListReq::Key(PostingKey::index(MODEL, "__ord:title", key));
@@ -3253,4 +3253,149 @@ fn pooled_caches_lend_list_budget_to_data_blocks() {
     assert_eq!(caches.data().bytes(), 0, "the data block no longer fits beside the lists");
     caches.data().insert(CacheRole::Main, &seg, 0, Arc::new(Vec::new()), 40_000 - 2 * w);
     assert_eq!(caches.data().bytes(), 40_000 - 2 * w);
+}
+
+/// Pages ordered by row id over several flushes whose files interleave ids
+/// (with updates and deletes moving rows between files) match a sort of
+/// every matching row, cold and with the engine's caches warm, in both
+/// directions and across cursors; a one-row page counts every match.
+#[test]
+fn id_ordered_pages_over_interleaved_files_match_a_full_sort() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    let team = |i: usize| Value::String(if i.is_multiple_of(3) { "ops" } else { "eng" }.into());
+    let mut rows: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..240usize {
+        let id = format!("k{:03}", (i * 37) % 240);
+        commit(&mut engine, &mut seq, put(&id, &[("team", team(i)), ("rank", Value::I64(i as i64))], &["g:a"]));
+        rows.insert(id, i);
+        if i % 60 == 59 {
+            engine.flush_l0().unwrap();
+        }
+    }
+    for i in (0..240usize).step_by(7) {
+        let id = format!("k{i:03}");
+        if i % 2 == 0 {
+            commit(&mut engine, &mut seq, MutationOp::Delete { model: MODEL.into(), id: id.clone(), sync_groups: None });
+            rows.remove(&id);
+        } else {
+            commit(&mut engine, &mut seq, put(&id, &[("team", team(1)), ("rank", Value::I64(-1))], &["g:a"]));
+            rows.insert(id, 1);
+        }
+    }
+    engine.flush_l0().unwrap();
+    // A few rows only in memory.
+    for id in ["k001", "k500", "a000"] {
+        commit(&mut engine, &mut seq, put(id, &[("team", team(1))], &["g:a"]));
+        rows.insert(id.into(), 1);
+    }
+    let eng: Vec<String> = rows.iter().filter(|(_, i)| !i.is_multiple_of(3)).map(|(id, _)| id.clone()).collect();
+    let filter = FilterExpr::eq("team", Value::String("eng".into()));
+    for round in 0..2 {
+        for desc in [false, true] {
+            let mut want = eng.clone();
+            if desc {
+                want.reverse();
+            }
+            let sort = vec![if desc { SortField::desc("_id") } else { SortField::asc("_id") }];
+            let spec = QuerySpec::new(MODEL).with_filter(filter.clone()).with_sort(sort).with_limit(7);
+            let mut got = Vec::new();
+            let mut page = engine.confirmed_view().query(&spec, None).unwrap();
+            loop {
+                got.extend(page.hits.iter().map(|h| h.id.clone()));
+                let Some(cursor) = page.next_cursor.clone() else { break };
+                page = engine.confirmed_view().query(&spec.clone().with_after(cursor), None).unwrap();
+            }
+            assert_eq!(got, want, "round {round} desc {desc}");
+            let one = spec.clone().with_limit(1).with_total();
+            let res = engine.confirmed_view().query(&one, None).unwrap();
+            assert_eq!(res.total, Some(want.len()), "round {round} desc {desc}");
+            assert_eq!(res.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), vec![want[0].as_str()]);
+        }
+    }
+}
+
+/// An ordered compound walk over keys with many documents each (stored as
+/// sets) and keys with few (stored inline) returns the rows a full sort
+/// would, through cursors.
+#[test]
+fn ordered_walk_over_large_and_small_keys_matches_a_full_sort() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    let mut want: Vec<(i64, String)> = Vec::new();
+    for i in 0..600i64 {
+        // Ranks 0..10 hold ~40 rows each; the rest hold one or two.
+        let rank = if i % 3 == 0 { i % 10 } else { 10 + i % 200 };
+        let id = format!("w{i:04}");
+        let status = if i % 2 == 0 { "open" } else { "done" };
+        let fields = [
+            ("team", Value::String("eng".into())),
+            ("status", Value::String(status.into())),
+            ("rank", Value::I64(rank)),
+        ];
+        commit(&mut engine, &mut seq, put(&id, &fields, &["g:a"]));
+        if status == "open" {
+            want.push((rank, id));
+        }
+        if i % 150 == 149 {
+            engine.flush_l0().unwrap();
+        }
+    }
+    want.sort_by(|a, b| b.cmp(a));
+    let want: Vec<String> = want.into_iter().map(|(_, id)| id).collect();
+    let spec = QuerySpec::new(MODEL)
+        .with_filter(FilterExpr::And {
+            clauses: vec![
+                FilterExpr::eq("team", Value::String("eng".into())),
+                FilterExpr::eq("status", Value::String("open".into())),
+            ],
+        })
+        .with_sort(vec![SortField::desc("rank"), SortField::desc("_id")])
+        .with_limit(23);
+    for _ in 0..2 {
+        let mut got = Vec::new();
+        let mut page = engine.confirmed_view().query(&spec, None).unwrap();
+        loop {
+            got.extend(page.hits.iter().map(|h| h.id.clone()));
+            let Some(cursor) = page.next_cursor.clone() else { break };
+            page = engine.confirmed_view().query(&spec.clone().with_after(cursor), None).unwrap();
+        }
+        assert_eq!(got, want);
+    }
+}
+
+/// Patching a scalar field of an in-memory row keeps its text searchable
+/// and its score; patching the text replaces the old terms.
+#[test]
+fn scalar_patches_keep_text_postings_and_text_patches_replace_them() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    for i in 0..6 {
+        let title = if i == 0 { "alpha alpha beta" } else { "alpha gamma gamma gamma" };
+        commit(&mut engine, &mut seq, put(&format!("p{i}"), &[("title", Value::String(title.into()))], &[]));
+    }
+    let search = |engine: &Engine, word: &str| {
+        let spec = QuerySpec::new(MODEL)
+            .with_filter(FilterExpr::text(Some("title".into()), word))
+            .with_sort(vec![SortField::desc("_score")]);
+        let res = engine.confirmed_view().query(&spec, None).unwrap();
+        res.hits.iter().map(|h| (h.id.clone(), h.score)).collect::<Vec<_>>()
+    };
+    let before = search(&engine, "alpha");
+    assert_eq!(before.len(), 6);
+    let patch = |fields: &[(&str, Value)]| MutationOp::Patch {
+        model: MODEL.into(),
+        id: "p0".into(),
+        fields: fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        sync_groups: None,
+    };
+    for status in ["open", "done"] {
+        commit(&mut engine, &mut seq, patch(&[("status", Value::String(status.into()))]));
+        assert_eq!(search(&engine, "alpha"), before);
+        assert_eq!(search(&engine, "beta").len(), 1);
+    }
+    commit(&mut engine, &mut seq, patch(&[("title", Value::String("delta".into()))]));
+    assert!(search(&engine, "beta").is_empty());
+    assert_eq!(search(&engine, "delta").iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["p0"]);
+    assert_eq!(search(&engine, "alpha").len(), 5);
 }

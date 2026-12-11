@@ -291,6 +291,16 @@ impl ModelPostings {
     }
 }
 
+/// Whether `a` and `b` (rows of `model`) hold the same full-text fields.
+fn same_full_text(schema: &SchemaDescriptor, model: &str, a: &RowState, b: &RowState) -> bool {
+    schema.get_model(model).is_some_and(|m| {
+        m.fields
+            .iter()
+            .filter(|f| f.full_text)
+            .all(|f| a.scalar_field(&f.name) == b.scalar_field(&f.name))
+    })
+}
+
 fn bounds_empty(lo: Bound<&str>, hi: Bound<&str>) -> bool {
     let (l, linc) = match lo {
         Bound::Unbounded => return false,
@@ -577,11 +587,15 @@ impl MemLayer {
             self.rows.insert(key, bytes);
             return;
         }
-        let old = self
-            .rows
-            .get(&key)
-            .and_then(|prev| DocEntries::of(schema, &key.model, &prev.decode()));
-        let new = DocEntries::of(schema, &key.model, &row);
+        let prev = self.rows.get(&key).map(RowBytes::decode);
+        // A write that leaves every full-text field of a live row as it was
+        // (a patch of other fields) keeps the row's text postings, length
+        // statistics and tokens: they are not computed again.
+        let text = !prev
+            .as_ref()
+            .is_some_and(|p| !p.is_deleted() && !row.is_deleted() && same_full_text(schema, &key.model, p, &row));
+        let old = prev.and_then(|p| DocEntries::of_parts(schema, &key.model, &p, text));
+        let new = DocEntries::of_parts(schema, &key.model, &row, text);
         self.index_row(&key, !row.is_deleted(), old.as_ref(), new.as_ref());
         self.rows.insert(key, bytes);
     }

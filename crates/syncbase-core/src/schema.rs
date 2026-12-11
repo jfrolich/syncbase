@@ -121,6 +121,13 @@ pub fn full_text_matches(have: &[String], whole: &[String], prefix: Option<&str>
         })
 }
 
+/// The field length [`tokenize_full_text_counts`] reports (its number of
+/// tokens before deduplication), without building the tokens.
+pub fn full_text_len(text: &str) -> u32 {
+    let n = text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).count();
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 /// [`tokenize_full_text`] with term frequencies: the distinct tokens in
 /// sorted order, each with its number of occurrences, and the field length
 /// (the number of tokens before deduplication).

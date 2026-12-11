@@ -405,6 +405,11 @@ impl CommandRegistry {
     where
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
+        // A put, patch or delete applies to any row without error: it
+        // expands to itself, and its row need not be read to check it.
+        if matches!(op, MutationOp::Put { .. } | MutationOp::Patch { .. } | MutationOp::Delete { .. }) {
+            return Ok(vec![op.clone()]);
+        }
         let mut scratch: BTreeMap<RowKey, RowState> = BTreeMap::new();
         let mut out = Vec::new();
         self.expand_into(op, seq, lookup, &mut scratch, &mut out, 0)?;

@@ -364,9 +364,108 @@ const FLUSHED_VERSIONS_ENTRIES: usize = 1 << 16;
 /// touched most recently are dropped whole.
 #[derive(Debug, Default)]
 struct DocRowCache {
-    files: HashMap<String, (DocMap<Arc<str>>, u64)>,
+    files: HashMap<String, (Arc<DocIdTable>, u64)>,
     entries: usize,
     tick: u64,
+}
+
+/// Row ids of documents of one model in one index file, ascending by
+/// document: shared by every query (an execution holds the table, not a
+/// copy of the ids it needs), replaced whole when a query resolves more.
+#[derive(Debug, Default)]
+pub(crate) struct DocIdTable {
+    docs: Vec<u64>,
+    /// End of each document's row id in `bytes`.
+    ends: Vec<u32>,
+    bytes: String,
+    /// Positions where a run of ascending row ids starts (a flush numbers
+    /// its rows in key order, so a file's table is a few such runs).
+    runs: Vec<usize>,
+}
+
+impl DocIdTable {
+    fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Row id at position `i`.
+    fn id(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.bytes[start..self.ends[i] as usize]
+    }
+
+    /// Whether the table holds `doc`, searching from position `from` on
+    /// (for ascending lookups); the position reached is written back.
+    fn seek(&self, from: &mut usize, doc: u64) -> bool {
+        let (Some(&first), Some(&last)) = (self.docs.first(), self.docs.last()) else {
+            return false;
+        };
+        if last - first + 1 == self.docs.len() as u64 {
+            // Every document of its span (the usual table): no search.
+            if doc < first || doc > last {
+                return false;
+            }
+            *from = (doc - first) as usize;
+            return true;
+        }
+        *from = gallop(&self.docs, *from, doc);
+        self.docs.get(*from) == Some(&doc)
+    }
+
+    fn find(&self, doc: u64) -> Option<&str> {
+        let mut at = 0;
+        self.seek(&mut at, doc).then(|| self.id(at))
+    }
+
+    /// This table with `rows` (ascending by document) added; ids it holds
+    /// already are kept.
+    fn merged(&self, rows: &[(u64, &str)]) -> Self {
+        let mut out = Self {
+            docs: Vec::with_capacity(self.len() + rows.len()),
+            ends: Vec::with_capacity(self.len() + rows.len()),
+            bytes: String::with_capacity(self.bytes.len() + rows.iter().map(|r| r.1.len()).sum::<usize>()),
+            runs: Vec::new(),
+        };
+        let push = |out: &mut Self, doc: u64, id: &str| {
+            if out.docs.last() == Some(&doc) {
+                return;
+            }
+            out.docs.push(doc);
+            out.bytes.push_str(id);
+            out.ends.push(out.bytes.len() as u32);
+        };
+        let (mut i, mut j) = (0, 0);
+        while i < self.len() || j < rows.len() {
+            let take_old = j == rows.len() || (i < self.len() && self.docs[i] <= rows[j].0);
+            if take_old {
+                if j < rows.len() && self.docs[i] == rows[j].0 {
+                    j += 1;
+                }
+                push(&mut out, self.docs[i], self.id(i));
+                i += 1;
+            } else {
+                push(&mut out, rows[j].0, rows[j].1);
+                j += 1;
+            }
+        }
+        out.runs = (0..out.len()).filter(|&i| i == 0 || out.id(i - 1) >= out.id(i)).collect();
+        out
+    }
+
+    /// Index in `runs` of the run holding position `i`.
+    fn run_of(&self, i: usize) -> usize {
+        self.runs.partition_point(|&r| r <= i) - 1
+    }
+}
+
+/// Where a flushed document's row id is: in a shared table (index in
+/// `doc_tables`, position), found another way (a tail row, or resolved by
+/// this execution), or not resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocLoc {
+    Table(usize, usize),
+    Elsewhere,
+    Missing,
 }
 
 /// Key of the resolved row ids of `model` in index file `id`: document ids
@@ -375,8 +474,8 @@ fn doc_rows_key(id: &str, model: &str) -> String {
     format!("{}\x1f{model}", index_object_key(id))
 }
 
-/// Most resolved row ids an engine keeps (about 5 MB of 16-byte ids).
-pub const DOC_ROW_CACHE_ENTRIES: usize = 1 << 17;
+/// Most resolved row ids an engine keeps (about 14 MB of 16-byte ids).
+pub const DOC_ROW_CACHE_ENTRIES: usize = 1 << 19;
 
 /// Decoded index blocks, least recently used out first.
 #[derive(Debug, Default)]
@@ -486,32 +585,24 @@ impl ReadCaches {
         c
     }
 
-    /// Cached row ids of the documents of `docs`, looked up in the files
-    /// (object key and document range) that can hold them.
-    fn cached_doc_rows(&self, files: &[(String, [u64; 2])], docs: &DocSet64) -> Vec<(u64, Arc<str>)> {
+    /// The resolved row ids of each of `files` that has any.
+    fn doc_id_tables(&self, files: &[String]) -> Vec<Option<Arc<DocIdTable>>> {
         let mut c = self.doc_rows.lock().unwrap_or_else(|e| e.into_inner());
         c.tick += 1;
         let tick = c.tick;
-        let mut out = Vec::new();
-        // Ascending, so each file's document range is one slice of it.
-        let docs = docs.to_vec();
-        for (name, [lo, hi]) in files {
-            let Some((ids, used)) = c.files.get_mut(name) else {
-                continue;
-            };
-            *used = tick;
-            let from = docs.partition_point(|d| d < lo);
-            let to = docs.partition_point(|d| d <= hi);
-            for d in &docs[from..to] {
-                if let Some(id) = ids.get(d) {
-                    out.push((*d, id.clone()));
-                }
-            }
-        }
-        out
+        files
+            .iter()
+            .map(|name| {
+                c.files.get_mut(name).map(|(t, used)| {
+                    *used = tick;
+                    t.clone()
+                })
+            })
+            .collect()
     }
 
-    fn keep_doc_rows(&self, file: &str, rows: &[(u64, Arc<str>)]) {
+    /// Add `rows` (ascending by document) to the resolved row ids of `file`.
+    fn keep_doc_rows(&self, file: &str, rows: &[(u64, &str)]) {
         if rows.is_empty() {
             return;
         }
@@ -521,7 +612,7 @@ impl ReadCaches {
         let entry = c.files.entry(file.to_string()).or_default();
         entry.1 = tick;
         let before = entry.0.len();
-        entry.0.extend(rows.iter().cloned());
+        entry.0 = Arc::new(entry.0.merged(rows));
         let added = entry.0.len() - before;
         c.entries += added;
         while c.entries > DOC_ROW_CACHE_ENTRIES && c.files.len() > 1 {
@@ -903,7 +994,7 @@ impl ListReq {
 enum FileList {
     Key(KeyPostings),
     /// `(key, ids)` in key order.
-    Range(Vec<(String, DocSet64)>),
+    Range(RangeList),
 }
 
 impl FileList {
@@ -911,11 +1002,142 @@ impl FileList {
     fn weight(&self) -> usize {
         match self {
             FileList::Key(k) => 64 + 2 * k.ids.len() as usize + 16 * k.full_text.len(),
-            FileList::Range(v) => v
-                .iter()
-                .map(|(k, s)| 64 + k.len() + 2 * s.len() as usize)
-                .sum(),
+            FileList::Range(r) => r.weight(),
         }
+    }
+}
+
+/// Most documents a key of a [`RangeList`] keeps inline.
+const RANGE_INLINE_DOCS: usize = 16;
+
+/// The `(key, ids)` lists of a range request in one file, in key order,
+/// without an allocation per key: keys share one buffer, and the few ids of
+/// a key (an ordered list's key usually names one document) share one
+/// vector. Keys with more ids keep them as a set.
+#[derive(Debug, Default)]
+struct RangeList {
+    keys: String,
+    /// Per key: end of the key in `keys`, end of its inline ids in `docs`,
+    /// and its set in `sets` (`u32::MAX`: inline).
+    entries: Vec<(u32, u32, u32)>,
+    docs: Vec<u64>,
+    sets: Vec<DocSet64>,
+}
+
+/// The ids of one key of a [`RangeList`].
+#[derive(Debug, Clone, Copy)]
+enum KeyIds<'a> {
+    /// Ascending.
+    Few(&'a [u64]),
+    Set(&'a DocSet64),
+}
+
+impl<'a> KeyIds<'a> {
+    fn is_empty(&self) -> bool {
+        match self {
+            KeyIds::Few(d) => d.is_empty(),
+            KeyIds::Set(s) => s.is_empty(),
+        }
+    }
+
+    fn add_to(&self, out: &mut DocSet64) {
+        match self {
+            KeyIds::Few(d) => {
+                for &id in *d {
+                    out.insert(id);
+                }
+            }
+            KeyIds::Set(s) => out.union_with(s),
+        }
+    }
+
+    fn intersect_len(&self, other: &DocSet64) -> u64 {
+        match self {
+            KeyIds::Few(d) => d.iter().filter(|&&id| other.contains(id)).count() as u64,
+            KeyIds::Set(s) => s.intersect_len(other),
+        }
+    }
+
+    fn to_set(self) -> std::borrow::Cow<'a, DocSet64> {
+        match self {
+            KeyIds::Few(d) => std::borrow::Cow::Owned(d.iter().copied().collect()),
+            KeyIds::Set(s) => std::borrow::Cow::Borrowed(s),
+        }
+    }
+}
+
+impl RangeList {
+    /// One key and its ids.
+    fn single(key: &str, ids: DocSet64) -> Self {
+        let mut r = Self::default();
+        r.keys.push_str(key);
+        r.sets.push(ids);
+        r.entries.push((r.keys.len() as u32, 0, 0));
+        r
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn key(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.entries[i - 1].0 as usize };
+        &self.keys[start..self.entries[i].0 as usize]
+    }
+
+    fn ids(&self, i: usize) -> KeyIds<'_> {
+        let (_, end, set) = self.entries[i];
+        if set != u32::MAX {
+            return KeyIds::Set(&self.sets[set as usize]);
+        }
+        let start = if i == 0 { 0 } else { self.entries[i - 1].1 as usize };
+        KeyIds::Few(&self.docs[start..end as usize])
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = (&str, KeyIds<'_>)> + '_ {
+        (0..self.len()).map(|i| (self.key(i), self.ids(i)))
+    }
+
+    /// Add `ids` (ascending) under `key`: the last key when equal (a list
+    /// continued in the next block), else a new key after it.
+    fn push(&mut self, key: &str, ids: &[u64]) {
+        let continued = self.len() > 0 && self.key(self.len() - 1) == key;
+        if !continued {
+            self.keys.push_str(key);
+            self.entries.push((self.keys.len() as u32, self.docs.len() as u32, u32::MAX));
+        }
+        let last = self.entries.last_mut().expect("pushed");
+        if last.2 != u32::MAX {
+            let set = &mut self.sets[last.2 as usize];
+            for &id in ids {
+                set.insert(id);
+            }
+            return;
+        }
+        let start = if self.entries.len() == 1 { 0 } else { self.entries[self.entries.len() - 2].1 as usize };
+        self.docs.extend_from_slice(ids);
+        if continued {
+            // A continued list's ids join its earlier ones.
+            let mut all = self.docs.split_off(start);
+            all.sort_unstable();
+            all.dedup();
+            self.docs.extend(all);
+        }
+        let last = self.entries.last_mut().expect("pushed");
+        if self.docs.len() - start > RANGE_INLINE_DOCS {
+            let set: DocSet64 = self.docs.drain(start..).collect();
+            last.2 = self.sets.len() as u32;
+            self.sets.push(set);
+        }
+        last.1 = self.docs.len() as u32;
+    }
+
+    /// Approximate decoded size, for the cache budget.
+    fn weight(&self) -> usize {
+        64 + self.keys.len()
+            + 12 * self.entries.len()
+            + 8 * self.docs.len()
+            + self.sets.iter().map(|s| 64 + 2 * s.len() as usize).sum::<usize>()
     }
 }
 
@@ -945,15 +1167,16 @@ impl Postings {
     }
 
     /// Every `(key, ids)` of a range request, file by file (unmerged).
-    fn range<'a>(&'a self, req: &ListReq) -> impl Iterator<Item = &'a (String, DocSet64)> + 'a {
+    fn range<'a>(&'a self, req: &ListReq) -> impl Iterator<Item = (&'a str, KeyIds<'a>)> + 'a {
         self.ranges
             .get(req)
             .into_iter()
             .flatten()
-            .flat_map(|l| match &**l {
-                FileList::Range(v) => v.as_slice(),
-                FileList::Key(_) => &[],
+            .filter_map(|l| match &**l {
+                FileList::Range(v) => Some(v.iter()),
+                FileList::Key(_) => None,
             })
+            .flatten()
     }
 }
 
@@ -1016,8 +1239,82 @@ struct Evaluated {
     /// Flushed documents that need a row check.
     maybe: DocSet64,
     /// Score per candidate (when the filter has text).
-    scores: DocMap<f64>,
+    scores: DocScores,
     stats: ScoreStats,
+}
+
+/// The score of every candidate (`sure` and `maybe`), ascending by document.
+#[derive(Debug, Default)]
+struct DocScores {
+    docs: Vec<u64>,
+    scores: Vec<f64>,
+}
+
+impl DocScores {
+    fn get(&self, doc: u64) -> Option<f64> {
+        self.docs.binary_search(&doc).ok().map(|i| self.scores[i])
+    }
+
+    fn get_mut(&mut self, doc: u64) -> Option<&mut f64> {
+        self.docs.binary_search(&doc).ok().map(|i| &mut self.scores[i])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, f64)> + '_ {
+        self.docs.iter().copied().zip(self.scores.iter().copied())
+    }
+}
+
+/// The `keep` smallest of `items` by `cmp`, sorted: a bounded selection
+/// (candidates past the `keep`-th smallest so far are dropped at once)
+/// instead of a sort of every item.
+fn smallest<T>(items: impl IntoIterator<Item = T>, keep: usize, cmp: impl Fn(&T, &T) -> Ordering) -> Vec<T> {
+    let mut out = Vec::new();
+    if keep == 0 {
+        return out;
+    }
+    let cap = keep.saturating_mul(2).max(keep.saturating_add(64));
+    // Whether `out[keep - 1]` is the `keep`-th smallest so far.
+    let mut bounded = false;
+    for x in items {
+        if bounded && cmp(&x, &out[keep - 1]) != Ordering::Less {
+            continue;
+        }
+        out.push(x);
+        if out.len() >= cap {
+            out.select_nth_unstable_by(keep - 1, &cmp);
+            out.truncate(keep);
+            bounded = true;
+        }
+    }
+    if out.len() > keep {
+        out.select_nth_unstable_by(keep - 1, &cmp);
+        out.truncate(keep);
+    }
+    out.sort_by(&cmp);
+    out
+}
+
+/// The first position at or after `from` of ascending `docs` whose document
+/// is not below `doc` (an exponential search, for merging ascending lists).
+fn gallop(docs: &[u64], from: usize, doc: u64) -> usize {
+    // Nearby first (a merge of lists of similar density steps a few places).
+    let near = docs.len().min(from + 16);
+    let mut lo = from;
+    while lo < near && docs[lo] < doc {
+        lo += 1;
+    }
+    if lo < near || lo == docs.len() {
+        return lo;
+    }
+    let mut hi = lo;
+    let mut step = 1;
+    while hi < docs.len() && docs[hi] < doc {
+        lo = hi + 1;
+        hi += step;
+        step *= 2;
+    }
+    let hi = hi.min(docs.len());
+    lo + docs[lo..hi].partition_point(|&d| d < doc)
 }
 
 /// How a query picks the documents that can reach its page.
@@ -1413,6 +1710,9 @@ pub struct IndexExecution<'t> {
     selection: Option<Selection>,
     row_plan: Option<RowPlan>,
     doc_ids: DocMap<Arc<str>>,
+    /// The engine's shared resolved row ids of the index files, with each
+    /// file's document range (looked up after `doc_ids`).
+    doc_tables: Vec<([u64; 2], Arc<DocIdTable>)>,
     /// Flushed rows of the model by row id.
     rows: HashMap<Arc<str>, Fetched>,
     /// Shared ids of `segments` for the engine's block cache.
@@ -1787,6 +2087,7 @@ impl<'t> IndexExecution<'t> {
             selection: None,
             row_plan: None,
             doc_ids: DocMap::default(),
+            doc_tables: Vec::new(),
             rows: HashMap::new(),
             segment_ids: Vec::new(),
             segment_footers: Vec::new(),
@@ -2101,7 +2402,12 @@ impl<'t> IndexExecution<'t> {
         if is_tail(doc) {
             self.tail_key(doc).map(|k| k.id.as_str())
         } else {
-            self.doc_ids.get(&doc).map(|s| &**s)
+            self.doc_ids.get(&doc).map(|s| &**s).or_else(|| {
+                self.doc_tables
+                    .iter()
+                    .filter(|([lo, hi], _)| *lo <= doc && doc <= *hi)
+                    .find_map(|(_, t)| t.find(doc))
+            })
         }
     }
 
@@ -2198,7 +2504,7 @@ impl<'t> IndexExecution<'t> {
         }
         let keys: Vec<Arc<str>> = self.row_plan.as_ref().expect("set above").rows
             .iter()
-            .map(|d| self.doc_ids[d].clone())
+            .map(|d| Arc::from(self.id_of(*d).expect("resolved")))
             .collect();
         if !self.lookup_rows(&keys)? {
             return Ok(None);
@@ -2232,7 +2538,7 @@ impl<'t> IndexExecution<'t> {
                 for (key, ids) in postings.range(&ListReq::whole(&self.spec.model, index)) {
                     let n = ids.intersect_len(&flushed);
                     if n > 0 {
-                        *per_key.entry(key.as_str()).or_default() += n;
+                        *per_key.entry(key).or_default() += n;
                         counted += n;
                     }
                 }
@@ -2823,7 +3129,7 @@ impl<'t> IndexExecution<'t> {
                             }
                             ListReq::Range { index, lo, hi, .. } => {
                                 let range = ListReq::range(&self.spec.model, index, lo, hi);
-                                let mut per_key: Vec<(String, DocSet64)> = Vec::new();
+                                let mut per_key = RangeList::default();
                                 for blk in &blocks {
                                     add_range_block(&mut per_key, &range, blk)?;
                                 }
@@ -2885,7 +3191,7 @@ impl<'t> IndexExecution<'t> {
             None if self.lowered.needs_universe() => {
                 let mut u = self.tail_universe();
                 for (_, ids) in postings.range(&ListReq::whole(&self.spec.model, SYNC_GROUP_INDEX)) {
-                    u.union_with(ids);
+                    ids.add_to(&mut u);
                 }
                 u
             }
@@ -2926,11 +3232,10 @@ impl<'t> IndexExecution<'t> {
         }
 
         let stats = self.score_stats(postings, &deleted);
-        let mut scores: DocMap<f64> = DocMap::default();
+        let mut scores = DocScores::default();
         if self.lowered.has_text {
-            for d in sure.iter().chain(maybe.iter()) {
-                scores.insert(d, 0.0);
-            }
+            scores.docs = sure.union(&maybe).to_vec();
+            scores.scores = vec![0.0; scores.docs.len()];
             // Term by term in scoring order, so each document sums its terms
             // in that order (score.rs).
             for (field, token) in &self.lowered.score_terms {
@@ -2941,9 +3246,12 @@ impl<'t> IndexExecution<'t> {
                 // Flushed documents and tail documents each in ascending id
                 // order; a document gets one term score per term either way.
                 if let Some(kp) = postings.keys.get(&PostingKey::index(model, &index, token)) {
+                    // Both ascending: one merge of the postings into the candidates.
+                    let mut i = 0;
                     for &(doc, tf, len_code) in &kp.full_text {
-                        if let Some(s) = scores.get_mut(&doc) {
-                            *s += score::term_score(
+                        i = gallop(&scores.docs, i, doc);
+                        if scores.docs.get(i) == Some(&doc) {
+                            scores.scores[i] += score::term_score(
                                 tf,
                                 crate::index::decode_field_len(len_code),
                                 idf,
@@ -2953,7 +3261,7 @@ impl<'t> IndexExecution<'t> {
                     }
                 }
                 for d in self.tail_list(&index, token).iter() {
-                    let Some(s) = scores.get_mut(&d) else {
+                    let Some(s) = scores.get_mut(d) else {
                         continue;
                     };
                     let layer = ((d >> 32) as u32 & !TAIL_HI) as usize;
@@ -3059,12 +3367,13 @@ impl<'t> IndexExecution<'t> {
                 let tail = self.tail_range(index, bound(lo), bound(hi));
                 let mut sure = DocSet64::new();
                 let mut maybe = DocSet64::new();
-                for (key, ids) in postings.range(&req).chain(tail.iter()) {
+                let flushed = postings.range(&req);
+                for (key, ids) in flushed.chain(tail.iter().map(|(k, s)| (k.as_str(), KeyIds::Set(s)))) {
                     match classify(key, lo.as_ref(), hi.as_ref()) {
                         Cls::No => {}
-                        Cls::Maybe => maybe.union_with(ids),
-                        Cls::Yes if *all_maybe => maybe.union_with(ids),
-                        Cls::Yes => sure.union_with(ids),
+                        Cls::Maybe => ids.add_to(&mut maybe),
+                        Cls::Yes if *all_maybe => ids.add_to(&mut maybe),
+                        Cls::Yes => ids.add_to(&mut sure),
                     }
                 }
                 (sure, maybe)
@@ -3269,7 +3578,7 @@ impl<'t> IndexExecution<'t> {
                 // The scan's one key was read as its filter.
                 let key = PostingKey::index(&s.model, &s.index, &s.lo.as_ref().expect("point").0);
                 let ids = self.postings.as_ref().map(|p| p.ids(&key)).unwrap_or_default();
-                return Ok(Some(vec![Arc::new(FileList::Range(vec![(key.key_value, ids)]))]));
+                return Ok(Some(vec![Arc::new(FileList::Range(RangeList::single(&key.key_value, ids)))]));
             }
         }
         let (index, lo, hi, _) = self.walk_list();
@@ -3297,10 +3606,10 @@ impl<'t> IndexExecution<'t> {
     /// Visit the walked list's keys in walk order, each with its visible
     /// documents (flushed and tail), until `visit` returns `false`. A key
     /// only one index file holds is visited with that file's set, uncopied.
-    fn walk(&self, mut visit: impl FnMut(&str, &DocSet64) -> bool) {
+    fn walk(&self, mut visit: impl FnMut(&str, KeyIds<'_>) -> bool) {
         /// One source's documents of a key: a file's set, or a tail layer's slots.
         enum Docs<'s> {
-            Flushed(&'s DocSet64),
+            Flushed(KeyIds<'s>),
             Tail(u32, &'s crate::query::DocSet),
         }
         let (index, lo, hi, desc) = self.walk_list();
@@ -3315,21 +3624,33 @@ impl<'t> IndexExecution<'t> {
                 continue;
             };
             // Only the bounded part of each file's list is visited, never copied.
-            let start = v.partition_point(|(k, _)| match lo {
+            let first = |pred: &dyn Fn(&str) -> bool| {
+                let (mut a, mut b) = (0, v.len());
+                while a < b {
+                    let m = (a + b) / 2;
+                    if pred(v.key(m)) {
+                        a = m + 1;
+                    } else {
+                        b = m;
+                    }
+                }
+                a
+            };
+            let start = first(&|k| match lo {
                 Bound::Unbounded => false,
-                Bound::Included(l) => k.as_str() < l,
-                Bound::Excluded(l) => k.as_str() <= l,
+                Bound::Included(l) => k < l,
+                Bound::Excluded(l) => k <= l,
             });
-            let end = v.partition_point(|(k, _)| match hi {
+            let end = first(&|k| match hi {
                 Bound::Unbounded => true,
-                Bound::Included(h) => k.as_str() <= h,
-                Bound::Excluded(h) => k.as_str() < h,
+                Bound::Included(h) => k <= h,
+                Bound::Excluded(h) => k < h,
             });
-            let part = &v[start..end.max(start)];
+            let part = start..end.max(start);
             let f: Src<'_> = if desc {
-                Box::new(part.iter().rev().map(|(k, s)| (k.as_str(), Docs::Flushed(s))))
+                Box::new(part.rev().map(|i| (v.key(i), Docs::Flushed(v.ids(i)))))
             } else {
-                Box::new(part.iter().map(|(k, s)| (k.as_str(), Docs::Flushed(s))))
+                Box::new(part.map(|i| (v.key(i), Docs::Flushed(v.ids(i)))))
             };
             sources.push(f.peekable());
         }
@@ -3373,7 +3694,7 @@ impl<'t> IndexExecution<'t> {
             let visible = &key[strip.min(key.len())..];
             if let [Docs::Flushed(s)] = parts.as_slice() {
                 // `hidden` holds tail documents only.
-                if !s.is_empty() && !visit(visible, s) {
+                if !s.is_empty() && !visit(visible, *s) {
                     return;
                 }
                 continue;
@@ -3382,7 +3703,7 @@ impl<'t> IndexExecution<'t> {
             let mut tail = false;
             for p in parts {
                 match p {
-                    Docs::Flushed(s) => docs.union_with(s),
+                    Docs::Flushed(s) => s.add_to(&mut docs),
                     Docs::Tail(hi, s) => {
                         tail = true;
                         docs.union_with(&DocSet64::from_part(hi, s.clone()));
@@ -3395,7 +3716,7 @@ impl<'t> IndexExecution<'t> {
             if docs.is_empty() {
                 continue;
             }
-            if !visit(visible, &docs) {
+            if !visit(visible, KeyIds::Set(&docs)) {
                 return;
             }
         }
@@ -3405,17 +3726,36 @@ impl<'t> IndexExecution<'t> {
         let ev = self.evaluated.as_ref().expect("evaluated");
         self.lowered
             .has_text
-            .then(|| ev.scores.get(&doc).copied().unwrap_or(0.0))
+            .then(|| ev.scores.get(doc).unwrap_or(0.0))
     }
 
-    fn prefix_values(&self, score: Option<f64>) -> Vec<Value> {
-        let p = self.score_prefix_len();
-        vec![score.map(Value::F64).unwrap_or(Value::Null); p]
+    /// A document's score prefix (every leading `_score` sort field holds
+    /// its score) against `other` (a cursor's prefix values), as
+    /// `compare_sort_tuples` compares them, without building the prefix.
+    fn cmp_score_prefix(&self, score: Option<f64>, other: &[Value]) -> Ordering {
+        let v = score.map(Value::F64).unwrap_or(Value::Null);
+        for (i, field) in self.spec.sort[..self.score_prefix_len()].iter().enumerate() {
+            let o = other.get(i).unwrap_or(&Value::Null);
+            let c = compare_sort_tuples(
+                std::slice::from_ref(&v),
+                "",
+                std::slice::from_ref(o),
+                "",
+                std::slice::from_ref(field),
+            );
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        Ordering::Equal
     }
 
-    fn cmp_prefix(&self, a: &[Value], b: &[Value]) -> Ordering {
-        let p = self.score_prefix_len();
-        compare_sort_tuples(a, "", b, "", &self.spec.sort[..p])
+    /// Two documents' score prefixes. Each prefix repeats one score, so the
+    /// first field decides: scores equal under it are equal under every
+    /// other field too.
+    fn cmp_scores(&self, a: Option<f64>, b: Option<f64>) -> Ordering {
+        let v = |s: Option<f64>| s.map(Value::F64).unwrap_or(Value::Null);
+        compare_sort_tuples(&[v(a)], "", &[v(b)], "", &self.spec.sort[..1])
     }
 
     fn select_window(&self) -> Selection {
@@ -3442,7 +3782,7 @@ impl<'t> IndexExecution<'t> {
                 let limit = s.limit.map_or(u64::MAX, |l| l as u64);
                 if limit > 0 {
                     self.walk(|_, docs| {
-                        let d = docs.intersect(&ev.sure).difference(&window);
+                        let d = docs.to_set().intersect(&ev.sure).difference(&window);
                         if !d.is_empty() {
                             n += d.len();
                             window.union_with(&d);
@@ -3497,9 +3837,21 @@ impl<'t> IndexExecution<'t> {
         let mut cursor_rank = None;
         let mut lossy = matches!(&cursor_key, Some(Some(c)) if ordered_key_is_lossy(c));
         self.walk(|key, docs| {
-            let d = docs.intersect(all);
+            // A key's few documents (the usual ordered key) without a set per key.
+            let few: Vec<u64>;
+            let set: DocSet64;
+            let d = match docs {
+                KeyIds::Few(ids) => {
+                    few = ids.iter().copied().filter(|&x| all.contains(x)).collect();
+                    KeyIds::Few(&few)
+                }
+                KeyIds::Set(s) => {
+                    set = s.intersect(all);
+                    KeyIds::Set(&set)
+                }
+            };
             if skips {
-                keyed.union_with(&d);
+                d.add_to(&mut keyed);
             }
             let rel = match &cursor_key {
                 None => Ordering::Greater,
@@ -3524,12 +3876,13 @@ impl<'t> IndexExecution<'t> {
                 if rel == Ordering::Equal {
                     cursor_rank = Some(rank);
                 }
-                for doc in d.iter() {
-                    ranks.insert(doc, rank);
+                match d {
+                    KeyIds::Few(ids) => ranks.extend(ids.iter().map(|&doc| (doc, rank))),
+                    KeyIds::Set(s) => ranks.extend(s.iter().map(|doc| (doc, rank))),
                 }
                 rank += 1;
             }
-            window.union_with(&d);
+            d.add_to(&mut window);
             reached = definite >= k;
             !reached
         });
@@ -3559,40 +3912,46 @@ impl<'t> IndexExecution<'t> {
             v
         });
         // Relation to the cursor from the prefix alone.
-        let rel = |prefix: &[Value]| match &cursor_prefix {
+        let rel = |score: Option<f64>| match &cursor_prefix {
             None => Ordering::Greater,
-            Some(c) => self.cmp_prefix(prefix, c),
+            Some(c) => self.cmp_score_prefix(score, c),
         };
-        let mut definite: Vec<Vec<Value>> = Vec::new();
+        // Every candidate (`all`: the sure ones and the maybe ones) with its
+        // score, in document order.
+        let scored = || -> Box<dyn Iterator<Item = (u64, Option<f64>)> + '_> {
+            if self.lowered.has_text {
+                Box::new(ev.scores.iter().map(|(d, s)| (d, Some(s))))
+            } else {
+                Box::new(all.iter().map(|d| (d, None)))
+            }
+        };
+        let mut definite: Vec<Option<f64>> = Vec::new();
         if p > 0 && k != usize::MAX {
-            for d in ev.sure.iter() {
-                let pv = self.prefix_values(self.doc_score_value(d));
-                if rel(&pv) == Ordering::Greater {
-                    definite.push(pv);
+            for (d, s) in scored() {
+                if !ev.maybe.contains(d) && rel(s) == Ordering::Greater {
+                    definite.push(s);
                 }
             }
         }
-        let theta: Option<Vec<Value>> = if definite.len() >= k {
-            definite.sort_by(|a, b| self.cmp_prefix(a, b));
-            Some(definite.swap_remove(k - 1))
+        // The k-th smallest prefix (a selection, not a sort of every candidate).
+        let theta: Option<Option<f64>> = if definite.len() >= k {
+            let (_, t, _) = definite.select_nth_unstable_by(k - 1, |a, b| self.cmp_scores(*a, *b));
+            Some(*t)
         } else {
             None
         };
         let window = if p == 0 {
             all.clone()
         } else {
-            let mut window = DocSet64::new();
-            for d in all.iter() {
-                let pv = self.prefix_values(self.doc_score_value(d));
-                if rel(&pv) != Ordering::Less
-                    && theta
-                        .as_ref()
-                        .is_none_or(|t| self.cmp_prefix(&pv, t) != Ordering::Greater)
+            let mut kept = Vec::new();
+            for (d, s) in scored() {
+                if rel(s) != Ordering::Less
+                    && theta.is_none_or(|t| self.cmp_scores(s, t) != Ordering::Greater)
                 {
-                    window.insert(d);
+                    kept.push(d);
                 }
             }
-            window
+            kept.into_iter().collect()
         };
         let mut ids = window.clone();
         if self.spec.include_total {
@@ -3607,18 +3966,13 @@ impl<'t> IndexExecution<'t> {
     }
 
     /// Row ids of the flushed documents `need` through the `__doc` lists:
-    /// from the engine's cache of resolved ids, else from the frames of the
-    /// lists that hold them (only the asked-for ids are copied out).
+    /// from the engine's shared tables of resolved ids, else from the frames
+    /// of the lists that hold them. Every id of a frame read joins the
+    /// shared table of its file; without shared caches only the asked-for
+    /// ids are copied out.
     fn resolve_doc_ids(&mut self, footers: &[Arc<IndexFooter>], need: &DocSet64) -> Result<bool> {
-        let mut missing: DocSet64 = if self.doc_ids.is_empty() {
-            need.clone()
-        } else {
-            need.iter().filter(|d| !self.doc_ids.contains_key(d)).collect()
-        };
-        if missing.is_empty() {
-            return Ok(true);
-        }
-        let model = self.spec.model.as_str();
+        let model = self.spec.model.clone();
+        let model = model.as_str();
         let key = PostingKey::index(model, DOC_INDEX, "");
         // Files holding the model's `__doc` list (one per run), with their
         // document range.
@@ -3626,29 +3980,25 @@ impl<'t> IndexExecution<'t> {
             .filter(|&f| key >= self.files[f].min_key && key <= self.files[f].max_key)
             .filter_map(|f| self.files[f].doc_ranges.get(model).map(|r| (f, *r)))
             .collect();
-        if let Some(c) = self.shared.clone() {
-            let names: Vec<(String, [u64; 2])> = files
+        let shared = self.shared.clone();
+        if let Some(c) = &shared {
+            let names: Vec<String> = files
                 .iter()
-                .map(|&(f, r)| (self.cache_key(&doc_rows_key(&self.files[f].id, model)), r))
+                .map(|&(f, _)| self.cache_key(&doc_rows_key(&self.files[f].id, model)))
                 .collect();
-            let found = c.cached_doc_rows(&names, &missing);
-            if found.len() as u64 == missing.len() {
-                // Every document (the usual case once a list was resolved).
-                self.doc_ids.reserve(found.len());
-                self.doc_ids.extend(found);
-                missing = DocSet64::new();
-            } else if !found.is_empty() {
-                let mut hit = DocSet64::new();
-                for (d, id) in found {
-                    hit.insert(d);
-                    self.doc_ids.insert(d, id);
-                }
-                missing = missing.difference(&hit);
-            }
-            if missing.is_empty() {
-                self.counts.docs_resolved = self.doc_ids.len() as u64;
-                return Ok(true);
-            }
+            self.doc_tables = files
+                .iter()
+                .zip(c.doc_id_tables(&names))
+                .filter_map(|(&(_, r), t)| t.map(|t| (r, t)))
+                .collect();
+        }
+        let missing: DocSet64 = self
+            .locate_ascending(need.iter())
+            .filter_map(|(d, loc)| (loc == DocLoc::Missing).then_some(d))
+            .collect();
+        if missing.is_empty() {
+            self.counts.docs_resolved = need.len();
+            return Ok(true);
         }
         let mut complete = true;
         let mut per_file = Vec::new();
@@ -3679,9 +4029,11 @@ impl<'t> IndexExecution<'t> {
         if !complete {
             return Ok(false);
         }
-        for (f, blocks) in per_file {
-            let mut found: Vec<(u64, Arc<str>)> = Vec::new();
-            for blk in &blocks {
+        let mut found = 0u64;
+        for (f, blocks) in &per_file {
+            // With shared caches every id of a frame read, else the missing ones.
+            let mut rows: Vec<(u64, &str)> = Vec::new();
+            for blk in blocks {
                 let Some(list) = blk.list(&key) else {
                     continue;
                 };
@@ -3692,29 +4044,107 @@ impl<'t> IndexExecution<'t> {
                     crate::index::doc_table_rows(
                         &fr.header,
                         fr.body,
-                        |d| missing.contains(d),
-                        |d, id| found.push((d, Arc::from(id))),
+                        |d| shared.is_some() || missing.contains(d),
+                        |d, id| rows.push((d, id)),
                     )?;
                 }
             }
-            if let Some(c) = self.shared.clone() {
-                c.keep_doc_rows(&self.cache_key(&doc_rows_key(&self.files[f].id, &self.spec.model)), &found);
+            if let Some(c) = &shared {
+                rows.sort_unstable_by_key(|r| r.0);
+                c.keep_doc_rows(&self.cache_key(&doc_rows_key(&self.files[*f].id, model)), &rows);
             }
-            let mut hit = DocSet64::new();
-            for (d, id) in found {
-                hit.insert(d);
-                self.doc_ids.insert(d, id);
+            for (d, id) in rows {
+                if missing.contains(d) && !self.doc_ids.contains_key(&d) {
+                    self.doc_ids.insert(d, Arc::from(id));
+                    found += 1;
+                }
             }
-            missing = missing.difference(&hit);
         }
-        if let Some(d) = missing.first() {
+        if found < missing.len() {
+            let d = missing.iter().find(|d| !self.doc_ids.contains_key(d)).expect("one is missing");
             return Err(Error::CorruptSegment(format!(
                 "document {d} of {} has no __doc entry",
                 self.spec.model
             )));
         }
-        self.counts.docs_resolved = self.doc_ids.len() as u64;
+        self.counts.docs_resolved = need.len();
         Ok(true)
+    }
+
+    /// Where the row ids of ascending documents are: tail rows and ids this
+    /// execution resolved itself, else the shared tables (one merge over
+    /// them).
+    fn locate_ascending<'s>(
+        &'s self,
+        docs: impl Iterator<Item = u64> + 's,
+    ) -> impl Iterator<Item = (u64, DocLoc)> + 's {
+        let mut at = vec![0usize; self.doc_tables.len()];
+        docs.map(move |d| {
+            if is_tail(d) || (!self.doc_ids.is_empty() && self.doc_ids.contains_key(&d)) {
+                return (d, DocLoc::Elsewhere);
+            }
+            for (i, ([lo, hi], t)) in self.doc_tables.iter().enumerate() {
+                if *lo <= d && d <= *hi && t.seek(&mut at[i], d) {
+                    return (d, DocLoc::Table(i, at[i]));
+                }
+            }
+            (d, DocLoc::Missing)
+        })
+    }
+
+    fn loc_id(&self, doc: u64, loc: DocLoc) -> Option<&str> {
+        match loc {
+            DocLoc::Table(t, i) => Some(self.doc_tables[t].1.id(i)),
+            DocLoc::Elsewhere => self.id_of(doc),
+            DocLoc::Missing => None,
+        }
+    }
+
+    /// The `keep` first surely matching window documents (after the
+    /// cursor) by values known without rows, in order.
+    fn rank_known(&self, docs: &DocSet64, keep: usize) -> Vec<Known<'_>> {
+        let after = |k: &Known<'_>| self.spec.after.is_none() || self.after_cursor(k);
+        let cmp = |a: &Known<'_>, b: &Known<'_>| self.cmp_known(a, b);
+        let sel = self.selection.as_ref().expect("selected");
+        let by_id = sel.ranks.is_none() && self.known_sort().iter().all(|f| f.field == "_id");
+        if !by_id {
+            let known = self
+                .locate_ascending(docs.iter())
+                .filter_map(|(d, loc)| self.loc_id(d, loc).map(|id| self.known(d, id)))
+                .filter(after);
+            return smallest(known, keep, cmp);
+        }
+        // Ordered by row id alone. Within an ascending run of a table the ids
+        // ascend with the documents, so only the first `keep` documents of
+        // each run that follow the cursor (the last, descending) can reach
+        // the page: no other row id is read.
+        let desc = self.known_sort().first().is_some_and(|f| f.direction == SortDirection::Desc);
+        let mut picked = Vec::new();
+        let mut per_table: Vec<Vec<(u64, usize)>> = vec![Vec::new(); self.doc_tables.len()];
+        for (d, loc) in self.locate_ascending(docs.iter()) {
+            match loc {
+                DocLoc::Table(t, i) => per_table[t].push((d, i)),
+                _ => picked.extend(self.loc_id(d, loc).map(|id| self.known(d, id)).filter(after)),
+            }
+        }
+        for (t, found) in per_table.iter().enumerate() {
+            let table = &self.doc_tables[t].1;
+            let mut rest = found.as_slice();
+            while let Some(&(_, first)) = rest.first() {
+                let run = table.run_of(first);
+                let end = table.runs.get(run + 1).copied().unwrap_or(usize::MAX);
+                let n = rest.partition_point(|&(_, i)| i < end);
+                let (this, next) = rest.split_at(n);
+                let known = |&(d, i): &(u64, usize)| self.known(d, table.id(i));
+                if desc {
+                    picked.extend(this.iter().rev().map(known).filter(after).take(keep));
+                } else {
+                    picked.extend(this.iter().map(known).filter(after).take(keep));
+                }
+                rest = next;
+            }
+        }
+        smallest(picked, keep, cmp)
     }
 
     /// Flushed documents whose rows are fetched: every `maybe` document that
@@ -3758,23 +4188,8 @@ impl<'t> IndexExecution<'t> {
             .spec
             .limit
             .map_or(usize::MAX, |l| offset.saturating_add(l));
-        let mut ranked: Vec<Known<'_>> = Vec::new();
-        for d in sel.window.intersect(&ev.sure).iter() {
-            let Some(id) = self.id_of(d) else {
-                continue;
-            };
-            let k = self.known(d, id);
-            if self.spec.after.is_none() || self.after_cursor(&k) {
-                ranked.push(k);
-            }
-        }
         // One document past the page tells whether there is a next page.
-        let keep = end.saturating_add(1);
-        if keep < ranked.len() {
-            ranked.select_nth_unstable_by(keep, |a, b| self.cmp_known(a, b));
-            ranked.truncate(keep);
-        }
-        ranked.sort_by(|a, b| self.cmp_known(a, b));
+        let ranked = self.rank_known(&sel.window.intersect(&ev.sure), end.saturating_add(1));
         let candidates: DocSet64 = ranked.iter().map(|k| k.doc).collect();
         out.extend(
             ranked
@@ -3938,13 +4353,12 @@ impl<'t> IndexExecution<'t> {
         if is_tail(d) {
             return Ok(Some(self.tail_entry(d).map(|(_, r)| RowRef::Encoded(r))));
         }
-        let Some(id) = self.doc_ids.get(&d) else {
+        let Some(id) = self.id_of(d) else {
             return Ok(None);
         };
         let Some(fetched) = self.rows.get(id) else {
             return Ok(None);
         };
-        let id = &**id;
         match fetched.get() {
             Some((row, doc)) => {
                 if doc != Some(d) && !row.is_deleted() {
@@ -4250,21 +4664,21 @@ fn file_blocks(meta: &IndexFileMeta, footer: &IndexFooter, model: &str, req: &Li
 
 /// The keys of `range` in one block of a range list, appended to `per_key` in key order (a key
 /// continued from the previous block is merged).
-fn add_range_block(per_key: &mut Vec<(String, DocSet64)>, range: &PostingRange<'_>, blk: &IndexBlock) -> Result<()> {
+fn add_range_block(per_key: &mut RangeList, range: &PostingRange<'_>, blk: &IndexBlock) -> Result<()> {
+    let mut ids = Vec::new();
     for list in blk.lists() {
         if !range.contains(&list.key) {
             continue;
         }
-        let mut ids = Vec::new();
+        ids.clear();
         for fr in blk.frames(list) {
             ids.extend(fr.decode(list.kind)?.into_iter().map(|p| p.doc_id));
         }
-        let set: DocSet64 = ids.into_iter().collect();
-        match per_key.last_mut() {
-            // A list continued from the previous block.
-            Some((k, s)) if *k == list.key.key_value => s.union_with(&set),
-            _ => per_key.push((list.key.key_value.clone(), set)),
+        if !ids.is_sorted() {
+            ids.sort_unstable();
         }
+        ids.dedup();
+        per_key.push(&list.key.key_value, &ids);
     }
     Ok(())
 }
@@ -4305,7 +4719,7 @@ pub(crate) struct ListWarm {
     blocks: Vec<usize>,
     at: usize,
     keys: Vec<Arc<IndexBlock>>,
-    ranges: Vec<(String, DocSet64)>,
+    ranges: RangeList,
 }
 
 impl ListWarm {
@@ -4343,7 +4757,7 @@ impl ListWarm {
                 if blocks.is_empty() {
                     continue;
                 }
-                out.push(ListWarm { req, blocks, at: 0, keys: Vec::new(), ranges: Vec::new() });
+                out.push(ListWarm { req, blocks, at: 0, keys: Vec::new(), ranges: RangeList::default() });
             }
         }
         out

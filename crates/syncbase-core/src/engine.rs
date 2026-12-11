@@ -651,18 +651,24 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             new_events.push(ev.clone());
         }
 
-        let mut next_manifest = self.manifest.clone();
-        next_manifest.head_seq = head.max(batch.head_seq);
         if !new_events.is_empty() && !self.unlogged {
             self.wal.append(&new_events)?;
             self.replay_logged += new_events.len();
         }
-        self.wal.save_manifest(&next_manifest)?;
+        // The next manifest differs in its head only: saved in place (no
+        // copy of the manifest per commit), and put back if the save fails.
+        let prev_head = self.manifest.head_seq;
+        self.manifest.head_seq = head.max(batch.head_seq);
+        if let Err(e) = self.wal.save_manifest(&self.manifest) {
+            self.manifest.head_seq = prev_head;
+            return Err(e);
+        }
         touched.extend(self.commit_staged(staged));
         self.flushed_bases.commit(&self.schema, bases);
-        self.manifest = next_manifest;
 
-        touched.extend(self.rebase_default_overlay(&done_client_ids)?);
+        if self.overlay.pending_len() > 0 || !self.overlay.layer().is_empty() {
+            touched.extend(self.rebase_default_overlay(&done_client_ids)?);
+        }
         // A draft forked from the optimistic view holds copies of the default
         // view's writes: settled ones leave it too (the confirmed state now
         // contains them, or the server refused them).
@@ -1980,7 +1986,12 @@ fn stage_event<O: ObjectStore>(
     let resolve = |staged: &StagedRows, key: &RowKey| -> Result<Option<RowState>> {
         match staged.get(key) {
             Some(row) => Ok(Some(row.clone())),
-            None => get_confirmed_row(layer, objects, manifest, footer_cache, key),
+            // A memtable row holds its flushed state (the `flushed_bases`
+            // invariant): no segment read.
+            None => match layer.row(key) {
+                Some(row) => Ok(Some(row)),
+                None => get_confirmed_row(layer, objects, manifest, footer_cache, key),
+            },
         }
     };
     let primary = ev.op.row_key();

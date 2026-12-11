@@ -14,7 +14,7 @@ use crate::layer::{get_flushed_row_with_doc_id, MemLayer, ReadView};
 use crate::manifest::FieldStats;
 use crate::protocol::SyncFilter;
 use crate::query::{AggregateResult, FilterExpr, QueryLimits, QueryResult, QuerySpec};
-use crate::schema::{tokenize_full_text_counts, SchemaDescriptor};
+use crate::schema::{full_text_len, SchemaDescriptor};
 use crate::storage::ObjectStore;
 use crate::value::{RowKey, RowState, Value};
 
@@ -76,8 +76,8 @@ pub fn full_text_lens(schema: &SchemaDescriptor, model: &str, row: &RowState) ->
     };
     for f in m.fields.iter().filter(|f| f.full_text) {
         if let Some(Value::String(s)) = row.scalar_field(&f.name) {
-            let (tokens, len) = tokenize_full_text_counts(s);
-            if !tokens.is_empty() {
+            let len = full_text_len(s);
+            if len > 0 {
                 out.insert(f.name.clone(), len);
             }
         }

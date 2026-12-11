@@ -51,6 +51,11 @@ impl DocEntries {
     /// tokenizer with frequencies ([`tokenize_full_text_counts`]); `__sg`
     /// holds one key per sync group, or `""` for a row without groups.
     pub fn of(schema: &SchemaDescriptor, model: &str, row: &RowState) -> Option<Self> {
+        Self::of_parts(schema, model, row, true)
+    }
+
+    /// [`Self::of`], without the full-text entries unless `text`.
+    pub fn of_parts(schema: &SchemaDescriptor, model: &str, row: &RowState, text: bool) -> Option<Self> {
         if row.is_deleted() {
             return None;
         }
@@ -63,7 +68,7 @@ impl DocEntries {
         for g in &row.sync_groups {
             e.plain.insert((SYNC_GROUP_INDEX.to_string(), g.clone()));
         }
-        if let Some(m) = schema.get_model(model) {
+        if let Some(m) = schema.get_model(model).filter(|_| text) {
             for f in m.fields.iter().filter(|f| f.full_text) {
                 let Some(Value::String(s)) = row.scalar_field(&f.name) else {
                     continue;
