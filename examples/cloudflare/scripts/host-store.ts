@@ -14,6 +14,7 @@ export function hostStore(opts: {
   userId: string;
   syncGroups: string[];
   transport: SyncTransport;
+  dehydrateAfterMs?: number;
 }): SyncedStore {
   const host = createInProcessHost({
     models: opts.models,
@@ -24,7 +25,13 @@ export function hostStore(opts: {
     dbName: `e2e-${opts.userId}-${next++}`,
     opfsOptions: { getOpfsRoot: async () => null },
   });
-  return new SyncedStore({ models: opts.models, userId: opts.userId, syncGroups: opts.syncGroups, host });
+  return new SyncedStore({
+    models: opts.models,
+    userId: opts.userId,
+    syncGroups: opts.syncGroups,
+    host,
+    ...(opts.dehydrateAfterMs !== undefined ? { dehydrateAfterMs: opts.dehydrateAfterMs } : {}),
+  });
 }
 
 /** Every row of `model` the store sees, once the host answered (a host-backed read is not synchronous). */

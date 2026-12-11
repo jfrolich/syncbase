@@ -6,6 +6,7 @@
     "build": "bun run scripts/build.ts",
     "dev": "bun run build && bunx wrangler@4 dev",
     "deploy": "bun run build && bunx wrangler@4 deploy",
+    "deploy:staging": "bun run build && bunx wrangler@4 deploy -c wrangler.staging.jsonc",
     "e2e": "bun run scripts/e2e.ts"
   },
   "dependencies": {

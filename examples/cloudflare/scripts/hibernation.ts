@@ -17,7 +17,15 @@ const redirect = await fetch(`${BASE}/linear/?new`, { redirect: "manual" });
 const room = new URL(redirect.headers.get("location")!, BASE).pathname.replace(/\/$/, "");
 const connect = async (userId: string) => {
   const transport = new WebSocketSyncTransport({ baseUrl: `${BASE}${room}`, userId });
-  const store = hostStore({ models: LINEAR_MODELS, commands: LINEAR_COMMANDS, userId, syncGroups: GROUPS, transport });
+  // Keep unwatched partial rows in the main-thread cache past the hibernation idle window.
+  const store = hostStore({
+    models: LINEAR_MODELS,
+    commands: LINEAR_COMMANDS,
+    userId,
+    syncGroups: GROUPS,
+    transport,
+    dehydrateAfterMs: Math.max(120_000, (IDLE_S + 30) * 1000),
+  });
   let drops = 0;
   transport.onConnectionState((s) => {
     if (s === "disconnected") drops++;

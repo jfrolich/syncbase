@@ -130,13 +130,12 @@ jobs:
     if: github.event_name == 'schedule' || inputs.run_staging == true
     runs-on: ubuntu-latest
     env:
-      SYNCBASE_STAGING_URL: ${{ secrets.SYNCBASE_STAGING_URL }}
-      SYNCBASE_STAGING_JWT_SECRET: ${{ secrets.SYNCBASE_STAGING_JWT_SECRET }}
+      SYNCBASE_STAGING_URL: ${{ secrets.SYNCBASE_STAGING_URL || vars.SYNCBASE_STAGING_URL }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.0
       - run: bun install --frozen-lockfile
-      - name: Run live Cloudflare staging hibernation probe (skips if secrets unset)
+      - name: Run live Cloudflare staging e2e & hibernation probe (skips if URL unset)
         run: bun run scripts/staging-smoke.ts

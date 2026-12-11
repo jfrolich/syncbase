@@ -1,0 +1,35 @@
+// Isolated Cloudflare staging deployment for nightly live hibernation & e2e smoke tests.
+// Leaves production `syncbase-examples` (examples.syncbase.org) and its R2 bucket untouched.
+// Build and deploy:  bun run build && bunx wrangler@4 deploy -c wrangler.staging.jsonc
+{
+  "name": "syncbase-staging",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./site",
+    "binding": "ASSETS",
+    "html_handling": "none",
+    "not_found_handling": "none"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "SEQUENCER", "class_name": "RoomSequencerDO" },
+      { "name": "FANOUT", "class_name": "RoomFanoutDO" },
+      { "name": "READER", "class_name": "RoomReaderDO" },
+      { "name": "LOADER", "class_name": "RangeLoaderDO" }
+    ],
+    "code_update_strategy": { "mode": "deferred", "max_delay": 10 }
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RoomSequencerDO", "RoomFanoutDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["RoomReaderDO"] },
+    { "tag": "v3", "new_sqlite_classes": ["RangeLoaderDO"] }
+  ],
+  "r2_buckets": [{ "binding": "SEGMENTS", "bucket_name": "syncbase-staging-segments" }],
+  "vars": {
+    "TEST_HOOKS": "1"
+  },
+  "observability": { "enabled": true },
+  "placement": { "region": "gcp:europe-west4" }
+}

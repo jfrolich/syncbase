@@ -159,17 +159,18 @@ async function linearCoreSuite() {
   await sleep(600);
   check("carol's write into team:eng is rejected", alice.get(Issue, "e2e-forged") === undefined && bob.get(Issue, "e2e-forged") === undefined);
 
-  // Offline edits replay on reconnect.
+  // Offline edits replay on reconnect (`bumpEstimate` clamps to [0, 21], so step down from 20 to 13
+  // to prove both bob's offline -5 and alice's online -2 applied and commuted).
   bob.disconnect();
   bIss.title = "Edited offline by bob";
   await bIss.save();
-  await bob.runCommand(bumpEstimate, bIss, { delta: 5 });
-  await alice.runCommand(bumpEstimate, aIss, { delta: 2 });
+  await bob.runCommand(bumpEstimate, bIss, { delta: -5 });
+  await alice.runCommand(bumpEstimate, aIss, { delta: -2 });
   await sleep(300);
   await bob.connect();
   check(
     "offline edits and commands replay after reconnect",
-    await until("replay", () => aIss.estimate === 27 && bIss.estimate === 27 && aIss.title === "Edited offline by bob"),
+    await until("replay", () => aIss.estimate === 13 && bIss.estimate === 13 && aIss.title === "Edited offline by bob"),
     [aIss.estimate, bIss.estimate, aIss.title],
   );
 
@@ -185,7 +186,7 @@ async function linearCoreSuite() {
   const dEng = dave.where(Issue, "teamId", "eng");
   await dEng.load();
   const dIss = dave.get(Issue, "e2e-1");
-  check("a cold client loads the converged row", dIss?.estimate === 27 && dIss?.title === "Edited offline by bob" && text(dIss!) === text(aIss), dIss && [dIss.estimate, dIss.title]);
+  check("a cold client loads the converged row", dIss?.estimate === 13 && dIss?.title === "Edited offline by bob" && text(dIss!) === text(aIss), dIss && [dIss.estimate, dIss.title]);
 
   // Presence: ephemeral state on a channel, relayed by the fan-out object and never stored.
   const seqBeforePresence = (await debug(room)).sequencer.manifest.headSeq + (await debug(room)).sequencer.walSize;
@@ -220,7 +221,7 @@ async function verifyRoom(room: string) {
   const eng = s.where(Issue, "teamId", "eng");
   await eng.load();
   const iss = s.get(Issue, "e2e-1");
-  check("row written before the restart is still there", iss !== undefined && iss.estimate === 27, iss && [iss.title, iss.estimate]);
+  check("row written before the restart is still there", iss !== undefined && iss.estimate === 13, iss && [iss.title, iss.estimate]);
   check("its shared text survived", !!iss && text(iss).includes("[alice]") && text(iss).includes("[bob]"));
   iss!.title = "written after restart";
   await iss!.save();
@@ -305,7 +306,7 @@ async function loopAudit(ctx: Awaited<ReturnType<typeof linearCoreSuite>>) {
   const fEng = frank.where(Issue, "teamId", "eng");
   await fEng.load();
   const fIss = frank.get(Issue, "e2e-1");
-  check("a cold client reads correct data after compaction", fIss?.title === "flush 119" && fIss?.estimate === 27 && fEng.current.length === 7, fIss && [fIss.title, fIss.estimate, fEng.current.length]);
+  check("a cold client reads correct data after compaction", fIss?.title === "flush 119" && fIss?.estimate === 13 && fEng.current.length === 7, fIss && [fIss.title, fIss.estimate, fEng.current.length]);
   aIss.title = "after compaction";
   await aIss.save();
   check("live sync continues after compaction", await until("post-compaction delta", () => fIss?.title === "after compaction" && bIss.title === "after compaction"));
