@@ -17,9 +17,8 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use syncbase_core::{
-    AggregateResult, CommittedEvent, CrdtFieldState, FieldType, FieldValue, IndexExplain,
-    MutationOp, QueryCursor, QueryResult, QuerySpec, RejectedEvent, RowKey, RowState,
-    SchemaDescriptor, Value, WireValue,
+    AggregateResult, CrdtFieldState, FieldType, FieldValue, IndexExplain, MutationOp, QueryCursor,
+    QueryResult, QuerySpec, RejectedEvent, RowKey, RowState, SchemaDescriptor, Value, WireValue,
 };
 
 use crate::emit::{self, Emit, Json};
@@ -214,15 +213,6 @@ fn str_of(v: &WireValue) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-fn strings(items: impl IntoIterator<Item = impl AsRef<str>>) -> WireValue {
-    WireValue::Array(
-        items
-            .into_iter()
-            .map(|s| WireValue::String(s.as_ref().to_string()))
-            .collect(),
-    )
-}
-
 fn string_list(v: Option<&WireValue>) -> Result<Option<Vec<String>>, String> {
     match v {
         None | Some(WireValue::Null) | Some(WireValue::Undefined) => Ok(None),
@@ -335,61 +325,90 @@ pub fn mutation_op(v: &WireValue) -> Result<MutationOp, String> {
     })
 }
 
-/// The client's shape of a [`MutationOp`] (`rustJsonToOp`).
-pub fn op_js(op: &MutationOp) -> WireValue {
-    let fields = |f: &BTreeMap<String, Value>| {
-        WireValue::Object(f.iter().map(|(k, v)| (k.clone(), js_of(v))).collect())
+/// A committed event as clients read it (`syncGroups`: the row's groups
+/// after it, `removedSyncGroups`: the ones it lost), written straight from
+/// the record.
+pub fn record<E: Emit + ?Sized>(e: &mut E, r: &Record) {
+    let ev = &r.event;
+    let (after, removed) = (&r.groups.after, &r.groups.removed);
+    e.obj(
+        3 + usize::from(!after.is_empty())
+            + usize::from(ev.coalesced_client_event_ids.is_some())
+            + usize::from(!removed.is_empty()),
+    );
+    e.key("seq");
+    seq(e, ev.seq);
+    e.key("clientEventId");
+    match &ev.client_event_id {
+        Some(c) => e.str(c),
+        None => e.null(),
+    }
+    e.key("op");
+    op(e, &ev.op);
+    if !after.is_empty() {
+        e.key("syncGroups");
+        str_array(e, after);
+    }
+    if let Some(c) = &ev.coalesced_client_event_ids {
+        e.key("coalescedClientEventIds");
+        str_array(e, c);
+    }
+    if !removed.is_empty() {
+        e.key("removedSyncGroups");
+        str_array(e, removed);
+    }
+    e.end();
+}
+
+/// The client's shape of a [`MutationOp`] (`rustJsonToOp`), written.
+fn op<E: Emit + ?Sized>(e: &mut E, o: &MutationOp) {
+    let (groups, extra) = match o {
+        MutationOp::Put { sync_groups, .. } => (Some(sync_groups.as_slice()), 1),
+        MutationOp::Patch { sync_groups, .. } => (sync_groups.as_deref(), 1),
+        MutationOp::Delete { sync_groups, .. } => (sync_groups.as_deref(), 0),
+        MutationOp::CrdtUpdate { sync_groups, .. } => (sync_groups.as_deref(), 2),
+        MutationOp::CrdtCheckpoint { sync_groups, .. } => (sync_groups.as_deref(), 3),
+        MutationOp::Command { sync_groups, .. } => (sync_groups.as_deref(), 2),
+        MutationOp::Batch { sync_groups, .. } => (sync_groups.as_deref(), 1),
     };
-    let mut out: Obj = Vec::with_capacity(6);
-    let mut push = |k: &str, v: WireValue| out.push((k.to_string(), v));
-    let groups = match op {
+    let groups = groups.filter(|g| !g.is_empty());
+    e.obj(3 + extra + usize::from(groups.is_some()));
+    let head = |e: &mut E, kind: &str, model: &str, id: &str| {
+        e.key("op");
+        e.str(kind);
+        e.key("model");
+        e.str(model);
+        e.key("id");
+        e.str(id);
+    };
+    match o {
         MutationOp::Put {
-            model,
-            id,
-            fields: f,
-            sync_groups,
+            model, id, fields, ..
         } => {
-            push("op", "put".into_wire());
-            push("model", model.into_wire());
-            push("id", id.into_wire());
-            push("fields", fields(f));
-            Some(sync_groups.as_slice())
+            head(e, "put", model, id);
+            e.key("fields");
+            values(e, fields);
         }
         MutationOp::Patch {
-            model,
-            id,
-            fields: f,
-            sync_groups,
+            model, id, fields, ..
         } => {
-            push("op", "patch".into_wire());
-            push("model", model.into_wire());
-            push("id", id.into_wire());
-            push("fields", fields(f));
-            sync_groups.as_deref()
+            head(e, "patch", model, id);
+            e.key("fields");
+            values(e, fields);
         }
-        MutationOp::Delete {
-            model,
-            id,
-            sync_groups,
-        } => {
-            push("op", "delete".into_wire());
-            push("model", model.into_wire());
-            push("id", id.into_wire());
-            sync_groups.as_deref()
-        }
+        MutationOp::Delete { model, id, .. } => head(e, "delete", model, id),
         MutationOp::CrdtUpdate {
             model,
             id,
             field,
             update,
-            sync_groups,
+            ..
         } => {
-            push("op", "crdtUpdate".into_wire());
-            push("model", model.into_wire());
-            push("id", id.into_wire());
-            push("field", field.into_wire());
-            push("update", WireValue::Bytes(update.clone()));
-            sync_groups.as_deref()
+            head(e, "crdtUpdate", model, id);
+            e.key("field");
+            e.str(field);
+            e.key("update");
+            e.bytes(update);
         }
         MutationOp::CrdtCheckpoint {
             model,
@@ -397,86 +416,52 @@ pub fn op_js(op: &MutationOp) -> WireValue {
             field,
             checkpoint,
             covered_seq,
-            sync_groups,
+            ..
         } => {
-            push("op", "crdtCheckpoint".into_wire());
-            push("model", model.into_wire());
-            push("id", id.into_wire());
-            push("field", field.into_wire());
-            push("checkpoint", WireValue::Bytes(checkpoint.clone()));
-            push("coveredSeq", WireValue::number(*covered_seq as f64));
-            sync_groups.as_deref()
+            head(e, "crdtCheckpoint", model, id);
+            e.key("field");
+            e.str(field);
+            e.key("checkpoint");
+            e.bytes(checkpoint);
+            e.key("coveredSeq");
+            seq(e, *covered_seq);
         }
         MutationOp::Command {
             name,
             model,
             id,
             payload,
-            sync_groups,
+            ..
         } => {
-            push("op", "command".into_wire());
-            push("name", name.into_wire());
-            push("model", model.into_wire());
-            push("id", id.into_wire());
-            push("payload", js_of(payload));
-            sync_groups.as_deref()
+            e.key("op");
+            e.str("command");
+            e.key("name");
+            e.str(name);
+            e.key("model");
+            e.str(model);
+            e.key("id");
+            e.str(id);
+            e.key("payload");
+            value(e, payload);
         }
-        MutationOp::Batch {
-            model,
-            id,
-            ops,
-            sync_groups,
-        } => {
-            push("op", "batch".into_wire());
-            push("model", model.into_wire());
-            push("id", id.into_wire());
-            push("ops", WireValue::Array(ops.iter().map(op_js).collect()));
-            sync_groups.as_deref()
-        }
-    };
-    if let Some(g) = groups.filter(|g| !g.is_empty()) {
-        out.push(("syncGroups".into(), strings(g)));
-    }
-    WireValue::Object(out)
-}
-
-/// A committed event as the client reads it; `sync_groups` are the row's
-/// effective groups after the event.
-pub fn event_js(ev: &CommittedEvent, sync_groups: Option<&[String]>) -> WireValue {
-    let mut out: Obj = vec![
-        ("seq".into(), WireValue::number(ev.seq as f64)),
-        (
-            "clientEventId".into(),
-            ev.client_event_id
-                .as_ref()
-                .map_or(WireValue::Null, |c| c.into_wire()),
-        ),
-        ("op".into(), op_js(&ev.op)),
-    ];
-    if let Some(g) = sync_groups.filter(|g| !g.is_empty()) {
-        out.push(("syncGroups".into(), strings(g)));
-    }
-    if let Some(c) = &ev.coalesced_client_event_ids {
-        out.push(("coalescedClientEventIds".into(), strings(c)));
-    }
-    WireValue::Object(out)
-}
-
-/// A committed event as clients read it, with `syncGroups` (the row's
-/// groups after it) and `removedSyncGroups`; built once per record.
-pub fn record_js(r: &Record) -> &WireValue {
-    r.js.get_or_init(|| {
-        let mut v = event_js(&r.event, Some(&r.groups.after));
-        if let WireValue::Object(entries) = &mut v {
-            if !r.groups.removed.is_empty() {
-                entries.push(("removedSyncGroups".into(), strings(&r.groups.removed)));
+        MutationOp::Batch { model, id, ops, .. } => {
+            head(e, "batch", model, id);
+            e.key("ops");
+            e.arr(ops.len());
+            for o in ops {
+                op(e, o);
             }
+            e.end();
         }
-        v
-    })
+    }
+    if let Some(g) = groups {
+        e.key("syncGroups");
+        str_array(e, g);
+    }
+    e.end();
 }
 
-fn row_key(e: &mut dyn Emit, k: &RowKey) {
+fn row_key<E: Emit + ?Sized>(e: &mut E, k: &RowKey) {
     e.obj(2);
     e.key("model");
     e.str(&k.model);
@@ -485,7 +470,7 @@ fn row_key(e: &mut dyn Emit, k: &RowKey) {
     e.end();
 }
 
-fn rejected(e: &mut dyn Emit, items: &[RejectedEvent]) {
+fn rejected<E: Emit + ?Sized>(e: &mut E, items: &[RejectedEvent]) {
     e.arr(items.len());
     for r in items {
         e.obj(2);
@@ -498,7 +483,7 @@ fn rejected(e: &mut dyn Emit, items: &[RejectedEvent]) {
     e.end();
 }
 
-fn str_array(e: &mut dyn Emit, items: &[String]) {
+fn str_array<E: Emit + ?Sized>(e: &mut E, items: &[String]) {
     e.arr(items.len());
     for s in items {
         e.str(s);
@@ -507,13 +492,13 @@ fn str_array(e: &mut dyn Emit, items: &[String]) {
 }
 
 /// `/sync/mutate`: `{ events, rejected, headSeq, ackedClientEventIds? }`.
-pub fn mutate_result(e: &mut dyn Emit, out: &CommitOutcome) {
+pub fn mutate_result<E: Emit + ?Sized>(e: &mut E, out: &CommitOutcome) {
     let acked = !out.acked_client_event_ids.is_empty();
     e.obj(3 + usize::from(acked));
     e.key("events");
     e.arr(out.events.len());
     for r in &out.events {
-        emit::wire(e, record_js(r));
+        record(e, r);
     }
     e.end();
     e.key("rejected");
@@ -553,7 +538,7 @@ impl<'a> Batch<'a> {
     }
 }
 
-pub fn server_batch(e: &mut dyn Emit, b: &Batch) {
+pub fn server_batch<E: Emit + ?Sized>(e: &mut E, b: &Batch) {
     e.obj(
         3 + usize::from(b.prev_seq.is_some())
             + 2 * usize::from(b.delta.is_some())
@@ -563,7 +548,7 @@ pub fn server_batch(e: &mut dyn Emit, b: &Batch) {
     e.key("events");
     e.arr(b.events.len());
     for r in b.events {
-        emit::wire(e, record_js(r));
+        record(e, r);
     }
     e.end();
     e.key("rejected");
@@ -596,7 +581,7 @@ pub fn server_batch(e: &mut dyn Emit, b: &Batch) {
 }
 
 /// `/sync/delta`'s `ServerBatch`.
-pub fn delta(e: &mut dyn Emit, d: &Delta) {
+pub fn delta<E: Emit + ?Sized>(e: &mut E, d: &Delta) {
     server_batch(
         e,
         &Batch {
@@ -608,8 +593,8 @@ pub fn delta(e: &mut dyn Emit, d: &Delta) {
 }
 
 /// `/sync/bootstrap`: `{ rows: [{ key, row }], headSeq, schemaVersion }`.
-pub fn bootstrap(
-    e: &mut dyn Emit,
+pub fn bootstrap<E: Emit + ?Sized>(
+    e: &mut E,
     rows: &[(RowKey, RowState)],
     head_seq: u64,
     schema_version: u32,
@@ -634,7 +619,13 @@ pub fn bootstrap(
 }
 
 /// `/sync/partial` (`partialResult`): `{ rows, firstSeq, schemaVersion, nextCursor? }`.
-pub fn partial(e: &mut dyn Emit, model: &str, r: &QueryResult, head_seq: u64, schema_version: u32) {
+pub fn partial<E: Emit + ?Sized>(
+    e: &mut E,
+    model: &str,
+    r: &QueryResult,
+    head_seq: u64,
+    schema_version: u32,
+) {
     let rows: Vec<_> = r.hits.iter().filter(|h| h.row.is_some()).collect();
     e.obj(3 + usize::from(r.next_cursor.is_some()));
     e.key("rows");
@@ -763,11 +754,6 @@ trait IntoWire {
 impl IntoWire for &str {
     fn into_wire(self) -> WireValue {
         WireValue::String(self.to_string())
-    }
-}
-impl IntoWire for &String {
-    fn into_wire(self) -> WireValue {
-        WireValue::String(self.clone())
     }
 }
 
@@ -909,8 +895,43 @@ fn aggregate(a: &WireValue) -> Result<serde_json::Value, String> {
     Ok(serde_json::Value::Object(map))
 }
 
+/// About how many bytes [`query_result`] writes of `r`: its text and a
+/// share of every field's keys and numbers, so a page is written into one
+/// buffer without growing it.
+pub fn query_result_len(r: &QueryResult) -> usize {
+    let value_len = |v: &Value| match v {
+        Value::String(s) | Value::Json(s) => s.len(),
+        Value::Bytes(b) => 4 * b.len(),
+        _ => 0,
+    };
+    r.hits
+        .iter()
+        .map(|h| {
+            let fields: usize = h
+                .fields
+                .iter()
+                .map(|(k, v)| k.len() + value_len(v) + 24)
+                .sum();
+            let row = h.row.as_ref().map_or(0, |row| {
+                let groups: usize = row.sync_groups.iter().map(|g| g.len() + 3).sum();
+                let fields: usize = row
+                    .fields
+                    .iter()
+                    .map(|(k, f)| match &f.value {
+                        FieldValue::Scalar(v) => k.len() + value_len(v) + 56,
+                        FieldValue::Crdt(_) => k.len() + 256,
+                    })
+                    .sum();
+                fields + groups + 128
+            });
+            h.id.len() + fields + row + 48
+        })
+        .sum::<usize>()
+        + 256
+}
+
 /// `{ ...fromWireQueryResult(r), headSeq }`.
-pub fn query_result(e: &mut dyn Emit, r: &QueryResult, head_seq: u64) {
+pub fn query_result<E: Emit + ?Sized>(e: &mut E, r: &QueryResult, head_seq: u64) {
     e.obj(3 + usize::from(r.total.is_some()) + usize::from(r.next_cursor.is_some()));
     e.key("hits");
     e.arr(r.hits.len());
@@ -948,7 +969,7 @@ pub fn query_result(e: &mut dyn Emit, r: &QueryResult, head_seq: u64) {
 }
 
 /// `{ ...fromWireAggregateResult(r), headSeq }`.
-pub fn aggregate_result(e: &mut dyn Emit, r: &AggregateResult, head_seq: u64) {
+pub fn aggregate_result<E: Emit + ?Sized>(e: &mut E, r: &AggregateResult, head_seq: u64) {
     e.obj(4);
     e.key("groups");
     e.arr(r.groups.len());
@@ -969,7 +990,7 @@ pub fn aggregate_result(e: &mut dyn Emit, r: &AggregateResult, head_seq: u64) {
 }
 
 /// A map of engine values as the client's object.
-fn values(e: &mut dyn Emit, map: &BTreeMap<String, Value>) {
+fn values<E: Emit + ?Sized>(e: &mut E, map: &BTreeMap<String, Value>) {
     e.obj(map.len());
     for (k, v) in map {
         e.key(k);
@@ -979,11 +1000,11 @@ fn values(e: &mut dyn Emit, map: &BTreeMap<String, Value>) {
 }
 
 /// `wireValueToJsValue`, written.
-fn value(e: &mut dyn Emit, v: &Value) {
+fn value<E: Emit + ?Sized>(e: &mut E, v: &Value) {
     match v {
         Value::Null => e.null(),
         Value::Bool(b) => e.bool(*b),
-        Value::I64(i) => e.num(*i as f64),
+        Value::I64(i) => e.int(*i),
         Value::F64(f) => e.num(*f),
         Value::String(s) => e.str(s),
         Value::Bytes(b) => e.bytes(b),
@@ -992,7 +1013,7 @@ fn value(e: &mut dyn Emit, v: &Value) {
 }
 
 /// `fromWireCursor`.
-pub fn cursor_js(e: &mut dyn Emit, c: &QueryCursor) {
+pub fn cursor_js<E: Emit + ?Sized>(e: &mut E, c: &QueryCursor) {
     e.obj(
         5 + usize::from(c.score_stats.is_some()) + usize::from(!c.partition_score_stats.is_empty()),
     );
@@ -1025,7 +1046,7 @@ pub fn cursor_js(e: &mut dyn Emit, c: &QueryCursor) {
 }
 
 /// `rustJsonToRowState`, written.
-pub fn row_state(e: &mut dyn Emit, row: &RowState) {
+pub fn row_state<E: Emit + ?Sized>(e: &mut E, row: &RowState) {
     e.obj(6);
     e.key("fields");
     e.obj(row.fields.len());
@@ -1033,7 +1054,7 @@ pub fn row_state(e: &mut dyn Emit, row: &RowState) {
         e.key(k);
         e.obj(3);
         e.key("seq");
-        e.num(f.seq as f64);
+        seq(e, f.seq);
         match &f.value {
             FieldValue::Scalar(v) => {
                 e.key("kind");
@@ -1053,13 +1074,13 @@ pub fn row_state(e: &mut dyn Emit, row: &RowState) {
     e.end();
     e.key("deletedAt");
     match row.deleted_at {
-        Some(d) => e.num(d as f64),
+        Some(d) => seq(e, d),
         None => e.null(),
     }
     e.key("recreatedSeq");
-    e.num(row.recreated_seq as f64);
+    seq(e, row.recreated_seq);
     e.key("syncGroupsSeq");
-    e.num(row.sync_groups_seq as f64);
+    seq(e, row.sync_groups_seq);
     e.key("syncGroups");
     e.arr(row.sync_groups.len());
     for g in &row.sync_groups {
@@ -1067,11 +1088,19 @@ pub fn row_state(e: &mut dyn Emit, row: &RowState) {
     }
     e.end();
     e.key("updatedSeq");
-    e.num(row.updated_seq as f64);
+    seq(e, row.updated_seq);
     e.end();
 }
 
-fn crdt(e: &mut dyn Emit, c: &CrdtFieldState) {
+/// A sequence number (`num(n as f64)`, without the float round trip).
+fn seq<E: Emit + ?Sized>(e: &mut E, n: u64) {
+    match i64::try_from(n) {
+        Ok(i) => e.int(i),
+        Err(_) => e.num(n as f64),
+    }
+}
+
+fn crdt<E: Emit + ?Sized>(e: &mut E, c: &CrdtFieldState) {
     e.obj(3);
     e.key("checkpoint");
     e.bytes(&c.checkpoint);
@@ -1094,6 +1123,28 @@ fn crdt(e: &mut dyn Emit, c: &CrdtFieldState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_write_as_the_client_reads_them() {
+        let op = mutation_op(&parse_json(br#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"done","n":5,"meta":{"k":[1]}},"syncGroups":["t:2"]}"#).unwrap()).unwrap();
+        let mut ev = syncbase_core::CommittedEvent::new(7, Some("c1".into()), op);
+        ev.coalesced_client_event_ids = Some(vec!["c1".into(), "c0".into()]);
+        let groups = crate::wal::EventGroups {
+            after: vec!["t:2".into()],
+            removed: vec!["t:1".into()],
+        };
+        let r = Record::new(ev, groups, Vec::new());
+        let expected = r#"{"seq":7,"clientEventId":"c1","op":{"op":"patch","model":"Issue","id":"i1","fields":{"meta":{"k":[1]},"n":5,"status":"done"},"syncGroups":["t:2"]},"syncGroups":["t:2"],"coalescedClientEventIds":["c1","c0"],"removedSyncGroups":["t:1"]}"#;
+        let mut json = Json::default();
+        record(&mut json, &r);
+        assert_eq!(String::from_utf8(json.finish()).unwrap(), expected);
+        let mut sbw1 = crate::emit::Sbw1::with_capacity(0);
+        record(&mut sbw1, &r);
+        assert_eq!(
+            syncbase_core::decode_wire(&sbw1.finish()).unwrap(),
+            parse_json(expected.as_bytes()).unwrap()
+        );
+    }
 
     #[test]
     fn json_round_trips_bytes_order_and_numbers() {

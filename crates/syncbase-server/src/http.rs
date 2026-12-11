@@ -424,8 +424,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
         }
         "/sync/query" | "/sync/aggregate" | "/sync/explain" if post => {
             let kind = &path["/sync/".len()..];
-            read(&ws, kind, &body, &user.sync_groups)
-                .map(|out| write(binary, StatusCode::OK, |e| out.emit(e)))
+            read(&ws, kind, &body, &user.sync_groups).map(|out| {
+                let (bytes, mime) = out.encode(binary);
+                respond(StatusCode::OK, bytes, mime)
+            })
         }
         "/sync/delta" if get || post => {
             let num = |k: &str| {
@@ -581,11 +583,30 @@ pub enum ReadOut {
 }
 
 impl ReadOut {
-    pub fn emit(&self, e: &mut dyn Emit) {
+    pub fn emit<E: Emit + ?Sized>(&self, e: &mut E) {
         match self {
             ReadOut::Query(r, head) => value::query_result(e, r, *head),
             ReadOut::Aggregate(r, head) => value::aggregate_result(e, r, *head),
             ReadOut::Explain(v) => emit::wire(e, v),
+        }
+    }
+
+    /// The answer as `SBW1` or JSON, and its content type: written by a
+    /// writer of that format (no dynamic call per value) into a buffer
+    /// sized for it.
+    pub fn encode(&self, binary: bool) -> (Vec<u8>, &'static str) {
+        let len = match self {
+            ReadOut::Query(r, _) => value::query_result_len(r),
+            _ => 4096,
+        };
+        if binary {
+            let mut e = Sbw1::with_capacity(len);
+            self.emit(&mut e);
+            (e.finish(), BINARY_MIME)
+        } else {
+            let mut e = Json::with_capacity(len);
+            self.emit(&mut e);
+            (e.finish(), "application/json")
         }
     }
 }

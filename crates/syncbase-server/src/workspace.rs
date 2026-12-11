@@ -8,18 +8,26 @@
 //!   request waiting, checks them (idempotency, sync groups) under the read
 //!   lock, applies them to the engine as one batch under a short write lock
 //!   (the memtable is updated in place, the WAL record written), releases
-//!   the lock, makes the WAL durable with one `fdatasync` for the whole group
-//!   and only then answers every request of it, keeps its events in the
-//!   recent-event history (`/sync/delta`) and publishes them to live
-//!   connections (`/sync/ws`).
+//!   the lock and hands the group to the syncer thread, then goes on with the
+//!   next group (with no other request waiting and no group at the syncer,
+//!   it makes the group durable itself: one thread switch less). Before a
+//!   request goes to the writer, the request's thread reads the rows it
+//!   writes, so the writer finds them in the shared block cache rather than
+//!   reading and decoding them itself, one at a time.
+//! - **The syncer** makes the WAL durable with one `fdatasync` for every
+//!   group the writer applied meanwhile (the next group is applied while the
+//!   disk syncs the last), and only then answers every request of them,
+//!   keeps their events in the recent-event history (`/sync/delta`) and
+//!   publishes them to live connections (`/sync/ws`).
 //! - **Flushes and compactions** run on a job thread as the engine's
 //!   resumable jobs, a short slice of work per write lock. The job thread
-//!   hands the lock over fairly and waits while the writer wants it, so a
-//!   compaction holds a commit up for one slice at most.
+//!   hands the lock over fairly and waits while the writer wants it, and a
+//!   commit that arrives mid-slice ends the slice early (after half of it),
+//!   so a compaction holds a commit up for part of one slice at most.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +49,9 @@ pub type Engine = SyncbaseEngine<FsObjectStore, ServerWal>;
 const DEDUP_CAPACITY: usize = 1 << 20;
 /// Commit groups a live connection may fall behind before it is told to catch up.
 const LIVE_BACKLOG: usize = 1024;
+/// Requests of at most this many mutations read their rows before they queue
+/// for the writer (a bulk load's are new rows: the writer's look-up is cheap).
+const WARM_MUTATIONS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -110,8 +121,6 @@ pub struct Record {
     pub event: CommittedEvent,
     pub groups: EventGroups,
     pub sub_hashes: Vec<u32>,
-    /// The client's shape of the record (`value::record_js`), built once.
-    pub js: std::sync::OnceLock<syncbase_core::WireValue>,
 }
 
 impl Record {
@@ -120,7 +129,6 @@ impl Record {
             event,
             groups,
             sub_hashes,
-            js: std::sync::OnceLock::new(),
         }
     }
 
@@ -164,6 +172,31 @@ pub struct Delta {
 
 type Reply = oneshot::Sender<std::result::Result<CommitOutcome, String>>;
 
+/// A commit group the writer applied (and wrote to the WAL), for the
+/// syncer to make durable and answer.
+struct Applied {
+    replies: Vec<Reply>,
+    /// What the group committed, or why it failed.
+    result: std::result::Result<Committed, String>,
+}
+
+impl Applied {
+    /// Whether the group reached the engine (and the WAL): it needs an fsync.
+    fn wrote(&self) -> bool {
+        matches!(&self.result, Ok(c) if c.records.is_some())
+    }
+}
+
+/// What a commit group committed.
+struct Committed {
+    /// One per request.
+    outcomes: Vec<CommitOutcome>,
+    /// The group's committed events, for the history and live connections
+    /// (`None`: nothing reached the engine).
+    records: Option<Vec<Arc<Record>>>,
+    head: u64,
+}
+
 /// State of the job thread, under [`Workspace::jobs`].
 #[derive(Default)]
 struct JobState {
@@ -193,6 +226,8 @@ pub struct Workspace {
     commits: Mutex<Option<mpsc::Sender<(CommitRequest, Reply)>>>,
     /// The writer is about to take, or holds, an engine lock.
     writer_wants_engine: AtomicBool,
+    /// Groups handed to the syncer and not yet answered.
+    syncing: AtomicUsize,
     history: RwLock<History>,
     live: broadcast::Sender<Arc<Published>>,
     jobs: Mutex<JobState>,
@@ -238,6 +273,7 @@ impl Workspace {
             opts,
             commits: Mutex::new(Some(tx)),
             writer_wants_engine: AtomicBool::new(false),
+            syncing: AtomicUsize::new(0),
             history: RwLock::new(history),
             live: broadcast::channel(LIVE_BACKLOG).0,
             jobs: Mutex::new(JobState {
@@ -247,12 +283,20 @@ impl Workspace {
             jobs_cv: Condvar::new(),
             threads: Mutex::new(Vec::new()),
         });
+        let (applied_tx, applied_rx) = mpsc::channel();
         let writer = {
             let ws = ws.clone();
             std::thread::Builder::new()
                 .name("sb-writer".into())
-                .spawn(move || ws.writer_loop(rx, dedup))
+                .spawn(move || ws.writer_loop(rx, dedup, applied_tx))
                 .expect("spawn writer")
+        };
+        let syncer = {
+            let ws = ws.clone();
+            std::thread::Builder::new()
+                .name("sb-syncer".into())
+                .spawn(move || ws.sync_loop(applied_rx))
+                .expect("spawn syncer")
         };
         let jobs = {
             let ws = ws.clone();
@@ -261,7 +305,7 @@ impl Workspace {
                 .spawn(move || ws.job_loop())
                 .expect("spawn jobs")
         };
-        ws.threads.lock().extend([writer, jobs]);
+        ws.threads.lock().extend([writer, syncer, jobs]);
         Ok(ws)
     }
 
@@ -414,6 +458,7 @@ impl Workspace {
     /// Commit `req` with the writes of every other request waiting now;
     /// resolves once its group is durable.
     pub async fn commit(&self, req: CommitRequest) -> std::result::Result<CommitOutcome, String> {
+        self.warm(&req);
         let (tx, rx) = oneshot::channel();
         {
             let commits = self.commits.lock();
@@ -423,15 +468,43 @@ impl Workspace {
         rx.await.map_err(|_| "writer stopped".to_string())?
     }
 
-    fn writer_loop(&self, rx: mpsc::Receiver<(CommitRequest, Reply)>, mut dedup: Dedup) {
-        while let Ok(first) = rx.recv() {
+    /// Read the rows `req` writes (and forget them): the writer, which reads
+    /// them again to plan the group, then finds them decoded in the block
+    /// cache. The reads run here, on the request's thread, many at once;
+    /// the writer's are one at a time.
+    fn warm(&self, req: &CommitRequest) {
+        if req.mutations.len() > WARM_MUTATIONS {
+            return;
+        }
+        // Only when the engine is free now: waiting out a job's slice here
+        // would come on top of the writer's own wait.
+        let Some(engine) = self.engine.try_read() else {
+            return;
+        };
+        let view = engine.confirmed_view();
+        for m in &req.mutations {
+            if let Ok(op) = &m.op {
+                let _ = view.get_raw(&op.row_key());
+            }
+        }
+    }
+
+    fn writer_loop(
+        &self,
+        rx: mpsc::Receiver<(CommitRequest, Reply)>,
+        mut dedup: Dedup,
+        applied: mpsc::Sender<Applied>,
+    ) {
+        // A request taken to see whether any waits, the first of the next group.
+        let mut next = None;
+        while let Some(first) = next.take().or_else(|| rx.recv().ok()) {
             let mut n = first.0.mutations.len();
             let mut group = vec![first];
             while n < self.opts.max_group_mutations {
                 match rx.try_recv() {
-                    Ok(next) => {
-                        n += next.0.mutations.len();
-                        group.push(next);
+                    Ok(more) => {
+                        n += more.0.mutations.len();
+                        group.push(more);
                     }
                     Err(_) => break,
                 }
@@ -440,28 +513,86 @@ impl Workspace {
             self.writer_wants_engine.store(true, Ordering::Release);
             let result = self.commit_group(requests, &mut dedup);
             self.writer_wants_engine.store(false, Ordering::Release);
-            match result {
-                Ok(outcomes) => {
-                    for (reply, out) in replies.into_iter().zip(outcomes) {
-                        let _ = reply.send(Ok(out));
-                    }
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    for reply in replies {
-                        let _ = reply.send(Err(msg.clone()));
-                    }
-                }
+            let group = Applied {
+                replies,
+                result: result.map_err(|e| e.to_string()),
+            };
+            if !self.opts.wal_fsync {
+                self.finish(group, &Ok(()));
+                continue;
+            }
+            next = rx.try_recv().ok();
+            if next.is_none() && self.syncing.load(Ordering::Acquire) == 0 {
+                // Nothing waits and the syncer answered every group before
+                // this one: sync here rather than hand over (one thread
+                // switch less for a lone client).
+                let synced = if group.wrote() {
+                    self.wal.sync().map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                };
+                self.finish(group, &synced);
+            } else {
+                // The syncer answers it once durable; meanwhile the next group applies.
+                self.syncing.fetch_add(1, Ordering::AcqRel);
+                let _ = applied.send(group);
             }
         }
     }
 
-    /// Plan, apply and make durable one commit group; one outcome per request.
-    fn commit_group(
-        &self,
-        requests: Vec<CommitRequest>,
-        dedup: &mut Dedup,
-    ) -> Result<Vec<CommitOutcome>> {
+    /// Make every group the writer applied durable with one `fdatasync`,
+    /// then answer them, in order.
+    fn sync_loop(&self, rx: mpsc::Receiver<Applied>) {
+        while let Ok(first) = rx.recv() {
+            let mut groups = vec![first];
+            groups.extend(rx.try_iter());
+            let synced = if groups.iter().any(Applied::wrote) {
+                self.wal.sync().map_err(|e| e.to_string())
+            } else {
+                // Only refusals and retries: nothing new to make durable.
+                Ok(())
+            };
+            for g in groups {
+                self.finish(g, &synced);
+                self.syncing.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Answer a group made durable (or not: `synced`), after keeping its
+    /// events in the history and publishing them to live connections.
+    fn finish(&self, g: Applied, synced: &std::result::Result<(), String>) {
+        let committed = match (g.result, synced.clone()) {
+            (Ok(committed), Ok(())) => committed,
+            (Err(e), _) | (Ok(_), Err(e)) => {
+                for reply in g.replies {
+                    let _ = reply.send(Err(e.clone()));
+                }
+                return;
+            }
+        };
+        if let Some(records) = committed.records {
+            {
+                let mut h = self.history.write();
+                for r in &records {
+                    h.push(r.clone(), self.opts.delta_retain);
+                }
+                h.head = h.head.max(committed.head);
+            }
+            // Nobody listening is not an error.
+            let _ = self.live.send(Arc::new(Published {
+                records,
+                head_seq: committed.head,
+            }));
+        }
+        for (reply, out) in g.replies.into_iter().zip(committed.outcomes) {
+            let _ = reply.send(Ok(out));
+        }
+    }
+
+    /// Plan and apply one commit group. The WAL holds the group but is not
+    /// yet durable.
+    fn commit_group(&self, requests: Vec<CommitRequest>, dedup: &mut Dedup) -> Result<Committed> {
         let mut outcomes: Vec<CommitOutcome> = vec![CommitOutcome::default(); requests.len()];
         let (mut planned, mut events) = self.plan(requests, dedup, &mut outcomes)?;
         if planned.is_empty() {
@@ -469,7 +600,11 @@ impl Workspace {
             for out in &mut outcomes {
                 out.head_seq = head;
             }
-            return Ok(outcomes);
+            return Ok(Committed {
+                outcomes,
+                records: None,
+                head,
+            });
         }
 
         let mut engine = self.engine.write();
@@ -535,13 +670,12 @@ impl Workspace {
             drop(engine);
         }
 
-        // One fsync for every request of the group, outside the lock (the jobs may go on).
-        self.writer_wants_engine.store(false, Ordering::Release);
-        self.wal.sync()?;
         if memtable >= self.opts.flush_rows {
             self.wake_jobs(false);
         }
 
+        // Its ids are taken now: a retry in the next group (applied before
+        // this one is durable) is acknowledged, not applied again.
         let mut records = Vec::with_capacity(planned.len());
         for (p, event) in planned.into_iter().zip(events) {
             for id in p.ids {
@@ -554,19 +688,11 @@ impl Workspace {
         for out in &mut outcomes {
             out.head_seq = head;
         }
-        {
-            let mut h = self.history.write();
-            for r in &records {
-                h.push(r.clone(), self.opts.delta_retain);
-            }
-            h.head = h.head.max(head);
-        }
-        // Nobody listening is not an error.
-        let _ = self.live.send(Arc::new(Published {
-            records,
-            head_seq: head,
-        }));
-        Ok(outcomes)
+        Ok(Committed {
+            outcomes,
+            records: Some(records),
+            head,
+        })
     }
 
     /// Check every mutation of `requests` under the read lock: what is
@@ -788,12 +914,17 @@ impl Workspace {
     }
 
     /// Let a commit group that wants the engine have it first, for a few job
-    /// slices at most (the jobs must keep up with the writes).
-    fn yield_to_writer(&self) {
+    /// slices at most (the jobs must keep up with the writes); `true` when
+    /// the writer still wants it after the longest wait.
+    fn yield_to_writer(&self) -> bool {
         let until = Instant::now() + self.opts.job_step * 4;
-        while self.writer_wants_engine.load(Ordering::Acquire) && Instant::now() < until {
+        while self.writer_wants_engine.load(Ordering::Acquire) {
+            if Instant::now() >= until {
+                return true;
+            }
             std::thread::sleep(Duration::from_micros(20));
         }
+        false
     }
 
     fn job_loop(&self) {
@@ -815,7 +946,7 @@ impl Workspace {
             };
             let mut force = force_flush;
             loop {
-                self.yield_to_writer();
+                let waited_out = self.yield_to_writer();
                 let mut engine = self.engine.write();
                 if engine.job_kind().is_none() {
                     let Some(req) = self.next_job(&engine, force) else {
@@ -830,8 +961,21 @@ impl Workspace {
                         break;
                     }
                 }
-                let deadline = Instant::now() + self.opts.job_step;
-                let expired = || Instant::now() >= deadline;
+                let start = Instant::now();
+                let deadline = start + self.opts.job_step;
+                // A commit that arrives mid-slice ends it early, once half of it
+                // ran (the jobs keep up), unless the job already waited its
+                // longest for the writer (a full slice is its due).
+                let preempt_from = if waited_out {
+                    deadline
+                } else {
+                    start + self.opts.job_step / 2
+                };
+                let expired = || {
+                    let now = Instant::now();
+                    now >= deadline
+                        || (now >= preempt_from && self.writer_wants_engine.load(Ordering::Acquire))
+                };
                 let step = engine.step_job(&mut StepBudget::timed(&expired));
                 engine.reclaim_step(256);
                 // Hand the lock to whoever waits (readers, the writer) rather than take it again.

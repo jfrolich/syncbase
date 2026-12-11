@@ -352,10 +352,20 @@ async fn queries_sort_page_count_search_and_aggregate() {
 #[tokio::test]
 async fn concurrent_commits_share_groups_and_get_distinct_seqs() {
     let dir = TempDir::new("group");
-    let ws = open(&dir.0, Options::default());
-    let tasks: Vec<_> = (0..64)
-        .map(|i| {
+    // Small groups: a retry often lands in a group applied while its first
+    // try's group still waits for its fsync.
+    let ws = open(
+        &dir.0,
+        Options {
+            max_group_mutations: 4,
+            ..Options::default()
+        },
+    );
+    // Every mutation is sent twice (a client retry): it commits once.
+    let tasks: Vec<_> = (0..128)
+        .map(|n| {
             let ws = ws.clone();
+            let i = n % 64;
             tokio::spawn(async move {
                 let team = if i % 2 == 0 { "a" } else { "b" };
                 ws.commit(caller(
@@ -375,13 +385,16 @@ async fn concurrent_commits_share_groups_and_get_distinct_seqs() {
         })
         .collect();
     let mut seqs = Vec::new();
+    let mut acked = 0;
     for t in tasks {
         let out = t.await.unwrap();
         assert!(out.rejected.is_empty());
         seqs.extend(out.events.iter().map(|r| r.event.seq));
+        acked += out.acked_client_event_ids.len();
     }
     seqs.sort();
     assert_eq!(seqs, (1..=64).collect::<Vec<u64>>());
+    assert_eq!(acked, 64);
     assert_eq!(ws.head_seq(), 64);
     assert_eq!(
         ids(
@@ -392,6 +405,10 @@ async fn concurrent_commits_share_groups_and_get_distinct_seqs() {
         .1,
         Some(64)
     );
+    // The history holds every group, in order.
+    let delta = ws.delta(0, &["a".into(), "b".into()], 0).unwrap();
+    let history: Vec<u64> = delta.events.iter().map(|r| r.event.seq).collect();
+    assert_eq!(history, (1..=64).collect::<Vec<u64>>());
     ws.close();
 }
 
