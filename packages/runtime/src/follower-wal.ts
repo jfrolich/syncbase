@@ -837,6 +837,16 @@ export interface FollowerWalStoreOptions extends WalRetryOptions {
   /** Local copy of every frame, written alongside replication. */
   localStorage?: FollowerFrameStorage;
   /**
+   * A durable log of this node's frames that every node able to recover this
+   * one reads too (a disk they share, such as the directory of a filesystem
+   * object store). With no follower configured, `append` resolves once the
+   * frame is in it instead of forcing a bundle upload per commit; the bundle
+   * follows on the bundler's timer. Recovering a dead node fences it here and
+   * adds the frames this log still holds to the followers' tail. Give the
+   * bundler the same storage as `localStorage` so uploads trim it.
+   */
+  localWal?: FollowerFrameStorage;
+  /**
    * Followers that may hold frames of `nodeId` (default: `followerUrls`, i.e.
    * every node replicates to the same peers). List this node's own replica
    * address here when it follows other nodes.
@@ -893,6 +903,18 @@ export class FollowerWalStore implements WalStore {
     const stored: WalBatch = { ...batch, epoch, batchNum, createdAtMs: batch.createdAtMs ?? this._now() };
     const { frame, uploaded } = this._bundler.enqueue({ workspaceKey: this.workspaceKey, batch: stored });
     uploaded.catch(() => {});
+
+    const localWal = this._opts.localWal;
+    if (localWal && this._opts.followerUrls.length === 0) {
+      await localWal.append(frame);
+      // A recovery that fenced this node may have read the log before this frame landed.
+      if ((await localWal.isFenced(frame.nodeId)) || this._bundler.fenced) {
+        this._fenced = true;
+        return "fenced";
+      }
+      this._hot.push(stored);
+      return "ok";
+    }
 
     const local = this._opts.localStorage?.append(frame);
     const [replicated] = await Promise.all([this.replicate(frame), local]);
@@ -1054,6 +1076,12 @@ export class FollowerWalStore implements WalStore {
       for (const f of a.value) frames.set(`${f.bundleSeq}:${f.frameSeq}`, f);
     }
     if (answered < needed) throw new FollowerTailUnavailableError(nodeId, answered, needed);
+    const localWal = this._opts.localWal;
+    if (localWal) {
+      // Fenced first: the dead node checks the fence after each sync, so it acknowledges nothing this read misses.
+      await localWal.fence(nodeId);
+      for (const f of await localWal.tail(nodeId, sealSeq - 1)) frames.set(`${f.bundleSeq}:${f.frameSeq}`, f);
+    }
 
     const bundle: StoredBundle = {
       v: 1,
@@ -1079,9 +1107,10 @@ export class FollowerWalStore implements WalStore {
     );
     const decided = outcome === "created" ? bundle.frames : ((await readStored()) ?? bundle.frames);
     // The tail is in the object store now: followers may drop everything of that node.
-    await Promise.allSettled(
-      urls.map((url) => this._opts.transport.ackBundleUploaded(url, nodeId, Number.MAX_SAFE_INTEGER)),
-    );
+    await Promise.allSettled([
+      ...urls.map((url) => this._opts.transport.ackBundleUploaded(url, nodeId, Number.MAX_SAFE_INTEGER)),
+      ...(localWal ? [localWal.trim(nodeId, Number.MAX_SAFE_INTEGER)] : []),
+    ]);
     return decided;
   }
 }

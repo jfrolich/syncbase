@@ -837,7 +837,7 @@ A commit is acknowledged only once its batch is durable. `walMode` selects where
 | `"follower"` (default) | The batch is on the owner's disk and fsynced by `followerQuorum` (default 1) other replicas: ~15–25 ms across hosts | One bundle PUT per replica per flush window (`bundleFlushIntervalMs`, default 100 ms), packing the frames of all its workspaces into `nodes/<nodeId>/bundles/<seq>.sbwal` | Replicas with a local disk (VMs, Kubernetes, Fly). |
 | `"epoch"` | One conditional PUT (`If-None-Match: *`) of `wal/e<epoch>/<batch>.sbwal` succeeded | One PUT per batch; concurrent commits share a batch | Diskless replicas (ephemeral containers). The commit pays an object-store write, 220–400 ms on a managed store. |
 
-- **Follower mode on a single replica** has no peer to fsync on, so a commit waits for the bundle upload: it falls back to bucket durability.
+- **Follower mode on a single replica** has no peer to fsync on: on a `FileSystemObjectStore` it appends to a local WAL under `<root>/.sb-local-wal` (fsynced per group commit; `localWalFsync: false` disables `fdatasync`), and bundles follow on the bundler's timer; on a remote object store it falls back to waiting for the bundle upload (bucket durability).
 - **Epoch mode** (`ObjectEpochWalStore`) keeps no state outside the bucket. A takeover writes a 0-byte seal into the old epoch's first free slot, so a paused owner's next write fails its `If-None-Match: *` and it stops.
 - **`speculativeRelay: true`** fans a batch out to subscribers before its WAL append is durable. Each `ServerBatch` then carries `durableSeq`; clients treat events above it as provisional and roll them back if the owner fails before they become durable. The committing client is still acknowledged only after durability.
 
@@ -928,7 +928,7 @@ process.once("SIGTERM", async () => {
 | `port`, `hostname`, `advertiseUrl`, `nodeName`, `clusterPeers`, `clusterSecret` | — | As the `syncbase serve` flags. |
 | `walMode`, `followerQuorum`, `bundleFlushIntervalMs` | `"follower"`, `1`, `100` | See [WAL modes](#wal-modes). |
 | `speculativeRelay` | `false` | Relay before durability, with `durableSeq`. |
-| `autoCompaction` | `true` | Leveled compaction after flushes, in the owner's process; pass `LeveledCompactionOptions` to tune it. `false`: [compact elsewhere](#compaction-outside-the-owner). |
+| `autoCompaction` | `true` | Leveled compaction after flushes, in a background worker thread on `FileSystemObjectStore` (or in the owner's thread otherwise); pass `LeveledCompactionOptions` to tune it. `false`: [compact elsewhere](#compaction-outside-the-owner). |
 | `tombstoneRetentionMs` | 30 days | How long delete markers stay in segments. `null`: forever. |
 | `checkpointLifetimeMs` | 15 min | How long the objects a compaction replaced stay readable. `0`: deleted at once. |
 | `blockCache` | `DiskSegmentBlockCache` in `<dataDir>/block-cache` | Cache of immutable segment blocks and footers for foreground reads; compaction and garbage collection add nothing to it. `null`: none. |

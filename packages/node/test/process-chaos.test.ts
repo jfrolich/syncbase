@@ -12,7 +12,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Model, SyncedStore, WebSocketSyncTransport, field, model } from "@syncbase/client";
@@ -197,6 +197,96 @@ afterEach(async () => {
     const fn = cleanupTasks.pop()!;
     await fn().catch(() => {});
   }
+});
+
+describe("Single-replica OS SIGKILL chaos (local WAL)", () => {
+  test(
+    "SIGKILL mid-stream with acknowledged writes only in the local WAL: a new process recovers every one of them",
+    async () => {
+      const rootDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-sigkill-solo-"));
+      const objectDir = path.join(rootDir, "objects");
+      const replicas: ChildReplica[] = [];
+      const stores: SyncedStore[] = [];
+      let lb: ReturnType<typeof startLoadBalancer> | null = null;
+      cleanupTasks.push(async () => {
+        for (const s of stores) s.disconnect();
+        lb?.stop();
+        for (const r of replicas) {
+          if (!r.alive) continue;
+          r.alive = false;
+          r.proc.kill("SIGKILL");
+          await r.proc.exited;
+        }
+        rmSync(rootDir, { recursive: true, force: true });
+      });
+
+      const first = await spawnReplica({ objectDir, dataDir: path.join(rootDir, "replica-0"), nodeName: "solo0", walMode: "follower" });
+      replicas.push(first);
+      lb = startLoadBalancer(() => replicas.filter((r) => r.alive).map((r) => r.url));
+      const ws = "sigkill-solo";
+      const alice = transportStore({
+        models: [Memo],
+        transport: new WebSocketSyncTransport({ baseUrl: lb.url, token: `${ws}|alice`, userId: "alice" }),
+        userId: "alice",
+        syncGroups: GROUPS,
+      });
+      stores.push(alice);
+      await alice.connect();
+
+      const expected: string[] = [];
+      for (let i = 0; i < 12; i++) {
+        expected.push(`acked-${i}`);
+        await writeMemo(alice, `a-${i}`, `acked-${i}`);
+      }
+      await until(() => settled(alice) && texts(alice).length === 12, "12 writes acknowledged");
+      // No bundle upload (bundleFlushIntervalMs null) and no consolidation: the local WAL holds them alone.
+      const nodeDir = path.join(new FileSystemObjectStore(objectDir).localWalDir, encodeURIComponent(first.nodeId));
+      expect(readdirSync(nodeDir).filter((f) => f.endsWith(".sblog")).length).toBeGreaterThan(0);
+      expect(existsSync(path.join(objectDir, "nodes", encodeURIComponent(first.nodeId), "bundles"))).toBe(false);
+
+      // Keep writing and kill the owner in the middle of the stream: the client resends what was not acknowledged.
+      for (let i = 0; i < 12; i++) {
+        expected.push(`streamed-${i}`);
+        void writeMemo(alice, `s-${i}`, `streamed-${i}`).catch(() => {});
+        if (i === 6) {
+          first.alive = false;
+          first.proc.kill("SIGKILL");
+          await first.proc.exited;
+        }
+        await Bun.sleep(5);
+      }
+
+      // A new process (its own data directory, a new node id) on the same objects recovers the dead node's tail.
+      const second = await spawnReplica({ objectDir, dataDir: path.join(rootDir, "replica-1"), nodeName: "solo1", walMode: "follower" });
+      replicas.push(second);
+      await until(() => settled(alice) && texts(alice).length === 24, "every write after the restart", 20_000);
+      expect(texts(alice)).toEqual(expected.slice().sort());
+      const fresh = transportStore({
+        models: [Memo],
+        transport: new WebSocketSyncTransport({ baseUrl: second.url, token: `${ws}|bob`, userId: "bob" }),
+        userId: "bob",
+        syncGroups: GROUPS,
+      });
+      stores.push(fresh);
+      await fresh.connect();
+      await until(() => texts(fresh).length === 24, "a fresh client to bootstrap every write");
+      expect(readOwnership(objectDir, ws)!.nodeId).toBe(second.nodeId);
+      // The recovery stored the tail in the bucket, fenced the dead node, and dropped its log files.
+      expect(readdirSync(path.join(objectDir, "nodes", encodeURIComponent(first.nodeId), "recovered")).length).toBe(1);
+      expect(readdirSync(nodeDir)).toEqual(["fenced"]);
+
+      for (const s of stores) s.disconnect();
+      second.alive = false;
+      second.proc.kill("SIGTERM");
+      await second.proc.exited;
+      const report = await verifyStorage(new FileSystemObjectStore(objectDir), { workspaceKeys: [workspaceStoragePrefix(ws)] });
+      expect(report.issues).toEqual([]);
+      expect(report.workspaces[0]!.flushedSeq).toBeGreaterThanOrEqual(24);
+      // A graceful stop leaves no local WAL behind.
+      expect(existsSync(path.join(new FileSystemObjectStore(objectDir).localWalDir, encodeURIComponent(second.nodeId)))).toBe(false);
+    },
+    45_000,
+  );
 });
 
 for (const walMode of ["follower", "epoch"] as const) {

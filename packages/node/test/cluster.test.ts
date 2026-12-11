@@ -1415,7 +1415,7 @@ describe("garbage collection policies", () => {
 });
 
 describe("single replica with default options", () => {
-  test("defaults to the follower WAL with bucket durability, a disk block cache and automatic compaction, and survives a crash", async () => {
+  test("defaults to the follower WAL on a local WAL, a disk block cache and automatic compaction in a worker, and survives a crash", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-cluster-single-"));
     const store = new FileSystemObjectStore(path.join(dir, "bucket"));
     const dataDir = path.join(dir, "data");
@@ -1463,12 +1463,18 @@ describe("single replica with default options", () => {
         await until(() => settled(writer), `write ${i} to be acknowledged`);
         await first.sequencer("solo")!.waitForBackgroundWork();
       }
-      // Automatic compaction ran once enough L0 segments piled up.
+      // Automatic compaction ran in the worker thread once enough L0 segments piled up
+      // (`waitForBackgroundWork` above waited for its jobs).
+      expect(first.compactionWorker).not.toBeNull();
       expect(metrics.filter((m) => m.type === "flush_l0").length).toBeGreaterThanOrEqual(8);
       expect(metrics.some((m) => m.type === "compact")).toBe(true);
-      // No other replica to fsync on: every commit waited for its bundle in the bucket.
+      expect(first.sequencer("solo")!.manifestV2!.levels).not.toBeNull();
+      // No other replica to fsync on: every commit was fsynced in the local WAL next to the bucket,
+      // and the bundles followed on the timer.
       expect(first.followerFileSystem.fsyncCount).toBe(0);
-      expect(first.bundler!.stats.bundlesUploaded).toBeGreaterThan(0);
+      expect(first.localWal!.dir).toBe(store.localWalDir);
+      expect(first.localWal!.stats.appends).toBeGreaterThanOrEqual(24);
+      await until(() => first.bundler!.stats.bundlesUploaded > 0, "a bundle upload");
 
       // One more write that is acknowledged but not consolidated, then a crash.
       await first.sequencer("solo")!.waitForBackgroundWork();

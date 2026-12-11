@@ -30,7 +30,7 @@ import path from "node:path";
 import {
   type CommandDefinition,
   type DeclarativeMigration,
-  type MigrationRegistry,
+  MigrationRegistry,
   type ModelClass,
   SYNCBASE_BINARY_MIME,
   type SchemaDescriptor,
@@ -45,6 +45,7 @@ import {
   type ClusterNode,
   type CommitBatchEntry,
   type CrdtMergeFn,
+  DEFAULT_L0_FAN_IN,
   FANOUT_PUSH_PATH,
   FOLLOWER_PATH_PREFIX,
   FORWARDED_BY_HEADER,
@@ -83,6 +84,8 @@ import {
   emptyGcReport,
   forwardHttpRequest,
   gcSchedule,
+  indexCompactionOptionsJson,
+  indexNeedsReindex,
   nodeLeaseKey,
   objectStoreAsR2Bucket,
   ownershipKey,
@@ -97,7 +100,10 @@ import {
   workspaceStoragePrefix,
 } from "@syncbase/runtime";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { CompactionWorker, type CompactionWorkerConfig } from "./compaction-worker.ts";
 import { DiskSegmentBlockCache } from "./disk-block-cache.ts";
+import { FileSystemObjectStore } from "./index.ts";
+import { LocalAppendWal } from "./local-wal.ts";
 
 // -----------------------------------------------------------------------------
 // Follower file system
@@ -256,6 +262,23 @@ export interface ClusterServerOptions {
   followerQuorum?: number;
   /** `walMode: "follower"`: flush window of the cross-workspace bundle upload (default 100 ms; `null`: only on demand). */
   bundleFlushIntervalMs?: number | null;
+  /**
+   * `walMode: "follower"`: directory of this node's local append-only WAL
+   * (`LocalAppendWal`). While the replica has no other replica to replicate
+   * to, a commit is acknowledged once it is fsynced there, and the bundle
+   * upload follows within `bundleFlushIntervalMs`, instead of one upload per
+   * commit. Every replica that may recover this one must see the same
+   * directory. Default: `localWalDir` of a `FileSystemObjectStore` (a
+   * directory next to its objects, so on the disk that holds them), none
+   * for other stores; `null` turns it off.
+   */
+  localWalDir?: string | null;
+  /**
+   * `false`: acknowledge a commit once it is written to the local WAL, without
+   * `fdatasync`, like the per-commit bundle of a filesystem store does: it
+   * survives a process crash but not a power loss. Default `true`.
+   */
+  localWalFsync?: boolean;
 
   /** Default: a `DiskSegmentBlockCache` in `<dataDir>/block-cache`. `null`: no block cache. */
   blockCache?: SegmentBlockCache | null;
@@ -274,6 +297,14 @@ export interface ClusterServerOptions {
    * (another process or worker on the same object store) instead.
    */
   autoCompaction?: LeveledCompactionOptions | boolean;
+  /**
+   * Run `autoCompaction` in a worker thread (default `true`), so its WASM
+   * merges never block requests and commits. Only a `FileSystemObjectStore`
+   * with the default segment codec, no `crdtCompactors` and declarative
+   * migrations can be handed to a worker; anything else compacts in the
+   * owner's thread, as with `false`.
+   */
+  compactionWorker?: boolean;
   /** How long delete markers stay in segments before bottom-level compaction may drop them (default 30 days; `null`: forever). */
   tombstoneRetentionMs?: number | null;
   /**
@@ -403,6 +434,12 @@ interface OwnedWorkspace {
   shards: Map<string, { at: number; remove: () => void }>;
   /** Requests running against the sequencer right now. A release waits for them. */
   active: number;
+  /** The compaction worker's job for this workspace, while one runs. */
+  compaction: Promise<void> | null;
+  /** Another consolidation landed while the job ran: look again when it ends. */
+  compactAgain: boolean;
+  /** A garbage collection sweep runs: no job may start (its uploads would look orphaned). */
+  compactionPaused: boolean;
 }
 
 interface LocalWorkspace {
@@ -420,6 +457,24 @@ interface LocalWorkspace {
 }
 
 type Route = { local: true; epoch: number } | { local: false; ownerUrl: string };
+
+/**
+ * The owner's sequencer. When the compaction worker runs `autoCompaction`,
+ * `waitForBackgroundWork` waits for the worker's job too, as it waits for a
+ * compaction in the owner's thread.
+ */
+class OwnerSequencer extends WorkspaceSequencer {
+  backgroundCompaction: () => Promise<void> | null = () => null;
+
+  override async waitForBackgroundWork(): Promise<void> {
+    for (;;) {
+      await super.waitForBackgroundWork();
+      const job = this.backgroundCompaction();
+      if (!job) return;
+      await job;
+    }
+  }
+}
 
 class NotOwnerError extends Error {
   constructor() {
@@ -495,6 +550,53 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     options.segmentCodec ?? createWasmSegmentCodec(await loadSyncbaseWasm(), { blockSize: 4096 });
   const indexWasm = (codec as { searchIndex?: SyncbaseIndexWasm }).searchIndex;
   if (indexWasm) setDecodedCacheBytes(indexWasm, options.queryCacheBytes ?? DEFAULT_QUERY_CACHE_BYTES);
+  const compactionWorker =
+    autoCompaction !== false && options.compactionWorker !== false ? createCompactionWorker() : null;
+
+  /** The worker for `autoCompaction`, or `null` when the options cannot cross a thread boundary. */
+  function createCompactionWorker(): CompactionWorker | null {
+    if (!(store instanceof FileSystemObjectStore) || options.segmentCodec || options.crdtCompactors) return null;
+    let migrations: DeclarativeMigration[] | undefined;
+    if (options.migrations instanceof MigrationRegistry) {
+      const ir = options.migrations.declarativeIR();
+      if (!ir) return null;
+      if (ir.length > 0) migrations = ir;
+    } else if (options.migrations && options.migrations.length > 0) {
+      if (!options.migrations.every((m): m is DeclarativeMigration => "steps" in m)) return null;
+      migrations = [...options.migrations];
+    }
+    const config: CompactionWorkerConfig = {
+      rootDir: store.rootDir,
+      schema,
+      schemaVersion: Math.max(1, options.schemaVersion ?? 1),
+      ...(migrations ? { migrations } : {}),
+      compaction: {
+        ...(options.tombstoneRetentionMs !== undefined ? { tombstoneRetentionMs: options.tombstoneRetentionMs } : {}),
+        ...(autoCompaction === true ? {} : autoCompaction),
+      },
+      ...(options.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: options.checkpointLifetimeMs } : {}),
+    };
+    try {
+      structuredClone(config);
+    } catch {
+      return null; // a schema with functions in it
+    }
+    return new CompactionWorker(config);
+  }
+
+  const l0FanIn = Math.max(1, (typeof autoCompaction === "object" ? autoCompaction.l0FanIn : undefined) ?? DEFAULT_L0_FAN_IN);
+  let indexFingerprint: string | undefined;
+
+  /** The sequencer's own trigger for `autoCompaction`: enough `l0` segments, or an index step or reindex due. */
+  function compactionDue(sequencer: WorkspaceSequencer): boolean {
+    const root = sequencer.manifestV2;
+    if (!root) return false;
+    if (root.l0.length >= l0FanIn) return true;
+    if (!indexWasm) return false;
+    if (indexWasm.indexJobDue(JSON.stringify(root.index), indexCompactionOptionsJson())) return true;
+    indexFingerprint ??= indexWasm.indexSchemaFingerprint(JSON.stringify(schema), Math.max(1, options.schemaVersion ?? 1));
+    return indexNeedsReindex(root.index, indexFingerprint, sequencer.manifest.segments.length > 0);
+  }
 
   const nodeId = `${options.nodeName ?? "node"}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   const workspaces = new Map<string, LocalWorkspace>();
@@ -824,6 +926,12 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const followerTransport = new HttpFollowerTransport({ fetch: fetchImpl, headers: clusterHeaders() });
   /** Bundle timers, kept so a simulated crash can cancel them without uploading. */
   const bundleTimers = new Set<ReturnType<typeof setTimeout>>();
+  const localWalDir =
+    options.localWalDir !== undefined ? options.localWalDir : ((store as { localWalDir?: string }).localWalDir ?? null);
+  const localWal =
+    walMode === "follower" && localWalDir
+      ? new LocalAppendWal({ dir: localWalDir, fsync: options.localWalFsync !== false })
+      : null;
   const bundler =
     walMode === "follower"
       ? new NodeWalBundler({
@@ -832,6 +940,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           flushIntervalMs: options.bundleFlushIntervalMs,
           transport: followerTransport,
           followerUrls: peerUrls,
+          // Every upload drops the frames it holds from the local WAL.
+          ...(localWal ? { localStorage: localWal } : {}),
           setTimer: (fn, ms) => {
             const handle = setTimeout(() => {
               bundleTimers.delete(handle);
@@ -881,6 +991,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       transport: followerTransport,
       followerUrls: peerUrls,
       quorum: options.followerQuorum,
+      ...(localWal ? { localWal } : {}),
       // Every replica follows every other one, this one included.
       followersOf: async (deadNodeId) => {
         const deadUrl = (await nodeUrl(deadNodeId))?.replace(/\/+$/, "");
@@ -959,14 +1070,15 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     local.activating ??= (async () => {
       if (local.releasing) await local.releasing.catch(() => {});
       const walStore = await createWal(local.workspaceId, local.workspaceKey, epoch);
-      const sequencer = new WorkspaceSequencer({
+      const sequencer = new OwnerSequencer({
         workspaceId: local.workspaceId,
         schema,
         objectStore: store,
         r2,
         keyPrefixMode,
         blockCache,
-        autoCompaction,
+        // With a worker the owner only consolidates; the worker compacts after each consolidation.
+        autoCompaction: compactionWorker ? false : autoCompaction,
         ...(options.tombstoneRetentionMs !== undefined ? { tombstoneRetentionMs: options.tombstoneRetentionMs } : {}),
         ...(options.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: options.checkpointLifetimeMs } : {}),
         segmentCodec: codec,
@@ -981,7 +1093,12 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         schemaVersion: options.schemaVersion,
         minClientSchemaVersion: options.minClientSchemaVersion,
         migrations: options.migrations,
-        onMetric: options.onMetric,
+        onMetric: compactionWorker
+          ? (ev) => {
+              options.onMetric?.(ev);
+              if (ev.type === "flush_l0") requestCompaction(local);
+            }
+          : options.onMetric,
         walStore,
         ownerEpoch: epoch,
         speculativeRelay,
@@ -1020,18 +1137,79 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         minClientSchemaVersion: options.minClientSchemaVersion,
         migrations: options.migrations,
       });
-      const owned: OwnedWorkspace = { epoch, sequencer, walStore, worker, shards: new Map(), active: 0 };
+      const owned: OwnedWorkspace = {
+        epoch,
+        sequencer,
+        walStore,
+        worker,
+        shards: new Map(),
+        active: 0,
+        compaction: null,
+        compactAgain: false,
+        compactionPaused: false,
+      };
+      sequencer.backgroundCompaction = () => owned.compaction;
       // Lost while waking up (lease lost, fenced, or the server stopped)?
       if (coordinator.takeoverInfo(local.workspaceKey)?.epoch !== epoch || state === "stopped") {
         throw new NotOwnerError();
       }
       local.owned = owned;
       noteOwner(local, `${nodeId}#${epoch}`);
+      // A takeover may start with a backlog the previous owner never compacted.
+      requestCompaction(local);
       return owned;
     })().finally(() => {
       local.activating = null;
     });
     return local.activating;
+  }
+
+  /**
+   * Run the compaction worker on `local` once a step is due, one job at a
+   * time; a request during a job runs another check when it ends. The worker
+   * swaps the manifest itself; the sequencer reads it afterwards.
+   */
+  function requestCompaction(local: LocalWorkspace): void {
+    const owned = local.owned;
+    if (!owned || !compactionWorker) return;
+    if (owned.compaction) {
+      owned.compactAgain = true;
+      return;
+    }
+    const run = (async () => {
+      do {
+        owned.compactAgain = false;
+        if (state !== "running" || local.owned !== owned || local.releasing || owned.compactionPaused) return;
+        if (owned.sequencer.walBroken || !compactionDue(owned.sequencer)) continue;
+        const startMs = Date.now();
+        const result = await compactionWorker.compact(local.workspaceKey);
+        if (local.owned !== owned) return;
+        await owned.sequencer.refreshManifest();
+        if (result.rowSteps + result.indexSteps > 0) {
+          options.onMetric?.({
+            type: "compact",
+            workspaceId: local.workspaceId,
+            durationMs: Date.now() - startMs,
+            count: result.outputs,
+            bytes: result.bytes,
+          });
+        }
+      } while (owned.compactAgain);
+    })()
+      .catch((err: unknown) => {
+        if (state !== "running") return;
+        options.onMetric?.({
+          type: "reject",
+          workspaceId: local.workspaceId,
+          durationMs: 0,
+          count: 0,
+          reason: `compaction_error: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      })
+      .finally(() => {
+        if (owned.compaction === run) owned.compaction = null;
+      });
+    owned.compaction = run;
   }
 
   /**
@@ -1066,6 +1244,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     owned.shards.clear();
     // Not `release`: the WAL tail is unflushed, so the workspace must not read as cleanly released.
     coordinator.abandon(local.workspaceKey, owned.epoch);
+    compactionWorker?.forget(local.workspaceKey);
     local.fanout.closeAllSockets(1012, "owner changed");
     local.ownerIdentity = null;
   }
@@ -1082,9 +1261,11 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         await owned.sequencer.waitForBackgroundWork();
         // Consolidate, so the next owner starts from segments and has no WAL to recover.
         await owned.sequencer.flushL0ToR2();
+        // Compaction jobs included: `releasing` keeps new ones from starting.
         await owned.sequencer.waitForBackgroundWork();
         if (bundler && !bundler.fenced) await bundler.flush();
       } finally {
+        compactionWorker?.forget(local.workspaceKey);
         local.owned = null;
         for (const shard of owned.shards.values()) shard.remove();
         owned.shards.clear();
@@ -1329,8 +1510,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const owned = local.owned;
       if (state !== "running" || leaseLost) break;
       if (!owned || local.releasing || owned.sequencer.walBroken) continue;
+      // A flush or compaction in flight has uploaded objects its manifest swap does not name yet.
+      owned.compactionPaused = true;
       try {
-        // A flush or compaction in flight has uploaded objects its manifest swap does not name yet.
         await owned.sequencer.waitForBackgroundWork();
         if (local.owned !== owned || local.releasing) continue;
         await sweepWorkspaceGc(
@@ -1349,6 +1531,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         );
       } catch (err) {
         failed(local.workspaceKey, err);
+      } finally {
+        owned.compactionPaused = false;
+        // Consolidations during the sweep asked for nothing.
+        requestCompaction(local);
       }
     }
 
@@ -1660,7 +1846,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       for (const handle of bundleTimers) clearTimeout(handle);
       bundleTimers.clear();
       server.stop(true);
+      await compactionWorker?.terminate();
       await coordinator.stop();
+      // Nothing more is appended; what is in the files stays for whoever recovers this node.
+      await localWal?.close().catch(() => {});
       return;
     }
     state = "draining";
@@ -1677,7 +1866,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       local.detachBus();
       local.fanout.dispose();
     }
+    await compactionWorker?.terminate();
     if (bundler && !bundler.fenced) await bundler.close().catch(() => {});
+    await localWal?.close().catch(() => {});
     await bus.idle();
     await coordinator.stop({ release: true });
     state = "stopped";
@@ -1698,6 +1889,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     bundler,
     follower,
     followerFileSystem: followerFs,
+    /** The worker `autoCompaction` runs in (`null`: it runs in the owner's thread, or is off). */
+    compactionWorker,
+    /** `walMode: "follower"`: the local WAL commits are made durable in while there is no other replica (`null` when off). */
+    localWal,
     /** Workspace ids this replica owns right now. */
     ownedWorkspaceIds(): string[] {
       return Array.from(workspaces.values())

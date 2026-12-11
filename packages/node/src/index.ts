@@ -53,6 +53,7 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 export * from "./s3-r2.ts";
 export * from "./cluster.ts";
 export * from "./disk-block-cache.ts";
+export * from "./local-wal.ts";
 
 export function openDiskSqlite(dbPath: string): { sql: SqlStorageLike; close(): void } {
   mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -72,6 +73,8 @@ export function openDiskSqlite(dbPath: string): { sql: SqlStorageLike; close(): 
 }
 
 const TMP_DIR = ".sb-tmp";
+/** Not an object: the local WAL of the cluster replicas that share this store (`ClusterServerOptions.localWalDir`). */
+const LOCAL_WAL_DIR = ".sb-local-wal";
 
 /**
  * Filesystem-backed `ObjectStoreLike` + `R2BucketLike` for self-hosted
@@ -88,10 +91,14 @@ const TMP_DIR = ".sb-tmp";
  * - `If-Match` swaps compare and rename in one synchronous section under a
  *   per-key lock file, so they are atomic inside the process and across
  *   processes sharing the directory (local disk; not safe on NFS).
+ * - `<root>/.sb-local-wal` is no object: cluster replicas on this store keep
+ *   their local WAL there (`localWalDir`), where any of them can recover it.
  */
 export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
   readonly [OBJECT_STORE_BRAND] = true;
   readonly rootDir: string;
+  /** Where cluster replicas using this store keep their local WAL (`ClusterServerOptions.localWalDir`). */
+  readonly localWalDir: string;
   public rangeReadCount = 0;
   private readonly _tmpDir: string;
   private _tmpSeq = 0;
@@ -99,6 +106,7 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
   constructor(rootDir: string) {
     this.rootDir = path.resolve(rootDir);
     this._tmpDir = path.join(this.rootDir, TMP_DIR);
+    this.localWalDir = path.join(this.rootDir, LOCAL_WAL_DIR);
     mkdirSync(this._tmpDir, { recursive: true });
   }
 
@@ -107,8 +115,8 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
     if (abs !== this.rootDir && !abs.startsWith(this.rootDir + path.sep)) {
       throw new Error(`Invalid object key: ${key}`);
     }
-    if (abs === this._tmpDir || abs.startsWith(this._tmpDir + path.sep)) {
-      throw new Error(`Invalid object key: ${key}`);
+    for (const reserved of [this._tmpDir, this.localWalDir]) {
+      if (abs === reserved || abs.startsWith(reserved + path.sep)) throw new Error(`Invalid object key: ${key}`);
     }
     return abs;
   }
@@ -270,7 +278,7 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
       }
       for (const entry of entries) {
         const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-        if (childRel === TMP_DIR) continue;
+        if (childRel === TMP_DIR || childRel === LOCAL_WAL_DIR) continue;
         if (entry.isDirectory()) {
           // Skip subtrees that cannot hold a key with this prefix.
           if (prefix.startsWith(`${childRel}/`) || childRel.startsWith(prefix)) {
