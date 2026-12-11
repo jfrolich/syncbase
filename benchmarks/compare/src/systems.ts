@@ -9,9 +9,18 @@
 
 import { Database } from "bun:sqlite";
 import { SQL, type Subprocess } from "bun";
-import { mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import type { MutationOp, QuerySpec, RustWasmModule, ScalarValue } from "../../../packages/client/src/index.ts";
+import {
+  type MutationOp,
+  type QuerySpec,
+  type RustWasmModule,
+  SYNCBASE_BINARY_MIME,
+  type ScalarValue,
+  decodeWire,
+  encodeWire,
+} from "../../../packages/client/src/index.ts";
 import { RustEngine } from "../../../packages/runtime/src/rust-engine.ts";
 import { loadSyncbaseWasm } from "../../../packages/wasm/src/index.ts";
 import { ALL_TEAM_GROUPS, type Issue, MODEL, SCHEMA, WORKSPACE_ID } from "./dataset.ts";
@@ -416,13 +425,55 @@ const SPECS = {
  * sync group, so every query also filters by sync group.
  */
 export function syncbaseServer(dataDir: string): System {
+  return syncbaseOverHttp(dataDir, {
+    name: "syncbase server",
+    spawn: () => ["bun", path.join(import.meta.dir, "syncbase-server.ts"), dataDir],
+    describe: (state) =>
+      `\`createClusterSyncbaseServer\` defaults (what \`syncbase serve\` runs): one replica, follower WAL, objects in a local directory, WASM engine on Bun ${Bun.version}; ${state}`,
+  });
+}
+
+const RUST_SERVER = path.resolve(import.meta.dir, "../../../target/release/syncbase-server");
+
+/**
+ * The native Rust server (`crates/syncbase-server`, built with
+ * `cargo build --release -p syncbase-server`) in a child process, over the
+ * same HTTP contract: JSON bodies, or `SBW1` both ways with `binary`.
+ */
+export function syncbaseRust(dataDir: string, opts: { binary?: boolean } = {}): System {
+  const schemaFile = `${dataDir}.schema.json`;
+  return syncbaseOverHttp(dataDir, {
+    name: opts.binary ? "syncbase rust (SBW1)" : "syncbase rust",
+    binary: opts.binary,
+    spawn: () => {
+      if (!existsSync(RUST_SERVER)) throw new Error(`${RUST_SERVER} is missing: run cargo build --release -p syncbase-server`);
+      writeFileSync(schemaFile, JSON.stringify(SCHEMA));
+      return [RUST_SERVER, "--data-dir", dataDir, "--schema", schemaFile];
+    },
+    describe: (state) =>
+      `native \`syncbase-server\` (Tokio + Hyper, ${os.cpus().length} worker threads sharing one engine and its caches), group-committed local WAL (fdatasync per group), segments and index files in a local directory, ${opts.binary ? "SBW1" : "JSON"} bodies; ${state}`,
+  });
+}
+
+interface ServerProcess {
+  name: string;
+  /** The command line of the server; it prints `listening <url>` and takes driver commands on stdin. */
+  spawn(): string[];
+  /** The system's description, given the server's answer to `describe`. */
+  describe(state: string): string;
+  /** `SBW1` request and response bodies instead of JSON. */
+  binary?: boolean;
+}
+
+function syncbaseOverHttp(dataDir: string, proc: ServerProcess): System {
   let child: Subprocess<"pipe", "pipe", "inherit"> | null = null;
   let url = "";
   let lines: AsyncGenerator<string> | null = null;
   let localSeq = 0;
   const run = crypto.randomUUID().slice(0, 8);
   const headers = {
-    "content-type": "application/json",
+    "content-type": proc.binary ? SYNCBASE_BINARY_MIME : "application/json",
+    ...(proc.binary ? { accept: SYNCBASE_BINARY_MIME } : {}),
     "x-user": "bench",
     "x-workspace": WORKSPACE_ID,
     "x-groups": ALL_TEAM_GROUPS.join(","),
@@ -456,9 +507,13 @@ export function syncbaseServer(dataDir: string): System {
     return expectLine(`${name} `);
   }
   async function post<T>(pathname: string, body: unknown): Promise<T> {
-    const res = await fetch(url + pathname, { method: "POST", headers, body: JSON.stringify(body) });
+    const res = await fetch(url + pathname, {
+      method: "POST",
+      headers,
+      body: proc.binary ? encodeWire(body) : JSON.stringify(body),
+    });
     if (res.status !== 200) throw new Error(`${pathname} ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    return (await res.json()) as T;
+    return proc.binary ? decodeWire<T>(new Uint8Array(await res.arrayBuffer())) : ((await res.json()) as T);
   }
   const query = async (spec: QuerySpec) => (await post<{ hits: unknown[] }>("/sync/query", { spec })).hits.length;
   const aggregate = async (spec: QuerySpec) =>
@@ -474,9 +529,9 @@ export function syncbaseServer(dataDir: string): System {
   }
 
   return {
-    name: "syncbase server",
+    name: proc.name,
     async describe() {
-      return `\`createClusterSyncbaseServer\` defaults (what \`syncbase serve\` runs): one replica, follower WAL, objects in a local directory, WASM engine on Bun ${Bun.version}; ${await command("describe")}`;
+      return proc.describe(await command("describe"));
     },
     async reset() {
       if (child) {
@@ -485,7 +540,7 @@ export function syncbaseServer(dataDir: string): System {
       }
       rmSync(dataDir, { recursive: true, force: true });
       mkdirSync(dataDir, { recursive: true });
-      child = Bun.spawn(["bun", path.join(import.meta.dir, "syncbase-server.ts"), dataDir], {
+      child = Bun.spawn(proc.spawn(), {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "inherit",

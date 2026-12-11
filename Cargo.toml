@@ -4,6 +4,7 @@ members = [
   "crates/syncbase-core",
   "crates/syncbase-wasm",
   "crates/syncbase-ffi",
+  "crates/syncbase-server",
 ]
 exclude = [
   "crates/syncbase-core/fuzz",

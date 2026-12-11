@@ -1,0 +1,22 @@
+[package]
+name = "syncbase-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native multi-core standalone Syncbase server over syncbase-core"
+
+[[bin]]
+name = "syncbase-server"
+path = "src/main.rs"
+
+[dependencies]
+syncbase-core = { path = "../syncbase-core" }
+serde.workspace = true
+serde_json.workspace = true
+crc32fast.workspace = true
+parking_lot = "0.12"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-std", "io-util", "signal"] }

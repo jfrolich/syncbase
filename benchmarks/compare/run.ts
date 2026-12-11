@@ -6,9 +6,11 @@
  *                                 [--label name] [--iterations 300] [--concurrency 16]
  *                                 [--skip countByStatus,searchCommon]
  *
- * Systems: syncbase-server, syncbase-engine, postgres, postgres-async, mysql,
- * mysql-relaxed, sqlite. Postgres and MySQL are reached at `PG_URL` and
- * `MYSQL_URL` (defaults: the containers of the README).
+ * Systems: syncbase-server, syncbase-rust, syncbase-rust-bin, syncbase-engine,
+ * postgres, postgres-async, mysql, mysql-relaxed, sqlite. `syncbase-rust` and
+ * `syncbase-rust-bin` (`SBW1` bodies) run `target/release/syncbase-server`
+ * (`cargo build --release -p syncbase-server`). Postgres and MySQL are reached
+ * at `PG_URL` and `MYSQL_URL` (defaults: the containers of the README).
  * Writes `results/<label>.json` and `results/<label>.md` after every system.
  * A run with a label that has results of the same size adds its systems to
  * them, so systems can run one at a time on a machine short of memory.
@@ -18,7 +20,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CREATED_AT_BASE, CREATED_AT_STEP_MS, Dataset, type Issue, type QueryPlan, STATUSES, TEAM_COUNT, extraRow, planOf, rowId, teamId } from "./src/dataset.ts";
-import { type System, mysql, postgres, sqlite, syncbaseEmbedded, syncbaseServer } from "./src/systems.ts";
+import { type System, mysql, postgres, sqlite, syncbaseEmbedded, syncbaseRust, syncbaseServer } from "./src/systems.ts";
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -39,6 +41,8 @@ const MYSQL_URL = process.env.MYSQL_URL ?? "mysql://root@127.0.0.1:3306/bench";
 
 const FACTORIES: Record<string, () => System> = {
   "syncbase-server": () => syncbaseServer(path.join(SCRATCH, "syncbase-server")),
+  "syncbase-rust": () => syncbaseRust(path.join(SCRATCH, "syncbase-rust")),
+  "syncbase-rust-bin": () => syncbaseRust(path.join(SCRATCH, "syncbase-rust-bin"), { binary: true }),
   "syncbase-engine": () => syncbaseEmbedded(),
   postgres: () => postgres(PG_URL),
   "postgres-async": () => postgres(PG_URL, { asyncCommit: true }),

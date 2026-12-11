@@ -1,0 +1,760 @@
+//! The server through its public interfaces: `Workspace` (commits, reads,
+//! jobs, reopen) and HTTP (the client contract, JSON and `SBW1`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use syncbase_core::{decode_wire, encode_wire, SchemaDescriptor, SyncFilter, WireValue};
+use syncbase_server::value::{self, parse_json, to_json};
+use syncbase_server::{CommitOutcome, CommitRequest, Mutation, Options, Server, Workspace};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const SCHEMA: &str = r#"{"models":{"Issue":{"name":"Issue","fields":[
+  {"name":"title","fieldType":"string","fullText":true},
+  {"name":"teamId","fieldType":"string","indexed":true},
+  {"name":"status","fieldType":"string","indexed":true},
+  {"name":"priority","fieldType":"number","indexed":true}
+],"indexes":[{"name":"team_status","fields":["teamId","status"]}]}}}"#;
+
+fn schema() -> SchemaDescriptor {
+    serde_json::from_str(SCHEMA).unwrap()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("sb-server-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(dir: &Path, opts: Options) -> Arc<Workspace> {
+    Workspace::open(dir, schema(), opts).unwrap()
+}
+
+fn js(text: &str) -> WireValue {
+    parse_json(text.as_bytes()).unwrap()
+}
+
+fn put(cid: &str, id: &str, team: &str, status: &str, priority: i64, title: &str) -> Mutation {
+    mutation(
+        cid,
+        &format!(
+            r#"{{"op":"put","model":"Issue","id":"{id}","fields":{{"title":"{title}","teamId":"{team}","status":"{status}","priority":{priority}}},"syncGroups":["{team}"]}}"#
+        ),
+    )
+}
+
+fn mutation(cid: &str, op: &str) -> Mutation {
+    Mutation {
+        client_event_id: cid.into(),
+        coalesced_client_event_ids: Vec::new(),
+        op: value::mutation_op(&js(op)),
+    }
+}
+
+fn caller(groups: &[&str], mutations: Vec<Mutation>) -> CommitRequest {
+    CommitRequest {
+        user_id: "u".into(),
+        sync_groups: groups.iter().map(|g| g.to_string()).collect(),
+        mutations,
+    }
+}
+
+async fn commit(ws: &Workspace, groups: &[&str], mutations: Vec<Mutation>) -> CommitOutcome {
+    ws.commit(caller(groups, mutations)).await.unwrap()
+}
+
+fn filter(groups: &[&str]) -> SyncFilter {
+    SyncFilter {
+        sync_groups: groups.iter().map(|g| g.to_string()).collect(),
+        subscriptions: Default::default(),
+    }
+}
+
+/// Ids of the hits of a client-shaped spec, and the result's `total`.
+fn ids(ws: &Workspace, spec: &str, groups: &[&str]) -> (Vec<String>, Option<usize>) {
+    let spec = value::query_spec(&js(spec)).unwrap();
+    let (r, _) = ws.query(&spec, &filter(groups)).unwrap();
+    (r.hits.iter().map(|h| h.id.clone()).collect(), r.total)
+}
+
+fn field(ws: &Workspace, id: &str, name: &str) -> Option<syncbase_core::Value> {
+    let spec = value::query_spec(&js(&format!(
+        r#"{{"model":"Issue","filter":{{"type":"eq","field":"_id","value":"{id}"}},"limit":1}}"#
+    )))
+    .unwrap();
+    let (r, _) = ws.query(&spec, &filter(&["a", "b"])).unwrap();
+    r.hits.first().and_then(|h| h.fields.get(name).cloned())
+}
+
+#[tokio::test]
+async fn put_patch_delete_idempotency_and_sync_groups() {
+    let dir = TempDir::new("crud");
+    let ws = open(&dir.0, Options::default());
+
+    let out = commit(
+        &ws,
+        &["a", "b"],
+        vec![
+            put("c1", "i1", "a", "open", 1, "first"),
+            put("c2", "i2", "b", "open", 2, "second"),
+        ],
+    )
+    .await;
+    assert_eq!(out.events.len(), 2);
+    assert!(out.rejected.is_empty());
+    assert_eq!(out.head_seq, 2);
+
+    // A patch keeps the other fields; reads see it at once.
+    commit(
+        &ws,
+        &["a"],
+        vec![mutation(
+            "c3",
+            r#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"done"}}"#,
+        )],
+    )
+    .await;
+    assert_eq!(
+        field(&ws, "i1", "status"),
+        Some(syncbase_core::Value::String("done".into()))
+    );
+    assert_eq!(
+        field(&ws, "i1", "title"),
+        Some(syncbase_core::Value::String("first".into()))
+    );
+
+    // A retry is acknowledged, not applied again (the patch to "open" would otherwise win).
+    commit(
+        &ws,
+        &["a"],
+        vec![mutation(
+            "c4",
+            r#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"open"}}"#,
+        )],
+    )
+    .await;
+    let retry = commit(
+        &ws,
+        &["a"],
+        vec![mutation(
+            "c3",
+            r#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"done"}}"#,
+        )],
+    )
+    .await;
+    assert_eq!(retry.acked_client_event_ids, vec!["c3".to_string()]);
+    assert!(retry.events.is_empty());
+    assert_eq!(
+        field(&ws, "i1", "status"),
+        Some(syncbase_core::Value::String("open".into()))
+    );
+
+    // Reads see only the caller's groups.
+    assert_eq!(
+        ids(&ws, r#"{"model":"Issue","sort":[{"field":"_id"}]}"#, &["a"]).0,
+        vec!["i1"]
+    );
+    assert_eq!(
+        ids(
+            &ws,
+            r#"{"model":"Issue","sort":[{"field":"_id"}]}"#,
+            &["a", "b"]
+        )
+        .0,
+        vec!["i1", "i2"]
+    );
+
+    // Writes: a row of another group, a row moved into a group the caller lacks, a reserved model.
+    let denied = commit(
+        &ws,
+        &["a"],
+        vec![
+            mutation(
+                "d1",
+                r#"{"op":"patch","model":"Issue","id":"i2","fields":{"status":"x"}}"#,
+            ),
+            put("d2", "i3", "b", "open", 1, "sneaky"),
+            mutation(
+                "d3",
+                r#"{"op":"put","model":"__sb_dedup","id":"x","fields":{}}"#,
+            ),
+            mutation("d4", r#"{"op":"put","model":"Nope","id":"x","fields":{}}"#),
+        ],
+    )
+    .await;
+    let reasons: Vec<&str> = denied.rejected.iter().map(|r| r.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            "forbidden: user lacks sync group access to target row",
+            "forbidden: user lacks sync group access to target sync groups",
+            "forbidden: reserved system model",
+            "unknown model: Nope",
+        ]
+    );
+    assert!(denied.events.is_empty());
+
+    // A delete hides the row; a patch cannot revive it; a put can.
+    commit(
+        &ws,
+        &["a"],
+        vec![mutation(
+            "e1",
+            r#"{"op":"delete","model":"Issue","id":"i1"}"#,
+        )],
+    )
+    .await;
+    assert_eq!(
+        ids(&ws, r#"{"model":"Issue"}"#, &["a"]).0,
+        Vec::<String>::new()
+    );
+    let revive = commit(
+        &ws,
+        &["a"],
+        vec![mutation(
+            "e2",
+            r#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"y"}}"#,
+        )],
+    )
+    .await;
+    assert_eq!(
+        revive.rejected[0].reason,
+        "conflict: cannot patch or update a deleted row"
+    );
+    commit(&ws, &["a"], vec![put("e3", "i1", "a", "back", 1, "again")]).await;
+    assert_eq!(
+        field(&ws, "i1", "status"),
+        Some(syncbase_core::Value::String("back".into()))
+    );
+
+    // Within one group, a later write sees an earlier one: the put creates the
+    // row in "a", so a caller in "a" may patch it in the same group.
+    let both = futures_join(
+        ws.commit(caller(
+            &["a"],
+            vec![put("g1", "i9", "a", "open", 3, "nine")],
+        )),
+        ws.commit(caller(
+            &["a"],
+            vec![mutation(
+                "g2",
+                r#"{"op":"patch","model":"Issue","id":"i9","fields":{"status":"done"}}"#,
+            )],
+        )),
+    )
+    .await;
+    assert!(both.0.unwrap().rejected.is_empty());
+    assert!(both.1.unwrap().rejected.is_empty());
+    assert_eq!(
+        field(&ws, "i9", "status"),
+        Some(syncbase_core::Value::String("done".into()))
+    );
+    ws.close();
+}
+
+async fn futures_join<A: std::future::Future, B: std::future::Future>(
+    a: A,
+    b: B,
+) -> (A::Output, B::Output) {
+    tokio::join!(a, b)
+}
+
+#[tokio::test]
+async fn queries_sort_page_count_search_and_aggregate() {
+    let dir = TempDir::new("query");
+    let ws = open(&dir.0, Options::default());
+    let rows = [
+        ("r1", "a", "open", 5, "cache segment flush"),
+        ("r2", "a", "done", 3, "segment merge"),
+        ("r3", "b", "open", 9, "cache warm"),
+        ("r4", "a", "open", 1, "unrelated words"),
+        ("r5", "b", "done", 7, "segment segment cache"),
+    ];
+    let muts = rows
+        .iter()
+        .map(|(id, t, s, p, title)| put(&format!("c-{id}"), id, t, s, *p, title))
+        .collect();
+    commit(&ws, &["a", "b"], muts).await;
+
+    // Sorted by a number, newest first, two at a time through the cursor.
+    let spec = r#"{"model":"Issue","sort":[{"field":"priority","direction":"desc"}],"limit":2,"includeTotal":true}"#;
+    let mut seen = Vec::new();
+    let mut spec_v = js(spec);
+    loop {
+        let parsed = value::query_spec(&spec_v).unwrap();
+        let (r, _) = ws.query(&parsed, &filter(&["a", "b"])).unwrap();
+        assert_eq!(r.total, Some(5));
+        seen.extend(r.hits.iter().map(|h| h.id.clone()));
+        let Some(cursor) = r.next_cursor else { break };
+        // The cursor goes back as the client sends it (plain values).
+        let mut e = syncbase_server::emit::Json::default();
+        value::query_result(
+            &mut e,
+            &syncbase_core::QueryResult {
+                hits: vec![],
+                total: None,
+                has_next: true,
+                next_cursor: Some(cursor),
+            },
+            0,
+        );
+        let client_cursor = parse_json(&e.finish())
+            .unwrap()
+            .get("nextCursor")
+            .unwrap()
+            .clone();
+        let WireValue::Object(mut entries) = js(spec) else {
+            unreachable!()
+        };
+        entries.push(("after".into(), client_cursor));
+        spec_v = WireValue::Object(entries);
+    }
+    assert_eq!(seen, vec!["r3", "r5", "r1", "r2", "r4"]);
+
+    // Compound filter; a count without hits.
+    let (hits, _) = ids(
+        &ws,
+        r#"{"model":"Issue","filter":{"type":"and","clauses":[{"type":"eq","field":"teamId","value":"a"},{"type":"eq","field":"status","value":"open"}]},"sort":[{"field":"_id"}]}"#,
+        &["a", "b"],
+    );
+    assert_eq!(hits, vec!["r1", "r4"]);
+    assert_eq!(ids(&ws, r#"{"model":"Issue","filter":{"type":"range","field":"priority","gte":3,"lt":8},"limit":1,"includeTotal":true}"#, &["a", "b"]).1, Some(3));
+
+    // Full text: every word must match; more occurrences rank higher.
+    let (hits, _) = ids(
+        &ws,
+        r#"{"model":"Issue","filter":{"type":"text","field":"title","query":"segment"},"sort":[{"field":"_score","direction":"desc"}],"limit":10}"#,
+        &["a", "b"],
+    );
+    assert_eq!(hits[0], "r5");
+    assert_eq!(
+        hits.iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["r1", "r2", "r5"].map(String::from).into()
+    );
+    let (hits, _) = ids(
+        &ws,
+        r#"{"model":"Issue","filter":{"type":"text","field":"title","query":"cache segment"},"sort":[{"field":"_score","direction":"desc"}]}"#,
+        &["a"],
+    );
+    assert_eq!(hits, vec!["r1"]);
+
+    // Count per status, over the caller's groups only.
+    let spec = value::query_spec(&js(r#"{"model":"Issue","aggregate":{"groups":[{"name":"status","field":"status","form":"value"}],"measures":[{"name":"n","kind":"countAll"}]}}"#)).unwrap();
+    let (agg, _) = ws.aggregate(&spec, &filter(&["a"])).unwrap();
+    let counts: Vec<(String, String)> = agg
+        .groups
+        .iter()
+        .map(|g| {
+            (
+                format!("{:?}", g.columns["status"]),
+                format!("{:?}", g.columns["n"]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        vec![
+            (r#"String("done")"#.into(), "I64(1)".into()),
+            (r#"String("open")"#.into(), "I64(2)".into())
+        ]
+    );
+    ws.close();
+}
+
+#[tokio::test]
+async fn concurrent_commits_share_groups_and_get_distinct_seqs() {
+    let dir = TempDir::new("group");
+    let ws = open(&dir.0, Options::default());
+    let tasks: Vec<_> = (0..64)
+        .map(|i| {
+            let ws = ws.clone();
+            tokio::spawn(async move {
+                let team = if i % 2 == 0 { "a" } else { "b" };
+                ws.commit(caller(
+                    &["a", "b"],
+                    vec![put(
+                        &format!("c{i}"),
+                        &format!("r{i:02}"),
+                        team,
+                        "open",
+                        i,
+                        "t",
+                    )],
+                ))
+                .await
+                .unwrap()
+            })
+        })
+        .collect();
+    let mut seqs = Vec::new();
+    for t in tasks {
+        let out = t.await.unwrap();
+        assert!(out.rejected.is_empty());
+        seqs.extend(out.events.iter().map(|(e, _)| e.seq));
+    }
+    seqs.sort();
+    assert_eq!(seqs, (1..=64).collect::<Vec<u64>>());
+    assert_eq!(ws.head_seq(), 64);
+    assert_eq!(
+        ids(
+            &ws,
+            r#"{"model":"Issue","limit":1,"includeTotal":true}"#,
+            &["a", "b"]
+        )
+        .1,
+        Some(64)
+    );
+    ws.close();
+}
+
+#[tokio::test]
+async fn reopen_replays_the_wal_and_cuts_a_torn_tail() {
+    let dir = TempDir::new("reopen");
+    {
+        let ws = open(&dir.0, Options::default());
+        commit(
+            &ws,
+            &["a"],
+            vec![
+                put("c1", "i1", "a", "open", 1, "one"),
+                put("c2", "i2", "a", "open", 2, "two"),
+            ],
+        )
+        .await;
+        commit(
+            &ws,
+            &["a"],
+            vec![mutation(
+                "c3",
+                r#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"done"}}"#,
+            )],
+        )
+        .await;
+        ws.close();
+    }
+    // A crash mid-append leaves half a record at the end of the last WAL file.
+    let mut files: Vec<_> = std::fs::read_dir(dir.0.join("wal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let last = files.last().unwrap();
+    let mut bytes = std::fs::read(last).unwrap();
+    bytes.extend_from_slice(&[200, 0, 0, 0, 1, 2, 3]);
+    std::fs::write(last, bytes).unwrap();
+
+    let ws = open(&dir.0, Options::default());
+    assert_eq!(ws.head_seq(), 3);
+    assert_eq!(
+        field(&ws, "i1", "status"),
+        Some(syncbase_core::Value::String("done".into()))
+    );
+    // Idempotency survives the restart, and new commits continue the sequence.
+    let retry = commit(
+        &ws,
+        &["a"],
+        vec![mutation(
+            "c3",
+            r#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"done"}}"#,
+        )],
+    )
+    .await;
+    assert_eq!(retry.acked_client_event_ids, vec!["c3".to_string()]);
+    let next = commit(&ws, &["a"], vec![put("c4", "i3", "a", "open", 3, "three")]).await;
+    assert_eq!(next.events[0].0.seq, 4);
+    ws.close();
+    let ws = open(&dir.0, Options::default());
+    assert_eq!(
+        ids(&ws, r#"{"model":"Issue","sort":[{"field":"_id"}]}"#, &["a"]).0,
+        vec!["i1", "i2", "i3"]
+    );
+    ws.close();
+}
+
+#[tokio::test]
+async fn flush_and_compaction_read_segments_and_tail_together() {
+    let dir = TempDir::new("jobs");
+    let opts = Options {
+        flush_rows: 40,
+        compact_l0: 3,
+        ..Options::default()
+    };
+    let ws = open(&dir.0, opts.clone());
+    for batch in 0..10 {
+        let muts = (0..25)
+            .map(|k| {
+                let i = batch * 25 + k;
+                put(
+                    &format!("c{i}"),
+                    &format!("r{i:03}"),
+                    if i % 2 == 0 { "a" } else { "b" },
+                    "open",
+                    i as i64,
+                    &format!("word{} common", i % 7),
+                )
+            })
+            .collect();
+        commit(&ws, &["a", "b"], muts).await;
+    }
+    ws.settle().unwrap();
+    let state = ws.describe();
+    assert!(state.contains("L1"), "a compaction ran: {state}");
+
+    // Writes after the flushes stay in the memtable: an update, a delete, a new row.
+    commit(
+        &ws,
+        &["a", "b"],
+        vec![
+            mutation("u1", r#"{"op":"patch","model":"Issue","id":"r010","fields":{"status":"done","title":"fresh common"}}"#),
+            mutation("u2", r#"{"op":"delete","model":"Issue","id":"r011"}"#),
+            put("u3", "r999", "a", "done", 999, "fresh"),
+        ],
+    )
+    .await;
+    let check = |ws: &Workspace| {
+        let all = &["a", "b"];
+        assert_eq!(
+            ids(
+                ws,
+                r#"{"model":"Issue","limit":1,"includeTotal":true}"#,
+                all
+            )
+            .1,
+            Some(250)
+        );
+        assert_eq!(ids(ws, r#"{"model":"Issue","filter":{"type":"eq","field":"status","value":"done"},"sort":[{"field":"_id"}]}"#, all).0, vec!["r010", "r999"]);
+        assert_eq!(ids(ws, r#"{"model":"Issue","filter":{"type":"text","field":"title","query":"fresh"},"sort":[{"field":"_id"}]}"#, all).0, vec!["r010", "r999"]);
+        // r010 lost its old word, r011 is gone: `word3` matches i % 7 == 3 except those two.
+        let expected: Vec<String> = (0..250)
+            .filter(|i| i % 7 == 3 && *i != 10 && *i != 11)
+            .map(|i| format!("r{i:03}"))
+            .collect();
+        assert_eq!(ids(ws, r#"{"model":"Issue","filter":{"type":"text","field":"title","query":"word3"},"sort":[{"field":"_id"}]}"#, all).0, expected);
+        assert_eq!(ids(ws, r#"{"model":"Issue","filter":{"type":"range","field":"priority","gte":240},"sort":[{"field":"priority","direction":"desc"}],"limit":3}"#, all).0, vec!["r999", "r249", "r248"]);
+    };
+    check(&ws);
+    ws.flush().unwrap();
+    assert!(
+        ws.describe().starts_with("0 unflushed rows"),
+        "{}",
+        ws.describe()
+    );
+    check(&ws);
+    ws.close();
+    let ws = open(&dir.0, opts);
+    check(&ws);
+    ws.close();
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+/// One HTTP/1.1 request on a keep-alive connection; the status and body.
+async fn request(
+    conn: &mut TcpStream,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    conn.write_all(head.as_bytes()).await.unwrap();
+    conn.write_all(body).await.unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        let n = conn.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "connection closed");
+        buf.extend_from_slice(&chunk[..n]);
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        if buf.len() >= end + 4 + len {
+            let status = head[9..12].parse().unwrap();
+            return (status, buf[end + 4..end + 4 + len].to_vec());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_contract_in_json_and_sbw1() {
+    let dir = TempDir::new("http");
+    let server = Server::new(dir.0.clone(), schema(), Options::default());
+    let (addr, _task) = syncbase_server::start(server.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+
+    assert_eq!(
+        request(&mut conn, "GET", "/health", &[], b"").await,
+        (200, br#"{"ok":true}"#.to_vec())
+    );
+    let json = [
+        ("content-type", "application/json"),
+        ("x-user", "u"),
+        ("x-workspace", "w1"),
+        ("x-groups", "a,b"),
+    ];
+    assert_eq!(
+        request(
+            &mut conn,
+            "POST",
+            "/sync/query",
+            &[("content-type", "application/json")],
+            b"{}"
+        )
+        .await
+        .0,
+        401
+    );
+
+    let body = br#"{"mutations":[
+      {"localSeq":1,"clientEventId":"c1","op":{"op":"put","model":"Issue","id":"i1","fields":{"title":"hello world","teamId":"a","status":"open","priority":2.5},"syncGroups":["a"]}},
+      {"localSeq":2,"clientEventId":"c2","op":{"op":"put","model":"Issue","id":"i2","fields":{"title":"hello","teamId":"b","status":"done","priority":7},"syncGroups":["b"]}},
+      {"localSeq":3,"clientEventId":"c3","op":{"op":"put","model":"Issue","id":"i3","fields":{"title":"x","teamId":"c","status":"done","priority":1},"syncGroups":["c"]}}]}"#;
+    let (status, res) = request(&mut conn, "POST", "/sync/mutate", &json, body).await;
+    assert_eq!(status, 200);
+    let res = parse_json(&res).unwrap();
+    assert_eq!(res.get("headSeq"), Some(&WireValue::Int(2)));
+    let WireValue::Array(events) = res.get("events").unwrap() else {
+        panic!()
+    };
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        to_json(&events[0]),
+        br#"{"seq":1,"clientEventId":"c1","op":{"op":"put","model":"Issue","id":"i1","fields":{"priority":2.5,"status":"open","teamId":"a","title":"hello world"},"syncGroups":["a"]},"syncGroups":["a"]}"#.to_vec()
+    );
+    assert_eq!(
+        to_json(res.get("rejected").unwrap()),
+        br#"[{"clientEventId":"c3","reason":"forbidden: user lacks sync group access to target sync groups"}]"#.to_vec()
+    );
+
+    // The same query as JSON and as SBW1 (request and response) answers the same value.
+    let spec = br#"{"spec":{"model":"Issue","filter":{"type":"text","field":"title","query":"hello"},"sort":[{"field":"_score","direction":"desc"}],"limit":1,"includeTotal":true}}"#;
+    let (status, json_res) = request(&mut conn, "POST", "/sync/query", &json, spec).await;
+    assert_eq!(status, 200);
+    let bin = [
+        ("content-type", "application/x-syncbase-bin"),
+        ("accept", "application/x-syncbase-bin"),
+        ("x-user", "u"),
+        ("x-workspace", "w1"),
+        ("x-groups", "a,b"),
+    ];
+    let (status, bin_res) = request(
+        &mut conn,
+        "POST",
+        "/sync/query",
+        &bin,
+        &encode_wire(&parse_json(spec).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let from_bin = decode_wire(&bin_res).unwrap();
+    assert_eq!(to_json(&from_bin), json_res);
+    // SBW1 is byte for byte what the core codec writes for that value.
+    assert_eq!(encode_wire(&from_bin), bin_res);
+    let parsed = parse_json(&json_res).unwrap();
+    assert_eq!(parsed.get("total"), Some(&WireValue::Int(2)));
+    assert_eq!(parsed.get("hasNext"), Some(&WireValue::Bool(true)));
+    let hit = match parsed.get("hits") {
+        Some(WireValue::Array(h)) => h[0].clone(),
+        _ => panic!(),
+    };
+    assert_eq!(hit.get("id"), Some(&WireValue::String("i2".into())));
+    assert!(hit
+        .get("score")
+        .and_then(WireValue::as_f64)
+        .is_some_and(|s| s > 0.0));
+    assert_eq!(
+        hit.get("row").and_then(|r| r.get("syncGroups")),
+        Some(&WireValue::Array(vec![WireValue::String("b".into())]))
+    );
+    assert!(parsed.get("nextCursor").is_some());
+
+    // `syncGroups` in the body narrows the caller's groups (never widens them).
+    let narrowed = br#"{"spec":{"model":"Issue","aggregate":{"groups":[{"name":"status","field":"status","form":"value"}],"measures":[{"name":"n","kind":"countAll"}]}},"syncGroups":["a","c"]}"#;
+    let (status, res) = request(&mut conn, "POST", "/sync/aggregate", &json, narrowed).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        String::from_utf8(res).unwrap(),
+        r#"{"groups":[{"columns":{"n":1,"status":"open"}}],"totalGroups":1,"hasNext":false,"headSeq":2}"#
+    );
+
+    // Client mistakes are 400s with a message.
+    let (status, res) = request(
+        &mut conn,
+        "POST",
+        "/sync/aggregate",
+        &json,
+        br#"{"spec":{"model":"Issue"}}"#,
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(String::from_utf8(res)
+        .unwrap()
+        .contains("requires spec.aggregate"));
+    assert_eq!(
+        request(
+            &mut conn,
+            "POST",
+            "/sync/query",
+            &json,
+            br#"{"model":"Nope"}"#
+        )
+        .await
+        .0,
+        400
+    );
+
+    // The driver's commands.
+    let (status, res) = request(
+        &mut conn,
+        "POST",
+        "/_admin/flush",
+        &[("x-workspace", "w1")],
+        b"",
+    )
+    .await;
+    assert_eq!((status, res), (200, br#"{"result":"ok"}"#.to_vec()));
+    let (_, res) = request(
+        &mut conn,
+        "GET",
+        "/_admin/describe",
+        &[("x-workspace", "w1")],
+        b"",
+    )
+    .await;
+    assert!(String::from_utf8(res)
+        .unwrap()
+        .contains("0 unflushed rows (head 2, flushed 2) and row segments L0: 1"));
+    server.close();
+}
