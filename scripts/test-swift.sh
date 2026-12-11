@@ -61,3 +61,4 @@ run_swift_tests() {
 
 run_swift_tests "$ROOT/packages/swift"
 run_swift_tests "$ROOT/examples/spreadsheet/macos"
+run_swift_tests "$ROOT/examples/docs/macos"

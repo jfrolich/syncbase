@@ -1,0 +1,329 @@
+{
+  "generatedBy": "examples/docs/scripts/command-vectors.ts",
+  "vectors": [
+    {
+      "name": "publishPage",
+      "model": "DocPage",
+      "id": "first-week",
+      "current": {
+        "spaceId": "handbook",
+        "parentId": "welcome",
+        "syncGroup": "space:handbook",
+        "title": "Your first week",
+        "status": "draft",
+        "revision": 0,
+        "publishedBy": "",
+        "publishedAt": 0,
+        "updatedBy": "priya",
+        "updatedAt": 1700000000000
+      },
+      "payload": {
+        "by": "alice",
+        "at": 1765000000000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocPage",
+          "id": "first-week",
+          "fields": {
+            "status": "published",
+            "revision": 1,
+            "publishedBy": "alice",
+            "publishedAt": 1765000000000,
+            "updatedBy": "alice",
+            "updatedAt": 1765000000000
+          }
+        }
+      ]
+    },
+    {
+      "name": "publishPage",
+      "model": "DocPage",
+      "id": "welcome",
+      "current": {
+        "spaceId": "handbook",
+        "parentId": "welcome",
+        "syncGroup": "space:handbook",
+        "title": "Your first week",
+        "status": "published",
+        "revision": 1,
+        "publishedBy": "priya",
+        "publishedAt": 0,
+        "updatedBy": "priya",
+        "updatedAt": 1700000000000
+      },
+      "payload": {
+        "by": "bob",
+        "at": 1765000001000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocPage",
+          "id": "welcome",
+          "fields": {
+            "status": "published",
+            "revision": 2,
+            "publishedBy": "bob",
+            "publishedAt": 1765000001000,
+            "updatedBy": "bob",
+            "updatedAt": 1765000001000
+          }
+        }
+      ]
+    },
+    {
+      "name": "publishPage",
+      "model": "DocPage",
+      "id": "old-doc",
+      "current": {
+        "spaceId": "handbook",
+        "parentId": "welcome",
+        "syncGroup": "space:handbook",
+        "title": "Your first week",
+        "status": "archived",
+        "revision": 4,
+        "publishedBy": "",
+        "publishedAt": 0,
+        "updatedBy": "priya",
+        "updatedAt": 1700000000000
+      },
+      "payload": {
+        "by": "alice",
+        "at": 1765000002000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocPage",
+          "id": "old-doc",
+          "fields": {
+            "status": "published",
+            "revision": 5,
+            "publishedBy": "alice",
+            "publishedAt": 1765000002000,
+            "updatedBy": "alice",
+            "updatedAt": 1765000002000
+          }
+        }
+      ]
+    },
+    {
+      "name": "publishPage",
+      "model": "DocPage",
+      "id": "no-rev",
+      "current": {
+        "spaceId": "handbook",
+        "title": "Fresh"
+      },
+      "payload": {
+        "by": "alice",
+        "at": 1765000003000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocPage",
+          "id": "no-rev",
+          "fields": {
+            "status": "published",
+            "revision": 1,
+            "publishedBy": "alice",
+            "publishedAt": 1765000003000,
+            "updatedBy": "alice",
+            "updatedAt": 1765000003000
+          }
+        }
+      ]
+    },
+    {
+      "name": "publishPage",
+      "model": "DocPage",
+      "id": "null-rev",
+      "current": {
+        "spaceId": "handbook",
+        "parentId": "welcome",
+        "syncGroup": "space:handbook",
+        "title": "Your first week",
+        "status": "draft",
+        "revision": null,
+        "publishedBy": "",
+        "publishedAt": 0,
+        "updatedBy": "priya",
+        "updatedAt": 1700000000000
+      },
+      "payload": {
+        "by": "alice",
+        "at": 1765000004000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocPage",
+          "id": "null-rev",
+          "fields": {
+            "status": "published",
+            "revision": 1,
+            "publishedBy": "alice",
+            "publishedAt": 1765000004000,
+            "updatedBy": "alice",
+            "updatedAt": 1765000004000
+          }
+        }
+      ]
+    },
+    {
+      "name": "publishPage",
+      "model": "DocPage",
+      "id": "missing",
+      "current": null,
+      "payload": {
+        "by": "alice",
+        "at": 1765000005000
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocPage",
+          "id": "missing",
+          "fields": {
+            "status": "published",
+            "revision": 1,
+            "publishedBy": "alice",
+            "publishedAt": 1765000005000,
+            "updatedBy": "alice",
+            "updatedAt": 1765000005000
+          }
+        }
+      ]
+    },
+    {
+      "name": "toggleCommentResolved",
+      "model": "DocComment",
+      "id": "welcome-c1",
+      "current": {
+        "pageId": "welcome",
+        "syncGroup": "space:handbook",
+        "authorId": "bob",
+        "body": "Could we link the buddy program?",
+        "resolved": false,
+        "resolvedBy": "",
+        "createdAt": 1700000000000
+      },
+      "payload": {
+        "by": "alice"
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocComment",
+          "id": "welcome-c1",
+          "fields": {
+            "resolved": true,
+            "resolvedBy": "alice"
+          }
+        }
+      ]
+    },
+    {
+      "name": "toggleCommentResolved",
+      "model": "DocComment",
+      "id": "welcome-c1",
+      "current": {
+        "pageId": "welcome",
+        "syncGroup": "space:handbook",
+        "authorId": "bob",
+        "body": "Could we link the buddy program?",
+        "resolved": true,
+        "resolvedBy": "alice",
+        "createdAt": 1700000000000
+      },
+      "payload": {
+        "by": "bob"
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocComment",
+          "id": "welcome-c1",
+          "fields": {
+            "resolved": false,
+            "resolvedBy": ""
+          }
+        }
+      ]
+    },
+    {
+      "name": "toggleCommentResolved",
+      "model": "DocComment",
+      "id": "welcome-c2",
+      "current": {
+        "pageId": "welcome",
+        "body": "No resolved field"
+      },
+      "payload": {
+        "by": "alice"
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocComment",
+          "id": "welcome-c2",
+          "fields": {
+            "resolved": true,
+            "resolvedBy": "alice"
+          }
+        }
+      ]
+    },
+    {
+      "name": "toggleCommentResolved",
+      "model": "DocComment",
+      "id": "welcome-c3",
+      "current": {
+        "pageId": "welcome",
+        "syncGroup": "space:handbook",
+        "authorId": "bob",
+        "body": "Could we link the buddy program?",
+        "resolved": null,
+        "resolvedBy": "",
+        "createdAt": 1700000000000
+      },
+      "payload": {
+        "by": "bob"
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocComment",
+          "id": "welcome-c3",
+          "fields": {
+            "resolved": true,
+            "resolvedBy": "bob"
+          }
+        }
+      ]
+    },
+    {
+      "name": "toggleCommentResolved",
+      "model": "DocComment",
+      "id": "missing-c",
+      "current": null,
+      "payload": {
+        "by": "alice"
+      },
+      "ops": [
+        {
+          "op": "patch",
+          "model": "DocComment",
+          "id": "missing-c",
+          "fields": {
+            "resolved": true,
+            "resolvedBy": "alice"
+          }
+        }
+      ]
+    }
+  ]
+}
