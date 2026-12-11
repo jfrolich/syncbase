@@ -1362,3 +1362,136 @@ fn a_handler_calling_the_engine_errors_instead_of_deadlocking() {
     assert_eq!(*h.1.lock().unwrap(), Some(true));
     assert!(e.pending_mutations_json().is_ok());
 }
+
+#[test]
+fn yrs_xml_fragment_rich_text_edits_marks_and_relative_positions() {
+    let a = YrsDocument::new();
+    let b = YrsDocument::new();
+    assert_ne!(a.client_id(), 0);
+
+    // Seed a Tiptap-style XmlFragment with heading (numeric level!), paragraph with marks,
+    // bulletList, and blockquote.
+    let initial_nodes = json!([
+        {
+            "kind": "element",
+            "tag": "heading",
+            "attrs": { "level": 2 },
+            "children": [{ "kind": "text", "deltas": [{ "insert": "Why we exist" }] }]
+        },
+        {
+            "kind": "element",
+            "tag": "paragraph",
+            "attrs": {},
+            "children": [{
+                "kind": "text",
+                "deltas": [
+                    { "insert": "Ship " },
+                    { "insert": "fast", "attrs": { "bold": {} } },
+                    { "insert": " with " },
+                    { "insert": "syncbase", "attrs": { "code": {} } }
+                ]
+            }]
+        },
+        {
+            "kind": "element",
+            "tag": "bulletList",
+            "attrs": {},
+            "children": [{
+                "kind": "element",
+                "tag": "listItem",
+                "attrs": {},
+                "children": [{
+                    "kind": "element",
+                    "tag": "paragraph",
+                    "attrs": {},
+                    "children": [{ "kind": "text", "deltas": [{ "insert": "Clarity first" }] }]
+                }]
+            }]
+        }
+    ]);
+
+    let init_update = a
+        .xml_insert_nodes_json("body".into(), vec![], 0, initial_nodes.to_string())
+        .unwrap();
+    b.apply_update(init_update).unwrap();
+
+    let parsed: Json = serde_json::from_str(&b.get_xml_fragment_json("body".into()).unwrap()).unwrap();
+    assert_eq!(parsed[0]["tag"], json!("heading"));
+    assert_eq!(parsed[0]["attrs"]["level"], json!(2));
+    assert_eq!(parsed[1]["children"][0]["deltas"][1]["insert"], json!("fast"));
+    assert_eq!(parsed[1]["children"][0]["deltas"][1]["attrs"]["bold"], json!({}));
+    assert_eq!(
+        b.get_xml_fragment_plain_text("body".into()),
+        "Why we exist\nShip fast with syncbase\nClarity first"
+    );
+
+    // Track a relative cursor right before "fast" (UTF-16 index 5 in paragraph text [1, 0]).
+    let rel_pos = b
+        .xml_relative_position_json("body".into(), vec![1, 0], 5, 0)
+        .unwrap()
+        .expect("sticky index for paragraph text");
+
+    // Concurrent edits: A inserts before the cursor, B formats "fast" as italic and inserts at end.
+    let u_a = a
+        .xml_text_insert("body".into(), vec![1, 0], 0, "🚀 ".into(), Some("{}".into()))
+        .unwrap();
+    let u_b1 = b
+        .xml_text_format("body".into(), vec![1, 0], 5, 4, json!({ "italic": {} }).to_string())
+        .unwrap();
+    let u_b2 = b
+        .xml_text_insert("body".into(), vec![1, 0], 23, "!".into(), Some("{}".into()))
+        .unwrap();
+
+    a.apply_update(u_b1).unwrap();
+    a.apply_update(u_b2).unwrap();
+    b.apply_update(u_a).unwrap();
+
+    assert_eq!(
+        a.get_xml_fragment_json("body".into()).unwrap(),
+        b.get_xml_fragment_json("body".into()).unwrap()
+    );
+    assert_eq!(
+        a.get_xml_fragment_plain_text("body".into()),
+        "Why we exist\n🚀 Ship fast with syncbase!\nClarity first"
+    );
+
+    // "🚀 " is 3 UTF-16 code units (surrogate pair + space), so the relative position moved 5 -> 8.
+    let resolved: Json = serde_json::from_str(
+        &a.xml_resolve_relative_position_json("body".into(), rel_pos)
+            .unwrap()
+            .expect("resolved cursor"),
+    )
+    .unwrap();
+    assert_eq!(resolved["path"], json!([1, 0]));
+    assert_eq!(resolved["index"], json!(8));
+    assert_eq!(resolved["isText"], json!(true));
+
+    // End-of-line relative position (index == len) must also produce and resolve cleanly.
+    let end_rel = a
+        .xml_relative_position_json("body".into(), vec![0, 0], 12, 0)
+        .unwrap()
+        .expect("end-of-line sticky index");
+    let end_resolved: Json = serde_json::from_str(
+        &b.xml_resolve_relative_position_json("body".into(), end_rel)
+            .unwrap()
+            .expect("resolved end-of-line cursor"),
+    )
+    .unwrap();
+    assert_eq!(end_resolved["path"], json!([0, 0]));
+    assert_eq!(end_resolved["index"], json!(12));
+    assert_eq!(end_resolved["isText"], json!(true));
+
+    // Change heading level attribute and delete the bullet list.
+    let u_attr = a
+        .xml_set_element_attr("body".into(), vec![0], "level".into(), "3".into())
+        .unwrap();
+    let u_del = a
+        .xml_delete_children("body".into(), vec![], 2, 1)
+        .unwrap();
+    b.apply_update(u_attr).unwrap();
+    b.apply_update(u_del).unwrap();
+
+    let after: Json = serde_json::from_str(&b.get_xml_fragment_json("body".into()).unwrap()).unwrap();
+    assert_eq!(after.as_array().unwrap().len(), 2);
+    assert_eq!(after[0]["attrs"]["level"], json!(3));
+}

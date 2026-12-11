@@ -399,6 +399,22 @@ fileprivate class UniffiHandleMap<T> {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt8: FfiConverterPrimitive {
+    typealias FfiType = Int8
+    typealias SwiftType = Int8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
@@ -1388,10 +1404,10 @@ public func FfiConverterTypeSyncbaseNativeEngine_lower(_ value: SyncbaseNativeEn
 
 
 /**
- * A `yrs::Doc` holding named text fields. Text indexes count UTF-16 code
- * units, matching Yjs in JS and native string indexes in Swift/Kotlin.
- * Every edit returns the v1 binary update to send to other replicas (or
- * append as a `CrdtUpdate` on a `yrs` CRDT field).
+ * A `yrs::Doc` holding named text and XML fragment fields. Text indexes count
+ * UTF-16 code units, matching Yjs in JS and native string indexes in
+ * Swift/Kotlin. Every edit returns the v1 binary update to send to other
+ * replicas (or append as a `CrdtUpdate` on a `yrs` CRDT field).
  */
 public protocol YrsDocumentProtocol : AnyObject {
     
@@ -1399,6 +1415,11 @@ public protocol YrsDocumentProtocol : AnyObject {
      * Apply a remote v1 update (idempotent, commutative).
      */
     func applyUpdate(update: Data) throws 
+    
+    /**
+     * This document's Yjs client ID (used in awareness payloads).
+     */
+    func clientId()  -> UInt64
     
     /**
      * Delete `len` UTF-16 units starting at `index` (clamped to the text).
@@ -1427,6 +1448,17 @@ public protocol YrsDocumentProtocol : AnyObject {
     func getText(field: String)  -> String
     
     /**
+     * Read the children of `XmlFragment(field)` as JSON:
+     * `[{"kind":"element","tag":"paragraph","attrs":{},"children":[{"kind":"text","deltas":[{"insert":"hi","attrs":{"bold":{}}}]}]}]`.
+     */
+    func getXmlFragmentJson(field: String) throws  -> String
+    
+    /**
+     * Plain text of `XmlFragment(field)`, one leaf block per line (matching `bodyPlainText`).
+     */
+    func getXmlFragmentPlainText(field: String)  -> String
+    
+    /**
      * Insert `chunk` at UTF-16 `index` (clamped to the text length).
      * Returns the v1 update.
      */
@@ -1437,13 +1469,71 @@ public protocol YrsDocumentProtocol : AnyObject {
      */
     func setText(field: String, value: String)  -> Data
     
+    /**
+     * Delete `len` children starting at `index` inside `parent_path` (clamped).
+     * Returns the v1 update.
+     */
+    func xmlDeleteChildren(field: String, parentPath: [UInt32], index: UInt32, len: UInt32) throws  -> Data
+    
+    /**
+     * Insert one or more XML nodes (JSON object or array) at `index` inside the
+     * fragment (`parent_path = []`) or element at `parent_path`. Returns the v1 update.
+     */
+    func xmlInsertNodesJson(field: String, parentPath: [UInt32], index: UInt32, nodesJson: String) throws  -> Data
+    
+    /**
+     * Encode a Yjs relative position (`relativePositionToJSON`) at `index` inside
+     * the node at `path` (`[]` = fragment root) for live cursor awareness.
+     */
+    func xmlRelativePositionJson(field: String, path: [UInt32], index: UInt32, assoc: Int8) throws  -> String?
+    
+    /**
+     * Replace all children of `XmlFragment(field)` with `nodes_json` in one
+     * transaction. Returns the v1 update.
+     */
+    func xmlReplaceFragmentJson(field: String, nodesJson: String) throws  -> Data
+    
+    /**
+     * Resolve a Yjs relative position JSON (`relativePositionToJSON`) into
+     * `{"path":[...],"index":u32,"isText":bool}` inside `XmlFragment(field)`.
+     * Returns `None` if the position is deleted or outside the fragment.
+     */
+    func xmlResolveRelativePositionJson(field: String, relPosJson: String) throws  -> String?
+    
+    /**
+     * Set or remove (`value_json = "null"`) a typed attribute on the `XmlElement`
+     * at `path`. Returns the v1 update.
+     */
+    func xmlSetElementAttr(field: String, path: [UInt32], key: String, valueJson: String) throws  -> Data
+    
+    /**
+     * Delete `len` UTF-16 code units starting at `index` in the `XmlText` at
+     * `path` (clamped). Returns the v1 update.
+     */
+    func xmlTextDelete(field: String, path: [UInt32], index: UInt32, len: UInt32) throws  -> Data
+    
+    /**
+     * Apply or remove (`null` value) formatting marks on `[index, index + len)`
+     * in the `XmlText` at `path` (e.g. `{"bold":{}}` or `{"bold":null}`).
+     * Returns the v1 update.
+     */
+    func xmlTextFormat(field: String, path: [UInt32], index: UInt32, len: UInt32, marksJson: String) throws  -> Data
+    
+    /**
+     * Insert `chunk` at UTF-16 `index` in the `XmlText` at `path`.
+     * When `marks_json` is `Some`, applies those exact formatting attributes
+     * (e.g. `{"bold":{}}`, or `{}` for plain text). When `None`, inherits
+     * adjacent formatting. Returns the v1 update.
+     */
+    func xmlTextInsert(field: String, path: [UInt32], index: UInt32, chunk: String, marksJson: String?) throws  -> Data
+    
 }
 
 /**
- * A `yrs::Doc` holding named text fields. Text indexes count UTF-16 code
- * units, matching Yjs in JS and native string indexes in Swift/Kotlin.
- * Every edit returns the v1 binary update to send to other replicas (or
- * append as a `CrdtUpdate` on a `yrs` CRDT field).
+ * A `yrs::Doc` holding named text and XML fragment fields. Text indexes count
+ * UTF-16 code units, matching Yjs in JS and native string indexes in
+ * Swift/Kotlin. Every edit returns the v1 binary update to send to other
+ * replicas (or append as a `CrdtUpdate` on a `yrs` CRDT field).
  */
 open class YrsDocument:
     YrsDocumentProtocol {
@@ -1527,6 +1617,16 @@ open func applyUpdate(update: Data)throws  {try rustCallWithError(FfiConverterTy
 }
     
     /**
+     * This document's Yjs client ID (used in awareness payloads).
+     */
+open func clientId() -> UInt64 {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_client_id(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Delete `len` UTF-16 units starting at `index` (clamped to the text).
      * Returns the v1 update.
      */
@@ -1583,6 +1683,29 @@ open func getText(field: String) -> String {
 }
     
     /**
+     * Read the children of `XmlFragment(field)` as JSON:
+     * `[{"kind":"element","tag":"paragraph","attrs":{},"children":[{"kind":"text","deltas":[{"insert":"hi","attrs":{"bold":{}}}]}]}]`.
+     */
+open func getXmlFragmentJson(field: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_get_xml_fragment_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),$0
+    )
+})
+}
+    
+    /**
+     * Plain text of `XmlFragment(field)`, one leaf block per line (matching `bodyPlainText`).
+     */
+open func getXmlFragmentPlainText(field: String) -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_get_xml_fragment_plain_text(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),$0
+    )
+})
+}
+    
+    /**
      * Insert `chunk` at UTF-16 `index` (clamped to the text length).
      * Returns the v1 update.
      */
@@ -1604,6 +1727,143 @@ open func setText(field: String, value: String) -> Data {
     uniffi_syncbase_ffi_fn_method_yrsdocument_set_text(self.uniffiClonePointer(),
         FfiConverterString.lower(field),
         FfiConverterString.lower(value),$0
+    )
+})
+}
+    
+    /**
+     * Delete `len` children starting at `index` inside `parent_path` (clamped).
+     * Returns the v1 update.
+     */
+open func xmlDeleteChildren(field: String, parentPath: [UInt32], index: UInt32, len: UInt32)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_delete_children(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterSequenceUInt32.lower(parentPath),
+        FfiConverterUInt32.lower(index),
+        FfiConverterUInt32.lower(len),$0
+    )
+})
+}
+    
+    /**
+     * Insert one or more XML nodes (JSON object or array) at `index` inside the
+     * fragment (`parent_path = []`) or element at `parent_path`. Returns the v1 update.
+     */
+open func xmlInsertNodesJson(field: String, parentPath: [UInt32], index: UInt32, nodesJson: String)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_insert_nodes_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterSequenceUInt32.lower(parentPath),
+        FfiConverterUInt32.lower(index),
+        FfiConverterString.lower(nodesJson),$0
+    )
+})
+}
+    
+    /**
+     * Encode a Yjs relative position (`relativePositionToJSON`) at `index` inside
+     * the node at `path` (`[]` = fragment root) for live cursor awareness.
+     */
+open func xmlRelativePositionJson(field: String, path: [UInt32], index: UInt32, assoc: Int8)throws  -> String? {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_relative_position_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterSequenceUInt32.lower(path),
+        FfiConverterUInt32.lower(index),
+        FfiConverterInt8.lower(assoc),$0
+    )
+})
+}
+    
+    /**
+     * Replace all children of `XmlFragment(field)` with `nodes_json` in one
+     * transaction. Returns the v1 update.
+     */
+open func xmlReplaceFragmentJson(field: String, nodesJson: String)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_replace_fragment_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterString.lower(nodesJson),$0
+    )
+})
+}
+    
+    /**
+     * Resolve a Yjs relative position JSON (`relativePositionToJSON`) into
+     * `{"path":[...],"index":u32,"isText":bool}` inside `XmlFragment(field)`.
+     * Returns `None` if the position is deleted or outside the fragment.
+     */
+open func xmlResolveRelativePositionJson(field: String, relPosJson: String)throws  -> String? {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_resolve_relative_position_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterString.lower(relPosJson),$0
+    )
+})
+}
+    
+    /**
+     * Set or remove (`value_json = "null"`) a typed attribute on the `XmlElement`
+     * at `path`. Returns the v1 update.
+     */
+open func xmlSetElementAttr(field: String, path: [UInt32], key: String, valueJson: String)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_set_element_attr(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterSequenceUInt32.lower(path),
+        FfiConverterString.lower(key),
+        FfiConverterString.lower(valueJson),$0
+    )
+})
+}
+    
+    /**
+     * Delete `len` UTF-16 code units starting at `index` in the `XmlText` at
+     * `path` (clamped). Returns the v1 update.
+     */
+open func xmlTextDelete(field: String, path: [UInt32], index: UInt32, len: UInt32)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_delete(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterSequenceUInt32.lower(path),
+        FfiConverterUInt32.lower(index),
+        FfiConverterUInt32.lower(len),$0
+    )
+})
+}
+    
+    /**
+     * Apply or remove (`null` value) formatting marks on `[index, index + len)`
+     * in the `XmlText` at `path` (e.g. `{"bold":{}}` or `{"bold":null}`).
+     * Returns the v1 update.
+     */
+open func xmlTextFormat(field: String, path: [UInt32], index: UInt32, len: UInt32, marksJson: String)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_format(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterSequenceUInt32.lower(path),
+        FfiConverterUInt32.lower(index),
+        FfiConverterUInt32.lower(len),
+        FfiConverterString.lower(marksJson),$0
+    )
+})
+}
+    
+    /**
+     * Insert `chunk` at UTF-16 `index` in the `XmlText` at `path`.
+     * When `marks_json` is `Some`, applies those exact formatting attributes
+     * (e.g. `{"bold":{}}`, or `{}` for plain text). When `None`, inherits
+     * adjacent formatting. Returns the v1 update.
+     */
+open func xmlTextInsert(field: String, path: [UInt32], index: UInt32, chunk: String, marksJson: String?)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_insert(self.uniffiClonePointer(),
+        FfiConverterString.lower(field),
+        FfiConverterSequenceUInt32.lower(path),
+        FfiConverterUInt32.lower(index),
+        FfiConverterString.lower(chunk),
+        FfiConverterOptionString.lower(marksJson),$0
     )
 })
 }
@@ -1851,6 +2111,31 @@ fileprivate struct FfiConverterOptionTypeNativeCommandHandler: FfiConverterRustB
         case 1: return try FfiConverterTypeNativeCommandHandler.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = [UInt32]
+
+    public static func write(_ value: [UInt32], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterUInt32.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UInt32] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UInt32]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterUInt32.read(from: &buf))
+        }
+        return seq
     }
 }
 
@@ -2220,6 +2505,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_yrsdocument_apply_update() != 44927) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_client_id() != 17504) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_yrsdocument_delete_text() != 7769) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2235,10 +2523,43 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_yrsdocument_get_text() != 26954) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_get_xml_fragment_json() != 21858) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_get_xml_fragment_plain_text() != 6410) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_yrsdocument_insert_text() != 44251) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_yrsdocument_set_text() != 43887) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_delete_children() != 7935) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_insert_nodes_json() != 52282) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_relative_position_json() != 56680) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_replace_fragment_json() != 55801) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_resolve_relative_position_json() != 57338) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_set_element_attr() != 56801) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_delete() != 23256) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_format() != 37455) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_insert() != 1636) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open() != 28625) {

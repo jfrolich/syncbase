@@ -327,4 +327,71 @@ public extension SyncbaseRow {
     func fractionalOrder(_ field: String) throws -> FractionalOrder {
         try FractionalOrder(updates: crdtUpdates[field] ?? [])
     }
+
+    /// The merged state of an `lww_set` field.
+    func lwwSet(_ field: String) throws -> LwwSet {
+        try LwwSet(updates: crdtUpdates[field] ?? [])
+    }
+}
+
+/// The built-in `lww_set` CRDT: each item carries its latest add and remove
+/// timestamps (`adds` wins timestamp ties), so concurrent adds and removes of
+/// different elements both survive (`LwwSetDoc` on the web).
+public struct LwwSet: Hashable, Sendable {
+    public var adds: [String: Double]
+    public var removes: [String: Double]
+
+    public init(adds: [String: Double] = [:], removes: [String: Double] = [:]) {
+        self.adds = adds
+        self.removes = removes
+    }
+
+    /// The merge of a field's checkpoint and updates (`SyncbaseRow.crdtUpdates`).
+    public init(updates: [Data]) throws {
+        self.init()
+        let parts = updates.filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return }
+        let merged = try mergeBuiltinCrdt(codecName: "lww_set", updates: parts)
+        let state = try parseJSON(try decodeWireJson(bytes: merged)) as? [String: Any] ?? [:]
+        func timestamps(_ key: String) -> [String: Double] {
+            (state[key] as? [String: Any] ?? [:]).compactMapValues { ($0 as? NSNumber)?.doubleValue }
+        }
+        adds = timestamps("adds")
+        removes = timestamps("removes")
+    }
+
+    /// Present items sorted lexicographically (matching JS `LwwSetDoc.values()`).
+    public var values: [String] {
+        adds.compactMap { item, addTs in
+            addTs >= (removes[item] ?? 0) ? item : nil
+        }.sorted()
+    }
+
+    public func contains(_ item: String) -> Bool {
+        guard let addTs = adds[item], addTs != 0 else { return false }
+        return addTs >= (removes[item] ?? 0)
+    }
+
+    private func nextTimestamp(for item: String, ts: Double) -> Double {
+        max(ts, (adds[item] ?? 0) + 1, (removes[item] ?? 0) + 1)
+    }
+
+    /// The state after adding `item` (`LwwSetDoc.add` on the web).
+    public func adding(_ item: String, ts: Double = (Date().timeIntervalSince1970 * 1000).rounded()) -> LwwSet {
+        var next = self
+        next.adds[item] = nextTimestamp(for: item, ts: ts)
+        return next
+    }
+
+    /// The state after removing `item` (`LwwSetDoc.remove` on the web).
+    public func removing(_ item: String, ts: Double = (Date().timeIntervalSince1970 * 1000).rounded()) -> LwwSet {
+        var next = self
+        next.removes[item] = nextTimestamp(for: item, ts: ts)
+        return next
+    }
+
+    /// The `SBW1` update a `crdtUpdate` op carries: the whole state, `{adds, removes}`.
+    public func encoded() throws -> Data {
+        try encodeWireJson(json: "{\"adds\":\(try jsonString(adds)),\"removes\":\(try jsonString(removes))}")
+    }
 }

@@ -216,6 +216,11 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
         start(previous: nil)
     }
 
+    /// Re-run the current query against the server (e.g. after a transient error).
+    public func retry() {
+        start(previous: nil)
+    }
+
     private func start(previous: SyncbaseQuery?) {
         generation += 1
         let grown = previous.flatMap { nextPage(after: $0) }

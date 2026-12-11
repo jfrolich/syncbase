@@ -447,6 +447,14 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(todo.total, 40)
         XCTAssertTrue(todo.hasMore)
 
+        // A sorted query with `withTotal()` splits into a sorted page (`includeTotal: false`)
+        // and an unsorted count (`limit: 1, includeTotal: true`) so large slices never 502.
+        XCTAssertTrue(StubServer.requests.allSatisfy { req in
+            let hasSort = (req["sort"] as? [Any])?.isEmpty == false
+            let asksTotal = req["includeTotal"] as? Bool == true
+            return !(hasSort && asksTotal)
+        })
+
         // A longer page asks only for the rows after the server's cursor.
         todo.query = todo.query.limit(4)
         await waitLoaded(todo)
@@ -546,6 +554,62 @@ final class SyncbaseTests: XCTestCase {
         // A stale update for `a` does not undo the newer move.
         let stale = try FractionalOrder(updates: [ada.encoded(), seeded.encoded()])
         XCTAssertEqual(stale.orderedIds.last, "a")
+    }
+
+    func testLwwSetMergesConcurrentAddsAndRemoves() throws {
+        let seeded = LwwSet().adding("draft", ts: 10).adding("rfc", ts: 11)
+        XCTAssertEqual(seeded.values, ["draft", "rfc"])
+        // Concurrent: Alice adds "urgent" while Bob removes "draft".
+        let alice = seeded.adding("urgent", ts: 20)
+        let bob = seeded.removing("draft", ts: 20)
+        let merged = try LwwSet(updates: [seeded.encoded(), alice.encoded(), bob.encoded()])
+        XCTAssertEqual(merged.values, ["rfc", "urgent"])
+        XCTAssertFalse(merged.contains("draft"))
+        XCTAssertTrue(merged.contains("urgent"))
+        // Add wins timestamp ties.
+        let tied = try LwwSet(updates: [
+            LwwSet(adds: ["tie": 50]).encoded(),
+            LwwSet(removes: ["tie": 50]).encoded(),
+        ])
+        XCTAssertTrue(tied.contains("tie"))
+        // Via SyncbaseRow helper.
+        let row = SyncbaseRow(model: "DocPage", id: "p1", fields: [:], crdtUpdates: ["tags": [try alice.encoded(), try bob.encoded()]])
+        XCTAssertEqual(try row.lwwSet("tags").values, ["rfc", "urgent"])
+    }
+
+    @MainActor
+    func testYrsXmlFragmentRichTextSyncAndRelativeCursors() throws {
+        let a = try YrsXmlFragmentDocument(fieldName: "body")
+        let b = try YrsXmlFragmentDocument(fieldName: "body")
+        var updatesFromA: [Data] = []
+        a.onLocalUpdate = { updatesFromA.append($0) }
+
+        try a.insertNodes([
+            .heading(level: 2, [YrsXmlDelta(insert: "Overview")]),
+            .paragraph([
+                YrsXmlDelta(insert: "Ship "),
+                YrsXmlDelta(insert: "fast", attrs: ["bold": [:]]),
+            ]),
+        ], at: 0)
+        try b.applyRemoteUpdates(updatesFromA)
+
+        XCTAssertEqual(b.plainText, "Overview\nShip fast")
+        XCTAssertEqual(b.nodes.count, 2)
+        XCTAssertEqual(b.nodes[0].attrs["level"]?.intValue, 2)
+        XCTAssertEqual(b.nodes[1].children.first?.deltas.last?.isBold, true)
+
+        let relPos = try XCTUnwrap(try b.relativePositionJSON(path: [1, 0], index: 5))
+        let uA = try a.insertText("Now: ", path: [1, 0], at: 0, marks: [:])
+        let uB = try b.formatText(path: [1, 0], at: 5, length: 4, marks: ["italic": [:]])
+        try a.applyRemoteUpdate(uB)
+        try b.applyRemoteUpdate(uA)
+
+        XCTAssertEqual(a.nodes, b.nodes)
+        XCTAssertEqual(a.plainText, "Overview\nNow: Ship fast")
+        let resolved = try XCTUnwrap(try a.resolveRelativePositionJSON(relPos))
+        XCTAssertEqual(resolved.path, [1, 0])
+        XCTAssertEqual(resolved.index, 10)
+        XCTAssertTrue(resolved.isText)
     }
 }
 

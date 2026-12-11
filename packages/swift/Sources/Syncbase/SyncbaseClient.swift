@@ -602,14 +602,46 @@ public final class SyncbaseClient {
             .flatMap { f, v in indexKey(v).map { subscriptionHash(model: query.model, indexName: f, keyValue: $0) } }
             ?? subscriptionHash(model: query.model, indexName: "*", keyValue: "")
         if windows.insert(hash).inserted { await syncSubscriptions() }
-        // The server refuses `limit: 0`: a count asks for one row and its total, as the web host does.
-        var spec = query.limit == 0 ? query.limit(1).withTotal() : query
-        // The replica needs whole rows, whatever the query reads of them.
-        spec.select = nil
-        let body = try await fetch(
-            "sync/query",
-            body: Data("{\"spec\":\(spec.specJSON),\"syncGroups\":\(try jsonString(config.syncGroups))}".utf8)
-        )
+
+        let groupsJSON = try jsonString(config.syncGroups)
+        // The server answers an unsorted count (`limit: 1, includeTotal: true`) straight from
+        // its index posting lists in milliseconds, whereas combining `sort` + `includeTotal: true`
+        // forces a full scan on large teams (e.g. 29k+ done issues) and can exceed Worker limits.
+        if query.limit == 0 {
+            var countSpec = query.limit(1).withTotal()
+            countSpec.sortFields = []
+            countSpec.select = nil
+            let body = try await fetch("sync/query", body: Data("{\"spec\":\(countSpec.specJSON),\"syncGroups\":\(groupsJSON)}".utf8))
+            let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
+            return ((obj["total"] as? NSNumber)?.intValue, nil)
+        }
+
+        let splitTotal = query.includeTotal && !query.sortFields.isEmpty && query.after == nil
+        var pageSpec = query
+        pageSpec.select = nil
+        if splitTotal || query.after != nil {
+            pageSpec.includeTotal = false
+        }
+        let pageReqBody = Data("{\"spec\":\(pageSpec.specJSON),\"syncGroups\":\(groupsJSON)}".utf8)
+
+        let body: Data
+        let countTotal: Int?
+        if splitTotal {
+            var countSpec = query.limit(1).withTotal()
+            countSpec.sortFields = []
+            countSpec.select = nil
+            let countReqBody = Data("{\"spec\":\(countSpec.specJSON),\"syncGroups\":\(groupsJSON)}".utf8)
+            async let pageFetch = fetch("sync/query", body: pageReqBody)
+            async let countFetch = fetch("sync/query", body: countReqBody)
+            let (pageData, countData) = try await (pageFetch, countFetch)
+            body = pageData
+            let countObj = try JSONSerialization.jsonObject(with: countData) as? [String: Any] ?? [:]
+            countTotal = (countObj["total"] as? NSNumber)?.intValue
+        } else {
+            body = try await fetch("sync/query", body: pageReqBody)
+            countTotal = nil
+        }
+
         let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
         let rows: [[String: Any]] = (obj["hits"] as? [[String: Any]] ?? []).compactMap { hit in
             guard let id = hit["id"] as? String, let row = hit["row"] else { return nil }
@@ -618,7 +650,7 @@ public final class SyncbaseClient {
         let rowsBody = try JSONSerialization.data(withJSONObject: ["rows": rows])
         _ = try await serial { [self] in try await hydrate(body: rowsBody, setHead: false) }
         let cursor = obj["nextCursor"].flatMap { $0 is NSNull ? nil : try? jsonString($0) }
-        return ((obj["total"] as? NSNumber)?.intValue, cursor)
+        return (countTotal ?? (obj["total"] as? NSNumber)?.intValue, cursor)
     }
 
     // MARK: - Reads
