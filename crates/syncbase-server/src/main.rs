@@ -1,10 +1,19 @@
-//! `syncbase-server --data-dir <dir> --schema <schema.json> [--host 127.0.0.1] [--port 0]
-//!                 [--cache-mb 256] [--flush-rows 8192] [--compact-l0 4] [--threads N]`
+//! `syncbase-server --schema <schema.json | syncbase.lock.json> (--jwt-secret <s> | --dev-auth)
+//!                 [--data-dir .syncbase-data] [--host 127.0.0.1] [--port 0]
+//!                 [--wal-fsync true | --no-fsync] [--cache-mb 256] [--flush-rows 8192]
+//!                 [--compact-l0 4] [--job-step-us 500] [--max-group-mutations 20000]
+//!                 [--delta-retain 50000] [--threads N]`
 //!
 //! Prints `listening <url>` once it serves. Reads driver commands on stdin,
 //! one per line (`flush`, `settle`, `describe`), and answers each with one
 //! line `<command> <text>`, as `benchmarks/compare/src/syncbase-server.ts`
-//! does. Every flag also reads `SYNCBASE_<FLAG>` (`SYNCBASE_CACHE_MB`).
+//! does. Every flag also reads `SYNCBASE_<FLAG>` (`SYNCBASE_JWT_SECRET`,
+//! `SYNCBASE_DEV_AUTH=1`).
+//!
+//! `--wal-fsync false` (or `--no-fsync`) answers a commit once its WAL record
+//! is written to the OS, without `fdatasync`: like Postgres with
+//! `synchronous_commit=off`, a crash of the machine may lose the last commits
+//! it answered. The default makes every answered commit durable.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -12,8 +21,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use syncbase_core::SchemaDescriptor;
-use syncbase_server::{start, Options, Server};
+use syncbase_server::{start, Auth, Options, Server};
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+// The engine allocates per row it indexes; glibc's malloc cost a fifth of a commit.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -32,15 +45,39 @@ fn num<T: std::str::FromStr>(name: &str, default: T) -> T {
     arg(name).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// A flag without a value (`--dev-auth`), or `SYNCBASE_<FLAG>=1|true`.
+fn flag(name: &str) -> bool {
+    std::env::args().any(|a| a == format!("--{name}"))
+        || std::env::var(format!(
+            "SYNCBASE_{}",
+            name.replace('-', "_").to_uppercase()
+        ))
+        .is_ok_and(|v| v == "1" || v == "true")
+}
+
+fn usage(msg: &str) -> ! {
+    eprintln!("syncbase-server: {msg}");
+    std::process::exit(2);
+}
+
 fn main() {
     let data_dir = PathBuf::from(arg("data-dir").unwrap_or_else(|| ".syncbase-data".into()));
-    let schema: SchemaDescriptor = match arg("schema") {
-        Some(path) => {
-            let text = std::fs::read(&path).unwrap_or_else(|e| panic!("--schema {path}: {e}"));
-            serde_json::from_slice(&text).unwrap_or_else(|e| panic!("--schema {path}: {e}"))
-        }
-        None => panic!("--schema <schema.json> is required"),
+    let Some(path) = arg("schema") else {
+        usage("--schema <schema.json | syncbase.lock.json> is required")
     };
+    let text = std::fs::read(&path).unwrap_or_else(|e| usage(&format!("--schema {path}: {e}")));
+    let loaded = syncbase_server::schema::load(&text)
+        .unwrap_or_else(|e| usage(&format!("--schema {path}: {e}")));
+    let auth = match (arg("jwt-secret").filter(|s| !s.is_empty()), flag("dev-auth")) {
+        (Some(_), true) => usage("--dev-auth and a JWT secret exclude each other"),
+        (Some(secret), false) => Auth::Jwt { secret },
+        (None, true) => Auth::Dev,
+        (None, false) => usage(
+            "no authentication: pass --jwt-secret (or SYNCBASE_JWT_SECRET), or --dev-auth for local development",
+        ),
+    };
+    let wal_fsync = !flag("no-fsync")
+        && arg("wal-fsync").is_none_or(|v| !matches!(v.as_str(), "false" | "0" | "off"));
     let defaults = Options::default();
     let opts = Options {
         cache_bytes: num("cache-mb", defaults.cache_bytes >> 20) << 20,
@@ -48,7 +85,13 @@ fn main() {
         compact_l0: num("compact-l0", defaults.compact_l0),
         job_step: Duration::from_micros(num("job-step-us", defaults.job_step.as_micros() as u64)),
         max_group_mutations: num("max-group-mutations", defaults.max_group_mutations),
+        wal_fsync,
+        delta_retain: num("delta-retain", defaults.delta_retain),
+        auth,
+        schema_version: loaded.schema_version,
+        min_client_version: loaded.min_client_version,
     };
+    let schema: SchemaDescriptor = loaded.descriptor;
     let host = arg("host").unwrap_or_else(|| "127.0.0.1".into());
     let port: u16 = num("port", 0);
     let mut rt = tokio::runtime::Builder::new_multi_thread();

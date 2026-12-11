@@ -2,8 +2,16 @@
 //!
 //! The WAL is a directory of append-only files named by the first sequence
 //! number they hold. Each engine append (one commit group) is one record:
-//! `u32 length | u32 CRC32 | JSON array of CommittedEvent`, little endian.
-//! [`WalStore::append`] only writes to the OS; the group-commit writer calls
+//! `u32 length | u32 CRC32 | payload`, little endian. The payload is a
+//! binary event list (see [`encode_events`]) that starts with
+//! [`EVENTS_MAGIC`]; WAL files written before it hold a JSON array of
+//! `CommittedEvent` (`[` first), which still reads back. A file is
+//! zero-filled ahead of its records, [`PREALLOC_BYTES`] at a time, so most
+//! records change no file size and their `fdatasync` flushes data blocks
+//! only (about a third of the cost of one that grows the file); a zero
+//! length ends a file's records.
+//!
+//! [`WalStore::append`] only writes to the OS; the group-commit syncer calls
 //! [`ServerWal::sync`] once for every group (one `fdatasync` for all the
 //! requests in it) before it answers them. A torn or corrupt last record is
 //! cut off when the WAL is read back.
@@ -13,17 +21,33 @@
 //! from `flushed_seq` and recovers the head from the events, so saving every
 //! commit's new head would only cost an fsync and a rename per group.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use syncbase_core::{CommittedEvent, Error, Manifest, Result, WalStore};
+use syncbase_core::codec::{BinReader, BinWriter};
+use syncbase_core::{CommittedEvent, Error, Manifest, MutationOp, Result, Value, WalStore};
 
 /// A WAL file is closed and a new one started once it holds this many bytes.
 const ROTATE_BYTES: u64 = 16 << 20;
+/// A WAL file is zero-filled this far ahead of its records.
+pub const PREALLOC_BYTES: u64 = 4 << 20;
 const HEADER: usize = 8;
+/// First bytes of a binary event list (a JSON array starts with `[`).
+pub const EVENTS_MAGIC: &[u8; 4] = b"SBE\x01";
+
+/// What the server knows of a committed event beyond the event: the row's
+/// sync groups after it and the groups it lost. Kept in the WAL record, so
+/// `/sync/delta` read back from the WAL still filters and evicts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventGroups {
+    pub after: Vec<String>,
+    pub removed: Vec<String>,
+}
 
 #[derive(Clone)]
 pub struct ServerWal {
@@ -33,8 +57,12 @@ pub struct ServerWal {
 struct Inner {
     dir: PathBuf,
     manifest_path: PathBuf,
+    /// `fdatasync` in [`ServerWal::sync`] (`--wal-fsync`).
+    fsync: bool,
     files: Mutex<Files>,
-    /// The manifest as last written to disk, with `head_seq` 0.
+    /// Groups of events about to be appended, by seq ([`ServerWal::stage_groups`]).
+    pending: Mutex<HashMap<u64, EventGroups>>,
+    /// The manifest as last written to disk (`head_seq` aside).
     saved: Mutex<Option<Manifest>>,
 }
 
@@ -44,6 +72,8 @@ struct Files {
     list: Vec<(u64, PathBuf)>,
     current: Option<Arc<File>>,
     current_len: u64,
+    /// How far the open file is zero-filled.
+    allocated: u64,
     /// Highest seq appended.
     last_seq: u64,
 }
@@ -59,8 +89,9 @@ fn sync_dir(dir: &Path) -> Result<()> {
 }
 
 impl ServerWal {
-    /// Open the WAL of `root` (`root/wal/*.wal`, `root/manifest.json`).
-    pub fn open(root: &Path) -> Result<Self> {
+    /// Open the WAL of `root` (`root/wal/*.wal`, `root/manifest.json`);
+    /// `fsync: false` makes [`Self::sync`] a no-op (relaxed durability).
+    pub fn open(root: &Path, fsync: bool) -> Result<Self> {
         let dir = root.join("wal");
         fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
         let mut list = Vec::new();
@@ -80,10 +111,12 @@ impl ServerWal {
             inner: Arc::new(Inner {
                 dir,
                 manifest_path: root.join("manifest.json"),
+                fsync,
                 files: Mutex::new(Files {
                     list,
                     ..Files::default()
                 }),
+                pending: Mutex::new(HashMap::new()),
                 saved: Mutex::new(None),
             }),
         })
@@ -92,6 +125,9 @@ impl ServerWal {
     /// Make every append so far durable (`fdatasync`). Called without the
     /// engine lock: appends of the next group go on meanwhile.
     pub fn sync(&self) -> Result<()> {
+        if !self.inner.fsync {
+            return Ok(());
+        }
         let file = self.inner.files.lock().current.clone();
         match file {
             Some(f) => f.sync_data().map_err(|e| io(&self.inner.dir, e)),
@@ -99,46 +135,422 @@ impl ServerWal {
         }
     }
 
-    /// Every valid record of `path`; a torn or corrupt tail is cut off when
-    /// `last` (the newest file), an error otherwise.
-    fn read_file(path: &Path, last: bool) -> Result<Vec<CommittedEvent>> {
-        let bytes = match fs::read(path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io(path, e)),
-        };
-        let mut events = Vec::new();
-        let mut at = 0usize;
-        while at < bytes.len() {
-            let record = (|| {
-                let header = bytes.get(at..at + HEADER)?;
-                let len = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
-                let crc = u32::from_le_bytes(header[4..].try_into().ok()?);
-                let payload = bytes.get(at + HEADER..at + HEADER + len)?;
-                (crc32fast::hash(payload) == crc).then_some(payload)
-            })();
-            let Some(payload) = record else {
-                if !last {
-                    return Err(Error::CorruptSegment(format!(
-                        "corrupt WAL record at {at} in {}",
-                        path.display()
-                    )));
-                }
+    /// Record the groups of events the next appends write, by seq.
+    pub fn stage_groups(&self, groups: impl IntoIterator<Item = (u64, EventGroups)>) {
+        self.inner.pending.lock().extend(groups);
+    }
+
+    /// Drop staged groups no append took (the batch was refused).
+    pub fn clear_staged(&self) {
+        self.inner.pending.lock().clear();
+    }
+
+    /// The first seq the WAL holds, if any (`/sync/delta` reads back from it).
+    pub fn first_seq(&self) -> Option<u64> {
+        self.inner.files.lock().list.first().map(|(s, _)| *s)
+    }
+
+    /// Every event after `after_seq` with its groups (`None` for events of
+    /// a JSON record).
+    pub fn read_history(
+        &self,
+        after_seq: u64,
+    ) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+        let mut files = self.inner.files.lock();
+        let n = files.list.len();
+        let mut out = Vec::new();
+        for (i, (_, path)) in files.list.iter().enumerate() {
+            // A file whose successor starts at or below `after_seq + 1` holds nothing newer.
+            if files
+                .list
+                .get(i + 1)
+                .is_some_and(|(next, _)| *next <= after_seq + 1)
+            {
+                continue;
+            }
+            // The open file is never cut: its zeros are its end, not a torn record.
+            let cut = i + 1 == n && files.current.is_none();
+            out.extend(
+                read_file(path, i + 1 == n, cut)?
+                    .into_iter()
+                    .filter(|(e, _)| e.seq > after_seq),
+            );
+        }
+        if let Some((last, _)) = out.last() {
+            files.last_seq = files.last_seq.max(last.seq);
+        }
+        Ok(out)
+    }
+}
+
+/// Zero-fill `f` from `from` to the next [`PREALLOC_BYTES`] boundary at or
+/// past `end`; returns the new end (the next `fdatasync` makes its size durable).
+fn zero_fill(f: &File, from: u64, end: u64) -> std::io::Result<u64> {
+    let to = end.div_ceil(PREALLOC_BYTES).max(1) * PREALLOC_BYTES;
+    let zeros = vec![0u8; 1 << 20];
+    let mut at = from;
+    while at < to {
+        let n = (to - at).min(zeros.len() as u64) as usize;
+        f.write_all_at(&zeros[..n], at)?;
+        at += n as u64;
+    }
+    Ok(to)
+}
+
+/// Every valid record of `path` with its groups. A zero length ends the
+/// records (the zeros a file was filled with). A torn or corrupt record of
+/// the newest file (`last`) ends them too, and is cut off when `cut`; in an
+/// older file it is an error.
+fn read_file(
+    path: &Path,
+    last: bool,
+    cut: bool,
+) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io(path, e)),
+    };
+    let mut events = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let record = (|| {
+            let header = bytes.get(at..at + HEADER)?;
+            let len = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
+            let crc = u32::from_le_bytes(header[4..].try_into().ok()?);
+            let payload = bytes.get(at + HEADER..at + HEADER + len)?;
+            (len > 0 && crc32fast::hash(payload) == crc).then_some(payload)
+        })();
+        let Some(payload) = record else {
+            let zero_tail = bytes[at..].iter().all(|&b| b == 0);
+            if zero_tail {
+                break;
+            }
+            if !last {
+                return Err(Error::CorruptSegment(format!(
+                    "corrupt WAL record at {at} in {}",
+                    path.display()
+                )));
+            }
+            if cut {
                 let f = OpenOptions::new()
                     .write(true)
                     .open(path)
                     .map_err(|e| io(path, e))?;
                 f.set_len(at as u64).map_err(|e| io(path, e))?;
                 f.sync_all().map_err(|e| io(path, e))?;
-                break;
-            };
-            let batch: Vec<CommittedEvent> =
-                serde_json::from_slice(payload).map_err(|e| Error::Serialization(e.to_string()))?;
-            events.extend(batch);
-            at += HEADER + payload.len();
-        }
-        Ok(events)
+            }
+            break;
+        };
+        events.extend(decode_payload(payload)?);
+        at += HEADER + payload.len();
     }
+    Ok(events)
+}
+
+/// One record's events: binary, or a JSON array of a WAL written before it.
+pub fn decode_payload(payload: &[u8]) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+    if payload.starts_with(EVENTS_MAGIC) {
+        return decode_events(&payload[EVENTS_MAGIC.len()..])
+            .map(|evs| evs.into_iter().map(|(e, g)| (e, Some(g))).collect());
+    }
+    let batch: Vec<CommittedEvent> =
+        serde_json::from_slice(payload).map_err(|e| Error::Serialization(e.to_string()))?;
+    Ok(batch.into_iter().map(|e| (e, None)).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Binary event lists
+// ---------------------------------------------------------------------------
+
+/// `EVENTS_MAGIC | varint count | event*`. An event is `varint seq`, the
+/// optional client event id, the op, the optional `sync_groups`,
+/// coalesced ids and partition of the event, then the [`EventGroups`].
+/// Strings are `u32 length | UTF-8`, values [`Value::encode`].
+pub fn encode_events(
+    w: &mut BinWriter,
+    events: &[CommittedEvent],
+    mut groups: impl FnMut(u64) -> Option<EventGroups>,
+) {
+    w.write_raw(EVENTS_MAGIC);
+    w.write_varint(events.len() as u64);
+    for ev in events {
+        w.write_varint(ev.seq);
+        opt_str(w, ev.client_event_id.as_deref());
+        op(w, &ev.op);
+        opt_strs(w, ev.sync_groups.as_deref());
+        opt_strs(w, ev.coalesced_client_event_ids.as_deref());
+        opt_str(w, ev.partition_id.as_deref());
+        let g = groups(ev.seq).unwrap_or_default();
+        strs(w, &g.after);
+        strs(w, &g.removed);
+    }
+}
+
+fn decode_events(bytes: &[u8]) -> Result<Vec<(CommittedEvent, EventGroups)>> {
+    let mut r = BinReader::new(bytes);
+    let n = r.read_varint()? as usize;
+    let mut out = Vec::with_capacity(n.min(r.remaining()));
+    for _ in 0..n {
+        let seq = r.read_varint()?;
+        let client_event_id = read_opt_str(&mut r)?;
+        let op = read_op(&mut r)?;
+        let mut ev = CommittedEvent::new(seq, client_event_id, op);
+        ev.sync_groups = read_opt_strs(&mut r)?;
+        ev.coalesced_client_event_ids = read_opt_strs(&mut r)?;
+        ev.partition_id = read_opt_str(&mut r)?;
+        let after = read_strs(&mut r)?;
+        let removed = read_strs(&mut r)?;
+        out.push((ev, EventGroups { after, removed }));
+    }
+    if r.remaining() != 0 {
+        return Err(Error::CorruptSegment(
+            "trailing bytes after WAL events".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn opt_str(w: &mut BinWriter, s: Option<&str>) {
+    match s {
+        Some(s) => {
+            w.write_u8(1);
+            w.write_str(s);
+        }
+        None => w.write_u8(0),
+    }
+}
+
+fn strs(w: &mut BinWriter, items: &[String]) {
+    w.write_varint(items.len() as u64);
+    for s in items {
+        w.write_str(s);
+    }
+}
+
+fn opt_strs(w: &mut BinWriter, items: Option<&[String]>) {
+    match items {
+        Some(items) => {
+            w.write_u8(1);
+            strs(w, items);
+        }
+        None => w.write_u8(0),
+    }
+}
+
+fn fields(w: &mut BinWriter, f: &BTreeMap<String, Value>) {
+    w.write_varint(f.len() as u64);
+    for (k, v) in f {
+        w.write_str(k);
+        v.encode(w);
+    }
+}
+
+const OP_PUT: u8 = 0;
+const OP_PATCH: u8 = 1;
+const OP_DELETE: u8 = 2;
+const OP_CRDT_UPDATE: u8 = 3;
+const OP_CRDT_CHECKPOINT: u8 = 4;
+const OP_COMMAND: u8 = 5;
+const OP_BATCH: u8 = 6;
+
+fn op(w: &mut BinWriter, o: &MutationOp) {
+    match o {
+        MutationOp::Put {
+            model,
+            id,
+            fields: f,
+            sync_groups,
+        } => {
+            w.write_u8(OP_PUT);
+            w.write_str(model);
+            w.write_str(id);
+            fields(w, f);
+            strs(w, sync_groups);
+        }
+        MutationOp::Patch {
+            model,
+            id,
+            fields: f,
+            sync_groups,
+        } => {
+            w.write_u8(OP_PATCH);
+            w.write_str(model);
+            w.write_str(id);
+            fields(w, f);
+            opt_strs(w, sync_groups.as_deref());
+        }
+        MutationOp::Delete {
+            model,
+            id,
+            sync_groups,
+        } => {
+            w.write_u8(OP_DELETE);
+            w.write_str(model);
+            w.write_str(id);
+            opt_strs(w, sync_groups.as_deref());
+        }
+        MutationOp::CrdtUpdate {
+            model,
+            id,
+            field,
+            update,
+            sync_groups,
+        } => {
+            w.write_u8(OP_CRDT_UPDATE);
+            w.write_str(model);
+            w.write_str(id);
+            w.write_str(field);
+            w.write_bytes(update);
+            opt_strs(w, sync_groups.as_deref());
+        }
+        MutationOp::CrdtCheckpoint {
+            model,
+            id,
+            field,
+            checkpoint,
+            covered_seq,
+            sync_groups,
+        } => {
+            w.write_u8(OP_CRDT_CHECKPOINT);
+            w.write_str(model);
+            w.write_str(id);
+            w.write_str(field);
+            w.write_bytes(checkpoint);
+            w.write_varint(*covered_seq);
+            opt_strs(w, sync_groups.as_deref());
+        }
+        MutationOp::Command {
+            name,
+            model,
+            id,
+            payload,
+            sync_groups,
+        } => {
+            w.write_u8(OP_COMMAND);
+            w.write_str(model);
+            w.write_str(id);
+            w.write_str(name);
+            payload.encode(w);
+            opt_strs(w, sync_groups.as_deref());
+        }
+        MutationOp::Batch {
+            model,
+            id,
+            ops,
+            sync_groups,
+        } => {
+            w.write_u8(OP_BATCH);
+            w.write_str(model);
+            w.write_str(id);
+            w.write_varint(ops.len() as u64);
+            for o in ops {
+                op(w, o);
+            }
+            opt_strs(w, sync_groups.as_deref());
+        }
+    }
+}
+
+fn read_opt_str(r: &mut BinReader<'_>) -> Result<Option<String>> {
+    Ok(if r.read_bool()? {
+        Some(r.read_str()?)
+    } else {
+        None
+    })
+}
+
+fn read_strs(r: &mut BinReader<'_>) -> Result<Vec<String>> {
+    let n = r.read_varint()? as usize;
+    let mut out = Vec::with_capacity(n.min(r.remaining() / 4));
+    for _ in 0..n {
+        out.push(r.read_str()?);
+    }
+    Ok(out)
+}
+
+fn read_opt_strs(r: &mut BinReader<'_>) -> Result<Option<Vec<String>>> {
+    Ok(if r.read_bool()? {
+        Some(read_strs(r)?)
+    } else {
+        None
+    })
+}
+
+fn read_fields(r: &mut BinReader<'_>) -> Result<BTreeMap<String, Value>> {
+    let n = r.read_varint()? as usize;
+    let mut out = BTreeMap::new();
+    for _ in 0..n {
+        let k = r.read_str()?;
+        out.insert(k, Value::decode(r)?);
+    }
+    Ok(out)
+}
+
+fn read_op(r: &mut BinReader<'_>) -> Result<MutationOp> {
+    let tag = r.read_u8()?;
+    let model = r.read_str()?;
+    let id = r.read_str()?;
+    Ok(match tag {
+        OP_PUT => MutationOp::Put {
+            model,
+            id,
+            fields: read_fields(r)?,
+            sync_groups: read_strs(r)?,
+        },
+        OP_PATCH => MutationOp::Patch {
+            model,
+            id,
+            fields: read_fields(r)?,
+            sync_groups: read_opt_strs(r)?,
+        },
+        OP_DELETE => MutationOp::Delete {
+            model,
+            id,
+            sync_groups: read_opt_strs(r)?,
+        },
+        OP_CRDT_UPDATE => MutationOp::CrdtUpdate {
+            model,
+            id,
+            field: r.read_str()?,
+            update: r.read_bytes()?,
+            sync_groups: read_opt_strs(r)?,
+        },
+        OP_CRDT_CHECKPOINT => MutationOp::CrdtCheckpoint {
+            model,
+            id,
+            field: r.read_str()?,
+            checkpoint: r.read_bytes()?,
+            covered_seq: r.read_varint()?,
+            sync_groups: read_opt_strs(r)?,
+        },
+        OP_COMMAND => MutationOp::Command {
+            name: r.read_str()?,
+            model,
+            id,
+            payload: Value::decode(r)?,
+            sync_groups: read_opt_strs(r)?,
+        },
+        OP_BATCH => {
+            let n = r.read_varint()? as usize;
+            let mut ops = Vec::with_capacity(n.min(r.remaining()));
+            for _ in 0..n {
+                ops.push(read_op(r)?);
+            }
+            MutationOp::Batch {
+                model,
+                id,
+                ops,
+                sync_groups: read_opt_strs(r)?,
+            }
+        }
+        tag => {
+            return Err(Error::InvalidTag {
+                context: "WAL op",
+                tag,
+            })
+        }
+    })
 }
 
 impl WalStore for ServerWal {
@@ -146,12 +558,18 @@ impl WalStore for ServerWal {
         let Some(first) = events.first() else {
             return Ok(());
         };
-        let payload =
-            serde_json::to_vec(events).map_err(|e| Error::Serialization(e.to_string()))?;
-        let mut record = Vec::with_capacity(HEADER + payload.len());
-        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        record.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-        record.extend_from_slice(&payload);
+        // `u32 length | u32 CRC32 | payload`, the header filled in once the payload is written.
+        let mut w = BinWriter::with_capacity(HEADER + 64 + events.len() * 256);
+        w.write_raw(&[0; HEADER]);
+        {
+            let mut pending = self.inner.pending.lock();
+            encode_events(&mut w, events, |seq| pending.remove(&seq));
+        }
+        let mut record = w.into_bytes();
+        let payload_len = record.len() - HEADER;
+        let crc = crc32fast::hash(&record[HEADER..]);
+        record[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        record[4..HEADER].copy_from_slice(&crc.to_le_bytes());
 
         let mut files = self.inner.files.lock();
         if files.current.is_some() && files.current_len >= ROTATE_BYTES {
@@ -165,7 +583,9 @@ impl WalStore for ServerWal {
             let path = self.inner.dir.join(format!("{:020}.wal", first.seq));
             let f = OpenOptions::new()
                 .create(true)
-                .append(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
                 .open(&path)
                 .map_err(|e| io(&path, e))?;
             sync_dir(&self.inner.dir)?;
@@ -175,10 +595,16 @@ impl WalStore for ServerWal {
             }
             files.current = Some(Arc::new(f));
             files.current_len = 0;
+            files.allocated = 0;
         }
-        let f = files.current.as_ref().expect("open WAL file");
-        (&**f)
-            .write_all(&record)
+        let at = files.current_len;
+        let end = at + record.len() as u64;
+        let f = files.current.clone().expect("open WAL file");
+        if self.inner.fsync && end > files.allocated {
+            files.allocated =
+                zero_fill(&f, files.allocated, end).map_err(|e| io(&self.inner.dir, e))?;
+        }
+        f.write_all_at(&record, at)
             .map_err(|e| io(&self.inner.dir, e))?;
         files.current_len += record.len() as u64;
         files.last_seq = files.last_seq.max(events.last().map_or(0, |e| e.seq));
@@ -186,28 +612,11 @@ impl WalStore for ServerWal {
     }
 
     fn read_from(&self, after_seq: u64) -> Result<Vec<CommittedEvent>> {
-        let mut files = self.inner.files.lock();
-        let n = files.list.len();
-        let mut out = Vec::new();
-        for (i, (_, path)) in files.list.iter().enumerate() {
-            // A file whose successor starts at or below `after_seq + 1` holds nothing newer.
-            if files
-                .list
-                .get(i + 1)
-                .is_some_and(|(next, _)| *next <= after_seq + 1)
-            {
-                continue;
-            }
-            out.extend(
-                Self::read_file(path, i + 1 == n)?
-                    .into_iter()
-                    .filter(|e| e.seq > after_seq),
-            );
-        }
-        if let Some(last) = out.last() {
-            files.last_seq = files.last_seq.max(last.seq);
-        }
-        Ok(out)
+        Ok(self
+            .read_history(after_seq)?
+            .into_iter()
+            .map(|(e, _)| e)
+            .collect())
     }
 
     fn trim_up_to(&self, seq: u64) -> Result<()> {
@@ -227,6 +636,7 @@ impl WalStore for ServerWal {
                 if is_last {
                     files.current = None;
                     files.current_len = 0;
+                    files.allocated = 0;
                 }
                 match fs::remove_file(path) {
                     Ok(()) => {}
@@ -250,22 +660,17 @@ impl WalStore for ServerWal {
             Err(e) if e.kind() == ErrorKind::NotFound => Manifest::default(),
             Err(e) => return Err(io(path, e)),
         };
-        *self.inner.saved.lock() = Some(Manifest {
-            head_seq: 0,
-            ..manifest.clone()
-        });
+        *self.inner.saved.lock() = Some(manifest.clone());
         Ok(manifest)
     }
 
     fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
         let mut saved = self.inner.saved.lock();
-        let same = saved.as_ref().is_some_and(|s| {
-            Manifest {
-                head_seq: 0,
-                ..manifest.clone()
-            } == *s
-        });
-        if same {
+        // Compared as saved but for the head (every commit group gets here: no clone).
+        if let Some(s) = saved.as_mut() {
+            s.head_seq = manifest.head_seq;
+        }
+        if saved.as_ref() == Some(manifest) {
             return Ok(());
         }
         let path = &self.inner.manifest_path;
@@ -282,10 +687,7 @@ impl WalStore for ServerWal {
         if let Some(parent) = path.parent() {
             sync_dir(parent)?;
         }
-        *saved = Some(Manifest {
-            head_seq: 0,
-            ..manifest.clone()
-        });
+        *saved = Some(manifest.clone());
         Ok(())
     }
 }

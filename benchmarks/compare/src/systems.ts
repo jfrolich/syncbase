@@ -440,18 +440,19 @@ const RUST_SERVER = path.resolve(import.meta.dir, "../../../target/release/syncb
  * `cargo build --release -p syncbase-server`) in a child process, over the
  * same HTTP contract: JSON bodies, or `SBW1` both ways with `binary`.
  */
-export function syncbaseRust(dataDir: string, opts: { binary?: boolean } = {}): System {
+export function syncbaseRust(dataDir: string, opts: { binary?: boolean; ws?: boolean } = {}): System {
   const schemaFile = `${dataDir}.schema.json`;
   return syncbaseOverHttp(dataDir, {
-    name: opts.binary ? "syncbase rust (SBW1)" : "syncbase rust",
-    binary: opts.binary,
+    name: opts.ws ? "syncbase rust (WebSocket)" : opts.binary ? "syncbase rust (SBW1)" : "syncbase rust",
+    binary: opts.binary || opts.ws,
+    ws: opts.ws,
     spawn: () => {
       if (!existsSync(RUST_SERVER)) throw new Error(`${RUST_SERVER} is missing: run cargo build --release -p syncbase-server`);
       writeFileSync(schemaFile, JSON.stringify(SCHEMA));
-      return [RUST_SERVER, "--data-dir", dataDir, "--schema", schemaFile];
+      return [RUST_SERVER, "--dev-auth", "--data-dir", dataDir, "--schema", schemaFile];
     },
     describe: (state) =>
-      `native \`syncbase-server\` (Tokio + Hyper, ${os.cpus().length} worker threads sharing one engine and its caches), group-committed local WAL (fdatasync per group), segments and index files in a local directory, ${opts.binary ? "SBW1" : "JSON"} bodies; ${state}`,
+      `native \`syncbase-server\` (Tokio + Hyper, ${os.cpus().length} worker threads sharing one engine and its caches), group-committed local WAL (fdatasync per group), segments and index files in a local directory, ${opts.ws ? `${WS_SOCKETS} WebSockets (\`/sync/ws\`) with SBW1 frames, requests matched to answers by \`id\`` : `${opts.binary ? "SBW1" : "JSON"} bodies`}; ${state}`,
   });
 }
 
@@ -463,6 +464,58 @@ interface ServerProcess {
   describe(state: string): string;
   /** `SBW1` request and response bodies instead of JSON. */
   binary?: boolean;
+  /** Queries and mutations as `id`-tagged frames over `/sync/ws` instead of HTTP requests. */
+  ws?: boolean;
+}
+
+/** Sockets of a WebSocket system; concurrent calls take them in turn. */
+const WS_SOCKETS = 16;
+
+/**
+ * `WS_SOCKETS` connections to `/sync/ws` answering `{ type, id, ... }` frames with `result` or
+ * `error`. They subscribe to no live view, so the numbers are request/response over a socket, not fan-out.
+ */
+async function openSockets(url: string) {
+  const pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
+  let nextId = 0;
+  let turn = 0;
+  const qs = new URLSearchParams({ user: "bench", workspace: WORKSPACE_ID, groups: ALL_TEAM_GROUPS.join(",") });
+  const sockets = await Promise.all(
+    Array.from({ length: WS_SOCKETS }, (_, i) => {
+      const ws = new WebSocket(`${url.replace(/^http/, "ws")}/sync/ws?${qs}&clientId=bench-${i}`);
+      ws.binaryType = "arraybuffer";
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") return; // frames before the server saw our first SBW1 frame
+        const msg = decodeWire<{ type: string; id?: number; result?: unknown; error?: string }>(new Uint8Array(ev.data as ArrayBuffer));
+        const call = msg.id === undefined ? undefined : pending.get(msg.id);
+        if (!call) return; // live batches and acknowledgements
+        pending.delete(msg.id!);
+        if (msg.type === "result") call.resolve(msg.result);
+        else call.reject(new Error(`ws ${msg.type}: ${msg.error}`));
+      };
+      return new Promise<WebSocket>((resolve, reject) => {
+        ws.onopen = () => {
+          // A request/response client: subscribed to no live view, so commits are not fanned out to it.
+          ws.send(encodeWire({ type: "hello", clientId: `bench-${i}`, userId: "bench", syncGroups: ALL_TEAM_GROUPS, lastSeq: 0, subscriptions: [1] }));
+          resolve(ws);
+        };
+        ws.onerror = () => reject(new Error("WebSocket failed to open"));
+      });
+    }),
+  );
+  return {
+    call<T>(type: string, body: object): Promise<T> {
+      const id = ++nextId;
+      const ws = sockets[turn++ % sockets.length]!;
+      return new Promise<T>((resolve, reject) => {
+        pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+        ws.send(encodeWire({ type, id, ...body }));
+      });
+    },
+    close() {
+      for (const ws of sockets) ws.close();
+    },
+  };
 }
 
 function syncbaseOverHttp(dataDir: string, proc: ServerProcess): System {
@@ -506,7 +559,9 @@ function syncbaseOverHttp(dataDir: string, proc: ServerProcess): System {
     await child!.stdin.flush();
     return expectLine(`${name} `);
   }
-  async function post<T>(pathname: string, body: unknown): Promise<T> {
+  let sockets: Awaited<ReturnType<typeof openSockets>> | null = null;
+  async function post<T>(pathname: string, body: object): Promise<T> {
+    if (sockets) return sockets.call<T>(pathname.slice("/sync/".length), body);
     const res = await fetch(url + pathname, {
       method: "POST",
       headers,
@@ -534,6 +589,8 @@ function syncbaseOverHttp(dataDir: string, proc: ServerProcess): System {
       return proc.describe(await command("describe"));
     },
     async reset() {
+      sockets?.close();
+      sockets = null;
       if (child) {
         child.kill("SIGTERM");
         await child.exited;
@@ -547,6 +604,7 @@ function syncbaseOverHttp(dataDir: string, proc: ServerProcess): System {
       });
       lines = readLines(child.stdout);
       url = await expectLine("listening ");
+      if (proc.ws) sockets = await openSockets(url);
     },
     insert: (rows) =>
       mutate(rows.map((r) => ({ op: "put", model: MODEL, id: r.id, fields: fieldsOf(r), syncGroups: r.syncGroups }))),
@@ -571,6 +629,8 @@ function syncbaseOverHttp(dataDir: string, proc: ServerProcess): System {
       return dirBytes(dataDir);
     },
     async close() {
+      sockets?.close();
+      sockets = null;
       if (!child) return;
       child.kill("SIGTERM");
       await child.exited;

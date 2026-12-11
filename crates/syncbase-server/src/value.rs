@@ -14,12 +14,16 @@ use std::fmt;
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+use std::sync::Arc;
+
 use syncbase_core::{
-    AggregateResult, CommittedEvent, CrdtFieldState, FieldValue, MutationOp, QueryCursor,
-    QueryResult, QuerySpec, RowState, Value, WireValue,
+    AggregateResult, CommittedEvent, CrdtFieldState, FieldType, FieldValue, IndexExplain,
+    MutationOp, QueryCursor, QueryResult, QuerySpec, RejectedEvent, RowKey, RowState,
+    SchemaDescriptor, Value, WireValue,
 };
 
 use crate::emit::{self, Emit, Json};
+use crate::workspace::{CommitOutcome, Delta, Record};
 
 /// Largest integer JS holds exactly (`Number.MAX_SAFE_INTEGER`).
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -137,7 +141,7 @@ fn to_serde(v: &WireValue) -> serde_json::Value {
 }
 
 /// A serde value as a [`WireValue`] (for engine structs that pass through).
-fn from_serde(v: &serde_json::Value) -> WireValue {
+pub fn from_serde(v: &serde_json::Value) -> WireValue {
     use serde_json::Value as J;
     match v {
         J::Null => WireValue::Null,
@@ -458,6 +462,301 @@ pub fn event_js(ev: &CommittedEvent, sync_groups: Option<&[String]>) -> WireValu
     WireValue::Object(out)
 }
 
+/// A committed event as clients read it, with `syncGroups` (the row's
+/// groups after it) and `removedSyncGroups`; built once per record.
+pub fn record_js(r: &Record) -> &WireValue {
+    r.js.get_or_init(|| {
+        let mut v = event_js(&r.event, Some(&r.groups.after));
+        if let WireValue::Object(entries) = &mut v {
+            if !r.groups.removed.is_empty() {
+                entries.push(("removedSyncGroups".into(), strings(&r.groups.removed)));
+            }
+        }
+        v
+    })
+}
+
+fn row_key(e: &mut dyn Emit, k: &RowKey) {
+    e.obj(2);
+    e.key("model");
+    e.str(&k.model);
+    e.key("id");
+    e.str(&k.id);
+    e.end();
+}
+
+fn rejected(e: &mut dyn Emit, items: &[RejectedEvent]) {
+    e.arr(items.len());
+    for r in items {
+        e.obj(2);
+        e.key("clientEventId");
+        e.str(&r.client_event_id);
+        e.key("reason");
+        e.str(&r.reason);
+        e.end();
+    }
+    e.end();
+}
+
+fn str_array(e: &mut dyn Emit, items: &[String]) {
+    e.arr(items.len());
+    for s in items {
+        e.str(s);
+    }
+    e.end();
+}
+
+/// `/sync/mutate`: `{ events, rejected, headSeq, ackedClientEventIds? }`.
+pub fn mutate_result(e: &mut dyn Emit, out: &CommitOutcome) {
+    let acked = !out.acked_client_event_ids.is_empty();
+    e.obj(3 + usize::from(acked));
+    e.key("events");
+    e.arr(out.events.len());
+    for r in &out.events {
+        emit::wire(e, record_js(r));
+    }
+    e.end();
+    e.key("rejected");
+    rejected(e, &out.rejected);
+    e.key("headSeq");
+    e.num(out.head_seq as f64);
+    if acked {
+        e.key("ackedClientEventIds");
+        str_array(e, &out.acked_client_event_ids);
+    }
+    e.end();
+}
+
+/// A `ServerBatch` of events (`/sync/delta`, a live `delta` frame).
+pub struct Batch<'a> {
+    pub events: &'a [Arc<Record>],
+    pub rejected: &'a [RejectedEvent],
+    pub head_seq: u64,
+    pub prev_seq: Option<u64>,
+    /// `/sync/delta`'s `rebootstrapRequired` and `hasMore`.
+    pub delta: Option<(bool, bool)>,
+    pub evicted: &'a [RowKey],
+    pub acked: &'a [String],
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(events: &'a [Arc<Record>], head_seq: u64) -> Self {
+        Self {
+            events,
+            rejected: &[],
+            head_seq,
+            prev_seq: None,
+            delta: None,
+            evicted: &[],
+            acked: &[],
+        }
+    }
+}
+
+pub fn server_batch(e: &mut dyn Emit, b: &Batch) {
+    e.obj(
+        3 + usize::from(b.prev_seq.is_some())
+            + 2 * usize::from(b.delta.is_some())
+            + usize::from(!b.evicted.is_empty())
+            + usize::from(!b.acked.is_empty()),
+    );
+    e.key("events");
+    e.arr(b.events.len());
+    for r in b.events {
+        emit::wire(e, record_js(r));
+    }
+    e.end();
+    e.key("rejected");
+    rejected(e, b.rejected);
+    e.key("headSeq");
+    e.num(b.head_seq as f64);
+    if let Some(p) = b.prev_seq {
+        e.key("prevSeq");
+        e.num(p as f64);
+    }
+    if let Some((rebootstrap, more)) = b.delta {
+        e.key("rebootstrapRequired");
+        e.bool(rebootstrap);
+        e.key("hasMore");
+        e.bool(more);
+    }
+    if !b.evicted.is_empty() {
+        e.key("evictedKeys");
+        e.arr(b.evicted.len());
+        for k in b.evicted {
+            row_key(e, k);
+        }
+        e.end();
+    }
+    if !b.acked.is_empty() {
+        e.key("ackedClientEventIds");
+        str_array(e, b.acked);
+    }
+    e.end();
+}
+
+/// `/sync/delta`'s `ServerBatch`.
+pub fn delta(e: &mut dyn Emit, d: &Delta) {
+    server_batch(
+        e,
+        &Batch {
+            delta: Some((d.rebootstrap_required, d.has_more)),
+            evicted: &d.evicted,
+            ..Batch::new(&d.events, d.head_seq)
+        },
+    );
+}
+
+/// `/sync/bootstrap`: `{ rows: [{ key, row }], headSeq, schemaVersion }`.
+pub fn bootstrap(
+    e: &mut dyn Emit,
+    rows: &[(RowKey, RowState)],
+    head_seq: u64,
+    schema_version: u32,
+) {
+    e.obj(3);
+    e.key("rows");
+    e.arr(rows.len());
+    for (k, row) in rows {
+        e.obj(2);
+        e.key("key");
+        row_key(e, k);
+        e.key("row");
+        row_state(e, row);
+        e.end();
+    }
+    e.end();
+    e.key("headSeq");
+    e.num(head_seq as f64);
+    e.key("schemaVersion");
+    e.num(f64::from(schema_version));
+    e.end();
+}
+
+/// `/sync/partial` (`partialResult`): `{ rows, firstSeq, schemaVersion, nextCursor? }`.
+pub fn partial(e: &mut dyn Emit, model: &str, r: &QueryResult, head_seq: u64, schema_version: u32) {
+    let rows: Vec<_> = r.hits.iter().filter(|h| h.row.is_some()).collect();
+    e.obj(3 + usize::from(r.next_cursor.is_some()));
+    e.key("rows");
+    e.arr(rows.len());
+    for h in rows {
+        e.obj(2);
+        e.key("key");
+        e.obj(2);
+        e.key("model");
+        e.str(model);
+        e.key("id");
+        e.str(&h.id);
+        e.end();
+        e.key("row");
+        row_state(e, h.row.as_ref().expect("a row"));
+        e.end();
+    }
+    e.end();
+    e.key("firstSeq");
+    e.num(head_seq as f64);
+    e.key("schemaVersion");
+    e.num(f64::from(schema_version));
+    if let Some(c) = &r.next_cursor {
+        e.key("nextCursor");
+        cursor_js(e, c);
+    }
+    e.end();
+}
+
+/// `/sync/explain`: the `ExplainReport`, its text and the head.
+pub fn explain(x: &IndexExplain, head_seq: u64) -> WireValue {
+    let mut v = from_serde(&serde_json::to_value(x).unwrap_or_default());
+    if let WireValue::Object(entries) = &mut v {
+        entries.push(("text".into(), WireValue::String(x.format_text())));
+        entries.push(("headSeq".into(), WireValue::number(head_seq as f64)));
+    }
+    v
+}
+
+/// The query spec of one index key (`partialQuerySpec`): equality on the
+/// index's fields (the key's parts split at `\x1f` for a compound index,
+/// typed by the schema), sorted by id.
+pub fn partial_spec(
+    schema: &SchemaDescriptor,
+    model: &str,
+    index: &str,
+    key_value: &str,
+    limit: Option<f64>,
+    cursor: Option<WireValue>,
+) -> Result<QuerySpec, String> {
+    let m = schema.get_model(model);
+    let typed = |field: &str, raw: &str| -> WireValue {
+        let t = m
+            .and_then(|m| m.fields.iter().find(|f| f.name == field))
+            .map(|f| f.field_type);
+        match t {
+            Some(FieldType::Number) => match raw.trim().parse::<f64>() {
+                Ok(n) if !raw.trim().is_empty() && n.is_finite() => WireValue::number(n),
+                _ => WireValue::String(raw.into()),
+            },
+            Some(FieldType::Boolean) => WireValue::Bool(raw == "1" || raw == "true"),
+            _ => WireValue::String(raw.into()),
+        }
+    };
+    let eq = |field: &str, value: WireValue| {
+        WireValue::Object(vec![
+            ("type".into(), "eq".into_wire()),
+            ("field".into(), field.into_wire()),
+            ("value".into(), value),
+        ])
+    };
+    let filter = if index == "id" || index == "_id" {
+        eq("_id", WireValue::String(key_value.into()))
+    } else {
+        let compound = m.and_then(|m| {
+            m.indexes
+                .iter()
+                .find(|i| i.name == index && !i.fields.is_empty())
+        });
+        let fields: Vec<&str> = match compound {
+            Some(i) => i.fields.iter().map(String::as_str).collect(),
+            None => vec![index],
+        };
+        let parts: Vec<&str> = if fields.len() > 1 {
+            key_value.split('\x1f').collect()
+        } else {
+            vec![key_value]
+        };
+        let mut clauses: Vec<WireValue> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| eq(f, typed(f, parts.get(i).copied().unwrap_or(""))))
+            .collect();
+        if clauses.len() == 1 {
+            clauses.remove(0)
+        } else {
+            WireValue::Object(vec![
+                ("type".into(), "and".into_wire()),
+                ("clauses".into(), WireValue::Array(clauses)),
+            ])
+        }
+    };
+    let mut spec: Obj = vec![
+        ("model".into(), model.into_wire()),
+        ("filter".into(), filter),
+        (
+            "sort".into(),
+            WireValue::Array(vec![WireValue::Object(vec![
+                ("field".into(), "_id".into_wire()),
+                ("direction".into(), "asc".into_wire()),
+            ])]),
+        ),
+    ];
+    if let Some(l) = limit {
+        spec.push(("limit".into(), WireValue::number(l)));
+    }
+    if let Some(c) = cursor {
+        spec.push(("after".into(), c));
+    }
+    query_spec(&WireValue::Object(spec))
+}
+
 trait IntoWire {
     fn into_wire(self) -> WireValue;
 }
@@ -693,7 +992,7 @@ fn value(e: &mut dyn Emit, v: &Value) {
 }
 
 /// `fromWireCursor`.
-fn cursor_js(e: &mut dyn Emit, c: &QueryCursor) {
+pub fn cursor_js(e: &mut dyn Emit, c: &QueryCursor) {
     e.obj(
         5 + usize::from(c.score_stats.is_some()) + usize::from(!c.partition_score_stats.is_empty()),
     );
@@ -726,7 +1025,7 @@ fn cursor_js(e: &mut dyn Emit, c: &QueryCursor) {
 }
 
 /// `rustJsonToRowState`, written.
-fn row_state(e: &mut dyn Emit, row: &RowState) {
+pub fn row_state(e: &mut dyn Emit, row: &RowState) {
     e.obj(6);
     e.key("fields");
     e.obj(row.fields.len());

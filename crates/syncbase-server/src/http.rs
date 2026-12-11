@@ -1,17 +1,26 @@
-//! The HTTP contract of a Syncbase server (`packages/runtime/src/worker.ts`)
-//! for the requests this server answers:
+//! The HTTP contract of a Syncbase server (`packages/runtime/src/worker.ts`
+//! and the standalone server of `@syncbase/node`):
 //!
 //! - `GET /health` -> `{"ok":true}`
-//! - `POST /sync/query` | `/sync/aggregate` -> `{ hits, hasNext, total?, nextCursor?, headSeq }`
-//!   | `{ groups, totalGroups, hasNext, headSeq }`
+//! - `POST /sync/query` | `/sync/aggregate` | `/sync/explain` -> `{ hits, hasNext,
+//!   total?, nextCursor?, headSeq }` | `{ groups, totalGroups, hasNext, headSeq }`
+//!   | `{ ...ExplainReport, text, headSeq }`
 //! - `POST /sync/mutate` -> `{ events, rejected, headSeq, ackedClientEventIds? }`
+//! - `GET /sync/delta?lastSeq=&limit=` (or `POST { lastSeq, limit? }`) -> a
+//!   `ServerBatch` of the caller's events after the cursor, `rebootstrapRequired`
+//!   when the cursor is older than the history kept
+//! - `GET /sync/bootstrap` (or `POST { models? }`) -> `{ rows, headSeq, schemaVersion }`
+//!   of the instant models (or the models asked for)
+//! - `GET /sync/partial?model=&index=&value=&limit=&cursor=` (or `POST { model,
+//!   indexName, keyValue, limit?, cursor? }`) -> `{ rows, firstSeq, schemaVersion,
+//!   nextCursor? }`; `POST /sync/partial-batch { requests }` -> `{ results }`
+//! - `GET /sync/ws` -> the live WebSocket (`ws.rs`)
 //! - `POST /_admin/flush` | `/_admin/settle`, `GET /_admin/describe` (the
 //!   benchmark driver's commands; also on stdin, see `main.rs`)
 //!
-//! The caller is `x-user` (required on `/sync/*`), `x-workspace` (default
-//! `default`) and `x-groups` (comma-separated sync groups), as the dev auth
-//! of `syncbase serve --dev-auth` reads them. Bodies are JSON or `SBW1`
-//! (`content-type`), answers JSON or `SBW1` (`accept`).
+//! The caller comes from [`Auth`] (`--jwt-secret` or `--dev-auth`). Bodies
+//! are JSON or `SBW1` (`content-type`), answers JSON or `SBW1` (`accept`).
+//! Every answer allows any origin; `OPTIONS` answers a CORS preflight.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -28,21 +37,29 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
-use syncbase_core::{decode_wire, Error, SchemaDescriptor, SyncFilter, WireValue};
+use syncbase_core::{
+    decode_wire, AggregateResult, Error, LoadStrategy, QueryResult, SchemaDescriptor, SyncFilter,
+    WireValue,
+};
 use tokio::net::TcpListener;
 
+use crate::auth::{Auth, User};
 use crate::emit::{self, Emit, Json, Sbw1};
-use crate::value::{self, Obj};
-use crate::workspace::{CommitRequest, Mutation, Options, Workspace};
+use crate::value;
+use crate::workspace::{CommitRequest, Delta, Mutation, Options, Workspace};
+use crate::ws::{self, Hub};
 
 pub const BINARY_MIME: &str = "application/x-syncbase-bin";
+
+/// One open workspace and the hub of its live connections.
+type Open = (Arc<Workspace>, Arc<Hub>);
 
 /// Every workspace of one data directory, opened on first use.
 pub struct Server {
     data_dir: PathBuf,
     schema: SchemaDescriptor,
     opts: Options,
-    workspaces: RwLock<HashMap<String, Arc<Workspace>>>,
+    workspaces: RwLock<HashMap<String, Open>>,
 }
 
 impl Server {
@@ -55,8 +72,21 @@ impl Server {
         })
     }
 
+    pub fn options(&self) -> &Options {
+        &self.opts
+    }
+
+    pub fn auth(&self) -> &Auth {
+        &self.opts.auth
+    }
+
     /// The workspace `id`, opened (and created) when it is not yet.
     pub fn workspace(&self, id: &str) -> Result<Arc<Workspace>, String> {
+        self.open(id).map(|(ws, _)| ws)
+    }
+
+    /// The workspace `id` and its live connections.
+    pub fn open(&self, id: &str) -> Result<Open, String> {
         if let Some(ws) = self.workspaces.read().get(id) {
             return Ok(ws.clone());
         }
@@ -70,13 +100,18 @@ impl Server {
             self.opts.clone(),
         )
         .map_err(|e| e.to_string())?;
-        all.insert(id.to_string(), ws.clone());
-        Ok(ws)
+        let entry = (ws, Arc::new(Hub::default()));
+        all.insert(id.to_string(), entry.clone());
+        Ok(entry)
     }
 
     /// Workspaces open now.
     pub fn open_workspaces(&self) -> Vec<Arc<Workspace>> {
-        self.workspaces.read().values().cloned().collect()
+        self.workspaces
+            .read()
+            .values()
+            .map(|(w, _)| w.clone())
+            .collect()
     }
 
     /// Run a driver command (`flush`, `settle`, `describe`) on workspace
@@ -115,7 +150,7 @@ impl Server {
     }
 
     pub fn close(&self) {
-        for ws in self.workspaces.write().drain().map(|(_, w)| w) {
+        for (ws, _) in self.workspaces.write().drain().map(|(_, w)| w) {
             ws.close();
         }
     }
@@ -148,6 +183,7 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> std::io::Resul
             let _ = http1::Builder::new()
                 .keep_alive(true)
                 .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades()
                 .await;
         });
     }
@@ -163,11 +199,16 @@ pub async fn start(
     Ok((local, tokio::spawn(serve(server, listener))))
 }
 
-fn respond(status: StatusCode, body: Vec<u8>, content_type: &'static str) -> Response<Full<Bytes>> {
+pub fn respond(
+    status: StatusCode,
+    body: Vec<u8>,
+    content_type: &'static str,
+) -> Response<Full<Bytes>> {
     let mut res = Response::new(Full::new(Bytes::from(body)));
     *res.status_mut() = status;
-    res.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let h = res.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
     res
 }
 
@@ -182,27 +223,104 @@ fn write(
     status: StatusCode,
     body: impl FnOnce(&mut dyn Emit),
 ) -> Response<Full<Bytes>> {
+    let (bytes, mime) = encode(binary, body);
+    respond(status, bytes, mime)
+}
+
+/// A value written by `body` as `SBW1` or JSON, and its content type.
+pub fn encode(binary: bool, body: impl FnOnce(&mut dyn Emit)) -> (Vec<u8>, &'static str) {
     if binary {
         let mut e = Sbw1::with_capacity(4096);
         body(&mut e);
-        respond(status, e.finish(), BINARY_MIME)
+        (e.finish(), BINARY_MIME)
     } else {
         let mut e = Json::with_capacity(4096);
         body(&mut e);
-        respond(status, e.finish(), "application/json")
+        (e.finish(), "application/json")
     }
 }
 
 fn error(msg: &str, binary: bool, status: StatusCode) -> Response<Full<Bytes>> {
-    reply(
-        &WireValue::Object(vec![("error".into(), WireValue::String(msg.into()))]),
-        binary,
-        status,
-    )
+    reply(&error_value(msg), binary, status)
+}
+
+pub fn error_value(msg: &str) -> WireValue {
+    WireValue::Object(vec![("error".into(), WireValue::String(msg.into()))])
 }
 
 fn header<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
     req.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+/// The query string as `(name, value)` pairs, percent-decoded.
+pub fn query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+    let decode = |s: &str| {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'+' => out.push(b' '),
+                b'%' if i + 2 < b.len() => {
+                    match std::str::from_utf8(&b[i + 1..i + 3])
+                        .ok()
+                        .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    {
+                        Some(byte) => {
+                            out.push(byte);
+                            i += 2;
+                        }
+                        None => out.push(b'%'),
+                    }
+                }
+                c => out.push(c),
+            }
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    query
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (decode(k), decode(v))
+        })
+        .collect()
+}
+
+fn param<'a>(query: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    query
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// HTTP 426 `upgrade_required` when the client's schema version is below the minimum.
+pub fn upgrade_required(opts: &Options, client_version: Option<&str>) -> Option<WireValue> {
+    let v: f64 = client_version.filter(|v| !v.is_empty())?.parse().ok()?;
+    if !v.is_finite() || v >= f64::from(opts.min_client_version) {
+        return None;
+    }
+    Some(WireValue::Object(vec![
+        ("error".into(), WireValue::String("upgrade_required".into())),
+        (
+            "serverSchemaVersion".into(),
+            WireValue::number(f64::from(opts.schema_version)),
+        ),
+        (
+            "minClientSchemaVersion".into(),
+            WireValue::number(f64::from(opts.min_client_version)),
+        ),
+        (
+            "reason".into(),
+            WireValue::String(format!(
+                "Client schema v{v} is below minimum supported v{}",
+                opts.min_client_version
+            )),
+        ),
+    ]))
 }
 
 pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -210,6 +328,22 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     match (&method, path.as_str()) {
+        (&Method::OPTIONS, _) => {
+            let mut res = respond(StatusCode::NO_CONTENT, Vec::new(), "text/plain");
+            let h = res.headers_mut();
+            h.remove(CONTENT_TYPE);
+            h.insert(
+                "access-control-allow-methods",
+                HeaderValue::from_static("GET, POST, OPTIONS"),
+            );
+            h.insert(
+                "access-control-allow-headers",
+                HeaderValue::from_static(
+                    "content-type, authorization, accept, x-user, x-syncbase-schema-version",
+                ),
+            );
+            return res;
+        }
         (&Method::GET, "/health") => {
             return respond(
                 StatusCode::OK,
@@ -231,33 +365,42 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                 StatusCode::OK,
             );
         }
-        (&Method::POST, "/sync/query" | "/sync/aggregate" | "/sync/mutate") => {}
+        (_, p) if p.starts_with("/sync/") => {}
         _ => return respond(StatusCode::NOT_FOUND, b"Not Found".to_vec(), "text/plain"),
     }
 
-    let user = header(&req, "x-user").map(str::to_string);
-    let workspace_id = header(&req, "x-workspace").unwrap_or("default").to_string();
-    let groups: Vec<String> = header(&req, "x-groups")
-        .unwrap_or("")
-        .split(',')
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-        .map(str::to_string)
-        .collect();
-    let body_binary = header(&req, "content-type").is_some_and(|c| c.contains(BINARY_MIME));
-    // Read the body even to refuse the request: an unread body ends a keep-alive connection.
-    let bytes = match req.into_body().collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => return error(&format!("body: {e}"), binary, StatusCode::BAD_REQUEST),
-    };
+    let query = query_pairs(req.uri().query());
+    let user = server.auth().authenticate(|n| header(&req, n), &query);
     let Some(user) = user else {
+        // Read the body even to refuse the request: an unread body ends a keep-alive connection.
+        let _ = req.into_body().collect().await;
         return respond(
             StatusCode::UNAUTHORIZED,
             b"Unauthorized".to_vec(),
             "text/plain",
         );
     };
-    let body = if body_binary {
+    let version = header(&req, "x-syncbase-schema-version").or(param(&query, "schemaVersion"));
+    if let Some(body) = upgrade_required(server.options(), version) {
+        let _ = req.into_body().collect().await;
+        return reply(&body, binary, StatusCode::UPGRADE_REQUIRED);
+    }
+    let (ws, hub) = match server.open(&user.workspace_id) {
+        Ok(w) => w,
+        Err(e) => return error(&e, binary, StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    if path == "/sync/ws" && method == Method::GET {
+        return ws::upgrade(ws, hub, user, query, req);
+    }
+
+    let body_binary = header(&req, "content-type").is_some_and(|c| c.contains(BINARY_MIME));
+    let bytes = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => return error(&format!("body: {e}"), binary, StatusCode::BAD_REQUEST),
+    };
+    let body = if bytes.is_empty() {
+        Ok(WireValue::Object(Vec::new()))
+    } else if body_binary {
         decode_wire(&bytes).map_err(|e| e.to_string())
     } else {
         value::parse_json(&bytes)
@@ -266,123 +409,279 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
         Ok(b) => b,
         Err(e) => return error(&e, binary, StatusCode::BAD_REQUEST),
     };
-    let ws = match server.workspace(&workspace_id) {
-        Ok(ws) => ws,
-        Err(e) => return error(&e, binary, StatusCode::INTERNAL_SERVER_ERROR),
-    };
-
-    if path == "/sync/mutate" {
-        let req = match commit_request(user, groups, &body) {
-            Ok(r) => r,
-            Err(e) => return error(&e, binary, StatusCode::BAD_REQUEST),
-        };
-        return match ws.commit(req).await {
-            Ok(out) => {
-                let mut obj: Obj = vec![
-                    (
-                        "events".into(),
-                        WireValue::Array(
-                            out.events
-                                .iter()
-                                .map(|(ev, g)| value::event_js(ev, Some(g)))
-                                .collect(),
-                        ),
+    let get = method == Method::GET;
+    let post = method == Method::POST;
+    let result = match path.as_str() {
+        "/sync/mutate" if post => {
+            let req = match commit_request(&user, &body) {
+                Ok(r) => r,
+                Err(e) => return error(&e, binary, StatusCode::BAD_REQUEST),
+            };
+            return match ws.commit(req).await {
+                Ok(out) => write(binary, StatusCode::OK, |e| value::mutate_result(e, &out)),
+                Err(e) => error(&e, binary, StatusCode::INTERNAL_SERVER_ERROR),
+            };
+        }
+        "/sync/query" | "/sync/aggregate" | "/sync/explain" if post => {
+            let kind = &path["/sync/".len()..];
+            read(&ws, kind, &body, &user.sync_groups)
+                .map(|out| write(binary, StatusCode::OK, |e| out.emit(e)))
+        }
+        "/sync/delta" if get || post => {
+            let num = |k: &str| {
+                param(&query, k)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .or_else(|| body.get(k).and_then(WireValue::as_f64))
+            };
+            let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
+            let limit = num("limit").unwrap_or(0.0);
+            delta(&ws, after, limit, &user.sync_groups)
+                .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d)))
+        }
+        "/sync/bootstrap" if get || post => {
+            let models: Option<Vec<String>> = match param(&query, "models") {
+                Some(m) => Some(
+                    m.split(',')
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                None => match body.get("models") {
+                    Some(WireValue::Array(items)) => Some(
+                        items
+                            .iter()
+                            .filter_map(|m| m.as_str().map(str::to_string))
+                            .collect(),
                     ),
-                    (
-                        "rejected".into(),
-                        WireValue::Array(
-                            out.rejected
-                                .iter()
-                                .map(|r| {
-                                    WireValue::Object(vec![
-                                        (
-                                            "clientEventId".into(),
-                                            WireValue::String(r.client_event_id.clone()),
-                                        ),
-                                        ("reason".into(), WireValue::String(r.reason.clone())),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    ),
-                    ("headSeq".into(), WireValue::number(out.head_seq as f64)),
-                ];
-                if !out.acked_client_event_ids.is_empty() {
-                    obj.push((
-                        "ackedClientEventIds".into(),
-                        WireValue::Array(
-                            out.acked_client_event_ids
-                                .into_iter()
-                                .map(WireValue::String)
-                                .collect(),
-                        ),
-                    ));
-                }
-                reply(&WireValue::Object(obj), binary, StatusCode::OK)
-            }
-            Err(e) => error(&e, binary, StatusCode::INTERNAL_SERVER_ERROR),
-        };
-    }
-
-    let aggregate = path == "/sync/aggregate";
-    let read = match value::read_body(&body) {
-        Ok(r) => r,
-        Err(e) => return error(&e, binary, StatusCode::BAD_REQUEST),
-    };
-    if ws.schema().get_model(&read.spec.model).is_none() {
-        return error(
-            &format!("unknown model: {}", read.spec.model),
-            binary,
-            StatusCode::BAD_REQUEST,
-        );
-    }
-    if aggregate && read.spec.aggregate.is_none() {
-        return error(
-            "invalid query: POST /sync/aggregate requires spec.aggregate",
-            binary,
-            StatusCode::BAD_REQUEST,
-        );
-    }
-    // The caller's groups, narrowed to the ones the body names.
-    let allowed = match read.sync_groups {
-        Some(asked) => asked.into_iter().filter(|g| groups.contains(g)).collect(),
-        None => groups.into_iter().collect(),
-    };
-    let filter = SyncFilter {
-        sync_groups: allowed,
-        subscriptions: Default::default(),
-    };
-    let result = if aggregate {
-        ws.aggregate(&read.spec, &filter).map(|(r, head)| {
-            write(binary, StatusCode::OK, |e| {
-                value::aggregate_result(e, &r, head)
+                    _ => None,
+                },
+            };
+            bootstrap(&ws, models, &user.sync_groups).map(|(rows, head)| {
+                write(binary, StatusCode::OK, |e| {
+                    value::bootstrap(e, &rows, head, server.options().schema_version)
+                })
             })
-        })
-    } else {
-        ws.query(&read.spec, &filter)
-            .map(|(r, head)| write(binary, StatusCode::OK, |e| value::query_result(e, &r, head)))
+        }
+        "/sync/partial" if get || post => {
+            let field = |q: &str, b: &str| {
+                param(&query, q)
+                    .map(str::to_string)
+                    .or_else(|| body.get(b).and_then(WireValue::as_str).map(str::to_string))
+            };
+            let (Some(model), Some(index), Some(key)) = (
+                field("model", "model"),
+                field("index", "indexName"),
+                field("value", "keyValue"),
+            ) else {
+                return respond(
+                    StatusCode::BAD_REQUEST,
+                    b"Missing model, index, or value query param".to_vec(),
+                    "text/plain",
+                );
+            };
+            let limit = param(&query, "limit")
+                .and_then(|l| l.parse().ok())
+                .or_else(|| body.get("limit").and_then(WireValue::as_f64));
+            let cursor = match param(&query, "cursor") {
+                Some(c) => match value::parse_json(c.as_bytes()) {
+                    Ok(c) => Some(c),
+                    Err(_) => {
+                        return respond(
+                            StatusCode::BAD_REQUEST,
+                            b"Invalid cursor".to_vec(),
+                            "text/plain",
+                        )
+                    }
+                },
+                None => body.get("cursor").cloned(),
+            };
+            partial(&ws, &model, &index, &key, limit, cursor, &user.sync_groups).map(|(r, head)| {
+                write(binary, StatusCode::OK, |e| {
+                    value::partial(e, &model, &r, head, server.options().schema_version)
+                })
+            })
+        }
+        "/sync/partial-batch" if post => {
+            let items = match body.get("requests") {
+                Some(WireValue::Array(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            let mut results = Vec::with_capacity(items.len());
+            let mut failed = None;
+            for r in &items {
+                let s = |k: &str| r.get(k).and_then(WireValue::as_str).unwrap_or_default();
+                match partial(
+                    &ws,
+                    s("model"),
+                    s("indexName"),
+                    s("keyValue"),
+                    None,
+                    None,
+                    &user.sync_groups,
+                ) {
+                    Ok(out) => results.push((s("model").to_string(), out)),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            match failed {
+                Some(e) => Err(e),
+                None => Ok(write(binary, StatusCode::OK, |e| {
+                    e.obj(1);
+                    e.key("results");
+                    e.arr(results.len());
+                    for (model, (r, head)) in &results {
+                        value::partial(e, model, r, *head, server.options().schema_version);
+                    }
+                    e.end();
+                    e.end();
+                })),
+            }
+        }
+        _ => return respond(StatusCode::NOT_FOUND, b"Not Found".to_vec(), "text/plain"),
     };
     match result {
         Ok(res) => res,
-        Err(e) => {
-            let status = match e {
-                Error::InvalidQuery(_)
-                | Error::QueryLimitExceeded(_)
-                | Error::Validation(_)
-                | Error::UnknownModel(_) => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            error(&e.to_string(), binary, status)
+        Err((status, msg)) => error(&msg, binary, status),
+    }
+}
+
+pub type Failure = (StatusCode, String);
+
+/// An engine error as an HTTP status: the client's mistakes are 400s.
+pub fn failure(e: Error) -> Failure {
+    let status = match e {
+        Error::InvalidQuery(_)
+        | Error::QueryLimitExceeded(_)
+        | Error::Validation(_)
+        | Error::UnknownModel(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, e.to_string())
+}
+
+fn bad(msg: impl Into<String>) -> Failure {
+    (StatusCode::BAD_REQUEST, msg.into())
+}
+
+fn filter(groups: Vec<String>) -> SyncFilter {
+    SyncFilter {
+        sync_groups: groups.into_iter().collect(),
+        subscriptions: Default::default(),
+    }
+}
+
+/// What a declarative read answers.
+pub enum ReadOut {
+    Query(QueryResult, u64),
+    Aggregate(AggregateResult, u64),
+    Explain(WireValue),
+}
+
+impl ReadOut {
+    pub fn emit(&self, e: &mut dyn Emit) {
+        match self {
+            ReadOut::Query(r, head) => value::query_result(e, r, *head),
+            ReadOut::Aggregate(r, head) => value::aggregate_result(e, r, *head),
+            ReadOut::Explain(v) => emit::wire(e, v),
         }
     }
 }
 
-/// `{ mutations: PendingMutation[] }` of the caller.
-fn commit_request(
-    user_id: String,
-    sync_groups: Vec<String>,
+/// `query`, `aggregate` or `explain` of a `{ spec, syncGroups?, analyze? }`
+/// body (or a bare spec) over the caller's groups, narrowed to the ones the
+/// body names.
+pub fn read(
+    ws: &Workspace,
+    kind: &str,
     body: &WireValue,
-) -> Result<CommitRequest, String> {
+    groups: &[String],
+) -> Result<ReadOut, Failure> {
+    let read = value::read_body(body).map_err(bad)?;
+    if ws.schema().get_model(&read.spec.model).is_none() {
+        return Err(bad(format!("unknown model: {}", read.spec.model)));
+    }
+    let analyze = match body.get("analyze") {
+        None | Some(WireValue::Undefined) => false,
+        Some(WireValue::Bool(b)) => *b,
+        Some(_) => return Err(bad("analyze must be a boolean")),
+    };
+    if kind == "aggregate" && read.spec.aggregate.is_none() {
+        return Err(bad(
+            "invalid query: POST /sync/aggregate requires spec.aggregate",
+        ));
+    }
+    let allowed = match read.sync_groups {
+        Some(asked) => asked.into_iter().filter(|g| groups.contains(g)).collect(),
+        None => groups.to_vec(),
+    };
+    let f = filter(allowed);
+    match kind {
+        "aggregate" => ws
+            .aggregate(&read.spec, &f)
+            .map(|(r, h)| ReadOut::Aggregate(r, h)),
+        "explain" => ws
+            .explain(&read.spec, &f, analyze)
+            .map(|(x, h)| ReadOut::Explain(value::explain(&x, h))),
+        _ => ws.query(&read.spec, &f).map(|(r, h)| ReadOut::Query(r, h)),
+    }
+    .map_err(failure)
+}
+
+pub fn delta(ws: &Workspace, after: f64, limit: f64, groups: &[String]) -> Result<Delta, Failure> {
+    if !after.is_finite() || after < 0.0 {
+        return Err(bad("lastSeq must be a non-negative number"));
+    }
+    ws.delta(after as u64, groups, limit.max(0.0) as usize)
+        .map_err(failure)
+}
+
+/// The rows of `models` (else of the instant models) the caller sees.
+fn bootstrap(
+    ws: &Workspace,
+    models: Option<Vec<String>>,
+    groups: &[String],
+) -> Result<(Vec<(syncbase_core::RowKey, syncbase_core::RowState)>, u64), Failure> {
+    let models = match models {
+        Some(m) => {
+            if let Some(unknown) = m.iter().find(|m| ws.schema().get_model(m).is_none()) {
+                return Err(bad(format!("unknown model: {unknown}")));
+            }
+            m
+        }
+        None => ws
+            .schema()
+            .models
+            .values()
+            .filter(|m| m.load_strategy == LoadStrategy::Instant)
+            .map(|m| m.name.clone())
+            .collect(),
+    };
+    ws.bootstrap(&models, &filter(groups.to_vec()))
+        .map_err(failure)
+}
+
+/// The rows of one index key (`partialQuerySpec`).
+fn partial(
+    ws: &Workspace,
+    model: &str,
+    index: &str,
+    key: &str,
+    limit: Option<f64>,
+    cursor: Option<WireValue>,
+    groups: &[String],
+) -> Result<(QueryResult, u64), Failure> {
+    if ws.schema().get_model(model).is_none() {
+        return Err(bad(format!("unknown model: {model}")));
+    }
+    let spec = value::partial_spec(ws.schema(), model, index, key, limit, cursor).map_err(bad)?;
+    ws.query(&spec, &filter(groups.to_vec())).map_err(failure)
+}
+
+/// `{ mutations: PendingMutation[] }` of the caller.
+pub fn commit_request(user: &User, body: &WireValue) -> Result<CommitRequest, String> {
     let Some(WireValue::Array(items)) = body.get("mutations") else {
         return Err("request body must be { mutations: PendingMutation[] }".into());
     };
@@ -413,8 +712,8 @@ fn commit_request(
         })
         .collect::<Result<_, String>>()?;
     Ok(CommitRequest {
-        user_id,
-        sync_groups,
+        user_id: user.user_id.clone(),
+        sync_groups: user.sync_groups.clone(),
         mutations,
     })
 }

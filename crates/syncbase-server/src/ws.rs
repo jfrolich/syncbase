@@ -1,0 +1,610 @@
+//! `GET /sync/ws`: the live connection of `WebSocketSyncTransport`
+//! (`packages/client/src/transport.ts`), as the Fan-out of
+//! `packages/runtime/src/fanout.ts` serves it. Frames are JSON text or `SBW1`
+//! binary; a connection answers in `SBW1` once the client sent one.
+//!
+//! Client to server:
+//! - `hello { subscriptions, lastSeq, schemaVersion }`, `subscribe { subscriptions, ackId? }`
+//!   (the whole set; answered `subscribed { ackId }`), `unsubscribe { subscriptions, ackId? }`
+//! - `mutate { mutations }`: committed events come back as every connection
+//!   gets them; refusals and retry acknowledgements as `delta` frames with
+//!   `headSeq: 0`
+//! - `awareness { frame }`: relayed to the workspace's other connections that
+//!   share a sync group, stamped with the sender's user and connection
+//! - `ping` (answered `pong`)
+//! - `delta { lastSeq, limit? }`: the catch-up as a `delta` frame
+//! - with an `id`, `mutate`, `delta`, `query`, `aggregate` and `explain`
+//!   (`{ spec, syncGroups?, analyze? }`) are answered `result { id, result }`
+//!   (what the HTTP endpoint answers) or `error { id, error, status }`
+//!
+//! Server to client: `delta { batch }` for every commit group with events
+//! the connection sees (its sync groups, and its subscription hashes when it
+//! has any), `evict { keys, seq, headSeq }` for rows that left its groups,
+//! `awareness { frame }` (`kind: "gone"` when a peer's last connection
+//! closes), `upgrade_required` (then close 4426). A connection that falls
+//! behind the live stream gets an empty batch whose `prevSeq` is the head:
+//! the client catches up through `/sync/delta`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::header::HeaderValue;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
+use syncbase_core::{decode_wire, is_syncbase_binary, RowKey, WireValue};
+use tokio::sync::{broadcast, mpsc};
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+use crate::auth::User;
+use crate::emit::{self, Emit};
+use crate::http::{self, respond};
+use crate::value::{self, Batch};
+use crate::workspace::{has, sees, Published, Workspace};
+
+/// The live connections of one workspace, for awareness.
+pub struct Hub {
+    awareness: broadcast::Sender<Arc<Awareness>>,
+    /// `(clientId, userId)` of every connection, by connection number.
+    conns: Mutex<HashMap<u64, (String, String)>>,
+    next: AtomicU64,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self {
+            awareness: broadcast::channel(4096).0,
+            conns: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+        }
+    }
+}
+
+/// An awareness frame on its way to the sender's peers.
+struct Awareness {
+    from: u64,
+    /// The sender's groups: a peer must share one (none: every peer).
+    groups: Vec<String>,
+    frame: WireValue,
+}
+
+impl Hub {
+    /// Connections open now.
+    pub fn connections(&self) -> usize {
+        self.conns.lock().len()
+    }
+
+    fn join(&self, client_id: &str, user_id: &str) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.conns
+            .lock()
+            .insert(id, (client_id.to_string(), user_id.to_string()));
+        id
+    }
+
+    /// Forget connection `id`; its peers hear it is gone unless the same
+    /// client reconnected already.
+    fn leave(&self, id: u64, groups: &[String]) {
+        let mut conns = self.conns.lock();
+        let Some((client_id, user_id)) = conns.remove(&id) else {
+            return;
+        };
+        if conns
+            .values()
+            .any(|(c, u)| *c == client_id && *u == user_id)
+        {
+            return;
+        }
+        drop(conns);
+        let frame = WireValue::Object(vec![
+            ("kind".into(), WireValue::String("gone".into())),
+            ("channel".into(), WireValue::String(String::new())),
+            ("clientId".into(), WireValue::String(String::new())),
+            ("userId".into(), WireValue::String(user_id)),
+            ("connectionId".into(), WireValue::String(client_id)),
+            ("payload".into(), WireValue::Bytes(Vec::new())),
+            ("timestampMs".into(), WireValue::number(now_ms())),
+        ]);
+        let _ = self.awareness.send(Arc::new(Awareness {
+            from: id,
+            groups: groups.to_vec(),
+            frame,
+        }));
+    }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
+}
+
+/// Answer the upgrade of `req` and serve the connection once it is upgraded.
+pub fn upgrade(
+    ws: Arc<Workspace>,
+    hub: Arc<Hub>,
+    user: User,
+    query: Vec<(String, String)>,
+    mut req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let key = req
+        .headers()
+        .get("sec-websocket-key")
+        .map(|k| derive_accept_key(k.as_bytes()));
+    let is_upgrade = req
+        .headers()
+        .get("upgrade")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let Some(accept) = key.filter(|_| is_upgrade) else {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            b"Upgrade failed".to_vec(),
+            "text/plain",
+        );
+    };
+    let param = |k: &str| query.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let client_id = param("clientId").unwrap_or_else(|| format!("conn-{}", now_ms()));
+    let last_seq = param("lastSeq")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(&mut req).await else {
+            return;
+        };
+        let stream =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+        let conn = Conn {
+            id: hub.join(&client_id, &user.user_id),
+            client_id,
+            user,
+            binary: false,
+            subscriptions: HashSet::new(),
+            last_sent: last_seq.max(0.0) as u64,
+            lagged: false,
+        };
+        run(stream, ws, hub, conn).await;
+    });
+    let mut res = respond(StatusCode::SWITCHING_PROTOCOLS, Vec::new(), "text/plain");
+    let h = res.headers_mut();
+    h.remove(hyper::header::CONTENT_TYPE);
+    h.insert(
+        hyper::header::UPGRADE,
+        HeaderValue::from_static("websocket"),
+    );
+    h.insert(
+        hyper::header::CONNECTION,
+        HeaderValue::from_static("Upgrade"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&accept) {
+        h.insert("sec-websocket-accept", v);
+    }
+    res
+}
+
+/// One connection's state.
+struct Conn {
+    id: u64,
+    client_id: String,
+    user: User,
+    /// The client spoke `SBW1`: answer in it.
+    binary: bool,
+    subscriptions: HashSet<u32>,
+    /// The head of the last batch sent (`prevSeq` of the next).
+    last_sent: u64,
+    /// Commit groups were missed: the next one is replaced by a catch-up nudge.
+    lagged: bool,
+}
+
+/// A frame written by `body`, as text or `SBW1`.
+fn frame(binary: bool, body: impl FnOnce(&mut dyn Emit)) -> Message {
+    let (bytes, _) = http::encode(binary, body);
+    if binary {
+        Message::Binary(bytes.into())
+    } else {
+        Message::Text(String::from_utf8(bytes).unwrap_or_default().into())
+    }
+}
+
+/// `{ type, batch }`.
+fn batch_frame(binary: bool, b: &Batch) -> Message {
+    frame(binary, |e| {
+        e.obj(2);
+        e.key("type");
+        e.str("delta");
+        e.key("batch");
+        value::server_batch(e, b);
+        e.end();
+    })
+}
+
+/// `{ type, ...entries }` of a value built as a tree.
+fn message(binary: bool, kind: &str, entries: Vec<(String, WireValue)>) -> Message {
+    let mut all = vec![("type".to_string(), WireValue::String(kind.into()))];
+    all.extend(entries);
+    frame(binary, |e| emit::wire(e, &WireValue::Object(all)))
+}
+
+/// `{ type: "result", id, result }` with `result` written by `body`.
+fn result_frame(binary: bool, id: &WireValue, body: impl FnOnce(&mut dyn Emit)) -> Message {
+    frame(binary, |e| {
+        e.obj(3);
+        e.key("type");
+        e.str("result");
+        e.key("id");
+        emit::wire(e, id);
+        e.key("result");
+        body(e);
+        e.end();
+    })
+}
+
+fn error_frame(binary: bool, id: &WireValue, status: StatusCode, msg: &str) -> Message {
+    message(
+        binary,
+        "error",
+        vec![
+            ("id".into(), id.clone()),
+            ("error".into(), WireValue::String(msg.into())),
+            (
+                "status".into(),
+                WireValue::number(f64::from(status.as_u16())),
+            ),
+        ],
+    )
+}
+
+async fn run(
+    stream: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+    ws: Arc<Workspace>,
+    hub: Arc<Hub>,
+    mut c: Conn,
+) {
+    let (mut sink, mut source) = stream.split();
+    let mut live = ws.subscribe();
+    let mut aware = hub.awareness.subscribe();
+    // Answers of work done off the loop (commits).
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    loop {
+        let outgoing: Vec<Message> = tokio::select! {
+            msg = source.next() => {
+                let parsed = match msg {
+                    Some(Ok(Message::Text(t))) => value::parse_json(t.as_bytes()).ok(),
+                    Some(Ok(Message::Binary(b))) => {
+                        if is_syncbase_binary(&b) {
+                            c.binary = true;
+                            decode_wire(&b).ok()
+                        } else {
+                            value::parse_json(&b).ok()
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => None,
+                };
+                match parsed {
+                    Some(msg) => match on_message(&ws, &hub, &mut c, msg, &out_tx) {
+                        Step::Send(out) => out,
+                        Step::Close(out, code, reason) => {
+                            for m in out {
+                                let _ = sink.send(m).await;
+                            }
+                            let _ = sink
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::from(code),
+                                    reason: reason.into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                    },
+                    None => Vec::new(),
+                }
+            }
+            p = live.recv() => match p {
+                Ok(p) => c.publish(&p),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    c.lagged = true;
+                    Vec::new()
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            a = aware.recv() => match a {
+                Ok(a) if a.from != c.id
+                    && (a.groups.is_empty() || a.groups.iter().any(|g| has(&c.user.sync_groups, g))) =>
+                {
+                    vec![message(c.binary, "awareness", vec![("frame".into(), a.frame.clone())])]
+                }
+                _ => Vec::new(),
+            },
+            Some(m) = out_rx.recv() => vec![m],
+        };
+        for m in outgoing {
+            if sink.send(m).await.is_err() {
+                hub.leave(c.id, &c.user.sync_groups);
+                return;
+            }
+        }
+    }
+    hub.leave(c.id, &c.user.sync_groups);
+}
+
+enum Step {
+    Send(Vec<Message>),
+    /// Send these, then close with a code and reason.
+    Close(Vec<Message>, u16, &'static str),
+}
+
+fn hashes(v: Option<&WireValue>) -> Option<Vec<u32>> {
+    match v {
+        Some(WireValue::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(WireValue::as_f64)
+                .filter(|n| n.is_finite())
+                .map(|n| n as i64 as u32)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn on_message(
+    ws: &Arc<Workspace>,
+    hub: &Hub,
+    c: &mut Conn,
+    msg: WireValue,
+    out: &mpsc::UnboundedSender<Message>,
+) -> Step {
+    let kind = msg.get("type").and_then(WireValue::as_str).unwrap_or("");
+    let id = msg.get("id").cloned();
+    let binary = c.binary;
+    let groups = &c.user.sync_groups;
+    let sent = |m: Message| Step::Send(vec![m]);
+    let ack = |c: &Conn| match msg.get("ackId").and_then(WireValue::as_f64) {
+        Some(ack) => vec![message(
+            c.binary,
+            "subscribed",
+            vec![("ackId".into(), WireValue::number(ack))],
+        )],
+        None => Vec::new(),
+    };
+    match kind {
+        "hello" | "subscribe" => {
+            if let Some(h) = hashes(msg.get("subscriptions")) {
+                c.subscriptions = h.into_iter().collect();
+            }
+            if kind == "hello" {
+                if let Some(seq) = msg.get("lastSeq").and_then(WireValue::as_f64) {
+                    c.last_sent = seq.max(0.0) as u64;
+                }
+                let version = msg
+                    .get("schemaVersion")
+                    .and_then(WireValue::as_f64)
+                    .map(|v| v.to_string());
+                if let Some(WireValue::Object(mut body)) =
+                    http::upgrade_required(ws.options(), version.as_deref())
+                {
+                    body.retain(|(k, _)| k != "error");
+                    return Step::Close(
+                        vec![message(binary, "upgrade_required", body)],
+                        4426,
+                        "upgrade_required",
+                    );
+                }
+            }
+            Step::Send(ack(c))
+        }
+        "unsubscribe" => {
+            for h in hashes(msg.get("subscriptions")).unwrap_or_default() {
+                c.subscriptions.remove(&h);
+            }
+            Step::Send(ack(c))
+        }
+        "ping" => sent(message(
+            binary,
+            "pong",
+            id.map(|id| vec![("id".into(), id)]).unwrap_or_default(),
+        )),
+        "awareness" => {
+            let Some(WireValue::Object(entries)) = msg.get("frame") else {
+                return Step::Send(Vec::new());
+            };
+            let get = |k: &str| entries.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+            // Only the server reports a closed connection.
+            if get("kind").and_then(WireValue::as_str) == Some("gone") {
+                return Step::Send(Vec::new());
+            }
+            let payload = match get("payload") {
+                Some(WireValue::Bytes(b)) => b.clone(),
+                Some(WireValue::Array(items)) => items
+                    .iter()
+                    .map(|i| i.as_f64().unwrap_or(0.0) as u8)
+                    .collect(),
+                _ => return Step::Send(Vec::new()),
+            };
+            // Who a frame is from comes from the connection, not from what the client wrote.
+            let mut frame: Vec<(String, WireValue)> = entries
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "payload" | "userId" | "connectionId"))
+                .cloned()
+                .collect();
+            frame.push(("payload".into(), WireValue::Bytes(payload)));
+            frame.push(("userId".into(), WireValue::String(c.user.user_id.clone())));
+            frame.push((
+                "connectionId".into(),
+                WireValue::String(c.client_id.clone()),
+            ));
+            let _ = hub.awareness.send(Arc::new(Awareness {
+                from: c.id,
+                groups: groups.clone(),
+                frame: WireValue::Object(frame),
+            }));
+            Step::Send(Vec::new())
+        }
+        "mutate" => {
+            let req = match http::commit_request(&c.user, &msg) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Step::Send(
+                        id.map(|id| vec![error_frame(binary, &id, StatusCode::BAD_REQUEST, &e)])
+                            .unwrap_or_default(),
+                    )
+                }
+            };
+            let ws = ws.clone();
+            let out = out.clone();
+            tokio::spawn(async move {
+                let result = ws.commit(req).await;
+                let frames = match (result, id) {
+                    (Ok(o), Some(id)) => {
+                        vec![result_frame(binary, &id, |e| value::mutate_result(e, &o))]
+                    }
+                    (Err(e), Some(id)) => {
+                        vec![error_frame(
+                            binary,
+                            &id,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &e,
+                        )]
+                    }
+                    // `routeBatchResults`: refusals and acknowledgements go to the
+                    // sender with `headSeq: 0` (they never move its cursor).
+                    (Ok(o), None) => {
+                        let mut f = Vec::new();
+                        if !o.rejected.is_empty() {
+                            f.push(batch_frame(
+                                binary,
+                                &Batch {
+                                    rejected: &o.rejected,
+                                    ..Batch::new(&[], 0)
+                                },
+                            ));
+                        }
+                        if !o.acked_client_event_ids.is_empty() {
+                            f.push(batch_frame(
+                                binary,
+                                &Batch {
+                                    acked: &o.acked_client_event_ids,
+                                    ..Batch::new(&[], 0)
+                                },
+                            ));
+                        }
+                        f
+                    }
+                    (Err(_), None) => Vec::new(),
+                };
+                for f in frames {
+                    let _ = out.send(f);
+                }
+            });
+            Step::Send(Vec::new())
+        }
+        "delta" => {
+            let num = |k: &str| msg.get(k).and_then(WireValue::as_f64);
+            let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
+            let result = http::delta(ws, after, num("limit").unwrap_or(0.0), groups);
+            sent(match (result, id) {
+                (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d)),
+                (Ok(d), None) => frame(binary, |e| {
+                    e.obj(2);
+                    e.key("type");
+                    e.str("delta");
+                    e.key("batch");
+                    value::delta(e, &d);
+                    e.end();
+                }),
+                (Err((status, e)), Some(id)) => error_frame(binary, &id, status, &e),
+                (Err((status, e)), None) => error_frame(binary, &WireValue::Null, status, &e),
+            })
+        }
+        "query" | "aggregate" | "explain" => {
+            let id = id.unwrap_or(WireValue::Null);
+            sent(match http::read(ws, kind, &msg, groups) {
+                Ok(r) => result_frame(binary, &id, |e| r.emit(e)),
+                Err((status, e)) => error_frame(binary, &id, status, &e),
+            })
+        }
+        _ => Step::Send(Vec::new()),
+    }
+}
+
+impl Conn {
+    /// The frames a commit group makes for this connection (`broadcastDelta`).
+    fn publish(&mut self, p: &Published) -> Vec<Message> {
+        if std::mem::take(&mut self.lagged) {
+            // Some groups never reached this connection: send it to `/sync/delta`.
+            self.last_sent = self.last_sent.max(p.head_seq);
+            return vec![batch_frame(
+                self.binary,
+                &Batch {
+                    prev_seq: Some(p.head_seq),
+                    ..Batch::new(&[], 0)
+                },
+            )];
+        }
+        let groups = &self.user.sync_groups;
+        let matching: Vec<_> = p
+            .records
+            .iter()
+            .filter(|r| {
+                sees(groups, r.visible_groups())
+                    && (self.subscriptions.is_empty()
+                        || r.sub_hashes.is_empty()
+                        || r.sub_hashes.iter().any(|h| self.subscriptions.contains(h)))
+            })
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        if !matching.is_empty() {
+            let prev = self.last_sent;
+            self.last_sent = prev.max(p.head_seq);
+            out.push(batch_frame(
+                self.binary,
+                &Batch {
+                    prev_seq: Some(prev),
+                    ..Batch::new(&matching, p.head_seq)
+                },
+            ));
+        }
+        // Rows that moved out of this connection's groups.
+        let mut evicted: Vec<RowKey> = Vec::new();
+        let mut seq = 0;
+        for r in &p.records {
+            let had = r.groups.removed.iter().any(|g| has(groups, g));
+            if had && !sees(groups, &r.groups.after) {
+                evicted.push(r.event.op.row_key());
+                seq = seq.max(r.event.seq);
+            }
+        }
+        if !evicted.is_empty() {
+            let keys = evicted
+                .into_iter()
+                .map(|k| {
+                    WireValue::Object(vec![
+                        ("model".into(), WireValue::String(k.model)),
+                        ("id".into(), WireValue::String(k.id)),
+                    ])
+                })
+                .collect();
+            out.push(message(
+                self.binary,
+                "evict",
+                vec![
+                    ("keys".into(), WireValue::Array(keys)),
+                    ("seq".into(), WireValue::number(seq as f64)),
+                    ("headSeq".into(), WireValue::number(p.head_seq as f64)),
+                ],
+            ));
+        }
+        out
+    }
+}

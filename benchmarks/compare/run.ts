@@ -6,9 +6,10 @@
  *                                 [--label name] [--iterations 300] [--concurrency 16]
  *                                 [--skip countByStatus,searchCommon]
  *
- * Systems: syncbase-server, syncbase-rust, syncbase-rust-bin, syncbase-engine,
- * postgres, postgres-async, mysql, mysql-relaxed, sqlite. `syncbase-rust` and
- * `syncbase-rust-bin` (`SBW1` bodies) run `target/release/syncbase-server`
+ * Systems: syncbase-server, syncbase-rust, syncbase-rust-bin, syncbase-rust-ws,
+ * syncbase-engine, postgres, postgres-async, mysql, mysql-relaxed, sqlite.
+ * `syncbase-rust`, `syncbase-rust-bin` (`SBW1` bodies) and `syncbase-rust-ws`
+ * (`SBW1` frames over `/sync/ws`) run `target/release/syncbase-server`
  * (`cargo build --release -p syncbase-server`). Postgres and MySQL are reached
  * at `PG_URL` and `MYSQL_URL` (defaults: the containers of the README).
  * Writes `results/<label>.json` and `results/<label>.md` after every system.
@@ -43,6 +44,7 @@ const FACTORIES: Record<string, () => System> = {
   "syncbase-server": () => syncbaseServer(path.join(SCRATCH, "syncbase-server")),
   "syncbase-rust": () => syncbaseRust(path.join(SCRATCH, "syncbase-rust")),
   "syncbase-rust-bin": () => syncbaseRust(path.join(SCRATCH, "syncbase-rust-bin"), { binary: true }),
+  "syncbase-rust-ws": () => syncbaseRust(path.join(SCRATCH, "syncbase-rust-ws"), { ws: true }),
   "syncbase-engine": () => syncbaseEmbedded(),
   postgres: () => postgres(PG_URL),
   "postgres-async": () => postgres(PG_URL, { asyncCommit: true }),

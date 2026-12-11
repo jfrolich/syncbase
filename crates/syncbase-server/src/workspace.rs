@@ -9,31 +9,38 @@
 //!   lock, applies them to the engine as one batch under a short write lock
 //!   (the memtable is updated in place, the WAL record written), releases
 //!   the lock, makes the WAL durable with one `fdatasync` for the whole group
-//!   and only then answers every request of it.
+//!   and only then answers every request of it, keeps its events in the
+//!   recent-event history (`/sync/delta`) and publishes them to live
+//!   connections (`/sync/ws`).
 //! - **Flushes and compactions** run on a job thread as the engine's
-//!   resumable jobs, a few milliseconds of work per write lock, so neither
-//!   readers nor the writer wait for a whole flush.
+//!   resumable jobs, a short slice of work per write lock. The job thread
+//!   hands the lock over fairly and waits while the writer wants it, so a
+//!   compaction holds a commit up for one slice at most.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 use syncbase_core::{
-    AggregateResult, CommittedEvent, FsObjectStore, JobRequest, JobStep, MutationOp, QueryResult,
-    QuerySpec, RejectedEvent, Result, RowKey, SchemaDescriptor, ServerBatch, StepBudget,
-    SyncFilter, SyncbaseEngine, WalStore,
+    subscription_hash, AggregateResult, CommittedEvent, FieldValue, FsObjectStore, IndexExplain,
+    JobRequest, JobStep, ModelSchema, MutationOp, QueryResult, QuerySpec, RejectedEvent, Result,
+    RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget, SyncFilter, SyncbaseEngine, Value,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 
-use crate::wal::ServerWal;
+use crate::auth::Auth;
+use crate::wal::{EventGroups, ServerWal};
 
 pub type Engine = SyncbaseEngine<FsObjectStore, ServerWal>;
 
 /// Client event ids remembered for idempotent retries.
 const DEDUP_CAPACITY: usize = 1 << 20;
+/// Commit groups a live connection may fall behind before it is told to catch up.
+const LIVE_BACKLOG: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -47,6 +54,17 @@ pub struct Options {
     pub job_step: Duration,
     /// Mutations one commit group takes at most.
     pub max_group_mutations: usize,
+    /// `fdatasync` the WAL before answering a commit (`false`: relaxed
+    /// durability, a crash may lose the last commits it answered).
+    pub wal_fsync: bool,
+    /// Committed events kept in memory for `/sync/delta`.
+    pub delta_retain: usize,
+    /// Who a request is (`--dev-auth` or `--jwt-secret`).
+    pub auth: Auth,
+    /// The schema version the server serves (a lockfile's `schemaVersion`).
+    pub schema_version: u32,
+    /// Older clients get HTTP 426 (a lockfile's `minClientVersion`).
+    pub min_client_version: u32,
 }
 
 impl Default for Options {
@@ -55,8 +73,13 @@ impl Default for Options {
             cache_bytes: 256 << 20,
             flush_rows: 8192,
             compact_l0: 4,
-            job_step: Duration::from_millis(2),
+            job_step: Duration::from_micros(500),
             max_group_mutations: 20_000,
+            wal_fsync: true,
+            delta_retain: 50_000,
+            auth: Auth::Dev,
+            schema_version: 1,
+            min_client_version: 1,
         }
     }
 }
@@ -78,14 +101,65 @@ pub struct CommitRequest {
     pub mutations: Vec<Mutation>,
 }
 
+/// A committed event as clients get it: the event (a row that moved into
+/// new groups or came back carries its whole state as a put), the row's
+/// groups after it and the ones it lost, and the subscription hashes of the
+/// slices it touches (`computeRowSubHashes`).
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub event: CommittedEvent,
+    pub groups: EventGroups,
+    pub sub_hashes: Vec<u32>,
+    /// The client's shape of the record (`value::record_js`), built once.
+    pub js: std::sync::OnceLock<syncbase_core::WireValue>,
+}
+
+impl Record {
+    pub fn new(event: CommittedEvent, groups: EventGroups, sub_hashes: Vec<u32>) -> Self {
+        Self {
+            event,
+            groups,
+            sub_hashes,
+            js: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The groups a reader must share to see the event (`eventSyncGroups`; none: public).
+    pub fn visible_groups(&self) -> &[String] {
+        if self.groups.after.is_empty() {
+            self.event.op.sync_groups().unwrap_or_default()
+        } else {
+            &self.groups.after
+        }
+    }
+}
+
+/// One commit group as live connections get it.
+#[derive(Debug)]
+pub struct Published {
+    pub records: Vec<Arc<Record>>,
+    pub head_seq: u64,
+}
+
 /// What a commit returns (`ServerBatch` plus acknowledgements).
 #[derive(Debug, Clone, Default)]
 pub struct CommitOutcome {
-    /// Committed events with the row's sync groups after each.
-    pub events: Vec<(CommittedEvent, Vec<String>)>,
+    pub events: Vec<Arc<Record>>,
     pub rejected: Vec<RejectedEvent>,
     pub acked_client_event_ids: Vec<String>,
     pub head_seq: u64,
+}
+
+/// `/sync/delta`: the caller's events after its cursor.
+#[derive(Debug, Clone, Default)]
+pub struct Delta {
+    pub events: Vec<Arc<Record>>,
+    pub head_seq: u64,
+    /// The cursor is older than the history kept: the client must bootstrap.
+    pub rebootstrap_required: bool,
+    pub has_more: bool,
+    /// Rows that left the caller's groups.
+    pub evicted: Vec<RowKey>,
 }
 
 type Reply = oneshot::Sender<std::result::Result<CommitOutcome, String>>;
@@ -104,12 +178,23 @@ struct JobState {
     error: Option<String>,
 }
 
+/// Recently committed events, oldest first: every event after `covered_from`.
+struct History {
+    records: VecDeque<Arc<Record>>,
+    covered_from: u64,
+    head: u64,
+}
+
 pub struct Workspace {
     engine: RwLock<Engine>,
     wal: ServerWal,
     schema: SchemaDescriptor,
     opts: Options,
     commits: Mutex<Option<mpsc::Sender<(CommitRequest, Reply)>>>,
+    /// The writer is about to take, or holds, an engine lock.
+    writer_wants_engine: AtomicBool,
+    history: RwLock<History>,
+    live: broadcast::Sender<Arc<Published>>,
     jobs: Mutex<JobState>,
     jobs_cv: Condvar,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -121,17 +206,29 @@ impl Workspace {
     pub fn open(dir: &Path, schema: SchemaDescriptor, opts: Options) -> Result<Arc<Self>> {
         std::fs::create_dir_all(dir)
             .map_err(|e| syncbase_core::Error::Storage(format!("{}: {e}", dir.display())))?;
-        let wal = ServerWal::open(dir)?;
+        let wal = ServerWal::open(dir, opts.wal_fsync)?;
         let objects = FsObjectStore::open(dir.join("objects"))?;
         let mut engine = SyncbaseEngine::open(schema.clone(), objects, wal.clone())?;
         engine.set_defer_jobs(true);
         engine.set_block_cache_bytes(opts.cache_bytes);
-        // Client retries of events still in the WAL stay idempotent across a restart.
+        // Client retries of events still in the WAL stay idempotent across a
+        // restart, and `/sync/delta` serves them from memory.
         let mut dedup = Dedup::default();
-        for ev in wal.read_from(0)? {
+        let replayed = wal.read_history(0)?;
+        let head = engine.head_seq();
+        let mut history = History {
+            records: VecDeque::new(),
+            covered_from: replayed.first().map_or(head, |(e, _)| e.seq - 1),
+            head,
+        };
+        for (ev, groups) in replayed {
             for id in ev.confirmed_client_ids() {
                 dedup.insert(id.clone());
             }
+            history.push(
+                Arc::new(Record::new(ev, groups.unwrap_or_default(), Vec::new())),
+                opts.delta_retain,
+            );
         }
         let (tx, rx) = mpsc::channel();
         let ws = Arc::new(Self {
@@ -140,6 +237,9 @@ impl Workspace {
             schema,
             opts,
             commits: Mutex::new(Some(tx)),
+            writer_wants_engine: AtomicBool::new(false),
+            history: RwLock::new(history),
+            live: broadcast::channel(LIVE_BACKLOG).0,
             jobs: Mutex::new(JobState {
                 wake: true,
                 ..JobState::default()
@@ -169,6 +269,10 @@ impl Workspace {
         &self.schema
     }
 
+    pub fn options(&self) -> &Options {
+        &self.opts
+    }
+
     // -----------------------------------------------------------------------
     // Reads
     // -----------------------------------------------------------------------
@@ -191,8 +295,116 @@ impl Workspace {
         Ok((result, engine.head_seq()))
     }
 
+    /// The plan of `spec` and, with `analyze`, what running it cost.
+    pub fn explain(
+        &self,
+        spec: &QuerySpec,
+        groups: &SyncFilter,
+        analyze: bool,
+    ) -> Result<(IndexExplain, u64)> {
+        let engine = self.engine.read();
+        let result = engine
+            .confirmed_view()
+            .explain(spec, Some(groups), analyze)?;
+        Ok((result, engine.head_seq()))
+    }
+
+    /// Every live row of `models` that `groups` may see, and the head they are at.
+    pub fn bootstrap(
+        &self,
+        models: &[String],
+        groups: &SyncFilter,
+    ) -> Result<(Vec<(RowKey, RowState)>, u64)> {
+        let engine = self.engine.read();
+        let view = engine.confirmed_view();
+        let mut rows = Vec::new();
+        for m in models {
+            rows.extend(view.scan_model(m, Some(groups))?);
+        }
+        Ok((rows, engine.head_seq()))
+    }
+
     pub fn head_seq(&self) -> u64 {
         self.engine.read().head_seq()
+    }
+
+    /// Committed events after `after_seq` the caller (`groups`) may see, at
+    /// most `limit` (0: all), from memory or else read back from the WAL.
+    pub fn delta(&self, after_seq: u64, groups: &[String], limit: usize) -> Result<Delta> {
+        let (records, head) = {
+            let h = self.history.read();
+            if after_seq >= h.head {
+                return Ok(Delta {
+                    head_seq: h.head,
+                    ..Delta::default()
+                });
+            }
+            let from = h.records.partition_point(|r| r.event.seq <= after_seq);
+            if after_seq >= h.covered_from {
+                (
+                    Some(h.records.range(from..).cloned().collect::<Vec<_>>()),
+                    h.head,
+                )
+            } else {
+                (None, h.head)
+            }
+        };
+        let records = match records {
+            Some(r) => r,
+            // Older than memory: the WAL, when it reaches back to the cursor.
+            None if self
+                .wal
+                .first_seq()
+                .is_some_and(|first| first <= after_seq + 1) =>
+            {
+                self.wal
+                    .read_history(after_seq)?
+                    .into_iter()
+                    .filter(|(e, _)| e.seq <= head)
+                    .map(|(event, groups)| {
+                        Arc::new(Record::new(event, groups.unwrap_or_default(), Vec::new()))
+                    })
+                    .collect()
+            }
+            None => {
+                return Ok(Delta {
+                    head_seq: head,
+                    rebootstrap_required: true,
+                    ..Delta::default()
+                })
+            }
+        };
+        // `DeltaFold`: the events the caller sees, and the rows it lost (in
+        // the order they last left).
+        let mut events = Vec::new();
+        let mut evicted: HashMap<RowKey, usize> = HashMap::new();
+        for (i, r) in records.into_iter().enumerate() {
+            let key = r.event.op.row_key();
+            if sees(groups, r.visible_groups()) {
+                evicted.remove(&key);
+                events.push(r);
+            } else if r.groups.removed.iter().any(|g| has(groups, g)) {
+                evicted.insert(key, i);
+            }
+        }
+        let mut evicted: Vec<(RowKey, usize)> = evicted.into_iter().collect();
+        evicted.sort_by_key(|(_, i)| *i);
+        let has_more = limit > 0 && events.len() > limit;
+        if has_more {
+            events.truncate(limit);
+        }
+        Ok(Delta {
+            events,
+            head_seq: head,
+            rebootstrap_required: false,
+            has_more,
+            evicted: evicted.into_iter().map(|(k, _)| k).collect(),
+        })
+    }
+
+    /// Commit groups as they become durable, for live connections.
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Published>> {
+        self.live.subscribe()
     }
 
     // -----------------------------------------------------------------------
@@ -225,8 +437,10 @@ impl Workspace {
                 }
             }
             let (requests, replies): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-            let outcome = self.commit_group(&requests, &mut dedup);
-            match outcome {
+            self.writer_wants_engine.store(true, Ordering::Release);
+            let result = self.commit_group(requests, &mut dedup);
+            self.writer_wants_engine.store(false, Ordering::Release);
+            match result {
                 Ok(outcomes) => {
                     for (reply, out) in replies.into_iter().zip(outcomes) {
                         let _ = reply.send(Ok(out));
@@ -245,210 +459,295 @@ impl Workspace {
     /// Plan, apply and make durable one commit group; one outcome per request.
     fn commit_group(
         &self,
-        requests: &[CommitRequest],
+        requests: Vec<CommitRequest>,
         dedup: &mut Dedup,
     ) -> Result<Vec<CommitOutcome>> {
         let mut outcomes: Vec<CommitOutcome> = vec![CommitOutcome::default(); requests.len()];
-        // (request index, event, client ids, groups after) of every planned event.
-        let mut planned: Vec<(usize, CommittedEvent, Vec<String>, Vec<String>)> = Vec::new();
-        {
-            let engine = self.engine.read();
-            let view = engine.confirmed_view();
-            let mut head = engine.head_seq();
-            // Rows this group wrote already: (sync groups, deleted).
-            let mut staged: HashMap<RowKey, (BTreeSet<String>, bool)> = HashMap::new();
-            let mut group_ids: BTreeSet<String> = BTreeSet::new();
-            for (ri, req) in requests.iter().enumerate() {
-                let allowed: BTreeSet<&str> = req.sync_groups.iter().map(String::as_str).collect();
-                let out = &mut outcomes[ri];
-                for m in &req.mutations {
-                    let mut ids = vec![m.client_event_id.clone()];
-                    ids.extend(
-                        m.coalesced_client_event_ids
-                            .iter()
-                            .filter(|c| **c != m.client_event_id)
-                            .cloned(),
-                    );
-                    let reject = |out: &mut CommitOutcome, reason: String| {
-                        out.rejected.extend(ids.iter().map(|c| RejectedEvent {
-                            client_event_id: c.clone(),
-                            reason: reason.clone(),
-                        }));
-                    };
-                    let op = match &m.op {
-                        Ok(op) => op,
-                        Err(reason) => {
-                            reject(out, format!("invalid mutation: {reason}"));
-                            continue;
-                        }
-                    };
-                    let keys = op_keys(op);
-                    if keys.iter().any(|k| k.model.starts_with("__sb_")) {
-                        reject(out, "forbidden: reserved system model".into());
-                        continue;
-                    }
-                    if ids
-                        .iter()
-                        .all(|c| dedup.contains(c) || group_ids.contains(c))
-                    {
-                        out.acked_client_event_ids.extend(ids.iter().cloned());
-                        continue;
-                    }
-                    if let Some(k) = keys
-                        .iter()
-                        .find(|k| self.schema.get_model(&k.model).is_none())
-                    {
-                        reject(out, format!("unknown model: {}", k.model));
-                        continue;
-                    }
-                    if let MutationOp::Command { name, .. } = op {
-                        reject(out, format!("unknown command '{name}'"));
-                        continue;
-                    }
-                    let key = op.row_key();
-                    let (prev_groups, prev_deleted, exists) = match staged.get(&key) {
-                        Some((g, d)) => (g.clone(), *d, true),
-                        None => match view.get_raw(&key)? {
-                            Some(row) => (row.sync_groups.clone(), row.is_deleted(), true),
-                            None => (BTreeSet::new(), false, false),
-                        },
-                    };
-                    let live = exists && !prev_deleted;
-                    if live
-                        && !prev_groups.is_empty()
-                        && !prev_groups.iter().any(|g| allowed.contains(g.as_str()))
-                    {
-                        reject(
-                            out,
-                            "forbidden: user lacks sync group access to target row".into(),
-                        );
-                        continue;
-                    }
-                    let target: &[String] = op.sync_groups().unwrap_or_default();
-                    if !target.iter().all(|g| allowed.contains(g.as_str())) {
-                        reject(
-                            out,
-                            "forbidden: user lacks sync group access to target sync groups".into(),
-                        );
-                        continue;
-                    }
-                    let prefixes = self
-                        .schema
-                        .get_model(&key.model)
-                        .map_or(&[][..], |m| &m.allowed_sync_group_prefixes);
-                    if !prefixes.is_empty()
-                        && !target
-                            .iter()
-                            .all(|g| prefixes.iter().any(|p| g.starts_with(p.as_str())))
-                    {
-                        reject(
-                            out,
-                            format!(
-                                "forbidden: target sync groups must match allowed prefixes ({})",
-                                prefixes.join(", ")
-                            ),
-                        );
-                        continue;
-                    }
-                    if exists
-                        && prev_deleted
-                        && matches!(op, MutationOp::Patch { .. } | MutationOp::CrdtUpdate { .. })
-                    {
-                        reject(out, "conflict: cannot patch or update a deleted row".into());
-                        continue;
-                    }
-                    head += 1;
-                    let mut ev =
-                        CommittedEvent::new(head, Some(m.client_event_id.clone()), op.clone());
-                    if ids.len() > 1 {
-                        ev.coalesced_client_event_ids = Some(ids.clone());
-                    }
-                    let after = match op {
-                        MutationOp::Delete { .. } => (prev_groups.clone(), true),
-                        MutationOp::Put { .. } => (
-                            if target.is_empty() {
-                                prev_groups.clone()
-                            } else {
-                                target.iter().cloned().collect()
-                            },
-                            false,
-                        ),
-                        _ => (
-                            if target.is_empty() {
-                                prev_groups.clone()
-                            } else {
-                                target.iter().cloned().collect()
-                            },
-                            prev_deleted,
-                        ),
-                    };
-                    let effective = if after.0.is_empty() {
-                        prev_groups.iter().cloned().collect()
-                    } else {
-                        after.0.iter().cloned().collect()
-                    };
-                    staged.insert(key, after);
-                    group_ids.extend(ids.iter().cloned());
-                    planned.push((ri, ev, ids, effective));
-                }
+        let (mut planned, mut events) = self.plan(requests, dedup, &mut outcomes)?;
+        if planned.is_empty() {
+            let head = self.head_seq();
+            for out in &mut outcomes {
+                out.head_seq = head;
             }
+            return Ok(outcomes);
         }
 
-        if !planned.is_empty() {
-            let mut engine = self.engine.write();
-            let events: Vec<CommittedEvent> = planned.iter().map(|p| p.1.clone()).collect();
-            let head_seq = events.last().map_or(0, |e| e.seq);
-            if engine
-                .apply_server_batch(&ServerBatch {
-                    events,
+        let mut engine = self.engine.write();
+        self.wal.stage_groups(
+            planned
+                .iter()
+                .zip(&events)
+                .map(|(p, e)| (e.seq, p.groups.clone())),
+        );
+        let mut batch = ServerBatch {
+            head_seq: events.last().map_or(0, |e| e.seq),
+            events: std::mem::take(&mut events),
+            rejected: Vec::new(),
+        };
+        if engine.apply_server_batch(&batch).is_ok() {
+            events = batch.events;
+        } else {
+            // Nothing of the batch applied: apply its events one at a time, renumbered,
+            // and reject the ones the engine refuses.
+            self.wal.clear_staged();
+            let mut kept = Vec::with_capacity(planned.len());
+            for (p, mut ev) in planned.drain(..).zip(batch.events.drain(..)) {
+                ev.seq = engine.head_seq() + 1;
+                self.wal.stage_groups([(ev.seq, p.groups.clone())]);
+                let one = ServerBatch {
+                    head_seq: ev.seq,
+                    events: vec![ev],
                     rejected: Vec::new(),
-                    head_seq,
-                })
-                .is_err()
-            {
-                // Nothing of the batch applied: apply its events one at a time, renumbered,
-                // and reject the ones the engine refuses.
-                let mut kept = Vec::with_capacity(planned.len());
-                for (ri, mut ev, ids, groups) in planned.drain(..) {
-                    ev.seq = engine.head_seq() + 1;
-                    let batch = ServerBatch {
-                        events: vec![ev.clone()],
-                        rejected: Vec::new(),
-                        head_seq: ev.seq,
-                    };
-                    match engine.apply_server_batch(&batch) {
-                        Ok(_) => kept.push((ri, ev, ids, groups)),
-                        Err(err) => {
-                            outcomes[ri]
-                                .rejected
-                                .extend(ids.iter().map(|c| RejectedEvent {
-                                    client_event_id: c.clone(),
-                                    reason: format!("invalid mutation: {err}"),
-                                }))
-                        }
+                };
+                match engine.apply_server_batch(&one) {
+                    Ok(_) => {
+                        kept.push(p);
+                        events.extend(one.events);
+                    }
+                    Err(err) => {
+                        self.wal.clear_staged();
+                        outcomes[p.request]
+                            .rejected
+                            .extend(p.ids.iter().map(|c| RejectedEvent {
+                                client_event_id: c.clone(),
+                                reason: format!("invalid mutation: {err}"),
+                            }))
                     }
                 }
-                planned = kept;
             }
-            let memtable = engine.memtable_len();
-            drop(engine);
-            // One fsync for every request of the group, outside the lock.
-            self.wal.sync()?;
-            if memtable >= self.opts.flush_rows {
-                self.wake_jobs(false);
-            }
+            planned = kept;
         }
-        let head = self.head_seq();
-        for (ri, ev, ids, groups) in planned {
-            for id in ids {
+        let head = engine.head_seq();
+        let memtable = engine.memtable_len();
+        if planned.iter().any(|p| p.materialize) {
+            // Rows that moved into new groups or came back go to clients whole.
+            let engine = RwLockWriteGuard::downgrade(engine);
+            let view = engine.confirmed_view();
+            for (p, ev) in planned.iter().zip(events.iter_mut()) {
+                if p.materialize {
+                    let key = ev.op.row_key();
+                    if let Some(row) = view.get_raw(&key)? {
+                        ev.op = full_row_op(&key, &row, &p.groups.after);
+                    }
+                }
+            }
+        } else {
+            drop(engine);
+        }
+
+        // One fsync for every request of the group, outside the lock (the jobs may go on).
+        self.writer_wants_engine.store(false, Ordering::Release);
+        self.wal.sync()?;
+        if memtable >= self.opts.flush_rows {
+            self.wake_jobs(false);
+        }
+
+        let mut records = Vec::with_capacity(planned.len());
+        for (p, event) in planned.into_iter().zip(events) {
+            for id in p.ids {
                 dedup.insert(id);
             }
-            outcomes[ri].events.push((ev, groups));
+            let record = Arc::new(Record::new(event, p.groups, p.sub_hashes));
+            outcomes[p.request].events.push(record.clone());
+            records.push(record);
         }
         for out in &mut outcomes {
             out.head_seq = head;
         }
+        {
+            let mut h = self.history.write();
+            for r in &records {
+                h.push(r.clone(), self.opts.delta_retain);
+            }
+            h.head = h.head.max(head);
+        }
+        // Nobody listening is not an error.
+        let _ = self.live.send(Arc::new(Published {
+            records,
+            head_seq: head,
+        }));
         Ok(outcomes)
+    }
+
+    /// Check every mutation of `requests` under the read lock: what is
+    /// refused or a retry goes to `outcomes`; what commits comes back as
+    /// planned events, numbered from the head on.
+    fn plan(
+        &self,
+        requests: Vec<CommitRequest>,
+        dedup: &Dedup,
+        outcomes: &mut [CommitOutcome],
+    ) -> Result<(Vec<Planned>, Vec<CommittedEvent>)> {
+        let mut planned = Vec::new();
+        let mut events = Vec::new();
+        let engine = self.engine.read();
+        let view = engine.confirmed_view();
+        let mut head = engine.head_seq();
+        // Rows this group wrote already.
+        let mut staged: HashMap<RowKey, Staged> = HashMap::new();
+        let mut group_ids: HashSet<String> = HashSet::new();
+        for (ri, req) in requests.into_iter().enumerate() {
+            let allowed = &req.sync_groups;
+            let out = &mut outcomes[ri];
+            for m in req.mutations {
+                let mut ids = Vec::with_capacity(1 + m.coalesced_client_event_ids.len());
+                ids.push(m.client_event_id);
+                for c in m.coalesced_client_event_ids {
+                    if c != ids[0] {
+                        ids.push(c);
+                    }
+                }
+                let reject = |out: &mut CommitOutcome, reason: String| {
+                    out.rejected.extend(ids.iter().map(|c| RejectedEvent {
+                        client_event_id: c.clone(),
+                        reason: reason.clone(),
+                    }));
+                };
+                let op = match m.op {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        reject(out, format!("invalid mutation: {reason}"));
+                        continue;
+                    }
+                };
+                if op_models(&op).any(|model| model.starts_with("__sb_")) {
+                    reject(out, "forbidden: reserved system model".into());
+                    continue;
+                }
+                if ids
+                    .iter()
+                    .all(|c| dedup.contains(c) || group_ids.contains(c))
+                {
+                    out.acked_client_event_ids.extend(ids);
+                    continue;
+                }
+                if let Some(model) = op_models(&op).find(|m| self.schema.get_model(m).is_none()) {
+                    reject(out, format!("unknown model: {model}"));
+                    continue;
+                }
+                if let MutationOp::Command { name, .. } = &op {
+                    reject(out, format!("unknown command '{name}'"));
+                    continue;
+                }
+                let key = op.row_key();
+                let model = self.schema.get_model(&key.model).expect("known model");
+                let prev = match staged.remove(&key) {
+                    Some(s) => s,
+                    None => match view.get_raw(&key)? {
+                        Some(row) => Staged {
+                            groups: row.sync_groups.iter().cloned().collect(),
+                            deleted: row.is_deleted(),
+                            exists: true,
+                            hashes: row_hashes(model, &key, &row),
+                        },
+                        None => Staged {
+                            hashes: vec![
+                                subscription_hash(&key.model, "*", ""),
+                                subscription_hash(&key.model, "id", &key.id),
+                            ],
+                            ..Staged::default()
+                        },
+                    },
+                };
+                let refusal = self.refusal(model, &op, &prev, allowed);
+                if let Some(reason) = refusal {
+                    reject(out, reason);
+                    staged.insert(key, prev);
+                    continue;
+                }
+                let target: &[String] = op.sync_groups().unwrap_or_default();
+                let after_groups: Vec<String> =
+                    if target.is_empty() || matches!(op, MutationOp::Delete { .. }) {
+                        prev.groups.clone()
+                    } else {
+                        let mut t = target.to_vec();
+                        t.sort();
+                        t.dedup();
+                        t
+                    };
+                let after_deleted = match op {
+                    MutationOp::Delete { .. } => true,
+                    MutationOp::Put { .. } => false,
+                    _ => prev.deleted,
+                };
+                let removed: Vec<String> = prev
+                    .groups
+                    .iter()
+                    .filter(|g| !has(&after_groups, g))
+                    .cloned()
+                    .collect();
+                let materialize = prev.exists
+                    && !after_deleted
+                    && (prev.deleted
+                        || (!prev.groups.is_empty()
+                            && (after_groups.is_empty()
+                                || after_groups.iter().any(|g| !has(&prev.groups, g)))));
+                let mut hashes = prev.hashes;
+                op_hashes(model, &op, &mut hashes);
+                head += 1;
+                let mut ev = CommittedEvent::new(head, Some(ids[0].clone()), op);
+                if ids.len() > 1 {
+                    ev.coalesced_client_event_ids = Some(ids.clone());
+                }
+                staged.insert(
+                    key,
+                    Staged {
+                        groups: after_groups.clone(),
+                        deleted: after_deleted,
+                        exists: true,
+                        hashes: hashes.clone(),
+                    },
+                );
+                group_ids.extend(ids.iter().cloned());
+                events.push(ev);
+                planned.push(Planned {
+                    request: ri,
+                    ids,
+                    groups: EventGroups {
+                        after: after_groups,
+                        removed,
+                    },
+                    sub_hashes: hashes,
+                    materialize,
+                });
+            }
+        }
+        Ok((planned, events))
+    }
+
+    /// Why the caller (`allowed`) may not write `op` over `prev`, if it may not.
+    fn refusal(
+        &self,
+        model: &ModelSchema,
+        op: &MutationOp,
+        prev: &Staged,
+        allowed: &[String],
+    ) -> Option<String> {
+        if prev.exists && !prev.deleted && !sees(allowed, &prev.groups) {
+            return Some("forbidden: user lacks sync group access to target row".into());
+        }
+        let target: &[String] = op.sync_groups().unwrap_or_default();
+        if !target.iter().all(|g| has(allowed, g)) {
+            return Some("forbidden: user lacks sync group access to target sync groups".into());
+        }
+        let prefixes = &model.allowed_sync_group_prefixes;
+        if !prefixes.is_empty()
+            && !target
+                .iter()
+                .all(|g| prefixes.iter().any(|p| g.starts_with(p.as_str())))
+        {
+            return Some(format!(
+                "forbidden: target sync groups must match allowed prefixes ({})",
+                prefixes.join(", ")
+            ));
+        }
+        if prev.exists
+            && prev.deleted
+            && matches!(op, MutationOp::Patch { .. } | MutationOp::CrdtUpdate { .. })
+        {
+            return Some("conflict: cannot patch or update a deleted row".into());
+        }
+        None
     }
 
     // -----------------------------------------------------------------------
@@ -488,6 +787,15 @@ impl Workspace {
         None
     }
 
+    /// Let a commit group that wants the engine have it first, for a few job
+    /// slices at most (the jobs must keep up with the writes).
+    fn yield_to_writer(&self) {
+        let until = Instant::now() + self.opts.job_step * 4;
+        while self.writer_wants_engine.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+
     fn job_loop(&self) {
         loop {
             let force_flush = {
@@ -507,6 +815,7 @@ impl Workspace {
             };
             let mut force = force_flush;
             loop {
+                self.yield_to_writer();
                 let mut engine = self.engine.write();
                 if engine.job_kind().is_none() {
                     let Some(req) = self.next_job(&engine, force) else {
@@ -525,16 +834,15 @@ impl Workspace {
                 let expired = || Instant::now() >= deadline;
                 let step = engine.step_job(&mut StepBudget::timed(&expired));
                 engine.reclaim_step(256);
-                drop(engine);
-                match step {
-                    Ok(JobStep::Done(_)) | Ok(JobStep::Running(_)) | Ok(JobStep::Idle) => {}
-                    Err(e) => {
-                        self.jobs.lock().error = Some(e.to_string());
-                        break;
-                    }
+                // Hand the lock to whoever waits (readers, the writer) rather than take it again.
+                RwLockWriteGuard::unlock_fair(engine);
+                if let Err(e) = step {
+                    self.jobs.lock().error = Some(e.to_string());
+                    break;
                 }
-                // Let readers and the writer in between steps.
-                std::thread::yield_now();
+                if matches!(step, Ok(JobStep::Idle)) {
+                    std::thread::yield_now();
+                }
             }
             let mut s = self.jobs.lock();
             if !s.wake {
@@ -602,19 +910,185 @@ impl Workspace {
     }
 }
 
-/// Row keys an op writes (its row and the rows of a batch's ops).
-fn op_keys(op: &MutationOp) -> Vec<RowKey> {
-    let mut keys = vec![op.row_key()];
-    if let MutationOp::Batch { ops, .. } = op {
-        keys.extend(ops.iter().map(MutationOp::row_key));
+impl History {
+    fn push(&mut self, r: Arc<Record>, retain: usize) {
+        self.head = self.head.max(r.event.seq);
+        self.records.push_back(r);
+        while self.records.len() > retain {
+            if let Some(old) = self.records.pop_front() {
+                self.covered_from = old.event.seq;
+            }
+        }
     }
-    keys
+}
+
+/// A planned event of a commit group (the event itself goes alongside).
+struct Planned {
+    request: usize,
+    ids: Vec<String>,
+    groups: EventGroups,
+    sub_hashes: Vec<u32>,
+    /// The row moves into new groups or comes back: clients get it whole.
+    materialize: bool,
+}
+
+/// A row as this commit group left it so far.
+#[derive(Clone, Default)]
+struct Staged {
+    groups: Vec<String>,
+    deleted: bool,
+    exists: bool,
+    /// Subscription hashes of the row's slices so far.
+    hashes: Vec<u32>,
+}
+
+/// Whether `groups` (a short list: a slice scan beats hashing) holds `g`.
+pub fn has(groups: &[String], g: &str) -> bool {
+    groups.iter().any(|x| x == g)
+}
+
+/// Whether a reader of `allowed` sees a row of `groups` (none: public).
+pub fn sees(allowed: &[String], groups: &[String]) -> bool {
+    groups.is_empty() || groups.iter().any(|g| has(allowed, g))
+}
+
+/// Models an op writes (its row's and those of a batch's ops).
+fn op_models(op: &MutationOp) -> impl Iterator<Item = &str> {
+    let ops: &[MutationOp] = match op {
+        MutationOp::Batch { ops, .. } => ops,
+        _ => &[],
+    };
+    std::iter::once(op).chain(ops).map(|o| match o {
+        MutationOp::Put { model, .. }
+        | MutationOp::Patch { model, .. }
+        | MutationOp::Delete { model, .. }
+        | MutationOp::CrdtUpdate { model, .. }
+        | MutationOp::CrdtCheckpoint { model, .. }
+        | MutationOp::Command { model, .. }
+        | MutationOp::Batch { model, .. } => model.as_str(),
+    })
+}
+
+/// `String(value)` of a JS scalar, as `computeRowSubHashes` keys a slice.
+fn js_key(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(b.to_string()),
+        Value::I64(i) => Some(i.to_string()),
+        Value::F64(f) => {
+            let mut e = crate::emit::Json::default();
+            crate::emit::Emit::num(&mut e, *f);
+            String::from_utf8(e.finish()).ok()
+        }
+        Value::String(s) | Value::Json(s) => Some(s.clone()),
+        Value::Bytes(b) => Some(
+            b.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+    }
+}
+
+fn push_hash(hashes: &mut Vec<u32>, h: u32) {
+    if !hashes.contains(&h) {
+        hashes.push(h);
+    }
+}
+
+/// The subscription hashes of a stored row: its model, its id and every indexed field.
+fn row_hashes(model: &ModelSchema, key: &RowKey, row: &RowState) -> Vec<u32> {
+    let mut out = vec![
+        subscription_hash(&key.model, "*", ""),
+        subscription_hash(&key.model, "id", &key.id),
+    ];
+    if row.is_deleted() {
+        return out;
+    }
+    for f in model.fields.iter().filter(|f| f.indexed) {
+        if let Some(FieldValue::Scalar(v)) = row.fields.get(&f.name).map(|e| &e.value) {
+            if let Some(k) = js_key(v) {
+                push_hash(&mut out, subscription_hash(&key.model, &f.name, &k));
+            }
+        }
+    }
+    out
+}
+
+/// Add the hashes of the indexed fields an op writes.
+fn op_hashes(model: &ModelSchema, op: &MutationOp, out: &mut Vec<u32>) {
+    match op {
+        MutationOp::Put {
+            model: m, fields, ..
+        }
+        | MutationOp::Patch {
+            model: m, fields, ..
+        } => {
+            for f in model.fields.iter().filter(|f| f.indexed) {
+                if let Some(k) = fields.get(&f.name).and_then(js_key) {
+                    push_hash(out, subscription_hash(m, &f.name, &k));
+                }
+            }
+        }
+        MutationOp::Batch { ops, .. } => {
+            for o in ops {
+                op_hashes(model, o, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `buildFullRowSyncOp`: a row's whole state as a put (CRDT fields as updates in a batch).
+fn full_row_op(key: &RowKey, row: &RowState, groups: &[String]) -> MutationOp {
+    let mut fields = std::collections::BTreeMap::new();
+    let mut crdt = Vec::new();
+    let opt_groups = (!groups.is_empty()).then(|| groups.to_vec());
+    for (name, entry) in &row.fields {
+        match &entry.value {
+            FieldValue::Scalar(v) => {
+                fields.insert(name.clone(), v.clone());
+            }
+            FieldValue::Crdt(c) => {
+                let updates = (!c.checkpoint.is_empty())
+                    .then(|| c.checkpoint.clone())
+                    .into_iter()
+                    .chain(c.updates.iter().map(|(_, b)| b.clone()));
+                for update in updates {
+                    crdt.push(MutationOp::CrdtUpdate {
+                        model: key.model.clone(),
+                        id: key.id.clone(),
+                        field: name.clone(),
+                        update,
+                        sync_groups: opt_groups.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let put = MutationOp::Put {
+        model: key.model.clone(),
+        id: key.id.clone(),
+        fields,
+        sync_groups: groups.to_vec(),
+    };
+    if crdt.is_empty() {
+        return put;
+    }
+    let mut ops = vec![put];
+    ops.extend(crdt);
+    MutationOp::Batch {
+        model: key.model.clone(),
+        id: key.id.clone(),
+        ops,
+        sync_groups: opt_groups,
+    }
 }
 
 /// Recently committed client event ids, oldest dropped first.
 #[derive(Default)]
 struct Dedup {
-    ids: std::collections::HashSet<String>,
+    ids: HashSet<String>,
     order: VecDeque<String>,
 }
 

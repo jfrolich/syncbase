@@ -1,41 +1,16 @@
 //! The server through its public interfaces: `Workspace` (commits, reads,
 //! jobs, reopen) and HTTP (the client contract, JSON and `SBW1`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
-use syncbase_core::{decode_wire, encode_wire, SchemaDescriptor, SyncFilter, WireValue};
+use common::{request, schema, TempDir};
+use syncbase_core::{decode_wire, encode_wire, SyncFilter, WireValue};
 use syncbase_server::value::{self, parse_json, to_json};
 use syncbase_server::{CommitOutcome, CommitRequest, Mutation, Options, Server, Workspace};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-const SCHEMA: &str = r#"{"models":{"Issue":{"name":"Issue","fields":[
-  {"name":"title","fieldType":"string","fullText":true},
-  {"name":"teamId","fieldType":"string","indexed":true},
-  {"name":"status","fieldType":"string","indexed":true},
-  {"name":"priority","fieldType":"number","indexed":true}
-],"indexes":[{"name":"team_status","fields":["teamId","status"]}]}}}"#;
-
-fn schema() -> SchemaDescriptor {
-    serde_json::from_str(SCHEMA).unwrap()
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("sb-server-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
 
 fn open(dir: &Path, opts: Options) -> Arc<Workspace> {
     Workspace::open(dir, schema(), opts).unwrap()
@@ -403,7 +378,7 @@ async fn concurrent_commits_share_groups_and_get_distinct_seqs() {
     for t in tasks {
         let out = t.await.unwrap();
         assert!(out.rejected.is_empty());
-        seqs.extend(out.events.iter().map(|(e, _)| e.seq));
+        seqs.extend(out.events.iter().map(|r| r.event.seq));
     }
     seqs.sort();
     assert_eq!(seqs, (1..=64).collect::<Vec<u64>>());
@@ -474,7 +449,7 @@ async fn reopen_replays_the_wal_and_cuts_a_torn_tail() {
     .await;
     assert_eq!(retry.acked_client_event_ids, vec!["c3".to_string()]);
     let next = commit(&ws, &["a"], vec![put("c4", "i3", "a", "open", 3, "three")]).await;
-    assert_eq!(next.events[0].0.seq, 4);
+    assert_eq!(next.events[0].event.seq, 4);
     ws.close();
     let ws = open(&dir.0, Options::default());
     assert_eq!(
@@ -562,48 +537,6 @@ async fn flush_and_compaction_read_segments_and_tail_together() {
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
-
-/// One HTTP/1.1 request on a keep-alive connection; the status and body.
-async fn request(
-    conn: &mut TcpStream,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-) -> (u16, Vec<u8>) {
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\n",
-        body.len()
-    );
-    for (k, v) in headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    head.push_str("\r\n");
-    conn.write_all(head.as_bytes()).await.unwrap();
-    conn.write_all(body).await.unwrap();
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 65536];
-    loop {
-        let n = conn.read(&mut chunk).await.unwrap();
-        assert!(n > 0, "connection closed");
-        buf.extend_from_slice(&chunk[..n]);
-        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            continue;
-        };
-        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
-        let len: usize = head
-            .lines()
-            .find_map(|l| l.strip_prefix("content-length: "))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        if buf.len() >= end + 4 + len {
-            let status = head[9..12].parse().unwrap();
-            return (status, buf[end + 4..end + 4 + len].to_vec());
-        }
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_contract_in_json_and_sbw1() {
