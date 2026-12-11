@@ -181,108 +181,137 @@ struct WorkspaceView: View {
     let editorController: EditorController
 
     var body: some View {
-        NavigationSplitView {
-            SidebarView(session: session, store: store)
-                .navigationSplitViewColumnWidth(min: 220, ideal: 256, max: 320)
-        } detail: {
-            HSplitView {
-                PageEditorView(store: store, editorController: editorController)
-                    .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
+        ZStack {
+            NavigationSplitView {
+                SidebarView(session: session, store: store)
+                    .navigationSplitViewColumnWidth(min: 224, ideal: 258, max: 320)
+            } detail: {
+                HStack(spacing: 0) {
+                    PageEditorView(store: store, editorController: editorController)
+                        .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
 
-                if store.commentsOpen {
-                    CommentsInspectorView(store: store)
-                        .frame(minWidth: 260, idealWidth: 300, maxWidth: 360)
+                    if store.commentsOpen {
+                        Divider()
+                            .opacity(0.75)
+                        CommentsInspectorView(store: store)
+                            .frame(width: 304)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
+                .animation(Theme.springSmooth, value: store.commentsOpen)
             }
-        }
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                BreadcrumbToolbarItem(store: store)
-            }
-
-            ToolbarItemGroup(placement: .primaryAction) {
-                // Readers currently on this page
-                if !store.currentPageReaders.isEmpty {
-                    HStack(spacing: -5) {
-                        ForEach(store.currentPageReaders.prefix(4), id: \.self) { handle in
-                            let person = personOf(handle)
-                            Avatar(person: person, size: 22)
-                                .overlay(Circle().strokeBorder(Theme.canvas, lineWidth: 1.5))
-                                .help("\(person.name) is reading")
-                        }
-                    }
-                    .padding(.trailing, 4)
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    BreadcrumbToolbarItem(store: store)
                 }
 
-                // View-only indicator for guests (Carol)
-                if !store.canEdit {
-                    HStack(spacing: 4) {
-                        Image(systemName: "eye")
-                            .font(.system(size: 11))
-                        Text("View only")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(Theme.warning)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Theme.warning.opacity(0.12), in: Capsule())
-                }
-
-                // Online / Offline sync toggle
-                Button {
-                    store.toggleOnline()
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(syncDotColor)
-                            .frame(width: 7, height: 7)
-                        Text(syncLabel)
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                }
-                .help(store.online ? "Connected · click to work offline" : "Offline · click to reconnect")
-
-                // Comments toggle button
-                Button {
-                    store.commentsOpen.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "bubble.left")
-                        if !store.openComments.isEmpty {
-                            Text("\(store.openComments.count)")
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                        }
-                    }
-                }
-                .help(store.commentsOpen ? "Hide Comments (⌥⌘I)" : "Show Comments (⌥⌘I)")
-
-                // Writing Assistant menu (named overlay)
-                Menu {
-                    Section("Propose edits in a private overlay") {
-                        ForEach(AssistantAction.allCases) { action in
-                            Button {
-                                store.runAssistant(action)
-                            } label: {
-                                Label(action.label, systemImage: action.systemImage)
+                ToolbarItemGroup(placement: .primaryAction) {
+                    // Readers currently on this page
+                    if !store.currentPageReaders.isEmpty {
+                        HStack(spacing: -5) {
+                            ForEach(store.currentPageReaders.prefix(4), id: \.self) { handle in
+                                let person = personOf(handle)
+                                Avatar(person: person, size: 22)
+                                    .overlay(Circle().strokeBorder(Theme.canvas, lineWidth: 1.5))
+                                    .help("\(person.name) is reading")
+                                    .transition(.scale.combined(with: .opacity))
                             }
                         }
+                        .padding(.trailing, 4)
+                        .animation(Theme.springSnappy, value: store.currentPageReaders)
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(Theme.purple)
-                        Text("Assistant")
-                            .font(.system(size: 12, weight: .medium))
+
+                    // View-only indicator for guests (Carol)
+                    if !store.canEdit {
+                        HStack(spacing: 4) {
+                            Image(systemName: "eye")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("View only")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(Theme.warning)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 4)
+                        .background(Theme.warning.opacity(0.13), in: Capsule())
+                        .fixedSize()
                     }
+
+                    // Online / Offline sync toggle (fixedSize prevents toolbar label truncation)
+                    Button {
+                        withAnimation(Theme.springSnappy) {
+                            store.toggleOnline()
+                        }
+                    } label: {
+                        HStack(spacing: 5.5) {
+                            Circle()
+                                .fill(syncDotColor)
+                                .frame(width: 7, height: 7)
+                            Text(syncLabel)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+                        .fixedSize()
+                    }
+                    .help(store.online ? "Connected · click to work offline" : "Offline · click to reconnect")
+
+                    // Comments toggle button
+                    Button {
+                        withAnimation(Theme.springSmooth) {
+                            store.commentsOpen.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            Image(systemName: store.commentsOpen ? "bubble.left.fill" : "bubble.left")
+                                .foregroundStyle(store.commentsOpen ? Theme.accent : Theme.textSecondary)
+                            if !store.openComments.isEmpty {
+                                Text("\(store.openComments.count)")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    .contentTransition(.numericText())
+                            }
+                        }
+                        .fixedSize()
+                    }
+                    .help(store.commentsOpen ? "Hide Comments (⌥⌘I)" : "Show Comments (⌥⌘I)")
+
+                    // Writing Assistant menu (named overlay)
+                    Menu {
+                        Section("Propose edits in a private overlay") {
+                            ForEach(AssistantAction.allCases) { action in
+                                Button {
+                                    withAnimation(Theme.springSmooth) {
+                                        store.runAssistant(action)
+                                    }
+                                } label: {
+                                    Label(action.label, systemImage: action.systemImage)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(Theme.purple)
+                            Text("Assistant")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .fixedSize()
+                    }
+                    .disabled(!store.canEdit || store.liveSelectedPage == nil)
+                    .help(store.canEdit ? "Writing Assistant (staged in a private overlay)" : "Guests cannot edit pages")
                 }
-                .disabled(!store.canEdit || store.liveSelectedPage == nil)
-                .help(store.canEdit ? "Writing Assistant (staged in a private overlay)" : "Guests cannot edit pages")
+            }
+            .navigationTitle("")
+
+            // Floating Spotlight-style ⌘K Search Palette overlay
+            if store.searchPaletteOpen {
+                SearchPaletteOverlay(store: store)
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .top)),
+                        removal: .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
+                    ))
+                    .zIndex(50)
             }
         }
-        .navigationTitle("")
-        .sheet(isPresented: $store.searchPaletteOpen) {
-            SearchPaletteSheet(store: store)
-        }
+        .animation(Theme.springSnappy, value: store.searchPaletteOpen)
     }
 
     private var syncDotColor: Color {
@@ -318,17 +347,21 @@ private struct BreadcrumbToolbarItem: View {
                     Text("\(space.icon) \(space.name)")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Theme.textMuted)
+                        .fixedSize()
                 }
                 ForEach(ancestors) { ancestor in
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(Theme.textFaint)
                     Button(ancestor.title.isEmpty ? "Untitled" : ancestor.title) {
-                        store.selectedPageId = ancestor.id
+                        withAnimation(Theme.springSnappy) {
+                            store.selectedPageId = ancestor.id
+                        }
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.textMuted)
+                    .fixedSize()
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9.5, weight: .semibold))
@@ -338,6 +371,7 @@ private struct BreadcrumbToolbarItem: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
             }
+            .animation(.easeOut(duration: 0.16), value: page.id)
         }
     }
 }
@@ -366,7 +400,9 @@ struct DocsMenuCommands: Commands {
             Divider()
             Button("New Page") {
                 if let store, let spaceId = store.liveSelectedPage?.spaceId ?? store.spaces.first?.id {
-                    store.createPage(spaceId: spaceId)
+                    withAnimation(Theme.springSmooth) {
+                        store.createPage(spaceId: spaceId)
+                    }
                 }
             }
             .keyboardShortcut("n", modifiers: [.command, .option])
@@ -394,9 +430,13 @@ struct DocsMenuCommands: Commands {
         }
 
         CommandGroup(after: .textEditing) {
-            Button("Search Pages…") { store?.searchPaletteOpen.toggle() }
-                .keyboardShortcut("k")
-                .disabled(store == nil)
+            Button("Search Pages…") {
+                withAnimation(Theme.springSnappy) {
+                    store?.searchPaletteOpen.toggle()
+                }
+            }
+            .keyboardShortcut("k")
+            .disabled(store == nil)
         }
 
         CommandMenu("Format") {
@@ -428,23 +468,43 @@ struct DocsMenuCommands: Commands {
         }
 
         CommandMenu("Page") {
-            Button("Publish Page") { store?.publishCurrentPage() }
-                .keyboardShortcut("p", modifiers: [.command, .shift])
-                .disabled(store?.isCurrentPageEditable != true)
-            Button(store?.commentsOpen == true ? "Hide Comments" : "Show Comments") { store?.commentsOpen.toggle() }
-                .keyboardShortcut("i", modifiers: [.command, .option])
-                .disabled(store == nil)
+            Button("Publish Page") {
+                withAnimation(Theme.springSnappy) {
+                    store?.publishCurrentPage()
+                }
+            }
+            .keyboardShortcut("p", modifiers: [.command, .shift])
+            .disabled(store?.isCurrentPageEditable != true)
+            Button(store?.commentsOpen == true ? "Hide Comments" : "Show Comments") {
+                withAnimation(Theme.springSmooth) {
+                    store?.commentsOpen.toggle()
+                }
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
+            .disabled(store == nil)
             Divider()
             Menu("Writing Assistant") {
                 ForEach(AssistantAction.allCases) { action in
-                    Button(action.label) { store?.runAssistant(action) }
+                    Button(action.label) {
+                        withAnimation(Theme.springSmooth) {
+                            store?.runAssistant(action)
+                        }
+                    }
                 }
             }
             .disabled(store?.canEdit != true || store?.liveSelectedPage == nil)
-            Button("Accept Proposal") { store?.acceptProposal() }
-                .disabled(store?.activeProposal?.phase != .ready)
-            Button("Discard Proposal") { store?.discardProposal() }
-                .disabled(store?.activeProposal == nil)
+            Button("Accept Proposal") {
+                withAnimation(Theme.springSmooth) {
+                    store?.acceptProposal()
+                }
+            }
+            .disabled(store?.activeProposal?.phase != .ready)
+            Button("Discard Proposal") {
+                withAnimation(Theme.springSmooth) {
+                    store?.discardProposal()
+                }
+            }
+            .disabled(store?.activeProposal == nil)
             Divider()
             Menu("Switch User") {
                 ForEach(personas) { p in

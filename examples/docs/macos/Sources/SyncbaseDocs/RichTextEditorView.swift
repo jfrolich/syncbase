@@ -1,7 +1,12 @@
 import AppKit
 import Observation
+import QuartzCore
 import SwiftUI
 import Syncbase
+
+private extension NSAttributedString.Key {
+    static let docsInlineCode = NSAttributedString.Key("org.syncbase.docs.inlineCode")
+}
 
 /// Active block type and inline marks at the editor's current selection, shared
 /// between the editor, its formatting toolbar, and macOS menu bar shortcuts.
@@ -205,38 +210,39 @@ enum RichTextRenderer {
         let p = NSMutableParagraphStyle()
         switch kind {
         case let .heading(level):
-            p.paragraphSpacingBefore = isFirst ? 0 : (level == 1 ? 26 : level == 2 ? 22 : 18)
+            p.paragraphSpacingBefore = isFirst ? 0 : (level == 1 ? 30 : level == 2 ? 26 : 20)
             p.paragraphSpacing = 6
-            p.lineHeightMultiple = 1.25
+            p.lineHeightMultiple = 1.24
         case .paragraph:
-            p.paragraphSpacingBefore = isFirst ? 0 : 8
-            p.paragraphSpacing = 4
-            p.lineHeightMultiple = 1.48
+            p.paragraphSpacingBefore = isFirst ? 0 : 9
+            p.paragraphSpacing = 5
+            p.lineHeightMultiple = 1.54
         case .bulletItem:
-            p.firstLineHeadIndent = 22
-            p.headIndent = 22
+            p.firstLineHeadIndent = 24
+            p.headIndent = 24
             p.paragraphSpacingBefore = isFirst ? 0 : 4
-            p.paragraphSpacing = 3
-            p.lineHeightMultiple = 1.45
+            p.paragraphSpacing = 4
+            p.lineHeightMultiple = 1.50
         case .orderedItem:
-            p.firstLineHeadIndent = 26
-            p.headIndent = 26
+            p.firstLineHeadIndent = 28
+            p.headIndent = 28
             p.paragraphSpacingBefore = isFirst ? 0 : 4
-            p.paragraphSpacing = 3
-            p.lineHeightMultiple = 1.45
+            p.paragraphSpacing = 4
+            p.lineHeightMultiple = 1.50
         case .blockquote:
-            p.firstLineHeadIndent = 18
-            p.headIndent = 18
-            p.paragraphSpacingBefore = isFirst ? 0 : 12
-            p.paragraphSpacing = 8
-            p.lineHeightMultiple = 1.48
+            p.firstLineHeadIndent = 20
+            p.headIndent = 20
+            p.tailIndent = -14
+            p.paragraphSpacingBefore = isFirst ? 4 : 14
+            p.paragraphSpacing = 10
+            p.lineHeightMultiple = 1.52
         case .codeBlock:
             p.firstLineHeadIndent = 14
             p.headIndent = 14
             p.tailIndent = -14
-            p.paragraphSpacingBefore = isFirst ? 4 : 14
-            p.paragraphSpacing = 12
-            p.lineHeightMultiple = 1.42
+            p.paragraphSpacingBefore = isFirst ? 6 : 16
+            p.paragraphSpacing = 14
+            p.lineHeightMultiple = 1.45
         }
         return p
     }
@@ -245,15 +251,16 @@ enum RichTextRenderer {
         let style = paragraphStyle(for: kind, isFirst: isFirst)
         switch kind {
         case let .heading(level):
-            let size: CGFloat = level == 1 ? 23 : level == 2 ? 18.5 : 15.5
+            let size: CGFloat = level == 1 ? 26 : level == 2 ? 20 : 16.5
+            let kern: CGFloat = level == 1 ? -0.45 : level == 2 ? -0.32 : -0.18
             return [
                 .font: NSFont.systemFont(ofSize: size, weight: .semibold),
                 .foregroundColor: Theme.nsTextPrimary,
                 .paragraphStyle: style,
-                .kern: -0.25,
+                .kern: kern,
             ]
         case .blockquote:
-            let base = NSFont.systemFont(ofSize: 15, weight: .regular)
+            let base = NSFont.systemFont(ofSize: 15.5, weight: .regular)
             let italic = NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask)
             return [
                 .font: italic,
@@ -263,14 +270,15 @@ enum RichTextRenderer {
         case .codeBlock:
             return [
                 .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
-                .foregroundColor: Theme.nsTextPrimary,
+                .foregroundColor: Theme.nsCodeText,
                 .paragraphStyle: style,
             ]
         case .paragraph, .bulletItem, .orderedItem:
             return [
-                .font: NSFont.systemFont(ofSize: 15, weight: .regular),
+                .font: NSFont.systemFont(ofSize: 15.5, weight: .regular),
                 .foregroundColor: Theme.nsTextSecondary,
                 .paragraphStyle: style,
+                .kern: -0.05,
             ]
         }
     }
@@ -282,11 +290,11 @@ enum RichTextRenderer {
     private static func markedAttributes(base: [NSAttributedString.Key: Any], kind: EditorBlockSpan.Kind, delta: YrsXmlDelta) -> [NSAttributedString.Key: Any] {
         var attrs = base
         guard case .codeBlock = kind else {
-            let baseFont = (attrs[.font] as? NSFont) ?? NSFont.systemFont(ofSize: 15)
+            let baseFont = (attrs[.font] as? NSFont) ?? NSFont.systemFont(ofSize: 15.5)
             if delta.isCode {
-                attrs[.font] = NSFont.monospacedSystemFont(ofSize: max(12.5, baseFont.pointSize * 0.87), weight: .regular)
-                attrs[.backgroundColor] = Theme.nsCodeBg
-                attrs[.foregroundColor] = Theme.nsTextPrimary
+                attrs[.font] = NSFont.monospacedSystemFont(ofSize: max(12.5, baseFont.pointSize * 0.85), weight: .regular)
+                attrs[.foregroundColor] = Theme.nsCodeText
+                attrs[.docsInlineCode] = true
             } else {
                 var font = baseFont
                 if delta.isBold {
@@ -307,13 +315,199 @@ enum RichTextRenderer {
     }
 }
 
-// MARK: - Custom NSTextView with Block Decorations & Live Peer Carets
+// MARK: - Core Animation Gliding Peer Caret Layer
+
+private final class PeerCaretLayer: CALayer {
+    private let barLayer = CALayer()
+    private let flagLayer = CALayer()
+    private let textLayer = CATextLayer()
+    private let selectionLayer = CAShapeLayer()
+
+    private(set) var currentName = ""
+    private(set) var currentColorHex = ""
+    private var hasPositioned = false
+
+    override init() {
+        super.init()
+        masksToBounds = false
+        zPosition = 50
+
+        selectionLayer.fillColor = NSColor.clear.cgColor
+        addSublayer(selectionLayer)
+
+        barLayer.cornerRadius = 1.0
+        barLayer.shadowOpacity = 0.28
+        barLayer.shadowRadius = 3
+        barLayer.shadowOffset = .zero
+        addSublayer(barLayer)
+
+        flagLayer.cornerRadius = 4.5
+        flagLayer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+        flagLayer.shadowColor = NSColor.black.cgColor
+        flagLayer.shadowOpacity = 0.16
+        flagLayer.shadowRadius = 4
+        flagLayer.shadowOffset = CGSize(width: 0, height: 1)
+
+        textLayer.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        textLayer.fontSize = 10
+        textLayer.foregroundColor = NSColor.white.cgColor
+        textLayer.alignmentMode = .center
+        textLayer.truncationMode = .end
+        flagLayer.addSublayer(textLayer)
+        addSublayer(flagLayer)
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(
+        name: String,
+        colorHex: String,
+        caretRect: CGRect,
+        selectionRects: [CGRect],
+        scale: CGFloat,
+        animated: Bool
+    ) {
+        let color = NSColor(hex: colorHex)
+        let cgColor = color.cgColor
+        textLayer.contentsScale = scale
+        flagLayer.contentsScale = scale
+        barLayer.contentsScale = scale
+
+        if currentName != name || currentColorHex != colorHex {
+            currentName = name
+            currentColorHex = colorHex
+            barLayer.backgroundColor = cgColor
+            barLayer.shadowColor = cgColor
+            flagLayer.backgroundColor = cgColor
+            selectionLayer.fillColor = color.withAlphaComponent(0.18).cgColor
+            textLayer.string = name
+        }
+
+        // Compute flag pill dimensions cleanly
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10, weight: .semibold)]
+        let labelSize = (name as NSString).size(withAttributes: attrs)
+        let pillWidth = ceil(labelSize.width) + 12
+        let pillHeight = ceil(labelSize.height) + 4
+
+        let targetBarFrame = CGRect(
+            x: round(caretRect.minX - 1),
+            y: round(caretRect.minY),
+            width: 2,
+            height: max(18, round(caretRect.height))
+        )
+        let targetFlagFrame = CGRect(
+            x: targetBarFrame.minX,
+            y: targetBarFrame.minY - pillHeight + 1,
+            width: pillWidth,
+            height: pillHeight
+        )
+        let targetTextFrame = CGRect(
+            x: 0,
+            y: 1.5,
+            width: pillWidth,
+            height: ceil(labelSize.height)
+        )
+
+        // Selection range highlight path
+        let selPath = CGMutablePath()
+        for r in selectionRects {
+            selPath.addRoundedRect(in: r, cornerWidth: 2.5, cornerHeight: 2.5)
+        }
+
+        let shouldAnimate = animated && hasPositioned
+        if shouldAnimate {
+            let oldBarPos = barLayer.presentation()?.position ?? barLayer.position
+            let oldFlagPos = flagLayer.presentation()?.position ?? flagLayer.position
+            let newBarPos = CGPoint(x: targetBarFrame.midX, y: targetBarFrame.midY)
+            let newFlagPos = CGPoint(x: targetFlagFrame.midX, y: targetFlagFrame.midY)
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            barLayer.frame = targetBarFrame
+            flagLayer.frame = targetFlagFrame
+            textLayer.frame = targetTextFrame
+            selectionLayer.path = selPath
+            CATransaction.commit()
+
+            if hypot(newBarPos.x - oldBarPos.x, newBarPos.y - oldBarPos.y) > 0.5 {
+                barLayer.add(Self.glideSpring(from: oldBarPos, to: newBarPos), forKey: "glidePosition")
+            }
+            if hypot(newFlagPos.x - oldFlagPos.x, newFlagPos.y - oldFlagPos.y) > 0.5 {
+                flagLayer.add(Self.glideSpring(from: oldFlagPos, to: newFlagPos), forKey: "glidePosition")
+            }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            barLayer.frame = targetBarFrame
+            flagLayer.frame = targetFlagFrame
+            textLayer.frame = targetTextFrame
+            selectionLayer.path = selPath
+            CATransaction.commit()
+
+            if !hasPositioned {
+                // Smooth entrance animation when a peer arrives
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.0
+                fade.toValue = 1.0
+                fade.duration = 0.18
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                add(fade, forKey: "appearOpacity")
+
+                let pop = CASpringAnimation(keyPath: "transform.scale")
+                pop.fromValue = 0.86
+                pop.toValue = 1.0
+                pop.stiffness = 360
+                pop.damping = 24
+                pop.mass = 0.65
+                pop.duration = pop.settlingDuration
+                flagLayer.add(pop, forKey: "appearScale")
+            }
+        }
+        hasPositioned = true
+    }
+
+    func fadeOutAndRemove() {
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            self?.removeFromSuperlayer()
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = presentation()?.opacity ?? opacity
+        fade.toValue = 0.0
+        fade.duration = 0.16
+        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        fade.fillMode = .forwards
+        fade.isRemovedOnCompletion = false
+        add(fade, forKey: "disappear")
+        CATransaction.commit()
+    }
+
+    private static func glideSpring(from: CGPoint, to: CGPoint) -> CASpringAnimation {
+        let anim = CASpringAnimation(keyPath: "position")
+        anim.fromValue = NSValue(point: from)
+        anim.toValue = NSValue(point: to)
+        anim.stiffness = 340
+        anim.damping = 26
+        anim.mass = 0.72
+        anim.duration = anim.settlingDuration
+        return anim
+    }
+}
+
+// MARK: - Custom NSTextView with AppKit Decorations & Core Animation Carets
 
 final class DocsTextView: NSTextView {
     var spans: [EditorBlockSpan] = []
     var peerCarets: [PeerCaret] = [] {
         didSet {
-            if peerCarets != oldValue { needsDisplay = true }
+            if peerCarets != oldValue {
+                updatePeerCaretLayers(animated: true)
+            }
         }
     }
     var onReturnPressed: (() -> Bool)?
@@ -321,124 +515,253 @@ final class DocsTextView: NSTextView {
     var onFormatShortcut: ((String) -> Bool)?
     var onContentHeightChange: (() -> Void)?
 
+    private var caretOverlayLayer: CALayer?
+    private var caretLayers: [String: PeerCaretLayer] = [:]
+
+    override init(frame frameRect: NSRect, textContainer container: NSTextContainer?) {
+        super.init(frame: frameRect, textContainer: container)
+        setupLayerOverlay()
+    }
+
+    convenience init() {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(size: NSSize(width: 680, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        layout.addTextContainer(container)
+        self.init(frame: .zero, textContainer: container)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupLayerOverlay()
+    }
+
+    private func setupLayerOverlay() {
+        wantsLayer = true
+        layer?.masksToBounds = false
+        let overlay = CALayer()
+        overlay.masksToBounds = false
+        overlay.zPosition = 100
+        layer?.addSublayer(overlay)
+        caretOverlayLayer = overlay
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        caretOverlayLayer?.frame = bounds
+        CATransaction.commit()
+        updatePeerCaretLayers(animated: false)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
-        guard let layoutManager, let textContainer else { return }
+        guard let layoutManager, let textContainer, let storage = textStorage else { return }
         let origin = textContainerOrigin
         let totalLen = string.utf16.count
 
+        // 1. Block decorations (bullets, numbers, blockquotes, code blocks)
         for span in spans {
             let lineRect: NSRect
+            let firstLineRect: NSRect
             if span.range.length > 0, span.range.location + span.range.length <= totalLen {
                 let glyphRange = layoutManager.glyphRange(forCharacterRange: span.range, actualCharacterRange: nil)
                 lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                firstLineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
             } else {
                 let extra = layoutManager.extraLineFragmentRect
                 if span.range.location == totalLen, extra.height > 0 {
                     lineRect = extra
+                    firstLineRect = extra
                 } else if span.range.location < totalLen {
                     let g = layoutManager.glyphIndexForCharacter(at: span.range.location)
                     lineRect = layoutManager.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+                    firstLineRect = lineRect
                 } else {
                     continue
                 }
             }
 
             let drawRect = lineRect.offsetBy(dx: origin.x, dy: origin.y)
-            if !drawRect.intersects(rect.insetBy(dx: -40, dy: -20)) { continue }
+            let firstDraw = firstLineRect.offsetBy(dx: origin.x, dy: origin.y)
+            if !drawRect.intersects(rect.insetBy(dx: -40, dy: -24)) { continue }
 
             switch span.kind {
             case .bulletItem:
+                let bodyFont = NSFont.systemFont(ofSize: 15.5)
                 let dotSize: CGFloat = 5
-                let dotRect = NSRect(x: origin.x + 7, y: drawRect.minY + 12.5, width: dotSize, height: dotSize)
+                let baselineOffset: CGFloat
+                if span.range.location < totalLen {
+                    let g = layoutManager.glyphIndexForCharacter(at: span.range.location)
+                    baselineOffset = layoutManager.location(forGlyphAt: g).y
+                } else {
+                    baselineOffset = bodyFont.ascender + 2
+                }
+                let baselineY = firstDraw.minY + baselineOffset
+                let dotY = baselineY - bodyFont.xHeight * 0.52 - dotSize * 0.5
+                let dotRect = NSRect(x: origin.x + 8, y: round(dotY), width: dotSize, height: dotSize)
                 Theme.nsTextMuted.withAlphaComponent(0.75).setFill()
                 NSBezierPath(ovalIn: dotRect).fill()
 
             case let .orderedItem(_, _, number):
+                let numFont = NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .medium)
                 let label = "\(number)." as NSString
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .medium),
+                    .font: numFont,
                     .foregroundColor: Theme.nsTextMuted,
                 ]
-                label.draw(at: NSPoint(x: origin.x + 2, y: drawRect.minY + 5), withAttributes: attrs)
+                let baselineOffset: CGFloat
+                if span.range.location < totalLen {
+                    let g = layoutManager.glyphIndexForCharacter(at: span.range.location)
+                    baselineOffset = layoutManager.location(forGlyphAt: g).y
+                } else {
+                    baselineOffset = NSFont.systemFont(ofSize: 15.5).ascender + 2
+                }
+                let baselineY = firstDraw.minY + baselineOffset
+                let size = label.size(withAttributes: attrs)
+                label.draw(
+                    at: NSPoint(x: origin.x + max(0, 21 - size.width), y: round(baselineY - numFont.ascender)),
+                    withAttributes: attrs
+                )
 
             case .blockquote:
-                let bar = NSRect(x: origin.x + 2, y: drawRect.minY + 2, width: 3, height: max(18, drawRect.height - 4))
-                Theme.nsAccent.withAlphaComponent(0.75).setFill()
-                NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
-
-            case .codeBlock:
                 let box = NSRect(
                     x: origin.x,
-                    y: drawRect.minY - 6,
-                    width: bounds.width - origin.x * 2,
-                    height: drawRect.height + 12
+                    y: drawRect.minY - 2,
+                    width: max(0, bounds.width - origin.x * 2),
+                    height: max(24, drawRect.height + 4)
+                )
+                Theme.nsQuoteBg.setFill()
+                NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6).fill()
+                let bar = NSRect(x: origin.x + 2, y: box.minY + 3, width: 3, height: max(18, box.height - 6))
+                Theme.nsAccent.withAlphaComponent(0.82).setFill()
+                NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+
+            case let .codeBlock(language):
+                let box = NSRect(
+                    x: origin.x,
+                    y: drawRect.minY - 8,
+                    width: max(0, bounds.width - origin.x * 2),
+                    height: drawRect.height + 16
                 )
                 Theme.nsCodeBg.setFill()
-                NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7).fill()
+                NSBezierPath(roundedRect: box, xRadius: 9, yRadius: 9).fill()
                 Theme.nsCodeBorder.setStroke()
-                let border = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
-                border.lineWidth = 1
+                let border = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
+                border.lineWidth = 0.75
                 border.stroke()
+
+                if let language, !language.isEmpty {
+                    let langAttr: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
+                        .foregroundColor: Theme.nsTextMuted,
+                    ]
+                    let s = language as NSString
+                    let sz = s.size(withAttributes: langAttr)
+                    s.draw(at: NSPoint(x: box.maxX - sz.width - 10, y: box.minY + 6), withAttributes: langAttr)
+                }
 
             case .paragraph, .heading:
                 break
             }
         }
+
+        // 2. Crisp rounded inline code pills (`docsInlineCode`) tightly hugging glyph metrics
+        let fullRange = NSRange(location: 0, length: storage.length)
+        storage.enumerateAttribute(.docsInlineCode, in: fullRange, options: []) { value, range, _ in
+            guard (value as? Bool) == true, range.length > 0 else { return }
+            let codeFont = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)
+                ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let firstGlyph = glyphRange.location
+            let lineFrag = layoutManager.lineFragmentRect(forGlyphAt: firstGlyph, effectiveRange: nil)
+            let baselineY = origin.y + lineFrag.minY + layoutManager.location(forGlyphAt: firstGlyph).y
+            let pillTop = floor(baselineY - codeFont.ascender - 2.0)
+            let pillHeight = ceil(codeFont.ascender - codeFont.descender + 4.0)
+
+            layoutManager.enumerateEnclosingRects(
+                forGlyphRange: glyphRange,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: textContainer
+            ) { r, _ in
+                let pill = NSRect(
+                    x: origin.x + r.minX - 3.5,
+                    y: pillTop,
+                    width: r.width + 7.0,
+                    height: pillHeight
+                )
+                if !pill.intersects(rect.insetBy(dx: -8, dy: -8)) { return }
+                Theme.nsCodeBg.setFill()
+                NSBezierPath(roundedRect: pill, xRadius: 4.5, yRadius: 4.5).fill()
+                Theme.nsCodeBorder.setStroke()
+                let stroke = NSBezierPath(roundedRect: pill.insetBy(dx: 0.375, dy: 0.375), xRadius: 4.5, yRadius: 4.5)
+                stroke.lineWidth = 0.75
+                stroke.stroke()
+            }
+        }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        drawPeerCarets()
-    }
-
-    private func drawPeerCarets() {
-        guard !peerCarets.isEmpty, let layoutManager, let textContainer else { return }
+    func updatePeerCaretLayers(animated: Bool) {
+        guard let overlay = caretOverlayLayer, let layoutManager, let textContainer else { return }
         let origin = textContainerOrigin
         let totalLen = string.utf16.count
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
 
+        var activeIds: Set<String> = []
         for caret in peerCarets {
             guard let headLoc = utf16Location(for: caret.head),
                   let anchorLoc = utf16Location(for: caret.anchor)
             else { continue }
-            let color = NSColor(hex: caret.colorHex)
+            activeIds.insert(caret.id)
 
-            // Selection range highlight if peer selected text.
+            var selRects: [CGRect] = []
             if anchorLoc != headLoc {
                 let lo = min(anchorLoc, headLoc)
                 let hi = min(max(anchorLoc, headLoc), totalLen)
                 if hi > lo {
                     let glyphRange = layoutManager.glyphRange(forCharacterRange: NSRange(location: lo, length: hi - lo), actualCharacterRange: nil)
-                    color.withAlphaComponent(0.18).setFill()
-                    layoutManager.enumerateEnclosingRects(forGlyphRange: glyphRange, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: textContainer) { r, _ in
-                        NSBezierPath(roundedRect: r.offsetBy(dx: origin.x, dy: origin.y), xRadius: 2, yRadius: 2).fill()
+                    layoutManager.enumerateEnclosingRects(
+                        forGlyphRange: glyphRange,
+                        withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                        in: textContainer
+                    ) { r, _ in
+                        selRects.append(r.offsetBy(dx: origin.x, dy: origin.y))
                     }
                 }
             }
 
-            // Caret line at head position.
             let caretRect = caretBoundingRect(at: headLoc, layoutManager: layoutManager, textContainer: textContainer)
                 .offsetBy(dx: origin.x, dy: origin.y)
-            let bar = NSRect(x: caretRect.minX - 1, y: caretRect.minY, width: 2, height: max(18, caretRect.height))
-            color.setFill()
-            NSBezierPath(roundedRect: bar, xRadius: 1, yRadius: 1).fill()
 
-            // Floating peer name tag above caret.
-            let nameAttr: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
-                .foregroundColor: NSColor.white,
-            ]
-            let label = caret.name as NSString
-            let labelSize = label.size(withAttributes: nameAttr)
-            let pill = NSRect(
-                x: bar.minX,
-                y: max(0, bar.minY - labelSize.height - 3),
-                width: labelSize.width + 10,
-                height: labelSize.height + 3
+            let layer: PeerCaretLayer
+            if let existing = caretLayers[caret.id] {
+                layer = existing
+            } else {
+                layer = PeerCaretLayer()
+                overlay.addSublayer(layer)
+                caretLayers[caret.id] = layer
+            }
+            layer.update(
+                name: caret.name,
+                colorHex: caret.colorHex,
+                caretRect: caretRect,
+                selectionRects: selRects,
+                scale: scale,
+                animated: animated
             )
-            color.setFill()
-            NSBezierPath(roundedRect: pill, xRadius: 4, yRadius: 4).fill()
-            label.draw(at: NSPoint(x: pill.minX + 5, y: pill.minY + 1.5), withAttributes: nameAttr)
+        }
+
+        for (id, layer) in caretLayers where !activeIds.contains(id) {
+            caretLayers.removeValue(forKey: id)
+            layer.fadeOutAndRemove()
         }
     }
 
@@ -457,7 +780,7 @@ final class DocsTextView: NSTextView {
     private func caretBoundingRect(at loc: Int, layoutManager: NSLayoutManager, textContainer: NSTextContainer) -> NSRect {
         let total = string.utf16.count
         if total == 0 {
-            return NSRect(x: 0, y: 0, width: 2, height: 20)
+            return NSRect(x: 0, y: 0, width: 2, height: 22)
         }
         if loc < total {
             let glyphIndex = layoutManager.glyphIndexForCharacter(at: loc)
@@ -534,7 +857,7 @@ struct RichTextEditorView: NSViewRepresentable {
         tv.isAutomaticTextReplacementEnabled = false
         tv.isAutomaticSpellingCorrectionEnabled = false
         tv.drawsBackground = false
-        tv.backgroundColor = .clear
+        tv.backgroundColor = NSColor.clear
         tv.textContainerInset = NSSize(width: 0, height: 18)
         tv.textContainer?.lineFragmentPadding = 0
         tv.textContainer?.widthTracksTextView = true
@@ -667,6 +990,7 @@ struct RichTextEditorView: NSViewRepresentable {
             isApplyingModel = false
             tv.needsDisplay = true
             tv.invalidateIntrinsicContentSize()
+            tv.updatePeerCaretLayers(animated: !force)
             updateToolbarState()
         }
 
@@ -1060,6 +1384,7 @@ struct RichTextEditorView: NSViewRepresentable {
             isApplyingModel = false
             tv.needsDisplay = true
             tv.invalidateIntrinsicContentSize()
+            tv.updatePeerCaretLayers(animated: true)
             updateToolbarState()
             publishCurrentSelection()
         }
@@ -1238,15 +1563,17 @@ private struct FormatButton<Content: View>: View {
     var body: some View {
         Button(action: action) {
             content()
-                .foregroundStyle(active ? Theme.textPrimary : (hovered ? Theme.textPrimary : Theme.textMuted))
-                .frame(minWidth: 26, minHeight: 24)
+                .foregroundStyle(active ? Theme.accent : (hovered ? Theme.textPrimary : Theme.textMuted))
+                .frame(minWidth: 27, minHeight: 24)
                 .padding(.horizontal, 3)
                 .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(active ? Theme.active : (hovered ? Theme.hover : Color.clear))
+                    RoundedRectangle(cornerRadius: 5.5)
+                        .fill(active ? Theme.accentSoft : (hovered ? Theme.hover : Color.clear))
                 )
+                .animation(.easeOut(duration: 0.14), value: active)
+                .animation(.easeOut(duration: 0.12), value: hovered)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressStyle())
         .help(label)
         .onHover { hovered = $0 }
     }

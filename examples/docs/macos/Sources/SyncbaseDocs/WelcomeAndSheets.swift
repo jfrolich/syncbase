@@ -9,89 +9,92 @@ struct WelcomeView: View {
         VStack(spacing: 0) {
             Spacer()
 
-            VStack(spacing: 18) {
+            VStack(spacing: 20) {
                 // App icon badge
                 ZStack {
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(LinearGradient(colors: [Color(hex: "#4f5bd5"), Color(hex: "#8b5cf6")], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 68, height: 68)
-                        .shadow(color: Color(hex: "#5e6ad2").opacity(0.35), radius: 14, y: 6)
+                    RoundedRectangle(cornerRadius: 17)
+                        .fill(LinearGradient(colors: [Color(hex: "#5865E0"), Color(hex: "#9354F7")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 70, height: 70)
+                        .shadow(color: Color(hex: "#5865E0").opacity(0.36), radius: 18, y: 8)
                     Image(systemName: "doc.richtext.fill")
-                        .font(.system(size: 30, weight: .semibold))
+                        .font(.system(size: 31, weight: .semibold))
                         .foregroundStyle(.white)
                 }
 
-                VStack(spacing: 6) {
+                VStack(spacing: 7) {
                     Text("Syncbase Docs")
-                        .font(.system(size: 26, weight: .bold))
+                        .font(.system(size: 28, weight: .bold))
+                        .tracking(-0.4)
                         .foregroundStyle(Theme.textPrimary)
                     Text("Collaborative rich-text wiki, sync-group spaces, local full-text search, and private AI overlays.")
                         .font(.system(size: 13.5))
+                        .lineSpacing(2)
                         .foregroundStyle(Theme.textMuted)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 420)
                 }
 
                 // Persona picker
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 7) {
                     Text("SIGN IN AS")
                         .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.4)
                         .foregroundStyle(Theme.textFaint)
                     HStack(spacing: 8) {
                         ForEach(personas) { p in
                             let selected = session.me == p.handle
                             Button {
-                                session.me = p.handle
+                                withAnimation(Theme.springSnappy) {
+                                    session.me = p.handle
+                                }
                             } label: {
                                 HStack(spacing: 7) {
-                                    Avatar(person: p, size: 20)
-                                    VStack(alignment: .leading, spacing: 0) {
+                                    Avatar(person: p, size: 22)
+                                    VStack(alignment: .leading, spacing: 1) {
                                         Text(p.firstName)
-                                            .font(.system(size: 12, weight: .semibold))
+                                            .font(.system(size: 12.5, weight: .semibold))
                                             .foregroundStyle(Theme.textPrimary)
                                         Text(p.access)
-                                            .font(.system(size: 10))
+                                            .font(.system(size: 10.5))
                                             .foregroundStyle(Theme.textMuted)
                                     }
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(selected ? Theme.accentSoft : Theme.sunken, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? Theme.accent : Theme.line, lineWidth: selected ? 1.25 : 0.75))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(selected ? Theme.accentSoft : Theme.sunken, in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(selected ? Theme.accent : Theme.line, lineWidth: selected ? 1.25 : 0.75))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactilePressStyle())
                         }
                     }
                 }
                 .padding(.top, 4)
 
                 // Primary action: Fresh hosted room
-                HStack(spacing: 10) {
-                    Button {
-                        session.newRoom()
-                    } label: {
-                        HStack(spacing: 7) {
-                            if session.opening {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "plus.circle.fill")
-                            }
-                            Text(session.opening ? "Creating Room…" : "New Docs Room")
-                                .font(.system(size: 13.5, weight: .semibold))
+                Button {
+                    session.newRoom()
+                } label: {
+                    HStack(spacing: 7) {
+                        if session.opening {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "plus.circle.fill")
                         }
-                        .frame(width: 175, height: 36)
+                        Text(session.opening ? "Creating Room…" : "New Docs Room")
+                            .font(.system(size: 13.5, weight: .semibold))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-                    .disabled(session.opening)
+                    .frame(width: 186, height: 36)
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+                .disabled(session.opening)
 
                 // Paste URL input
                 HStack(spacing: 8) {
                     TextField("Paste a docs room URL (https://examples.syncbase.org/docs/r/…)", text: $urlDraft)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12.5))
-                        .frame(width: 340)
+                        .frame(width: 348)
                         .onSubmit { openPasted() }
 
                     Button("Open") { openPasted() }
@@ -104,7 +107,7 @@ struct WelcomeView: View {
                         .foregroundStyle(Theme.danger)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(Theme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                        .background(Theme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
                 }
 
                 // Recent rooms
@@ -112,6 +115,7 @@ struct WelcomeView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("RECENT ROOMS")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.4)
                             .foregroundStyle(Theme.textFaint)
                         VStack(spacing: 4) {
                             ForEach(session.recent.prefix(4), id: \.self) { link in
@@ -131,17 +135,18 @@ struct WelcomeView: View {
                                             .truncationMode(.middle)
                                         Spacer()
                                         Image(systemName: "arrow.right")
-                                            .font(.system(size: 10))
+                                            .font(.system(size: 10, weight: .semibold))
                                             .foregroundStyle(Theme.textFaint)
                                     }
                                     .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Theme.sunken, in: RoundedRectangle(cornerRadius: 6))
+                                    .padding(.vertical, 6.5)
+                                    .background(Theme.sunken, in: RoundedRectangle(cornerRadius: 7))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.line, lineWidth: 0.75))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactilePressStyle())
                             }
                         }
-                        .frame(width: 410)
+                        .frame(width: 418)
                     }
                     .padding(.top, 8)
                 }
