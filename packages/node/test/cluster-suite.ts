@@ -218,7 +218,7 @@ export async function startCluster(walMode: ClusterWalMode, overrides: Partial<C
     client(workspaceId, userId, baseUrl = lb.url) {
       const s = transportStore({
         models: [Memo],
-        transport: new WebSocketSyncTransport({ baseUrl, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 15 }),
+        transport: new WebSocketSyncTransport({ baseUrl, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 40 }),
         userId,
         syncGroups: GROUPS,
       });

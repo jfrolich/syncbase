@@ -145,7 +145,7 @@ async function startS3Cluster(walMode: ClusterWalMode, overrides: Partial<Cluste
     client(workspaceId, userId, replica) {
       const s = transportStore({
         models: [Memo],
-        transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 15 }),
+        transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 40 }),
         userId,
         syncGroups: GROUPS,
       });

@@ -66,7 +66,15 @@ function setup(opts: { maxCachedModels?: number; liveUpdateBudgetMs?: number } =
     if (!host.host.opfsHost) await store.settled();
     // `confirms[i]`: the server commits op i as that pending write of the host.
     const events = ops.map((op, i) => ({ seq: ++seq, clientEventId: confirms[i] ?? null, op: opToRustJson(op) }));
-    await host.host.opfsHost!.applyServerBatch(JSON.stringify({ events, rejected, headSeq: seq }));
+    const opfs = host.host.opfsHost!;
+    const batchJson = JSON.stringify({ events, rejected, headSeq: seq });
+    const held = opfs.ingestsInSteps(batchJson.length);
+    if (held) opfs.beginReplace();
+    try {
+      await opfs.applyServerBatch(batchJson);
+    } finally {
+      if (held) opfs.endReplace();
+    }
     await settle();
   };
   const settle = async () => {
@@ -395,7 +403,7 @@ describe("main-thread cache: bounds and updates in parts", () => {
     const stop = autorun(() => void list.all());
     await settle();
     const client = store.cache.client;
-    await new Promise((r) => setTimeout(r, 25));
+    await new Promise((r) => setTimeout(r, 50));
     // One update: nothing reads the rows, nothing is decoded.
     let decoded = client.rowsDecoded;
     await server(Array.from({ length: 300 }, (_, i) => doc(`d${i}`, { rank: i, memo: "n1" })));
