@@ -530,15 +530,25 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     expect(live.rows.find((r) => r.key.id === "a")!.row.fields.text?.value).toBe("three");
     expect(acked).toBe(0);
 
-    // Batch 2 lands: its rows show; batch 3's change of `a` still does not.
+    // Batch 2 lands: its rows show; batch 3's change of `a` still does not. A reader holding
+    // the rows before is handed only the rows batch 2 wrote, as of batch 2.
+    const beforeRows = (await seq.readDurableTail("Note"))[""]!.rows;
     held.get(2)!.resolve();
     await first;
     expect(seq.durableSeq).toBe(5);
     expect(await rows()).toEqual({ headSeq: 5, rows: { a: "two", b: "new", c: "deleted" } });
+    const text = (r: { row: { deletedAt: number | null; fields: Record<string, { value?: unknown }> } }) =>
+      r.row.deletedAt === null ? r.row.fields.text?.value : "deleted";
+    const afterTwo = (await seq.readDurableTail("Note"))[""]!;
+    expect(afterTwo.delta?.base).toBe(beforeRows);
+    expect(Object.fromEntries(afterTwo.delta!.upserts.map((r) => [r.key.id, text(r)]))).toEqual({ a: "two", b: "new", c: "deleted" });
 
     held.get(3)!.resolve();
     await second;
     expect(await rows()).toEqual({ headSeq: 6, rows: { a: "three", b: "new", c: "deleted" } });
+    const afterThree = (await seq.readDurableTail("Note"))[""]!;
+    expect(afterThree.delta?.base).toBe(afterTwo.rows);
+    expect(afterThree.delta!.upserts.map((r) => [r.key.id, text(r)])).toEqual([["a", "three"]]);
   });
 
   test("consolidation only ever covers durable events, and trims the epoch WAL behind a floor marker", async () => {

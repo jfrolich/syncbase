@@ -207,6 +207,9 @@ pub struct ReadCaches {
     index_block_bytes: usize,
     /// Budget of decoded lists (approximate bytes).
     list_bytes: usize,
+    /// [`Self::pooled`]: the budget of all three, of which data blocks get
+    /// what index blocks and lists do not use.
+    pool_bytes: Option<usize>,
 }
 
 /// The caches an execution reads through: an engine's (borrowed for the
@@ -405,7 +408,31 @@ impl ReadCaches {
             data,
             index_block_bytes,
             list_bytes,
+            pool_bytes: None,
         }
+    }
+
+    /// Caches within one budget of `bytes`: decoded index blocks and decoded
+    /// lists take up to a quarter each, and decoded data blocks whatever they
+    /// leave (at least a quarter, all of it while they are empty). Scattered
+    /// row reads of a large store need every data block they can keep, while
+    /// the lists of its queries often take far less than their share.
+    pub fn pooled(bytes: usize) -> Self {
+        Self {
+            pool_bytes: Some(bytes),
+            ..Self::with_budgets(Arc::new(BlockCache::new(bytes)), bytes / 4, bytes / 4)
+        }
+    }
+
+    /// Give data blocks what the other caches leave of the pool.
+    fn rebalance(&self) {
+        let Some(pool) = self.pool_bytes else {
+            return;
+        };
+        let used = self.index_blocks.lock().unwrap_or_else(|e| e.into_inner()).bytes
+            + self.lists.lock().unwrap_or_else(|e| e.into_inner()).weight
+            + self.auth.lock().unwrap_or_else(|e| e.into_inner()).weight;
+        self.data.set_budget(pool.saturating_sub(used));
     }
 
     pub fn data(&self) -> &Arc<BlockCache> {
@@ -556,6 +583,8 @@ impl ReadCaches {
                 c.weight -= w;
             }
         }
+        drop(c);
+        self.rebalance();
     }
 
     fn auth(&self, key: &str) -> Option<Arc<FlushedAuth>> {
@@ -596,6 +625,8 @@ impl ReadCaches {
                 c.weight -= w;
             }
         }
+        drop(c);
+        self.rebalance();
     }
 
     fn index_block(&self, key: &str, offset: u64) -> Option<Arc<IndexBlock>> {
@@ -636,6 +667,8 @@ impl ReadCaches {
                 c.bytes -= s;
             }
         }
+        drop(c);
+        self.rebalance();
     }
 }
 
@@ -1142,15 +1175,20 @@ impl<'t> Tail<'t> {
 
 /// The rows of one model a host collected (the server's unflushed rows),
 /// indexed for queries. A host that keeps it between queries pays for a
-/// row's postings once: [`Self::update`] indexes only the rows that changed.
-/// A query reads a snapshot ([`Self::tail`]) that later updates leave alone.
-/// It is bound to the schema it was first given.
+/// row's postings once: [`Self::update`] indexes only the rows that changed,
+/// and [`Self::apply`] takes only the rows that changed. A query reads a
+/// snapshot ([`Self::tail`]) that later updates leave alone. It is bound to
+/// the schema it was first given.
 #[derive(Debug, Clone)]
 pub struct HostTail {
     model: String,
     layer: Arc<MemLayer>,
     masked: DocSet64,
     masked_stats: BTreeMap<String, FieldStats>,
+    /// The flushed version each row supersedes (document id, full-text
+    /// lengths), and how many rows name each document id.
+    flushed: HashMap<RowKey, (u64, BTreeMap<String, u32>)>,
+    masked_refs: HashMap<u64, u32>,
 }
 
 impl HostTail {
@@ -1160,6 +1198,8 @@ impl HostTail {
             layer: Arc::default(),
             masked: DocSet64::new(),
             masked_stats: BTreeMap::new(),
+            flushed: HashMap::new(),
+            masked_refs: HashMap::new(),
         };
         tail.update(schema, rows);
         tail
@@ -1174,15 +1214,10 @@ impl HostTail {
         let rows: Vec<TailRow> = rows.into_iter().filter(|t| t.key.model == self.model).collect();
         self.masked = DocSet64::new();
         self.masked_stats.clear();
+        self.flushed.clear();
+        self.masked_refs.clear();
         for t in &rows {
-            if let Some(id) = t.flushed_doc_id {
-                self.masked.insert(id);
-                for (field, len) in &t.flushed_lens {
-                    let s = self.masked_stats.entry(field.clone()).or_default();
-                    s.docs += 1;
-                    s.tokens += u64::from(*len);
-                }
-            }
+            self.mask(&t.key, t.flushed_doc_id, &t.flushed_lens);
         }
         // Rows only ever leave together (a flush), so a row that left, or
         // a key given twice, starts the layer over.
@@ -1197,6 +1232,69 @@ impl HostTail {
             }
             // A query still reading the layer keeps its copy.
             Arc::make_mut(&mut self.layer).upsert(t.key, t.row, schema);
+        }
+    }
+
+    /// Change the rows held: `removed` leave, then each of `upserts` is
+    /// added or replaces the row of its key (in order; those of another
+    /// model are skipped). What [`Self::update`] with every row held
+    /// afterwards would hold, for the cost of the rows named.
+    pub fn apply(&mut self, schema: &SchemaDescriptor, upserts: Vec<TailRow>, removed: &[RowKey]) {
+        for key in removed {
+            if key.model != self.model {
+                continue;
+            }
+            self.unmask(key);
+            if self.layer.contains_key(key) {
+                Arc::make_mut(&mut self.layer).remove(key, schema);
+            }
+        }
+        for t in upserts {
+            if t.key.model != self.model {
+                continue;
+            }
+            self.unmask(&t.key);
+            self.mask(&t.key, t.flushed_doc_id, &t.flushed_lens);
+            if self.layer.get(&t.key) == Some(&RowBytes::encode(&t.row)) {
+                continue;
+            }
+            Arc::make_mut(&mut self.layer).upsert(t.key, t.row, schema);
+        }
+    }
+
+    fn mask(&mut self, key: &RowKey, doc: Option<u64>, lens: &BTreeMap<String, u32>) {
+        let Some(id) = doc else {
+            return;
+        };
+        self.masked.insert(id);
+        *self.masked_refs.entry(id).or_default() += 1;
+        for (field, len) in lens {
+            let s = self.masked_stats.entry(field.clone()).or_default();
+            s.docs += 1;
+            s.tokens += u64::from(*len);
+        }
+        self.flushed.insert(key.clone(), (id, lens.clone()));
+    }
+
+    fn unmask(&mut self, key: &RowKey) {
+        let Some((id, lens)) = self.flushed.remove(key) else {
+            return;
+        };
+        if let Some(n) = self.masked_refs.get_mut(&id) {
+            *n -= 1;
+            if *n == 0 {
+                self.masked_refs.remove(&id);
+                self.masked.remove(id);
+            }
+        }
+        for (field, len) in &lens {
+            if let Some(s) = self.masked_stats.get_mut(field) {
+                s.docs -= 1;
+                s.tokens -= u64::from(*len);
+                if s.docs == 0 {
+                    self.masked_stats.remove(field);
+                }
+            }
         }
     }
 
@@ -1319,6 +1417,8 @@ pub struct IndexExecution<'t> {
     rows: HashMap<Arc<str>, Fetched>,
     /// Shared ids of `segments` for the engine's block cache.
     segment_ids: Vec<Arc<str>>,
+    /// Footers of `segments` by position, once found (row lookups probe every segment per row).
+    segment_footers: Vec<Option<Arc<SegmentFooter>>>,
     finished: bool,
     failed: bool,
     /// Partition merges ([`partitioned`]) take the page before projection
@@ -1689,6 +1789,7 @@ impl<'t> IndexExecution<'t> {
             doc_ids: DocMap::default(),
             rows: HashMap::new(),
             segment_ids: Vec::new(),
+            segment_footers: Vec::new(),
             finished: false,
             failed: false,
             raw: false,
@@ -2383,10 +2484,23 @@ impl<'t> IndexExecution<'t> {
     }
 
     fn segment_footer(&mut self, i: usize) -> Result<Option<Arc<SegmentFooter>>> {
+        if let Some(Some(f)) = self.segment_footers.get(i) {
+            return Ok(Some(f.clone()));
+        }
+        let found = self.find_segment_footer(i)?;
+        if self.segment_footers.len() != self.segments.len() {
+            self.segment_footers = vec![None; self.segments.len()];
+        }
+        self.segment_footers[i] = found.clone();
+        Ok(found)
+    }
+
+    fn find_segment_footer(&mut self, i: usize) -> Result<Option<Arc<SegmentFooter>>> {
         let seg = &self.segments[i];
         if let Some(f) = self.cache.segments.get(&seg.id) {
             let f = f.clone();
-            if self.cache_hits.insert(seg.id.clone()) {
+            if !self.cache_hits.contains(&seg.id) {
+                self.cache_hits.insert(seg.id.clone());
                 self.io.footer_cache_hits += 1;
             }
             return Ok(Some(f));
@@ -3059,6 +3173,12 @@ impl<'t> IndexExecution<'t> {
             return if ordered { Selector::Ordered } else { Selector::All };
         }
         let ev = self.evaluated.as_ref().expect("evaluated");
+        // The filter is a range of the sort field: the walk passes its matches in order, `k`
+        // of them, where the candidates are all of them.
+        let p = &self.spec.sort[0];
+        if matches!(self.lowered.root, Node::Leaf(_)) && self.filter_range(&ordered_index_name(&p.field)).is_some() {
+            return Selector::Ordered;
+        }
         let c = ev.sure.len() + ev.maybe.len();
         let m = self.flushed_docs + self.counts.tail_rows;
         if order_first_is_cheaper(c, m, self.window_k() as u64) {
@@ -3110,13 +3230,35 @@ impl<'t> IndexExecution<'t> {
                         p.direction == SortDirection::Desc,
                     );
                 }
-                (
-                    ordered_index_name(&p.field),
-                    Bound::Unbounded,
-                    Bound::Unbounded,
-                    p.direction == SortDirection::Desc,
-                )
+                let index = ordered_index_name(&p.field);
+                // Every match lies within the filter's range of the sort field: the walk
+                // reads the list the filter read, and only that.
+                let bound = |b: &Option<OrdBound>| match b {
+                    Some(b) => Bound::Included(b.key.clone()),
+                    None => Bound::Unbounded,
+                };
+                let (lo, hi) = match self.filter_range(&index) {
+                    Some((lo, hi)) => (bound(lo), bound(hi)),
+                    None => (Bound::Unbounded, Bound::Unbounded),
+                };
+                (index, lo, hi, p.direction == SortDirection::Desc)
             }
+        }
+    }
+
+    /// The bounds of the filter's `__ord:` range on `index` when every match
+    /// lies within it: the filter is that range, or an `and` of it.
+    fn filter_range(&self, index: &str) -> Option<(&Option<OrdBound>, &Option<OrdBound>)> {
+        let range = |n: &Node| match n {
+            Node::Leaf(i) => match &self.lowered.leaves[*i] {
+                Leaf::OrdRange { index: ix, lo, hi, .. } if ix == index => Some((lo, hi)),
+                _ => None,
+            },
+            _ => None,
+        };
+        match &self.lowered.root {
+            Node::And(c) => c.iter().find_map(range),
+            n => range(n),
         }
     }
 

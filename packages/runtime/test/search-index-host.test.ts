@@ -378,40 +378,60 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
       return new Map(boot.rows.map((r) => [r.key.id, r]));
     };
     const tailRows = async () => (await fx.seq.readTail("Issue"))[""]!.rows;
+    // Count the tail updates that wrote only the rows a commit changed.
+    const proto = fx.wasm.WasmTail!.prototype as { apply(upserts: string, removed: string): void };
+    const apply = proto.apply;
+    let applied = 0;
+    proto.apply = function (this: unknown, upserts: string, removed: string) {
+      applied++;
+      return apply.call(this, upserts, removed);
+    };
     let flushes = 0;
-    for (let step = 0; step < 40; step++) {
-      const action = rand(10);
-      if (action < 6) {
-        // Rows of the index and of the tail, rewritten or deleted, and new ones.
-        const ops = Array.from({ length: 1 + rand(4) }, () => {
-          const id = rand(3) === 0 ? `new-${rand(30)}` : rand(2) === 0 ? `hot-${10 + rand(10)}` : `i-${String(rand(600)).padStart(6, "0")}`;
-          return rand(5) === 0
-            ? { op: "delete" as const, model: "Issue", id }
-            : {
-                op: "put" as const,
-                model: "Issue",
-                id,
-                fields: { title: `${WORDS[rand(WORDS.length)]} ${WORDS[rand(WORDS.length)]}`, votes: rand(100), teamId: `t${rand(20)}` },
-                syncGroups: ["team:a"],
-              };
-        });
-        const before = await tailRows();
-        await fx.seq.commitBatch(entry(uniqueTag("k"), ops, ["team:a"]));
-        expect(await tailRows()).not.toBe(before);
-      } else if (action < 8) {
-        await fx.seq.flushL0ToR2();
-        await fx.seq.waitForBackgroundWork();
-        flushes++;
+    try {
+      for (let step = 0; step < 40; step++) {
+        const action = rand(10);
+        if (action < 6) {
+          // Rows of the index and of the tail, rewritten or deleted, and new ones.
+          const ops = Array.from({ length: 1 + rand(4) }, () => {
+            const id = rand(3) === 0 ? `new-${rand(30)}` : rand(2) === 0 ? `hot-${10 + rand(10)}` : `i-${String(rand(600)).padStart(6, "0")}`;
+            return rand(5) === 0
+              ? { op: "delete" as const, model: "Issue", id }
+              : {
+                  op: "put" as const,
+                  model: "Issue",
+                  id,
+                  fields: { title: `${WORDS[rand(WORDS.length)]} ${WORDS[rand(WORDS.length)]}`, votes: rand(100), teamId: `t${rand(20)}` },
+                  syncGroups: ["team:a"],
+                };
+          });
+          const before = await tailRows();
+          await fx.seq.commitBatch(entry(uniqueTag("k"), ops, ["team:a"]));
+          const after = (await fx.seq.readTail("Issue"))[""]!;
+          expect(after.rows).not.toBe(before);
+          // Only the rows the commit wrote, from the rows before.
+          expect(after.delta?.base).toBe(before);
+          expect(after.delta!.upserts.map((r) => r.key.id).sort()).toEqual([...new Set(ops.map((o) => o.id))].sort());
+          expect(after.delta!.removed).toEqual([]);
+        } else if (action < 8) {
+          await fx.seq.flushL0ToR2();
+          await fx.seq.waitForBackgroundWork();
+          flushes++;
+          // The flushed rows left: the next tail is read whole.
+          expect((await fx.seq.readTail("Issue"))[""]?.delta).toBeUndefined();
+        }
+        // Nothing was written since: the sequencer hands out the rows it handed out before.
+        expect(await tailRows()).toBe(await tailRows());
+        const all = await currentRows();
+        for (const filter of filters) {
+          const run = await runHostQuery(fx.wasm, store, fx.prefix, { model: "Issue", filter, limit: 100_000 }, fx.seq, caches, ["team:a"]);
+          expect(run.result.hits.map((h) => h.id).sort(), `step ${step}: ${JSON.stringify(filter)}`).toEqual(bruteForce(all, filter));
+        }
       }
-      // Nothing was written since: the sequencer hands out the rows it handed out before.
-      expect(await tailRows()).toBe(await tailRows());
-      const all = await currentRows();
-      for (const filter of filters) {
-        const run = await runHostQuery(fx.wasm, store, fx.prefix, { model: "Issue", filter, limit: 100_000 }, fx.seq, caches, ["team:a"]);
-        expect(run.result.hits.map((h) => h.id).sort(), `step ${step}: ${JSON.stringify(filter)}`).toEqual(bruteForce(all, filter));
-      }
+    } finally {
+      proto.apply = apply;
     }
     expect(flushes).toBeGreaterThan(3);
+    expect(applied).toBeGreaterThan(10);
   });
 
   // Earlier-phase bug (Phase 2 `/sync/query`): a full-text query only merged

@@ -18,7 +18,7 @@ use syncbase_core::index::server::{
 };
 use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexRun, MergeStep, RunJob};
 use syncbase_core::{
-    BlockCache, BlockRequest, FooterCache, HostTail, Manifest, MemoryObjectStore, ObjectStore,
+    BlockRequest, FooterCache, HostTail, Manifest, MemoryObjectStore, ObjectStore,
     PartitionedExecution, PartitionedKind, PartitionedOutput, QueryLimits, QuerySpec, ReadCaches,
     RowKey, RowMergeJob, RowMergeSpec, RowMergeStep, RowState, SchemaDescriptor, SegmentFooter, SegmentMeta, Step,
     SyncFilter, TailRow,
@@ -449,9 +449,9 @@ pub struct WasmReadCaches {
 
 #[wasm_bindgen]
 impl WasmReadCaches {
-    /// `budget_bytes` bounds what is kept: half for decoded data blocks, a
-    /// quarter each for decoded index blocks and posting lists (least
-    /// recently used out first).
+    /// `budget_bytes` bounds what is kept ([`ReadCaches::pooled`]): up to a
+    /// quarter each for decoded index blocks and posting lists, the rest for
+    /// decoded data blocks (least recently used out first).
     #[wasm_bindgen(constructor)]
     pub fn new(budget_bytes: f64) -> WasmReadCaches {
         let budget = if budget_bytes.is_finite() && budget_bytes > 0.0 {
@@ -460,11 +460,7 @@ impl WasmReadCaches {
             0
         };
         WasmReadCaches {
-            inner: std::sync::Arc::new(ReadCaches::with_budgets(
-                std::sync::Arc::new(BlockCache::new(budget / 2)),
-                budget / 4,
-                budget / 4,
-            )),
+            inner: std::sync::Arc::new(ReadCaches::pooled(budget)),
         }
     }
 }
@@ -514,6 +510,25 @@ impl WasmTail {
             parse(tail_json, "tail")?
         };
         self.inner.update(&self.schema, rows);
+        Ok(())
+    }
+
+    /// Change only the rows named: `removed_json` (`RowKey[]`; empty for
+    /// none) leave, then `upserts_json` (`TailRow[]`) are added or replace
+    /// the rows of their keys. `update` with every row held afterwards
+    /// would hold the same.
+    pub fn apply(&mut self, upserts_json: &str, removed_json: &str) -> Result<(), JsValue> {
+        let upserts: Vec<TailRow> = if upserts_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse(upserts_json, "upserts")?
+        };
+        let removed: Vec<RowKey> = if removed_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse(removed_json, "removed")?
+        };
+        self.inner.apply(&self.schema, upserts, &removed);
         Ok(())
     }
 }
@@ -686,8 +701,15 @@ impl WasmIndexRunBuilder {
 #[wasm_bindgen]
 pub struct WasmIndexExecution {
     exec: PartitionedExecution<'static>,
-    /// Set by `setClientJson`: the `headSeq` of the response.
-    client_head_seq: Option<f64>,
+    /// Set by `setClientJson` / `setClientWire`: the body the execution
+    /// finishes with and the `headSeq` it names.
+    client: Option<(ClientBody, f64)>,
+}
+
+#[derive(Clone, Copy)]
+enum ClientBody {
+    Json,
+    Wire,
 }
 
 #[wasm_bindgen]
@@ -723,7 +745,7 @@ impl WasmIndexExecution {
             }
         };
         let exec = PartitionedExecution::new(kind, &schema, spec, filter, &limits).map_err(err)?;
-        Ok(WasmIndexExecution { exec, client_head_seq: None })
+        Ok(WasmIndexExecution { exec, client: None })
     }
 
     /// Add a partition: `manifest_json` from `indexExecutorManifest`,
@@ -807,14 +829,23 @@ impl WasmIndexExecution {
         Ok(match self.exec.step(supplied).map_err(err)? {
             Step::Need(reqs) => arr(&["need".into(), to_json(&reqs)?.into()]),
             Step::Done(out) => {
-                let json = match (out, self.client_head_seq) {
-                    (PartitionedOutput::Query(q), Some(h)) => crate::client_json::query_result(&q, h),
-                    (PartitionedOutput::Aggregate(a), Some(h)) => crate::client_json::aggregate_result(&a, h),
-                    (PartitionedOutput::Query(q), None) => to_json(&q)?,
-                    (PartitionedOutput::Aggregate(a), None) => to_json(&a)?,
-                    (PartitionedOutput::Count(n), _) => to_json(&n)?,
+                use crate::{client_json, client_wire};
+                let done: JsValue = match (out, self.client) {
+                    (PartitionedOutput::Query(q), Some((ClientBody::Json, h))) => client_json::query_result(&q, h).into(),
+                    (PartitionedOutput::Aggregate(a), Some((ClientBody::Json, h))) => {
+                        client_json::aggregate_result(&a, h).into()
+                    }
+                    (PartitionedOutput::Query(q), Some((ClientBody::Wire, h))) => {
+                        Uint8Array::from(client_wire::query_result(&q, h).as_slice()).into()
+                    }
+                    (PartitionedOutput::Aggregate(a), Some((ClientBody::Wire, h))) => {
+                        Uint8Array::from(client_wire::aggregate_result(&a, h).as_slice()).into()
+                    }
+                    (PartitionedOutput::Query(q), None) => to_json(&q)?.into(),
+                    (PartitionedOutput::Aggregate(a), None) => to_json(&a)?.into(),
+                    (PartitionedOutput::Count(n), _) => to_json(&n)?.into(),
                 };
-                arr(&["done".into(), json.into()])
+                arr(&["done".into(), done])
             }
         })
     }
@@ -825,7 +856,14 @@ impl WasmIndexExecution {
     /// writes it, bytes as `{"__u8":[...]}`. A count stays a number.
     #[wasm_bindgen(js_name = setClientJson)]
     pub fn set_client_json(&mut self, head_seq: f64) {
-        self.client_head_seq = Some(head_seq);
+        self.client = Some((ClientBody::Json, head_seq));
+    }
+
+    /// `setClientJson` with the `SBW1` bytes of the response
+    /// (`encodeWire` of the same object, a `Uint8Array`) instead.
+    #[wasm_bindgen(js_name = setClientWire)]
+    pub fn set_client_wire(&mut self, head_seq: f64) {
+        self.client = Some((ClientBody::Wire, head_seq));
     }
 
     /// `IndexExplain` JSON plus its rendered `text`: dry before the first

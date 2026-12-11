@@ -19,6 +19,7 @@ import {
   WebSocketSyncTransport,
   buildSchemaDescriptor,
   decodeWire,
+  encodeWire,
   field,
   isRowDeleted,
   model,
@@ -1511,8 +1512,8 @@ class Blob extends Model {
   @crdtField(PnCounterCrdtCodec) accessor votes!: any;
 }
 
-describe("JSON /sync/query and /sync/aggregate bodies come straight from the engine", () => {
-  test("byte-for-byte equal to responseJson of the wire result, for flushed and tail rows", async () => {
+describe("JSON and SBW1 /sync/query and /sync/aggregate bodies come straight from the engine", () => {
+  test("byte-for-byte equal to responseJson and encodeWire of the wire result, for flushed and tail rows", async () => {
     const schema = buildSchemaDescriptor([Blob]);
     const r2 = new MemoryR2Bucket();
     const codec = createWasmSegmentCodec(wasm, { blockSize: 512 });
@@ -1524,7 +1525,7 @@ describe("JSON /sync/query and /sync/aggregate bodies come straight from the eng
     // first), floats, exponents, -0, unicode and escapes, nested arrays, bytes, big ints.
     const metas: unknown[] = [
       { b: 1, "10": "x", "2": [1.5, -0, 1e21, 1e-7], a: { "01": true, "1": null } },
-      ["line\nbreak", "quote\"", "\u2028", "é😀", 123456789012345680000],
+      ["line\nbreak", "quote\"", "\u2028", "é😀", "lone \ud800", 123456789012345680000],
       { nested: { deep: [[], {}] } },
       null,
       "just a string",
@@ -1559,20 +1560,28 @@ describe("JSON /sync/query and /sync/aggregate bodies come straight from the eng
     const reader = new EdgeSegmentReader(r2, codec);
     const tail = (model: string) => seq.readTail(model);
     const base = { workspaceId: "ws-json", schema, syncGroups: ["g"], tail };
+    // The engine writes both bodies (not the fallbacks compared with themselves).
+    const execution = (codec as { searchIndex?: { WasmIndexExecution: { prototype: object } } }).searchIndex!.WasmIndexExecution.prototype;
+    expect(["setClientJson", "setClientWire"].every((m) => typeof (execution as Record<string, unknown>)[m] === "function")).toBe(true);
     const specs: QuerySpec[] = [
       { model: "Blob", includeTotal: true },
       { model: "Blob", sort: [{ field: "n", direction: "desc" }, { field: "_id" }], limit: 5 },
       { model: "Blob", filter: { type: "text", field: "name", query: "alpha" }, limit: 3, includeTotal: true },
       { model: "Blob", filter: { type: "in", field: "_id", values: ["b01", "b02", "b03", "b21"] } },
       { model: "Blob", select: ["_id", "data", "meta", "n"], limit: 4 },
+      // Scores and a cursor with score statistics.
+      { model: "Blob", filter: { type: "text", field: "name", query: "blob" }, sort: [{ field: "_score", direction: "desc" }], limit: 4 },
+      { model: "Blob", filter: { type: "range", field: "n", gte: -2, lte: 10 }, sort: [{ field: "n" }], limit: 3, select: ["ok", "votes"] },
     ];
     let checked = 0;
     for (const spec of specs) {
       let page: QuerySpec | null = spec;
       while (page) {
         const json = await reader.readDeclarativeQueryJson({ ...base, spec: page });
+        const bin = await reader.readDeclarativeQueryWire({ ...base, spec: page });
         const wire = await reader.readDeclarativeQuery({ ...base, spec: page });
         expect(json).toBe(responseJson(wire));
+        expect(Array.from(bin)).toEqual(Array.from(encodeWire(wire)));
         checked++;
         page = wire.nextCursor ? { ...page, after: wire.nextCursor } : null;
       }
@@ -1595,7 +1604,9 @@ describe("JSON /sync/query and /sync/aggregate bodies come straight from the eng
     for (const agg of aggregates) {
       const spec = { model: "Blob", aggregate: agg };
       const json = await reader.readDeclarativeAggregateJson({ ...base, spec });
-      expect(json).toBe(responseJson(await reader.readDeclarativeAggregate({ ...base, spec })));
+      const result = await reader.readDeclarativeAggregate({ ...base, spec });
+      expect(json).toBe(responseJson(result));
+      expect(Array.from(await reader.readDeclarativeAggregateWire({ ...base, spec }))).toEqual(Array.from(encodeWire(result)));
     }
   });
 });

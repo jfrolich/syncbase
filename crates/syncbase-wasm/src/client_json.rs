@@ -244,7 +244,7 @@ fn write_map<V>(out: &mut String, map: &BTreeMap<String, V>, mut write: impl FnM
 
 /// The array index a property key names (JS lists those keys first): a
 /// canonical decimal below `2^32 - 1`.
-fn array_index(key: &str) -> Option<u32> {
+pub(crate) fn array_index(key: &str) -> Option<u32> {
     let b = key.as_bytes();
     if b.is_empty() || b.len() > 10 || !b.iter().all(u8::is_ascii_digit) || (b.len() > 1 && b[0] == b'0') {
         return None;
@@ -356,19 +356,22 @@ const MAX_DEPTH: usize = 512;
 /// Write `JSON.stringify(JSON.parse(text))`; `false` (nothing written)
 /// when `JSON.parse` would throw.
 fn reparse(out: &mut String, text: &str) -> bool {
-    let mut p = Parser { s: text.as_bytes(), i: 0 };
-    let Some(v) = p.value(0) else {
+    let Some(v) = parse_json(text) else {
         return false;
     };
-    p.ws();
-    if p.i != p.s.len() {
-        return false;
-    }
     v.write(out);
     true
 }
 
-enum Json {
+/// `JSON.parse(text)`, `None` where it throws.
+pub(crate) fn parse_json(text: &str) -> Option<Json> {
+    let mut p = Parser { s: text.as_bytes(), i: 0 };
+    let v = p.value(0)?;
+    p.ws();
+    (p.i == p.s.len()).then_some(v)
+}
+
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Number(f64),

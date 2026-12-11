@@ -15,6 +15,7 @@ import {
   type SchemaMigration,
   type WireAggregateResult,
   type WireQueryResult,
+  encodeWire,
   fromWireAggregateResult,
   fromWireExplainReport,
   fromWireQueryResult,
@@ -614,7 +615,7 @@ export class EdgeSegmentReader {
     opts: Pick<DeclarativeReadOptions, "workspaceId" | "schema" | "spec" | "syncGroups" | "tail" | "manifest" | "stats">,
     kind: "query" | "aggregate" | "count",
     explain?: "dry" | "analyze",
-    clientJson?: boolean,
+    client?: "json" | "wire",
   ) {
     const tail = opts.tail;
     const out = await runEdgeQuery({
@@ -629,7 +630,7 @@ export class EdgeSegmentReader {
       readTail: async (ids, fresh) => (tail ? await tail(opts.spec.model, ids, fresh) : {}),
       ...(opts.manifest ? { manifest: opts.manifest } : {}),
       caches: this._indexCaches,
-      ...(clientJson ? { clientJson } : {}),
+      ...(client === "json" ? { clientJson: true } : client === "wire" ? { clientWire: true } : {}),
       ...(explain ? { explain } : {}),
       ...(opts.stats ? { stats: opts.stats } : {}),
     });
@@ -657,7 +658,7 @@ export class EdgeSegmentReader {
    * written by the engine without the wire result and the objects in between.
    */
   async readDeclarativeQueryJson(opts: DeclarativeReadOptions): Promise<string> {
-    const out = await this.run(opts, "query", undefined, true);
+    const out = await this.run(opts, "query", undefined, "json");
     if (out.client) return out.json!;
     return responseJson({ ...fromWireQueryResult(JSON.parse(out.json!) as WireQueryResult), headSeq: out.headSeq });
   }
@@ -667,9 +668,29 @@ export class EdgeSegmentReader {
     if (!opts.spec.aggregate) {
       throw new DeclarativeQueryError("invalid query: aggregate requires spec.aggregate", true);
     }
-    const out = await this.run(opts, "aggregate", undefined, true);
+    const out = await this.run(opts, "aggregate", undefined, "json");
     if (out.client) return out.json!;
     return responseJson({ ...fromWireAggregateResult(JSON.parse(out.json!) as WireAggregateResult), headSeq: out.headSeq });
+  }
+
+  /**
+   * `readDeclarativeQuery` as the `SBW1` body of its HTTP response (`encodeWire` of it), written
+   * by the engine without the wire result and the objects in between.
+   */
+  async readDeclarativeQueryWire(opts: DeclarativeReadOptions): Promise<Uint8Array<ArrayBuffer>> {
+    const out = await this.run(opts, "query", undefined, "wire");
+    if (out.wire) return out.wire;
+    return encodeWire({ ...fromWireQueryResult(JSON.parse(out.json!) as WireQueryResult), headSeq: out.headSeq });
+  }
+
+  /** `readDeclarativeAggregate` as the `SBW1` body of its HTTP response (`encodeWire` of it). */
+  async readDeclarativeAggregateWire(opts: DeclarativeReadOptions): Promise<Uint8Array<ArrayBuffer>> {
+    if (!opts.spec.aggregate) {
+      throw new DeclarativeQueryError("invalid query: aggregate requires spec.aggregate", true);
+    }
+    const out = await this.run(opts, "aggregate", undefined, "wire");
+    if (out.wire) return out.wire;
+    return encodeWire({ ...fromWireAggregateResult(JSON.parse(out.json!) as WireAggregateResult), headSeq: out.headSeq });
   }
 
   /** `EXPLAIN` (dry) or `EXPLAIN ANALYZE` (runs it; real I/O counters). */

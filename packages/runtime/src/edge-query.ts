@@ -43,6 +43,7 @@ import {
   type RangeReadStats,
   type RangeReadStore,
   type SyncbaseIndexWasm,
+  type TailDelta,
   type TailSnapshot,
   type WasmExecutorManifestLike,
   type WasmFooterCacheLike,
@@ -199,7 +200,8 @@ export class EdgeIndexCaches {
   /**
    * The unflushed `rows` of `model` under `prefix`, indexed for the schema with `fingerprint`
    * (`schemaJson`). The array a tail source returns again while nothing changed
-   * (`WorkspaceSequencer.readTail`) costs nothing; another array indexes its rows that differ
+   * (`WorkspaceSequencer.readTail`) costs nothing; a `delta` from the array the tail was last
+   * updated with writes only the rows it names; another array indexes its rows that differ
    * from the last one's. `undefined` without rows, or for a bundle that keeps no tails.
    */
   tail(
@@ -208,6 +210,7 @@ export class EdgeIndexCaches {
     model: string,
     schema: { json: string; fingerprint: string },
     rows: readonly IndexTailRow[],
+    delta?: TailDelta,
   ): WasmTailLike | undefined {
     if (!wasm.WasmTail) return undefined;
     const key = `${prefix}\n${model}\n${schema.fingerprint}`;
@@ -220,7 +223,7 @@ export class EdgeIndexCaches {
     }
     if (!entry) entry = { tail: new wasm.WasmTail(schema.json, model), rows: [] };
     if (entry.rows !== rows) {
-      updateWasmTail(entry.tail, rows);
+      updateWasmTail(entry.tail, rows, delta?.base === entry.rows ? delta : undefined);
       entry.rows = rows;
     }
     this._tails.set(key, entry);
@@ -278,6 +281,8 @@ export interface EdgeQueryParams {
   caches: EdgeIndexCaches;
   /** Finish a query or aggregate with the JSON text of its HTTP response (`EdgeQueryOutcome.client`). */
   clientJson?: boolean;
+  /** Finish a query or aggregate with the `SBW1` bytes of its HTTP response (`EdgeQueryOutcome.wire`). */
+  clientWire?: boolean;
   /** `dry`: plan only (no reads beyond manifests); `analyze`: run and report. A run without it reports nothing. */
   explain?: "dry" | "analyze";
   /** Bytes and requests read, for tests and benchmarks. */
@@ -289,6 +294,8 @@ export interface EdgeQueryOutcome {
   json?: string;
   /** `json` is `JSON.stringify({ ...fromWire*Result(result), headSeq }, bytesAsU8)` (`clientJson`). */
   client?: boolean;
+  /** `encodeWire({ ...fromWire*Result(result), headSeq })` (`clientWire`), in place of `json`. */
+  wire?: Uint8Array<ArrayBuffer>;
   /** The plan, with what the run read when it ran; present when `explain` was asked for. */
   explain?: Record<string, unknown> & { text: string };
   /** Newest seq the answer reflects. */
@@ -497,7 +504,8 @@ async function execute(
         const tail = tails[l.part.id];
         const rows = tail?.rows ?? [];
         // Updated and handed over in one turn: no other query sees the tail in between.
-        const kept = decoded && l.parsed ? p.caches.tail(p.wasm, l.part.prefix, p.spec.model, schema, rows) : undefined;
+        const kept =
+          decoded && l.parsed ? p.caches.tail(p.wasm, l.part.prefix, p.spec.model, schema, rows, tail?.delta) : undefined;
         exec.addPartition(
           l.part.id,
           l.manifestJson,
@@ -514,7 +522,12 @@ async function execute(
       throw asQueryError(err);
     }
     if (p.explain === "dry") return { explain: exec.explain(), headSeq, partitionSeqs, rounds: 0 };
-    const client = p.clientJson === true && p.kind !== "count" && exec.clientJson(headSeq);
+    // The engine writes the response body itself, when the bundle can.
+    let client: "json" | "wire" | undefined;
+    if (p.kind !== "count") {
+      if (p.clientWire && exec.clientWire(headSeq)) client = "wire";
+      else if (p.clientJson && exec.clientJson(headSeq)) client = "json";
+    }
     const prefixes = loaded.map((l) => l.part.prefix);
     const storeKey = (key: string) => {
       const { partition, key: k } = splitPartitionKey(key);
@@ -537,9 +550,10 @@ async function execute(
           // Footers of objects no manifest names any more go.
           if (caches[i]!.size() > 2 * l.liveKeys.length + 16) caches[i]!.retain(JSON.stringify(l.liveKeys));
         });
+        const done = step.done;
         return {
-          json: step.done,
-          ...(client ? { client } : {}),
+          ...(typeof done === "string" ? { json: done } : { wire: done }),
+          ...(client === "json" ? { client: true } : {}),
           ...(p.explain ? { explain: exec.explain() } : {}),
           headSeq,
           partitionSeqs,

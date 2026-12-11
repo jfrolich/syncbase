@@ -2218,6 +2218,14 @@ export class WasmIndexExecution {
         wasm.wasmindexexecution_setClientJson(this.__wbg_ptr, head_seq);
     }
     /**
+     * `setClientJson` with the `SBW1` bytes of the response
+     * (`encodeWire` of the same object, a `Uint8Array`) instead.
+     * @param {number} head_seq
+     */
+    setClientWire(head_seq) {
+        wasm.wasmindexexecution_setClientWire(this.__wbg_ptr, head_seq);
+    }
+    /**
      * @param {string} requests_json
      * @param {Array<any>} blobs
      * @returns {Array<any>}
@@ -2420,9 +2428,9 @@ export class WasmReadCaches {
         wasm.__wbg_wasmreadcaches_free(ptr, 0);
     }
     /**
-     * `budget_bytes` bounds what is kept: half for decoded data blocks, a
-     * quarter each for decoded index blocks and posting lists (least
-     * recently used out first).
+     * `budget_bytes` bounds what is kept ([`ReadCaches::pooled`]): up to a
+     * quarter each for decoded index blocks and posting lists, the rest for
+     * decoded data blocks (least recently used out first).
      * @param {number} budget_bytes
      */
     constructor(budget_bytes) {
@@ -2519,6 +2527,31 @@ export class WasmTail {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_wasmtail_free(ptr, 0);
+    }
+    /**
+     * Change only the rows named: `removed_json` (`RowKey[]`; empty for
+     * none) leave, then `upserts_json` (`TailRow[]`) are added or replace
+     * the rows of their keys. `update` with every row held afterwards
+     * would hold the same.
+     * @param {string} upserts_json
+     * @param {string} removed_json
+     */
+    apply(upserts_json, removed_json) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(upserts_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(removed_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmtail_apply(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * @param {string} schema_json

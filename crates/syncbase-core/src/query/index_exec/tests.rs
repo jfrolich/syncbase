@@ -1848,6 +1848,43 @@ fn commit(engine: &mut Engine, seq: &mut u64, op: MutationOp) {
     engine.commit_authoritative(None, op).unwrap();
 }
 
+/// A range on the sort field is walked in order within the range: the
+/// rows of the page are fetched, not those of every match (50 here, few
+/// enough next to 400 rows that the cost rule alone picks every candidate).
+#[test]
+fn range_on_the_sort_field_fetches_only_the_page() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    for i in 0..400i64 {
+        // `rank` follows neither the id nor the order of writes.
+        let rank = (i * 7919) % 400;
+        commit(&mut engine, &mut seq, put(&format!("r{i:04}"), &[("rank", Value::I64(rank))], &["g:a"]));
+        if i % 50 == 49 {
+            engine.flush_l0().unwrap();
+        }
+    }
+    for desc in [false, true] {
+        let spec = QuerySpec::new(MODEL)
+            .with_filter(FilterExpr::Range {
+                field: "rank".into(),
+                gt: None,
+                gte: Some(Value::I64(100)),
+                lt: None,
+                lte: Some(Value::I64(149)),
+            })
+            .with_sort(vec![if desc { SortField::desc("rank") } else { SortField::asc("rank") }])
+            .with_limit(10);
+        let (out, _, exec) = run_new(&engine, TailView::Confirmed, &spec, None);
+        let res = out.into_query().unwrap();
+        let ranks: Vec<i64> = if desc { (140..150).rev().collect() } else { (100..110).collect() };
+        let got: Vec<Value> = res.hits.iter().map(|h| h.fields["rank"].clone()).collect();
+        assert_eq!(got, ranks.iter().map(|r| Value::I64(*r)).collect::<Vec<_>>());
+        assert!(res.has_next);
+        assert!(exec.explain().format_text().contains("OrderedWalk(__ord:rank"), "{}", exec.explain().format_text());
+        assert_eq!(exec.counts().rows_fetched, 10, "{:?}", exec.counts());
+    }
+}
+
 #[test]
 fn ranked_query_reads_only_its_lists_and_the_page() {
     let mut engine = SyncbaseEngine::open(
@@ -3138,7 +3175,11 @@ proptest! {
             .clone();
         let mut rows: BTreeMap<String, TailRow> = BTreeMap::new();
         let mut kept = HostTail::new(&schema, MODEL, Vec::new());
+        // Given only the rows each step wrote or removed.
+        let mut applied = HostTail::new(&schema, MODEL, Vec::new());
         for (n, step) in steps.iter().enumerate() {
+            let mut upserts = Vec::new();
+            let mut removed = Vec::new();
             match step {
                 TailStep::Write(writes) => {
                     for TailWrite { id, fields, groups, deleted, doc } in writes {
@@ -3148,17 +3189,25 @@ proptest! {
                             let delete = MutationOp::Delete { model: MODEL.into(), id: id.clone(), sync_groups: None };
                             apply_primitive_op(&mut row, seq, &delete).unwrap();
                         }
-                        rows.insert(id.clone(), TailRow {
+                        let t = TailRow {
                             key: RowKey::new(MODEL, id.as_str()),
                             row,
                             flushed_doc_id: *doc,
                             flushed_lens: doc.map(|d| [("title".to_string(), d as u32 % 7)].into()).unwrap_or_default(),
-                        });
+                        };
+                        upserts.push(t.clone());
+                        rows.insert(id.clone(), t);
                     }
                 }
-                TailStep::Leave(ids) => ids.iter().for_each(|id| { rows.remove(id); }),
+                TailStep::Leave(ids) => ids.iter().for_each(|id| {
+                    if rows.remove(id).is_some() {
+                        removed.push(RowKey::new(MODEL, id.as_str()));
+                    }
+                }),
             }
             let before = kept.layer.clone();
+            let applied_before = applied.layer.clone();
+            applied.apply(&schema, upserts, &removed);
             let answers_before: Vec<_> = specs.iter().map(|s| answer_of(&schema, &manifest, &before, s)).collect();
 
             let now: Vec<TailRow> = rows.values().cloned().collect();
@@ -3168,11 +3217,40 @@ proptest! {
             prop_assert_eq!(kept.layer.rows(), fresh.layer.rows());
             prop_assert_eq!(&kept.masked, &fresh.masked);
             prop_assert_eq!(&kept.masked_stats, &fresh.masked_stats);
+            prop_assert_eq!(applied.layer.rows(), fresh.layer.rows());
+            prop_assert_eq!(&applied.masked, &fresh.masked);
+            prop_assert_eq!(&applied.masked_stats, &fresh.masked_stats);
             for (spec, was) in specs.iter().zip(&answers_before) {
                 let ctx = serde_json::to_string(spec).unwrap();
                 prop_assert_eq!(answer_of(&schema, &manifest, &kept.layer, spec), answer_of(&schema, &manifest, &fresh.layer, spec), "{}", ctx);
                 prop_assert_eq!(&answer_of(&schema, &manifest, &before, spec), was, "snapshot: {}", ctx);
+                prop_assert_eq!(answer_of(&schema, &manifest, &applied.layer, spec), answer_of(&schema, &manifest, &fresh.layer, spec), "applied: {}", ctx);
+                prop_assert_eq!(&answer_of(&schema, &manifest, &applied_before, spec), was, "applied snapshot: {}", ctx);
             }
         }
     }
+}
+
+/// Pooled caches give data blocks what decoded lists leave: all of the pool
+/// while lists are empty, less once lists fill some of their share.
+#[test]
+fn pooled_caches_lend_list_budget_to_data_blocks() {
+    let caches = ReadCaches::pooled(40_000);
+    let seg: Arc<str> = Arc::from("seg");
+    // Far more than half the pool: a fixed split would refuse it.
+    caches.data().insert(CacheRole::Main, &seg, 0, Arc::new(Vec::new()), 37_000);
+    assert_eq!(caches.data().bytes(), 37_000);
+    let ids: DocSet64 = (0..950u64).collect();
+    let list = Arc::new(FileList::Range(vec![("k".into(), ids)]));
+    let w = list.weight();
+    for key in ["a", "b"] {
+        let req = ListReq::Key(PostingKey::index(MODEL, "__ord:title", key));
+        caches.keep_list("file", &req, list.clone());
+        assert!(caches.list("file", &req).is_some());
+    }
+    // 40_000 - 2w is below what the data block takes.
+    assert!(40_000 - 2 * w < 37_000 && 40_000 - w >= 37_000);
+    assert_eq!(caches.data().bytes(), 0, "the data block no longer fits beside the lists");
+    caches.data().insert(CacheRole::Main, &seg, 0, Arc::new(Vec::new()), 40_000 - 2 * w);
+    assert_eq!(caches.data().bytes(), 40_000 - 2 * w);
 }

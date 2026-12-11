@@ -217,6 +217,8 @@ export interface WasmReadCachesLike {
 export interface WasmTailLike {
   /** Hold exactly these rows (`TailRow[]` JSON; `""` for none). */
   update(tailJson: string): void;
+  /** Change only these rows: `removedJson` (`RowKey[]`) leave, `upsertsJson` (`TailRow[]`) are added or replaced. */
+  apply?(upsertsJson: string, removedJson: string): void;
   free?(): void;
 }
 
@@ -224,6 +226,8 @@ export interface WasmIndexExecutionLike {
   addPartition(id: string, manifestJson: string, tailJson: string, cache: WasmFooterCacheLike): void;
   /** Finish with the HTTP response's JSON text (`IndexQueryExecution.clientJson`). */
   setClientJson?(headSeq: number): void;
+  /** Finish with the HTTP response's `SBW1` bytes (`IndexQueryExecution.clientWire`). */
+  setClientWire?(headSeq: number): void;
   addPartitionCached?(
     id: string,
     manifest: WasmExecutorManifestLike,
@@ -240,7 +244,8 @@ export interface WasmIndexExecutionLike {
     shared: WasmReadCachesLike,
     namespace: string,
   ): void;
-  step(requestsJson: string, blobs: Uint8Array[]): [string, string];
+  /** `["need", requestsJson]`, or `["done", json]` (`Uint8Array` bytes after `setClientWire`). */
+  step(requestsJson: string, blobs: Uint8Array[]): [string, string | Uint8Array<ArrayBuffer>];
   explainJson(): string;
   absorbInto(partition: number, cache: WasmFooterCacheLike): void;
   free?(): void;
@@ -352,8 +357,8 @@ export function decodedCachesFor(wasm: SyncbaseIndexWasm): WasmReadCachesLike | 
 }
 
 /**
- * Set the budget of {@link decodedCachesFor} (half for data blocks, a quarter each for index
- * blocks and posting lists; 0 turns them off). What was kept under another budget is dropped.
+ * Set the budget of {@link decodedCachesFor} (up to a quarter each for index blocks and posting
+ * lists, the rest for data blocks; 0 turns them off). What was kept under another budget is dropped.
  * A server with memory to spare raises it; a Cloudflare isolate keeps the default.
  */
 export function setDecodedCacheBytes(wasm: SyncbaseIndexWasm, budgetBytes: number): void {
@@ -802,6 +807,18 @@ export interface TailSnapshot {
   rows: IndexTailRow[];
   flushedSeq: number;
   headSeq: number;
+  /**
+   * How `rows` differ from the `rows` of an earlier snapshot of the same source (`base`, the
+   * same array): rows written since (`upserts`) and rows that left (`removed`). A reader whose
+   * tail holds `base` applies only these (`WasmTail.apply`); any other reads `rows`.
+   */
+  delta?: TailDelta;
+}
+
+export interface TailDelta {
+  base: readonly IndexTailRow[];
+  upserts: readonly IndexTailRow[];
+  removed: readonly RowKey[];
 }
 
 /**
@@ -892,14 +909,16 @@ export class IndexQueryExecution {
     return this._partitions++;
   }
 
-  step(blobs: Uint8Array[] = []): IndexStep<string> {
-    const [kind, json] = this._exec.step(this._pending, blobs);
+  /** `done` is JSON text, or the response's `SBW1` bytes after `clientWire`. */
+  step(blobs: Uint8Array[] = []): IndexStep<string | Uint8Array<ArrayBuffer>> {
+    const [kind, out] = this._exec.step(this._pending, blobs);
     if (kind === "need") {
+      const json = out as string;
       this._pending = json;
       return { need: JSON.parse(json) as BlockRequest[], requestsJson: json };
     }
     this._pending = "";
-    return { done: json };
+    return { done: out };
   }
 
   /**
@@ -910,6 +929,16 @@ export class IndexQueryExecution {
   clientJson(headSeq: number): boolean {
     if (!this._exec.setClientJson) return false;
     this._exec.setClientJson(headSeq);
+    return true;
+  }
+
+  /**
+   * `clientJson`, finishing with the bytes `encodeWire` writes for that object instead (the
+   * `SBW1` body of an `application/x-syncbase-bin` response). `false` for a bundle without it.
+   */
+  clientWire(headSeq: number): boolean {
+    if (!this._exec.setClientWire) return false;
+    this._exec.setClientWire(headSeq);
     return true;
   }
 
@@ -928,8 +957,15 @@ export class IndexQueryExecution {
   }
 }
 
-/** Make `tail` hold exactly `rows`. */
-export function updateWasmTail(tail: WasmTailLike, rows: readonly IndexTailRow[]): void {
+/**
+ * Make `tail` hold exactly `rows`. With `delta` (whose `base` must be the rows `tail` holds), only
+ * the rows it names are written, when the bundle can.
+ */
+export function updateWasmTail(tail: WasmTailLike, rows: readonly IndexTailRow[], delta?: TailDelta): void {
+  if (delta && tail.apply) {
+    tail.apply(tailRowsJson(delta.upserts), delta.removed.length > 0 ? JSON.stringify(delta.removed) : "");
+    return;
+  }
   tail.update(tailRowsJson(rows));
 }
 

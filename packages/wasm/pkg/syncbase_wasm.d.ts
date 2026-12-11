@@ -412,6 +412,11 @@ export class WasmIndexExecution {
      * writes it, bytes as `{"__u8":[...]}`. A count stays a number.
      */
     setClientJson(head_seq: number): void;
+    /**
+     * `setClientJson` with the `SBW1` bytes of the response
+     * (`encodeWire` of the same object, a `Uint8Array`) instead.
+     */
+    setClientWire(head_seq: number): void;
     step(requests_json: string, blobs: Array<any>): Array<any>;
 }
 
@@ -468,9 +473,9 @@ export class WasmReadCaches {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * `budget_bytes` bounds what is kept: half for decoded data blocks, a
-     * quarter each for decoded index blocks and posting lists (least
-     * recently used out first).
+     * `budget_bytes` bounds what is kept ([`ReadCaches::pooled`]): up to a
+     * quarter each for decoded index blocks and posting lists, the rest for
+     * decoded data blocks (least recently used out first).
      */
     constructor(budget_bytes: number);
 }
@@ -500,6 +505,13 @@ export class WasmRowMerge {
 export class WasmTail {
     free(): void;
     [Symbol.dispose](): void;
+    /**
+     * Change only the rows named: `removed_json` (`RowKey[]`; empty for
+     * none) leave, then `upserts_json` (`TailRow[]`) are added or replace
+     * the rows of their keys. `update` with every row held afterwards
+     * would hold the same.
+     */
+    apply(upserts_json: string, removed_json: string): void;
     constructor(schema_json: string, model: string);
     /**
      * Hold exactly the rows of `tail_json` (`TailRow[]`, as `addPartition`
@@ -844,6 +856,7 @@ export interface InitOutput {
     readonly wasmindexexecution_explainJson: (a: number) => [number, number, number, number];
     readonly wasmindexexecution_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly wasmindexexecution_setClientJson: (a: number, b: number) => void;
+    readonly wasmindexexecution_setClientWire: (a: number, b: number) => void;
     readonly wasmindexexecution_step: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmindexmerge_absorbInto: (a: number, b: number) => void;
     readonly wasmindexmerge_ioJson: (a: number) => [number, number, number, number];
@@ -858,6 +871,7 @@ export interface InitOutput {
     readonly wasmrowmerge_ioJson: (a: number) => [number, number, number, number];
     readonly wasmrowmerge_new: (a: number, b: number) => [number, number, number];
     readonly wasmrowmerge_step: (a: number, b: number, c: number, d: any) => [number, number, number];
+    readonly wasmtail_apply: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasmtail_new: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmtail_update: (a: number, b: number, c: number) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;

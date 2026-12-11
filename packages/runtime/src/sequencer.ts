@@ -313,6 +313,31 @@ export interface WorkspaceSequencerOptions {
   onFenced?: () => void;
 }
 
+/** Entries of `WorkspaceSequencer._tailChanges` kept at most. */
+const MAX_TAIL_CHANGES = 1 << 16;
+
+/** A row whose tail state may have changed (`WorkspaceSequencer._tailChanges`). */
+interface TailChange {
+  rev: number;
+  /** The event's seq; 0 for a hydration or an eviction. */
+  seq: number;
+  /** `model\x1fid`. */
+  key: string;
+}
+
+/** A tail read (`readTail`, `readDurableTail`) of one model, and what it was read at. */
+interface TailMemo {
+  stamp: string;
+  tails: Record<string, TailSnapshot>;
+  generation: number;
+  flushedSeq: number;
+  /** `_tailRev` and `_durableSeq` when read. */
+  rev: number;
+  durableSeq: number;
+  /** The rows of `tails`, by `model\x1fid`. */
+  byKey: Map<string, IndexTailRow>;
+}
+
 /**
  * Authoritative single-writer Sequencer Durable Object logic for one workspace
  * (or one workspace partition when `partitionId` is set).
@@ -429,9 +454,19 @@ export class WorkspaceSequencer {
   /** Writes to the engine (events applied, rows hydrated or evicted): part of `tailStamp`. */
   private _engineWrites = 0;
   /** `readTail` per model, valid while `tailStamp()` is the one it was read at. */
-  private readonly _tailMemo = new Map<string, { stamp: string; tails: Record<string, TailSnapshot> }>();
+  private readonly _tailMemo = new Map<string, TailMemo>();
   /** `readDurableTail` per model, valid while `durableTailStamp()` is the one it was read at. */
-  private readonly _durableTailMemo = new Map<string, { stamp: string; tails: Record<string, TailSnapshot> }>();
+  private readonly _durableTailMemo = new Map<string, TailMemo>();
+  /**
+   * Rows whose tail state may have changed, oldest first: `rev` numbers the entries, `seq` is
+   * the event's (0 for a hydration or an eviction). A memo of one tail generation brings itself
+   * up to date by reading again only the rows entered after it (`readDurableTail`: the rows of
+   * events that became durable since, and of later hydrations and evictions).
+   */
+  private _tailChanges: TailChange[] = [];
+  private _tailRev = 0;
+  /** Largest `rev` and `seq` of the entries dropped from `_tailChanges`: older memos read the whole tail. */
+  private _tailChangesDropped = { rev: 0, seq: 0 };
   /** Full-text lengths of the flushed versions under tail rows, by row and document id; of one `_tailGeneration`. */
   private _flushedLens = { generation: -1, byKey: new Map<string, { docId: number | null; lens: Record<string, number> }>() };
   private _dedup = new Map<string, number>();
@@ -635,12 +670,54 @@ export class WorkspaceSequencer {
       : this._engine.get(model, id);
   }
 
+  /** After the event was applied: its rows are in the tail, as of it. */
   private markDirty(ev: CommittedEvent): void {
-    this._dirtyKeys.add(`${ev.op.model}\x1f${ev.op.id}`);
+    const key = `${ev.op.model}\x1f${ev.op.id}`;
+    this._dirtyKeys.add(key);
+    this.noteTailChange(key, ev.seq);
     if (ev.op.op === "batch") {
       for (const inner of ev.op.ops) {
-        this._dirtyKeys.add(`${inner.model}\x1f${inner.id}`);
+        const k = `${inner.model}\x1f${inner.id}`;
+        this._dirtyKeys.add(k);
+        this.noteTailChange(k, ev.seq);
       }
+    }
+  }
+
+  private noteTailChange(key: string, seq: number): void {
+    this._tailChanges.push({ rev: ++this._tailRev, seq, key });
+    if (this._tailChanges.length > MAX_TAIL_CHANGES) {
+      this.pruneTailChanges();
+      // Memos far behind read the whole tail again.
+      if (this._tailChanges.length > MAX_TAIL_CHANGES / 2) this.dropTailChanges(this._tailChanges.length - MAX_TAIL_CHANGES / 4);
+    }
+  }
+
+  /** Drop the entries no memo needs, nor one read now: what later reads cannot see change. */
+  private pruneTailChanges(): void {
+    let minRev = Infinity;
+    // A memo read now needs the events that become durable after it.
+    let minSeq = this._extWal ? this._durableSeq : Infinity;
+    for (const m of this._tailMemo.values()) minRev = Math.min(minRev, m.rev);
+    for (const m of this._durableTailMemo.values()) {
+      minRev = Math.min(minRev, m.rev);
+      minSeq = Math.min(minSeq, m.durableSeq);
+    }
+    let n = 0;
+    for (const e of this._tailChanges) {
+      if (e.rev > minRev || e.seq > minSeq) break;
+      n++;
+    }
+    this.dropTailChanges(n);
+  }
+
+  private dropTailChanges(n: number): void {
+    if (n <= 0) return;
+    const dropped = this._tailChanges.splice(0, n);
+    const d = this._tailChangesDropped;
+    for (const e of dropped) {
+      d.rev = Math.max(d.rev, e.rev);
+      d.seq = Math.max(d.seq, e.seq);
     }
   }
 
@@ -669,7 +746,13 @@ export class WorkspaceSequencer {
     }
     // `hydrateRows` joins with what the engine holds, so a row that got a WAL
     // event before its segment state arrived still converges.
-    if (rows.length > 0) await this.engineWrite(() => this._engine.hydrateRows(rows));
+    if (rows.length === 0) return;
+    try {
+      await this.engineWrite(() => this._engine.hydrateRows(rows));
+    } finally {
+      // Once written: a tail read in between must not pass for one after it.
+      for (const { key } of rows) this.noteTailChange(`${key.model}\x1f${key.id}`, 0);
+    }
   }
 
   /**
@@ -690,7 +773,12 @@ export class WorkspaceSequencer {
       excess--;
     }
     if (evict.length === 0) return;
-    for (const key of evict) this._loadedKeys.delete(`${key.model}\x1f${key.id}`);
+    for (const key of evict) {
+      const k = `${key.model}\x1f${key.id}`;
+      this._loadedKeys.delete(k);
+      // Not dirty, but maybe in the consolidation in flight.
+      if (this._flushingKeys?.has(k)) this.noteTailChange(k, 0);
+    }
     this._engine.evictRows(evict);
     this._engineWrites++;
   }
@@ -840,6 +928,8 @@ export class WorkspaceSequencer {
     this._preImages.clear();
     this._wal = [];
     this._dirtyKeys.clear();
+    // Memos of the tail before do not carry over.
+    this._tailGeneration++;
     this._nextBatchNum = 1;
     for (const b of batches) {
       if (b.epoch === epoch && b.batchNum >= this._nextBatchNum) this._nextBatchNum = b.batchNum + 1;
@@ -2366,6 +2456,8 @@ export class WorkspaceSequencer {
     await this.ensureInitialized();
     const fullText = (this.schema.models[model]?.fields ?? []).filter((f) => f.fullText).map((f) => f.name);
     const memos = durable ? this._durableTailMemo : this._tailMemo;
+    const pid = this.partitionId ?? "";
+    const prefix = `${model}\x1f`;
     for (let attempt = 0; ; attempt++) {
       while (this._publishing) await this._publishing;
       // From here to the bases read nothing yields: the rows, the pre-images
@@ -2377,56 +2469,102 @@ export class WorkspaceSequencer {
       const flushedSeq = this._manifest.flushedSeq;
       const durableSeq = this._durableSeq;
       const headSeq = durable ? Math.max(durableSeq, flushedSeq) : this._manifest.headSeq;
-      const keys: RowKey[] = [];
-      const rows: Array<{ key: RowKey; row: RowState }> = [];
-      const collect = (compound: string) => {
-        const [m, id] = compound.split("\x1f") as [string, string];
-        if (m !== model) return;
-        const pre = durable ? this._preImages.get(compound)?.find((p) => p.seq > durableSeq) : undefined;
-        let row: RowState | null;
-        if (pre) {
-          // Changed by appends in flight: as it was before them (not in the tail then: in segments, or absent).
-          if (!pre.inTail) return;
-          row = pre.row;
-        } else {
-          row = this._engine.getRawConfirmed ? this._engine.getRawConfirmed(m, id) : this._engine.get(m, id);
+      const rev = this._tailRev;
+      // A memo of this generation (same rows unflushed, same flushed versions under them) is
+      // brought up to date: only the rows changed since it are read again.
+      const dropped = this._tailChangesDropped;
+      const prev =
+        memo &&
+        memo.generation === generation &&
+        memo.flushedSeq === flushedSeq &&
+        memo.rev >= dropped.rev &&
+        (!durable || memo.durableSeq >= dropped.seq)
+          ? memo
+          : undefined;
+      const candidates = new Set<string>();
+      if (prev) {
+        for (const e of this._tailChanges) {
+          if (!e.key.startsWith(prefix)) continue;
+          // Durable: an event's rows change when it becomes durable, not when it is applied.
+          const changed = durable && e.seq > 0 ? e.seq > prev.durableSeq && e.seq <= durableSeq : e.rev > prev.rev;
+          if (changed) candidates.add(e.key);
         }
-        if (!row) return;
-        keys.push({ model: m, id });
-        rows.push({ key: { model: m, id }, row });
-      };
-      for (const k of this._dirtyKeys) collect(k);
-      for (const k of this._flushingKeys ?? []) if (!this._dirtyKeys.has(k)) collect(k);
-      const bases = this._rowSource && keys.length > 0 ? await this._rowSource.flushedBases(keys) : null;
+      } else {
+        for (const k of this._dirtyKeys) if (k.startsWith(prefix)) candidates.add(k);
+        for (const k of this._flushingKeys ?? []) if (k.startsWith(prefix)) candidates.add(k);
+      }
+      const found: Array<{ compound: string; key: RowKey; row: RowState }> = [];
+      const gone: RowKey[] = [];
+      for (const compound of candidates) {
+        const id = compound.slice(prefix.length);
+        let row: RowState | null = null;
+        if (this._dirtyKeys.has(compound) || this._flushingKeys?.has(compound)) {
+          const pre = durable ? this._preImages.get(compound)?.find((p) => p.seq > durableSeq) : undefined;
+          // Changed by appends in flight: as it was before them (not in the tail then: in segments, or absent).
+          if (pre) row = pre.inTail ? pre.row : null;
+          else row = this.rawRow(model, id);
+        }
+        if (row) found.push({ compound, key: { model, id }, row });
+        else if (prev?.byKey.has(compound)) gone.push({ model, id });
+      }
+      // A row's flushed version is the same one until the next consolidation publishes.
+      const fresh = found.filter((f) => !prev?.byKey.has(f.compound)).map((f) => f.key);
+      const bases = this._rowSource && fresh.length > 0 ? await this._rowSource.flushedBases(fresh) : null;
       if (this._publishing || this._tailGeneration !== generation) {
         if (attempt >= 8) throw new Error("readTail: consolidations kept landing; retry");
         continue;
       }
-      // A row's flushed version is the same one until the next consolidation publishes.
       if (this._flushedLens.generation !== generation) this._flushedLens = { generation, byKey: new Map() };
       const lensByKey = this._flushedLens.byKey;
-      const tail: IndexTailRow[] = rows.map(({ key, row }) => {
-        const compound = `${key.model}\x1f${key.id}`;
+      const byKey = new Map(prev?.byKey);
+      for (const k of gone) byKey.delete(`${k.model}\x1f${k.id}`);
+      const upserts: IndexTailRow[] = [];
+      for (const { compound, key, row } of found) {
+        const before = prev?.byKey.get(compound);
+        if (before) {
+          // The same pre-image: nothing changed.
+          if (before.row === row) continue;
+          const t: IndexTailRow = { key, row, flushedDocId: before.flushedDocId, flushedLens: before.flushedLens ?? {} };
+          byKey.set(compound, t);
+          upserts.push(t);
+          continue;
+        }
         const base = bases?.get(compound) ?? null;
         const flushedDocId = base?.docId ?? null;
         const known = lensByKey.get(compound);
-        if (known && known.docId === flushedDocId) return { key, row, flushedDocId, flushedLens: known.lens };
-        const flushedLens: Record<string, number> = {};
-        if (base && !isRowDeleted(base.row)) {
-          for (const f of fullText) {
-            const e = base.row.fields[f];
-            if (e?.kind === "scalar" && typeof e.value === "string") {
-              const n = fullTextLength(e.value);
-              if (n > 0) flushedLens[f] = n;
+        let flushedLens: Record<string, number>;
+        if (known && known.docId === flushedDocId) {
+          flushedLens = known.lens;
+        } else {
+          flushedLens = {};
+          if (base && !isRowDeleted(base.row)) {
+            for (const f of fullText) {
+              const e = base.row.fields[f];
+              if (e?.kind === "scalar" && typeof e.value === "string") {
+                const n = fullTextLength(e.value);
+                if (n > 0) flushedLens[f] = n;
+              }
             }
           }
+          lensByKey.set(compound, { docId: flushedDocId, lens: flushedLens });
         }
-        lensByKey.set(compound, { docId: flushedDocId, lens: flushedLens });
-        return { key, row, flushedDocId, flushedLens };
-      });
-      const tails = { [this.partitionId ?? ""]: { rows: tail, flushedSeq, headSeq } };
-      // The rows were read at `stamp`: a write since then makes the next call read again.
-      memos.set(model, { stamp, tails });
+        const t: IndexTailRow = { key, row, flushedDocId, flushedLens };
+        byKey.set(compound, t);
+        upserts.push(t);
+      }
+      const base = prev?.tails[pid];
+      let snapshot: TailSnapshot;
+      if (base && upserts.length === 0 && gone.length === 0) {
+        // Same rows: the same array tells a reader that what it derived from them still holds.
+        snapshot = { rows: base.rows, flushedSeq, headSeq };
+      } else {
+        snapshot = { rows: [...byKey.values()], flushedSeq, headSeq };
+        if (base) snapshot.delta = { base: base.rows, upserts, removed: gone };
+      }
+      const tails = { [pid]: snapshot };
+      // The rows were read at `stamp` and `rev`: a write since then makes the next call read again.
+      memos.set(model, { stamp, tails, generation, flushedSeq, rev, durableSeq, byKey });
+      this.pruneTailChanges();
       return tails;
     }
   }

@@ -437,19 +437,18 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
                 : await partReader.readDeclarativeExplain({ ...partBase, analyze });
           }
           const own = { ...base, ...heldRoot() };
-          // JSON: the engine writes the response text itself.
-          if (!wantsBinary && url.pathname !== "/sync/explain") {
-            return new JsonText(
-              url.pathname === "/sync/query"
-                ? await reader.readDeclarativeQueryJson(own)
-                : await reader.readDeclarativeAggregateJson(own),
-            );
+          // The engine writes the response body itself: `SBW1` bytes or JSON text.
+          if (url.pathname === "/sync/query") {
+            return wantsBinary
+              ? new WireBytes(await reader.readDeclarativeQueryWire(own))
+              : new JsonText(await reader.readDeclarativeQueryJson(own));
           }
-          return url.pathname === "/sync/query"
-            ? await reader.readDeclarativeQuery(own)
-            : url.pathname === "/sync/aggregate"
-              ? await reader.readDeclarativeAggregate(own)
-              : await reader.readDeclarativeExplain({ ...own, analyze });
+          if (url.pathname === "/sync/aggregate") {
+            return wantsBinary
+              ? new WireBytes(await reader.readDeclarativeAggregateWire(own))
+              : new JsonText(await reader.readDeclarativeAggregateJson(own));
+          }
+          return await reader.readDeclarativeExplain({ ...own, analyze });
         });
       }
 
@@ -713,9 +712,17 @@ class JsonText {
   constructor(readonly text: string) {}
 }
 
+/** An `SBW1` response body written already (`encodeWire`). */
+class WireBytes {
+  constructor(readonly bytes: Uint8Array<ArrayBuffer>) {}
+}
+
 function wireOrJsonResponse(payload: unknown, binary: boolean, status = 200): Response {
   if (payload instanceof JsonText) {
     return new Response(payload.text, { status, headers: { "content-type": "application/json" } });
+  }
+  if (payload instanceof WireBytes) {
+    return new Response(payload.bytes, { status, headers: { "content-type": SYNCBASE_BINARY_MIME } });
   }
   if (binary) {
     return new Response(encodeWire(payload), {

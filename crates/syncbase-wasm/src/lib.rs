@@ -18,6 +18,7 @@ use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
 
 mod client_json;
+mod client_wire;
 mod index;
 mod objects;
 

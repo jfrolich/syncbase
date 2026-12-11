@@ -141,6 +141,7 @@ export const wasmindexexecution_addPartitionTail: (a: number, b: number, c: numb
 export const wasmindexexecution_explainJson: (a: number) => [number, number, number, number];
 export const wasmindexexecution_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
 export const wasmindexexecution_setClientJson: (a: number, b: number) => void;
+export const wasmindexexecution_setClientWire: (a: number, b: number) => void;
 export const wasmindexexecution_step: (a: number, b: number, c: number, d: any) => [number, number, number];
 export const wasmindexmerge_absorbInto: (a: number, b: number) => void;
 export const wasmindexmerge_ioJson: (a: number) => [number, number, number, number];
@@ -155,6 +156,7 @@ export const wasmreadcaches_new: (a: number) => number;
 export const wasmrowmerge_ioJson: (a: number) => [number, number, number, number];
 export const wasmrowmerge_new: (a: number, b: number) => [number, number, number];
 export const wasmrowmerge_step: (a: number, b: number, c: number, d: any) => [number, number, number];
+export const wasmtail_apply: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const wasmtail_new: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const wasmtail_update: (a: number, b: number, c: number) => [number, number];
 export const __wbindgen_malloc: (a: number, b: number) => number;
