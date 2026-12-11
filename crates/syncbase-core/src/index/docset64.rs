@@ -117,6 +117,26 @@ impl DocSet64 {
         Self { parts }
     }
 
+    /// `*self = self.union(other)` without copying `self`.
+    pub fn union_with(&mut self, other: &Self) {
+        for (&hi, b) in &other.parts {
+            match self.parts.get_mut(&hi) {
+                Some(a) => a.union_with(b),
+                None => {
+                    self.parts.insert(hi, b.clone());
+                }
+            }
+        }
+    }
+
+    /// `self.intersect(other).len()` without building the intersection.
+    pub fn intersect_len(&self, other: &Self) -> u64 {
+        self.parts
+            .iter()
+            .filter_map(|(hi, a)| other.parts.get(hi).map(|b| a.intersect_len(b) as u64))
+            .sum()
+    }
+
     pub fn intersect(&self, other: &Self) -> Self {
         let mut parts = BTreeMap::new();
         for (&hi, a) in &self.parts {

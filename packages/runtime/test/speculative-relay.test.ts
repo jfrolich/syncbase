@@ -484,6 +484,63 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     reader.store.dispose();
   });
 
+  test("readDurableTail answers at once with the rows as of durableSeq while WAL appends are in flight", async () => {
+    // Appends of the batches in `held` wait until released, each on its own.
+    const held = new Map<number, ReturnType<typeof deferred<void>>>();
+    const bucket = makeBucket();
+    const wal = new ObjectEpochWalStore(bucket.store, PREFIX, { retryBaseDelayMs: 1 });
+    const append = wal.append.bind(wal);
+    wal.append = async (epoch, batchNum, batch) => {
+      await held.get(batchNum)?.promise;
+      return append(epoch, batchNum, batch);
+    };
+    const seq = makeOwner(bucket, 1, { speculativeRelay: false, walStore: wal }).sequencer;
+    const note = (cid: string, op: Record<string, unknown>) => ({ localSeq: 1, clientEventId: cid, op: { model: "Note", syncGroups: GROUPS, ...op } as never });
+    const commit = (...mutations: ReturnType<typeof note>[]) => seq.commitBatch({ userId: "alice", syncGroups: GROUPS, mutations });
+    const rows = async () => {
+      const tail = (await seq.readDurableTail("Note"))[""]!;
+      return {
+        headSeq: tail.headSeq,
+        rows: Object.fromEntries(tail.rows.map((r) => [r.key.id, r.row.deletedAt === null ? r.row.fields.text?.value : "deleted"])),
+      };
+    };
+    await commit(note("a1", { op: "put", id: "a", fields: { text: "one" } }), note("c1", { op: "put", id: "c", fields: { text: "keep" } }));
+    const durable = await rows();
+    expect(durable).toEqual({ headSeq: 2, rows: { a: "one", c: "keep" } });
+
+    held.set(2, deferred<void>());
+    held.set(3, deferred<void>());
+    let acked = 0;
+    // Batch 2 changes a row of the tail, adds one and deletes one; batch 3 changes a row again.
+    const first = commit(
+      note("a2", { op: "patch", id: "a", fields: { text: "two" } }),
+      note("b1", { op: "put", id: "b", fields: { text: "new" } }),
+      note("c2", { op: "delete", id: "c" }),
+    ).then(() => acked++);
+    const second = commit(note("a3", { op: "patch", id: "a", fields: { text: "three" } })).then(() => acked++);
+    await until(() => seq.manifest.headSeq === 6, "both commits to be planned");
+
+    // Not held up by the appends, and none of their rows show.
+    const during = await Promise.race([rows(), tick(50).then(() => "blocked" as const)]);
+    expect(during).toEqual(durable);
+    expect(await seq.readDurableTail("Note")).toBe(await seq.readDurableTail("Note"));
+    // `readTail` shows what is in memory.
+    const live = (await seq.readTail("Note"))[""]!;
+    expect(live.headSeq).toBe(6);
+    expect(live.rows.find((r) => r.key.id === "a")!.row.fields.text?.value).toBe("three");
+    expect(acked).toBe(0);
+
+    // Batch 2 lands: its rows show; batch 3's change of `a` still does not.
+    held.get(2)!.resolve();
+    await first;
+    expect(seq.durableSeq).toBe(5);
+    expect(await rows()).toEqual({ headSeq: 5, rows: { a: "two", b: "new", c: "deleted" } });
+
+    held.get(3)!.resolve();
+    await second;
+    expect(await rows()).toEqual({ headSeq: 6, rows: { a: "three", b: "new", c: "deleted" } });
+  });
+
   test("consolidation only ever covers durable events, and trims the epoch WAL behind a floor marker", async () => {
     const { bucket, server } = setup();
     const seq = server.current.sequencer;

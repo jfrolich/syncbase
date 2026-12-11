@@ -297,6 +297,79 @@ impl Container {
         }
     }
 
+    /// `*self = self.union(other)`, in place where the result stays a
+    /// bitmap or `other` is a few values added to an array.
+    pub fn union_with(&mut self, other: &Self) {
+        if let Container::Bitmap { words, cardinality } = self {
+            if let Container::Bitmap { words: wb, .. } = other {
+                let mut card = 0u32;
+                for (a, b) in words.iter_mut().zip(wb.iter()) {
+                    *a |= b;
+                    card += a.count_ones();
+                }
+                *cardinality = card;
+                return;
+            }
+            let mut set = |v: u16| {
+                let (w, bit) = ((v >> 6) as usize, 1u64 << (v & 63));
+                if words[w] & bit == 0 {
+                    words[w] |= bit;
+                    *cardinality += 1;
+                }
+            };
+            match other {
+                Container::Array(b) => b.iter().for_each(|&v| set(v)),
+                Container::Run(runs) => runs.iter().for_each(|&(s, e)| (s..=e).for_each(&mut set)),
+                Container::Bitmap { .. } => unreachable!("handled above"),
+            }
+            return;
+        }
+        if matches!(self, Container::Array(_)) {
+            if let Container::Array(b) = other {
+                if b.len() <= 64 {
+                    for &v in b {
+                        self.insert(v);
+                    }
+                    return;
+                }
+            }
+        }
+        *self = self.union(other);
+    }
+
+    /// `self.intersect(other).len()`, without building the intersection
+    /// unless both are runs.
+    pub fn intersect_len(&self, other: &Self) -> usize {
+        match (self, other) {
+            (Container::Array(a), Container::Array(b)) => {
+                let (mut i, mut j, mut n) = (0, 0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            n += 1;
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                n
+            }
+            (Container::Bitmap { words: wa, .. }, Container::Bitmap { words: wb, .. }) => {
+                wa.iter().zip(wb.iter()).map(|(a, b)| (a & b).count_ones() as usize).sum()
+            }
+            (Container::Array(a), c) | (c, Container::Array(a)) => {
+                a.iter().filter(|&&v| c.contains(v)).count()
+            }
+            (Container::Bitmap { .. }, Container::Run(runs)) | (Container::Run(runs), Container::Bitmap { .. }) => {
+                let bitmap = if matches!(self, Container::Bitmap { .. }) { self } else { other };
+                runs.iter().map(|&(s, e)| (s..=e).filter(|&v| bitmap.contains(v)).count()).sum()
+            }
+            _ => self.intersect(other).len(),
+        }
+    }
+
     pub fn difference(&self, other: &Self) -> Self {
         match (self, other) {
             (Container::Array(a), _) => {
@@ -553,6 +626,30 @@ impl DocSet {
         out.extend_from_slice(&a[i..]);
         out.extend_from_slice(&b[j..]);
         Self { containers: out }
+    }
+
+    /// `*self = self.union(other)` without copying `self`.
+    pub fn union_with(&mut self, other: &Self) {
+        for (hi, c) in &other.containers {
+            match self.find(*hi) {
+                Ok(i) => self.containers[i].1.union_with(c),
+                Err(i) => self.containers.insert(i, (*hi, c.clone())),
+            }
+        }
+    }
+
+    /// `self.intersect(other).len()` without building the intersection.
+    pub fn intersect_len(&self, other: &Self) -> usize {
+        let (small, large) = if self.containers.len() <= other.containers.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        small
+            .containers
+            .iter()
+            .filter_map(|(hi, a)| large.container(*hi).map(|b| a.intersect_len(b)))
+            .sum()
     }
 
     pub fn difference(&self, other: &Self) -> Self {

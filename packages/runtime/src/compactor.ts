@@ -33,6 +33,7 @@ import {
   type LevelsManifestCache,
   type ManifestV2,
   MemoryLevelsManifestCache,
+  type ResolvedManifest,
   type ResolvedSegments,
   readResolvedManifest,
 } from "./manifest-v2.ts";
@@ -48,6 +49,11 @@ import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds, segmen
 import type { RangeReadStats, SyncbaseIndexWasm, TailSnapshot } from "./search-index.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
 import { DeclarativeQueryError, isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
+
+/** A JSON HTTP response body: `JSON.stringify` with each `Uint8Array` as `{ __u8: [...] }`. */
+export function responseJson(payload: unknown): string {
+  return JSON.stringify(payload, (_k, v) => (v instanceof Uint8Array ? { __u8: Array.from(v) } : v));
+}
 
 /**
  * Where the edge reader gets the owner's unflushed rows: `readTail(model)` of
@@ -69,6 +75,8 @@ export interface DeclarativeReadOptions {
   syncGroups: string[];
   /** The owner's unflushed rows (`WorkspaceSequencer.readTail`); none: the answer is as of the manifest. */
   tail?: TailSource;
+  /** The owner's root in memory (`WorkspaceSequencer.currentResolvedManifest`), read instead of `manifest.json`. */
+  manifest?: () => ResolvedManifest | null;
   /** Bytes and requests read, for tests and benchmarks. */
   stats?: RangeReadStats;
 }
@@ -82,6 +90,7 @@ export interface PartialReadOptions {
   keyValue: string;
   syncGroups: string[];
   tail?: TailSource;
+  manifest?: () => ResolvedManifest | null;
   /** Server schema: types the index value and runs the query. */
   schema: SchemaDescriptor;
   /** Page size (default: every row). */
@@ -602,9 +611,10 @@ export class EdgeSegmentReader {
   }
 
   private async run(
-    opts: Pick<DeclarativeReadOptions, "workspaceId" | "schema" | "spec" | "syncGroups" | "tail" | "stats">,
+    opts: Pick<DeclarativeReadOptions, "workspaceId" | "schema" | "spec" | "syncGroups" | "tail" | "manifest" | "stats">,
     kind: "query" | "aggregate" | "count",
     explain?: "dry" | "analyze",
+    clientJson?: boolean,
   ) {
     const tail = opts.tail;
     const out = await runEdgeQuery({
@@ -617,7 +627,9 @@ export class EdgeSegmentReader {
       syncGroups: opts.syncGroups,
       partitions: [{ id: "", prefix: this.prefix(opts.workspaceId) }],
       readTail: async (ids, fresh) => (tail ? await tail(opts.spec.model, ids, fresh) : {}),
+      ...(opts.manifest ? { manifest: opts.manifest } : {}),
       caches: this._indexCaches,
+      ...(clientJson ? { clientJson } : {}),
       ...(explain ? { explain } : {}),
       ...(opts.stats ? { stats: opts.stats } : {}),
     });
@@ -638,6 +650,26 @@ export class EdgeSegmentReader {
     }
     const out = await this.run(opts, "aggregate");
     return { ...fromWireAggregateResult(JSON.parse(out.json!) as WireAggregateResult), headSeq: out.headSeq };
+  }
+
+  /**
+   * `readDeclarativeQuery` as the JSON text of its HTTP response (`responseJson` of it),
+   * written by the engine without the wire result and the objects in between.
+   */
+  async readDeclarativeQueryJson(opts: DeclarativeReadOptions): Promise<string> {
+    const out = await this.run(opts, "query", undefined, true);
+    if (out.client) return out.json!;
+    return responseJson({ ...fromWireQueryResult(JSON.parse(out.json!) as WireQueryResult), headSeq: out.headSeq });
+  }
+
+  /** `readDeclarativeAggregate` as the JSON text of its HTTP response (`responseJson` of it). */
+  async readDeclarativeAggregateJson(opts: DeclarativeReadOptions): Promise<string> {
+    if (!opts.spec.aggregate) {
+      throw new DeclarativeQueryError("invalid query: aggregate requires spec.aggregate", true);
+    }
+    const out = await this.run(opts, "aggregate", undefined, true);
+    if (out.client) return out.json!;
+    return responseJson({ ...fromWireAggregateResult(JSON.parse(out.json!) as WireAggregateResult), headSeq: out.headSeq });
   }
 
   /** `EXPLAIN` (dry) or `EXPLAIN ANALYZE` (runs it; real I/O counters). */
@@ -661,6 +693,7 @@ export class EdgeSegmentReader {
       spec,
       syncGroups: params.syncGroups,
       ...(params.tail ? { tail: params.tail } : {}),
+      ...(params.manifest ? { manifest: params.manifest } : {}),
       ...(params.stats ? { stats: params.stats } : {}),
     });
     return partialResult(params.model, result, this._schemaVersion);

@@ -27,6 +27,7 @@ import {
   type CommitPipelineContext,
   type RowEviction,
   type SyncbaseMetricEvent,
+  mutationOpRowKeys,
   planCommit,
 } from "./commit-pipeline.ts";
 import { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
@@ -60,10 +61,12 @@ import {
   type ManifestV2,
   MemoryLevelsManifestCache,
   ObjectManifestStore,
+  type ResolvedManifest,
   capSyncGroups,
   emptyManifestV2,
   levelsManifestKeys,
   recordSeqCheckpoint,
+  manifestFlatView,
   resolveAllSegments,
   segmentObjectKey,
   sortLevelSegments,
@@ -348,6 +351,8 @@ export class WorkspaceSequencer {
   /** Root last read from or written to `manifest.json`, and its etag (`null`: not created yet). */
   private _root: ManifestV2 | null = null;
   private _rootEtag: string | null = null;
+  /** `_root` with its segments resolved, as `readResolvedManifest` returns it (one object per root). */
+  private _resolvedRoot: ResolvedManifest | null = null;
   private readonly _levelsCache = new MemoryLevelsManifestCache();
   /** Parsed index levels objects (immutable); compaction writes through it. */
   private readonly _indexLevelsCache = new IndexLevelsCache();
@@ -390,6 +395,13 @@ export class WorkspaceSequencer {
   private readonly _gate: OutputGate;
   /** Everything `<= _durableSeq` is in the external WAL or in segments. */
   private _durableSeq = 0;
+  /**
+   * With `walStore`: for each row events above `_durableSeq` changed, the row
+   * as it was before each of them, in seq order (`row` only when it was in
+   * the tail then), until that event is durable. `readDurableTail` shows the
+   * first one above `_durableSeq`.
+   */
+  private readonly _preImages = new Map<string, Array<{ seq: number; inTail: boolean; row: RowState | null }>>();
   private _nextBatchNum = 1;
   /** Set once an append failed or was fenced: memory is ahead of the WAL and nothing more is accepted. */
   private _walBroken: unknown = null;
@@ -418,6 +430,8 @@ export class WorkspaceSequencer {
   private _engineWrites = 0;
   /** `readTail` per model, valid while `tailStamp()` is the one it was read at. */
   private readonly _tailMemo = new Map<string, { stamp: string; tails: Record<string, TailSnapshot> }>();
+  /** `readDurableTail` per model, valid while `durableTailStamp()` is the one it was read at. */
+  private readonly _durableTailMemo = new Map<string, { stamp: string; tails: Record<string, TailSnapshot> }>();
   /** Full-text lengths of the flushed versions under tail rows, by row and document id; of one `_tailGeneration`. */
   private _flushedLens = { generation: -1, byKey: new Map<string, { docId: number | null; lens: Record<string, number> }>() };
   private _dedup = new Map<string, number>();
@@ -549,6 +563,7 @@ export class WorkspaceSequencer {
           return this._rowSource.hasClientEventIds(ids);
         },
         applyEvent: async (ev) => {
+          this.notePreImages([ev]);
           await this.engineWrite(() =>
             this._engine.applyServerBatch({
               events: [ev],
@@ -556,6 +571,20 @@ export class WorkspaceSequencer {
               headSeq: ev.seq,
               ...(this.partitionId
                 ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: ev.seq } }
+                : {}),
+            }),
+          );
+        },
+        applyEvents: async (events) => {
+          this.notePreImages(events);
+          const headSeq = events[events.length - 1]!.seq;
+          await this.engineWrite(() =>
+            this._engine.applyServerBatch({
+              events,
+              rejected: [],
+              headSeq,
+              ...(this.partitionId
+                ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: headSeq } }
                 : {}),
             }),
           );
@@ -808,6 +837,7 @@ export class WorkspaceSequencer {
       throw err;
     }
     // A retry of this wake starts from a clean hot tail.
+    this._preImages.clear();
     this._wal = [];
     this._dirtyKeys.clear();
     this._nextBatchNum = 1;
@@ -883,6 +913,7 @@ export class WorkspaceSequencer {
     });
     this._root = root;
     this._rootEtag = etag;
+    this._resolvedRoot = { manifest: root, segments, view: manifestFlatView(root, segments.all) };
     this._manifest.segments = segments.all;
     this._manifest.tombstoneWatermark = Math.max(
       this._manifest.tombstoneWatermark,
@@ -1541,6 +1572,10 @@ export class WorkspaceSequencer {
         () => {
           if (lastSeq > this._durableSeq) {
             this._durableSeq = lastSeq;
+            for (const [key, pre] of this._preImages) {
+              while (pre.length > 0 && pre[0]!.seq <= lastSeq) pre.shift();
+              if (pre.length === 0) this._preImages.delete(key);
+            }
             if (this._speculativeRelay) this.scheduleWatermark();
           }
         },
@@ -2310,22 +2345,52 @@ export class WorkspaceSequencer {
    * still holds): callers must not change it.
    */
   async readTail(model: string, _partitionIds?: readonly string[]): Promise<Record<string, TailSnapshot>> {
+    return this.readTailAt(model, false);
+  }
+
+  /**
+   * `readTail` as of `durableSeq`: what a crash cannot take back. Rows that
+   * WAL appends still in flight changed show their state before those
+   * appends, and `headSeq` is the durable one. Unlike reading `readTail`
+   * through `withDurableSnapshot`, it waits for no commit or append. Without
+   * `walStore` everything is durable at once: it is `readTail`.
+   */
+  async readDurableTail(model: string): Promise<Record<string, TailSnapshot>> {
+    await this.ensureInitialized();
+    if (!this._extWal) return this.readTail(model);
+    this.assertWalHealthy();
+    return this.readTailAt(model, true);
+  }
+
+  private async readTailAt(model: string, durable: boolean): Promise<Record<string, TailSnapshot>> {
     await this.ensureInitialized();
     const fullText = (this.schema.models[model]?.fields ?? []).filter((f) => f.fullText).map((f) => f.name);
+    const memos = durable ? this._durableTailMemo : this._tailMemo;
     for (let attempt = 0; ; attempt++) {
       while (this._publishing) await this._publishing;
-      const stamp = this.tailStamp();
-      const memo = this._tailMemo.get(model);
+      // From here to the bases read nothing yields: the rows, the pre-images
+      // and the stamp are of one moment.
+      const stamp = durable ? this.durableTailStamp() : this.tailStamp();
+      const memo = memos.get(model);
       if (memo?.stamp === stamp) return memo.tails;
       const generation = this._tailGeneration;
       const flushedSeq = this._manifest.flushedSeq;
-      const headSeq = this._manifest.headSeq;
+      const durableSeq = this._durableSeq;
+      const headSeq = durable ? Math.max(durableSeq, flushedSeq) : this._manifest.headSeq;
       const keys: RowKey[] = [];
       const rows: Array<{ key: RowKey; row: RowState }> = [];
       const collect = (compound: string) => {
         const [m, id] = compound.split("\x1f") as [string, string];
         if (m !== model) return;
-        const row = this._engine.getRawConfirmed ? this._engine.getRawConfirmed(m, id) : this._engine.get(m, id);
+        const pre = durable ? this._preImages.get(compound)?.find((p) => p.seq > durableSeq) : undefined;
+        let row: RowState | null;
+        if (pre) {
+          // Changed by appends in flight: as it was before them (not in the tail then: in segments, or absent).
+          if (!pre.inTail) return;
+          row = pre.row;
+        } else {
+          row = this._engine.getRawConfirmed ? this._engine.getRawConfirmed(m, id) : this._engine.get(m, id);
+        }
         if (!row) return;
         keys.push({ model: m, id });
         rows.push({ key: { model: m, id }, row });
@@ -2361,9 +2426,47 @@ export class WorkspaceSequencer {
       });
       const tails = { [this.partitionId ?? ""]: { rows: tail, flushedSeq, headSeq } };
       // The rows were read at `stamp`: a write since then makes the next call read again.
-      this._tailMemo.set(model, { stamp, tails });
+      memos.set(model, { stamp, tails });
       return tails;
     }
+  }
+
+  /**
+   * Record the state before `events` of every row they change
+   * (`readDurableTail`). Call before applying them; `events` change distinct rows.
+   */
+  private notePreImages(events: readonly CommittedEvent[]): void {
+    if (!this._extWal) return;
+    for (const ev of events) {
+      for (const key of mutationOpRowKeys(ev.op)) {
+        const compound = `${key.model}\x1f${key.id}`;
+        let pre = this._preImages.get(compound);
+        if (!pre) this._preImages.set(compound, (pre = []));
+        while (pre.length > 0 && pre[0]!.seq <= this._durableSeq) pre.shift();
+        if (pre[pre.length - 1]?.seq === ev.seq) continue;
+        const inTail = this._dirtyKeys.has(compound) || (this._flushingKeys?.has(compound) ?? false);
+        pre.push({ seq: ev.seq, inTail, row: inTail ? this.rawRow(key.model, key.id) : null });
+      }
+    }
+  }
+
+  /**
+   * Changes whenever the durable tail may have: durability advancing, or a
+   * consolidation starting, failing or publishing. Events above `durableSeq`
+   * are not in it, so commits alone leave it.
+   */
+  private durableTailStamp(): string {
+    return [this._tailGeneration, this._manifest.flushedSeq, this._durableSeq, this._flushingKeys?.size ?? -1].join(":");
+  }
+
+  /**
+   * The root manifest this sequencer holds, with its segments resolved: what
+   * `readResolvedManifest` returns for its prefix, without reading
+   * `manifest.json`. The same object until the root changes. `null` before
+   * initialization.
+   */
+  currentResolvedManifest(): ResolvedManifest | null {
+    return this._resolvedRoot;
   }
 
   /**

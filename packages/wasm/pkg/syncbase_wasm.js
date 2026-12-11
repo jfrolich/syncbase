@@ -2208,6 +2208,16 @@ export class WasmIndexExecution {
         return this;
     }
     /**
+     * Finish a query or aggregate with the JSON text of its HTTP response
+     * instead of the wire result: `{ ...fromWireQueryResult(result),
+     * headSeq }` (or `fromWireAggregateResult`) exactly as `JSON.stringify`
+     * writes it, bytes as `{"__u8":[...]}`. A count stays a number.
+     * @param {number} head_seq
+     */
+    setClientJson(head_seq) {
+        wasm.wasmindexexecution_setClientJson(this.__wbg_ptr, head_seq);
+    }
+    /**
      * @param {string} requests_json
      * @param {Array<any>} blobs
      * @returns {Array<any>}

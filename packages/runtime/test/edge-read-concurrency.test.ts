@@ -883,9 +883,12 @@ async function workspace(seed: number, opts: { checkpointLifetimeMs?: number } =
     fields: { title, body: "x", votes, teamId: group.slice(5) },
     syncGroups: [group],
   });
-  // The owner, with hooks around its tail reads.
+  // The owner, with hooks around its tail reads. Like an owner over RPC (Cloudflare), it does not
+  // lend its in-memory root, so every query reads manifest.json where the hooks can interleave
+  // (the randomized differential runs owners that do).
   const owner = new Proxy({} as WorkspaceSequencer, {
     get(_t, prop) {
+      if (prop === "currentResolvedManifest") return undefined;
       if (prop === "readTail") {
         return async (model: string, ids?: readonly string[]) => {
           ws.tailReads++;

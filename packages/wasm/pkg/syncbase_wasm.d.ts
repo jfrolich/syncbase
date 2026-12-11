@@ -405,6 +405,13 @@ export class WasmIndexExecution {
      * defaults to `QueryLimits::default()`.
      */
     constructor(kind: string, schema_json: string, spec_json: string, sync_filter_json?: string | null, limits_json?: string | null);
+    /**
+     * Finish a query or aggregate with the JSON text of its HTTP response
+     * instead of the wire result: `{ ...fromWireQueryResult(result),
+     * headSeq }` (or `fromWireAggregateResult`) exactly as `JSON.stringify`
+     * writes it, bytes as `{"__u8":[...]}`. A count stays a number.
+     */
+    setClientJson(head_seq: number): void;
     step(requests_json: string, blobs: Array<any>): Array<any>;
 }
 
@@ -836,6 +843,7 @@ export interface InitOutput {
     readonly wasmindexexecution_addPartitionTail: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
     readonly wasmindexexecution_explainJson: (a: number) => [number, number, number, number];
     readonly wasmindexexecution_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
+    readonly wasmindexexecution_setClientJson: (a: number, b: number) => void;
     readonly wasmindexexecution_step: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmindexmerge_absorbInto: (a: number, b: number) => void;
     readonly wasmindexmerge_ioJson: (a: number) => [number, number, number, number];

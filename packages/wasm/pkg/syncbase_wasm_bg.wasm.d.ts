@@ -140,6 +140,7 @@ export const wasmindexexecution_addPartitionCached: (a: number, b: number, c: nu
 export const wasmindexexecution_addPartitionTail: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
 export const wasmindexexecution_explainJson: (a: number) => [number, number, number, number];
 export const wasmindexexecution_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
+export const wasmindexexecution_setClientJson: (a: number, b: number) => void;
 export const wasmindexexecution_step: (a: number, b: number, c: number, d: any) => [number, number, number];
 export const wasmindexmerge_absorbInto: (a: number, b: number) => void;
 export const wasmindexmerge_ioJson: (a: number) => [number, number, number, number];

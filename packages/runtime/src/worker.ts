@@ -17,14 +17,14 @@ import {
   fromWireCursor,
 } from "@syncbase/client";
 import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bindings.ts";
-import { EdgeSegmentReader, type TailSource } from "./compactor.ts";
+import { EdgeSegmentReader, type TailSource, responseJson } from "./compactor.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 import { readInstantBootstrap } from "./bootstrap.ts";
 import type {
   FanoutDeltaLookupResult,
   FanoutHotRowsLookupResult,
 } from "./fanout.ts";
-import { type LevelsManifestCache, MemoryLevelsManifestCache } from "./manifest-v2.ts";
+import { type LevelsManifestCache, MemoryLevelsManifestCache, type ResolvedManifest } from "./manifest-v2.ts";
 import { type KeyPrefixMode, type ObjectStoreLike, wrapR2Bucket } from "./object-store.ts";
 import { PartitionedEdgeSegmentReader } from "./partitioned-sequencer.ts";
 import type { TailSnapshot } from "./search-index.ts";
@@ -59,6 +59,12 @@ export interface SequencerWorkerClient {
     model: string,
     partitionIds: string[],
   ): Record<string, TailSnapshot> | Promise<Record<string, TailSnapshot>>;
+  /**
+   * The workspace's root manifest as an owner in this process holds it
+   * (`WorkspaceSequencer.currentResolvedManifest`): queries read it instead of
+   * `manifest.json`. Only for a sequencer in the same isolate, never over RPC.
+   */
+  currentResolvedManifest?(): ResolvedManifest | null;
   getMigrationStatus?(): WorkspaceMigrationStatus | Promise<WorkspaceMigrationStatus>;
 }
 
@@ -289,6 +295,12 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         }
         return snapshot;
       };
+      // The owner's root, when it runs in this process (queries of a workspace without partitions).
+      const heldRoot = (): { manifest?: () => ResolvedManifest | null } => {
+        if (hotReadSource === "r2-only") return {};
+        const seq = config.getSequencer(env, auth.workspaceId);
+        return seq.currentResolvedManifest ? { manifest: () => seq.currentResolvedManifest!() } : {};
+      };
 
       const readPartialFor = (r: {
         model: string;
@@ -301,7 +313,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         const base = { ...r, schema: config.schema, syncGroups: auth.syncGroups, tail };
         return partitions && partitions.length > 0
           ? partReader.readPartial({ ...base, workspaceId: auth.workspaceId, partitionIds: partitions })
-          : reader.readPartial({ ...base, workspaceId: auth.workspaceId });
+          : reader.readPartial({ ...base, ...heldRoot(), workspaceId: auth.workspaceId });
       };
 
       if (url.pathname === "/sync/ws") {
@@ -424,11 +436,20 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
                 ? await partReader.readDeclarativeAggregate(partBase)
                 : await partReader.readDeclarativeExplain({ ...partBase, analyze });
           }
+          const own = { ...base, ...heldRoot() };
+          // JSON: the engine writes the response text itself.
+          if (!wantsBinary && url.pathname !== "/sync/explain") {
+            return new JsonText(
+              url.pathname === "/sync/query"
+                ? await reader.readDeclarativeQueryJson(own)
+                : await reader.readDeclarativeAggregateJson(own),
+            );
+          }
           return url.pathname === "/sync/query"
-            ? await reader.readDeclarativeQuery(base)
+            ? await reader.readDeclarativeQuery(own)
             : url.pathname === "/sync/aggregate"
-              ? await reader.readDeclarativeAggregate(base)
-              : await reader.readDeclarativeExplain({ ...base, analyze });
+              ? await reader.readDeclarativeAggregate(own)
+              : await reader.readDeclarativeExplain({ ...own, analyze });
         });
       }
 
@@ -687,18 +708,23 @@ async function queryResponse(binary: boolean, run: () => Promise<unknown>): Prom
   }
 }
 
+/** A JSON response body written already (`responseJson`). */
+class JsonText {
+  constructor(readonly text: string) {}
+}
+
 function wireOrJsonResponse(payload: unknown, binary: boolean, status = 200): Response {
+  if (payload instanceof JsonText) {
+    return new Response(payload.text, { status, headers: { "content-type": "application/json" } });
+  }
   if (binary) {
     return new Response(encodeWire(payload), {
       status,
       headers: { "content-type": SYNCBASE_BINARY_MIME },
     });
   }
-  return new Response(
-    JSON.stringify(payload, (_k, v) => (v instanceof Uint8Array ? { __u8: Array.from(v) } : v)),
-    {
-      status,
-      headers: { "content-type": "application/json" },
-    },
-  );
+  return new Response(responseJson(payload), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
 }

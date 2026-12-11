@@ -17,6 +17,7 @@ use syncbase_core::{JobRequest, JobStep, StepBudget};
 use syncbase_core::query::KeyBloomFilter;
 use wasm_bindgen::prelude::*;
 
+mod client_json;
 mod index;
 mod objects;
 

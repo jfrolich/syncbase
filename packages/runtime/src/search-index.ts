@@ -222,6 +222,8 @@ export interface WasmTailLike {
 
 export interface WasmIndexExecutionLike {
   addPartition(id: string, manifestJson: string, tailJson: string, cache: WasmFooterCacheLike): void;
+  /** Finish with the HTTP response's JSON text (`IndexQueryExecution.clientJson`). */
+  setClientJson?(headSeq: number): void;
   addPartitionCached?(
     id: string,
     manifest: WasmExecutorManifestLike,
@@ -898,6 +900,17 @@ export class IndexQueryExecution {
     }
     this._pending = "";
     return { done: json };
+  }
+
+  /**
+   * Make a query or aggregate finish (`done`) with the JSON text of its HTTP response,
+   * `JSON.stringify({ ...fromWireQueryResult(result), headSeq }, bytesAsU8)` (or the aggregate's),
+   * written by the engine. `false` for a bundle without it: `done` stays the wire result.
+   */
+  clientJson(headSeq: number): boolean {
+    if (!this._exec.setClientJson) return false;
+    this._exec.setClientJson(headSeq);
+    return true;
   }
 
   /** `IndexExplain` JSON with `text`: dry before the first step, actual I/O once done. */

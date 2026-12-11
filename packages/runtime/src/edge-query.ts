@@ -269,7 +269,15 @@ export interface EdgeQueryParams {
    * none). `fresh` is set when the last snapshot was older than a manifest.
    */
   readTail: (partitionIds: string[], fresh?: boolean) => Promise<Record<string, TailSnapshot>>;
+  /**
+   * The root of a query's only partition as its owner holds it in memory
+   * (`WorkspaceSequencer.currentResolvedManifest`), read instead of `manifest.json`. A root
+   * that disagrees with the tail, or a restart after a missing object, reads the bucket.
+   */
+  manifest?: () => ResolvedManifest | null;
   caches: EdgeIndexCaches;
+  /** Finish a query or aggregate with the JSON text of its HTTP response (`EdgeQueryOutcome.client`). */
+  clientJson?: boolean;
   /** `dry`: plan only (no reads beyond manifests); `analyze`: run and report. A run without it reports nothing. */
   explain?: "dry" | "analyze";
   /** Bytes and requests read, for tests and benchmarks. */
@@ -277,8 +285,10 @@ export interface EdgeQueryParams {
 }
 
 export interface EdgeQueryOutcome {
-  /** Wire result JSON (absent for a dry explain). */
+  /** Wire result JSON (absent for a dry explain), or the response's JSON text when `client`. */
   json?: string;
+  /** `json` is `JSON.stringify({ ...fromWire*Result(result), headSeq }, bytesAsU8)` (`clientJson`). */
+  client?: boolean;
   /** The plan, with what the run read when it ran; present when `explain` was asked for. */
   explain?: Record<string, unknown> & { text: string };
   /** Newest seq the answer reflects. */
@@ -342,14 +352,15 @@ async function loadConsistent(
 ): Promise<{ loaded: LoadedPartition[]; tails: Record<string, TailSnapshot> }> {
   const ids = p.partitions.map((x) => x.id);
   const kept = new Set<LoadedPartition>();
-  const read = async (part: EdgePartition): Promise<LoadedPartition> => {
-    const loaded = await loadPartition(p, part, fingerprint);
+  const held = !fresh && p.partitions.length === 1 ? p.manifest : undefined;
+  const read = async (part: EdgePartition, owner?: () => ResolvedManifest | null): Promise<LoadedPartition> => {
+    const loaded = await loadPartition(p, part, fingerprint, owner?.() ?? undefined);
     p.caches.keepRoot(part.prefix, fingerprint, loaded);
     return loaded;
   };
   const load = (part: EdgePartition): LoadedPartition | Promise<LoadedPartition> => {
     const hit = fresh ? undefined : p.caches.root(part.prefix, fingerprint);
-    if (!hit) return read(part);
+    if (!hit) return read(part, held);
     kept.add(hit);
     return hit;
   };
@@ -374,11 +385,19 @@ async function loadConsistent(
   }
 }
 
-async function loadPartition(p: EdgeQueryParams, part: EdgePartition, fingerprint: string): Promise<LoadedPartition> {
-  const resolved = await readResolvedManifest(p.r2 as R2BucketLike, part.prefix, {
-    cache: p.caches.levels,
-    memo: p.caches.manifests,
-  });
+/** `held`: the root its owner holds in memory, else `manifest.json` is read. */
+async function loadPartition(
+  p: EdgeQueryParams,
+  part: EdgePartition,
+  fingerprint: string,
+  held?: ResolvedManifest,
+): Promise<LoadedPartition> {
+  const resolved =
+    held ??
+    (await readResolvedManifest(p.r2 as R2BucketLike, part.prefix, {
+      cache: p.caches.levels,
+      memo: p.caches.manifests,
+    }));
   if (!resolved) {
     return {
       part,
@@ -495,6 +514,7 @@ async function execute(
       throw asQueryError(err);
     }
     if (p.explain === "dry") return { explain: exec.explain(), headSeq, partitionSeqs, rounds: 0 };
+    const client = p.clientJson === true && p.kind !== "count" && exec.clientJson(headSeq);
     const prefixes = loaded.map((l) => l.part.prefix);
     const storeKey = (key: string) => {
       const { partition, key: k } = splitPartitionKey(key);
@@ -517,7 +537,14 @@ async function execute(
           // Footers of objects no manifest names any more go.
           if (caches[i]!.size() > 2 * l.liveKeys.length + 16) caches[i]!.retain(JSON.stringify(l.liveKeys));
         });
-        return { json: step.done, ...(p.explain ? { explain: exec.explain() } : {}), headSeq, partitionSeqs, rounds };
+        return {
+          json: step.done,
+          ...(client ? { client } : {}),
+          ...(p.explain ? { explain: exec.explain() } : {}),
+          headSeq,
+          partitionSeqs,
+          rounds,
+        };
       }
       rounds++;
       if (rounds > MAX_ROUNDS) throw new Error(`edge query did not finish in ${MAX_ROUNDS} rounds`);

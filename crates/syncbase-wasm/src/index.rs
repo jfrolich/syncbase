@@ -686,6 +686,8 @@ impl WasmIndexRunBuilder {
 #[wasm_bindgen]
 pub struct WasmIndexExecution {
     exec: PartitionedExecution<'static>,
+    /// Set by `setClientJson`: the `headSeq` of the response.
+    client_head_seq: Option<f64>,
 }
 
 #[wasm_bindgen]
@@ -721,7 +723,7 @@ impl WasmIndexExecution {
             }
         };
         let exec = PartitionedExecution::new(kind, &schema, spec, filter, &limits).map_err(err)?;
-        Ok(WasmIndexExecution { exec })
+        Ok(WasmIndexExecution { exec, client_head_seq: None })
     }
 
     /// Add a partition: `manifest_json` from `indexExecutorManifest`,
@@ -805,14 +807,25 @@ impl WasmIndexExecution {
         Ok(match self.exec.step(supplied).map_err(err)? {
             Step::Need(reqs) => arr(&["need".into(), to_json(&reqs)?.into()]),
             Step::Done(out) => {
-                let json = match out {
-                    PartitionedOutput::Query(q) => to_json(&q)?,
-                    PartitionedOutput::Aggregate(a) => to_json(&a)?,
-                    PartitionedOutput::Count(n) => to_json(&n)?,
+                let json = match (out, self.client_head_seq) {
+                    (PartitionedOutput::Query(q), Some(h)) => crate::client_json::query_result(&q, h),
+                    (PartitionedOutput::Aggregate(a), Some(h)) => crate::client_json::aggregate_result(&a, h),
+                    (PartitionedOutput::Query(q), None) => to_json(&q)?,
+                    (PartitionedOutput::Aggregate(a), None) => to_json(&a)?,
+                    (PartitionedOutput::Count(n), _) => to_json(&n)?,
                 };
                 arr(&["done".into(), json.into()])
             }
         })
+    }
+
+    /// Finish a query or aggregate with the JSON text of its HTTP response
+    /// instead of the wire result: `{ ...fromWireQueryResult(result),
+    /// headSeq }` (or `fromWireAggregateResult`) exactly as `JSON.stringify`
+    /// writes it, bytes as `{"__u8":[...]}`. A count stays a number.
+    #[wasm_bindgen(js_name = setClientJson)]
+    pub fn set_client_json(&mut self, head_seq: f64) {
+        self.client_head_seq = Some(head_seq);
     }
 
     /// `IndexExplain` JSON plus its rendered `text`: dry before the first

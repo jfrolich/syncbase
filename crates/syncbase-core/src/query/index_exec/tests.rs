@@ -21,6 +21,7 @@ use crate::query::ast::{
 };
 use crate::query::canonical::{compare_values, ORDERED_KEY_MAX_CHARS};
 use crate::query::exec::eval_filter_in;
+use super::partitioned::{PartitionedExecution, PartitionedKind, PartitionedOutput};
 use super::view_exec::{self, ViewJob};
 use crate::schema::{
     tokenize_full_text_counts, FieldSchema, FieldType, IndexSchema,
@@ -1694,9 +1695,141 @@ proptest! {
     }
 }
 
+/// An `_id` lookup that is the whole filter or a clause of its top `and`
+/// (answered by id, without the index), maybe next to another clause.
+fn arb_id_filter() -> impl Strategy<Value = FilterExpr> {
+    let lookup = prop_oneof![
+        arb_id().prop_map(|id| FilterExpr::eq("_id", Value::String(id))),
+        prop::collection::vec(arb_id(), 0..5)
+            .prop_map(|ids| FilterExpr::is_in("_id", ids.into_iter().map(Value::String).collect())),
+    ];
+    (lookup, prop::option::of(arb_filter()), any::<bool>()).prop_map(|(lookup, rest, first)| match rest {
+        None => lookup,
+        Some(r) if first => FilterExpr::and(vec![lookup, r]),
+        Some(r) => FilterExpr::and(vec![r, lookup]),
+    })
+}
+
+proptest! {
+    #![proptest_config(cfg(48))]
+
+    /// Queries and aggregates confined to `_id`s, and counting aggregates
+    /// over unflushed rows (counted from the layers' postings), agree with
+    /// the oracle across tails, overlays, deletes and sync groups.
+    #[test]
+    fn id_lookups_and_tail_counts_match_the_oracle(
+        steps in prop::collection::vec(arb_wstep(), 1..40),
+        specs in prop::collection::vec((arb_id_filter(), arb_spec()).prop_map(|(f, mut s)| {
+            s.filter = Some(f);
+            s
+        }), 1..5),
+        aggs in prop::collection::vec((prop::option::of(arb_id_filter()), arb_aggregate()).prop_map(|(f, mut a)| {
+            if f.is_some() {
+                a.filter = f;
+            }
+            // Only `countAll`: counted from the lists when the group key allows.
+            a.aggregate.as_mut().unwrap().measures.retain(|m| m.kind == MeasureKind::CountAll);
+            a
+        }), 1..4),
+    ) {
+        run_case(&steps, &specs, &aggs)?;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Targeted cases
 // ---------------------------------------------------------------------------
+
+/// An `_id` lookup reads no index file, only the row segments that can hold
+/// its ids, and answers like the same lookup the index evaluates (under an
+/// `or`): in one partition, with unflushed versions, deletes and the
+/// caller's groups, and merged across partitions from raw pages.
+#[test]
+fn id_lookups_read_rows_without_the_index() {
+    let open = || SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let (mut a, mut b) = (open(), open());
+    let mut seq = 0;
+    for i in 0..60 {
+        let team = ["eng", "ops"][i % 2];
+        let op = put(&format!("t{i:02}"), &[("team", Value::String(team.into())), ("rank", Value::I64(i as i64))], &[&format!("g:{team}")]);
+        commit(if i % 3 == 0 { &mut b } else { &mut a }, &mut seq, op);
+    }
+    a.flush_l0().unwrap();
+    b.flush_l0().unwrap();
+    // A new row nobody flushed yet.
+    commit(&mut b, &mut seq, put("t99", &[("team", Value::String("ops".into())), ("rank", Value::I64(7))], &["g:ops"]));
+
+    let ids = ["t01", "t02", "t03", "t04", "t05", "t07", "t99", "zz"];
+    let lookup = FilterExpr::is_in("_id", ids.iter().map(|s| Value::String(s.to_string())).collect());
+    let specs = [
+        QuerySpec::new(MODEL).with_filter(lookup.clone()).with_sort(vec![SortField::desc("rank")]).with_limit(2),
+        QuerySpec::new(MODEL)
+            .with_filter(FilterExpr::and(vec![FilterExpr::eq("team", Value::String("ops".into())), lookup.clone()]))
+            .with_limit(10),
+        QuerySpec { include_total: true, offset: Some(1), ..QuerySpec::new(MODEL).with_filter(lookup.clone()).with_limit(3) },
+    ];
+    let via_index = |spec: &QuerySpec| QuerySpec { filter: Some(FilterExpr::or(vec![spec.filter.clone().unwrap()])), ..spec.clone() };
+    let ops = SyncFilter { sync_groups: ["g:ops".to_string()].into(), subscriptions: Default::default() };
+    let filters = [None, Some(ops)];
+
+    let merged = |spec: &QuerySpec, sf: &Option<SyncFilter>| -> QueryResult {
+        let mut exec = PartitionedExecution::new(PartitionedKind::Query, a.schema(), spec.clone(), sf.clone(), &QueryLimits::default()).unwrap();
+        for (id, e) in [("a", &a), ("b", &b)] {
+            // Unflushed rows without a flushed version: no document to mask.
+            let tail = e
+                .tail_rows(TailView::Confirmed)
+                .unwrap()
+                .into_iter()
+                .map(|(key, row)| TailRow { key, row, flushed_doc_id: None, flushed_lens: BTreeMap::new() })
+                .collect();
+            exec.add_partition(id, e.manifest(), tail, &FooterCache::default()).unwrap();
+        }
+        let stores = [a.objects(), b.objects()];
+        let mut supplied = Vec::new();
+        loop {
+            match exec.step(std::mem::take(&mut supplied)).unwrap() {
+                Step::Need(reqs) => {
+                    for r in reqs {
+                        let (i, key) = r.key.split_once(':').unwrap();
+                        let bytes = stores[i.parse::<usize>().unwrap()].get_range(key, r.offset, r.len as usize).unwrap();
+                        supplied.push((r, bytes));
+                    }
+                }
+                Step::Done(PartitionedOutput::Query(q)) => return q,
+                Step::Done(other) => panic!("{other:?}"),
+            }
+        }
+    };
+    for sf in &filters {
+        for spec in &specs {
+            let (got, want) = (merged(spec, sf), merged(&via_index(spec), sf));
+            assert!(!got.hits.is_empty());
+            assert_eq!(ids_of(&got), ids_of(&want), "merged {spec:?} {sf:?}");
+            assert_eq!((got.total, got.has_next), (want.total, want.has_next), "merged {spec:?} {sf:?}");
+        }
+    }
+
+    // Unflushed: a newer version of a flushed row, a delete.
+    commit(&mut a, &mut seq, put("t01", &[("team", Value::String("ops".into())), ("rank", Value::I64(100))], &["g:ops"]));
+    commit(&mut a, &mut seq, MutationOp::Delete { model: MODEL.into(), id: "t02".into(), sync_groups: None });
+    for sf in &filters {
+        for spec in &specs {
+            let (out, _, exec) = run_new(&a, TailView::Confirmed, spec, sf.as_ref());
+            let io = exec.io();
+            assert_eq!(io.index_footers + io.index_blocks, 0, "{io:?}");
+            assert!(exec.explain().selection.starts_with("IdLookup"), "{}", exec.explain().selection);
+            let (want, _, _) = run_new(&a, TailView::Confirmed, &via_index(spec), sf.as_ref());
+            // The same hits (a cursor's binding differs with the filter).
+            let (got, want) = (out.into_query().unwrap(), want.into_query().unwrap());
+            assert!(!got.hits.is_empty());
+            assert_eq!(ids_of(&got), ids_of(&want), "{spec:?} {sf:?}");
+            assert_eq!((got.total, got.has_next), (want.total, want.has_next), "{spec:?} {sf:?}");
+        }
+    }
+    let (out, _, _) = run_new(&a, TailView::Confirmed, &QuerySpec::new(MODEL).with_filter(lookup.clone()), None);
+    // t01's unflushed version, t02 deleted; t03 and t99 live in the other partition.
+    assert_eq!(ids_of(&out.into_query().unwrap()), ["t01", "t04", "t05", "t07"]);
+}
 
 fn put(id: &str, fields: &[(&str, Value)], groups: &[&str]) -> MutationOp {
     MutationOp::Put {

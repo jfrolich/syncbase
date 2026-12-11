@@ -1001,7 +1001,13 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           // Hot rows only ever show durable state: a bootstrap must not carry a write a crash can take back.
           readHotRows: (syncGroups, model) =>
             sequencer.withDurableSnapshot(() => sequencer.readHotRows(syncGroups, model)),
-          readTail: (model) => sequencer.withDurableSnapshot(() => sequencer.readTail(model)),
+          // Durable rows without waiting for appends in flight. A speculative ack goes out before
+          // its append lands, so with speculative relay a read waits for it instead.
+          readTail: (model) =>
+            speculativeRelay
+              ? sequencer.withDurableSnapshot(() => sequencer.readTail(model))
+              : sequencer.readDurableTail(model),
+          currentResolvedManifest: () => sequencer.currentResolvedManifest(),
           getMigrationStatus: () => sequencer.getMigrationStatus(),
         }),
         // HTTP writes share the cross-user batcher with the WebSocket ones.

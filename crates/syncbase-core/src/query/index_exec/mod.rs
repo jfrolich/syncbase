@@ -1857,6 +1857,9 @@ impl<'t> IndexExecution<'t> {
     }
 
     fn describe_selection(&self) -> String {
+        if let Some(ids) = self.direct_ids() {
+            return format!("IdLookup(ids={}) -> rows, no index", ids.len());
+        }
         match &self.mode {
             Mode::Aggregate if self.count_plan().is_some() => {
                 return "Aggregate(counts from lists; rows of every match if a list or a match needs them)".into()
@@ -1912,7 +1915,7 @@ impl<'t> IndexExecution<'t> {
         let mut u = DocSet64::new();
         for i in 0..self.tail.layers.len() {
             if let Some(m) = self.tail.layer(i).model(name) {
-                u = u.union(&DocSet64::from_part(TAIL_HI | i as u32, m.live().clone()));
+                u.union_with(&DocSet64::from_part(TAIL_HI | i as u32, m.live().clone()));
             }
         }
         u.difference(&self.hidden)
@@ -1924,7 +1927,7 @@ impl<'t> IndexExecution<'t> {
         let mut u = DocSet64::new();
         for i in 0..self.tail.layers.len() {
             if let Some(s) = self.tail.layer(i).model(name).and_then(|m| m.list(index, key)) {
-                u = u.union(&DocSet64::from_part(TAIL_HI | i as u32, s.clone()));
+                u.union_with(&DocSet64::from_part(TAIL_HI | i as u32, s.clone()));
             }
         }
         if self.hidden.is_empty() {
@@ -1945,7 +1948,7 @@ impl<'t> IndexExecution<'t> {
             for (k, s) in m.range(index, lo, hi) {
                 let set = DocSet64::from_part(TAIL_HI | i as u32, s.clone());
                 match keys.get_mut(k) {
-                    Some(e) => *e = e.union(&set),
+                    Some(e) => e.union_with(&set),
                     None => {
                         keys.insert(k, set);
                     }
@@ -2018,6 +2021,9 @@ impl<'t> IndexExecution<'t> {
     fn advance(&mut self) -> Result<Option<IndexOutput>> {
         if let Some(ids) = self.versions.clone() {
             return self.advance_versions(&ids);
+        }
+        if let Some(ids) = self.direct_ids() {
+            return self.advance_direct(&ids);
         }
         // Row segments are opened only for the keys fetched: their footers
         // (located by the manifest) are read once row keys are known.
@@ -2115,14 +2121,15 @@ impl<'t> IndexExecution<'t> {
         let (flushed, tail) = ev.sure.split_at_part(TAIL_HI);
         let mut fold = AggregateFold::new(agg, &self.limits);
         match &plan.group_index {
-            None => fold.push_count(Vec::new(), flushed.len())?,
+            // Every match is one row of the one group.
+            None => fold.push_count(Vec::new(), matched)?,
             Some(index) => {
                 let postings = self.postings.as_ref().expect("postings read");
                 // A key's list comes file by file.
                 let mut per_key: BTreeMap<&str, u64> = BTreeMap::new();
                 let mut counted = 0u64;
                 for (key, ids) in postings.range(&ListReq::whole(&self.spec.model, index)) {
-                    let n = ids.intersect(&flushed).len();
+                    let n = ids.intersect_len(&flushed);
                     if n > 0 {
                         *per_key.entry(key.as_str()).or_default() += n;
                         counted += n;
@@ -2139,17 +2146,165 @@ impl<'t> IndexExecution<'t> {
                     fold.push_count(vec![value], n)?;
                 }
                 fold.push_count(vec![Value::Null], flushed.len() - counted)?;
-            }
-        }
-        for d in tail.iter() {
-            if let Some((key, row)) = self.tail_entry(d) {
-                fold.push_row(key, &row.decode())?;
+                if !tail.is_empty() {
+                    match self.tail_group_counts(index, &tail) {
+                        Some((per_key, nulls)) => {
+                            for (value, n) in per_key {
+                                fold.push_count(vec![value], n)?;
+                            }
+                            fold.push_count(vec![Value::Null], nulls)?;
+                        }
+                        // A key that does not name one value: group the rows.
+                        None => {
+                            for d in tail.iter() {
+                                if let Some((key, row)) = self.tail_entry(d) {
+                                    fold.push_row(key, &row.decode())?;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let res = fold.finish();
         self.counts.rows_matched = matched;
         self.counts.rows_returned = res.groups.len() as u64;
         Ok(Some(res))
+    }
+
+    /// The `_id`s a hit query, count or aggregate is confined to when its
+    /// rows are found by id alone, without the index: no `text` clause, and
+    /// an `_id` lookup that is the filter or one clause of its top `and`.
+    fn direct_ids(&self) -> Option<Vec<Arc<str>>> {
+        if self.lowered.has_text || !matches!(self.mode, Mode::Query | Mode::Count | Mode::Aggregate) {
+            return None;
+        }
+        let ids_of = |n: &Node| match n {
+            Node::Leaf(i) => match &self.lowered.leaves[*i] {
+                Leaf::Ids(ids) => Some(ids),
+                _ => None,
+            },
+            _ => None,
+        };
+        let ids = match &self.lowered.root {
+            Node::And(clauses) => clauses.iter().filter_map(ids_of).min_by_key(|ids| ids.len()),
+            root => ids_of(root),
+        }?;
+        Some(ids.iter().map(|id| Arc::<str>::from(id.as_str())).collect())
+    }
+
+    /// [`Self::direct_ids`]: each id's current row (its tail version, else
+    /// its merged flushed versions), kept when live, authorized and matching
+    /// the whole filter.
+    fn advance_direct(&mut self, ids: &[Arc<str>]) -> Result<Option<IndexOutput>> {
+        let flushed: Vec<Arc<str>> = ids.iter().filter(|id| self.tail_version(id).is_none()).cloned().collect();
+        if !self.lookup_rows(&flushed)? {
+            return Ok(None);
+        }
+        let model = self.spec.model.clone();
+        // Matching rows in id order (`ids` ascends).
+        let mut rows: Vec<(&str, RowRef<'_>)> = Vec::new();
+        for id in ids {
+            let row = match self.tail_version(id) {
+                Some(bytes) => RowRef::Encoded(bytes),
+                None => match self.rows.get(id).and_then(Fetched::get) {
+                    Some((row, _)) => row,
+                    None => continue,
+                },
+            };
+            let matches = !row.is_deleted()
+                && row.allows(self.sync_filter.as_ref())
+                && self
+                    .spec
+                    .filter
+                    .as_ref()
+                    .is_none_or(|f| eval_filter_in(f, id, &row.row(), Some(&self.model)));
+            if matches {
+                rows.push((&**id, row));
+            }
+        }
+        let matched = rows.len() as u64;
+        match &self.mode {
+            Mode::Count => {
+                self.counts.rows_matched = matched;
+                Ok(Some(IndexOutput::Count(matched)))
+            }
+            Mode::Aggregate => {
+                let rows: Vec<(RowKey, RowState)> = rows
+                    .into_iter()
+                    .map(|(id, row)| (RowKey::new(model.as_str(), id), row.to_row()))
+                    .collect();
+                self.counts.rows_matched = matched;
+                if self.raw {
+                    return Ok(Some(IndexOutput::Rows(rows)));
+                }
+                let agg = self.spec.aggregate.as_ref().expect("aggregate mode");
+                let res = fold_aggregate(&rows, agg, &self.limits)?;
+                self.counts.rows_returned = res.groups.len() as u64;
+                Ok(Some(IndexOutput::Aggregate(res)))
+            }
+            _ => {
+                let sort = &self.spec.sort;
+                let mut ranked: Vec<(Vec<Value>, &str, RowRef<'_>)> = rows
+                    .into_iter()
+                    .map(|(id, row)| (extract_sort_values(sort, id, &row.row(), None), id, row))
+                    .filter(|(v, id, _)| {
+                        self.spec.after.as_ref().is_none_or(|c| {
+                            compare_sort_tuples(v, id, &c.sort_values, &c.last_id, sort) == Ordering::Greater
+                        })
+                    })
+                    .collect();
+                ranked.sort_by(|a, b| compare_sort_tuples(&a.0, a.1, &b.0, b.1, sort));
+                let offset = self.spec.offset.unwrap_or(0);
+                let limit = self.spec.limit.unwrap_or(usize::MAX);
+                let has_next = ranked.len().saturating_sub(offset) > limit;
+                let page: Vec<ScoredRow> = ranked
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|(sort_values, id, row)| ScoredRow {
+                        id: id.to_string(),
+                        row: row.to_row(),
+                        score: None,
+                        sort_values,
+                    })
+                    .collect();
+                Ok(Some(self.emit_page(page, has_next, matched, None)))
+            }
+        }
+    }
+
+    /// Matching tail documents `tail` per value of group index `index`,
+    /// from the layers' postings (no row is decoded), and the number in no
+    /// list (rows without a value). `None` when a key that holds a match
+    /// does not name one value, or a row is under several keys.
+    fn tail_group_counts(&self, index: &str, tail: &DocSet64) -> Option<(Vec<(Value, u64)>, u64)> {
+        let name = self.spec.model.as_str();
+        let mut per_key: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut counted = 0u64;
+        for i in 0..self.tail.layers.len() {
+            let Some(slots) = tail.part(TAIL_HI | i as u32) else {
+                continue;
+            };
+            let Some(lists) = self.tail.layer(i).model(name).and_then(|m| m.index(index)) else {
+                continue;
+            };
+            for (key, set) in lists {
+                let n = set.intersect_len(slots) as u64;
+                if n > 0 {
+                    *per_key.entry(key.as_str()).or_default() += n;
+                    counted += n;
+                }
+            }
+        }
+        if counted > tail.len() {
+            return None;
+        }
+        let per_key = per_key
+            .into_iter()
+            .map(|(key, n)| Some((ordered_key_value(key)?, n)))
+            .collect::<Option<Vec<_>>>()?;
+        Some((per_key, tail.len() - counted))
     }
 
     /// [`Self::begin_versions`]: tail rows as they are, other rows from segments.
@@ -2448,7 +2603,7 @@ impl<'t> IndexExecution<'t> {
         let authorized = self.sync_filter.as_ref().map(|sf| {
             let mut a = postings.ids(&PostingKey::index(model, SYNC_GROUP_INDEX, ""));
             for g in &sf.sync_groups {
-                a = a.union(&postings.ids(&PostingKey::index(model, SYNC_GROUP_INDEX, g.as_str())));
+                a.union_with(&postings.ids(&PostingKey::index(model, SYNC_GROUP_INDEX, g.as_str())));
             }
             a
         });
@@ -2570,11 +2725,11 @@ impl<'t> IndexExecution<'t> {
                 match (&reqs[r], &*list) {
                     (ListReq::Key(key), FileList::Key(file)) => {
                         let kp = out.keys.entry(key.clone()).or_default();
-                        kp.ids = if kp.ids.is_empty() {
-                            file.ids.clone()
+                        if kp.ids.is_empty() {
+                            kp.ids = file.ids.clone();
                         } else {
-                            kp.ids.union(&file.ids)
-                        };
+                            kp.ids.union_with(&file.ids);
+                        }
                         kp.full_text.extend_from_slice(&file.full_text);
                     }
                     (req, FileList::Range(_)) => {
@@ -2607,7 +2762,7 @@ impl<'t> IndexExecution<'t> {
                 .unwrap_or_default()
                 .union(&self.tail_list(SYNC_GROUP_INDEX, ""));
             for g in &sf.sync_groups {
-                a = a.union(&self.tail_list(SYNC_GROUP_INDEX, g));
+                a.union_with(&self.tail_list(SYNC_GROUP_INDEX, g));
             }
             a
         });
@@ -2616,7 +2771,7 @@ impl<'t> IndexExecution<'t> {
             None if self.lowered.needs_universe() => {
                 let mut u = self.tail_universe();
                 for (_, ids) in postings.range(&ListReq::whole(&self.spec.model, SYNC_GROUP_INDEX)) {
-                    u = u.union(ids);
+                    u.union_with(ids);
                 }
                 u
             }
@@ -2653,7 +2808,7 @@ impl<'t> IndexExecution<'t> {
                     add.insert(d);
                 }
             }
-            sure = sure.union(&add);
+            sure.union_with(&add);
         }
 
         let stats = self.score_stats(postings, &deleted);
@@ -2793,9 +2948,9 @@ impl<'t> IndexExecution<'t> {
                 for (key, ids) in postings.range(&req).chain(tail.iter()) {
                     match classify(key, lo.as_ref(), hi.as_ref()) {
                         Cls::No => {}
-                        Cls::Maybe => maybe = maybe.union(ids),
-                        Cls::Yes if *all_maybe => maybe = maybe.union(ids),
-                        Cls::Yes => sure = sure.union(ids),
+                        Cls::Maybe => maybe.union_with(ids),
+                        Cls::Yes if *all_maybe => maybe.union_with(ids),
+                        Cls::Yes => sure.union_with(ids),
                     }
                 }
                 (sure, maybe)
@@ -2998,14 +3153,20 @@ impl<'t> IndexExecution<'t> {
     }
 
     /// Visit the walked list's keys in walk order, each with its visible
-    /// documents (flushed and tail), until `visit` returns `false`.
-    fn walk(&self, mut visit: impl FnMut(&str, DocSet64) -> bool) {
+    /// documents (flushed and tail), until `visit` returns `false`. A key
+    /// only one index file holds is visited with that file's set, uncopied.
+    fn walk(&self, mut visit: impl FnMut(&str, &DocSet64) -> bool) {
+        /// One source's documents of a key: a file's set, or a tail layer's slots.
+        enum Docs<'s> {
+            Flushed(&'s DocSet64),
+            Tail(u32, &'s crate::query::DocSet),
+        }
         let (index, lo, hi, desc) = self.walk_list();
         let (lo, hi) = (as_str_bound(&lo), as_str_bound(&hi));
         let name = self.spec.model.as_str();
         // A compound walk's keys all start with its prefix: visits see the rest.
         let strip = self.active_compound().map_or(0, |c| c.lo.len());
-        type Src<'s> = Box<dyn Iterator<Item = (&'s str, DocSet64)> + 's>;
+        type Src<'s> = Box<dyn Iterator<Item = (&'s str, Docs<'s>)> + 's>;
         let mut sources: Vec<std::iter::Peekable<Src<'_>>> = Vec::new();
         for list in self.flushed_groups.as_deref().unwrap_or(&[]) {
             let FileList::Range(v) = &**list else {
@@ -3024,9 +3185,9 @@ impl<'t> IndexExecution<'t> {
             });
             let part = &v[start..end.max(start)];
             let f: Src<'_> = if desc {
-                Box::new(part.iter().rev().map(|(k, s)| (k.as_str(), s.clone())))
+                Box::new(part.iter().rev().map(|(k, s)| (k.as_str(), Docs::Flushed(s))))
             } else {
-                Box::new(part.iter().map(|(k, s)| (k.as_str(), s.clone())))
+                Box::new(part.iter().map(|(k, s)| (k.as_str(), Docs::Flushed(s))))
             };
             sources.push(f.peekable());
         }
@@ -3037,9 +3198,9 @@ impl<'t> IndexExecution<'t> {
             let hi_part = TAIL_HI | i as u32;
             let it = m.range(&index, lo, hi);
             let t: Src<'_> = if desc {
-                Box::new(it.rev().map(move |(k, s)| (k, DocSet64::from_part(hi_part, s.clone()))))
+                Box::new(it.rev().map(move |(k, s)| (k, Docs::Tail(hi_part, s))))
             } else {
-                Box::new(it.map(move |(k, s)| (k, DocSet64::from_part(hi_part, s.clone()))))
+                Box::new(it.map(move |(k, s)| (k, Docs::Tail(hi_part, s))))
             };
             sources.push(t.peekable());
         }
@@ -3061,20 +3222,38 @@ impl<'t> IndexExecution<'t> {
                 return;
             };
             let key = key.to_string();
-            let mut docs = DocSet64::new();
+            let mut parts: Vec<Docs<'_>> = Vec::new();
             for src in sources.iter_mut() {
                 if src.peek().is_some_and(|(k, _)| *k == key) {
-                    let (_, s) = src.next().expect("peeked");
-                    docs = if docs.is_empty() { s } else { docs.union(&s) };
+                    parts.push(src.next().expect("peeked").1);
                 }
             }
-            if !self.hidden.is_empty() {
+            let visible = &key[strip.min(key.len())..];
+            if let [Docs::Flushed(s)] = parts.as_slice() {
+                // `hidden` holds tail documents only.
+                if !s.is_empty() && !visit(visible, s) {
+                    return;
+                }
+                continue;
+            }
+            let mut docs = DocSet64::new();
+            let mut tail = false;
+            for p in parts {
+                match p {
+                    Docs::Flushed(s) => docs.union_with(s),
+                    Docs::Tail(hi, s) => {
+                        tail = true;
+                        docs.union_with(&DocSet64::from_part(hi, s.clone()));
+                    }
+                }
+            }
+            if tail && !self.hidden.is_empty() {
                 docs = docs.difference(&self.hidden);
             }
             if docs.is_empty() {
                 continue;
             }
-            if !visit(&key[strip.min(key.len())..], docs) {
+            if !visit(visible, &docs) {
                 return;
             }
         }
@@ -3124,7 +3303,7 @@ impl<'t> IndexExecution<'t> {
                         let d = docs.intersect(&ev.sure).difference(&window);
                         if !d.is_empty() {
                             n += d.len();
-                            window = window.union(&d);
+                            window.union_with(&d);
                             order.push(d);
                         }
                         n < limit
@@ -3165,7 +3344,10 @@ impl<'t> IndexExecution<'t> {
             .map(|c| c.sort_values.first().and_then(encode_ordered_index_key));
         let k = self.window_k() as u64;
         let mut window = DocSet64::new();
+        // Documents of every key walked: only a cursor's skipped groups make
+        // them more than the window, so without one the window stands in.
         let mut keyed = DocSet64::new();
+        let skips = cursor_key.is_some();
         let mut definite = 0u64;
         let mut reached = false;
         let mut ranks: DocMap<u32> = DocMap::default();
@@ -3174,7 +3356,9 @@ impl<'t> IndexExecution<'t> {
         let mut lossy = matches!(&cursor_key, Some(Some(c)) if ordered_key_is_lossy(c));
         self.walk(|key, docs| {
             let d = docs.intersect(all);
-            keyed = keyed.union(&d);
+            if skips {
+                keyed.union_with(&d);
+            }
             let rel = match &cursor_key {
                 None => Ordering::Greater,
                 Some(None) => Ordering::Less,
@@ -3191,7 +3375,7 @@ impl<'t> IndexExecution<'t> {
                 return true;
             }
             if rel == Ordering::Greater {
-                definite += d.intersect(&ev.sure).len();
+                definite += d.intersect_len(&ev.sure);
             }
             if !d.is_empty() {
                 lossy |= ordered_key_is_lossy(key);
@@ -3203,12 +3387,13 @@ impl<'t> IndexExecution<'t> {
                 }
                 rank += 1;
             }
-            window = window.union(&d);
+            window.union_with(&d);
             reached = definite >= k;
             !reached
         });
         if !reached {
-            window = window.union(&all.difference(&keyed));
+            let rest = all.difference(if skips { &keyed } else { &window });
+            window.union_with(&rest);
         }
         let by_rank = reached && !lossy && self.spec.sort[1..].iter().all(|s| s.field == "_id");
         Selection {
@@ -3815,6 +4000,20 @@ impl<'t> IndexExecution<'t> {
                 sort_values,
             });
         }
+        let stats = self.sorts_by_score().then(|| ev.stats.clone());
+        Ok(self.emit_page(page, has_next, matched_total, stats))
+    }
+
+    /// The output of a hit query's page: the result with its cursor, or
+    /// the raw page for a partition merge. `stats`: what a `_score` page was
+    /// scored with.
+    fn emit_page(
+        &mut self,
+        page: Vec<ScoredRow>,
+        has_next: bool,
+        matched_total: u64,
+        stats: Option<ScoreStats>,
+    ) -> IndexOutput {
         let next_cursor = if has_next {
             page.last().map(|last| QueryCursor {
                 version: 1,
@@ -3822,7 +4021,7 @@ impl<'t> IndexExecution<'t> {
                 binding_hash: query_binding_hash(&self.spec),
                 sort_values: last.sort_values.clone(),
                 last_id: last.id.clone(),
-                score_stats: self.sorts_by_score().then(|| ev.stats.clone()),
+                score_stats: stats.clone(),
                 partition_score_stats: BTreeMap::new(),
             })
         } else {
@@ -3831,26 +4030,25 @@ impl<'t> IndexExecution<'t> {
         self.counts.rows_matched = matched_total;
         self.counts.rows_returned = page.len() as u64;
         if self.raw {
-            let stats = self.sorts_by_score().then(|| ev.stats.clone());
             self.raw_page = Some(RawPage {
                 rows: page,
                 matched: matched_total,
                 has_next,
                 stats,
             });
-            return Ok(IndexOutput::Count(matched_total));
+            return IndexOutput::Count(matched_total);
         }
         let total = self.spec.include_total.then_some(matched_total as usize);
         let hits = page
             .into_iter()
             .map(|r| materialize_hit(r, self.spec.select.as_deref()))
             .collect();
-        Ok(IndexOutput::Query(QueryResult {
+        IndexOutput::Query(QueryResult {
             hits,
             total,
             has_next,
             next_cursor,
-        }))
+        })
     }
 }
 
@@ -3922,7 +4120,7 @@ fn add_range_block(per_key: &mut Vec<(String, DocSet64)>, range: &PostingRange<'
         let set: DocSet64 = ids.into_iter().collect();
         match per_key.last_mut() {
             // A list continued from the previous block.
-            Some((k, s)) if *k == list.key.key_value => *s = s.union(&set),
+            Some((k, s)) if *k == list.key.key_value => s.union_with(&set),
             _ => per_key.push((list.key.key_value.clone(), set)),
         }
     }
@@ -4122,8 +4320,9 @@ fn eval_node(
             let mut possible = DocSet64::new();
             for c in children {
                 let (s, m) = eval_node(c, leaves, universe);
-                possible = possible.union(&s).union(&m);
-                sure = sure.union(&s);
+                possible.union_with(&s);
+                possible.union_with(&m);
+                sure.union_with(&s);
             }
             let maybe = possible.difference(&sure);
             (sure, maybe)

@@ -22,6 +22,8 @@ import {
   field,
   isRowDeleted,
   model,
+  crdtField,
+  PnCounterCrdtCodec,
   SYNCBASE_BINARY_MIME,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
@@ -39,6 +41,7 @@ import {
   mergeRowStates,
   createWasmSegmentCodec,
   EdgeIndexCaches,
+  responseJson,
   runEdgeQuery,
   type SyncbaseIndexWasm,
   syncFilterJson,
@@ -490,6 +493,22 @@ describe("the tail of queries comes from the owner, not the Fan-out mirror", () 
     // The flushed version of the moved row never matches its old team.
     const eng = await query(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" } }, "admin");
     expect(ids(eng)).not.toContain(id(10));
+
+    // After a flush moves the root on, queries read the owner's in-memory root, not manifest.json.
+    await seq.flushL0ToR2();
+    await commit([{ op: "patch", model: "Issue", id: id(6), fields: { priority: 5 } }]);
+    const get = r2.get.bind(r2);
+    let manifestReads = 0;
+    r2.get = (key, options) => {
+      if (key.endsWith("manifest.json")) manifestReads++;
+      return get(key, options);
+    };
+    const after = await query(worker, { model: "Issue", filter: { type: "in", field: "_id", values: [id(6), id(8)] } }, "eng");
+    expect(after.hits.map((h) => [h.id, h.fields.priority])).toEqual([[id(6), 5]]);
+    expect(after.headSeq).toBe(seq.manifest.headSeq);
+    const moved = await aggregate(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" }, aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, "admin");
+    expect(moved.groups[0]!.columns.n).toBe(ids(eng).length);
+    expect(manifestReads).toBe(0);
   });
 });
 
@@ -1478,6 +1497,106 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(empty.counts.rowsReturned).toBe(0);
     expect(empty.partitionSeqs).toEqual({ "team:eng": 0, "team:design": 0, [EMPTY_PARTITION]: 0 });
     expect(empty.headSeq).toBe(0);
+  });
+});
+
+@model({ name: "Blob", loadStrategy: "instant" })
+class Blob extends Model {
+  @field({ fullText: true }) accessor name = "";
+  @field({ indexed: true }) accessor kind = "";
+  @field({ type: "number", indexed: true }) accessor n = 0;
+  @field({ type: "boolean" }) accessor ok = false;
+  @field({ type: "bytes" }) accessor data: Uint8Array = new Uint8Array();
+  @field({ type: "json" }) accessor meta: unknown = null;
+  @crdtField(PnCounterCrdtCodec) accessor votes!: any;
+}
+
+describe("JSON /sync/query and /sync/aggregate bodies come straight from the engine", () => {
+  test("byte-for-byte equal to responseJson of the wire result, for flushed and tail rows", async () => {
+    const schema = buildSchemaDescriptor([Blob]);
+    const r2 = new MemoryR2Bucket();
+    const codec = createWasmSegmentCodec(wasm, { blockSize: 512 });
+    const seq = new WorkspaceSequencer({ workspaceId: "ws-json", schema, sql: createMemorySql(), r2, wasm, segmentCodec: codec });
+    let n = 0;
+    const commit = (ops: MutationOp[]) =>
+      seq.commitBatch({ userId: "u", syncGroups: ["g"], mutations: ops.map((op) => ({ localSeq: ++n, clientEventId: `j${n}`, op })) });
+    // Values whose JSON text is easy to get wrong: integer-like object keys (JS orders them
+    // first), floats, exponents, -0, unicode and escapes, nested arrays, bytes, big ints.
+    const metas: unknown[] = [
+      { b: 1, "10": "x", "2": [1.5, -0, 1e21, 1e-7], a: { "01": true, "1": null } },
+      ["line\nbreak", "quote\"", "\u2028", "é😀", 123456789012345680000],
+      { nested: { deep: [[], {}] } },
+      null,
+      "just a string",
+      0.1 + 0.2,
+    ];
+    const blob = (i: number): MutationOp => ({
+      op: "put",
+      model: "Blob",
+      id: `b${String(i).padStart(2, "0")}`,
+      fields: {
+        name: `blob ${i % 2 ? "alpha" : "beta"} ${i}`,
+        kind: ["a", "b", "c"][i % 3]!,
+        n: [0, -1.25, 2 ** 53 - 1, 1.5e-9, 7, -0, 3.14159][i % 7]!,
+        ok: i % 2 === 0,
+        data: new Uint8Array([i, 0, 255, 128]),
+        meta: metas[i % metas.length] as ScalarValue,
+      },
+      syncGroups: ["g"],
+    });
+    const counter = PnCounterCrdtCodec.createDoc();
+    await commit([
+      ...Array.from({ length: 12 }, (_, i) => blob(i)),
+      { op: "crdtUpdate", model: "Blob", id: "b03", field: "votes", update: counter.increment("alice", 4), syncGroups: ["g"] },
+    ]);
+    await seq.flushL0ToR2();
+    await commit([
+      ...Array.from({ length: 6 }, (_, i) => blob(i + 20)),
+      { op: "patch", model: "Blob", id: "b01", fields: { n: 42.5, meta: { "3": "tail", z: [1, 2] } } },
+      { op: "delete", model: "Blob", id: "b02" },
+    ]);
+
+    const reader = new EdgeSegmentReader(r2, codec);
+    const tail = (model: string) => seq.readTail(model);
+    const base = { workspaceId: "ws-json", schema, syncGroups: ["g"], tail };
+    const specs: QuerySpec[] = [
+      { model: "Blob", includeTotal: true },
+      { model: "Blob", sort: [{ field: "n", direction: "desc" }, { field: "_id" }], limit: 5 },
+      { model: "Blob", filter: { type: "text", field: "name", query: "alpha" }, limit: 3, includeTotal: true },
+      { model: "Blob", filter: { type: "in", field: "_id", values: ["b01", "b02", "b03", "b21"] } },
+      { model: "Blob", select: ["_id", "data", "meta", "n"], limit: 4 },
+    ];
+    let checked = 0;
+    for (const spec of specs) {
+      let page: QuerySpec | null = spec;
+      while (page) {
+        const json = await reader.readDeclarativeQueryJson({ ...base, spec: page });
+        const wire = await reader.readDeclarativeQuery({ ...base, spec: page });
+        expect(json).toBe(responseJson(wire));
+        checked++;
+        page = wire.nextCursor ? { ...page, after: wire.nextCursor } : null;
+      }
+    }
+    expect(checked).toBeGreaterThan(specs.length);
+
+    const aggregates: AggregateSpec[] = [
+      { measures: [{ name: "n", kind: "countAll" }] },
+      {
+        groups: [{ name: "kind", field: "kind", form: "value" }],
+        measures: [
+          { name: "c", kind: "countAll" },
+          { name: "sum", kind: "sum", field: "n" },
+          { name: "avg", kind: "avg", field: "n" },
+          { name: "min", kind: "min", field: "n" },
+        ],
+        orderBy: [{ field: "kind" }],
+      },
+    ];
+    for (const agg of aggregates) {
+      const spec = { model: "Blob", aggregate: agg };
+      const json = await reader.readDeclarativeAggregateJson({ ...base, spec });
+      expect(json).toBe(responseJson(await reader.readDeclarativeAggregate({ ...base, spec })));
+    }
   });
 });
 

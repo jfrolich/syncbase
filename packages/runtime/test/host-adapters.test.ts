@@ -293,6 +293,100 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
     expect(retry.ackedClientEventIds).toEqual(["c1"]);
     expect(headSeq).toBe(2);
   });
+
+  test("applies runs of single-row ops on distinct rows together, and plans what one at a time plans", async () => {
+    const wasm = await loadDefaultWasmModule();
+    const run = async (batched: boolean) => {
+      const engine = new RustEngine(wasm, schema);
+      let headSeq = 0;
+      const dedup = new Set<string>();
+      const applied: number[][] = [];
+      const ctx: CommitPipelineContext = {
+        workspaceId: "ws",
+        schema,
+        schemaVersion: 1,
+        minClientSchemaVersion: 1,
+        migrations: toMigrationRegistry(),
+        commands: new Map(),
+        maxMutationBytes: 1024,
+        maxMutationsPerBatch: 20,
+        rateLimitPerSec: 0,
+        consumeRateToken: () => true,
+        view: {
+          headSeq: () => headSeq,
+          getRow: (model, id) => engine.get(model, id),
+          getRawRow: (model, id) => engine.getRawConfirmed(model, id),
+          hasClientEventIds: (ids) => ids.every((id) => dedup.has(id)),
+          applyEvent: async (e) => {
+            applied.push([e.seq]);
+            await engine.applyServerBatch({ events: [e], rejected: [], headSeq: e.seq });
+          },
+          ...(batched
+            ? {
+                applyEvents: async (events: CommittedEvent[]) => {
+                  applied.push(events.map((e) => e.seq));
+                  await engine.applyServerBatch({ events, rejected: [], headSeq: events[events.length - 1]!.seq });
+                },
+              }
+            : {}),
+          recordCommitted: (e, ids) => {
+            headSeq = e.seq;
+            for (const id of ids) dedup.add(id);
+          },
+        },
+      };
+      const put = (cid: string, id: string, teamId: string, groups = [`team:${teamId}`]) => ({
+        localSeq: 0,
+        clientEventId: cid,
+        op: { op: "put" as const, model: "Issue", id, fields: { title: cid, teamId }, syncGroups: groups },
+      });
+      const plans = [
+        await planCommit(ctx, [
+          {
+            userId: "ann",
+            syncGroups: ["team:a", "team:b"],
+            mutations: [
+              put("p1", "i1", "a"),
+              put("p2", "i2", "a"),
+              put("p3", "i3", "b"),
+              // The same row again: what is planned is applied first, and this reads it.
+              { localSeq: 0, clientEventId: "p4", op: { op: "patch", model: "Issue", id: "i1", fields: { teamId: "b" }, syncGroups: ["team:b"] } },
+              put("p5", "i4", "c"), // rejected: not the user's group
+              put("p4", "i5", "a"), // a retry of an id planned in this batch: acknowledged
+              { localSeq: 0, clientEventId: "p6", op: { op: "delete", model: "Issue", id: "i2" } },
+              put("p7", "i6", "b"),
+            ],
+          },
+          { userId: "bob", syncGroups: ["team:b"], mutations: [{ localSeq: 0, clientEventId: "p8", op: { op: "patch", model: "Issue", id: "i3", fields: { title: "bob" } } }] },
+        ]),
+        // The last run of a plan is applied before it returns: a patch of the row it deleted is rejected.
+        await planCommit(ctx, [
+          {
+            userId: "ann",
+            syncGroups: ["team:a", "team:b"],
+            mutations: [
+              { localSeq: 0, clientEventId: "q1", op: { op: "patch", model: "Issue", id: "i2", fields: { title: "ghost" } } },
+              put("q2", "i7", "a"),
+            ],
+          },
+        ]),
+      ];
+      const rows = ["i1", "i2", "i3", "i5", "i6", "i7"].map((id) => engine.getRawConfirmed("Issue", id));
+      return { plans, rows, applied, headSeq };
+    };
+    const one = await run(false);
+    const many = await run(true);
+    expect(many.plans).toEqual(one.plans);
+    expect(many.rows).toEqual(one.rows);
+    expect(many.headSeq).toBe(one.headSeq);
+    expect(one.plans[0]!.events.map((e) => e.clientEventId)).toEqual(["p1", "p2", "p3", "p4", "p6", "p7", "p8"]);
+    expect(one.plans[0]!.rejected.map((r) => r.clientEventId)).toEqual(["p5"]);
+    expect(one.plans[0]!.ackedClientEventIds).toEqual(["p4"]);
+    expect(one.plans[1]!.rejected.map((r) => r.clientEventId)).toEqual(["q1"]);
+    expect(one.applied.every((seqs) => seqs.length === 1)).toBe(true);
+    // i1 again applies p1..p3 first, the retry of p4 applies p4, and the plan's end the rest.
+    expect(many.applied).toEqual([[1, 2, 3], [4], [5, 6, 7], [8]]);
+  });
 });
 
 describe("ownership records, bundles and the fan-out bus", () => {
