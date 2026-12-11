@@ -25,6 +25,86 @@ extension Color {
     }
 }
 
+/// The app's motion: one vocabulary of springs so every change moves alike.
+enum Motion {
+    /// Rows and cards moving between groups, the inspector, layout switches.
+    static let standard = Animation.spring(response: 0.34, dampingFraction: 0.86)
+    /// Hover, highlight and selection feedback: fast and without overshoot.
+    static let quick = Animation.snappy(duration: 0.16)
+    /// A glyph swapping for another (status, priority): a small pop.
+    static let pop = Animation.spring(response: 0.3, dampingFraction: 0.62)
+    /// A dragged card following, landing on, or returning to its place.
+    static let drag = Animation.interactiveSpring(response: 0.26, dampingFraction: 0.82)
+}
+
+extension Color {
+    /// The fill of a hovered row, card or control.
+    static let hoverFill = Color.primary.opacity(0.045)
+    /// Hairlines: card borders, chips, separators drawn by hand.
+    static let hairline = Color.primary.opacity(0.09)
+}
+
+/// A rounded fill that fades in while the pointer is over the view.
+struct HoverHighlight: ViewModifier {
+    var cornerRadius: CGFloat = 6
+    var active = false
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(active ? Color.accentColor.opacity(0.14) : hovered ? Color.hoverFill : .clear)
+            )
+            .onHover { over in withAnimation(Motion.quick) { hovered = over } }
+    }
+}
+
+extension View {
+    func hoverHighlight(cornerRadius: CGFloat = 6, active: Bool = false) -> some View {
+        modifier(HoverHighlight(cornerRadius: cornerRadius, active: active))
+    }
+}
+
+/// A key of a shortcut, drawn as a keycap: ⌘, K, esc.
+struct KeyCap: View {
+    var key: String
+
+    var body: some View {
+        Text(key)
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .frame(minWidth: 18, minHeight: 18)
+            .padding(.horizontal, key.count > 1 ? 4 : 0)
+            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.primary.opacity(0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Color.hairline))
+    }
+}
+
+/// A placeholder bar that shimmers while content loads.
+struct SkeletonBar: View {
+    var width: CGFloat?
+    var height: CGFloat = 9
+    @State private var phase: CGFloat = -1
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: height / 2, style: .continuous)
+            .fill(Color.primary.opacity(0.07))
+            .overlay {
+                GeometryReader { geo in
+                    LinearGradient(colors: [.clear, Color.primary.opacity(0.07), .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: geo.size.width * 0.6)
+                        .offset(x: phase * geo.size.width)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: height / 2, style: .continuous))
+            }
+            .frame(width: width, height: height)
+            .onAppear {
+                withAnimation(.linear(duration: 1.3).repeatForever(autoreverses: false)) { phase = 1.4 }
+            }
+    }
+}
+
 extension NSColor {
     convenience init(hex: String) {
         var s = hex.trimmingCharacters(in: .whitespaces)
@@ -58,6 +138,14 @@ struct StatusIcon: View {
     var size: CGFloat = 14
 
     var body: some View {
+        // A new status pops in over the old one.
+        ZStack { glyph.id(status).transition(.scale(scale: 0.4).combined(with: .opacity)) }
+            .frame(width: size, height: size)
+            .animation(Motion.pop, value: status)
+            .accessibilityLabel(status.label)
+    }
+
+    private var glyph: some View {
         Canvas { ctx, canvas in
             let s = canvas.width / 14
             let ring = Path(ellipseIn: CGRect(x: 1 * s, y: 1 * s, width: 12 * s, height: 12 * s))
@@ -93,8 +181,6 @@ struct StatusIcon: View {
                 ctx.stroke(cross, with: .color(.white), style: StrokeStyle(lineWidth: 1.5 * s, lineCap: .round))
             }
         }
-        .frame(width: size, height: size)
-        .accessibilityLabel(status.label)
     }
 }
 
@@ -104,6 +190,13 @@ struct PriorityIcon: View {
     var size: CGFloat = 14
 
     var body: some View {
+        ZStack { glyph.id(priority).transition(.scale(scale: 0.4).combined(with: .opacity)) }
+            .frame(width: size, height: size)
+            .animation(Motion.pop, value: priority)
+            .accessibilityLabel(priority.label)
+    }
+
+    private var glyph: some View {
         Canvas { ctx, canvas in
             let s = canvas.width / 14
             switch priority {
@@ -126,8 +219,6 @@ struct PriorityIcon: View {
                 }
             }
         }
-        .frame(width: size, height: size)
-        .accessibilityLabel(priority.label)
     }
 }
 
@@ -200,14 +291,16 @@ struct LabelChip: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Circle().fill(labelTint(label)).frame(width: 7, height: 7)
+            Circle().fill(labelTint(label)).frame(width: 6, height: 6)
             Text(label).lineLimit(1)
         }
-        .font(.system(size: 11))
+        .font(.system(size: 11, weight: .medium))
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2)
-        .background(Capsule().strokeBorder(.quaternary))
+        .padding(.leading, 7)
+        .padding(.trailing, 8)
+        .frame(height: 20)
+        .background(Capsule().fill(Color.primary.opacity(0.025)))
+        .overlay(Capsule().strokeBorder(Color.hairline))
         .fixedSize()
     }
 }

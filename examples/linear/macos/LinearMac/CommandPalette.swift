@@ -32,56 +32,86 @@ struct CommandPalette: View {
         let items = self.items
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
                 TextField("Type a command or search…", text: $text)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 17))
+                    .font(.system(size: 16))
                     .focused($focused)
                     .onSubmit { run(items) }
-                    .onKeyPress(.downArrow) { highlighted = min(highlighted + 1, max(items.count - 1, 0)); return .handled }
-                    .onKeyPress(.upArrow) { highlighted = max(highlighted - 1, 0); return .handled }
+                    .onKeyPress(.downArrow) { move(+1, in: items); return .handled }
+                    .onKeyPress(.upArrow) { move(-1, in: items); return .handled }
                     .onKeyPress(.escape) { close(); return .handled }
-                Text("esc").font(.caption).foregroundStyle(.tertiary)
-                    .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
+                if issues?.isLoading == true && !text.isEmpty {
+                    ProgressView().controlSize(.small).transition(.opacity)
+                }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .frame(height: 52)
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         if items.isEmpty {
-                            Text(issues?.isLoading == true ? "Searching…" : "No results")
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity)
-                                .padding(24)
+                            VStack(spacing: 6) {
+                                Image(systemName: issues?.isLoading == true ? "ellipsis" : "magnifyingglass")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(.tertiary)
+                                    .symbolEffect(.variableColor.iterative, isActive: issues?.isLoading == true)
+                                Text(issues?.isLoading == true ? "Searching…" : "No results for “\(text)”")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
                         }
                         ForEach(sections(items), id: \.name) { section in
                             Text(section.name)
-                                .font(.caption.weight(.medium))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 16)
+                                .padding(.horizontal, 18)
                                 .padding(.top, 10)
                                 .padding(.bottom, 4)
                             ForEach(section.rows, id: \.item.id) { row in
-                                PaletteRow(item: row.item, highlighted: row.index == highlighted)
-                                    .onTapGesture { row.item.run(); close() }
-                                    .onHover { if $0 { highlighted = row.index } }
+                                PaletteRow(item: row.item, highlighted: row.index == highlighted, highlight: highlightNamespace)
+                                    .onTapGesture { run(row.item) }
+                                    .onContinuousHover { phase in
+                                        // Only a real pointer move: rows scrolling under a still pointer keep the keyboard's choice.
+                                        if case .active = phase, row.index != highlighted {
+                                            withAnimation(Motion.quick) { highlighted = row.index }
+                                        }
+                                    }
                                     .id(row.index)
                             }
                         }
                     }
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 6)
                 }
-                .frame(maxHeight: 380)
+                .frame(maxHeight: 360)
+                .fixedSize(horizontal: false, vertical: true)
                 .onChange(of: highlighted) { _, i in proxy.scrollTo(i) }
             }
+            Divider()
+            HStack(spacing: 14) {
+                hint(keys: ["↑", "↓"], label: "Navigate")
+                hint(keys: ["↩"], label: "Select")
+                hint(keys: ["esc"], label: "Close")
+                Spacer()
+                Text("\(items.count) \(items.count == 1 ? "result" : "results")")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .contentTransition(.numericText(value: Double(items.count)))
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 34)
         }
-        .frame(width: 620)
-        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.1)))
-        .shadow(color: .black.opacity(0.3), radius: 30, y: 12)
+        .frame(width: 580)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
+        .shadow(color: .black.opacity(0.28), radius: 40, y: 18)
+        .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+        .animation(Motion.quick, value: issues?.isLoading == true)
         .onAppear {
             issues = workspace.client.liveQuery(Issue.self, issueQuery(""))
         }
@@ -93,6 +123,20 @@ struct CommandPalette: View {
         .onChange(of: text) { _, newText in
             highlighted = 0
             issues?.query = issueQuery(newText)
+        }
+    }
+
+    @Namespace private var highlightNamespace
+
+    private func move(_ delta: Int, in items: [Item]) {
+        guard !items.isEmpty else { return }
+        withAnimation(Motion.quick) { highlighted = min(max(highlighted + delta, 0), items.count - 1) }
+    }
+
+    private func hint(keys: [String], label: String) -> some View {
+        HStack(spacing: 4) {
+            ForEach(keys, id: \.self) { KeyCap(key: $0) }
+            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
         }
     }
 
@@ -116,8 +160,8 @@ struct CommandPalette: View {
         func matches(_ s: String) -> Bool { q.isEmpty || s.lowercased().contains(q) }
         var out: [Item] = []
         let actions: [Item] = [
-            Item(id: "list", section: "Actions", title: "Show as list", shortcut: "⌘1", icon: AnyView(Image(systemName: "list.bullet"))) { workspace.layout = .list },
-            Item(id: "board", section: "Actions", title: "Show as board", shortcut: "⌘2", icon: AnyView(Image(systemName: "rectangle.split.3x1"))) { workspace.layout = .board },
+            Item(id: "list", section: "Actions", title: "Show as list", shortcut: "⌘1", icon: AnyView(Image(systemName: "list.bullet"))) { withAnimation(Motion.standard) { workspace.layout = .list } },
+            Item(id: "board", section: "Actions", title: "Show as board", shortcut: "⌘2", icon: AnyView(Image(systemName: "rectangle.split.3x1"))) { withAnimation(Motion.standard) { workspace.layout = .board } },
         ]
         out += actions.filter { matches($0.title) }
         if let issue = workspace.selectedIssue {
@@ -140,7 +184,7 @@ struct CommandPalette: View {
         for issue in issues?.items ?? [] {
             out.append(Item(id: "issue-\(issue.id)", section: "Issues", title: "\(issue.identifier)  \(issue.title)", icon: AnyView(StatusIcon(status: issue.status))) {
                 if case let .team(id, _) = workspace.scope, id == issue.teamId {} else { workspace.scope = .team(issue.teamId, .all) }
-                workspace.selectedIssueID = issue.id
+                workspace.select(issue.id)
             })
         }
         return out
@@ -148,8 +192,14 @@ struct CommandPalette: View {
 
     private func run(_ items: [Item]) {
         guard items.indices.contains(highlighted) else { return }
-        items[highlighted].run()
+        run(items[highlighted])
+    }
+
+    /// Close, then run the item on the next turn: the Return that chose it also reaches the
+    /// issue list's primary action, which would otherwise reopen the list's selected issue.
+    private func run(_ item: Item) {
         close()
+        DispatchQueue.main.async { item.run() }
     }
 
     private func close() {
@@ -160,23 +210,34 @@ struct CommandPalette: View {
 private struct PaletteRow: View {
     var item: CommandPalette.Item
     var highlighted: Bool
+    var highlight: Namespace.ID
 
     var body: some View {
         HStack(spacing: 10) {
-            item.icon.frame(width: 18)
-            Text(item.title).lineLimit(1)
+            item.icon
+                .frame(width: 18, height: 18)
+                .foregroundStyle(.secondary)
+            Text(item.title)
+                .font(.system(size: 13))
+                .lineLimit(1)
             Spacer()
             if let shortcut = item.shortcut {
-                Text(shortcut).font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 3) {
+                    ForEach(Array(shortcut).map(String.init), id: \.self) { KeyCap(key: $0) }
+                }
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(highlighted ? Color.accentIndigo.opacity(0.16) : .clear)
-        )
-        .padding(.horizontal, 6)
+        .frame(height: 34)
+        .background {
+            // One highlight that slides from row to row.
+            if highlighted {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.16))
+                    .matchedGeometryEffect(id: "highlight", in: highlight)
+            }
+        }
+        .padding(.horizontal, 8)
         .contentShape(Rectangle())
     }
 }

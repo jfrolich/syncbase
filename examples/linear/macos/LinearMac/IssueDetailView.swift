@@ -12,24 +12,28 @@ struct IssueDetailView: View {
         Group {
             if let issue = workspace.client.get(Issue.self, id: issueId) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 0) {
                         header(issue)
+                            .padding(.bottom, 14)
                         TitleEditor(workspace: workspace, issue: issue)
                         PresenceBar(peers: Presence.peers(workspace.client, issueId: issueId))
-                            .animation(.easeOut(duration: 0.2), value: Presence.peers(workspace.client, issueId: issueId))
+                            .padding(.top, 10)
                         IssueProperties(workspace: workspace, issue: issue)
-                        Divider()
+                            .padding(.top, 16)
+                        Divider().padding(.vertical, 18)
                         DescriptionEditor(workspace: workspace, issue: issue)
-                        Divider()
+                        Divider().padding(.vertical, 18)
                         if let comments {
                             ActivityView(workspace: workspace, issue: issue, comments: comments)
                         }
                     }
-                    .padding(20)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                ContentUnavailableView("Issue not found", systemImage: "questionmark.square.dashed")
+                ContentUnavailableView("Issue Not Found", systemImage: "questionmark.square.dashed",
+                                       description: Text("It may have moved to another team or been deleted."))
             }
         }
         .task(id: issueId) {
@@ -52,27 +56,39 @@ struct IssueDetailView: View {
             if let team = workspace.team(issue.teamId) {
                 TeamBadge(team: team, size: 16)
                 Text(team.name).foregroundStyle(.secondary).lineLimit(1)
-                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
             }
-            Text(issue.identifier).fontWeight(.medium).monospacedDigit()
+            Text(issue.identifier).fontWeight(.medium).monospacedDigit().textSelection(.enabled)
             Spacer()
-            Button {
+            IconButton(systemName: "link", help: "Copy identifier (⇧⌘C)") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(issue.identifier, forType: .string)
-            } label: {
-                Image(systemName: "link")
             }
-            .buttonStyle(.borderless)
-            .help("Copy identifier (⇧⌘C)")
-            Button {
-                workspace.selectedIssueID = nil
-            } label: {
-                Image(systemName: "xmark")
+            IconButton(systemName: "xmark", help: "Close (Esc)") {
+                workspace.select(nil)
             }
-            .buttonStyle(.borderless)
-            .help("Close (Esc)")
         }
-        .font(.callout)
+        .font(.system(size: 12))
+    }
+}
+
+/// A small borderless symbol button with a hover fill.
+private struct IconButton: View {
+    var systemName: String
+    var help: String
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverHighlight(cornerRadius: 6)
+        .help(help)
     }
 }
 
@@ -86,6 +102,7 @@ private struct TitleEditor: View {
     var body: some View {
         TextField("Issue title", text: $text, axis: .vertical)
             .font(.system(size: 20, weight: .semibold))
+            .lineSpacing(2)
             .textFieldStyle(.plain)
             .focused($focused)
             .onSubmit { workspace.setTitle(issue, text) }
@@ -102,39 +119,50 @@ private struct IssueProperties: View {
     @State private var pickingAssignee = false
 
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 2) {
             GridRow {
                 propertyLabel("Status")
-                Picker("Status", selection: Binding(get: { issue.status }, set: { workspace.setStatus(issue, $0) })) {
-                    ForEach(IssueStatus.shown) { s in
-                        Label { Text(s.label) } icon: { Image(nsImage: s.menuImage) }.tag(s)
+                PropertyMenu {
+                    Picker("Status", selection: Binding(get: { issue.status }, set: { workspace.setStatus(issue, $0) })) {
+                        ForEach(IssueStatus.shown) { s in
+                            Label { Text(s.label) } icon: { Image(nsImage: s.menuImage) }.tag(s)
+                        }
                     }
+                    .pickerStyle(.inline)
+                } label: {
+                    StatusIcon(status: issue.status)
+                    Text(issue.status.label)
                 }
-                .labelsHidden()
-                .fixedSize()
             }
             GridRow {
                 propertyLabel("Priority")
-                Picker("Priority", selection: Binding(get: { issue.priority }, set: { workspace.setPriority(issue, $0) })) {
-                    ForEach(IssuePriority.allCases) { p in
-                        Label { Text(p.label) } icon: { Image(nsImage: p.menuImage) }.tag(p)
+                PropertyMenu {
+                    Picker("Priority", selection: Binding(get: { issue.priority }, set: { workspace.setPriority(issue, $0) })) {
+                        ForEach(IssuePriority.allCases) { p in
+                            Label { Text(p.label) } icon: { Image(nsImage: p.menuImage) }.tag(p)
+                        }
                     }
+                    .pickerStyle(.inline)
+                } label: {
+                    PriorityIcon(priority: issue.priority)
+                    Text(issue.priority.label)
                 }
-                .labelsHidden()
-                .fixedSize()
             }
             GridRow {
                 propertyLabel("Assignee")
                 Button {
                     pickingAssignee = true
                 } label: {
-                    HStack(spacing: 6) {
-                        AssigneeAvatar(workspace: workspace, assigneeId: issue.assigneeId, size: 16)
+                    HStack(spacing: 7) {
+                        AssigneeAvatar(workspace: workspace, assigneeId: issue.assigneeId, size: 18)
                         Text(workspace.user(issue.assigneeId)?.name ?? "Unassigned")
-                        Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(.secondary)
+                            .foregroundStyle(issue.assigneeId.isEmpty ? .secondary : .primary)
                     }
+                    .propertyControl()
                 }
-                .fixedSize()
+                .buttonStyle(.plain)
+                .hoverHighlight(cornerRadius: 6)
+                .padding(.leading, -8)
                 .popover(isPresented: $pickingAssignee, arrowEdge: .bottom) {
                     AssigneePicker(workspace: workspace, selected: issue.assigneeId) { id in
                         workspace.setAssignee(issue, id)
@@ -144,38 +172,85 @@ private struct IssueProperties: View {
             }
             GridRow {
                 propertyLabel("Estimate")
-                Stepper {
-                    Text("\(estimateLabel(issue.estimate)) pts").monospacedDigit()
-                } onIncrement: {
-                    workspace.bumpEstimate(issue, delta: 1)
-                } onDecrement: {
-                    workspace.bumpEstimate(issue, delta: -1)
+                PropertyMenu {
+                    Picker("Estimate", selection: Binding(get: { issue.estimate }, set: { workspace.setEstimate(issue, $0) })) {
+                        ForEach([0.0, 1, 2, 3, 5, 8, 13, 21], id: \.self) { e in
+                            Text(e == 0 ? "No estimate" : "\(estimateLabel(e)) points").tag(e)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Image(systemName: "number")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    Text(issue.estimate > 0 ? "\(estimateLabel(issue.estimate)) points" : "No estimate")
+                        .foregroundStyle(issue.estimate > 0 ? .primary : .secondary)
+                        .contentTransition(.numericText(value: issue.estimate))
                 }
-                .fixedSize()
             }
             if !issue.labels.isEmpty {
                 GridRow {
                     propertyLabel("Labels")
                     FlowLabels(labels: issue.labels)
+                        .padding(.vertical, 4)
                 }
             }
             if let cycle = workspace.cycles.items.first(where: { $0.id == issue.cycleId }) {
                 GridRow {
                     propertyLabel("Cycle")
-                    Label(cycle.name, systemImage: "arrow.triangle.2.circlepath")
+                    HStack(spacing: 7) {
+                        Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary).frame(width: 14)
+                        Text(cycle.name)
+                    }
+                    .frame(height: 28)
                 }
             }
             if let project = workspace.projects.items.first(where: { $0.id == issue.projectId }) {
                 GridRow {
                     propertyLabel("Project")
-                    Label { Text(project.name) } icon: { Image(systemName: "cube").foregroundStyle(Color(hex: project.color)) }
+                    HStack(spacing: 7) {
+                        Image(systemName: "cube.fill").foregroundStyle(Color(hex: project.color)).frame(width: 14)
+                        Text(project.name).lineLimit(1)
+                    }
+                    .frame(height: 28)
                 }
             }
         }
+        .font(.system(size: 13))
     }
 
     private func propertyLabel(_ text: String) -> some View {
-        Text(text).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
+        Text(text).foregroundStyle(.secondary).frame(width: 72, alignment: .leading)
+    }
+}
+
+private extension View {
+    /// A property's value as a control: a padded row the hover fill sits behind.
+    func propertyControl() -> some View {
+        padding(.horizontal, 8)
+            .frame(height: 28)
+            .contentShape(Rectangle())
+    }
+}
+
+/// A property's value that opens a menu of choices: looks like text until the pointer is over it.
+private struct PropertyMenu<Content: View, Label: View>: View {
+    @ViewBuilder var content: () -> Content
+    @ViewBuilder var label: () -> Label
+
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            HStack(spacing: 7) { label() }.propertyControl()
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .hoverHighlight(cornerRadius: 6)
+        .padding(.leading, -8)
     }
 }
 
@@ -199,23 +274,35 @@ private struct AssigneePicker: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            TextField("Assign to…", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .padding(10)
-                .onSubmit { if let first = matches.first { pick(first.id) } }
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Assign to…", text: $query)
+                    .textFieldStyle(.plain)
+                    .onSubmit { if let first = matches.first { pick(first.id) } }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
             Divider()
-            List {
-                if query.isEmpty {
-                    row(id: "", name: "Unassigned") { EmptyAvatar(size: 18) }
-                    if let me = workspace.me {
-                        row(id: me.id, name: "\(me.name) (you)") { Avatar(name: me.name, color: me.color, size: 18) }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if query.isEmpty {
+                        row(id: "", name: "Unassigned") { EmptyAvatar(size: 18) }
+                        if let me = workspace.me {
+                            row(id: me.id, name: "\(me.name) (you)") { Avatar(name: me.name, color: me.color, size: 18) }
+                        }
+                    }
+                    ForEach(matches) { user in
+                        row(id: user.id, name: user.name) { Avatar(name: user.name, color: user.color, size: 18) }
+                    }
+                    if matches.isEmpty && !query.isEmpty {
+                        Text("No one matches “\(query)”")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(20)
                     }
                 }
-                ForEach(matches) { user in
-                    row(id: user.id, name: user.name) { Avatar(name: user.name, color: user.color, size: 18) }
-                }
+                .padding(6)
             }
-            .listStyle(.plain)
         }
         .frame(width: 280, height: 340)
     }
@@ -237,11 +324,14 @@ private struct AssigneePicker: View {
                 avatar()
                 Text(name).lineLimit(1)
                 Spacer()
-                if id == selected { Image(systemName: "checkmark").foregroundStyle(Color.accentIndigo) }
+                if id == selected { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color.accentColor) }
             }
+            .padding(.horizontal, 8)
+            .frame(height: 30)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .hoverHighlight(cornerRadius: 6)
     }
 }
 
@@ -251,46 +341,98 @@ private struct ActivityView: View {
     var issue: Issue
     var comments: SyncbaseLiveQuery<Comment>
     @State private var draft = ""
+    @FocusState private var composing: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Activity").font(.headline)
+            HStack(spacing: 6) {
+                Text("Activity").font(.system(size: 13, weight: .semibold))
+                if let total = comments.total, total > 0 {
+                    Text(total.formatted())
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText(value: Double(total)))
+                }
+            }
             if comments.isLoading && comments.items.isEmpty {
-                ProgressView().controlSize(.small)
+                ForEach(0 ..< 2, id: \.self) { _ in
+                    HStack(alignment: .top, spacing: 10) {
+                        SkeletonBar(width: 24, height: 24)
+                        VStack(alignment: .leading, spacing: 6) {
+                            SkeletonBar(width: 120)
+                            SkeletonBar(width: 220)
+                        }
+                    }
+                }
+            } else if comments.items.isEmpty {
+                Text("No comments yet.")
+                    .font(.callout)
+                    .foregroundStyle(.tertiary)
             }
             ForEach(comments.items) { c in
                 HStack(alignment: .top, spacing: 10) {
                     let author = workspace.user(c.authorId)
-                    Avatar(name: author?.name ?? c.authorId, color: author?.color ?? "#8a8f98", size: 22)
+                    Avatar(name: author?.name ?? c.authorId, color: author?.color ?? "#8a8f98", size: 24)
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(author?.name ?? "Teammate").fontWeight(.medium)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(author?.name ?? "Teammate").font(.system(size: 13, weight: .semibold))
                             Text(Date(timeIntervalSince1970: c.createdAt / 1000), format: .relative(presentation: .named))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
                         }
-                        Text(c.body).foregroundStyle(.secondary).textSelection(.enabled)
+                        Text(c.body)
+                            .font(.system(size: 13))
+                            .lineSpacing(2)
+                            .foregroundStyle(.primary.opacity(0.85))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
             if comments.hasMore, let total = comments.total {
                 Button("Show more comments (\(comments.items.count) of \(total))") {
                     comments.query = comments.query.limit((comments.query.limit ?? 10) + 10)
                 }
                 .buttonStyle(.link)
+                .font(.callout)
             }
-            VStack(alignment: .trailing, spacing: 8) {
-                TextField("Leave a comment…", text: $draft, axis: .vertical)
-                    .lineLimit(2 ... 6)
-                    .textFieldStyle(.roundedBorder)
+            composer
+        }
+    }
+
+    private var composer: some View {
+        let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .trailing, spacing: 6) {
+            TextField("Leave a comment…", text: $draft, axis: .vertical)
+                .lineLimit(2 ... 8)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .focused($composing)
+            HStack(spacing: 6) {
+                if !empty {
+                    Text("⌘↩").font(.system(size: 11)).foregroundStyle(.tertiary).transition(.opacity)
+                }
                 Button("Comment") {
                     workspace.addComment(to: issue, body: draft)
                     draft = ""
                 }
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .controlSize(.small)
+                .disabled(empty)
             }
+            .animation(Motion.quick, value: empty)
         }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(nsColor: .textBackgroundColor).opacity(0.65))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(composing ? Color.accentColor.opacity(0.7) : Color.hairline, lineWidth: 1)
+        )
+        .animation(Motion.quick, value: composing)
     }
 }
 
@@ -310,7 +452,7 @@ private struct DescriptionEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("Description").font(.headline)
+                Text("Description").font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if let doc {
                     FormatToolbar(doc: doc, selection: selection, onSelectionChange: { selection = $0 })
@@ -346,8 +488,9 @@ private struct DescriptionEditor: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(isFocused ? Color.accentIndigo.opacity(0.7) : Color.primary.opacity(0.10), lineWidth: 1)
+                    .strokeBorder(isFocused ? Color.accentColor.opacity(0.7) : Color.hairline, lineWidth: 1)
             )
+            .animation(Motion.quick, value: isFocused)
         }
         .onAppear { syncFromStore(reset: loadedIssueId != issue.id) }
         .onChange(of: issue.id) { _, _ in syncFromStore(reset: true) }
@@ -425,10 +568,11 @@ private struct FormatToolbar: View {
                 .italic(italic)
                 .frame(minWidth: 22, minHeight: 20)
                 .padding(.horizontal, 3)
-                .background(RoundedRectangle(cornerRadius: 4).fill(active ? Color.accentIndigo.opacity(0.18) : Color.clear))
-                .foregroundStyle(active ? Color.accentIndigo : .secondary)
+                .foregroundStyle(active ? Color.accentColor : .secondary)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .hoverHighlight(cornerRadius: 5, active: active)
         .help(help)
     }
 
@@ -438,10 +582,11 @@ private struct FormatToolbar: View {
                 .font(.system(size: 11, weight: .medium))
                 .frame(minWidth: 22, minHeight: 20)
                 .padding(.horizontal, 3)
-                .background(RoundedRectangle(cornerRadius: 4).fill(active ? Color.accentIndigo.opacity(0.18) : Color.clear))
-                .foregroundStyle(active ? Color.accentIndigo : .secondary)
+                .foregroundStyle(active ? Color.accentColor : .secondary)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .hoverHighlight(cornerRadius: 5, active: active)
         .help(help)
     }
 }

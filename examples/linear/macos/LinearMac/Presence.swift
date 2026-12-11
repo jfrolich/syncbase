@@ -56,25 +56,39 @@ enum Presence {
     }
 }
 
-/// Avatars of the people on an issue, with what they are doing.
+/// Avatars of the people on an issue, with what they are doing. People who join pop in,
+/// people who leave shrink away, and someone typing in the description wears a ring in their color.
 struct PresenceBar: View {
     var peers: [IssuePeer]
 
     var body: some View {
-        if !peers.isEmpty {
-            HStack(spacing: 6) {
-                HStack(spacing: -5) {
-                    ForEach(peers) { peer in
-                        Avatar(name: peer.name, color: peer.color, size: 18)
-                            .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
-                    }
+        HStack(spacing: 8) {
+            HStack(spacing: -6) {
+                ForEach(peers) { peer in
+                    Avatar(name: peer.name, color: peer.color, size: 20)
+                        .padding(1.5)
+                        .background(Circle().fill(Color(nsColor: .windowBackgroundColor)))
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color(hex: peer.color), lineWidth: 1.5)
+                                .opacity(peer.editing ? 1 : 0)
+                        )
+                        .help(peer.editing ? "\(peer.name) is editing" : "\(peer.name) is viewing")
+                        .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
-                Text(summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-            .transition(.opacity.combined(with: .move(edge: .top)))
+            if !peers.isEmpty {
+                Text(summary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .contentTransition(.opacity)
+                    .transition(.opacity)
+            }
         }
+        .frame(height: peers.isEmpty ? 0 : 24, alignment: .leading)
+        .clipped()
+        .animation(.spring(response: 0.38, dampingFraction: 0.7), value: peers)
     }
 
     private var summary: String {

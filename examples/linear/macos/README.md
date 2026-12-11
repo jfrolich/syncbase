@@ -7,8 +7,8 @@ A native SwiftUI Mac app of the [Linear example](../), on the [Swift SDK](../../
 - The issue inspector: edit the title, status, priority, assignee (search among 5,000 people) and estimate; read and add comments. Who else has the issue open in the web app shows at the top, and the web app shows this app's user editing it.
 - The command menu (⌘K): switch layout, go to a team, project or cycle, move the open issue, and find issues by title or identifier (`SPARK-377` searches Spark).
 - Filter (⌘F) by title words or identifier, on the server's full-text index.
-- The Issue menu: status ⌥⌘1–5, priority ⌃0–4, assign to me ⇧⌘A, estimate ⌥= / ⌥-, copy identifier ⇧⌘C. Rows and cards also have context menus; drag a card to another column to change its status. Esc closes the issue.
-- Light and dark mode, following the system.
+- The Issue menu: status ⌥⌘1–5, priority ⌃0–4, assign to me ⇧⌘A, estimate ⌥= / ⌥-, copy identifier ⇧⌘C. Rows and cards also have context menus. Drag a card to another column to change its status, or to another place in its column to reorder it: the card lifts under the pointer, the columns open a gap where it will land, and the board scrolls when you drag to its edge. Esc closes the issue.
+- Light and dark mode, following the system, with the web app's indigo as the accent. Status, priority and estimate changes animate in place, rows and cards slide between groups, and groups show placeholders while their first page loads.
 
 ## Build and run
 

@@ -5,7 +5,11 @@ struct SidebarView: View {
     @Bindable var workspace: Workspace
 
     var body: some View {
-        List(selection: $workspace.scope) {
+        List(selection: Binding(
+            get: { workspace.scope },
+            // The team's Active and Backlog rows slide open under it.
+            set: { scope in withAnimation(Motion.standard) { workspace.scope = scope } }
+        )) {
             Section {
                 ForEach(workspace.sortedTeams) { team in
                     TeamRow(team: team, size: workspace.teamSize(team.id))
@@ -14,9 +18,11 @@ struct SidebarView: View {
                         Label { Text("Active") } icon: { StatusIcon(status: .inProgress) }
                             .padding(.leading, 22)
                             .tag(Scope.team(team.id, .active))
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         Label { Text("Backlog") } icon: { StatusIcon(status: .backlog) }
                             .padding(.leading, 22)
                             .tag(Scope.team(team.id, .backlog))
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
             } header: {
@@ -69,6 +75,8 @@ struct SidebarView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
+            // Teams scroll under the header, not through it.
+            .background(.bar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
@@ -90,13 +98,16 @@ private struct TeamRow: View {
             Text(team.name).lineLimit(1)
             Spacer(minLength: 4)
             if let size {
-                Text(size.formatted())
-                    .font(.callout)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                // Compact (214K) so team names keep their room; the exact count is in the tooltip.
+                Text(size.formatted(.number.notation(.compactName)))
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .contentTransition(.numericText(value: Double(size)))
+                    .transition(.opacity)
             }
         }
-        .help(team.name)
+        .animation(Motion.quick, value: size)
+        .help(size.map { "\(team.name): \($0.formatted()) issues" } ?? team.name)
     }
 }
 
@@ -112,13 +123,19 @@ private struct SyncStatusBar: View {
                 showDetails.toggle()
             } label: {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(client.connectionState == .connected ? Color.online : Color.warning)
-                        .frame(width: 7, height: 7)
-                    Text(statusText(client)).font(.callout).foregroundStyle(.secondary)
+                    ConnectionDot(connected: client.connectionState == .connected)
+                    Text(statusText(client))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                        .animation(Motion.quick, value: statusText(client))
                 }
             }
             .buttonStyle(.plain)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .hoverHighlight(cornerRadius: 6)
+            .padding(.horizontal, -6)
             .popover(isPresented: $showDetails, arrowEdge: .top) {
                 SyncDetails(workspace: workspace)
             }
@@ -160,5 +177,27 @@ private struct SyncDetails: View {
         }
         .font(.callout)
         .padding(16)
+    }
+}
+
+/// The connection's dot: steady green when connected, a breathing amber while it connects.
+private struct ConnectionDot: View {
+    var connected: Bool
+    @State private var breathing = false
+
+    var body: some View {
+        Circle()
+            .fill(connected ? Color.online : Color.warning)
+            .frame(width: 7, height: 7)
+            .background(
+                Circle()
+                    .fill((connected ? Color.online : Color.warning).opacity(0.35))
+                    .scaleEffect(breathing && !connected ? 2.2 : 1)
+                    .opacity(breathing && !connected ? 0 : 1)
+            )
+            .animation(.easeInOut(duration: 0.25), value: connected)
+            .onAppear {
+                withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) { breathing = true }
+            }
     }
 }

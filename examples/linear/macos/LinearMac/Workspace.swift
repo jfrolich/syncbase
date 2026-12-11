@@ -239,11 +239,19 @@ final class Workspace {
 
     // MARK: - Writes
 
-    func setStatus(_ issue: Issue, _ status: IssueStatus) {
-        write {
-            try self.client.runCommand("moveIssueStatus", model: "Issue", id: issue.id, payload: .object([
-                "status": .string(status.rawValue),
-            ]))
+    /// Open an issue in the inspector (`nil` closes it), sliding the inspector in or out.
+    func select(_ id: String?) {
+        guard id != selectedIssueID else { return }
+        withAnimation(Motion.standard) { selectedIssueID = id }
+    }
+
+    /// Move an issue to a status; with `sortOrder`, to a place among that status's issues (a board drop).
+    /// `animated: false` when the caller already moved the card into place.
+    func setStatus(_ issue: Issue, _ status: IssueStatus, sortOrder: Double? = nil, animated: Bool = true) {
+        var payload: [String: SyncbaseValue] = ["status": .string(status.rawValue)]
+        if let sortOrder { payload["sortOrder"] = .double(sortOrder) }
+        write(animated: animated) {
+            try self.client.runCommand("moveIssueStatus", model: "Issue", id: issue.id, payload: .object(payload))
         }
     }
 
@@ -288,8 +296,16 @@ final class Workspace {
         }
     }
 
-    private func write(_ body: () throws -> String) {
-        do { _ = try body() } catch { log("write failed: \(error)") }
+    /// Apply a write. The replica refreshes every live query synchronously, so animating the write
+    /// moves rows between groups, columns and counts with one spring.
+    private func write(animated: Bool = true, _ body: () throws -> String) {
+        do {
+            if animated {
+                _ = try withAnimation(Motion.standard) { try body() }
+            } else {
+                _ = try body()
+            }
+        } catch { log("write failed: \(error)") }
     }
 }
 

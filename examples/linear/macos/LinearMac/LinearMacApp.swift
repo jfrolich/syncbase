@@ -47,20 +47,34 @@ final class WorkspaceLoader {
 struct BootView: View {
     var error: String?
     var retry: () -> Void
+    @State private var appeared = false
 
     var body: some View {
-        VStack(spacing: 14) {
-            SyncbaseMark(size: 44)
+        VStack(spacing: 16) {
+            SyncbaseMark(size: 48)
+                .shadow(color: Color.accentIndigo.opacity(0.35), radius: 12, y: 4)
+                .scaleEffect(appeared ? 1 : 0.85)
+                .opacity(appeared ? 1 : 0)
             if let error {
-                Text("Could not open the workspace").font(.headline)
-                Text(error).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
+                VStack(spacing: 6) {
+                    Text("Could Not Open the Workspace").font(.headline)
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
                 Button("Try Again", action: retry).keyboardShortcut(.defaultAction)
             } else {
-                ProgressView().controlSize(.small)
-                Text("Syncing workspace").foregroundStyle(.secondary)
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Syncing workspace…").font(.callout).foregroundStyle(.secondary)
+                }
+                .opacity(appeared ? 1 : 0)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { withAnimation(.spring(response: 0.5, dampingFraction: 0.75)) { appeared = true } }
     }
 }
 
@@ -82,7 +96,7 @@ struct AppCommands: Commands {
         CommandGroup(before: .sidebar) {
             Picker("Layout", selection: Binding(
                 get: { workspace?.layout ?? .list },
-                set: { workspace?.layout = $0 }
+                set: { layout in withAnimation(Motion.standard) { workspace?.layout = layout } }
             )) {
                 Text("As List").tag(Layout.list).keyboardShortcut("1", modifiers: .command)
                 Text("As Board").tag(Layout.board).keyboardShortcut("2", modifiers: .command)
@@ -125,7 +139,7 @@ struct AppCommands: Commands {
                 }
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
-            Button("Close Issue") { workspace?.selectedIssueID = nil }
+            Button("Close Issue") { workspace?.select(nil) }
             }
             .disabled(issue == nil)
         }
