@@ -33,6 +33,8 @@ private struct BoardColumn: View {
                 Text(group.status.label).font(.system(size: 13, weight: .semibold))
                 if let total = group.total {
                     Text(total.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                } else if group.live.isLoading {
+                    ProgressView().controlSize(.mini)
                 }
                 Spacer()
             }
@@ -56,7 +58,18 @@ private struct BoardColumn: View {
                     if group.live.hasMore {
                         ProgressView().controlSize(.small).padding(8).onAppear { group.loadMore() }
                     }
-                    if group.issues.isEmpty && !group.live.isLoading {
+                    if let error = group.live.error, group.issues.isEmpty {
+                        VStack(spacing: 6) {
+                            Text(error.localizedDescription)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            Button("Retry") { group.live.retry() }
+                                .controlSize(.small)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                    } else if group.issues.isEmpty && !group.live.isLoading {
                         Text("No issues")
                             .font(.callout)
                             .foregroundStyle(.tertiary)

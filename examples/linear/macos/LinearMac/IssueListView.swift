@@ -60,6 +60,14 @@ private struct GroupHeader: View {
                 Text(total.formatted()).monospacedDigit().foregroundStyle(.secondary)
             } else if group.live.isLoading {
                 ProgressView().controlSize(.mini)
+            } else if let error = group.live.error {
+                Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Button("Retry") { group.live.retry() }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
             }
             Spacer()
         }

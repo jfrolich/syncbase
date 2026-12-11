@@ -69,8 +69,14 @@ struct ContentView: View {
     private var subtitle: String {
         guard let view = workspace.currentView else { return "" }
         let totals = view.groups.map(\.total)
-        guard totals.allSatisfy({ $0 != nil }) else { return "Loading…" }
-        return "\(totals.compactMap { $0 }.reduce(0, +).formatted()) issues"
+        if totals.allSatisfy({ $0 != nil }) {
+            return "\(totals.compactMap { $0 }.reduce(0, +).formatted()) issues"
+        }
+        if view.groups.contains(where: { $0.live.isLoading }) {
+            return "Loading…"
+        }
+        let known = totals.compactMap { $0 }.reduce(0, +)
+        return known > 0 ? "\(known.formatted())+ issues" : ""
     }
 }
 
