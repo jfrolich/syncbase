@@ -399,6 +399,32 @@ impl Container {
         }
     }
 
+    /// Values at or above `from`, ascending, without copying the container.
+    pub fn iter_from(&self, from: u16) -> Box<dyn Iterator<Item = u16> + '_> {
+        match self {
+            Container::Array(a) => Box::new(a[a.partition_point(|&v| v < from)..].iter().copied()),
+            Container::Bitmap { words, .. } => {
+                let first = (from >> 6) as usize;
+                let mask = u64::MAX << (from & 63);
+                Box::new(words[first..].iter().enumerate().flat_map(move |(i, &word)| {
+                    let mut w = if i == 0 { word & mask } else { word };
+                    let base = ((first + i) as u16) << 6;
+                    std::iter::from_fn(move || {
+                        (w != 0).then(|| {
+                            let tz = w.trailing_zeros() as u16;
+                            w &= w - 1;
+                            base + tz
+                        })
+                    })
+                }))
+            }
+            Container::Run(runs) => {
+                let start = runs.partition_point(|&(_, e)| e < from);
+                Box::new(runs[start..].iter().flat_map(move |&(s, e)| s.max(from)..=e))
+            }
+        }
+    }
+
     pub fn iter_low(&self) -> Vec<u16> {
         match self {
             Container::Array(a) => a.clone(),
@@ -666,6 +692,17 @@ impl DocSet {
             }
         }
         Self { containers: out }
+    }
+
+    /// Ids at or above `from`, ascending, without copying the set.
+    pub fn iter_from(&self, from: u32) -> impl Iterator<Item = u32> + '_ {
+        let key = (from >> CONTAINER_BITS) as u16;
+        let start = self.containers.partition_point(|(k, _)| *k < key);
+        self.containers[start..].iter().flat_map(move |(hi, c)| {
+            let low = if *hi == key { from as u16 } else { 0 };
+            let base = (*hi as u32) << CONTAINER_BITS;
+            c.iter_from(low).map(move |lo| base | lo as u32)
+        })
     }
 
     pub fn to_vec(&self) -> Vec<u32> {

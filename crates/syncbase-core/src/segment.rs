@@ -413,13 +413,18 @@ impl SegmentFooter {
     /// `false` when the segment definitely holds no row (live or tombstone)
     /// for `key`: outside the data-block key span or rejected by `key_bloom`.
     pub fn may_contain_key(&self, key: &RowKey) -> bool {
+        self.may_contain(&key.model, &key.id)
+    }
+
+    /// [`Self::may_contain_key`] of the key `(model, id)`, without building it.
+    pub fn may_contain(&self, model: &str, id: &str) -> bool {
         let (Some(first), Some(last)) = (self.data_blocks.first(), self.data_blocks.last()) else {
             return false;
         };
-        if key < &first.min_key || key > &last.max_key {
+        if first.min_key.cmp_parts(model, id).is_gt() || last.max_key.cmp_parts(model, id).is_lt() {
             return false;
         }
-        self.key_bloom.as_ref().is_none_or(|b| b.may_contain(key))
+        self.key_bloom.as_ref().is_none_or(|b| b.may_contain_parts(model, id))
     }
 
     pub fn encode(&self) -> Vec<u8> {

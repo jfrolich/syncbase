@@ -30,6 +30,11 @@ impl RowKey {
         let id = r.read_str()?;
         Ok(Self { model, id })
     }
+
+    /// This key against the key `(model, id)`, as `Ord` orders keys.
+    pub fn cmp_parts(&self, model: &str, id: &str) -> std::cmp::Ordering {
+        self.model.as_str().cmp(model).then_with(|| self.id.as_str().cmp(id))
+    }
 }
 
 /// Scalar field value stored in a row.

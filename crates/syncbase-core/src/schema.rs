@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -83,14 +84,52 @@ fn compound_ordered_key(idx: &IndexSchema, row: &RowState) -> Option<String> {
 /// Split `text` on non-alphanumeric Unicode chars, lowercase each token, and
 /// return the sorted, deduplicated, non-empty tokens.
 pub fn tokenize_full_text(text: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    tokens.sort();
+    let mut tokens: Vec<Cow<'_, str>> = full_text_words(text).collect();
+    tokens.sort_unstable();
     tokens.dedup();
-    tokens
+    tokens.into_iter().map(Cow::into_owned).collect()
+}
+
+/// The words of `text` in order, as [`tokenize_full_text`] splits and
+/// lowercases them: borrowed unless lowercasing changes them.
+fn full_text_words(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let b = text.as_bytes();
+    let mut at = 0;
+    // Whether the char at `i` is alphanumeric, and its length; ASCII
+    // without decoding.
+    let char_at = move |i: usize| -> (bool, usize, bool) {
+        let c = b[i];
+        if c.is_ascii() {
+            (c.is_ascii_alphanumeric(), 1, c.is_ascii_uppercase())
+        } else {
+            let ch = text[i..].chars().next().expect("a char boundary");
+            (ch.is_alphanumeric(), ch.len_utf8(), true)
+        }
+    };
+    std::iter::from_fn(move || {
+        loop {
+            if at >= b.len() {
+                return None;
+            }
+            let (alnum, len, _) = char_at(at);
+            if alnum {
+                break;
+            }
+            at += len;
+        }
+        let start = at;
+        let mut lower = true;
+        while at < b.len() {
+            let (alnum, len, changes) = char_at(at);
+            if !alnum {
+                break;
+            }
+            lower &= !changes;
+            at += len;
+        }
+        let word = &text[start..at];
+        Some(if lower { Cow::Borrowed(word) } else { Cow::Owned(word.to_lowercase()) })
+    })
 }
 
 /// The terms of a full-text query: its words ([`tokenize_full_text`]), and with `prefix` the
@@ -132,19 +171,15 @@ pub fn full_text_len(text: &str) -> u32 {
 /// sorted order, each with its number of occurrences, and the field length
 /// (the number of tokens before deduplication).
 pub fn tokenize_full_text_counts(text: &str) -> (Vec<(String, u32)>, u32) {
-    let mut tokens: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_lowercase)
-        .collect();
+    let mut tokens: Vec<Cow<'_, str>> = full_text_words(text).collect();
     let len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
-    tokens.sort();
+    tokens.sort_unstable();
     let mut out: Vec<(String, u32)> = Vec::new();
-    for t in tokens {
-        match out.last_mut() {
-            Some((last, n)) if *last == t => *n = n.saturating_add(1),
-            _ => out.push((t, 1)),
-        }
+    let mut i = 0;
+    while i < tokens.len() {
+        let n = tokens[i..].iter().take_while(|t| **t == tokens[i]).count();
+        out.push((std::mem::take(&mut tokens[i]).into_owned(), u32::try_from(n).unwrap_or(u32::MAX)));
+        i += n;
     }
     (out, len)
 }
@@ -361,6 +396,39 @@ mod tests {
         assert!(m("cache cache", true), "a word given twice is also whole");
         assert_eq!(full_text_query_terms("Rust seg", true), (vec!["rust".to_string()], Some("seg".to_string())));
         assert_eq!(full_text_query_terms("  ", true), (Vec::new(), None));
+    }
+
+    /// The tokenizer splits and lowercases as `str::split` on
+    /// non-alphanumeric chars and `str::to_lowercase` do, Unicode included.
+    #[test]
+    fn tokens_are_the_lowercased_alphanumeric_runs() {
+        for text in [
+            "",
+            "  --  ",
+            "Fix the Cache, fix THE cache; fix-it 42x",
+            "ÉCOLE école Straße ΟΔΟΣ ὈΔΥΣΣΕΎΣ İstanbul ǅemal",
+            "日本語のテキスト and 中文,mixed٣٤ digits",
+            "tab\tnew\nline\u{a0}nbsp e\u{301}tude",
+        ] {
+            let mut words: Vec<String> = text
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            let len = words.len() as u32;
+            words.sort();
+            let mut counts: Vec<(String, u32)> = Vec::new();
+            for w in &words {
+                match counts.last_mut() {
+                    Some((last, n)) if last == w => *n += 1,
+                    _ => counts.push((w.clone(), 1)),
+                }
+            }
+            assert_eq!(tokenize_full_text_counts(text), (counts.clone(), len), "{text:?}");
+            words.dedup();
+            assert_eq!(tokenize_full_text(text), words, "{text:?}");
+            assert_eq!(full_text_len(text), len, "{text:?}");
+        }
     }
 
     #[test]

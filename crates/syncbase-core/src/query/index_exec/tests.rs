@@ -3321,6 +3321,60 @@ fn id_ordered_pages_over_interleaved_files_match_a_full_sort() {
     }
 }
 
+/// Threads querying one engine at once, through its shared caches (decoded
+/// lists, index and data blocks, row ids, footers) and with a data block
+/// cache too small for the store, get the answers one cold thread gets.
+#[test]
+fn concurrent_queries_through_shared_caches_agree_with_a_cold_run() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    for i in 0..300usize {
+        let id = format!("c{:03}", (i * 37) % 300);
+        let fields = [
+            ("team", Value::String(["eng", "ops", "des"][i % 3].into())),
+            ("status", Value::String(["open", "done"][i % 2].into())),
+            ("rank", Value::I64((i * 7 % 50) as i64)),
+        ];
+        commit(&mut engine, &mut seq, put(&id, &fields, &["g:a"]));
+        if i % 75 == 74 {
+            engine.flush_l0().unwrap();
+        }
+    }
+    for i in (0..300usize).step_by(11) {
+        commit(&mut engine, &mut seq, MutationOp::Delete { model: MODEL.into(), id: format!("c{i:03}"), sync_groups: None });
+    }
+    engine.set_block_cache_bytes(3 * crate::segment::DEFAULT_BLOCK_SIZE);
+    let eq = |f: &str, v: &str| FilterExpr::eq(f, Value::String(v.into()));
+    let specs: Vec<QuerySpec> = vec![
+        QuerySpec::new(MODEL).with_filter(eq("team", "eng")).with_sort(vec![SortField::asc("_id")]).with_limit(9),
+        QuerySpec::new(MODEL).with_filter(eq("team", "ops")).with_sort(vec![SortField::desc("_id")]).with_limit(9),
+        QuerySpec::new(MODEL)
+            .with_filter(FilterExpr::And { clauses: vec![eq("team", "des"), eq("status", "done")] })
+            .with_sort(vec![SortField::desc("rank")])
+            .with_limit(7)
+            .with_total(),
+        QuerySpec::new(MODEL).with_filter(eq("status", "open")).with_limit(1).with_total(),
+    ];
+    let answer = |e: &Engine, spec: &QuerySpec| {
+        let r = e.confirmed_view().query(spec, None).unwrap();
+        (r.hits.into_iter().map(|h| (h.id, h.fields)).collect::<Vec<_>>(), r.total)
+    };
+    // The first query of each spec runs with cold caches.
+    let cold: Vec<_> = specs.iter().map(|s| answer(&engine, s)).collect();
+    assert!(cold.iter().all(|(hits, _)| !hits.is_empty()));
+    std::thread::scope(|scope| {
+        for t in 0..4 {
+            let (engine, specs, cold) = (&engine, &specs, &cold);
+            scope.spawn(move || {
+                for round in 0..40 {
+                    let i = (round + t) % specs.len();
+                    assert_eq!(answer(engine, &specs[i]), cold[i], "thread {t} round {round} spec {i}");
+                }
+            });
+        }
+    });
+}
+
 /// An ordered compound walk over keys with many documents each (stored as
 /// sets) and keys with few (stored inline) returns the rows a full sort
 /// would, through cursors.

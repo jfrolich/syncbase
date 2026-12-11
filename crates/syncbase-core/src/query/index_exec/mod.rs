@@ -55,11 +55,12 @@ mod tests;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::block_cache::{BlockCache, CacheRole};
+use crate::block_cache::{BlockCache, CacheRole, FxBuild};
 use crate::block_transform::BlockTransformerRef;
 use crate::error::{Error, Result};
 use crate::index::{
@@ -196,12 +197,14 @@ impl FooterCache {
 /// is of an immutable object.
 #[derive(Debug)]
 pub struct ReadCaches {
-    footers: Mutex<FooterCache>,
-    index_blocks: Mutex<IndexBlockCache>,
-    doc_rows: Mutex<DocRowCache>,
+    /// Shared with executions as they start (a snapshot, replaced when a
+    /// query decodes a new footer), so a query copies no footer map.
+    footers: Mutex<Arc<FooterCache>>,
+    index_blocks: StampedCache<u64, Arc<IndexBlock>>,
+    doc_rows: RwLock<DocRowCache>,
     flushed_versions: Mutex<FlushedVersions>,
-    lists: Mutex<ListCache>,
-    auth: Mutex<AuthCache>,
+    lists: StampedCache<ListReq, Arc<FileList>>,
+    auth: StampedCache<(), Arc<FlushedAuth>>,
     data: Arc<BlockCache>,
     /// Budget of decoded index blocks, in stored block bytes.
     index_block_bytes: usize,
@@ -232,14 +235,108 @@ impl std::ops::Deref for SharedCaches<'_> {
     }
 }
 
-/// Lists decoded from index files, per file and request, least recently
-/// used out first (immutable files, so never stale).
-#[derive(Debug, Default)]
-struct ListCache {
-    entries: HashMap<(String, ListReq), (Arc<FileList>, usize, u64)>,
-    order: BTreeMap<u64, (String, ListReq)>,
-    tick: u64,
+/// Entries of immutable objects by object key and a key within it (lists
+/// per file and request, blocks per file and offset), within a weight
+/// budget, least recently used out first. A hit takes the read lock and
+/// stamps its entry with the cache's clock, so concurrent queries neither
+/// wait on each other nor reorder anything; an insert over the budget drops
+/// the entries with the oldest stamps, down to 7/8 of the budget so the
+/// next inserts do not each pay for a pass.
+#[derive(Debug)]
+struct StampedCache<Q, V> {
+    inner: RwLock<Stamped<Q, V>>,
+    clock: AtomicU64,
+}
+
+impl<Q, V> Default for StampedCache<Q, V> {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::new(Stamped::default()),
+            clock: AtomicU64::new(0),
+        }
+    }
+}
+
+type StampedEntry<V> = (V, usize, AtomicU64);
+
+#[derive(Debug)]
+struct Stamped<Q, V> {
+    entries: HashMap<String, HashMap<Q, StampedEntry<V>, FxBuild>, FxBuild>,
     weight: usize,
+}
+
+impl<Q, V> Default for Stamped<Q, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::default(),
+            weight: 0,
+        }
+    }
+}
+
+impl<Q: std::hash::Hash + Eq + Clone, V: Clone> StampedCache<Q, V> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Stamped<Q, V>> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, object: &str, q: &Q) -> Option<V> {
+        let c = self.read();
+        let (v, _, used) = c.entries.get(object)?.get(q)?;
+        used.store(self.clock.fetch_add(1, AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
+        Some(v.clone())
+    }
+
+    fn weight(&self) -> usize {
+        self.read().weight
+    }
+
+    /// Keep `v` (weighing `w`) within `budget`.
+    fn insert(&self, object: &str, q: &Q, v: V, w: usize, budget: usize) {
+        let mut c = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let tick = self.clock.fetch_add(1, AtomicOrdering::Relaxed);
+        let per_object = match c.entries.get_mut(object) {
+            Some(m) => m,
+            None => c.entries.entry(object.to_string()).or_default(),
+        };
+        let old = per_object.insert(q.clone(), (v, w, AtomicU64::new(tick))).map_or(0, |e| e.1);
+        c.weight = c.weight - old + w;
+        if c.weight <= budget {
+            return;
+        }
+        // The stamp below which entries go: the oldest first, until 7/8 of
+        // the budget is left.
+        let mut stamps: Vec<(u64, usize)> = c
+            .entries
+            .values()
+            .flat_map(|m| m.values().map(|(_, w, used)| (used.load(AtomicOrdering::Relaxed), *w)))
+            .collect();
+        stamps.sort_unstable();
+        let target = budget - budget / 8;
+        let mut left = c.weight;
+        let mut cutoff = None;
+        for (stamp, w) in stamps {
+            if left <= target {
+                break;
+            }
+            left -= w;
+            cutoff = Some(stamp);
+        }
+        let Some(cutoff) = cutoff else {
+            return;
+        };
+        let mut freed = 0;
+        c.entries.retain(|_, m| {
+            m.retain(|_, (_, w, used)| {
+                let keep = used.load(AtomicOrdering::Relaxed) > cutoff;
+                if !keep {
+                    freed += *w;
+                }
+                keep
+            });
+            !m.is_empty()
+        });
+        c.weight -= freed;
+    }
 }
 
 /// Budget of decoded lists per engine (approximate bytes).
@@ -260,16 +357,6 @@ impl FlushedAuth {
     fn weight(&self) -> usize {
         64 + 2 * (self.deleted.len() + self.authorized.as_ref().map_or(0, DocSet64::len)) as usize
     }
-}
-
-/// [`FlushedAuth`] per model, index files and sync groups (immutable files,
-/// so never stale), least recently used out first.
-#[derive(Debug, Default)]
-struct AuthCache {
-    entries: HashMap<String, (Arc<FlushedAuth>, usize, u64)>,
-    order: BTreeMap<u64, String>,
-    tick: u64,
-    weight: usize,
 }
 
 /// The flushed document id and full-text lengths of rows an overlay holds
@@ -364,9 +451,10 @@ const FLUSHED_VERSIONS_ENTRIES: usize = 1 << 16;
 /// touched most recently are dropped whole.
 #[derive(Debug, Default)]
 struct DocRowCache {
-    files: HashMap<String, (Arc<DocIdTable>, u64)>,
+    /// Each file's table and when it was last used.
+    files: HashMap<String, (Arc<DocIdTable>, AtomicU64), FxBuild>,
     entries: usize,
-    tick: u64,
+    tick: AtomicU64,
 }
 
 /// Row ids of documents of one model in one index file, ascending by
@@ -477,15 +565,6 @@ fn doc_rows_key(id: &str, model: &str) -> String {
 /// Most resolved row ids an engine keeps (about 14 MB of 16-byte ids).
 pub const DOC_ROW_CACHE_ENTRIES: usize = 1 << 19;
 
-/// Decoded index blocks, least recently used out first.
-#[derive(Debug, Default)]
-struct IndexBlockCache {
-    entries: HashMap<(String, u64), (Arc<IndexBlock>, usize, u64)>,
-    order: BTreeMap<u64, (String, u64)>,
-    tick: u64,
-    bytes: usize,
-}
-
 /// Budget of decoded index blocks per engine, in stored block bytes.
 pub const INDEX_BLOCK_CACHE_BYTES: usize = 16 << 20;
 
@@ -498,12 +577,12 @@ impl ReadCaches {
     /// bytes) and decoded lists (approximate bytes); `data` has its own.
     pub fn with_budgets(data: Arc<BlockCache>, index_block_bytes: usize, list_bytes: usize) -> Self {
         Self {
-            footers: Mutex::new(FooterCache::default()),
-            index_blocks: Mutex::new(IndexBlockCache::default()),
-            doc_rows: Mutex::new(DocRowCache::default()),
+            footers: Mutex::new(Arc::new(FooterCache::default())),
+            index_blocks: StampedCache::default(),
+            doc_rows: RwLock::new(DocRowCache::default()),
             flushed_versions: Mutex::new(FlushedVersions::default()),
-            lists: Mutex::new(ListCache::default()),
-            auth: Mutex::new(AuthCache::default()),
+            lists: StampedCache::default(),
+            auth: StampedCache::default(),
             data,
             index_block_bytes,
             list_bytes,
@@ -528,9 +607,7 @@ impl ReadCaches {
         let Some(pool) = self.pool_bytes else {
             return;
         };
-        let used = self.index_blocks.lock().unwrap_or_else(|e| e.into_inner()).bytes
-            + self.lists.lock().unwrap_or_else(|e| e.into_inner()).weight
-            + self.auth.lock().unwrap_or_else(|e| e.into_inner()).weight;
+        let used = self.index_blocks.weight() + self.lists.weight() + self.auth.weight();
         self.data.set_budget(pool.saturating_sub(used));
     }
 
@@ -538,12 +615,13 @@ impl ReadCaches {
         &self.data
     }
 
-    fn footers(&self) -> FooterCache {
+    fn footers(&self) -> Arc<FooterCache> {
         self.footers.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn keep_footers(&self, from: &FooterCache, manifest: &Manifest) {
-        let mut f = self.footers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shared = self.footers.lock().unwrap_or_else(|e| e.into_inner());
+        let f = Arc::make_mut(&mut shared);
         f.absorb(from);
         let live = manifest.segments.len() + manifest.index.files().count();
         if f.len() > 2 * live + 16 {
@@ -561,7 +639,7 @@ impl ReadCaches {
     /// query after it publishes does not read it.
     pub(crate) fn keep_index_footer(&self, key: &str, footer: Arc<IndexFooter>) {
         let mut f = self.footers.lock().unwrap_or_else(|e| e.into_inner());
-        f.index.insert(key.to_string(), footer);
+        Arc::make_mut(&mut f).index.insert(key.to_string(), footer);
     }
 
     /// The flushed versions of overlay rows for the flushed state of
@@ -587,14 +665,13 @@ impl ReadCaches {
 
     /// The resolved row ids of each of `files` that has any.
     fn doc_id_tables(&self, files: &[String]) -> Vec<Option<Arc<DocIdTable>>> {
-        let mut c = self.doc_rows.lock().unwrap_or_else(|e| e.into_inner());
-        c.tick += 1;
-        let tick = c.tick;
+        let c = self.doc_rows.read().unwrap_or_else(|e| e.into_inner());
+        let tick = c.tick.fetch_add(1, AtomicOrdering::Relaxed);
         files
             .iter()
             .map(|name| {
-                c.files.get_mut(name).map(|(t, used)| {
-                    *used = tick;
+                c.files.get(name.as_str()).map(|(t, used)| {
+                    used.store(tick, AtomicOrdering::Relaxed);
                     t.clone()
                 })
             })
@@ -606,11 +683,10 @@ impl ReadCaches {
         if rows.is_empty() {
             return;
         }
-        let mut c = self.doc_rows.lock().unwrap_or_else(|e| e.into_inner());
-        c.tick += 1;
-        let tick = c.tick;
+        let mut c = self.doc_rows.write().unwrap_or_else(|e| e.into_inner());
+        let tick = c.tick.fetch_add(1, AtomicOrdering::Relaxed);
         let entry = c.files.entry(file.to_string()).or_default();
-        entry.1 = tick;
+        entry.1 = AtomicU64::new(tick);
         let before = entry.0.len();
         entry.0 = Arc::new(entry.0.merged(rows));
         let added = entry.0.len() - before;
@@ -620,7 +696,7 @@ impl ReadCaches {
                 .files
                 .iter()
                 .filter(|(k, _)| k.as_str() != file)
-                .min_by_key(|(_, (_, used))| *used)
+                .min_by_key(|(_, (_, used))| used.load(AtomicOrdering::Relaxed))
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -636,19 +712,7 @@ impl ReadCaches {
     }
 
     fn list(&self, file: &str, req: &ListReq) -> Option<Arc<FileList>> {
-        let mut c = self.lists.lock().unwrap_or_else(|e| e.into_inner());
-        c.tick += 1;
-        let tick = c.tick;
-        let k = (file.to_string(), req.clone());
-        let (l, old) = {
-            let e = c.entries.get_mut(&k)?;
-            let old = e.2;
-            e.2 = tick;
-            (e.0.clone(), old)
-        };
-        c.order.remove(&old);
-        c.order.insert(tick, k);
-        Some(l)
+        self.lists.get(file, req)
     }
 
     fn keep_list(&self, file: &str, req: &ListReq, list: Arc<FileList>) {
@@ -656,41 +720,12 @@ impl ReadCaches {
         if w > self.list_bytes / 4 {
             return;
         }
-        let mut c = self.lists.lock().unwrap_or_else(|e| e.into_inner());
-        c.tick += 1;
-        let tick = c.tick;
-        let k = (file.to_string(), req.clone());
-        if let Some((_, old_w, t)) = c.entries.insert(k.clone(), (list, w, tick)) {
-            c.weight -= old_w;
-            c.order.remove(&t);
-        }
-        c.order.insert(tick, k);
-        c.weight += w;
-        while c.weight > self.list_bytes {
-            let Some((_, old)) = c.order.pop_first() else {
-                break;
-            };
-            if let Some((_, w, _)) = c.entries.remove(&old) {
-                c.weight -= w;
-            }
-        }
-        drop(c);
+        self.lists.insert(file, req, list, w, self.list_bytes);
         self.rebalance();
     }
 
     fn auth(&self, key: &str) -> Option<Arc<FlushedAuth>> {
-        let mut c = self.auth.lock().unwrap_or_else(|e| e.into_inner());
-        c.tick += 1;
-        let tick = c.tick;
-        let (a, old) = {
-            let e = c.entries.get_mut(key)?;
-            let old = e.2;
-            e.2 = tick;
-            (e.0.clone(), old)
-        };
-        c.order.remove(&old);
-        c.order.insert(tick, key.to_string());
-        Some(a)
+        self.auth.get(key, &())
     }
 
     /// Kept within the budget of decoded lists (on top of the lists).
@@ -699,66 +734,19 @@ impl ReadCaches {
         if w > self.list_bytes / 4 {
             return;
         }
-        let mut c = self.auth.lock().unwrap_or_else(|e| e.into_inner());
-        c.tick += 1;
-        let tick = c.tick;
-        if let Some((_, old_w, t)) = c.entries.insert(key.clone(), (auth, w, tick)) {
-            c.weight -= old_w;
-            c.order.remove(&t);
-        }
-        c.order.insert(tick, key);
-        c.weight += w;
-        while c.weight > self.list_bytes {
-            let Some((_, old)) = c.order.pop_first() else {
-                break;
-            };
-            if let Some((_, w, _)) = c.entries.remove(&old) {
-                c.weight -= w;
-            }
-        }
-        drop(c);
+        self.auth.insert(&key, &(), auth, w, self.list_bytes);
         self.rebalance();
     }
 
     fn index_block(&self, key: &str, offset: u64) -> Option<Arc<IndexBlock>> {
-        let mut c = self.index_blocks.lock().unwrap_or_else(|e| e.into_inner());
-        c.tick += 1;
-        let tick = c.tick;
-        let k = (key.to_string(), offset);
-        let (blk, old) = {
-            let e = c.entries.get_mut(&k)?;
-            let old = e.2;
-            e.2 = tick;
-            (e.0.clone(), old)
-        };
-        c.order.remove(&old);
-        c.order.insert(tick, k);
-        Some(blk)
+        self.index_blocks.get(key, &offset)
     }
 
     fn keep_index_block(&self, key: &str, offset: u64, blk: Arc<IndexBlock>, size: usize) {
-        let mut c = self.index_blocks.lock().unwrap_or_else(|e| e.into_inner());
         if size > self.index_block_bytes {
             return;
         }
-        c.tick += 1;
-        let tick = c.tick;
-        let k = (key.to_string(), offset);
-        if let Some((_, s, t)) = c.entries.insert(k.clone(), (blk, size, tick)) {
-            c.bytes -= s;
-            c.order.remove(&t);
-        }
-        c.order.insert(tick, k);
-        c.bytes += size;
-        while c.bytes > self.index_block_bytes {
-            let Some((_, old)) = c.order.pop_first() else {
-                break;
-            };
-            if let Some((_, s, _)) = c.entries.remove(&old) {
-                c.bytes -= s;
-            }
-        }
-        drop(c);
+        self.index_blocks.insert(key, &offset, blk, size, self.index_block_bytes);
         self.rebalance();
     }
 }
@@ -1672,7 +1660,10 @@ pub struct IndexExecution<'t> {
     /// Visible tail rows' statistics per full-text field.
     tail_stats: BTreeMap<String, FieldStats>,
     lowered: Lowered,
+    /// Footers the execution was made with or decoded.
     cache: FooterCache,
+    /// The engine's footers ([`Self::with_caches`]), looked up after `cache`.
+    shared_footers: Option<Arc<FooterCache>>,
     shared: Option<SharedCaches<'t>>,
     /// Prefix of this storage root's keys in `shared` (empty: an engine's
     /// own caches).
@@ -1691,7 +1682,7 @@ pub struct IndexExecution<'t> {
     missing: BTreeMap<BlockRequest, ReqKind>,
     blocks: HashMap<(String, u64), Arc<IndexBlock>>,
     /// Decoded data blocks by `(segment index, offset)`.
-    data: HashMap<(usize, u64), Arc<Vec<BlockRow>>>,
+    data: HashMap<(usize, u64), Arc<Vec<BlockRow>>, FxBuild>,
     objects_seen: BTreeSet<String>,
     cache_hits: BTreeSet<String>,
     io: IoStats,
@@ -1714,7 +1705,7 @@ pub struct IndexExecution<'t> {
     /// file's document range (looked up after `doc_ids`).
     doc_tables: Vec<([u64; 2], Arc<DocIdTable>)>,
     /// Flushed rows of the model by row id.
-    rows: HashMap<Arc<str>, Fetched>,
+    rows: HashMap<Arc<str>, Fetched, FxBuild>,
     /// Shared ids of `segments` for the engine's block cache.
     segment_ids: Vec<Arc<str>>,
     /// Footers of `segments` by position, once found (row lookups probe every segment per row).
@@ -1918,7 +1909,7 @@ impl<'t> IndexExecution<'t> {
     /// Use the engine's caches for blocks (decoded index and data blocks
     /// are then served without a request) and footers.
     pub fn with_caches(mut self, caches: &'t ReadCaches) -> Self {
-        self.cache.absorb(&caches.footers());
+        self.shared_footers = Some(caches.footers());
         self.shared = Some(SharedCaches::Borrowed(caches));
         self
     }
@@ -2065,6 +2056,7 @@ impl<'t> IndexExecution<'t> {
             tail_stats,
             lowered,
             cache: cache.clone(),
+            shared_footers: None,
             shared: None,
             cache_ns: String::new(),
             flushed_auth: None,
@@ -2074,7 +2066,7 @@ impl<'t> IndexExecution<'t> {
             outstanding: BTreeSet::new(),
             missing: BTreeMap::new(),
             blocks: HashMap::new(),
-            data: HashMap::new(),
+            data: HashMap::default(),
             objects_seen: BTreeSet::new(),
             cache_hits: BTreeSet::new(),
             io: IoStats::default(),
@@ -2088,7 +2080,7 @@ impl<'t> IndexExecution<'t> {
             row_plan: None,
             doc_ids: DocMap::default(),
             doc_tables: Vec::new(),
-            rows: HashMap::new(),
+            rows: HashMap::default(),
             segment_ids: Vec::new(),
             segment_footers: Vec::new(),
             finished: false,
@@ -2699,7 +2691,7 @@ impl<'t> IndexExecution<'t> {
             for (key, set) in lists {
                 let n = set.intersect_len(slots) as u64;
                 if n > 0 {
-                    *per_key.entry(key.as_str()).or_default() += n;
+                    *per_key.entry(key).or_default() += n;
                     counted += n;
                 }
             }
@@ -2747,7 +2739,8 @@ impl<'t> IndexExecution<'t> {
         let mut complete = true;
         for i in 0..self.files.len() {
             let key = index_object_key(&self.files[i].id);
-            if let Some(f) = self.cache.index.get(&key) {
+            let shared = self.shared_footers.as_ref().and_then(|c| c.index.get(&key));
+            if let Some(f) = self.cache.index.get(&key).or(shared) {
                 if self.cache_hits.insert(key.clone()) {
                     self.io.footer_cache_hits += 1;
                 }
@@ -2803,7 +2796,8 @@ impl<'t> IndexExecution<'t> {
 
     fn find_segment_footer(&mut self, i: usize) -> Result<Option<Arc<SegmentFooter>>> {
         let seg = &self.segments[i];
-        if let Some(f) = self.cache.segments.get(&seg.id) {
+        let shared = self.shared_footers.as_ref().and_then(|c| c.segments.get(&seg.id));
+        if let Some(f) = self.cache.segments.get(&seg.id).or(shared) {
             let f = f.clone();
             if !self.cache_hits.contains(&seg.id) {
                 self.cache_hits.insert(seg.id.clone());
@@ -2865,17 +2859,19 @@ impl<'t> IndexExecution<'t> {
             self.segment_ids = self.segments.iter().map(|s| Arc::from(self.cache_key(&s.id).as_str())).collect();
         }
         let mut complete = true;
+        let model = self.spec.model.clone();
         for id in ids {
             if self.rows.contains_key(id) {
                 continue;
             }
-            let key = RowKey::new(self.spec.model.as_str(), &**id);
+            // The key as `(model, id)`: compared and hashed in place.
+            let (model, id_str) = (model.as_str(), &**id);
             let mut acc = Fetched::Missing;
             let mut ready = true;
             for i in 0..self.segments.len() {
                 if let (Some(lo), Some(hi)) = (&self.segments[i].min_key, &self.segments[i].max_key)
                 {
-                    if key < *lo || key > *hi {
+                    if lo.cmp_parts(model, id_str).is_gt() || hi.cmp_parts(model, id_str).is_lt() {
                         continue;
                     }
                 }
@@ -2883,14 +2879,22 @@ impl<'t> IndexExecution<'t> {
                     ready = false;
                     continue;
                 };
-                if !footer.may_contain_key(&key) {
+                if !footer.may_contain(model, id_str) {
                     continue;
                 }
-                let idx = footer.data_blocks.partition_point(|b| b.max_key < key);
+                // A segment (or block) of this model alone orders by id.
+                let one_model = |lo: &RowKey, hi: &RowKey| lo.model == model && hi.model == model;
+                let blocks = &footer.data_blocks;
+                let idx = match (blocks.first(), blocks.last()) {
+                    (Some(f), Some(l)) if one_model(&f.min_key, &l.max_key) => {
+                        blocks.partition_point(|b| b.max_key.id.as_str() < id_str)
+                    }
+                    _ => blocks.partition_point(|b| b.max_key.cmp_parts(model, id_str).is_lt()),
+                };
                 let Some(entry) = footer.data_blocks.get(idx) else {
                     continue;
                 };
-                if key < entry.min_key {
+                if entry.min_key.cmp_parts(model, id_str).is_gt() {
                     continue;
                 }
                 let dkey = (i, entry.offset);
@@ -2933,7 +2937,12 @@ impl<'t> IndexExecution<'t> {
                         }
                     }
                 };
-                if let Ok(pos) = rows.binary_search_by(|(k, _, _)| k.cmp(&key)) {
+                let pos = if one_model(&entry.min_key, &entry.max_key) {
+                    rows.binary_search_by(|(k, _, _)| k.id.as_str().cmp(id_str))
+                } else {
+                    rows.binary_search_by(|(k, _, _)| k.cmp_parts(model, id_str))
+                };
+                if let Ok(pos) = pos {
                     acc.add(&rows, pos);
                 }
             }
@@ -3992,10 +4001,13 @@ impl<'t> IndexExecution<'t> {
                 .filter_map(|(&(_, r), t)| t.map(|t| (r, t)))
                 .collect();
         }
-        let missing: DocSet64 = self
-            .locate_ascending(need.iter())
-            .filter_map(|(d, loc)| (loc == DocLoc::Missing).then_some(d))
-            .collect();
+        let missing: DocSet64 = match self.disjoint_tables() {
+            Some(ranges) => self.missing_ids(need, &ranges),
+            None => self
+                .locate_ascending(need.iter())
+                .filter_map(|(d, loc)| (loc == DocLoc::Missing).then_some(d))
+                .collect(),
+        };
         if missing.is_empty() {
             self.counts.docs_resolved = need.len();
             return Ok(true);
@@ -4092,6 +4104,65 @@ impl<'t> IndexExecution<'t> {
         })
     }
 
+    /// The shared tables in document order when [`Self::locate_ascending`]
+    /// finds each flushed document in the one table whose range holds it:
+    /// no id resolved by this execution, and ranges that do not overlap.
+    fn disjoint_tables(&self) -> Option<Vec<usize>> {
+        if !self.doc_ids.is_empty() {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..self.doc_tables.len()).collect();
+        order.sort_by_key(|&t| self.doc_tables[t].0);
+        let disjoint = order
+            .windows(2)
+            .all(|w| self.doc_tables[w[0]].0[1] < self.doc_tables[w[1]].0[0]);
+        disjoint.then_some(order)
+    }
+
+    /// The flushed documents of `need` no shared table holds, visiting only
+    /// the documents a table may not hold: those outside every table's
+    /// range, outside the span of a table without gaps, or anywhere in a
+    /// table with gaps. `tables`: [`Self::disjoint_tables`].
+    fn missing_ids(&self, need: &DocSet64, tables: &[usize]) -> DocSet64 {
+        let flushed_end = u64::from(TAIL_HI) << 32;
+        let mut missing = DocSet64::new();
+        let add = |missing: &mut DocSet64, from: u64, to: u64| {
+            for d in need.iter_from(from).take_while(|&d| d <= to) {
+                missing.insert(d);
+            }
+        };
+        let mut next = 0u64;
+        for &t in tables {
+            let ([lo, hi], table) = &self.doc_tables[t];
+            if *lo > next {
+                add(&mut missing, next, lo - 1);
+            }
+            match (table.docs.first(), table.docs.last()) {
+                (Some(&first), Some(&last)) if last - first + 1 == table.len() as u64 => {
+                    if first > *lo {
+                        add(&mut missing, *lo, first - 1);
+                    }
+                    if last < *hi {
+                        add(&mut missing, last + 1, *hi);
+                    }
+                }
+                _ => {
+                    let mut at = 0;
+                    for d in need.iter_from(*lo).take_while(|d| d <= hi) {
+                        if !table.seek(&mut at, d) {
+                            missing.insert(d);
+                        }
+                    }
+                }
+            }
+            next = hi.saturating_add(1);
+        }
+        if next < flushed_end {
+            add(&mut missing, next, flushed_end - 1);
+        }
+        missing
+    }
+
     fn loc_id(&self, doc: u64, loc: DocLoc) -> Option<&str> {
         match loc {
             DocLoc::Table(t, i) => Some(self.doc_tables[t].1.id(i)),
@@ -4119,6 +4190,39 @@ impl<'t> IndexExecution<'t> {
         // each run that follow the cursor (the last, descending) can reach
         // the page: no other row id is read.
         let desc = self.known_sort().first().is_some_and(|f| f.direction == SortDirection::Desc);
+        if let Some(tables) = self.disjoint_tables().filter(|_| !desc) {
+            // The same, walking each run's documents in order and stopping
+            // after its first `keep`: a page reads about `keep` ids per run
+            // instead of locating every window document.
+            let mut picked = Vec::new();
+            for t in tables {
+                let ([lo, hi], table) = &self.doc_tables[t];
+                for (r, &start) in table.runs.iter().enumerate() {
+                    let end = table.runs.get(r + 1).copied().unwrap_or(table.len());
+                    let last = table.docs[end - 1].min(*hi);
+                    let mut at = start;
+                    let mut found = 0;
+                    for d in docs.iter_from(table.docs[start].max(*lo)).take_while(|&d| d <= last) {
+                        if !table.seek(&mut at, d) {
+                            continue;
+                        }
+                        let k = self.known(d, table.id(at));
+                        if after(&k) {
+                            picked.push(k);
+                            found += 1;
+                            if found == keep {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // Tail documents (their ids are in memory).
+            for d in docs.iter_from(u64::from(TAIL_HI) << 32) {
+                picked.extend(self.id_of(d).map(|id| self.known(d, id)).filter(after));
+            }
+            return smallest(picked, keep, cmp);
+        }
         let mut picked = Vec::new();
         let mut per_table: Vec<Vec<(u64, usize)>> = vec![Vec::new(); self.doc_tables.len()];
         for (d, loc) in self.locate_ascending(docs.iter()) {
@@ -4666,7 +4770,10 @@ fn file_blocks(meta: &IndexFileMeta, footer: &IndexFooter, model: &str, req: &Li
 /// continued from the previous block is merged).
 fn add_range_block(per_key: &mut RangeList, range: &PostingRange<'_>, blk: &IndexBlock) -> Result<()> {
     let mut ids = Vec::new();
-    for list in blk.lists() {
+    // Lists ascend by key: the range is one run of them.
+    let lists = blk.lists();
+    let start = lists.partition_point(|l| range.is_below(&l.key));
+    for list in lists[start..].iter().take_while(|l| !range.is_above(&l.key)) {
         if !range.contains(&list.key) {
             continue;
         }

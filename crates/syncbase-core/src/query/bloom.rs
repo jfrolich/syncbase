@@ -62,13 +62,22 @@ fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
     splitmix64(h)
 }
 
-/// Unambiguous key bytes: `u32 len(model) || model || id`.
-fn row_key_hash(seed: u64, key: &RowKey) -> u64 {
-    let mut buf = Vec::with_capacity(4 + key.model.len() + key.id.len());
-    buf.extend_from_slice(&(key.model.len() as u32).to_le_bytes());
-    buf.extend_from_slice(key.model.as_bytes());
-    buf.extend_from_slice(key.id.as_bytes());
-    hash_bytes(seed, &buf)
+/// Unambiguous key bytes: `u32 len(model) || model || id` (built on the
+/// stack when short: every point read probes a filter per segment).
+fn row_key_hash(seed: u64, model: &str, id: &str) -> u64 {
+    let len = 4 + model.len() + id.len();
+    let mut stack = [0u8; 128];
+    let mut heap = Vec::new();
+    let buf: &mut [u8] = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0);
+        &mut heap
+    };
+    buf[..4].copy_from_slice(&(model.len() as u32).to_le_bytes());
+    buf[4..4 + model.len()].copy_from_slice(model.as_bytes());
+    buf[4 + model.len()..].copy_from_slice(id.as_bytes());
+    hash_bytes(seed, buf)
 }
 
 /// Immutable split-block Bloom filter over `RowKey`s.
@@ -156,11 +165,11 @@ impl KeyBloomFilter {
 
     /// Hash of `key` under the default seed ([`Self::from_hashes`]).
     pub fn key_hash(key: &RowKey) -> u64 {
-        row_key_hash(DEFAULT_SEED, key)
+        row_key_hash(DEFAULT_SEED, &key.model, &key.id)
     }
 
     pub fn insert(&mut self, key: &RowKey) {
-        self.insert_hash(row_key_hash(self.seed, key));
+        self.insert_hash(row_key_hash(self.seed, &key.model, &key.id));
     }
 
     fn insert_hash(&mut self, hash: u64) {
@@ -178,14 +187,22 @@ impl KeyBloomFilter {
         Self::probe_lanes(&self.lanes, self.seed, key)
     }
 
+    /// [`Self::may_contain`] of the key `(model, id)`.
+    pub fn may_contain_parts(&self, model: &str, id: &str) -> bool {
+        Self::probe_hash(&self.lanes, row_key_hash(self.seed, model, id))
+    }
+
     /// Probe a decoded filter's raw `lanes` and `seed` without rebuilding a
     /// `KeyBloomFilter` (used by WASM / FFI callers that cache footer JSON).
     pub fn probe_lanes(lanes: &[u32], seed: u64, key: &RowKey) -> bool {
+        Self::probe_hash(lanes, row_key_hash(seed, &key.model, &key.id))
+    }
+
+    fn probe_hash(lanes: &[u32], hash: u64) -> bool {
         if lanes.len() < BLOCK_LANES || !lanes.len().is_multiple_of(BLOCK_LANES) {
             return false;
         }
         let blocks = (lanes.len() / BLOCK_LANES) as u64;
-        let hash = row_key_hash(seed, key);
         let base = ((((hash >> 32) * blocks) >> 32) as usize) * BLOCK_LANES;
         let x = hash as u32;
         SALT.iter().enumerate().all(|(lane, salt)| {
@@ -276,8 +293,8 @@ mod tests {
         let filter = KeyBloomFilter::from_keys([RowKey::new("ab", "c")].iter());
         assert!(filter.may_contain(&RowKey::new("ab", "c")));
         assert_ne!(
-            row_key_hash(DEFAULT_SEED, &RowKey::new("ab", "c")),
-            row_key_hash(DEFAULT_SEED, &RowKey::new("a", "bc"))
+            row_key_hash(DEFAULT_SEED, "ab", "c"),
+            row_key_hash(DEFAULT_SEED, "a", "bc")
         );
     }
 
@@ -321,7 +338,7 @@ mod tests {
     fn hash_is_stable_across_builds() {
         // Pin the persisted hash so encoded segments never silently change meaning.
         assert_eq!(
-            row_key_hash(DEFAULT_SEED, &RowKey::new("Issue", "iss-1")),
+            row_key_hash(DEFAULT_SEED, "Issue", "iss-1"),
             0xfdf6_1659_f9d1_b4c1
         );
         assert_eq!(hash_bytes(0, b"syncbase"), 0xe692_5a86_d9b6_4c63);

@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::block_cache::{BlockCache, BlockCacheRef};
+use crate::block_cache::{BlockCache, BlockCacheRef, FxBuild};
 use crate::block_transform::BlockTransformerRef;
 use crate::error::Result;
 use crate::index::maintain::DocEntries;
@@ -13,10 +13,10 @@ use crate::query::index_exec::view_exec::{self, TailMasks};
 use crate::query::index_exec::{IndexExplain, ReadCaches, ScanSpec};
 use crate::query::{AggregateResult, QueryLimits, QueryResult, QuerySpec};
 use crate::query::DocSet;
-use crate::schema::{SchemaDescriptor, FULL_TEXT_INDEX_PREFIX};
+use crate::schema::{full_text_index_name, tokenize_full_text_counts, SchemaDescriptor};
 use crate::segment::{SegmentFooter, SegmentReader};
 use crate::storage::ObjectStore;
-use crate::value::{RowBytes, RowKey, RowState};
+use crate::value::{RowBytes, RowKey, RowState, Value};
 
 /// A full-text field of one in-memory row: its length in tokens and its
 /// distinct tokens (ascending) with their frequencies, as an index file
@@ -54,7 +54,7 @@ pub struct ModelPostings {
     /// Slots of live (not deleted) rows.
     live: DocSet,
     /// Index name, then key, then the slots holding it.
-    lists: BTreeMap<String, BTreeMap<String, DocSet>>,
+    lists: BTreeMap<String, KeyLists>,
     /// Full-text field, then slot, then the field's tokens.
     text: BTreeMap<String, HashMap<u32, TextDoc>>,
     /// Per full-text field: live rows with a token in it and their summed
@@ -94,8 +94,8 @@ impl ModelPostings {
     }
 
     /// Every key of `index` with its slots, ascending by key.
-    pub fn index(&self, index: &str) -> Option<&BTreeMap<String, DocSet>> {
-        self.lists.get(index)
+    pub fn index<'s>(&'s self, index: &str) -> Option<impl Iterator<Item = (&'s str, &'s DocSet)> + 's> {
+        Some(self.lists.get(index)?.range(Bound::Unbounded, Bound::Unbounded))
     }
 
     /// Keys of `index` within `(lo, hi)`, ascending.
@@ -111,10 +111,7 @@ impl ModelPostings {
         if bounds_empty(lo, hi) {
             return Box::new(std::iter::empty());
         }
-        Box::new(
-            keys.range::<str, _>((lo, hi))
-                .map(|(k, s)| (k.as_str(), s)),
-        )
+        Box::new(keys.range(lo, hi))
     }
 
     /// Statistics of the layer's live rows per full-text field.
@@ -179,14 +176,17 @@ impl ModelPostings {
     fn bury(&mut self, slot: u32, old: Option<&DocEntries>) {
         if let Some(old) = old {
             for (index, key) in &old.plain {
-                self.remove_posting(index, key, slot);
-            }
-            for (index, key) in old.full_text.keys() {
-                self.remove_posting(index, key, slot);
+                remove_posting(&mut self.lists, index, key, slot);
             }
         }
-        self.text.retain(|_, docs| {
-            docs.remove(&slot);
+        let lists = &mut self.lists;
+        self.text.retain(|field, docs| {
+            if let Some(doc) = docs.remove(&slot) {
+                let index = full_text_index_name(field);
+                for (token, _) in &doc.tokens {
+                    remove_posting(lists, &index, token, slot);
+                }
+            }
             !docs.is_empty()
         });
         self.dead.remove(slot);
@@ -194,101 +194,223 @@ impl ModelPostings {
         self.free.push(slot);
     }
 
-    fn apply(&mut self, slot: u32, old: Option<&DocEntries>, new: Option<&DocEntries>) {
-        let empty = DocEntries::default();
-        let (old, new) = (old.unwrap_or(&empty), new.unwrap_or(&empty));
-        for (field, len) in &old.field_lens {
+    /// Replace the plain postings of `slot` (entries `old`) with those of
+    /// `new` (full-text entries are [`Self::set_text`]'s).
+    fn apply_plain(&mut self, slot: u32, old: Option<&DocEntries>, new: Option<&DocEntries>) {
+        let empty = BTreeSet::new();
+        let old = old.map_or(&empty, |e| &e.plain);
+        let new = new.map_or(&empty, |e| &e.plain);
+        for (index, key) in old.difference(new) {
+            remove_posting(&mut self.lists, index, key, slot);
+        }
+        for (index, key) in new.difference(old) {
+            add_posting(&mut self.lists, index, key, slot);
+        }
+    }
+
+    /// Replace the full-text fields of `slot` with `new` (each field with at
+    /// least one token, by name): its postings, statistics and tokens. The
+    /// old ones are the tokens the slot holds, so a row's text is never
+    /// tokenized again to remove it.
+    fn set_text(&mut self, slot: u32, new: Vec<(String, TextDoc)>) {
+        let mut old: Vec<(String, TextDoc)> = Vec::new();
+        self.text.retain(|field, docs| {
+            if let Some(doc) = docs.remove(&slot) {
+                old.push((field.clone(), doc));
+            }
+            !docs.is_empty()
+        });
+        for (field, doc) in &old {
             if let Some(s) = self.field_stats.get_mut(field) {
                 s.docs = s.docs.saturating_sub(1);
-                s.tokens = s.tokens.saturating_sub(u64::from(*len));
+                s.tokens = s.tokens.saturating_sub(u64::from(doc.len));
                 if *s == FieldStats::default() {
                     self.field_stats.remove(field);
                 }
             }
         }
-        for (field, len) in &new.field_lens {
-            let s = self.field_stats.entry(field.clone()).or_default();
+        for (field, doc) in &new {
+            let s = match self.field_stats.get_mut(field) {
+                Some(s) => s,
+                None => self.field_stats.entry(field.clone()).or_default(),
+            };
             s.docs += 1;
-            s.tokens += u64::from(*len);
+            s.tokens += u64::from(doc.len);
         }
-        for (index, key) in old.plain.difference(&new.plain) {
-            self.remove_posting(index, key, slot);
+        fn tokens<'d>(docs: &'d [(String, TextDoc)], field: &str) -> impl Iterator<Item = &'d str> {
+            docs.iter()
+                .find(|(f, _)| f == field)
+                .map_or(&[][..], |(_, d)| d.tokens.as_slice())
+                .iter()
+                .map(|(t, _)| t.as_str())
         }
-        for (index, key) in old.full_text.keys() {
-            if !new.full_text.contains_key(&(index.clone(), key.clone())) {
-                self.remove_posting(index, key, slot);
-            }
-        }
-        for (index, key) in new.plain.difference(&old.plain) {
-            self.add_posting(index, key, slot);
-        }
-        for (index, key) in new.full_text.keys() {
-            if !old.full_text.contains_key(&(index.clone(), key.clone())) {
-                self.add_posting(index, key, slot);
-            }
-        }
-        for field in old.field_lens.keys() {
-            if !new.field_lens.contains_key(field) {
-                if let Some(docs) = self.text.get_mut(field) {
-                    docs.remove(&slot);
-                    if docs.is_empty() {
-                        self.text.remove(field);
+        let mut fields: Vec<&str> = old.iter().chain(&new).map(|(f, _)| f.as_str()).collect();
+        fields.sort_unstable();
+        fields.dedup();
+        for field in fields {
+            // Both token lists ascend: one merge finds what left and what came.
+            let index = full_text_index_name(field);
+            let (mut gone, mut came) = (tokens(&old, field).peekable(), tokens(&new, field).peekable());
+            let mut added: Vec<&str> = Vec::new();
+            loop {
+                match (gone.peek(), came.peek()) {
+                    (Some(a), Some(b)) if a == b => {
+                        gone.next();
+                        came.next();
                     }
+                    (Some(a), b) if b.is_none_or(|b| a < b) => {
+                        remove_posting(&mut self.lists, &index, a, slot);
+                        gone.next();
+                    }
+                    (_, Some(b)) => {
+                        added.push(b);
+                        came.next();
+                    }
+                    (None, None) => break,
+                    (Some(_), None) => unreachable!("handled above"),
                 }
             }
+            if added.is_empty() {
+                continue;
+            }
+            let keys = match self.lists.get_mut(index.as_str()) {
+                Some(k) => k,
+                None => self.lists.entry(index).or_default(),
+            };
+            for token in added {
+                keys.insert(token, slot);
+            }
         }
-        if new.field_lens.is_empty() {
-            return;
-        }
-        let mut docs: BTreeMap<&str, TextDoc> = BTreeMap::new();
-        for ((index, token), tf) in &new.full_text {
-            let field = &index[FULL_TEXT_INDEX_PREFIX.len()..];
-            docs.entry(field)
-                .or_default()
-                .tokens
-                .push((token.clone(), *tf));
-        }
-        for (field, mut doc) in docs {
-            doc.len = new.field_lens.get(field).copied().unwrap_or(0);
-            self.text
-                .entry(field.to_string())
-                .or_default()
-                .insert(slot, doc);
+        for (field, doc) in new {
+            match self.text.get_mut(&field) {
+                Some(docs) => docs.insert(slot, doc),
+                None => self.text.entry(field).or_default().insert(slot, doc),
+            };
         }
     }
+}
 
-    fn add_posting(&mut self, index: &str, key: &str, slot: u32) {
-        let keys = match self.lists.get_mut(index) {
-            Some(k) => k,
-            None => self.lists.entry(index.to_string()).or_default(),
-        };
-        match keys.get_mut(key) {
-            Some(s) => {
-                s.insert(slot);
+/// The keys of one index of a [`ModelPostings`] with their slots: found by
+/// hash on writes and point reads (a write touches a key per token, and a
+/// memtable holds tens of thousands of keys), walked in key order by range
+/// reads.
+#[derive(Debug, Default, Clone)]
+struct KeyLists {
+    at: HashMap<Arc<str>, u32, FxBuild>,
+    order: BTreeMap<Arc<str>, u32>,
+    sets: Vec<DocSet>,
+    free: Vec<u32>,
+}
+
+impl KeyLists {
+    fn get(&self, key: &str) -> Option<&DocSet> {
+        self.at.get(key).map(|&i| &self.sets[i as usize])
+    }
+
+    fn insert(&mut self, key: &str, slot: u32) {
+        if let Some(&i) = self.at.get(key) {
+            self.sets[i as usize].insert(slot);
+            return;
+        }
+        let mut set = DocSet::new();
+        set.insert(slot);
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.sets[i as usize] = set;
+                i
             }
             None => {
-                let mut s = DocSet::new();
-                s.insert(slot);
-                keys.insert(key.to_string(), s);
+                self.sets.push(set);
+                u32::try_from(self.sets.len() - 1).expect("fewer than 2^32 keys in a layer")
             }
+        };
+        let key: Arc<str> = Arc::from(key);
+        self.at.insert(key.clone(), i);
+        self.order.insert(key, i);
+    }
+
+    fn remove(&mut self, key: &str, slot: u32) {
+        let Some(&i) = self.at.get(key) else {
+            return;
+        };
+        let set = &mut self.sets[i as usize];
+        set.remove(slot);
+        if set.is_empty() {
+            self.at.remove(key);
+            self.order.remove(key);
+            self.free.push(i);
         }
     }
 
-    fn remove_posting(&mut self, index: &str, key: &str, slot: u32) {
-        let Some(keys) = self.lists.get_mut(index) else {
-            return;
-        };
-        let Some(s) = keys.get_mut(key) else {
-            return;
-        };
-        s.remove(slot);
-        if s.is_empty() {
-            keys.remove(key);
-            if keys.is_empty() {
-                self.lists.remove(index);
-            }
+    fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+
+    fn range<'s>(&'s self, lo: Bound<&str>, hi: Bound<&str>) -> impl DoubleEndedIterator<Item = (&'s str, &'s DocSet)> + 's {
+        self.order
+            .range::<str, _>((lo, hi))
+            .map(|(k, &i)| (&**k, &self.sets[i as usize]))
+    }
+
+    /// Drop up to `*left` items ([`LayerGarbage::release`]).
+    fn release(&mut self, left: &mut usize) {
+        while *left > 0 && self.order.pop_first().is_some() {
+            *left -= 1;
+        }
+        release_hash(&mut self.at, left);
+        let k = (*left).min(self.sets.len());
+        self.sets.truncate(self.sets.len() - k);
+        *left -= k;
+        if self.order.is_empty() && self.at.is_empty() && self.sets.is_empty() {
+            self.free.clear();
         }
     }
+
+    fn released(&self) -> bool {
+        self.order.is_empty() && self.at.is_empty() && self.sets.is_empty()
+    }
+}
+
+type Lists = BTreeMap<String, KeyLists>;
+
+fn add_posting(lists: &mut Lists, index: &str, key: &str, slot: u32) {
+    match lists.get_mut(index) {
+        Some(k) => k,
+        None => lists.entry(index.to_string()).or_default(),
+    }
+    .insert(key, slot);
+}
+
+fn remove_posting(lists: &mut Lists, index: &str, key: &str, slot: u32) {
+    let Some(keys) = lists.get_mut(index) else {
+        return;
+    };
+    keys.remove(key, slot);
+    if keys.is_empty() {
+        lists.remove(index);
+    }
+}
+
+/// The full-text fields of `row` (a tombstone has none) with at least one
+/// token, as [`ModelPostings::set_text`] takes them.
+fn text_docs(schema: &SchemaDescriptor, model: &str, row: &RowState) -> Vec<(String, TextDoc)> {
+    let mut out = Vec::new();
+    if row.is_deleted() {
+        return out;
+    }
+    let Some(m) = schema.get_model(model) else {
+        return out;
+    };
+    for f in m.fields.iter().filter(|f| f.full_text) {
+        let Some(Value::String(s)) = row.scalar_field(&f.name) else {
+            continue;
+        };
+        let (tokens, len) = tokenize_full_text_counts(s);
+        if !tokens.is_empty() {
+            out.push((f.name.clone(), TextDoc { len, tokens }));
+        }
+    }
+    out
 }
 
 /// Whether `a` and `b` (rows of `model`) hold the same full-text fields.
@@ -331,7 +453,10 @@ pub struct LayerGarbage {
 
 /// Remove up to `*left` entries of `map` (each removal is O(1); the scan
 /// for occupied buckets is cheap next to the frees).
-fn release_hash<K: Clone + Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, left: &mut usize) {
+fn release_hash<K: Clone + Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    map: &mut HashMap<K, V, S>,
+    left: &mut usize,
+) {
     let take = (*left).min(map.len());
     let keys: Vec<K> = map.keys().take(take).cloned().collect();
     for k in keys {
@@ -362,10 +487,8 @@ impl LayerGarbage {
                 let Some(mut entry) = m.lists.first_entry() else {
                     break;
                 };
-                while left > 0 && entry.get_mut().pop_first().is_some() {
-                    left -= 1;
-                }
-                if entry.get().is_empty() {
+                entry.get_mut().release(&mut left);
+                if entry.get().released() {
                     entry.remove();
                 }
             }
@@ -503,7 +626,7 @@ impl MemLayer {
             let Some((key, slot, row)) = self.removed.pop() else {
                 return true;
             };
-            let old = DocEntries::of(schema, &key.model, &row.decode());
+            let old = DocEntries::of_parts(schema, &key.model, &row.decode(), false);
             if let Some(m) = self.models.get_mut(&key.model) {
                 if m.dead.contains(slot) {
                     m.bury(slot, old.as_ref());
@@ -594,9 +717,10 @@ impl MemLayer {
         let text = !prev
             .as_ref()
             .is_some_and(|p| !p.is_deleted() && !row.is_deleted() && same_full_text(schema, &key.model, p, &row));
-        let old = prev.and_then(|p| DocEntries::of_parts(schema, &key.model, &p, text));
-        let new = DocEntries::of_parts(schema, &key.model, &row, text);
-        self.index_row(&key, !row.is_deleted(), old.as_ref(), new.as_ref());
+        let old = prev.and_then(|p| DocEntries::of_parts(schema, &key.model, &p, false));
+        let new = DocEntries::of_parts(schema, &key.model, &row, false);
+        let text = text.then(|| text_docs(schema, &key.model, &row));
+        self.index_row(&key, !row.is_deleted(), old.as_ref(), new.as_ref(), text);
         self.rows.insert(key, bytes);
     }
 
@@ -619,15 +743,16 @@ impl MemLayer {
             None => (init()?, false),
         };
         let old = match held && !self.rows_only {
-            true => DocEntries::of(schema, &key.model, &row),
+            true => DocEntries::of_parts(schema, &key.model, &row, false),
             false => None,
         };
         // The row is stored and indexed after the mutation even when it
         // fails part way, so a partial mutation leaves no stale entries.
         let res = mutate(&mut row);
         if !self.rows_only {
-            let new = DocEntries::of(schema, &key.model, &row);
-            self.index_row(&key, !row.is_deleted(), old.as_ref(), new.as_ref());
+            let new = DocEntries::of_parts(schema, &key.model, &row, false);
+            let text = text_docs(schema, &key.model, &row);
+            self.index_row(&key, !row.is_deleted(), old.as_ref(), new.as_ref(), Some(text));
         }
         self.rows.insert(key, RowBytes::encode(&row));
         res
@@ -653,10 +778,11 @@ impl MemLayer {
         if self.rows_only {
             return Some(prev);
         }
-        let old = DocEntries::of(schema, &key.model, &prev);
+        let old = DocEntries::of_parts(schema, &key.model, &prev, false);
         if let Some(m) = self.models.get_mut(&key.model) {
             if let Some(slot) = m.slot(&key.id) {
-                m.apply(slot, old.as_ref(), None);
+                m.apply_plain(slot, old.as_ref(), None);
+                m.set_text(slot, Vec::new());
                 m.live.remove(slot);
                 m.release(&key.id);
             }
@@ -673,13 +799,17 @@ impl MemLayer {
         live: bool,
         old: Option<&DocEntries>,
         new: Option<&DocEntries>,
+        text: Option<Vec<(String, TextDoc)>>,
     ) {
         let m = match self.models.get_mut(&key.model) {
             Some(m) => m,
             None => self.models.entry(key.model.clone()).or_default(),
         };
         let slot = m.slot_for(key);
-        m.apply(slot, old, new);
+        m.apply_plain(slot, old, new);
+        if let Some(text) = text {
+            m.set_text(slot, text);
+        }
         if live {
             m.live.insert(slot);
         } else {
@@ -1179,3 +1309,144 @@ pub(crate) fn get_confirmed_row<O: ObjectStore>(
     Ok(acc)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::{FieldEntry, FieldValue};
+
+    fn schema() -> SchemaDescriptor {
+        serde_json::from_str(
+            r#"{"models":{"M":{"name":"M","fields":[
+            {"name":"title","fieldType":"string","fullText":true},
+            {"name":"body","fieldType":"string","fullText":true},
+            {"name":"team","fieldType":"string","indexed":true}]}}}"#,
+        )
+        .unwrap()
+    }
+
+    fn row(fields: &[(&str, &str)]) -> RowState {
+        let mut r = RowState::default();
+        for (name, v) in fields {
+            r.fields.insert(
+                name.to_string(),
+                FieldEntry {
+                    seq: 1,
+                    value: FieldValue::Scalar(Value::String(v.to_string())),
+                },
+            );
+        }
+        r
+    }
+
+    fn key(id: &str) -> RowKey {
+        RowKey::new("M", id)
+    }
+
+    /// Every list (as row ids), the statistics and the tokens per row of the
+    /// layer's model, independent of slot numbers.
+    type Lists = Vec<(String, String, Vec<String>)>;
+    type Texts = Vec<(String, String, TextDoc)>;
+    fn postings(l: &MemLayer) -> (Lists, BTreeMap<String, FieldStats>, Texts) {
+        let Some(m) = l.model("M") else {
+            return Default::default();
+        };
+        let id = |slot: u32| m.key(slot).expect("a slot in a list has a key").id.clone();
+        let mut lists = Vec::new();
+        for (index, keys) in &m.lists {
+            for (k, set) in keys.range(Bound::Unbounded, Bound::Unbounded) {
+                let mut ids: Vec<String> = set.to_vec().into_iter().map(id).collect();
+                ids.sort();
+                assert!(!ids.is_empty(), "{index}/{k} is empty");
+                lists.push((index.clone(), k.to_string(), ids));
+            }
+        }
+        let mut texts: Texts = Vec::new();
+        for (field, docs) in &m.text {
+            for (slot, doc) in docs {
+                texts.push((field.clone(), id(*slot), doc.clone()));
+            }
+        }
+        texts.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        (lists, m.field_stats().clone(), texts)
+    }
+
+    /// The same rows upserted once into an empty layer.
+    fn rebuilt(l: &MemLayer, schema: &SchemaDescriptor) -> MemLayer {
+        let mut fresh = MemLayer::new();
+        for (k, r) in l.rows() {
+            fresh.upsert(k.clone(), r.decode(), schema);
+        }
+        fresh
+    }
+
+    /// Updates, patches of other fields, deletes, deferred removals and
+    /// rows coming back leave the postings, statistics and tokens a layer
+    /// built from the final rows has: no token of an old text stays, and
+    /// shared tokens keep the other rows.
+    #[test]
+    fn full_text_postings_follow_every_write() {
+        let schema = schema();
+        let mut l = MemLayer::new();
+        let ids = |l: &MemLayer, index: &str, k: &str| -> Vec<String> {
+            let m = l.model("M").unwrap();
+            let mut v: Vec<String> = m
+                .list(index, k)
+                .map(|s| s.to_vec().into_iter().map(|slot| m.key(slot).unwrap().id.clone()).collect())
+                .unwrap_or_default();
+            v.sort();
+            v
+        };
+        let check = |l: &MemLayer, step: &str| {
+            assert_eq!(postings(l), postings(&rebuilt(l, &schema)), "after {step}");
+        };
+
+        l.upsert(key("a"), row(&[("title", "Fix cache Cache"), ("body", "alpha beta"), ("team", "eng")]), &schema);
+        l.upsert(key("b"), row(&[("title", "Cache misses"), ("team", "ops")]), &schema);
+        check(&l, "inserts");
+        assert_eq!(ids(&l, "__ft:title", "cache"), ["a", "b"]);
+        assert_eq!(l.model("M").unwrap().text("title", 0).unwrap().tf("cache"), 2);
+        assert_eq!(l.model("M").unwrap().field_stats()["title"], FieldStats { docs: 2, tokens: 5 });
+
+        // A new title: "cache" leaves a, "eviction" comes; the body stays.
+        l.upsert(key("a"), row(&[("title", "Fix eviction"), ("body", "alpha beta"), ("team", "eng")]), &schema);
+        check(&l, "a text update");
+        assert_eq!(ids(&l, "__ft:title", "cache"), ["b"]);
+        assert_eq!(ids(&l, "__ft:title", "eviction"), ["a"]);
+        assert_eq!(ids(&l, "__ft:body", "beta"), ["a"]);
+
+        // Another field only: the text is kept as it was.
+        l.upsert(key("b"), row(&[("title", "Cache misses"), ("team", "eng")]), &schema);
+        check(&l, "a patch of another field");
+
+        l.upsert(key("c"), row(&[("title", "misses everywhere"), ("body", "beta")]), &schema);
+        assert_eq!(l.remove(&key("c"), &schema).map(|r| r.fields.len()), Some(2));
+        check(&l, "a removal");
+        assert_eq!(ids(&l, "__ft:title", "everywhere"), Vec::<String>::new());
+
+        l.upsert(key("d"), row(&[("title", "deferred misses")]), &schema);
+        l.remove_deferred(&key("d"));
+        assert!(l.reclaim_removed(&schema, usize::MAX));
+        check(&l, "a deferred removal");
+        assert_eq!(ids(&l, "__ft:title", "misses"), ["b"]);
+        // Back again after its slot was reused.
+        l.upsert(key("d"), row(&[("title", "deferred again")]), &schema);
+        check(&l, "a row coming back");
+
+        let mut gone = row(&[("title", "Cache misses")]);
+        gone.deleted_at = Some(2);
+        l.upsert(key("b"), gone, &schema);
+        check(&l, "a tombstone");
+        assert_eq!(ids(&l, "__ft:title", "cache"), Vec::<String>::new());
+        assert!(l.model("M").unwrap().live().len() == 2);
+
+        l.mutate_or_insert_with(key("a"), &schema, || unreachable!("held"), |r| {
+            r.fields.remove("title");
+            Ok(())
+        })
+        .unwrap();
+        check(&l, "a mutation removing a field");
+        assert_eq!(ids(&l, "__ft:title", "eviction"), Vec::<String>::new());
+        assert_eq!(l.model("M").unwrap().field_stats()["title"], FieldStats { docs: 1, tokens: 2 });
+    }
+}

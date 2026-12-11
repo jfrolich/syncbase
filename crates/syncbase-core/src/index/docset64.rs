@@ -176,6 +176,16 @@ impl DocSet64 {
         self.iter().collect()
     }
 
+    /// Ids at or above `from`, ascending, without copying the set (a walk
+    /// that stops early visits only what it reads).
+    pub fn iter_from(&self, from: u64) -> impl Iterator<Item = u64> + '_ {
+        let (key, low) = split(from);
+        self.parts.range(key..).flat_map(move |(&hi, s)| {
+            let base = u64::from(hi) << 32;
+            s.iter_from(if hi == key { low } else { 0 }).map(move |lo| base | u64::from(lo))
+        })
+    }
+
     /// Canonical encoding: equal sets encode to equal bytes.
     ///
     /// ```text
@@ -284,5 +294,40 @@ impl FromIterator<u64> for DocSet64 {
             s.insert(id);
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `iter_from` reads what a filtered full iteration reads, from every
+    /// kind of container (arrays, bitmaps, runs) and across parts, starting
+    /// inside, between and past containers and words.
+    #[test]
+    fn iter_from_is_the_ids_at_or_above_the_start() {
+        let mut ids: Vec<u64> = Vec::new();
+        ids.extend((0..50u64).map(|i| i * 3)); // a sparse array
+        ids.extend((70_000..80_000u64).filter(|i| i % 2 == 0)); // a bitmap
+        ids.extend(200_000..203_000u64); // a run, once optimized
+        ids.extend([(5u64 << 32) | 1, (5u64 << 32) | 65_600, (9u64 << 32) | 64]);
+        let mut set: DocSet64 = ids.iter().copied().collect();
+        for part in set.parts.values_mut() {
+            part.optimize_runs();
+        }
+        let kinds: Vec<&str> = set.parts[&0]
+            .containers()
+            .iter()
+            .map(|(_, c)| match c {
+                Container::Array(_) => "array",
+                Container::Bitmap { .. } => "bitmap",
+                Container::Run(_) => "run",
+            })
+            .collect();
+        assert!(["array", "bitmap", "run"].iter().all(|k| kinds.contains(k)), "{kinds:?}");
+        for from in [0, 1, 2, 3, 148, 149, 150, 69_999, 70_001, 70_063, 70_064, 79_999, 80_000, 201_000, 202_999, 203_000, 5u64 << 32, (5u64 << 32) | 2, (5u64 << 32) | 65_600, (6u64 << 32), u64::MAX] {
+            let want: Vec<u64> = ids.iter().copied().filter(|&d| d >= from).collect();
+            assert_eq!(set.iter_from(from).collect::<Vec<_>>(), want, "from {from}");
+        }
     }
 }
