@@ -378,6 +378,7 @@ fn assert_segments_decode(e: &Engine, ctx: &str) {
 }
 
 #[test]
+#[ignore = "exhaustive crash matrix: run explicitly with cargo test --workspace --release -- --ignored"]
 fn every_crash_point_recovers_to_a_step_boundary() {
     // Reference run without faults: the state after every step.
     let disk = Disk::default();

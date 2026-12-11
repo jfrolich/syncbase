@@ -129,6 +129,7 @@ export interface ServeConfig {
   nodeName?: string;
   idleEvictMs?: number;
   gcIntervalMs?: number;
+  leaseRenewIntervalMs?: number;
   checkpointLifetimeMs?: number;
   /** `undefined`: `"dry-run"`. */
   gcWalSeals?: GcWalSealsMode;
@@ -308,6 +309,8 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
   const nodeName = get("node-name", "SYNCBASE_NODE_NAME");
   const idleEvictMs = int("idle-evict-ms", undefined);
   const gcIntervalMs = int("gc-interval-ms", undefined);
+  const leaseRenewRaw = env.SYNCBASE_LEASE_RENEW_MS || undefined;
+  const leaseRenewIntervalMs = leaseRenewRaw !== undefined ? Number(leaseRenewRaw) : undefined;
   const checkpointLifetimeMs = int("checkpoint-lifetime-ms", undefined);
   const gcWalSeals = oneOf("gc-wal-seals", undefined, ["dry-run", "delete", "off"] as const);
   const gcWalSealsMinAgeMs = int("gc-wal-seals-min-age-ms", undefined);
@@ -333,6 +336,9 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
     ...(nodeName ? { nodeName } : {}),
     ...(idleEvictMs !== undefined ? { idleEvictMs } : {}),
     ...(gcIntervalMs !== undefined ? { gcIntervalMs } : {}),
+    ...(leaseRenewIntervalMs !== undefined && Number.isInteger(leaseRenewIntervalMs) && leaseRenewIntervalMs > 0
+      ? { leaseRenewIntervalMs }
+      : {}),
     ...(checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs } : {}),
     ...(gcWalSeals ? { gcWalSeals } : {}),
     ...(gcWalSealsMinAgeMs !== undefined ? { gcWalSealsMinAgeMs } : {}),
@@ -559,6 +565,7 @@ export async function startSyncbaseServe(
     ...(config.nodeName ? { nodeName: config.nodeName } : {}),
     ...(config.idleEvictMs !== undefined ? { idleEvictMs: config.idleEvictMs } : {}),
     ...(config.gcIntervalMs !== undefined ? { gcIntervalMs: config.gcIntervalMs } : {}),
+    ...(config.leaseRenewIntervalMs !== undefined ? { leaseRenewIntervalMs: config.leaseRenewIntervalMs } : {}),
     ...(config.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: config.checkpointLifetimeMs } : {}),
     gc: {
       walSeals: {

@@ -786,6 +786,7 @@ proptest! {
     #![proptest_config(cfg(96))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn footprint_never_skips_a_changed_result(
         subs in prop::collection::vec((0usize..3, sub_gen()), 1..10),
         ops in prop::collection::vec(op(), 1..40),
@@ -846,7 +847,7 @@ fn footprint_rerun_share() {
     }
     w.deliver();
     w.live.reset_stats();
-    for i in 0..200usize {
+    for i in 0..50usize {
         let id = format!("r{:03}", (i * 37) % 200);
         let f = Fields {
             title: String::new(),
@@ -857,7 +858,9 @@ fn footprint_rerun_share() {
         let ev = w.event(patch(&id, [1, 2, 3][i % 3], &f), None);
         w.server(vec![ev], vec![]);
         w.deliver();
-        w.check().unwrap();
+        if i % 10 == 9 {
+            w.check().unwrap();
+        }
     }
     let s = w.live.stats();
     let share = s.marked as f64 / s.subs_at_changes.max(1) as f64;

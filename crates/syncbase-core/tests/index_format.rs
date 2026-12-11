@@ -141,6 +141,7 @@ proptest! {
     #![proptest_config(cfg(128))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn build_read_round_trips_every_kind(lists in arb_lists(), block_size in arb_block_size()) {
         let bytes = build(&lists, block_size, "f");
         let file = IndexBytes::open(&bytes).unwrap();
@@ -170,6 +171,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn docid_skipping_never_skips_a_match(
         lists in arb_lists(),
         block_size in arb_block_size(),
@@ -209,6 +211,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn bound_skipping_never_skips_a_match_and_bounds_hold(
         lists in arb_lists(),
         block_size in arb_block_size(),
@@ -341,6 +344,7 @@ proptest! {
     #![proptest_config(cfg(96))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn merge_equals_concatenate_filter_resplit(
         files in arb_files(),
         deleted in prop::collection::btree_set(0u64..50_000, 0..400),
@@ -381,6 +385,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn merge_rejects_inputs_out_of_age_order(files in arb_files(), block_size in arb_block_size()) {
         let built: Vec<Vec<u8>> = files.iter().enumerate().map(|(i, f)| build(f, block_size, &format!("in{i}"))).collect();
         let opened: Vec<IndexBytes<'_>> = built.iter().map(|b| IndexBytes::open(b).unwrap()).collect();
@@ -425,6 +430,7 @@ proptest! {
     #![proptest_config(cfg(128))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn docset64_matches_btreeset(a in arb_ids(), b in arb_ids(), probes in prop::collection::vec(any::<u64>(), 0..20), removes in arb_ids()) {
         let (sa, sb): (BTreeSet<u64>, BTreeSet<u64>) = (a.iter().copied().collect(), b.iter().copied().collect());
         let (da, db): (DocSet64, DocSet64) = (a.iter().copied().collect(), b.iter().copied().collect());

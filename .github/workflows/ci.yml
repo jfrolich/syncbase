@@ -67,6 +67,22 @@ jobs:
       - name: Verify packages/wasm/pkg matches a fresh build
         run: chmod +x scripts/build-wasm.sh && ./scripts/build-wasm.sh --check
 
+  fuzz:
+    name: Property-based, fuzz & simulation suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - run: bun install --frozen-lockfile
+      - name: TS property, fuzz & randomized simulation suites (*.fuzz.ts)
+        run: bun run test:fuzz:ts
+      - name: Rust proptest, codec/index fuzz, state-machine & scale suites (release)
+        run: bun run test:fuzz:rust
+
   quint:
     name: Quint formal protocol specs
     runs-on: ubuntu-latest
@@ -90,6 +106,8 @@ jobs:
       - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SearchIndexCompaction --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
       - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FanoutHibernationAndSync --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
       - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FollowerWalStore --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
+      - run: bun install --frozen-lockfile
+      - run: bun test ./packages/runtime/test/quint-conformance.formal.ts
 
   native-swift:
     name: Native Swift SDK & UniFFI tests
@@ -202,9 +220,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: bun install --frozen-lockfile
       - name: TS network simulator soak (100 seeds)
-        run: SIM_SEEDS=100 bun test packages/runtime/test/network-sim.test.ts
+        run: SIM_SEEDS=100 bun test ./packages/runtime/test/network-sim.fuzz.ts
       - name: Rust proptest soak (1500 cases, release)
-        run: PROPTEST_CASES=1500 cargo test -p syncbase-core --release --tests
+        run: PROPTEST_CASES=1500 cargo test -p syncbase-core --release --tests -- --ignored
       - name: Quint extended trace soak (20k traces x 40 steps)
         run: |
           bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
@@ -214,10 +232,10 @@ jobs:
           bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FanoutHibernationAndSync --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
           bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FollowerWalStore --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
       - name: Unified virtual-time DST soak (150 seeds)
-        run: DST_SEEDS=150 bun test packages/runtime/test/unified-dst.test.ts
+        run: DST_SEEDS=150 bun test ./packages/runtime/test/unified-dst.fuzz.ts
       - name: Cloudflare 128 MB scale & memory-ceiling soak (15k rows)
-        run: SYNCBASE_SOAK_ROWS=15000 bun test packages/runtime/test/scale-soak.test.ts
+        run: SYNCBASE_SOAK_ROWS=15000 bun test ./packages/runtime/test/scale-soak.fuzz.ts
       - name: TS epoch WAL randomized fault simulation (100 seeds)
-        run: SB_SIM_SEEDS=100 bun test packages/runtime/test/epoch-wal.test.ts
+        run: SB_SIM_SEEDS=100 bun test ./packages/runtime/test/epoch-wal.fuzz.ts
       - name: Rust single-owner fencing soak (2000 seeds x 400 steps, release)
-        run: FENCING_SIM_SEEDS=2000 FENCING_SIM_STEPS=400 cargo test --release -p syncbase-core --test single_owner_fencing randomized
+        run: FENCING_SIM_SEEDS=2000 FENCING_SIM_STEPS=400 cargo test --release -p syncbase-core --test single_owner_fencing randomized -- --ignored

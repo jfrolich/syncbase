@@ -1164,6 +1164,7 @@ proptest! {
     #![proptest_config(cfg(64))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn engine_matches_oracle_and_differential_engine(actions in prop::collection::vec(arb_action(), 1..40), replica in any::<bool>()) {
         let mut h = Harness::with_mode(replica);
         for action in &actions {
@@ -1391,6 +1392,7 @@ fn reopen_between_hydration_and_flush_keeps_rows_and_index() {
 /// engine equals the oracle and the store holds only named objects
 /// (checked by `step`); `k` grows until the job publishes within `k` steps.
 #[test]
+#[ignore = "exhaustive crash verification: run explicitly with cargo test --workspace --release -- --ignored"]
 fn crash_after_every_step_of_every_job_kind() {
     let title = |s: &str| vec![("title".to_string(), Value::String(s.into())), ("teamId".to_string(), Value::String("eng".into()))];
     let put = |m: &str, id: &str, t: &str| Action::Op(OpSpec::Put { key: RowKey::new(m, id), fields: title(t), groups: vec!["g:1".into()] });

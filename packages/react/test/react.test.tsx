@@ -253,13 +253,13 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       // Past the limit with the slice still loading: empty lists, not the fallback.
       await act(async () => {
-        await new Promise((r) => setTimeout(r, COLLECTION_SUSPEND_MS + 100));
+        await new Promise((r) => setTimeout(r, COLLECTION_SUSPEND_MS + 25));
       });
       expect(container.textContent).toBe("proxy:hook:");
 
       await act(async () => {
         releaseFetch();
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 10));
         await store.settled();
       });
       expect(container.textContent).toBe("proxy:Alpha,Betahook:Alpha,Beta");

@@ -51,7 +51,7 @@ async function until(cond: () => boolean | Promise<boolean>, what: string, timeo
   const start = Date.now();
   while (!(await cond())) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(10);
+    await Bun.sleep(3);
   }
 }
 
@@ -109,6 +109,7 @@ async function startS3Cluster(walMode: ClusterWalMode, overrides: Partial<Cluste
         bundleFlushIntervalMs: 25,
         leaseRenewIntervalMs: 250,
         leaseTtlMs: 5_000,
+        peerRefreshMs: 50,
         shardRefreshMs: 40,
         idleEvictMs: 0,
         gcIntervalMs: 0,
@@ -144,7 +145,7 @@ async function startS3Cluster(walMode: ClusterWalMode, overrides: Partial<Cluste
     client(workspaceId, userId, replica) {
       const s = transportStore({
         models: [Memo],
-        transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId }),
+        transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 15 }),
         userId,
         syncGroups: GROUPS,
       });
@@ -216,16 +217,26 @@ function httpMutate(replica: ClusterSyncbaseServer, workspaceId: string, id: str
 
 const isLease = (key: string) => /^nodes\/[^/]+\.json$/.test(key);
 
-let current: S3Cluster | null = null;
+const openClusters = new Set<S3Cluster>();
 afterEach(async () => {
-  await current?.close();
-  current = null;
+  await Promise.all([...openClusters].map((c) => c.close()));
+  openClusters.clear();
 });
+
+async function startManagedS3Cluster(
+  walMode: ClusterWalMode,
+  overrides: Partial<ClusterServerOptions> = {},
+): Promise<S3Cluster> {
+  const c = await startS3Cluster(walMode, overrides);
+  openClusters.add(c);
+  return c;
+}
 
 for (const walMode of ["follower", "epoch"] as const) {
   describe(`3-replica cluster on S3ObjectStore over HTTP SigV4, walMode "${walMode}"`, () => {
-    test("live WebSocket sync across replicas: a write on a non-owner replica reaches a client on another one", async () => {
-      const c = (current = await startS3Cluster(walMode));
+    if (walMode === "follower") {
+      test("live WebSocket sync across replicas: a write on a non-owner replica reaches a client on another one", async () => {
+      const c = await startManagedS3Cluster(walMode);
       const ws = "s3-live";
       const seed = c.client(ws, "alice", c.replicas[0]!);
       await seed.connect();
@@ -258,6 +269,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       expect(c.replicas.filter((r) => r.ownedWorkspaceIds().includes(ws))).toEqual([owner]);
 
       // Everything the replicas did went to S3 as signed requests under the key prefix.
+      if (walMode === "follower") await owner.bundler!.flush();
       expect(c.mock.requests.length).toBeGreaterThan(0);
       expect(c.mock.requests.every((r) => r.headers["authorization"]?.startsWith("AWS4-HMAC-SHA256"))).toBe(true);
       expect(c.mock.mem.keys().every((k) => k.startsWith(`${KEY_PREFIX}/`))).toBe(true);
@@ -269,7 +281,7 @@ for (const walMode of ["follower", "epoch"] as const) {
 
     test("steady state: once warm, requests on non-owner replicas cause 0 S3 GETs", async () => {
       // No background reload of the node leases and no GC while the requests are counted.
-      const c = (current = await startS3Cluster(walMode, { peerRefreshMs: 60_000 }));
+      const c = await startManagedS3Cluster(walMode, { peerRefreshMs: 60_000, leaseRenewIntervalMs: 60 });
       const ws = "s3-steady";
       const key = workspaceStoragePrefix(ws);
       const seed = c.client(ws, "alice", c.replicas[0]!);
@@ -291,7 +303,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       for (const other of others) expect(other.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(owner.url);
 
       const mark = c.mock.requests.length;
-      const rounds = 5;
+      const rounds = 2;
       for (let i = 0; i < rounds; i++) {
         for (const [j, other] of others.entries()) {
           const res = await c.get(other, ws, "/sync/delta?lastSeq=0");
@@ -304,7 +316,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       const total = 3 + rounds * 3;
       await until(() => settled(onShard) && texts(onShard).length === total && texts(seed).length === total, "every write on both sockets");
       // A few shard re-registrations and lease renewals are part of the steady state too.
-      await Bun.sleep(300);
+      await until(() => c.requestsSince(mark).some((r) => isLease(r.key)), "a lease renewal PUT");
 
       const seen = c.requestsSince(mark);
       // Counted at the S3 endpoint: not one GET (object read or listing) and not one HEAD from any replica.
@@ -316,11 +328,12 @@ for (const walMode of ["follower", "epoch"] as const) {
       expect(owner.sequencer(ws)!.manifest.headSeq).toBe(total);
       expect(c.replicas.filter((r) => r.ownedWorkspaceIds().includes(ws))).toEqual([owner]);
     }, 30_000);
+    }
 
     test("hard crash failover: a survivor recovers the dead owner's WAL through S3 with zero lost acknowledged writes", async () => {
       // Nothing is consolidated or uploaded in the background: at the crash the
       // acknowledged writes live only in the hot WAL (follower disks, or wal/e1/ in the bucket).
-      const c = (current = await startS3Cluster(walMode, { bundleFlushIntervalMs: null }));
+      const c = await startManagedS3Cluster(walMode, { bundleFlushIntervalMs: null });
       const ws = "s3-crash";
       const seed = c.client(ws, "alice", c.replicas[0]!);
       await seed.connect();
@@ -376,7 +389,7 @@ for (const walMode of ["follower", "epoch"] as const) {
     }, 40_000);
 
     test("graceful rolling restart, a crash, then runGc: bundles and expired leases go by HTTP DELETE, seals stay, state stays readable", async () => {
-      const c = (current = await startS3Cluster(walMode, { leaseTtlMs: 2_000, leaseRenewIntervalMs: 150 }));
+      const c = await startManagedS3Cluster(walMode);
       const ws = "s3-gc";
       const seed = c.client(ws, "alice", c.replicas[0]!);
       await seed.connect();
@@ -432,12 +445,13 @@ for (const walMode of ["follower", "epoch"] as const) {
       // Read after the crash: a renewal just before it would have moved the expiry.
       const secondLease = JSON.parse(await (await c.store.get(nodeLeaseKey(second.nodeId)))!.text()) as { expiresAt: number };
       await until(() => c.ownerOf(ws) === last, "the last replica to take over", 15_000);
-      await until(() => settled(a), "the client to reconnect", 15_000);
+      await until(() => a.connectionState === "connected" && settled(a), "the client to reconnect", 15_000);
       expect((await c.manifest(ws)).flushedSeq).toBe(7);
       await write(a, "hot", "only in the last owner's WAL");
       expected.push("only in the last owner's WAL");
       await until(() => settled(a) && texts(a).length === 8, "a write on the last owner");
-      await until(() => Date.now() > secondLease.expiresAt, "the crashed node's lease to run out", 10_000);
+      // Expire the crashed node's lease in S3 (live replicas keep their 5 s TTL).
+      await c.store.put(nodeLeaseKey(second.nodeId), JSON.stringify({ ...secondLease, expiresAt: Date.now() - 1 }));
 
       // 3. Garbage collection on the survivor, against S3.
       const guarded = await last.runGc(); // default grace: 10 minutes

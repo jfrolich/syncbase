@@ -339,6 +339,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn remote_answers_match_the_server_and_go_local_without_a_change(
         seed in proptest::collection::vec((any::<bool>(), 0..4i64), IDS),
         before in proptest::collection::vec(step(), 0..6),
@@ -508,6 +509,7 @@ proptest! {
     /// total, whether more rows follow and the cursor to them, or the count. The host
     /// held at no point more of the slice than the answers' rows and its events.
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn a_window_shows_the_servers_result_after_every_answer(
         seed in proptest::collection::vec((any::<bool>(), 0..4i64), IDS),
         rounds in proptest::collection::vec(proptest::collection::vec(window_step(), 0..4), 0..5),

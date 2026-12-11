@@ -240,6 +240,7 @@ proptest! {
     #![proptest_config(cfg(128))]
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn value_round_trips(v in arb_value()) {
         let bytes = enc(&v, Value::encode);
         let mut r = BinReader::new(&bytes);
@@ -248,6 +249,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn crdt_state_round_trips(c in arb_crdt()) {
         let bytes = enc(&c, CrdtFieldState::encode);
         let mut r = BinReader::new(&bytes);
@@ -256,6 +258,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn row_state_round_trips(row in arb_row()) {
         let bytes = enc(&row, RowState::encode);
         let mut r = BinReader::new(&bytes);
@@ -268,6 +271,7 @@ proptest! {
     /// liveness and scalar field reads from its bytes exactly as the
     /// decoded row does.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn row_bytes_read_like_the_decoded_row(row in arb_row(), probe in prop_oneof![Just("teamId".to_string()), Just("status".to_string()), "[a-z]{1,6}"], pick in any::<u8>()) {
         let bytes = RowBytes::encode(&row);
         prop_assert_eq!(&bytes.decode(), &row);
@@ -285,12 +289,14 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn wire_round_trips(v in arb_wire()) {
         let bytes = encode_wire(&v);
         prop_assert_eq!(encode_wire(&decode_wire(&bytes).unwrap()), bytes);
     }
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn segment_round_trips(rows in arb_rows(), block in 512usize..4096) {
         let schema = schema();
         let (bytes, meta) = SegmentBuilder::new(block).build("s", 0, &rows, &schema);
@@ -415,6 +421,7 @@ proptest! {
     /// v6+ stores the optional document id next to each row; every read path
     /// returns it, and the row itself is unchanged.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn v6_document_ids_round_trip(
         (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
         block in 512usize..4096,
@@ -443,6 +450,7 @@ proptest! {
     /// The raw v8 data block layout decodes with its keys and document ids;
     /// read as an older version it is rejected.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn raw_v8_data_blocks_decode_with_ids_and_older_versions_are_rejected(
         (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
     ) {
@@ -466,6 +474,7 @@ proptest! {
     /// decodes by itself) and every other key as the longest shared prefix
     /// allows.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn data_blocks_are_the_prefix_compressed_layout_byte_for_byte(
         (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
         block in prop_oneof![512usize..4096, Just(1usize << 20)],
@@ -490,6 +499,7 @@ proptest! {
     /// Mutated v8 data blocks never panic, read with or without ids, and a
     /// block that still decodes holds strictly ascending keys.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn mutated_v8_data_blocks_never_panic(
         (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
         edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
@@ -519,6 +529,7 @@ proptest! {
     /// exactly `OVERHEAD` bytes longer than without the transformer, with
     /// the same blocks compressed.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn transformed_segments_round_trip(
         (rows, ids) in arb_rows().prop_flat_map(|rows| { let ids = arb_doc_ids(&rows); (Just(rows), ids) }),
         block in 512usize..4096,
@@ -567,6 +578,7 @@ proptest! {
     /// by the transformer even when the CRC32 that guards those bytes is
     /// recomputed (what CRC32 alone cannot do).
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn transformed_segments_reject_every_mutation_with_fixed_checksums(
         rows in arb_rows().prop_filter("rows", |r| !r.is_empty()),
         at in any::<prop::sample::Index>(),
@@ -835,11 +847,13 @@ proptest! {
     #![proptest_config(cfg(128))]
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
         decode_everything(&bytes);
     }
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn mutated_valid_encodings_never_panic(
         row in arb_row(),
         wire in arb_wire(),
@@ -863,6 +877,7 @@ proptest! {
     /// re-encoded), on valid rows, mutated ones and rows with fields or
     /// sync groups out of order.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn row_bytes_read_accepts_what_row_state_decode_accepts(
         row in arb_row(),
         edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..6),
@@ -903,6 +918,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn truncated_segments_never_panic(rows in arb_rows().prop_map(|r| r.into_iter().take(12).collect::<BTreeMap<_, _>>())) {
         let (bytes, _) = SegmentBuilder::new(512).build("s", 0, &rows, &schema());
         for len in 0..bytes.len() {
@@ -920,6 +936,7 @@ proptest! {
 }
 
 #[test]
+#[ignore = "exhaustive bit-flip fuzzing: run explicitly with cargo test --workspace --release -- --ignored"]
 fn crc_catches_every_single_bit_flip_in_footer_data_and_posting_blocks() {
     let mut rows = BTreeMap::new();
     for i in 0..40u64 {

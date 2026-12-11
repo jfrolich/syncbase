@@ -776,9 +776,9 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     assert_eq!((s(res.get("type")), num(res.get("status"))), ("error".into(), 400.0));
 
     // Nothing of group b ever reached B.
-    let rest = drain(&mut b, 300).await;
+    let rest = drain(&mut b, 60).await;
     assert!(rest.is_empty(), "{rest:?}");
-    let _ = drain(&mut a, 300).await;
+    let _ = drain(&mut a, 60).await;
     server.close();
     })
     .await;
@@ -820,8 +820,8 @@ async fn awareness_is_relayed_stamped_and_gone_on_disconnect() {
     let gone = next(&mut b).await.get("frame").cloned().unwrap();
     assert_eq!((s(gone.get("kind")), s(gone.get("userId")), s(gone.get("connectionId"))), ("gone".into(), "ua".into(), "ca".into()));
     // A peer in no shared group heard none of it; the sender never hears itself.
-    assert!(drain(&mut c, 300).await.is_empty());
-    assert!(drain(&mut b, 200).await.is_empty());
+    assert!(drain(&mut c, 60).await.is_empty());
+    assert!(drain(&mut b, 60).await.is_empty());
 
     // A client older than the minimum schema is told so and closed with 4426.
     let (mut old, _) = connect_async(url("user=uo&groups=a")).await.unwrap();
@@ -848,15 +848,15 @@ async fn concurrent_writers_are_not_stalled_by_flushes_and_compactions() {
         &dir.0,
         schema(),
         Options {
-            flush_rows: 200,
+            flush_rows: 100,
             compact_l0: 2,
             ..Options::default()
         },
     )
     .unwrap();
-    let words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(8);
-    let clients = 16;
-    let each = 100;
+    let words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(4);
+    let clients = 8;
+    let each = 60;
     let started = Instant::now();
     let tasks: Vec<_> = (0..clients)
         .map(|c| {

@@ -10,7 +10,7 @@
  * optionality, command payload interfaces, and `syncGroups` template literals).
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import {
   type AutoAccessorPropertyDeclaration,
@@ -130,7 +130,15 @@ const DEFAULT_COMPILER_OPTIONS: RawCompilerOptions = {
   strict: true,
   noEmit: true,
   skipLibCheck: true,
+  lib: ["lib.es5.d.ts"],
+  types: [],
 };
+
+let sharedApi: API | null = null;
+let sharedInFlight = 0;
+let sharedCloseTimer: ReturnType<typeof setTimeout> | null = null;
+let sharedClosing: Promise<void> | null = null;
+const parsedConfigCache = new Map<string, { mtimeMs: number; options: RawCompilerOptions }>();
 
 async function loadCompilerOptions(
   api: API,
@@ -139,31 +147,54 @@ async function loadCompilerOptions(
 ): Promise<RawCompilerOptions> {
   const cfgPath = explicitTsconfig ?? findNearestTsconfig(entryFile);
   if (cfgPath && existsSync(cfgPath)) {
+    const mtimeMs = statSync(cfgPath).mtimeMs;
+    const cached = parsedConfigCache.get(cfgPath);
+    if (cached && cached.mtimeMs === mtimeMs) return cached.options;
     const parsed = await api.parseConfigFile(cfgPath);
     if (parsed.errors.length === 0) {
-      return {
+      const options: RawCompilerOptions = {
         ...parsed.options,
         noEmit: true,
         skipLibCheck: true,
+        lib: ["lib.es5.d.ts"],
+        types: [],
       };
+      parsedConfigCache.set(cfgPath, { mtimeMs, options });
+      return options;
     }
   }
   return DEFAULT_COMPILER_OPTIONS;
 }
 
 async function withTsrsApi<T>(fn: (api: API) => Promise<T>): Promise<T> {
+  if (sharedClosing) await sharedClosing;
+  if (sharedCloseTimer !== null) {
+    clearTimeout(sharedCloseTimer);
+    sharedCloseTimer = null;
+  }
   // Under Bun's `expect(promise).rejects/.resolves` matchers, stdio pipe events from `tsrs`'s
   // child process can sit unread until the next timer wakes the event loop (~1s per RPC).
   const wake = "Bun" in globalThis ? setInterval(() => {}, 1) : undefined;
   wake?.unref?.();
-  const api = new API();
+  sharedApi ??= new API();
+  const api = sharedApi;
+  sharedInFlight++;
   try {
     return await fn(api);
   } finally {
-    try {
-      await api.close();
-    } finally {
-      if (wake !== undefined) clearInterval(wake);
+    sharedInFlight--;
+    if (wake !== undefined) clearInterval(wake);
+    if (sharedInFlight === 0 && sharedApi === api) {
+      sharedCloseTimer = setTimeout(() => {
+        sharedCloseTimer = null;
+        if (sharedInFlight === 0 && sharedApi === api) {
+          sharedApi = null;
+          sharedClosing = api.close().finally(() => {
+            sharedClosing = null;
+          });
+        }
+      }, 250);
+      sharedCloseTimer.unref?.();
     }
   }
 }

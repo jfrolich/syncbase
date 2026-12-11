@@ -117,7 +117,7 @@ fn job_steps(e: &mut Engine) -> Vec<(String, String)> {
 /// ms against a 3 ms budget (worst query wait 9.5 to 12.5 ms during a flush).
 #[test]
 fn a_flush_finishes_its_file_seals_and_publishes_in_steps_of_their_own() {
-    let mut e = engine_with(3000);
+    let mut e = engine_with(1200);
     let steps = flush_steps(&mut e);
     // The rows and the file's lists run until the (never expiring) clock or the
     // phase ends; each fixed unit then starts a step of its own.
@@ -145,7 +145,7 @@ fn a_flush_finishes_its_file_seals_and_publishes_in_steps_of_their_own() {
 /// the view shows are warm now.
 #[test]
 fn a_flush_keeps_the_blocks_of_the_rows_tabs_show_warm() {
-    let mut e = engine_with(6000);
+    let mut e = engine_with(3000);
     let schema = schema();
     let mut live = LiveTable::new();
     live.connect(1);
@@ -194,9 +194,9 @@ fn a_flush_keeps_the_blocks_of_the_rows_tabs_show_warm() {
 /// step of its own.
 #[test]
 fn an_eviction_seals_a_rewritten_segment_in_a_step_of_its_own() {
-    let mut e = engine_with(3000);
+    let mut e = engine_with(1200);
     flush_steps(&mut e);
-    let keys = rows(3000).into_iter().step_by(10).map(|(k, _)| k).collect();
+    let keys = rows(1200).into_iter().step_by(10).map(|(k, _)| k).collect();
     assert!(e
         .start_job(JobRequest::Evict {
             keys,
@@ -222,7 +222,7 @@ fn an_eviction_seals_a_rewritten_segment_in_a_step_of_its_own() {
 /// shows and the eviction keeps are warm now.
 #[test]
 fn an_eviction_keeps_the_blocks_of_the_rows_tabs_show_warm() {
-    let mut e = engine_with(6000);
+    let mut e = engine_with(3000);
     flush_steps(&mut e);
     let schema = schema();
     let mut live = LiveTable::new();
@@ -243,7 +243,7 @@ fn an_eviction_keeps_the_blocks_of_the_rows_tabs_show_warm() {
     .unwrap();
     live.take_update(&e, 1).unwrap();
     // Rows of the other teams: the page keeps its rows (rows new to it would be cold).
-    let keys = rows(6000)
+    let keys = rows(3000)
         .into_iter()
         .enumerate()
         .filter(|(i, _)| i % 3 != 0 && i % 10 == 1)

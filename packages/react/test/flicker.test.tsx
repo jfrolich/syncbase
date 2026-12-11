@@ -478,14 +478,15 @@ describe("RFC 0004 section 10.4: committed screens", () => {
 });
 
 describe("useQueryPending and usePreload", () => {
-  test("useQueryPending stays false through a quick round trip and turns true only after 150 ms of waiting", async () => {
+  test("useQueryPending stays false through a quick round trip and turns true only after the delay", async () => {
+    const delayMs = 40;
     const { store, gate, hostAnswered } = await setup();
     await store.preload(openTickets(store, "A"));
     function Row() {
       const s = useSyncbase();
       const q = openTickets(s, "A");
       const items = useQuery(() => q.all());
-      const pending = useQueryPending(q);
+      const pending = useQueryPending(q, delayMs);
       return <p>{`${items.length}${pending ? " pending" : ""}`}</p>;
     }
     const app = mount(store, <Row />);
@@ -504,11 +505,11 @@ describe("useQueryPending and usePreload", () => {
       const t = store.get(Ticket, "a2")!;
       t.status = "done";
       void t.save();
-      await new Promise((r) => setTimeout(r, QUERY_PENDING_DELAY_MS / 2));
+      await new Promise((r) => setTimeout(r, delayMs / 2));
     });
     expect(app.container.textContent).toBe("2");
     await act(async () => {
-      await new Promise((r) => setTimeout(r, QUERY_PENDING_DELAY_MS));
+      await new Promise((r) => setTimeout(r, delayMs));
     });
     expect(app.container.textContent).toBe("2 pending");
     await hostAnswered();

@@ -282,7 +282,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     // Write in Tab A -> reaches Tab B through the host and flushes real SBSEG001 segment to OPFS!
     const card = storeA.create(Card, { title: "Shared WASM card", boardId: "eng" }, { id: "c1" });
     await card.save();
-    await Bun.sleep(25);
+    await Bun.sleep(10);
     expect((await storeB.load(Card, "c1"))?.title).toBe("Shared WASM card");
 
     await storeA.flushPersistence();
@@ -293,7 +293,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     // Closing both tabs disconnects the single upstream WebSocket cleanly!
     storeA.dispose();
     storeB.dispose();
-    await Bun.sleep(20);
+    await Bun.sleep(10);
     expect(upstreamDisconnects).toBe(1);
 
     // Fresh SharedSyncbaseHost booting cold against the SAME OPFS restores `c1` from SBSEG001!
@@ -488,7 +488,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     tabA.store.setAwareness("doc:1", payload(1));
     tabB.store.setAwareness("doc:1", payload(2));
     remote.setAwareness("doc:1", payload(3));
-    await Bun.sleep(20);
+    await Bun.sleep(5);
     const present = (store: SyncedStore) => [...store.awareness("doc:1").keys()].sort();
     expect(present(tabA.store)).toEqual(["remote", "tab-a", "tab-b"]);
     expect(present(tabB.store)).toEqual(["remote", "tab-a", "tab-b"]);
@@ -496,23 +496,23 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
 
     // The shared connection drops and comes back: remote peers lose both tabs, then see them again.
     upstream.disconnect();
-    await Bun.sleep(20);
+    await Bun.sleep(5);
     expect(present(remote)).toEqual(["remote"]);
     expect(present(tabA.store)).toEqual(["tab-a", "tab-b"]);
     await upstream.connect({ clientId: "host", userId: "alice", syncGroups: [], lastSeq: 0, subscriptions: [] });
-    await Bun.sleep(20);
+    await Bun.sleep(5);
     expect(present(remote)).toEqual(["remote", "tab-a", "tab-b"]);
     expect(present(tabA.store)).toEqual(["remote", "tab-a", "tab-b"]);
 
     // Tab A goes away without its store saying anything; the shared connection stays open for tab B.
     tabA.client.disconnect();
-    await Bun.sleep(20);
+    await Bun.sleep(5);
     expect(present(tabB.store)).toEqual(["remote", "tab-b"]);
     expect(present(remote)).toEqual(["remote", "tab-b"]);
 
     // The last tab closes the connection: the server reports everything on it gone.
     tabB.client.disconnect();
-    await Bun.sleep(20);
+    await Bun.sleep(5);
     expect(present(remote)).toEqual(["remote"]);
     remote.dispose();
   });
@@ -527,7 +527,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
     await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
-    await Bun.sleep(20);
+    await Bun.sleep(5);
 
     const open = () => {
       const host = new SharedSyncbaseHost({
@@ -549,7 +549,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const head = first.store.headSeq;
     expect(head).toBeGreaterThan(0);
     // No flushPersistence() and no 40-batch threshold: the idle flush alone must leave a full replica.
-    await Bun.sleep(40);
+    await Bun.sleep(20);
     expect(Array.from(opfs.files.keys()).some((k) => k.endsWith(".sbseg"))).toBe(true);
     first.store.dispose();
     first.host.dispose();
@@ -575,7 +575,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
     await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
-    await Bun.sleep(20);
+    await Bun.sleep(5);
 
     const open = () => {
       const host = new SharedSyncbaseHost({
@@ -590,7 +590,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
       // A host-backed tab; a partial load is the host's own `hydrateRows` (its sync loop's).
       const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "restore-then-load", upstream: true }, userId: "alice" });
       const close = async () => {
-        await Bun.sleep(40);
+        await Bun.sleep(20);
         store.dispose();
         host.dispose();
       };
@@ -631,7 +631,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
     await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
-    await Bun.sleep(20);
+    await Bun.sleep(5);
 
     const open = () => {
       const host = new SharedSyncbaseHost({
@@ -645,7 +645,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
       host.attachPort(hostPort);
       const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "pre-v8", upstream: true }, userId: "alice" });
       const close = async () => {
-        await Bun.sleep(40);
+        await Bun.sleep(20);
         store.dispose();
         host.dispose();
       };
@@ -681,7 +681,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     expect((await second.store.load(Card, "offline-1"))?.title).toBe("Offline");
     expect(second.store.pendingCount).toBe(1);
     await second.store.connect();
-    await Bun.sleep(40);
+    await Bun.sleep(20);
     expect((await second.store.load(Card, "seed-1"))?.title).toBe("Seeded");
     expect(second.store.pendingCount).toBe(0);
     expect(seeder.get(Card, "offline-1")?.title).toBe("Offline");
@@ -729,7 +729,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     await s2.connect();
 
     await s1.create(Card, { title: "Before failover", boardId: "eng" }, { id: "m1" }).save();
-    await Bun.sleep(30);
+    await Bun.sleep(10);
     expect((await s2.load(Card, "m1"))?.title).toBe("Before failover");
 
     // Leader tab closes -> the follower wins the Web Lock, opens the one host and every store rebinds.
@@ -737,13 +737,13 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     port1.close();
     // Written while no host runs: the tab keeps it until the new host takes it.
     await s2.create(Card, { title: "During failover", boardId: "eng" }, { id: "m2" }).save();
-    await Bun.sleep(30);
+    await Bun.sleep(15);
     expect(port2.role).toBe("leader");
     expect(hostsOpened).toBe(2);
 
     // The promoted tab keeps writing through its new single upstream.
     await s2.create(Card, { title: "After failover", boardId: "eng" }, { id: "m3" }).save();
-    await Bun.sleep(30);
+    await Bun.sleep(15);
     expect((await s2.load(Card, "m2"))?.title).toBe("During failover");
     expect((await s2.load(Card, "m3"))?.title).toBe("After failover");
     expect(s2.pendingCount).toBe(0);

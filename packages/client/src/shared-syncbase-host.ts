@@ -174,6 +174,8 @@ export interface SharedSyncbaseHostOptions {
   worker?: { close: () => void; address?: HostAddress };
   /** Rows per queue task of a first bootstrap (default 512, `host-sync.ts`). */
   bootstrapChunkRows?: number;
+  /** Base delay (ms) for reconnect and resync retry backoff (default 500). */
+  retryBaseDelayMs?: number;
   /**
    * Re-runs of one live update task, in ms (RFC 0004 section 10.3; default 3): a tab's update
    * that takes longer goes out in parts, one queue task each. At least one subscription runs.
@@ -333,6 +335,7 @@ export class SharedSyncbaseHost {
   private _liveFlushAgain = false;
 
   private readonly _liveUpdateBudgetMs: number;
+  private readonly _windowRetryMs: number;
   private _withoutDb = false;
   private _handedOver: { to: HostAddress | null } | null = null;
   private readonly _worker?: { close: () => void; address?: HostAddress };
@@ -360,6 +363,7 @@ export class SharedSyncbaseHost {
     this._dbName = options.dbName ?? "syncbase";
     this._worker = options.worker;
     this._liveUpdateBudgetMs = options.liveUpdateBudgetMs ?? 3;
+    this._windowRetryMs = Math.max(1, options.retryBaseDelayMs ?? WINDOW_RETRY_MS);
     this._transport = options.transport ?? null;
     this._sync = new HostSync({
       transport: () => this._transport,
@@ -386,7 +390,10 @@ export class SharedSyncbaseHost {
       opened: (transport) => {
         if (!transport.onConnectionState) this.upstreamState("connected");
       },
-    }, { ...(options.bootstrapChunkRows !== undefined ? { bootstrapChunkRows: options.bootstrapChunkRows } : {}) });
+    }, {
+      ...(options.bootstrapChunkRows !== undefined ? { bootstrapChunkRows: options.bootstrapChunkRows } : {}),
+      ...(options.retryBaseDelayMs !== undefined ? { retryBaseDelayMs: options.retryBaseDelayMs } : {}),
+    });
     if (this._transport) {
       this.attachTransportListeners(this._transport);
     }
@@ -1024,7 +1031,7 @@ export class SharedSyncbaseHost {
         (err) => {
           w.due = true;
           if (err instanceof RemoteQueryError) return;
-          const delay = Math.min(WINDOW_RETRY_MAX_MS, WINDOW_RETRY_MS * 2 ** (w.failures ?? 0));
+          const delay = Math.min(WINDOW_RETRY_MAX_MS, this._windowRetryMs * 2 ** (w.failures ?? 0));
           w.failures = (w.failures ?? 0) + 1;
           setTimeout(() => {
             // Still subscribed, and neither a change nor a reconnect asked meanwhile.

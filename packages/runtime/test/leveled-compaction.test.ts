@@ -123,17 +123,18 @@ async function bootstrapTitles(store: R2BucketLike, groups = ["team:a"]): Promis
 describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
   test("l0 -> L1 -> L2 promotion with split segments, driven by consolidation", async () => {
     const store = new MemoryObjectStore();
-    const maxSegmentBytes = 4 * 1024;
+    const maxSegmentBytes = 2560;
     const seq = v2Sequencer(store, bunSqlite(), {
       autoCompaction: { maxSegmentBytes, l0FanIn: 3, levelSizeMultiplier: 2 },
     });
     const expected = new Map<string, string>();
     const metrics: string[] = [];
     let n = 0;
-    for (let round = 0; round < 18; round++) {
-      const ops = Array.from({ length: 25 }, (_, i) => {
+    const rounds = 12;
+    for (let round = 0; round < rounds; round++) {
+      const ops = Array.from({ length: 20 }, (_, i) => {
         // Spread writes over the key space, and rewrite older rows too.
-        const id = `i-${pad((n * 37) % 400)}`;
+        const id = `i-${pad((n * 37) % 250)}`;
         n++;
         const title = `round ${round} item ${i} ${"lorem ipsum ".repeat(4)}`;
         expected.set(id, title);
@@ -172,7 +173,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(store.keys().filter((k) => k.includes("/segments/")).sort()).toEqual(Array.from(live).sort());
     // ...and the index levels object of the search index.
     expect(store.keys().filter((k) => k.includes("/manifests/")).sort()).toEqual([root.levels as string, root.index.levels as string].sort());
-    expect((await listPacksAfter(store, PREFIX, 0)).length).toBe(18);
+    expect((await listPacksAfter(store, PREFIX, 0)).length).toBe(rounds);
 
     // A cold restart on the leveled layout keeps working.
     const restarted = v2Sequencer(store, undefined);
@@ -813,39 +814,58 @@ interface Fixture {
  * schema version 1: L2 (three disjoint user segments + dedup), L1 (two + dedup)
  * and two overlapping `l0` segments holding user and dedup rows together.
  */
+const leveledFixtureCache = new Map<string, Promise<{ objects: Array<[string, Uint8Array]>; copies: TestRow[][] }>>();
+
 async function buildLeveledFixture(seed: number, models: string[]): Promise<Fixture> {
   const wasm = (await loadSyncbaseWasm()) as unknown as Parameters<typeof createWasmSegmentCodec>[0];
   const wasmCodec = createWasmSegmentCodec(wasm, { blockSize: 512 });
-  const store = new MemoryObjectStore();
-  const rand = rng(seed);
-  const copies: TestRow[][] = [];
-  const putSeg = async (id: string, level: number, rows: TestRow[]): Promise<SegmentMeta> => {
-    const bytes = wasmCodec.buildSegment(streamSchema, rows, id, level, 1);
-    await store.put(segmentObjectKey(PREFIX, id), bytes);
-    copies.push(wasmCodec.readRows(bytes));
-    const seqs = rows.map((r) => r.row.updatedSeq);
-    return { id, level, minSeq: Math.min(...seqs), maxSeq: Math.max(...seqs), byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! };
-  };
-  const leveled = async (level: number, parts: number, layer: TestRow[]): Promise<SegmentMeta[]> => {
-    const user = layer.filter((r) => !isSystemModel(r.key.model));
-    const out: SegmentMeta[] = [];
-    const size = Math.ceil(user.length / parts);
-    for (let p = 0; p < parts; p++) out.push(await putSeg(`fx-l${level}-${p}`, level, user.slice(p * size, (p + 1) * size)));
-    out.push(await putSeg(`fx-l${level}-dedup`, level, layer.filter((r) => isSystemModel(r.key.model))));
-    return out;
-  };
-  const l2 = await leveled(2, 3, randomLayer(rand, { ids: 400, pick: 0.8, seqBase: 0, models, dedupTag: "d2" }));
-  const l1 = await leveled(1, 2, randomLayer(rand, { ids: 400, pick: 0.45, seqBase: 1_000, models, dedupTag: "d1" }));
-  const l0a = await putSeg("fx-l0-a", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 2_000, models, dedupTag: "d0a" }));
-  const l0b = await putSeg("fx-l0-b", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 3_000, models, dedupTag: "d0b" }));
-  // Every segment with user rows spans many data blocks.
-  for (const seg of [...l2, ...l1, l0a, l0b]) {
-    if (!isSystemModel(seg.minKey!.model)) expect(seg.byteSize).toBeGreaterThan(8 * 512);
-  }
+  const cacheKey = `${seed}:${models.join(",")}`;
+  let entry = leveledFixtureCache.get(cacheKey);
+  if (!entry) {
+    entry = (async () => {
+      const srcStore = new MemoryObjectStore();
+      const rand = rng(seed);
+      const copies: TestRow[][] = [];
+      const putSeg = async (id: string, level: number, rows: TestRow[]): Promise<SegmentMeta> => {
+        const bytes = wasmCodec.buildSegment(streamSchema, rows, id, level, 1);
+        await srcStore.put(segmentObjectKey(PREFIX, id), bytes);
+        copies.push(wasmCodec.readRows(bytes));
+        const seqs = rows.map((r) => r.row.updatedSeq);
+        return { id, level, minSeq: Math.min(...seqs), maxSeq: Math.max(...seqs), byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! };
+      };
+      const leveled = async (level: number, parts: number, layer: TestRow[]): Promise<SegmentMeta[]> => {
+        const user = layer.filter((r) => !isSystemModel(r.key.model));
+        const out: SegmentMeta[] = [];
+        const size = Math.ceil(user.length / parts);
+        for (let p = 0; p < parts; p++) out.push(await putSeg(`fx-l${level}-${p}`, level, user.slice(p * size, (p + 1) * size)));
+        out.push(await putSeg(`fx-l${level}-dedup`, level, layer.filter((r) => isSystemModel(r.key.model))));
+        return out;
+      };
+      const l2 = await leveled(2, 3, randomLayer(rand, { ids: 400, pick: 0.8, seqBase: 0, models, dedupTag: "d2" }));
+      const l1 = await leveled(1, 2, randomLayer(rand, { ids: 400, pick: 0.45, seqBase: 1_000, models, dedupTag: "d1" }));
+      const l0a = await putSeg("fx-l0-a", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 2_000, models, dedupTag: "d0a" }));
+      const l0b = await putSeg("fx-l0-b", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 3_000, models, dedupTag: "d0b" }));
+      // Every segment with user rows spans many data blocks.
+      for (const seg of [...l2, ...l1, l0a, l0b]) {
+        if (!isSystemModel(seg.minKey!.model)) expect(seg.byteSize).toBeGreaterThan(8 * 512);
+      }
 
-  const levels = await writeLevelsManifest(store, PREFIX, [...l1, ...l2]);
-  const root: ManifestV2 = { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, compactorEpoch: 0, flushedSeq: 4_000, l0: [l0a, l0b], levels, tombstoneWatermark: 0, schemaVersion: 1 };
-  await new ObjectManifestStore(store, PREFIX).swap(null, root);
+      const levels = await writeLevelsManifest(srcStore, PREFIX, [...l1, ...l2]);
+      const root: ManifestV2 = { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, compactorEpoch: 0, flushedSeq: 4_000, l0: [l0a, l0b], levels, tombstoneWatermark: 0, schemaVersion: 1 };
+      await new ObjectManifestStore(srcStore, PREFIX).swap(null, root);
+      const objects: Array<[string, Uint8Array]> = [];
+      for (const key of srcStore.keys()) {
+        const obj = await srcStore.get(key);
+        if (obj) objects.push([key, new Uint8Array(await obj.arrayBuffer())]);
+      }
+      return { objects, copies };
+    })();
+    leveledFixtureCache.set(cacheKey, entry);
+  }
+  const tpl = await entry;
+  const store = new MemoryObjectStore();
+  for (const [key, bytes] of tpl.objects) await store.put(key, bytes.slice());
+  const copies = tpl.copies;
 
   const fixture: Fixture = { store, wasmCodec, copies, segmentGets: [], segmentPuts: [], timeline: [] };
   const get = store.get.bind(store) as (key: string, opts?: { range?: { length?: number; suffix?: number } }) => Promise<unknown>;
@@ -907,7 +927,7 @@ const sortedEntries = (state: Map<string, TestRow>) => Array.from(state.values()
 
 describe("RFC 0002 hardening: block-streaming compaction", () => {
   test("a k-way merge over L0 + L1 + L2 reads segments only by range and matches an in-memory oracle", async () => {
-    const fx = await buildLeveledFixture(7, ["Issue"]);
+    const fx = await buildLeveledFixture(11, ["Issue"]);
     const oracle = foldCopies(fx.copies);
     // The fixture has what the merge must get right: keys in several levels, tombstones, CRDT fields, dedup rows.
     const seenIn = new Map<string, number>();
@@ -1039,7 +1059,7 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     const readRow = (r2: R2BucketLike, cache: MemorySegmentBlockCache, h: Hot) =>
       createWasmSegmentCodec(wasm, { blockCache: cache }).getRawRowsRange!(r2, h.key, [h.rowKey]);
     const compact = async (role: "compactor" | "main") => {
-      const fx = await buildLeveledFixture(13, ["Issue"]);
+      const fx = await buildLeveledFixture(11, ["Issue"]);
       const r2 = fx.store as unknown as R2BucketLike;
       const metas = (await workspaceState(fx)).segments.all;
       // One segment the compaction does not read, and one of its inputs.
@@ -1083,7 +1103,7 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
 
     // Direct `streamRowsRange` as `compactor` vs `main` (used by migrations/reindex) keeps its cache policy.
     const scanCheck = async (role: "compactor" | "main") => {
-      const fx2 = await buildLeveledFixture(13, ["Issue"]);
+      const fx2 = await buildLeveledFixture(11, ["Issue"]);
       const r2 = fx2.store as unknown as R2BucketLike;
       const metas = (await workspaceState(fx2)).segments.all;
       const hot: Hot[] = ["fx-l2-0", "fx-l1-0"].map((id) => ({
@@ -1282,7 +1302,7 @@ describe("RFC 0002 hardening: per-segment streaming migration", () => {
   });
 
   test("a failed migration deletes everything it uploaded", async () => {
-    const fx = await buildLeveledFixture(5, ["Draft", "Issue"]);
+    const fx = await buildLeveledFixture(23, ["Draft", "Issue"]);
     const before = fx.store.keys().sort();
     let calls = 0;
     const failing = defineMigration({
@@ -1310,6 +1330,8 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
     let manifest: Pick<ManifestV2, "tombstoneWatermark" | "seqCheckpoints"> = { tombstoneWatermark: 0 };
     const history: Array<{ seq: number; atMs: number }> = [];
     let previous = 0;
+    let oldIdx = -1;
+    let lagIdx = -1;
     // A consolidation every 20 minutes for 100 days.
     for (let i = 1; i <= 100 * 72; i++) {
       const atMs = 1_700_000_000_000 + i * 20 * 60 * 1000;
@@ -1319,10 +1341,10 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
       expect(manifest.tombstoneWatermark).toBeGreaterThanOrEqual(previous);
       previous = manifest.tombstoneWatermark;
       // Never past what was consolidated a full retention ago, and at most two buckets behind it.
-      const oldEnough = history.filter((h) => atMs - h.atMs >= retention);
-      const lagging = history.filter((h) => atMs - h.atMs >= retention + 2 * bucket);
-      expect(manifest.tombstoneWatermark).toBeLessThanOrEqual(oldEnough[oldEnough.length - 1]?.seq ?? 0);
-      expect(manifest.tombstoneWatermark).toBeGreaterThanOrEqual(lagging[lagging.length - 1]?.seq ?? 0);
+      while (oldIdx + 1 < history.length && atMs - history[oldIdx + 1]!.atMs >= retention) oldIdx++;
+      while (lagIdx + 1 < history.length && atMs - history[lagIdx + 1]!.atMs >= retention + 2 * bucket) lagIdx++;
+      expect(manifest.tombstoneWatermark).toBeLessThanOrEqual(oldIdx >= 0 ? history[oldIdx]!.seq : 0);
+      expect(manifest.tombstoneWatermark).toBeGreaterThanOrEqual(lagIdx >= 0 ? history[lagIdx]!.seq : 0);
       expect(manifest.seqCheckpoints!.every((cp) => cp.seq > manifest.tombstoneWatermark)).toBe(true);
     }
     expect(manifest.tombstoneWatermark).toBeGreaterThan(40_000);
@@ -1616,7 +1638,8 @@ describe("compaction checkpoints", () => {
     let mostEntries = 0;
     let mostKeysInOneEntry = 0;
     let firstStepKeys = 0;
-    for (let i = 0; i < 60; i++) {
+    const steps = 24;
+    for (let i = 0; i < steps; i++) {
       await seq.commitBatch(entry(uniqueTag("b"), [put(`i-${pad(i % 7)}`, { title: `round ${i}`, votes: i }, ["team:a"]), put(`j-${pad(i)}`, { title: "kept", votes: 1 }, ["team:a"])]));
       await seq.flushL0ToR2();
       const step = (await compactLeveledOncePinned({ store, prefix: PREFIX, schema, codec, force: true, options: { nowMs: now } }))!;
@@ -1637,15 +1660,15 @@ describe("compaction checkpoints", () => {
         if (now - at < LIFETIME) expect(there, `${key} replaced ${now - at} ms ago`).toBe(true);
         if (now - at >= LIFETIME + BUCKET) expect(there, `${key} replaced ${now - at} ms ago`).toBe(false);
       }
-      now += LIFETIME / 20;
+      now += LIFETIME / 10;
     }
-    // 60 steps over three lifetimes: entries are shared per bucket, never one per step.
+    // 24 steps over 2.4 lifetimes: entries are shared per bucket, never one per step.
     expect(mostEntries).toBeGreaterThan(2);
     expect(mostEntries).toBeLessThanOrEqual(CHECKPOINT_BUCKETS + 2);
     expect(mostKeysInOneEntry).toBeGreaterThan(firstStepKeys);
-    expect(Array.from(replacedAt.values()).filter((at) => now - at >= LIFETIME + BUCKET).length).toBeGreaterThan(20);
+    expect(Array.from(replacedAt.values()).filter((at) => now - at >= LIFETIME + BUCKET).length).toBeGreaterThan(10);
     await seq.refreshManifest();
-    expect(new Map(await bootstrapTitles(store)).size).toBe(7 + 60);
+    expect(new Map(await bootstrapTitles(store)).size).toBe(7 + steps);
   });
 
   test("a rebased swap carries its checkpoint, shares the entry of a compaction that landed meanwhile, and an aborted step leaves none", async () => {

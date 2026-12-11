@@ -5,7 +5,7 @@
  * signal and lease-loss exit codes.
  */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +15,7 @@ import { transportStore } from "../../client/test/transport-store.ts";
 import { createLockfile, parseSchemaFromTypeScript, writeLockfile } from "@syncbase/schema";
 import { FileSystemObjectStore } from "@syncbase/node";
 import { startMockS3 } from "../../node/test/mock-s3.ts";
+import { runCli } from "../src/index.ts";
 import {
   ServeStartupError,
   ServeUsageError,
@@ -31,11 +32,18 @@ const CLI = path.join(import.meta.dir, "../src/index.ts");
 const GROUPS = ["team:all"];
 const SECRET = "serve-test-jwt-secret";
 
+// Pre-generated lockfile of `SCHEMA`: tests that do not exercise `.ts` parsing or
+// command handlers use it to skip running `tsrs` on every server start.
+const sharedLockDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-serve-lock-"));
+const LOCK_SCHEMA = path.join(sharedLockDir, "syncbase.lock.json");
+writeLockfile(LOCK_SCHEMA, createLockfile(await parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
+afterAll(() => rmSync(sharedLockDir, { recursive: true, force: true }));
+
 async function until(cond: () => boolean | Promise<boolean>, what: string, timeoutMs = 8_000): Promise<void> {
   const start = Date.now();
   while (!(await cond())) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(10);
+    await Bun.sleep(3);
   }
 }
 
@@ -62,7 +70,7 @@ function client(baseUrl: string, token: string, userId: string): SyncedStore {
   const store = transportStore({
     models: [Memo],
     commands: [shout],
-    transport: new WebSocketSyncTransport({ baseUrl, token, userId }),
+    transport: new WebSocketSyncTransport({ baseUrl, token, userId, reconnectBaseDelayMs: 15 }),
     userId,
     syncGroups: GROUPS,
   });
@@ -235,9 +243,7 @@ describe("syncbase serve: schema loading", () => {
     expect(fromTs.commands).toEqual([shout]); // exported once on its own and once in an array
     expect(fromTs.ir?.schemaVersion).toBe(1);
 
-    const lock = path.join(tmpDir(), "syncbase.lock.json");
-    writeLockfile(lock, createLockfile(await parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
-    const fromLock = await loadServeSchema(lock);
+    const fromLock = await loadServeSchema(LOCK_SCHEMA);
     expect(fromLock.schema).toEqual(fromTs.schema);
     expect(fromLock.commands).toBeUndefined();
   });
@@ -246,11 +252,9 @@ describe("syncbase serve: schema loading", () => {
 describe("syncbase serve --mode standalone", () => {
   test("serves /health and JWT-authenticated HTTP and WebSocket sync from a lockfile schema", async () => {
     const dir = tmpDir();
-    const lock = path.join(dir, "syncbase.lock.json");
-    writeLockfile(lock, createLockfile(await parseSchemaFromTypeScript(SCHEMA), { source: SCHEMA }));
     const lines: string[] = [];
     const handle = await serve(
-      ["--mode", "standalone", "--schema", lock, "--port", "0", "--hostname", "127.0.0.1", "--workspace", "acme"],
+      ["--mode", "standalone", "--schema", LOCK_SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--workspace", "acme"],
       // The data directory and the secret come from the environment.
       { env: { SYNCBASE_DATA_DIR: path.join(dir, "data"), SYNCBASE_JWT_SECRET: SECRET }, log: (l) => lines.push(l) },
     );
@@ -326,8 +330,7 @@ describe("syncbase serve --mode cluster", () => {
         ],
         { onLeaseLost: (reason) => lost.push(`${name}:${reason}`) },
       );
-    const one = await start("one");
-    const two = await start("two");
+    const [one, two] = await Promise.all([start("one"), start("two")]);
     if (one.mode !== "cluster" || two.mode !== "cluster") throw new Error("expected cluster replicas");
     expect(one.cluster.walMode).toBe("follower");
     expect(one.cluster.nodeId.startsWith("one-")).toBe(true);
@@ -389,7 +392,7 @@ describe("syncbase serve --mode cluster", () => {
     const lost: string[] = [];
     const errors: string[] = [];
     const handle = await serve(
-      ["--schema", SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", dir, "--dev-auth", "--wal-mode", "epoch", "--gc-interval-ms", "0"],
+      ["--schema", LOCK_SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", dir, "--dev-auth", "--wal-mode", "epoch", "--gc-interval-ms", "0"],
       { onLeaseLost: (reason) => lost.push(reason), logError: (l) => errors.push(l) },
     );
     if (handle.mode !== "cluster") throw new Error("expected a cluster replica");
@@ -441,7 +444,7 @@ describe("syncbase serve: garbage collection of WAL seals", () => {
     await objects.put(SEAL, new Uint8Array(0));
     const lines: string[] = [];
     const handle = await serve(
-      ["--schema", SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", dir, "--jwt-secret", SECRET, ...extra],
+      ["--schema", LOCK_SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", dir, "--jwt-secret", SECRET, ...extra],
       { log: (line) => lines.push(line) },
     );
     if (handle.mode !== "cluster") throw new Error("expected a cluster replica");
@@ -461,7 +464,7 @@ describe("syncbase serve: garbage collection of WAL seals", () => {
     expect(dry.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 40, dryRun: true });
     const found = () => dry.lines.filter((l) => l.includes("gc found 1 WAL seal(s) older than 0 ms and deleted none (dry run)"));
     await until(() => found().length > 0, "the dry run to be logged");
-    await Bun.sleep(200); // several more passes
+    await Bun.sleep(90); // several more passes
     expect(found()).toHaveLength(1);
     expect(await dry.objects.get(SEAL)).not.toBeNull();
 
@@ -490,7 +493,7 @@ describe("syncbase serve: object store capability check", () => {
   ];
 
   const serveFlags = (mock: ReturnType<typeof mockS3>, dir: string) => [
-    "--schema", SCHEMA,
+    "--schema", LOCK_SCHEMA,
     "--port", "0",
     "--hostname", "127.0.0.1",
     "--data-dir", dir,
@@ -564,7 +567,7 @@ describe("syncbase serve: object store capability check", () => {
   test("a directory store is not probed", async () => {
     let probed = 0;
     const handle = await serve(
-      ["--schema", SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", tmpDir(), "--jwt-secret", SECRET, "--gc-interval-ms", "0"],
+      ["--schema", LOCK_SCHEMA, "--port", "0", "--hostname", "127.0.0.1", "--data-dir", tmpDir(), "--jwt-secret", SECRET, "--gc-interval-ms", "0"],
       { probeStore: async () => void probed++ },
     );
     expect((await fetch(`${handle.url}/health`)).status).toBe(200);
@@ -607,7 +610,7 @@ describe("syncbase serve: object store capability check", () => {
 
 describe("syncbase serve: advertise warning", () => {
   const flags = (dir: string, extra: string[]) => [
-    "--schema", SCHEMA, "--port", "0", "--data-dir", dir, "--jwt-secret", SECRET, "--gc-interval-ms", "0", ...extra,
+    "--schema", LOCK_SCHEMA, "--port", "0", "--data-dir", dir, "--jwt-secret", SECRET, "--gc-interval-ms", "0", ...extra,
   ];
   const warnings = async (extra: string[], env: Record<string, string> = {}) => {
     const errors: string[] = [];
@@ -616,8 +619,8 @@ describe("syncbase serve: advertise warning", () => {
   };
 
   test("a cluster replica on 0.0.0.0 or :: without --advertise warns on stderr", async () => {
-    for (const host of [[], ["--hostname", "0.0.0.0"], ["--hostname", "::"]]) {
-      const lines = await warnings(host);
+    const results = await Promise.all([[], ["--hostname", "0.0.0.0"], ["--hostname", "::"]].map((host) => warnings(host)));
+    for (const lines of results) {
       expect(lines).toHaveLength(1);
       expect(lines[0]).toContain("warning");
       expect(lines[0]).toContain("--advertise <reachable-url>");
@@ -626,28 +629,31 @@ describe("syncbase serve: advertise warning", () => {
   }, 30_000);
 
   test("no warning with --advertise, SYNCBASE_ADVERTISE_URL, a concrete hostname, or standalone mode", async () => {
-    expect(await warnings(["--hostname", "0.0.0.0", "--advertise", "http://127.0.0.1:1"])).toEqual([]);
-    expect(await warnings([], { SYNCBASE_ADVERTISE_URL: "http://127.0.0.1:1" })).toEqual([]);
-    expect(await warnings(["--hostname", "127.0.0.1"])).toEqual([]);
-    expect(await warnings(["--mode", "standalone"])).toEqual([]);
+    const results = await Promise.all([
+      warnings(["--hostname", "0.0.0.0", "--advertise", "http://127.0.0.1:1"]),
+      warnings([], { SYNCBASE_ADVERTISE_URL: "http://127.0.0.1:1" }),
+      warnings(["--hostname", "127.0.0.1"]),
+      warnings(["--mode", "standalone"]),
+    ]);
+    for (const lines of results) expect(lines).toEqual([]);
   }, 30_000);
 });
 
 describe("syncbase serve: the CLI process", () => {
-  function spawnServe(dir: string, extra: string[] = []) {
+  function spawnServe(dir: string, extra: string[] = [], extraEnv: Record<string, string> = {}) {
     const proc = Bun.spawn(
       [
         process.execPath,
         CLI,
         "serve",
-        "--schema", SCHEMA,
+        "--schema", LOCK_SCHEMA,
         "--port", "0",
         "--hostname", "127.0.0.1",
         "--data-dir", dir,
         "--jwt-secret", SECRET,
         ...extra,
       ],
-      { stdout: "pipe", stderr: "pipe", env: { ...process.env, SYNCBASE_WAL_MODE: "", S3_BUCKET: "" } },
+      { stdout: "pipe", stderr: "pipe", env: { ...process.env, SYNCBASE_WAL_MODE: "", S3_BUCKET: "", ...extraEnv } },
     );
     cleanups.push(() => {
       proc.kill("SIGKILL");
@@ -670,11 +676,35 @@ describe("syncbase serve: the CLI process", () => {
     }
   }
 
+  async function runCliInProcess(args: string[], envOverrides: Record<string, string>) {
+    const out: string[] = [];
+    const err: string[] = [];
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(envOverrides)) {
+      savedEnv[k] = process.env[k];
+      process.env[k] = v;
+    }
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = (...a: unknown[]) => out.push(a.map(String).join(" "));
+    console.error = (...a: unknown[]) => err.push(a.map(String).join(" "));
+    try {
+      const code = await runCli(args);
+      return { code, out: out.join("\n"), err: err.join("\n") };
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+
   test("a bucket that ignores If-None-Match: * exits 1 with the reason and without the usage; `diagnose` reports the same", async () => {
     const mock = startMockS3("cli-probe", { ignoreIfNoneMatch: true });
     cleanups.push(() => mock.server.stop(true));
     const env = {
-      ...process.env,
       SYNCBASE_WAL_MODE: "",
       S3_BUCKET: "cli-probe",
       S3_ENDPOINT: `http://127.0.0.1:${mock.server.port}`,
@@ -682,60 +712,58 @@ describe("syncbase serve: the CLI process", () => {
       AWS_SECRET_ACCESS_KEY: "s",
       S3_PREFIX: "",
     };
-    const run = async (args: string[]) => {
-      const proc = Bun.spawn([process.execPath, CLI, ...args], { stdout: "pipe", stderr: "pipe", env });
-      const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      return { code, out, err };
-    };
-    const refused = await run(["serve", "--schema", SCHEMA, "--port", "0", "--data-dir", tmpDir(), "--jwt-secret", SECRET]);
+    const refused = await runCliInProcess(["serve", "--schema", LOCK_SCHEMA, "--port", "0", "--data-dir", tmpDir(), "--jwt-secret", SECRET], env);
     expect(refused.code).toBe(1);
     expect(refused.err).toContain("syncbase serve: s3://cli-probe cannot be used");
     expect(refused.err).toContain("failed the conditional-create check");
     expect(refused.err).not.toContain("Usage:");
     expect(refused.out).toBe("");
 
-    const diagnosed = await run(["diagnose"]);
+    const diagnosed = await runCliInProcess(["diagnose"], env);
     expect(diagnosed.code).toBe(1);
     expect(diagnosed.err).toContain("syncbase diagnose: error: s3://cli-probe cannot be used");
 
     mock.quirks.ignoreIfNoneMatch = false;
-    const healthy = await run(["diagnose"]);
-    expect(healthy.code).toBe(0);
-    expect(healthy.out).toContain("syncbase diagnose: ok: s3://cli-probe honors");
+    const healthyOut: string[] = [];
+    const healthyErr: string[] = [];
+    expect(await runDiagnose([], { env, log: (l) => healthyOut.push(l), logError: (l) => healthyErr.push(l) })).toBe(0);
+    expect(healthyOut.join("\n")).toContain("syncbase diagnose: ok: s3://cli-probe honors");
     expect(mock.mem.keys()).toEqual([]);
   }, 30_000);
 
   test("SIGTERM drains (lease released) and exits 0; a lost node lease exits 3; bad flags exit 1 with the usage", async () => {
-    const bad = Bun.spawn([process.execPath, CLI, "serve", "--schema", SCHEMA], {
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, SYNCBASE_JWT_SECRET: "" },
-    });
-    expect(await bad.exited).toBe(1);
-    const usage = await new Response(bad.stderr).text();
-    expect(usage).toContain("no authentication");
-    expect(usage).toContain("Usage: syncbase serve");
-
-    const dir = tmpDir();
-    const leaseFiles = () => {
+    const dirGraceful = tmpDir();
+    const dirDoomed = tmpDir();
+    const leaseFiles = (dir: string) => {
       const nodes = path.join(dir, "objects", "nodes");
       return existsSync(nodes) ? readdirSync(nodes).filter((f) => f.endsWith(".json")) : [];
     };
-    const graceful = spawnServe(dir);
-    const url = await startupUrl(graceful);
-    expect((await fetch(`${url}/health`)).status).toBe(200);
-    expect(leaseFiles()).toHaveLength(1);
-    graceful.kill("SIGTERM");
-    expect(await graceful.exited).toBe(0);
-    expect(await new Response(graceful.stderr).text()).toContain("SIGTERM received, draining");
-    expect(leaseFiles()).toEqual([]);
 
-    // The default lease renewal runs every 5 s: the next one finds the lease gone.
-    const doomed = spawnServe(dir);
-    await startupUrl(doomed);
-    const [lease] = leaseFiles();
-    unlinkSync(path.join(dir, "objects", "nodes", lease!));
-    expect(await doomed.exited).toBe(3);
-    expect(await new Response(doomed.stderr).text()).toContain("node lease lost");
+    const bad = await runCliInProcess(["serve", "--schema", LOCK_SCHEMA], { SYNCBASE_JWT_SECRET: "" });
+    expect(bad.code).toBe(1);
+    expect(bad.err).toContain("no authentication");
+    expect(bad.err).toContain("Usage: syncbase serve");
+
+    const graceful = spawnServe(dirGraceful);
+    const doomed = spawnServe(dirDoomed, [], { SYNCBASE_LEASE_RENEW_MS: "80" });
+
+    await Promise.all([
+      (async () => {
+        const url = await startupUrl(graceful);
+        expect((await fetch(`${url}/health`)).status).toBe(200);
+        expect(leaseFiles(dirGraceful)).toHaveLength(1);
+        graceful.kill("SIGTERM");
+        expect(await graceful.exited).toBe(0);
+        expect(await new Response(graceful.stderr).text()).toContain("SIGTERM received, draining");
+        expect(leaseFiles(dirGraceful)).toEqual([]);
+      })(),
+      (async () => {
+        await startupUrl(doomed);
+        const [lease] = leaseFiles(dirDoomed);
+        unlinkSync(path.join(dirDoomed, "objects", "nodes", lease!));
+        expect(await doomed.exited).toBe(3);
+        expect(await new Response(doomed.stderr).text()).toContain("node lease lost");
+      })(),
+    ]);
   }, 30_000);
 });

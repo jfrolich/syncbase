@@ -248,9 +248,12 @@ async function walk(
   throw new Error("pagination did not terminate");
 }
 
+let sharedSeededWorkspace: ReturnType<typeof seedWorkspace> | null = null;
+const readOnlyWorkspace = () => (sharedSeededWorkspace ??= seedWorkspace());
+
 describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments + hot DO rows", () => {
   test("query: index fusion, range, prefix, BM25, OrderFirst vs TopK, keyset pages, SBW1, hot shadowing", async () => {
-    const { worker, r2 } = await seedWorkspace();
+    const { worker, r2 } = await readOnlyWorkspace();
     const manifest = JSON.parse(await (await r2.get(`workspaces/${WS}/manifest.json`))!.text());
     expect(manifest.l0.length).toBe(2);
 
@@ -353,7 +356,7 @@ describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments
   });
 
   test("aggregate: value, expand, bucket, measures, having, orderBy, limit", async () => {
-    const { worker } = await seedWorkspace();
+    const { worker } = await readOnlyWorkspace();
     const total = await aggregate(worker, { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }] } });
     // 40 flushed - 1 hot delete + 3 hot puts.
     expect(total.groups).toEqual([{ columns: { n: 42 } }]);
@@ -410,7 +413,7 @@ describe("POST /sync/query | /sync/aggregate | /sync/explain over R2 v5 segments
   });
 
   test("explain: dry and analyzed index executor reports with rendered text", async () => {
-    const { worker } = await seedWorkspace();
+    const { worker } = await readOnlyWorkspace();
     const cases: Array<[QuerySpec, string[]]> = [
       [{ model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 3 }, ["OrderFirst"]],
       [{ model: "Issue", filter: { type: "eq", field: "status", value: "todo" } }, ["IndexAccess"]],
@@ -515,7 +518,7 @@ describe("the tail of queries comes from the owner, not the Fan-out mirror", () 
 
 describe("row-level authorization (SyncFilter) is enforced inside the Rust engine", () => {
   test("team:eng user never sees, counts, or explains team:design rows (R2 or hot WAL)", async () => {
-    const { worker } = await seedWorkspace();
+    const { worker } = await readOnlyWorkspace();
     const isEngOrPublic = (teamId: unknown) => teamId === "eng" || teamId === "";
 
     const adminAll = await query(worker, { model: "Issue" }, "admin");
@@ -670,7 +673,7 @@ describe("client remote transport <-> local Rust engine parity", () => {
 
   for (const binary of [false, true]) {
     test(`[${binary ? "SBW1" : "JSON"}] remoteQuery / remoteAggregate / remoteExplain match the local engine, cursors cross the boundary`, async () => {
-      const { worker } = await seedWorkspace();
+      const { worker } = await readOnlyWorkspace();
       const { store, tab, local } = await hydratedStore(worker, binary);
 
       const shapes: QuerySpec[] = [
@@ -903,7 +906,7 @@ describe("schema upgrades, HTTP 426, and HTTP 400", () => {
   });
 
   test("invalid specs, exceeded limits, unknown models, mismatched cursors, and bad JSON get HTTP 400", async () => {
-    const { worker } = await seedWorkspace();
+    const { worker } = await readOnlyWorkspace();
     const page = await query(worker, { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 4 });
     const cases: Array<[string, unknown, RegExp]> = [
       ["/sync/query", { model: "Issue", limit: 0 }, /^query limit exceeded/],
@@ -1067,9 +1070,12 @@ const logical = (r: QueryResult) => ({
   total: r.total,
 });
 
+let sharedPartitionedIssues: ReturnType<typeof seedPartitionedIssues> | null = null;
+const readOnlyPartitionedIssues = () => (sharedPartitionedIssues ??= seedPartitionedIssues());
+
 describe("partitioned workspaces (resolvePartitions): query / aggregate / explain pushdown", () => {
   test("query + keyset pagination across partitions equals the single-sequencer oracle; partitionSeqs reported", async () => {
-    const { worker, oracle, r2Heads, parts, r2 } = await seedPartitionedIssues();
+    const { worker, oracle, r2Heads, parts, r2 } = await readOnlyPartitionedIssues();
     expect(r2.keys()).toContain(`workspaces/${PWS}/partitions/team%3Aeng/manifest.json`);
     expect(r2.keys()).toContain(`workspaces/${PWS}/partitions/team%3Adesign/manifest.json`);
     expect(r2.keys().some((k) => k.includes("team%3Aarchive"))).toBe(false);
@@ -1137,7 +1143,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
   });
 
   test("aggregate rollups combine every partition exactly", async () => {
-    const { worker, oracle, r2Heads } = await seedPartitionedIssues();
+    const { worker, oracle, r2Heads } = await readOnlyPartitionedIssues();
     const heads = await r2Heads();
     const total = await post<AggregateResult & { partitionSeqs: Record<string, number> }>(
       worker, "/sync/aggregate", { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }, { name: "s", kind: "sum", field: "priority" }] } },
@@ -1175,7 +1181,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
   });
 
   test("explain analyze reports partitionSeqs and exact counts across partitions", async () => {
-    const { worker, oracle, r2Heads } = await seedPartitionedIssues();
+    const { worker, oracle, r2Heads } = await readOnlyPartitionedIssues();
     const heads = await r2Heads();
     const specs: QuerySpec[] = [
       { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 3 },
@@ -1201,7 +1207,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
   });
 
   test("team:eng user over a partitioned workspace never sees, counts, or explains team:design rows", async () => {
-    const { worker, r2Heads, r2, sharded, codec } = await seedPartitionedIssues();
+    const { worker, r2Heads, r2, sharded, codec } = await readOnlyPartitionedIssues();
     const engAll = await post<QueryResult & { partitionSeqs: Record<string, number> }>(
       worker, "/sync/query", { model: "Issue", includeTotal: true }, { user: "eng" },
     );

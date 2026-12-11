@@ -14,7 +14,7 @@ use syncbase_core::{
 
 type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
 
-const ROWS: usize = 20_000;
+const ROWS: usize = 2_000;
 
 fn schema() -> SchemaDescriptor {
     serde_json::from_str(

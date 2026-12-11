@@ -154,11 +154,13 @@ proptest! {
     #![proptest_config(cfg(128))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn row_merge_is_commutative(a in arb_row(), b in arb_row()) {
         prop_assert_eq!(row_bytes(&join(&a, &b)), row_bytes(&join(&b, &a)));
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn row_merge_is_associative(a in arb_row(), b in arb_row(), c in arb_row()) {
         prop_assert_eq!(
             row_bytes(&join(&join(&a, &b), &c)),
@@ -167,6 +169,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn row_merge_is_idempotent(a in arb_row(), b in arb_row()) {
         prop_assert_eq!(row_bytes(&join(&a, &a)), row_bytes(&a));
         let ab = join(&a, &b);
@@ -175,6 +178,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn crdt_merge_is_a_semilattice(a in arb_crdt(), b in arb_crdt(), c in arb_crdt()) {
         prop_assert_eq!(join_crdt(&a, &b), join_crdt(&b, &a));
         prop_assert_eq!(join_crdt(&join_crdt(&a, &b), &c), join_crdt(&a, &join_crdt(&b, &c)));
@@ -267,6 +271,7 @@ proptest! {
     #![proptest_config(cfg(128))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn replaying_disjoint_logs_then_merging_equals_replaying_union(
         ops in prop::collection::vec((arb_log_op(), any::<bool>()), 0..14)
     ) {
@@ -362,16 +367,19 @@ proptest! {
     #![proptest_config(cfg(96))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn pn_counter_merge_is_a_semilattice(a in pn_state(), b in pn_state(), c in pn_state()) {
         check_semilattice(PnCounter::CODEC, &a, &b, &c)?;
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn lww_set_merge_is_a_semilattice(a in lww_state(), b in lww_state(), c in lww_state()) {
         check_semilattice(LwwSet::CODEC, &a, &b, &c)?;
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn fractional_order_merge_is_a_semilattice(a in order_state(), b in order_state(), c in order_state()) {
         check_semilattice(FractionalOrder::CODEC, &a, &b, &c)?;
     }
@@ -411,6 +419,7 @@ proptest! {
     #![proptest_config(cfg(256))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn fractional_key_lands_strictly_between(a in prop::option::of(arb_key()), b in prop::option::of(arb_key())) {
         let (prev, next) = match (&a, &b) {
             (Some(x), Some(y)) if js_str_cmp(x, y) == Ordering::Greater => (b.clone(), a.clone()),
@@ -422,6 +431,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn repeated_insertions_keep_a_strict_order(choices in prop::collection::vec(any::<prop::sample::Index>(), 1..60)) {
         let mut keys: Vec<String> = Vec::new();
         for choice in choices {
@@ -435,6 +445,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn fractional_key_never_returns_an_unordered_key(a in "[0-9A-Za-z~]{0,4}", b in "[0-9A-Za-z~]{0,4}") {
         // Arbitrary (even invalid) bounds: either an error or a key strictly between.
         let prev = (!a.is_empty()).then_some(a.as_str());

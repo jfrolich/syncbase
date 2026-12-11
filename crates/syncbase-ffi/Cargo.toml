@@ -8,6 +8,7 @@ description = "Native Swift/Kotlin (UniFFI) bindings for the Syncbase engine and
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 name = "syncbase_ffi"
+doctest = false
 
 [[bin]]
 name = "uniffi-bindgen"

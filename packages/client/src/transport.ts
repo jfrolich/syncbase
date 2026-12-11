@@ -169,6 +169,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _userId?: string;
   private readonly _useBinary: boolean;
   private readonly _autoReconnect: boolean;
+  private readonly _reconnectBaseDelayMs: number;
   private _socket: SocketState = { status: "idle" };
   private _schemaVersion = 1;
   /** Set by `connect()`; reused for every reconnect. */
@@ -198,6 +199,8 @@ export class WebSocketSyncTransport implements SyncTransport {
     binary?: boolean;
     /** Automatically reconnect WebSocket with exponential backoff (default: true). */
     autoReconnect?: boolean;
+    /** Initial exponential-backoff reconnect delay in ms (default: 250). */
+    reconnectBaseDelayMs?: number;
   }) {
     this._baseUrl = options.baseUrl.replace(/\/+$/, "");
     this._token = options.token;
@@ -205,6 +208,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     this._schemaVersion = options.schemaVersion ?? 1;
     this._useBinary = options.binary ?? true;
     this._autoReconnect = options.autoReconnect ?? true;
+    this._reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 250;
   }
 
   async connect(params: ConnectParams): Promise<void> {
@@ -409,7 +413,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   private socketGone(attempt: number): void {
     this.emitConn("disconnected");
     if (this._autoReconnect && this._lastConnectParams) {
-      this.scheduleReconnect(Math.min(5_000, 250 * 2 ** attempt), attempt + 1);
+      this.scheduleReconnect(Math.min(5_000, this._reconnectBaseDelayMs * 2 ** attempt), attempt + 1);
     } else {
       this._socket = { status: "idle" };
     }

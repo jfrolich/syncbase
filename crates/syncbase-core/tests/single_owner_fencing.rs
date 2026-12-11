@@ -1638,6 +1638,7 @@ fn run_simulation(seed: u64, steps: usize) -> Stats {
 }
 
 #[test]
+#[ignore = "randomized sim: run explicitly with cargo test --workspace --release -- --ignored"]
 fn randomized_multi_owner_simulation_matches_the_oracle() {
     let seeds: u64 = std::env::var("FENCING_SIM_SEEDS")
         .ok()

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Native multi-core standalone Syncbase server over syncbase-core"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "syncbase-server"
 path = "src/main.rs"

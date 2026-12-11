@@ -522,6 +522,7 @@ proptest! {
     #![proptest_config(cfg(128))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn overlays_match_confirmed_plus_pending(actions in prop::collection::vec(action(), 1..30)) {
         let mut h = Harness { engine: new_engine(), confirmed: new_engine(), next_id: 0 };
         for a in &actions {

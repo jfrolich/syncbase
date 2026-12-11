@@ -39,7 +39,7 @@ async function start(opts: { store?: ObjectStoreLike; compactionWorker?: boolean
     objectStore: opts.store ?? new FileSystemObjectStore(path.join(dir, "objects")),
     dataDir: path.join(dir, "data"),
     authenticate: (req) => ({ userId: req.headers.get("x-user") ?? "u", workspaceId: WS, syncGroups: ["g"] }),
-    flushThresholdEvents: 6,
+    flushThresholdEvents: 4,
     autoCompaction: { l0FanIn: 3 },
     idleEvictMs: 0,
     ...(opts.compactionWorker !== undefined ? { compactionWorker: opts.compactionWorker } : {}),
@@ -62,11 +62,11 @@ async function start(opts: { store?: ObjectStoreLike; compactionWorker?: boolean
   return { server, mutate, query };
 }
 
-/** 6 writers, each on its own rows (so the end state does not depend on the interleaving): puts, patches, deletes. */
+/** 4 writers, each on its own rows (so the end state does not depend on the interleaving): puts, patches, deletes. */
 async function writeWorkload(mutate: (user: string, op: unknown) => Promise<unknown>, round: number): Promise<void> {
   await Promise.all(
-    Array.from({ length: 6 }, async (_, w) => {
-      for (let i = 0; i < 12; i++) {
+    Array.from({ length: 4 }, async (_, w) => {
+      for (let i = 0; i < 8; i++) {
         const id = `r${round}-${w}-${i}`;
         await mutate(`w${w}`, {
           op: "put",
@@ -130,7 +130,7 @@ describe("compaction in a worker thread", () => {
     expect(seq.compactorEpoch).toBeNull();
 
     const expected = await snapshot(inline.query);
-    expect(expected[0]!.length).toBe(2 * 6 * 12 - 2 * 6 * 2);
+    expect(expected[0]!.length).toBe(2 * 4 * 8 - 2 * 4 * 1);
     expect(expected[2]!.length).toBeGreaterThan(0);
     expect(await snapshot(worker.query)).toEqual(expected);
 

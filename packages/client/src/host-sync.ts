@@ -229,14 +229,16 @@ export class HostSync {
   private _disposed = false;
   private _active = false;
   private readonly _chunk: number;
+  private readonly _retryBaseMs: number;
   /** Models held for a first bootstrap (`holdModels`), released as their rows come in. */
   private readonly _held = new Set<string>();
   /** A tab asked to connect and the engine was not open yet (`prepareConnect`). */
   private _connectRequested = false;
 
-  constructor(deps: HostSyncDeps, opts: { bootstrapChunkRows?: number } = {}) {
+  constructor(deps: HostSyncDeps, opts: { bootstrapChunkRows?: number; retryBaseDelayMs?: number } = {}) {
     this._deps = deps;
     this._chunk = Math.max(1, opts.bootstrapChunkRows ?? BOOTSTRAP_CHUNK);
+    this._retryBaseMs = Math.max(1, opts.retryBaseDelayMs ?? 500);
   }
 
   /**
@@ -640,7 +642,7 @@ export class HostSync {
       (err: unknown) => {
         this.fail(err);
         if (err instanceof UpgradeRequiredError || this._disposed || this._resyncRetry) return;
-        const delay = Math.min(30_000, 500 * 2 ** this._resyncAttempt++);
+        const delay = Math.min(30_000, this._retryBaseMs * 2 ** this._resyncAttempt++);
         const t = setTimeout(() => {
           this._resyncRetry = null;
           if (this._connection === "connected" && this._active) this.resyncWithRetry();
@@ -962,7 +964,7 @@ export class HostSync {
   /** Reconnect backoff while a tab wants to be online (the transport's own retries cover a socket that drops). */
   private scheduleRetry(): void {
     if (this._disposed || this._retry || !this.wantsOnline()) return;
-    const delay = Math.min(30_000, 500 * 2 ** this._retryAttempt++);
+    const delay = Math.min(30_000, this._retryBaseMs * 2 ** this._retryAttempt++);
     const t = setTimeout(() => {
       this._retry = null;
       if (this.wantsOnline()) void this.goOnline().catch(() => {});

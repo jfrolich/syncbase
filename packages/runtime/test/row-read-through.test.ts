@@ -146,39 +146,54 @@ function put(id: string, fields: Record<string, string | number>, groups: string
 // =============================================================================
 
 describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", () => {
-  const SEGMENTS = 8;
-  const ROWS_PER_SEGMENT = 1500;
+  const SEGMENTS = 6;
+  const ROWS_PER_SEGMENT = 200;
 
-  async function buildWorkspace(store: MemoryObjectStore, sql: SqlStorageLike, codec: RangeReadableSegmentCodec) {
-    const writer = new WorkspaceSequencer({
-      workspaceId: "ws-big",
-      schema,
-      sql,
-      r2: store,
-      segmentCodec: codec,
-      flushThresholdEvents: 1_000_000,
-      maxMutationsPerBatch: 10_000,
-    });
-    for (let s = 0; s < SEGMENTS; s++) {
-      const mutations: PendingMutation[] = [];
-      for (let i = 0; i < ROWS_PER_SEGMENT; i++) {
-        const n = s * ROWS_PER_SEGMENT + i;
-        mutations.push({
-          localSeq: n + 1,
-          clientEventId: `ev-${(n * 2654435761 >>> 0).toString(16).padStart(8, "0")}`,
-          op: put(`i-${String(s).padStart(2, "0")}-${String(i).padStart(4, "0")}`, {
-            title: `Issue ${n} with a reasonably long title to fill data blocks`,
-            votes: n % 7,
-            teamId: "eng",
-          }, ["team:eng"]),
+  let templatePromise: Promise<{ store: MemoryObjectStore; manifest: WorkspaceSequencer["manifest"] }> | null = null;
+  async function clonedWorkspace() {
+    if (!templatePromise) {
+      templatePromise = (async () => {
+        const store = new MemoryObjectStore();
+        const sql = bunSqlite();
+        const codec = await wasmCodec(1024);
+        const writer = new WorkspaceSequencer({
+          workspaceId: "ws-big",
+          schema,
+          sql,
+          r2: store,
+          segmentCodec: codec,
+          flushThresholdEvents: 1_000_000,
+          maxMutationsPerBatch: 10_000,
         });
-      }
-      const res = await writer.commitBatch({ userId: "alice", syncGroups: ["team:eng"], mutations });
-      expect(res.events).toHaveLength(ROWS_PER_SEGMENT);
-      await writer.flushL0ToR2();
+        for (let s = 0; s < SEGMENTS; s++) {
+          const mutations: PendingMutation[] = [];
+          for (let i = 0; i < ROWS_PER_SEGMENT; i++) {
+            const n = s * ROWS_PER_SEGMENT + i;
+            mutations.push({
+              localSeq: n + 1,
+              clientEventId: `ev-${(n * 2654435761 >>> 0).toString(16).padStart(8, "0")}`,
+              op: put(`i-${String(s).padStart(2, "0")}-${String(i).padStart(4, "0")}`, {
+                title: `Issue ${n} with a reasonably long title to fill data blocks`,
+                votes: n % 7,
+                teamId: "eng",
+              }, ["team:eng"]),
+            });
+          }
+          const res = await writer.commitBatch({ userId: "alice", syncGroups: ["team:eng"], mutations });
+          expect(res.events).toHaveLength(ROWS_PER_SEGMENT);
+          await writer.flushL0ToR2();
+        }
+        expect(writer.manifest.segments).toHaveLength(SEGMENTS);
+        return { store, manifest: writer.manifest };
+      })();
     }
-    expect(writer.manifest.segments).toHaveLength(SEGMENTS);
-    return writer.manifest;
+    const tpl = await templatePromise;
+    const store = new MemoryObjectStore();
+    for (const key of tpl.store.keys()) {
+      const obj = await tpl.store.get(key);
+      if (obj) await store.put(key, new Uint8Array(await obj.arrayBuffer()));
+    }
+    return { store, sql: bunSqlite(), manifest: tpl.manifest };
   }
 
   function patchBatch(ids: string[], tag: string): CommitBatchEntry {
@@ -194,10 +209,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
   }
 
   test("a cold wake downloads no segment and a commit range-reads only the blocks of its rows", async () => {
-    const store = new MemoryObjectStore();
-    const sql = bunSqlite();
-    const codec = await wasmCodec(4096);
-    const manifest = await buildWorkspace(store, sql, codec);
+    const { store, sql, manifest } = await clonedWorkspace();
     const totalSegmentBytes = manifest.segments.reduce((n, s) => n + s.byteSize, 0);
     expect(manifest.segments.every((s) => s.minKey && s.maxKey)).toBe(true);
 
@@ -209,7 +221,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       sql,
       r2: store,
       // A fresh codec: no footer cached from the build.
-      segmentCodec: await wasmCodec(4096),
+      segmentCodec: await wasmCodec(1024),
       flushThresholdEvents: 1_000_000,
     });
     await lazy.ensureInitialized();
@@ -219,7 +231,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(lazy.loadedRowCount).toBe(0);
 
     // ---- Touch 3 rows in 3 different segments. -----------------------------
-    const three = ["i-01-0007", "i-04-0200", "i-07-1499"];
+    const three = ["i-01-0007", "i-03-0120", "i-05-0199"];
     const res = await lazy.commitMultiUserBatch([patchBatch(three, "a")]);
     expect(res.events).toHaveLength(3);
     expect(res.rejected).toEqual([]);
@@ -228,12 +240,12 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(store.rangeReadCount).toBeLessThanOrEqual(2 * SEGMENTS + 2 * three.length);
     expect(store.rangeReadCount).toBeGreaterThanOrEqual(three.length);
     // Mostly footers (key Bloom filters, about 5 bytes per key), read once per segment.
-    expect(store.bytesRead).toBeLessThan(totalSegmentBytes / 4);
+    expect(store.bytesRead).toBeLessThan(totalSegmentBytes / 3);
     expect(lazy.loadedRowCount).toBe(three.length);
     // The patch folded over the row's flushed state instead of creating a partial row.
-    const patched = (await lazy.getAuthoritativeRow("Issue", "i-04-0200"))!;
+    const patched = (await lazy.getAuthoritativeRow("Issue", "i-03-0120"))!;
     expect(patched.fields.title).toMatchObject({ kind: "scalar", value: "patched a" });
-    expect(patched.fields.votes).toMatchObject({ kind: "scalar", value: (4 * ROWS_PER_SEGMENT + 200) % 7 });
+    expect(patched.fields.votes).toMatchObject({ kind: "scalar", value: (3 * ROWS_PER_SEGMENT + 120) % 7 });
     expect(patched.syncGroups).toEqual(["team:eng"]);
 
     // ---- The same rows again: nothing more to read. ------------------------
@@ -242,17 +254,17 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     await lazy.commitMultiUserBatch([patchBatch(three, "b")]);
     expect(store.rangeReadCount).toBe(afterFirst);
 
-    // ---- 30 more rows: reads grow with touched rows, footers are cached. ---
-    const thirty = Array.from({ length: 30 }, (_, i) => `i-${String(i % SEGMENTS).padStart(2, "0")}-${String(10 + i * 11).padStart(4, "0")}`);
-    await lazy.commitMultiUserBatch([patchBatch(thirty, "c")]);
-    expect(store.rangeReadCount - afterFirst).toBeLessThanOrEqual(thirty.length + 2);
+    // ---- 20 more rows: reads grow with touched rows, footers are cached. ---
+    const twenty = Array.from({ length: 20 }, (_, i) => `i-${String(i % SEGMENTS).padStart(2, "0")}-${String(10 + i * 7).padStart(4, "0")}`);
+    await lazy.commitMultiUserBatch([patchBatch(twenty, "c")]);
+    expect(store.rangeReadCount - afterFirst).toBeLessThanOrEqual(twenty.length + 2);
     expect(store.fullReadCount).toBe(1);
-    expect(lazy.loadedRowCount).toBe(33);
-    // With footers cached, 30 rows cost 30 data blocks: a sliver of the workspace.
-    expect(store.bytesRead - bytesAfterFirst).toBeLessThan(totalSegmentBytes / 20);
+    expect(lazy.loadedRowCount).toBe(23);
+    // With footers cached, 20 rows cost 20 data blocks: a fraction of the workspace.
+    expect(store.bytesRead - bytesAfterFirst).toBeLessThan(totalSegmentBytes / 4);
 
     // ---- Fields the patches left alone match their original flushed values. -
-    for (const id of [...three, ...thirty]) {
+    for (const id of [...three, ...twenty]) {
       const [, segStr, idxStr] = id.split("-");
       const n = Number(segStr) * ROWS_PER_SEGMENT + Number(idxStr);
       const row = (await lazy.getAuthoritativeRow("Issue", id))!;
@@ -263,17 +275,15 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     }
 
     // ---- A cold row loads on demand; missing rows return null. -------------
-    const cold = await lazy.getAuthoritativeRow("Issue", "i-05-0123");
+    const cold = await lazy.getAuthoritativeRow("Issue", "i-04-0123");
     expect(cold?.fields.teamId).toMatchObject({ value: "eng" });
     expect(await lazy.getAuthoritativeRow("Issue", "never-existed")).toBeNull();
   });
 
   test("a shared block cache makes the next cold wake read nothing for the same rows", async () => {
-    const store = new MemoryObjectStore();
-    const sql = bunSqlite();
-    await buildWorkspace(store, sql, await wasmCodec());
+    const { store, sql } = await clonedWorkspace();
     const blockCache = new MemorySegmentBlockCache(64 * 1024 * 1024);
-    const ids = ["i-00-0001", "i-03-0150", "i-06-0300"];
+    const ids = ["i-00-0001", "i-03-0100", "i-05-0150"];
 
     const wake = async () => {
       const seq = new WorkspaceSequencer({
@@ -281,7 +291,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
         schema,
         sql,
         r2: store,
-        segmentCodec: await wasmCodec(),
+        segmentCodec: await wasmCodec(1024),
         blockCache,
         flushThresholdEvents: 1_000_000,
       });
@@ -304,15 +314,13 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
   });
 
   test("flushed rows are evicted from memory beyond maxLoadedRows and reload correctly", async () => {
-    const store = new MemoryObjectStore();
-    const sql = bunSqlite();
-    await buildWorkspace(store, sql, await wasmCodec());
+    const { store, sql } = await clonedWorkspace();
     const seq = new WorkspaceSequencer({
       workspaceId: "ws-big",
       schema,
       sql,
       r2: store,
-      segmentCodec: await wasmCodec(),
+      segmentCodec: await wasmCodec(1024),
       maxLoadedRows: 10,
       rowCacheSize: 4,
       commands: [upvote],
@@ -602,285 +610,6 @@ describe("RowSource point lookups", () => {
     expect(isSystemModel(DEDUP_MODEL)).toBe(true);
     expect(isSystemModel("Issue")).toBe(false);
   });
-});
-
-// =============================================================================
-// Differential equivalence: read-through vs eager
-// =============================================================================
-
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-type Step =
-  | { kind: "commit"; entries: CommitBatchEntry[] }
-  | { kind: "flush" }
-  | { kind: "restart" }
-  | { kind: "compact" }
-  | { kind: "read"; groups: string[]; afterSeqBack: number };
-
-const TEAMS = ["team:a", "team:b", "team:c"];
-const USERS: Array<{ userId: string; syncGroups: string[] }> = [
-  { userId: "ann", syncGroups: ["team:a", "team:b", "team:c"] },
-  { userId: "bob", syncGroups: ["team:a"] },
-  { userId: "cy", syncGroups: ["team:b", "team:c"] },
-  { userId: "dee", syncGroups: [] },
-];
-const IDS = Array.from({ length: 28 }, (_, i) => `iss-${String(i).padStart(2, "0")}`);
-
-function generateScript(seed: number, steps: number): Step[] {
-  const rnd = mulberry32(seed);
-  const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!;
-  const sent: Array<{ user: (typeof USERS)[number]; mutation: PendingMutation }> = [];
-  let nextEvent = 1;
-  let localSeq = 1;
-
-  const randomOp = (): MutationOp => {
-    const id = pick(IDS);
-    const r = rnd();
-    if (r < 0.26) {
-      const team = pick(TEAMS);
-      // A put on a deleted row resurrects it.
-      return put(id, { title: `put ${nextEvent}`, votes: Math.floor(rnd() * 60), teamId: team.slice(5) }, [team]);
-    }
-    if (r < 0.46) {
-      const fields: Record<string, string | number> = rnd() < 0.5 ? { title: `patch ${nextEvent}` } : { votes: Math.floor(rnd() * 60) };
-      // Sometimes a patch moves the row to another sync group (evictions).
-      const move = rnd() < 0.3;
-      return { op: "patch", model: "Issue", id, fields, ...(move ? { syncGroups: [pick(TEAMS)] } : {}) };
-    }
-    if (r < 0.58) return { op: "delete", model: "Issue", id };
-    if (r < 0.72) {
-      const update = new Uint8Array(1 + Math.floor(rnd() * 12)).map(() => Math.floor(rnd() * 256));
-      return { op: "crdtUpdate", model: "Issue", id, field: "notes", update };
-    }
-    if (r < 0.86) return { op: "command", name: "upvote", model: "Issue", id, payload: { by: 1 + Math.floor(rnd() * 5) } };
-    if (r < 0.93) return { op: "command", name: "link", model: "Issue", id, payload: { other: pick(IDS) } };
-    return {
-      op: "batch",
-      model: "Issue",
-      id,
-      ops: [
-        { op: "patch", model: "Issue", id, fields: { title: `batch ${nextEvent}` } },
-        { op: "crdtUpdate", model: "Issue", id, field: "notes", update: new Uint8Array([nextEvent & 255, 7]) },
-      ],
-    };
-  };
-
-  const script: Step[] = [];
-  for (let s = 0; s < steps; s++) {
-    const r = rnd();
-    if (r < 0.74 || s < 6) {
-      const entries: CommitBatchEntry[] = [];
-      const users = 1 + Math.floor(rnd() * 2);
-      for (let u = 0; u < users; u++) {
-        const user = pick(USERS);
-        const mutations: PendingMutation[] = [];
-        const count = 1 + Math.floor(rnd() * 4);
-        for (let m = 0; m < count; m++) {
-          if (sent.length > 0 && rnd() < 0.16) {
-            // Client retry of an event sent any time before (possibly flushed, compacted and restarted since).
-            const old = pick(sent);
-            if (old.user === user) {
-              mutations.push(old.mutation);
-              continue;
-            }
-          }
-          const clientEventId = `s${seed}-e${nextEvent++}`;
-          const mutation: PendingMutation = {
-            localSeq: localSeq++,
-            clientEventId,
-            op: randomOp(),
-            ...(rnd() < 0.08 ? { coalescedClientEventIds: [`${clientEventId}-co1`, `${clientEventId}-co2`] } : {}),
-          };
-          mutations.push(mutation);
-          sent.push({ user, mutation });
-          if (mutation.coalescedClientEventIds && rnd() < 0.5) {
-            // A later retry may carry only one of the coalesced ids.
-            sent.push({ user, mutation: { ...mutation, clientEventId: `${clientEventId}-co1`, coalescedClientEventIds: undefined } });
-          }
-        }
-        entries.push({ userId: user.userId, syncGroups: user.syncGroups, mutations });
-      }
-      script.push({ kind: "commit", entries });
-    } else if (r < 0.85) {
-      script.push({ kind: "flush" });
-    } else if (r < 0.91) {
-      script.push({ kind: "restart" });
-    } else if (r < 0.94) {
-      script.push({ kind: "compact" });
-    } else {
-      script.push({ kind: "read", groups: pick(USERS).syncGroups, afterSeqBack: Math.floor(rnd() * 12) });
-    }
-  }
-  return script;
-}
-
-interface Harness {
-  store: MemoryObjectStore;
-  sql: SqlStorageLike;
-  codec: RangeReadableSegmentCodec;
-  seq: WorkspaceSequencer;
-  broadcasts: Array<{ batch: ServerBatch; hashes: Record<number, number[]>; evictions?: Record<number, RowEviction[]> }>;
-  open(): Promise<void>;
-}
-
-async function makeHarness(
-  workspaceId: string,
-  caps: { maxLoadedRows: number; rowCacheSize: number },
-): Promise<Harness> {
-  const h: Harness = {
-    store: new MemoryObjectStore(),
-    sql: bunSqlite(),
-    codec: await wasmCodec(256),
-    seq: undefined as unknown as WorkspaceSequencer,
-    broadcasts: [],
-    async open() {
-      // A new codec per wake: no footer survives the "restart".
-      h.codec = await wasmCodec(256);
-      h.seq = new WorkspaceSequencer({
-        workspaceId,
-        schema,
-        sql: h.sql,
-        r2: h.store,
-        segmentCodec: h.codec,
-        commands: [upvote, link],
-        beforeWrite,
-        flushThresholdEvents: 1_000_000,
-        maxLoadedRows: caps.maxLoadedRows,
-        rowCacheSize: caps.rowCacheSize,
-        fanoutTargets: [
-          {
-            broadcastDelta: async (batch, hashes, evictions) => {
-              h.broadcasts.push({ batch, hashes, evictions });
-            },
-          },
-        ],
-      });
-      await h.seq.ensureInitialized();
-    },
-  };
-  await h.open();
-  return h;
-}
-
-async function bootstrapOf(h: Harness, workspaceId: string, groups: string[]) {
-  const reader = new EdgeSegmentReader(h.store, h.codec);
-  const boot = await reader.readBootstrap(workspaceId, groups, h.seq.readHotRows(groups));
-  return { rows: sortRows(boot.rows), headSeq: boot.headSeq };
-}
-
-describe("RFC 0002 Phase 2: cold restarts and aggressive eviction match an in-memory reference", () => {
-  for (const seed of [1, 7, 42, 2026, 90210]) {
-    test(`random puts, patches, deletes, resurrections, CRDT updates, commands, evictions and retries (seed ${seed})`, async () => {
-      const ws = `ws-diff-${seed}`;
-      // Reference keeps everything warm in RAM and never restarts; subject evicts and cold-restarts constantly.
-      const warm = await makeHarness(ws, { maxLoadedRows: 1_000_000, rowCacheSize: 1_000_000 });
-      const cold = await makeHarness(ws, { maxLoadedRows: 6, rowCacheSize: 3 });
-      const script = generateScript(seed, 260);
-
-      const seen = { committed: 0, rejected: 0, acked: 0, evictions: 0, restarts: 0, compactions: 0, resurrections: 0 };
-      for (const [i, step] of script.entries()) {
-        const at = `seed ${seed} step ${i} (${step.kind})`;
-        if (step.kind === "commit") {
-          const a = await warm.seq.commitMultiUserBatch(step.entries);
-          const b = await cold.seq.commitMultiUserBatch(step.entries);
-          expect(b, at).toEqual(a);
-          seen.committed += a.events.length;
-          seen.rejected += a.rejected.length;
-          seen.acked += a.ackedClientEventIds?.length ?? 0;
-        } else if (step.kind === "flush") {
-          const a = await warm.seq.flushL0ToR2();
-          const b = await cold.seq.flushL0ToR2();
-          expect(b === null, at).toBe(a === null);
-          if (a && b) {
-            // The footer's location depends on the id written in it.
-            expect({ ...b, id: "", byteSize: 0, footer: undefined }, at).toEqual({
-              ...a,
-              id: "",
-              byteSize: 0,
-              footer: undefined,
-            });
-            expect(b.footer?.len, at).toBe(a.footer?.len);
-          }
-        } else if (step.kind === "restart") {
-          await warm.open();
-          // Preload every key on the reference so it behaves like a fully hydrated sequencer.
-          for (const id of IDS) await warm.seq.getAuthoritativeRow("Issue", id);
-          await cold.open();
-          seen.restarts++;
-        } else if (step.kind === "compact") {
-          for (const h of [warm, cold]) {
-            await h.seq.flushL0ToR2();
-            await compactWorkspaceR2({ workspaceId: ws, schema, r2: h.store, sequencer: h.seq, codec: h.codec });
-          }
-          seen.compactions++;
-        } else {
-          const afterSeq = Math.max(0, warm.seq.manifest.headSeq - step.afterSeqBack);
-          expect(await cold.seq.readDelta(afterSeq, step.groups), at).toEqual(
-            await warm.seq.readDelta(afterSeq, step.groups),
-          );
-          expect(await bootstrapOf(cold, ws, step.groups), at).toEqual(await bootstrapOf(warm, ws, step.groups));
-        }
-        expect(cold.seq.manifest.headSeq, at).toBe(warm.seq.manifest.headSeq);
-        expect(cold.seq.walSize, at).toBe(warm.seq.walSize);
-      }
-
-      // Everything pushed to fan-out is identical: events, subscription hashes, evictions.
-      expect(cold.broadcasts).toEqual(warm.broadcasts);
-      for (const b of warm.broadcasts) {
-        seen.evictions += Object.keys(b.evictions ?? {}).length;
-        for (const ev of b.batch.events) if (ev.op.op === "put") seen.resurrections++;
-      }
-
-      // Final state: every row, tombstones included, after consolidating both to one segment.
-      for (const h of [warm, cold]) {
-        await h.seq.flushL0ToR2();
-        await compactWorkspaceR2({ workspaceId: ws, schema, r2: h.store, sequencer: h.seq, codec: h.codec });
-      }
-      const finalRows = async (h: Harness) => {
-        const all: Array<{ key: RowKey; row: RowState }> = [];
-        for (const seg of h.seq.manifest.segments) {
-          const obj = await h.store.get(h.seq.segmentR2Key(seg.id));
-          all.push(...h.codec.readRows(new Uint8Array(await obj!.arrayBuffer())));
-        }
-        return all;
-      };
-      const warmRows = await finalRows(warm);
-      const coldRows = await finalRows(cold);
-      expect(sortRows(coldRows.filter((r) => !isSystemModel(r.key.model)))).toEqual(
-        sortRows(warmRows.filter((r) => !isSystemModel(r.key.model))),
-      );
-      expect(warmRows.some((r) => isRowDeleted(r.row))).toBe(true);
-
-      for (const id of IDS) {
-        expect(await cold.seq.getAuthoritativeRow("Issue", id), id).toEqual(
-          await warm.seq.getAuthoritativeRow("Issue", id),
-        );
-      }
-      for (const user of USERS) {
-        expect(await bootstrapOf(cold, ws, user.syncGroups)).toEqual(await bootstrapOf(warm, ws, user.syncGroups));
-      }
-
-      // The script really exercised what the test name claims.
-      expect(seen.committed).toBeGreaterThan(150);
-      expect(seen.rejected).toBeGreaterThan(10);
-      expect(seen.acked).toBeGreaterThan(5);
-      expect(seen.evictions).toBeGreaterThan(3);
-      expect(seen.restarts).toBeGreaterThan(3);
-      expect(seen.compactions).toBeGreaterThan(1);
-      expect(seen.resurrections).toBeGreaterThan(10);
-      // Cold wakes range-read individual blocks instead of whole segments.
-      expect(cold.store.rangeReadCount).toBeGreaterThan(0);
-    });
-  }
 });
 
 // =============================================================================

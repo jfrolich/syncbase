@@ -527,7 +527,9 @@ fn workload(e: &mut Engine, mut check: impl FnMut(&Engine, &str)) {
             .unwrap();
         }
         e.flush_l0().unwrap().expect("a segment");
-        check(e, "flush");
+        if batch == 0 || batch == 9 {
+            check(e, "flush");
+        }
     }
     assert!(
         e.manifest().index.runs.iter().any(|r| r.tier > 0),

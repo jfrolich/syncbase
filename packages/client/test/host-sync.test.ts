@@ -79,8 +79,8 @@ function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreRej
 }
 
 describe("host sync loop (RFC 0004 Phase 2b)", () => {
-  test("a bootstrap of 2,000 rows with a 50-row view sends the tab the view's rows only", async () => {
-    const { host, store, seen } = setup({ rows: 2_000 });
+  test("a bootstrap of 500 rows with a 50-row view sends the tab the view's rows only", async () => {
+    const { host, store, seen } = setup({ rows: 500 });
     const values: number[] = [];
     const stop = autorun(() => {
       try {
@@ -485,7 +485,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
   test("a catch-up that fails after a reconnect is retried", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put("x", "g:1")]);
-    const h = open(srv, memoryOpfs());
+    const h = open(srv, memoryOpfs(), { retryBaseDelayMs: 15 });
     const s = tab(h, ["g:1"]);
     await s.connect();
     await settle(h, [s]);
@@ -502,7 +502,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     await settle(h, [s]);
     expect(h.host.opfsHost!.engine!.get("Issue", "z")).toBeUndefined();
     const deadline = Date.now() + 3_000;
-    while (!h.host.opfsHost!.engine!.get("Issue", "z") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    while (!h.host.opfsHost!.engine!.get("Issue", "z") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
     expect(h.host.opfsHost!.engine!.get("Issue", "z")).toBeDefined();
     s.dispose();
     h.host.dispose();

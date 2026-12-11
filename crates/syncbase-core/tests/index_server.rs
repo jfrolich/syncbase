@@ -169,6 +169,7 @@ proptest! {
     #![proptest_config(cfg(64))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn merge_job_equals_synchronous_merge(
         files in arb_files(),
         block_size in prop::sample::select(vec![1usize, 200, 4096, 32 * 1024]),
@@ -301,6 +302,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn interleaving_merge_joins_runs(
         runs in prop::collection::vec(
             prop::collection::btree_map(arb_key(), prop::collection::btree_set(0u64..5_000, 1..120), 1..6),
@@ -801,6 +803,7 @@ proptest! {
     #![proptest_config(cfg(48))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn server_write_path_keeps_index_invariants(ops in prop::collection::vec(arb_op(), 1..60)) {
         let mut s = Server::new();
         for (step, op) in ops.iter().enumerate() {

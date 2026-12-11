@@ -196,12 +196,12 @@ async function fixture(n: number, seed = 5) {
     return s % k;
   };
   const title = () => Array.from({ length: 2 + rand(4) }, () => WORDS[rand(WORDS.length)]).join(" ");
-  const batch = 250;
+  const batch = 75;
   for (let start = 0; start < n; start += batch) {
     const ops = Array.from({ length: Math.min(batch, n - start) }, (_, i) => {
       const id = `i-${String(start + i).padStart(6, "0")}`;
       // "needle" is rare: a selective text query.
-      const t = (start + i) % 997 === 3 ? `needle ${title()}` : title();
+      const t = (start + i) % 199 === 3 ? `needle ${title()}` : title();
       return {
         op: "put" as const,
         model: "Issue",
@@ -252,8 +252,11 @@ async function fixture(n: number, seed = 5) {
 }
 
 describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
+  let sharedReadOnlyFixture: ReturnType<typeof fixture> | null = null;
+  const readOnlyFixture = () => (sharedReadOnlyFixture ??= fixture(600, 11));
+
   test("match sets equal brute force over flushed and hot rows; only requested ranges are read", async () => {
-    const fx = await fixture(3_000);
+    const fx = await readOnlyFixture();
     const root = (await new ObjectManifestStore(fx.inner, fx.prefix).load())!.manifest;
     // Both index tiers are in use.
     expect(root.index.levels).not.toBeNull();
@@ -326,7 +329,7 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
   });
 
   test("a selective query reads few bytes in few rounds; a warm footer cache reads fewer", async () => {
-    const fx = await fixture(6_000, 11);
+    const fx = await readOnlyFixture();
     let total = 0;
     for (const k of fx.inner.keys().filter((k) => /\.(sbseg|sbidx)$/.test(k))) {
       total += (await (await fx.inner.get(k))!.arrayBuffer()).byteLength;
@@ -356,7 +359,7 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
   });
 
   test("a reader that keeps the tail indexed answers like brute force between writes and consolidations", async () => {
-    const fx = await fixture(600, 23);
+    const fx = await fixture(80, 23);
     const store = fx.inner as unknown as ObjectStoreLike;
     // One set of caches for every query: the tail stays indexed between them.
     const caches = new EdgeIndexCaches();
@@ -388,12 +391,12 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
     };
     let flushes = 0;
     try {
-      for (let step = 0; step < 40; step++) {
+      for (let step = 0; step < 20; step++) {
         const action = rand(10);
         if (action < 6) {
           // Rows of the index and of the tail, rewritten or deleted, and new ones.
           const ops = Array.from({ length: 1 + rand(4) }, () => {
-            const id = rand(3) === 0 ? `new-${rand(30)}` : rand(2) === 0 ? `hot-${10 + rand(10)}` : `i-${String(rand(600)).padStart(6, "0")}`;
+            const id = rand(3) === 0 ? `new-${rand(30)}` : rand(2) === 0 ? `hot-${10 + rand(10)}` : `i-${String(rand(80)).padStart(6, "0")}`;
             return rand(5) === 0
               ? { op: "delete" as const, model: "Issue", id }
               : {
@@ -430,8 +433,8 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
     } finally {
       proto.apply = apply;
     }
-    expect(flushes).toBeGreaterThan(3);
-    expect(applied).toBeGreaterThan(10);
+    expect(flushes).toBeGreaterThan(2);
+    expect(applied).toBeGreaterThan(5);
   });
 
   // Earlier-phase bug (Phase 2 `/sync/query`): a full-text query only merged

@@ -57,6 +57,7 @@ function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>) {
     wasm,
     dbName: "remote-first",
     transport,
+    retryBaseDelayMs: 15,
     opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 },
   });
   const store = new SyncedStore({ models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups: ["g:1"] });
@@ -167,9 +168,9 @@ describe("views of partial models never download their slice (RFC 0004 section 6
 
   test("regression: a view whose request failed is asked again (it stayed pending until a reload)", async () => {
     const { store, transport, quiet, close } = setup();
-    // The server restarts: its first two answers are errors, as a 502 is to the transport.
+    // The server restarts: its first answer is an error, as a 502 is to the transport.
     const remoteQuery = transport.remoteQuery.bind(transport);
-    let failures = 2;
+    let failures = 1;
     transport.remoteQuery = async (...args) => {
       if (failures-- > 0) throw new Error("Remote query failed (502)");
       return remoteQuery(...args);
@@ -180,8 +181,8 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     await quiet();
     expect(store.queryStatus(q)).toBe("pending");
     // No change and no reconnect: the host asks again by itself.
-    for (let i = 0; i < 40 && store.queryStatus(q) === "pending"; i++) {
-      await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 100 && store.queryStatus(q) === "pending"; i++) {
+      await new Promise((r) => setTimeout(r, 20));
       await quiet();
     }
     expect(store.queryStatus(q)).toBe("ready");

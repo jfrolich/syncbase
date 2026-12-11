@@ -1680,6 +1680,7 @@ proptest! {
     #![proptest_config(cfg(48))]
 
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn executor_matches_the_oracle(
         steps in prop::collection::vec(arb_wstep(), 1..40),
         specs in prop::collection::vec(prop_oneof![2 => arb_spec(), 1 => arb_ranked_spec(), 1 => arb_compound_spec()], 1..6),
@@ -1717,6 +1718,7 @@ proptest! {
     /// over unflushed rows (counted from the layers' postings), agree with
     /// the oracle across tails, overlays, deletes and sync groups.
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn id_lookups_and_tail_counts_match_the_oracle(
         steps in prop::collection::vec(arb_wstep(), 1..40),
         specs in prop::collection::vec((arb_id_filter(), arb_spec()).prop_map(|(f, mut s)| {
@@ -2211,6 +2213,7 @@ proptest! {
     /// Corrupt or truncated bytes and ranges nobody asked for are errors,
     /// never panics, and every request stays inside its object.
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn corrupt_supplied_bytes_are_errors(
         steps in prop::collection::vec(arb_wstep(), 1..25),
         spec in arb_spec(),
@@ -2289,6 +2292,7 @@ proptest! {
 
 /// A selective query on a 50k-row store reads a small fraction of it.
 #[test]
+#[ignore = "50k-row scale test: run explicitly with cargo test --workspace --release -- --ignored"]
 fn selective_query_on_50k_rows_reads_little() {
     let mut engine = SyncbaseEngine::open(
         schema_variant(false),
@@ -2582,6 +2586,7 @@ fn bm25_vectors_fixture_is_current() {
 /// `__ord:` ranges span many frames and blocks (the random workloads above
 /// fit in one block per file).
 #[test]
+#[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
 fn multi_block_store_matches_the_oracle() {
     let mut engine = SyncbaseEngine::open(
         schema_variant(false),
@@ -3164,6 +3169,7 @@ proptest! {
     /// from the same rows afresh, and a query that began before an update
     /// keeps reading the rows it began with.
     #[test]
+    #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn host_tail_updates_match_a_fresh_build(
         steps in prop::collection::vec(arb_tail_step(), 1..12),
         specs in prop::collection::vec(prop_oneof![arb_spec(), arb_ranked_spec(), arb_aggregate()], 1..4),

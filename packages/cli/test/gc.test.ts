@@ -17,9 +17,9 @@ import {
 } from "@syncbase/runtime";
 import { FileSystemObjectStore } from "@syncbase/node";
 import { mkBatch } from "../../runtime/test/wal-test-helpers.ts";
+import { runCli } from "../src/index.ts";
 import { type GcCommandReport, runGcCommand } from "../src/gc.ts";
 
-const CLI = path.join(import.meta.dir, "../src/index.ts");
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -191,23 +191,38 @@ describe("syncbase gc", () => {
     expect(await usage([...b.flags, "--force"])).toContain("unknown flag --force");
   });
 
-  test("the CLI process prints the report on stdout and exits 0", async () => {
+  test("the CLI entry prints the report on stdout and exits 0", async () => {
     const b = await bucket();
     b.age(b.keys.segment, 2 * DAY);
-    const proc = Bun.spawn([process.execPath, CLI, "gc", ...b.flags, "--only", "segments"], {
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, SYNCBASE_WAL_MODE: "", S3_BUCKET: "" },
-    });
-    const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-    expect(code).toBe(0);
-    const report = JSON.parse(stdout) as GcCommandReport;
+    const capture = async (argv: string[]) => {
+      const out: string[] = [];
+      const origLog = console.log;
+      const prevWal = process.env.SYNCBASE_WAL_MODE;
+      const prevBucket = process.env.S3_BUCKET;
+      process.env.SYNCBASE_WAL_MODE = "";
+      process.env.S3_BUCKET = "";
+      console.log = (...a: unknown[]) => out.push(a.map(String).join(" "));
+      try {
+        const code = await runCli(argv);
+        return { code, stdout: out.join("\n") };
+      } finally {
+        console.log = origLog;
+        if (prevWal === undefined) delete process.env.SYNCBASE_WAL_MODE;
+        else process.env.SYNCBASE_WAL_MODE = prevWal;
+        if (prevBucket === undefined) delete process.env.S3_BUCKET;
+        else process.env.S3_BUCKET = prevBucket;
+      }
+    };
+
+    const res = await capture(["gc", ...b.flags, "--only", "segments"]);
+    expect(res.code).toBe(0);
+    const report = JSON.parse(res.stdout) as GcCommandReport;
     expect(report.mode).toBe("dry-run");
     expect(report.resources.segments.wouldDelete).toEqual([b.keys.segment]);
     expect(await b.exists(b.keys.segment)).toBe(true);
 
-    const help = Bun.spawn([process.execPath, CLI, "gc", "--help"], { stdout: "pipe", stderr: "pipe" });
-    expect(await help.exited).toBe(0);
-    expect(await new Response(help.stdout).text()).toContain("--delete-wal-seals");
+    const help = await capture(["gc", "--help"]);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("--delete-wal-seals");
   }, 20_000);
 });

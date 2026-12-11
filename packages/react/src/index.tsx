@@ -353,7 +353,7 @@ export const QUERY_PENDING_DELAY_MS = 150;
  * host's re-run may still change it. Never suspends; the query's result keeps showing.
  * A route change in `startTransition` reports its pending state through `useTransition`.
  */
-export function useQueryPending(query: PreloadableQuery | null | undefined): boolean {
+export function useQueryPending(query: PreloadableQuery | null | undefined, delayMs = QUERY_PENDING_DELAY_MS): boolean {
   const store = useSyncbase();
   const raw = useTrackedRender(() => (query ? store.queryPending(query) : false), false);
   const [shown, setShown] = useState(false);
@@ -362,9 +362,9 @@ export function useQueryPending(query: PreloadableQuery | null | undefined): boo
       setShown(false);
       return;
     }
-    const t = setTimeout(() => setShown(true), QUERY_PENDING_DELAY_MS);
+    const t = setTimeout(() => setShown(true), delayMs);
     return () => clearTimeout(t);
-  }, [raw]);
+  }, [raw, delayMs]);
   return raw && shown;
 }
 

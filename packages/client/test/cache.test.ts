@@ -395,7 +395,7 @@ describe("main-thread cache: bounds and updates in parts", () => {
     const stop = autorun(() => void list.all());
     await settle();
     const client = store.cache.client;
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 25));
     // One update: nothing reads the rows, nothing is decoded.
     let decoded = client.rowsDecoded;
     await server(Array.from({ length: 300 }, (_, i) => doc(`d${i}`, { rank: i, memo: "n1" })));
@@ -404,7 +404,7 @@ describe("main-thread cache: bounds and updates in parts", () => {
     decoded = client.rowsDecoded;
     await server(Array.from({ length: 300 }, (_, i) => doc(`d${i}`, { rank: i, memo: "n2" })));
     const inUpdate = client.rowsDecoded - decoded;
-    await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 40 && client.rowsDecoded - decoded < 900; i++) await new Promise((r) => setTimeout(r, 10));
     expect(inUpdate).toBeLessThan(300);
     // Each chain held three undecoded rows: the body's update and the two updates.
     expect(client.rowsDecoded - decoded).toBe(900);

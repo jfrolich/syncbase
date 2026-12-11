@@ -176,6 +176,7 @@ proptest! {
     #![proptest_config(cfg(256))]
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = read_everything(&bytes);
         let _ = read_by_range(bytes.clone());
@@ -194,6 +195,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn arbitrary_frames_never_panic(header in arb_header(), body in prop::collection::vec(any::<u8>(), 0..64)) {
         for kind in [ListKind::Plain, ListKind::FullText, ListKind::DocTable] {
             let mut h = header;
@@ -206,6 +208,7 @@ proptest! {
     /// Corrupt the raw (decompressed) block, bypassing the CRC as a hostile
     /// writer would: parsing and decoding must fail cleanly, never panic.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn mutated_raw_blocks_never_panic(
         flips in prop::collection::vec((any::<prop::sample::Index>(), 0u8..8), 1..6),
         cut in any::<prop::sample::Index>(),
@@ -239,6 +242,7 @@ proptest! {
 
     /// Bit flips anywhere in a stored file are rejected, by any read path.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn random_flips_in_large_files_are_rejected(
         flips in prop::collection::vec((any::<prop::sample::Index>(), 0u8..8), 1..4),
     ) {
@@ -253,6 +257,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn docset64_hostile_bytes(ids in prop::collection::vec(any::<u64>(), 0..50), flip in any::<prop::sample::Index>(), bit in 0u8..8) {
         let set: DocSet64 = ids.into_iter().collect();
         let bytes = set.encode_to_vec();
@@ -320,6 +325,7 @@ proptest! {
     /// `OVERHEAD` bytes longer each, the same blocks compressed), and reads
     /// only through the same key under the same object key.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn transformed_files_round_trip(
         block_size in prop::sample::select(vec![1usize, 64, 256, 2048, 32 * 1024]),
         key in 1u8..=255,
@@ -361,6 +367,7 @@ proptest! {
     /// the transformer even when the CRC32 guarding those bytes is
     /// recomputed.
     #[test]
+    #[ignore = "fuzz/proptest: run explicitly with cargo test --workspace --release -- --ignored"]
     fn transformed_files_reject_every_mutation_with_fixed_checksums(
         at in any::<prop::sample::Index>(),
         flip in 1u8..=255,

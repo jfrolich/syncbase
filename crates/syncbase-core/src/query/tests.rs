@@ -675,6 +675,7 @@ mod properties {
         })]
 
         #[test]
+        #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
         fn ordered_keys_are_a_monotone_image_of_compare_values(
             a in arb_any_value(),
             b in arb_any_value(),
@@ -700,6 +701,7 @@ mod properties {
         }
 
         #[test]
+        #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
         fn prefix_ranges_cover_exactly_the_matching_strings(
             prefix in "[a-c\u{e9}\u{10ffff}]{0,3}",
             s in "[a-c\u{e9}\u{10ffff}]{0,5}",
@@ -711,6 +713,7 @@ mod properties {
         }
 
         #[test]
+        #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
         fn docset_codec_round_trips_every_container_kind(
             ids in prop::collection::vec(0u32..300_000, 0..9_000),
             run_start in 0u32..200_000,
@@ -733,11 +736,13 @@ mod properties {
         }
 
         #[test]
+        #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
         fn docset_decode_never_panics_on_garbage(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
             let _ = DocSet::decode_from_slice(&bytes);
         }
 
         #[test]
+        #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
         fn key_bloom_has_no_false_negatives(
             ids in prop::collection::btree_set("[a-z0-9]{0,12}", 0..400),
         ) {
@@ -751,6 +756,7 @@ mod properties {
         }
 
         #[test]
+        #[ignore = "proptest: run explicitly with cargo test --workspace --release -- --ignored"]
         fn key_bloom_decode_never_panics_on_garbage(bytes in prop::collection::vec(any::<u8>(), 0..96)) {
             let _ = KeyBloomFilter::decode_from_slice(&bytes);
         }
