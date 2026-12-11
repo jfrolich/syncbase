@@ -18,7 +18,7 @@ struct BoardSidebar: View {
         }
         let loose = items.filter { n in !frames.contains { $0.rect.contains(CGPoint(x: n.rect.midX, y: n.rect.midY)) } }
             .sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
-        let peers = model.peers
+        let peers = model.roster
 
         List(selection: Binding(get: { Set(model.selection) }, set: { ids in
             let picked = model.selection.filter(ids.contains) + ids.filter { !model.selection.contains($0) }.sorted()
@@ -29,7 +29,7 @@ struct BoardSidebar: View {
                 PersonRow(person: model.me, detail: "You", editing: nil)
                     .selectionDisabled()
                 ForEach(peers) { p in
-                    PersonRow(person: p.person, detail: p.cursor == nil ? "Away from the board" : "On the board",
+                    PersonRow(person: p.person, detail: p.onBoard ? "On the board" : "Away from the board",
                               editing: p.selection.first.flatMap { model.node($0)?.title })
                         .selectionDisabled()
                 }

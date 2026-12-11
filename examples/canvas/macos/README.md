@@ -30,16 +30,18 @@ The first window offers **New Board** (a fresh seeded room) or a pasted room lin
 
 | Action | How |
 | --- | --- |
-| Pan, zoom | Two-finger scroll; pinch or ⌘-scroll; ⌘= ⌘- ⌘0; ⌘1 or ⇧1 zooms to fit |
+| Pan, zoom | Two-finger scroll; pinch or ⌘-scroll; two-finger double-tap; ⌘= ⌘- ⌘0; ⌘1 or ⇧1 zooms to fit |
 | Tools | Toolbar, or V select, H hand, S sticky, C card, F frame, L connector; hold Space to pan |
 | Add | Double-click the board, click with a tool, or right-click ▸ Add |
-| Edit text | Double-click a node or press Return; Esc or ⌘Return saves |
+| Edit text | Double-click a node or press Return; others see it as you type; Esc, ⌘Return or clicking away saves |
 | Move, resize, select | Drag nodes (a frame carries what is inside it), drag corner handles, drag a marquee, ⇧-click |
 | Arrange | ] and [, Arrange ▸ Bring to Front ⌥⇧⌘F, Send to Back ⌥⇧⌘B, Align, arrow keys nudge (⇧ for 10) |
 | Vote | Click a sticky's +1 pill (again to take it back) |
 | AI layout | Toolbar ✨, Arrange ▸ Ask AI to Lay Out, or the inspector with 2+ items selected; P compares with the live board, Return accepts, Esc discards |
 
 The sidebar lists who is on the board and outlines the frames and notes; the inspector edits the selection, a connector, or the board's title and background, and shows the sync state.
+
+The board is drawn with Core Animation (`CanvasView.swift`, `CanvasLayers.swift`): nodes sit in one layer whose transform is the camera, so panning and zooming move a single matrix, and a display link glides the camera, remote cursors, other people's moves and AI proposals with springs. A node's selection ring is one of its own sublayers, so it moves, tilts and resizes with the node.
 
 ## How it uses Syncbase
 

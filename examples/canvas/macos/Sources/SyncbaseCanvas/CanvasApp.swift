@@ -124,6 +124,9 @@ struct BoardScreen: View {
                 }
             }
             .frame(minWidth: 520, minHeight: 400)
+            // The board runs under a translucent toolbar, so the title bar is not a separate band.
+            .ignoresSafeArea(.container, edges: .top)
+            .toolbarBackground(.hidden, for: .windowToolbar)
         }
         .inspector(isPresented: $showInspector) {
             BoardInspector(model: model)
@@ -141,7 +144,7 @@ struct BoardScreen: View {
     private var subtitle: String {
         let room = model.roomURL.lastPathComponent
         switch model.client.connectionState {
-        case .connected: return model.client.pendingCount > 0 ? "\(room) · Saving…" : "\(room) · Live"
+        case .connected: return "\(room) · Live"
         case .connecting: return "\(room) · Connecting…"
         default: return "\(room) · Offline"
         }
@@ -180,17 +183,7 @@ struct BoardToolbar: ToolbarContent {
             .disabled(!model.ready || model.locked)
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Menu {
-                Picker("New Sticky Color", selection: $model.stickyColor) {
-                    ForEach(NodeColor.allCases) { c in Label(c.label, systemImage: "circle.fill").tint(c.accent).tag(c) }
-                }
-                .pickerStyle(.inline)
-            } label: {
-                Label("Sticky Color", systemImage: "circle.fill")
-                    .foregroundStyle(model.stickyColor.accent)
-            }
-            .help("Color of new stickies")
-
+            StickyColorMenu(model: model)
             Menu {
                 Section(model.selection.count >= 2 ? "Lay out the \(model.selection.count) selected items" : "Lay out the board") {
                     ForEach(LayoutKind.allCases) { k in
@@ -201,20 +194,11 @@ struct BoardToolbar: ToolbarContent {
                 Label("Ask AI", systemImage: "sparkles")
             }
             .help("Ask the layout assistant for a proposal")
-            .disabled(!model.ready || model.proposal?.status == .thinking)
+            .disabled(!model.ready || model.proposal != nil)
         }
-        ToolbarItem(placement: .primaryAction) { Facepile(me: model.me, people: model.people) }
+        ToolbarItem(placement: .primaryAction) { Facepile(model: model) }
         ToolbarItemGroup(placement: .primaryAction) {
-            Menu {
-                Button("Zoom In") { model.zoom(by: 1.2) }
-                Button("Zoom Out") { model.zoom(by: 1 / 1.2) }
-                Button("Actual Size") { model.zoom(by: 1 / model.camera.zoom) }
-                Divider()
-                Button("Zoom to Fit") { withAnimation(.smooth) { model.fit() } }
-            } label: {
-                Text("\(Int((model.camera.zoom * 100).rounded()))%").monospacedDigit().frame(minWidth: 40)
-            }
-            .help("Zoom")
+            ZoomMenu(model: model)
             ShareLink(item: model.roomURL) { Label("Share", systemImage: "square.and.arrow.up") }
                 .help("Share this board's link")
             Button { showInspector.toggle() } label: { Label("Inspector", systemImage: "sidebar.trailing") }
@@ -223,21 +207,59 @@ struct BoardToolbar: ToolbarContent {
     }
 }
 
-/// Who else is on the board.
-struct Facepile: View {
-    let me: Person
-    let people: [Person]
+/// The color new stickies get, shown as a swatch (menu labels in a toolbar are templates,
+/// so a symbol would lose its color).
+struct StickyColorMenu: View {
+    @Bindable var model: BoardModel
 
     var body: some View {
+        Menu {
+            Picker("New Sticky Color", selection: $model.stickyColor) {
+                ForEach(NodeColor.allCases) { c in
+                    Label { Text(c.label) } icon: { Image(nsImage: c.swatch) }.tag(c)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label { Text("Sticky Color") } icon: { Image(nsImage: model.stickyColor.swatch) }
+        }
+        .help("Color of new stickies")
+    }
+}
+
+struct ZoomMenu: View {
+    let model: BoardModel
+
+    var body: some View {
+        Menu {
+            Button("Zoom In") { model.zoom(by: 1.25, animated: true) }
+            Button("Zoom Out") { model.zoom(by: 1 / 1.25, animated: true) }
+            Button("Actual Size") { model.actualSize() }
+            Divider()
+            Button("Zoom to Fit") { model.fit(animated: true) }
+        } label: {
+            Text("\(model.zoomPercent)%").monospacedDigit().frame(minWidth: 40)
+        }
+        .help("Zoom")
+    }
+}
+
+/// Who else is on the board.
+struct Facepile: View {
+    let model: BoardModel
+
+    var body: some View {
+        let people = model.people
         HStack(spacing: -6) {
             ForEach(people.prefix(4)) { p in
                 Avatar(name: p.name, color: p.color, size: 22)
                     .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
                     .help("\(p.name) is here")
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
             }
-            Avatar(name: me.name, color: me.color, size: 22)
+            Avatar(name: model.me.name, color: model.me.color, size: 22)
                 .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
-                .help("You: \(me.name)")
+                .help("You: \(model.me.name)")
         }
         .padding(.horizontal, 4)
         .animation(.snappy, value: people)
@@ -337,10 +359,10 @@ struct BoardCommands: Commands {
                 .disabled(model == nil)
         }
         CommandGroup(after: .toolbar) {
-            Button("Zoom In") { model?.zoom(by: 1.2) }.keyboardShortcut("=")
-            Button("Zoom Out") { model?.zoom(by: 1 / 1.2) }.keyboardShortcut("-")
-            Button("Actual Size") { if let model { model.zoom(by: 1 / model.camera.zoom) } }.keyboardShortcut("0")
-            Button("Zoom to Fit") { withAnimation(.smooth) { model?.fit() } }.keyboardShortcut("1")
+            Button("Zoom In") { model?.zoom(by: 1.25, animated: true) }.keyboardShortcut("=")
+            Button("Zoom Out") { model?.zoom(by: 1 / 1.25, animated: true) }.keyboardShortcut("-")
+            Button("Actual Size") { model?.actualSize() }.keyboardShortcut("0")
+            Button("Zoom to Fit") { model?.fit(animated: true) }.keyboardShortcut("1")
             Divider()
             Button(inspector?.wrappedValue == true ? "Hide Inspector" : "Show Inspector") { inspector?.wrappedValue.toggle() }
                 .keyboardShortcut("i", modifiers: [.command, .option])

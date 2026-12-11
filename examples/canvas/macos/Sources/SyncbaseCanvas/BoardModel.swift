@@ -86,6 +86,13 @@ struct Peer: Identifiable, Equatable {
     let selection: [String]
 }
 
+struct RosterEntry: Identifiable, Equatable {
+    let id: String
+    let person: Person
+    let onBoard: Bool
+    let selection: [String]
+}
+
 struct Camera: Equatable {
     var x: Double = 0
     var y: Double = 0
@@ -232,17 +239,29 @@ final class BoardModel {
 
     @ObservationIgnored private var nodeQuery: SyncbaseLiveQuery<SyncbaseRow>?
     @ObservationIgnored private var connectorQuery: SyncbaseLiveQuery<SyncbaseRow>?
+    @ObservationIgnored private var boardQuery: SyncbaseLiveQuery<SyncbaseRow>?
     private var nodeRows: [SyncbaseRow] = []
     private var connectorRows: [SyncbaseRow] = []
 
-    var camera = Camera()
+    /// What the board shows; the canvas glides it toward `cameraTarget` when one is set.
+    var camera = Camera() {
+        didSet {
+            let percent = Int((camera.zoom * 100).rounded())
+            if percent != zoomPercent { zoomPercent = percent }
+        }
+    }
+    /// The zoom as the toolbar shows it: changes only when the number does, not on every pan.
+    private(set) var zoomPercent = 100
+    /// Where an animated camera move (zoom keys, zoom to fit, reveal) is heading.
+    var cameraTarget: Camera?
     var viewport = CGSize(width: 1200, height: 800)
     var tool: Tool = .select { didSet { connectFrom = nil } }
     private(set) var selection: [String] = []
     var selectedConnector: String?
     private(set) var editingId: String?
-    /// The text being edited inline (committed when editing ends).
-    @ObservationIgnored var draft = ""
+    /// The text being edited inline: saved while typing (at most every 250 ms) and when editing ends.
+    @ObservationIgnored var draft = "" { didSet { scheduleDraftSave() } }
+    @ObservationIgnored private var draftSaveScheduled = false
     var stickyColor: NodeColor = .yellow
     /// Geometry shown instead of the row's while this user drags or resizes.
     private(set) var preview: [String: CGRect] = [:]
@@ -254,8 +273,6 @@ final class BoardModel {
     private(set) var panning = false
     var proposal: Proposal?
     var showLive = false
-    /// Bumped to animate geometry changes (proposal toggles, accepts).
-    private(set) var animationTick = 0
 
     init(roomURL: URL, handle: String) throws {
         self.roomURL = roomURL
@@ -273,6 +290,7 @@ final class BoardModel {
             try await client.connect()
             nodeQuery = client.liveQuery(SyncbaseQuery("CanvasNode").where("boardId", .string(boardId)))
             connectorQuery = client.liveQuery(SyncbaseQuery("Connector").where("boardId", .string(boardId)))
+            boardQuery = client.liveQuery(SyncbaseQuery("Board"))
             ready = true
             publishPresence()
         } catch {
@@ -306,7 +324,9 @@ final class BoardModel {
 
     var connectors: [CanvasConnector] { (connectorQuery?.rows ?? []).map(CanvasConnector.init(row:)) }
 
-    var board: SyncbaseRow? { client.row("Board", boardId) }
+    /// The board row, from a live query so that views reading it redraw only when it changes
+    /// (`client.row` would redraw them on every write).
+    var board: SyncbaseRow? { boardQuery?.rows.first { $0.id == boardId } }
     var boardTitle: String { board?["title"]?.stringValue ?? "Board" }
     var background: String { board?["background"]?.stringValue ?? "dots" }
 
@@ -371,10 +391,20 @@ final class BoardModel {
         }
     }
 
+    /// Who is here, for the sidebar and toolbar. It changes when someone arrives, leaves or
+    /// selects, not with every cursor move, so those views do not redraw at cursor rate.
+    private(set) var roster: [RosterEntry] = []
+
+    /// Called by the canvas, which reads `peers` on every change.
+    func refreshRoster(_ peers: [Peer]) {
+        let next = peers.map { RosterEntry(id: $0.id, person: $0.person, onBoard: $0.cursor != nil, selection: $0.selection) }
+        if next != roster { roster = next }
+    }
+
     /// Distinct people here, other than this window.
     var people: [Person] {
         var seen = Set<String>()
-        return peers.map(\.person).filter { seen.insert($0.handle).inserted }
+        return roster.map(\.person).filter { seen.insert($0.handle).inserted }
     }
 
     func setPointer(_ world: CGPoint?) {
@@ -463,8 +493,19 @@ final class BoardModel {
     /// Save the inline editor's text and close it.
     func endEditing() {
         guard let id = editingId else { return }
+        setText(id, draft)
         editingId = nil
-        if let n = node(id), n.text != draft { try? client.update("CanvasNode", id: id, fields: ["text": .string(draft)]) }
+    }
+
+    /// Others see the text as it is typed, like the web app's editor.
+    private func scheduleDraftSave() {
+        guard editingId != nil, !draftSaveScheduled else { return }
+        draftSaveScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            self.draftSaveScheduled = false
+            if let id = self.editingId { self.setText(id, self.draft) }
+        }
     }
 
     func setText(_ id: String, _ value: String) {
@@ -578,12 +619,21 @@ final class BoardModel {
 
     // MARK: Camera
 
-    func zoom(by factor: Double, at screen: CGPoint? = nil) {
+    static let zoomRange = 0.15...3.0
+
+    /// Zoom about a screen point (the middle by default). Animated zooms (keys, menus) glide and
+    /// compound when repeated; pinches and ⌘-scroll apply at once.
+    func zoom(by factor: Double, at screen: CGPoint? = nil, animated: Bool = false) {
         let s = screen ?? CGPoint(x: viewport.width / 2, y: viewport.height / 2)
-        let zoom = min(3, max(0.15, camera.zoom * factor))
-        let w = camera.toWorld(s)
-        camera = Camera(x: s.x - w.x * zoom, y: s.y - w.y * zoom, zoom: zoom)
+        let from = animated ? (cameraTarget ?? camera) : camera
+        let zoom = min(Self.zoomRange.upperBound, max(Self.zoomRange.lowerBound, from.zoom * factor))
+        let w = from.toWorld(s)
+        let next = Camera(x: s.x - w.x * zoom, y: s.y - w.y * zoom, zoom: zoom)
+        if animated { cameraTarget = next } else { cameraTarget = nil; camera = next }
     }
+
+    /// Zoom to 100% about the middle of the view.
+    func actualSize() { zoom(by: 1 / (cameraTarget ?? camera).zoom, animated: true) }
 
     @ObservationIgnored private var fitted = false
 
@@ -597,6 +647,7 @@ final class BoardModel {
     }
 
     func pan(dx: Double, dy: Double) {
+        cameraTarget = nil
         camera.x += dx
         camera.y += dy
     }
@@ -606,24 +657,22 @@ final class BoardModel {
         guard let r = node(id)?.rect else { return }
         let s = camera.toScreen(r)
         guard !CGRect(origin: .zero, size: viewport).insetBy(dx: 40, dy: 40).contains(s) else { return }
-        withAnimation(.smooth(duration: 0.4)) {
-            camera.x += viewport.width / 2 - s.midX
-            camera.y += viewport.height / 2 - s.midY
-        }
+        cameraTarget = Camera(x: camera.x + viewport.width / 2 - s.midX, y: camera.y + viewport.height / 2 - s.midY, zoom: camera.zoom)
     }
 
-    /// Zoom to fit `ids` (every node when nil).
-    func fit(_ ids: [String]? = nil) {
+    /// Zoom to fit `ids` (every node when nil), gliding there when `animated`.
+    func fit(_ ids: [String]? = nil, animated: Bool = false) {
         let rects = (ids.map { $0.compactMap { node($0)?.rect } } ?? nodes.map(\.rect))
         guard let first = rects.first else { return }
         let bounds = rects.dropFirst().reduce(first) { $0.union($1) }.insetBy(dx: 0, dy: -16).offsetBy(dx: 0, dy: -16)
         let pad = 56.0, bottom = 72.0
         let zoom = min(1.2, max(0.15, min((viewport.width - pad * 2) / bounds.width, (viewport.height - pad - bottom) / bounds.height)))
-        camera = Camera(
+        let next = Camera(
             x: (viewport.width - bounds.width * zoom) / 2 - bounds.minX * zoom,
             y: pad + (viewport.height - pad - bottom - bounds.height * zoom) / 2 - bounds.minY * zoom,
             zoom: zoom
         )
+        if animated { cameraTarget = next } else { cameraTarget = nil; camera = next }
     }
 
     // MARK: Hit testing (screen coordinates)
@@ -682,6 +731,7 @@ final class BoardModel {
     func mouseDown(_ screen: CGPoint, shift: Bool, middle: Bool = false) {
         let w = camera.toWorld(screen)
         if middle || tool == .hand || spaceDown {
+            cameraTarget = nil
             panning = true
             gesture = .pan(start: screen, camera: camera)
             return
@@ -849,7 +899,7 @@ final class BoardModel {
                         ["op": "patch", "model": "CanvasNode", "id": id, "fields": fields, "syncGroups": syncGroups], inOverlay: name
                     )
                 }
-                withAnimation(.smooth(duration: 0.6)) { self.proposal?.status = .ready }
+                self.proposal?.status = .ready
             } catch {
                 self.proposal = nil
             }
@@ -860,13 +910,13 @@ final class BoardModel {
 
     func toggleProposalView() {
         guard proposal?.status == .ready else { return }
-        withAnimation(.smooth(duration: 0.45)) { showLive.toggle() }
+        showLive.toggle()
     }
 
     func discardProposal() {
         guard let p = proposal else { return }
         if p.status != .thinking { _ = try? client.discardOverlay(name: p.name) }
-        withAnimation(.smooth(duration: 0.45)) { proposal = nil }
+        withAnimation(.snappy) { proposal = nil }
     }
 
     func acceptProposal() {
