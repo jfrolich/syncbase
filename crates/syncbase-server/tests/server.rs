@@ -500,8 +500,11 @@ async fn flush_and_compaction_read_segments_and_tail_together() {
             })
             .collect();
         commit(&ws, &["a", "b"], muts).await;
+        // Let the jobs catch up after each batch: a flush every 50 rows, and a compaction once
+        // three level-0 segments wait. Without it, commits that outrun the job thread are
+        // flushed as two big segments and no compaction is due.
+        ws.settle().unwrap();
     }
-    ws.settle().unwrap();
     let state = ws.describe();
     assert!(state.contains("L1"), "a compaction ran: {state}");
 
