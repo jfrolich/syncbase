@@ -29,6 +29,19 @@ const STATUSES: [(&str, f64); 6] = [
     ("canceled", 0.05),
 ];
 
+/// A random fractional index, as examples/linear's seed writes them (`rankKey`): the integer
+/// part `f` and six base-62 digits.
+fn rank_key(r: f64) -> String {
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut n = (r * 62f64.powi(6)) as u64;
+    let mut key = *b"f000000";
+    for d in key[1..].iter_mut().rev() {
+        *d = DIGITS[(n % 62) as usize];
+        n /= 62;
+    }
+    String::from_utf8(key.to_vec()).unwrap()
+}
+
 fn schema() -> SchemaDescriptor {
     serde_json::from_str(
         r#"{"models":{"Issue":{"name":"Issue","loadStrategy":"partial","fields":[
@@ -37,14 +50,14 @@ fn schema() -> SchemaDescriptor {
         {"name":"body","fieldType":"string","indexed":false,"lazy":false},
         {"name":"status","fieldType":"string","indexed":true,"lazy":false},
         {"name":"priority","fieldType":"number","indexed":false,"lazy":false},
-        {"name":"sortOrder","fieldType":"number","indexed":true,"lazy":false},
+        {"name":"sortKey","fieldType":"string","indexed":true,"lazy":false},
         {"name":"teamId","fieldType":"string","indexed":true,"lazy":false},
         {"name":"assigneeId","fieldType":"string","indexed":true,"lazy":false},
         {"name":"cycleId","fieldType":"string","indexed":true,"lazy":false},
         {"name":"projectId","fieldType":"string","indexed":true,"lazy":false}],
-        "indexes":[{"name":"team_status_order","fields":["teamId","status","sortOrder"]},
-                   {"name":"cycle_status_order","fields":["cycleId","status","sortOrder"]},
-                   {"name":"project_status_order","fields":["projectId","status","sortOrder"]}],
+        "indexes":[{"name":"team_status_order","fields":["teamId","status","sortKey"]},
+                   {"name":"cycle_status_order","fields":["cycleId","status","sortKey"]},
+                   {"name":"project_status_order","fields":["projectId","status","sortKey"]}],
         "allowedSyncGroupPrefixes":["team:"]}}}"#,
     )
     .expect("schema")
@@ -80,7 +93,7 @@ fn rows(n: usize) -> Vec<(RowKey, RowState)> {
                 ("body", Value::String("x".repeat(800))),
                 ("status", Value::String(status.into())),
                 ("priority", Value::I64((rnd() * 5.0) as i64)),
-                ("sortOrder", Value::I64((rnd() * 1_000_000.0) as i64)),
+                ("sortKey", Value::String(rank_key(rnd()))),
                 ("teamId", Value::String(team.into())),
                 ("assigneeId", Value::String(format!("u{}", i % 4))),
                 (

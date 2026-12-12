@@ -119,11 +119,11 @@ out.jsHeapGrowthMB = mb(m1.heap - m0.heap);
 if (wasmMemory) out.wasmMemoryMB = mb(wasmMemory.buffer.byteLength - wasmBytes0);
 
 const teamFilter = (i: number) => ({ type: "eq", field: "teamId", value: "t" + ((i % 4) * 5) });
-/** A list group of examples/linear: a team's issues in one status, by `sortOrder`. */
+/** A list group of examples/linear: a team's issues in one status, by `sortKey`. */
 const linearGroup = (i: number, limit?: number) => ({
   model: MODEL,
   filter: { type: "and", clauses: [teamFilter(i), { type: "eq", field: "status", value: STATUSES[i % STATUSES.length] }] },
-  ...(limit !== undefined ? { sort: [{ field: "sortOrder", direction: "asc" }], limit } : {}),
+  ...(limit !== undefined ? { sort: [{ field: "sortKey", direction: "asc" }], limit } : {}),
 });
 const queries = {
   /** 2,500 matches (one team of 20). */
@@ -147,7 +147,7 @@ const queries = {
     eng.query!({
       model: MODEL,
       filter: { type: "and", clauses: [teamFilter(i), { type: "text", field: "title", query: WORDS[(i * 13) % 300]!.slice(0, 3), prefix: true }] },
-      sort: [{ field: "sortOrder", direction: "asc" }],
+      sort: [{ field: "sortKey", direction: "asc" }],
       limit: 100,
     } as unknown as QuerySpec),
 };

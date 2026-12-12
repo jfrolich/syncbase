@@ -86,12 +86,12 @@ function roundTrip(req: Omit<LiveSubscribeRequest, "subId">): Promise<number> {
 }
 
 const team = (i: number) => ({ type: "eq", field: "teamId", value: "t" + ((i % 4) * 5) });
-/** A list group of examples/linear: team `t<5k>`'s issues in one status, by `sortOrder`. */
+/** A list group of examples/linear: team `t<5k>`'s issues in one status, by `sortKey`. */
 const linearGroup = (k: number, status: string, limit?: number) =>
   ({
     model: MODEL,
     filter: { type: "and", clauses: [team(k), { type: "eq", field: "status", value: status }] },
-    ...(limit !== undefined ? { sort: [{ field: "sortOrder", direction: "asc" }], limit } : {}),
+    ...(limit !== undefined ? { sort: [{ field: "sortKey", direction: "asc" }], limit } : {}),
   }) as unknown as QuerySpec;
 const QUERIES: Record<string, (i: number) => Omit<LiveSubscribeRequest, "subId">> = {
   count2500: (i) => ({ spec: { model: MODEL, filter: team(i) } as unknown as QuerySpec, mode: "count" }),
@@ -106,7 +106,7 @@ const QUERIES: Record<string, (i: number) => Omit<LiveSubscribeRequest, "subId">
     spec: {
       model: MODEL,
       filter: { type: "and", clauses: [team(i), { type: "text", field: "title", query: WORDS[(i * 13) % 300]!.slice(0, 3), prefix: true }] },
-      sort: [{ field: "sortOrder", direction: "asc" }],
+      sort: [{ field: "sortKey", direction: "asc" }],
       limit: 100,
     } as unknown as QuerySpec,
     mode: "rows",

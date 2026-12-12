@@ -2,12 +2,13 @@
  * Synthetic issues for the engine benchmark: about 1 KB per row (title of 8
  * words with full text, body of 60 words, indexed teamId / status / priority /
  * assigneeId, compound team_status index, one sync group per team), and a manual order
- * (`sortOrder`) with the compound index examples/linear's list reads (team, status, sortOrder).
+ * (`sortKey`, a fractional index) with the compound index examples/linear's list reads (team,
+ * status, sortKey).
  *
  * Deterministic: the same `rows` always produce the same data.
  */
 
-import type { RowKey, RowState, SchemaDescriptor, ServerBatch } from "../../../packages/client/src/index.ts";
+import { type RowKey, type RowState, type SchemaDescriptor, type ServerBatch, fractionalKeysBetween } from "../../../packages/client/src/index.ts";
 
 export const MODEL = "Issue";
 export const TEAMS = 20;
@@ -25,11 +26,11 @@ export const schema = {
         { name: "status", fieldType: "string", indexed: true, lazy: false },
         { name: "priority", fieldType: "number", indexed: true, lazy: false },
         { name: "assigneeId", fieldType: "string", indexed: true, lazy: false },
-        { name: "sortOrder", fieldType: "number", indexed: true, lazy: false },
+        { name: "sortKey", fieldType: "string", indexed: true, lazy: false },
       ],
       indexes: [
         { name: "team_status", fields: ["teamId", "status"] },
-        { name: "team_status_order", fields: ["teamId", "status", "sortOrder"] },
+        { name: "team_status_order", fields: ["teamId", "status", "sortKey"] },
       ],
       allowedSyncGroupPrefixes: ["team:"],
     },
@@ -49,7 +50,7 @@ export interface IssueValues {
   status: string;
   priority: number;
   assigneeId: string;
-  sortOrder: number;
+  sortKey: string;
 }
 
 /** Field values of rows `0..rows`, generated in order from one seeded LCG. */
@@ -63,6 +64,8 @@ export function generateValues(rows: number): IssueValues[] {
     for (let i = 0; i < n; i++) o.push(WORDS[Math.floor(rnd() * rnd() * WORDS.length)]!);
     return o.join(" ");
   };
+  // The keys a list of `rows` items gets when built in order (`fractionalKeysBetween`).
+  const sortKeys = fractionalKeysBetween(null, null, rows, { jitter: false });
   const out: IssueValues[] = [];
   for (let i = 0; i < rows; i++) {
     out.push({
@@ -75,7 +78,7 @@ export function generateValues(rows: number): IssueValues[] {
       priority: i % 5,
       assigneeId: "u" + (i % 200),
       // A manual order unrelated to the id order.
-      sortOrder: ((i * 7919) % rows) + 0.5,
+      sortKey: sortKeys[(i * 7919) % rows]!,
     });
   }
   return out;
