@@ -165,47 +165,190 @@ export const LwwSetCrdtCodec: CrdtCodec<LwwSetDoc> = {
 
 // ──────────────────── 3. Fractional-Index Order (Kanban / Lists) ────────────────────
 
-const ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const MID_CHAR = ALPHABET[Math.floor(ALPHABET.length / 2)]!;
+// Fractional indexing as in David Greenspan's "Implementing Fractional Indexing"
+// (https://observablehq.com/@dgreensp/implementing-fractional-indexing) and its CC0 ports
+// (rocicorp/fractional-indexing, tldraw). A key is an integer part, whose head character
+// gives its length (`a0`..`az`, `b00`.., and `Zz`, `Zy`.. below `a0`), then a base-62
+// fraction that never ends in `0`. Appending or prepending steps the integer, so a list
+// built at one end keeps keys of a few characters instead of growing one per few inserts.
+
+const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/** The integer part with no key before it: keys must stay above it so a prepend always fits. */
+const SMALLEST_INTEGER = `A${"0".repeat(26)}`;
+/**
+ * Random bisections per key. Two clients inserting into the same gap at once land on the
+ * same key with probability 2^-16, for about 3 more characters per key.
+ */
+const JITTER_BITS = 16;
+
+export interface FractionalKeyOptions {
+  /**
+   * Spread the key randomly inside its slot, so clients inserting into the same gap at once
+   * get different keys. Default `true`; pass `false` for repeatable keys, such as a seed.
+   */
+  jitter?: boolean;
+}
+
+function digitValue(c: string): number {
+  const code = c.charCodeAt(0);
+  return code <= 57 ? code - 48 : code <= 90 ? code - 55 : code - 61;
+}
+
+function integerLength(head: string): number {
+  if (head >= "a" && head <= "z") return head.charCodeAt(0) - 95; // 'a' -> 2
+  if (head >= "A" && head <= "Z") return 92 - head.charCodeAt(0); // 'Z' -> 2
+  throw new Error(`invalid fractional key head '${head}'`);
+}
+
+function integerPart(key: string): string {
+  const n = integerLength(key[0]!);
+  if (n > key.length) throw new Error(`invalid fractional key '${key}'`);
+  return key.slice(0, n);
+}
+
+function validateKey(key: string): void {
+  if (key === SMALLEST_INTEGER) throw new Error(`invalid fractional key '${key}'`);
+  const int = integerPart(key);
+  for (let i = 1; i < key.length; i++) {
+    if (!DIGITS.includes(key[i]!)) throw new Error(`invalid fractional key '${key}'`);
+  }
+  if (key.length > int.length && key.endsWith("0")) throw new Error(`invalid fractional key '${key}' (trailing 0)`);
+}
+
+/** A fraction strictly between `a` (may be "") and `b` (null: 1). Neither ends in `0`. */
+function midpoint(a: string, b: string | null): string {
+  if (b !== null) {
+    let n = 0;
+    while ((a[n] ?? "0") === b[n]) n++;
+    if (n > 0) return b.slice(0, n) + midpoint(a.slice(n), b.slice(n));
+  }
+  const da = a ? digitValue(a[0]!) : 0;
+  const db = b !== null ? digitValue(b[0]!) : DIGITS.length;
+  if (db - da > 1) return DIGITS[Math.round((da + db) / 2)]!;
+  if (b !== null && b.length > 1) return b[0]!;
+  return DIGITS[da]! + midpoint(a.slice(1), null);
+}
+
+function incrementInteger(x: string): string | null {
+  const head = x[0]!;
+  const digs = x.slice(1).split("");
+  for (let i = digs.length - 1; i >= 0; i--) {
+    const d = digitValue(digs[i]!) + 1;
+    if (d < DIGITS.length) {
+      digs[i] = DIGITS[d]!;
+      return head + digs.join("");
+    }
+    digs[i] = "0";
+  }
+  if (head === "Z") return "a0";
+  if (head === "z") return null;
+  const h = String.fromCharCode(head.charCodeAt(0) + 1);
+  if (h > "a") digs.push("0");
+  else digs.pop();
+  return h + digs.join("");
+}
+
+function decrementInteger(x: string): string | null {
+  const head = x[0]!;
+  const digs = x.slice(1).split("");
+  for (let i = digs.length - 1; i >= 0; i--) {
+    const d = digitValue(digs[i]!) - 1;
+    if (d >= 0) {
+      digs[i] = DIGITS[d]!;
+      return head + digs.join("");
+    }
+    digs[i] = "z";
+  }
+  if (head === "a") return "Zz";
+  if (head === "A") return null;
+  const h = String.fromCharCode(head.charCodeAt(0) - 1);
+  if (h < "Z") digs.push("z");
+  else digs.pop();
+  return h + digs.join("");
+}
+
+/** The key between two valid keys (or list ends), without jitter or input checks. */
+function keyBetween(a: string | null, b: string | null): string {
+  if (a === null) {
+    if (b === null) return "a0";
+    const ib = integerPart(b);
+    if (ib === SMALLEST_INTEGER) return ib + midpoint("", b.slice(ib.length));
+    if (ib < b) return ib;
+    const res = decrementInteger(ib);
+    if (res === null) throw new Error("no fractional key fits before the smallest key");
+    return res;
+  }
+  const ia = integerPart(a);
+  const fa = a.slice(ia.length);
+  if (b === null) return incrementInteger(ia) ?? ia + midpoint(fa, null);
+  const ib = integerPart(b);
+  if (ia === ib) return ia + midpoint(fa, b.slice(ib.length));
+  const i = incrementInteger(ia);
+  if (i === null) throw new Error("no fractional key fits after the largest key");
+  return i < b ? i : ia + midpoint(fa, null);
+}
+
+/** `n` evenly spaced keys between `a` and `b`, in order, without jitter or input checks. */
+function keysBetween(a: string | null, b: string | null, n: number): string[] {
+  if (n <= 0) return [];
+  if (n === 1) return [keyBetween(a, b)];
+  if (b === null) {
+    const out = [keyBetween(a, null)];
+    while (out.length < n) out.push(keyBetween(out[out.length - 1]!, null));
+    return out;
+  }
+  if (a === null) {
+    const out = [keyBetween(null, b)];
+    while (out.length < n) out.push(keyBetween(null, out[out.length - 1]!));
+    return out.reverse();
+  }
+  const mid = Math.floor(n / 2);
+  const c = keyBetween(a, b);
+  return [...keysBetween(a, c, mid), c, ...keysBetween(c, b, n - mid - 1)];
+}
+
+/** A random key strictly between `lo` and `hi`: a random walk of bisections. */
+function jitterBetween(lo: string, hi: string): string {
+  let key = keyBetween(lo, hi);
+  for (let i = 0; i < JITTER_BITS; i++) {
+    if (Math.random() < 0.5) lo = key;
+    else hi = key;
+    key = keyBetween(lo, hi);
+  }
+  return key;
+}
 
 /**
- * Compute a lexicographically ordered key strictly between `prev` and `next`.
- * Deterministic across all platforms (Kanban drag-and-drop, checklist ordering).
+ * `n` sort keys in ascending order, strictly between `prev` and `next` (`null`: the start or
+ * end of the list), evenly spaced so the keys stay short. Use it to insert several items at
+ * once or to seed a list.
  */
-export function fractionalKeyBetween(prev: string | null, next: string | null): string {
-  const a = prev ?? "";
-  const b = next ?? "";
-  if (a && b && a >= b) {
-    throw new Error(`fractionalKeyBetween requires prev < next (got '${a}' >= '${b}')`);
+export function fractionalKeysBetween(
+  prev: string | null,
+  next: string | null,
+  n: number,
+  options: FractionalKeyOptions = {},
+): string[] {
+  if (prev !== null) validateKey(prev);
+  if (next !== null) validateKey(next);
+  if (prev !== null && next !== null && prev >= next) {
+    throw new Error(`fractionalKeyBetween requires prev < next (got '${prev}' >= '${next}')`);
   }
+  if (options.jitter === false) return keysBetween(prev, next, n);
+  // Each key takes a random place in its own slot between two evenly spaced keys, so the
+  // keys stay in order and the ends of the list still step the integer part.
+  const bounds = keysBetween(prev, next, n + 1);
+  return Array.from({ length: n }, (_, i) => jitterBetween(bounds[i]!, bounds[i + 1]!));
+}
 
-  let i = 0;
-  let prefix = "";
-  let candidate = "";
-  while (true) {
-    const lo = i < a.length ? ALPHABET.indexOf(a[i]!) : 0;
-    const hi = b.length > 0 && i < b.length ? ALPHABET.indexOf(b[i]!) : ALPHABET.length;
-    if (hi - lo > 1) {
-      const mid = Math.floor((lo + hi) / 2);
-      candidate = prefix + ALPHABET[mid]!;
-      break;
-    }
-    prefix += i < a.length ? a[i]! : ALPHABET[0]!;
-    i++;
-    if (i > 64) {
-      candidate = `${prefix}${MID_CHAR}`;
-      break;
-    }
-  }
-  const strictlyBetween = (key: string) =>
-    (a.length === 0 || a < key) && (b.length === 0 || key < b);
-  if (!strictlyBetween(candidate)) {
-    candidate = `${a}${MID_CHAR}`;
-    if (!strictlyBetween(candidate)) {
-      throw new Error(`no fractional key fits between '${a}' and '${b}'`);
-    }
-  }
-  return candidate;
+/**
+ * A sort key strictly between `prev` and `next` (`null`: the start or end of the list): the
+ * fractional index of an item placed between those neighbours. Keys compare as plain
+ * strings. Deterministic across TypeScript, Swift (`FractionalOrder.keyBetween`) and Rust
+ * (`fractional_key_between`) with `{ jitter: false }`.
+ */
+export function fractionalKeyBetween(prev: string | null, next: string | null, options?: FractionalKeyOptions): string {
+  return fractionalKeysBetween(prev, next, 1, options)[0]!;
 }
 
 export interface FractionalOrderState {

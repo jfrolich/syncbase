@@ -391,17 +391,32 @@ proptest! {
 
 const ALPHABET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-/// Valid fractional keys never end in the minimum digit `'0'` (otherwise no
-/// key fits between `k` and `k + "0"`).
+/// Valid fractional keys: an integer part whose head gives its length (`a0`, `Zz`, `b00`),
+/// then a fraction that never ends in the minimum digit `'0'`.
 fn arb_key() -> impl Strategy<Value = String> {
-    prop::collection::vec(0usize..62, 1..7).prop_map(|idx| {
-        let mut s: String = idx.iter().map(|&i| ALPHABET.as_bytes()[i] as char).collect();
-        if s.ends_with('0') {
-            s.pop();
-            s.push('V');
-        }
-        s
-    })
+    (
+        prop::sample::select(b"XYZabc".to_vec()),
+        prop::collection::vec(0usize..62, 4),
+        prop::collection::vec(0usize..62, 0..5),
+    )
+        .prop_map(|(head, int, frac)| {
+            let len = if head >= b'a' {
+                (head - b'a') as usize + 1
+            } else {
+                (b'Z' - head) as usize + 1
+            };
+            let mut s = String::from(head as char);
+            s.extend(
+                int.iter()
+                    .take(len)
+                    .map(|&i| ALPHABET.as_bytes()[i] as char),
+            );
+            s.extend(frac.iter().map(|&i| ALPHABET.as_bytes()[i] as char));
+            while s.len() > len + 1 && s.ends_with('0') {
+                s.pop();
+            }
+            s
+        })
 }
 
 fn assert_between(prev: Option<&str>, next: Option<&str>, key: &str) -> Result<(), TestCaseError> {
@@ -411,7 +426,18 @@ fn assert_between(prev: Option<&str>, next: Option<&str>, key: &str) -> Result<(
     if let Some(n) = next {
         prop_assert_eq!(js_str_cmp(key, n), Ordering::Less, "{:?} !< {:?}", key, n);
     }
-    prop_assert!(!key.ends_with('0'), "generated key {:?} ends in '0'", key);
+    let head = key.as_bytes()[0];
+    let int_len = if head >= b'a' {
+        (head - b'a') as usize + 2
+    } else {
+        (b'Z' - head) as usize + 2
+    };
+    prop_assert!(
+        key.len() == int_len || !key.ends_with('0'),
+        "generated key {:?} has a fraction ending in '0'",
+        key
+    );
+
     Ok(())
 }
 

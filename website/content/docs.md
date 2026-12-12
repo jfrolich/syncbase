@@ -449,7 +449,9 @@ task.sortKey = fractionalKeyBetween(tasks[i - 1]?.sortKey ?? null, tasks[i]?.sor
 await task.save();
 ```
 
-Keys compare as plain strings, so `orderBy`, `whereRange` and compound indexes ending in the key page through the list in order. Two clients inserting into the same gap at once can produce the same key; add a second `orderBy` as a tie-breaker.
+Keys compare as plain strings, so `orderBy`, `whereRange` and compound indexes ending in the key page through the list in order. They follow David Greenspan's fractional indexing: `a0`, `a1`, … with `Zz` before `a0`, so appending or prepending keeps keys a few characters long. Each key also takes a random place in its gap, so two clients inserting into the same gap at once get different keys (1 in 65,536 still collide); add a second `orderBy`, such as `createdAt`, as a tie-breaker.
+
+`fractionalKeysBetween(prev, next, n)` returns `n` evenly spaced keys, to insert several items at once or seed a list. Pass `{ jitter: false }` to either function for repeatable keys, such as a seed that must be the same on every server. Swift has the same functions as `FractionalOrder.keyBetween` and `FractionalOrder.keysBetween`.
 
 To order a small set held by one parent, such as the stacking order of shapes on a board, use a `FractionalOrderCrdtCodec` field on the parent instead (see [CRDT fields](#crdt-fields)): `doc.moveBetween(itemId, afterId, beforeId)` and `doc.orderedIds()`.
 
@@ -558,7 +560,7 @@ for await (const token of llm.stream(prompt)) text.insert(text.length, token);
 
 Local edits on `controller.doc` are captured automatically (via the codec's `onLocalUpdate`), sent as `crdtUpdate` ops, relayed peer-to-peer through the fan-out DO with no sequencer round trip, and later sequenced and compacted into checkpoints.
 
-**Built-in codecs** (also understood by the Rust compactor): `createYjsCodec(Y)` (rich text, Yjs-compatible via `yrs`), `FractionalOrderCrdtCodec` (list ordering, with `fractionalKeyBetween`), `PnCounterCrdtCodec` (counters), `LwwSetCrdtCodec` (sets), `SimpleTextCrdtCodec`.
+**Built-in codecs** (also understood by the Rust compactor): `createYjsCodec(Y)` (rich text, Yjs-compatible via `yrs`), `FractionalOrderCrdtCodec` (ordering a small set, see [Ordering lists](#ordering-lists)), `PnCounterCrdtCodec` (counters), `LwwSetCrdtCodec` (sets), `SimpleTextCrdtCodec`.
 
 **Custom codecs** implement:
 

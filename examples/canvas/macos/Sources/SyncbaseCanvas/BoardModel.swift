@@ -579,11 +579,11 @@ final class BoardModel {
         var changed = false
         for id in front ? sorted : sorted.reversed() {
             let now = order.orderedIds
-            if front, now.last != id {
-                order = order.moving(id, after: now.last, before: nil)
+            if front, now.last != id, let moved = try? order.moving(id, after: now.last, before: nil) {
+                order = moved
                 changed = true
-            } else if !front, now.first != id {
-                order = order.moving(id, after: nil, before: now.first)
+            } else if !front, now.first != id, let moved = try? order.moving(id, after: nil, before: now.first) {
+                order = moved
                 changed = true
             }
         }

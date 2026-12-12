@@ -15,14 +15,14 @@ function richTextUpdate(markdown: string): Uint8Array {
 const KEY_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /**
- * The fractional index of rank `n` (0 <= n < 62^6) for seeding many rows at once: six fixed-width
- * base-62 digits, so keys sort like their ranks, and a final "V" so `fractionalKeyBetween` always
- * finds room before one. Appending keys one by one would grow them a character every few rows.
+ * The fractional index of rank `n` (0 <= n < 62^6), for seeding many rows without sorting
+ * them first: the integer part `f` + six base-62 digits, a valid key that sorts like its rank
+ * and after the demo issues' `a1`..`a6`.
  */
 export function rankKey(n: number): string {
   let key = "";
   for (let i = 0; i < 6; i++, n = Math.floor(n / 62)) key = KEY_DIGITS[n % 62] + key;
-  return `${key}V`;
+  return `f${key}`;
 }
 
 /** Seed mutations for a realistic Linear workspace (shared by the Bun dev server and the Cloudflare demo rooms). */

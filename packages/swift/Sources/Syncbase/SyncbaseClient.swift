@@ -157,12 +157,15 @@ public enum SyncbaseError: Error, CustomStringConvertible {
     case upgradeRequired(String)
     /// A command handler refused a write (or none is registered).
     case command(String)
+    /// An argument the client cannot use, such as a malformed fractional key.
+    case invalidArgument(String)
 
     public var description: String {
         switch self {
         case let .http(status, path, body): "\(path) failed (\(status)): \(body.prefix(300))"
         case let .upgradeRequired(reason): "upgrade required: \(reason)"
         case let .command(reason): reason
+        case let .invalidArgument(reason): reason
         }
     }
 }

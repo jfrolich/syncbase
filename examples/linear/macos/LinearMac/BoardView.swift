@@ -148,10 +148,11 @@ final class BoardDrag {
         }
         let others = column.issues.filter { $0.id != issue.id }
         let unmoved = target == source.status && index == min(source.index, others.count)
-        // The card's fractional index between its new neighbours; an empty column keeps its key.
-        let above = index > 0 && index <= others.count ? others[index - 1].sortKey : nil
-        let below = index < others.count ? others[index].sortKey : nil
-        let sortKey = above == nil && below == nil ? nil : FractionalOrder.keyBetween(above, below)
+        // The card's fractional index between its new neighbours; with none, it keeps its key.
+        let above = index > 0 && index <= others.count ? others[index - 1].sortKey : ""
+        let below = index < others.count ? others[index].sortKey : ""
+        let sortKey = above.isEmpty && below.isEmpty
+            ? nil : try? FractionalOrder.keyBetween(above.isEmpty ? nil : above, below.isEmpty ? nil : below)
         settle(at: gapFrame) {
             // The written card takes the gap's place in the same frame: no jump, no fade.
             self.withoutAnimation {

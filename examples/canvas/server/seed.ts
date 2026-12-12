@@ -1,4 +1,4 @@
-import { FractionalOrderCrdtCodec, FractionalOrderDoc, type MutationOp, type PendingMutation, PnCounterCrdtCodec, PnCounterDoc } from "@syncbase/client";
+import { FractionalOrderCrdtCodec, FractionalOrderDoc, fractionalKeysBetween, type MutationOp, type PendingMutation, PnCounterCrdtCodec, PnCounterDoc } from "@syncbase/client";
 import type { ConnectorStyle, NodeColor, NodeKind } from "../src/shared/models.ts";
 
 /** The seeded board. */
@@ -67,15 +67,12 @@ export function canvasSeedMutations(): PendingMutation[] {
     { op: "put", model: "Board", id: CANVAS_BOARD_ID, fields: { title: "Syncbase architecture brainstorm", background: "dots" }, syncGroups },
   ];
 
-  // Back to front: frames first, then everything else in seed order. Timestamps are fixed so
-  // the seed is the same on every server.
-  const order = new FractionalOrderDoc();
-  let prev: string | null = null;
+  // Back to front: frames first, then everything else in seed order. Keys without jitter and
+  // fixed timestamps, so the seed is the same on every server.
   const layered = [...NODES.filter((n) => n.kind === "frame"), ...NODES.filter((n) => n.kind !== "frame")];
-  layered.forEach((n, i) => {
-    order.moveBetween(n.id, prev, null, i + 1);
-    prev = n.id;
-  });
+  const keys = fractionalKeysBetween(null, null, layered.length, { jitter: false });
+  const order = new FractionalOrderDoc();
+  order.mergeState({ positions: Object.fromEntries(layered.map((n, i) => [n.id, { key: keys[i]!, ts: i + 1 }])) });
   ops.push({
     op: "crdtUpdate", model: "Board", id: CANVAS_BOARD_ID, field: "layerOrder",
     update: FractionalOrderCrdtCodec.encodeState(order), syncGroups,

@@ -226,67 +226,231 @@ impl LwwSet {
     }
 }
 
-const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const MID_CHAR: u8 = ALPHABET[ALPHABET.len() / 2];
+// Fractional indexing (David Greenspan's algorithm, as `fractionalKeysBetween` in TS with
+// `{ jitter: false }`): an integer part whose head gives its length (`a0`, `Zz`, `b00`), then
+// a base-62 fraction that never ends in '0'. Appends step the integer, so keys stay short.
 
-fn alphabet_index(c: Option<&u8>) -> i64 {
-    c.and_then(|c| ALPHABET.iter().position(|a| a == c))
-        .map_or(-1, |i| i as i64)
+const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const SMALLEST_INTEGER: &[u8] = b"A00000000000000000000000000";
+
+fn digit_value(c: u8) -> Option<usize> {
+    match c {
+        b'0'..=b'9' => Some((c - b'0') as usize),
+        b'A'..=b'Z' => Some((c - b'A') as usize + 10),
+        b'a'..=b'z' => Some((c - b'a') as usize + 36),
+        _ => None,
+    }
 }
 
-/// Key strictly between `prev` and `next` in ASCII order, matching
-/// `fractionalKeyBetween` in TS for valid keys (alphabet-only, not ending in
-/// '0'). Returns `Err` instead of an out-of-order key when no key fits.
-pub fn fractional_key_between(prev: Option<&str>, next: Option<&str>) -> Result<String> {
-    let a = prev.unwrap_or("").as_bytes();
-    let b = next.unwrap_or("").as_bytes();
-    if !a.is_empty() && !b.is_empty() && a >= b {
-        return Err(Error::Validation(format!(
-            "fractional_key_between requires prev < next (got '{}' >= '{}')",
-            String::from_utf8_lossy(a),
-            String::from_utf8_lossy(b)
-        )));
+fn invalid_key(key: &[u8]) -> Error {
+    Error::Validation(format!(
+        "invalid fractional key '{}'",
+        String::from_utf8_lossy(key)
+    ))
+}
+
+fn integer_part(key: &[u8]) -> Result<&[u8]> {
+    let n = match key.first() {
+        Some(h @ b'a'..=b'z') => (h - b'a') as usize + 2,
+        Some(h @ b'A'..=b'Z') => (b'Z' - h) as usize + 2,
+        _ => return Err(invalid_key(key)),
+    };
+    key.get(..n).ok_or_else(|| invalid_key(key))
+}
+
+fn validate_key(key: &[u8]) -> Result<()> {
+    let int = integer_part(key)?;
+    if key == SMALLEST_INTEGER
+        || key[1..].iter().any(|&c| digit_value(c).is_none())
+        || (key.len() > int.len() && key.last() == Some(&b'0'))
+    {
+        return Err(invalid_key(key));
     }
-    let mut prefix: Vec<u8> = Vec::new();
-    let mut i = 0;
-    loop {
-        let lo = if i < a.len() {
-            alphabet_index(a.get(i))
-        } else {
-            0
-        };
-        let hi = if !b.is_empty() && i < b.len() {
-            alphabet_index(b.get(i))
-        } else {
-            ALPHABET.len() as i64
-        };
-        if hi - lo > 1 {
-            let mid = (lo + hi).div_euclid(2);
-            prefix.push(ALPHABET[mid as usize]);
-            break;
-        }
-        prefix.push(if i < a.len() { a[i] } else { ALPHABET[0] });
-        i += 1;
-        if i > 64 {
-            prefix.push(MID_CHAR);
-            break;
+    Ok(())
+}
+
+/// A fraction strictly between `a` (may be empty) and `b` (`None`: 1).
+fn midpoint(a: &[u8], b: Option<&[u8]>) -> Vec<u8> {
+    if let Some(b) = b {
+        let n = (0..b.len())
+            .take_while(|&i| a.get(i).copied().unwrap_or(b'0') == b[i])
+            .count();
+        if n > 0 {
+            let mut out = b[..n].to_vec();
+            out.extend(midpoint(a.get(n..).unwrap_or(&[]), Some(&b[n..])));
+            return out;
         }
     }
-    // The digit walk assumes alphabet-only bounds that do not end in '0'. For
-    // other bounds, fall back to `prev + MID_CHAR`, and never return a key
-    // outside `(prev, next)`.
-    let strictly_between = |key: &[u8]| (a.is_empty() || a < key) && (b.is_empty() || key < b);
-    if !strictly_between(&prefix) {
-        prefix = [a, &[MID_CHAR]].concat();
-        if !strictly_between(&prefix) {
+    let da = a.first().and_then(|&c| digit_value(c)).unwrap_or(0);
+    let db = b.map_or(DIGITS.len(), |b| digit_value(b[0]).unwrap_or(0));
+    if db - da > 1 {
+        return vec![DIGITS[(da + db).div_ceil(2)]];
+    }
+    if let Some(b) = b.filter(|b| b.len() > 1) {
+        return vec![b[0]];
+    }
+    let mut out = vec![DIGITS[da]];
+    out.extend(midpoint(a.get(1..).unwrap_or(&[]), None));
+    out
+}
+
+fn increment_integer(x: &[u8]) -> Option<Vec<u8>> {
+    let mut digs = x[1..].to_vec();
+    for i in (0..digs.len()).rev() {
+        let d = digit_value(digs[i])? + 1;
+        if d < DIGITS.len() {
+            digs[i] = DIGITS[d];
+            return Some([&x[..1], &digs[..]].concat());
+        }
+        digs[i] = b'0';
+    }
+    match x[0] {
+        b'Z' => Some(b"a0".to_vec()),
+        b'z' => None,
+        h => {
+            if h + 1 > b'a' {
+                digs.push(b'0')
+            } else {
+                digs.pop();
+            }
+            Some([&[h + 1][..], &digs[..]].concat())
+        }
+    }
+}
+
+fn decrement_integer(x: &[u8]) -> Option<Vec<u8>> {
+    let mut digs = x[1..].to_vec();
+    for i in (0..digs.len()).rev() {
+        let d = digit_value(digs[i])?;
+        if d > 0 {
+            digs[i] = DIGITS[d - 1];
+            return Some([&x[..1], &digs[..]].concat());
+        }
+        digs[i] = b'z';
+    }
+    match x[0] {
+        b'a' => Some(b"Zz".to_vec()),
+        b'A' => None,
+        h => {
+            if h - 1 < b'Z' {
+                digs.push(b'z')
+            } else {
+                digs.pop();
+            }
+            Some([&[h - 1][..], &digs[..]].concat())
+        }
+    }
+}
+
+/// The key between two valid keys (or list ends).
+fn key_between(a: Option<&[u8]>, b: Option<&[u8]>) -> Result<Vec<u8>> {
+    let Some(a) = a else {
+        let Some(b) = b else {
+            return Ok(b"a0".to_vec());
+        };
+        let ib = integer_part(b)?;
+        if ib == SMALLEST_INTEGER {
+            return Ok([ib, &midpoint(&[], Some(&b[ib.len()..]))].concat());
+        }
+        if ib.len() < b.len() {
+            return Ok(ib.to_vec());
+        }
+        return decrement_integer(ib).ok_or_else(|| {
+            Error::Validation("no fractional key fits before the smallest key".into())
+        });
+    };
+    let ia = integer_part(a)?;
+    let fa = &a[ia.len()..];
+    let Some(b) = b else {
+        return Ok(increment_integer(ia).unwrap_or_else(|| [ia, &midpoint(fa, None)].concat()));
+    };
+    let ib = integer_part(b)?;
+    if ia == ib {
+        return Ok([ia, &midpoint(fa, Some(&b[ib.len()..]))].concat());
+    }
+    let i = increment_integer(ia)
+        .ok_or_else(|| Error::Validation("no fractional key fits after the largest key".into()))?;
+    Ok(if i.as_slice() < b {
+        i
+    } else {
+        [ia, &midpoint(fa, None)].concat()
+    })
+}
+
+fn keys_between(
+    a: Option<&[u8]>,
+    b: Option<&[u8]>,
+    n: usize,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    match n {
+        0 => {}
+        1 => out.push(key_between(a, b)?),
+        _ if b.is_none() => {
+            let mut c = key_between(a, None)?;
+            for _ in 1..n {
+                let next = key_between(Some(&c), None)?;
+                out.push(std::mem::replace(&mut c, next));
+            }
+            out.push(c);
+        }
+        _ if a.is_none() => {
+            let start = out.len();
+            let mut c = key_between(None, b)?;
+            for _ in 1..n {
+                let next = key_between(None, Some(&c))?;
+                out.push(std::mem::replace(&mut c, next));
+            }
+            out.push(c);
+            out[start..].reverse();
+        }
+        _ => {
+            let c = key_between(a, b)?;
+            keys_between(a, Some(&c), n / 2, out)?;
+            out.push(c.clone());
+            keys_between(Some(&c), b, n - n / 2 - 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// `n` sort keys in ascending order strictly between `prev` and `next` (`None`: the start or
+/// end of the list), evenly spaced. The same keys as `fractionalKeysBetween(prev, next, n,
+/// { jitter: false })` in TS; clients add jitter so concurrent inserts do not collide.
+pub fn fractional_keys_between(
+    prev: Option<&str>,
+    next: Option<&str>,
+    n: usize,
+) -> Result<Vec<String>> {
+    let (a, b) = (prev.map(str::as_bytes), next.map(str::as_bytes));
+    if let Some(a) = a {
+        validate_key(a)?;
+    }
+    if let Some(b) = b {
+        validate_key(b)?;
+    }
+    if let (Some(a), Some(b)) = (a, b) {
+        if a >= b {
             return Err(Error::Validation(format!(
-                "no fractional key fits between '{}' and '{}'",
+                "fractional_key_between requires prev < next (got '{}' >= '{}')",
                 String::from_utf8_lossy(a),
                 String::from_utf8_lossy(b)
             )));
         }
     }
-    Ok(String::from_utf8_lossy(&prefix).into_owned())
+    let mut out = Vec::with_capacity(n);
+    keys_between(a, b, n, &mut out)?;
+    // Keys are ASCII digits by construction.
+    Ok(out
+        .into_iter()
+        .map(|k| String::from_utf8(k).expect("ASCII key"))
+        .collect())
+}
+
+/// A sort key strictly between `prev` and `next` (`None`: the start or end of the list),
+/// matching `fractionalKeyBetween(prev, next, { jitter: false })` in TS.
+pub fn fractional_key_between(prev: Option<&str>, next: Option<&str>) -> Result<String> {
+    Ok(fractional_keys_between(prev, next, 1)?.remove(0))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -506,11 +670,46 @@ mod tests {
 
     #[test]
     fn fractional_keys_match_typescript() {
-        assert_eq!(fractional_key_between(None, None).unwrap(), "V");
-        assert_eq!(fractional_key_between(Some("V"), None).unwrap(), "k");
-        assert_eq!(fractional_key_between(None, Some("V")).unwrap(), "F");
-        assert_eq!(fractional_key_between(Some("V"), Some("W")).unwrap(), "VV");
-        assert!(fractional_key_between(Some("b"), Some("a")).is_err());
+        // Vectors from rocicorp/fractional-indexing, shared with the TS and Swift tests.
+        for (a, b, want) in [
+            (None, None, "a0"),
+            (None, Some("a0"), "Zz"),
+            (Some("a0"), None, "a1"),
+            (Some("a0"), Some("a1"), "a0V"),
+            (Some("a0V"), Some("a1"), "a0l"),
+            (Some("Zz"), Some("a01"), "a0"),
+            (None, Some("Y00"), "Xzzz"),
+            (Some("bzz"), None, "c000"),
+            (Some("a0"), Some("a0G"), "a08"),
+            (Some("b125"), Some("b129"), "b127"),
+            (
+                Some("zzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+                None,
+                "zzzzzzzzzzzzzzzzzzzzzzzzzzzV",
+            ),
+        ] {
+            assert_eq!(fractional_key_between(a, b).unwrap(), want, "{a:?} {b:?}");
+        }
+        assert_eq!(
+            fractional_keys_between(Some("a0"), Some("a1"), 2).unwrap(),
+            ["a0G", "a0V"]
+        );
+        assert_eq!(
+            fractional_keys_between(None, Some("a0"), 2).unwrap(),
+            ["Zy", "Zz"]
+        );
+        assert_eq!(
+            fractional_keys_between(None, None, 3).unwrap(),
+            ["a0", "a1", "a2"]
+        );
+        for (a, b) in [
+            (Some("a1"), Some("a0")),
+            (Some("a00"), None),
+            (Some("V"), None),
+            (None, Some("A00000000000000000000000000")),
+        ] {
+            assert!(fractional_key_between(a, b).is_err(), "{a:?} {b:?}");
+        }
     }
 
     #[test]

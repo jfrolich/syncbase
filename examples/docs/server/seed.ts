@@ -1,4 +1,4 @@
-import { LwwSetCrdtCodec, type MutationOp, fractionalKeyBetween, type PendingMutation, type ScalarValue } from "@syncbase/client";
+import { LwwSetCrdtCodec, type MutationOp, fractionalKeysBetween, type PendingMutation, type ScalarValue } from "@syncbase/client";
 import { ALL_SPACE_GROUPS, SPACE_GROUPS, type SpaceGroup } from "../src/shared/access.ts";
 import { markdownText, richTextUpdate } from "../src/shared/rich-text.ts";
 
@@ -285,11 +285,11 @@ function put(model: string, id: string, fields: Record<string, ScalarValue>, gro
 /** Seed mutations for the docs workspace (shared by the Bun dev server and the Cloudflare demo rooms). */
 export function docsSeedMutations(): PendingMutation[] {
   const ops: MutationOp[] = [];
-  let spaceKey: string | null = null;
-  for (const s of SPACES) {
-    spaceKey = fractionalKeyBetween(spaceKey, null);
-    ops.push(put("Space", s.id, { name: s.name, slug: s.id, icon: s.icon, description: s.description, syncGroup: s.group, visibility: s.visibility, sortKey: spaceKey }, s.group));
-  }
+  // Without jitter, so every server seeds the same keys.
+  const spaceKeys = fractionalKeysBetween(null, null, SPACES.length, { jitter: false });
+  SPACES.forEach((s, i) => {
+    ops.push(put("Space", s.id, { name: s.name, slug: s.id, icon: s.icon, description: s.description, syncGroup: s.group, visibility: s.visibility, sortKey: spaceKeys[i]! }, s.group));
+  });
   for (const p of PAGES) {
     const group = SPACES.find((s) => s.id === p.space)!.group;
     const updatedAt = T - p.hoursAgo * HOUR;

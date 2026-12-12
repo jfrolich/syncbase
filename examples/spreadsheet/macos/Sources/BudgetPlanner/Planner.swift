@@ -277,7 +277,7 @@ final class Planner {
         let id = "r-" + UUID().uuidString.prefix(8).lowercased()
         var department = "Operations"
         if case let .department(d) = filter { department = d }
-        let sortKey = FractionalOrder.keyBetween(allLines.items.last?.sortKey, nil)
+        guard let sortKey = try? FractionalOrder.keyBetween(allLines.items.last.flatMap { $0.sortKey.isEmpty ? nil : $0.sortKey }, nil) else { return }
         _ = try? client.create(BudgetLine.modelName, id: id, fields: [
             "workbookId": .string(workbookId), "department": .string(department), "item": "", "category": "Other",
             "q1": 0.0, "q2": 0.0, "q3": 0.0, "q4": 0.0, "owner": .string(me), "status": "planned", "notes": "",

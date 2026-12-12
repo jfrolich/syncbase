@@ -602,7 +602,7 @@ final class DocsStore {
     func createPage(spaceId: String, parentId: String = "") {
         guard canEdit, let space = space(for: spaceId) else { return }
         let siblings = livePages.filter { $0.spaceId == spaceId && $0.parentId == parentId }
-        let sortKey = FractionalOrder.keyBetween(siblings.last?.sortKey, nil)
+        guard let sortKey = try? FractionalOrder.keyBetween(siblings.last.flatMap { $0.sortKey.isEmpty ? nil : $0.sortKey }, nil) else { return }
         let id = "page-\(UUID().uuidString.prefix(8).lowercased())"
         let now = (Date().timeIntervalSince1970 * 1000).rounded()
         do {
@@ -766,7 +766,7 @@ final class DocsStore {
                     at: now,
                     newPageId: newPageId,
                     // The follow-up goes after the page's last subpage.
-                    newPageSortKey: FractionalOrder.keyBetween(self.children(spaceId: page.spaceId, parentId: page.id).last?.sortKey, nil)
+                    newPageSortKey: try FractionalOrder.keyBetween(self.children(spaceId: page.spaceId, parentId: page.id).last.flatMap { $0.sortKey.isEmpty ? nil : $0.sortKey }, nil)
                 )
                 try await Task.sleep(nanoseconds: 350_000_000)
                 guard self.activeProposal?.overlay == overlay else { return }

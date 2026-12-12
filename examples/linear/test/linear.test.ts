@@ -60,11 +60,11 @@ describe("examples/linear clone models & commands", () => {
     expect(issue.assignee).toBe(user);
     expect(team.issues.items).toEqual([issue]);
 
-    await store.runCommand(moveIssueStatus, issue, { status: "in_progress", sortKey: "M" });
+    await store.runCommand(moveIssueStatus, issue, { status: "in_progress", sortKey: "a0V" });
     await store.runCommand(bumpEstimate, issue, { delta: 2 });
     await settle();
     expect(issue.status).toBe("in_progress");
-    expect(issue.sortKey).toBe("M");
+    expect(issue.sortKey).toBe("a0V");
     expect(issue.estimate).toBe(5);
     // The commands ran on the host: its engine holds the result, and the view's indexed queries see it.
     const inProgress = store.query(Issue).where("teamId", team.id).where("status", "in_progress");

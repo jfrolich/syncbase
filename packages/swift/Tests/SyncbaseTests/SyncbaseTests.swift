@@ -541,14 +541,38 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(q1(a), 4000)
     }
 
+    func testFractionalKeysMatchTheWeb() throws {
+        // Vectors from rocicorp/fractional-indexing, shared with the TS and Rust tests.
+        let vectors: [(String?, String?, String)] = [
+            (nil, nil, "a0"), (nil, "a0", "Zz"), ("a0", nil, "a1"), ("a0", "a1", "a0V"), ("a0V", "a1", "a0l"),
+            ("Zz", "a01", "a0"), (nil, "Y00", "Xzzz"), ("bzz", nil, "c000"), ("a0", "a0G", "a08"), ("b125", "b129", "b127"),
+            ("zzzzzzzzzzzzzzzzzzzzzzzzzzz", nil, "zzzzzzzzzzzzzzzzzzzzzzzzzzzV"),
+        ]
+        for (a, b, want) in vectors {
+            XCTAssertEqual(try FractionalOrder.keyBetween(a, b, jitter: false), want, "\(String(describing: a)) \(String(describing: b))")
+        }
+        XCTAssertEqual(try FractionalOrder.keysBetween("a0", "a1", count: 2, jitter: false), ["a0G", "a0V"])
+        XCTAssertEqual(try FractionalOrder.keysBetween(nil, "a0", count: 2, jitter: false), ["Zy", "Zz"])
+        for (a, b) in [("a1", "a0"), ("a00", nil), ("V", nil)] as [(String?, String?)] {
+            XCTAssertThrowsError(try FractionalOrder.keyBetween(a, b))
+        }
+        var keys: [String] = []
+        for i in 0..<300 {
+            let slot = [keys.count, 0, keys.count / 3][i % 3]
+            keys.insert(try FractionalOrder.keyBetween(slot > 0 ? keys[slot - 1] : nil, slot < keys.count ? keys[slot] : nil), at: slot)
+        }
+        XCTAssertEqual(keys, keys.sorted())
+        XCTAssertEqual(Set(keys).count, keys.count)
+    }
+
     func testFractionalOrderMergesConcurrentMoves() throws {
-        let base = FractionalOrder()
+        let base = try FractionalOrder()
             .moving("a", after: nil, before: nil, ts: 1)
-        let seeded = base.moving("b", after: "a", before: nil, ts: 2).moving("c", after: "b", before: nil, ts: 3)
+        let seeded = try base.moving("b", after: "a", before: nil, ts: 2).moving("c", after: "b", before: nil, ts: 3)
         XCTAssertEqual(seeded.orderedIds, ["a", "b", "c"])
         // Ada sends `a` to the front while Ben sends `c` to the back, each from the seeded state.
-        let ada = seeded.moving("a", after: "c", before: nil, ts: 10)
-        let ben = seeded.moving("c", after: nil, before: "a", ts: 11)
+        let ada = try seeded.moving("a", after: "c", before: nil, ts: 10)
+        let ben = try seeded.moving("c", after: nil, before: "a", ts: 11)
         let merged = try FractionalOrder(updates: [seeded.encoded(), ada.encoded(), ben.encoded()])
         XCTAssertEqual(merged.orderedIds, ["c", "b", "a"])
         // A stale update for `a` does not undo the newer move.

@@ -281,9 +281,9 @@ public struct FractionalOrder: Hashable, Sendable {
 
     /// The state after moving `id` between `after` and `before` (`nil`: the start or end),
     /// as `FractionalOrderDoc.moveBetween` does.
-    public func moving(_ id: String, after: String?, before: String?, ts: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> FractionalOrder {
+    public func moving(_ id: String, after: String?, before: String?, ts: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) throws -> FractionalOrder {
         var next = self
-        let key = Self.keyBetween(after.flatMap { positions[$0]?.key }, before.flatMap { positions[$0]?.key })
+        let key = try Self.keyBetween(after.flatMap { positions[$0]?.key }, before.flatMap { positions[$0]?.key })
         next.positions[id] = Position(key: key, ts: max(ts, (positions[id]?.ts ?? 0) + 1))
         return next
     }
@@ -294,32 +294,155 @@ public struct FractionalOrder: Hashable, Sendable {
         return try encodeWireJson(json: try jsonString(obj))
     }
 
-    private static let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+    /// A sort key strictly between `prev` and `next` (`nil`: the start or end of the list): the
+    /// fractional index of an item placed between those neighbours, as `fractionalKeyBetween`
+    /// on the web. `jitter: false` gives the same keys as the web's `{ jitter: false }`.
+    public static func keyBetween(_ prev: String?, _ next: String?, jitter: Bool = true) throws -> String {
+        try keysBetween(prev, next, count: 1, jitter: jitter)[0]
+    }
 
-    /// A key strictly between `prev` and `next` (`nil`: the start or end), as `fractionalKeyBetween`
-    /// on the web: the fractional index to store in a sort-key field.
-    public static func keyBetween(_ prev: String?, _ next: String?) -> String {
-        let a = Array(prev ?? ""), b = Array(next ?? "")
-        let mid = alphabet[alphabet.count / 2]
-        var prefix = "", candidate = ""
-        var i = 0
-        while true {
-            let lo = i < a.count ? alphabet.firstIndex(of: a[i]) ?? 0 : 0
-            let hi = !b.isEmpty && i < b.count ? alphabet.firstIndex(of: b[i]) ?? alphabet.count : alphabet.count
-            if hi - lo > 1 {
-                candidate = prefix + String(alphabet[(lo + hi) / 2])
-                break
-            }
-            prefix.append(i < a.count ? a[i] : alphabet[0])
-            i += 1
-            if i > 64 {
-                candidate = prefix + String(mid)
-                break
-            }
+    /// `count` sort keys in ascending order between `prev` and `next`, evenly spaced
+    /// (`fractionalKeysBetween` on the web).
+    public static func keysBetween(_ prev: String?, _ next: String?, count: Int, jitter: Bool = true) throws -> [String] {
+        let a = prev.map { Array($0.utf8) }, b = next.map { Array($0.utf8) }
+        if let a { try FractionalKey.validate(a) }
+        if let b { try FractionalKey.validate(b) }
+        if let a, let b, !a.lexicographicallyPrecedes(b) {
+            throw SyncbaseError.invalidArgument("keyBetween requires prev < next (got '\(prev!)' >= '\(next!)')")
         }
-        let between = { (k: String) in (a.isEmpty || String(a) < k) && (b.isEmpty || k < String(b)) }
-        if !between(candidate) { candidate = String(a) + String(mid) }
-        return candidate
+        guard jitter else { return try FractionalKey.keysBetween(a, b, count).map { String(decoding: $0, as: UTF8.self) } }
+        // Each key takes a random place in its own slot between two evenly spaced keys.
+        let bounds = try FractionalKey.keysBetween(a, b, count + 1)
+        return try (0..<count).map { i in
+            var lo = bounds[i], hi = bounds[i + 1]
+            var key = try FractionalKey.between(lo, hi)
+            for _ in 0..<FractionalKey.jitterBits {
+                if Bool.random() { lo = key } else { hi = key }
+                key = try FractionalKey.between(lo, hi)
+            }
+            return String(decoding: key, as: UTF8.self)
+        }
+    }
+}
+
+/// Fractional indexing (David Greenspan's algorithm, as `fractionalKeyBetween` on the web): an
+/// integer part whose head gives its length (`a0`, `Zz`, `b00`), then a base-62 fraction that
+/// never ends in `0`. Keys are ASCII bytes.
+enum FractionalKey {
+    static let digits = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".utf8)
+    static let zero = UInt8(ascii: "0"), largest = UInt8(ascii: "z")
+    static let smallestInteger = [UInt8(ascii: "A")] + [UInt8](repeating: zero, count: 26)
+    static let jitterBits = 16
+
+    static func value(_ c: UInt8) -> Int? {
+        switch c {
+        case 48...57: Int(c) - 48
+        case 65...90: Int(c) - 55
+        case 97...122: Int(c) - 61
+        default: nil
+        }
+    }
+
+    static func invalid(_ key: [UInt8]) -> SyncbaseError {
+        .invalidArgument("invalid fractional key '\(String(decoding: key, as: UTF8.self))'")
+    }
+
+    static func integerLength(_ head: UInt8) -> Int? {
+        switch head {
+        case 97...122: Int(head) - 95
+        case 65...90: 92 - Int(head)
+        default: nil
+        }
+    }
+
+    static func integerPart(_ key: [UInt8]) throws -> [UInt8] {
+        guard let head = key.first, let n = integerLength(head), n <= key.count else { throw invalid(key) }
+        return Array(key[0..<n])
+    }
+
+    static func validate(_ key: [UInt8]) throws {
+        let int = try integerPart(key)
+        if key == smallestInteger || key.dropFirst().contains(where: { value($0) == nil })
+            || (key.count > int.count && key.last == zero) { throw invalid(key) }
+    }
+
+    static func midpoint(_ a: ArraySlice<UInt8>, _ b: ArraySlice<UInt8>?) -> [UInt8] {
+        if let b {
+            var n = 0
+            while n < b.count, (n < a.count ? a[a.startIndex + n] : zero) == b[b.startIndex + n] { n += 1 }
+            if n > 0 { return Array(b.prefix(n)) + midpoint(a.dropFirst(n), b.dropFirst(n)) }
+        }
+        let da = a.first.flatMap(value) ?? 0
+        let db = b.map { value($0.first!)! } ?? digits.count
+        if db - da > 1 { return [digits[(da + db + 1) / 2]] }
+        if let b, b.count > 1 { return [b.first!] }
+        return [digits[da]] + midpoint(a.dropFirst(), nil)
+    }
+
+    static func increment(_ x: [UInt8]) -> [UInt8]? {
+        var digs = Array(x.dropFirst())
+        for i in digs.indices.reversed() {
+            let d = value(digs[i])! + 1
+            if d < digits.count { digs[i] = digits[d]; return [x[0]] + digs }
+            digs[i] = zero
+        }
+        if x[0] == UInt8(ascii: "Z") { return Array("a0".utf8) }
+        if x[0] == largest { return nil }
+        let h = x[0] + 1
+        if h > UInt8(ascii: "a") { digs.append(zero) } else { digs.removeLast() }
+        return [h] + digs
+    }
+
+    static func decrement(_ x: [UInt8]) -> [UInt8]? {
+        var digs = Array(x.dropFirst())
+        for i in digs.indices.reversed() {
+            let d = value(digs[i])! - 1
+            if d >= 0 { digs[i] = digits[d]; return [x[0]] + digs }
+            digs[i] = largest
+        }
+        if x[0] == UInt8(ascii: "a") { return Array("Zz".utf8) }
+        if x[0] == UInt8(ascii: "A") { return nil }
+        let h = x[0] - 1
+        if h < UInt8(ascii: "Z") { digs.append(largest) } else { digs.removeLast() }
+        return [h] + digs
+    }
+
+    /// The key between two valid keys (or list ends), without jitter.
+    static func between(_ a: [UInt8]?, _ b: [UInt8]?) throws -> [UInt8] {
+        guard let a else {
+            guard let b else { return Array("a0".utf8) }
+            let ib = try integerPart(b)
+            if ib == smallestInteger { return ib + midpoint([], b[ib.count...]) }
+            if ib.count < b.count { return ib }
+            guard let res = decrement(ib) else { throw SyncbaseError.invalidArgument("no fractional key fits before the smallest key") }
+            return res
+        }
+        let ia = try integerPart(a)
+        let fa = a[ia.count...]
+        guard let b else { return increment(ia) ?? ia + midpoint(fa, nil) }
+        let ib = try integerPart(b)
+        if ia == ib { return ia + midpoint(fa, b[ib.count...]) }
+        guard let i = increment(ia) else { throw SyncbaseError.invalidArgument("no fractional key fits after the largest key") }
+        return i.lexicographicallyPrecedes(b) ? i : ia + midpoint(fa, nil)
+    }
+
+    /// `n` evenly spaced keys between `a` and `b`, in order, without jitter.
+    static func keysBetween(_ a: [UInt8]?, _ b: [UInt8]?, _ n: Int) throws -> [[UInt8]] {
+        if n <= 0 { return [] }
+        if n == 1 { return [try between(a, b)] }
+        if b == nil {
+            var out = [try between(a, nil)]
+            while out.count < n { out.append(try between(out.last!, nil)) }
+            return out
+        }
+        if a == nil {
+            var out = [try between(nil, b)]
+            while out.count < n { out.append(try between(nil, out.last!)) }
+            return out.reversed()
+        }
+        let mid = n / 2
+        let c = try between(a, b)
+        return try keysBetween(a, c, mid) + [c] + keysBetween(c, b, n - mid - 1)
     }
 }
 
