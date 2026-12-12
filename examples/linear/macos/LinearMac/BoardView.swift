@@ -148,18 +148,14 @@ final class BoardDrag {
         }
         let others = column.issues.filter { $0.id != issue.id }
         let unmoved = target == source.status && index == min(source.index, others.count)
-        let before = index > 0 && index <= others.count ? others[index - 1].sortOrder : nil
-        let after = index < others.count ? others[index].sortOrder : nil
-        let sortOrder: Double? = switch (before, after) {
-        case let (b?, a?): (b + a) / 2
-        case let (nil, a?): a - 1
-        case let (b?, nil): b + 1
-        case (nil, nil): nil
-        }
+        // The card's fractional index between its new neighbours; an empty column keeps its key.
+        let above = index > 0 && index <= others.count ? others[index - 1].sortKey : nil
+        let below = index < others.count ? others[index].sortKey : nil
+        let sortKey = above == nil && below == nil ? nil : FractionalOrder.keyBetween(above, below)
         settle(at: gapFrame) {
             // The written card takes the gap's place in the same frame: no jump, no fade.
             self.withoutAnimation {
-                if !unmoved { workspace.setStatus(issue, target, sortOrder: sortOrder, animated: false) }
+                if !unmoved { workspace.setStatus(issue, target, sortKey: sortKey, animated: false) }
                 self.issue = nil
                 self.target = nil
             }

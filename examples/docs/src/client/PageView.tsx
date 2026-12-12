@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import type { LwwSetDoc } from "@syncbase/client";
+import { type LwwSetDoc, fractionalKeyBetween } from "@syncbase/client";
 import { useCrdt, useQuery, useReactive, useSyncbase, useYjsAwareness } from "@syncbase/react";
 import {
   Avatar,
@@ -153,6 +153,8 @@ export function PageView({
       by: userId,
       at: Date.now(),
       newPageId: `${page.id}-followup-${Date.now().toString(36)}`,
+      // The follow-up goes after the page's last subpage.
+      newPageSortKey: fractionalKeyBetween(children.at(-1)?.sortKey || null, null),
     });
     await sleep(700);
     // A private draft on top of what this device shows: nobody else sees it until it is promoted.

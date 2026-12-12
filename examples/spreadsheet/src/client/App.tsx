@@ -26,7 +26,7 @@ import {
   Tooltip,
 } from "@syncbase/ui";
 import { color, radius, text } from "@syncbase/ui/tokens.stylex";
-import { createBrowserSyncbase } from "@syncbase/client";
+import { createBrowserSyncbase, fractionalKeyBetween } from "@syncbase/client";
 import { SyncbaseProvider, useAwareness, useQuery, useSyncbase } from "@syncbase/react";
 import { Check, ChevronRight, CircleAlert, CircleCheck, CircleDashed, ExternalLink, Layers, Search, Sheet as SheetIcon, Wifi, WifiOff } from "lucide-react";
 import { Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
@@ -219,7 +219,7 @@ function Planner({ me }: { me: string }) {
       item: "",
       category: "Other",
       owner: me,
-      sortOrder: Math.max(0, ...allLines.map((l) => l.sortOrder)) + 100,
+      sortKey: fractionalKeyBetween(allLines.at(-1)?.sortKey || null, null),
     });
     await row.save();
     setFilter((f) => ({ ...f, status: null, search: "" }));

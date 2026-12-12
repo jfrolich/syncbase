@@ -3,12 +3,12 @@
   "source": "src/shared/models.ts",
   "schemaVersion": 1,
   "minClientVersion": 1,
-  "schemaHash": "ad48d569",
+  "schemaHash": "2de16800",
   "ir": {
     "irVersion": 1,
     "schemaVersion": 1,
     "minClientVersion": 1,
-    "schemaHash": "ad48d569",
+    "schemaHash": "2de16800",
     "models": [
       {
         "name": "Space",
@@ -63,11 +63,11 @@
             ]
           },
           {
-            "name": "sortOrder",
-            "kind": "float",
+            "name": "sortKey",
+            "kind": "string",
             "indexed": false,
             "optional": false,
-            "defaultValue": 0
+            "defaultValue": ""
           }
         ],
         "crdtFields": [],
@@ -192,11 +192,11 @@
             "optional": false
           },
           {
-            "name": "sortOrder",
-            "kind": "float",
+            "name": "sortKey",
+            "kind": "string",
             "indexed": false,
             "optional": false,
-            "defaultValue": 1000
+            "defaultValue": ""
           }
         ],
         "crdtFields": [

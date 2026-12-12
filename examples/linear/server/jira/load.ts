@@ -24,7 +24,7 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import type { LinearPriority, LinearStatus } from "../../src/shared/models.ts";
 import { LINEAR_MODELS } from "../../src/shared/models.ts";
 import { DESCRIPTION_FRAGMENT, writeRichText } from "../../src/shared/rich-text.ts";
-import { linearSeedMutations } from "../seed.ts";
+import { linearSeedMutations, rankKey } from "../seed.ts";
 import type { JiraIssue } from "./types.ts";
 
 export const JIRA_WORKSPACE_ID = "linear-demo";
@@ -330,8 +330,8 @@ async function loadChunk(input: string, outDir: string, from: number, to: number
       status: linearStatus(i),
       priority: linearPriority(i.priority),
       estimate: i.storyPoints ? Math.max(0, Math.min(21, Math.round(i.storyPoints))) : 0,
-      // Recently updated issues first, below issues made in the demo (`Date.now() % 10000`).
-      sortOrder: 10_000 + Math.max(0, 2_000_000_000 - Math.floor(i.updated / 1000)),
+      // Recently updated issues first; issues made in the demo go above them.
+      sortKey: rankKey(Math.max(0, 4_000_000_000 - Math.floor(i.updated / 1000))),
       labels: [...new Set([...i.labels, ...i.components])].slice(0, 4),
       teamId,
       assigneeId: (i.assignee && plan.users[i.assignee]) || "",

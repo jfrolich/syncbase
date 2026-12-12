@@ -19,9 +19,9 @@ enum LinearCommands {
         guard let status = payload(ctx, "status")?.stringValue else {
             throw SyncbaseError.command("moveIssueStatus needs status")
         }
-        let prevOrder = ctx.current?["sortOrder"]?.doubleValue ?? 1000
-        let sortOrder = payload(ctx, "sortOrder")?.doubleValue ?? prevOrder
-        return [["op": "patch", "model": ctx.model, "id": ctx.id, "fields": ["status": status, "sortOrder": sortOrder]]]
+        var fields: [String: Any] = ["status": status]
+        if let sortKey = payload(ctx, "sortKey")?.stringValue { fields["sortKey"] = sortKey }
+        return [["op": "patch", "model": ctx.model, "id": ctx.id, "fields": fields]]
     }
 
     static let bumpEstimate = SyncbaseCommand("bumpEstimate") { ctx in
@@ -245,11 +245,11 @@ final class Workspace {
         withAnimation(Motion.standard) { selectedIssueID = id }
     }
 
-    /// Move an issue to a status; with `sortOrder`, to a place among that status's issues (a board drop).
+    /// Move an issue to a status; with `sortKey`, to a place among that status's issues (a board drop).
     /// `animated: false` when the caller already moved the card into place.
-    func setStatus(_ issue: Issue, _ status: IssueStatus, sortOrder: Double? = nil, animated: Bool = true) {
+    func setStatus(_ issue: Issue, _ status: IssueStatus, sortKey: String? = nil, animated: Bool = true) {
         var payload: [String: SyncbaseValue] = ["status": .string(status.rawValue)]
-        if let sortOrder { payload["sortOrder"] = .double(sortOrder) }
+        if let sortKey { payload["sortKey"] = .string(sortKey) }
         write(animated: animated) {
             try self.client.runCommand("moveIssueStatus", model: "Issue", id: issue.id, payload: .object(payload))
         }

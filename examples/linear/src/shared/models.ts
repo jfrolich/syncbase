@@ -64,13 +64,13 @@ export class Project extends Model {
   name: "Issue",
   loadStrategy: "partial",
   syncGroups: (i: Issue) => (i.teamId ? [`team:${i.teamId}`] : []),
-  // The views ask for issues of a team / cycle / project in one status, in sortOrder. Each
-  // has a compound index ending in `sortOrder`: its ordered list answers a group's page with
+  // The views ask for issues of a team / cycle / project in one status, in sortKey order. Each
+  // has a compound index ending in `sortKey`: its ordered list answers a group's page with
   // a range read (RFC 0004 Phase 3b), and counts come from the `teamId` and `status` postings.
   indexes: [
-    { name: "team_status_order", fields: ["teamId", "status", "sortOrder"] },
-    { name: "cycle_status_order", fields: ["cycleId", "status", "sortOrder"] },
-    { name: "project_status_order", fields: ["projectId", "status", "sortOrder"] },
+    { name: "team_status_order", fields: ["teamId", "status", "sortKey"] },
+    { name: "cycle_status_order", fields: ["cycleId", "status", "sortKey"] },
+    { name: "project_status_order", fields: ["projectId", "status", "sortKey"] },
   ],
 })
 export class Issue extends Model {
@@ -79,7 +79,8 @@ export class Issue extends Model {
   @field<LinearStatus>({ indexed: true, default: () => "todo" }) accessor status: LinearStatus = "todo";
   @field<LinearPriority>({ default: () => 0 }) accessor priority: LinearPriority = 0;
   @field({ default: () => 0 }) accessor estimate = 0;
-  @field({ indexed: true, default: () => 1000 }) accessor sortOrder = 1000;
+  /** Manual order: a fractional index (`fractionalKeyBetween`), so a move writes only this issue. */
+  @field({ indexed: true }) accessor sortKey = "";
   @field<string[]>({ default: () => [] }) accessor labels: string[] = [];
   @field({ indexed: true }) accessor teamId = "";
   @field({ indexed: true }) accessor assigneeId = "";
@@ -109,9 +110,7 @@ export class Comment extends Model {
   @belongsTo(() => User, { foreignKey: "authorId", load: "eager" }) accessor author!: User | undefined;
 }
 
-const moveStatus: CommandDefinition<{ status: LinearStatus; sortOrder?: number }>["apply"] = ({ model: modelName, id, current, payload }) => {
-  const prevOrder =
-    current?.fields.sortOrder?.kind === "scalar" ? Number(current.fields.sortOrder.value ?? 1000) : 1000;
+const moveStatus: CommandDefinition<{ status: LinearStatus; sortKey?: string }>["apply"] = ({ model: modelName, id, payload }) => {
   return [
     {
       op: "patch",
@@ -119,13 +118,13 @@ const moveStatus: CommandDefinition<{ status: LinearStatus; sortOrder?: number }
       id,
       fields: {
         status: payload.status,
-        sortOrder: payload.sortOrder ?? prevOrder,
+        ...(payload.sortKey !== undefined ? { sortKey: payload.sortKey } : {}),
       },
     },
   ];
 };
 
-export const moveIssueStatus = defineCommand<{ status: LinearStatus; sortOrder?: number }>({
+export const moveIssueStatus = defineCommand<{ status: LinearStatus; sortKey?: string }>({
   name: "moveIssueStatus",
   model: "Issue",
   apply: moveStatus,

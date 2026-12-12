@@ -13,7 +13,7 @@ struct Space: SyncbaseModel, Hashable {
     var description: String
     var syncGroup: String
     var visibility: String
-    var sortOrder: Double
+    var sortKey: String
 }
 
 struct DocPage: SyncbaseModel, Hashable {
@@ -33,7 +33,7 @@ struct DocPage: SyncbaseModel, Hashable {
     var createdBy: String
     var updatedBy: String
     var updatedAt: Double
-    var sortOrder: Double
+    var sortKey: String
 }
 
 struct DocComment: SyncbaseModel, Hashable {
@@ -385,7 +385,8 @@ enum WritingAssistant {
         openCommentIds: [String],
         by: String,
         at: Double,
-        newPageId: String
+        newPageId: String,
+        newPageSortKey: String
     ) throws -> AssistantProposal {
         let groups = [page.syncGroup]
         var changes: [ProposalChange] = []
@@ -476,7 +477,7 @@ enum WritingAssistant {
                     "createdBy": "assistant",
                     "updatedBy": by,
                     "updatedAt": at,
-                    "sortOrder": 10_000,
+                    "sortKey": newPageSortKey,
                 ] as [String: Any],
             ]))
             let bodyBytes = try RichTextMarkdown.encodeUpdate(markdown: markdown)

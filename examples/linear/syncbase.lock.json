@@ -3,12 +3,12 @@
   "source": "src/shared/models.ts",
   "schemaVersion": 1,
   "minClientVersion": 1,
-  "schemaHash": "cb855014",
+  "schemaHash": "af41b024",
   "ir": {
     "irVersion": 1,
     "schemaVersion": 1,
     "minClientVersion": 1,
-    "schemaHash": "cb855014",
+    "schemaHash": "af41b024",
     "models": [
       {
         "name": "User",
@@ -225,11 +225,11 @@
             "defaultValue": 0
           },
           {
-            "name": "sortOrder",
-            "kind": "float",
+            "name": "sortKey",
+            "kind": "string",
             "indexed": true,
             "optional": false,
-            "defaultValue": 1000
+            "defaultValue": ""
           },
           {
             "name": "labels",
@@ -276,7 +276,7 @@
             "fields": [
               "teamId",
               "status",
-              "sortOrder"
+              "sortKey"
             ]
           },
           {
@@ -284,7 +284,7 @@
             "fields": [
               "cycleId",
               "status",
-              "sortOrder"
+              "sortKey"
             ]
           },
           {
@@ -292,7 +292,7 @@
             "fields": [
               "projectId",
               "status",
-              "sortOrder"
+              "sortKey"
             ]
           }
         ],
@@ -379,8 +379,8 @@
             ]
           },
           {
-            "name": "sortOrder",
-            "kind": "float",
+            "name": "sortKey",
+            "kind": "string",
             "indexed": false,
             "optional": true
           }

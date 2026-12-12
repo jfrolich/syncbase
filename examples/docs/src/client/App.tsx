@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import { type SyncedStore, createBrowserSyncbase } from "@syncbase/client";
+import { type SyncedStore, createBrowserSyncbase, fractionalKeyBetween } from "@syncbase/client";
 import { SyncbaseProvider, useAwareness, useQuery, useSyncbase } from "@syncbase/react";
 import {
   AppShell,
@@ -90,12 +90,12 @@ export function App() {
 function Workspace({ userId }: { userId: string }) {
   const store = useSyncbase();
   const { pageId, openPage } = usePageRoute();
-  const spaces = useQuery((st) => st.query(Space).orderBy("sortOrder").all());
-  const pages = useQuery((st) => st.query(DocPage).orderBy("sortOrder").limit(500).all());
+  const spaces = useQuery((st) => st.query(Space).orderBy("sortKey").all());
+  const pages = useQuery((st) => st.query(DocPage).orderBy("sortKey").limit(500).all());
   const [active, setActive] = useState<ActiveProposal | null>(null);
   // While a proposal is previewed the tree reads the overlay, so a drafted subpage shows in place.
   const overlayPages = useQuery((st) =>
-    active?.phase === "ready" ? st.query(DocPage).inOverlay(active.overlay).orderBy("sortOrder").limit(500).all({ suspend: false }) : null,
+    active?.phase === "ready" ? st.query(DocPage).inOverlay(active.overlay).orderBy("sortKey").limit(500).all({ suspend: false }) : null,
   );
   const treePages = overlayPages && overlayPages.length > 0 ? overlayPages : pages;
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -155,7 +155,7 @@ function Workspace({ userId }: { userId: string }) {
         createdBy: userId,
         updatedBy: userId,
         updatedAt: Date.now(),
-        sortOrder: Math.max(0, ...siblings.map((p) => p.sortOrder)) + 100,
+        sortKey: fractionalKeyBetween(siblings.at(-1)?.sortKey || null, null),
       },
       { syncGroups: [space.syncGroup] },
     );

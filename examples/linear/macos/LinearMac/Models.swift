@@ -55,7 +55,7 @@ struct Issue: SyncbaseModel, Hashable {
     var status: IssueStatus
     var priority: IssuePriority
     var estimate: Double
-    var sortOrder: Double
+    var sortKey: String
     var labels: [String]
     var teamId: String
     var assigneeId: String
@@ -63,7 +63,7 @@ struct Issue: SyncbaseModel, Hashable {
     var projectId: String
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case id, identifier, title, status, priority, estimate, sortOrder, labels, teamId, assigneeId, cycleId, projectId
+        case id, identifier, title, status, priority, estimate, sortKey, labels, teamId, assigneeId, cycleId, projectId
     }
 
     /// The fields lists read: not the description, a CRDT document per issue.
@@ -77,7 +77,7 @@ struct Issue: SyncbaseModel, Hashable {
         status = (try? c.decodeIfPresent(IssueStatus.self, forKey: .status)) ?? .todo
         priority = IssuePriority(rawValue: Int((try? c.decodeIfPresent(Double.self, forKey: .priority)) ?? 0)) ?? .none
         estimate = (try? c.decodeIfPresent(Double.self, forKey: .estimate)) ?? 0
-        sortOrder = (try? c.decodeIfPresent(Double.self, forKey: .sortOrder)) ?? 1000
+        sortKey = (try? c.decodeIfPresent(String.self, forKey: .sortKey)) ?? ""
         labels = (try? c.decodeIfPresent([String].self, forKey: .labels)) ?? []
         teamId = try c.decodeIfPresent(String.self, forKey: .teamId) ?? ""
         assigneeId = try c.decodeIfPresent(String.self, forKey: .assigneeId) ?? ""
@@ -208,7 +208,7 @@ enum Scope: Hashable {
         }
         q = q.where("status", .string(status.rawValue))
         if let filter = searchFilter(search) { q = q.filter(filter) }
-        return q.orderBy("sortOrder").select(Issue.fields)
+        return q.orderBy("sortKey").select(Issue.fields)
     }
 }
 

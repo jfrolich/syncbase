@@ -43,7 +43,7 @@ import {
   stateClass,
 } from "@syncbase/ui";
 import { color, font, radius, shadow, text } from "@syncbase/ui/tokens.stylex";
-import { createBrowserSyncbase } from "@syncbase/client";
+import { createBrowserSyncbase, fractionalKeyBetween } from "@syncbase/client";
 import {
   SyncbaseDevTools,
   SyncbaseProvider,
@@ -1558,13 +1558,15 @@ function CreateIssueDialog({
   const submit = async () => {
     if (!title.trim()) return;
     const num = 110 + Math.floor(Math.random() * 80);
+    // New issues go to the top of their team's status group: a key before its first issue.
+    const first = store.query(Issue).where("teamId", teamId).where("status", status).orderBy("sortKey").first({ suspend: false });
     const issue = store.create(Issue, {
       identifier: `${team?.key ?? "ISS"}-${num}`,
       title: title.trim(),
       status,
       priority,
       estimate: 0,
-      sortOrder: Date.now() % 10000,
+      sortKey: fractionalKeyBetween(null, first?.sortKey || null),
       labels: [],
       teamId,
       assigneeId,
@@ -1677,7 +1679,7 @@ function CommandPalette({
   projects: Project[];
   onRun: (action: PaletteAction) => void;
 }) {
-  const issues = useQuery((st) => st.query(Issue).orderBy("sortOrder").limit(50).all());
+  const issues = useQuery((st) => st.query(Issue).orderBy("sortKey").limit(50).all());
   const groups: PaletteGroup[] = [
     {
       value: "Actions",

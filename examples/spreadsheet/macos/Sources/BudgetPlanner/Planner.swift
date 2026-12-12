@@ -69,7 +69,7 @@ final class Planner {
         client = try SyncbaseClient(config: SyncbaseClientConfig(
             baseURL: room, lockfile: try Self.lockfile(), userId: me, syncGroups: [sheetGroup]
         ), commands: BudgetCommands.all)
-        let lines = SyncbaseQuery(BudgetLine.self).where("workbookId", .string(workbookId)).orderBy("sortOrder")
+        let lines = SyncbaseQuery(BudgetLine.self).where("workbookId", .string(workbookId)).orderBy("sortKey")
         allLines = client.liveQuery(BudgetLine.self, lines)
         visible = client.liveQuery(BudgetLine.self, lines)
     }
@@ -163,7 +163,7 @@ final class Planner {
         }
         let text = search.trimmingCharacters(in: .whitespaces)
         if !text.isEmpty { q = q.filter(.text("item", text, prefix: true)) }
-        visible.query = q.orderBy("sortOrder")
+        visible.query = q.orderBy("sortKey")
     }
 
     // MARK: - Presence
@@ -277,11 +277,11 @@ final class Planner {
         let id = "r-" + UUID().uuidString.prefix(8).lowercased()
         var department = "Operations"
         if case let .department(d) = filter { department = d }
-        let order = (allLines.items.map(\.sortOrder).max() ?? 0) + 100
+        let sortKey = FractionalOrder.keyBetween(allLines.items.last?.sortKey, nil)
         _ = try? client.create(BudgetLine.modelName, id: id, fields: [
             "workbookId": .string(workbookId), "department": .string(department), "item": "", "category": "Other",
             "q1": 0.0, "q2": 0.0, "q3": 0.0, "q4": 0.0, "owner": .string(me), "status": "planned", "notes": "",
-            "sortOrder": .double(order),
+            "sortKey": .string(sortKey),
         ])
         if case .status = filter { filter = .all }
         search = ""
@@ -350,7 +350,7 @@ final class Planner {
     /// The overlay's version of each line, while a scenario is previewed.
     var draft: [String: BudgetLine]? {
         guard let scenario else { return nil }
-        let q = SyncbaseQuery(BudgetLine.self).where("workbookId", .string(workbookId)).orderBy("sortOrder")
+        let q = SyncbaseQuery(BudgetLine.self).where("workbookId", .string(workbookId)).orderBy("sortKey")
         let rows = (try? client.rows(q, inOverlay: scenario.overlay)) ?? []
         return Dictionary(rows.compactMap { try? BudgetLine(syncbaseRow: $0) }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }

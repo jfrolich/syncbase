@@ -79,7 +79,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
       "done",
       "canceled",
     ]);
-    expect(moveCmd.payload.find((p) => p.name === "sortOrder")?.optional).toBe(true);
+    expect(moveCmd.payload.find((p) => p.name === "sortKey")?.optional).toBe(true);
 
     // 2. examples/agent-orchestrator/src/shared/models.ts
     const runModel = orchIr.models.find((m) => m.name === "AgentRun")!;

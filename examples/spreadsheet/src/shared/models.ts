@@ -21,7 +21,7 @@ export class Workbook extends Model {
   @field() accessor title = "";
   @field() accessor currency = "USD";
   @field() accessor fiscalYear = 2026;
-  @hasMany(() => BudgetRow, { foreignKey: "workbookId", orderBy: "sortOrder" }) accessor rows!: ReactiveCollection<BudgetRow>;
+  @hasMany(() => BudgetRow, { foreignKey: "workbookId", orderBy: "sortKey" }) accessor rows!: ReactiveCollection<BudgetRow>;
 }
 
 /**
@@ -32,7 +32,7 @@ export class Workbook extends Model {
 @model({
   name: "BudgetRow",
   syncGroups: (r: BudgetRow) => (r.workbookId ? [`sheet:${r.workbookId}`] : []),
-  indexes: [{ name: "sheet_department_order", fields: ["workbookId", "department", "sortOrder"] }],
+  indexes: [{ name: "sheet_department_order", fields: ["workbookId", "department", "sortKey"] }],
 })
 export class BudgetRow extends Model {
   @field({ indexed: true }) accessor workbookId = "";
@@ -46,7 +46,8 @@ export class BudgetRow extends Model {
   @field() accessor owner = "";
   @field<RowStatus>({ indexed: true, default: () => "planned" }) accessor status: RowStatus = "planned";
   @field() accessor notes = "";
-  @field({ indexed: true, default: () => 1000 }) accessor sortOrder = 1000;
+  /** Sheet order: a fractional index (`fractionalKeyBetween`), so inserting a line writes only that line. */
+  @field({ indexed: true }) accessor sortKey = "";
 }
 
 /** Comments on a line, loaded per line when its drawer opens. */

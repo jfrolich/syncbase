@@ -60,11 +60,11 @@ describe("examples/linear clone models & commands", () => {
     expect(issue.assignee).toBe(user);
     expect(team.issues.items).toEqual([issue]);
 
-    await store.runCommand(moveIssueStatus, issue, { status: "in_progress", sortOrder: 50 });
+    await store.runCommand(moveIssueStatus, issue, { status: "in_progress", sortKey: "M" });
     await store.runCommand(bumpEstimate, issue, { delta: 2 });
     await settle();
     expect(issue.status).toBe("in_progress");
-    expect(issue.sortOrder).toBe(50);
+    expect(issue.sortKey).toBe("M");
     expect(issue.estimate).toBe(5);
     // The commands ran on the host: its engine holds the result, and the view's indexed queries see it.
     const inProgress = store.query(Issue).where("teamId", team.id).where("status", "in_progress");
@@ -92,7 +92,7 @@ describe("examples/linear clone models & commands", () => {
     const statuses = ["todo", "todo", "in_progress", "backlog", "todo"] as const;
     for (const [i, status] of statuses.entries()) {
       await store
-        .create(Issue, { identifier: `SYN-${i + 1}`, title: i === 2 ? "Segment compaction stalls" : `Issue ${i + 1}`, status, sortOrder: 10 - i, teamId: "eng" }, { id: `i${i + 1}` })
+        .create(Issue, { identifier: `SYN-${i + 1}`, title: i === 2 ? "Segment compaction stalls" : `Issue ${i + 1}`, status, sortKey: `a${5 - i}`, teamId: "eng" }, { id: `i${i + 1}` })
         .save();
     }
     await settle();

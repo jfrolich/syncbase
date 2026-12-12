@@ -107,7 +107,7 @@ function firstSentence(text: string): string {
 export function proposeEdits(
   action: AssistantAction,
   page: PageInput,
-  ctx: { openComments: string[]; by: string; at: number; newPageId: string },
+  ctx: { openComments: string[]; by: string; at: number; newPageId: string; newPageSortKey: string },
 ): Proposal {
   const groups = [page.syncGroup];
   const target = { model: "DocPage", id: page.id, syncGroups: groups };
@@ -180,7 +180,7 @@ export function proposeEdits(
       createdBy: "assistant",
       updatedBy: ctx.by,
       updatedAt: ctx.at,
-      sortOrder: 10_000,
+      sortKey: ctx.newPageSortKey,
     },
   });
   ops.push({ op: "crdtUpdate", ...child, field: "body", update: richTextUpdate(markdown) });

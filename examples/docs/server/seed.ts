@@ -1,4 +1,4 @@
-import { LwwSetCrdtCodec, type MutationOp, type PendingMutation, type ScalarValue } from "@syncbase/client";
+import { LwwSetCrdtCodec, type MutationOp, fractionalKeyBetween, type PendingMutation, type ScalarValue } from "@syncbase/client";
 import { ALL_SPACE_GROUPS, SPACE_GROUPS, type SpaceGroup } from "../src/shared/access.ts";
 import { markdownText, richTextUpdate } from "../src/shared/rich-text.ts";
 
@@ -43,7 +43,8 @@ interface SeedPage {
   status: "draft" | "published" | "archived";
   author: string;
   hoursAgo: number;
-  sortOrder: number;
+  /** Fractional index among the pages under the same parent. */
+  sortKey: string;
   tags: string[];
   body: string;
   comments?: SeedComment[];
@@ -59,7 +60,7 @@ const PAGES: SeedPage[] = [
     status: "published",
     author: "priya",
     hoursAgo: 240,
-    sortOrder: 100,
+    sortKey: "a1",
     tags: ["culture", "start-here"],
     body: `## Why we exist
 Acme builds tools that make teams faster without making them louder. We ship small, we write things down, and we assume good intent.
@@ -91,7 +92,7 @@ Acme builds tools that make teams faster without making them louder. We ship sma
     status: "draft",
     author: "priya",
     hoursAgo: 20,
-    sortOrder: 100,
+    sortKey: "a1",
     tags: ["onboarding"],
     body: `## Day one
 - Pick up your laptop and set up single sign-on.
@@ -120,7 +121,7 @@ Write a short note on what confused you this week. We use it to improve this pag
     status: "published",
     author: "priya",
     hoursAgo: 96,
-    sortOrder: 200,
+    sortKey: "a2",
     tags: ["policy", "travel"],
     body: `## Working from anywhere
 You can work from any country where we have a legal entity, for up to **90 days a year** outside your home country.
@@ -142,7 +143,7 @@ Teams meet twice a year for an offsite. We cover travel, lodging and meals; book
     status: "published",
     author: "alice",
     hoursAgo: 150,
-    sortOrder: 200,
+    sortKey: "a2",
     tags: ["writing", "culture"],
     body: `## Lead with the point
 Put the decision, answer or ask in the first two sentences. Readers decide in ten seconds whether to keep going.
@@ -164,7 +165,7 @@ Delete "basically", "really" and "in order to". If a sentence survives without a
     status: "draft",
     author: "bob",
     hoursAgo: 12,
-    sortOrder: 100,
+    sortKey: "a1",
     tags: ["rfc", "sync", "performance"],
     body: `## Problem
 Every screen in the app waits on at least one network round trip. On a mobile connection that is **400 ms** before anything useful renders.
@@ -194,7 +195,7 @@ Keep a replica of what each user may see on their device, answer every query loc
     status: "draft",
     author: "dmitri",
     hoursAgo: 10,
-    sortOrder: 100,
+    sortKey: "a1",
     tags: ["rfc", "crdt"],
     body: `## Two people rename the same page
 Fields merge per field, last writer wins. Both see the later title within one round trip.
@@ -214,7 +215,7 @@ Tags are an LWW set: adding \`urgent\` and removing \`draft\` at the same time k
     status: "published",
     author: "dmitri",
     hoursAgo: 72,
-    sortOrder: 200,
+    sortKey: "a2",
     tags: ["runbook", "incidents"],
     body: `## First five minutes
 1. Acknowledge the page and post in \`#incidents\`.
@@ -238,7 +239,7 @@ Write the review within **two working days**. Blameless, specific, with owners f
     status: "draft",
     author: "alice",
     hoursAgo: 8,
-    sortOrder: 100,
+    sortKey: "a1",
     tags: ["strategy", "confidential"],
     body: `## The three bets
 1. **Local-first everywhere.** Every product surface renders from the device.
@@ -263,7 +264,7 @@ Net revenue retention above **125%** and p95 interaction latency under **50 ms**
     status: "draft",
     author: "alice",
     hoursAgo: 3,
-    sortOrder: 100,
+    sortKey: "a1",
     tags: ["board", "confidential"],
     body: `## Results
 ARR grew **18%** quarter over quarter. Gross margin held at 81%.
@@ -284,9 +285,11 @@ function put(model: string, id: string, fields: Record<string, ScalarValue>, gro
 /** Seed mutations for the docs workspace (shared by the Bun dev server and the Cloudflare demo rooms). */
 export function docsSeedMutations(): PendingMutation[] {
   const ops: MutationOp[] = [];
-  SPACES.forEach((s, i) => {
-    ops.push(put("Space", s.id, { name: s.name, slug: s.id, icon: s.icon, description: s.description, syncGroup: s.group, visibility: s.visibility, sortOrder: i }, s.group));
-  });
+  let spaceKey: string | null = null;
+  for (const s of SPACES) {
+    spaceKey = fractionalKeyBetween(spaceKey, null);
+    ops.push(put("Space", s.id, { name: s.name, slug: s.id, icon: s.icon, description: s.description, syncGroup: s.group, visibility: s.visibility, sortKey: spaceKey }, s.group));
+  }
   for (const p of PAGES) {
     const group = SPACES.find((s) => s.id === p.space)!.group;
     const updatedAt = T - p.hoursAgo * HOUR;
@@ -310,7 +313,7 @@ export function docsSeedMutations(): PendingMutation[] {
           createdBy: p.author,
           updatedBy: p.author,
           updatedAt,
-          sortOrder: p.sortOrder,
+          sortKey: p.sortKey,
         },
         group,
       ),

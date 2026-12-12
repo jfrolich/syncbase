@@ -19,7 +19,7 @@ export function linesQuery(store: SyncedStore, filter: SheetFilter, overlay: str
   if (filter.status) q.where("status", filter.status);
   const search = filter.search.trimStart();
   if (search.trim()) q.whereExpr({ type: "text", field: "item", query: search, prefix: true });
-  return q.orderBy("sortOrder").inOverlay(overlay);
+  return q.orderBy("sortKey").inOverlay(overlay);
 }
 
 export type QuarterTotals = Record<Quarter, number> & { total: number; lines: number };

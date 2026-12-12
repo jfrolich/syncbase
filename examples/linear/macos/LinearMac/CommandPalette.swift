@@ -152,7 +152,7 @@ struct CommandPalette: View {
         }
         var query = SyncbaseQuery(Issue.self).where("teamId", .string(teamId ?? "eng"))
         if let filter = searchFilter(q) { query = query.filter(filter) }
-        return query.orderBy("sortOrder").select(Issue.fields).limit(q.isEmpty ? 6 : 12)
+        return query.orderBy("sortKey").select(Issue.fields).limit(q.isEmpty ? 6 : 12)
     }
 
     private var items: [Item] {

@@ -3,12 +3,12 @@
   "source": "src/shared/models.ts",
   "schemaVersion": 1,
   "minClientVersion": 1,
-  "schemaHash": "d7f24b17",
+  "schemaHash": "977bfce1",
   "ir": {
     "irVersion": 1,
     "schemaVersion": 1,
     "minClientVersion": 1,
-    "schemaHash": "d7f24b17",
+    "schemaHash": "977bfce1",
     "models": [
       {
         "name": "Workbook",
@@ -152,11 +152,11 @@
             "defaultValue": ""
           },
           {
-            "name": "sortOrder",
-            "kind": "float",
+            "name": "sortKey",
+            "kind": "string",
             "indexed": true,
             "optional": false,
-            "defaultValue": 1000
+            "defaultValue": ""
           }
         ],
         "indexes": [
@@ -165,7 +165,7 @@
             "fields": [
               "workbookId",
               "department",
-              "sortOrder"
+              "sortKey"
             ]
           }
         ],

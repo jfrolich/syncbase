@@ -92,8 +92,8 @@ final class DocsStore {
             ),
             commands: DocsCommands.all
         )
-        self.spacesQuery = client.liveQuery(Space.self, SyncbaseQuery(Space.self).orderBy("sortOrder"))
-        self.pagesQuery = client.liveQuery(DocPage.self, SyncbaseQuery(DocPage.self).orderBy("sortOrder").limit(500))
+        self.spacesQuery = client.liveQuery(Space.self, SyncbaseQuery(Space.self).orderBy("sortKey"))
+        self.pagesQuery = client.liveQuery(DocPage.self, SyncbaseQuery(DocPage.self).orderBy("sortKey").limit(500))
     }
 
     static func lockfile() throws -> Data {
@@ -148,7 +148,7 @@ final class DocsStore {
     /// Pages shown in the sidebar tree (reads the active overlay while previewing so proposed subpages appear in place).
     var treePages: [DocPage] {
         if let overlay = previewOverlay,
-           let overlayRows = try? client.rows(SyncbaseQuery(DocPage.self).orderBy("sortOrder").limit(500), inOverlay: overlay)
+           let overlayRows = try? client.rows(SyncbaseQuery(DocPage.self).orderBy("sortKey").limit(500), inOverlay: overlay)
         {
             let decoded = overlayRows.compactMap { try? DocPage(syncbaseRow: $0) }
             if !decoded.isEmpty { return decoded }
@@ -602,7 +602,7 @@ final class DocsStore {
     func createPage(spaceId: String, parentId: String = "") {
         guard canEdit, let space = space(for: spaceId) else { return }
         let siblings = livePages.filter { $0.spaceId == spaceId && $0.parentId == parentId }
-        let nextOrder = (siblings.map(\.sortOrder).max() ?? 0) + 100
+        let sortKey = FractionalOrder.keyBetween(siblings.last?.sortKey, nil)
         let id = "page-\(UUID().uuidString.prefix(8).lowercased())"
         let now = (Date().timeIntervalSince1970 * 1000).rounded()
         do {
@@ -624,7 +624,7 @@ final class DocsStore {
                     "createdBy": .string(me),
                     "updatedBy": .string(me),
                     "updatedAt": .double(now),
-                    "sortOrder": .double(nextOrder),
+                    "sortKey": .string(sortKey),
                 ],
                 syncGroups: [space.syncGroup]
             )
@@ -764,7 +764,9 @@ final class DocsStore {
                     openCommentIds: openIds,
                     by: self.me,
                     at: now,
-                    newPageId: newPageId
+                    newPageId: newPageId,
+                    // The follow-up goes after the page's last subpage.
+                    newPageSortKey: FractionalOrder.keyBetween(self.children(spaceId: page.spaceId, parentId: page.id).last?.sortKey, nil)
                 )
                 try await Task.sleep(nanoseconds: 350_000_000)
                 guard self.activeProposal?.overlay == overlay else { return }

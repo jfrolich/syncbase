@@ -1,4 +1,4 @@
-import type { MutationOp, PendingMutation } from "@syncbase/client";
+import { type MutationOp, type PendingMutation, fractionalKeyBetween } from "@syncbase/client";
 import type { Category, Department, RowStatus } from "../src/shared/models.ts";
 import { SHEET_GROUP, WORKBOOK_ID } from "../src/shared/plan.ts";
 
@@ -38,13 +38,16 @@ const SEEDED_AT = Date.UTC(2026, 11, 7, 9, 0, 0);
 
 /** Seed mutations for the FY2026 plan (shared by the Bun dev server and the Cloudflare demo rooms). */
 export function spreadsheetSeedMutations(): PendingMutation[] {
+  // Sheet order: each line's fractional index comes after the previous line's.
+  const sortKeys: string[] = [];
+  for (let i = 0; i < LINES.length; i++) sortKeys.push(fractionalKeyBetween(sortKeys[i - 1] ?? null, null));
   const ops: MutationOp[] = [
     { op: "put", model: "Workbook", id: WORKBOOK_ID, fields: { title: "FY2026 Operating Plan", currency: "USD", fiscalYear: 2026 }, syncGroups: [] },
     ...LINES.map(([id, department, item, category, [q1, q2, q3, q4], owner, status, notes], i): MutationOp => ({
       op: "put",
       model: "BudgetRow",
       id,
-      fields: { workbookId: WORKBOOK_ID, department, item, category, q1, q2, q3, q4, owner, status, notes: notes ?? "", sortOrder: (i + 1) * 100 },
+      fields: { workbookId: WORKBOOK_ID, department, item, category, q1, q2, q3, q4, owner, status, notes: notes ?? "", sortKey: sortKeys[i]! },
       syncGroups: [SHEET_GROUP],
     })),
     ...COMMENTS.map(([id, rowId, authorId, body, minutesAgo]): MutationOp => ({

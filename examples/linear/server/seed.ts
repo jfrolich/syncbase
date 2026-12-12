@@ -12,6 +12,19 @@ function richTextUpdate(markdown: string): Uint8Array {
   return Y.encodeStateAsUpdate(doc);
 }
 
+const KEY_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/**
+ * The fractional index of rank `n` (0 <= n < 62^6) for seeding many rows at once: six fixed-width
+ * base-62 digits, so keys sort like their ranks, and a final "V" so `fractionalKeyBetween` always
+ * finds room before one. Appending keys one by one would grow them a character every few rows.
+ */
+export function rankKey(n: number): string {
+  let key = "";
+  for (let i = 0; i < 6; i++, n = Math.floor(n / 62)) key = KEY_DIGITS[n % 62] + key;
+  return `${key}V`;
+}
+
 /** Seed mutations for a realistic Linear workspace (shared by the Bun dev server and the Cloudflare demo rooms). */
 export function linearSeedMutations(): PendingMutation[] {
   // Seed a realistic Linear workspace: Users, Teams, Cycles, Projects, Issues, Comments, Yjs docs!
@@ -37,7 +50,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "syn-101",
         fields: {
           identifier: "SYN-101", title: "Range-read posting blocks from R2 without loading full segments",
-          status: "in_progress", priority: 1, estimate: 5, sortOrder: 100,
+          status: "in_progress", priority: 1, estimate: 5, sortKey: "a1",
           labels: ["storage", "perf"], teamId: "eng", assigneeId: "u-jaap", cycleId: "cyc-14", projectId: "proj-lsm",
         },
         syncGroups: ["team:eng"],
@@ -57,7 +70,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "syn-102",
         fields: {
           identifier: "SYN-102", title: "Streaming k-way compaction on Cloudflare alarm + atomic manifest swap",
-          status: "in_review", priority: 2, estimate: 8, sortOrder: 200,
+          status: "in_review", priority: 2, estimate: 8, sortKey: "a2",
           labels: ["storage", "cf"], teamId: "eng", assigneeId: "u-marcus", cycleId: "cyc-14", projectId: "proj-lsm",
         },
         syncGroups: ["team:eng"],
@@ -77,7 +90,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "syn-103",
         fields: {
           identifier: "SYN-103", title: "Adaptive write coalescing in FanoutDO under reconnect storms",
-          status: "todo", priority: 2, estimate: 3, sortOrder: 300,
+          status: "todo", priority: 2, estimate: 3, sortKey: "a3",
           labels: ["realtime"], teamId: "eng", assigneeId: "u-jaap", cycleId: "cyc-14", projectId: "proj-lsm",
         },
         syncGroups: ["team:eng"],
@@ -89,7 +102,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "syn-104",
         fields: {
           identifier: "SYN-104", title: "Commutative Yjs CRDT field compaction & checkpointing",
-          status: "todo", priority: 3, estimate: 5, sortOrder: 400,
+          status: "todo", priority: 3, estimate: 5, sortKey: "a4",
           labels: ["crdt"], teamId: "eng", assigneeId: "u-elena", cycleId: "cyc-14", projectId: "proj-crdt",
         },
         syncGroups: ["team:eng"],
@@ -101,7 +114,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "syn-105",
         fields: {
           identifier: "SYN-105", title: "LRU dehydration of unwatched ReactiveCollections above 50k rows",
-          status: "backlog", priority: 4, estimate: 3, sortOrder: 500,
+          status: "backlog", priority: 4, estimate: 3, sortKey: "a5",
           labels: ["memory", "client"], teamId: "eng", assigneeId: "u-marcus", cycleId: "cyc-15", projectId: "proj-lsm",
         },
         syncGroups: ["team:eng"],
@@ -113,7 +126,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "syn-106",
         fields: {
           identifier: "SYN-106", title: "Custom zero-dependency signal core with React 19 Suspense support",
-          status: "done", priority: 2, estimate: 5, sortOrder: 600,
+          status: "done", priority: 2, estimate: 5, sortKey: "a6",
           labels: ["react", "client"], teamId: "eng", assigneeId: "u-jaap", cycleId: "cyc-14", projectId: "proj-crdt",
         },
         syncGroups: ["team:eng"],
@@ -126,7 +139,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "des-201",
         fields: {
           identifier: "DES-201", title: "Command menu (Cmd+K) fuzzy scoring and keyboard shortcut badges",
-          status: "in_progress", priority: 2, estimate: 3, sortOrder: 100,
+          status: "in_progress", priority: 2, estimate: 3, sortKey: "a1",
           labels: ["ux"], teamId: "des", assigneeId: "u-elena", cycleId: "", projectId: "proj-crdt",
         },
         syncGroups: ["team:des"],
@@ -138,7 +151,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "des-202",
         fields: {
           identifier: "DES-202", title: "Kanban board column density & priority iconography",
-          status: "done", priority: 3, estimate: 2, sortOrder: 200,
+          status: "done", priority: 3, estimate: 2, sortKey: "a2",
           labels: ["ui"], teamId: "des", assigneeId: "u-elena", cycleId: "", projectId: "",
         },
         syncGroups: ["team:des"],
@@ -151,7 +164,7 @@ export function linearSeedMutations(): PendingMutation[] {
         op: "put", model: "Issue", id: "plt-301",
         fields: {
           identifier: "PLT-301", title: "Shrink syncbase_wasm_bg.wasm with wasm-opt -Oz and LTO strip",
-          status: "todo", priority: 3, estimate: 2, sortOrder: 100,
+          status: "todo", priority: 3, estimate: 2, sortKey: "a1",
           labels: ["wasm", "build"], teamId: "plt", assigneeId: "u-marcus", cycleId: "", projectId: "proj-lsm",
         },
         syncGroups: ["team:plt"],
@@ -272,7 +285,7 @@ export function linearBulkIssueMutations(count: number, firstLocalSeq = 1): Pend
           status,
           priority: Math.floor(rnd() * 5),
           estimate: pick([0, 1, 2, 3, 5, 8]),
-          sortOrder: Math.floor(rnd() * 1_000_000),
+          sortKey: rankKey(Math.floor(rnd() * 62 ** 6)),
           labels,
           teamId: team.id,
           assigneeId: pick(BULK_USERS),

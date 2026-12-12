@@ -35,8 +35,9 @@ export class Space extends Model {
   @field() accessor description = "";
   @field({ indexed: true }) accessor syncGroup = "";
   @field<SpaceVisibility>({ enumValues: ["public", "team", "private"], default: () => "team" }) accessor visibility: SpaceVisibility = "team";
-  @field({ default: () => 0 }) accessor sortOrder = 0;
-  @hasMany(() => DocPage, { foreignKey: "spaceId", orderBy: "sortOrder" }) accessor pages!: ReactiveCollection<DocPage>;
+  /** Sidebar order: a fractional index (`fractionalKeyBetween`). */
+  @field() accessor sortKey = "";
+  @hasMany(() => DocPage, { foreignKey: "spaceId", orderBy: "sortKey" }) accessor pages!: ReactiveCollection<DocPage>;
 }
 
 /**
@@ -70,7 +71,8 @@ export class DocPage extends Model {
   @field() accessor createdBy = "";
   @field() accessor updatedBy = "";
   @field({ default: () => Date.now() }) accessor updatedAt = Date.now();
-  @field({ default: () => 1000 }) accessor sortOrder = 1000;
+  /** Order among the pages under the same parent: a fractional index (`fractionalKeyBetween`). */
+  @field() accessor sortKey = "";
 
   @belongsTo(() => Space, { foreignKey: "spaceId", load: "eager" }) accessor space!: Space | undefined;
   @hasMany(() => DocComment, { foreignKey: "pageId", orderBy: "createdAt", pageSize: 50 }) accessor comments!: ReactiveCollection<DocComment>;

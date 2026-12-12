@@ -67,8 +67,8 @@ final class DocsCommandsTests: XCTestCase {
         }
 
         // Sync-group isolation: Alice sees all 3 spaces, Carol only sees Company Handbook.
-        let aliceSpaces = try alice.rows(SyncbaseQuery("Space").orderBy("sortOrder"))
-        let carolSpaces = try carol.rows(SyncbaseQuery("Space").orderBy("sortOrder"))
+        let aliceSpaces = try alice.rows(SyncbaseQuery("Space").orderBy("sortKey"))
+        let carolSpaces = try carol.rows(SyncbaseQuery("Space").orderBy("sortKey"))
         XCTAssertEqual(aliceSpaces.map(\.id), ["handbook", "eng", "exec"])
         XCTAssertEqual(carolSpaces.map(\.id), ["handbook"])
         XCTAssertNil(carol.row("DocPage", "strategy-2027"))

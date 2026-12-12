@@ -50,7 +50,7 @@ function scopedIssues(store: SyncedStore, scope: ViewScope, status: LinearStatus
 
 /** The first `limit` issues of a view in one status, in manual order. */
 export function groupQuery(store: SyncedStore, scope: ViewScope, status: LinearStatus, search: string, limit: number) {
-  return scopedIssues(store, scope, status, search).orderBy("sortOrder").limit(limit);
+  return scopedIssues(store, scope, status, search).orderBy("sortKey").limit(limit);
 }
 
 /** How many issues of a view are in one status (`.count()`). */

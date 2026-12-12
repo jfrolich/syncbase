@@ -114,7 +114,7 @@ describe("examples/docs", () => {
     await settle();
     const input = { id: "p1", title: "Rollout", summary, bodyText: "Plan\nShip it.", headings: ["Plan"], status: "draft", revision: 0, tags: [], spaceId: "eng", syncGroup: "space:eng" };
 
-    const publish = proposeEdits("publish", input, { openComments: ["c1"], by: "alice", at: 500, newPageId: "unused" });
+    const publish = proposeEdits("publish", input, { openComments: ["c1"], by: "alice", at: 500, newPageId: "unused", newPageSortKey: "V" });
     store.createOverlay("review", { fromOptimistic: true });
     for (const op of publish.ops) await store.applyLocalToOverlay("review", op);
     await settle();
@@ -129,7 +129,7 @@ describe("examples/docs", () => {
     expect([page.status, page.revision, page.tags.doc.values()]).toEqual(["published", 1, ["reviewed"]]);
     expect(store.get(DocComment, "c1")?.resolved).toBe(true);
 
-    const followup = proposeEdits("followup", input, { openComments: [], by: "alice", at: 600, newPageId: "p1-followup" });
+    const followup = proposeEdits("followup", input, { openComments: [], by: "alice", at: 600, newPageId: "p1-followup", newPageSortKey: "V" });
     store.createOverlay("draft", { fromOptimistic: true });
     for (const op of followup.ops) await store.applyLocalToOverlay("draft", op);
     await settle();

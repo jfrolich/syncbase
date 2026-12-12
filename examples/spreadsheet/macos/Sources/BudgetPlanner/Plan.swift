@@ -81,7 +81,7 @@ struct BudgetLine: SyncbaseModel, Hashable {
     var owner = ""
     var status = "planned"
     var notes = ""
-    var sortOrder = 1000.0
+    var sortKey = ""
 
     var total: Double { q1 + q2 + q3 + q4 }
 
@@ -116,7 +116,7 @@ struct BudgetLine: SyncbaseModel, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, department, item, category, q1, q2, q3, q4, owner, status, notes, sortOrder
+        case id, department, item, category, q1, q2, q3, q4, owner, status, notes, sortKey
     }
 
     /// Fields a row does not carry take the model's defaults.
@@ -133,7 +133,7 @@ struct BudgetLine: SyncbaseModel, Hashable {
         owner = try c.decodeIfPresent(String.self, forKey: .owner) ?? owner
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? status
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? notes
-        sortOrder = try c.decodeIfPresent(Double.self, forKey: .sortOrder) ?? sortOrder
+        sortKey = try c.decodeIfPresent(String.self, forKey: .sortKey) ?? sortKey
     }
 }
 
