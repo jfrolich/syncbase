@@ -11,7 +11,7 @@ syncbase is a local-first sync engine: a database that runs inside your app and 
 
 Live examples (Linear-style board, agent orchestrator, multiplayer canvas, collaborative docs, budget planner): https://examples.syncbase.org
 
-Native macOS SwiftUI example apps (Apple Silicon, ad-hoc signed, syncing with the same live rooms):
+Native macOS SwiftUI example apps (Apple Silicon, signed and notarized, syncing with the same live rooms):
 - Linear: https://github.com/jfrolich/syncbase/releases/latest/download/Linear-macOS-arm64.zip
 - Multiplayer canvas: https://github.com/jfrolich/syncbase/releases/latest/download/Syncbase-Canvas-macOS-arm64.zip
 - Collaborative docs: https://github.com/jfrolich/syncbase/releases/latest/download/Syncbase-Docs-macOS-arm64.zip
