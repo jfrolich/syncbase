@@ -296,8 +296,9 @@ public struct FractionalOrder: Hashable, Sendable {
 
     private static let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
-    /// A key strictly between `prev` and `next` (`fractionalKeyBetween` on the web).
-    static func keyBetween(_ prev: String?, _ next: String?) -> String {
+    /// A key strictly between `prev` and `next` (`nil`: the start or end), as `fractionalKeyBetween`
+    /// on the web: the fractional index to store in a sort-key field.
+    public static func keyBetween(_ prev: String?, _ next: String?) -> String {
         let a = Array(prev ?? ""), b = Array(next ?? "")
         let mid = alphabet[alphabet.count / 2]
         var prefix = "", candidate = ""

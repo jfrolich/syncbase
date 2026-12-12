@@ -425,6 +425,34 @@ const urgent = store
 
 Queries are reactive: evaluated inside `useQuery` or `useReactive`, they re-run when any row they read changes. There is no SQL engine; queries compose over indexed slices in memory.
 
+### Ordering lists
+
+Give a user-ordered list (tasks, cards, pages, rows) a fractional index: an indexed string field holding a key from `fractionalKeyBetween(prevKey, nextKey)`. Never store an integer position. Inserting or moving one item then writes one field on that item, while an integer position renumbers its neighbours, and two clients renumbering at once leave duplicates and gaps.
+
+```ts
+import { fractionalKeyBetween } from "@syncbase/client";
+
+@model({ name: "Task", loadStrategy: "partial", indexes: [{ name: "list_order", fields: ["listId", "sortKey"] }] })
+export class Task extends Model {
+  @field({ indexed: true }) accessor listId = "";
+  @field({ indexed: true }) accessor sortKey = "";
+  @field() accessor title = "";
+}
+
+const tasks = store.query(Task).where("listId", list.id).orderBy("sortKey").all({ suspend: true });
+
+// Append: after the last key. Prepend: fractionalKeyBetween(null, tasks[0]?.sortKey ?? null).
+await store.create(Task, { listId: list.id, title, sortKey: fractionalKeyBetween(tasks.at(-1)?.sortKey ?? null, null) }).save();
+
+// Move `task` between tasks[i - 1] and tasks[i] (both may be missing at the ends).
+task.sortKey = fractionalKeyBetween(tasks[i - 1]?.sortKey ?? null, tasks[i]?.sortKey ?? null);
+await task.save();
+```
+
+Keys compare as plain strings, so `orderBy`, `whereRange` and compound indexes ending in the key page through the list in order. Two clients inserting into the same gap at once can produce the same key; add a second `orderBy` as a tie-breaker.
+
+To order a small set held by one parent, such as the stacking order of shapes on a board, use a `FractionalOrderCrdtCodec` field on the parent instead (see [CRDT fields](#crdt-fields)): `doc.moveBetween(itemId, afterId, beforeId)` and `doc.orderedIds()`.
+
 ### `ReactiveCollection<T>`
 
 A collection is paged: it holds the first `pageSize` rows of its list (default `DEFAULT_PAGE_SIZE`, 100) in its `orderBy` order, never the whole list, so a relation with a million rows costs one page. It is a `ReadonlyArray<T>` of the loaded rows: `length`, indexes, `map`, `filter`, iteration and the other array reads behave like `items`.
@@ -683,7 +711,8 @@ await store.runCommand(recordUsage, run, { tokens: 1840, costCents: 2.1 });
 Guidelines for agents writing to syncbase:
 
 - **Write fields, not rows.** Set only the fields you mean to change, then `save()`; other writers' fields survive.
-- **Use commands for read-modify-write.** Counters, appends and reorders belong in a command.
+- **Use commands for read-modify-write.** Counters and appends belong in a command.
+- **Order lists with fractional keys.** A reorder writes one `fractionalKeyBetween` key on the moved row, never integer positions (see [Ordering lists](#ordering-lists)).
 - **Stream text into CRDT fields.** Never rewrite a long string field token by token.
 - **Propose in an overlay** when a human should approve; promote on approval.
 - **Publish presence** on a channel so people can see what you are doing.

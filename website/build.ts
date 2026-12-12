@@ -237,6 +237,7 @@ ${toc.map((e) => `- [${e.text.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").repl
 
 - Every HTML page has a Markdown twin: append \`.md\` or send \`Accept: text/markdown\`.
 - Prefer field edits + \`save()\`, semantic commands for read-modify-write, CRDT fields for streamed text, overlays for proposals a human approves.
+- Order user-sorted lists with fractional indexes: an indexed string field set from \`fractionalKeyBetween(prevKey, nextKey)\`, never an integer position.
 `;
 }
 

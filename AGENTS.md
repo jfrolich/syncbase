@@ -1,5 +1,9 @@
 # Repository Guidance
 
+## Ordering in Apps and Examples
+
+- Order user-sorted lists with fractional indexes, never integer positions: an indexed string field set from `fractionalKeyBetween(prevKey, nextKey)` (`@syncbase/client`), or a `FractionalOrderCrdtCodec` field for a small set ordered by one parent. See "Ordering lists" in `website/content/docs.md`.
+
 ## Critical-Path Test Budget (< 10s)
 
 - Every critical-path check MUST finish in single-digit seconds (< 10s): `bun run test`, `bun run test:rust`, and `bun run typecheck`.
