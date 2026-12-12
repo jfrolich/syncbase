@@ -320,6 +320,28 @@ describe.skipIf(!ENDPOINT)(`live S3 at ${ENDPOINT ?? "(SYNCBASE_LIVE_S3_ENDPOINT
     current = null;
   });
 
+  test("a binary upload survives the uploading replica stopping and can be deleted from another", async () => {
+    const bytes = new Uint8Array(256 * 1024 + 1);
+    bytes.set([0, 255, 128], 65535);
+    bytes[bytes.length - 1] = 42;
+    const c = (current = await startLiveCluster("follower", {
+      maxFileBytes: bytes.length, keyPrefixMode: "hashed", fileSigningSecret: crypto.randomUUID(),
+    }));
+    const [first, second] = c.replicas;
+    const uploader = c.client("files", "alice", first!).files;
+    const file = await uploader.upload(bytes);
+    const link = await uploader.signedUrl(file.id);
+    await c.crash(first!);
+    const prefix = `${workspaceStoragePrefix("files", undefined, "hashed")}/files/`;
+    expect(await c.keys(prefix)).toContainEqual({ key: prefix + file.id, size: bytes.length });
+    const shared = await fetch(link.replace(first!.url, second!.url));
+    expect(new Uint8Array(await shared.arrayBuffer())).toEqual(bytes);
+    const files = c.client("files", "alice", second!).files;
+    expect(new Uint8Array(await (await files.download(file.id)).arrayBuffer())).toEqual(bytes);
+    await files.delete(file.id);
+    expect(await c.keys(prefix)).toEqual([]);
+  }, 30_000);
+
   for (const walMode of ["follower", "epoch"] as const) {
     describe(`3-replica cluster, walMode "${walMode}"`, () => {
       test("live WebSocket sync across replicas: a write on a non-owner replica reaches a client on another one", async () => {

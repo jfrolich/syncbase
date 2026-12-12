@@ -71,11 +71,90 @@ export interface BootstrapResult {
   schemaVersion?: number;
 }
 
+export interface SyncbaseFile {
+  id: string;
+  name: string;
+  contentType: string;
+  size: number;
+  /** Empty for a private upload. Otherwise readers must hold at least one of these groups. */
+  syncGroups: string[];
+}
+
+export class FileTransferError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(`${message} (${status})`);
+    this.name = "FileTransferError";
+  }
+}
+
+function httpAuthHeaders(token?: string, userId?: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (userId) headers["x-user"] = userId;
+  return headers;
+}
+
+/** Direct HTTP transfers: only the id or metadata an app saves on a row goes through sync. */
+export class SyncbaseFiles {
+  private readonly url: string;
+  private readonly headers: Record<string, string>;
+
+  constructor(options: { baseUrl: string; token?: string; userId?: string }) {
+    this.url = `${options.baseUrl.replace(/\/+$/, "")}/sync/files`;
+    this.headers = httpAuthHeaders(options.token, options.userId);
+  }
+
+  /** Upload a File, Blob or raw bytes. Private to the uploader unless given sync groups. */
+  async upload(
+    body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer>,
+    options: { name?: string; contentType?: string; syncGroups?: readonly string[]; signal?: AbortSignal } = {},
+  ): Promise<SyncbaseFile> {
+    const name = options.name ?? ("name" in body && typeof body.name === "string" ? body.name : "file");
+    const params = new URLSearchParams({ name });
+    for (const group of options.syncGroups ?? []) params.append("syncGroup", group);
+    const contentType = options.contentType || (body instanceof Blob && body.type) || "application/octet-stream";
+    const response = await this.request(`?${params}`, {
+      method: "POST",
+      headers: { "content-type": contentType },
+      body,
+      signal: options.signal,
+    });
+    return response.json() as Promise<SyncbaseFile>;
+  }
+
+  async download(id: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.request(`/${encodeURIComponent(id)}`, { method: "GET", signal });
+    return response.blob();
+  }
+
+  /** Anyone with this URL can read the file for 5 minutes by default (1 hour maximum). */
+  async signedUrl(id: string, options: { expiresInSeconds?: number; signal?: AbortSignal } = {}): Promise<string> {
+    const path = `/${encodeURIComponent(id)}`;
+    const query = new URLSearchParams();
+    if (options.expiresInSeconds !== undefined) query.set("expiresInSeconds", String(options.expiresInSeconds));
+    const response = await this.request(`${path}/sign?${query}`, { method: "POST", signal: options.signal });
+    const { link } = await response.json() as { link: string };
+    return `${this.url}${path}?link=${encodeURIComponent(link)}`;
+  }
+
+  async delete(id: string, signal?: AbortSignal): Promise<void> {
+    await this.request(`/${encodeURIComponent(id)}`, { method: "DELETE", signal });
+  }
+
+  private async request(path: string, init: RequestInit): Promise<Response> {
+    const res = await fetch(this.url + path, { ...init, headers: { ...this.headers, ...init.headers } });
+    if (res.ok) return res;
+    const body = await res.json().catch(() => null) as { error?: string } | null;
+    throw new FileTransferError(res.status, body?.error ?? `File ${init.method} failed`);
+  }
+}
+
 /**
  * Pluggable network transport between `SyncedStore` and the server runtime
  * (Cloudflare Fan-out DO + R2/Edge Worker, or in-memory test hub).
  */
 export interface SyncTransport {
+  readonly files?: SyncbaseFiles;
   connect(params: {
     clientId: string;
     userId: string;
@@ -164,6 +243,7 @@ type SocketState =
  * - Automatic exponential-backoff reconnect + browser `online` event recovery
  */
 export class WebSocketSyncTransport implements SyncTransport {
+  readonly files: SyncbaseFiles;
   private readonly _baseUrl: string;
   private readonly _token?: string;
   private readonly _userId?: string;
@@ -202,6 +282,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     /** Initial exponential-backoff reconnect delay in ms (default: 250). */
     reconnectBaseDelayMs?: number;
   }) {
+    this.files = new SyncbaseFiles(options);
     this._baseUrl = options.baseUrl.replace(/\/+$/, "");
     this._token = options.token;
     this._userId = options.userId;
@@ -730,11 +811,10 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   private authHeaders(schemaVersion?: number): Record<string, string> {
     const h: Record<string, string> = {
+      ...httpAuthHeaders(this._token, this._userId),
       "x-syncbase-schema-version": String(schemaVersion ?? this._schemaVersion),
     };
     if (this._useBinary) h.accept = `${SYNCBASE_BINARY_MIME}, application/json`;
-    if (this._token) h.authorization = `Bearer ${this._token}`;
-    if (this._userId) h["x-user"] = this._userId;
     return h;
   }
 }

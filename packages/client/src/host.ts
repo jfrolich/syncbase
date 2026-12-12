@@ -27,6 +27,7 @@ import type { QuerySpec } from "./query-types.ts";
 import type { RustWasmModule } from "./engine-binding.ts";
 import type { CommandDefinition } from "./command.ts";
 import type { DeclarativeMigration, MigrationRegistry, SchemaMigration } from "./migration.ts";
+import type { SyncbaseFiles } from "./transport.ts";
 
 /** What a subscription returns (Rust `SubMode`). */
 export type LiveMode = "rows" | "ids" | "count" | "aggregate" | "get";
@@ -882,6 +883,7 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
   settled(): Promise<void>;
   /** The host has an upstream transport (a `SyncedStore` on it syncs). */
   readonly upstream: boolean;
+  readonly files?: SyncbaseFiles;
   readonly dbName: string;
 } {
   const wasm = opts.wasm;
@@ -903,6 +905,7 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
       return host.settled();
     },
     upstream: Boolean(opts.transport || opts.createTransport),
+    files: opts.transport?.files,
     dbName: opts.dbName ?? "syncbase",
   };
 }

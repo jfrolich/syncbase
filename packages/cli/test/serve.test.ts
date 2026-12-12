@@ -250,6 +250,27 @@ describe("syncbase serve: schema loading", () => {
 });
 
 describe("syncbase serve --mode standalone", () => {
+  test("files on disk are private by default, including empty files", async () => {
+    const { url } = await serve(
+      ["--mode", "standalone", "--schema", LOCK_SCHEMA, "--port", "0", "--data-dir", tmpDir(), "--jwt-secret", SECRET],
+      { env: { SYNCBASE_MAX_FILE_BYTES: "3", HOST: "127.0.0.1" } },
+    );
+    const alice = client(url, await token("alice", "default"), "alice");
+    const bob = client(url, await token("bob", "default"), "bob");
+    const file = await alice.files.upload(new Blob());
+    expect(file).toMatchObject({ size: 0, syncGroups: [], contentType: "application/octet-stream" });
+    expect((await alice.files.download(file.id)).size).toBe(0);
+    await expect(bob.files.download(file.id)).rejects.toMatchObject({ status: 404 });
+    await expect(bob.files.signedUrl(file.id)).rejects.toMatchObject({ status: 404 });
+    const link = await alice.files.signedUrl(file.id);
+    expect((await fetch(link)).status).toBe(200);
+    expect((await fetch(link, { method: "DELETE" })).status).toBe(403);
+    expect((await fetch(link.replace("?", "/sign?"), { method: "POST" })).status).toBe(403);
+    await expect(alice.files.signedUrl(file.id, { expiresInSeconds: 0 })).rejects.toMatchObject({ status: 400 });
+    await expect(alice.files.signedUrl(file.id, { expiresInSeconds: 3601 })).rejects.toMatchObject({ status: 400 });
+    await expect(alice.files.upload(new Uint8Array(4))).rejects.toMatchObject({ status: 413 });
+  });
+
   test("serves /health and JWT-authenticated HTTP and WebSocket sync from a lockfile schema", async () => {
     const dir = tmpDir();
     const lines: string[] = [];
@@ -505,6 +526,35 @@ describe("syncbase serve: object store capability check", () => {
   const objectKeys = (mock: ReturnType<typeof mockS3>) => mock.mem.keys();
   const wrote = (mock: ReturnType<typeof mockS3>, pattern: RegExp) =>
     mock.requests.some((r) => r.method === "PUT" && pattern.test(r.path));
+
+  test("replicas share files through S3 without claiming the workspace or syncing the bytes", async () => {
+    const mock = mockS3();
+    const replica = () => serve([...serveFlags(mock, tmpDir()), "--max-file-bytes", "4"]);
+    const a = await replica();
+    const b = await replica();
+    const alice = client(a.url, await token("alice", "acme"), "alice");
+    const bob = client(b.url, await token("bob", "acme"), "bob");
+    const other = client(b.url, await token("alice", "other"), "alice");
+    const bytes = new Uint8Array([0, 128, 255, 7]);
+    const file = await alice.files.upload(new File([bytes], "art + café.png", { type: "image/png" }), { syncGroups: GROUPS });
+    expect(file).toMatchObject({ name: "art + café.png", size: 4, contentType: "image/png", syncGroups: GROUPS });
+    const key = `prod/workspaces/acme/files/${file.id}`;
+    expect(new Uint8Array(await (await mock.mem.get(key))!.arrayBuffer())).toEqual(bytes);
+    const blob = await bob.files.download(file.id);
+    expect(blob.type).toBe("image/png");
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes);
+    await expect(other.files.download(file.id)).rejects.toMatchObject({ status: 404 });
+    await expect(other.files.signedUrl(file.id)).rejects.toMatchObject({ status: 404 });
+    const link = await bob.files.signedUrl(file.id, { expiresInSeconds: 3600 });
+    const shared = await fetch(link.replace(b.url, a.url));
+    expect(shared.headers.get("content-disposition")).toStartWith("inline;");
+    expect(new Uint8Array(await shared.arrayBuffer())).toEqual(bytes);
+    await expect(bob.files.delete(file.id)).rejects.toMatchObject({ status: 403 });
+    await alice.files.delete(file.id);
+    expect((await fetch(link)).status).toBe(404);
+    await expect(bob.files.download(file.id)).rejects.toMatchObject({ status: 404 });
+    expect(objectKeys(mock).filter((k) => k.includes("workspaces/"))).toEqual([]);
+  });
 
   test("--skip-store-probe is a flag without a value", () => {
     const base = ["--schema", "m.ts", "--jwt-secret", "s"];

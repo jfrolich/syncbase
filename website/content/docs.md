@@ -350,6 +350,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `where(Model, field, value, { pageSize?, orderBy? })` | Cached `ReactiveCollection` for an indexed equality slice: a page of its rows. Registers a server subscription while watched. |
 | `query(Model)` | Fluent query builder. See [Queries](#queries). |
 | `runCommand(cmd, target, payload)` | Run a semantic command. See [Commands](#commands). |
+| `files.upload`, `files.download`, `files.signedUrl`, `files.delete` | Transfer files and create expiring links. See [Files](#files). |
 | `createOverlay`, `applyLocalToOverlay`, `promoteOverlay`, `discardOverlay`, `listOverlays` | Named drafts. See [Overlays](#overlays). |
 | `setAwareness(channel, bytes \| null)`, `awareness(channel)`, `pauseAwareness()`, `resumeAwareness()` | Ephemeral presence. See [Presence](#presence). |
 | `setSyncGroups(groups)`, `revokeSyncGroups(groups)` | Change subscriptions; revoked rows are purged locally. |
@@ -358,6 +359,43 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 ### Reactive properties
 
 `connectionState` (`"disconnected" | "connecting" | "connected"`), `pendingCount`, `headSeq`, `syncGroups`, `upgradeRequired`. Reading them inside `useQuery` or `useReactive` re-renders on change.
+
+## Files
+
+Upload the bytes once and save the returned `id` in a string field on a model. Other clients sync the id and fetch the file only when they need it. `store.files` uses the same server and credentials as the browser store or `WebSocketSyncTransport`. File transfers require a network connection and never enter the offline mutation queue.
+
+```ts
+// selectedFile is a File from a file input. Add @field() accessor attachmentId = "" to Issue.
+const file = await store.files.upload(selectedFile, { syncGroups: [`team:${issue.teamId}`] });
+issue.attachmentId = file.id;
+await issue.save();
+
+// On another client in the same group:
+const blob = await store.files.download(issue.attachmentId);
+```
+
+`upload(body, { name?, contentType?, syncGroups?, signal? })` accepts a `File`, `Blob`, `ArrayBuffer` or `Uint8Array`. It returns `{ id, name, contentType, size, syncGroups }`, with size in bytes. The name and MIME type default to those of the file, falling back to `file` and `application/octet-stream`. `download(id, signal?)` returns a `Blob`. `delete(id, signal?)` removes the file. Each signal is an `AbortSignal`.
+
+When the server rejects a request, the promise rejects with a `FileTransferError`. Check `error.status` for the HTTP status, for example `413` for an oversized file.
+
+**Files are private to the uploader by default.** To share a file, pass groups the uploader holds. Downloading or creating a link requires access to the same workspace and, for shared files, at least one of those groups. Only the uploader can delete a file they can still read. Changing a row's groups or deleting a row doesn't change or delete the file. Call `await store.files.delete(id)` when the last reference is gone.
+
+**Signed links** let a browser fetch a file without sending a sync token. Any reader can create a link. Store the file id and request a fresh URL when needed:
+
+```ts
+const url = await store.files.signedUrl(issue.attachmentId, { expiresInSeconds: 300 });
+```
+
+`signedUrl(id, { expiresInSeconds?, signal? })` returns a URL served by Syncbase. It defaults to five minutes and accepts whole seconds from 1 to 3600. Use it in an `<img>` for PNG, JPEG, GIF, WebP or AVIF. Syncbase serves other types as downloads.
+
+Anyone with the URL can read that one file until the link expires or the file is deleted, even if the person who created the link loses group access. Use `download` instead when every request must check current permissions.
+
+**Enable files on the server** by setting a positive per-upload byte limit. Zero or omitted disables all file routes. Uploads are buffered in memory, so allow room for concurrent requests. Keep the bucket private and give every replica the same configuration.
+
+- Cloudflare: pass `maxFileBytes: 10 * 1024 * 1024` to `createSyncbaseWorker` for 10 MiB. It uses `getR2(env)`. In the Cloudflare template, set `SYNCBASE_MAX_FILE_BYTES = "10485760"` under `[vars]`.
+- Self-hosted: pass `--max-file-bytes 10485760` to `syncbase serve`, or set `maxFileBytes` on `createClusterSyncbaseServer` or `createStandaloneSyncbaseServer`. Both use the existing S3-compatible object store, or the local directory without S3.
+
+The Cloudflare template and `syncbase serve` use the configured JWT secret to sign file links. For custom servers, provide `getFileSigningSecret: (env) => env.FILE_SIGNING_SECRET` on the Worker or `fileSigningSecret` on the Bun server. Use the same secret on all replicas. Without a signing secret, authenticated transfers still work, but signed links are disabled.
 
 ## Queries
 
@@ -797,6 +835,8 @@ wrangler deploy
 | `schema` | `SchemaDescriptor` from `buildSchemaDescriptor(models)`. |
 | `authenticate(request, env)` | Returns `{ workspaceId, userId, syncGroups }` or `null`. |
 | `getR2(env)` | The segment bucket. |
+| `maxFileBytes?` | Enable [Files](#files) on that bucket with a per-upload byte limit. |
+| `getFileSigningSecret?(env)` | Return the server-side secret for signed file links. |
 | `getSequencer(env, workspaceId)` | Client for the sequencer DO (`commitBatch`, `readDelta`, `readHotRows`). |
 | `getFanout?(env, workspaceId, shard)` | Enables write coalescing and hot-tail reads from fan-out. |
 | `upgradeToFanout(request, env, auth, shard)` | Hands the WebSocket to a fan-out DO. |
@@ -861,6 +901,7 @@ syncbase serve --schema src/models.ts --jwt-secret "$SYNCBASE_JWT_SECRET" \
 | `--wal-mode follower\|epoch` | `SYNCBASE_WAL_MODE` | Default `follower`. |
 | `--s3-bucket`, `--s3-endpoint`, `--s3-region`, `--s3-access-key`, `--s3-secret-key`, `--s3-prefix` | `S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_PREFIX` | The shared bucket. A bucket needs an endpoint and both keys; the region defaults to `auto`. |
 | `--object-dir <dir>` | — | Without a bucket: objects in a directory (default `<data-dir>/objects`), shared by replicas on one machine. |
+| `--max-file-bytes <n>` | `SYNCBASE_MAX_FILE_BYTES` | Enable [Files](#files) with a per-upload byte limit. Off by default. |
 | `--skip-store-probe` | — | Start without the capability probe (see [Object stores](#object-stores)). |
 | `--jwt-secret <secret>` | `SYNCBASE_JWT_SECRET` | HS256 tokens, as minted by `syncbase token`. |
 | `--dev-auth` | — | Trust `x-user` / `x-workspace` / `x-groups` headers or `?user=&workspace=&groups=`. Local development only. |
@@ -1075,6 +1116,10 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 | `/sync/partial-batch` | POST | Load multiple indexed slices coalesced within one microtask tick. |
 | `/sync/delta` | GET | Catch up from `lastSeq`. |
 | `/sync/mutate` | POST | Submit mutations over HTTP (coalesced by fan-out). |
+| `/sync/files` | POST | Raw body with `Content-Type`, optional `name` and repeated `syncGroup` query parameters. Returns JSON (201), or 413 over the limit. |
+| `/sync/files/:id` | GET, DELETE | Download the bytes as an attachment or delete the file (204). Missing and unreadable files both return 404. |
+| `/sync/files/:id/sign` | POST | With optional `expiresInSeconds`, returns `{ link }` for a reader. |
+| `/sync/files/:id?link=…` | GET | Read with a signed link instead of a sync token. Invalid or expired links return 403. |
 
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`.
 

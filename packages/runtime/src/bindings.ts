@@ -23,6 +23,7 @@ export interface SqlStorageLike {
 export interface R2ObjectBodyLike {
   readonly key: string;
   readonly size: number;
+  readonly body?: ReadableStream<Uint8Array>;
   arrayBuffer(): Promise<ArrayBuffer>;
   text(): Promise<string>;
 }

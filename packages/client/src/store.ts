@@ -25,7 +25,7 @@ import {
   fromWireExplainReport,
   toWireQuerySpec,
 } from "./query-types.ts";
-import { type ConnectionState, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
+import { type ConnectionState, SyncbaseFiles, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
 import {
   type AwarenessFrame,
   type CrdtFieldState,
@@ -48,6 +48,8 @@ export interface SyncbaseHostConnection {
   connect(): SharedPortLike;
   /** The host has an upstream transport (the store then syncs through it). */
   readonly upstream?: boolean;
+  /** Direct file transfers for an in-process transport. */
+  readonly files?: SyncbaseFiles;
   /** Name of the host's local database (default `"syncbase"`). */
   readonly dbName?: string;
   /**
@@ -139,6 +141,7 @@ export class SyncedStore {
   readonly userId: string;
   readonly schemaVersion: number;
   readonly schema: SchemaDescriptor;
+  private readonly _files?: SyncbaseFiles;
   private readonly _cache: HostCache;
   private readonly _port: SharedPortClient;
   /** The host has an upstream: partial slices are fetched, presence and relays travel. */
@@ -218,6 +221,7 @@ export class SyncedStore {
     }
 
     this._hostDbName = options.host.dbName ?? "syncbase";
+    this._files = options.host.files ?? (options.host.transport && new SyncbaseFiles(options.host.transport));
     this._port = new SharedPortClient({ port: options.host.connect(), ...(options.host.transport ?? {}) });
     this._upstream = Boolean(options.host.upstream);
     const live = new LiveHostClient(this._port.port);
@@ -248,6 +252,12 @@ export class SyncedStore {
       this._port.onSyncStatus((st) => this.applySyncStatus(st)),
     );
     if (this._upstream) this.attachUpstreamListeners();
+  }
+
+  /** Online uploads and downloads bypass the engine and its offline mutation queue. */
+  get files(): SyncbaseFiles {
+    if (!this._files) throw new Error("File transfers require an HTTP sync transport");
+    return this._files;
   }
 
   /** The main-thread cache (tests and diagnostics). */

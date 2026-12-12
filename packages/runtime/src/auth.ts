@@ -39,6 +39,31 @@ async function importHmacKey(secret: string): Promise<CryptoKey> {
   );
 }
 
+// Separate from JWT signing even when the server uses the same key. A file link
+// is never a sync credential and carries no user identity or group grants.
+function fileLinkInput(id: string, payload: string) {
+  return enc.encode(`syncbase:file:get:v1:${id}:${payload}`);
+}
+
+export async function signFileLink(id: string, workspaceId: string, expiresAtMs: number, secret: string): Promise<string> {
+  const payload = base64UrlEncode(enc.encode(JSON.stringify({ workspaceId, expiresAtMs })));
+  const signature = await crypto.subtle.sign("HMAC", await importHmacKey(secret), fileLinkInput(id, payload));
+  return `${payload}.${base64UrlEncode(new Uint8Array(signature))}`;
+}
+
+/** Return the workspace for this file only, until the expiry instant. */
+export async function verifyFileLink(id: string, link: string, secret: string): Promise<string | null> {
+  const parts = link.split(".");
+  const [payload, signature] = parts;
+  if (parts.length !== 2 || !payload || !signature || !/^[\w-]{43}$/.test(signature)) return null;
+  const bytes = base64UrlDecode(signature);
+  if (base64UrlEncode(bytes) !== signature) return null;
+  const valid = await crypto.subtle.verify("HMAC", await importHmacKey(secret), bytes, fileLinkInput(id, payload));
+  if (!valid) return null;
+  const { workspaceId, expiresAtMs } = JSON.parse(dec.decode(base64UrlDecode(payload)));
+  return expiresAtMs > Date.now() ? workspaceId : null;
+}
+
 /**
  * Mint an HS256 JWT using WebCrypto (works in Cloudflare Workers, Bun, Node, browsers).
  */

@@ -47,6 +47,9 @@ import {
   WorkspaceSequencer,
   compactWorkspaceR2,
   createWasmSegmentCodec,
+  handleFileRequest,
+  isFileRequest,
+  syncPreflight,
 } from "@syncbase/runtime";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 
@@ -324,6 +327,10 @@ export interface StandaloneServerOptions {
   hostname?: string;
   /** Optional custom object store (e.g. S3/MinIO); defaults to `FileSystemObjectStore`. */
   objectStore?: R2BucketLike;
+  /** Enable `/sync/files` in the object store with a per-upload byte limit. Disabled by default. */
+  maxFileBytes?: number;
+  /** Enable expiring file links with this secret. */
+  fileSigningSecret?: string;
   authenticate(req: Request): Promise<AuthenticatedUser | null> | AuthenticatedUser | null;
   beforeWrite?: BeforeWriteHook;
   crdtCompactors?: Record<string, CrdtMergeFn>;
@@ -410,16 +417,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
     async fetch(req, srv) {
-      if (req.method === "OPTIONS") {
-        return new Response(null, {
-          status: 204,
-          headers: {
-            "access-control-allow-origin": "*",
-            "access-control-allow-methods": "GET, POST, OPTIONS",
-            "access-control-allow-headers": "content-type, authorization, accept, x-user, x-syncbase-schema-version",
-          },
-        });
-      }
+      if (req.method === "OPTIONS") return syncPreflight();
 
       const url = new URL(req.url);
       if (url.pathname === "/health") {
@@ -428,6 +426,9 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
 
       if (url.pathname.startsWith("/sync/") || url.pathname === "/api/compact") {
         const auth = await options.authenticate(req);
+        if (isFileRequest(url.pathname)) {
+          return handleFileRequest(req, url, auth, r2, options);
+        }
         if (!auth) return new Response("Unauthorized", { status: 401 });
 
         if (url.pathname === "/sync/ws") {

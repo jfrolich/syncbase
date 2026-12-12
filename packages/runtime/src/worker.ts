@@ -20,6 +20,7 @@ import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bind
 import { EdgeSegmentReader, type TailSource, responseJson } from "./compactor.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 import { readInstantBootstrap } from "./bootstrap.ts";
+import { handleFileRequest, isFileRequest, syncPreflight } from "./files.ts";
 import type {
   FanoutDeltaLookupResult,
   FanoutHotRowsLookupResult,
@@ -87,6 +88,10 @@ export interface SyncbaseWorkerConfig<TEnv> {
   schema: SchemaDescriptor;
   authenticate(request: Request, env: TEnv): Promise<AuthenticatedUser | null>;
   getR2(env: TEnv): R2BucketLike;
+  /** Enable `/sync/files` in this bucket with a per-upload byte limit. Disabled by default. */
+  maxFileBytes?: number;
+  /** Enable expiring file links with a secret shared by all Workers serving the bucket. */
+  getFileSigningSecret?(env: TEnv): string;
   getSequencer(env: TEnv, workspaceId: string): SequencerWorkerClient;
   /**
    * Optional Fan-out DO client used to:
@@ -182,12 +187,21 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
   const levelsCache: LevelsManifestCache = indexCaches.levels;
   return {
     async fetch(request: Request, env: TEnv): Promise<Response> {
+      const url = new URL(request.url);
+      const files = isFileRequest(url.pathname);
+      if (files && request.method === "OPTIONS") return syncPreflight();
       const auth = await config.authenticate(request, env);
+      if (files) {
+        return handleFileRequest(request, url, auth, config.getR2(env), {
+          maxFileBytes: config.maxFileBytes,
+          keyPrefixMode: config.keyPrefixMode,
+          fileSigningSecret: config.getFileSigningSecret?.(env),
+        });
+      }
       if (!auth) {
         return new Response("Unauthorized", { status: 401 });
       }
 
-      const url = new URL(request.url);
       const rawR2 = config.getR2(env);
       const r2 = createEdgeCachedR2(rawR2, { maxCacheCalls: config.edgeCacheCallsPerRequest });
       const packStore =

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
   type SchemaDescriptor,
@@ -80,6 +80,83 @@ const incrementVotes = defineCommand<{ delta: number }>({
 });
 
 describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", () => {
+  function fileWorker(r2: MemoryR2Bucket, maxFileBytes?: number, secret?: string) {
+    return createSyncbaseWorker({
+      schema,
+      maxFileBytes,
+      getFileSigningSecret: secret ? () => secret : undefined,
+      authenticate: async (req) => req.headers.has("authorization")
+        ? { workspaceId: "ws", userId: "alice", syncGroups: ["team:a"] } : null,
+      getR2: () => r2,
+      getSequencer: () => { throw new Error("File requests must not wake the sequencer"); },
+      upgradeToFanout: async () => new Response("ws"),
+    });
+  }
+
+  test("file uploads require authentication, an explicit limit and authorized groups before writing R2", async () => {
+    const r2 = new MemoryR2Bucket();
+    const url = "https://sync.example/sync/files";
+    const headers = { authorization: "Bearer alice" };
+    const enabled = fileWorker(r2, 3);
+    const preflight = await enabled.fetch(new Request(url, { method: "OPTIONS" }), {});
+    expect(preflight.headers.get("access-control-allow-methods")).toContain("DELETE");
+    expect((await enabled.fetch(new Request(url, { method: "POST" }), {})).status).toBe(401);
+    const post = (query: string, body: BodyInit) => new Request(url + query, { method: "POST", headers, body });
+    expect((await fileWorker(r2).fetch(post("", "ok"), {})).status).toBe(404);
+    expect((await enabled.fetch(post("?name=..%2Fmanifest.json", "ok"), {})).status).toBe(400);
+    expect((await enabled.fetch(post("?syncGroup=team:a&syncGroup=team:b", "ok"), {})).status).toBe(403);
+    const chunked = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2]));
+        controller.enqueue(new Uint8Array([3, 4]));
+        controller.close();
+      },
+    });
+    expect((await enabled.fetch(post("", chunked), {})).status).toBe(413);
+    expect(r2.keys()).toEqual([]);
+    expect((await enabled.fetch(post("", "abc"), {})).status).toBe(201);
+
+    // A metadata write can land and then time out. Only the first upload should remain.
+    const original = r2.keys();
+    const put = r2.put.bind(r2);
+    r2.put = async (key, value, opts) => {
+      const saved = await put(key, value, opts);
+      if (key.endsWith(".json")) throw new Error("timeout");
+      return saved;
+    };
+    expect((await enabled.fetch(post("", "xyz"), {})).status).toBe(502);
+    expect(r2.keys()).toEqual(original);
+  });
+
+  test("signed downloads are limited to one file and expire at the requested time", async () => {
+    const r2 = new MemoryR2Bucket();
+    const worker = fileWorker(r2, 100, "file-test");
+    const url = "https://sync.example/sync/files";
+    const post = (path: string, body?: string) => worker.fetch(new Request(url + path, {
+      method: "POST", headers: { authorization: "Bearer alice", "content-type": "text/html" }, body,
+    }), {});
+    const { id } = await (await post("", "<b>hello</b>")).json() as { id: string };
+    const { id: other } = await (await post("", "other")).json() as { id: string };
+    const sign = new Request(`${url}/${id}/sign`, { method: "POST", headers: { authorization: "Bearer alice" } });
+    expect((await fileWorker(r2, 100).fetch(sign, {})).status).toBe(404);
+    const now = Date.now();
+    try {
+      setSystemTime(now);
+      const { link } = await (await post(`/${id}/sign?expiresInSeconds=2`)).json() as { link: string };
+      const get = (file: string, token: string) => worker.fetch(new Request(`${url}/${file}?link=${token}`), {});
+      expect((await get(other, link)).status).toBe(403);
+      expect((await get(id, link.replace(/\../, (s) => s === ".a" ? ".b" : ".a"))).status).toBe(403);
+      setSystemTime(now + 1999);
+      const download = await get(id, link);
+      expect(download.headers.get("content-disposition")).toStartWith("attachment;");
+      expect(await download.text()).toBe("<b>hello</b>");
+      setSystemTime(now + 2000);
+      expect((await get(id, link)).status).toBe(403);
+    } finally {
+      setSystemTime();
+    }
+  });
+
   test("Sequencer flushes L0 to R2, trims DO SQLite WAL, compacts out-of-band, and serves Edge bootstrap/partial from R2", async () => {
     const sql = createBunSqliteStorage();
     const r2 = new MemoryR2Bucket();

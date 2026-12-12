@@ -48,6 +48,7 @@ export interface Env {
   SCHEMA_VERSION?: string;
   MIN_CLIENT_SCHEMA_VERSION?: string;
   COMPACT_WORKSPACES?: string;
+  SYNCBASE_MAX_FILE_BYTES?: string;
 }
 
 export class WorkspaceSequencerDO {
@@ -185,14 +186,15 @@ export class WorkspaceFanoutDO {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const wasm = getWasm();
-    const authenticate = createJwtAuthenticator(env.JWT_SECRET);
     const worker = createSyncbaseWorker<Env>({
       schema: SCHEMA,
       segmentCodec: createWasmSegmentCodec(wasm),
       schemaVersion: Number(env.SCHEMA_VERSION ?? "1"),
       minClientSchemaVersion: Number(env.MIN_CLIENT_SCHEMA_VERSION ?? "1"),
-      authenticate: (req) => authenticate(req),
+      authenticate: createJwtAuthenticator<Env>({ getSecret: (e) => e.JWT_SECRET }),
       getR2: (e) => e.SYNCBASE_R2,
+      maxFileBytes: Number(env.SYNCBASE_MAX_FILE_BYTES ?? "0"),
+      getFileSigningSecret: (e) => e.JWT_SECRET,
       getSequencer: (e, workspaceId) => {
         const stub = e.SEQUENCER.get(e.SEQUENCER.idFromName(workspaceId));
         return {

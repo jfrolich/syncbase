@@ -47,6 +47,7 @@ export const SERVE_USAGE = [
   "  --s3-access-key <id>                                         [AWS_ACCESS_KEY_ID]",
   "  --s3-secret-key <secret>                                     [AWS_SECRET_ACCESS_KEY]",
   "  --s3-prefix <prefix>        key prefix inside the bucket     [S3_PREFIX]",
+  "  --max-file-bytes <n>       enable files with this upload limit (default off) [SYNCBASE_MAX_FILE_BYTES]",
   "  --object-dir <dir>          without a bucket: a directory, default <data-dir>/objects",
   "                              (replicas on one machine share it)",
   "  --skip-store-probe          do not check at startup that the bucket honors",
@@ -120,6 +121,7 @@ export interface ServeConfig {
   /** `undefined`: objects live in `objectDir`. */
   s3?: ServeS3Config;
   objectDir: string;
+  maxFileBytes?: number;
   /** `--skip-store-probe`: start without checking the bucket's conditional writes and range reads. */
   skipStoreProbe: boolean;
   jwtSecret?: string;
@@ -154,6 +156,7 @@ const VALUE_FLAGS = new Set([
   "s3-secret-key",
   "s3-prefix",
   "object-dir",
+  "max-file-bytes",
   "jwt-secret",
   "cluster-peers",
   "cluster-secret",
@@ -300,6 +303,7 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
 
   const dataDir = path.resolve(get("data-dir", "SYNCBASE_DATA_DIR") ?? ".syncbase-data");
   const s3 = parseS3Config(flags, env);
+  const maxFileBytes = int("max-file-bytes", "SYNCBASE_MAX_FILE_BYTES");
 
   const advertise = get("advertise", "SYNCBASE_ADVERTISE_URL");
   if (advertise !== undefined && !/^https?:\/\//.test(advertise)) {
@@ -325,6 +329,7 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
     walMode,
     ...(s3 ? { s3 } : {}),
     objectDir: path.resolve(get("object-dir") ?? path.join(dataDir, "objects")),
+    ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
     skipStoreProbe: flags["skip-store-probe"] === "true",
     ...(jwtSecret ? { jwtSecret } : {}),
     devAuth,
@@ -525,6 +530,8 @@ export async function startSyncbaseServe(
       port: config.port,
       hostname: config.hostname,
       objectStore: store,
+      maxFileBytes: config.maxFileBytes,
+      fileSigningSecret: config.jwtSecret,
       // One workspace: a token for another one gets nothing.
       authenticate: async (req) => {
         const user = await authenticate(req);
@@ -554,6 +561,8 @@ export async function startSyncbaseServe(
   const cluster = await createClusterSyncbaseServer({
     ...schemaOptions,
     objectStore: store,
+    maxFileBytes: config.maxFileBytes,
+    fileSigningSecret: config.jwtSecret,
     dataDir: config.dataDir,
     authenticate,
     port: config.port,

@@ -240,6 +240,20 @@ const issue = store.create(Issue, { teamId: "eng", title: "Investigate flaky tes
 await issue.save();
 ```
 
+## File uploads
+
+Enable uploads with `maxFileBytes: 10 * 1024 * 1024` in `createSyncbaseWorker` or `--max-file-bytes 10485760` on `syncbase serve`. Files use the existing private R2 bucket on Cloudflare, the configured S3-compatible bucket when self-hosted, or the local object directory in development.
+
+```ts
+const file = await store.files.upload(selectedFile, { syncGroups: ["team:eng"] });
+// Save file.id on a model so other clients can fetch the bytes when needed.
+const blob = await store.files.download(file.id);
+// Or create a read-only link that anyone can open for five minutes.
+const url = await store.files.signedUrl(file.id, { expiresInSeconds: 300 });
+```
+
+Omit `syncGroups` for a private file. The Cloudflare template and `syncbase serve` sign links with the configured JWT secret. For custom servers, see [Files](https://syncbase.org/docs#files) for signing setup, permissions and deletion.
+
 ---
 
 ## How it works

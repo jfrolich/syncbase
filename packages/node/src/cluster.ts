@@ -84,8 +84,10 @@ import {
   emptyGcReport,
   forwardHttpRequest,
   gcSchedule,
+  handleFileRequest,
   indexCompactionOptionsJson,
   indexNeedsReindex,
+  isFileRequest,
   nodeLeaseKey,
   objectStoreAsR2Bucket,
   ownershipKey,
@@ -95,6 +97,7 @@ import {
   sweepNodesGc,
   sweepWorkspaceGc,
   sweepsWorkspaces,
+  syncPreflight,
   walJsonParse,
   walJsonStringify,
   workspaceStoragePrefix,
@@ -234,6 +237,10 @@ export interface ClusterServerOptions {
   commands?: CommandDefinition<any>[];
   /** Shared by every replica: needs conditional writes and read-after-write consistency. */
   objectStore: ObjectStoreLike;
+  /** Enable `/sync/files` in the object store with a per-upload byte limit. Disabled by default. */
+  maxFileBytes?: number;
+  /** Enable expiring file links. Must match on every replica. */
+  fileSigningSecret?: string;
   /** Local scratch space of this replica (follower frames). */
   dataDir: string;
   authenticate(req: Request): Promise<AuthenticatedUser | null> | AuthenticatedUser | null;
@@ -1683,7 +1690,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     req: Request,
     srv: { upgrade(req: Request, opts: { data: ClusterWsData }): boolean },
   ): Promise<Response | undefined> {
-    const { pathname, searchParams } = new URL(req.url);
+    const requestUrl = new URL(req.url);
+    const { pathname, searchParams } = requestUrl;
 
     if (pathname.startsWith("/__syncbase/")) {
       if (!clusterAuthorized(req)) return json({ error: "unauthorized" }, 401);
@@ -1698,16 +1706,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       return json({ error: "not-found" }, 404);
     }
 
-    if (req.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          "access-control-allow-origin": "*",
-          "access-control-allow-methods": "GET, POST, OPTIONS",
-          "access-control-allow-headers": "content-type, authorization, accept, x-user, x-syncbase-schema-version",
-        },
-      });
-    }
+    if (req.method === "OPTIONS") return syncPreflight();
     if (pathname === "/health") {
       return json({ ok: state === "running" && !leaseLost, nodeId, url, walMode }, state === "running" && !leaseLost ? 200 : 503);
     }
@@ -1715,6 +1714,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     if (state !== "running" || leaseLost) return json({ error: "unavailable" }, 503);
 
     const auth = await options.authenticate(req);
+    if (isFileRequest(pathname)) {
+      return handleFileRequest(req, requestUrl, auth, r2, options);
+    }
     if (!auth) return new Response("Unauthorized", { status: 401 });
     const workspaceKey = workspaceStoragePrefix(auth.workspaceId, undefined, keyPrefixMode);
 
