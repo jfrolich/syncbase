@@ -128,8 +128,8 @@ describe("@syncbase/react-native persistence & lifecycle + built-in CRDT merges"
     const oB = FractionalOrderCrdtCodec.createDoc();
     oA.moveBetween("a", null, null, 10);
     oA.moveBetween("b", "a", null, 11);
-    oB.moveBetween("a", null, null, 10);
-    oB.moveBetween("b", "a", null, 11);
+    // B has synced A's list (move keys are jittered, so replaying the moves would not match).
+    FractionalOrderCrdtCodec.applyUpdate(oB, FractionalOrderCrdtCodec.encodeState(oA));
     oB.moveBetween("c", "a", "b", 12);
     const mergedOrder = FractionalOrderCrdtCodec.createDoc();
     FractionalOrderCrdtCodec.applyUpdate(
