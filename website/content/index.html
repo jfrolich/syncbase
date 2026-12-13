@@ -230,10 +230,10 @@ step  ─── refetch ×6 ──▶ render</div>
         <div class="side reveal"><p>Linear showed that a sync engine with partial loading, sync groups and a purpose-built segment store makes software feel instant. Nobody shipped that design as a library. syncbase does — and builds it on the edge instead of a database.</p></div>
       </div>
       <div class="grid cells cells-3 diffs">
-        <div class="cell reveal"><span class="label">05.1</span><h3 class="h-card">One format, edge to disk</h3><p>The same immutable segments live in R2 and in the browser's OPFS. A cold start is a cacheable range read, not a query.</p></div>
+        <div class="cell reveal"><span class="label">05.1</span><h3 class="h-card">One format, edge to disk</h3><p>The same immutable segments live in R2 and in the browser's OPFS. Bootstrap and server queries use cacheable range reads.</p></div>
         <div class="cell reveal"><span class="label">05.2</span><h3 class="h-card">No database to run</h3><p>Durable Objects hold the order of events; R2 holds the data. Self-hosted replicas coordinate through conditional writes on one S3 bucket. No Postgres, no etcd, no connection pool.</p></div>
         <div class="cell reveal"><span class="label">05.3</span><h3 class="h-card">Three merge rules, one model</h3><p>Per-field last-writer-wins for records, semantic commands for intent, CRDT fields for text. Chosen per field, not per product.</p></div>
-        <div class="cell reveal"><span class="label">05.4</span><h3 class="h-card">Partial by design</h3><p>Sync groups decide what a client may see; index subscriptions decide what it has loaded. Large workspaces stay light.</p></div>
+        <div class="cell reveal"><span class="label">05.4</span><h3 class="h-card">Partial by design</h3><p>Sync groups decide what a client may see. Server queries return pages over those rows; the client keeps the returned rows and runs ordinary row queries locally, including offline edits.</p></div>
         <div class="cell reveal"><span class="label">05.5</span><h3 class="h-card">Drafts are a primitive</h3><p>Named overlays share the confirmed base without copying it. Agent proposals and previews cost nothing until promoted.</p></div>
         <div class="cell reveal"><span class="label">05.6</span><h3 class="h-card">One Rust core, verified</h3><p>The engine runs as WASM in browsers and Workers, and as a native library on iOS and Android. Checked with state-machine property tests, crash-consistency tests and Quint specs.</p></div>
       </div>
@@ -252,7 +252,7 @@ step  ─── refetch ×6 ──▶ render</div>
             <tr><th>Source of truth</th><td class="us">Its own engine on Durable Objects + R2</td><td>Your Postgres</td><td>Documents merged on every peer</td><td>An event log per store</td></tr>
             <tr><th>Writes</th><td class="us">Optimistic and offline, rebased by <code>seq</code></td><td>Through server mutators or your API</td><td>Local, merged commutatively</td><td>Local events, rebased</td></tr>
             <tr><th>Conflicts</th><td class="us">Last write wins per field · commands · CRDT fields</td><td>Server decides</td><td>A CRDT for every value</td><td>Event reducers</td></tr>
-            <tr><th>Partial sync</th><td class="us">Sync groups + index subscriptions</td><td>Queries or shapes</td><td>Per document</td><td>Per store</td></tr>
+            <tr><th>Partial sync</th><td class="us">Sync groups + server query pages</td><td>Queries or shapes</td><td>Per document</td><td>Per store</td></tr>
             <tr><th>Cold start</th><td class="us">Range reads of immutable segments from edge cache</td><td>Replicate query results</td><td>Load documents</td><td>Replay or snapshot</td></tr>
             <tr><th>To operate</th><td class="us">A Worker and a bucket, or Bun replicas and a bucket</td><td>Postgres + sync service</td><td>Sync server or hosted</td><td>Sync backend</td></tr>
           </tbody>
@@ -343,7 +343,7 @@ step  ─── refetch ×6 ──▶ render</div>
     <div class="frame">
       <div class="section-head"><span class="label"><span class="num">08</span> — Honest limits</span><span class="label">v0.1</span></div>
       <div class="grid cells cells-4 limits" style="border-top:0">
-        <div class="cell"><span class="label">Not yet</span><h3 class="h-card">No SQL engine</h3><p>Queries compose over indexed slices in memory. No joins planner, no incremental view maintenance.</p></div>
+        <div class="cell"><span class="label">Not yet</span><h3 class="h-card">No joins or SQL interface</h3><p>Declarative queries filter, search, page, project and aggregate one model, locally or at the edge. Partial answers are re-fetched, not incrementally maintained. Client-only <code>filter(fn)</code> sees one page on partial models.</p></div>
         <div class="cell"><span class="label">Not yet</span><h3 class="h-card">No Postgres ingest</h3><p>syncbase is the database of record. There is no CDC bridge from an existing database.</p></div>
         <div class="cell"><span class="label">By design</span><h3 class="h-card">One sequencer per workspace</h3><p>About 1,000 requests/s per Durable Object, batched by fan-out. Shard hot workspaces with partitioned sequencers.</p></div>
         <div class="cell"><span class="label">Not yet</span><h3 class="h-card">Policies are code</h3><p>Write rules are TypeScript hooks. A declarative permission language is not part of 0.1.</p></div>

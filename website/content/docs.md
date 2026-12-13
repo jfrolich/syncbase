@@ -235,7 +235,7 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 **Load strategies**
 
 - `instant` (the default) — loaded with the bootstrap, so every query is answered on the device. Right for most models; change it for a table too large to download whole.
-- `partial` — for large tables (issues, messages, events): never loaded as a whole. A query (`store.query(Issue).where("teamId", id)…`) is answered by the server once; the client keeps the rows of the answer, runs the query locally from then on (your own writes show at once, also offline) and follows the server's changes. A count or a total is the server's number, kept current with the changes the client sees. A collection (`team.issues`, `store.where(Issue, "teamId", id)`) is such a query too: a page of its rows that `loadMore()` grows. Every query reads a page: without `.limit(n)`, the first 100 rows (`DEFAULT_PAGE_SIZE`). Nothing downloads a slice or the model.
+- `partial` — for large tables (issues, messages, events): queries ask the server for an answer over the model's rows in the caller's sync groups, using `/sync/query` or `/sync/aggregate`. The client keeps the returned rows and evaluates ordinary row queries locally, so your own writes show at once, also offline. It asks again when server changes can affect the answer. Counts and totals start from the server's number and adjust for changes the client sees; grouped aggregates and pages sorted by `_score` keep the server's answer until refreshed. A collection (`team.issues`, `store.where(Issue, "teamId", id)`) is a row query too: a page that `loadMore()` grows. Row queries without `.limit(n)` read the first 100 rows (`DEFAULT_PAGE_SIZE`); counts and aggregates cover all matches. Queries do not download the model or a whole indexed slice. See [How partial queries run](#how-partial-queries-run) for exceptions and refresh behavior.
 - `placeholder`, `explicit` — loaded only when your code asks.
 - `local` — never synced; lives only in this client.
 
@@ -349,6 +349,9 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `all(Model)` | All hydrated rows of a model (reactive). |
 | `where(Model, field, value, { pageSize?, orderBy? })` | Cached `ReactiveCollection` for an indexed equality slice: a page of its rows. Registers a server subscription while watched. |
 | `query(Model)` | Fluent query builder. See [Queries](#queries). |
+| `aggregate(Model, spec, { filter?, overlay? }?)` | Reactive grouped aggregate over local rows; does not request missing rows itself. See [Grouped aggregates](#grouped-aggregates). |
+| `explain(Model, spec?, { analyze?, overlay? }?)` | Asynchronous local query plan; `spec` omits `model`. `analyze: true` also executes it. |
+| `remoteQuery(spec)`, `remoteAggregate(spec)`, `remoteExplain(spec, { analyze? }?)` | One-shot server reads over authorized rows. Require an upstream transport. See [Server queries and explain](#server-queries-and-explain). |
 | `runCommand(cmd, target, payload)` | Run a semantic command. See [Commands](#commands). |
 | `files.upload`, `files.download`, `files.signedUrl`, `files.delete` | Transfer files and create expiring links. See [Files](#files). |
 | `createOverlay`, `applyLocalToOverlay`, `promoteOverlay`, `discardOverlay`, `listOverlays` | Named drafts. See [Overlays](#overlays). |
@@ -414,16 +417,116 @@ const urgent = store
 
 | Method | Description |
 | --- | --- |
-| `where(field, value)` | Equality. On a `partial` model the first string equality on an indexed field names the slice the query belongs to: the client follows that slice's changes and keeps the rows the server answered with, not the slice. A query without one follows every change of the model in the client's sync groups, and shows the rows the client already holds until the server's first answer. |
-| `whereIn(field, values)` | Membership. |
+| `where(field, value)`, `whereNe(field, value)` | Equality / inequality. On a `partial` model the first string equality on an indexed field names the slice whose changes the client follows, without downloading the slice. Without one it follows the model's changes in the client's sync groups. |
+| `whereIn(field, values)`, `whereNotIn(field, values)` | Membership / exclusion. |
 | `whereRange(field, { gt?, gte?, lt?, lte? })` | Numeric or lexicographic range. |
-| `filter(fn)` | Arbitrary predicate over live models. On a `partial` model it sees one page of the other clauses' matches (100 rows, or `offset + limit` if more), so prefer `where*`. |
-| `search(text, fields?)` | Case-insensitive tokenized full-text search. |
-| `orderBy(field, "asc" \| "desc")` | Sort; repeat for tie-breakers. |
+| `whereExists(field)`, `wherePrefix(field, prefix)` | Present and non-null / case-sensitive string prefix. |
+| `whereExpr(expr)`, `whereNot(expr)` | Add a `FilterExpr` / its negation. Repeated filter methods combine with AND. |
+| `filter(fn)` | Client-only predicate over live models, after the declarative query. On a `partial` model it sees one page of the other clauses' matches (100 rows, or `offset + limit` if more), so prefer `where*`. Cannot combine with `after`, aggregates or remote reads. |
+| `search(text, fields?)` | Case-insensitive token matching on `fullText` fields, substring matching elsewhere. Without `fields`, searches string / JSON fields. With several fields, each term must occur in at least one. |
+| `orderBy(field, direction?, nulls?)` | Sort; defaults to `"asc"`, `"last"`. Repeat for tie-breakers; `_id` ascending breaks remaining ties. `_score` is BM25 relevance. |
 | `offset(n)`, `limit(n)` | Paging. A query of a `partial` model without `limit` reads the first 100 rows (`DEFAULT_PAGE_SIZE`). |
+| `after(cursor)`, `withTotal(include = true)` | Keyset paging / request a pre-pagination match count. Pass `page().nextCursor` to a new query with the same model, filter and sort. |
+| `page({ suspend? })` | `{ items, total?, hasNext, nextCursor?, scores? }`; `items` are live models, `scores` maps ids to BM25 scores. |
 | `all({ suspend? })`, `first({ suspend? })`, `count({ suspend? })` | Execute. With `suspend: true` a query the host has not answered yet throws its promise. On a `partial` model `all()` is one page: use `page()` for `hasNext` and the cursor. |
+| `aggregate(spec, { suspend? }?)` | Reactive grouped aggregate over matching rows, ignoring row sort, offset and limit. Rejects `after(cursor)`. |
+| `inOverlay(name)` | Read a named local draft; `null` restores the optimistic view. |
+| `toSpec()` | Return the declarative `QuerySpec` used by the builder. JS predicates are not part of it. |
+| `explain({ analyze? }?)` | Asynchronous local plan for `toSpec()`; optionally execute it too. |
+| `remotePage()`, `remoteAggregate(spec)`, `remoteExplain({ analyze? }?)` | One-shot server reads. Return raw results rather than live models; reject JS predicates and local overlays. `remoteAggregate` also rejects `after`. |
 
-Queries are reactive: evaluated inside `useQuery` or `useReactive`, they re-run when any row they read changes. There is no SQL engine; queries compose over indexed slices in memory.
+Queries are reactive: read them inside `useQuery` or `useReactive` to re-render when their results change. The same Rust query engine runs locally and at the edge over indexed segments and unflushed rows. A `QuerySpec` reads one model; there are no joins or SQL interface.
+
+`count()` ignores row offset, limit and cursor when the query is declarative. With `filter(fn)`, both `count()` and `page().total` count only the matches the predicate saw, which is one page on a partial model.
+
+### Declarative QuerySpec
+
+`QuerySpec` is the serializable contract behind the builder and server APIs. Import it and `FilterExpr` from `@syncbase/client`; values use ordinary JavaScript strings, numbers, booleans, null, bytes and JSON objects.
+
+```ts
+import type { QuerySpec } from "@syncbase/client";
+
+const spec: QuerySpec = {
+  model: "Issue",
+  filter: {
+    type: "and",
+    clauses: [
+      { type: "eq", field: "teamId", value: team.id },
+      { type: "or", clauses: [
+        { type: "range", field: "priority", gte: 2 },
+        { type: "eq", field: "status", value: "doing" },
+      ] },
+      { type: "not", clause: { type: "eq", field: "status", value: "done" } },
+    ],
+  },
+  sort: [{ field: "priority", direction: "desc" }, { field: "_id" }],
+  select: ["_id", "title", "priority"],
+  limit: 20,
+  includeTotal: true,
+};
+const page = await store.remoteQuery(spec);
+const next = page.nextCursor
+  ? await store.remoteQuery({ ...spec, after: page.nextCursor })
+  : undefined;
+```
+
+| Field | Meaning |
+| --- | --- |
+| `model` | Model name, required. |
+| `filter` | `FilterExpr`: `all`; `eq` / `ne` with `field, value`; `in` / `notIn` with `field, values`; `range` with `field, gt?, gte?, lt?, lte?`; `exists` with `field`; `prefix` with `field, prefix`; `text` with `field?, query, prefix?`; `and` / `or` with `clauses`; `not` with `clause`. Each expression has a `type` tag. Omit for all rows. |
+| `sort` | Array of `{ field, direction?, nulls? }`, including virtual `_id` and `_score`. Defaults are ascending and nulls last. |
+| `limit`, `offset`, `after` | Page size, skipped rows, or a `QueryCursor` returned by the previous page. Cursors bind to the model, filter and sort; keep them unchanged when continuing. |
+| `includeTotal` | Include the match count before pagination. Defaults to `false`. |
+| `select` | Project scalar fields into each hit's `fields` (`_id` allowed). Omit to also receive the full `RowState` in `hit.row`. |
+| `aggregate` | An `AggregateSpec` for an aggregate request. |
+
+For search-as-you-type, use `{ type: "text", field: "title", query: "checkout cr", prefix: true }` in `filter` or `whereExpr(...)`. On a `fullText` field the trailing word matches token prefixes; earlier words match whole tokens. Sort by `{ field: "_score", direction: "desc" }` for BM25 relevance. The trailing prefix term contributes no BM25 score. A `prefix` filter instead matches the start of the entire string and is case-sensitive.
+
+### Grouped aggregates
+
+Use `store.query(Model).aggregate(aggregateSpec)` for reactive grouped results. On a partial model, the builder can request a server aggregate over unloaded rows; see [How partial queries run](#how-partial-queries-run) for local-only cases. `store.aggregate(Model, aggregateSpec, { filter?, overlay? })` is also reactive, but does not request missing rows itself; use it when local rows are the intended scope, such as a fully loaded model or a named draft. Use `remoteAggregate` for an explicit one-shot server aggregate.
+
+```ts
+import type { AggregateSpec } from "@syncbase/client";
+
+const byStatus: AggregateSpec = {
+  groups: [{ name: "status", field: "status", form: "value" }],
+  measures: [
+    { name: "issues", kind: "countAll" },
+    { name: "prioritySum", kind: "sum", field: "priority" },
+  ],
+  having: { type: "range", field: "issues", gte: 2 },
+  orderBy: [{ field: "issues", direction: "desc" }],
+  limit: 10,
+};
+const result = store
+  .query(Issue)
+  .where("teamId", team.id)
+  .aggregate(byStatus);
+// Read named values from each group's `columns` object.
+```
+
+`groups` is optional: omit it for one aggregate across all matching rows. Each group key names an output column and a source field. `form: "value"` groups by its value; `"expand"` groups by JSON array elements; `"bucket"` adds `bucket: "hour" | "day" | "week" | "month"` to group timestamps into UTC time buckets.
+
+`measures` is required. Each measure has `name`, `kind` (`countAll`, `count`, `sum`, `avg`, `min` or `max`) and a source `field` except for `countAll`. `elements: true` expands JSON arrays for `count`, `sum` and `avg`. `having` filters output column names with a `FilterExpr`; `orderBy` sorts those columns; `limit` caps returned groups. The result is `{ groups: [{ columns }], totalGroups, hasNext }`.
+
+### Server queries and explain
+
+`store.remoteQuery(spec)` and `.remoteAggregate({ ...spec, aggregate })` run once over all authorized rows of the model, including rows the client has never loaded. The edge executes the query over object-store segments and hot rows, using indexes and cached range reads. These calls require an upstream transport; they do not create reactive subscriptions or include unsent local writes and drafts.
+
+`remoteQuery` returns `{ hits, total?, hasNext, nextCursor?, headSeq }`. Each hit has `id`, `fields`, an optional text `score`, and a full `row` when `select` is omitted. `remoteAggregate` returns the aggregate result plus `headSeq`. The builder's `.remotePage()` calls `store.remoteQuery(query.toSpec())`; `.remoteAggregate(aggregateSpec)` sends its filter and aggregate without row paging.
+
+`await store.explain(Issue, specWithoutModel, { analyze: true })` reports the local engine's plan and execution. `await store.remoteExplain(spec, { analyze: true })` runs it on the server and adds `headSeq`. Omit `analyze` for a dry plan. Reports include the lowered filter, residual predicates, selection strategy, score terms, I/O statistics and execution counts. The builder also has `.explain()` and `.remoteExplain()`.
+
+### How partial queries run
+
+With the built-in transport, a live query of an incompletely loaded `partial` model sends its declarative `QuerySpec` to `POST /sync/query` (or `/sync/aggregate` for groups). The server evaluates it across the model's rows in the caller's sync groups, narrowed to the replica's subscribed groups. This scope includes rows the client has not loaded; indexes avoid reading every row when possible.
+
+For ordinary row queries, the host merges the answer's full rows into the local replica, then runs the query locally with optimistic writes. Your edits can move rows into or out of the page immediately, also offline. Counts and totals combine the server's answer with match-count changes the engine sees. Grouped aggregates keep the server's groups; pages sorted by `_score` keep the server's ranking because local BM25 statistics cover only part of the data. Those two results wait for another server answer rather than recomputing optimistically.
+
+The host follows the first indexed string-equality slice, or the model if the query names no slice. When it receives a server batch, it asks again if rows were added, deleted or evicted, or a patch touches a filter or sort field. An aggregate refreshes for any change to its model; text search without a field can also refresh for any field change. Other patches update local row values without re-fetching the answer. Server answers are re-fetched, not incrementally maintained views.
+
+Until the first answer, a query stays pending unless it can show saved rows. Model-wide row queries and text searches may show local matches first, except when requesting a total or sorting by `_score`. A named-overlay query or a query with its own sync filter runs only on local rows. `store.aggregate(...)` does not attach the builder's partial-model subscription, so it does not request missing rows itself. A fully loaded slice also runs locally. Custom transports without server-query support fall back to loading named slices; they do not load an entire model for a model-wide query.
 
 ### Ordering lists
 
@@ -778,7 +881,7 @@ The server is a stateless Worker plus two Durable Object classes and an R2 bucke
 
 | Component | Role |
 | --- | --- |
-| Edge Worker | Authenticates, serves bootstrap and partial loads straight from R2 + edge cache via range reads, routes sockets. |
+| Edge Worker | Authenticates, serves bootstrap, partial loads and declarative queries / aggregates / explain over R2 segments + hot rows through cached range reads, routes sockets. |
 | `WorkspaceFanout` DO | Hibernated WebSockets, sync-group and subscription filtering, presence, CRDT relay, cross-user write batching. |
 | `WorkspaceSequencer` DO | One per workspace. Manifest + hot WAL in DO SQLite, validation, commands, `seq`, flushes L0 segments to R2. |
 | Compactor | Cron. Merges segments, folds CRDT updates, prunes tombstones, atomically swaps the manifest. |
@@ -1145,12 +1248,17 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 | `/sync/bootstrap` | GET | Initial load of `instant` models for the caller's groups, from R2 segments + hot rows. |
 | `/sync/partial` | GET | Load one indexed slice `(model, index, key)`. |
 | `/sync/partial-batch` | POST | Load multiple indexed slices coalesced within one microtask tick. |
+| `/sync/query` | POST | Declarative `QuerySpec` over authorized model rows in segments + hot rows; returns hits, paging and `headSeq`. |
+| `/sync/aggregate` | POST | `QuerySpec` with required `aggregate`; returns groups, `totalGroups`, `hasNext` and `headSeq`. |
+| `/sync/explain` | POST | Query plan; `analyze: true` also executes it and reports I/O and row counts. |
 | `/sync/delta` | GET | Catch up from `lastSeq`. |
 | `/sync/mutate` | POST | Submit mutations over HTTP (coalesced by fan-out). |
 | `/sync/files` | POST | Raw body with `Content-Type`, optional `name` and repeated `syncGroup` query parameters. Returns JSON (201), or 413 over the limit. |
 | `/sync/files/:id` | GET, DELETE | Download the bytes as an attachment or delete the file (204). Missing and unreadable files both return 404. |
 | `/sync/files/:id/sign` | POST | With optional `expiresInSeconds`, returns `{ link }` for a reader. |
 | `/sync/files/:id?link=…` | GET | Read with a signed link instead of a sync token. Invalid or expired links return 403. |
+
+The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze? }`, with ordinary JavaScript-valued filters. `syncGroups` can narrow the caller's authorized groups, never expand them. `analyze` applies to explain.
 
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`.
 
@@ -1222,7 +1330,8 @@ Verified with proptest state machines against brute-force oracles, crash-consist
 
 syncbase is honest about what it does not do at `0.1`:
 
-- No SQL or incremental view maintenance; queries compose over indexed slices.
+- No SQL interface or joins: each declarative `QuerySpec` reads one model, locally or at the edge, including grouped aggregates.
+- No server-side incremental view maintenance: partial-query answers are re-fetched when relevant changes arrive. `filter(fn)` runs only on the client and sees one page on partial models.
 - No Postgres or CDC ingest; syncbase is the database of record.
 - No declarative permission language; policies are code.
 - Server hosts are Cloudflare Workers and Bun (standalone or multi-node cluster). The cluster is verified against RustFS in CI; the live suite has not yet been run against AWS S3 or Cloudflare R2 themselves.

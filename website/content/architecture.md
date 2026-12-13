@@ -216,8 +216,12 @@ Being allowed to see a row does not mean downloading it. Each kind of row has a 
 | `loadStrategy` | What is loaded | Use for |
 | --- | --- | --- |
 | `"instant"` (the default) | All of it, when the app starts. Every row the device may see is loaded up front, so every query is answered on the device. | Most things: teams, people, labels, projects |
-| `"partial"` | A page at a time. A list asks the server for one page (100 rows unless you ask for more), and a single row is fetched by its id when something opens it. The device keeps what it received, answers the same query itself from then on and follows the changes. | Lists too long to download whole: issues, messages |
+| `"partial"` | A page at a time. The server queries the model's rows in your sync groups and returns one page (100 rows unless you ask for more). The device keeps those rows and runs ordinary row queries locally, including your offline edits. It asks again when server changes can affect the answer. A single row is fetched by id when something opens it. | Lists too long to download whole: issues, messages |
 | `"local"` | Nothing is sent anywhere; the row stays in the local copy | Unsent drafts, view settings |
+
+Partial queries send a declarative `QuerySpec` to `/sync/query`, or `/sync/aggregate` for grouped totals. The edge runs the same Rust query engine as the client over indexed segments in object storage and unflushed rows. It can filter, search with BM25 ranking, sort, project fields, page with cursors and group aggregates without downloading the model to the device. Each query reads one model; there are no joins or SQL interface.
+
+Ordinary row queries react locally while the server fills missing rows. Counts and totals start from the server's answer and adjust for changes the client sees. Grouped aggregates and pages ranked by `_score` keep the server's result until refreshed. The host re-fetches an answer when a server batch can change its membership or order; aggregate answers refresh for any change to their model. These are not incrementally maintained server views. Named drafts and queries with their own sync filter read only local rows; `filter(fn)` also runs only on the client and sees one page on partial models. See [Queries]({{origin}}/docs#queries) for the API and loading details.
 
 ## 06 — AI agents
 

@@ -65,6 +65,7 @@ Syncbase replaces that stack with one replicated database:
 - **Built for agents as first-class clients** — An agent connects with the exact same `SyncedStore` in Bun, Node, or a Worker. Draft changes into **named overlays** a human can promote or discard in O(1), stream tokens into **CRDT fields** alongside human edits, and scope visibility with **sync-group tokens**.
 - **Three merge rules in one model** — Last-write-wins per field, deterministic **semantic commands** replayed across client and server, and **CRDT fields** (Yjs rich text, PN-counters, LWW-sets, fractional ordering).
 - **Partial sync & cold-start range reads** — Choose per-model load strategies (`instant`, `partial`, `placeholder`, `explicit`, `local`) and slice data by sync groups so clients only pull what they are allowed to see.
+- **Queries on device and at the edge** — Declarative filters, BM25 search, sorting, projection, cursor paging and grouped aggregates run in the same Rust engine. Partial models fetch server query pages over authorized rows, keep the returned rows locally and re-fetch when relevant server changes arrive. Ordinary row queries include your offline writes; grouped aggregates and `_score` rankings keep the server's answer until refreshed. See [Queries](https://syncbase.org/docs#queries).
 - **Zero database to manage** — Deploy on **Cloudflare Workers** (Durable Objects + R2) or self-host stateless **Bun replicas** (`syncbase serve`) over any S3-compatible bucket (AWS S3, Cloudflare R2, Tigris, or local disk). No Postgres, no etcd.
 
 ---
@@ -343,3 +344,5 @@ website/                syncbase.org landing page, architecture guide, and docs
 ## Status
 
 Syncbase is currently in **pre-release (`0.0.2`)** — APIs match `packages/*` and breaking changes are possible before `1.0`. See [`DESIGN.md`](DESIGN.md) for the design overview and [`LICENSE`](LICENSE) for Apache License 2.0 terms.
+
+Queries read one model: no joins or SQL interface. Partial-query answers are re-fetched, not incrementally maintained server views. Arbitrary `filter(fn)` predicates run only on the client and see one page on partial models.

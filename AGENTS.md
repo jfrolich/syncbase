@@ -1,5 +1,9 @@
 # Repository Guidance
 
+## Keep Documentation in Sync
+
+- Any change to public API, behavior, wire protocol or limits must update `website/content/docs.md` in the same change, plus `website/content/architecture.md` and `README.md` where relevant. Keep the website's HTML pages and Markdown twins consistent when both describe the changed behavior.
+
 ## Ordering in Apps and Examples
 
 - Order user-sorted lists with fractional indexes, never integer positions: an indexed string field set from `fractionalKeyBetween(prevKey, nextKey)` (`@syncbase/client`), or a `FractionalOrderCrdtCodec` field for a small set ordered by one parent. See "Ordering lists" in `website/content/docs.md`.

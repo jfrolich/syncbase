@@ -64,12 +64,13 @@ Full walkthrough (optimistic overlays, sync groups, CRDTs, segments, and failove
 | Source of truth | Own engine on DOs + R2, or Bun + S3 | Your Postgres | Documents merged on every peer | Event log per store |
 | Writes | Optimistic, offline, rebased by seq | Server mutators or your API | Local, merged commutatively | Local events, rebased |
 | Conflicts | Last write wins per field · commands · CRDT fields | Server decides | CRDT for every value | Event reducers |
-| Partial sync | Sync groups + index subscriptions | Queries or shapes | Per document | Per store |
+| Partial sync | Sync groups + server query pages | Queries or shapes | Per document | Per store |
 | Cold start | Range reads from edge cache | Replicate query results | Load documents | Replay or snapshot |
 
 ## 07 — Limits (v0.1)
 
-- No SQL engine or incremental view maintenance.
+- No SQL interface or joins: declarative queries read one model, locally or at the edge, with filtering, BM25 search, cursor paging, projection and grouped aggregates.
+- No server-side incremental view maintenance: partial-query answers are re-fetched when relevant changes arrive. `filter(fn)` runs only on local rows and sees one page on partial models.
 - No Postgres/CDC ingest.
 - ~1,000 requests/s per sequencer DO (batched by fan-out; shard with partitioned sequencers).
 - Write policies are TypeScript hooks, not a declarative language.
