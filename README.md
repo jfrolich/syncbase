@@ -8,7 +8,7 @@ A local-first sync engine that runs inside your app and at the edge — 0 ms loc
 
 [![npm version](https://img.shields.io/npm/v/@syncbase/client?label=%40syncbase%2Fclient&color=cb3837)](https://www.npmjs.com/package/@syncbase/client)
 [![CI](https://github.com/jfrolich/syncbase/actions/workflows/ci.yml/badge.svg)](https://github.com/jfrolich/syncbase/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
 
 [Website](https://syncbase.org) · [Architecture](https://syncbase.org/architecture) · [API Reference](https://syncbase.org/docs) · [Agent Docs (`docs.md`)](https://syncbase.org/docs.md) · [Live Examples](https://examples.syncbase.org)
 
@@ -342,4 +342,4 @@ website/                syncbase.org landing page, architecture guide, and docs
 
 ## Status
 
-Syncbase is currently in **pre-release (`0.0.2`)** — APIs match `packages/*` and breaking changes are possible before `1.0`. See [`DESIGN.md`](DESIGN.md) for the design overview and [`LICENSE`](LICENSE) for MIT license terms.
+Syncbase is currently in **pre-release (`0.0.2`)** — APIs match `packages/*` and breaking changes are possible before `1.0`. See [`DESIGN.md`](DESIGN.md) for the design overview and [`LICENSE`](LICENSE) for Apache License 2.0 terms.

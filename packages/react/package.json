@@ -2,7 +2,7 @@
   "name": "@syncbase/react",
   "version": "0.0.2",
   "description": "React bindings for the Syncbase client",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "homepage": "https://syncbase.org",
   "repository": {
     "type": "git",

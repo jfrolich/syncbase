@@ -2,7 +2,7 @@
   "name": "@syncbase/node",
   "version": "0.0.2",
   "description": "Syncbase server for Bun: cluster and standalone servers, S3 and filesystem object stores",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "homepage": "https://syncbase.org",
   "repository": {
     "type": "git",

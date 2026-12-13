@@ -115,7 +115,7 @@ const footer = `<footer class="section footer"><div class="frame">
     <div><span class="label">For agents</span><a href="/docs.md">docs.md</a><a href="/architecture.md">architecture.md</a><a href="/llms.txt">llms.txt</a><a href="/index.md">index.md</a></div>
     <div><span class="label">Project</span><a href="https://github.com/jfrolich/syncbase">GitHub</a><a href="/#spec">Specification</a><a href="/#limits">Limits</a></div>
   </div>
-  <div class="colophon"><span>MIT License · © 2026 Jaap Frolich</span><span>Built on Cloudflare Workers · set in Geist</span></div>
+  <div class="colophon"><span>Apache License 2.0 · © 2026 Jaap Frolich</span><span>Built on Cloudflare Workers · set in Geist</span></div>
 </div></footer>`;
 
 const BUILD_ID = Date.now().toString(36);

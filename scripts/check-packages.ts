@@ -81,7 +81,7 @@ async function checkPackage(ws: Workspace, all: Map<string, Workspace>): Promise
   if (!pkg.name) problem("missing name");
   if (!pkg.version || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(pkg.version)) problem(`version is not semver: ${pkg.version}`);
   if (!pkg.description?.trim()) problem("missing description");
-  if (pkg.license !== "MIT") problem(`license must be "MIT" (got ${JSON.stringify(pkg.license)})`);
+  if (pkg.license !== "Apache-2.0") problem(`license must be "Apache-2.0" (got ${JSON.stringify(pkg.license)})`);
   if (pkg.homepage !== HOMEPAGE) problem(`homepage must be ${HOMEPAGE}`);
   const repo = pkg.repository;
   if (!repo || typeof repo === "string") {

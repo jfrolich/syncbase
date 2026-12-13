@@ -2,7 +2,7 @@
   "name": "@syncbase/runtime",
   "version": "0.0.2",
   "description": "Host-neutral Syncbase server core: sequencer, WAL stores, compaction, fan-out and node leases",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "homepage": "https://syncbase.org",
   "repository": {
     "type": "git",
