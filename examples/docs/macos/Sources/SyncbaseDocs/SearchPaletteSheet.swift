@@ -206,8 +206,8 @@ struct SearchPaletteOverlay: View {
     }
 
     private func openPage(_ pageId: String) {
+        store.selectedPageId = pageId
         withAnimation(Theme.springSnappy) {
-            store.selectedPageId = pageId
             store.searchPaletteOpen = false
         }
     }

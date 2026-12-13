@@ -19,14 +19,8 @@ struct PageEditorView: View {
         Group {
             if let page = store.shownPage {
                 pageDocument(page)
-                    .id(page.id)
-                    .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .offset(y: 6)),
-                        removal: .opacity
-                    ))
             } else if let selected = store.selectedPageId, !store.livePages.isEmpty {
                 NotSharedView(userId: store.me, pageId: selected)
-                    .transition(.opacity)
             } else {
                 VStack(spacing: 12) {
                     ProgressView().controlSize(.regular)
@@ -39,7 +33,6 @@ struct PageEditorView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.canvas)
-        .animation(Theme.springSmooth, value: store.selectedPageId)
         .overlay(alignment: .bottom) {
             VStack(spacing: 10) {
                 if let toast = store.toastMessage {
@@ -303,7 +296,7 @@ struct PageEditorView: View {
                         peerCarets: store.peerCarets,
                         controller: editorController
                     )
-                    .id(page.id)
+                    .transaction { $0.animation = nil }
                 }
 
                 // Subpages grid
@@ -322,11 +315,8 @@ struct PageEditorView: View {
                             ForEach(subpages) { child in
                                 let isProposedCard = child.id == store.activeProposal?.proposal?.newPageId
                                 SubpageCard(page: child, proposed: isProposedCard) {
-                                    withAnimation(Theme.springSnappy) {
-                                        store.selectedPageId = child.id
-                                    }
+                                    store.selectedPageId = child.id
                                 }
-                                .transition(.scale(scale: 0.96).combined(with: .opacity))
                             }
                             if store.isCurrentPageEditable {
                                 Button {
@@ -391,12 +381,17 @@ struct PageEditorView: View {
     }
 
     private func scrollToTop(_ proxy: ScrollViewProxy) {
-        DispatchQueue.main.async {
-            proxy.scrollTo("doc-top", anchor: .top)
+        let jump = {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                proxy.scrollTo("doc-top", anchor: .top)
+            }
         }
+        DispatchQueue.main.async(execute: jump)
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
-            proxy.scrollTo("doc-top", anchor: .top)
+            jump()
         }
     }
 

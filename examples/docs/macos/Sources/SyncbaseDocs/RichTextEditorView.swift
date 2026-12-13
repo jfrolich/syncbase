@@ -287,7 +287,7 @@ enum RichTextRenderer {
         baseAttributes(for: kind, isFirst: false)
     }
 
-    private static func markedAttributes(base: [NSAttributedString.Key: Any], kind: EditorBlockSpan.Kind, delta: YrsXmlDelta) -> [NSAttributedString.Key: Any] {
+    static func markedAttributes(base: [NSAttributedString.Key: Any], kind: EditorBlockSpan.Kind, delta: YrsXmlDelta) -> [NSAttributedString.Key: Any] {
         var attrs = base
         guard case .codeBlock = kind else {
             let baseFont = (attrs[.font] as? NSFont) ?? NSFont.systemFont(ofSize: 15.5)
@@ -517,6 +517,32 @@ final class DocsTextView: NSTextView {
 
     private var caretOverlayLayer: CALayer?
     private var caretLayers: [String: PeerCaretLayer] = [:]
+    var cachedContentHeight: CGFloat = 240
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: cachedContentHeight)
+    }
+
+    func measureHeight(for width: CGFloat) -> CGFloat {
+        guard let textContainer, let layoutManager else { return 240 }
+        let targetWidth = max(1, width)
+        if abs(textContainer.containerSize.width - targetWidth) > 0.5 {
+            textContainer.containerSize = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
+        }
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        return max(240, ceil(used.height + textContainerInset.height * 2 + 24))
+    }
+
+    func recomputeHeightIfNeeded() {
+        let width = bounds.width > 1 ? bounds.width : (textContainer?.containerSize.width ?? 680)
+        let next = measureHeight(for: width)
+        if abs(next - cachedContentHeight) > 0.5 {
+            cachedContentHeight = next
+            invalidateIntrinsicContentSize()
+            onContentHeightChange?()
+        }
+    }
 
     override init(frame frameRect: NSRect, textContainer container: NSTextContainer?) {
         super.init(frame: frameRect, textContainer: container)
@@ -674,17 +700,13 @@ final class DocsTextView: NSTextView {
             }
         }
 
-        // 2. Crisp rounded inline code pills (`docsInlineCode`) tightly hugging glyph metrics
+        // 2. Crisp rounded inline code pills (`docsInlineCode`) tightly hugging glyph metrics per wrapped line
         let fullRange = NSRange(location: 0, length: storage.length)
         storage.enumerateAttribute(.docsInlineCode, in: fullRange, options: []) { value, range, _ in
             guard (value as? Bool) == true, range.length > 0 else { return }
             let codeFont = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)
                 ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
             let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            let firstGlyph = glyphRange.location
-            let lineFrag = layoutManager.lineFragmentRect(forGlyphAt: firstGlyph, effectiveRange: nil)
-            let baselineY = origin.y + lineFrag.minY + layoutManager.location(forGlyphAt: firstGlyph).y
-            let pillTop = floor(baselineY - codeFont.ascender - 2.0)
             let pillHeight = ceil(codeFont.ascender - codeFont.descender + 4.0)
 
             layoutManager.enumerateEnclosingRects(
@@ -692,6 +714,10 @@ final class DocsTextView: NSTextView {
                 withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
                 in: textContainer
             ) { r, _ in
+                let lineGlyph = layoutManager.glyphIndex(for: NSPoint(x: r.minX + 0.5, y: r.midY), in: textContainer)
+                let lineFrag = layoutManager.lineFragmentRect(forGlyphAt: lineGlyph, effectiveRange: nil)
+                let baselineY = origin.y + lineFrag.minY + layoutManager.location(forGlyphAt: lineGlyph).y
+                let pillTop = floor(baselineY - codeFont.ascender - 2.0)
                 let pill = NSRect(
                     x: origin.x + r.minX - 3.5,
                     y: pillTop,
@@ -897,11 +923,9 @@ struct RichTextEditorView: NSViewRepresentable {
         guard width > 0 else { return CGSize(width: 680, height: 240) }
         if abs(tv.frame.width - width) > 0.5 {
             tv.frame.size.width = width
-            tv.textContainer?.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
         }
-        tv.layoutManager?.ensureLayout(for: tv.textContainer!)
-        let used = tv.layoutManager?.usedRect(for: tv.textContainer!) ?? .zero
-        let height = max(240, ceil(used.height + tv.textContainerInset.height * 2 + 24))
+        let height = tv.measureHeight(for: width)
+        tv.cachedContentHeight = height
         return CGSize(width: width, height: height)
     }
 
@@ -989,8 +1013,9 @@ struct RichTextEditorView: NSViewRepresentable {
 
             isApplyingModel = false
             tv.needsDisplay = true
-            tv.invalidateIntrinsicContentSize()
+            tv.recomputeHeightIfNeeded()
             tv.updatePeerCaretLayers(animated: !force)
+            syncTypingAttributes()
             updateToolbarState()
         }
 
@@ -1009,13 +1034,14 @@ struct RichTextEditorView: NSViewRepresentable {
                 syncFromDocument()
                 let endLoc = (textView.textStorage?.length ?? 0)
                 textView.setSelectedRange(NSRange(location: endLoc, length: 0))
+                syncTypingAttributes()
                 publishCurrentSelection()
                 return false
             }
 
             let normalized = replacement.replacingOccurrences(of: "\r\n", with: "\n")
 
-            // Fast path: edit strictly inside a single block with no newlines -> character-level CRDT op!
+            // Fast path: edit strictly inside a single block with no newlines -> character-level CRDT op + incremental NSTextStorage edit!
             if !normalized.contains("\n"), let spanIdx = spanIndexContaining(range: affectedCharRange) {
                 let span = spans[spanIdx]
                 let localStart = affectedCharRange.location - span.range.location
@@ -1035,8 +1061,13 @@ struct RichTextEditorView: NSViewRepresentable {
                     _ = try? doc.insertText(normalized, path: textPath, at: UInt32(localStart), marks: marks)
                 }
 
-                let nextCursor = affectedCharRange.location + (normalized as NSString).length
-                rebuildAndSelect(NSRange(location: nextCursor, length: 0))
+                let insertedLen = (normalized as NSString).length
+                let nextCursor = affectedCharRange.location + insertedLen
+                applyIncrementalAndSelect(
+                    replacedRange: affectedCharRange,
+                    insertedLength: insertedLen,
+                    nextSelection: NSRange(location: nextCursor, length: 0)
+                )
                 return false
             }
 
@@ -1048,6 +1079,7 @@ struct RichTextEditorView: NSViewRepresentable {
         func textViewDidChangeSelection(_ notification: Notification) {
             guard !isApplyingModel else { return }
             pendingMarks = nil
+            syncTypingAttributes()
             updateToolbarState()
             publishCurrentSelection()
         }
@@ -1237,12 +1269,9 @@ struct RichTextEditorView: NSViewRepresentable {
 
             if sel.length == 0 {
                 var next = pendingMarks ?? currentMarksAtCursor(sel.location)
-                if currentlyOn {
-                    next.removeValue(forKey: mark)
-                } else {
-                    next[mark] = [:]
-                }
+                next[mark] = currentlyOn ? .null : [:]
                 pendingMarks = next
+                syncTypingAttributes()
                 updateToolbarState()
                 return
             }
@@ -1368,6 +1397,40 @@ struct RichTextEditorView: NSViewRepresentable {
             return span.elementPath + [0]
         }
 
+        private func applyIncrementalAndSelect(replacedRange: NSRange, insertedLength: Int, nextSelection: NSRange) {
+            guard let tv = textView, let storage = tv.textStorage else { return }
+            let (attributed, nextSpans) = RichTextRenderer.build(from: doc.nodes)
+            let expectedLength = storage.length - replacedRange.length + insertedLength
+            let canPatchInPlace = expectedLength == attributed.length
+                && replacedRange.location + replacedRange.length <= storage.length
+                && replacedRange.location + insertedLength <= attributed.length
+
+            isApplyingModel = true
+            spans = nextSpans
+            tv.spans = nextSpans
+
+            storage.beginEditing()
+            if canPatchInPlace {
+                let slice = attributed.attributedSubstring(from: NSRange(location: replacedRange.location, length: insertedLength))
+                storage.replaceCharacters(in: replacedRange, with: slice)
+            } else {
+                storage.setAttributedString(attributed)
+            }
+            storage.endEditing()
+
+            let maxLen = storage.length
+            let loc = min(max(0, nextSelection.location), maxLen)
+            let len = min(max(0, nextSelection.length), maxLen - loc)
+            tv.setSelectedRange(NSRange(location: loc, length: len))
+            isApplyingModel = false
+            tv.needsDisplay = true
+            tv.recomputeHeightIfNeeded()
+            tv.updatePeerCaretLayers(animated: true)
+            syncTypingAttributes()
+            updateToolbarState()
+            publishCurrentSelection()
+        }
+
         private func rebuildAndSelect(_ range: NSRange) {
             guard let tv = textView, let storage = tv.textStorage else { return }
             let (attributed, nextSpans) = RichTextRenderer.build(from: doc.nodes)
@@ -1383,10 +1446,28 @@ struct RichTextEditorView: NSViewRepresentable {
             tv.setSelectedRange(NSRange(location: loc, length: len))
             isApplyingModel = false
             tv.needsDisplay = true
-            tv.invalidateIntrinsicContentSize()
+            tv.recomputeHeightIfNeeded()
             tv.updatePeerCaretLayers(animated: true)
+            syncTypingAttributes()
             updateToolbarState()
             publishCurrentSelection()
+        }
+
+        private func syncTypingAttributes() {
+            guard let tv = textView else { return }
+            let sel = tv.selectedRange()
+            guard let idx = spanIndex(at: sel.location) else {
+                tv.typingAttributes = RichTextRenderer.baseAttributes(for: .paragraph, isFirst: true)
+                return
+            }
+            let span = spans[idx]
+            let base = RichTextRenderer.baseAttributes(for: span.kind, isFirst: idx == 0)
+            let marks = pendingMarks ?? currentMarksAtCursor(sel.location)
+            tv.typingAttributes = RichTextRenderer.markedAttributes(
+                base: base,
+                kind: span.kind,
+                delta: YrsXmlDelta(insert: "", attrs: marks)
+            )
         }
 
         // MARK: - Selection, Toolbar & Awareness Helpers

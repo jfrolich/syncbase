@@ -93,6 +93,7 @@ struct SidebarView: View {
                 .padding(.bottom, 12)
             }
             .scrollIndicators(.automatic)
+            .animation(Theme.springSnappy, value: store.selectedPageId)
 
             Divider()
                 .opacity(0.6)
@@ -100,12 +101,6 @@ struct SidebarView: View {
             // Bottom user switcher
             UserSwitcherFooter(session: session, store: store)
                 .padding(8)
-        }
-        .background {
-            ZStack {
-                VisualEffectBackground(material: .sidebar, blendingMode: .behindWindow)
-                Theme.sidebar.opacity(0.45)
-            }
         }
     }
 }
@@ -332,9 +327,7 @@ private struct PageTreeRow: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            withAnimation(Theme.springSnappy) {
-                store.selectedPageId = page.id
-            }
+            store.selectedPageId = page.id
         }
         .onHover { isOver in
             withAnimation(.easeOut(duration: 0.12)) {

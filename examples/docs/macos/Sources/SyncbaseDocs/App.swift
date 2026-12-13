@@ -181,25 +181,24 @@ struct WorkspaceView: View {
     let editorController: EditorController
 
     var body: some View {
-        ZStack {
-            NavigationSplitView {
-                SidebarView(session: session, store: store)
-                    .navigationSplitViewColumnWidth(min: 224, ideal: 258, max: 320)
-            } detail: {
-                HStack(spacing: 0) {
-                    PageEditorView(store: store, editorController: editorController)
-                        .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
+        NavigationSplitView {
+            SidebarView(session: session, store: store)
+                .navigationSplitViewColumnWidth(min: 224, ideal: 258, max: 320)
+        } detail: {
+            HStack(spacing: 0) {
+                PageEditorView(store: store, editorController: editorController)
+                    .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
 
-                    if store.commentsOpen {
-                        Divider()
-                            .opacity(0.75)
-                        CommentsInspectorView(store: store)
-                            .frame(width: 304)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
+                if store.commentsOpen {
+                    Divider()
+                        .opacity(0.75)
+                    CommentsInspectorView(store: store)
+                        .frame(width: 304)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-                .animation(Theme.springSmooth, value: store.commentsOpen)
             }
+            .animation(Theme.springSmooth, value: store.commentsOpen)
+            .navigationTitle("")
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     BreadcrumbToolbarItem(store: store)
@@ -299,8 +298,8 @@ struct WorkspaceView: View {
                     .help(store.canEdit ? "Writing Assistant (staged in a private overlay)" : "Guests cannot edit pages")
                 }
             }
-            .navigationTitle("")
-
+        }
+        .overlay {
             // Floating Spotlight-style ⌘K Search Palette overlay
             if store.searchPaletteOpen {
                 SearchPaletteOverlay(store: store)
@@ -308,7 +307,6 @@ struct WorkspaceView: View {
                         insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .top)),
                         removal: .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
                     ))
-                    .zIndex(50)
             }
         }
         .animation(Theme.springSnappy, value: store.searchPaletteOpen)
@@ -354,9 +352,7 @@ private struct BreadcrumbToolbarItem: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(Theme.textFaint)
                     Button(ancestor.title.isEmpty ? "Untitled" : ancestor.title) {
-                        withAnimation(Theme.springSnappy) {
-                            store.selectedPageId = ancestor.id
-                        }
+                        store.selectedPageId = ancestor.id
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 12.5))
@@ -371,7 +367,6 @@ private struct BreadcrumbToolbarItem: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
             }
-            .animation(.easeOut(duration: 0.16), value: page.id)
         }
     }
 }
