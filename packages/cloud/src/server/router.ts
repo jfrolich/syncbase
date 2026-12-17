@@ -1,0 +1,115 @@
+import { PartitionedWorkspaceSequencer, type CommitBatchEntry, type PartitionSequencerTarget, type SequencerWorkerClient } from "@syncbase/cf";
+import type { MutationOp } from "@syncbase/client";
+import type { ServerBatch } from "../shared/types.ts";
+import { label } from "../shared/schema.ts";
+import { check } from "./http.ts";
+import { partition, resolver } from "./partitions.ts";
+import { root, sequencer, shardName, type EngineConfig, type Env } from "./platform.ts";
+import { timed, type Metrics } from "./storage.ts";
+
+function target(env: Env, c: EngineConfig, pid: string): PartitionSequencerTarget {
+  const stub = sequencer(env, c, pid);
+  return {
+    commitBatch: entry => stub.commit(c, pid, [entry]),
+    commitMultiUserBatch: entries => stub.commit(c, pid, entries),
+    readDelta: (after, groups, options) => stub.delta(c, pid, after, groups, options?.limit),
+    readHotRows: (groups, model) => stub.hot(c, pid, groups, model),
+    readTail: model => stub.tail(c, pid, model),
+  };
+}
+
+function byteArray(value: unknown) {
+  if (value instanceof Uint8Array) return value;
+  const raw = value && typeof value === "object" && "__u8" in value ? value.__u8 : value;
+  check(Array.isArray(raw) && raw.every(n => Number.isInteger(n) && n >= 0 && n <= 255));
+  return new Uint8Array(raw);
+}
+
+function validate(c: EngineConfig, op: MutationOp) {
+  check(Object.hasOwn(c.schema.models, op.model) && typeof op.id === "string" && op.id.length && op.id.length <= 512 && !op.id.includes("\x1f"));
+  const model = c.schema.models[op.model]!;
+  check(op.syncGroups === undefined || (Array.isArray(op.syncGroups) && op.syncGroups.every(g => label.safeParse(g).success && !(g in Object.prototype))));
+  if (op.op === "put" || op.op === "patch") {
+    check(op.op !== "put" || Array.isArray(op.syncGroups));
+    check(op.fields && typeof op.fields === "object" && !Array.isArray(op.fields));
+    for (const [key, value] of Object.entries(op.fields)) {
+      const kind = model.fields.find(f => f.name === key)?.fieldType;
+      check(kind && kind !== "crdt");
+      if (kind === "bytes" && value !== null) op.fields[key] = byteArray(value);
+      else check(value === null || kind === "json" || (typeof value === kind && (kind !== "number" || Number.isFinite(value))));
+    }
+  } else if (op.op === "crdtUpdate" || op.op === "crdtCheckpoint") {
+    check(model.fields.some(f => f.name === op.field && f.fieldType === "crdt"));
+    if (op.op === "crdtUpdate") op.update = byteArray(op.update);
+    else {
+      check(Number.isSafeInteger(op.coveredSeq) && op.coveredSeq >= 0);
+      op.checkpoint = byteArray(op.checkpoint);
+    }
+  } else check(op.op === "delete" || op.op === "command");
+}
+
+/** Resolve field-less patches and deletes through the sharded row directory.
+ * Only the owning sequencer may claim a new row, after its write policy passes. */
+export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntry[]): Promise<ServerBatch> {
+  const base = resolver(c.partitions);
+  const owners = new Map<MutationOp, string>();
+  const puts = new Map<string, string>();
+  const rejected: ServerBatch["rejected"] = [];
+  const requests: Promise<void>[] = [];
+  for (const entry of entries) {
+    entry.mutations = entry.mutations.filter(m => {
+      try {
+        const op = m.op;
+        validate(c, op);
+        const key = JSON.stringify([op.model, op.id]);
+        const dynamic = c.partitions.strategy === "syncGroup" || (c.partitions.strategy === "field" && c.partitions.fields[op.model]);
+        if (dynamic && op.op !== "put") {
+          const known = puts.get(key);
+          if (known) owners.set(op, known);
+          else requests.push(env.FANOUT.getByName(shardName(c, key)).locate(key).then(pid => {
+            if (pid) owners.set(op, pid);
+            else rejected.push({ clientEventId: m.clientEventId, reason: "Row not found" });
+          }));
+        } else {
+          const pid = base.resolveOp(op, entry.syncGroups);
+          if (c.partitions.strategy === "syncGroup") partition.parse(pid);
+          if (op.op === "put") puts.set(key, pid);
+          owners.set(op, pid);
+        }
+        return true;
+      } catch {
+        rejected.push({ clientEventId: m.clientEventId, reason: "Invalid mutation or partition field" });
+        return false;
+      }
+    });
+  }
+  await Promise.all(requests);
+  for (const entry of entries) entry.mutations = entry.mutations.filter(m => owners.has(m.op));
+  const batch = c.partitions.strategy === "single" ? await sequencer(env, c, "").commit(c, "", entries) :
+    await new PartitionedWorkspaceSequencer({ workspaceId: root(c), resolver: { ...base, resolveOp: op => owners.get(op)! },
+      getPartition: pid => target(env, c, pid) }).commitMultiUserBatch(entries);
+  batch.rejected.push(...rejected);
+  return batch;
+}
+
+export function reader(env: Env, c: EngineConfig, ids: string[], io: Metrics): SequencerWorkerClient {
+  const single = c.partitions.strategy === "single";
+  const router = new PartitionedWorkspaceSequencer({ workspaceId: root(c),
+    resolver: { ...resolver(c.partitions), partitionsForUser: () => ids }, getPartition: pid => target(env, c, pid) });
+  const direct = sequencer(env, c, "");
+  return {
+    commitBatch: entry => commit(env, c, [entry]),
+    readTail: (model, pids) => timed(io, "sequencer", single ? direct.tail(c, "", model) : router.readTail(model, pids)),
+    readHotRows: (groups, model) => timed(io, "sequencer", single ? direct.hot(c, "", groups, model) : router.readHotRows(groups, model)),
+    readDelta: (after, groups, opts) => timed(io, "sequencer", single ? direct.delta(c, "", after, groups, opts?.limit) :
+      router.readDelta(after, groups, { limit: opts?.limit, partitionSeqs: Object.fromEntries(ids.map(pid => [pid, opts?.partitionSeqs?.[pid] ?? (opts?.partitionSeqs ? 0 : after)])) })),
+    async getMigrationStatus() {
+      const list = await Promise.all(ids.map(pid => sequencer(env, c, pid).migration(c, pid)));
+      const outdatedSegmentIds = list.flatMap(m => m.outdatedSegmentIds);
+      return { workspaceId: c.workspaceId, schemaVersion: c.schemaVersion, minClientSchemaVersion: 1,
+        manifestSchemaVersion: Math.min(...list.map(m => m.manifestSchemaVersion)), manifestGeneration: Math.max(...list.map(m => m.manifestGeneration)),
+        totalSegments: list.reduce((n, m) => n + m.totalSegments, 0), outdatedSegments: outdatedSegmentIds.length,
+        outdatedSegmentIds, needsBackfill: outdatedSegmentIds.length > 0 };
+    },
+  };
+}

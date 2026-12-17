@@ -1,0 +1,131 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import type { QueryResult, ServerBatch } from "@syncbase/client";
+import { Response as GatewayResponse } from "miniflare";
+import type { WebhookPayload } from "../src/server/webhooks.ts";
+import { gateway } from "./gateway.ts";
+
+let server: Awaited<ReturnType<typeof gateway>>;
+let origin: string, project: string, workspace: string, admin: string, member: string, userId: string;
+let owner: Record<string, string>;
+const spec = { model: "Note", includeTotal: true };
+const put = (id: string, ...syncGroups: string[]) => ({ op: "put", model: "Note", id, fields: { title: id }, syncGroups });
+const patch = { op: "patch", model: "Note", id: "blue", fields: { title: "changed" } };
+const mutations = (...ops: object[]) => ({ mutations: ops.map((op, i) => ({ op, localSeq: i + 1, clientEventId: crypto.randomUUID() })) });
+
+function request(path: string, body?: unknown, headers = owner, method = body ? "POST" : "GET") {
+  return fetch(origin + path, { method, headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+}
+async function call(path: string, body?: unknown, headers = owner, method?: string) {
+  const res = await request(path, body, headers, method);
+  expect(res.status, path).toBe(200);
+  return await res.json() as any;
+}
+async function register(email: string) {
+  const res = await request("/api/auth/register", { email, password: crypto.randomUUID() }, {});
+  return { cookie: res.headers.get("set-cookie")!.split(";")[0]! };
+}
+const ids = (q: QueryResult) => q.hits.map(h => h.id).sort();
+const membership = { workspaceId: "default", roles: ["author"], syncGroups: ["blue"] };
+const delivery = Promise.withResolvers<WebhookPayload>();
+const socketDelivery = Promise.withResolvers<WebhookPayload>();
+
+beforeAll(async () => {
+  server = await gateway(async req => {
+    const payload = await req.json() as WebhookPayload;
+    if (payload.record.id === "red") socketDelivery.resolve(payload);
+    if (payload.record.id === "webhook") delivery.resolve(payload);
+    return new GatewayResponse(null, { status: 204 });
+  });
+  origin = (await server.ready).origin;
+  owner = await register("owner@example.org");
+  project = `/api/projects/${(await call("/api/projects", { name: "Test" })).project.id}`;
+  workspace = `${project}/workspaces/default`;
+  admin = `${workspace}/sync`;
+  await call(`${project}/schema`, { models: { Note: { fields: [{ name: "title", fieldType: "string" }] } } });
+  await call(`${project}/policies`, { Note: { rules: { put: { type: "requireRole", role: "author" }, patch: { type: "denyAll" } } } }, owner, "PUT");
+  userId = (await call(`${project}/auth/users`, { email: "author@example.org", password: crypto.randomUUID(), memberships: [membership] })).user.id;
+  member = `${workspace}/as/${userId}/sync`;
+  const batch = await call(`${admin}/mutate`, mutations(put("public"), put("red", "red"), put("blue", "blue"), patch));
+  expect(batch.events).toHaveLength(4);
+});
+afterAll(async () => { await server.dispose(); });
+
+test("dashboard sync requires the project owner or a matching key and both scopes for writes and sockets", async () => {
+  const other = await register("other@example.org");
+  const pat = await call("/api/auth/pats", { name: "read", scopes: ["data:read"] });
+  const key = await call(`${project}/keys`, { name: "write", scopes: ["data:write"] });
+  const read = { authorization: `Bearer ${pat.token}` };
+  const write = { authorization: `Bearer ${key.token}` };
+  for (const base of [admin, member]) {
+    expect((await request(`${base}/bootstrap`, undefined, {})).status).toBe(401);
+    expect((await request(`${base}/bootstrap`, undefined, other)).status).toBe(403);
+    expect((await request(`${base}/query`, spec, read)).status).toBe(200);
+    expect((await request(`${base}/ws`, undefined, read)).status).toBe(403);
+    expect((await request(`${base}/mutate`, mutations(patch), read)).status).toBe(403);
+    expect((await request(`${base}/mutate`, mutations(patch), write)).status).toBe(403);
+    expect((await request(`${base}/ws`, undefined, { ...owner, origin: "https://other.example.org" })).status).toBe(403);
+    expect((await request(`${base}/import`)).status).toBe(404);
+  }
+});
+
+test("preview uses saved groups and roles, including for writes, while admin sees all groups", async () => {
+  expect(ids(await call(`${admin}/query`, spec))).toEqual(["blue", "public", "red"]);
+  expect(ids(await call(`${member}/query`, { spec, asUserId: "", trusted: true }))).toEqual(["blue", "public"]);
+  expect((await call(`${member}/bootstrap?syncGroups=red`)).rows).toHaveLength(2);
+  expect((await call(`${member}/delta?lastSeq=0`)).events).toHaveLength(3);
+  const result: ServerBatch = await call(`${member}/mutate`, mutations(patch, put("wrong", "red"), put("mine", "blue")));
+  expect(result.events.map(e => e.op.id)).toEqual(["mine"]);
+  expect(result.rejected.map(r => r.reason)).toEqual(["Forbidden: patch policy", "forbidden: user lacks sync group access to target sync groups"]);
+});
+
+test("same-origin sockets see new groups only as admin and reject preview writes through the live policy", async () => {
+  const sockets: WebSocket[] = [];
+  function open(path: string) {
+    return new Promise<WebSocket>((resolve, reject) => {
+      // Bun supports request headers on the browser WebSocket constructor.
+      const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+      const socket = new Socket(origin.replace("http", "ws") + path + "/ws", { headers: { ...owner, origin } });
+      sockets.push(socket);
+      socket.onopen = () => resolve(socket);
+      socket.onerror = () => reject(Error("Upgrade failed"));
+    });
+  }
+  const next = (ws: WebSocket) => new Promise<ServerBatch>(resolve => {
+    ws.onmessage = e => resolve(JSON.parse(e.data).batch);
+  });
+  try {
+    const [a, b] = await Promise.all([open(admin), open(member)]);
+    await call(`${project}/webhooks`, { name: "Notes", url: "https://example.org/notes", events: ["put"] });
+    const committed = next(a), denied = next(b);
+    a.send(JSON.stringify({ type: "mutate", ...mutations(put("red", "new-group")) }));
+    expect((await committed).events[0]?.op.id).toBe("red");
+    expect(await socketDelivery.promise).toMatchObject({ type: "put", model: "Note", workspaceId: "default" });
+    b.send(JSON.stringify({ type: "mutate", ...mutations(patch) }));
+    expect((await denied).rejected[0]?.reason).toBe("Forbidden: patch policy");
+    const evicted = new Promise<unknown>(resolve => { b.onmessage = e => resolve(JSON.parse(e.data)); });
+    const move = { ...patch, id: "public", syncGroups: ["red"] };
+    a.send(JSON.stringify({ type: "mutate", ...mutations(move) }));
+    expect(await evicted).toMatchObject({ type: "evict", keys: [{ model: "Note", id: "public" }] });
+    expect((await call(`${member}/delta?lastSeq=4`)).evictedKeys).toEqual([{ model: "Note", id: "public" }]);
+    const restored = next(b);
+    a.send(JSON.stringify({ type: "mutate", ...mutations({ ...move, syncGroups: [] }) }));
+    expect((await restored).events[0]?.op.id).toBe("public");
+    await call(`${member}/mutate`, mutations(put("webhook", "blue")));
+    expect(await delivery.promise).toMatchObject({ type: "put", model: "Note", record: { syncGroups: ["blue"] } });
+  } finally { for (const socket of sockets) socket.close(); }
+});
+
+test("disabled users and non-members cannot even read public rows, join sync, or mutate", async () => {
+  const { user } = await call(`${project}/auth/users`, { email: "guest@example.org", password: crypto.randomUUID(), memberships: [membership] });
+  const guest = `${workspace}/as/${user.id}/sync`;
+  for (const changes of [{ disabled: true }, { disabled: false, memberships: [] }]) {
+    await call(`${project}/auth/users/${user.id}`, changes, owner, "PATCH");
+    expect((await call(`${guest}/bootstrap`)).rows).toEqual([]);
+    expect((await call(`${guest}/query`, { spec })).hits).toEqual([]);
+    expect((await call(`${guest}/delta`)).events).toEqual([]);
+    expect((await request(`${guest}/ws`)).status).toBe(403);
+    const result = await call(`${guest}/mutate`, mutations(put("denied")));
+    expect(result.events).toEqual([]);
+    expect(result.rejected[0].reason).toContain("no active workspace membership");
+  }
+});

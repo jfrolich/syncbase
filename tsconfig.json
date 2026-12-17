@@ -16,7 +16,8 @@
       "@syncbase/react-native": ["./packages/react-native/src/index.ts"],
       "@syncbase/ui": ["./packages/ui/src/index.ts"],
       "@syncbase/ui/global.css": ["./packages/ui/src/global.css"],
-      "@syncbase/ui/tokens.stylex": ["./packages/ui/src/tokens.stylex.ts"]
+      "@syncbase/ui/tokens.stylex": ["./packages/ui/src/tokens.stylex.ts"],
+      "@syncbase/ui/cloud-theme.stylex": ["./packages/ui/src/cloud-theme.stylex.ts"]
     }
   },
   "include": [

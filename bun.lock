@@ -185,6 +185,27 @@
         "@syncbase/wasm": "workspace:*",
       },
     },
+    "packages/cloud": {
+      "name": "@syncbase/cloud",
+      "dependencies": {
+        "@base-ui/react": "^1.9.0",
+        "@stylexjs/stylex": "^0.19.2",
+        "@syncbase/cf": "workspace:*",
+        "@syncbase/client": "workspace:*",
+        "@syncbase/ui": "workspace:*",
+        "@syncbase/wasm": "workspace:*",
+        "lucide-react": "^1.84.0",
+        "react": "^19.0.0",
+        "react-dom": "^19.0.0",
+        "yjs": "^13.6.24",
+        "zod": "^4.6.6",
+      },
+      "devDependencies": {
+        "@stylexjs/unplugin": "^0.19.2",
+        "@vitejs/plugin-react": "^4.3.4",
+        "vite": "^6.2.0",
+      },
+    },
     "packages/node": {
       "name": "@syncbase/node",
       "version": "0.0.2",
@@ -533,6 +554,8 @@
     "@syncbase/cli": ["@syncbase/cli@workspace:packages/cli"],
 
     "@syncbase/client": ["@syncbase/client@workspace:packages/client"],
+
+    "@syncbase/cloud": ["@syncbase/cloud@workspace:packages/cloud"],
 
     "@syncbase/example-agent-orchestrator": ["@syncbase/example-agent-orchestrator@workspace:examples/agent-orchestrator"],
 

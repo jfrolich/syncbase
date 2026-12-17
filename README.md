@@ -292,6 +292,8 @@ All TypeScript packages ship compiled ES modules with `.d.ts` types (compatible 
 | [`@syncbase/react-native`](packages/react-native) | React Native persistence and lifecycle adapter |
 | [`packages/swift`](packages/swift) · [`packages/kotlin`](packages/kotlin) | Native iOS/macOS and Android bindings generated from `crates/syncbase-ffi` via UniFFI |
 
+The [Syncbase Cloud dashboard](packages/cloud) uses `@syncbase/client` to follow project changes in a private, read-only workspace. Authentication, credentials, files and project writes use the HTTP API.
+
 ---
 
 ## Deploying to production

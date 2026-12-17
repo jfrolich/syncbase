@@ -369,7 +369,7 @@
       <div class="section-head"><span class="label"><span class="num">05</span> — Who sees what</span><span class="label">Sync groups · loading</span></div>
       <div class="ag-intro">
         <h2 class="h-section reveal">A device receives a row only if it is allowed to see it, and loads it only when a screen needs it.</h2>
-        <p class="lede reveal">Every row carries one or more labels called <dfn>sync groups</dfn>, such as <code>team:eng</code> or <code>proj:42</code>. Every person and agent connects with a <dfn>token</dfn>: a signed pass, issued by your own server, that lists the groups they belong to. A row is sent to a device when the two lists have a group in common.</p>
+        <p class="lede reveal">A row can carry labels called <dfn>sync groups</dfn>, such as <code>team:eng</code> or <code>proj:42</code>. Your server issues each person or agent a signed <dfn>token</dfn> (a JWT) that lists their groups. A device receives rows that share at least one of its groups. Rows without groups are public within the workspace.</p>
       </div>
 
       <figure class="ag-fig reveal">
@@ -391,8 +391,10 @@
             </tbody>
           </table>
         </div>
-        <figcaption><b>Fig. 4</b><span>The same check runs on first load, on paging and on live changes. A row outside a device's groups never reaches it, so there is nothing to hide in the interface.</span></figcaption>
+        <figcaption><b>Fig. 4</b><span>The same check runs on first load, on paging and on live changes. If a public row becomes private, devices that lose access remove it on the live connection or when they catch up.</span></figcaption>
       </figure>
+
+      <p class="lede reveal">Syncbase Cloud keeps project metadata in a separate, reserved <code>__control</code> workspace. The dashboard subscribes to it with <code>@syncbase/client</code>. Only the server writes to it: after an HTTP change or webhook delivery, it compares the project revision and publishes changed or removed rows. The first read also catches up existing projects. Application tokens cannot open this workspace.</p>
 
       <div class="code-wrap" data-tabs>
         <div class="code-side">

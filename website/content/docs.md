@@ -893,6 +893,22 @@ Or from the CLI: `syncbase token --secret $JWT_SECRET --user alice --workspace a
 
 The token is sent as `Authorization: Bearer <jwt>` or `?token=<jwt>` on the WebSocket URL.
 
+### Syncbase Cloud project updates
+
+When the dashboard says **Live**, each open tab follows project changes from other tabs, API clients and coding agents. Schema and policy editors keep unsaved drafts. Use **Reset** or **Discard changes** to return to the latest published version. While connecting or offline, **Refresh project** reads from the HTTP API.
+
+Each project has a reserved, read-only `__control` workspace. It never appears in the workspace picker or application routes. `/api/projects/:projectId/control/sync/:action` accepts the owner's same-origin developer session, an owner PAT with `projects:read`, or a key for that project with `projects:read`. The supported actions are `bootstrap`, `delta`, `query`, `aggregate`, `explain`, `migration-status` and `ws`. HTTP mutations return 403 and a WebSocket mutation closes the connection with code 4403.
+
+Grant `projects:read` only to trusted developers and services. The replica includes settings, workspaces, schemas and versions, partitions, policies, user emails and memberships, public auth settings, masked key metadata, bucket and snapshot metadata, webhooks, the latest 20 deliveries per webhook and 200 log entries. Credentials, webhook headers and payloads, file contents and snapshot data stay out of the replica. Sign-in and project changes still use the HTTP API.
+
+### Syncbase Cloud Data Explorer
+
+The dashboard connects to `/api/projects/:projectId/workspaces/:workspaceId/sync/:action` with the project owner's same-origin developer session, a PAT or a scoped project key. `bootstrap`, `partial`, `partial-batch`, `delta`, `query`, `aggregate`, `explain` and `migration-status` require `data:read`. `ws` and `mutate` require both `data:read` and `data:write`. Admin mode sees all workspace groups and bypasses model write policies.
+
+**Preview as user** inserts `/as/:userId` before `/sync`. The server uses that member's saved groups and roles for reads and writes. Disabled users and non-members see no rows, including public rows, and cannot write or open a socket. **Preview edits affect real data.** A rejected edit rolls back and shows the policy reason. CRDT controls apply immediately, independently of **Save changes**.
+
+The Explorer keeps an in-memory replica for the current workspace, schema and identity. It queries the first page of instant models with up to 2,000 visible rows locally. Other models, larger sets and subsequent cursor pages use server queries and refresh on live changes. Switching identity discards the replica.
+
 ### Write policies
 
 The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. Add per-model rules with `createPolicyBeforeWriteHook`:
@@ -1313,6 +1329,8 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze? }`, with ordinary JavaScript-valued filters. `syncGroups` can narrow the caller's authorized groups, never expand them. `analyze` applies to explain.
 
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`.
+
+When a row leaves the caller's groups, the live socket sends an eviction and catch-up reports the row in `evictedKeys`. An explicit `removedSyncGroups: []` on a committed event means a formerly public row became restricted. If the row becomes public again, the server sends its full state to readers who did not have it.
 
 ## Schema, codegen and migrations
 

@@ -163,7 +163,7 @@ Steps 2 and 3 are one operation inside the engine, so Bob's screen goes from 1 s
 
 A device receives a row only if it is allowed to see it, and loads it only when a screen needs it.
 
-Every row carries one or more labels called *sync groups*, such as `team:eng` or `proj:42`. Every person and agent connects with a *token*: a signed pass (a JWT), issued by your own server, that lists the groups they belong to. A row is sent to a device when the two lists have a group in common.
+A row can carry labels called *sync groups*, such as `team:eng` or `proj:42`. Your server issues each person or agent a signed *token* (a JWT) that lists their groups. A device receives rows that share at least one of its groups. Rows without groups are public within the workspace.
 
 | Row and its groups | Alice (`team:eng`, `user:alice`) | Bob (`team:eng`) | Builder (`proj:42`) |
 | --- | --- | --- | --- |
@@ -172,7 +172,9 @@ Every row carries one or more labels called *sync groups*, such as `team:eng` or
 | Alice's private note (`user:alice`) | sent | never sent | never sent |
 | Issue "New pricing page" (`team:design`) | never sent | never sent | never sent |
 
-The same check runs on first load, on paging and on live changes. A row outside a device's groups never reaches it, so there is nothing to hide in the interface. For writing, the sequencer also refuses edits to rows outside the writer's groups, and you can add your own rules in code, such as "only the creator may delete" or "agents cannot approve".
+The same check runs on first load, on paging and on live changes. If a public row becomes private, devices that lose access remove it on the live connection or when they catch up. For writing, the sequencer also refuses edits to rows outside the writer's groups, and you can add your own rules in code, such as "only the creator may delete" or "agents cannot approve".
+
+Syncbase Cloud keeps project metadata in a separate, reserved `__control` workspace. The dashboard subscribes to it with `@syncbase/client`. Only the server writes to it: after an HTTP change or webhook delivery, it compares the project revision and publishes changed or removed rows. The first read also catches up existing projects. Application tokens cannot open this workspace.
 
 ```ts
 // Loaded whole when the app starts. That is the default, so there is nothing to set.
