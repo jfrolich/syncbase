@@ -218,7 +218,7 @@ export async function startCluster(walMode: ClusterWalMode, overrides: Partial<C
     client(workspaceId, userId, baseUrl = lb.url) {
       const s = transportStore({
         models: [Memo],
-        transport: new WebSocketSyncTransport({ baseUrl, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 15 }),
+        transport: new WebSocketSyncTransport({ baseUrl, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 40 }),
         userId,
         syncGroups: GROUPS,
       });
@@ -926,6 +926,8 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       const first = c.ownerOf(ws)!;
       if (walMode === "follower") await first.bundler!.flush();
 
+      a.disconnect();
+      await until(() => c.replicas.every((r) => r.socketCount(ws) === 0), "the sockets to close");
       await c.gracefulStop(first);
       expect((await c.manifest(ws)).flushedSeq).toBe(4);
       // The node deleted its own lease.
@@ -961,6 +963,7 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       expect(leases.sort()).toEqual(c.live().map((r) => nodeLeaseKey(r.nodeId)).sort());
 
       // Every write is still readable, and the workspace keeps taking writes.
+      await a.connect();
       await write(a, "after", "after the sweep");
       await until(() => settled(a) && texts(a).length === 5, "a write on the next owner");
       const fresh = c.client(ws, "bob", survivor.url);
