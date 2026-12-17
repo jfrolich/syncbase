@@ -6,6 +6,7 @@ struct PageEditorView: View {
 
     @State private var titleDraft = ""
     @State private var summaryDraft = ""
+    @State private var bodyHeight: CGFloat = 180
     @State private var syncedPageId: String?
     @State private var addingTag = false
     @State private var tagDraft = ""
@@ -70,6 +71,15 @@ struct PageEditorView: View {
         }
         .animation(Theme.springSmooth, value: store.activeProposal?.phase)
         .animation(Theme.springSnappy, value: store.toastMessage)
+        .onChange(of: store.livePages.isEmpty) {
+            if store.selectedPageId == nil { store.selectedPageId = store.defaultFirstPageId() }
+        }
+        .onChange(of: store.client.rejections.count) {
+            if let latest = store.client.rejections.last {
+                let clean = latest.reason.replacingOccurrences(of: "forbidden: ", with: "")
+                store.showToast("Change not saved: \(clean)")
+            }
+        }
     }
 
     @ViewBuilder
@@ -283,21 +293,17 @@ struct PageEditorView: View {
                 // Native formatting toolbar
                 if store.isCurrentPageEditable {
                     RichTextFormatToolbar(controller: editorController)
-                        .padding(.bottom, 12)
                 }
 
-                // Live collaborative Y.XmlFragment rich-text editor (AppKit + Core Animation)
-                if let bodyDoc = store.bodyDoc {
-                    RichTextEditorView(
-                        store: store,
-                        doc: bodyDoc,
-                        revision: store.bodyRevision,
-                        editable: store.isCurrentPageEditable,
-                        peerCarets: store.peerCarets,
-                        controller: editorController
-                    )
-                    .transaction { $0.animation = nil }
-                }
+                RichTextEditorView(
+                    store: store, controller: editorController, pageId: page.id,
+                    overlay: store.previewOverlay, editable: store.isCurrentPageEditable,
+                    updates: store.bodyUpdates(for: page.id),
+                    peers: store.previewOverlay == nil ? store.client.peers(channel: "docs-page:\(page.id)") : [],
+                    height: $bodyHeight
+                )
+                .frame(height: bodyHeight)
+                .transaction { $0.animation = nil }
 
                 // Subpages grid
                 if !subpages.isEmpty || store.isCurrentPageEditable {
@@ -360,11 +366,6 @@ struct PageEditorView: View {
         .onChange(of: page.id) { _, _ in
             syncDraftFields(from: page)
             scrollToTop(scrollProxy)
-        }
-        .onChange(of: store.bodyRevision) { oldRev, _ in
-            if oldRev == 0 {
-                scrollToTop(scrollProxy)
-            }
         }
         .onChange(of: store.activeProposal?.phase) { _, phase in
             if phase == .ready {

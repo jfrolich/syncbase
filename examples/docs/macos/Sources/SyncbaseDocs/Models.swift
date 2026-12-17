@@ -73,7 +73,6 @@ struct Person: Identifiable, Hashable {
         return parts.prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
     }
     var color: Color { Color(hex: colorHex) }
-    var nsColor: NSColor { NSColor(hex: colorHex) }
 }
 
 let allPeople: [Person] = [

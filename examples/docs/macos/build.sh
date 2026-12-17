@@ -9,7 +9,14 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
+
+EDITOR_DIR="$HERE/build/Editor"
+mkdir -p "$EDITOR_DIR"
+bun build "$HERE/../src/client/macos-editor.ts" \
+  --target=browser --format=iife --minify --outfile "$EDITOR_DIR/editor.js"
+cp "$HERE/Resources/editor.html" "$HERE/../src/client/rich-text.css" "$EDITOR_DIR/"
+if [[ "${1:-}" == "--editor-only" ]]; then exit 0; fi
 
 RUN=0
 if [[ "${1:-}" == "--run" || "${1:-}" == "--open" ]]; then RUN=1; shift; fi
@@ -23,6 +30,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$(swift build --package-path "$HERE" -c release --show-bin-path)/SyncbaseDocs" "$APP/Contents/MacOS/SyncbaseDocs"
 cp "$HERE/../syncbase.lock.json" "$APP/Contents/Resources/syncbase.lock.json"
+cp -R "$EDITOR_DIR" "$APP/Contents/Resources/Editor"
 
 ICONSET="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET"
@@ -54,7 +62,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign - "$APP" >/dev/null
+codesign --force --options runtime --entitlements "$HERE/Resources/Docs.entitlements" --sign - "$APP" >/dev/null
 echo "Built $APP"
 
 if [[ "$RUN" -eq 1 ]]; then

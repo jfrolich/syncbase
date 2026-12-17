@@ -434,31 +434,45 @@ struct DocsMenuCommands: Commands {
             .disabled(store == nil)
         }
 
+        if let editorController, editorController.focused, store?.isCurrentPageEditable == true {
+            CommandGroup(replacing: .undoRedo) {
+                Button("Undo") { editorController.run(.undo) }
+                    .keyboardShortcut("z")
+                    .disabled(!editorController.active.contains(.undo))
+                Button("Redo") { editorController.run(.redo) }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(!editorController.active.contains(.redo))
+            }
+        }
+
         CommandMenu("Format") {
-            Button("Bold") { editorController?.toggleMark("bold") }
+            Button("Bold") { editorController?.run(.bold) }
                 .keyboardShortcut("b")
                 .disabled(store?.isCurrentPageEditable != true)
-            Button("Italic") { editorController?.toggleMark("italic") }
+            Button("Italic") { editorController?.run(.italic) }
                 .keyboardShortcut("i")
                 .disabled(store?.isCurrentPageEditable != true)
-            Button("Inline Code") { editorController?.toggleMark("code") }
+            Button("Inline Code") { editorController?.run(.code) }
                 .keyboardShortcut("e")
                 .disabled(store?.isCurrentPageEditable != true)
             Divider()
-            Button("Heading 2") { editorController?.toggleBlock(.heading(2)) }
+            Button("Heading 2") { editorController?.run(.h2) }
                 .keyboardShortcut("2", modifiers: [.command, .option])
                 .disabled(store?.isCurrentPageEditable != true)
-            Button("Heading 3") { editorController?.toggleBlock(.heading(3)) }
+            Button("Heading 3") { editorController?.run(.h3) }
                 .keyboardShortcut("3", modifiers: [.command, .option])
                 .disabled(store?.isCurrentPageEditable != true)
-            Button("Bullet List") { editorController?.toggleBlock(.bulletList) }
+            Button("Bullet List") { editorController?.run(.bulletList) }
                 .keyboardShortcut("7", modifiers: [.command, .shift])
                 .disabled(store?.isCurrentPageEditable != true)
-            Button("Numbered List") { editorController?.toggleBlock(.orderedList) }
+            Button("Numbered List") { editorController?.run(.orderedList) }
                 .keyboardShortcut("8", modifiers: [.command, .shift])
                 .disabled(store?.isCurrentPageEditable != true)
-            Button("Blockquote") { editorController?.toggleBlock(.blockquote) }
+            Button("Blockquote") { editorController?.run(.blockquote) }
                 .keyboardShortcut("'", modifiers: [.command, .shift])
+                .disabled(store?.isCurrentPageEditable != true)
+            Button("Code Block") { editorController?.run(.codeBlock) }
+                .keyboardShortcut("e", modifiers: [.command, .option])
                 .disabled(store?.isCurrentPageEditable != true)
         }
 

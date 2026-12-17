@@ -3,15 +3,6 @@ import Foundation
 import Observation
 import Syncbase
 
-/// A live peer caret resolved into the active page's `YrsXmlFragmentDocument`.
-struct PeerCaret: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let colorHex: String
-    let anchor: YrsXmlResolvedPosition
-    let head: YrsXmlResolvedPosition
-}
-
 /// An active writing assistant proposal staged inside a named Syncbase overlay.
 struct ActiveProposal {
     let pageId: String
@@ -57,24 +48,20 @@ final class DocsStore {
 
     var commentsOpen = true
     var showResolvedComments = false
-    var searchPaletteOpen = false
+    var searchPaletteOpen = false {
+        didSet {
+            if searchPaletteOpen, let selectedPageId { flushBodyText(for: selectedPageId) }
+        }
+    }
     var activeProposal: ActiveProposal?
     var toastMessage: String?
 
-    private(set) var bodyDoc: YrsXmlFragmentDocument?
-    private(set) var bodyRevision = 0
     private(set) var online = true
     private(set) var ready = false
     private(set) var failure: String?
 
-    @ObservationIgnored private var appliedBodyUpdatesCount = 0
-    @ObservationIgnored private var appliedBodyUpdatesHash = 0
     @ObservationIgnored private var bodyTextSyncTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
-    @ObservationIgnored private var cursorThrottleTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingCursorPayload: Data?
-    @ObservationIgnored private var currentCursorChannel: String?
-    @ObservationIgnored private var syncWatchTask: Task<Void, Never>?
 
     var canEdit: Bool { canEditPages(me) }
     var currentPerson: Person { personOf(me) }
@@ -114,24 +101,19 @@ final class DocsStore {
                 handlePageSelectionChanged(from: nil, to: selectedPageId)
             }
             publishWorkspacePresence()
-            startWatchingBodyUpdates()
         } catch {
             failure = String(describing: error)
         }
     }
 
     func close() {
-        syncWatchTask?.cancel()
-        bodyTextSyncTask?.cancel()
-        cursorThrottleTask?.cancel()
+        if let selectedPageId { flushBodyText(for: selectedPageId) }
         toastTask?.cancel()
         if let proposal = activeProposal {
             _ = try? client.discardOverlay(name: proposal.overlay)
         }
         client.setAwareness(nil, channel: "docs-presence")
-        if let ch = currentCursorChannel {
-            client.setAwareness(nil, channel: ch)
-        }
+        if let selectedPageId { client.setAwareness(nil, channel: "docs-page:\(selectedPageId)") }
         client.disconnect()
     }
 
@@ -259,33 +241,6 @@ final class DocsStore {
         return readersByPage[id] ?? []
     }
 
-    /// Live peer carets on the current page from Tiptap (`CollaborationCaret`) or another native Mac client.
-    var peerCarets: [PeerCaret] {
-        guard let pageId = selectedPageId, let bodyDoc else { return [] }
-        let channel = "docs-page:\(pageId)"
-        let localClientID = bodyDoc.clientID
-        var result: [PeerCaret] = []
-        for peer in client.peers(channel: channel) {
-            guard !peer.payload.isEmpty,
-                  let frame = try? JSONSerialization.jsonObject(with: peer.payload) as? [String: Any],
-                  let yClientId = (frame["id"] as? NSNumber)?.uint64Value,
-                  yClientId != localClientID,
-                  let state = frame["state"] as? [String: Any],
-                  let cursor = state["cursor"] as? [String: Any],
-                  let anchorJSON = cursor["anchor"] as? [String: Any],
-                  let headJSON = cursor["head"] as? [String: Any],
-                  let anchor = try? bodyDoc.resolveRelativePositionJSON(anchorJSON),
-                  let head = try? bodyDoc.resolveRelativePositionJSON(headJSON)
-            else { continue }
-            let userObj = state["user"] as? [String: Any]
-            let fallbackPerson = personOf(peer.userId)
-            let name = (userObj?["name"] as? String) ?? fallbackPerson.firstName
-            let colorHex = (userObj?["color"] as? String) ?? fallbackPerson.colorHex
-            result.append(PeerCaret(id: "\(peer.id)-\(yClientId)", name: name, colorHex: colorHex, anchor: anchor, head: head))
-        }
-        return result
-    }
-
     private func publishWorkspacePresence() {
         guard let id = selectedPageId,
               let data = try? JSONSerialization.data(withJSONObject: ["pageId": id])
@@ -296,47 +251,9 @@ final class DocsStore {
         client.setAwareness(data, channel: "docs-presence")
     }
 
-    /// Publish this editor's cursor/selection on `docs-page:<pageId>` in Yjs `SyncbaseYjsAwareness` + Tiptap `CollaborationCaret` format.
-    func publishCursor(anchorPath: [UInt32], anchorIndex: UInt32, headPath: [UInt32], headIndex: UInt32) {
-        guard let pageId = selectedPageId, let bodyDoc else { return }
-        guard let anchorRel = try? bodyDoc.relativePositionJSON(path: anchorPath, index: anchorIndex, assoc: 0),
-              let headRel = try? bodyDoc.relativePositionJSON(path: headPath, index: headIndex, assoc: 0)
-        else { return }
-        let frame: [String: Any] = [
-            "id": bodyDoc.clientID,
-            "state": [
-                "user": ["name": currentPerson.firstName, "color": currentPerson.colorHex],
-                "cursor": ["anchor": anchorRel, "head": headRel],
-            ],
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: frame) else { return }
-        let channel = "docs-page:\(pageId)"
-        currentCursorChannel = channel
-        pendingCursorPayload = data
-        if cursorThrottleTask == nil {
-            client.setAwareness(data, channel: channel)
-            pendingCursorPayload = nil
-            cursorThrottleTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                guard let self else { return }
-                self.cursorThrottleTask = nil
-                if let pending = self.pendingCursorPayload, let ch = self.currentCursorChannel {
-                    self.pendingCursorPayload = nil
-                    self.client.setAwareness(pending, channel: ch)
-                }
-            }
-        }
-    }
-
-    func clearCursorAwareness() {
-        if let ch = currentCursorChannel {
-            client.setAwareness(nil, channel: ch)
-        }
-    }
-
     // MARK: - Page Selection & Body CRDT Sync
 
-    private func defaultFirstPageId() -> String? {
+    func defaultFirstPageId() -> String? {
         if let firstSpace = spaces.first,
            let top = livePages.first(where: { $0.spaceId == firstSpace.id && $0.parentId.isEmpty })
         {
@@ -346,10 +263,9 @@ final class DocsStore {
     }
 
     private func handlePageSelectionChanged(from oldId: String?, to newId: String?) {
-        bodyTextSyncTask?.cancel()
-        if let oldId, let ch = currentCursorChannel, ch == "docs-page:\(oldId)" {
-            client.setAwareness(nil, channel: ch)
-            currentCursorChannel = nil
+        if let oldId {
+            flushBodyText(for: oldId)
+            client.setAwareness(nil, channel: "docs-page:\(oldId)")
         }
         if let proposal = activeProposal, proposal.pageId != newId, proposal.proposal?.newPageId != newId {
             discardProposal()
@@ -357,7 +273,6 @@ final class DocsStore {
         publishWorkspacePresence()
 
         guard let newId else {
-            bodyDoc = nil
             commentsQuery = nil
             return
         }
@@ -367,128 +282,58 @@ final class DocsStore {
             DocComment.self,
             SyncbaseQuery(DocComment.self).where("pageId", .string(newId)).orderBy("createdAt").limit(100)
         )
-        loadBodyDocument(for: newId)
     }
 
-    private func loadBodyDocument(for pageId: String) {
-        let updates = bodyUpdates(for: pageId)
-        let hash = Self.hashUpdates(updates)
-        do {
-            let doc = try YrsXmlFragmentDocument(fieldName: RichTextMarkdown.bodyFragment, initialUpdates: updates)
-            doc.onLocalUpdate = { [weak self] update in
-                self?.sendBodyUpdate(pageId: pageId, update: update)
-            }
-            bodyDoc = doc
-            appliedBodyUpdatesCount = updates.count
-            appliedBodyUpdatesHash = hash
-            bodyRevision += 1
-        } catch {
-            showToast("Could not decode page body: \(error.localizedDescription)")
-        }
-    }
-
-    private func bodyUpdates(for pageId: String) -> [Data] {
+    func bodyUpdates(for pageId: String) -> [Data] {
         if let overlay = previewOverlay,
            let row = try? client.rows(SyncbaseQuery(DocPage.self).where("_id", .string(pageId)).limit(1), inOverlay: overlay).first
         {
             return row.crdtUpdates["body"] ?? []
         }
-        return client.row("DocPage", pageId)?.crdtUpdates["body"] ?? []
+        return pagesQuery.rows.first { $0.id == pageId }?.crdtUpdates["body"] ?? []
     }
 
-    private static func hashUpdates(_ updates: [Data]) -> Int {
-        var hasher = Hasher()
-        hasher.combine(updates.count)
-        for u in updates {
-            hasher.combine(u.count)
-            hasher.combine(u.prefix(16))
-            hasher.combine(u.suffix(16))
-        }
-        return hasher.finalize()
+    /// Derive search and assistant inputs from the merged live row, never a private preview.
+    private func liveBody(for pageId: String) throws -> YrsXmlFragmentDocument {
+        try YrsXmlFragmentDocument(fieldName: RichTextMarkdown.bodyFragment,
+                                   initialUpdates: client.row("DocPage", pageId)?.crdtUpdates["body"] ?? [])
     }
 
-    /// Observe remote changes to `DocPage` and merge incoming `body` CRDT updates into `bodyDoc`.
-    private func startWatchingBodyUpdates() {
-        syncWatchTask?.cancel()
-        syncWatchTask = Task { @MainActor [weak self] in
-            var lastRejectionCount = 0
-            while !Task.isCancelled {
-                guard let self else { return }
-                // Surface server rejections (e.g. guest write attempts) as toasts.
-                let rejs = self.client.rejections
-                if rejs.count > lastRejectionCount {
-                    if let latest = rejs.last {
-                        let clean = latest.reason.replacingOccurrences(of: "forbidden: ", with: "")
-                        self.showToast("Change not saved: \(clean)")
-                    }
-                    lastRejectionCount = rejs.count
-                }
-
-                // Auto-select first page once bootstrap arrives if none selected yet.
-                if self.selectedPageId == nil, let first = self.defaultFirstPageId() {
-                    self.selectedPageId = first
-                }
-
-                // Merge any newly arrived remote CRDT updates into the active bodyDoc.
-                if let pageId = self.selectedPageId {
-                    let updates = self.bodyUpdates(for: pageId)
-                    let hash = Self.hashUpdates(updates)
-                    if self.bodyDoc == nil {
-                        self.loadBodyDocument(for: pageId)
-                    } else if hash != self.appliedBodyUpdatesHash || updates.count != self.appliedBodyUpdatesCount {
-                        let beforeNodes = self.bodyDoc?.nodes
-                        try? self.bodyDoc?.applyRemoteUpdates(updates)
-                        self.appliedBodyUpdatesCount = updates.count
-                        self.appliedBodyUpdatesHash = hash
-                        if self.bodyDoc?.nodes != beforeNodes {
-                            self.bodyRevision += 1
-                        }
-                    }
-                }
-                try? await Task.sleep(nanoseconds: 120_000_000)
-            }
-        }
-    }
-
-    private func sendBodyUpdate(pageId: String, update: Data) {
-        guard canEdit, !isPreviewingCurrentPage, let page = liveSelectedPage, page.id == pageId else { return }
+    func sendBodyUpdate(pageId: String, update: [UInt8]) {
+        guard isCurrentPageEditable, let page = liveSelectedPage, page.id == pageId else { return }
         do {
             _ = try client.write([
                 "op": "crdtUpdate",
                 "model": "DocPage",
                 "id": pageId,
                 "field": "body",
-                "update": ["$bytes": [UInt8](update)],
+                "update": ["$bytes": update],
                 "syncGroups": [page.syncGroup],
             ])
-            let updates = bodyUpdates(for: pageId)
-            appliedBodyUpdatesCount = updates.count
-            appliedBodyUpdatesHash = Self.hashUpdates(updates)
-            scheduleBodyTextSync(pageId: pageId)
+            bodyTextSyncTask?.cancel()
+            bodyTextSyncTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(600))
+                if !Task.isCancelled { self?.flushBodyText(for: pageId) }
+            }
         } catch {
             showToast("Failed to sync body edit: \(error.localizedDescription)")
         }
     }
 
-    /// Keep `DocPage.bodyText` in sync with the Yjs body (debounced 600ms, matching the web app)
-    /// so Cmd+K local full-text search indexes edits immediately.
-    private func scheduleBodyTextSync(pageId: String) {
+    private func flushBodyText(for pageId: String) {
+        guard bodyTextSyncTask != nil else { return }
         bodyTextSyncTask?.cancel()
-        bodyTextSyncTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            guard !Task.isCancelled, let self,
-                  self.selectedPageId == pageId,
-                  let doc = self.bodyDoc,
-                  let page = self.liveSelectedPage, page.id == pageId
-            else { return }
-            let textNow = doc.plainText
-            guard textNow != page.bodyText else { return }
-            let now = Date().timeIntervalSince1970 * 1000
-            _ = try? self.client.update("DocPage", id: pageId, fields: [
-                "bodyText": .string(textNow),
-                "updatedBy": .string(self.me),
-                "updatedAt": .double(now),
+        bodyTextSyncTask = nil
+        do {
+            let text = try liveBody(for: pageId).plainText
+            guard let page = livePages.first(where: { $0.id == pageId }), text != page.bodyText else { return }
+            _ = try client.update("DocPage", id: pageId, fields: [
+                "bodyText": .string(text),
+                "updatedBy": .string(me),
+                "updatedAt": .double((Date().timeIntervalSince1970 * 1000).rounded()),
             ])
+        } catch {
+            showToast("Failed to sync search text: \(error.localizedDescription)")
         }
     }
 
@@ -749,8 +594,9 @@ final class DocsStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let text = self.bodyDoc?.plainText ?? page.bodyText
-                let headings = RichTextMarkdown.headings(in: self.bodyDoc?.nodes ?? [])
+                let doc = try self.liveBody(for: page.id)
+                let text = doc.plainText
+                let headings = RichTextMarkdown.headings(in: doc.nodes)
                 let currentTags = self.tags(for: page.id)
                 let openIds = self.openComments.map(\.id)
                 let now = (Date().timeIntervalSince1970 * 1000).rounded()

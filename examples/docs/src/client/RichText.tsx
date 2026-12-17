@@ -9,16 +9,12 @@
 import * as stylex from "@stylexjs/stylex";
 import type { SyncbaseYjsAwareness } from "@syncbase/client";
 import { color, font, radius } from "@syncbase/ui/tokens.stylex";
-import { Collaboration } from "@tiptap/extension-collaboration";
-import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
-import { Placeholder } from "@tiptap/extensions";
 import { type Editor, EditorContent, useEditor, useEditorState } from "@tiptap/react";
-import { StarterKit } from "@tiptap/starter-kit";
 import { ySyncPluginKey } from "@tiptap/y-tiptap";
 import { Bold, Code, Heading2, Heading3, Italic, List, ListOrdered, type LucideIcon, TextQuote } from "lucide-react";
 import { useEffect, useRef } from "react";
 import type * as Y from "yjs";
-import { BODY_FRAGMENT } from "../shared/rich-text.ts";
+import { richTextOptions } from "./rich-text-options.ts";
 import "./rich-text.css";
 
 export function RichTextEditor({
@@ -39,16 +35,8 @@ export function RichTextEditor({
   changed.current = onLocalChange;
   const editor = useEditor(
     {
+      ...richTextOptions(doc, awareness, user),
       editable,
-      extensions: [
-        // Undo is per user and comes from the CRDT, so ProseMirror's own history is off. No
-        // trailing node: it appends a paragraph on load, which would make opening a page a write.
-        StarterKit.configure({ undoRedo: false, link: false, trailingNode: false }),
-        Collaboration.configure({ document: doc, field: BODY_FRAGMENT }),
-        CollaborationCaret.configure({ provider: { awareness }, user }),
-        Placeholder.configure({ placeholder: "Start writing, or ask the assistant for a draft…" }),
-      ],
-      editorProps: { attributes: { class: "docs-prose", "aria-label": "Page body", role: "textbox" } },
       onUpdate: ({ transaction }) => {
         // Remote Yjs updates reach ProseMirror as transactions too; only ours change derived fields.
         if ((transaction.getMeta(ySyncPluginKey) as { isChangeOrigin?: boolean } | undefined)?.isChangeOrigin) return;

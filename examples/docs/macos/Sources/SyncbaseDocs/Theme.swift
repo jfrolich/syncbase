@@ -27,17 +27,6 @@ enum Theme {
     static let danger = dynamic(light: 0xDF4247, dark: 0xF35A5F)
     static let purple = dynamic(light: 0x763AE8, dark: 0xAA8FFA)
 
-    // AppKit NSColors for NSTextView / Core Animation
-    static let nsCanvas = dynamicNS(light: 0xFFFFFF, dark: 0x16171A)
-    static let nsTextPrimary = dynamicNS(light: 0x141519, dark: 0xF3F4F8)
-    static let nsTextSecondary = dynamicNS(light: 0x30343D, dark: 0xD2D6E0)
-    static let nsTextMuted = dynamicNS(light: 0x676D7A, dark: 0x959CA9)
-    static let nsCodeBg = dynamicNS(light: 0xF1F3F9, dark: 0x252833)
-    static let nsCodeBorder = dynamicNS(light: 0xE0E3EE, dark: 0x383C4C)
-    static let nsCodeText = dynamicNS(light: 0x2B3040, dark: 0xE4E7F2)
-    static let nsQuoteBg = dynamicNS(light: 0xF7F8FC, dark: 0x1E2028)
-    static let nsAccent = dynamicNS(light: 0x5662CE, dark: 0x818BF5)
-
     // Motion curves
     static let springSnappy = Animation.spring(response: 0.24, dampingFraction: 0.86)
     static let springSmooth = Animation.spring(response: 0.32, dampingFraction: 0.86)

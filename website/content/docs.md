@@ -760,6 +760,8 @@ const editor = useEditor({
 
 States are keyed by Yjs client id. `awareness.userIdOf(clientID)` is the user the server saw the state come from; the `user` object inside a state is whatever the sender wrote. Outside React, call `awareness.destroy()` when the editor goes away. Turn off Tiptap's `trailingNode`: it appends a paragraph on load, which makes opening a document a write.
 
+The macOS Docs example (`examples/docs/macos`) runs the same Tiptap body editor in a local `WKWebView`. Its Swift client carries both `DocPage.body` updates and `docs-page:<pageId>` awareness frames. The WebView needs no separate connection. Private Writing Assistant previews are read-only and do not broadcast selections.
+
 ## React
 
 All bindings use React 19 concurrent hooks (`useState` + `startTransition` + `use(promise)`) and return tracking snapshot proxies with per-row `===` structural sharing — no `observer()` HOC required.

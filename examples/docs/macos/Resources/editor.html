@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'">
+  <link rel="stylesheet" href="rich-text.css">
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: -apple-system, system-ui, sans-serif;
+      --rt-mono: ui-monospace, Menlo, monospace;
+      --rt-text: light-dark(#343841, #cfd4df);
+      --rt-strong: light-dark(#141519, #f3f4f8);
+      --rt-muted: light-dark(#676d7a, #949ba9);
+      --rt-faint: light-dark(#8e95a3, #69707e);
+      --rt-border: light-dark(#e7e9f0, #2b2d36);
+      --rt-code: light-dark(#f3f4f8, #202228);
+      --rt-accent: light-dark(#5662ce, #818bf5);
+    }
+    html, body { margin: 0; background: transparent; overflow: hidden; }
+    /* Leave room for the name tag above a first-line caret. */
+    main { padding: 16px 1px 2px; }
+    .docs-prose blockquote > :first-child { margin-top: 0; }
+  </style>
+</head>
+<body>
+  <main></main>
+  <script src="editor.js"></script>
+</body>
+</html>

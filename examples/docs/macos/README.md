@@ -4,7 +4,7 @@ A native SwiftUI + AppKit macOS client for the Syncbase collaborative Docs examp
 
 ## What it demonstrates
 
-- **Live collaborative rich-text (`Y.XmlFragment`):** Native `NSTextView` synced character-by-character with Tiptap/ProseMirror via `YrsXmlFragmentDocument` (headings, paragraphs, bullet & numbered lists, blockquotes, code blocks, and bold/italic/code inline marks), plus bidirectional live peer carets via Yjs relative cursor positions on `docs-page:<pageId>`.
+- **Live collaborative rich text:** Only the page body runs in a local `WKWebView`. It shares Tiptap extensions, the `body` Yjs fragment and prose styles with web Docs. The native toolbar and Format menu follow the selection. While the body has focus, ⌘Z and ⇧⌘Z undo and redo your own edits.
 - **Sync-group space isolation:** Switch between **Alice** (all 3 spaces), **Bob** (Handbook + Engineering), and **Carol** (Guest — Company Handbook only; private spaces never sync to the device and guests can comment without editing pages).
 - **Local full-text search (`⌘K`):** Queries Syncbase's local full-text postings across `title`, `summary`, and `bodyText` with prefix matching, `_score` ranking, highlighted snippets, and sub-millisecond device timing.
 - **Native Swift commands (`publishPage`, `toggleCommentResolved`):** Registered via `SyncbaseClient(config:commands:)` so publishing a page (incrementing `revision`) and resolving/reopening comments apply optimistically and settle against the server's JS handlers. Tested against `examples/docs/command-vectors.json`.
@@ -13,16 +13,21 @@ A native SwiftUI + AppKit macOS client for the Syncbase collaborative Docs examp
 
 ## Build & run
 
-Requires macOS 15+, Xcode 16+ (Swift 6), and Rust (`cargo`).
+Requires macOS 15+, Xcode 16+ (Swift 6), Rust (`cargo`) and Bun at build time.
 
 ```bash
+bun install --frozen-lockfile                   # from the repository root
 cd examples/docs/macos
 ./build.sh                                      # builds ./build/Syncbase Docs.app
 ./build.sh --run                                # builds and launches the Welcome screen
 ./build.sh --run --room <room-url> --user bob   # open a hosted room directly as Bob
 ```
 
-`./build.sh` compiles `syncbase-ffi` in release mode, links `libsyncbase_ffi.a` statically (no external dylibs), bundles `examples/docs/syncbase.lock.json` and `AppIcon.icns`, and ad-hoc signs `build/Syncbase Docs.app`.
+`./build.sh` links `libsyncbase_ffi.a` statically and packages the lockfile, icon and offline editor (`Contents/Resources/Editor`). It ad-hoc signs the app with the hardened runtime and the network client entitlement. For distribution, sign with Developer ID using the same entitlements and notarize the app. WebKit needs no JIT entitlement in the host process.
+
+For SwiftPM development, run `./build.sh --editor-only` after changing the editor sources. The unbundled executable and WebKit test load `build/Editor/editor.html` directly. Neither mode needs a dev server or CDN.
+
+`DocsStore` owns the only sync connection. It sends the selected row's Yjs updates to WebKit and writes local updates as `crdtUpdate` mutations. It reads the merged live body through Yrs for search and Writing Assistant. `createYjsAwareness` passes selections through the native client on `docs-page:<pageId>`. Private previews load a separate read-only document and publish no cursors.
 
 Launch flags:
 - `--room <url>`: open a room URL (or room ID) on launch
@@ -33,7 +38,8 @@ Launch flags:
 ## Tests
 
 ```bash
-# Command vector tests (Swift vs JS apply) + Swift SDK suite
+# From the repository root. The WebKit round-trip test skips without a built editor.
+./examples/docs/macos/build.sh --editor-only
 ./scripts/test-swift.sh
 
 # Regenerate or verify JS command vectors
